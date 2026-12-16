@@ -592,6 +592,21 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     mMessages.append(assistantMsg);
 
     if (resp.toolCalls.isEmpty()) {
+        // Block claiming success if a mandatory domain post-edit check failed and was never repaired
+        if (mHasUnverifiedEditFailure) {
+            mLastError = QStringLiteral("Самопроверка правки не пройдена (%1): нельзя объявить успех.")
+                             .arg(mLastEditVerification.status);
+            mDecisions.append(QStringLiteral("edit_self_verification_blocked:%1").arg(mLastEditVerification.status));
+            if (mLastEditVerification.status == QLatin1String("clarification_required")) {
+                mPendingQuestion = mLastEditVerification.clarificationPrompt;
+                transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("clarification_required"), stepId,
+                             mLastEditVerification.toJson());
+            } else {
+                transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
+                             mLastEditVerification.toJson());
+            }
+            return;
+        }
         // Re-check policy BEFORE delivering final answer (catches policy tightening during execution!)
         if (!refreshAndValidatePolicy(QStringLiteral("before_final_delivery"), stepId)) {
             return;
@@ -661,6 +676,22 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
             mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
             mExecutionBudget.recordToolCall();
+            if (mDeps.editVerificationGate && rawToolResult.value(QStringLiteral("ok")).toBool(false)) {
+                const AiEditVerificationOutcome ver = mDeps.editVerificationGate(tc.name, normArgs, rawToolResult);
+                mLastEditVerification = ver;
+                if (!ver.passed) {
+                    mHasUnverifiedEditFailure = true;
+                    rawToolResult.insert(QStringLiteral("ok"), false);
+                    rawToolResult.insert(QStringLiteral("denied"), true);
+                    rawToolResult.insert(QStringLiteral("denial_code"), ver.status);
+                    rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                    rawToolResult.insert(QStringLiteral("error"),
+                                         QStringLiteral("Самопроверка правки не пройдена: %1").arg(ver.status));
+                } else {
+                    mHasUnverifiedEditFailure = false;
+                    rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                }
+            }
         }
         const qint64 elapsed = et.elapsed();
 

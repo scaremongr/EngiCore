@@ -14,6 +14,7 @@
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiDependencyPlan.h"
+#include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiParallelReadScheduler.h"
 #include "runtime/AiPlanStagingService.h"
@@ -42,6 +43,7 @@ private slots:
     void testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker();
     void testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder();
     void testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics();
+    void testAg10EditSelfVerificationGateDocxAndDwg();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -951,6 +953,144 @@ void tst_AiAgentRuntime::testAg09VersionedProjectKnowledgeIsolationRollbackAndFt
     AiKnowledgeQueryStats capStats;
     idx.query(QStringLiteral("proj_A"), QStringLiteral("несуществующийтокен99999"), {refKzhRev2}, nowMs, 5, /*maxFallbackScan=*/2, &capStats);
     QVERIFY(capStats.fallbackRowsScanned <= 2);
+}
+
+void tst_AiAgentRuntime::testAg10EditSelfVerificationGateDocxAndDwg()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. DOCX domain verification: valid edit vs zero-effect vs invalid missing target text vs incomplete check
+    const QString docxBefore = tmp.filePath(QStringLiteral("ag10_before.docx"));
+    const QString docxAfter = tmp.filePath(QStringLiteral("ag10_after.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docxBefore, QStringLiteral("Пояснительная записка"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Толщина перекрытия 200 мм.")}}},
+        &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docxAfter, QStringLiteral("Пояснительная записка"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Толщина перекрытия 250 мм (проверено).")}}},
+        &err), qPrintable(err));
+
+    AiEditVerificationSpec docxOkSpec;
+    docxOkSpec.domain = QStringLiteral("docx");
+    docxOkSpec.beforeFilePath = docxBefore;
+    docxOkSpec.afterFilePath = docxAfter;
+    docxOkSpec.reportedChangeCount = 1;
+    docxOkSpec.expectedTextFragments = {QStringLiteral("250 мм (проверено)")};
+    const AiEditVerificationOutcome docxOk = AiEditSelfVerificationGate::verifyEdit(docxOkSpec);
+    QCOMPARE(docxOk.passed, true);
+    QCOMPARE(docxOk.status, QStringLiteral("verified"));
+    QVERIFY(docxOk.beforeSha256 != docxOk.afterSha256);
+
+    // Zero-effect (unchanged SHA-256 or changeCount == 0) rejected cleanly
+    AiEditVerificationSpec docxZeroSpec = docxOkSpec;
+    docxZeroSpec.afterFilePath = docxBefore;
+    const AiEditVerificationOutcome docxZero = AiEditSelfVerificationGate::verifyEdit(docxZeroSpec);
+    QCOMPARE(docxZero.passed, false);
+    QCOMPARE(docxZero.status, QStringLiteral("rejected_zero_effect"));
+
+    // Invalid address / expected edited text missing in output rejected cleanly
+    AiEditVerificationSpec docxBadAddrSpec = docxOkSpec;
+    docxBadAddrSpec.expectedTextFragments = {QStringLiteral("НЕСУЩЕСТВУЮЩАЯ_МЕТКА_999")};
+    const AiEditVerificationOutcome docxBadAddr = AiEditSelfVerificationGate::verifyEdit(docxBadAddrSpec);
+    QCOMPARE(docxBadAddr.passed, false);
+    QCOMPARE(docxBadAddr.status, QStringLiteral("rejected_invalid_address"));
+
+    // Incomplete domain check yields clarification_required with verified subset
+    AiEditVerificationSpec docxIncSpec = docxOkSpec;
+    docxIncSpec.domainCheckIncomplete = true;
+    const AiEditVerificationOutcome docxInc = AiEditSelfVerificationGate::verifyEdit(docxIncSpec);
+    QCOMPARE(docxInc.passed, false);
+    QCOMPARE(docxInc.status, QStringLiteral("clarification_required"));
+    QVERIFY(!docxInc.clarificationPrompt.isEmpty());
+    QVERIFY(docxInc.verifiedChecks.contains(QStringLiteral("docx_structure_valid")));
+
+    // 2. DWG domain verification: real AiDwgEngine::inspectDwg check on synthetic DWG before/after edits
+    const QString dwgBefore = tmp.filePath(QStringLiteral("ag10_before.dwg"));
+    const QString dwgAfter = tmp.filePath(QStringLiteral("ag10_after.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgBefore, &err), qPrintable(err));
+
+    // Perform a real DWG entity/layer addition to non-existent dwgAfter so SHA-256 changes & new layer/text exist
+    const QJsonObject modRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+        {QStringLiteral("file_path"), dwgBefore},
+        {QStringLiteral("output_path"), dwgAfter},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("operations"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("text")},
+                        {QStringLiteral("layer"), QStringLiteral("AG10_CHECK_LAYER")},
+                        {QStringLiteral("text"), QStringLiteral("AG10_VERIFIED_NOTE")},
+                        {QStringLiteral("x"), 100.0},
+                        {QStringLiteral("y"), 100.0},
+                        {QStringLiteral("height"), 250.0}
+                    }
+                }}
+            }
+        }}
+    });
+    QVERIFY2(modRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(modRes).toJson(QJsonDocument::Compact))));
+
+    AiEditVerificationSpec dwgOkSpec;
+    dwgOkSpec.domain = QStringLiteral("dwg");
+    dwgOkSpec.beforeFilePath = dwgBefore;
+    dwgOkSpec.afterFilePath = dwgAfter;
+    dwgOkSpec.reportedChangeCount = 1;
+    dwgOkSpec.expectedLayersOrHandles = {QStringLiteral("AG10_CHECK_LAYER")};
+    dwgOkSpec.expectedTextFragments = {QStringLiteral("AG10_VERIFIED_NOTE")};
+    const AiEditVerificationOutcome dwgOk = AiEditSelfVerificationGate::verifyEdit(dwgOkSpec);
+    QVERIFY2(dwgOk.passed, qPrintable(QString::fromUtf8(QJsonDocument(dwgOk.toJson()).toJson(QJsonDocument::Compact))));
+    QCOMPARE(dwgOk.status, QStringLiteral("verified"));
+
+    // Invalid DWG target layer/handle rejected cleanly
+    AiEditVerificationSpec dwgBadSpec = dwgOkSpec;
+    dwgBadSpec.expectedLayersOrHandles = {QStringLiteral("NONEXISTENT_LAYER_XYZ")};
+    const AiEditVerificationOutcome dwgBad = AiEditSelfVerificationGate::verifyEdit(dwgBadSpec);
+    QCOMPARE(dwgBad.passed, false);
+    QCOMPARE(dwgBad.status, QStringLiteral("rejected_invalid_address"));
+
+    // 3. Inside AiAgentRunner: model CANNOT declare completion when edit verification failed!
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    AiRecordedTurn editTurn;
+    editTurn.responseId = QStringLiteral("ag10_edit_1");
+    editTurn.response.ok = true;
+    AiToolCall tc;
+    tc.id = QStringLiteral("c_ag10_edit");
+    tc.name = QStringLiteral("engineering_calc");
+    tc.arguments = QJsonObject{{QStringLiteral("mode"), QStringLiteral("expression")},
+                               {QStringLiteral("expression"), QStringLiteral("10 + 5")}};
+    editTurn.response.toolCalls = {tc};
+    editTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn falseSuccessTurn;
+    falseSuccessTurn.responseId = QStringLiteral("ag10_claim_ok");
+    falseSuccessTurn.response.ok = true;
+    falseSuccessTurn.response.content = QStringLiteral("Правка выполнена полностью успешно!");
+    falseSuccessTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), falseSuccessTurn.response.content}};
+
+    AiAgentRunnerDeps deps;
+    deps.toolService = &svc;
+    deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{editTurn, falseSuccessTurn});
+    deps.editVerificationGate = [&](const QString &, const QJsonObject &, const QJsonObject &) {
+        // Simulate zero-effect verification failure (same before/after DOCX)
+        return AiEditSelfVerificationGate::verifyEdit(docxZeroSpec);
+    };
+
+    AiAgentRunner gateRunner(runCtx, AiAgentRunnerConfig{}, deps);
+    gateRunner.start(0, QStringLiteral("Внеси правку в документ"));
+    QVERIFY(gateRunner.state() != AiAgentRunState::Completed);
+    QCOMPARE(gateRunner.state(), AiAgentRunState::Failed);
+    QCOMPARE(gateRunner.toolTrace().size(), 1);
+    QCOMPARE(gateRunner.toolTrace().first().denied, true);
+    QCOMPARE(gateRunner.toolTrace().first().denialCode, QStringLiteral("rejected_zero_effect"));
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)
