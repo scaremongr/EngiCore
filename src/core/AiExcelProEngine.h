@@ -23,6 +23,15 @@ struct AICORE_EXPORT AiExcelCellSnapshot {
     bool isError = false;
     QString mergedRange;
     bool isHiddenRow = false;
+    // OFF13 additive formula/recalculation/dependency metadata
+    QString valueType;
+    QString recalcState;
+    bool isSharedFormula = false;
+    int sharedFormulaIndex = -1;
+    QString sharedFormulaRef;
+    QString expandedFormula;
+    QStringList directDependencies;
+    QStringList valueHistory;
 };
 
 struct AICORE_EXPORT AiExcelSheetSnapshot {
@@ -33,6 +42,9 @@ struct AICORE_EXPORT AiExcelSheetSnapshot {
     QStringList merges;
     QSet<int> hiddenRows;
     QHash<qint64, AiExcelCellSnapshot> cells; // key = (qint64(row) << 20) | col
+    // OFF13 additive sheet metadata
+    QString sheetId;
+    QHash<QString, QString> definedNames;
 };
 
 struct AICORE_EXPORT AiExcelSpecItem {

@@ -64,6 +64,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiFileBoundaryPolicy.h
     src/core/AiLlmClient.h
     src/core/documents/AiOoxmlPackage.h
+    src/core/documents/AiExcelWorkbookModel.h
     src/core/documents/AiWordDocumentModel.h
     src/core/documents/AiWordEditEngine.h
     src/core/documents/AiWordSchemaAndIds.h
@@ -104,6 +105,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiFileBoundaryPolicy.cpp
     src/core/AiLlmClient.cpp
     src/core/documents/AiOoxmlPackage.cpp
+    src/core/documents/AiExcelWorkbookModel.cpp
     src/core/documents/AiWordDocumentModel.cpp
     src/core/documents/AiWordEditEngine.cpp
     src/core/documents/AiWordSchemaAndIds.cpp
