@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — C01** (завершены этапы A: A01–A09 и B: B01–B07). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — C02** (завершены этапы A: A01–A09, B: B01–B07 и карточка C01). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -39,7 +39,7 @@
 | B05 | Ведомость и повторная проверка | 10–14 | B03, B04 | Готово · [CHANGE_REGISTER_CONTRACT.md](CHANGE_REGISTER_CONTRACT.md), [AiChangeRegisterService.cpp](../src/core/AiChangeRegisterService.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | B06 | Запуск без интерфейса | 8–12 | B05, A09 | Готово · [CLI_CHECK_CONTRACT.md](CLI_CHECK_CONTRACT.md), [cli/main.cpp](../cli/main.cpp), [AiCoreCheck.pro](../cli/AiCoreCheck.pro), [CMakeLists.txt](../CMakeLists.txt), [AiCoreAll.pro](../AiCoreAll.pro), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | B07 | Просмотр и подтверждение в AiEngineer | 7–11 | B05, B06 | Готово · [AiChangeRegisterWidget.cpp](../src/ui/AiChangeRegisterWidget.cpp), [AiStandaloneMainWindow.cpp](../app/AiStandaloneMainWindow.cpp), [AiWorkspaceExplorer.cpp](../app/AiWorkspaceExplorer.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCoreUi.pri](../src/ui/AiCoreUi.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
-| C01 | Граница хоста и контроль версии | 10–15 | B06 | Можно начать |
+| C01 | Граница хоста и контроль версии | 10–15 | B06 | Готово · [HOST_INTEGRATION_C01.md](HOST_INTEGRATION_C01.md), [AiHostRevisionCoordinator.cpp](../src/core/AiHostRevisionCoordinator.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R18) |
 | C02 | Отложенные примеры и метрики | 6–10 | B06 | Можно начать |
 | C03 | Пилот с инженерами | 9–15 | A09, B07, C01, C02 | Ожидает |
 | C04 | Установка, сопровождение, решение о выпуске | 5–10 | C03 | Ожидает |

@@ -13,6 +13,7 @@ INCLUDEPATH += $$PWD
 HEADERS += \
     $$PWD/AiCore_global.h \
     $$PWD/AiHostBridge.h \
+    $$PWD/AiHostRevisionCoordinator.h \
     $$PWD/AiAgentService.h \
     $$PWD/AiArchiveIndex.h \
     $$PWD/AiBimEngine.h \
@@ -43,6 +44,7 @@ HEADERS += \
 
 SOURCES += \
     $$PWD/AiHostBridge.cpp \
+    $$PWD/AiHostRevisionCoordinator.cpp \
     $$PWD/AiAgentService.cpp \
     $$PWD/AiAgentToolSchemas.cpp \
     $$PWD/AiArchiveIndex.cpp \

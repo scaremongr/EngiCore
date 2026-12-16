@@ -11,6 +11,7 @@
 #include "AiEvalEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
+#include "AiHostRevisionCoordinator.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
 #include "AiReconciliationEngine.h"
@@ -246,6 +247,7 @@ private slots:
     void testB04PackageSnapshotRevisionPairingAndStaleness();
     void testB05ChangeRegisterRecheckAndFormulaInjectionGuard();
     void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
+    void testC01HostBoundaryVersionConflictAndR18();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -4212,6 +4214,233 @@ void tst_AiCore::testB06HeadlessCliCheckExitCodesOutputsAndCancel()
     // 5. Missing manifest / invalid arguments => exit code 2
     runCli({QStringLiteral("--input"), tmp.filePath(QStringLiteral("absent.json")), QStringLiteral("--out"), tmp.filePath(QStringLiteral("out_err"))}, code, outBytes);
     QCOMPARE(code, 2);
+}
+
+void tst_AiCore::testC01HostBoundaryVersionConflictAndR18()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Host EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("host_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("host_9.dwg"));
+    const QString spec4 = tmp.filePath(QStringLiteral("host_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("host_spec9.xlsx"));
+    const QString artifactOut = tmp.filePath(QStringLiteral("published_register.xlsx"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+
+    struct MockRevisionHostBridge final : public IAiHostBridge {
+        struct Entry {
+            AiHostDocumentInfo info;
+            QString localSourcePath;
+        };
+        QHash<int, Entry> entries;
+        mutable int publishCalls = 0;
+
+        bool getDocumentInfo(int docId, AiHostDocumentInfo &out) const override
+        {
+            if (!entries.contains(docId)) return false;
+            out = entries.value(docId).info;
+            return true;
+        }
+
+        bool downloadDocumentFile(int docId, const QString &destPath, QString *errOut = nullptr) const override
+        {
+            if (!entries.contains(docId)) {
+                if (errOut) *errOut = QStringLiteral("Document not found");
+                return false;
+            }
+            const Entry &e = entries[docId];
+            if (!e.info.canLoad) {
+                if (errOut) *errOut = QStringLiteral("Access denied");
+                return false;
+            }
+            QFile::remove(destPath);
+            if (!QFile::copy(e.localSourcePath, destPath)) {
+                if (errOut) *errOut = QStringLiteral("Copy failed");
+                return false;
+            }
+            return true;
+        }
+
+        QJsonObject createDocumentVersion(int docId,
+                                          const QString &localFilePath,
+                                          const QString &,
+                                          const QString &,
+                                          const QString &,
+                                          int) const override
+        {
+            ++publishCalls;
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("doc_id"), docId},
+                {QStringLiteral("file"), localFilePath},
+                {QStringLiteral("version_id"), publishCalls}
+            };
+        }
+
+        QJsonObject uploadDocument(const QString &localFilePath, const QJsonObject &) const override
+        {
+            ++publishCalls;
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("file"), localFilePath},
+                {QStringLiteral("upload_id"), publishCalls}
+            };
+        }
+    } host;
+
+    auto addDoc = [&](int id, const QString &treePath, const QString &ext, const QString &ver, int vmax, const QString &srcPath, bool canLoad = true) {
+        AiHostDocumentInfo info;
+        info.id = id;
+        info.projectId = 42;
+        info.extension = ext;
+        info.versionInt = ver;
+        info.versionExt = ver;
+        info.fileVersionMax = vmax;
+        info.treePath = treePath;
+        info.canLoad = canLoad;
+        host.entries.insert(id, {info, srcPath});
+    };
+
+    addDoc(101, QStringLiteral("ЭОМ/Схема.dwg"), QStringLiteral("dwg"), QStringLiteral("1"), 1, dwg4);
+    addDoc(102, QStringLiteral("ЭОМ/Спецификация.xlsx"), QStringLiteral("xlsx"), QStringLiteral("1"), 1, spec4);
+    addDoc(201, QStringLiteral("ЭОМ/Схема.dwg"), QStringLiteral("dwg"), QStringLiteral("2"), 2, dwg9);
+    addDoc(202, QStringLiteral("ЭОМ/Спецификация.xlsx"), QStringLiteral("xlsx"), QStringLiteral("2"), 1, spec4);
+    addDoc(203, QStringLiteral("ЭОМ/Секрет.xlsx"), QStringLiteral("xlsx"), QStringLiteral("1"), 1, spec4, false); // access denied
+
+    // 1. Host vs Local parity check (4/4 -> 9/4)
+    AiHostRevisionSelection sel;
+    sel.previousDocIds = {101, 102};
+    sel.currentDocIds = {201, 202};
+    const AiHostCheckResult hostRes = AiHostRevisionCoordinator::runFromHost(host, sel);
+    QVERIFY2(hostRes.registerResult.ok, qPrintable(hostRes.registerResult.error));
+    QCOMPARE(hostRes.registerResult.complete, true);
+    QCOMPARE(hostRes.registerResult.openRemarksCount, 1);
+
+    AiChangeRegisterRequest localReq;
+    localReq.previousEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwg4}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), spec4}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    localReq.currentEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwg9}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), spec4}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    const AiChangeRegisterResult localRes = AiChangeRegisterService::run(localReq);
+    QVERIFY(localRes.ok);
+    QCOMPARE(hostRes.registerResult.registerJson.value(QStringLiteral("summary")).toObject(),
+             localRes.registerJson.value(QStringLiteral("summary")).toObject());
+    QCOMPARE(hostRes.registerResult.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject().value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+
+    QVERIFY2(AiChangeRegisterService::exportXlsx(hostRes.registerResult.registerJson, artifactOut, &err), qPrintable(err));
+
+    // 2. Access-denied and unavailable documents -> incomplete=true and flagged cleanly
+    {
+        AiHostRevisionSelection badSel;
+        badSel.previousDocIds = {101, 102};
+        badSel.currentDocIds = {201, 203, 999}; // 203=canLoad false, 999=missing
+        const AiHostCheckResult badRes = AiHostRevisionCoordinator::runFromHost(host, badSel);
+        QVERIFY(badRes.registerResult.ok);
+        QCOMPARE(badRes.registerResult.complete, false);
+        QCOMPARE(badRes.accessDeniedDocs.size(), 1);
+        QCOMPARE(badRes.unavailableDocs.size(), 1);
+        QVERIFY(badRes.registerResult.uncheckedCount >= 2);
+    }
+
+    // 3. LocalPilot strictly blocks host publish
+    {
+        const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
+        QHash<QString, QJsonObject> idempReg;
+        AiHostPublishRequest pReq;
+        pReq.targetDocId = 201;
+        pReq.localArtifactPath = artifactOut;
+        pReq.idempotencyKey = QStringLiteral("c01_pilot_block");
+        pReq.expectedSourceGuards = hostRes.currentGuards;
+        const AiHostPublishResult pRes = AiHostRevisionCoordinator::publishWithVersionGuard(host, pReq, idempReg);
+        QCOMPARE(pRes.ok, false);
+        QCOMPARE(pRes.blockedByPolicy, true);
+        QCOMPARE(host.publishCalls, 0);
+    }
+
+    // 4. R18 Stale source version/content detection rejects publish BEFORE mutation
+    QHash<QString, QJsonObject> idempRegistry;
+    {
+        // Mutate doc 202 content on host after check!
+        host.entries[202].localSourcePath = spec9;
+        host.entries[202].info.versionExt = QStringLiteral("3");
+        host.entries[202].info.fileVersionMax = 3;
+
+        AiHostPublishRequest staleReq;
+        staleReq.targetDocId = 202;
+        staleReq.localArtifactPath = artifactOut;
+        staleReq.idempotencyKey = QStringLiteral("c01_stale_key");
+        staleReq.expectedSourceGuards = hostRes.currentGuards;
+        const AiHostPublishResult staleOut = AiHostRevisionCoordinator::publishWithVersionGuard(host, staleReq, idempRegistry);
+        QCOMPARE(staleOut.ok, false);
+        QCOMPARE(staleOut.rejectedStale, true);
+        QVERIFY(!staleOut.versionConflicts.isEmpty());
+        QCOMPARE(host.publishCalls, 0);
+
+        // Restore doc 202 back to match guards
+        host.entries[202].localSourcePath = spec4;
+        host.entries[202].info.versionExt = QStringLiteral("2");
+        host.entries[202].info.fileVersionMax = 1;
+    }
+
+    // 5. R18 Valid publish + Idempotent replay (replay returns ok=true & deduplicatedReplay=true with ZERO second write)
+    {
+        AiHostPublishRequest validReq;
+        validReq.targetDocId = 202;
+        validReq.localArtifactPath = artifactOut;
+        validReq.idempotencyKey = QStringLiteral("c01_idemp_run1");
+        validReq.comment = QStringLiteral("Ведомость C01");
+        validReq.expectedSourceGuards = hostRes.currentGuards;
+
+        const AiHostPublishResult p1 = AiHostRevisionCoordinator::publishWithVersionGuard(host, validReq, idempRegistry);
+        QVERIFY2(p1.ok, qPrintable(p1.error));
+        QCOMPARE(p1.deduplicatedReplay, false);
+        QCOMPARE(host.publishCalls, 1);
+
+        const AiHostPublishResult p2 = AiHostRevisionCoordinator::publishWithVersionGuard(host, validReq, idempRegistry);
+        QCOMPARE(p2.ok, true);
+        QCOMPARE(p2.deduplicatedReplay, true);
+        QCOMPARE(host.publishCalls, 1); // MUST NOT create a second version on replay!
+    }
 }
 
 #ifdef AICORE_HAS_UI
