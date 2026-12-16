@@ -13,9 +13,12 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <atomic>
+#include <memory>
 
 class AiSchedulerManager;
 class IAiToolProvider;
+struct AiRunContext;
 
 enum class AiLoopGuardAction {
     Allow = 0,
@@ -62,6 +65,9 @@ struct AiBackgroundToolTask {
     bool isDwgUpload = false;
     int origPlotId = 0;
     QString ownerProviderId; // empty = universal AiCore tool; non-empty = provider-owned background tool
+    QString runId;
+    QString runChannel;
+    std::shared_ptr<std::atomic_bool> cancelToken;
 };
 
 /// Core AI Agent Service & Tool Registry.
@@ -135,6 +141,9 @@ public:
     QJsonObject executeTool(const QString &toolName,
                             const QJsonObject &arguments,
                             const AiToolExecutionContext &ctx);
+    QJsonObject executeTool(const QString &toolName,
+                            const QJsonObject &arguments,
+                            const AiRunContext &runCtx);
     QJsonObject executeToolTrusted(const QString &toolName, const QJsonObject &arguments);
 
     /// True if tool performs heavy local work (OCR, PDF render, DWG core/AutoCAD, Office COM/OOXML)
@@ -150,7 +159,16 @@ public:
                                AiBackgroundToolTask &taskOut,
                                QString *errOut = nullptr,
                                AiToolAccessDecision *decisionOut = nullptr);
+    bool prepareBackgroundTool(const QString &toolName,
+                               const QJsonObject &arguments,
+                               const AiRunContext &runCtx,
+                               AiBackgroundToolTask &taskOut,
+                               QString *errOut = nullptr,
+                               AiToolAccessDecision *decisionOut = nullptr);
     static QJsonObject executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs);
+    static QJsonObject executeBackgroundTool(const QString &toolName,
+                                             const QJsonObject &workerArgs,
+                                             const AiRunContext &runCtx);
     QJsonObject finalizeBackgroundTool(const AiBackgroundToolTask &task, const QJsonObject &workerResult);
 
     /// True if tool is a read-only DB query tool eligible to run on a host async DB worker thread.

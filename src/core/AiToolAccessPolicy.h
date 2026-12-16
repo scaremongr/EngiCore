@@ -58,6 +58,7 @@ struct AICORE_EXPORT AiToolExecutionContext {
     bool allowBridgeWrites = false;
     bool isTrustedCaller = true;
     bool allowLegacyHiddenTools = false;
+    bool enforceChannelAllowlist = false;
 
     // Caller-owned reserved fields (never accepted from untrusted agent JSON arguments).
     QStringList trustedAllowedFolders;
@@ -139,6 +140,8 @@ public:
 
     static QStringList effectNames(AiToolEffects effects);
     static QString accessModeName(AiToolAccessMode mode);
+    static const QStringList &knownChannels();
+    static bool isKnownChannel(const QString &channel);
 
     static AiToolEffects evaluateEffects(const QString &toolName,
                                          const QJsonObject &normalizedArgs,
