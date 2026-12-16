@@ -34,7 +34,12 @@ AiAgentRunner::AiAgentRunner(const AiRunContext &runCtx,
     , mConfig(config)
     , mDeps(deps)
 {
-    mActiveGroups = {QStringLiteral("word"), QStringLiteral("excel"), QStringLiteral("dwg_analysis"), QStringLiteral("expertise_pdf")};
+    mCatalog = deps.toolCatalog ? deps.toolCatalog : std::make_shared<AiToolCatalog>(deps.toolService);
+    if (!mConfig.attachedExtensions.isEmpty()) {
+        mActiveGroups = mCatalog->detectGroups(QString(), mConfig.attachedExtensions, mConfig.readOnlyAttachments);
+    } else {
+        mActiveGroups = {QStringLiteral("word"), QStringLiteral("excel"), QStringLiteral("dwg_analysis"), QStringLiteral("expertise_pdf")};
+    }
 }
 
 QString AiAgentRunner::stateToString(AiAgentRunState state)
@@ -179,6 +184,9 @@ bool AiAgentRunner::refreshAndValidatePolicy(const QString &stageLabel, const QS
 
 QJsonArray AiAgentRunner::resolveToolsForRequest() const
 {
+    if (mCatalog) {
+        return mCatalog->openAiDefinitions(mConfig.compactTools, mConfig.toolScope, mActiveGroups);
+    }
     if (!mDeps.toolService) return {};
     if (mConfig.toolScope == AiToolScope::Auto) {
         return mDeps.toolService->openAiToolDefinitionsForGroups(mConfig.compactTools, mActiveGroups);
@@ -216,8 +224,13 @@ AiAgentCommandResult AiAgentRunner::start(quint64 expectedStateVersion, const QS
     mMessages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
                                  {QStringLiteral("content"), userPrompt}});
 
-    const QSet<QString> ctxGroups = AiAgentService::detectToolGroupsForContext(userPrompt);
+    const QSet<QString> ctxGroups = mCatalog
+        ? mCatalog->detectGroups(userPrompt, mConfig.attachedExtensions, mConfig.readOnlyAttachments)
+        : AiAgentService::detectToolGroupsForContext(userPrompt, mConfig.attachedExtensions);
     mActiveGroups.unite(ctxGroups);
+    if (mConfig.readOnlyAttachments) {
+        mActiveGroups.remove(QStringLiteral("dwg_edit"));
+    }
 
     transitionTo(AiAgentRunState::Planning, QStringLiteral("state_changed"), stepId,
                  QJsonObject{{QStringLiteral("prompt_length"), userPrompt.size()}});
@@ -464,8 +477,24 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
 
         QElapsedTimer et;
         et.start();
-        const QJsonObject normArgs = AiAgentService::normalizeToolArguments(tc.name, tc.arguments);
-        const QJsonObject rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
+        const AiToolCatalogValidation catVal = mCatalog
+            ? mCatalog->validateInvocation(tc.name, tc.arguments, mConfig.toolScope, mActiveGroups)
+            : AiToolCatalogValidation{true, QString(), QString(), AiAgentService::normalizeToolArguments(tc.name, tc.arguments)};
+        const QJsonObject normArgs = catVal.normalizedArgs.isEmpty()
+            ? AiAgentService::normalizeToolArguments(tc.name, tc.arguments)
+            : catVal.normalizedArgs;
+
+        QJsonObject rawToolResult;
+        if (!catVal.ok) {
+            rawToolResult = QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("denied"), true},
+                {QStringLiteral("denial_code"), catVal.denialCode},
+                {QStringLiteral("error"), catVal.error}
+            };
+        } else {
+            rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
+        }
         const qint64 elapsed = et.elapsed();
 
         AiAgentToolExecutionRecord rec;
