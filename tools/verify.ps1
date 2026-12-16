@@ -307,6 +307,7 @@ function Test-AiCoreConfiguration {
         'testOff03StampFieldsCellSchemaAndIdAllocator',
         'testOff04WordRangeReplacementsAndAtomicBatch',
         'testOff05WordStructuralTableAndBlockEdits',
+        'testOff06WordTrackChangesAndComments',
         'testOff10PdfPaginationCoordinatesAndOcrDedup',
         'testOff13ExcelWorkbookModelAndDependencyGraph'
     )
