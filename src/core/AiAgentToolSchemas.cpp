@@ -162,13 +162,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "read_document_content",
-        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (both text PDFs and scanned PDFs via built-in offline Windows OCR + Vision page rendering), raster image scans (.png, .jpg, .tif), DWG, or text document. Supports pagination via offset_chars or start_page/max_pages when truncated=true.",
+        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (both text PDFs and scanned PDFs via built-in offline Windows OCR + Vision page rendering), raster image scans (.png, .jpg, .tif), DWG, or text document. `truncated` indicates the input was capped at max_chars/max_pages; paginate via `next_offset` (`offset_chars`) or `next_page` (`start_page`).",
         true, "cad_office",
         QJsonObject{
             {"plot_id", propInt("VProject document/plot ID to download and read.")},
             {"file_path", propString("Optional local file path (if not using plot_id).")},
-            {"offset_chars", propInt("Optional character offset for reading subsequent chunks when a large text/Word document was truncated (default 0).")},
-            {"max_chars", propInt("Maximum characters to extract in one call (default 24000, max 50000).")},
+            {"offset_chars", propInt("Optional character offset for reading subsequent chunks when a large text/Word/Excel document was truncated (default 0).")},
+            {"max_chars", propInt("Maximum characters to extract in one call (default 24000, max 50000; requests above 50000 are capped at 50000 and set truncated=true).")},
             {"start_page", propInt("Optional 1-based starting page for multi-page PDF/TIFF documents (default 1).")},
             {"max_pages", propInt("Optional maximum pages to process in one call for PDF/TIFF documents (default 10 for scans).")},
             {"include_vision_for_scans", propBool("For scanned PDFs, also attach rendered JPEG images of up to 3 pages for direct visual inspection (default true).")}
@@ -933,7 +933,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "compare_document_versions",
-        "Compare two historical versions of a single VProject document/drawing (plot_id + optional version_old/version_new; defaults to comparing the two most recent versions!), OR two different documents (plot_id_old + plot_id_new), OR two local files (file_path_old + file_path_new). Produces structured diffs for Word/PDF/text (added/removed/modified paragraphs), Excel (sheet & cell-level A1 diffs), and DWG/DXF (title-block attribute changes, layer entity/length/area deltas, block count deltas, added/removed texts, XRefs).",
+        "Compare two historical versions of a single VProject document/drawing (plot_id + optional version_old/version_new; defaults to comparing the two most recent versions!), OR two different documents (plot_id_old + plot_id_new), OR two local files (file_path_old + file_path_new). Produces structured diffs for Word/PDF/text (ordered paragraphs & tables), Excel (full-range OOXML cells, values and formulas without recalculation), and DWG/DXF (attributes, layers, blocks, texts, XRefs, and geometry). Reports `complete`/`incomplete`, `input_truncated` vs `changes_truncated`; if `ok=false` with partial `result`, comparison is incomplete and must NOT be reported as identical.",
         true, "engineering",
         QJsonObject{
             {"plot_id", propInt("Single VProject document ID to compare two of its versions from history (v_dwg).")},
@@ -943,7 +943,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id_new", propInt("Second VProject document ID when comparing two different documents.")},
             {"file_path_old", propString("Local path of older file (alternative to plot_id).")},
             {"file_path_new", propString("Local path of newer file (alternative to plot_id).")},
-            {"max_diffs", propInt("Max change entries to return (default 120, max 500).")}
+            {"max_diffs", propInt("Max change entries to return in output (default 120, max 500; caps output and sets changes_truncated=true without hiding completeness).")},
+            {"max_read_chars", propInt("Max characters to read per text/Word/PDF document across paginated chunks (default 2000000); exceeding it marks input_truncated=true and incomplete=true.")}
         }));
 
     tools.append(makeToolDef(

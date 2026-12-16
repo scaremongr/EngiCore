@@ -212,6 +212,7 @@ private slots:
     void testDwgCoreStandaloneRoundtrip();
     void testDwgOutputSafetyR01ToR03();
     void testDwgOutputSafetyMocksCancelAndAcadFallback();
+    void testCompareDocumentVersionsR04ToR09AndR15();
     void testIfcBimAndDeliverablesStandalone();
     void testEngineeringCalcNormsAndSqlGuard();
     void testArchiveIndexFts5Standalone();
@@ -1228,6 +1229,319 @@ void tst_AiCore::testDwgOutputSafetyMocksCancelAndAcadFallback()
         QCOMPARE(host.totalUploadCalls(), 0);
     }
 #endif
+}
+
+void tst_AiCore::testCompareDocumentVersionsR04ToR09AndR15()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    QString err;
+
+    // R04: DOCX short paragraph change + identical copy
+    {
+        QString oldP, newP, copyP;
+        QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), oldP, newP, copyP, &err), qPrintable(err));
+
+        const QJsonObject diffRes = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(diffRes, true, &err), qPrintable(err));
+        const QJsonObject r = diffRes.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(r.value(QStringLiteral("incomplete")).toBool(true), false);
+        QCOMPARE(r.value(QStringLiteral("identical")).toBool(true), false);
+        const QString dump = QString::fromUtf8(QJsonDocument(r.value(QStringLiteral("changes")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(dump.contains(QStringLiteral("Size 15")) && dump.contains(QStringLiteral("Size 25")), qPrintable(dump));
+
+        const QJsonObject sameRes = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), copyP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(sameRes, true, &err), qPrintable(err));
+        const QJsonObject sr = sameRes.value(QStringLiteral("result")).toObject();
+        QCOMPARE(sr.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(sr.value(QStringLiteral("incomplete")).toBool(true), false);
+        QCOMPARE(sr.value(QStringLiteral("identical")).toBool(false), true);
+    }
+
+    // R05: 60 x 1000 Q paragraphs + "Size 15" -> "Size 25"; pagination boundaries & changes_truncated
+    {
+        QString oldP, newP;
+        QVERIFY2(AiTestFixtures::buildR05DocxPair(tmp.path(), oldP, newP, &err), qPrintable(err));
+
+        // 1. read_document_content(max_chars=180000) caps at 50000 and allows pagination to tail
+        const QJsonObject read1 = svc.executeTool(QStringLiteral("read_document_content"), QJsonObject{
+            {QStringLiteral("file_path"), newP},
+            {QStringLiteral("max_chars"), 180000}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(read1, true, &err), qPrintable(err));
+        const QJsonObject r1 = read1.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r1.value(QStringLiteral("total_chars")).toInt(), 60007);
+        QCOMPARE(r1.value(QStringLiteral("returned_chars")).toInt(), 50000);
+        QCOMPARE(r1.value(QStringLiteral("truncated")).toBool(false), true);
+        const int nextOff = r1.value(QStringLiteral("next_offset")).toInt(-1);
+        QCOMPARE(nextOff, 50000);
+
+        const QJsonObject read2 = svc.executeTool(QStringLiteral("read_document_content"), QJsonObject{
+            {QStringLiteral("file_path"), newP},
+            {QStringLiteral("offset_chars"), nextOff},
+            {QStringLiteral("max_chars"), 180000}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(read2, true, &err), qPrintable(err));
+        const QJsonObject r2 = read2.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r2.value(QStringLiteral("truncated")).toBool(true), false);
+        const QString tailDump = QString::fromUtf8(QJsonDocument(r2.value(QStringLiteral("paragraphs")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(tailDump.contains(QStringLiteral("Size 25")), qPrintable(tailDump));
+
+        // 2. Exact boundary (50000) and +1 char over boundary (50001)
+        QJsonArray exactBlocks;
+        const QString q1000(1000, QLatin1Char('Q'));
+        for (int i = 0; i < 50; ++i) {
+            exactBlocks.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), q1000}});
+        }
+        const QString exactPath = tmp.filePath(QStringLiteral("r05_exact_50000.docx"));
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(exactPath, QStringLiteral("Spec"), exactBlocks, &err), qPrintable(err));
+        const QJsonObject exactRead = svc.executeTool(QStringLiteral("read_document_content"), QJsonObject{
+            {QStringLiteral("file_path"), exactPath},
+            {QStringLiteral("max_chars"), 50000}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(exactRead, true, &err), qPrintable(err));
+        QCOMPARE(exactRead.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_chars")).toInt(), 50000);
+        QCOMPARE(exactRead.value(QStringLiteral("result")).toObject().value(QStringLiteral("returned_chars")).toInt(), 50000);
+        QCOMPARE(exactRead.value(QStringLiteral("result")).toObject().value(QStringLiteral("truncated")).toBool(true), false);
+
+        QJsonArray overBlocks = exactBlocks;
+        overBlocks.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Z")}});
+        const QString overPath = tmp.filePath(QStringLiteral("r05_over_50001.docx"));
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(overPath, QStringLiteral("Spec"), overBlocks, &err), qPrintable(err));
+        const QJsonObject overRead1 = svc.executeTool(QStringLiteral("read_document_content"), QJsonObject{
+            {QStringLiteral("file_path"), overPath},
+            {QStringLiteral("max_chars"), 50000}
+        });
+        QVERIFY(overRead1.value(QStringLiteral("ok")).toBool());
+        const QJsonObject overObj1 = overRead1.value(QStringLiteral("result")).toObject();
+        QCOMPARE(overObj1.value(QStringLiteral("total_chars")).toInt(), 50001);
+        QCOMPARE(overObj1.value(QStringLiteral("returned_chars")).toInt(), 50000);
+        QCOMPARE(overObj1.value(QStringLiteral("truncated")).toBool(false), true);
+        const QJsonObject overRead2 = svc.executeTool(QStringLiteral("read_document_content"), QJsonObject{
+            {QStringLiteral("file_path"), overPath},
+            {QStringLiteral("offset_chars"), overObj1.value(QStringLiteral("next_offset")).toInt()},
+            {QStringLiteral("max_chars"), 50000}
+        });
+        QVERIFY(overRead2.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(overRead2.value(QStringLiteral("result")).toObject().value(QStringLiteral("truncated")).toBool(true), false);
+        QCOMPARE(overRead2.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs")).toArray().first().toString(),
+                 QStringLiteral("Z"));
+
+        // 3. Full compare_document_versions catches difference beyond 50k chars
+        const QJsonObject fullCmp = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(fullCmp, true, &err), qPrintable(err));
+        const QJsonObject fr = fullCmp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(fr.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(fr.value(QStringLiteral("input_truncated")).toBool(true), false);
+        QCOMPARE(fr.value(QStringLiteral("identical")).toBool(true), false);
+        const QString fullDump = QString::fromUtf8(QJsonDocument(fr.value(QStringLiteral("changes")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(fullDump.contains(QStringLiteral("Size 15")) && fullDump.contains(QStringLiteral("Size 25")), qPrintable(fullDump));
+
+        // 4. Truncated read budget must NOT return identical=true or ok=true
+        const QJsonObject truncCmp = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP},
+            {QStringLiteral("max_read_chars"), 10000}
+        });
+        QVERIFY2(!truncCmp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QStringLiteral("Truncated comparison must return ok=false: ") + QJsonDocument(truncCmp).toJson(QJsonDocument::Compact)));
+        const QJsonObject tr = truncCmp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(tr.value(QStringLiteral("complete")).toBool(true), false);
+        QCOMPARE(tr.value(QStringLiteral("incomplete")).toBool(false), true);
+        QCOMPARE(tr.value(QStringLiteral("input_truncated")).toBool(false), true);
+        QVERIFY(tr.value(QStringLiteral("identical")).toBool(false) != true);
+
+        // 5. changes_truncated (output cap) with complete input
+        QJsonArray manyOld, manyNew;
+        for (int i = 0; i < 16; ++i) {
+            manyOld.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Line old %1").arg(i)}});
+            manyNew.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Line new %1").arg(i)}});
+        }
+        const QString mOldPath = tmp.filePath(QStringLiteral("r05_many_old.docx"));
+        const QString mNewPath = tmp.filePath(QStringLiteral("r05_many_new.docx"));
+        QVERIFY(AiTestFixtures::buildDocxFromBlocks(mOldPath, QStringLiteral("Spec"), manyOld, &err));
+        QVERIFY(AiTestFixtures::buildDocxFromBlocks(mNewPath, QStringLiteral("Spec"), manyNew, &err));
+        const QJsonObject outTrunc = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), mOldPath},
+            {QStringLiteral("file_path_new"), mNewPath},
+            {QStringLiteral("max_diffs"), 10}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(outTrunc, true, &err), qPrintable(err));
+        const QJsonObject ot = outTrunc.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ot.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(ot.value(QStringLiteral("input_truncated")).toBool(true), false);
+        QCOMPARE(ot.value(QStringLiteral("changes_truncated")).toBool(false), true);
+        QCOMPARE(ot.value(QStringLiteral("identical")).toBool(true), false);
+    }
+
+    // R06: DOCX block reordering [A, Table, B] vs [A, B, Table]
+    {
+        QString oldP, newP;
+        QVERIFY2(AiTestFixtures::buildR06DocxPair(tmp.path(), oldP, newP, &err), qPrintable(err));
+        const QJsonObject r06 = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r06, true, &err), qPrintable(err));
+        const QJsonObject r = r06.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(r.value(QStringLiteral("identical")).toBool(true), false);
+        QVERIFY(!r.value(QStringLiteral("changes")).toArray().isEmpty());
+    }
+
+    // R07: XLSX cell B2 changed 10 -> 12 + identical copy
+    {
+        QString oldP, newP, copyP;
+        QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp.path(), oldP, newP, copyP, &err), qPrintable(err));
+
+        const QJsonObject r07 = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r07, true, &err), qPrintable(err));
+        const QJsonObject r = r07.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(r.value(QStringLiteral("identical")).toBool(true), false);
+        const QString dump = QString::fromUtf8(QJsonDocument(r.value(QStringLiteral("sheet_diffs")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(dump.contains(QStringLiteral("\"B2\"")), qPrintable(dump));
+
+        const QJsonObject r07Same = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), copyP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r07Same, true, &err), qPrintable(err));
+        QCOMPARE(r07Same.value(QStringLiteral("result")).toObject().value(QStringLiteral("identical")).toBool(false), true);
+    }
+
+    // R08: XLSX formula change in C2 (=A2*B2 -> =A2+B2), without cache and with matching cached values
+    {
+        QString oldNo, newNo, oldCa, newCa;
+        QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp.path(), oldNo, newNo, oldCa, newCa, &err), qPrintable(err));
+
+        for (const auto &pair : {qMakePair(oldNo, newNo), qMakePair(oldCa, newCa)}) {
+            const QJsonObject res = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+                {QStringLiteral("file_path_old"), pair.first},
+                {QStringLiteral("file_path_new"), pair.second}
+            });
+            QVERIFY2(AiTestFixtures::validateToolEnvelope(res, true, &err), qPrintable(err));
+            const QJsonObject r = res.value(QStringLiteral("result")).toObject();
+            QCOMPARE(r.value(QStringLiteral("complete")).toBool(false), true);
+            QCOMPARE(r.value(QStringLiteral("identical")).toBool(true), false);
+            QCOMPARE(r.value(QStringLiteral("recalculated")).toBool(true), false);
+            const QString dump = QString::fromUtf8(QJsonDocument(r.value(QStringLiteral("sheet_diffs")).toArray()).toJson(QJsonDocument::Compact));
+            QVERIFY2(dump.contains(QStringLiteral("\"C2\"")) && dump.contains(QStringLiteral("A2*B2")) && dump.contains(QStringLiteral("A2+B2")),
+                     qPrintable(dump));
+        }
+    }
+
+    // R09: Sparse XLSX move 15 from C2 -> E2 and skipped row C5 -> E5
+    {
+        QString oldP, newP;
+        QVERIFY2(AiTestFixtures::buildR09XlsxPair(tmp.path(), oldP, newP, &err), qPrintable(err));
+        const QJsonObject r09 = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r09, true, &err), qPrintable(err));
+        const QJsonObject r = r09.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(r.value(QStringLiteral("identical")).toBool(true), false);
+        const QString dump = QString::fromUtf8(QJsonDocument(r.value(QStringLiteral("sheet_diffs")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(dump.contains(QStringLiteral("\"C2\"")) && dump.contains(QStringLiteral("\"E2\"")) &&
+                 dump.contains(QStringLiteral("\"C5\"")) && dump.contains(QStringLiteral("\"E5\"")),
+                 qPrintable(dump));
+    }
+
+    // R15: DWG geometric diff fails after inspect succeeds -> ok=false, incomplete=true, metadata preserved
+#ifdef Q_OS_WIN
+    {
+        const QString realDwgCore = AiDwgEngine::findDwgCoreExe();
+        QVERIFY(!realDwgCore.isEmpty());
+        const QString dwgA = tmp.filePath(QStringLiteral("r15_a.dwg"));
+        const QString dwgB = tmp.filePath(QStringLiteral("r15_b.dwg"));
+        QVERIFY(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgA, &err));
+        QVERIFY(QFile::copy(dwgA, dwgB));
+
+        const QString r15Ps1 = tmp.filePath(QStringLiteral("r15_mock.ps1"));
+        const QString r15Cmd = tmp.filePath(QStringLiteral("r15_mock.cmd"));
+        {
+            QFile f(r15Ps1);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(QStringLiteral(
+                "$ErrorActionPreference = 'Stop'\n"
+                "$reqPath = ''; $resPath = ''\n"
+                "for ($i = 0; $i -lt $args.Count; $i++) {\n"
+                "  if ($args[$i] -eq '--req' -and $i + 1 -lt $args.Count) { $reqPath = $args[++$i] }\n"
+                "  elseif ($args[$i] -eq '--res' -and $i + 1 -lt $args.Count) { $resPath = $args[++$i] }\n"
+                "}\n"
+                "$req = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                "if ($req.op -eq 'diff_drawings') {\n"
+                "  $errObj = @{ ok = $false; error = 'Mock geometric diff crash' }\n"
+                "  [System.IO.File]::WriteAllText($resPath, ($errObj | ConvertTo-Json -Compress))\n"
+                "  exit 1\n"
+                "}\n"
+                "& '%1' --req $reqPath --res $resPath\n"
+                "exit $LASTEXITCODE\n").arg(QString(realDwgCore).replace(QLatin1Char('\''), QStringLiteral("''"))).toUtf8());
+        }
+        {
+            QFile f(r15Cmd);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                        .arg(QDir::toNativeSeparators(r15Ps1)).toUtf8());
+        }
+
+        const QByteArray prevCore = qgetenv("AICORE_DWG_CORE");
+        const QByteArray prevDis = qgetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+        const bool hadCore = qEnvironmentVariableIsSet("AICORE_DWG_CORE");
+        const bool hadDis = qEnvironmentVariableIsSet("VPROJECT_AI_DWG_DISABLE_SERVER");
+        AiDwgEngine::shutdownServer();
+        auto envGuard = qScopeGuard([&]() {
+            AiDwgEngine::shutdownServer();
+            if (hadCore) qputenv("AICORE_DWG_CORE", prevCore); else qunsetenv("AICORE_DWG_CORE");
+            if (hadDis) qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", prevDis); else qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+        });
+        qputenv("AICORE_DWG_CORE", QDir::toNativeSeparators(r15Cmd).toUtf8());
+        qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", "1");
+
+        const QJsonObject r15 = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), dwgA},
+            {QStringLiteral("file_path_new"), dwgB}
+        });
+        QVERIFY2(!r15.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QStringLiteral("R15 must return ok=false when diff_drawings fails: ") + QJsonDocument(r15).toJson(QJsonDocument::Compact)));
+        const QJsonObject rr = r15.value(QStringLiteral("result")).toObject();
+        QCOMPARE(rr.value(QStringLiteral("complete")).toBool(true), false);
+        QCOMPARE(rr.value(QStringLiteral("incomplete")).toBool(false), true);
+        QVERIFY(rr.value(QStringLiteral("identical")).toBool(false) != true);
+        QVERIFY(!rr.value(QStringLiteral("geometric_diff_error")).toString().trimmed().isEmpty());
+        QVERIFY(rr.value(QStringLiteral("stats")).toObject().value(QStringLiteral("entities_old")).toInt() > 0);
+    }
+#endif
+
+    // Cancellation during compare_document_versions
+    {
+        QString oldP, newP, copyP;
+        QVERIFY(AiTestFixtures::buildR04DocxPair(tmp.path(), oldP, newP, copyP, &err));
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope scope(&cancelFlag);
+        const QJsonObject cancelRes = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldP},
+            {QStringLiteral("file_path_new"), newP}
+        });
+        QVERIFY(!cancelRes.value(QStringLiteral("ok")).toBool());
+    }
 }
 
 void tst_AiCore::testIfcBimAndDeliverablesStandalone()

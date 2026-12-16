@@ -1,6 +1,7 @@
 #include "AiEngineeringTools.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 
@@ -886,27 +887,50 @@ QString flattenReadDocumentText(const QJsonObject &r)
         lines << r.value("text_preview").toString();
     }
 
-    // DOCX: headers_footers + paragraphs + tables
+    // DOCX: headers_footers + ordered_blocks (or paragraphs + tables)
     for (const QJsonValue &hf : r.value("headers_footers").toArray()) {
         const QString t = hf.toObject().value("text").toString().trimmed();
         if (!t.isEmpty()) lines << (QStringLiteral("[Колонтитул] ") + t);
     }
-    for (const QJsonValue &pv : r.value("paragraphs").toArray()) {
-        const QString t = pv.toString().trimmed();
-        if (!t.isEmpty()) lines << t;
-    }
-    const QJsonArray tables = r.value("tables").toArray();
-    for (int ti = 0; ti < tables.size(); ++ti) {
-        const QJsonArray tbl = tables.at(ti).toArray();
-        for (const QJsonValue &rv : tbl) {
-            QStringList cells;
-            for (const QJsonValue &cv : rv.toArray()) {
-                QString c = cv.toString();
-                c.replace(QChar('\n'), QChar(' '));
-                cells << c.trimmed();
+    const QJsonArray orderedBlocks = r.value("ordered_blocks").toArray();
+    if (!orderedBlocks.isEmpty()) {
+        for (const QJsonValue &bv : orderedBlocks) {
+            const QJsonObject bo = bv.toObject();
+            const QString bType = bo.value("type").toString();
+            if (bType == QLatin1String("paragraph")) {
+                const QString t = bo.value("text").toString().trimmed();
+                if (!t.isEmpty()) lines << t;
+            } else if (bType == QLatin1String("table")) {
+                for (const QJsonValue &rv : bo.value("rows").toArray()) {
+                    QStringList cells;
+                    for (const QJsonValue &cv : rv.toArray()) {
+                        QString c = cv.toString();
+                        c.replace(QChar('\n'), QChar(' '));
+                        cells << c.trimmed();
+                    }
+                    const QString rowLine = cells.join(QStringLiteral(" | ")).trimmed();
+                    if (!rowLine.isEmpty()) lines << rowLine;
+                }
             }
-            const QString rowLine = cells.join(QStringLiteral(" | ")).trimmed();
-            if (!rowLine.isEmpty()) lines << rowLine;
+        }
+    } else {
+        for (const QJsonValue &pv : r.value("paragraphs").toArray()) {
+            const QString t = pv.toString().trimmed();
+            if (!t.isEmpty()) lines << t;
+        }
+        const QJsonArray tables = r.value("tables").toArray();
+        for (int ti = 0; ti < tables.size(); ++ti) {
+            const QJsonArray tbl = tables.at(ti).toArray();
+            for (const QJsonValue &rv : tbl) {
+                QStringList cells;
+                for (const QJsonValue &cv : rv.toArray()) {
+                    QString c = cv.toString();
+                    c.replace(QChar('\n'), QChar(' '));
+                    cells << c.trimmed();
+                }
+                const QString rowLine = cells.join(QStringLiteral(" | ")).trimmed();
+                if (!rowLine.isEmpty()) lines << rowLine;
+            }
         }
     }
 
@@ -1136,16 +1160,24 @@ QJsonObject compareDwgFiles(const QString &oldPath,
     const QMap<QString, int> oldTexts = collectTexts(o);
     const QMap<QString, int> newTexts = collectTexts(n);
     QJsonArray addedTexts, removedTexts;
+    int totalAddedTexts = 0;
+    int totalRemovedTexts = 0;
     for (auto it = newTexts.cbegin(); it != newTexts.cend(); ++it) {
         const int diff = it.value() - oldTexts.value(it.key(), 0);
-        if (diff > 0 && addedTexts.size() < maxDiffs) {
-            addedTexts.append(QJsonObject{{"text", it.key()}, {"delta", diff}});
+        if (diff > 0) {
+            ++totalAddedTexts;
+            if (addedTexts.size() < maxDiffs) {
+                addedTexts.append(QJsonObject{{"text", it.key()}, {"delta", diff}});
+            }
         }
     }
     for (auto it = oldTexts.cbegin(); it != oldTexts.cend(); ++it) {
         const int diff = it.value() - newTexts.value(it.key(), 0);
-        if (diff > 0 && removedTexts.size() < maxDiffs) {
-            removedTexts.append(QJsonObject{{"text", it.key()}, {"delta", diff}});
+        if (diff > 0) {
+            ++totalRemovedTexts;
+            if (removedTexts.size() < maxDiffs) {
+                removedTexts.append(QJsonObject{{"text", it.key()}, {"delta", diff}});
+            }
         }
     }
 
@@ -1175,13 +1207,19 @@ QJsonObject compareDwgFiles(const QString &oldPath,
     }
 
     const int totalChanges = layerDiffs.size() + blockDiffs.size() + attributeDiffs.size() +
-                             addedTexts.size() + removedTexts.size() + xrefDiffs.size();
+                             totalAddedTexts + totalRemovedTexts + xrefDiffs.size();
+    bool changesTruncated = (totalAddedTexts > addedTexts.size()) || (totalRemovedTexts > removedTexts.size());
+
+    const bool oldTextsTrunc = o.value("texts_truncated").toBool(false);
+    const bool newTextsTrunc = n.value("texts_truncated").toBool(false);
+    const bool oldBlocksLimit = o.value("blocks_summary").toArray().size() >= 400;
+    const bool newBlocksLimit = n.value("blocks_summary").toArray().size() >= 400;
+    const bool inputTruncated = oldTextsTrunc || newTextsTrunc || oldBlocksLimit || newBlocksLimit;
+
     QJsonObject dwgCmpResult{
         {"comparison_type", QStringLiteral("dwg")},
         {"label_old", labelOld},
         {"label_new", labelNew},
-        {"identical", totalChanges == 0 &&
-                      o.value("total_entities").toInt() == n.value("total_entities").toInt()},
         {"total_changes", totalChanges},
         {"stats", QJsonObject{
             {"dwg_version_old", o.value("dwg_version")},
@@ -1199,6 +1237,10 @@ QJsonObject compareDwgFiles(const QString &oldPath,
         {"xref_diffs", xrefDiffs}
     };
 
+    if (AiToolCancellation::isCancelled()) {
+        return QJsonObject{{"ok", false}, {"error", QStringLiteral("Сравнение версий остановлено пользователем.")}};
+    }
+
     // Enrich with geometric diff & Visual Diff PNG from AiDwgCore v2 (Milestone 5)
     const QJsonObject geomDiff = AiDwgEngine::diffDwgDrawings(QJsonObject{
         {"file_old", oldPath},
@@ -1206,6 +1248,13 @@ QJsonObject compareDwgFiles(const QString &oldPath,
         {"render_diff_png", true},
         {"max_px", 1536}
     });
+    if (AiToolCancellation::isCancelled()) {
+        return QJsonObject{{"ok", false}, {"error", QStringLiteral("Сравнение версий остановлено пользователем.")}};
+    }
+
+    bool geomFailed = false;
+    bool geomIdentical = true;
+    QString geomError;
     if (geomDiff.value("ok").toBool()) {
         const QJsonObject gr = geomDiff.value("result").toObject();
         dwgCmpResult.insert("geometric_diff", QJsonObject{
@@ -1219,8 +1268,9 @@ QJsonObject compareDwgFiles(const QString &oldPath,
             {"change_zones_count", gr.value("change_zones_count")},
             {"change_zones", gr.value("change_zones")}
         });
-        if (!gr.value("identical").toBool(true)) {
-            dwgCmpResult.insert("identical", false);
+        geomIdentical = gr.value("identical").toBool(true);
+        if (gr.value("truncated").toBool(false)) {
+            changesTruncated = true;
         }
         if (gr.contains("diff_image_path")) {
             dwgCmpResult.insert("diff_image_path", gr.value("diff_image_path"));
@@ -1228,12 +1278,200 @@ QJsonObject compareDwgFiles(const QString &oldPath,
         if (gr.value("_vision_images").isArray() && !gr.value("_vision_images").toArray().isEmpty()) {
             dwgCmpResult.insert("_vision_images", gr.value("_vision_images"));
         }
+    } else {
+        geomFailed = true;
+        geomError = geomDiff.value("error").toString().trimmed();
+        if (geomError.isEmpty()) {
+            geomError = QStringLiteral("Неизвестная ошибка геометрического сравнения DWG.");
+        }
+        dwgCmpResult.insert("geometric_diff_error", geomError);
     }
+
+    QStringList incompleteReasons;
+    if (geomFailed) {
+        incompleteReasons << QStringLiteral("Геометрическое сравнение DWG не выполнено: %1").arg(geomError);
+    }
+    if (oldTextsTrunc || newTextsTrunc) {
+        incompleteReasons << QStringLiteral("Список текстов DWG усечён лимитом чтения (600).");
+    }
+    if (oldBlocksLimit || newBlocksLimit) {
+        incompleteReasons << QStringLiteral("Список блоков DWG достиг лимита чтения (400).");
+    }
+
+    const bool incomplete = geomFailed || inputTruncated;
+    dwgCmpResult.insert("complete", !incomplete);
+    dwgCmpResult.insert("incomplete", incomplete);
+    dwgCmpResult.insert("input_truncated", inputTruncated);
+    dwgCmpResult.insert("changes_truncated", changesTruncated);
+    dwgCmpResult.insert("comparison_scope", geomFailed ? QStringLiteral("dwg_metadata_only") : QStringLiteral("dwg_metadata_and_geometry"));
+    dwgCmpResult.insert("incomplete_reasons", QJsonArray::fromStringList(incompleteReasons));
+
+    if (incomplete) {
+        dwgCmpResult.insert("identical", QJsonValue::Null);
+        return QJsonObject{
+            {"ok", false},
+            {"error", incompleteReasons.join(QStringLiteral("; "))},
+            {"result", dwgCmpResult}
+        };
+    }
+
+    const bool allIdentical = (totalChanges == 0) &&
+                              (o.value("total_entities").toInt() == n.value("total_entities").toInt()) &&
+                              geomIdentical;
+    dwgCmpResult.insert("identical", allIdentical);
 
     return QJsonObject{
         {"ok", true},
         {"result", dwgCmpResult}
     };
+}
+
+bool readFullDocumentForCompare(const QString &filePath,
+                                const QString &sideLabel,
+                                int maxReadChars,
+                                QJsonObject &combinedOut,
+                                bool &inputTruncatedOut,
+                                bool &incompleteOut,
+                                QStringList &reasonsOut,
+                                QString &fatalErrOut)
+{
+    combinedOut = QJsonObject{};
+    inputTruncatedOut = false;
+    incompleteOut = false;
+
+    int offsetChars = 0;
+    int startPage = 1;
+    bool usePagePagination = false;
+    int totalReturned = 0;
+
+    QJsonArray allHeadersFooters;
+    QJsonArray allParagraphs;
+    QJsonArray allTables;
+    QJsonArray allOrderedBlocks;
+    QJsonArray allPages;
+    QString allText;
+    QSet<QString> unsupportedSet;
+    QString format;
+    QString engine;
+
+    for (int iter = 0; iter < 500; ++iter) {
+        if (AiToolCancellation::isCancelled()) {
+            fatalErrOut = QStringLiteral("Сравнение версий остановлено пользователем.");
+            return false;
+        }
+        const int budgetLeft = maxReadChars - totalReturned;
+        if (budgetLeft <= 0) {
+            inputTruncatedOut = true;
+            incompleteOut = true;
+            reasonsOut << QStringLiteral("Документ %1 превысил предел чтения (%2 символов).").arg(sideLabel).arg(maxReadChars);
+            break;
+        }
+        const int reqMaxChars = qBound(100, qMin(50000, budgetLeft), 50000);
+        QJsonObject readArgs{
+            {QStringLiteral("file_path"), filePath},
+            {QStringLiteral("max_chars"), reqMaxChars},
+            {QStringLiteral("include_vision_for_scans"), false}
+        };
+        if (usePagePagination) {
+            readArgs.insert(QStringLiteral("start_page"), startPage);
+        } else {
+            readArgs.insert(QStringLiteral("offset_chars"), offsetChars);
+        }
+
+        const QJsonObject resp = AiCadOfficeEngine::readDocumentContent(readArgs);
+        if (!resp.value(QStringLiteral("ok")).toBool()) {
+            fatalErrOut = resp.value(QStringLiteral("error")).toString();
+            return false;
+        }
+        const QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+        if (iter == 0) {
+            format = r.value(QStringLiteral("format")).toString();
+            engine = r.value(QStringLiteral("engine")).toString();
+            allHeadersFooters = r.value(QStringLiteral("headers_footers")).toArray();
+        }
+        for (const QJsonValue &uv : r.value(QStringLiteral("unsupported_parts")).toArray()) {
+            unsupportedSet.insert(uv.toString());
+        }
+
+        for (const QJsonValue &pv : r.value(QStringLiteral("paragraphs")).toArray()) {
+            allParagraphs.append(pv);
+        }
+        for (const QJsonValue &tv : r.value(QStringLiteral("tables")).toArray()) {
+            allTables.append(tv);
+        }
+        for (const QJsonValue &obv : r.value(QStringLiteral("ordered_blocks")).toArray()) {
+            allOrderedBlocks.append(obv);
+        }
+        for (const QJsonValue &pgv : r.value(QStringLiteral("pages")).toArray()) {
+            allPages.append(pgv);
+        }
+        if (r.contains(QStringLiteral("text"))) {
+            allText += r.value(QStringLiteral("text")).toString();
+        } else if (r.contains(QStringLiteral("content"))) {
+            allText += r.value(QStringLiteral("content")).toString();
+        } else if (r.contains(QStringLiteral("text_preview"))) {
+            allText += r.value(QStringLiteral("text_preview")).toString();
+        }
+
+        const int retChars = qMax(0, r.value(QStringLiteral("returned_chars")).toInt(0));
+        totalReturned += retChars;
+
+        const bool chunkTruncated = r.value(QStringLiteral("truncated")).toBool(false);
+        if (!chunkTruncated) {
+            break;
+        }
+
+        if (totalReturned >= maxReadChars) {
+            inputTruncatedOut = true;
+            incompleteOut = true;
+            reasonsOut << QStringLiteral("Документ %1 усечён лимитом чтения (%2 символов).").arg(sideLabel).arg(maxReadChars);
+            break;
+        }
+
+        if (r.contains(QStringLiteral("next_offset"))) {
+            const int nextOff = r.value(QStringLiteral("next_offset")).toInt(-1);
+            if (nextOff <= offsetChars) {
+                inputTruncatedOut = true;
+                incompleteOut = true;
+                reasonsOut << QStringLiteral("Чтение %1 остановилось: смещение next_offset (%2) не продвигается.")
+                                  .arg(sideLabel).arg(nextOff);
+                break;
+            }
+            usePagePagination = false;
+            offsetChars = nextOff;
+        } else if (r.contains(QStringLiteral("next_page"))) {
+            const int nextPg = r.value(QStringLiteral("next_page")).toInt(-1);
+            if (nextPg <= startPage) {
+                inputTruncatedOut = true;
+                incompleteOut = true;
+                reasonsOut << QStringLiteral("Чтение %1 остановилось: страница next_page (%2) не продвигается.")
+                                  .arg(sideLabel).arg(nextPg);
+                break;
+            }
+            usePagePagination = true;
+            startPage = nextPg;
+        } else {
+            inputTruncatedOut = true;
+            incompleteOut = true;
+            reasonsOut << QStringLiteral("Документ %1 усечён без next_offset/next_page.").arg(sideLabel);
+            break;
+        }
+    }
+
+    combinedOut.insert(QStringLiteral("format"), format);
+    combinedOut.insert(QStringLiteral("engine"), engine);
+    combinedOut.insert(QStringLiteral("headers_footers"), allHeadersFooters);
+    combinedOut.insert(QStringLiteral("paragraphs"), allParagraphs);
+    combinedOut.insert(QStringLiteral("tables"), allTables);
+    combinedOut.insert(QStringLiteral("ordered_blocks"), allOrderedBlocks);
+    combinedOut.insert(QStringLiteral("pages"), allPages);
+    if (!allText.isEmpty()) combinedOut.insert(QStringLiteral("text"), allText);
+    if (!unsupportedSet.isEmpty()) {
+        QStringList ul = unsupportedSet.values();
+        std::sort(ul.begin(), ul.end());
+        combinedOut.insert(QStringLiteral("unsupported_parts"), QJsonArray::fromStringList(ul));
+    }
+    return true;
 }
 
 } // namespace
@@ -2034,7 +2272,8 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
 
     const QString labelOld = args.value("label_old").toString(QFileInfo(oldPath).fileName());
     const QString labelNew = args.value("label_new").toString(QFileInfo(newPath).fileName());
-    const int maxDiffs = qBound(10, args.value("max_diffs").toInt(120), 500);
+    const int maxDiffs = qBound(1, args.value("max_diffs").toInt(120), 500);
+    const int maxReadChars = qBound(1000, args.value("max_read_chars").toInt(2000000), 10000000);
 
     const QString extOld = QFileInfo(oldPath).suffix().toLower();
     const QString extNew = QFileInfo(newPath).suffix().toLower();
@@ -2046,107 +2285,213 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
         return compareDwgFiles(oldPath, newPath, labelOld, labelNew, maxDiffs);
     }
 
-    // ── Read text/table representations of both files ──
     if (AiToolCancellation::isCancelled()) {
         return makeError(QStringLiteral("Сравнение версий остановлено пользователем."));
     }
-    const QJsonObject rOld = AiCadOfficeEngine::readDocumentContent(QJsonObject{
-        {"file_path", oldPath}, {"max_chars", 180000}, {"include_vision_for_scans", false}
-    });
-    if (!rOld.value("ok").toBool()) {
-        return makeError(QStringLiteral("Не удалось прочитать старую версию (%1): %2")
-                             .arg(labelOld, rOld.value("error").toString()));
-    }
-    if (AiToolCancellation::isCancelled()) {
-        return makeError(QStringLiteral("Сравнение версий остановлено пользователем."));
-    }
-    const QJsonObject rNew = AiCadOfficeEngine::readDocumentContent(QJsonObject{
-        {"file_path", newPath}, {"max_chars", 180000}, {"include_vision_for_scans", false}
-    });
-    if (!rNew.value("ok").toBool()) {
-        return makeError(QStringLiteral("Не удалось прочитать новую версию (%1): %2")
-                             .arg(labelNew, rNew.value("error").toString()));
-    }
 
-    const QJsonObject resOld = rOld.value("result").toObject();
-    const QJsonObject resNew = rNew.value("result").toObject();
+    // ── Branch 2: Direct OOXML Excel cell & formula comparison (full range, sparse addresses) ──
+    const bool oldIsXlsx = (extOld == QStringLiteral("xlsx") || extOld == QStringLiteral("xlsm"));
+    const bool newIsXlsx = (extNew == QStringLiteral("xlsx") || extNew == QStringLiteral("xlsm"));
+    if (oldIsXlsx && newIsXlsx) {
+        QList<AiExcelSheetSnapshot> sheetsOldList, sheetsNewList;
+        QString xErr;
+        if (!AiExcelProEngine::readWorkbookForCompare(oldPath, sheetsOldList, &xErr)) {
+            return makeError(QStringLiteral("Не удалось прочитать старую книгу (%1): %2").arg(labelOld, xErr));
+        }
+        if (!AiExcelProEngine::readWorkbookForCompare(newPath, sheetsNewList, &xErr)) {
+            return makeError(QStringLiteral("Не удалось прочитать новую книгу (%1): %2").arg(labelNew, xErr));
+        }
 
-    // ── Branch 2: Excel sheet & cell comparison ──
-    const bool oldIsXls = (resOld.value("format").toString() == QStringLiteral("xlsx"));
-    const bool newIsXls = (resNew.value("format").toString() == QStringLiteral("xlsx"));
-    if (oldIsXls && newIsXls) {
-        const QMap<QString, QJsonArray> sheetsOld = extractExcelSheetsFromReadResult(resOld);
-        const QMap<QString, QJsonArray> sheetsNew = extractExcelSheetsFromReadResult(resNew);
+        QMap<QString, AiExcelSheetSnapshot> sheetsOldMap, sheetsNewMap;
+        QStringList orderedSheetNames;
+        for (const AiExcelSheetSnapshot &s : sheetsOldList) {
+            sheetsOldMap.insert(s.name, s);
+            if (!orderedSheetNames.contains(s.name)) orderedSheetNames.append(s.name);
+        }
+        for (const AiExcelSheetSnapshot &s : sheetsNewList) {
+            sheetsNewMap.insert(s.name, s);
+            if (!orderedSheetNames.contains(s.name)) orderedSheetNames.append(s.name);
+        }
+
+        auto normFormula = [](QString f) -> QString {
+            f = f.trimmed();
+            if (f.startsWith(QLatin1Char('='))) f.remove(0, 1);
+            return f.trimmed();
+        };
+
         QJsonArray sheetDiffs;
         int totalCellChanges = 0;
+        int sheetStructureChanges = 0;
+        int emittedCellDiffs = 0;
+        bool hasFormulas = false;
 
-        QSet<QString> allSheets;
-        for (auto it = sheetsOld.cbegin(); it != sheetsOld.cend(); ++it) allSheets.insert(it.key());
-        for (auto it = sheetsNew.cbegin(); it != sheetsNew.cend(); ++it) allSheets.insert(it.key());
-
-        for (const QString &sh : allSheets) {
-            if (!sheetsOld.contains(sh)) {
+        for (const QString &sh : orderedSheetNames) {
+            if (AiToolCancellation::isCancelled()) {
+                return makeError(QStringLiteral("Сравнение версий остановлено пользователем."));
+            }
+            if (!sheetsOldMap.contains(sh)) {
+                ++sheetStructureChanges;
+                const auto &sNew = sheetsNewMap[sh];
+                totalCellChanges += sNew.cells.size();
+                for (const auto &cs : sNew.cells) {
+                    if (!cs.formula.isEmpty()) hasFormulas = true;
+                }
                 sheetDiffs.append(QJsonObject{
-                    {"sheet", sh}, {"change", "added_sheet"},
-                    {"rows_new", sheetsNew[sh].size()}
+                    {"sheet", sh},
+                    {"change", QStringLiteral("added_sheet")},
+                    {"rows_new", sNew.maxRow}
                 });
-                totalCellChanges += sheetsNew[sh].size();
                 continue;
             }
-            if (!sheetsNew.contains(sh)) {
+            if (!sheetsNewMap.contains(sh)) {
+                ++sheetStructureChanges;
+                const auto &sOld = sheetsOldMap[sh];
+                totalCellChanges += sOld.cells.size();
+                for (const auto &cs : sOld.cells) {
+                    if (!cs.formula.isEmpty()) hasFormulas = true;
+                }
                 sheetDiffs.append(QJsonObject{
-                    {"sheet", sh}, {"change", "removed_sheet"},
-                    {"rows_old", sheetsOld[sh].size()}
+                    {"sheet", sh},
+                    {"change", QStringLiteral("removed_sheet")},
+                    {"rows_old", sOld.maxRow}
                 });
-                totalCellChanges += sheetsOld[sh].size();
                 continue;
             }
-            const QJsonArray &rowsOld = sheetsOld[sh];
-            const QJsonArray &rowsNew = sheetsNew[sh];
-            const int maxRows = qMax(rowsOld.size(), rowsNew.size());
+
+            const AiExcelSheetSnapshot &sOld = sheetsOldMap[sh];
+            const AiExcelSheetSnapshot &sNew = sheetsNewMap[sh];
+            QSet<qint64> keySet;
+            for (auto it = sOld.cells.cbegin(); it != sOld.cells.cend(); ++it) keySet.insert(it.key());
+            for (auto it = sNew.cells.cbegin(); it != sNew.cells.cend(); ++it) keySet.insert(it.key());
+            QList<qint64> sortedKeys = keySet.values();
+            std::sort(sortedKeys.begin(), sortedKeys.end());
+
             QJsonArray cellChanges;
-            for (int r = 0; r < maxRows; ++r) {
-                const QJsonArray colsOld = (r < rowsOld.size()) ? rowsOld.at(r).toArray() : QJsonArray();
-                const QJsonArray colsNew = (r < rowsNew.size()) ? rowsNew.at(r).toArray() : QJsonArray();
-                if (colsOld == colsNew) continue;
-                const int maxCols = qMax(colsOld.size(), colsNew.size());
-                for (int c = 0; c < maxCols; ++c) {
-                    const QString vOld = (c < colsOld.size()) ? colsOld.at(c).toString().trimmed() : QString();
-                    const QString vNew = (c < colsNew.size()) ? colsNew.at(c).toString().trimmed() : QString();
-                    if (vOld != vNew) {
-                        ++totalCellChanges;
-                        if (cellChanges.size() < maxDiffs) {
-                            cellChanges.append(QJsonObject{
-                                {"cell", QStringLiteral("%1%2").arg(colIndexToLetters(c)).arg(r + 1)},
-                                {"old", vOld},
-                                {"new", vNew}
-                            });
-                        }
+            for (qint64 k : sortedKeys) {
+                const bool inOld = sOld.cells.contains(k);
+                const bool inNew = sNew.cells.contains(k);
+                if (inOld && !inNew) {
+                    const AiExcelCellSnapshot &cOld = sOld.cells[k];
+                    if (!cOld.formula.isEmpty()) hasFormulas = true;
+                    ++totalCellChanges;
+                    if (emittedCellDiffs < maxDiffs) {
+                        ++emittedCellDiffs;
+                        const QString disp = cOld.formula.isEmpty() ? cOld.cachedValue : (QStringLiteral("=") + cOld.formula);
+                        cellChanges.append(QJsonObject{
+                            {"cell", cOld.ref},
+                            {"change", QStringLiteral("removed")},
+                            {"old", disp},
+                            {"new", QString()},
+                            {"old_formula", cOld.formula.isEmpty() ? QString() : (QStringLiteral("=") + cOld.formula)},
+                            {"old_cached_value", cOld.cachedValue}
+                        });
+                    }
+                    continue;
+                }
+                if (!inOld && inNew) {
+                    const AiExcelCellSnapshot &cNew = sNew.cells[k];
+                    if (!cNew.formula.isEmpty()) hasFormulas = true;
+                    ++totalCellChanges;
+                    if (emittedCellDiffs < maxDiffs) {
+                        ++emittedCellDiffs;
+                        const QString disp = cNew.formula.isEmpty() ? cNew.cachedValue : (QStringLiteral("=") + cNew.formula);
+                        cellChanges.append(QJsonObject{
+                            {"cell", cNew.ref},
+                            {"change", QStringLiteral("added")},
+                            {"old", QString()},
+                            {"new", disp},
+                            {"new_formula", cNew.formula.isEmpty() ? QString() : (QStringLiteral("=") + cNew.formula)},
+                            {"new_cached_value", cNew.cachedValue}
+                        });
+                    }
+                    continue;
+                }
+
+                const AiExcelCellSnapshot &cOld = sOld.cells[k];
+                const AiExcelCellSnapshot &cNew = sNew.cells[k];
+                const QString fOld = normFormula(cOld.formula);
+                const QString fNew = normFormula(cNew.formula);
+                if (!fOld.isEmpty() || !fNew.isEmpty()) hasFormulas = true;
+
+                const bool formulaChanged = (fOld != fNew);
+                const QString vOld = cOld.cachedValue.trimmed();
+                const QString vNew = cNew.cachedValue.trimmed();
+                const bool cacheChanged = (cOld.hasCachedValue != cNew.hasCachedValue) ||
+                                          (vOld != vNew) ||
+                                          (cOld.isError != cNew.isError);
+                if (formulaChanged || cacheChanged) {
+                    ++totalCellChanges;
+                    if (emittedCellDiffs < maxDiffs) {
+                        ++emittedCellDiffs;
+                        const QString changeKind = formulaChanged
+                            ? QStringLiteral("formula_changed")
+                            : ((cOld.isError || cNew.isError) ? QStringLiteral("error_changed") : QStringLiteral("value_changed"));
+                        const QString oldDisp = !fOld.isEmpty()
+                            ? (vOld.isEmpty() ? (QStringLiteral("=") + fOld) : QStringLiteral("=%1 [%2]").arg(fOld, vOld))
+                            : vOld;
+                        const QString newDisp = !fNew.isEmpty()
+                            ? (vNew.isEmpty() ? (QStringLiteral("=") + fNew) : QStringLiteral("=%1 [%2]").arg(fNew, vNew))
+                            : vNew;
+                        cellChanges.append(QJsonObject{
+                            {"cell", cNew.ref.isEmpty() ? cOld.ref : cNew.ref},
+                            {"change", changeKind},
+                            {"old", oldDisp},
+                            {"new", newDisp},
+                            {"old_formula", fOld.isEmpty() ? QString() : (QStringLiteral("=") + fOld)},
+                            {"new_formula", fNew.isEmpty() ? QString() : (QStringLiteral("=") + fNew)},
+                            {"old_cached_value", vOld},
+                            {"new_cached_value", vNew},
+                            {"old_has_cache", cOld.hasCachedValue},
+                            {"new_has_cache", cNew.hasCachedValue}
+                        });
                     }
                 }
             }
+
             if (!cellChanges.isEmpty()) {
                 sheetDiffs.append(QJsonObject{
                     {"sheet", sh},
-                    {"change", "modified"},
-                    {"rows_old", rowsOld.size()},
-                    {"rows_new", rowsNew.size()},
+                    {"change", QStringLiteral("modified")},
+                    {"rows_old", sOld.maxRow},
+                    {"rows_new", sNew.maxRow},
                     {"changed_cells", cellChanges}
                 });
             }
         }
 
+        const bool changesTruncated = emittedCellDiffs < totalCellChanges;
+        const bool identical = (totalCellChanges == 0 && sheetStructureChanges == 0);
         return makeOk(QJsonObject{
             {"comparison_type", QStringLiteral("excel")},
             {"label_old", labelOld},
             {"label_new", labelNew},
-            {"identical", totalCellChanges == 0},
+            {"complete", true},
+            {"incomplete", false},
+            {"input_truncated", false},
+            {"changes_truncated", changesTruncated},
+            {"recalculated", false},
+            {"has_formulas", hasFormulas},
+            {"comparison_scope", QStringLiteral("xlsx_cells_values_and_formulas_no_recalc")},
+            {"identical", identical},
             {"total_cell_changes", totalCellChanges},
             {"sheet_diffs", sheetDiffs}
         });
     }
 
-    // ── Branch 3: Word / PDF / Text line & paragraph LCS diff ──
+    // ── Branch 3: Word / PDF / Text paginated read + ordered structural/line LCS diff ──
+    QJsonObject resOld, resNew;
+    bool inputTruncOld = false, inputTruncNew = false;
+    bool incompOld = false, incompNew = false;
+    QStringList reasons;
+    QString readErr;
+
+    if (!readFullDocumentForCompare(oldPath, labelOld, maxReadChars, resOld, inputTruncOld, incompOld, reasons, readErr)) {
+        return makeError(QStringLiteral("Не удалось прочитать старую версию (%1): %2").arg(labelOld, readErr));
+    }
+    if (!readFullDocumentForCompare(newPath, labelNew, maxReadChars, resNew, inputTruncNew, incompNew, reasons, readErr)) {
+        return makeError(QStringLiteral("Не удалось прочитать новую версию (%1): %2").arg(labelNew, readErr));
+    }
+
     const QString contentOld = flattenReadDocumentText(resOld);
     const QString contentNew = flattenReadDocumentText(resNew);
     const QStringList oldLines = splitNormalizedLines(contentOld);
@@ -2157,7 +2502,7 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
     int removedCount = 0;
     int unchangedCount = 0;
     QJsonArray changes;
-    bool truncated = false;
+    bool changesTruncated = false;
 
     for (int i = 0; i < ops.size(); ++i) {
         const auto &op = ops[i];
@@ -2179,7 +2524,7 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
                     {"new", ops[i + 1].text.left(500)}
                 });
             } else {
-                truncated = true;
+                changesTruncated = true;
             }
             ++i;
             continue;
@@ -2193,7 +2538,7 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
                     {"text", op.text.left(500)}
                 });
             } else {
-                truncated = true;
+                changesTruncated = true;
             }
         } else if (op.kind == '-') {
             ++removedCount;
@@ -2204,22 +2549,57 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
                     {"text", op.text.left(500)}
                 });
             } else {
-                truncated = true;
+                changesTruncated = true;
             }
         }
     }
 
-    return makeOk(QJsonObject{
+    const bool inputTruncated = inputTruncOld || inputTruncNew;
+    const bool incomplete = inputTruncated || incompOld || incompNew;
+    QJsonArray unsupportedParts;
+    {
+        QSet<QString> unsup;
+        for (const QJsonValue &v : resOld.value(QStringLiteral("unsupported_parts")).toArray()) unsup.insert(v.toString());
+        for (const QJsonValue &v : resNew.value(QStringLiteral("unsupported_parts")).toArray()) unsup.insert(v.toString());
+        QStringList ul = unsup.values();
+        std::sort(ul.begin(), ul.end());
+        unsupportedParts = QJsonArray::fromStringList(ul);
+    }
+
+    QJsonObject outObj{
         {"comparison_type", extOld == extNew ? extOld : QStringLiteral("text")},
         {"label_old", labelOld},
         {"label_new", labelNew},
-        {"identical", addedCount == 0 && removedCount == 0},
+        {"complete", !incomplete},
+        {"incomplete", incomplete},
+        {"input_truncated", inputTruncated},
+        {"truncated_old", inputTruncOld},
+        {"truncated_new", inputTruncNew},
+        {"changes_truncated", changesTruncated},
+        {"comparison_scope", (extOld == QStringLiteral("docx") && extNew == QStringLiteral("docx"))
+                                 ? QStringLiteral("docx_body_ordered_blocks_and_headers")
+                                 : QStringLiteral("extracted_text_lines")},
         {"lines_old", oldLines.size()},
         {"lines_new", newLines.size()},
         {"unchanged_lines", unchangedCount},
         {"added_lines", addedCount},
         {"removed_lines", removedCount},
-        {"changes_truncated", truncated},
-        {"changes", changes}
-    });
+        {"changes", changes},
+        {"incomplete_reasons", QJsonArray::fromStringList(reasons)}
+    };
+    if (!unsupportedParts.isEmpty()) {
+        outObj.insert(QStringLiteral("unsupported_parts"), unsupportedParts);
+    }
+
+    if (incomplete) {
+        outObj.insert(QStringLiteral("identical"), QJsonValue::Null);
+        return QJsonObject{
+            {"ok", false},
+            {"error", reasons.join(QStringLiteral("; "))},
+            {"result", outObj}
+        };
+    }
+
+    outObj.insert(QStringLiteral("identical"), addedCount == 0 && removedCount == 0);
+    return makeOk(outObj);
 }

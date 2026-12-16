@@ -1,5 +1,6 @@
 #include "AiExcelProEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiToolCancellation.h"
 
 #include <QDir>
 #include <QDomDocument>
@@ -24,6 +25,7 @@ struct ParsedCell {
     QString ref; // e.g. "B5"
     QString type; // "s", "inlineStr", "str", "b", "e", or "" (numeric)
     QString formula;
+    bool hasCachedValue = false;
     QString rawValue;
     QString displayText;
     bool hasNumeric = false;
@@ -314,6 +316,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                 }
                 const QDomElement vEl = cEl.firstChildElement(QStringLiteral("v"));
                 if (!vEl.isNull()) {
+                    pc.hasCachedValue = true;
                     pc.rawValue = vEl.text();
                 }
 
@@ -503,6 +506,53 @@ QJsonObject AiExcelProEngine::inspectExcelStructure(const QJsonObject &args)
         {"total_error_cells", totalErrors},
         {"sheets", sheetsArr}
     });
+}
+
+bool AiExcelProEngine::readWorkbookForCompare(const QString &filePath,
+                                              QList<AiExcelSheetSnapshot> &sheetsOut,
+                                              QString *errOut)
+{
+    sheetsOut.clear();
+    if (AiToolCancellation::isCancelled()) {
+        if (errOut) *errOut = QStringLiteral("Чтение Excel остановлено пользователем.");
+        return false;
+    }
+    QList<ParsedSheet> parsed;
+    if (!parseXlsxWorkbook(filePath, parsed, errOut)) {
+        return false;
+    }
+    sheetsOut.reserve(parsed.size());
+    for (const ParsedSheet &ps : parsed) {
+        if (AiToolCancellation::isCancelled()) {
+            sheetsOut.clear();
+            if (errOut) *errOut = QStringLiteral("Чтение Excel остановлено пользователем.");
+            return false;
+        }
+        AiExcelSheetSnapshot snap;
+        snap.name = ps.name;
+        snap.hidden = !ps.state.isEmpty();
+        snap.maxRow = ps.maxRow;
+        snap.maxCol = ps.maxCol;
+        snap.merges = ps.merges;
+        snap.hiddenRows = ps.hiddenRows;
+        for (auto it = ps.cells.cbegin(); it != ps.cells.cend(); ++it) {
+            const ParsedCell &pc = it.value();
+            AiExcelCellSnapshot cs;
+            cs.row = pc.row;
+            cs.col = pc.col;
+            cs.ref = pc.ref;
+            cs.type = pc.type;
+            cs.formula = pc.formula;
+            cs.hasCachedValue = pc.hasCachedValue;
+            cs.cachedValue = pc.displayText;
+            cs.hasNumeric = pc.hasNumeric;
+            cs.numericValue = pc.numericValue;
+            cs.isError = pc.isError;
+            snap.cells.insert(it.key(), cs);
+        }
+        sheetsOut.append(snap);
+    }
+    return true;
 }
 
 QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
