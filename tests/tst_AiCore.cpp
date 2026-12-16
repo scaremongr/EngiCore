@@ -23,6 +23,7 @@
 #include "AiOoxmlArchive.h"
 #include "AiPackageSnapshot.h"
 #include "AiTestFixtures.h"
+#include "artifacts/AiDraftTransaction.h"
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiRunContext.h"
 #include "AiToolCancellation.h"
@@ -299,6 +300,7 @@ private slots:
     void testF01PilotBaselineOfflineR12AndR10();
     void testF02UnifiedContractsLocatorsCoverageAndB05B06();
     void testF03RunContextIsolationChannelsAndWorkerThread();
+    void testF04DraftTransactionDwgXlsxAndCrashRecovery();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -8433,6 +8435,377 @@ void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
     const QJsonObject cliSum = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
     QVERIFY(cliSum.value(QStringLiteral("run_id")).toString().startsWith(QStringLiteral("run_")));
     QCOMPARE(cliSum.value(QStringLiteral("channel")).toString(), QStringLiteral("cli_headless"));
+}
+
+void tst_AiCore::testF04DraftTransactionDwgXlsxAndCrashRecovery()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString workDir = tmp.filePath(QStringLiteral("work"));
+    const QString tempDir = tmp.filePath(QStringLiteral("stage"));
+    const QString journalDir = tmp.filePath(QStringLiteral("journal"));
+    QVERIFY(QDir().mkpath(workDir));
+    QVERIFY(QDir().mkpath(tempDir));
+    QVERIFY(QDir().mkpath(journalDir));
+
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("programmatic"),
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("programmatic")),
+        QStringLiteral("local_host"), QStringLiteral("proj_f04"), QStringLiteral("eng_1"));
+
+    // Prepare source & pre-existing target DWG fixtures
+    const QString srcDwg = workDir + QStringLiteral("/f04_source.dwg");
+    QString masterDwg = AiTestFixtures::findDwgFixture(QStringLiteral("m13_raw_plan.dwg"));
+    if (!masterDwg.isEmpty()) {
+        QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("m13_raw_plan.dwg"), srcDwg, &err), qPrintable(err));
+    } else {
+        QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required m13_raw_plan.dwg missing");
+        QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(srcDwg, &err), qPrintable(err));
+    }
+    const QByteArray origDwgSha = AiTestFixtures::snapshotFile(srcDwg).sha256;
+
+    const QString existingOtherDwg = workDir + QStringLiteral("/f04_existing_other.dwg");
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(existingOtherDwg, &err), qPrintable(err));
+    {
+        QFile f(existingOtherDwg);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("DISTINCT_MARKER");
+    }
+    const QByteArray origOtherDwgSha = AiTestFixtures::snapshotFile(existingOtherDwg).sha256;
+
+    AiDocumentRef dwgRef;
+    dwgRef.logicalId = QStringLiteral("dwg_plan");
+    dwgRef.sourceKind = QStringLiteral("local_file");
+    dwgRef.revision = QStringLiteral("v1");
+    dwgRef.sha256 = QString::fromLatin1(origDwgSha);
+    dwgRef.format = QStringLiteral("dwg");
+    dwgRef.displayPath = srcDwg;
+
+    // 1. DWG R01 (same path & case-variant path rejected before write)
+    {
+        AiDraftTransaction txSame;
+        QVERIFY(!txSame.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, srcDwg, workDir, tempDir, journalDir, false, &err));
+        const QString caseVar = workDir + QStringLiteral("/F04_SOURCE.DWG");
+        QVERIFY(!txSame.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, caseVar, workDir, tempDir, journalDir, false, &err));
+        QCOMPARE(AiTestFixtures::snapshotFile(srcDwg).sha256, origDwgSha);
+    }
+
+    // 2. DWG R02 (existing distinct destination protected when overwrite=false)
+    {
+        AiDraftTransaction txEx;
+        QVERIFY(!txEx.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, existingOtherDwg, workDir, tempDir, journalDir, false, &err));
+        QCOMPARE(AiTestFixtures::snapshotFile(srcDwg).sha256, origDwgSha);
+        QCOMPARE(AiTestFixtures::snapshotFile(existingOtherDwg).sha256, origOtherDwgSha);
+    }
+
+    // 3. DWG R03: Zero-effect no-op creates no file and cleans staging
+    const QString outDwg = workDir + QStringLiteral("/f04_out.dwg");
+    {
+        AiDraftTransaction txNoOp;
+        QVERIFY2(txNoOp.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, outDwg, workDir, tempDir, journalDir, false, &err), qPrintable(err));
+        const QString st = txNoOp.stagingPath();
+        QVERIFY2(txNoOp.stageProducedArtifact({dwgRef}, QStringLiteral("rules_v1"), /*hasEffectiveChanges=*/false, &err), qPrintable(err));
+        QCOMPARE(txNoOp.receipt().noEffectiveChanges, true);
+        QCOMPARE(txNoOp.state(), AiTransactionState::Aborted);
+        QVERIFY(!QFileInfo::exists(st));
+        QVERIFY(!QFileInfo::exists(outDwg));
+    }
+
+    // 4. DWG R03: Valid geometry edit committed via AiDraftTransaction (approved SHA == released SHA)
+    {
+        AiDraftTransaction txDwg;
+        QVERIFY2(txDwg.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, outDwg, workDir, tempDir, journalDir, false, &err), qPrintable(err));
+        const QJsonObject modRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+            {QStringLiteral("file_path"), srcDwg},
+            {QStringLiteral("output_path"), txDwg.stagingPath()},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("circle")},
+                    {QStringLiteral("layer"), QStringLiteral("F04_LAYER")},
+                    {QStringLiteral("center"), QJsonArray{120, 140}},
+                    {QStringLiteral("radius"), 45}
+                }}}
+            }}}
+        });
+        QVERIFY2(modRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(modRes).toJson(QJsonDocument::Compact)));
+        QVERIFY2(txDwg.stageProducedArtifact({dwgRef}, QStringLiteral("rules_v1"), true, &err), qPrintable(err));
+        QVERIFY2(txDwg.markReviewed(QStringLiteral("F04 DWG review ok"), &err), qPrintable(err));
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QVERIFY2(txDwg.approve(QStringLiteral("lead_eng"), QStringLiteral("F04 DWG edit"), QStringLiteral("idem_dwg_1"), 60000, nowMs, &err), qPrintable(err));
+
+        AiPublishReceipt rec;
+        QVERIFY2(txDwg.commitLocal(nowMs + 100, rec), qPrintable(rec.error));
+        QCOMPARE(rec.state, AiTransactionState::Published);
+        QCOMPARE(rec.releasedSha256, rec.approval.approvedSha256);
+        QCOMPARE(QString::fromLatin1(AiTestFixtures::snapshotFile(outDwg).sha256), rec.approval.approvedSha256);
+        QCOMPARE(AiTestFixtures::snapshotFile(srcDwg).sha256, origDwgSha);
+
+        const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), outDwg}});
+        QVERIFY2(insp.value(QStringLiteral("ok")).toBool(), qPrintable(insp.value(QStringLiteral("error")).toString()));
+        bool hasLayer = false;
+        for (const QJsonValue &lv : insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("layers")).toArray()) {
+            if (lv.toObject().value(QStringLiteral("name")).toString() == QLatin1String("F04_LAYER")) hasLayer = true;
+        }
+        QVERIFY(hasLayer);
+    }
+
+    // 5. XLSX second format: targeted edit, tamper detection, no-overwrite, and valid commit
+    const QString srcXlsx = workDir + QStringLiteral("/f04_spec.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(srcXlsx, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 10}}, &err), qPrintable(err));
+    const QByteArray origXlsxSha = AiTestFixtures::snapshotFile(srcXlsx).sha256;
+
+    const QString existingXlsx = workDir + QStringLiteral("/f04_existing.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(existingXlsx, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("OTHER"), 1}}, &err), qPrintable(err));
+    const QByteArray origExistingXlsxSha = AiTestFixtures::snapshotFile(existingXlsx).sha256;
+
+    AiDocumentRef xlsxRef;
+    xlsxRef.logicalId = QStringLiteral("xlsx_spec");
+    xlsxRef.sourceKind = QStringLiteral("local_file");
+    xlsxRef.revision = QStringLiteral("s1");
+    xlsxRef.sha256 = QString::fromLatin1(origXlsxSha);
+    xlsxRef.format = QStringLiteral("xlsx");
+    xlsxRef.displayPath = srcXlsx;
+
+    // 5a. Existing XLSX protected
+    {
+        AiDraftTransaction txEx;
+        QVERIFY(!txEx.begin(runCtx, QStringLiteral("xlsx"), {srcXlsx}, existingXlsx, workDir, tempDir, journalDir, false, &err));
+        QCOMPARE(AiTestFixtures::snapshotFile(existingXlsx).sha256, origExistingXlsxSha);
+    }
+
+    // 5b. Post-approval tampering in staging aborts release before destination is touched
+    const QString tamperedOutXlsx = workDir + QStringLiteral("/f04_tampered_out.xlsx");
+    {
+        AiDraftTransaction txTamper;
+        QVERIFY2(txTamper.begin(runCtx, QStringLiteral("xlsx"), {srcXlsx}, tamperedOutXlsx, workDir, tempDir, journalDir, false, &err), qPrintable(err));
+        AiExcelTargetedEditRequest er;
+        er.sourcePath = srcXlsx;
+        er.outputPath = txTamper.stagingPath();
+        er.expectedRevisionSha256 = xlsxRef.sha256;
+        er.edits = {AiExcelCellEditOp{QStringLiteral("EOM"), QStringLiteral("B2"), AiExcelCellEditOp::Kind::SetNumber, 25.0}};
+        AiExcelTargetedEditResult eres;
+        QVERIFY2(AiExcelFormulaEvaluator::applyTargetedEdits(er, eres), qPrintable(eres.error));
+        QVERIFY2(txTamper.stageProducedArtifact({xlsxRef}, QStringLiteral("rules_v1"), true, &err), qPrintable(err));
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QVERIFY2(txTamper.approve(QStringLiteral("lead_eng"), QStringLiteral("Spec edit"), QStringLiteral("idem_xlsx_tamper"), 60000, nowMs, &err), qPrintable(err));
+
+        // Corrupt/tamper staging file after approval
+        {
+            QFile tf(txTamper.stagingPath());
+            QVERIFY(tf.open(QIODevice::Append));
+            tf.write("TAMPER");
+        }
+        AiPublishReceipt tRec;
+        QVERIFY(!txTamper.commitLocal(nowMs + 100, tRec));
+        QVERIFY(!QFileInfo::exists(tamperedOutXlsx));
+        QCOMPARE(tRec.state, AiTransactionState::Aborted);
+    }
+
+    // 5c. Valid XLSX local transaction release
+    const QString outXlsx = workDir + QStringLiteral("/f04_spec_out.xlsx");
+    {
+        AiDraftTransaction txXlsx;
+        QVERIFY2(txXlsx.begin(runCtx, QStringLiteral("xlsx"), {srcXlsx}, outXlsx, workDir, tempDir, journalDir, false, &err), qPrintable(err));
+        AiExcelTargetedEditRequest er;
+        er.sourcePath = srcXlsx;
+        er.outputPath = txXlsx.stagingPath();
+        er.expectedRevisionSha256 = xlsxRef.sha256;
+        er.edits = {AiExcelCellEditOp{QStringLiteral("EOM"), QStringLiteral("B2"), AiExcelCellEditOp::Kind::SetNumber, 25.0}};
+        AiExcelTargetedEditResult eres;
+        QVERIFY2(AiExcelFormulaEvaluator::applyTargetedEdits(er, eres), qPrintable(eres.error));
+        QVERIFY2(txXlsx.stageProducedArtifact({xlsxRef}, QStringLiteral("rules_v1"), true, &err), qPrintable(err));
+        QVERIFY2(txXlsx.markReviewed(QStringLiteral("XLSX ok"), &err), qPrintable(err));
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QVERIFY2(txXlsx.approve(QStringLiteral("lead_eng"), QStringLiteral("Update breaker count"), QStringLiteral("idem_xlsx_ok"), 60000, nowMs, &err), qPrintable(err));
+        AiPublishReceipt xRec;
+        QVERIFY2(txXlsx.commitLocal(nowMs + 50, xRec), qPrintable(xRec.error));
+        QCOMPARE(xRec.state, AiTransactionState::Published);
+        QCOMPARE(xRec.releasedSha256, xRec.approval.approvedSha256);
+        QCOMPARE(QString::fromLatin1(AiTestFixtures::snapshotFile(outXlsx).sha256), xRec.approval.approvedSha256);
+    }
+
+    // 6. Host DMS publish, R18 conflict, expiry, idempotent replay & crash/lost-response recovery
+    struct F04HostBridge final : public IAiHostBridge {
+        AiHostDocumentInfo srcInfo;
+        QString srcFile;
+        mutable int uploadCalls = 0;
+        mutable QHash<QString, QJsonObject> serverReceipts;
+        bool failNextStatusQuery = false;
+
+        bool getDocumentInfo(int docId, AiHostDocumentInfo &out) const override
+        {
+            if (docId != srcInfo.id) return false;
+            out = srcInfo;
+            return true;
+        }
+        bool downloadDocumentFile(int docId, const QString &destPath, QString *errOut = nullptr) const override
+        {
+            if (docId != srcInfo.id) {
+                if (errOut) *errOut = QStringLiteral("missing");
+                return false;
+            }
+            QFile::remove(destPath);
+            return QFile::copy(srcFile, destPath);
+        }
+        QJsonObject createDocumentVersion(int docId,
+                                          const QString &localFilePath,
+                                          const QString &,
+                                          const QString &,
+                                          const QString &,
+                                          int) const override
+        {
+            ++uploadCalls;
+            QString sha = QString::fromLatin1(AiTestFixtures::snapshotFile(localFilePath).sha256);
+            QJsonObject resp{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("doc_id"), docId},
+                {QStringLiteral("sha256"), sha},
+                {QStringLiteral("version_id"), uploadCalls}
+            };
+            serverReceipts.insert(QStringLiteral("doc_%1_v%2").arg(docId).arg(uploadCalls), resp);
+            return resp;
+        }
+    } host;
+
+    host.srcFile = srcXlsx;
+    host.srcInfo.id = 701;
+    host.srcInfo.projectId = 42;
+    host.srcInfo.canLoad = true;
+    host.srcInfo.versionInt = QStringLiteral("1");
+    host.srcInfo.versionExt = QStringLiteral("A");
+    host.srcInfo.fileVersionMax = 1;
+
+    AiHostSourceGuard guard;
+    guard.docId = 701;
+    guard.logicalId = QStringLiteral("plot_701");
+    guard.versionInt = QStringLiteral("1");
+    guard.versionExt = QStringLiteral("A");
+    guard.fileVersionMax = 1;
+    guard.sha256 = xlsxRef.sha256;
+    guard.fileName = QStringLiteral("f04_spec.xlsx");
+
+    QHash<QString, QJsonObject> idempotencyRegistry;
+
+    auto makeHostTx = [&](AiDraftTransaction &tx, const QString &key, qint64 ttlMs, qint64 nowMs) -> bool {
+        if (!tx.begin(runCtx, QStringLiteral("xlsx"), {srcXlsx}, QString(), workDir, tempDir, journalDir, false, &err)) return false;
+        tx.setIntendedHostTarget(42, 701);
+        AiExcelTargetedEditRequest er;
+        er.sourcePath = srcXlsx;
+        er.outputPath = tx.stagingPath();
+        er.expectedRevisionSha256 = xlsxRef.sha256;
+        er.edits = {AiExcelCellEditOp{QStringLiteral("EOM"), QStringLiteral("B2"), AiExcelCellEditOp::Kind::SetNumber, 30.0}};
+        AiExcelTargetedEditResult eres;
+        if (!AiExcelFormulaEvaluator::applyTargetedEdits(er, eres)) { err = eres.error; return false; }
+        if (!tx.stageProducedArtifact({xlsxRef}, QStringLiteral("rules_v1"), true, &err)) return false;
+        if (!tx.markReviewed(QStringLiteral("ok"), &err)) return false;
+        return tx.approve(QStringLiteral("lead_eng"), QStringLiteral("Host release"), key, ttlMs, nowMs, &err);
+    };
+
+    const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+
+    // 6a. Pre-submit crash recovery cleans ONLY own staging and sets Aborted
+    QString preCrashJournal;
+    QString preCrashStaging;
+    {
+        AiDraftTransaction txCrashBefore;
+        QVERIFY2(makeHostTx(txCrashBefore, QStringLiteral("idem_pre_crash"), 60000, t0), qPrintable(err));
+        preCrashJournal = txCrashBefore.journalFilePath();
+        preCrashStaging = txCrashBefore.stagingPath();
+        QVERIFY(QFileInfo::exists(preCrashStaging));
+        // Simulate process stop without calling commit (keep file for explicit recovery check before dtor? run recovery first)
+        const AiPublishReceipt rec = AiDraftTransaction::recoverFromJournal(preCrashJournal);
+        QCOMPARE(rec.state, AiTransactionState::Aborted);
+        QVERIFY(!QFileInfo::exists(preCrashStaging));
+        QCOMPARE(AiTestFixtures::snapshotFile(srcXlsx).sha256, origXlsxSha);
+        QCOMPARE(host.uploadCalls, 0);
+    }
+
+    // 6b. Expired approval/idempotency key blocked before host call
+    {
+        AiDraftTransaction txExp;
+        QVERIFY2(makeHostTx(txExp, QStringLiteral("idem_expired"), 100, t0), qPrintable(err));
+        AiPublishReceipt rec;
+        QVERIFY(!txExp.commitToHost(host, 42, 701, {guard}, idempotencyRegistry, {}, t0 + 5000, rec));
+        QCOMPARE(rec.state, AiTransactionState::Aborted);
+        QCOMPARE(host.uploadCalls, 0);
+    }
+
+    // 6c. R18 stale host source version rejected before upload
+    {
+        AiDraftTransaction txStale;
+        QVERIFY2(makeHostTx(txStale, QStringLiteral("idem_r18"), 60000, t0), qPrintable(err));
+        host.srcInfo.versionExt = QStringLiteral("B"); // concurrent host change!
+        AiPublishReceipt rec;
+        QVERIFY(!txStale.commitToHost(host, 42, 701, {guard}, idempotencyRegistry, {}, t0 + 50, rec));
+        QCOMPARE(rec.rejectedStale, true);
+        QCOMPARE(host.uploadCalls, 0);
+        host.srcInfo.versionExt = QStringLiteral("A");
+    }
+
+    // 6d. Lost response after host submit -> recovery via statusQuery resolves Published with zero duplicate write;
+    //     recovery WITHOUT statusQuery stops cleanly in UnknownOutcome with zero retry writes.
+    QString lostJournalWithQuery;
+    {
+        AiDraftTransaction txLost;
+        QVERIFY2(makeHostTx(txLost, QStringLiteral("idem_lost_1"), 60000, t0), qPrintable(err));
+        lostJournalWithQuery = txLost.journalFilePath();
+        AiPublishReceipt rec;
+        QVERIFY(!txLost.commitToHost(host, 42, 701, {guard}, idempotencyRegistry, {}, t0 + 50, rec, /*simulateLostResponse=*/true));
+        QCOMPARE(rec.state, AiTransactionState::UnknownOutcome);
+        QCOMPARE(rec.outcomeUnknown, true);
+        QCOMPARE(host.uploadCalls, 1);
+
+        // Recovery without host lookup must stay UnknownOutcome and NOT re-upload
+        const AiPublishReceipt noQueryRec = AiDraftTransaction::recoverFromJournal(lostJournalWithQuery, {});
+        QCOMPARE(noQueryRec.state, AiTransactionState::UnknownOutcome);
+        QCOMPARE(noQueryRec.outcomeUnknown, true);
+        QCOMPARE(host.uploadCalls, 1);
+
+        // Recovery with host status lookup resolves Published cleanly without second upload
+        auto statusQuery = [&](const QString &k, QJsonObject &out, bool &found, QString &) -> bool {
+            if (idempotencyRegistry.contains(k)) {
+                out = idempotencyRegistry.value(k);
+                found = true;
+            } else {
+                found = false;
+            }
+            return true;
+        };
+        const AiPublishReceipt okRec = AiDraftTransaction::recoverFromJournal(lostJournalWithQuery, statusQuery);
+        QCOMPARE(okRec.state, AiTransactionState::Published);
+        QCOMPARE(okRec.outcomeUnknown, false);
+        QCOMPARE(host.uploadCalls, 1);
+
+        // Replay of the same idempotency_key via commitToHost also deduplicates with zero duplicate upload
+        AiDraftTransaction txReplay;
+        QVERIFY2(makeHostTx(txReplay, QStringLiteral("idem_lost_1"), 60000, t0), qPrintable(err));
+        AiPublishReceipt repRec;
+        QVERIFY2(txReplay.commitToHost(host, 42, 701, {guard}, idempotencyRegistry, statusQuery, t0 + 100, repRec), qPrintable(repRec.error));
+        QCOMPARE(repRec.deduplicatedReplay, true);
+        QCOMPARE(repRec.releasedSha256, repRec.approval.approvedSha256);
+        QCOMPARE(host.uploadCalls, 1);
+    }
+
+    // 6e. Cancellation during commit cleans staging and performs zero host calls
+    {
+        AiDraftTransaction txCancel;
+        QVERIFY2(makeHostTx(txCancel, QStringLiteral("idem_cancel"), 60000, t0), qPrintable(err));
+        const QString st = txCancel.stagingPath();
+        std::atomic_bool cFlag{true};
+        AiToolCancelScope cScope(&cFlag);
+        AiPublishReceipt rec;
+        QVERIFY(!txCancel.commitToHost(host, 42, 701, {guard}, idempotencyRegistry, {}, t0 + 10, rec));
+        QCOMPARE(rec.state, AiTransactionState::Aborted);
+        QVERIFY(!QFileInfo::exists(st));
+        QCOMPARE(host.uploadCalls, 1);
+    }
 }
 
 QTEST_MAIN(tst_AiCore)

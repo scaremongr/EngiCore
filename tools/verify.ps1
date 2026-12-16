@@ -319,7 +319,8 @@ function Test-AiCoreConfiguration {
         'testOff15ReproducibleVolumeAssemblyAndIntegrityGate',
         'testF01PilotBaselineOfflineR12AndR10',
         'testF02UnifiedContractsLocatorsCoverageAndB05B06',
-        'testF03RunContextIsolationChannelsAndWorkerThread'
+        'testF03RunContextIsolationChannelsAndWorkerThread',
+        'testF04DraftTransactionDwgXlsxAndCrashRecovery'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
