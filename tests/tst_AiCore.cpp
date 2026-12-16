@@ -12,6 +12,7 @@
 #include "AiHostBridge.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "AiReconciliationEngine.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
 #include "AiBridgeServer.h"
@@ -238,6 +239,7 @@ private slots:
     void testA08LocalPilotProfileZeroOutboundAndRestore();
     void testB01DwgStructuredBlockInsertsContractAndPagination();
     void testB02ExcelFullSpecReaderFormulasAndTemplates();
+    void testB03ProvableTwoWayReconciliationR14AndDeterminism();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -3491,6 +3493,227 @@ void tst_AiCore::testB02ExcelFullSpecReaderFormulasAndTemplates()
         AiExcelSpecExtractResult cancelOut;
         QVERIFY(!AiExcelProEngine::extractSpecificationItems(someXlsx, QJsonObject{}, cancelOut, &err));
         QVERIFY(!err.trimmed().isEmpty());
+    }
+}
+
+void tst_AiCore::testB03ProvableTwoWayReconciliationR14AndDeterminism()
+{
+    // 1. R14: One-sided items (only_in_dwg, only_in_spec), ambiguous similar names (NO first-substring guessing),
+    //    and resolution via explicit project_dictionary rule
+    QList<AiReconcileDwgInsert> inserts;
+    for (int i = 1; i <= 3; ++i) {
+        AiReconcileDwgInsert ins;
+        ins.file = QStringLiteral("plan.dwg");
+        ins.fileSha256 = QStringLiteral("dwg_v1");
+        ins.insertId = QStringLiteral("Model:%1").arg(i);
+        ins.handle = QStringLiteral("H%1").arg(i);
+        ins.name = QStringLiteral("BREAKER");
+        ins.blockName = QStringLiteral("BREAKER");
+        ins.space = QStringLiteral("ModelSpace");
+        ins.layout = QStringLiteral("Model");
+        ins.sourceKind = QStringLiteral("host");
+        inserts.append(ins);
+    }
+    {
+        AiReconcileDwgInsert onlyDwg;
+        onlyDwg.file = QStringLiteral("plan.dwg");
+        onlyDwg.fileSha256 = QStringLiteral("dwg_v1");
+        onlyDwg.insertId = QStringLiteral("Model:99");
+        onlyDwg.handle = QStringLiteral("H99");
+        onlyDwg.name = QStringLiteral("DWG_ONLY_SOCKET");
+        onlyDwg.blockName = QStringLiteral("DWG_ONLY_SOCKET");
+        onlyDwg.space = QStringLiteral("ModelSpace");
+        onlyDwg.layout = QStringLiteral("Model");
+        onlyDwg.sourceKind = QStringLiteral("host");
+        inserts.append(onlyDwg);
+    }
+
+    QList<AiReconcileSpecSource> specs{
+        AiReconcileSpecSource{QStringLiteral("spec.xlsx"), QStringLiteral("xls_v1"), QStringLiteral("EOM"), 2,
+                              QStringLiteral("BREAKER_16A"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                              QStringLiteral("EOM!B2"), QStringLiteral("шт"), 2.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")},
+        AiReconcileSpecSource{QStringLiteral("spec.xlsx"), QStringLiteral("xls_v1"), QStringLiteral("EOM"), 3,
+                              QStringLiteral("BREAKER_25A"), QString(), QString(), QStringLiteral("A3"), QStringLiteral("B3"),
+                              QStringLiteral("EOM!B3"), QStringLiteral("шт"), 3.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")},
+        AiReconcileSpecSource{QStringLiteral("spec.xlsx"), QStringLiteral("xls_v1"), QStringLiteral("EOM"), 4,
+                              QStringLiteral("SPEC_ONLY_CABLE"), QString(), QString(), QStringLiteral("A4"), QStringLiteral("B4"),
+                              QStringLiteral("EOM!B4"), QStringLiteral("м"), 120.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")}
+    };
+
+    AiReconciliationOptions baseOpts;
+    baseOpts.inputVersions = QJsonArray{
+        QJsonObject{{QStringLiteral("file"), QStringLiteral("plan.dwg")}, {QStringLiteral("sha256"), QStringLiteral("dwg_v1")}},
+        QJsonObject{{QStringLiteral("file"), QStringLiteral("spec.xlsx")}, {QStringLiteral("sha256"), QStringLiteral("xls_v1")}}
+    };
+    const AiReconciliationResult rAmbig = AiReconciliationEngine::reconcile(inserts, specs, baseOpts);
+    QCOMPARE(rAmbig.ambiguousCount, 1);
+    QCOMPARE(rAmbig.onlyInDwgCount, 1);
+    QCOMPARE(rAmbig.onlyInSpecCount, 1);
+    QCOMPARE(rAmbig.matchedCount, 0);
+
+    bool checkedAmbigCandidates = false;
+    for (const AiReconciliationEntry &e : rAmbig.items) {
+        if (e.resultType == QLatin1String("ambiguous")) {
+            checkedAmbigCandidates = true;
+            QCOMPARE(e.ruleId, QStringLiteral("ambiguous_candidates"));
+            QCOMPARE(e.candidates.size(), 2);
+            QVERIFY(!e.explanation.trimmed().isEmpty());
+            QVERIFY(e.inputVersions.size() == 2);
+        }
+    }
+    QVERIFY(checkedAmbigCandidates);
+
+    // Explicit project dictionary resolves BREAKER -> BREAKER_25A deterministically
+    AiReconciliationOptions dictOpts = baseOpts;
+    dictOpts.projectDictionary.insert(QStringLiteral("BREAKER"), QStringLiteral("BREAKER_25A"));
+    const AiReconciliationResult rDict = AiReconciliationEngine::reconcile(inserts, specs, dictOpts);
+    QCOMPARE(rDict.ambiguousCount, 0);
+    QCOMPARE(rDict.matchedCount, 1);
+    bool checkedDictRule = false;
+    for (const AiReconciliationEntry &e : rDict.items) {
+        if (e.resultType == QLatin1String("matched")) {
+            checkedDictRule = true;
+            QCOMPARE(e.ruleId, QStringLiteral("project_dictionary"));
+            QCOMPARE(e.dwgQty, 3.0);
+            QCOMPARE(e.specQty, 3.0);
+        }
+    }
+    QVERIFY(checkedDictRule);
+
+    // 2. Order invariance (permutation invariance across shuffled inputs)
+    QList<AiReconcileDwgInsert> revInserts = inserts;
+    std::reverse(revInserts.begin(), revInserts.end());
+    QList<AiReconcileSpecSource> revSpecs = specs;
+    std::reverse(revSpecs.begin(), revSpecs.end());
+    const AiReconciliationResult rDictRev = AiReconciliationEngine::reconcile(revInserts, revSpecs, dictOpts);
+    QCOMPARE(QJsonDocument(rDict.toJson()).toJson(QJsonDocument::Compact),
+             QJsonDocument(rDictRev.toJson()).toJson(QJsonDocument::Compact));
+
+    // 3. Counting scopes (ModelOnly vs ModelAndPaper vs ModelAndXref vs All) & group notation
+    {
+        AiReconcileDwgInsert m1;
+        m1.file = QStringLiteral("a.dwg"); m1.insertId = QStringLiteral("M:1"); m1.handle = QStringLiteral("1");
+        m1.name = QStringLiteral("FAN"); m1.blockName = QStringLiteral("FAN"); m1.space = QStringLiteral("ModelSpace"); m1.sourceKind = QStringLiteral("host");
+
+        AiReconcileDwgInsert p1;
+        p1.file = QStringLiteral("a.dwg"); p1.insertId = QStringLiteral("P:2"); p1.handle = QStringLiteral("2");
+        p1.name = QStringLiteral("FAN"); p1.blockName = QStringLiteral("FAN"); p1.space = QStringLiteral("PaperSpace");
+        p1.isPaperSpace = true; p1.layout = QStringLiteral("Лист1"); p1.sourceKind = QStringLiteral("host");
+
+        AiReconcileDwgInsert x1;
+        x1.file = QStringLiteral("a.dwg"); x1.insertId = QStringLiteral("X:3"); x1.handle = QStringLiteral("3");
+        x1.name = QStringLiteral("FAN"); x1.blockName = QStringLiteral("FAN"); x1.space = QStringLiteral("ModelSpace");
+        x1.isXref = true; x1.xrefName = QStringLiteral("X_BASE"); x1.sourceKind = QStringLiteral("xref");
+
+        AiReconcileDwgInsert stamp;
+        stamp.file = QStringLiteral("a.dwg"); stamp.insertId = QStringLiteral("P:4"); stamp.handle = QStringLiteral("4");
+        stamp.name = QStringLiteral("GOST_STAMP_A3"); stamp.blockName = QStringLiteral("GOST_STAMP_A3");
+        stamp.space = QStringLiteral("PaperSpace"); stamp.isPaperSpace = true; stamp.sourceKind = QStringLiteral("host");
+
+        AiReconcileSpecSource spFan{QStringLiteral("s.xlsx"), QString(), QStringLiteral("OV"), 2,
+                                    QStringLiteral("FAN"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                                    QStringLiteral("OV!B2"), QStringLiteral("шт"), 2.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")};
+
+        AiReconciliationOptions scModel;
+        scModel.countingScope = AiCountingScope::ModelOnly;
+        const AiReconciliationResult resModel = AiReconciliationEngine::reconcile({m1, p1, x1, stamp}, {spFan}, scModel);
+        QCOMPARE(resModel.countingScope, QStringLiteral("model_only"));
+        QCOMPARE(resModel.excludedCount, 3); // PaperSpace FAN + XRef FAN + STAMP
+        QCOMPARE(resModel.items.first().dwgQty, 1.0);
+        QCOMPARE(resModel.items.first().resultType, QStringLiteral("quantity_mismatch"));
+
+        AiReconciliationOptions scXref;
+        scXref.countingScope = AiCountingScope::ModelAndXref;
+        const AiReconciliationResult resXref = AiReconciliationEngine::reconcile({m1, p1, x1, stamp}, {spFan}, scXref);
+        QCOMPARE(resXref.countingScope, QStringLiteral("model_and_xref"));
+        QCOMPARE(resXref.items.first().dwgQty, 2.0);
+        QCOMPARE(resXref.items.first().resultType, QStringLiteral("matched"));
+
+        AiReconciliationOptions scAll;
+        scAll.countingScope = AiCountingScope::All;
+        const AiReconciliationResult resAll = AiReconciliationEngine::reconcile({m1, p1, x1, stamp}, {spFan}, scAll);
+        QCOMPARE(resAll.countingScope, QStringLiteral("all"));
+        QCOMPARE(resAll.items.first().dwgQty, 3.0);
+
+        // Dedup paper repeat keeps Model count cleanly and records excluded_paper_duplicate
+        AiReconciliationOptions scPaperDedup;
+        scPaperDedup.countingScope = AiCountingScope::ModelAndPaper;
+        scPaperDedup.dedupPaperSpaceDuplicates = true;
+        const AiReconciliationResult resDedup = AiReconciliationEngine::reconcile({m1, p1}, {spFan}, scPaperDedup);
+        QCOMPARE(resDedup.items.first().dwgQty, 1.0);
+        QCOMPARE(resDedup.excludedCount, 1);
+        QCOMPARE(resDedup.excludedItems.first().reason, QStringLiteral("excluded_paper_duplicate"));
+
+        // Group designation attribute ("QF1..QF4") scales insert by 4
+        AiReconcileDwgInsert grpIns;
+        grpIns.file = QStringLiteral("g.dwg"); grpIns.insertId = QStringLiteral("M:10"); grpIns.handle = QStringLiteral("A");
+        grpIns.name = QStringLiteral("EOM_BREAKER"); grpIns.blockName = QStringLiteral("EOM_BREAKER");
+        grpIns.space = QStringLiteral("ModelSpace"); grpIns.sourceKind = QStringLiteral("host");
+        grpIns.attributes = QJsonObject{{QStringLiteral("TAG"), QStringLiteral("QF1..QF4")}};
+        grpIns.groupMultiplier = -1.0;
+        AiReconcileSpecSource spBrk{QStringLiteral("s.xlsx"), QString(), QStringLiteral("EOM"), 2,
+                                    QStringLiteral("EOM_BREAKER"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                                    QStringLiteral("EOM!B2"), QStringLiteral("шт"), 4.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")};
+        const AiReconciliationResult resGrp = AiReconciliationEngine::reconcile({grpIns}, {spBrk}, scModel);
+        QCOMPARE(resGrp.matchedCount, 1);
+        QCOMPARE(resGrp.items.first().dwgQty, 4.0);
+    }
+
+    // 4. Unit mismatch: cable meters ("м") vs discrete block inserts -> critical unit_mismatch
+    {
+        AiReconcileDwgInsert blk;
+        blk.file = QStringLiteral("u.dwg"); blk.insertId = QStringLiteral("M:1"); blk.handle = QStringLiteral("1");
+        blk.name = QStringLiteral("CABLE_TRAY"); blk.blockName = QStringLiteral("CABLE_TRAY"); blk.space = QStringLiteral("ModelSpace"); blk.sourceKind = QStringLiteral("host");
+        AiReconcileSpecSource spM{QStringLiteral("s.xlsx"), QString(), QStringLiteral("EOM"), 2,
+                                  QStringLiteral("CABLE_TRAY"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                                  QStringLiteral("EOM!B2"), QStringLiteral("м"), 1.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")};
+        const AiReconciliationResult resUnit = AiReconciliationEngine::reconcile({blk}, {spM});
+        QCOMPARE(resUnit.unitMismatchCount, 1);
+        QCOMPARE(resUnit.items.first().resultType, QStringLiteral("unit_mismatch"));
+        QCOMPARE(resUnit.items.first().unitCompatible, false);
+    }
+
+    // 5. End-to-end audit_project_consistency determinism across reversed file/row ordering
+    const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    if (!dwgSrc.isEmpty()) {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QString err;
+        const QString dwgCopy = tmp.filePath(QStringLiteral("b03_eom.dwg"));
+        QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
+
+        const QString specA = tmp.filePath(QStringLiteral("b03_spec_a.xlsx"));
+        const QString specB = tmp.filePath(QStringLiteral("b03_spec_b.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(specA, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{
+                QJsonArray{QStringLiteral("EOM_BREAKER"), 4},
+                QJsonArray{QStringLiteral("ONLY_EXCEL_ITEM"), 7}
+            }, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(specB, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{
+                QJsonArray{QStringLiteral("ONLY_EXCEL_ITEM"), 7},
+                QJsonArray{QStringLiteral("EOM_BREAKER"), 4}
+            }, &err), qPrintable(err));
+
+        AiAgentService svc;
+        const QJsonObject run1 = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dwgCopy}}, QJsonObject{{QStringLiteral("file_path"), specA}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        const QJsonObject run2 = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), specB}}, QJsonObject{{QStringLiteral("file_path"), dwgCopy}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(run1, true, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(run2, true, &err), qPrintable(err));
+
+        const QJsonObject rec1 = run1.value(QStringLiteral("result")).toObject().value(QStringLiteral("reconciliation")).toObject();
+        const QJsonObject rec2 = run2.value(QStringLiteral("result")).toObject().value(QStringLiteral("reconciliation")).toObject();
+        QCOMPARE(rec1.value(QStringLiteral("summary")).toObject(), rec2.value(QStringLiteral("summary")).toObject());
+        QVERIFY(rec1.value(QStringLiteral("summary")).toObject().value(QStringLiteral("only_in_spec")).toInt(0) >= 1);
+        QVERIFY(rec1.value(QStringLiteral("summary")).toObject().value(QStringLiteral("only_in_dwg")).toInt(0) >= 1);
     }
 }
 
