@@ -1,0 +1,135 @@
+#include "AiStandaloneHostBridge.h"
+
+#include <QApplication>
+#include <QColor>
+#include <QGuiApplication>
+#include <QPalette>
+#include <QSettings>
+#include <QStyle>
+#include <QStyleFactory>
+#include <QStyleHints>
+
+AiStandaloneHostBridge::AiStandaloneHostBridge(QObject *parent)
+    : QObject(parent)
+{
+    const AiHostAppIdentity id = appIdentity();
+    QSettings st(id.settingsOrg, id.settingsApp);
+    mThemeMode = qBound(0, st.value(QStringLiteral("ui/theme_mode"), 0).toInt(), 2);
+}
+
+AiStandaloneHostBridge &AiStandaloneHostBridge::instance()
+{
+    static AiStandaloneHostBridge sInstance;
+    return sInstance;
+}
+
+void AiStandaloneHostBridge::install()
+{
+    auto &inst = instance();
+    AiHostRegistry::setHost(&inst);
+    inst.applyApplicationPalette();
+}
+
+AiHostAppIdentity AiStandaloneHostBridge::appIdentity() const
+{
+    AiHostAppIdentity id;
+    id.settingsOrg = QStringLiteral("AiCore");
+    id.settingsApp = QStringLiteral("AiAssistant");
+    id.displayName = QStringLiteral("AiEngineer (AiCore)");
+    id.pipePrefix = QStringLiteral("aicore-ai");
+    id.tempSubdir = QStringLiteral("aicore_ai");
+    id.dpapiEntropy = QByteArrayLiteral("AiCore.Secrets.v1");
+    id.dpapiDescription = QStringLiteral("AiCore Secret");
+    id.gpoRegistryPath = QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\AiCore\\AiAssistant");
+    id.gpoDisplayPath = QStringLiteral("HKLM\\SOFTWARE\\Policies\\AiCore\\AiAssistant");
+    id.configExportSchema = QStringLiteral("aicore_ai_config_v1");
+    id.configExportDefaultFile = QStringLiteral("aicore_ai_config.json");
+    id.httpUserAgent = QStringLiteral("AiEngineer-AiCore/1.0");
+    id.httpReferer = QStringLiteral("https://aicore.local");
+    id.httpTitle = QStringLiteral("AiEngineer (AiCore)");
+    id.bridgeWritesEnvVar = QStringLiteral("AICORE_AI_BRIDGE_ALLOW_WRITES");
+    return id;
+}
+
+bool AiStandaloneHostBridge::isEffectiveDarkTheme() const
+{
+    if (mThemeMode == DarkTheme) return true;
+    if (mThemeMode == LightTheme) return false;
+    return QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+}
+
+void AiStandaloneHostBridge::setThemeMode(int mode)
+{
+    const int clamped = qBound(0, mode, 2);
+    if (clamped == mThemeMode) return;
+    mThemeMode = clamped;
+
+    const AiHostAppIdentity id = appIdentity();
+    QSettings st(id.settingsOrg, id.settingsApp);
+    st.setValue(QStringLiteral("ui/theme_mode"), mThemeMode);
+
+    applyApplicationPalette();
+    emit themeChanged();
+}
+
+void AiStandaloneHostBridge::connectThemeChanged(QObject *receiver, std::function<void()> callback) const
+{
+    if (!receiver || !callback) return;
+    QObject::connect(this, &AiStandaloneHostBridge::themeChanged, receiver, [cb = std::move(callback)]() {
+        cb();
+    });
+}
+
+void AiStandaloneHostBridge::applyApplicationPalette()
+{
+    auto *app = qobject_cast<QApplication *>(QCoreApplication::instance());
+    if (!app) return;
+
+    if (mThemeMode == SystemTheme) {
+        if (QStyle *fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
+            app->setStyle(fusion);
+        }
+        app->setPalette(app->style()->standardPalette());
+        return;
+    }
+
+    if (QStyle *fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
+        app->setStyle(fusion);
+    }
+
+    QPalette pal;
+    if (mThemeMode == DarkTheme) {
+        pal.setColor(QPalette::Window, QColor(0x18, 0x1c, 0x24));
+        pal.setColor(QPalette::WindowText, QColor(0xe5, 0xe7, 0xeb));
+        pal.setColor(QPalette::Base, QColor(0x11, 0x15, 0x1c));
+        pal.setColor(QPalette::AlternateBase, QColor(0x1e, 0x24, 0x30));
+        pal.setColor(QPalette::ToolTipBase, QColor(0x1f, 0x29, 0x37));
+        pal.setColor(QPalette::ToolTipText, QColor(0xf3, 0xf4, 0xf6));
+        pal.setColor(QPalette::Text, QColor(0xe5, 0xe7, 0xeb));
+        pal.setColor(QPalette::Button, QColor(0x23, 0x2a, 0x37));
+        pal.setColor(QPalette::ButtonText, QColor(0xe5, 0xe7, 0xeb));
+        pal.setColor(QPalette::BrightText, Qt::white);
+        pal.setColor(QPalette::Link, QColor(0x60, 0xa5, 0xfa));
+        pal.setColor(QPalette::Highlight, QColor(0x25, 0x63, 0xeb));
+        pal.setColor(QPalette::HighlightedText, Qt::white);
+        pal.setColor(QPalette::PlaceholderText, QColor(0x88, 0x92, 0xa4));
+        pal.setColor(QPalette::Mid, QColor(0x33, 0x3d, 0x4f));
+    } else {
+        pal.setColor(QPalette::Window, QColor(0xf8, 0xfa, 0xfc));
+        pal.setColor(QPalette::WindowText, QColor(0x11, 0x18, 0x27));
+        pal.setColor(QPalette::Base, Qt::white);
+        pal.setColor(QPalette::AlternateBase, QColor(0xf1, 0xf5, 0xf9));
+        pal.setColor(QPalette::ToolTipBase, Qt::white);
+        pal.setColor(QPalette::ToolTipText, QColor(0x11, 0x18, 0x27));
+        pal.setColor(QPalette::Text, QColor(0x11, 0x18, 0x27));
+        pal.setColor(QPalette::Button, QColor(0xf1, 0xf5, 0xf9));
+        pal.setColor(QPalette::ButtonText, QColor(0x11, 0x18, 0x27));
+        pal.setColor(QPalette::BrightText, Qt::red);
+        pal.setColor(QPalette::Link, QColor(0x25, 0x63, 0xeb));
+        pal.setColor(QPalette::Highlight, QColor(0x25, 0x63, 0xeb));
+        pal.setColor(QPalette::HighlightedText, Qt::white);
+        pal.setColor(QPalette::PlaceholderText, QColor(0x6b, 0x72, 0x80));
+        pal.setColor(QPalette::Mid, QColor(0xcb, 0xd5, 0xe1));
+    }
+    app->setPalette(pal);
+}
