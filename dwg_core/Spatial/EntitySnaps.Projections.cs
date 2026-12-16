@@ -16,6 +16,9 @@ namespace AiDwgCore.Spatial
             internal readonly SpatialItem Item;
             internal readonly ProjectionKind Kind;
             internal readonly CurveProjection2D.Foot Foot;
+            internal ulong? ViewportHandle => Item.View?.Handle;
+            internal XY? SourcePoint => Item.View != null && Foot.Point.HasValue
+                ? Item.View.PaperToModel.Apply(Foot.Point.Value) : Foot.Point;
 
             internal ProjectionCandidate(SpatialItem item, ProjectionKind kind, CurveProjection2D.Foot foot)
             {

@@ -222,6 +222,57 @@ namespace AiDwgCore.Tests
             }
         }
 
+        internal static void CheckViewport(Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var frozen = new ACadSharp.Tables.Layer("FROZEN_HERE");
+            doc.Layers.Add(frozen);
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(-12, 0, 0), new XYZ(12, 0, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(-12, -2, 0), new XYZ(12, -2, 0)) { Layer = frozen });
+            var vp = new Viewport { Center = new XYZ(10, 20, 0), Width = 10, Height = 6,
+                ViewHeight = 12, TwistAngle = Math.PI / 2 };
+            doc.PaperSpace.Entities.Add(vp);
+            vp.FrozenLayers.Add(frozen);
+            var model = new LayoutSlice { Name = "Model", Block = doc.ModelSpace };
+            var index = SpatialIndexer.BuildIndex(model, true, false, out _, viewport: vp);
+            check(EntitySnaps.Projections(index, new XY(10, 24), .2).Candidates.Count == 0,
+                "Hidden extension beyond viewport edge selected");
+            var edge = EntitySnaps.Projections(index, new XY(10, 24), 1,
+                EntitySnaps.ProjectionKind.Nearest | EntitySnaps.ProjectionKind.Perpendicular);
+            var foot = edge.Candidates.Single();
+            check(foot.Kind == EntitySnaps.ProjectionKind.Nearest && foot.ViewportHandle == vp.Handle &&
+                GeometryMath2D.Distance(foot.Foot.Point.Value, new XY(10, 23)) < 1e-9 &&
+                GeometryMath2D.Distance(foot.SourcePoint.Value, new XY(6, 0)) < 1e-9,
+                "Paper edge or inverse model coordinates incorrect");
+            var normal = EntitySnaps.Projections(index, new XY(11, 19), 1.1, EntitySnaps.ProjectionKind.Perpendicular);
+            check(normal.Candidates.Count == 1 && Math.Abs(normal.Candidates[0].Foot.Distance - 1) < 1e-9 &&
+                GeometryMath2D.Distance(normal.Candidates[0].SourcePoint.Value, new XY(-2, 0)) < 1e-9,
+                "Frozen layer or wrong units in projection");
+            var second = new Viewport { Center = vp.Center, Width = 10, Height = 6, ViewHeight = 12, TwistAngle = vp.TwistAngle };
+            doc.PaperSpace.Entities.Add(second);
+            var other = SpatialIndexer.BuildIndex(model, true, false, out _, viewport: second);
+            var all = EntitySnaps.Projections(other, new XY(11, 19), 1.1, EntitySnaps.ProjectionKind.Perpendicular);
+            check(all.Candidates.Count == 2 && all.Candidates[0].Item.LayerName == frozen.Name &&
+                all.Candidates.All(c => c.ViewportHandle == second.Handle) && second.Handle != vp.Handle,
+                "Per-viewport layer isolation failed");
+            second.Status |= ViewportStatusFlags.PerspectiveMode;
+            bool unsupported = false;
+            try { SpatialIndexer.BuildIndex(model, true, false, out _, viewport: second); }
+            catch (NotSupportedException) { unsupported = true; }
+            check(unsupported, "Perspective viewport silently flattened");
+            bool mismatched = false;
+            try { SpatialIndexer.BuildIndex(new LayoutSlice { Block = new CadDocument().ModelSpace },
+                true, false, out _, viewport: vp); }
+            catch (ArgumentException) { mismatched = true; }
+            check(mismatched, "Viewport from another document accepted");
+            var invalid = new Viewport { Center = vp.Center, Width = 10, Height = 6, ViewHeight = 12 };
+            doc.ModelSpace.Entities.Add(invalid);
+            bool invalidOwner = false;
+            try { SpatialIndexer.BuildIndex(model, true, false, out _, viewport: invalid); }
+            catch (ArgumentException) { invalidOwner = true; }
+            check(invalidOwner, "Model-owned viewport accepted as a sheet viewport");
+        }
+
         internal static void CheckNearestSearch(string root, Action<bool, string> check)
         {
             var doc = new CadDocument();
