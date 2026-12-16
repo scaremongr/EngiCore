@@ -64,6 +64,7 @@
     <Compile Include="Spatial\GeometryMath2D.cs" />
     <Compile Include="Spatial\EntitySnaps.cs" />
     <Compile Include="Spatial\CurveProjection2D.cs" />
+    <Compile Include="Spatial\CurveIntersections2D.cs" />
     <Compile Include="Spatial\RTree2D.cs" />
     <Compile Include="Spatial\SpatialIndexer.cs" />
     <Compile Include="Spatial\TopologyEngine.cs" />
@@ -112,6 +113,7 @@
     <Compile Include="Tests\GeometryEditTests.cs" />
     <Compile Include="Tests\CadSceneTests.cs" />
     <Compile Include="Tests\CurveProjectionTests.cs" />
+    <Compile Include="Tests\CurveIntersectionTests.cs" />
     <Compile Include="Tests\BlockRenderingTests.cs" />
     <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
   </ItemGroup>

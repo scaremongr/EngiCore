@@ -907,7 +907,7 @@ namespace AiDwgCore.Spatial
             return col == 0 ? AttachmentPointType.BottomLeft : (col == 1 ? AttachmentPointType.BottomCenter : AttachmentPointType.BottomRight);
         }
 
-        private static void IncludeArcExtrema(ref Box2D box, Xform2D xf, XY center, double radius,
+        internal static void IncludeArcExtrema(ref Box2D box, Xform2D xf, XY center, double radius,
             double start, double sweep)
         {
             // An affine image has coordinates A cos(t) + B sin(t) + C. Each derivative
