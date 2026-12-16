@@ -50,6 +50,7 @@ HEADERS += \
     $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
     $$PWD/runtime/AiAgentRunner.h \
+    $$PWD/runtime/AiContextBudgetManager.h \
     $$PWD/runtime/AiModelTransport.h \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiToolCatalog.h \
@@ -106,6 +107,7 @@ SOURCES += \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
     $$PWD/runtime/AiAgentRunner.cpp \
+    $$PWD/runtime/AiContextBudgetManager.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \

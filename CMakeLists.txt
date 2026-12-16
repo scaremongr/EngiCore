@@ -82,6 +82,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordTemplateGenerator.h
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/runtime/AiAgentRunner.h
+    src/core/runtime/AiContextBudgetManager.h
     src/core/runtime/AiModelTransport.h
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiToolCatalog.h
@@ -139,6 +140,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordTemplateGenerator.cpp
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/runtime/AiAgentRunner.cpp
+    src/core/runtime/AiContextBudgetManager.cpp
     src/core/runtime/AiModelTransport.cpp
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiToolCatalog.cpp
@@ -349,4 +351,15 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
     add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests)
+
+    add_executable(AiCoreAgentTests
+        tests/tst_AiAgentRuntime.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreAgentTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql)
+    if(MSVC)
+        target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
+    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests)
 endif()
