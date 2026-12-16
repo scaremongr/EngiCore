@@ -32,6 +32,7 @@ HEADERS += \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/AiLlmClient.h \
     $$PWD/documents/AiOoxmlPackage.h \
+    $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -67,6 +68,7 @@ SOURCES += \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/AiLlmClient.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
+    $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \

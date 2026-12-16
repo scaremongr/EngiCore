@@ -2586,7 +2586,6 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
     }
 
     const bool inputTruncated = inputTruncOld || inputTruncNew;
-    const bool incomplete = inputTruncated || incompOld || incompNew;
     QJsonArray unsupportedParts;
     {
         QSet<QString> unsup;
@@ -2595,7 +2594,12 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
         QStringList ul = unsup.values();
         std::sort(ul.begin(), ul.end());
         unsupportedParts = QJsonArray::fromStringList(ul);
+        if (!ul.isEmpty()) {
+            reasons.append(QStringLiteral("Документ содержит неподдерживаемые для полного сравнения части: %1.")
+                               .arg(ul.join(QStringLiteral(", "))));
+        }
     }
+    const bool incomplete = inputTruncated || incompOld || incompNew || !unsupportedParts.isEmpty();
 
     QJsonObject outObj{
         {"comparison_type", extOld == extNew ? extOld : QStringLiteral("text")},

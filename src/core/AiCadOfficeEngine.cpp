@@ -8,6 +8,7 @@
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
+#include "documents/AiWordDocumentModel.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -1457,34 +1458,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 
     // 1. Word (.docx / converted .doc)
     if (effectiveExt == "docx") {
-        AiOoxmlArchive archive;
+        AiWordDocumentModel docModel;
         QString err;
-        if (!archive.open(activePath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
+        if (!AiWordDocumentModel::loadFromFile(activePath, docModel, &err, AiOoxmlArchive::effectiveDefaultLimits())) {
             cleanup();
             return makeError(err);
-        }
-
-        auto extractParagraphText = [](const QDomElement &pElem) -> QString {
-            QString out;
-            const QDomNodeList tNodes = pElem.elementsByTagName("w:t");
-            for (int i = 0; i < tNodes.count(); ++i) {
-                out += tNodes.at(i).toElement().text();
-            }
-            return out;
-        };
-
-        QByteArray docBytes;
-        if (!archive.readPart(QStringLiteral("word/document.xml"), docBytes, &err)) {
-            cleanup();
-            if (err.contains(QStringLiteral("отсутствует в OOXML-архиве"))) {
-                return makeError("Некорректный .docx: отсутствует word/document.xml.");
-            }
-            return makeError(err);
-        }
-        QDomDocument dom;
-        if (!dom.setContent(docBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-            cleanup();
-            return makeError("Не удалось разобрать XML-структуру .docx.");
         }
 
         QJsonArray paragraphs;
@@ -1495,107 +1473,142 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         int nextOffsetChars = offsetChars;
         bool truncated = false;
 
-        const QDomElement body = dom.documentElement().firstChildElement("w:body");
-        for (QDomElement child = body.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
-            if (AiToolCancellation::isCancelled()) {
-                cleanup();
-                return makeError(QStringLiteral("Чтение документа остановлено пользователем."));
-            }
-            if (child.tagName() == "w:p") {
-                const QString txt = extractParagraphText(child).trimmed();
-                if (txt.isEmpty()) continue;
-                const int itemLen = txt.size();
-                if (seenChars + itemLen > offsetChars) {
-                    if (returnedChars < maxChars) {
-                        const int skip = qMax(0, offsetChars - seenChars);
-                        const QString part = txt.mid(skip, maxChars - returnedChars);
-                        paragraphs.append(part);
-                        orderedBlocks.append(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", part}});
-                        returnedChars += part.size();
-                        nextOffsetChars = seenChars + skip + part.size();
-                        if (skip + part.size() < itemLen) truncated = true;
-                    } else {
-                        truncated = true;
-                    }
+        std::function<void(const QList<AiWordBlock> &)> appendBlocks = [&](const QList<AiWordBlock> &blocks) {
+            for (const AiWordBlock &blk : blocks) {
+                if (AiToolCancellation::isCancelled()) {
+                    return;
                 }
-                seenChars += itemLen;
-            } else if (child.tagName() == "w:tbl") {
-                QJsonArray tblRows;
-                for (QDomElement tr = child.firstChildElement("w:tr"); !tr.isNull(); tr = tr.nextSiblingElement("w:tr")) {
-                    QJsonArray rowCells;
-                    int rowLen = 0;
-                    for (QDomElement tc = tr.firstChildElement("w:tc"); !tc.isNull(); tc = tc.nextSiblingElement("w:tc")) {
-                        QStringList cellLines;
-                        for (QDomElement p = tc.firstChildElement("w:p"); !p.isNull(); p = p.nextSiblingElement("w:p")) {
-                            const QString pt = extractParagraphText(p).trimmed();
-                            if (!pt.isEmpty()) cellLines.append(pt);
-                        }
-                        const QString joined = cellLines.join("\n");
-                        rowCells.append(joined);
-                        rowLen += joined.size();
-                    }
-                    const int effRowLen = qMax(1, rowLen);
-                    if (seenChars + effRowLen > offsetChars) {
+                if (blk.kind == AiWordBlock::Kind::Paragraph) {
+                    const QString txt = blk.paragraph.text.trimmed();
+                    if (txt.isEmpty()) continue;
+                    const int itemLen = txt.size();
+                    if (seenChars + itemLen > offsetChars) {
                         if (returnedChars < maxChars) {
-                            tblRows.append(rowCells);
-                            returnedChars += effRowLen;
-                            nextOffsetChars = seenChars + effRowLen;
+                            const int skip = qMax(0, offsetChars - seenChars);
+                            const QString part = txt.mid(skip, maxChars - returnedChars);
+                            paragraphs.append(part);
+                            orderedBlocks.append(QJsonObject{
+                                {"type", QStringLiteral("paragraph")},
+                                {"text", part},
+                                {"section_index", blk.sectionIndex},
+                                {"parent_heading", blk.parentHeadingText},
+                                {"block_path", blk.paragraph.locator.blockPath}
+                            });
+                            returnedChars += part.size();
+                            nextOffsetChars = seenChars + skip + part.size();
+                            if (skip + part.size() < itemLen) truncated = true;
                         } else {
                             truncated = true;
                         }
                     }
-                    seenChars += effRowLen;
-                }
-                if (!tblRows.isEmpty()) {
-                    tables.append(tblRows);
-                    orderedBlocks.append(QJsonObject{{"type", QStringLiteral("table")}, {"rows", tblRows}});
+                    seenChars += itemLen;
+                } else if (blk.kind == AiWordBlock::Kind::Table) {
+                    QJsonArray tblRows;
+                    for (const AiWordTableRow &row : blk.table.rows) {
+                        QJsonArray rowCells;
+                        int rowLen = 0;
+                        for (const AiWordTableCell &cell : row.cells) {
+                            const QString joined = cell.plainText().trimmed();
+                            rowCells.append(joined);
+                            rowLen += joined.size();
+                        }
+                        const int effRowLen = qMax(1, rowLen);
+                        if (seenChars + effRowLen > offsetChars) {
+                            if (returnedChars < maxChars) {
+                                tblRows.append(rowCells);
+                                returnedChars += effRowLen;
+                                nextOffsetChars = seenChars + effRowLen;
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        seenChars += effRowLen;
+                    }
+                    if (!tblRows.isEmpty()) {
+                        tables.append(tblRows);
+                        orderedBlocks.append(QJsonObject{
+                            {"type", QStringLiteral("table")},
+                            {"rows", tblRows},
+                            {"table_index", blk.table.tableIndex},
+                            {"section_index", blk.table.sectionIndex},
+                            {"parent_heading", blk.table.parentHeadingText},
+                            {"block_path", blk.table.locator.blockPath}
+                        });
+                    }
+                } else if (blk.kind == AiWordBlock::Kind::ContentControl) {
+                    appendBlocks(blk.sdtBlocks);
                 }
             }
+        };
+
+        appendBlocks(docModel.mainBody.blocks);
+        if (AiToolCancellation::isCancelled()) {
+            cleanup();
+            return makeError(QStringLiteral("Чтение документа остановлено пользователем."));
         }
 
-        // Headers / footers (included on first chunk) and unsupported parts detection
+        // Headers / footers / notes (included on first chunk) and unsupported parts detection
         QJsonArray headersFooters;
+        QJsonArray footnotesJson;
+        QJsonArray endnotesJson;
         QJsonArray unsupportedParts;
         {
-            const QStringList allParts = archive.partNames();
             if (offsetChars == 0) {
-                QStringList hfParts = archive.matchingParts(QStringLiteral("word/header"), QStringLiteral(".xml"))
-                                    + archive.matchingParts(QStringLiteral("word/footer"), QStringLiteral(".xml"));
-                std::sort(hfParts.begin(), hfParts.end());
-                for (const QString &hfPart : hfParts) {
-                    QByteArray hfBytes;
-                    QString hfErr;
-                    if (!archive.readPart(hfPart, hfBytes, &hfErr)) {
-                        cleanup();
-                        return makeError(hfErr);
-                    }
-                    QDomDocument hdom;
-                    if (hdom.setContent(hfBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                auto appendHfList = [&](const QList<AiWordPartModel> &list) {
+                    for (const AiWordPartModel &pm : list) {
                         QStringList lines;
-                        const QDomNodeList pList = hdom.elementsByTagName("w:p");
-                        for (int i = 0; i < pList.count(); ++i) {
-                            const QString t = extractParagraphText(pList.at(i).toElement()).trimmed();
+                        for (const AiWordBlock &b : pm.blocks) {
+                            const QString t = b.plainText().trimmed();
                             if (!t.isEmpty()) lines.append(t);
                         }
                         if (!lines.isEmpty()) {
-                            const QString shortName = hfPart.mid(QStringLiteral("word/").size());
-                            headersFooters.append(QJsonObject{{"part", shortName}, {"text", lines.join(" | ")}});
+                            const QString shortName = pm.partPath.startsWith(QStringLiteral("word/"), Qt::CaseInsensitive)
+                                                          ? pm.partPath.mid(5)
+                                                          : pm.partPath;
+                            headersFooters.append(QJsonObject{
+                                {"part", shortName},
+                                {"role", pm.partRole},
+                                {"text", lines.join(QStringLiteral(" | "))}
+                            });
                         }
                     }
+                };
+                appendHfList(docModel.headers);
+                appendHfList(docModel.footers);
+
+                for (const AiWordNote &fn : docModel.footnotes) {
+                    footnotesJson.append(fn.toJson());
+                }
+                for (const AiWordNote &en : docModel.endnotes) {
+                    endnotesJson.append(en.toJson());
                 }
             }
-            for (const QString &partName : {QStringLiteral("word/footnotes.xml"), QStringLiteral("word/endnotes.xml"), QStringLiteral("word/comments.xml")}) {
-                if (archive.hasPart(partName)) unsupportedParts.append(partName);
+
+            if (!docModel.comments.isEmpty() ||
+                std::any_of(docModel.packageAudit.parts.constBegin(), docModel.packageAudit.parts.constEnd(),
+                            [](const AiOoxmlPartInfo &p) {
+                                return p.partPath.compare(QStringLiteral("word/comments.xml"), Qt::CaseInsensitive) == 0;
+                            })) {
+                unsupportedParts.append(QStringLiteral("word/comments.xml"));
             }
-            for (const QString &p : allParts) {
-                if (p.startsWith(QStringLiteral("word/charts/"), Qt::CaseInsensitive) &&
+            for (const AiOoxmlPartInfo &p : docModel.packageAudit.parts) {
+                if (p.partPath.startsWith(QStringLiteral("word/charts/"), Qt::CaseInsensitive) &&
                     !unsupportedParts.contains(QStringLiteral("word/charts"))) {
                     unsupportedParts.append(QStringLiteral("word/charts"));
                 }
-                if (p.startsWith(QStringLiteral("word/diagrams/"), Qt::CaseInsensitive) &&
+                if (p.partPath.startsWith(QStringLiteral("word/diagrams/"), Qt::CaseInsensitive) &&
                     !unsupportedParts.contains(QStringLiteral("word/diagrams"))) {
                     unsupportedParts.append(QStringLiteral("word/diagrams"));
                 }
+                if ((p.partPath.startsWith(QStringLiteral("word/embeddings/"), Qt::CaseInsensitive) ||
+                     p.partPath.startsWith(QStringLiteral("word/activeX/"), Qt::CaseInsensitive)) &&
+                    !unsupportedParts.contains(QStringLiteral("word/embeddings"))) {
+                    unsupportedParts.append(QStringLiteral("word/embeddings"));
+                }
+            }
+            if (docModel.unsupportedFeatures.contains(QStringLiteral("omml_math")) &&
+                !unsupportedParts.contains(QStringLiteral("omml_math"))) {
+                unsupportedParts.append(QStringLiteral("omml_math"));
             }
         }
 
@@ -1617,12 +1630,20 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"total_chars", seenChars},
             {"paragraph_count", paragraphs.size()},
             {"table_count", tables.size()},
+            {"sections_count", docModel.sectionsCount},
             {"truncated", truncated},
             {"paragraphs", paragraphs},
             {"tables", tables},
             {"ordered_blocks", orderedBlocks},
             {"headers_footers", headersFooters}
         };
+        if (!footnotesJson.isEmpty()) out.insert("footnotes", footnotesJson);
+        if (!endnotesJson.isEmpty()) out.insert("endnotes", endnotesJson);
+        if (!docModel.trackedChanges.isEmpty()) out.insert("tracked_changes_count", docModel.trackedChanges.size());
+        if (!docModel.limitations.isEmpty()) out.insert("limitations", QJsonArray::fromStringList(docModel.limitations));
+        if (!docModel.unsupportedFeatures.isEmpty()) {
+            out.insert("unsupported_features", QJsonArray::fromStringList(docModel.unsupportedFeatures));
+        }
         if (!unsupportedParts.isEmpty()) out.insert("unsupported_parts", unsupportedParts);
         if (truncated) out.insert("next_offset", nextOffsetChars);
         return makeOk(out);

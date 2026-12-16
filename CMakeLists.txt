@@ -64,6 +64,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiFileBoundaryPolicy.h
     src/core/AiLlmClient.h
     src/core/documents/AiOoxmlPackage.h
+    src/core/documents/AiWordDocumentModel.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -100,6 +101,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiFileBoundaryPolicy.cpp
     src/core/AiLlmClient.cpp
     src/core/documents/AiOoxmlPackage.cpp
+    src/core/documents/AiWordDocumentModel.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp
