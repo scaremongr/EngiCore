@@ -32,6 +32,7 @@ HEADERS += \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/AiLlmClient.h \
     $$PWD/documents/AiOoxmlPackage.h \
+    $$PWD/documents/AiOfficeConversionAdapter.h \
     $$PWD/documents/AiExcelFormulaEvaluator.h \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
@@ -76,6 +77,7 @@ SOURCES += \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/AiLlmClient.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
+    $$PWD/documents/AiOfficeConversionAdapter.cpp \
     $$PWD/documents/AiExcelFormulaEvaluator.cpp \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
