@@ -28,44 +28,72 @@ namespace AiDwgCore.Builder
             FixXrefPaths, RunScript
         }
 
+        // F05 capabilities and CAD01 preflight must accept exactly the same vocabulary.
+        private static readonly Dictionary<string, GeometryAction> Actions =
+            new Dictionary<string, GeometryAction>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "add", GeometryAction.Add },
+                { "delete", GeometryAction.Delete },
+                { "erase", GeometryAction.Delete },
+                { "remove", GeometryAction.Delete },
+                { "move", GeometryAction.Move },
+                { "translate", GeometryAction.Move },
+                { "rotate", GeometryAction.Rotate },
+                { "scale", GeometryAction.Scale },
+                { "mirror", GeometryAction.Mirror },
+                { "copy", GeometryAction.Copy },
+                { "array", GeometryAction.Copy },
+                { "set_properties", GeometryAction.SetProperties },
+                { "change_properties", GeometryAction.SetProperties },
+                { "stretch", GeometryAction.Stretch },
+                { "offset", GeometryAction.Offset },
+                { "clip_to_polygon", GeometryAction.ClipToPolygon },
+                { "trim_to_polygon", GeometryAction.ClipToPolygon },
+                { "clip", GeometryAction.ClipToPolygon },
+                { "match_properties", GeometryAction.MatchProperties },
+                { "clone_style", GeometryAction.MatchProperties },
+                { "resolve_overlaps", GeometryAction.ResolveOverlaps },
+                { "attach_xref", GeometryAction.AttachXref },
+                { "bind_xref", GeometryAction.BindXref },
+                { "detach_xref", GeometryAction.DetachXref },
+                { "fix_xref_paths", GeometryAction.FixXrefPaths },
+                { "run_script", GeometryAction.RunScript },
+                { "cad_script", GeometryAction.RunScript },
+                { "script", GeometryAction.RunScript },
+            };
+
+        internal static string[] ActionNames() => Actions.Keys.ToArray();
+
+        private static (GeometryAction action, JObject spec, string value) ReadAction(JToken item, int index)
+        {
+            if (!(item is JObject raw))
+                throw new ArgumentException($"operations[{index}]: ожидается объект с полем action.");
+
+            var spec = NormalizeOperationKeys(raw, index);
+            var token = spec["action"];
+            if (token == null || token.Type == JTokenType.Null) token = spec["op"];
+            if (token?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)token))
+                throw new ArgumentException($"operations[{index}]: требуется непустая строка action (или op).");
+
+            string value = ((string)token).Trim();
+            if (!Actions.TryGetValue(value, out var action))
+                throw new ArgumentException($"operations[{index}]: Несовместимое действие записи modify_geometry: '{value}'.");
+            return (action, spec, value);
+        }
+
+        internal static void ValidateActionNames(JArray ops)
+        {
+            for (int i = 0; i < ops.Count; i++)
+                ReadAction(ops[i], i);
+        }
+
         // Resolve the entire batch before loading a mutable drawing, importing libraries or running scripts.
         private static List<(GeometryAction action, JObject spec, HashSet<ulong> handles)> ValidateOperations(JArray ops)
         {
             var result = new List<(GeometryAction, JObject, HashSet<ulong>)>(ops.Count);
             for (int i = 0; i < ops.Count; i++)
             {
-                if (!(ops[i] is JObject raw))
-                    throw new ArgumentException($"operations[{i}]: ожидается объект с полем action.");
-
-                var spec = NormalizeOperationKeys(raw);
-                var token = spec["action"];
-                if (token == null || token.Type == JTokenType.Null) token = spec["op"];
-                if (token?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)token))
-                    throw new ArgumentException($"operations[{i}]: требуется непустая строка action (или op).");
-
-                string value = ((string)token).Trim();
-                GeometryAction action = value.ToLowerInvariant() switch
-                {
-                    "add" => GeometryAction.Add,
-                    "delete" or "erase" or "remove" => GeometryAction.Delete,
-                    "move" or "translate" => GeometryAction.Move,
-                    "rotate" => GeometryAction.Rotate,
-                    "scale" => GeometryAction.Scale,
-                    "mirror" => GeometryAction.Mirror,
-                    "copy" or "array" => GeometryAction.Copy,
-                    "set_properties" or "change_properties" => GeometryAction.SetProperties,
-                    "stretch" => GeometryAction.Stretch,
-                    "offset" => GeometryAction.Offset,
-                    "clip_to_polygon" or "trim_to_polygon" or "clip" => GeometryAction.ClipToPolygon,
-                    "match_properties" or "clone_style" => GeometryAction.MatchProperties,
-                    "resolve_overlaps" => GeometryAction.ResolveOverlaps,
-                    "attach_xref" => GeometryAction.AttachXref,
-                    "bind_xref" => GeometryAction.BindXref,
-                    "detach_xref" => GeometryAction.DetachXref,
-                    "fix_xref_paths" => GeometryAction.FixXrefPaths,
-                    "run_script" or "cad_script" or "script" => GeometryAction.RunScript,
-                    _ => throw new ArgumentException($"operations[{i}]: неизвестное действие action '{value}'.")
-                };
+                var (action, spec, value) = ReadAction(ops[i], i);
                 HashSet<ulong> handles = null;
                 string context = $"operations[{i}] {value}";
                 ValidateGeometryArguments(action, spec, context);
@@ -1247,7 +1275,7 @@ namespace AiDwgCore.Builder
             return resObj;
         }
 
-        private static JObject NormalizeOperationKeys(JObject raw)
+        private static JObject NormalizeOperationKeys(JObject raw, int index)
         {
             if (raw == null) return new JObject();
             bool needsClean = false;
@@ -1267,8 +1295,9 @@ namespace AiDwgCore.Builder
             {
                 string key = CleanKeyName(prop.Name);
                 if (string.IsNullOrEmpty(key)) continue;
-                if (normalized[key] == null)
-                    normalized[key] = prop.Value.DeepClone();
+                if (normalized[key] != null && !JToken.DeepEquals(normalized[key], prop.Value))
+                    throw new ArgumentException($"operations[{index}]: неоднозначное поле {key} после нормализации.");
+                if (normalized[key] == null) normalized[key] = prop.Value.DeepClone();
             }
             return normalized;
         }
