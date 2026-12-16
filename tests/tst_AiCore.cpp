@@ -250,6 +250,7 @@ private slots:
     void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
     void testC01HostBoundaryVersionConflictAndR18();
     void testC02EvalBenchmarkReproducibilityAndHoldoutSplit();
+    void testC03PilotGateScoringAndStopCriteria();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -4555,6 +4556,95 @@ void tst_AiCore::testC02EvalBenchmarkReproducibilityAndHoldoutSplit()
         QCOMPARE(it.value().fp, 0);
         QCOMPARE(it.value().tp, it.value().totalCases);
     }
+}
+
+void tst_AiCore::testC03PilotGateScoringAndStopCriteria()
+{
+#ifdef Q_OS_WIN
+    QString scorerScript;
+    QDir d(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 6; ++i) {
+        const QString cand = d.filePath(QStringLiteral("tools/score_pilot_log.ps1"));
+        if (QFileInfo::exists(cand)) {
+            scorerScript = cand;
+            break;
+        }
+        if (!d.cdUp()) break;
+    }
+    QVERIFY2(!scorerScript.isEmpty(), "Missing tools/score_pilot_log.ps1");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto runScorer = [&](const QString &name, const QJsonObject &telemetry, int expectedExit, const QString &expectedDecision) {
+        const QString inPath = tmp.filePath(name + QStringLiteral("_in.json"));
+        const QString outPath = tmp.filePath(name + QStringLiteral("_out.json"));
+        {
+            QFile f(inPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QJsonDocument(telemetry).toJson(QJsonDocument::Indented));
+        }
+        QProcess proc;
+        proc.start(QStringLiteral("powershell.exe"), {
+            QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+            QStringLiteral("-File"), QDir::toNativeSeparators(scorerScript),
+            QStringLiteral("-InputPath"), QDir::toNativeSeparators(inPath),
+            QStringLiteral("-OutPath"), QDir::toNativeSeparators(outPath)
+        });
+        QVERIFY(proc.waitForFinished(30000));
+        QCOMPARE(proc.exitCode(), expectedExit);
+        QString err;
+        QJsonObject outObj;
+        QVERIFY2(AiTestFixtures::readJsonObjectFile(outPath, outObj, &err), qPrintable(err));
+        QCOMPARE(outObj.value(QStringLiteral("decision")).toString(), expectedDecision);
+    };
+
+    // 1. Complete passing human crossover pilot => go (0)
+    runScorer(QStringLiteral("go_pilot"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 0},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 0},
+        {QStringLiteral("engineers_count"), 2},
+        {QStringLiteral("human_trials_completed"), 6},
+        {QStringLiteral("independent_return_runs"), 2},
+        {QStringLiteral("substantive_tp"), 19},
+        {QStringLiteral("substantive_fp"), 1},
+        {QStringLiteral("substantive_fn"), 1},
+        {QStringLiteral("manual_times_min"), QJsonArray{60, 50, 70}},
+        {QStringLiteral("aicore_times_min"), QJsonArray{30, 28, 35}}
+    }, 0, QStringLiteral("go"));
+
+    // 2. Modified source / unauthorized outbound incident => stop_incident (20)
+    runScorer(QStringLiteral("stop_src"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 1},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 0},
+        {QStringLiteral("engineers_count"), 2},
+        {QStringLiteral("human_trials_completed"), 4},
+        {QStringLiteral("substantive_tp"), 10}, {QStringLiteral("substantive_fp"), 0}, {QStringLiteral("substantive_fn"), 0},
+        {QStringLiteral("median_time_saving_pct"), 45.0}, {QStringLiteral("independent_return_runs"), 2}
+    }, 20, QStringLiteral("stop_incident"));
+
+    // 3. False complete on incomplete => stop_incident (20)
+    runScorer(QStringLiteral("stop_false_ok"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 0},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 1},
+        {QStringLiteral("engineers_count"), 2},
+        {QStringLiteral("human_trials_completed"), 4},
+        {QStringLiteral("substantive_tp"), 10}, {QStringLiteral("substantive_fp"), 0}, {QStringLiteral("substantive_fn"), 0},
+        {QStringLiteral("median_time_saving_pct"), 45.0}, {QStringLiteral("independent_return_runs"), 2}
+    }, 20, QStringLiteral("stop_incident"));
+
+    // 4. Zero human trials completed => pending_human_trials (10), never fakes "go"
+    runScorer(QStringLiteral("pending"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 0},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 0},
+        {QStringLiteral("engineers_count"), 0},
+        {QStringLiteral("human_trials_completed"), 0}
+    }, 10, QStringLiteral("pending_human_trials"));
+#endif
 }
 
 #ifdef AICORE_HAS_UI
