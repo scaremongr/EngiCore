@@ -62,6 +62,7 @@ HEADERS += \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
     $$PWD/runtime/AiToolCatalog.h \
+    $$PWD/security/AiChannelAuthzGuard.h \
     $$PWD/security/AiClassifiedStorageManager.h \
     $$PWD/security/AiOutboundEgressGate.h \
     $$PWD/security/AiScopedDlpReleaseVault.h \
@@ -131,6 +132,7 @@ SOURCES += \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
+    $$PWD/security/AiChannelAuthzGuard.cpp \
     $$PWD/security/AiClassifiedStorageManager.cpp \
     $$PWD/security/AiOutboundEgressGate.cpp \
     $$PWD/security/AiScopedDlpReleaseVault.cpp \

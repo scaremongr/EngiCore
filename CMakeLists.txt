@@ -94,6 +94,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiSpecialistDelegator.h
     src/core/runtime/AiToolCatalog.h
+    src/core/security/AiChannelAuthzGuard.h
     src/core/security/AiClassifiedStorageManager.h
     src/core/security/AiOutboundEgressGate.h
     src/core/security/AiScopedDlpReleaseVault.h
@@ -164,6 +165,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
     src/core/runtime/AiToolCatalog.cpp
+    src/core/security/AiChannelAuthzGuard.cpp
     src/core/security/AiClassifiedStorageManager.cpp
     src/core/security/AiOutboundEgressGate.cpp
     src/core/security/AiScopedDlpReleaseVault.cpp
