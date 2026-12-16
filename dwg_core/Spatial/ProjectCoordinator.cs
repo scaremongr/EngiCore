@@ -140,7 +140,7 @@ namespace AiDwgCore.Spatial
                 List<SpatialItem> rawItems;
                 using (XrefResolver.BeginScope(fPath, req, resolveOverride: false))
                 {
-                    SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out rawItems, expandXrefs: false);
+                    SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out rawItems, expandXrefs: false, warnings: warnings);
                 }
 
                 // Apply discipline transform & filter clashable geometry
@@ -195,6 +195,11 @@ namespace AiDwgCore.Spatial
                         TextValue = it.TextValue,
                         WorldBounds = tb,
                         WorldTransform = Xform2D.Multiply(xf, it.WorldTransform),
+                        VisiblePieces = it.VisiblePieces?.Select(p => p.IsArc
+                            ? new CurvePiece2D(xf.Apply(p.Center), p.Radius * scale, xf.ApplyAngle(p.Start), p.Sweep)
+                            : new CurvePiece2D(xf.Apply(p.A), xf.Apply(p.B))).ToArray(),
+                        SourceSegments = it.SourceSegments,
+                        SampledClip = it.SampledClip,
                         Entity = it.Entity,
                         Segments = tSegs
                     };

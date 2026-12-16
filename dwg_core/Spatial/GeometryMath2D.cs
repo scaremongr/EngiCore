@@ -1180,12 +1180,13 @@ namespace AiDwgCore.Spatial
             }
             else if (ent is Insert ins)
             {
+                var grid = new InsertGrid(ins);
                 if (XrefResolver.IsXrefBlock(ins.Block))
                 {
-                    // If XCLIP (SpatialFilter) is present, the clipped boundary defines the exact visible bounds!
+                    // A filter bounds the first occurrence. Translate its extent to the grid corners.
                     if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
                     {
-                        box.Include(clipBox);
+                        box.Include(grid.Bounds(xf, clipBox));
                     }
                     else
                     {
@@ -1197,13 +1198,15 @@ namespace AiDwgCore.Spatial
                         {
                             try
                             {
-                                var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(ins));
+                                var childXf = Xform2D.Multiply(xf, grid.First);
+                                var firstCell = Box2D.Empty;
                                 foreach (var sub in rec.Document.ModelSpace.Entities)
                                 {
                                     if (sub == null || sub.IsInvisible) continue;
                                     if (sub.Layer != null && (!sub.Layer.IsOn || sub.Layer.Flags.HasFlag(LayerFlags.Frozen))) continue;
-                                    box.Include(ComputeEntityBounds(sub, childXf, depth + 1));
+                                    firstCell.Include(ComputeEntityBounds(sub, childXf, depth + 1));
                                 }
+                                box.Include(grid.Bounds(xf, firstCell));
                             }
                             finally
                             {
@@ -1216,7 +1219,6 @@ namespace AiDwgCore.Spatial
                 }
                 else if (ins.Block?.Entities != null && ins.Block.Entities.Count > 0)
                 {
-                    var grid = new InsertGrid(ins);
                     if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
                     {
                         box.Include(grid.Bounds(xf, clipBox));
