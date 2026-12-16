@@ -21,6 +21,56 @@ namespace AiDwgCore.Builder
     /// </summary>
     internal static class DwgGeometryModifier
     {
+        private enum GeometryAction
+        {
+            Add, Delete, Move, Rotate, Scale, Mirror, Copy, SetProperties, Stretch, Offset,
+            ClipToPolygon, MatchProperties, ResolveOverlaps, AttachXref, BindXref, DetachXref,
+            FixXrefPaths, RunScript
+        }
+
+        // Resolve the entire batch before loading a mutable drawing, importing libraries or running scripts.
+        private static List<(GeometryAction action, JObject spec)> ValidateOperations(JArray ops)
+        {
+            var result = new List<(GeometryAction, JObject)>(ops.Count);
+            for (int i = 0; i < ops.Count; i++)
+            {
+                if (!(ops[i] is JObject raw))
+                    throw new ArgumentException($"operations[{i}]: ожидается объект с полем action.");
+
+                var spec = NormalizeOperationKeys(raw);
+                var token = spec["action"];
+                if (token == null || token.Type == JTokenType.Null) token = spec["op"];
+                if (token?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)token))
+                    throw new ArgumentException($"operations[{i}]: требуется непустая строка action (или op).");
+
+                string value = ((string)token).Trim();
+                GeometryAction action = value.ToLowerInvariant() switch
+                {
+                    "add" => GeometryAction.Add,
+                    "delete" or "erase" or "remove" => GeometryAction.Delete,
+                    "move" or "translate" => GeometryAction.Move,
+                    "rotate" => GeometryAction.Rotate,
+                    "scale" => GeometryAction.Scale,
+                    "mirror" => GeometryAction.Mirror,
+                    "copy" or "array" => GeometryAction.Copy,
+                    "set_properties" or "change_properties" => GeometryAction.SetProperties,
+                    "stretch" => GeometryAction.Stretch,
+                    "offset" => GeometryAction.Offset,
+                    "clip_to_polygon" or "trim_to_polygon" or "clip" => GeometryAction.ClipToPolygon,
+                    "match_properties" or "clone_style" => GeometryAction.MatchProperties,
+                    "resolve_overlaps" => GeometryAction.ResolveOverlaps,
+                    "attach_xref" => GeometryAction.AttachXref,
+                    "bind_xref" => GeometryAction.BindXref,
+                    "detach_xref" => GeometryAction.DetachXref,
+                    "fix_xref_paths" => GeometryAction.FixXrefPaths,
+                    "run_script" or "cad_script" or "script" => GeometryAction.RunScript,
+                    _ => throw new ArgumentException($"operations[{i}]: неизвестное действие action '{value}'.")
+                };
+                result.Add((action, spec));
+            }
+            return result;
+        }
+
         public static JObject ModifyGeometry(JObject req)
         {
             string path = (req.Value<string>("file_path") ?? "").Trim();
@@ -34,6 +84,7 @@ namespace AiDwgCore.Builder
             var ops = req["operations"] as JArray;
             if (ops == null || ops.Count == 0)
                 throw new ArgumentException("Укажите непустой массив operations для modify_geometry.");
+            var operations = ValidateOperations(ops);
 
             var warnings = new List<string>();
             var builderWarnings = new List<string>();
@@ -125,16 +176,13 @@ namespace AiDwgCore.Builder
                 if (ce != null && ce.Handle != 0) changedHandleSet.Add(ce.Handle);
             }
 
-            foreach (var rawOpObj in ops.OfType<JObject>())
+            foreach (var (action, opObj) in operations)
             {
-                // Sanitize common LLM tokenization glitches in JSON key names (e.g. "handles [" -> "handles")
-                var opObj = NormalizeOperationKeys(rawOpObj);
-                string action = (opObj.Value<string>("action") ?? opObj.Value<string>("op") ?? "").Trim().ToLowerInvariant();
                 var targetBlk = DwgBuilder.ResolveTargetBlock(doc, opObj.Value<string>("layout"));
 
                 switch (action)
                 {
-                    case "add":
+                    case GeometryAction.Add:
                     {
                         if (opObj["entities"] is JArray addEnts)
                         {
@@ -192,9 +240,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "delete":
-                    case "erase":
-                    case "remove":
+                    case GeometryAction.Delete:
                     {
                         var matched = SelectTargetEntities(doc, opObj);
                         if (matched.Count == 0)
@@ -207,8 +253,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "move":
-                    case "translate":
+                    case GeometryAction.Move:
                     {
                         XYZ delta = (opObj["delta"] != null || opObj["offset"] != null)
                             ? PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"])
@@ -269,7 +314,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "rotate":
+                    case GeometryAction.Rotate:
                     {
                         bool hasExplicitBase = opObj["base_point"] != null || opObj["center"] != null;
                         bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
@@ -294,7 +339,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "scale":
+                    case GeometryAction.Scale:
                     {
                         bool hasExplicitBase = opObj["base_point"] != null || opObj["center"] != null;
                         bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
@@ -319,7 +364,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "mirror":
+                    case GeometryAction.Mirror:
                     {
                         var p1 = PrimitiveBuilder.ParseXY(opObj["p1"] ?? opObj["axis_start"]);
                         var p2 = PrimitiveBuilder.ParseXY(opObj["p2"] ?? opObj["axis_end"], new XY(p1.X, p1.Y + 100.0));
@@ -348,8 +393,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "copy":
-                    case "array":
+                    case GeometryAction.Copy:
                     {
                         var deltas = new List<XYZ>();
                         if (opObj["deltas"] is JArray dArr)
@@ -394,8 +438,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "set_properties":
-                    case "change_properties":
+                    case GeometryAction.SetProperties:
                     {
                         foreach (var (_, ent) in SelectTargetEntities(doc, opObj))
                         {
@@ -424,7 +467,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "stretch":
+                    case GeometryAction.Stretch:
                     {
                         XYZ delta = (opObj["delta"] != null || opObj["offset"] != null)
                             ? PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"])
@@ -556,7 +599,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "offset":
+                    case GeometryAction.Offset:
                     {
                         double dist = PrimitiveBuilder.ToDouble(opObj["distance"] ?? opObj["dist"] ?? opObj["offset"]);
                         if (Math.Abs(dist) < 1e-6)
@@ -652,9 +695,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "clip_to_polygon":
-                    case "trim_to_polygon":
-                    case "clip":
+                    case GeometryAction.ClipToPolygon:
                     {
                         var clipPoly = ParsePolygonXY(opObj["polygon"] ?? opObj["vertices"] ?? opObj["boundary"]);
                         if (clipPoly == null || clipPoly.Count < 3)
@@ -791,8 +832,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "match_properties":
-                    case "clone_style":
+                    case GeometryAction.MatchProperties:
                     {
                         string srcHandleStr = (opObj.Value<string>("source_handle") ?? opObj.Value<string>("from_handle") ?? "").Trim();
                         if (!DwgHelpers.TryParseHandle(srcHandleStr, out ulong srcH))
@@ -831,13 +871,13 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "resolve_overlaps":
+                    case GeometryAction.ResolveOverlaps:
                     {
                         overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(targetBlk);
                         break;
                     }
 
-                    case "attach_xref":
+                    case GeometryAction.AttachXref:
                     {
                         var xrIns = XrefManager.AttachXref(doc, targetBlk, opObj, string.IsNullOrEmpty(outPath) ? path : outPath, null, boundaryGuard);
                         if (xrIns != null)
@@ -848,7 +888,7 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "bind_xref":
+                    case GeometryAction.BindXref:
                     {
                         string xName = (opObj.Value<string>("name") ?? opObj.Value<string>("xref_name") ?? "").Trim();
                         bool insMode = opObj.Value<bool?>("insert_mode") ?? false;
@@ -857,22 +897,20 @@ namespace AiDwgCore.Builder
                         break;
                     }
 
-                    case "detach_xref":
+                    case GeometryAction.DetachXref:
                     {
                         string xName = (opObj.Value<string>("name") ?? opObj.Value<string>("xref_name") ?? "").Trim();
                         deletedCount += XrefManager.DetachXref(doc, xName);
                         break;
                     }
 
-                    case "fix_xref_paths":
+                    case GeometryAction.FixXrefPaths:
                     {
                         propsChangedCount += XrefManager.FixXrefPaths(doc, string.IsNullOrEmpty(outPath) ? path : outPath, opObj);
                         break;
                     }
 
-                    case "run_script":
-                    case "cad_script":
-                    case "script":
+                    case GeometryAction.RunScript:
                     {
                         string scCode = opObj.Value<string>("code") ?? opObj.Value<string>("cad_script") ?? opObj.Value<string>("script") ?? "";
                         var sr = CadScriptEngine.Execute(doc, targetBlk, scCode, defaultScale, opObj["params"] as JObject, null, null, builderWarnings);
@@ -903,6 +941,8 @@ namespace AiDwgCore.Builder
                         }
                         break;
                     }
+                    default:
+                        throw new InvalidOperationException($"Не реализовано действие {action}.");
                 }
             }
 

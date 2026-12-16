@@ -105,6 +105,7 @@
     <Compile Include="Builder\Macros\DetailAndStructuralGenerator.cs" />
     <Compile Include="Builder\Macros\RoadAndTrussGenerator.cs" />
     <Compile Include="Tests\DwgCoreSelfTests.cs" />
+    <Compile Include="Tests\GeometryBatchTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>

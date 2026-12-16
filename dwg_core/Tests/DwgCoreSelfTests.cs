@@ -41,6 +41,9 @@ namespace AiDwgCore.Tests
                     throw new InvalidOperationException("SELF-TEST FAILED: " + message);
             }
 
+            GeometryBatchTests.Run(dir, Assert);
+            passed.Add("cad01_geometry_batch_preflight");
+
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
                 var circlePoly = new ACadSharp.Entities.LwPolyline { IsClosed = true };
