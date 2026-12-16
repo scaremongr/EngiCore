@@ -7,6 +7,7 @@
 #include "AiChatDockWidget.h"
 #include "AiDwgEngine.h"
 #include "AiMarkdownViewer.h"
+#include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 
 #include <QAction>
@@ -37,7 +38,9 @@
 AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(tr("AiEngineer — Инженерный ИИ-Ассистент (AiCore Standalone)"));
+    setWindowTitle(AiPrivacyShield::isLocalPilotProfile()
+                       ? tr("AiEngineer — Локальный пилот (AiCore Standalone)")
+                       : tr("AiEngineer — Инженерный ИИ-Ассистент (AiCore Standalone)"));
     setAcceptDrops(true);
     resize(1340, 860);
     setMinimumSize(860, 560);
@@ -47,7 +50,9 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     mService->setSchedulerManager(mScheduler);
 
     mBridge = new AiBridgeServer(mService, this);
-    mBridge->start();
+    if (!AiPrivacyShield::isLocalPilotProfile()) {
+        mBridge->start();
+    }
 
     setupCentralLayout();
     setupMenus();
@@ -67,7 +72,9 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     mStatusRefreshTimer->start();
 
     updateStatusBarIndicators();
-    mScheduler->start();
+    if (!AiPrivacyShield::isLocalPilotProfile()) {
+        mScheduler->start();
+    }
 }
 
 AiStandaloneMainWindow::~AiStandaloneMainWindow()
@@ -274,7 +281,10 @@ void AiStandaloneMainWindow::updateStatusBarIndicators()
     }
 
     if (mMcpStatusBtn && mBridge) {
-        if (mBridge->isRunning()) {
+        if (AiPrivacyShield::isLocalPilotProfile()) {
+            mMcpStatusBtn->setText(tr("🔒 Локальный пилот (сеть/мост откл.)"));
+            mMcpStatusBtn->setToolTip(tr("Режим принудительного локального пилота: MCP-мост, расписания, веб и внешние ИИ отключены."));
+        } else if (mBridge->isRunning()) {
             mMcpStatusBtn->setText(tr("🔌 MCP: %1").arg(mBridge->serverName()));
             mMcpStatusBtn->setToolTip(tr("Локальный MCP Named Pipe: %1\nНажмите, чтобы скопировать.")
                                           .arg(mBridge->fullPipePath()));
@@ -285,7 +295,7 @@ void AiStandaloneMainWindow::updateStatusBarIndicators()
 
     if (mSchedStatusBtn && mScheduler) {
         const int activeCnt = mScheduler->activeTaskCount();
-        if (activeCnt <= 0) {
+        if (AiPrivacyShield::isLocalPilotProfile() || activeCnt <= 0) {
             mSchedStatusBtn->setVisible(false);
         } else {
             const QDateTime now = QDateTime::currentDateTime();

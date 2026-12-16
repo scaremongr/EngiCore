@@ -677,10 +677,10 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
     mReasoningEffort = sharedSettings.reasoningEffort;
     mToolScope = sharedSettings.toolScope;
     mEconomyMode = sharedSettings.economyMode;
-    mPrivacyConfig = sharedSettings.privacy;
+    mPrivacyConfig = AiPrivacyShield::effectiveConfig(sharedSettings.privacy);
     mSystemPrompt = sharedSettings.systemPrompt;
     mHasCustomSystemPrompt = hasCustomSystemPrompt;
-    mExecutionMode = executionMode;
+    mExecutionMode = AiPrivacyShield::isLocalPilotProfile() ? AiExecutionMode::PlanStaging : executionMode;
 
     setupUi();
     applyThemeAndFont();
@@ -2466,6 +2466,14 @@ void AiChatSessionPane::refreshProfileComboLabels()
 void AiChatSessionPane::updatePrivacyBadge()
 {
     if (!mPrivacyStatusLabel) return;
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        mPrivacyStatusLabel->setText(QStringLiteral("🔒 Локальный пилот"));
+        mPrivacyStatusLabel->setToolTip(tr(
+            "Активен принудительный локальный профиль пилота (LocalPilot).\n"
+            "Сетевые запросы, веб-поиск, MCP-мост, авторасписания и внешние модели отключены.\n"
+            "Доступны локальное чтение документов, сверка и расчёт ведомостей без ключей ИИ."));
+        return;
+    }
     const auto p = currentProfile();
     const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
     const bool dlpActive = AiPrivacyShield::scopeAppliesToTier(mPrivacyConfig.dlpMaskingScope, tier);
@@ -5656,6 +5664,15 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
         appendSystemNote(tr("Не удалось загрузить сессию."), true);
         return;
     }
+    payload = AiPrivacyShield::sanitizeSessionPayloadForProfile(payload);
+    mPrivacyConfig = AiPrivacyShield::effectiveConfig(mPrivacyConfig);
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        mExecutionMode = AiExecutionMode::PlanStaging;
+        if (mModeCombo) {
+            const QSignalBlocker blk(mModeCombo);
+            mModeCombo->setCurrentIndex(static_cast<int>(mExecutionMode));
+        }
+    }
 
     mCurrentSessionId = payload.value("id").toString(sessionId);
     mCurrentSessionTitle = payload.value("title").toString();
@@ -8632,8 +8649,25 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         if (pid > 0) mSessionInvolvedProjectIds.insert(pid);
     }
 
+    const AiPrivacyConfig effPrivacy = AiPrivacyShield::effectiveConfig(mPrivacyConfig);
+    mPrivacyConfig = effPrivacy;
+    optsInOut.requestPurpose = purpose;
+    optsInOut.involvedProjectIds = projectIds;
+    optsInOut.hasConfidentialRecord = mSessionHasConfidentialRecord;
+
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        const AiOutboundSendValidation lpCheck = AiPrivacyShield::validateOutboundLlmSend(
+            profile, rawMessages, purpose, projectIds, effPrivacy, mSessionHasConfidentialRecord);
+        if (showBlockInChat) {
+            setBusy(false);
+            appendSystemNote(tr("🔒 <b>Заблокировано локальным профилем пилота:</b><br>%1")
+                                 .arg(lpCheck.blockReason.toHtmlEscaped()), true);
+        }
+        return false;
+    }
+
     const AiOutboundCheckResult check = AiPrivacyShield::checkOutboundAllowed(
-        profile, projectIds, mPrivacyConfig, mSessionHasConfidentialRecord);
+        profile, projectIds, effPrivacy, mSessionHasConfidentialRecord);
     if (!check.allowed) {
         AiPrivacyShield::appendOutboundAuditEntry(
             purpose, profile, projectIds, rawMessages.size(), 0,
@@ -8646,21 +8680,32 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         return false;
     }
 
-    optsInOut.openRouterDenyDataCollection = mPrivacyConfig.openRouterDenyDataCollection;
-    optsInOut.openRouterStrictZdr = mPrivacyConfig.openRouterStrictZdr;
+    optsInOut.openRouterDenyDataCollection = effPrivacy.openRouterDenyDataCollection;
+    optsInOut.openRouterStrictZdr = effPrivacy.openRouterStrictZdr;
 
-    const bool applyMasking = AiPrivacyShield::scopeAppliesToTier(mPrivacyConfig.dlpMaskingScope, check.tier);
-    const bool blockVision = AiPrivacyShield::scopeAppliesToTier(mPrivacyConfig.blockVisionScope, check.tier);
+    const bool applyMasking = AiPrivacyShield::scopeAppliesToTier(effPrivacy.dlpMaskingScope, check.tier);
+    const bool blockVision = AiPrivacyShield::scopeAppliesToTier(effPrivacy.blockVisionScope, check.tier);
 
     if (applyMasking) {
-        mDlpVault.setMaskOptions(AiDlpMaskOptions::fromConfig(mPrivacyConfig));
-        mDlpVault.setEntityCatalog(AiHostRegistry::host()->buildDlpEntityCatalog(projectIds, mPrivacyConfig));
+        mDlpVault.setMaskOptions(AiDlpMaskOptions::fromConfig(effPrivacy));
+        mDlpVault.setEntityCatalog(AiHostRegistry::host()->buildDlpEntityCatalog(projectIds, effPrivacy));
     }
 
     AiOutboundTransformStats stats;
     outboundMessagesOut = mDlpVault.prepareOutboundMessages(
-        rawMessages, applyMasking, blockVision, mPrivacyConfig.customProtectedTerms, &stats);
+        rawMessages, applyMasking, blockVision, effPrivacy.customProtectedTerms, &stats);
     if (usedMaskingOut) *usedMaskingOut = applyMasking;
+
+    const AiOutboundSendValidation finalSendCheck = AiPrivacyShield::validateOutboundLlmSend(
+        profile, outboundMessagesOut, purpose, projectIds, effPrivacy, mSessionHasConfidentialRecord);
+    if (!finalSendCheck.allowed) {
+        if (showBlockInChat) {
+            setBusy(false);
+            appendSystemNote(tr("🛡️ <b>Отправка остановлена на границе проверки:</b><br>%1")
+                                 .arg(finalSendCheck.blockReason.toHtmlEscaped()), true);
+        }
+        return false;
+    }
 
     const qint64 approxBytes = estimateMessagesJsonBytes(outboundMessagesOut);
     const bool isOpenRouter = (profile.provider == AiProviderType::OpenRouter) ||
@@ -10569,9 +10614,11 @@ void AiChatSessionPane::startSemanticCompaction(bool resumeChatAfter, bool userI
     opts.enableStreaming = false;
     opts.enablePromptCaching = false;
     opts.maxOutputTokens = 2500;
+    opts.requestPurpose = QStringLiteral("compaction");
     QJsonArray outboundCompact;
     bool usedMask = false;
-    if (!prepareProtectedOutbound(QStringLiteral("compaction"), compactProfile, reqMessages, 0, outboundCompact, opts, &usedMask, false)) {
+    if (AiPrivacyShield::isLocalPilotProfile() ||
+        !prepareProtectedOutbound(QStringLiteral("compaction"), compactProfile, reqMessages, 0, outboundCompact, opts, &usedMask, false)) {
         // Privacy policy blocked helper model -> safely compact locally with zero network traffic!
         onSemanticCompactionFinished(AiLlmResponse{false, QStringLiteral("Privacy blocked"), {}, {}, {}, {}});
         return;
@@ -10847,6 +10894,9 @@ void AiChatSessionPane::onSpinnerTick()
 
 void AiChatSessionPane::maybeTriggerBackgroundKnowledgeUpdate(const QString &assistantReply)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        return;
+    }
     if (!mAutoUpdateProjectKnowledge || !mBgKbClient || !mService) {
         return;
     }
@@ -11112,7 +11162,14 @@ void AiChatSessionPane::applySharedSettings(const AiSettingsData &shared,
     mToolScope = shared.toolScope;
     mEconomyMode = shared.economyMode;
     mReasoningFallbackPending = false;
-    mPrivacyConfig = shared.privacy;
+    mPrivacyConfig = AiPrivacyShield::effectiveConfig(shared.privacy);
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        mExecutionMode = AiExecutionMode::PlanStaging;
+        if (mModeCombo) {
+            const QSignalBlocker blk(mModeCombo);
+            mModeCombo->setCurrentIndex(static_cast<int>(mExecutionMode));
+        }
+    }
     mSystemPrompt = shared.systemPrompt;
     mHasCustomSystemPrompt = hasCustomSystemPrompt;
 

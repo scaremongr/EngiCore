@@ -1,5 +1,7 @@
 #include "AiPrivacyShield.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
+#include "AiToolAccessPolicy.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -16,6 +18,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <atomic>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -38,6 +41,22 @@ QByteArray activeDpapiEntropy()
 QMutex gPrivacyCfgMutex;
 AiPrivacyConfig gPrivacyCfg;
 bool gPrivacyCfgLoaded = false;
+
+QMutex gRuntimeProfileMutex;
+bool gRuntimeProfileExplicit = false;
+AiRuntimeProfile gRuntimeProfile = AiRuntimeProfile::Standard;
+
+QMutex gOutboundCountersMutex;
+AiOutboundCounters gOutboundCounters;
+
+AiRuntimeProfile detectRuntimeProfileFromEnvironment()
+{
+    const QString env = qEnvironmentVariable("AICORE_LOCAL_PILOT").trimmed().toLower();
+    if (env == QLatin1String("1") || env == QLatin1String("true") || env == QLatin1String("yes")) {
+        return AiRuntimeProfile::LocalPilot;
+    }
+    return AiRuntimeProfile::Standard;
+}
 
 QMutex gAuditLogMutex;
 
@@ -2318,6 +2337,109 @@ QStringList AiPrivacyShield::parseProtectedTerms(const QString &raw)
     return out;
 }
 
+AiScopedRuntimeProfile::AiScopedRuntimeProfile(AiRuntimeProfile profile)
+{
+    QMutexLocker lk(&gRuntimeProfileMutex);
+    m_hadExplicitPrevious = gRuntimeProfileExplicit;
+    m_previousProfile = gRuntimeProfileExplicit
+        ? gRuntimeProfile
+        : detectRuntimeProfileFromEnvironment();
+    gRuntimeProfileExplicit = true;
+    gRuntimeProfile = profile;
+}
+
+AiScopedRuntimeProfile::~AiScopedRuntimeProfile()
+{
+    QMutexLocker lk(&gRuntimeProfileMutex);
+    gRuntimeProfileExplicit = m_hadExplicitPrevious;
+    gRuntimeProfile = m_hadExplicitPrevious ? m_previousProfile : AiRuntimeProfile::Standard;
+}
+
+AiRuntimeProfile AiPrivacyShield::runtimeProfile()
+{
+    QMutexLocker lk(&gRuntimeProfileMutex);
+    if (!gRuntimeProfileExplicit) {
+        return detectRuntimeProfileFromEnvironment();
+    }
+    return gRuntimeProfile;
+}
+
+bool AiPrivacyShield::isLocalPilotProfile()
+{
+    return runtimeProfile() == AiRuntimeProfile::LocalPilot;
+}
+
+void AiPrivacyShield::setRuntimeProfile(AiRuntimeProfile profile)
+{
+    QMutexLocker lk(&gRuntimeProfileMutex);
+    gRuntimeProfileExplicit = true;
+    gRuntimeProfile = profile;
+}
+
+QString AiPrivacyShield::runtimeProfileName(AiRuntimeProfile profile)
+{
+    return (profile == AiRuntimeProfile::LocalPilot)
+        ? QStringLiteral("local_pilot")
+        : QStringLiteral("standard");
+}
+
+AiOutboundCounters AiPrivacyShield::outboundCounters()
+{
+    QMutexLocker lk(&gOutboundCountersMutex);
+    return gOutboundCounters;
+}
+
+void AiPrivacyShield::resetOutboundCounters()
+{
+    QMutexLocker lk(&gOutboundCountersMutex);
+    gOutboundCounters = AiOutboundCounters{};
+}
+
+void AiPrivacyShield::recordNetworkAttempt(bool isWeb)
+{
+    QMutexLocker lk(&gOutboundCountersMutex);
+    if (isWeb) {
+        ++gOutboundCounters.webNetworkAttempts;
+    } else {
+        ++gOutboundCounters.llmNetworkAttempts;
+    }
+}
+
+void AiPrivacyShield::recordPolicyBlock(const QString &category)
+{
+    QMutexLocker lk(&gOutboundCountersMutex);
+    const QString c = category.trimmed().toLower();
+    if (c == QLatin1String("llm")) {
+        ++gOutboundCounters.blockedLlmRequests;
+    } else if (c == QLatin1String("web")) {
+        ++gOutboundCounters.blockedWebRequests;
+    } else if (c == QLatin1String("image")) {
+        ++gOutboundCounters.blockedImagePayloads;
+    } else if (c == QLatin1String("helper")) {
+        ++gOutboundCounters.blockedHelperModelRequests;
+    } else if (c == QLatin1String("bridge")) {
+        ++gOutboundCounters.blockedBridgeStarts;
+    } else if (c == QLatin1String("scheduler")) {
+        ++gOutboundCounters.blockedSchedulerStarts;
+    }
+}
+
+AiPrivacyConfig AiPrivacyShield::effectiveConfig(const AiPrivacyConfig &baseCfg)
+{
+    AiPrivacyConfig eff = baseCfg;
+    applyEnterprisePolicyOverrides(eff);
+    if (isLocalPilotProfile()) {
+        eff.allowedPolicy = AiAllowedCloudPolicy::LocalOnly;
+        eff.blockVisionScope = AiPrivacyScope::AllExternal;
+        eff.dlpProtectWebTools = true;
+        eff.policyLockedByAdmin = true;
+        eff.gpoLocks.allowedPolicy = true;
+        eff.gpoLocks.blockVisionScope = true;
+        eff.gpoLocks.webToolsBlocked = true;
+    }
+    return eff;
+}
+
 AiPrivacyConfig AiPrivacyShield::config()
 {
     QMutexLocker lk(&gPrivacyCfgMutex);
@@ -2325,10 +2447,9 @@ AiPrivacyConfig AiPrivacyShield::config()
         gPrivacyCfgLoaded = true;
         lk.unlock();
         const AiPrivacyConfig loaded = loadFromSettings();
-        lk.relock();
-        gPrivacyCfg = loaded;
+        return effectiveConfig(loaded);
     }
-    return gPrivacyCfg;
+    return effectiveConfig(gPrivacyCfg);
 }
 
 void AiPrivacyShield::setConfig(const AiPrivacyConfig &cfg)
@@ -2374,7 +2495,7 @@ AiPrivacyConfig AiPrivacyShield::loadFromSettings()
         gPrivacyCfg = cfg;
         gPrivacyCfgLoaded = true;
     }
-    return cfg;
+    return effectiveConfig(cfg);
 }
 
 void AiPrivacyShield::saveToSettings(const AiPrivacyConfig &cfg)
@@ -2504,7 +2625,225 @@ AiPrivacyConfig AiPrivacyShield::configFromJson(const QJsonObject &obj, const Ai
         cfg.dlpMaskMcpBridge = obj.value("dlp_mask_mcp_bridge").toBool(false);
     }
     applyEnterprisePolicyOverrides(cfg);
-    return cfg;
+    return effectiveConfig(cfg);
+}
+
+bool AiPrivacyShield::messagesContainVisionImages(const QJsonArray &messages)
+{
+    for (const QJsonValue &mv : messages) {
+        if (!mv.isObject()) continue;
+        const QJsonValue contentVal = mv.toObject().value(QStringLiteral("content"));
+        if (contentVal.isString()) {
+            if (contentVal.toString().contains(QStringLiteral("data:image/"), Qt::CaseInsensitive)) {
+                return true;
+            }
+        } else if (contentVal.isArray()) {
+            const QJsonArray parts = contentVal.toArray();
+            for (const QJsonValue &pv : parts) {
+                if (!pv.isObject()) continue;
+                const QJsonObject po = pv.toObject();
+                const QString pType = po.value(QStringLiteral("type")).toString().trimmed().toLower();
+                if (pType == QLatin1String("image_url") ||
+                    pType == QLatin1String("image") ||
+                    pType == QLatin1String("input_image") ||
+                    po.contains(QStringLiteral("image_url"))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+AiOutboundSendValidation AiPrivacyShield::validateOutboundLlmSend(const AiProviderProfile &profile,
+                                                                  const QJsonArray &messages,
+                                                                  const QString &purpose,
+                                                                  const QList<int> &involvedProjectIds,
+                                                                  const AiPrivacyConfig &cfg,
+                                                                  bool hasConfidentialRecord)
+{
+    AiOutboundSendValidation res;
+    res.tier = classifyProviderTier(profile);
+    res.containsImages = messagesContainVisionImages(messages);
+    const QString normPurpose = purpose.trimmed().toLower();
+    res.isHelperModel = (normPurpose == QLatin1String("compaction") ||
+                         normPurpose == QLatin1String("bg_kb") ||
+                         normPurpose == QLatin1String("helper"));
+
+    if (isLocalPilotProfile()) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Принудительный локальный профиль пилота (LocalPilot) отключает любые сетевые обращения к ИИ-моделям (%1). "
+            "Локальное чтение документов, проверка CAD/OOXML и формирование ведомостей доступны без модели и ключей.")
+            .arg(normPurpose.isEmpty() ? QStringLiteral("chat") : normPurpose);
+        recordPolicyBlock(QStringLiteral("llm"));
+        if (res.isHelperModel) recordPolicyBlock(QStringLiteral("helper"));
+        if (res.containsImages) recordPolicyBlock(QStringLiteral("image"));
+        appendOutboundAuditEntry(normPurpose.isEmpty() ? QStringLiteral("chat") : normPurpose,
+                                 profile, involvedProjectIds, messages.size(), 0,
+                                 AiOutboundTransformStats{}, false, true, res.blockReason);
+        return res;
+    }
+
+    const AiPrivacyConfig eff = effectiveConfig(cfg);
+    const AiOutboundCheckResult baseCheck = checkOutboundAllowed(profile, involvedProjectIds, eff, hasConfidentialRecord);
+    if (!baseCheck.allowed) {
+        res.allowed = false;
+        res.blockReason = baseCheck.blockReason;
+        recordPolicyBlock(QStringLiteral("llm"));
+        if (res.isHelperModel) recordPolicyBlock(QStringLiteral("helper"));
+        if (res.containsImages) recordPolicyBlock(QStringLiteral("image"));
+        return res;
+    }
+
+    if (res.containsImages && scopeAppliesToTier(eff.blockVisionScope, res.tier)) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Отправка изображений/сканов (Vision) в профиль «%1» (%2) заблокирована политикой защиты данных (BlockVision).")
+            .arg(profile.displayName, tierShortLabel(res.tier));
+        recordPolicyBlock(QStringLiteral("llm"));
+        recordPolicyBlock(QStringLiteral("image"));
+        appendOutboundAuditEntry(normPurpose.isEmpty() ? QStringLiteral("chat") : normPurpose,
+                                 profile, involvedProjectIds, messages.size(), 0,
+                                 AiOutboundTransformStats{}, false, true, res.blockReason);
+        return res;
+    }
+
+    return res;
+}
+
+AiOutboundCheckResult AiPrivacyShield::validateOutboundWebRequest(const QString &url, const QString &toolName)
+{
+    AiOutboundCheckResult res;
+    res.tier = classifyEndpointUrl(url);
+    res.allowed = true;
+
+    if (isLocalPilotProfile()) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Веб-инструмент «%1» и любые исходящие HTTP-запросы полностью заблокированы в принудительном локальном профиле (LocalPilot).")
+            .arg(toolName);
+        recordPolicyBlock(QStringLiteral("web"));
+        return res;
+    }
+
+    const AiPrivacyConfig eff = config();
+    if (eff.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && res.tier != AiProviderTrustTier::Local) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Исходящий веб-запрос «%1» (%2) заблокирован политикой LocalOnly.")
+            .arg(toolName, QUrl::fromUserInput(url).host());
+        recordPolicyBlock(QStringLiteral("web"));
+        return res;
+    }
+
+    return res;
+}
+
+QJsonObject AiPrivacyShield::sanitizeSessionPayloadForProfile(const QJsonObject &payload, AiRuntimeProfile profile)
+{
+    if (profile != AiRuntimeProfile::LocalPilot) {
+        return payload;
+    }
+
+    QJsonObject out = payload;
+    out.insert(QStringLiteral("profile_id"), QString());
+    out.insert(QStringLiteral("runtime_profile"), runtimeProfileName(profile));
+    out.insert(QStringLiteral("execution_mode"), 0); // PlanStaging floor
+
+    int droppedNetAttachments = 0;
+    QJsonArray cleanFiles;
+    for (const QJsonValue &fv : payload.value(QStringLiteral("attached_local_files")).toArray()) {
+        const QString fp = fv.toString().trimmed();
+        if (fp.isEmpty()) continue;
+        if (AiFileBoundaryPolicy::isNetworkOrUncPath(fp)) {
+            ++droppedNetAttachments;
+            continue;
+        }
+        cleanFiles.append(fp);
+    }
+    out.insert(QStringLiteral("attached_local_files"), cleanFiles);
+
+    QJsonArray cleanFolders;
+    for (const QJsonValue &dv : payload.value(QStringLiteral("attached_local_folders")).toArray()) {
+        const QString dp = dv.toString().trimmed();
+        if (dp.isEmpty()) continue;
+        if (AiFileBoundaryPolicy::isNetworkOrUncPath(dp)) {
+            ++droppedNetAttachments;
+            continue;
+        }
+        cleanFolders.append(dp);
+    }
+    out.insert(QStringLiteral("attached_local_folders"), cleanFolders);
+
+    const AiToolExecutionContext localCtx = AiToolExecutionContext::makeLocalPilot(
+        QStringLiteral("session_restore"), /*allowLocalExport=*/true, /*allowScheduleRead=*/true);
+
+    int droppedStaged = 0;
+    QJsonArray cleanStaged;
+    for (const QJsonValue &sv : payload.value(QStringLiteral("staged_actions")).toArray()) {
+        if (!sv.isObject()) {
+            ++droppedStaged;
+            continue;
+        }
+        QJsonObject act = sv.toObject();
+        const QString toolName = act.value(QStringLiteral("tool_name")).toString().trimmed();
+        if (!AiToolAccessPolicy::hasCoreDescriptor(toolName)) {
+            ++droppedStaged;
+            continue;
+        }
+        const AiToolDescriptor desc = AiToolAccessPolicy::descriptorForTool(toolName);
+        if (desc.hiddenLegacy) {
+            ++droppedStaged;
+            continue;
+        }
+
+        const QJsonArray syntheticDefs{QJsonObject{
+            {QStringLiteral("name"), desc.name},
+            {QStringLiteral("category"), desc.category},
+            {QStringLiteral("readOnly"), desc.readOnlyByDefault}
+        }};
+
+        QJsonObject args = act.value(QStringLiteral("arguments")).toObject();
+        args.remove(QStringLiteral("project_id"));
+        args.remove(QStringLiteral("upload_to_db"));
+
+        // Drop staged actions whose arguments point to network/UNC paths
+        bool hasNetworkPath = false;
+        QList<AiFileBoundaryPathEntry> rPaths, wPaths;
+        AiFileBoundaryPolicy::extractToolPaths(toolName, args, rPaths, wPaths);
+        for (const auto &p : rPaths) {
+            if (AiFileBoundaryPolicy::isNetworkOrUncPath(p.rawPath)) {
+                hasNetworkPath = true;
+                break;
+            }
+        }
+        if (!hasNetworkPath) {
+            for (const auto &p : wPaths) {
+                if (AiFileBoundaryPolicy::isNetworkOrUncPath(p.rawPath)) {
+                    hasNetworkPath = true;
+                    break;
+                }
+            }
+        }
+        if (hasNetworkPath) {
+            ++droppedStaged;
+            continue;
+        }
+
+        const AiToolAccessDecision dec = AiToolAccessPolicy::evaluate(toolName, args, localCtx, syntheticDefs);
+        if (!dec.allowed) {
+            ++droppedStaged;
+            continue;
+        }
+        act.insert(QStringLiteral("arguments"), dec.normalizedArgs);
+        cleanStaged.append(act);
+    }
+    out.insert(QStringLiteral("staged_actions"), cleanStaged);
+    out.insert(QStringLiteral("sanitized_for_local_pilot"), true);
+    out.insert(QStringLiteral("dropped_staged_actions_count"), droppedStaged);
+    out.insert(QStringLiteral("dropped_network_attachments_count"), droppedNetAttachments);
+    return out;
 }
 
 AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProfile &profile,
@@ -2516,8 +2855,10 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
     res.tier = classifyProviderTier(profile);
     res.allowed = true;
 
+    const AiPrivacyConfig eff = effectiveConfig(cfg);
+
     // 1. Global / corporate policy check
-    if (cfg.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && res.tier != AiProviderTrustTier::Local) {
+    if (eff.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && res.tier != AiProviderTrustTier::Local) {
         res.allowed = false;
         res.blockReason = QStringLiteral(
             "Политика конфиденциальности разрешает ТОЛЬКО локальные модели (Ollama / vLLM внутри сети). "
@@ -2525,7 +2866,7 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
             .arg(profile.displayName, tierShortLabel(res.tier));
         return res;
     }
-    if (cfg.allowedPolicy == AiAllowedCloudPolicy::LocalAndRussianOnly && res.tier == AiProviderTrustTier::ForeignCloud) {
+    if (eff.allowedPolicy == AiAllowedCloudPolicy::LocalAndRussianOnly && res.tier == AiProviderTrustTier::ForeignCloud) {
         res.allowed = false;
         res.blockReason = QStringLiteral(
             "Политика конфиденциальности запрещает зарубежные облака (разрешены только локальный контур и РФ-облака: GigaChat / YandexGPT). "
@@ -2535,17 +2876,17 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
     }
 
     // 2. Confidential project guard
-    if (!cfg.confidentialProjectIds.isEmpty() && !involvedProjectIds.isEmpty()) {
+    if (!eff.confidentialProjectIds.isEmpty() && !involvedProjectIds.isEmpty()) {
         QList<int> matched;
         for (int pid : involvedProjectIds) {
-            if (pid > 0 && cfg.confidentialProjectIds.contains(pid) && !matched.contains(pid)) {
+            if (pid > 0 && eff.confidentialProjectIds.contains(pid) && !matched.contains(pid)) {
                 matched.append(pid);
             }
         }
         if (!matched.isEmpty()) {
             const bool blockedForConf =
                 (res.tier == AiProviderTrustTier::ForeignCloud) ||
-                (res.tier == AiProviderTrustTier::RussianCloud && !cfg.confidentialAllowRussian);
+                (res.tier == AiProviderTrustTier::RussianCloud && !eff.confidentialAllowRussian);
             if (blockedForConf) {
                 res.allowed = false;
                 res.blockReason = QStringLiteral(
@@ -2555,7 +2896,7 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
                     .arg(formatProjectIdList(matched),
                          profile.displayName,
                          tierShortLabel(res.tier),
-                         cfg.confidentialAllowRussian ? QStringLiteral(" или российское облако") : QString());
+                         eff.confidentialAllowRussian ? QStringLiteral(" или российское облако") : QString());
                 return res;
             }
         }
@@ -2565,7 +2906,7 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
     if (hasConfidentialRecord) {
         const bool blockedForConf =
             (res.tier == AiProviderTrustTier::ForeignCloud) ||
-            (res.tier == AiProviderTrustTier::RussianCloud && !cfg.confidentialAllowRussian);
+            (res.tier == AiProviderTrustTier::RussianCloud && !eff.confidentialAllowRussian);
         if (blockedForConf) {
             res.allowed = false;
             res.blockReason = QStringLiteral(
@@ -2574,7 +2915,7 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
                 "Переключитесь на локальную модель (Ollama / корпоративный vLLM)%3.")
                 .arg(profile.displayName,
                      tierShortLabel(res.tier),
-                     cfg.confidentialAllowRussian ? QStringLiteral(" или российское облако") : QString());
+                     eff.confidentialAllowRussian ? QStringLiteral(" или российское облако") : QString());
             return res;
         }
     }
@@ -2597,6 +2938,17 @@ AiOutboundCheckResult AiPrivacyShield::checkWebToolAllowed(const QString &toolNa
         return res;
     }
 
+    if (isLocalPilotProfile()) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Веб-инструмент «%1» заблокирован принудительным локальным профилем пилота (LocalPilot).")
+            .arg(toolName);
+        recordPolicyBlock(QStringLiteral("web"));
+        return res;
+    }
+
+    const AiPrivacyConfig eff = effectiveConfig(cfg);
+
     // 1. Always reject DLP placeholders in web queries / URLs (even if web protection is relaxed,
     //    sending [ОРГ_1] or unmasked secrets out via web_search/fetch_web_page is never valid!)
     if (AiDlpVault::jsonContainsDlpPlaceholder(args)) {
@@ -2609,12 +2961,12 @@ AiOutboundCheckResult AiPrivacyShield::checkWebToolAllowed(const QString &toolNa
         return res;
     }
 
-    if (!cfg.dlpProtectWebTools) {
+    if (!eff.dlpProtectWebTools) {
         return res;
     }
 
     // 2. Enforce strict LocalOnly contour on external web calls
-    if (!isLocalSearchEngine && cfg.allowedPolicy == AiAllowedCloudPolicy::LocalOnly) {
+    if (!isLocalSearchEngine && eff.allowedPolicy == AiAllowedCloudPolicy::LocalOnly) {
         res.allowed = false;
         res.blockReason = QStringLiteral(
             "Веб-инструмент «%1» заблокирован политикой конфиденциальности: разрешён строго локальный контур "
@@ -2691,8 +3043,17 @@ AiOutboundCheckResult AiPrivacyShield::checkMcpBridgeToolAllowed(const QString &
     res.tier = AiProviderTrustTier::ForeignCloud; // External MCP clients (Claude Desktop / Cursor) typically route to external clouds
     res.allowed = true;
 
+    if (isLocalPilotProfile()) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Вызов инструмента «%1» через MCP-мост заблокирован принудительным локальным профилем (LocalPilot).")
+            .arg(toolName);
+        return res;
+    }
+
+    const AiPrivacyConfig eff = effectiveConfig(cfg);
     // 1. If enterprise GPO strictly locked AllowedCloudPolicy = LocalOnly, block external MCP bridge unless explicitly allowed
-    if (cfg.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && cfg.gpoLocks.allowedPolicy) {
+    if (eff.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && eff.gpoLocks.allowedPolicy) {
         res.allowed = false;
         res.blockReason = QStringLiteral(
             "Вызов инструмента «%1» через локальный MCP-мост заблокирован корпоративной политикой GPO "

@@ -1,4 +1,5 @@
 #include "AiSchedulerManager.h"
+#include "AiPrivacyShield.h"
 #include "AiToolAccessPolicy.h"
 #include "AiHostBridge.h"
 
@@ -94,6 +95,11 @@ QString AiSchedulerManager::generateTaskId()
 
 void AiSchedulerManager::start(int pollIntervalMs)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        stop();
+        AiPrivacyShield::recordPolicyBlock(QStringLiteral("scheduler"));
+        return;
+    }
     // Initialize baseline to now so we never retroactively trigger schedules from while VProject was closed.
     if (!mLastCheckTime.isValid()) {
         mLastCheckTime = QDateTime::currentDateTime();
@@ -355,6 +361,13 @@ bool AiSchedulerManager::removeTask(const QString &id, QString *errOut)
 
 bool AiSchedulerManager::triggerTaskNow(const QString &id, QString *errOut)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        AiPrivacyShield::recordPolicyBlock(QStringLiteral("scheduler"));
+        if (errOut) {
+            *errOut = QStringLiteral("Запуск расписаний отключён в принудительном локальном профиле (LocalPilot).");
+        }
+        return false;
+    }
     const int idx = indexOfTask(id);
     if (idx < 0) {
         if (errOut) *errOut = QStringLiteral("Расписание с ID «%1» не найдено.").arg(id);
@@ -413,6 +426,10 @@ void AiSchedulerManager::onPollTimeout()
 
 void AiSchedulerManager::fireTaskInternal(int idx, const QDateTime &fireTime, bool manualTrigger)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        AiPrivacyShield::recordPolicyBlock(QStringLiteral("scheduler"));
+        return;
+    }
     if (idx < 0 || idx >= mTasks.size()) return;
     AiScheduledTask &t = mTasks[idx];
     t.lastRunAt = fireTime;
@@ -436,6 +453,9 @@ void AiSchedulerManager::fireTaskInternal(int idx, const QDateTime &fireTime, bo
 
 int AiSchedulerManager::evaluateAt(const QDateTime &now)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        return 0;
+    }
     if (!now.isValid()) return 0;
 
     if (!mLastCheckTime.isValid() || now < mLastCheckTime) {
