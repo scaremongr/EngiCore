@@ -29,6 +29,7 @@
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordDiffRedlineEngine.h"
 #include "documents/AiOfficeConversionAdapter.h"
+#include "documents/AiVolumeReleaseAssembler.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiPdfDocumentReader.h"
@@ -284,6 +285,7 @@ private slots:
     void testOff12WordVisualPreviewEngineAndShift();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
     void testOff14ExcelLocalRecalculationAndTargetedEdits();
+    void testOff15ReproducibleVolumeAssemblyAndIntegrityGate();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -7774,6 +7776,174 @@ void tst_AiCore::testOff12PlanReviewAsyncWordVisualDiff()
     QCOMPARE(dlg.currentDisplayedSheetIndex(), 1);
 }
 #endif // AICORE_HAS_UI
+
+void tst_AiCore::testOff15ReproducibleVolumeAssemblyAndIntegrityGate()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    auto writeSamplePdfN = [&](const QString &pdfPath, int pageCount) -> bool {
+        QList<QByteArray> objects(2 + pageCount * 2);
+        QStringList kids;
+        for (int p = 1; p <= pageCount; ++p) {
+            const int po = 3 + (p - 1) * 2;
+            const int so = po + 1;
+            kids << QStringLiteral("%1 0 R").arg(po);
+            const QByteArray st = QStringLiteral("q 0 0 0 rg %1 600 180 40 re f Q\n").arg(60 + p * 40).toLatin1();
+            objects[po - 1] = QStringLiteral(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents %1 0 R >>").arg(so).toLatin1();
+            objects[so - 1] = QByteArray("<< /Length ") + QByteArray::number(st.size()) + " >>\nstream\n" + st + "\nendstream";
+        }
+        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+        objects[1] = QStringLiteral("<< /Type /Pages /Kids [%1] /Count %2 >>").arg(kids.join(QLatin1Char(' '))).arg(pageCount).toLatin1();
+
+        QByteArray pdf("%PDF-1.4\n");
+        QList<qint64> offs{0};
+        for (int i = 0; i < objects.size(); ++i) {
+            offs << pdf.size();
+            pdf.append(QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n");
+        }
+        const qint64 xref = pdf.size();
+        pdf.append("xref\n0 " + QByteArray::number(objects.size() + 1) + "\n0000000000 65535 f \n");
+        for (int i = 1; i < offs.size(); ++i) {
+            pdf.append(QStringLiteral("%1 00000 n \n").arg(offs.at(i), 10, 10, QLatin1Char('0')).toLatin1());
+        }
+        pdf.append("trailer\n<< /Size " + QByteArray::number(objects.size() + 1)
+                   + " /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n");
+        QFile f(pdfPath);
+        if (!f.open(QIODevice::WriteOnly)) return false;
+        f.write(pdf);
+        return true;
+    };
+
+    const QString docxPath = tmp.filePath(QStringLiteral("pz.docx"));
+    const QString xlsxPath = tmp.filePath(QStringLiteral("spec.xlsx"));
+    const QString pdfAttachPath = tmp.filePath(QStringLiteral("drawings.pdf"));
+    const QString docxPdf = tmp.filePath(QStringLiteral("pz_stub.pdf"));
+    const QString xlsxPdf = tmp.filePath(QStringLiteral("spec_stub.pdf"));
+
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docxPath, QStringLiteral("Note"),
+             QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                    {QStringLiteral("text"), QStringLiteral("Explanatory Note Section 1")}}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(xlsxPath, QStringLiteral("Spec"),
+             QJsonArray{QStringLiteral("Item"), QStringLiteral("Qty")},
+             QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Sensor"), 12})}, &err), qPrintable(err));
+    QVERIFY(writeSamplePdfN(docxPdf, 2));
+    QVERIFY(writeSamplePdfN(xlsxPdf, 1));
+    QVERIFY(writeSamplePdfN(pdfAttachPath, 2));
+
+    auto stubConverter = [&](const AiVolumeArtifactEntry &entry, const QString &outPdfPath, QString &errOut) -> bool {
+        const QString src = (entry.artifactId == QLatin1String("DOCX-1")) ? docxPdf : xlsxPdf;
+        QFile::remove(outPdfPath);
+        if (!QFile::copy(src, outPdfPath)) {
+            errOut = QStringLiteral("Copy failed");
+            return false;
+        }
+        return true;
+    };
+
+    AiVolumeReleaseRequest baseReq;
+    baseReq.volumeCode = QStringLiteral("045-ПБ-Т1");
+    baseReq.projectName = QStringLiteral("Северный");
+    baseReq.volumeBaseName = QStringLiteral("Volume_045");
+    baseReq.entries = {
+        AiVolumeArtifactEntry{QStringLiteral("DOCX-1"), QStringLiteral("docx"), QStringLiteral("Пояснительная записка"), QStringLiteral("ПЗ"), docxPath, 2},
+        AiVolumeArtifactEntry{QStringLiteral("XLSX-1"), QStringLiteral("xlsx"), QStringLiteral("Спецификация"), QStringLiteral("СП"), xlsxPath, 1},
+        AiVolumeArtifactEntry{QStringLiteral("PDF-1"), QStringLiteral("pdf"), QStringLiteral("Графическая часть"), QStringLiteral("ГЧ"), pdfAttachPath, 2}
+    };
+    baseReq.remarks = {
+        AiVolumeRemarkInput{QStringLiteral("RM-1"), QStringLiteral("DOCX-1"), QStringLiteral("word/document.xml"), QStringLiteral("body/p[1]"), 1, QRectF(0.1, 0.2, 0.4, 0.08), QStringLiteral("Remark on DOCX p1")},
+        AiVolumeRemarkInput{QStringLiteral("RM-2"), QStringLiteral("PDF-1"), QString(), QString(), 2, QRectF(0.2, 0.3, 0.5, 0.1), QStringLiteral("Remark on PDF p2")}
+    };
+    baseReq.customDocumentToPdf = stubConverter;
+
+    // 1. Run twice on same inputs -> identical structure fingerprint, sheet index, bookmarks, untouched parts protocol & remark mapping
+    AiVolumeReleaseResult res1, res2;
+    {
+        AiVolumeReleaseRequest r1 = baseReq;
+        r1.outputDir = tmp.filePath(QStringLiteral("out_run1"));
+        QVERIFY2(AiVolumeReleaseAssembler::assembleVolume(r1, res1), qPrintable(res1.error));
+
+        AiVolumeReleaseRequest r2 = baseReq;
+        r2.outputDir = tmp.filePath(QStringLiteral("out_run2"));
+        QVERIFY2(AiVolumeReleaseAssembler::assembleVolume(r2, res2), qPrintable(res2.error));
+    }
+
+    QVERIFY(res1.complete && res1.published);
+    QVERIFY(res2.complete && res2.published);
+    QCOMPARE(res1.totalPages, 5);
+    QCOMPARE(res1.structureFingerprintSha256, res2.structureFingerprintSha256);
+    QCOMPARE(res1.sheetIndex.size(), 3);
+    QCOMPARE(res1.bookmarks.size(), 3);
+    QVERIFY(!res1.untouchedPartsProtocol.isEmpty());
+    QVERIFY(QFileInfo::exists(res1.volumePdfPath));
+    QVERIFY(QFileInfo::exists(res1.manifestJsonPath));
+
+    // DOCX-1 is pages 1..2, XLSX-1 is page 3, PDF-1 is pages 4..5
+    QCOMPARE(res1.sheetIndex.at(0).startPage, 1);
+    QCOMPARE(res1.sheetIndex.at(1).startPage, 3);
+    QCOMPARE(res1.sheetIndex.at(2).startPage, 4);
+    QCOMPARE(res1.mappedRemarks.size(), 2);
+    // RM-1 (DOCX-1 p1) -> output page 1; RM-2 (PDF-1 p2) -> output page 5
+    QCOMPARE(res1.mappedRemarks.at(0).outputPdfPageNumber, 1);
+    QCOMPARE(res1.mappedRemarks.at(0).sourcePartPath, QStringLiteral("word/document.xml"));
+    QCOMPARE(res1.mappedRemarks.at(0).sourceBlockPath, QStringLiteral("body/p[1]"));
+    QCOMPARE(res1.mappedRemarks.at(1).outputPdfPageNumber, 5);
+    QCOMPARE(res1.mappedRemarks.at(1).normalizedRect, QRectF(0.2, 0.3, 0.5, 0.1));
+
+    // Verify assembled PDF genuinely has 5 pages
+    {
+        AiPdfReadRequest pdfReq;
+        pdfReq.filePath = res1.volumePdfPath;
+        pdfReq.enableOcr = false;
+        AiPdfReadResult pdfCheck;
+        QVERIFY2(AiPdfDocumentReader::readPdf(pdfReq, pdfCheck), qPrintable(pdfCheck.error));
+        QCOMPARE(pdfCheck.totalPages, 5);
+    }
+
+    // 2. Corrupt OOXML attachment must mark incomplete and MUST NOT publish PDF
+    {
+        const QString corruptXlsx = tmp.filePath(QStringLiteral("corrupt.xlsx"));
+        QFile cf(corruptXlsx);
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("NOT_A_VALID_ZIP_OR_XLSX");
+        cf.close();
+
+        AiVolumeReleaseRequest badReq = baseReq;
+        badReq.outputDir = tmp.filePath(QStringLiteral("out_corrupt"));
+        badReq.entries[1].sourcePath = corruptXlsx;
+        AiVolumeReleaseResult badRes;
+        QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(badReq, badRes));
+        QCOMPARE(badRes.complete, false);
+        QCOMPARE(badRes.published, false);
+        QVERIFY(!badRes.missingOrCorruptItems.isEmpty());
+        QVERIFY(!QFileInfo::exists(badRes.volumePdfPath));
+    }
+
+    // 3. Missing page mismatch must mark incomplete and MUST NOT publish PDF
+    {
+        AiVolumeReleaseRequest badReq = baseReq;
+        badReq.outputDir = tmp.filePath(QStringLiteral("out_missing_page"));
+        badReq.entries[2].expectedPageCount = 5; // actual is 2
+        AiVolumeReleaseResult badRes;
+        QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(badReq, badRes));
+        QCOMPARE(badRes.complete, false);
+        QCOMPARE(badRes.published, false);
+        QVERIFY(!QFileInfo::exists(badRes.volumePdfPath));
+    }
+
+    // 4. Cancellation
+    {
+        AiVolumeReleaseRequest cancelReq = baseReq;
+        cancelReq.outputDir = tmp.filePath(QStringLiteral("out_cancel"));
+        AiVolumeReleaseResult cancelRes;
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(cancelReq, cancelRes));
+        QVERIFY(!QFileInfo::exists(cancelRes.volumePdfPath));
+    }
+}
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"

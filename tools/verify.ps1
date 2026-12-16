@@ -315,7 +315,8 @@ function Test-AiCoreConfiguration {
         'testOff11OfficeConversionAdapterIsolationAndCancel',
         'testOff12WordVisualPreviewEngineAndShift',
         'testOff13ExcelWorkbookModelAndDependencyGraph',
-        'testOff14ExcelLocalRecalculationAndTargetedEdits'
+        'testOff14ExcelLocalRecalculationAndTargetedEdits',
+        'testOff15ReproducibleVolumeAssemblyAndIntegrityGate'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
