@@ -171,6 +171,25 @@ namespace AiDwgCore.Tests
                 Math.Abs((double)modelEnd[1] - (double)paperEnd[1]) < .02 && !Has(paper, "M", 86, 210),
                 $"Twisted viewport snaps: {paper}");
 
+            var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
+            var window = reopened.PaperSpace.Entities.OfType<Viewport>().Single(v => v.Handle == vp.Handle);
+            var modelIndex = SpatialIndexer.BuildIndex(new LayoutSlice { Name = "Model", Block = reopened.ModelSpace },
+                true, false, out _, viewport: window);
+            var paperIndex = SpatialIndexer.BuildIndex(new LayoutSlice { Name = "Layout", Block = reopened.PaperSpace },
+                true, false, out _);
+            var cursor = new XY(48, 40.25);
+            var modelHit = EntitySnaps.Projections(modelIndex, cursor, .3).Candidates.Single(c => c.Item.Entity is Line);
+            var paperHit = EntitySnaps.Projections(paperIndex, cursor, .3).Candidates.Single();
+            check(modelHit.ViewportHandle == window.Handle && !paperHit.ViewportHandle.HasValue &&
+                modelHit.Item.View.PaperLayout == (string)request["layout"] &&
+                modelHit.Item.InsertPath.Contains("[0,0]/") &&
+                GeometryMath2D.Distance(modelHit.Foot.Point.Value, paperHit.Foot.Point.Value) < 1e-9 &&
+                GeometryMath2D.Distance(modelHit.SourcePoint.Value,
+                    new XY((double)modelEnd[2], (double)modelEnd[3])) < 1e-9 &&
+                GeometryMath2D.Distance(paperHit.SourcePoint.Value,
+                    new XY((double)paperEnd[2], (double)paperEnd[3])) < 1e-9,
+                "Model and paper candidates disagree with the exported tile");
+
             var clipped = new CadDocument();
             var symbol = new ACadSharp.Tables.BlockRecord("CLIPPED");
             clipped.BlockRecords.Add(symbol);

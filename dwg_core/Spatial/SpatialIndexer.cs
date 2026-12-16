@@ -12,6 +12,41 @@ using Newtonsoft.Json.Linq;
 
 namespace AiDwgCore.Spatial
 {
+    // Snapshot for a model index expressed in paper coordinates of one rectangular viewport.
+    internal sealed class ViewportFrame
+    {
+        internal readonly ulong Handle;
+        internal readonly string PaperLayout;
+        internal readonly Xform2D ModelToPaper, PaperToModel;
+        internal readonly Box2D PaperBounds;
+        private readonly HashSet<string> frozen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal ViewportFrame(LayoutSlice model, Viewport viewport)
+        {
+            if (viewport.Document == null || viewport.Document.ModelSpace != model.Block ||
+                !(viewport.Owner is BlockRecord owner) || owner.Layout?.IsPaperSpace != true ||
+                viewport.RepresentsPaper || viewport.IsInvisible || viewport.Status.HasFlag(ViewportStatusFlags.ViewportOff))
+                throw new ArgumentException("Для привязок требуется видимый экран листа той же модели.");
+            const ViewportStatusFlags unsupported = ViewportStatusFlags.NonRectangularClipping |
+                ViewportStatusFlags.PerspectiveMode | ViewportStatusFlags.FrontClipping | ViewportStatusFlags.BackClipping;
+            if ((viewport.Status & unsupported) != 0 || viewport.Boundary != null ||
+                viewport.ViewDirection.X != 0 || viewport.ViewDirection.Y != 0 ||
+                !(viewport.ViewDirection.Z > 0) || double.IsInfinity(viewport.ViewDirection.Z))
+                throw new NotSupportedException("Привязки поддерживают прямоугольный ортогональный вид по оси Z.");
+            if (!Xform2D.TryFromViewport(viewport, out ModelToPaper, out PaperBounds) ||
+                !PaperBounds.IsValid || !ModelToPaper.TryInvert(out PaperToModel) ||
+                !PaperToModel.TransformBox(PaperBounds).IsValid)
+                throw new ArgumentException("Некорректное преобразование видового экрана.");
+            Handle = viewport.Handle;
+            PaperLayout = owner.Layout.Name;
+            foreach (var layer in viewport.FrozenLayers)
+                if (layer != null) frozen.Add(layer.Name);
+        }
+
+        internal bool Visible(Layer layer, string name) =>
+            !frozen.Contains(name) && DwgRenderer.IsLayerVisible(layer, frozen);
+    }
+
     internal sealed class SpatialSegment2D
     {
         public XY A;
@@ -34,6 +69,7 @@ namespace AiDwgCore.Spatial
         public string TextValue;
         public Box2D WorldBounds;
         public Xform2D WorldTransform;
+        internal ViewportFrame View;
         public Entity Entity;
         public Insert RootInsert;
         public List<SpatialSegment2D> Segments;
@@ -66,6 +102,7 @@ namespace AiDwgCore.Spatial
             internal int Cells;
             internal bool Windowed;
             internal bool Sampled;
+            internal ViewportFrame View;
         }
 
         public static RTree2D<SpatialItem> BuildIndex(
@@ -73,7 +110,7 @@ namespace AiDwgCore.Spatial
             bool expandBlocks,
             bool extractSegments,
             out List<SpatialItem> allItems,
-            bool expandXrefs = true, Box2D? arrayWindow = null, List<string> warnings = null)
+            bool expandXrefs = true, Box2D? arrayWindow = null, List<string> warnings = null, Viewport viewport = null)
         {
             allItems = new List<SpatialItem>();
             if (lay?.Block?.Entities == null)
@@ -82,11 +119,12 @@ namespace AiDwgCore.Spatial
             var ctx = XrefResolver.ActiveContext;
             string hostDir = !string.IsNullOrEmpty(ctx?.HostFilePath) ? Path.GetDirectoryName(ctx.HostFilePath) : "";
             var entries = new List<RTreeEntry<SpatialItem>>();
-            var traversal = new Traversal { Window = arrayWindow ?? Box2D.Empty };
+            var view = viewport == null ? null : new ViewportFrame(lay, viewport);
+            var traversal = new Traversal { Window = arrayWindow ?? view?.PaperBounds ?? Box2D.Empty, View = view };
             CollectRecursive(
                 lay.Block.Entities,
                 lay.Name,
-                Xform2D.Identity,
+                view?.ModelToPaper ?? Xform2D.Identity,
                 null,
                 0,
                 "",
@@ -98,7 +136,7 @@ namespace AiDwgCore.Spatial
                 lay.Block.Document,
                 "",
                 hostDir,
-                null,
+                view == null ? null : new SpatialClip(view.PaperBounds),
                 traversal, "",
                 allItems,
                 entries);
@@ -159,6 +197,7 @@ namespace AiDwgCore.Spatial
                 string layerName = string.IsNullOrEmpty(currentXrefName) || rawLayerName.Contains("|")
                     ? rawLayerName
                     : (currentXrefName + "|" + rawLayerName);
+                if (traversal.View != null && !traversal.View.Visible(effLayer, layerName)) continue;
 
                 if (ent is Insert ins && !(ent is TableEntity))
                 {
@@ -243,6 +282,7 @@ namespace AiDwgCore.Spatial
                             BlockName = bName,
                             TextValue = attrSummary,
                             WorldBounds = insBounds,
+                            View = traversal.View,
                             WorldTransform = xf,
                             Entity = ins,
                             RootInsert = depth == 0 ? ins : rootInsert
@@ -275,6 +315,7 @@ namespace AiDwgCore.Spatial
                     BlockName = rootInsert?.Block?.Name ?? "",
                     TextValue = ExtractTextValue(ent),
                     WorldBounds = bounds,
+                    View = traversal.View,
                     WorldTransform = xf,
                     Entity = ent,
                     RootInsert = rootInsert

@@ -15,6 +15,18 @@ namespace AiDwgCore.Spatial
         private readonly SpatialClip parent;
         private readonly List<XY> polygon;
         private readonly Box2D bounds;
+        private readonly bool viewport;
+
+        internal SpatialClip(Box2D paper)
+        {
+            viewport = true;
+            bounds = paper;
+            polygon = new List<XY>
+            {
+                new XY(paper.MinX, paper.MinY), new XY(paper.MaxX, paper.MinY),
+                new XY(paper.MaxX, paper.MaxY), new XY(paper.MinX, paper.MaxY)
+            };
+        }
 
         internal SpatialClip(SpatialClip parent, Insert insert, Xform2D cellParent)
         {
@@ -66,6 +78,12 @@ namespace AiDwgCore.Spatial
 
         internal bool Apply(SpatialItem item)
         {
+            if (viewport)
+            {
+                if (!bounds.Intersects(item.WorldBounds, Epsilon)) return false;
+                // Fully contained affine curves retain their exact projection solver.
+                if (bounds.Contains(item.WorldBounds)) return true;
+            }
             var input = CurvePiece2D.Extract(item.Entity, item.WorldTransform);
             if (input == null)
             {
