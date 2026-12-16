@@ -35,42 +35,9 @@ namespace AiDwgCore.Builder
 
         // ===================== CORE POLYGON MATH =====================
 
-        public static double SignedArea(IList<XY> ring)
-        {
-            if (ring == null || ring.Count < 3) return 0.0;
-            double sum = 0.0;
-            for (int i = 0; i < ring.Count; i++)
-            {
-                XY a = ring[i];
-                XY b = ring[(i + 1) % ring.Count];
-                sum += a.X * b.Y - b.X * a.Y;
-            }
-            return sum * 0.5;
-        }
+        public static double SignedArea(IList<XY> ring) => GeometryMath2D.ComputePolygonSignedArea(ring);
 
-        public static XY Centroid(IList<XY> ring)
-        {
-            if (ring == null || ring.Count == 0) return new XY(0, 0);
-            if (ring.Count < 3)
-            {
-                double sx = 0, sy = 0;
-                foreach (var p in ring) { sx += p.X; sy += p.Y; }
-                return new XY(sx / ring.Count, sy / ring.Count);
-            }
-            double a2 = 0.0, cx = 0.0, cy = 0.0;
-            for (int i = 0; i < ring.Count; i++)
-            {
-                XY p0 = ring[i];
-                XY p1 = ring[(i + 1) % ring.Count];
-                double cross = p0.X * p1.Y - p1.X * p0.Y;
-                a2 += cross;
-                cx += (p0.X + p1.X) * cross;
-                cy += (p0.Y + p1.Y) * cross;
-            }
-            if (Math.Abs(a2) < 1e-9)
-                return new XY(ring.Average(p => p.X), ring.Average(p => p.Y));
-            return new XY(cx / (3.0 * a2), cy / (3.0 * a2));
-        }
+        public static XY Centroid(IList<XY> ring) => GeometryMath2D.ComputePolygonCentroid(ring);
 
         /// <summary>
         /// Exact even-odd / non-zero ray-cast point-in-polygon test.
