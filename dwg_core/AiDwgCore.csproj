@@ -109,6 +109,7 @@
     <Compile Include="Tests\GeometryBatchTests.cs" />
     <Compile Include="Tests\GeometryEditTests.cs" />
     <Compile Include="Tests\CadSceneTests.cs" />
+    <Compile Include="Tests\BlockRenderingTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>
