@@ -75,6 +75,73 @@ namespace AiDwgCore.Tests
             check(threw, "Invalid line accepted");
         }
 
+        internal static void CheckRegion(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var symbol = new BlockRecord("CROSS");
+            doc.BlockRecords.Add(symbol);
+            var path = new LwPolyline();
+            path.Vertices.Add(new LwPolyline.Vertex(new XY(-5, 0)) { Bulge = 1 });
+            path.Vertices.Add(new LwPolyline.Vertex(new XY(5, 0)));
+            symbol.Entities.Add(path);
+            doc.ModelSpace.Entities.Add(new Insert(symbol)
+            {
+                InsertPoint = new XYZ(100, 200, 0), XScale = -2, YScale = 2, Rotation = Math.PI / 2
+            });
+            // The mirrored arc is the right semicircle of radius 10.
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(108, 180, 0), new XYZ(108, 220, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(108, 160, 0), new XYZ(108, 240, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(110, 180, 0), new XYZ(110, 220, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(90, 180, 0), new XYZ(90, 220, 0)));
+            for (int i = 0; i < 10000; i++)
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(i, 600, 0), new XYZ(i, 601, 0)));
+            var file = Path.Combine(root, "region_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, file, overwriteExisting: false);
+            var model = DwgHelpers.LoadDocumentFromDisk(file, null);
+            var index = SpatialIndexer.BuildIndex(new LayoutSlice { Block = model.ModelSpace, Name = "Model" },
+                true, false, out _);
+            var center = new XY(108, 195);
+            var hits = EntitySnaps.Intersections(index, center, 12);
+            check(!hits.Truncated && hits.Unsupported == 0 && hits.TestedPairs <= 6 &&
+                hits.Points.Count == 5 && hits.Overlaps.Count == 1 && hits.Points.Count(p => p.Tangent) == 1,
+                $"Unexpected intersection window: {hits.Points.Count}/{hits.Overlaps.Count}, {hits.TestedPairs} tests");
+            check(hits.Points[0].Distance <= 1.00000001 && hits.Points[1].Distance <= 1.00000001 &&
+                hits.Points[2].Tangent && Math.Abs(hits.Points[4].Distance - 11) < 1e-8 &&
+                hits.Points.All(p => p.A.Item.RootInsert != null || p.B.Item.RootInsert != null),
+                "Lost order, coincident candidates or nested source identity");
+            var adjacent = EntitySnaps.Intersections(index, new XY(108, 217), 1);
+            check(adjacent.Overlaps.Count == 1 && adjacent.Points.Count == 0,
+                "An overlap near its end must not emit a midpoint snap");
+            check(EntitySnaps.Intersections(index, center, 12, maxPairs: 1).Truncated &&
+                EntitySnaps.Intersections(index, center, 12, maxPieces: 1).Truncated, "Limits hidden");
+            bool cancelled = false;
+            try { EntitySnaps.Intersections(index, center, 12, cancellation: new System.Threading.CancellationToken(true)); }
+            catch (OperationCanceledException) { cancelled = true; }
+            check(cancelled && EntitySnaps.Intersections(index, center, 2).Points.Count == 2,
+                "Cancelled search corrupted index");
+            var ambiguous = CurveIntersections2D.Find(
+                new CurvePiece2D(XY.Zero, 5, 0, Math.PI * 1.5),
+                new CurvePiece2D(XY.Zero, 5, Math.PI, Math.PI * 1.5));
+            check(ambiguous.OverlapsRegion(new XY(0, 5), .01) && ambiguous.OverlapsRegion(new XY(0, -5), .01) &&
+                !ambiguous.OverlapsRegion(XY.Zero, .01), "Two disconnected coincident intervals");
+            var grid = new RTree2D<SpatialItem>();
+            void InsertCurve(Entity e, Xform2D xf)
+            {
+                var box = GeometryMath2D.ComputeEntityBounds(e, xf);
+                grid.Insert(box, new SpatialItem { Entity = e, WorldTransform = xf, WorldBounds = box });
+            }
+            for (int i = -20; i <= 20; i++)
+            {
+                InsertCurve(new Line(new XYZ(i, -20, 0), new XYZ(i, 20, 0)), Xform2D.Identity);
+                InsertCurve(new Line(new XYZ(-20, i, 0), new XYZ(20, i, 0)), Xform2D.Identity);
+            }
+            InsertCurve(new Circle { Radius = 3 }, new Xform2D { M11 = 2, M22 = 1 });
+            var window = EntitySnaps.Intersections(grid, XY.Zero, 20);
+            check(window.Unsupported == 1 && !window.Truncated && window.Points.Count == 1257 &&
+                window.Points.Select(p => p.Point).Distinct().Count() == 1257 &&
+                window.Points.All(p => p.Distance <= 20), "R-tree window or unsupported ellipse reporting");
+        }
+
         internal static void CheckEditFeedback(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "cross_" + Guid.NewGuid().ToString("N"))).FullName;

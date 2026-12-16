@@ -153,8 +153,15 @@ namespace AiDwgCore.Spatial
         internal XY First { get; private set; }
         internal XY Second { get; private set; }
         internal bool Tangent { get; private set; }
+        private CurvePiece2D shared, otherShared;
         internal bool Overlap { get; private set; }
-        internal XY Witness { get; private set; }
+        private bool twoIntervals;
+        internal XY Witness => shared.IsArc ? shared.AtAngle(shared.Start + .5 * shared.Sweep) :
+            new XY((shared.A.X + shared.B.X) * .5, (shared.A.Y + shared.B.Y) * .5);
+
+        internal bool OverlapsRegion(XY center, double radius) =>
+            Overlap && (GeometryMath2D.Distance(shared.Closest(center), center) <= radius ||
+                (twoIntervals && GeometryMath2D.Distance(otherShared.Closest(center), center) <= radius));
 
         internal void Add(XY point, double eps, bool tangent = false)
         {
@@ -171,9 +178,10 @@ namespace AiDwgCore.Spatial
             Tangent |= tangent;
         }
 
-        internal void Shared(XY witness)
+        internal void Shared(CurvePiece2D interval)
         {
-            if (!Overlap) Witness = witness;
+            if (!Overlap) shared = interval;
+            else { otherShared = interval; twoIntervals = true; }
             Overlap = true;
         }
     }
@@ -219,9 +227,9 @@ namespace AiDwgCore.Spatial
                 double p = Dot(offset, u), q = Dot(Delta(b.B, a.A), u);
                 double lo = Max(0, Min(p, q)), hi = Min(la, Max(p, q));
                 if (hi < lo - eps) return result;
-                var mid = Along(a.A, u, (lo + hi) * .5);
-                if (hi - lo > eps) result.Shared(mid);
-                else result.Add(mid, eps);
+                if (hi - lo > eps)
+                    result.Shared(new CurvePiece2D(Along(a.A, u, lo), Along(a.A, u, hi)));
+                else result.Add(Along(a.A, u, (lo + hi) * .5), eps);
             }
             else if (det != 0)
             {
@@ -358,8 +366,7 @@ namespace AiDwgCore.Spatial
             if (delta < 0) delta += CurvePiece2D.Turn;
             if (a.Full || b.Full)
             {
-                var shorter = a.Full ? b : a;
-                result.Shared(shorter.AtAngle(shorter.Start + shorter.Sweep * .5));
+                result.Shared(a.Full ? b : a);
                 return result;
             }
             for (int k = -1; k <= 0; k++)
@@ -368,9 +375,8 @@ namespace AiDwgCore.Spatial
                 double lo = Max(0, offset), hi = Min(Abs(a.Sweep), offset + Abs(b.Sweep));
                 double length = (hi - lo) * a.Radius;
                 if (length < -eps) continue;
-                var p = a.AtAngle(start + (lo + hi) * .5);
-                if (length > eps) result.Shared(p);
-                else result.Add(p, eps);
+                if (length > eps) result.Shared(new CurvePiece2D(a.Center, a.Radius, start + lo, hi - lo));
+                else result.Add(a.AtAngle(start + (lo + hi) * .5), eps);
             }
             return result;
         }
