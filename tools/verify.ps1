@@ -298,7 +298,8 @@ function Test-AiCoreConfiguration {
         'testB02ExcelFullSpecReaderFormulasAndTemplates',
         'testB03ProvableTwoWayReconciliationR14AndDeterminism',
         'testB04PackageSnapshotRevisionPairingAndStaleness',
-        'testB05ChangeRegisterRecheckAndFormulaInjectionGuard'
+        'testB05ChangeRegisterRecheckAndFormulaInjectionGuard',
+        'testB06HeadlessCliCheckExitCodesOutputsAndCancel'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -322,6 +323,15 @@ function Test-AiCoreConfiguration {
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_contract" -Executable $contractProgram -LogPath $contractLog -RequiredSlots $contractSlots
+
+    $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
+    Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
+        $totals.mandatory_checked += 1
+        if (!(Test-Path -LiteralPath $cliExe)) {
+            $totals.mandatory_missing += 1
+            throw "AiCoreCheck.exe missing at $cliExe"
+        }
+    }
 
     if ($Ui -eq 'ON') {
         $appExe = Join-Path $build 'bin\Release\AiEngineer.exe'

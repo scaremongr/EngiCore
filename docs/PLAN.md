@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — B06** (завершены этап A: A01–A09 и карточки B01–B05). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — B07** (завершены этап A: A01–A09 и карточки B01–B06). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -37,10 +37,10 @@
 | B03 | Двусторонняя сверка | 10–15 | B01, B02 | Готово · [RECONCILIATION_RULES.md](RECONCILIATION_RULES.md), [AiReconciliationEngine.cpp](../src/core/AiReconciliationEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [AiAgentToolSchemas.cpp](../src/core/AiAgentToolSchemas.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R11–R14) |
 | B04 | Снимок комплекта и пары ревизий | 5–8 | A04, A06 | Готово · [PACKAGE_SNAPSHOT_CONTRACT.md](PACKAGE_SNAPSHOT_CONTRACT.md), [AiPackageSnapshot.cpp](../src/core/AiPackageSnapshot.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | B05 | Ведомость и повторная проверка | 10–14 | B03, B04 | Готово · [CHANGE_REGISTER_CONTRACT.md](CHANGE_REGISTER_CONTRACT.md), [AiChangeRegisterService.cpp](../src/core/AiChangeRegisterService.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
-| B06 | Запуск без интерфейса | 8–12 | B05, A09 | Можно начать |
-| B07 | Просмотр и подтверждение в AiEngineer | 7–11 | B05, B06 | Ожидает |
-| C01 | Граница хоста и контроль версии | 10–15 | B06 | Ожидает |
-| C02 | Отложенные примеры и метрики | 6–10 | B06 | Ожидает |
+| B06 | Запуск без интерфейса | 8–12 | B05, A09 | Готово · [CLI_CHECK_CONTRACT.md](CLI_CHECK_CONTRACT.md), [cli/main.cpp](../cli/main.cpp), [AiCoreCheck.pro](../cli/AiCoreCheck.pro), [CMakeLists.txt](../CMakeLists.txt), [AiCoreAll.pro](../AiCoreAll.pro), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| B07 | Просмотр и подтверждение в AiEngineer | 7–11 | B05, B06 | Можно начать |
+| C01 | Граница хоста и контроль версии | 10–15 | B06 | Можно начать |
+| C02 | Отложенные примеры и метрики | 6–10 | B06 | Можно начать |
 | C03 | Пилот с инженерами | 9–15 | A09, B07, C01, C02 | Ожидает |
 | C04 | Установка, сопровождение, решение о выпуске | 5–10 | C03 | Ожидает |
 

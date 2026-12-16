@@ -6,13 +6,15 @@
 
 TEMPLATE = subdirs
 
-SUBDIRS += core ui app tests
+SUBDIRS += core cli ui app tests
 
 core.file  = src/core/AiCore.pro
+cli.file   = cli/AiCoreCheck.pro
 ui.file    = src/ui/AiCoreUi.pro
 app.file   = app/AiEngineer.pro
 tests.file = tests/AiCoreTests.pro
 
+cli.depends   = core
 ui.depends    = core
 app.depends   = core ui
-tests.depends = core ui
+tests.depends = core ui cli
