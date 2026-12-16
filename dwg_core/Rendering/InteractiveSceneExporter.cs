@@ -968,7 +968,11 @@ namespace AiDwgCore.Rendering
                     {
                         var a = lwp.Vertices[i].Location;
                         var b = lwp.Vertices[(i + 1) % vc].Location;
-                        TryEmitSnap((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5, 'M', 2, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
+                        // Signed sagitta = bulge times half the chord length, to the right for CCW.
+                        double bulge = lwp.Vertices[i].Bulge;
+                        double mx = (a.X + b.X + bulge * (b.Y - a.Y)) * 0.5;
+                        double my = (a.Y + b.Y - bulge * (b.X - a.X)) * 0.5;
+                        TryEmitSnap(mx, my, 'M', 2, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
                     }
                 }
             }
@@ -987,6 +991,11 @@ namespace AiDwgCore.Rendering
                 TryEmitSnap(arc.Center.X, arc.Center.Y, 'C', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
                 TryEmitSnap(arc.Center.X + arc.Radius * Math.Cos(arc.StartAngle), arc.Center.Y + arc.Radius * Math.Sin(arc.StartAngle), 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
                 TryEmitSnap(arc.Center.X + arc.Radius * Math.Cos(arc.EndAngle), arc.Center.Y + arc.Radius * Math.Sin(arc.EndAngle), 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
+                double sweep = arc.EndAngle - arc.StartAngle;
+                if (sweep < 0) sweep += Math.PI * 2;
+                double mid = arc.StartAngle + sweep * 0.5;
+                TryEmitSnap(arc.Center.X + arc.Radius * Math.Cos(mid), arc.Center.Y + arc.Radius * Math.Sin(mid),
+                    'M', 2, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
             }
             else if (ent is Circle cir)
             {

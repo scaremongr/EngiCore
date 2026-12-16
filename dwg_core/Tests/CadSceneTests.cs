@@ -6,6 +6,7 @@ using ACadSharp.Entities;
 using ACadSharp.Types.Units;
 using AiDwgCore.Builder;
 using AiDwgCore.Builder.Scripting;
+using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
@@ -14,6 +15,55 @@ namespace AiDwgCore.Tests
 {
     internal static class CadSceneTests
     {
+        internal static void CheckSnaps(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "snap_" + Guid.NewGuid().ToString("N"))).FullName;
+            var doc = new CadDocument();
+            var poly = new LwPolyline();
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)) { Bulge = 1 });
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(20, 0)) { Bulge = -0.5 });
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(40, 0)));
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(50, 0)));
+            doc.ModelSpace.Entities.Add(poly);
+            doc.ModelSpace.Entities.Add(new Arc { Center = new XYZ(60, 0, 0), Radius = 5,
+                StartAngle = 1.5 * Math.PI, EndAngle = 0.5 * Math.PI });
+            string path = Path.Combine(dir, "snaps.dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var request = new JObject
+            {
+                ["file_path"] = path, ["layout"] = "Model", ["output_dir"] = dir, ["max_px"] = 1000,
+                ["world_bbox"] = new JArray(-5, -15, 70, 15), ["include_snap_points"] = true
+            };
+            foreach (var scene in new[] { InteractiveSceneExporter.RenderInteractiveScene(request),
+                InteractiveSceneExporter.RenderInteractiveTile(request) })
+            {
+                var snaps = (JArray)scene["snap_points"];
+                bool Has(string kind, double x, double y) => snaps.Any(s => s[4].Value<string>() == kind &&
+                    Math.Abs(s[2].Value<double>() - x) < 1e-4 && Math.Abs(s[3].Value<double>() - y) < 1e-4);
+                check(Has("M", 10, -10) && Has("M", 30, 5) && !Has("M", 10, 0) && Has("M", 45, 0) &&
+                    Has("M", 65, 0) && Has("C", 60, 0) && Has("E", 60, 5), $"Incorrect OSNAP coordinates: {snaps}");
+            }
+
+            var block = new ACadSharp.Tables.BlockRecord("MIRRORED");
+            var insert = new Insert(block)
+            {
+                InsertPoint = new XYZ(100, 200, 0), XScale = -2, YScale = 1, Rotation = Math.PI / 2
+            };
+            var viewport = new Viewport
+            {
+                Center = new XYZ(50, 40, 0), Width = 100, Height = 80, ViewHeight = 160,
+                ViewTarget = new XYZ(100, 200, 0), TwistAngle = Math.PI / 2
+            };
+            check(Xform2D.TryFromViewport(viewport, out var view, out var box), "Invalid viewport");
+            var transform = Xform2D.Multiply(view, Xform2D.FromInsert(insert));
+            var paper = transform.Apply(3, 4);
+            check(transform.IsMirrored && box.Contains(paper.X, paper.Y) &&
+                GeometryMath2D.Distance(paper, new XY(53, 38)) < 1e-9 && transform.TryInvert(out var inverse) &&
+                GeometryMath2D.Distance(inverse.Apply(paper.X, paper.Y), new XY(3, 4)) < 1e-9,
+                "Mirrored insert to twisted viewport round-trip");
+            check(!default(Xform2D).TryInvert(out _), "Singular snap transform must fail");
+        }
+
         internal static void CheckUnits(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "units_" + Guid.NewGuid().ToString("N"))).FullName;
