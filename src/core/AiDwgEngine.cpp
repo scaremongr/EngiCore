@@ -1,0 +1,4062 @@
+#include "AiDwgEngine.h"
+#include "AiCadOfficeEngine.h"
+#include "AiToolCancellation.h"
+
+#include "../VProject/GlobalSettings.h"
+#include "../VProject/MainWindow.h"
+#include "../VProject/common.h"
+#include "../ProjectLib/ProjectData.h"
+#include "../PlotLib/DwgData.h"
+#include "../PlotLib/PlotData.h"
+#include "../GenWordDocLib/GenWordDoc.h"
+
+#include <QBuffer>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QImage>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLibrary>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QPainter>
+#include <QPdfDocument>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSet>
+#include <QSettings>
+#include <QSqlQuery>
+#include <QStandardPaths>
+#include <QThread>
+#include <QUuid>
+#include <QVector>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include <algorithm>
+#include <functional>
+
+namespace {
+
+struct CachedDwgVersionRow {
+    quint64 dwgId = 0;
+    int idPart = 0;
+    int version = 0;
+    qint64 dataLength = 0;
+    QString ext = QStringLiteral("dwg");
+    QString sha256;
+};
+
+struct CachedXrefTreeEntry {
+    qint64 cachedAtMs = 0;
+    QJsonObject xrefMap;
+    QJsonArray xrefMeta;
+};
+
+QHash<quint64, CachedXrefTreeEntry> &vprojectXrefTreeCache()
+{
+    static QHash<quint64, CachedXrefTreeEntry> s_cache;
+    return s_cache;
+}
+
+struct CachedPreviewEntry {
+    QJsonObject response;
+    QStringList imagePaths;
+};
+
+QMutex &dwgPreviewCacheMutex()
+{
+    static QMutex s_mtx;
+    return s_mtx;
+}
+
+QHash<QString, CachedPreviewEntry> &dwgPreviewResultCache()
+{
+    static QHash<QString, CachedPreviewEntry> s_cache;
+    return s_cache;
+}
+
+QHash<QString, QJsonObject> &xrefMapByFilePathCache()
+{
+    static QHash<QString, QJsonObject> s_cache;
+    return s_cache;
+}
+
+QString normalizeCachePathKey(const QString &p)
+{
+    return QDir::cleanPath(QFileInfo(p).absoluteFilePath()).toLower();
+}
+
+QString dwgBlobCacheDir(const QString &tempDir)
+{
+    QString dir = QDir(tempDir).filePath(QStringLiteral("dwg_blob_cache"));
+    QDir().mkpath(dir);
+    if (!dir.endsWith(QLatin1Char('/')) && !dir.endsWith(QLatin1Char('\\'))) {
+        dir += QLatin1Char('/');
+    }
+    return dir;
+}
+
+void pruneDwgBlobCacheIfNeeded(const QString &cacheDir)
+{
+    static int s_writeCount = 0;
+    if ((++s_writeCount % 25) != 0) return;
+
+    QDir d(cacheDir);
+    const QFileInfoList entries = d.entryInfoList(
+        QStringList{QStringLiteral("dwg_*")},
+        QDir::Files | QDir::NoDotAndDotDot,
+        QDir::Time | QDir::Reversed);
+    constexpr int kMaxCachedFiles = 180;
+    constexpr int kKeepCachedFiles = 140;
+    if (entries.size() <= kMaxCachedFiles) return;
+    const int toRemove = entries.size() - kKeepCachedFiles;
+    for (int i = 0; i < toRemove; ++i) {
+        QFile::remove(entries.at(i).absoluteFilePath());
+    }
+}
+
+bool queryLatestDwgRow(int plotId, CachedDwgVersionRow &out)
+{
+    out = CachedDwgVersionRow{};
+    if (plotId <= 0 || !dbCon.isOpen()) return false;
+
+    auto runQuery = [&](const char *sql, bool hasSha) -> bool {
+        QSqlQuery q(dbCon);
+        if (!q.prepare(QString::fromLatin1(sql))) return false;
+        q.bindValue(QStringLiteral(":pid"), plotId);
+        if (!q.exec() || !q.next()) return false;
+        out.dwgId = q.value(QStringLiteral("id")).toULongLong();
+        out.idPart = q.value(QStringLiteral("id_part")).toInt();
+        out.version = q.value(QStringLiteral("version")).toInt();
+        out.dataLength = q.value(QStringLiteral("data_length")).toLongLong();
+        QString ext = q.value(QStringLiteral("ext")).toString().trimmed().toLower();
+        while (ext.startsWith(QLatin1Char('.'))) ext.remove(0, 1);
+        if (!ext.isEmpty()) out.ext = ext;
+        if (hasSha) out.sha256 = q.value(QStringLiteral("sha256")).toString().trimmed();
+        return out.dwgId > 0;
+    };
+
+    if (runQuery("SELECT id, coalesce(id_part, 0) AS id_part, coalesce(version, 0) AS version, "
+                 "coalesce(extension, 'dwg') AS ext, coalesce(data_length, 0) AS data_length, "
+                 "coalesce(sha256, '') AS sha256 "
+                 "FROM v_dwg WHERE id_plot = :pid ORDER BY version DESC, id DESC LIMIT 1", true)) {
+        return true;
+    }
+    return runQuery("SELECT id, coalesce(id_part, 0) AS id_part, coalesce(version, 0) AS version, "
+                    "coalesce(extension, 'dwg') AS ext, coalesce(data_length, 0) AS data_length "
+                    "FROM v_dwg WHERE id_plot = :pid ORDER BY version DESC, id DESC LIMIT 1", false);
+}
+
+bool ensureCachedDwgBlob(quint64 dwgId,
+                         int idPart,
+                         qint64 dataLen,
+                         int plotId,
+                         const QString &extRaw,
+                         const QString &shaRaw,
+                         const QString &tempDir,
+                         const QString &uid,
+                         QString &outPath,
+                         bool *outCacheHit = nullptr,
+                         bool *outNeedsCleanup = nullptr)
+{
+    if (outCacheHit) *outCacheHit = false;
+    if (outNeedsCleanup) *outNeedsCleanup = false;
+    if (dwgId == 0) return false;
+
+    QString ext = extRaw.trimmed().toLower();
+    while (ext.startsWith(QLatin1Char('.'))) ext.remove(0, 1);
+    if (ext.isEmpty()) ext = QStringLiteral("dwg");
+
+    QString sig = shaRaw.trimmed().left(10);
+    sig.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9]")), QString());
+    if (sig.isEmpty()) sig = QString::number(qMax<qint64>(0, dataLen));
+
+    const QString cacheDir = dwgBlobCacheDir(tempDir);
+    const QString cachePath = cacheDir + QStringLiteral("dwg_%1_p%2_%3.%4").arg(dwgId).arg(plotId).arg(sig, ext);
+
+    const QFileInfo fi(cachePath);
+    if (fi.exists() && ((dataLen > 0 && fi.size() == dataLen) || (dataLen <= 0 && fi.size() > 0))) {
+        outPath = cachePath;
+        if (outCacheHit) *outCacheHit = true;
+        return true;
+    }
+
+    const QString partPath = cachePath + QStringLiteral(".%1.part").arg(uid);
+    QFile::remove(partPath);
+    const bool ok = DwgData::SAVE2FILE(DwgData::Dwg, dwgId, idPart, dataLen, partPath, nullptr, true, false)
+                    && QFileInfo::exists(partPath);
+    if (!ok) {
+        QFile::remove(partPath);
+        return false;
+    }
+
+    QFile::remove(cachePath);
+    if (QFile::rename(partPath, cachePath)) {
+        outPath = cachePath;
+        pruneDwgBlobCacheIfNeeded(cacheDir);
+        return true;
+    }
+    if (QFileInfo::exists(cachePath) && QFileInfo(cachePath).size() > 0) {
+        QFile::remove(partPath);
+        outPath = cachePath;
+        return true;
+    }
+    outPath = partPath;
+    if (outNeedsCleanup) *outNeedsCleanup = true;
+    return true;
+}
+
+QString formatPlotDisplayTitle(const std::shared_ptr<PlotData> &plot)
+{
+    if (!plot) return {};
+    const QString nTop = plot->NameTopConst().trimmed();
+    const QString nBot = plot->NameConst().trimmed();
+    if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
+        return nTop + QStringLiteral(" / ") + nBot;
+    }
+    return !nBot.isEmpty() ? nBot : (!nTop.isEmpty() ? nTop : plot->BlockNameConst().trimmed());
+}
+
+QString sanitizeDwgSlug(QString raw, const QString &fallback)
+{
+    raw = raw.trimmed();
+    // Strip prior iterative temp suffixes (_geom_xxxxxxxx, _edited_xxxxxxxx, _purged_xxxxxxxx, _<8hex>)
+    static const QRegularExpression iterSuffixRe(QStringLiteral(R"((?:_(?:geom|edited|purged|cleaned|cloud|ann))?_[0-9a-fA-F]{6,10}$)"));
+    while (iterSuffixRe.match(raw).hasMatch()) {
+        raw.remove(iterSuffixRe);
+    }
+    raw.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+    while (raw.contains(QStringLiteral("__"))) raw.replace(QStringLiteral("__"), QStringLiteral("_"));
+    while (raw.startsWith(QChar('_')) || raw.startsWith(QChar('.'))) raw.remove(0, 1);
+    while (raw.endsWith(QChar('_')) || raw.endsWith(QChar('.'))) raw.chop(1);
+    if (raw.size() > 60) raw = raw.left(60);
+    return raw.isEmpty() ? fallback : raw;
+}
+
+bool downloadSourceDwg(const QJsonObject &args,
+                       const QString &tempDir,
+                       const QString &uid,
+                       int &outPlotId,
+                       QString &outPath,
+                       bool &outCleanup,
+                       QString &outTitle,
+                       QString &outSlug,
+                       QString &outExt,
+                       QString &outErr)
+{
+    outPlotId = args.value("plot_id").toInt(0);
+    outPath = args.value("file_path").toString().trimmed();
+    if (outPath.isEmpty()) outPath = args.value("dwg_path").toString().trimmed();
+    outCleanup = false;
+    outExt = QStringLiteral("dwg");
+    outSlug = QStringLiteral("dwg_%1").arg(uid);
+
+    // If caller already supplied an existing local file_path (e.g. cached DWG or attached file),
+    // reuse it directly without re-downloading from the DB, while preserving plot_id metadata!
+    if (!outPath.isEmpty() && QFileInfo::exists(outPath)) {
+        const QFileInfo fi(outPath);
+        if (outPlotId <= 0) outPlotId = args.value("_orig_plot_id").toInt(0);
+        outTitle = args.value("_plot_title").toString().trimmed();
+        if (outTitle.isEmpty()) outTitle = fi.fileName();
+        outExt = fi.suffix().toLower();
+        if (outExt.isEmpty()) outExt = QStringLiteral("dwg");
+        outSlug = sanitizeDwgSlug(args.value("_base_name_hint").toString().trimmed().isEmpty()
+                                      ? fi.completeBaseName()
+                                      : args.value("_base_name_hint").toString().trimmed(),
+                                  QStringLiteral("drawing"));
+        return true;
+    }
+
+    if (outPlotId > 0) {
+        auto plot = gProjects ? gProjects->FindByIdPlot(outPlotId) : nullptr;
+        if (!plot) {
+            outErr = QStringLiteral("Документ #%1 не найден в Базе проектов.").arg(outPlotId);
+            return false;
+        }
+        outTitle = formatPlotDisplayTitle(plot);
+        QString e = plot->ExtensionConst().trimmed().toLower();
+        while (e.startsWith('.')) e.remove(0, 1);
+        if (!e.isEmpty()) outExt = e;
+        if (outExt != QStringLiteral("dwg") && outExt != QStringLiteral("dxf")) {
+            outErr = QStringLiteral("Документ #%1 имеет формат .%2 (ожидается .dwg или .dxf).").arg(outPlotId).arg(outExt);
+            return false;
+        }
+        QString slug = plot->CodeConst().trimmed();
+        if (slug.isEmpty()) slug = QStringLiteral("plot_%1").arg(outPlotId);
+        outSlug = sanitizeDwgSlug(slug, QStringLiteral("plot_%1").arg(outPlotId));
+
+        if (QCoreApplication::instance() && QThread::currentThread() == QCoreApplication::instance()->thread()) {
+            bool needsCleanup = false;
+            if (AiDwgEngine::prepareCachedPlotDwg(outPlotId, outPath, nullptr, &needsCleanup, &outErr)) {
+                outCleanup = needsCleanup;
+                return true;
+            }
+        }
+        outPath = tempDir + QStringLiteral("dwg_src_%1_%2.%3").arg(uid).arg(outPlotId).arg(outExt);
+        if (!GenWordDoc::DownloadFile(outPlotId, outPath)) {
+            outErr = QStringLiteral("Не удалось скачать чертёж #%1 из хранилища Базы проектов.").arg(outPlotId);
+            return false;
+        }
+        outCleanup = true;
+        return true;
+    }
+
+    outErr = QStringLiteral("Укажите существующий plot_id или file_path (.dwg / .dxf).");
+    return false;
+}
+
+QImage compositeWhite(const QImage &src)
+{
+    if (src.isNull()) return {};
+    if (!src.hasAlphaChannel()) {
+        return src.format() == QImage::Format_RGB888 ? src : src.convertToFormat(QImage::Format_RGB888);
+    }
+    QImage out(src.size(), QImage::Format_RGB888);
+    out.fill(Qt::white);
+    QPainter p(&out);
+    p.drawImage(0, 0, src);
+    p.end();
+    return out;
+}
+
+/// Thread-agnostic persistent JSON-Lines client for `AiDwgCore.exe --server`.
+/// Uses native Win32 pipes + KILL_ON_JOB_CLOSE Job Object on Windows so any ephemeral
+/// QThread worker in AiAgentService can call the warm .NET daemon safely without Qt QObject thread-affinity deadlocks.
+class AiDwgPersistentDaemon
+{
+public:
+    static AiDwgPersistentDaemon &instance()
+    {
+        static AiDwgPersistentDaemon s_inst;
+        return s_inst;
+    }
+
+    void shutdown()
+    {
+        QMutexLocker lock(&m_mutex);
+        stopUnlocked();
+    }
+
+    bool call(const QString &exePath,
+              const QJsonObject &request,
+              int timeoutMs,
+              QJsonObject &outResponse,
+              bool &outWasCancelled,
+              bool &outTimedOut)
+    {
+        QMutexLocker lock(&m_mutex);
+        outWasCancelled = false;
+        outTimedOut = false;
+
+#ifdef Q_OS_WIN
+        const QFileInfo fi(exePath);
+        const QDateTime mtime = fi.lastModified();
+
+        if (!isRunningUnlocked() || m_exePath != exePath || m_exeMtime != mtime) {
+            stopUnlocked();
+            if (!startUnlocked(exePath, mtime)) {
+                return false;
+            }
+        }
+
+        const QString reqId = QUuid::createUuid().toString(QUuid::Id128).left(12);
+        QJsonObject payload = request;
+        payload.insert(QStringLiteral("id"), reqId);
+
+        QByteArray lineBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+        lineBytes.append("\r\n");
+
+        QElapsedTimer timer;
+        timer.start();
+
+        const char *ptr = lineBytes.constData();
+        DWORD remaining = static_cast<DWORD>(lineBytes.size());
+        constexpr DWORD kWriteChunk = 16384;
+        while (remaining > 0) {
+            if (AiToolCancellation::isCancelled()) {
+                outWasCancelled = true;
+                stopUnlocked();
+                return false;
+            }
+            if (timer.elapsed() >= timeoutMs) {
+                outTimedOut = true;
+                stopUnlocked();
+                return false;
+            }
+            if (!isRunningUnlocked()) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            const DWORD toWrite = remaining < kWriteChunk ? remaining : kWriteChunk;
+            DWORD written = 0;
+            if (!WriteFile(m_hStdinWrite, ptr, toWrite, &written, nullptr) || written == 0) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            ptr += written;
+            remaining -= written;
+        }
+        FlushFileBuffers(m_hStdinWrite);
+
+        char chunk[8192];
+
+        while (timer.elapsed() < timeoutMs) {
+            if (AiToolCancellation::isCancelled()) {
+                outWasCancelled = true;
+                stopUnlocked();
+                return false;
+            }
+
+            drainStderrUnlocked();
+
+            DWORD avail = 0;
+            if (!PeekNamedPipe(m_hStdoutRead, nullptr, 0, nullptr, &avail, nullptr)) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+
+            if (avail > 0) {
+                DWORD toRead = avail < sizeof(chunk) ? avail : static_cast<DWORD>(sizeof(chunk));
+                DWORD bytesRead = 0;
+                if (!ReadFile(m_hStdoutRead, chunk, toRead, &bytesRead, nullptr) || bytesRead == 0) {
+                    stopUnlocked();
+                    return false;
+                }
+                m_readBuf.append(chunk, static_cast<int>(bytesRead));
+            }
+
+            int nlIdx = -1;
+            while ((nlIdx = m_readBuf.indexOf('\n')) >= 0) {
+                QByteArray rawLine = m_readBuf.left(nlIdx).trimmed();
+                m_readBuf.remove(0, nlIdx + 1);
+                if (rawLine.isEmpty()) continue;
+
+                QJsonParseError perr;
+                const QJsonDocument doc = QJsonDocument::fromJson(rawLine, &perr);
+                if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+                    stopUnlocked();
+                    return false;
+                }
+                const QJsonObject obj = doc.object();
+                if (!obj.value(QStringLiteral("id")).toString().isEmpty() &&
+                    obj.value(QStringLiteral("id")).toString() != reqId) {
+                    continue;
+                }
+                outResponse = obj;
+                return true;
+            }
+
+            if (avail == 0) {
+                if (WaitForSingleObject(m_hProcess, 4) == WAIT_OBJECT_0) {
+                    stopUnlocked();
+                    return false;
+                }
+            }
+        }
+
+        outTimedOut = true;
+        stopUnlocked();
+        return false;
+        Q_UNUSED(exePath);
+        Q_UNUSED(request);
+        Q_UNUSED(timeoutMs);
+        Q_UNUSED(outResponse);
+        return false;
+#endif
+    }
+
+    QString lastStderr()
+    {
+        QMutexLocker lock(&m_mutex);
+        return QString::fromUtf8(m_lastStderr).trimmed();
+    }
+
+private:
+    AiDwgPersistentDaemon() = default;
+    ~AiDwgPersistentDaemon() { stopUnlocked(); }
+
+#ifdef Q_OS_WIN
+    bool isRunningUnlocked() const
+    {
+        return m_hProcess != nullptr && WaitForSingleObject(m_hProcess, 0) == WAIT_TIMEOUT;
+    }
+
+    void drainStderrUnlocked()
+    {
+        if (!m_hStderrRead) return;
+        DWORD avail = 0;
+        while (PeekNamedPipe(m_hStderrRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            char buf[2048];
+            DWORD toRead = avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf));
+            DWORD got = 0;
+            if (!ReadFile(m_hStderrRead, buf, toRead, &got, nullptr) || got == 0) break;
+            m_lastStderr.append(buf, static_cast<int>(got));
+            if (m_lastStderr.size() > 4096) {
+                m_lastStderr = m_lastStderr.right(4096);
+            }
+        }
+    }
+
+    bool startUnlocked(const QString &exePath, const QDateTime &mtime)
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE hStdinRead = nullptr, hStdinWrite = nullptr;
+        HANDLE hStdoutRead = nullptr, hStdoutWrite = nullptr;
+        HANDLE hStderrRead = nullptr, hStderrWrite = nullptr;
+
+        if (!CreatePipe(&hStdinRead, &hStdinWrite, &sa, 262144)) return false;
+        SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0);
+
+        if (!CreatePipe(&hStdoutRead, &hStdoutWrite, &sa, 262144)) {
+            CloseHandle(hStdinRead);
+            CloseHandle(hStdinWrite);
+            return false;
+        }
+        SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0);
+
+        if (CreatePipe(&hStderrRead, &hStderrWrite, &sa, 16384)) {
+            SetHandleInformation(hStderrRead, HANDLE_FLAG_INHERIT, 0);
+        }
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(STARTUPINFOW);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput = hStdinRead;
+        si.hStdOutput = hStdoutWrite;
+        si.hStdError = hStderrWrite ? hStderrWrite : hStdoutWrite;
+
+        PROCESS_INFORMATION pi{};
+        QString cmdLine = QStringLiteral("\"%1\" --server").arg(QDir::toNativeSeparators(exePath));
+        std::wstring cmdW = cmdLine.toStdWString();
+
+        const BOOL started = CreateProcessW(
+            nullptr,
+            cmdW.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi);
+
+        CloseHandle(hStdinRead);
+        CloseHandle(hStdoutWrite);
+        if (hStderrWrite) CloseHandle(hStderrWrite);
+
+        if (!started) {
+            CloseHandle(hStdinWrite);
+            CloseHandle(hStdoutRead);
+            if (hStderrRead) CloseHandle(hStderrRead);
+            return false;
+        }
+
+        CloseHandle(pi.hThread);
+        m_hProcess = pi.hProcess;
+        m_hStdinWrite = hStdinWrite;
+        m_hStdoutRead = hStdoutRead;
+        m_hStderrRead = hStderrRead;
+        m_exePath = exePath;
+        m_exeMtime = mtime;
+        m_readBuf.clear();
+        m_lastStderr.clear();
+
+        // Bind child daemon to a KILL_ON_JOB_CLOSE Job Object so zero orphan AiDwgCore processes can ever survive
+        if (!m_hJob) {
+            m_hJob = CreateJobObjectW(nullptr, nullptr);
+            if (m_hJob) {
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+                jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(m_hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            }
+        }
+        if (m_hJob) {
+            AssignProcessToJobObject(m_hJob, m_hProcess);
+        }
+        return true;
+    }
+
+    void stopUnlocked()
+    {
+        if (m_hStdinWrite) {
+            const char *bye = "{\"op\":\"shutdown\"}\r\n";
+            DWORD written = 0;
+            WriteFile(m_hStdinWrite, bye, static_cast<DWORD>(strlen(bye)), &written, nullptr);
+            CloseHandle(m_hStdinWrite);
+            m_hStdinWrite = nullptr;
+        }
+        if (m_hStdoutRead) {
+            CloseHandle(m_hStdoutRead);
+            m_hStdoutRead = nullptr;
+        }
+        if (m_hStderrRead) {
+            drainStderrUnlocked();
+            CloseHandle(m_hStderrRead);
+            m_hStderrRead = nullptr;
+        }
+        if (m_hProcess) {
+            if (WaitForSingleObject(m_hProcess, 400) != WAIT_OBJECT_0) {
+                TerminateProcess(m_hProcess, 1);
+                WaitForSingleObject(m_hProcess, 500);
+            }
+            CloseHandle(m_hProcess);
+            m_hProcess = nullptr;
+        }
+        m_readBuf.clear();
+    }
+
+    HANDLE m_hProcess = nullptr;
+    HANDLE m_hStdinWrite = nullptr;
+    HANDLE m_hStdoutRead = nullptr;
+    HANDLE m_hStderrRead = nullptr;
+    HANDLE m_hJob = nullptr;
+#else
+    void stopUnlocked() {}
+#endif
+
+    QMutex m_mutex;
+    QString m_exePath;
+    QDateTime m_exeMtime;
+    QByteArray m_readBuf;
+    QByteArray m_lastStderr;
+};
+
+} // namespace
+
+QJsonObject AiDwgEngine::makeOk(const QJsonValue &result)
+{
+    return QJsonObject{{"ok", true}, {"result", result}};
+}
+
+QJsonObject AiDwgEngine::makeError(const QString &message)
+{
+    return QJsonObject{{"ok", false}, {"error", message}};
+}
+
+QString AiDwgEngine::defaultTempDir()
+{
+    QString base = (MainWindow::IsInitialized() && gSettings && !gSettings->Pathes.TempData.isEmpty())
+        ? gSettings->Pathes.TempData
+        : (QDir::tempPath() + QStringLiteral("/vproject_ai/"));
+    if (!base.endsWith('/') && !base.endsWith('\\')) base += '/';
+    QDir().mkpath(base);
+    return base;
+}
+
+QString AiDwgEngine::findDwgCoreExe()
+{
+    const QString envOverride = qEnvironmentVariable("VPROJECT_AI_DWG_CORE").trimmed();
+    if (!envOverride.isEmpty() && QFileInfo::exists(envOverride)) {
+        return QDir::toNativeSeparators(envOverride);
+    }
+
+    QStringList candidates;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        candidates << (appDir + QStringLiteral("/AiDwgCore/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/../AiDwgCore/AiDwgCore.exe"));
+#ifdef _DEBUG
+        candidates << (appDir + QStringLiteral("/../../../BUILDSd/bin64/exe/AiDwgCore/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/../../../BUILDS/bin64/exe/AiDwgCore/AiDwgCore.exe"));
+#else
+        candidates << (appDir + QStringLiteral("/../../../BUILDS/bin64/exe/AiDwgCore/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/../../../BUILDSd/bin64/exe/AiDwgCore/AiDwgCore.exe"));
+#endif
+        candidates << (appDir + QStringLiteral("/../../../c/AiDwgCore/bin/Release/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/../../../c/AiDwgCore/bin/Debug/AiDwgCore.exe"));
+    }
+    if (MainWindow::IsInitialized() && gSettings && !gSettings->Pathes.Base.isEmpty()) {
+        QString base = gSettings->Pathes.Base;
+        if (!base.endsWith('/') && !base.endsWith('\\')) base += '/';
+        candidates << (base + QStringLiteral("bin64/exe/AiDwgCore/AiDwgCore.exe"));
+        candidates << (base + QStringLiteral("AiDwgCore/AiDwgCore.exe"));
+    }
+
+    for (const QString &c : candidates) {
+        const QFileInfo fi(c);
+        if (fi.isFile()) {
+            return QDir::toNativeSeparators(fi.absoluteFilePath());
+        }
+    }
+    return {};
+}
+
+QString AiDwgEngine::findAcCoreConsole(const QString &overridePath)
+{
+    if (!overridePath.trimmed().isEmpty() && QFileInfo::exists(overridePath.trimmed())) {
+        return QDir::toNativeSeparators(overridePath.trimmed());
+    }
+    const QString envPath = qEnvironmentVariable("AUTOCAD_CORE_CONSOLE").trimmed();
+    if (!envPath.isEmpty() && QFileInfo::exists(envPath)) {
+        return QDir::toNativeSeparators(envPath);
+    }
+
+#ifdef Q_OS_WIN
+    // Scan Windows registry across all installed AutoCAD versions (2013..2026+, any drive)
+    struct FoundAcad {
+        QString verKey;
+        QString exePath;
+    };
+    QList<FoundAcad> regMatches;
+    const QStringList roots{
+        QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\Autodesk\\AutoCAD"),
+        QStringLiteral("HKEY_CURRENT_USER\\SOFTWARE\\Autodesk\\AutoCAD")
+    };
+    for (const QString &rootPath : roots) {
+        QSettings rootReg(rootPath, QSettings::NativeFormat);
+        const QStringList versions = rootReg.childGroups();
+        for (const QString &ver : versions) {
+            QSettings verReg(rootPath + QStringLiteral("\\") + ver, QSettings::NativeFormat);
+            for (const QString &prod : verReg.childGroups()) {
+                QSettings prodReg(rootPath + QStringLiteral("\\") + ver + QStringLiteral("\\") + prod, QSettings::NativeFormat);
+                QString loc = prodReg.value(QStringLiteral("AcadLocation")).toString().trimmed();
+                if (loc.isEmpty()) loc = prodReg.value(QStringLiteral("Location")).toString().trimmed();
+                if (!loc.isEmpty()) {
+                    const QString candidate = QDir(loc).filePath(QStringLiteral("accoreconsole.exe"));
+                    if (QFileInfo::exists(candidate)) {
+                        regMatches.append(FoundAcad{ver, QDir::toNativeSeparators(candidate)});
+                    }
+                }
+            }
+        }
+    }
+    if (!regMatches.isEmpty()) {
+        std::sort(regMatches.begin(), regMatches.end(), [](const FoundAcad &a, const FoundAcad &b) {
+            return a.verKey.compare(b.verKey, Qt::CaseInsensitive) > 0; // newest R25..R19 first
+        });
+        return regMatches.first().exePath;
+    }
+#endif
+
+    const QString inPath = QStandardPaths::findExecutable(QStringLiteral("accoreconsole.exe"));
+    if (!inPath.isEmpty()) {
+        return QDir::toNativeSeparators(inPath);
+    }
+
+    const QDir autodeskDir(QStringLiteral("C:/Program Files/Autodesk"));
+    if (autodeskDir.exists()) {
+        const QStringList dirs = autodeskDir.entryList(QStringList{QStringLiteral("AutoCAD*")},
+                                                       QDir::Dirs, QDir::Name | QDir::Reversed);
+        for (const QString &d : dirs) {
+            const QString candidate = autodeskDir.filePath(d + QStringLiteral("/accoreconsole.exe"));
+            if (QFileInfo::exists(candidate)) {
+                return QDir::toNativeSeparators(candidate);
+            }
+        }
+    }
+    return {};
+}
+
+QJsonObject AiDwgEngine::capabilities()
+{
+    const QString core = findDwgCoreExe();
+    const QString acad = findAcCoreConsole();
+    return QJsonObject{
+        {"primary_engine", !core.isEmpty() ? QStringLiteral("AiDwgCore (встроенное автономное CAD/BIM-ядро)") : QStringLiteral("AutoCAD Core Console")},
+        {"dwg_core_available", !core.isEmpty()},
+        {"dwg_core_path", core},
+        {"dwg_core_server_mode", !core.isEmpty()},
+        {"standalone_drawing_builder", !core.isEmpty()},
+        {"standalone_vector_pdf_svg", !core.isEmpty()},
+        {"autocad_console_available", !acad.isEmpty()},
+        {"autocad_console_role", QStringLiteral("optional_proxy_fallback_only")},
+        {"autocad_console_path", acad}
+    };
+}
+
+void AiDwgEngine::shutdownServer()
+{
+    AiDwgPersistentDaemon::instance().shutdown();
+}
+
+QJsonObject AiDwgEngine::runDwgBatch(const QJsonArray &steps, bool stopOnError, int timeoutMs)
+{
+    if (steps.isEmpty()) {
+        return makeError(QStringLiteral("Передайте непустой массив steps для пакетного выполнения."));
+    }
+    return runDwgCore(QJsonObject{
+        {"op", QStringLiteral("batch")},
+        {"stop_on_error", stopOnError},
+        {"steps", steps}
+    }, timeoutMs);
+}
+
+QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
+{
+    const QString exe = findDwgCoreExe();
+    if (exe.isEmpty()) {
+        return makeError(QStringLiteral("Автономный модуль AiDwgCore.exe не найден рядом с AiLib.dll."));
+    }
+
+    // Fast path: persistent JSON-Lines --server daemon (warm JIT + LRU DocumentSessionCache)
+    if (qEnvironmentVariableIntValue("VPROJECT_AI_DWG_DISABLE_SERVER") == 0) {
+        QJsonObject daemonResp;
+        bool wasCancelled = false;
+        bool timedOut = false;
+        if (AiDwgPersistentDaemon::instance().call(exe, request, timeoutMs, daemonResp, wasCancelled, timedOut)) {
+            return daemonResp;
+        }
+        if (wasCancelled) {
+            return makeError(QStringLiteral("Операция AiDwgCore остановлена пользователем."));
+        }
+        if (timedOut) {
+            const QString derr = AiDwgPersistentDaemon::instance().lastStderr();
+            return makeError(QStringLiteral("Превышено время ожидания AiDwgCore (%1 с).%2")
+                .arg(timeoutMs / 1000)
+                .arg(derr.isEmpty() ? QString() : QStringLiteral(" Диагностика: ") + derr.left(300)));
+        }
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    const QString reqPath = tempDir + QStringLiteral("dwgcore_req_%1.json").arg(uid);
+    const QString resPath = tempDir + QStringLiteral("dwgcore_res_%1.json").arg(uid);
+
+    {
+        QFile f(reqPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось записать файл запроса для AiDwgCore."));
+        }
+        f.write(QJsonDocument(request).toJson(QJsonDocument::Compact));
+        f.close();
+    }
+
+    QProcess proc;
+    proc.start(exe, QStringList{
+        QStringLiteral("--req"), QDir::toNativeSeparators(reqPath),
+        QStringLiteral("--res"), QDir::toNativeSeparators(resPath)
+    });
+    const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    if (waitRes != AiProcWaitResult::Finished) {
+        QFile::remove(reqPath);
+        QFile::remove(resPath);
+        if (waitRes == AiProcWaitResult::Cancelled) {
+            return makeError(QStringLiteral("Операция AiDwgCore остановлена пользователем."));
+        }
+        return makeError(QStringLiteral("Превышено время ожидания AiDwgCore (%1 с).").arg(timeoutMs / 1000));
+    }
+
+    QByteArray outBytes;
+    if (QFileInfo::exists(resPath)) {
+        QFile rf(resPath);
+        if (rf.open(QIODevice::ReadOnly)) {
+            outBytes = rf.readAll();
+            rf.close();
+        }
+    }
+    const QString stdErr = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    QFile::remove(reqPath);
+    QFile::remove(resPath);
+
+    if (outBytes.isEmpty()) {
+        return makeError(QStringLiteral("AiDwgCore не вернул результат (код выхода %1): %2")
+                             .arg(proc.exitCode())
+                             .arg(stdErr.isEmpty() ? QStringLiteral("нет вывода") : stdErr));
+    }
+
+    QJsonParseError perr;
+    const QJsonDocument doc = QJsonDocument::fromJson(outBytes, &perr);
+    if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return makeError(QStringLiteral("Некорректный JSON от AiDwgCore: %1").arg(perr.errorString()));
+    }
+    return doc.object();
+}
+
+QJsonObject AiDwgEngine::mergePdfLossless(const QJsonObject &args)
+{
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("merge_pdf"));
+    return runDwgCore(req, 120000);
+}
+
+QString AiDwgEngine::lispEscape(const QString &s)
+{
+    QString out;
+    out.reserve(s.size() + 8);
+    for (const QChar ch : s) {
+        if (ch == '\\') out += QStringLiteral("\\\\");
+        else if (ch == '"') out += QStringLiteral("\\\"");
+        else if (ch == '\r') continue;
+        else if (ch == '\n') out += QStringLiteral("\\n");
+        else out += ch;
+    }
+    return out;
+}
+
+bool AiDwgEngine::runAcCoreScript(const QString &acExe,
+                                  const QString &inputDwg,
+                                  const QString &lispCode,
+                                  const QString &saveAsPath,
+                                  int timeoutMs,
+                                  QString *logOut,
+                                  QString *errOut)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    const QString lspPath = tempDir + QStringLiteral("ac_patch_%1.lsp").arg(uid);
+    const QString scrPath = tempDir + QStringLiteral("ac_patch_%1.scr").arg(uid);
+    // Always save to an isolated temp output first so saveAsPath == inputDwg can NEVER delete the source
+    // before AutoCAD opens it, and failed runs never leave a truncated target file.
+    const QString stagedOutPath = !saveAsPath.isEmpty()
+        ? (tempDir + QStringLiteral("ac_out_%1.dwg").arg(uid))
+        : QString();
+
+    {
+        QFile lf(lspPath);
+        if (!lf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать временный AutoLISP-файл.");
+            return false;
+        }
+        // Write UTF-8 with BOM so AutoCAD 2021+ (LISPSYS=1/2) reliably decodes Cyrillic strings
+        lf.write("\xEF\xBB\xBF", 3);
+        lf.write(lispCode.toUtf8());
+        lf.write("\n(princ)\n");
+        lf.close();
+    }
+
+    auto sanitizeScrPath = [](const QString &p) -> QString {
+        QString s = QFileInfo(p).absoluteFilePath();
+        s.replace('\\', '/');
+        s.remove('"');
+        s.remove('\r');
+        s.remove('\n');
+        return s;
+    };
+
+    const QString lspForAcad = sanitizeScrPath(lspPath);
+    // Detect AutoCAD major version from install path (2013..2017 use 2013 format; 2018+ use 2018 format)
+    QString saveVer = QStringLiteral("2018");
+    static const QRegularExpression yrRe(QStringLiteral(R"(AutoCAD\s*(20\d\d))"), QRegularExpression::CaseInsensitiveOption);
+    const auto yrMatch = yrRe.match(acExe);
+    if (yrMatch.hasMatch() && yrMatch.captured(1).toInt() < 2018) {
+        saveVer = QStringLiteral("2013");
+    }
+
+    QString scrText = QStringLiteral("FILEDIA 0\nCMDDIA 0\n(load \"%1\")\n").arg(lspForAcad);
+    if (!stagedOutPath.isEmpty()) {
+        QFile::remove(stagedOutPath);
+        const QString saveForAcad = sanitizeScrPath(stagedOutPath);
+        scrText += QStringLiteral("_SAVEAS %1 \"%2\"\n").arg(saveVer, saveForAcad);
+    }
+    scrText += QStringLiteral("_QUIT _Y\n");
+
+    {
+        QFile sf(scrPath);
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            QFile::remove(lspPath);
+            if (errOut) *errOut = QStringLiteral("Не удалось создать временный SCR-файл.");
+            return false;
+        }
+        sf.write(scrText.toUtf8());
+        sf.close();
+    }
+
+    QStringList procArgs;
+    if (!inputDwg.isEmpty()) {
+        procArgs << QStringLiteral("/i") << QDir::toNativeSeparators(inputDwg);
+    }
+    procArgs << QStringLiteral("/s") << QDir::toNativeSeparators(scrPath);
+    // Only pass /l ru-RU if the Russian language pack exists alongside accoreconsole.exe (avoids failing on EN AutoCAD)
+    const QDir acDir = QFileInfo(acExe).absoluteDir();
+    if (acDir.exists(QStringLiteral("ru-RU"))) {
+        procArgs << QStringLiteral("/l") << QStringLiteral("ru-RU");
+    }
+
+    QProcess proc;
+    proc.start(acExe, procArgs);
+    const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    if (waitRes != AiProcWaitResult::Finished) {
+        QFile::remove(lspPath);
+        QFile::remove(scrPath);
+        if (!stagedOutPath.isEmpty()) QFile::remove(stagedOutPath);
+        if (errOut) {
+            *errOut = (waitRes == AiProcWaitResult::Cancelled)
+                ? QStringLiteral("Операция AutoCAD Core Console остановлена пользователем.")
+                : QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с).").arg(timeoutMs / 1000);
+        }
+        return false;
+    }
+
+    const QString out = QString::fromLocal8Bit(proc.readAllStandardOutput()).right(4000);
+    const QString err = QString::fromLocal8Bit(proc.readAllStandardError()).right(2000);
+    if (logOut) *logOut = out;
+
+    QFile::remove(lspPath);
+    QFile::remove(scrPath);
+
+    if (!stagedOutPath.isEmpty()) {
+        if (!QFileInfo::exists(stagedOutPath)) {
+            if (errOut) {
+                *errOut = QStringLiteral("AutoCAD Core Console не создал выходной файл (exit=%1): %2 %3")
+                              .arg(proc.exitCode()).arg(out.right(600), err.right(400));
+            }
+            return false;
+        }
+        QDir().mkpath(QFileInfo(saveAsPath).absolutePath());
+        QFile::remove(saveAsPath);
+        if (!QFile::rename(stagedOutPath, saveAsPath)) {
+            const bool copied = QFile::copy(stagedOutPath, saveAsPath);
+            QFile::remove(stagedOutPath);
+            if (!copied) {
+                if (errOut) *errOut = QStringLiteral("Не удалось перенести выходной файл AutoCAD в %1.").arg(saveAsPath);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+QString AiDwgEngine::encodeFileToJpegDataUrl(const QString &imagePath, int maxDimPx, int quality)
+{
+    QImage img(imagePath);
+    if (img.isNull()) return {};
+    img = compositeWhite(img);
+    if (img.width() > maxDimPx || img.height() > maxDimPx) {
+        img = img.scaled(maxDimPx, maxDimPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    QByteArray bytes;
+    QBuffer buf(&bytes);
+    buf.open(QIODevice::WriteOnly);
+    if (!img.save(&buf, "JPEG", quality) || bytes.isEmpty()) return {};
+    return QStringLiteral("data:image/jpeg;base64,") + QString::fromLatin1(bytes.toBase64());
+}
+
+QJsonObject AiDwgEngine::applyOptionalUpload(const QString &outPath, int srcPlotId, const QJsonObject &args)
+{
+    QJsonObject extra;
+    if (args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+        return extra;
+    }
+    if (args.value("save_as_new_version").toBool(false) && srcPlotId > 0) {
+        const bool createNewDocVer = args.value("create_new_version").toBool(true);
+        if (createNewDocVer) {
+            const QString comment = !args.value("version_comment").toString().trimmed().isEmpty()
+                ? args.value("version_comment").toString().trimmed()
+                : args.value("comment").toString().trimmed();
+            const QJsonObject up = AiCadOfficeEngine::createDocumentNewVersion(
+                srcPlotId,
+                outPath,
+                args.value("version_int").toString().trimmed(),
+                args.value("version_ext").toString().trimmed(),
+                comment);
+            for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+                extra.insert(it.key(), it.value());
+            }
+        } else if (auto plot = gProjects ? gProjects->FindByIdPlot(srcPlotId) : nullptr) {
+            if (plot->LoadNA() != 0) {
+                extra.insert("uploaded", false);
+                extra.insert("upload_error", QStringLiteral("Нет прав на загрузку файла в текущую версию документа."));
+            } else {
+                const bool ok = PlotData::LOADFROMFILESIMPLE(plot->Id(), plot->DwgVersionMax(), outPath);
+                if (ok) plot->RefreshData(true);
+                extra.insert("uploaded", ok);
+                extra.insert("mode", QStringLiteral("update_current_version_file"));
+                extra.insert("updated_plot_id", srcPlotId);
+            }
+        }
+    } else if (args.value("target_project_id").toInt(0) > 0) {
+        QJsonObject upArgs = args;
+        upArgs.insert("project_id", args.value("target_project_id").toInt());
+        const QJsonObject up = AiCadOfficeEngine::uploadAndApplyMetadata(outPath, upArgs);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            extra.insert(it.key(), it.value());
+        }
+    }
+    return extra;
+}
+
+QJsonObject AiDwgEngine::inspectDwg(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    if (args.value(QStringLiteral("mode")).toString().trimmed().toLower() == QStringLiteral("block_catalog") ||
+        args.value(QStringLiteral("mode")).toString().trimmed().toLower() == QStringLiteral("extract_block_catalog")) {
+        if (cleanup) QFile::remove(srcPath);
+        return extractDwgBlockCatalog(args);
+    }
+
+    QJsonObject req{
+        {"op", QStringLiteral("inspect")},
+        {"file_path", QDir::toNativeSeparators(srcPath)},
+        {"layout", args.value("layout").toString()},
+        {"layer", args.value("layer").toString()},
+        {"query", args.value("query").toString()},
+        {"max_texts", args.value("max_texts").toInt(250)},
+        {"max_blocks", args.value("max_blocks").toInt(200)},
+        {"include_quantities", args.value("include_quantities").toBool(true)}
+    };
+
+    QJsonObject resp = runDwgCore(req, 60000);
+    QJsonObject catalogExtra;
+    if (resp.value("ok").toBool() && args.value(QStringLiteral("include_block_catalog")).toBool(false)) {
+        const QJsonObject catResp = runDwgCore(QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("extract_block_catalog")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+            {QStringLiteral("query"), args.value(QStringLiteral("query")).toString()},
+            {QStringLiteral("max_blocks"), args.value(QStringLiteral("max_blocks")).toInt(150)}
+        }, 45000);
+        if (catResp.value(QStringLiteral("ok")).toBool()) {
+            catalogExtra = catResp.value(QStringLiteral("result")).toObject();
+        }
+    }
+    if (cleanup) QFile::remove(srcPath);
+
+    if (!resp.value("ok").toBool()) {
+        // Fallback to accoreconsole if AiDwgCore is missing and AutoCAD is installed
+        if (findDwgCoreExe().isEmpty() && !findAcCoreConsole().isEmpty()) {
+            return AiCadOfficeEngine::extractDwgSpecData(args);
+        }
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value("result").toObject();
+    if (!catalogExtra.isEmpty()) {
+        resObj.insert(QStringLiteral("block_catalog"), catalogExtra.value(QStringLiteral("blocks")));
+        resObj.insert(QStringLiteral("block_catalog_total"), catalogExtra.value(QStringLiteral("blocks_count")));
+    }
+    resObj.insert("plot_id", plotId);
+    resObj.insert("title", title);
+    resObj.insert("format", ext);
+    resObj.insert("autocad_console_available", !findAcCoreConsole().isEmpty());
+    if (plotId > 0 && !args.contains("_orig_plot_id") && gProjects) {
+        if (auto plot = gProjects->FindByIdPlot(plotId)) {
+            resObj.insert("vproject_code", plot->CodeConst());
+            resObj.insert("vproject_sheet", plot->SheetConst());
+            resObj.insert("vproject_stage", plot->StageConst());
+            resObj.insert("vproject_section", plot->SectionConst());
+        }
+    }
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString expectedCode = args.value("expected_code").toString().trimmed();
+    QString expectedSheet = args.value("expected_sheet").toString().trimmed();
+    QString expectedStage = args.value("expected_stage").toString().trimmed();
+    QString expectedName = args.value("expected_name").toString().trimmed();
+
+    if (plotId > 0 && !args.contains("_orig_plot_id") && gProjects) {
+        if (auto plot = gProjects->FindByIdPlot(plotId)) {
+            if (expectedCode.isEmpty()) expectedCode = plot->CodeConst().trimmed();
+            if (expectedSheet.isEmpty()) expectedSheet = plot->SheetConst().trimmed();
+            if (expectedStage.isEmpty()) expectedStage = plot->StageConst().trimmed();
+            if (expectedName.isEmpty()) expectedName = plot->NameConst().trimmed();
+        }
+    }
+
+    const bool deepAudit = args.value("deep").toBool(true);
+    QJsonObject req{
+        {"op", deepAudit ? QStringLiteral("audit_deep") : QStringLiteral("audit")},
+        {"file_path", QDir::toNativeSeparators(srcPath)},
+        {"expected_code", expectedCode},
+        {"expected_sheet", expectedSheet},
+        {"expected_stage", expectedStage},
+        {"expected_name", expectedName}
+    };
+    if (args.contains("gap_tolerance")) req.insert("gap_tolerance", args.value("gap_tolerance"));
+    if (args.contains("overkill_tolerance")) req.insert("overkill_tolerance", args.value("overkill_tolerance"));
+    if (args.contains("min_paper_text_mm")) req.insert("min_paper_text_mm", args.value("min_paper_text_mm"));
+    if (args.contains("xref_map")) req.insert("xref_map", args.value("xref_map"));
+    if (args.contains("_vproject_xrefs_meta")) req.insert("_vproject_xrefs_meta", args.value("_vproject_xrefs_meta"));
+
+    QJsonObject resp = runDwgCore(req, 60000);
+    if (cleanup) QFile::remove(srcPath);
+    if (!resp.value("ok").toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value("result").toObject();
+    resObj.insert("plot_id", plotId);
+    resObj.insert("title", title);
+    resObj.insert("format", ext);
+    resObj.insert("autocad_console_available", !findAcCoreConsole().isEmpty());
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    const QString layoutName = args.value("layout").toString().trimmed();
+    const int renderMaxPx = qBound(1000, args.value("max_px").toInt(3200), 3200);
+    const int visionMaxPx = qMin(renderMaxPx, 1800);
+    const int maxLayouts = qBound(1, args.value("max_layouts").toInt(8), 24);
+    const int timeBudgetMs = qMax(0, args.value("time_budget_ms").toInt(0));
+    const bool skipVisionBase64 = args.value("skip_vision_base64").toBool(false);
+    // Primary engine: fast standalone AiDwgCore 2D renderer (AutoCAD plot is opt-in via use_autocad_plot=true or fallback if core missing)
+    const bool useAutoCadPlot = args.value("use_autocad_plot").toBool(false) || findDwgCoreExe().isEmpty();
+
+    // Auto-attach cached VProject XRef map for this file path if caller didn't pass one explicitly
+    QJsonObject effectiveXrefMap = args.value("xref_map").toObject();
+    if (effectiveXrefMap.isEmpty()) {
+        QMutexLocker lk(&dwgPreviewCacheMutex());
+        effectiveXrefMap = xrefMapByFilePathCache().value(normalizeCachePathKey(srcPath));
+    }
+
+    // Fast in-memory preview cache for identical (file, mtime, size, layout, max_px, max_layouts, style, skip_vision)
+    const QFileInfo srcFi(srcPath);
+    const QString previewCacheKey = !cleanup
+        ? QStringLiteral("%1|%2|%3|%4|%5|%6|%7|%8|%9")
+              .arg(normalizeCachePathKey(srcPath))
+              .arg(srcFi.size())
+              .arg(srcFi.lastModified().toMSecsSinceEpoch())
+              .arg(layoutName)
+              .arg(renderMaxPx)
+              .arg(maxLayouts)
+              .arg(args.value("plot_style").toString())
+              .arg(effectiveXrefMap.size())
+              .arg(skipVisionBase64 ? 1 : 0)
+        : QString();
+    if (!previewCacheKey.isEmpty() && !useAutoCadPlot) {
+        QMutexLocker lk(&dwgPreviewCacheMutex());
+        auto it = dwgPreviewResultCache().constFind(previewCacheKey);
+        if (it != dwgPreviewResultCache().constEnd()) {
+            bool allExist = !it->imagePaths.isEmpty();
+            for (const QString &p : it->imagePaths) {
+                if (!QFileInfo::exists(p)) {
+                    allExist = false;
+                    break;
+                }
+            }
+            if (allExist) {
+                return it->response;
+            }
+        }
+    }
+
+    // If invoked directly on the main GUI thread (e.g. from lightbox preview or Plan Review),
+    // offload the heavy rendering to a worker QThread while pumping paint events so VProject NEVER freezes!
+    if (QCoreApplication::instance() &&
+        QThread::currentThread() == QCoreApplication::instance()->thread() &&
+        !args.value(QStringLiteral("_already_offloaded")).toBool(false)) {
+        QJsonObject workerArgs = args;
+        workerArgs.insert(QStringLiteral("file_path"), srcPath);
+        workerArgs.insert(QStringLiteral("plot_id"), 0);
+        if (plotId > 0) workerArgs.insert(QStringLiteral("_orig_plot_id"), plotId);
+        if (!title.isEmpty()) workerArgs.insert(QStringLiteral("_plot_title"), title);
+        if (!effectiveXrefMap.isEmpty()) workerArgs.insert(QStringLiteral("xref_map"), effectiveXrefMap);
+        workerArgs.insert(QStringLiteral("_already_offloaded"), true);
+
+        QJsonObject asyncRes;
+        QEventLoop waitLoop;
+        QThread *worker = QThread::create([&asyncRes, workerArgs]() {
+            asyncRes = AiDwgEngine::renderDwgPreview(workerArgs);
+        });
+        QObject::connect(worker, &QThread::finished, &waitLoop, &QEventLoop::quit);
+        worker->start();
+        waitLoop.exec(QEventLoop::ExcludeUserInputEvents);
+        worker->wait();
+        delete worker;
+        if (cleanup) QFile::remove(srcPath);
+        return asyncRes;
+    }
+
+    const QString outDir = tempDir + QStringLiteral("dwg_vis_%1").arg(uid);
+    QDir().mkpath(outDir);
+
+    QJsonArray visionImages;
+    QJsonArray renderedMeta;
+    QStringList renderedImgPaths;
+    QString engineUsed;
+
+    // Optional Layer 2 (only when explicitly requested via use_autocad_plot=true or AiDwgCore unavailable)
+    const QString acExe = useAutoCadPlot ? findAcCoreConsole() : QString();
+    if (!acExe.isEmpty()) {
+#ifdef _DEBUG
+        const QString pdfDll = QStringLiteral("Qt6Pdfd");
+#else
+        const QString pdfDll = QStringLiteral("Qt6Pdf");
+#endif
+        QLibrary pdfLib(pdfDll);
+        if (pdfLib.load()) {
+            const QString pdfOut = outDir + QStringLiteral("/plot_preview.pdf");
+            QString pdfForAcad = QFileInfo(pdfOut).absoluteFilePath();
+            pdfForAcad.replace('\\', '/');
+            const QString targetLayout = layoutName.isEmpty() ? QStringLiteral("Model") : layoutName;
+            const QString plotLisp = QStringLiteral(
+                "(defun vp_plot_pdf (lay outpdf / )\n"
+                "  (setvar \"CMDECHO\" 0)\n"
+                "  (setvar \"FILEDIA\" 0)\n"
+                "  (if (/= (strcase lay) \"MODEL\") (vl-catch-all-apply 'setvar (list \"CTAB\" lay)))\n"
+                "  (vl-catch-all-apply 'command (list \"_-PLOT\" \"_Y\" \"\" \"DWG To PDF.pc3\" \"ISO full bleed A3 (420.00 x 297.00 MM)\" \"_M\" \"_L\" \"_N\" \"_E\" \"_F\" \"_C\" \"_Y\" \".\" \"_Y\" \"_A\" outpdf \"_N\" \"_Y\"))\n"
+                ")\n"
+                "(vp_plot_pdf \"%1\" \"%2\")\n")
+                .arg(lispEscape(targetLayout), lispEscape(pdfForAcad));
+
+            QString acLog, acErr;
+            if (runAcCoreScript(acExe, srcPath, plotLisp, QString(), 60000, &acLog, &acErr) &&
+                QFileInfo::exists(pdfOut) && QFileInfo(pdfOut).size() > 500) {
+                QPdfDocument pdf;
+                if (pdf.load(pdfOut) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
+                    const int pagesToRender = qMin(pdf.pageCount(), maxLayouts);
+                    for (int i = 0; i < pagesToRender; ++i) {
+                        QSizeF pt = pdf.pagePointSize(i);
+                        if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
+                        const double sc = static_cast<double>(renderMaxPx) / qMax(pt.width(), pt.height());
+                        const QImage img = compositeWhite(pdf.render(i, QSize(qMax(100, int(pt.width() * sc)),
+                                                                              qMax(100, int(pt.height() * sc)))));
+                        if (!img.isNull()) {
+                            const QString pngPath = outDir + QStringLiteral("/acad_page_%1.png").arg(i + 1);
+                            img.save(pngPath, "PNG");
+                            renderedImgPaths.append(pngPath);
+                            renderedMeta.append(QJsonObject{
+                                {"layout", targetLayout},
+                                {"page", i + 1},
+                                {"image_path", QDir::toNativeSeparators(pngPath)},
+                                {"width", img.width()},
+                                {"height", img.height()}
+                            });
+                            if (!skipVisionBase64) {
+                                const QString dataUrl = encodeFileToJpegDataUrl(pngPath, visionMaxPx, 86);
+                                if (!dataUrl.isEmpty()) {
+                                    visionImages.append(QJsonObject{
+                                        {"label", QStringLiteral("DWG «%1» — %2 (стр. %3)").arg(title, targetLayout).arg(i + 1)},
+                                        {"mime", QStringLiteral("image/jpeg")},
+                                        {"data_url", dataUrl}
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    pdf.close();
+                    if (!renderedMeta.isEmpty()) {
+                        engineUsed = QStringLiteral("AutoCAD Core Console (DWG To PDF.pc3) + Qt6Pdf");
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 1 (standalone fallback / fast mode): built-in 2D renderer in AiDwgCore.exe (ACadSharp)
+    QJsonArray availableLayouts;
+    if (renderedMeta.isEmpty()) {
+        QJsonObject req{
+            {"op", QStringLiteral("render")},
+            {"file_path", QDir::toNativeSeparators(srcPath)},
+            {"layout", layoutName},
+            {"output_dir", QDir::toNativeSeparators(outDir)},
+            {"max_px", renderMaxPx},
+            {"max_layouts", maxLayouts}
+        };
+        if (timeBudgetMs > 0) req.insert("time_budget_ms", timeBudgetMs);
+        if (!effectiveXrefMap.isEmpty()) req.insert("xref_map", effectiveXrefMap);
+        if (args.contains("xref_fade")) req.insert("xref_fade", args.value("xref_fade"));
+        if (args.contains("resolve_xrefs")) req.insert("resolve_xrefs", args.value("resolve_xrefs"));
+        if (args.contains("plot_style")) req.insert("plot_style", args.value("plot_style"));
+        const QJsonObject resp = runDwgCore(req, 60000);
+        if (!resp.value("ok").toBool()) {
+            if (cleanup) QFile::remove(srcPath);
+            return resp;
+        }
+        const QJsonObject rObj = resp.value("result").toObject();
+        engineUsed = rObj.value("engine").toString(QStringLiteral("AiDwgCore 2D Renderer"));
+        availableLayouts = rObj.value("available_layouts").toArray();
+        for (const QJsonValue &iv : rObj.value("images").toArray()) {
+            const QJsonObject im = iv.toObject();
+            const QString imgPath = im.value("image_path").toString();
+            const QString lay = im.value("layout").toString();
+            if (imgPath.isEmpty() || !QFileInfo::exists(imgPath)) continue;
+            renderedImgPaths.append(imgPath);
+            renderedMeta.append(im);
+            if (!skipVisionBase64) {
+                const QString dataUrl = encodeFileToJpegDataUrl(imgPath, visionMaxPx, 86);
+                if (!dataUrl.isEmpty()) {
+                    visionImages.append(QJsonObject{
+                        {"label", QStringLiteral("DWG «%1» — лист %2").arg(title, lay)},
+                        {"mime", QStringLiteral("image/jpeg")},
+                        {"data_url", dataUrl}
+                    });
+                }
+            }
+        }
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+
+    if (renderedMeta.isEmpty()) {
+        return makeError(QStringLiteral("Не удалось отрендерить изображение чертежа DWG."));
+    }
+
+    QJsonObject out{
+        {"plot_id", plotId},
+        {"title", title},
+        {"format", ext},
+        {"engine", engineUsed},
+        {"rendered_pages", renderedMeta.size()},
+        {"available_layouts", availableLayouts},
+        {"images", renderedMeta},
+        {"_vision_images", visionImages}
+    };
+    const QJsonObject okResp = makeOk(out);
+    if (!previewCacheKey.isEmpty() && !useAutoCadPlot) {
+        QMutexLocker lk(&dwgPreviewCacheMutex());
+        if (dwgPreviewResultCache().size() >= 24) dwgPreviewResultCache().clear();
+        dwgPreviewResultCache().insert(previewCacheKey, CachedPreviewEntry{okResp, renderedImgPaths});
+    }
+    return okResp;
+}
+
+QJsonObject AiDwgEngine::renderDwgInteractiveScene(const QJsonObject &args)
+{
+    if (findDwgCoreExe().isEmpty()) {
+        return makeError(QStringLiteral("Не найден модуль AiDwgCore.exe для интерактивного редактирования DWG."));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outDir = args.value(QStringLiteral("output_dir")).toString().trimmed();
+    if (outDir.isEmpty()) {
+        outDir = tempDir + QStringLiteral("dwg_markup_%1").arg(uid);
+    }
+    QDir().mkpath(outDir);
+
+    // If downloaded from DB and caller asks to keep local cache (for fast layout/style switching inside the editor),
+    // preserve the downloaded copy in outDir so subsequent switches reuse the exact file in milliseconds.
+    const bool keepLocalCopy = args.value(QStringLiteral("keep_local_copy")).toBool(false);
+    QString resolvedPath = srcPath;
+    if (cleanup && keepLocalCopy) {
+        const QString cachedPath = QDir(outDir).filePath(QStringLiteral("%1.%2").arg(slug, ext));
+        QFile::remove(cachedPath);
+        if (QFile::rename(srcPath, cachedPath) || QFile::copy(srcPath, cachedPath)) {
+            if (QFileInfo::exists(srcPath) && srcPath != cachedPath) QFile::remove(srcPath);
+            resolvedPath = cachedPath;
+            cleanup = false;
+        }
+    }
+
+    QJsonObject req{
+        {"op", QStringLiteral("render_interactive_scene")},
+        {"file_path", QDir::toNativeSeparators(resolvedPath)},
+        {"layout", args.value(QStringLiteral("layout")).toString().trimmed()},
+        {"output_dir", QDir::toNativeSeparators(outDir)},
+        {"max_px", qBound(1000, args.value(QStringLiteral("max_px")).toInt(3000), 4200)},
+        {"max_pickables", qBound(500, args.value(QStringLiteral("max_pickables")).toInt(8000), 15000)},
+        {"show_grid", args.value(QStringLiteral("show_grid")).toBool(false)},
+        {"include_xref_pickables", args.value(QStringLiteral("include_xref_pickables")).toBool(true)},
+        {"full_extents", args.value(QStringLiteral("full_extents")).toBool(false)}
+    };
+    if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+    if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+    if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
+
+    const QJsonObject resp = runDwgCore(req, 60000);
+    if (cleanup) QFile::remove(srcPath);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+    resObj.insert(QStringLiteral("format"), ext);
+    resObj.insert(QStringLiteral("resolved_file_path"), QDir::toNativeSeparators(resolvedPath));
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::renderDwgInteractiveTile(const QJsonObject &args)
+{
+    if (findDwgCoreExe().isEmpty()) {
+        return makeError(QStringLiteral("Не найден модуль AiDwgCore.exe для рендеринга фрагмента DWG."));
+    }
+    const QString filePath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+        return makeError(QStringLiteral("Файл DWG не найден для рендеринга HD-фрагмента."));
+    }
+    const QJsonArray worldBbox = args.value(QStringLiteral("world_bbox")).toArray();
+    if (worldBbox.size() < 4) {
+        return makeError(QStringLiteral("Не указан world_bbox для рендеринга HD-фрагмента."));
+    }
+
+    QString outDir = args.value(QStringLiteral("output_dir")).toString().trimmed();
+    if (outDir.isEmpty()) {
+        outDir = defaultTempDir() + QStringLiteral("dwg_tiles");
+    }
+    QDir().mkpath(outDir);
+
+    QJsonObject req{
+        {"op", QStringLiteral("render_interactive_tile")},
+        {"file_path", QDir::toNativeSeparators(filePath)},
+        {"layout", args.value(QStringLiteral("layout")).toString().trimmed()},
+        {"world_bbox", worldBbox},
+        {"output_dir", QDir::toNativeSeparators(outDir)},
+        {"max_px", qBound(400, args.value(QStringLiteral("max_px")).toInt(2200), 3600)},
+        {"show_grid", args.value(QStringLiteral("show_grid")).toBool(false)},
+        {"include_pickables", args.value(QStringLiteral("include_pickables")).toBool(true)},
+        {"max_pickables", qBound(200, args.value(QStringLiteral("max_pickables")).toInt(5000), 10000)},
+        {"include_xref_pickables", args.value(QStringLiteral("include_xref_pickables")).toBool(true)}
+    };
+    if (args.contains(QStringLiteral("output_path"))) req.insert(QStringLiteral("output_path"), args.value(QStringLiteral("output_path")));
+    if (args.contains(QStringLiteral("image_format"))) req.insert(QStringLiteral("image_format"), args.value(QStringLiteral("image_format")));
+    if (args.contains(QStringLiteral("units_per_mm"))) req.insert(QStringLiteral("units_per_mm"), args.value(QStringLiteral("units_per_mm")));
+    if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+    if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+    if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
+
+    return runDwgCore(req, 30000);
+}
+
+QJsonObject AiDwgEngine::extractSpecBatch(const QJsonObject &args)
+{
+    if (findDwgCoreExe().isEmpty()) {
+        return AiCadOfficeEngine::extractDwgSpecData(args);
+    }
+
+    struct TargetDwg {
+        int plotId = 0;
+        QString code;
+        QString sheet;
+        QString title;
+        QString path;
+        bool cleanup = false;
+    };
+
+    QList<TargetDwg> targets;
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    const QString localPath = args.value("dwg_path").toString().trimmed();
+    const int plotId = args.value("plot_id").toInt(0);
+    const int projectId = args.value("project_id").toInt(0);
+    const QString section = args.value("section").toString().trimmed();
+    const int maxDrawings = qBound(1, args.value("max_drawings").toInt(15), 40);
+
+    const QJsonArray preparedTargets = args.value("_prepared_targets").toArray();
+    if (!preparedTargets.isEmpty()) {
+        for (const QJsonValue &tv : preparedTargets) {
+            const QJsonObject to = tv.toObject();
+            const QString p = to.value("path").toString();
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                targets.append({
+                    to.value("plot_id").toInt(0),
+                    to.value("code").toString(),
+                    to.value("sheet").toString(),
+                    to.value("title").toString(),
+                    p,
+                    false
+                });
+            }
+        }
+        if (targets.isEmpty()) {
+            return makeError(QStringLiteral("Не найдены подготовленные DWG-файлы для анализа."));
+        }
+    } else if (!localPath.isEmpty()) {
+        if (!QFileInfo::exists(localPath)) return makeError(QStringLiteral("Файл DWG не найден: %1").arg(localPath));
+        targets.append({0, QFileInfo(localPath).baseName(), {}, QFileInfo(localPath).fileName(), localPath, false});
+    } else if (plotId > 0) {
+        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
+        if (!plot) return makeError(QStringLiteral("Документ #%1 не найден.").arg(plotId));
+        const QString dl = tempDir + QStringLiteral("spec_%1_%2.dwg").arg(uid).arg(plotId);
+        if (!GenWordDoc::DownloadFile(plotId, dl)) return makeError(QStringLiteral("Не удалось скачать DWG #%1.").arg(plotId));
+        targets.append({plotId, plot->CodeConst(), plot->SheetConst(), formatPlotDisplayTitle(plot), dl, true});
+    } else if (projectId > 0) {
+        auto proj = gProjects ? gProjects->FindByIdProject(projectId) : nullptr;
+        if (!proj) return makeError(QStringLiteral("Проект #%1 не найден.").arg(projectId));
+        for (const auto &plot : proj->PlotListConst()) {
+            if (targets.size() >= maxDrawings) break;
+            if (!plot || plot->Deleted() != 0 || plot->Cancelled() != 0 || plot->IsEmpty()) continue;
+            if (!plot->IsAcadDrawing()) continue;
+            if (!section.isEmpty() && !plot->SectionConst().contains(section, Qt::CaseInsensitive)) continue;
+            const QString dl = tempDir + QStringLiteral("spec_%1_%2.dwg").arg(uid).arg(plot->Id());
+            if (GenWordDoc::DownloadFile(plot->Id(), dl)) {
+                targets.append({plot->Id(), plot->CodeConst(), plot->SheetConst(), formatPlotDisplayTitle(plot), dl, true});
+            }
+        }
+        if (targets.isEmpty()) {
+            return makeError(QStringLiteral("В указанном проекте/разделе не найдено DWG-чертежей."));
+        }
+    } else {
+        return makeError(QStringLiteral("Укажите plot_id, project_id или dwg_path."));
+    }
+
+    QJsonArray drawingsJson;
+    QMap<QString, int> globalBlockCounts;
+    QMap<QString, QString> globalBlockSamples;
+    QMap<QString, double> globalLayerLengths;
+    QMap<QString, double> globalLayerAreas;
+
+    for (const auto &t : targets) {
+        if (AiToolCancellation::isCancelled()) {
+            for (const auto &rem : targets) {
+                if (rem.cleanup && QFileInfo::exists(rem.path)) QFile::remove(rem.path);
+            }
+            return makeError(QStringLiteral("Извлечение спецификации из DWG остановлено пользователем."));
+        }
+        const QJsonObject resp = runDwgCore(QJsonObject{
+            {"op", QStringLiteral("inspect")},
+            {"file_path", QDir::toNativeSeparators(t.path)},
+            {"max_texts", 80},
+            {"max_blocks", 150},
+            {"include_quantities", true}
+        }, 45000);
+        if (t.cleanup) QFile::remove(t.path);
+        if (!resp.value("ok").toBool()) continue;
+
+        const QJsonObject r = resp.value("result").toObject();
+        for (const QJsonValue &bv : r.value("blocks_summary").toArray()) {
+            const QJsonObject bo = bv.toObject();
+            const QString key = bo.value("block_and_layer").toString();
+            globalBlockCounts[key] += bo.value("count").toInt(0);
+            if (!bo.value("sample_attrs").toString().isEmpty() && !globalBlockSamples.contains(key)) {
+                globalBlockSamples[key] = bo.value("sample_attrs").toString();
+            }
+        }
+        for (const QJsonValue &lv : r.value("layers").toArray()) {
+            const QJsonObject lo = lv.toObject();
+            const QString ln = lo.value("name").toString();
+            const double len = lo.value("total_length").toDouble(0.0);
+            const double area = lo.value("total_area").toDouble(0.0);
+            if (len > 0.001) globalLayerLengths[ln] += len;
+            if (area > 0.001) globalLayerAreas[ln] += area;
+        }
+        drawingsJson.append(QJsonObject{
+            {"plot_id", t.plotId},
+            {"code", t.code},
+            {"sheet", t.sheet},
+            {"title", t.title},
+            {"dwg_version", r.value("dwg_version")},
+            {"layers_count", r.value("layers_count")},
+            {"blocks", r.value("blocks_summary")},
+            {"attributed_blocks", r.value("attributed_blocks")},
+            {"tables", r.value("tables")}
+        });
+    }
+
+    QJsonArray aggBlocks;
+    for (auto it = globalBlockCounts.cbegin(); it != globalBlockCounts.cend(); ++it) {
+        aggBlocks.append(QJsonObject{
+            {"block_and_layer", it.key()},
+            {"total_count", it.value()},
+            {"sample_attrs", globalBlockSamples.value(it.key())}
+        });
+    }
+    QJsonArray aggQuantities;
+    QSet<QString> allLayerNames;
+    for (auto it = globalLayerLengths.cbegin(); it != globalLayerLengths.cend(); ++it) allLayerNames.insert(it.key());
+    for (auto it = globalLayerAreas.cbegin(); it != globalLayerAreas.cend(); ++it) allLayerNames.insert(it.key());
+    QStringList sortedLayers = allLayerNames.values();
+    std::sort(sortedLayers.begin(), sortedLayers.end());
+    for (const QString &ln : sortedLayers) {
+        aggQuantities.append(QJsonObject{
+            {"layer", ln},
+            {"total_length", globalLayerLengths.value(ln, 0.0)},
+            {"total_area", globalLayerAreas.value(ln, 0.0)}
+        });
+    }
+
+    return makeOk(QJsonObject{
+        {"engine", QStringLiteral("AiDwgCore (ACadSharp)")},
+        {"drawings_processed", drawingsJson.size()},
+        {"aggregated_blocks", aggBlocks},
+        {"aggregated_layer_quantities", aggQuantities},
+        {"drawings", drawingsJson}
+    });
+}
+
+QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
+{
+    const QJsonArray updates = args.value("updates").toArray();
+    if (updates.isEmpty()) {
+        return makeError(QStringLiteral("Укажите массив updates: [{tag, new_value, block_name?, layout?, handle?}]."));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_attr_%2.%3").arg(slug, uid, ext);
+    }
+
+    const bool allowProxySave = args.value("allow_proxy_save").toBool(false);
+    const QJsonObject coreRes = runDwgCore(QJsonObject{
+        {"op", QStringLiteral("edit_attributes")},
+        {"file_path", QDir::toNativeSeparators(srcPath)},
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"allow_proxy_save", allowProxySave},
+        {"updates", updates}
+    }, 60000);
+
+    QJsonObject finalResult;
+    const bool needsAcad = coreRes.value("ok").toBool() &&
+                           coreRes.value("result").toObject().value("needs_autocad_backend").toBool(false);
+
+    if (needsAcad || !coreRes.value("ok").toBool()) {
+        const QString acExe = findAcCoreConsole();
+        if (needsAcad && !acExe.isEmpty()) {
+            // Lossless AutoCAD Core Console AutoLISP patch (works on any AutoCAD 2013..2026+, preserves 100% proxies!)
+            const bool allowAll = args.value("allow_all").toBool(false);
+            QString rulesLisp;
+            for (const QJsonValue &uv : updates) {
+                const QJsonObject u = uv.toObject();
+                const QString bName = u.value("block_name").toString().trimmed().toUpper();
+                const QString tag = u.value("tag").toString().trimmed().toUpper();
+                const QString handle = u.value("handle").toString().trimmed().toUpper();
+                const QString lay = u.value("layout").toString().trimmed().toUpper();
+                const bool hasOld = u.contains("old_value") && !u.value("old_value").isNull();
+                const QString oldVal = hasOld ? u.value("old_value").toString().toUpper() : QString();
+                if (!allowAll && bName.isEmpty() && tag.isEmpty() && handle.isEmpty() && lay.isEmpty() && !hasOld) {
+                    if (cleanup) QFile::remove(srcPath);
+                    return makeError(QStringLiteral("Правило обновления атрибута должно указывать хотя бы один фильтр (handle, tag, block_name, layout или old_value)."));
+                }
+                rulesLisp += QStringLiteral("  (list \"%1\" \"%2\" \"%3\" \"%4\" \"%5\" %6 \"%7\")\n")
+                                 .arg(lispEscape(bName),
+                                      lispEscape(tag),
+                                      lispEscape(u.value("new_value").toString()),
+                                      lispEscape(handle),
+                                      lispEscape(lay),
+                                      hasOld ? QStringLiteral("T") : QStringLiteral("nil"),
+                                      lispEscape(oldVal));
+            }
+            const QString lisp = QStringLiteral(
+                "(vl-load-com)\n"
+                "(setq *vp_cnt* 0)\n"
+                "(setq *vp_rules* (list\n%1))\n"
+                "(setq *vp_doc* (vla-get-ActiveDocument (vlax-get-acad-object)))\n"
+                "(vlax-for lay (vla-get-Layouts *vp_doc*)\n"
+                "  (setq lname (strcase (vla-get-Name lay)))\n"
+                "  (setq blk (vla-get-Block lay))\n"
+                "  (vlax-for ent blk\n"
+                "    (if (and (= \"AcDbBlockReference\" (vla-get-ObjectName ent)) (= :vlax-true (vla-get-HasAttributes ent)))\n"
+                "      (progn\n"
+                "        (setq bname (strcase (vla-get-EffectiveName ent)))\n"
+                "        (setq bhandle (strcase (vla-get-Handle ent)))\n"
+                "        (foreach att (vlax-invoke ent 'GetAttributes)\n"
+                "          (setq atag (strcase (vla-get-TagString att)))\n"
+                "          (setq ahandle (strcase (vla-get-Handle att)))\n"
+                "          (setq aval (strcase (vla-get-TextString att)))\n"
+                "          (foreach r *vp_rules*\n"
+                "            (setq rb (nth 0 r) rt (nth 1 r) rv (nth 2 r) rh (nth 3 r) rl (nth 4 r) rhasold (nth 5 r) rold (nth 6 r))\n"
+                "            (if (and (or (= rl \"\") (= rl lname))\n"
+                "                     (or (= rh \"\") (= rh bhandle) (= rh ahandle))\n"
+                "                     (or (= rb \"\") (vl-string-search rb bname))\n"
+                "                     (or (= rt \"\") (= rt atag))\n"
+                "                     (or (not rhasold) (= rold aval)))\n"
+                "              (progn (vla-put-TextString att rv) (setq *vp_cnt* (1+ *vp_cnt*)))\n"
+                "            )\n"
+                "          )\n"
+                "        )\n"
+                "      )\n"
+                "    )\n"
+                "  )\n"
+                ")\n"
+                "(princ (strcat \"\\nVP_CHANGED=\" (itoa *vp_cnt*) \"\\n\"))\n").arg(rulesLisp);
+
+            QString acLog, acErr;
+            if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 90000, &acLog, &acErr)) {
+                if (cleanup) QFile::remove(srcPath);
+                return makeError(acErr);
+            }
+            int changed = 0;
+            static const QRegularExpression cntRe(R"(VP_CHANGED=(\d+))");
+            const auto cm = cntRe.match(acLog);
+            if (cm.hasMatch()) changed = cm.captured(1).toInt();
+
+            finalResult = QJsonObject{
+                {"engine", QStringLiteral("AutoCAD Core Console (lossless proxy-safe)")},
+                {"output_path", QDir::toNativeSeparators(outPath)},
+                {"changes_count", changed},
+                {"has_proxies", true},
+                {"edited", true}
+            };
+        } else {
+            if (cleanup) QFile::remove(srcPath);
+            if (needsAcad) {
+                return makeError(QStringLiteral(
+                    "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы), а AutoCAD на этом ПК не найден. "
+                    "Чтобы не повредить прокси при сохранении, выполните правку на ПК с AutoCAD или повторите вызов с allow_proxy_save=true (в Режиме плана черновик можно проверить перед сохранением)."));
+            }
+            return coreRes;
+        }
+    } else {
+        finalResult = coreRes.value("result").toObject();
+        finalResult.insert("edited", true);
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+    finalResult.insert("plot_id", plotId);
+    finalResult.insert("title", title);
+    const int attrChanges = finalResult.value("changes_count").toInt(finalResult.value("updated_count").toInt(-1));
+    if (attrChanges == 0) {
+        if (!outPath.isEmpty() && QFileInfo::exists(outPath)) QFile::remove(outPath);
+        finalResult.insert("no_effective_changes", true);
+        finalResult.insert("edited", false);
+        finalResult.insert("saved", false);
+        finalResult.insert("output_path", QString());
+        finalResult.insert("staged_for_review", false);
+        finalResult.insert("db_modified", false);
+        finalResult.insert("warning", QStringLiteral(
+            "ВНИМАНИЕ: в чертеже DWG изменено 0 атрибутов! Файл не сохранён и не поставлен в план ревью. "
+            "Проверьте точные имена блоков, тегов и значений через inspect_dwg — не сообщайте об успешной правке."));
+        return makeOk(finalResult);
+    }
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
+    return makeOk(finalResult);
+}
+
+QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
+{
+    const QJsonObject replacements = args.value("replacements").toObject();
+    if (replacements.isEmpty()) {
+        return makeError(QStringLiteral("Укажите объект replacements: {\"старый текст\": \"новый текст\"}."));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_text_%2.%3").arg(slug, uid, ext);
+    }
+
+    const bool allowProxySave = args.value("allow_proxy_save").toBool(false);
+    const QJsonObject coreRes = runDwgCore(QJsonObject{
+        {"op", QStringLiteral("replace_text")},
+        {"file_path", QDir::toNativeSeparators(srcPath)},
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"allow_proxy_save", allowProxySave},
+        {"replacements", replacements},
+        {"layout", args.value("layout").toString()},
+        {"layer", args.value("layer").toString()},
+        {"handles", args.value("handles").toArray()},
+        {"include_attributes", args.value("include_attributes").toBool(true)},
+        {"case_sensitive", args.value("case_sensitive").toBool(true)}
+    }, 60000);
+
+    QJsonObject finalResult;
+    const bool needsAcad = coreRes.value("ok").toBool() &&
+                           coreRes.value("result").toObject().value("needs_autocad_backend").toBool(false);
+
+    if (needsAcad || !coreRes.value("ok").toBool()) {
+        const QString acExe = findAcCoreConsole();
+        if (needsAcad && !acExe.isEmpty()) {
+            QString pairsLisp;
+            for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) {
+                if (it.key().isEmpty()) continue; // guard against infinite loop on empty search string
+                pairsLisp += QStringLiteral("  (cons \"%1\" \"%2\")\n")
+                                 .arg(lispEscape(it.key()), lispEscape(it.value().toVariant().toString()));
+            }
+            if (pairsLisp.isEmpty()) {
+                if (cleanup) QFile::remove(srcPath);
+                return makeError(QStringLiteral("Параметр replacements не содержит непустых ключей для замены."));
+            }
+            const bool incAttr = args.value("include_attributes").toBool(true);
+            const bool caseSens = args.value("case_sensitive").toBool(true);
+            const QString layFilter = args.value("layout").toString().trimmed().toUpper();
+            const QString layerFilter = args.value("layer").toString().trimmed().toUpper();
+            QString handlesLisp;
+            for (const QJsonValue &hv : args.value("handles").toArray()) {
+                QString h = hv.toString().trimmed().toUpper();
+                if (h.startsWith(QStringLiteral("0X"))) h = h.mid(2);
+                if (!h.isEmpty()) handlesLisp += QStringLiteral(" \"%1\"").arg(lispEscape(h));
+            }
+            const QString lisp = QStringLiteral(
+                "(vl-load-com)\n"
+                "(defun vp_str_replace (str old new ci / pos olen nlen sfind ofind)\n"
+                "  (setq pos 0 olen (strlen old) nlen (strlen new))\n"
+                "  (if (= olen 0) str\n"
+                "    (progn\n"
+                "      (setq ofind (if ci (strcase old) old))\n"
+                "      (while (setq pos (vl-string-search ofind (if ci (strcase str) str) pos))\n"
+                "        (setq str (strcat (substr str 1 pos) new (substr str (+ pos olen 1)))\n"
+                "              pos (+ pos nlen)))\n"
+                "      str)))\n"
+                "(defun vp_apply_pairs (s / res)\n"
+                "  (setq res s)\n"
+                "  (foreach p *vp_pairs* (setq res (vp_str_replace res (car p) (cdr p) %3)))\n"
+                "  res)\n"
+                "(setq *vp_cnt* 0)\n"
+                "(setq *vp_pairs* (list\n%1))\n"
+                "(setq *vp_lay_filter* \"%4\" *vp_layer_filter* \"%5\" *vp_handles* (list%6))\n"
+                "(setq *vp_doc* (vla-get-ActiveDocument (vlax-get-acad-object)))\n"
+                "(vlax-for lay (vla-get-Layouts *vp_doc*)\n"
+                "  (setq lname (strcase (vla-get-Name lay)))\n"
+                "  (if (or (= *vp_lay_filter* \"\") (= *vp_lay_filter* lname))\n"
+                "    (vlax-for ent (vla-get-Block lay)\n"
+                "      (setq oname (vla-get-ObjectName ent)\n"
+                "            elayer (strcase (vla-get-Layer ent))\n"
+                "            ehandle (strcase (vla-get-Handle ent)))\n"
+                "      (if (and (or (= *vp_layer_filter* \"\") (= *vp_layer_filter* elayer))\n"
+                "               (or (null *vp_handles*) (member ehandle *vp_handles*)))\n"
+                "        (cond\n"
+                "          ((or (= oname \"AcDbText\") (= oname \"AcDbMText\") (= oname \"AcDbMLeader\"))\n"
+                "           (setq old (vla-get-TextString ent) nw (vp_apply_pairs old))\n"
+                "           (if (/= old nw) (progn (vla-put-TextString ent nw) (setq *vp_cnt* (1+ *vp_cnt*)))))\n"
+                "          ((and %2 (= oname \"AcDbBlockReference\") (= :vlax-true (vla-get-HasAttributes ent)))\n"
+                "           (foreach att (vlax-invoke ent 'GetAttributes)\n"
+                "             (setq old (vla-get-TextString att) nw (vp_apply_pairs old))\n"
+                "             (if (/= old nw) (progn (vla-put-TextString att nw) (setq *vp_cnt* (1+ *vp_cnt*))))))\n"
+                "        )\n"
+                "      )\n"
+                "    )\n"
+                "  )\n"
+                ")\n"
+                "(princ (strcat \"\\nVP_CHANGED=\" (itoa *vp_cnt*) \"\\n\"))\n")
+                .arg(pairsLisp,
+                     incAttr ? QStringLiteral("T") : QStringLiteral("nil"),
+                     caseSens ? QStringLiteral("nil") : QStringLiteral("T"),
+                     lispEscape(layFilter),
+                     lispEscape(layerFilter),
+                     handlesLisp);
+
+            QString acLog, acErr;
+            if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 90000, &acLog, &acErr)) {
+                if (cleanup) QFile::remove(srcPath);
+                return makeError(acErr);
+            }
+            int changed = 0;
+            static const QRegularExpression cntRe(R"(VP_CHANGED=(\d+))");
+            const auto cm = cntRe.match(acLog);
+            if (cm.hasMatch()) changed = cm.captured(1).toInt();
+
+            finalResult = QJsonObject{
+                {"engine", QStringLiteral("AutoCAD Core Console (lossless proxy-safe)")},
+                {"output_path", QDir::toNativeSeparators(outPath)},
+                {"modified_entities", changed},
+                {"replacements_applied", changed},
+                {"has_proxies", true},
+                {"edited", true}
+            };
+        } else {
+            if (cleanup) QFile::remove(srcPath);
+            if (needsAcad) {
+                return makeError(QStringLiteral(
+                    "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы), а AutoCAD на этом ПК не найден. "
+                    "Выполните замену на ПК с AutoCAD или повторите с allow_proxy_save=true (в Режиме плана черновик можно проверить до сохранения в Базу проектов)."));
+            }
+            return coreRes;
+        }
+    } else {
+        finalResult = coreRes.value("result").toObject();
+        finalResult.insert("edited", true);
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+    finalResult.insert("plot_id", plotId);
+    finalResult.insert("title", title);
+    const int txtChanges = finalResult.value("replacements_applied").toInt(finalResult.value("modified_entities").toInt(-1));
+    if (txtChanges == 0) {
+        if (!outPath.isEmpty() && QFileInfo::exists(outPath)) QFile::remove(outPath);
+        finalResult.insert("no_effective_changes", true);
+        finalResult.insert("edited", false);
+        finalResult.insert("saved", false);
+        finalResult.insert("output_path", QString());
+        finalResult.insert("staged_for_review", false);
+        finalResult.insert("db_modified", false);
+        finalResult.insert("warning", QStringLiteral(
+            "ВНИМАНИЕ: в чертеже DWG выполнено 0 замен текста! Файл не сохранён и не поставлен в план ревью. "
+            "Ни один искомый фрагмент не найден (проверьте точный текст/регистр/слой через inspect_dwg) — не сообщайте об успешной замене."));
+        return makeOk(finalResult);
+    }
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
+    return makeOk(finalResult);
+}
+
+QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_layers_%2.%3").arg(slug, uid, ext);
+    }
+
+    const QJsonObject coreRes = runDwgCore(QJsonObject{
+        {"op", QStringLiteral("fix_layers")},
+        {"file_path", QDir::toNativeSeparators(srcPath)},
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"allow_proxy_save", args.value("allow_proxy_save").toBool(false)},
+        {"rename_layers", args.value("rename_layers").toObject()},
+        {"move_from_layer", args.value("move_from_layer").toString()},
+        {"move_to_layer", args.value("move_to_layer").toString()},
+        {"force_bylayer", args.value("force_bylayer").toBool(false)},
+        {"purge_empty_layers", args.value("purge_empty_layers").toBool(false)}
+    }, 60000);
+
+    QJsonObject finalResult;
+    const bool needsAcad = coreRes.value("ok").toBool() &&
+                           coreRes.value("result").toObject().value("needs_autocad_backend").toBool(false);
+
+    if (needsAcad || !coreRes.value("ok").toBool()) {
+        const QString acExe = findAcCoreConsole();
+        if (!acExe.isEmpty()) {
+            QString lisp = QStringLiteral("(vl-load-com)\n(setq *vp_doc* (vla-get-ActiveDocument (vlax-get-acad-object)))\n");
+            const QString fromL = args.value("move_from_layer").toString().trimmed();
+            const QString toL = args.value("move_to_layer").toString().trimmed();
+            if (!fromL.isEmpty() && !toL.isEmpty()) {
+                lisp += QStringLiteral(
+                    "(vl-catch-all-apply 'vla-Add (list (vla-get-Layers *vp_doc*) \"%2\"))\n"
+                    "(vlax-for blk (vla-get-Blocks *vp_doc*)\n"
+                    "  (if (= :vlax-true (vla-get-IsLayout blk))\n"
+                    "    (vlax-for ent blk\n"
+                    "      (if (and (/= \"AcDbViewport\" (vla-get-ObjectName ent)) (= (strcase (vla-get-Layer ent)) (strcase \"%1\")))\n"
+                    "        (vl-catch-all-apply 'vla-put-Layer (list ent \"%2\"))))))\n")
+                    .arg(lispEscape(fromL), lispEscape(toL));
+            }
+            if (args.value("force_bylayer").toBool(false)) {
+                lisp += QStringLiteral(
+                    "(vlax-for blk (vla-get-Blocks *vp_doc*)\n"
+                    "  (if (= :vlax-true (vla-get-IsLayout blk))\n"
+                    "    (vlax-for ent blk\n"
+                    "      (vl-catch-all-apply 'vla-put-Color (list ent 256))\n"
+                    "      (vl-catch-all-apply 'vla-put-Lineweight (list ent -1)))))\n");
+            }
+            if (args.value("purge_empty_layers").toBool(false)) {
+                lisp += QStringLiteral("(command \"_-PURGE\" \"_LA\" \"*\" \"_N\")\n");
+            }
+
+            QString acLog, acErr;
+            if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 90000, &acLog, &acErr)) {
+                if (cleanup) QFile::remove(srcPath);
+                return makeError(acErr);
+            }
+            finalResult = QJsonObject{
+                {"engine", QStringLiteral("AutoCAD Core Console (lossless proxy-safe)")},
+                {"output_path", QDir::toNativeSeparators(outPath)},
+                {"has_proxies", true},
+                {"edited", true}
+            };
+        } else {
+            if (cleanup) QFile::remove(srcPath);
+            if (needsAcad) {
+                return makeError(QStringLiteral(
+                    "В чертеже есть прокси-объекты, а AutoCAD на этом ПК не найден. "
+                    "Повторите на ПК с AutoCAD или укажите allow_proxy_save=true (для проверки в черновике)."));
+            }
+            return coreRes;
+        }
+    } else {
+        finalResult = coreRes.value("result").toObject();
+        finalResult.insert("edited", true);
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+    finalResult.insert("plot_id", plotId);
+    finalResult.insert("title", title);
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
+    return makeOk(finalResult);
+}
+
+QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    const qint64 origSize = QFileInfo(srcPath).size();
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_purged_%2.%3").arg(slug, uid, ext);
+    }
+
+    QJsonObject finalResult;
+    const bool forceAutoCad = args.value("use_autocad").toBool(false);
+    bool needsAutoCad = forceAutoCad || findDwgCoreExe().isEmpty();
+
+    if (!needsAutoCad) {
+        // Primary engine: standalone AiDwgCore layer purge & cleanup
+        const QJsonObject coreRes = runDwgCore(QJsonObject{
+            {"op", QStringLiteral("fix_layers")},
+            {"file_path", QDir::toNativeSeparators(srcPath)},
+            {"output_path", QDir::toNativeSeparators(outPath)},
+            {"allow_proxy_save", args.value("allow_proxy_save").toBool(false)},
+            {"purge_empty_layers", true},
+            {"force_bylayer", false}
+        }, 60000);
+        if (coreRes.value("ok").toBool()) {
+            const QJsonObject r = coreRes.value("result").toObject();
+            if (r.value("needs_autocad_backend").toBool(false)) {
+                needsAutoCad = true;
+            } else {
+                finalResult = r;
+                finalResult.insert("original_size_bytes", origSize);
+                finalResult.insert("cleaned_size_bytes", QFileInfo(outPath).size());
+                finalResult.insert("edited", true);
+            }
+        } else {
+            needsAutoCad = !findAcCoreConsole().isEmpty();
+            if (!needsAutoCad) {
+                if (cleanup) QFile::remove(srcPath);
+                return coreRes;
+            }
+        }
+    }
+
+    if (needsAutoCad) {
+        const QString acExe = findAcCoreConsole();
+        if (acExe.isEmpty()) {
+            if (cleanup) QFile::remove(srcPath);
+            return makeError(QStringLiteral(
+                "Чертёж содержит прокси-объекты, а AutoCAD на ПК не установлен — полная очистка AUDIT/PURGE для прокси требует AutoCAD."));
+        }
+        QString lisp = QStringLiteral("(setvar \"CMDECHO\" 0)\n");
+        if (args.value("audit").toBool(true)) {
+            lisp += QStringLiteral("(command \"_AUDIT\" \"_Y\")\n");
+        }
+        if (args.value("purge_regapps").toBool(true)) {
+            lisp += QStringLiteral("(command \"_-PURGE\" \"_R\" \"*\" \"_N\")\n");
+        }
+        if (args.value("purge_all").toBool(true)) {
+            lisp += QStringLiteral("(command \"_-PURGE\" \"_A\" \"*\" \"_N\")\n(command \"_-PURGE\" \"_A\" \"*\" \"_N\")\n");
+        }
+        if (args.value("reset_scales").toBool(true)) {
+            lisp += QStringLiteral("(command \"_-SCALELISTEDIT\" \"_R\" \"_Y\" \"_E\")\n");
+        }
+
+        QString acLog, acErr;
+        if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 120000, &acLog, &acErr)) {
+            if (cleanup) QFile::remove(srcPath);
+            return makeError(acErr);
+        }
+        finalResult = QJsonObject{
+            {"engine", QStringLiteral("AutoCAD Core Console (proxy fallback: AUDIT + PURGE + SCALELISTEDIT)")},
+            {"output_path", QDir::toNativeSeparators(outPath)},
+            {"original_size_bytes", origSize},
+            {"cleaned_size_bytes", QFileInfo(outPath).size()},
+            {"edited", true}
+        };
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+    finalResult.insert("plot_id", plotId);
+    finalResult.insert("title", title);
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
+    return makeOk(finalResult);
+}
+
+QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
+{
+    QJsonObject args = rawArgs;
+    // Support string-serialized JSON spec fallback (immune to strict tool-call validators stripping nested object arrays)
+    const QString specJsonStr = !args.value(QStringLiteral("spec_json")).toString().trimmed().isEmpty()
+        ? args.value(QStringLiteral("spec_json")).toString().trimmed()
+        : args.value(QStringLiteral("drawing_json")).toString().trimmed();
+    if (!specJsonStr.isEmpty()) {
+        QJsonParseError pe{};
+        const QJsonDocument specDoc = QJsonDocument::fromJson(specJsonStr.toUtf8(), &pe);
+        if (pe.error != QJsonParseError::NoError || !specDoc.isObject()) {
+            return makeError(QStringLiteral("Ошибка разбора JSON в параметре spec_json: %1").arg(pe.errorString()));
+        }
+        const QJsonObject specObj = specDoc.object();
+        for (auto it = specObj.constBegin(); it != specObj.constEnd(); ++it) {
+            if (!args.contains(it.key()) ||
+                (args.value(it.key()).isArray() && args.value(it.key()).toArray().isEmpty()) ||
+                (args.value(it.key()).isObject() && args.value(it.key()).toObject().isEmpty())) {
+                args.insert(it.key(), it.value());
+            }
+        }
+        args.remove(QStringLiteral("spec_json"));
+        args.remove(QStringLiteral("drawing_json"));
+    }
+
+    // Reject completely empty drawing requests immediately instead of generating a blank DWG + blank PNG with score 100!
+    auto hasNonEmptyArr = [&](const char *k) { return args.value(QLatin1String(k)).isArray() && !args.value(QLatin1String(k)).toArray().isEmpty(); };
+    auto hasNonEmptyObj = [&](const char *k) { return args.value(QLatin1String(k)).isObject() && !args.value(QLatin1String(k)).toObject().isEmpty(); };
+    const bool hasAnyContent =
+        hasNonEmptyArr("entities") ||
+        hasNonEmptyObj("spds_grid") ||
+        hasNonEmptyObj("grid") ||
+        hasNonEmptyObj("equipment_view") ||
+        hasNonEmptyObj("cabinet_view") ||
+        hasNonEmptyObj("plan_elements") ||
+        hasNonEmptyObj("plan") ||
+        hasNonEmptyObj("schematic") ||
+        hasNonEmptyObj("profile") ||
+        hasNonEmptyObj("axonometric") ||
+        hasNonEmptyObj("detail_assembly") ||
+        hasNonEmptyObj("reinforcement") ||
+        hasNonEmptyObj("road_corridor") ||
+        hasNonEmptyObj("road") ||
+        hasNonEmptyObj("steel_truss") ||
+        hasNonEmptyObj("truss") ||
+        hasNonEmptyObj("cad_script") ||
+        hasNonEmptyObj("script") ||
+        !args.value(QStringLiteral("cad_script")).toString().trimmed().isEmpty() ||
+        !args.value(QStringLiteral("script")).toString().trimmed().isEmpty() ||
+        hasNonEmptyObj("general_data") ||
+        hasNonEmptyArr("macros") ||
+        hasNonEmptyArr("tables") ||
+        hasNonEmptyObj("gost_table") ||
+        hasNonEmptyArr("blocks") ||
+        hasNonEmptyObj("gost_sheet") ||
+        hasNonEmptyObj("sheet") ||
+        hasNonEmptyObj("sheet_spec") ||
+        hasNonEmptyArr("sheets") ||
+        hasNonEmptyArr("xrefs") ||
+        !args.value(QStringLiteral("template_path")).toString().trimmed().isEmpty() ||
+        args.value(QStringLiteral("template_plot_id")).toInt(0) > 0;
+    if (!hasAnyContent) {
+        return makeError(QStringLiteral(
+            "build_dwg_drawing вызван БЕЗ геометрии (не переданы cad_script, entities, equipment_view, plan_elements, spds_grid, "
+            "schematic, profile, road_corridor, steel_truss, tables или gost_sheet). Пустой чертёж не создавался. "
+            "⚠️ Если шлюз провайдера вырезал вложенные JSON-объекты (plan_elements / road_corridor / steel_truss / gost_sheet) из аргументов — "
+            "передайте ВСЮ спецификацию одной JSON-строкой в параметре `spec_json` "
+            "(напр.: spec_json: '{\"road_corridor\":{...},\"gost_sheet\":{...}}') ИЛИ используйте строковый параметр `cad_script`!"));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        QString rawSlug = args.value("code").toString().trimmed();
+        if (rawSlug.isEmpty()) rawSlug = args.value("name").toString().trimmed();
+        if (rawSlug.isEmpty()) rawSlug = args.value("gost_sheet").toObject().value("code").toString().trimmed();
+        if (rawSlug.isEmpty()) rawSlug = args.value("gost_sheet").toObject().value("name").toString().trimmed();
+        const QString slug = sanitizeDwgSlug(rawSlug, QStringLiteral("Чертеж"));
+        QString ext = args.value("format").toString().trimmed().toLower();
+        if (ext != QStringLiteral("dxf")) ext = QStringLiteral("dwg");
+        outPath = tempDir + QStringLiteral("%1_%2.%3").arg(slug, uid, ext);
+    }
+
+    // Optional template_plot_id (if invoked synchronously outside prepareBackgroundTool)
+    QString tplPath = args.value("template_path").toString().trimmed();
+    QString downloadedTpl;
+    const int tplPlotId = args.value("template_plot_id").toInt(0);
+    if (tplPath.isEmpty() && tplPlotId > 0) {
+        downloadedTpl = tempDir + QStringLiteral("dwg_tpl_%1_%2.dwg").arg(uid).arg(tplPlotId);
+        if (!GenWordDoc::DownloadFile(tplPlotId, downloadedTpl)) {
+            return makeError(QStringLiteral("Не удалось скачать шаблон DWG #%1 из Базы проектов.").arg(tplPlotId));
+        }
+        tplPath = downloadedTpl;
+    }
+
+    // Optional library_plot_id for corporate block catalog import
+    QString libPath = args.value(QStringLiteral("library_path")).toString().trimmed();
+    QString downloadedLib;
+    const int libPlotId = args.value(QStringLiteral("library_plot_id")).toInt(0);
+    if (libPath.isEmpty() && libPlotId > 0) {
+        downloadedLib = tempDir + QStringLiteral("dwg_lib_%1_%2.dwg").arg(uid).arg(libPlotId);
+        if (!GenWordDoc::DownloadFile(libPlotId, downloadedLib)) {
+            if (!downloadedTpl.isEmpty()) QFile::remove(downloadedTpl);
+            return makeError(QStringLiteral("Не удалось скачать библиотеку блоков DWG #%1 из Базы проектов.").arg(libPlotId));
+        }
+        libPath = downloadedLib;
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("build_drawing"));
+    req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    if (!tplPath.isEmpty()) {
+        req.insert(QStringLiteral("template_path"), QDir::toNativeSeparators(tplPath));
+    }
+    if (!libPath.isEmpty()) {
+        req.insert(QStringLiteral("library_path"), QDir::toNativeSeparators(libPath));
+    }
+
+    // Auto-enrich gost_sheet with top-level VProject card fields if gost_sheet is requested or present
+    const bool wantGostSheet = args.contains(QStringLiteral("gost_sheet")) ||
+                               args.contains(QStringLiteral("sheet_spec")) ||
+                               args.value(QStringLiteral("include_gost_sheet")).toBool(false) ||
+                               !args.value(QStringLiteral("paper_format")).toString().trimmed().isEmpty();
+    if (wantGostSheet && !args.contains(QStringLiteral("sheets"))) {
+        QJsonObject gs = args.value(QStringLiteral("gost_sheet")).toObject();
+        if (gs.isEmpty()) gs = args.value(QStringLiteral("sheet_spec")).toObject();
+        auto propagate = [&](const QString &dstKey, const QString &srcKey) {
+            if (gs.value(dstKey).toString().trimmed().isEmpty() && !args.value(srcKey).toString().trimmed().isEmpty()) {
+                gs.insert(dstKey, args.value(srcKey).toString().trimmed());
+            }
+        };
+        propagate(QStringLiteral("format"), QStringLiteral("paper_format"));
+        propagate(QStringLiteral("code"), QStringLiteral("code"));
+        propagate(QStringLiteral("sheet"), QStringLiteral("sheet"));
+        propagate(QStringLiteral("stage"), QStringLiteral("stage"));
+        propagate(QStringLiteral("building_name"), QStringLiteral("name_top"));
+        propagate(QStringLiteral("drawing_title"), QStringLiteral("name"));
+        propagate(QStringLiteral("drawing_title"), QStringLiteral("title"));
+        propagate(QStringLiteral("project_name"), QStringLiteral("project_name"));
+        propagate(QStringLiteral("organization"), QStringLiteral("organization"));
+        propagate(QStringLiteral("gip"), QStringLiteral("gip"));
+        req.insert(QStringLiteral("gost_sheet"), gs);
+    }
+
+    const bool renderPreview = args.value(QStringLiteral("also_render_preview")).toBool(
+        args.value(QStringLiteral("also_render_png")).toBool(true));
+    const QString previewDir = tempDir + QStringLiteral("dwg_build_vis_%1").arg(uid);
+    const int renderMaxPx = qBound(1000, args.value(QStringLiteral("max_px")).toInt(3200), 3200);
+    if (renderPreview) {
+        QDir().mkpath(previewDir);
+        req.insert(QStringLiteral("also_render_png"), true);
+        req.insert(QStringLiteral("render_output_dir"), QDir::toNativeSeparators(previewDir));
+        req.insert(QStringLiteral("render_max_px"), renderMaxPx);
+        req.insert(QStringLiteral("render_max_layouts"), 24);
+    }
+
+    const QJsonObject resp = runDwgCore(req, 90000);
+    if (!downloadedTpl.isEmpty()) QFile::remove(downloadedTpl);
+    if (!downloadedLib.isEmpty()) QFile::remove(downloadedLib);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    if (!resObj.value(QStringLiteral("created")).toBool(true)) {
+        const QString scErr = resObj.value(QStringLiteral("script_error")).toString().trimmed();
+        if (!scErr.isEmpty()) {
+            QStringList logs;
+            for (const QJsonValue &lv : resObj.value(QStringLiteral("script_log")).toArray()) {
+                logs << lv.toString();
+            }
+            const QString logTail = logs.isEmpty()
+                ? QString()
+                : QStringLiteral(" Лог до ошибки: %1.").arg(logs.join(QStringLiteral(" | ")));
+            return makeError(QStringLiteral(
+                "Ошибка выполнения cad_script: %1.%2 Исправьте указанную строку скрипта и повторите вызов build_dwg_drawing.")
+                .arg(scErr, logTail));
+        }
+        const QString reason = resObj.value(QStringLiteral("reason")).toString().trimmed();
+        if (!reason.isEmpty()) {
+            return makeError(reason);
+        }
+    }
+    const int createdCnt = resObj.value(QStringLiteral("created_entities_count")).toInt(0);
+    const int modelCnt = resObj.value(QStringLiteral("model_entities_count")).toInt(0);
+    const int sheetsCnt = resObj.value(QStringLiteral("sheets_created")).toArray().size();
+    if (createdCnt == 0 && modelCnt == 0 && sheetsCnt == 0 && tplPath.isEmpty() &&
+        !hasNonEmptyArr("blocks") && !hasNonEmptyArr("xrefs")) {
+        QStringList warns;
+        for (const QJsonValue &wv : resObj.value(QStringLiteral("builder_warnings")).toArray()) {
+            warns << wv.toString();
+        }
+        for (const QJsonValue &wv : resObj.value(QStringLiteral("parser_warnings")).toArray()) {
+            warns << wv.toString();
+        }
+        return makeError(QStringLiteral(
+            "Чертёж получился пустым (0 созданных объектов и 0 листов). %1"
+            "Проверьте формат примитивов entities (line: p1/p2, rect: p1/p2, polyline: points, circle: center/radius) "
+            "или передайте спецификацию строкой в spec_json.")
+            .arg(warns.isEmpty() ? QString() : QStringLiteral("Предупреждения ядра: %1. ").arg(warns.join(QStringLiteral("; ")))));
+    }
+    resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+
+    // Attach rendered sheets to _vision_images so Vision models self-verify immediately!
+    if (renderPreview && resObj.value(QStringLiteral("rendered_images")).isArray()) {
+        QJsonArray visionImages;
+        const int visionMaxPx = qMin(renderMaxPx, 1800);
+        for (const QJsonValue &iv : resObj.value(QStringLiteral("rendered_images")).toArray()) {
+            if (visionImages.size() >= 6) break;
+            const QJsonObject im = iv.toObject();
+            const QString imgPath = im.value(QStringLiteral("image_path")).toString();
+            const QString lay = im.value(QStringLiteral("layout")).toString();
+            const QString dataUrl = encodeFileToJpegDataUrl(imgPath, visionMaxPx, 86);
+            if (!dataUrl.isEmpty()) {
+                visionImages.append(QJsonObject{
+                    {QStringLiteral("label"), QStringLiteral("Созданный чертёж — лист %1").arg(lay)},
+                    {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                    {QStringLiteral("data_url"), dataUrl}
+                });
+            }
+        }
+        if (!visionImages.isEmpty()) {
+            resObj.insert(QStringLiteral("_vision_images"), visionImages);
+        }
+    }
+
+    QJsonObject upArgs = args;
+    if (upArgs.value(QStringLiteral("target_project_id")).toInt(0) <= 0 &&
+        upArgs.value(QStringLiteral("project_id")).toInt(0) > 0) {
+        upArgs.insert(QStringLiteral("target_project_id"), upArgs.value(QStringLiteral("project_id")).toInt());
+    }
+    const QJsonObject up = applyOptionalUpload(outPath, 0, upArgs);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+        resObj.insert(it.key(), it.value());
+    }
+
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
+{
+    // Shortcut routing: allow cleanup_geometry or add_revision_clouds via modify_dwg_geometry
+    const QString topAction = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    if (topAction == QStringLiteral("cleanup") || topAction == QStringLiteral("cleanup_geometry") ||
+        args.contains(QStringLiteral("cleanup_operations"))) {
+        QJsonObject cleanArgs = args;
+        if (args.contains(QStringLiteral("cleanup_operations"))) {
+            cleanArgs.insert(QStringLiteral("operations"), args.value(QStringLiteral("cleanup_operations")));
+        }
+        return cleanupDwgGeometry(cleanArgs);
+    }
+    if (topAction == QStringLiteral("add_revision_clouds") || topAction == QStringLiteral("revision_clouds")) {
+        QJsonObject diffArgs = args;
+        diffArgs.insert(QStringLiteral("add_revision_clouds"), true);
+        diffArgs.insert(QStringLiteral("render_diff_png"), false);
+        return diffDwgDrawings(diffArgs);
+    }
+    if (topAction == QStringLiteral("auto_dimension") || topAction == QStringLiteral("auto_dimension_drawing") ||
+        topAction == QStringLiteral("auto_sheet")) {
+        QJsonObject adArgs = args;
+        if (topAction == QStringLiteral("auto_sheet")) {
+            adArgs.insert(QStringLiteral("auto_sheet"), true);
+            if (!adArgs.contains(QStringLiteral("add_dimensions"))) {
+                adArgs.insert(QStringLiteral("add_dimensions"), false);
+            }
+        }
+        return autoDimensionDwg(adArgs);
+    }
+
+    QJsonArray operations = args.value(QStringLiteral("operations")).toArray();
+    const QString inlineScript = args.value(QStringLiteral("cad_script")).toString().trimmed();
+    if (operations.isEmpty() && !inlineScript.isEmpty()) {
+        operations.append(QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("run_script")},
+            {QStringLiteral("code"), inlineScript},
+            {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()}
+        });
+    }
+    if (operations.isEmpty()) {
+        return makeError(QStringLiteral("Укажите непустой массив operations (или параметр cad_script) для геометрической правки чертежа."));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_geom_%2.%3").arg(slug, uid, ext);
+    }
+
+    QString modLibPath = args.value(QStringLiteral("library_path")).toString().trimmed();
+    QString downloadedModLib;
+    const int modLibPlotId = args.value(QStringLiteral("library_plot_id")).toInt(0);
+    if (modLibPath.isEmpty() && modLibPlotId > 0) {
+        downloadedModLib = tempDir + QStringLiteral("dwg_modlib_%1_%2.dwg").arg(uid).arg(modLibPlotId);
+        if (GenWordDoc::DownloadFile(modLibPlotId, downloadedModLib)) {
+            modLibPath = downloadedModLib;
+        }
+    }
+
+    QJsonObject modReq{
+        {QStringLiteral("op"), QStringLiteral("modify_geometry")},
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(outPath)},
+        {QStringLiteral("allow_proxy_save"), args.value(QStringLiteral("allow_proxy_save")).toBool(false)},
+        {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()},
+        {QStringLiteral("auto_resolve_overlaps"), args.value(QStringLiteral("auto_resolve_overlaps")).toBool(false)},
+        {QStringLiteral("operations"), operations}
+    };
+    if (args.contains(QStringLiteral("xref_map"))) modReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+    if (!modLibPath.isEmpty()) modReq.insert(QStringLiteral("library_path"), QDir::toNativeSeparators(modLibPath));
+    if (args.contains(QStringLiteral("library_paths"))) modReq.insert(QStringLiteral("library_paths"), args.value(QStringLiteral("library_paths")));
+    const QJsonObject coreRes = runDwgCore(modReq, 75000);
+
+    if (cleanup) QFile::remove(srcPath);
+    if (!downloadedModLib.isEmpty()) QFile::remove(downloadedModLib);
+    if (!coreRes.value(QStringLiteral("ok")).toBool()) {
+        return coreRes;
+    }
+
+    QJsonObject finalResult = coreRes.value(QStringLiteral("result")).toObject();
+    if (finalResult.value(QStringLiteral("needs_autocad_backend")).toBool(false)) {
+        return makeError(QStringLiteral(
+            "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы). "
+            "Чтобы не повредить прокси при геометрической правке через автономное ядро, повторите вызов с allow_proxy_save=true "
+            "(в Режиме плана черновик сохранится локально для безопасной проверки перед загрузкой в Базу проектов)."));
+    }
+
+    finalResult.insert(QStringLiteral("plot_id"), plotId);
+    finalResult.insert(QStringLiteral("title"), title);
+
+    // Do NOT stage/upload/preview an unchanged DWG when 0 actual geometric changes were applied!
+    if (finalResult.value(QStringLiteral("no_effective_changes")).toBool(false) ||
+        !finalResult.value(QStringLiteral("saved")).toBool(true)) {
+        if (!outPath.isEmpty() && QFileInfo::exists(outPath)) QFile::remove(outPath);
+        finalResult.insert(QStringLiteral("output_path"), QString());
+        finalResult.insert(QStringLiteral("edited"), false);
+        finalResult.insert(QStringLiteral("saved"), false);
+        finalResult.insert(QStringLiteral("no_effective_changes"), true);
+        finalResult.insert(QStringLiteral("staged_for_review"), false);
+        finalResult.insert(QStringLiteral("db_modified"), false);
+        return makeOk(finalResult);
+    }
+
+    finalResult.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    finalResult.insert(QStringLiteral("edited"), true);
+
+    if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
+        const QString visDir = tempDir + QStringLiteral("dwg_mod_vis_%1").arg(uid);
+        QDir().mkpath(visDir);
+        const int renderMaxPx = qBound(1000, args.value(QStringLiteral("max_px")).toInt(3200), 3200);
+        const int visionMaxPx = qMin(renderMaxPx, 1800);
+        const bool highlightChanged = args.value(QStringLiteral("highlight_changes")).toBool(true);
+        QJsonArray changedHighlightArr;
+        if (highlightChanged) {
+            const QJsonArray srcChanged = finalResult.value(QStringLiteral("changed_handles")).isArray()
+                ? finalResult.value(QStringLiteral("changed_handles")).toArray()
+                : finalResult.value(QStringLiteral("added_handles")).toArray();
+            for (int hi = 0; hi < srcChanged.size() && hi < 40; ++hi) {
+                changedHighlightArr.append(srcChanged.at(hi));
+            }
+        }
+        const bool hasPreviewRegion = (args.value(QStringLiteral("preview_bbox")).isArray() &&
+                                       args.value(QStringLiteral("preview_bbox")).toArray().size() >= 4) ||
+                                      (args.value(QStringLiteral("preview_center")).isArray() &&
+                                       args.value(QStringLiteral("preview_center")).toArray().size() >= 2);
+        if (hasPreviewRegion) {
+            const QString regPng = visDir + QStringLiteral("/dwg_mod_region.png");
+            QJsonObject regReq{
+                {QStringLiteral("op"), QStringLiteral("render_region")},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                {QStringLiteral("layout"), args.value(QStringLiteral("preview_layout")).toString(QStringLiteral("Model"))},
+                {QStringLiteral("output_path"), QDir::toNativeSeparators(regPng)},
+                {QStringLiteral("show_grid"), args.value(QStringLiteral("preview_show_grid")).toBool(true)},
+                {QStringLiteral("show_handles"), args.value(QStringLiteral("preview_show_handles")).toBool(true)},
+                {QStringLiteral("max_px"), qMin(renderMaxPx, 2200)}
+            };
+            if (!changedHighlightArr.isEmpty()) regReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
+            if (args.contains(QStringLiteral("preview_bbox"))) regReq.insert(QStringLiteral("bbox"), args.value(QStringLiteral("preview_bbox")));
+            if (args.contains(QStringLiteral("preview_center"))) regReq.insert(QStringLiteral("center"), args.value(QStringLiteral("preview_center")));
+            if (args.contains(QStringLiteral("preview_radius"))) regReq.insert(QStringLiteral("radius"), args.value(QStringLiteral("preview_radius")));
+            if (args.contains(QStringLiteral("xref_map"))) regReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+            if (args.contains(QStringLiteral("xref_fade"))) regReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+            if (args.contains(QStringLiteral("plot_style"))) regReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+            const QJsonObject renResp = runDwgCore(regReq, 45000);
+            if (renResp.value(QStringLiteral("ok")).toBool()) {
+                const QJsonObject rr = renResp.value(QStringLiteral("result")).toObject();
+                const QString imgPath = rr.value(QStringLiteral("image_path")).toString();
+                if (!imgPath.isEmpty()) {
+                    finalResult.insert(QStringLiteral("preview_region_image_path"), imgPath);
+                    finalResult.insert(QStringLiteral("rendered_images"), QJsonArray{rr});
+                    const QString dataUrl = encodeFileToJpegDataUrl(imgPath, visionMaxPx, 88);
+                    if (!dataUrl.isEmpty()) {
+                        finalResult.insert(QStringLiteral("_vision_images"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("label"), QStringLiteral("После правки (фрагмент, новые объекты подсвечены) — %1").arg(rr.value(QStringLiteral("layout")).toString())},
+                                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                                {QStringLiteral("data_url"), dataUrl}
+                            }
+                        });
+                    }
+                }
+            }
+        } else {
+            QJsonObject renReq{
+                {QStringLiteral("op"), QStringLiteral("render")},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                {QStringLiteral("layout"), args.value(QStringLiteral("preview_layout")).toString()},
+                {QStringLiteral("output_dir"), QDir::toNativeSeparators(visDir)},
+                {QStringLiteral("max_px"), renderMaxPx},
+                {QStringLiteral("max_layouts"), 12}
+            };
+            if (!changedHighlightArr.isEmpty()) renReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
+            if (args.contains(QStringLiteral("xref_map"))) renReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+            if (args.contains(QStringLiteral("xref_fade"))) renReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+            if (args.contains(QStringLiteral("plot_style"))) renReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+            const QJsonObject renResp = runDwgCore(renReq, 45000);
+            QJsonArray visionImages;
+            if (renResp.value(QStringLiteral("ok")).toBool()) {
+                const QJsonArray renImages = renResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                if (!renImages.isEmpty()) {
+                    finalResult.insert(QStringLiteral("rendered_images"), renImages);
+                }
+                for (const QJsonValue &iv : renImages) {
+                    const QJsonObject im = iv.toObject();
+                    const QString dataUrl = encodeFileToJpegDataUrl(im.value(QStringLiteral("image_path")).toString(), visionMaxPx, 86);
+                    if (!dataUrl.isEmpty()) {
+                        visionImages.append(QJsonObject{
+                            {QStringLiteral("label"), QStringLiteral("После правки — %1").arg(im.value(QStringLiteral("layout")).toString())},
+                            {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                            {QStringLiteral("data_url"), dataUrl}
+                        });
+                    }
+                }
+            }
+
+            // Auto-render a zoomed HD crop around `changed_bbox` with grid + highlighted changes so Vision LLM
+            // immediately inspects localized edits on huge masterplans without spending an extra round-trip!
+            const QJsonArray cb = finalResult.value(QStringLiteral("changed_bbox")).toArray();
+            if (cb.size() >= 4) {
+                const double x1 = cb.at(0).toDouble(), y1 = cb.at(1).toDouble();
+                const double x2 = cb.at(2).toDouble(), y2 = cb.at(3).toDouble();
+                const double dx = std::abs(x2 - x1), dy = std::abs(y2 - y1);
+                if (dx > 1e-4 || dy > 1e-4) {
+                    const double span = qMax(dx, dy);
+                    const double pad = qMax(span * 0.45, 0.5);
+                    const QString autoCropPng = visDir + QStringLiteral("/dwg_mod_changed_zoom.png");
+                    QJsonObject zReq{
+                        {QStringLiteral("op"), QStringLiteral("render_region")},
+                        {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                        {QStringLiteral("layout"), QStringLiteral("Model")},
+                        {QStringLiteral("output_path"), QDir::toNativeSeparators(autoCropPng)},
+                        {QStringLiteral("bbox"), QJsonArray{qMin(x1, x2) - pad, qMin(y1, y2) - pad, qMax(x1, x2) + pad, qMax(y1, y2) + pad}},
+                        {QStringLiteral("show_grid"), true},
+                        {QStringLiteral("show_handles"), true},
+                        {QStringLiteral("max_px"), 1600}
+                    };
+                    if (!changedHighlightArr.isEmpty()) zReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
+                    if (args.contains(QStringLiteral("xref_map"))) zReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+                    if (args.contains(QStringLiteral("xref_fade"))) zReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+                    if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+                    const QJsonObject zResp = runDwgCore(zReq, 30000);
+                    if (zResp.value(QStringLiteral("ok")).toBool()) {
+                        const QString zImgPath = zResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("image_path")).toString();
+                        if (!zImgPath.isEmpty()) {
+                            finalResult.insert(QStringLiteral("changed_zone_preview_path"), zImgPath);
+                            const QString zDataUrl = encodeFileToJpegDataUrl(zImgPath, 1500, 88);
+                            if (!zDataUrl.isEmpty()) {
+                                visionImages.append(QJsonObject{
+                                    {QStringLiteral("label"), QStringLiteral("Крупный план изменённой зоны (сетка + подсветка новых объектов)")},
+                                    {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                                    {QStringLiteral("data_url"), zDataUrl}
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if (!visionImages.isEmpty()) {
+                finalResult.insert(QStringLiteral("_vision_images"), visionImages);
+            }
+        }
+    }
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+        finalResult.insert(it.key(), it.value());
+    }
+    return makeOk(finalResult);
+}
+
+QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString exportFormat = args.value(QStringLiteral("export_format")).toString().trimmed().toLower();
+    if (exportFormat == QLatin1String("png") || exportFormat == QLatin1String("jpg") ||
+        exportFormat == QLatin1String("jpeg") || exportFormat == QLatin1String("image") ||
+        exportFormat == QLatin1String("raster") || exportFormat == QLatin1String("preview")) {
+        exportFormat.clear(); // default mode of render_dwg_region is already raster PNG!
+    }
+    const QString explicitOutputPdf = args.value(QStringLiteral("output_pdf")).toString().trimmed();
+    if (exportFormat.isEmpty() && !explicitOutputPdf.isEmpty()) {
+        exportFormat = QStringLiteral("pdf");
+    }
+    const bool hasRegionParams = args.contains(QStringLiteral("bbox")) ||
+                                 !args.value(QStringLiteral("around_handle")).toString().trimmed().isEmpty() ||
+                                 !args.value(QStringLiteral("handle")).toString().trimmed().isEmpty() ||
+                                 args.value(QStringLiteral("handles")).isArray() ||
+                                 args.value(QStringLiteral("axes")).isArray() ||
+                                 !args.value(QStringLiteral("query_text")).toString().trimmed().isEmpty() ||
+                                 args.contains(QStringLiteral("show_handles")) ||
+                                 args.contains(QStringLiteral("show_grid"));
+
+    QJsonObject out{
+        {QStringLiteral("plot_id"), plotId},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("format"), ext}
+    };
+
+    // 1. Optional standalone Vector PDF 1.4 / SVG 1.1 export
+    if (!exportFormat.isEmpty()) {
+        QString vecOutPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (vecOutPath.isEmpty() && !explicitOutputPdf.isEmpty()) {
+            vecOutPath = explicitOutputPdf;
+        }
+        const QString vecDir = tempDir + QStringLiteral("dwg_vec_%1").arg(uid);
+        QDir().mkpath(vecDir);
+        if (vecOutPath.isEmpty() && (exportFormat == QStringLiteral("pdf") || exportFormat == QStringLiteral("both"))) {
+            vecOutPath = vecDir + QStringLiteral("/%1.pdf").arg(slug);
+        }
+
+        QJsonObject vecReq{
+            {QStringLiteral("op"), QStringLiteral("export_vector")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+            {QStringLiteral("format"), exportFormat},
+            {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()},
+            {QStringLiteral("output_path"), vecOutPath.isEmpty() ? QString() : QDir::toNativeSeparators(vecOutPath)},
+            {QStringLiteral("output_dir"), QDir::toNativeSeparators(vecDir)},
+            {QStringLiteral("paper_format"), args.value(QStringLiteral("paper_format")).toString()},
+            {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()}
+        };
+        if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+        if (args.contains(QStringLiteral("xref_fade"))) vecReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+        if (args.contains(QStringLiteral("plot_style"))) vecReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+        const QJsonObject vecResp = runDwgCore(vecReq, 75000);
+
+        if (!vecResp.value(QStringLiteral("ok")).toBool()) {
+            if (cleanup) QFile::remove(srcPath);
+            return vecResp;
+        }
+        const QJsonObject vr = vecResp.value(QStringLiteral("result")).toObject();
+        for (auto it = vr.constBegin(); it != vr.constEnd(); ++it) {
+            out.insert(it.key(), it.value());
+        }
+    }
+
+    // 2. Targeted Zoom Region Vision Render (with optional grid & #HANDLE badges)
+    if (exportFormat.isEmpty() || hasRegionParams || args.value(QStringLiteral("also_render_region")).toBool(false)) {
+        const QString visDir = tempDir + QStringLiteral("dwg_reg_%1").arg(uid);
+        QDir().mkpath(visDir);
+        const int maxPx = qBound(700, args.value(QStringLiteral("max_px")).toInt(1600), 2800);
+
+        QJsonObject regReq = args;
+        regReq.insert(QStringLiteral("op"), QStringLiteral("render_region"));
+        regReq.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+        regReq.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(visDir));
+        regReq.insert(QStringLiteral("max_px"), maxPx);
+        if (exportFormat.isEmpty() && !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty()) {
+            regReq.insert(QStringLiteral("output_path"),
+                          QDir::toNativeSeparators(args.value(QStringLiteral("output_path")).toString().trimmed()));
+        } else {
+            regReq.remove(QStringLiteral("output_path"));
+        }
+
+        const QJsonObject regResp = runDwgCore(regReq, 60000);
+        if (!regResp.value(QStringLiteral("ok")).toBool()) {
+            if (cleanup) QFile::remove(srcPath);
+            return regResp;
+        }
+
+        const QJsonObject rr = regResp.value(QStringLiteral("result")).toObject();
+        for (auto it = rr.constBegin(); it != rr.constEnd(); ++it) {
+            if (!out.contains(it.key()) || exportFormat.isEmpty()) {
+                out.insert(it.key(), it.value());
+            }
+        }
+
+        const QString imgPath = rr.value(QStringLiteral("image_path")).toString();
+        const QString dataUrl = encodeFileToJpegDataUrl(imgPath, maxPx, 86);
+        if (!dataUrl.isEmpty()) {
+            QJsonArray visionImages;
+            visionImages.append(QJsonObject{
+                {QStringLiteral("label"), QStringLiteral("Узел DWG «%1» — %2").arg(title, rr.value(QStringLiteral("layout")).toString())},
+                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                {QStringLiteral("data_url"), dataUrl}
+            });
+            out.insert(QStringLiteral("_vision_images"), visionImages);
+        }
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+    return makeOk(out);
+}
+
+QJsonObject AiDwgEngine::queryDwgSpatial(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    const QString modeRaw = args.value(QStringLiteral("mode")).toString(QStringLiteral("spatial")).trimmed().toLower();
+    QString op = QStringLiteral("query_spatial");
+    if (modeRaw == QStringLiteral("topology") || modeRaw == QStringLiteral("extract_topology") ||
+        modeRaw == QStringLiteral("rooms") || modeRaw == QStringLiteral("networks")) {
+        op = QStringLiteral("extract_topology");
+    } else if (modeRaw == QStringLiteral("clashes") || modeRaw == QStringLiteral("detect_clashes") ||
+               modeRaw == QStringLiteral("clash")) {
+        op = QStringLiteral("detect_clashes");
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), op);
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+
+    const QJsonObject resp = runDwgCore(req, 75000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        if (cleanup) QFile::remove(srcPath);
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+    resObj.insert(QStringLiteral("mode"), op);
+
+    // Optional visual zoom on first detected clash for immediate Vision inspection
+    if (op == QStringLiteral("detect_clashes") &&
+        args.value(QStringLiteral("render_first_clash")).toBool(true)) {
+        const QJsonArray clashes = resObj.value(QStringLiteral("clashes")).toArray();
+        if (!clashes.isEmpty()) {
+            const QJsonObject first = clashes.first().toObject();
+            if (first.value(QStringLiteral("zoom_bbox")).isArray()) {
+                const QString clashPng = tempDir + QStringLiteral("clash_zoom_%1.png").arg(uid);
+                QJsonObject cRenReq{
+                    {QStringLiteral("op"), QStringLiteral("render_region")},
+                    {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+                    {QStringLiteral("layout"), resObj.value(QStringLiteral("layout")).toString()},
+                    {QStringLiteral("bbox"), first.value(QStringLiteral("zoom_bbox"))},
+                    {QStringLiteral("output_path"), QDir::toNativeSeparators(clashPng)},
+                    {QStringLiteral("show_grid"), true},
+                    {QStringLiteral("show_handles"), true},
+                    {QStringLiteral("max_px"), 1400}
+                };
+                if (args.contains(QStringLiteral("xref_map"))) cRenReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+                if (args.contains(QStringLiteral("xref_fade"))) cRenReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+                const QJsonObject renResp = runDwgCore(cRenReq, 45000);
+                if (renResp.value(QStringLiteral("ok")).toBool()) {
+                    const QString dataUrl = encodeFileToJpegDataUrl(clashPng, 1400, 86);
+                    if (!dataUrl.isEmpty()) {
+                        resObj.insert(QStringLiteral("clash_image_path"), QDir::toNativeSeparators(clashPng));
+                        resObj.insert(QStringLiteral("_vision_images"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("label"), QStringLiteral("Коллизия #1 — %1").arg(title)},
+                                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                                {QStringLiteral("data_url"), dataUrl}
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::cleanupDwgGeometry(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_clean_%2.%3").arg(slug, uid, ext);
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("cleanup_geometry"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+    req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    if (args.contains(QStringLiteral("allow_proxy_save")) && !args.contains(QStringLiteral("force"))) {
+        req.insert(QStringLiteral("force"), args.value(QStringLiteral("allow_proxy_save")).toBool(false));
+    }
+
+    const QJsonObject resp = runDwgCore(req, 75000);
+    if (cleanup) QFile::remove(srcPath);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    if (resObj.value(QStringLiteral("needs_autocad_backend")).toBool(false)) {
+        return makeError(resObj.value(QStringLiteral("message")).toString(
+            QStringLiteral("Чертёж содержит прокси-объекты; повторите с allow_proxy_save=true или выполните в AutoCAD.")));
+    }
+    resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    resObj.insert(QStringLiteral("edited"), true);
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+        resObj.insert(it.key(), it.value());
+    }
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::diffDwgDrawings(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString oldPath = args.value(QStringLiteral("file_old")).toString().trimmed();
+    if (oldPath.isEmpty()) oldPath = args.value(QStringLiteral("file_path_old")).toString().trimmed();
+    QString newPath = args.value(QStringLiteral("file_new")).toString().trimmed();
+    if (newPath.isEmpty()) newPath = args.value(QStringLiteral("file_path_new")).toString().trimmed();
+    if (newPath.isEmpty()) newPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+
+    QStringList tempToRemove;
+    int plotIdNew = args.value(QStringLiteral("_orig_plot_id_new")).toInt(args.value(QStringLiteral("plot_id_new")).toInt(0));
+    int plotIdOld = args.value(QStringLiteral("_orig_plot_id_old")).toInt(args.value(QStringLiteral("plot_id_old")).toInt(0));
+
+    if (oldPath.isEmpty() && plotIdOld > 0) {
+        oldPath = tempDir + QStringLiteral("diff_old_%1_%2.dwg").arg(uid).arg(plotIdOld);
+        if (!GenWordDoc::DownloadFile(plotIdOld, oldPath)) {
+            return makeError(QStringLiteral("Не удалось скачать старый чертёж #%1.").arg(plotIdOld));
+        }
+        tempToRemove << oldPath;
+    }
+    if (newPath.isEmpty() && plotIdNew > 0) {
+        newPath = tempDir + QStringLiteral("diff_new_%1_%2.dwg").arg(uid).arg(plotIdNew);
+        if (!GenWordDoc::DownloadFile(plotIdNew, newPath)) {
+            for (const QString &f : tempToRemove) QFile::remove(f);
+            return makeError(QStringLiteral("Не удалось скачать новый чертёж #%1.").arg(plotIdNew));
+        }
+        tempToRemove << newPath;
+    }
+
+    auto cleanupTemps = [&]() {
+        for (const QString &f : tempToRemove) QFile::remove(f);
+    };
+
+    const bool wantRevClouds = args.value(QStringLiteral("add_revision_clouds")).toBool(false) ||
+                               !args.value(QStringLiteral("output_revcloud_path")).toString().trimmed().isEmpty() ||
+                               args.value(QStringLiteral("zones")).isArray();
+    const bool wantDiff = !oldPath.isEmpty() && !newPath.isEmpty();
+
+    if (!wantDiff && !wantRevClouds) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Укажите file_old и file_new (или plot_id_old / plot_id_new) для сравнения чертежей."));
+    }
+
+    QJsonObject resObj;
+    QJsonArray visionImages;
+
+    if (wantDiff) {
+        const bool renderDiffPng = args.value(QStringLiteral("render_diff_png")).toBool(true);
+        QString diffPngPath = args.value(QStringLiteral("output_png")).toString().trimmed();
+        if (renderDiffPng && diffPngPath.isEmpty()) {
+            diffPngPath = tempDir + QStringLiteral("dwg_diff_%1.png").arg(uid);
+        }
+
+        QJsonObject diffReq = args;
+        diffReq.insert(QStringLiteral("op"), QStringLiteral("diff_drawings"));
+        diffReq.insert(QStringLiteral("file_old"), QDir::toNativeSeparators(oldPath));
+        diffReq.insert(QStringLiteral("file_new"), QDir::toNativeSeparators(newPath));
+        diffReq.insert(QStringLiteral("render_diff_png"), renderDiffPng);
+        if (!diffPngPath.isEmpty()) {
+            diffReq.insert(QStringLiteral("output_png"), QDir::toNativeSeparators(diffPngPath));
+        }
+
+        const QJsonObject diffResp = runDwgCore(diffReq, 90000);
+        if (!diffResp.value(QStringLiteral("ok")).toBool()) {
+            cleanupTemps();
+            return diffResp;
+        }
+        resObj = diffResp.value(QStringLiteral("result")).toObject();
+
+        const QString imgPath = resObj.value(QStringLiteral("diff_image_path")).toString();
+        if (!imgPath.isEmpty() && QFileInfo::exists(imgPath)) {
+            const int maxPx = qBound(800, args.value(QStringLiteral("max_px")).toInt(1600), 2400);
+            const QString dataUrl = encodeFileToJpegDataUrl(imgPath, maxPx, 86);
+            if (!dataUrl.isEmpty()) {
+                visionImages.append(QJsonObject{
+                    {QStringLiteral("label"), QStringLiteral("Visual Diff (Зелёный=добавлено, Красный=удалено, Оранжевый=изменено)")},
+                    {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                    {QStringLiteral("data_url"), dataUrl}
+                });
+            }
+        }
+    }
+
+    if (wantRevClouds) {
+        if (newPath.isEmpty()) {
+            cleanupTemps();
+            return makeError(QStringLiteral("Укажите целевой файл DWG (file_new / file_path) для расстановки облаков изменений."));
+        }
+        QString outCloudPath = args.value(QStringLiteral("output_revcloud_path")).toString().trimmed();
+        if (outCloudPath.isEmpty()) outCloudPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (outCloudPath.isEmpty()) {
+            outCloudPath = tempDir + QStringLiteral("revclouds_%1.dwg").arg(uid);
+        }
+
+        QJsonObject cloudReq = args;
+        cloudReq.insert(QStringLiteral("op"), QStringLiteral("add_revision_clouds"));
+        cloudReq.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(newPath));
+        if (!oldPath.isEmpty()) {
+            cloudReq.insert(QStringLiteral("file_old"), QDir::toNativeSeparators(oldPath));
+        }
+        cloudReq.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outCloudPath));
+        if (args.contains(QStringLiteral("allow_proxy_save")) && !args.contains(QStringLiteral("force"))) {
+            cloudReq.insert(QStringLiteral("force"), args.value(QStringLiteral("allow_proxy_save")).toBool(false));
+        }
+
+        const QJsonObject cloudResp = runDwgCore(cloudReq, 90000);
+        if (!cloudResp.value(QStringLiteral("ok")).toBool()) {
+            cleanupTemps();
+            return cloudResp;
+        }
+        const QJsonObject cr = cloudResp.value(QStringLiteral("result")).toObject();
+        resObj.insert(QStringLiteral("revision_clouds"), cr);
+        resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outCloudPath));
+        resObj.insert(QStringLiteral("clouds_added"), cr.value(QStringLiteral("clouds_added")));
+
+        const QJsonObject up = applyOptionalUpload(outCloudPath, plotIdNew, args);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            resObj.insert(it.key(), it.value());
+        }
+    }
+
+    if (!visionImages.isEmpty()) {
+        resObj.insert(QStringLiteral("_vision_images"), visionImages);
+    }
+
+    cleanupTemps();
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::convertCadBim(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString srcPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    int plotId = args.value(QStringLiteral("_orig_plot_id")).toInt(args.value(QStringLiteral("plot_id")).toInt(0));
+    bool cleanupSrc = false;
+
+    if (srcPath.isEmpty() && plotId > 0) {
+        QString ext = QStringLiteral("bin");
+        if (gProjects) {
+            if (auto plot = gProjects->FindByIdPlot(plotId)) {
+                ext = plot->ExtensionConst().trimmed().toLower();
+                while (ext.startsWith('.')) ext.remove(0, 1);
+                if (ext.isEmpty()) ext = QStringLiteral("bin");
+            }
+        }
+        srcPath = tempDir + QStringLiteral("conv_src_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
+        if (!GenWordDoc::DownloadFile(plotId, srcPath)) {
+            return makeError(QStringLiteral("Не удалось скачать файл #%1 из Базы проектов.").arg(plotId));
+        }
+        cleanupSrc = true;
+    }
+
+    if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
+        if (cleanupSrc) QFile::remove(srcPath);
+        return makeError(QStringLiteral("Исходный файл для конвертации CAD/BIM/GIS не найден: %1").arg(srcPath));
+    }
+
+    QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+    const QString ext = QFileInfo(srcPath).suffix().toLower();
+    if (mode.isEmpty() || mode == QStringLiteral("auto")) {
+        if (ext == QStringLiteral("pdf")) mode = QStringLiteral("pdf_to_dwg");
+        else if (ext == QStringLiteral("ifc")) mode = QStringLiteral("ifc_to_dwg");
+        else if (ext == QStringLiteral("geojson") || ext == QStringLiteral("json") ||
+                 ext == QStringLiteral("csv") || ext == QStringLiteral("txt")) mode = QStringLiteral("gis_to_dwg");
+        else {
+            if (cleanupSrc) QFile::remove(srcPath);
+            return makeError(QStringLiteral("Не удалось определить режим конвертации для расширения .%1. Укажите mode: pdf_to_dwg, ifc_inspect, ifc_to_dwg или gis_to_dwg.").arg(ext));
+        }
+    }
+
+    QString op;
+    bool producesDwg = true;
+    if (mode == QStringLiteral("pdf_to_dwg") || mode == QStringLiteral("import_vector_pdf")) {
+        op = QStringLiteral("import_vector_pdf");
+    } else if (mode == QStringLiteral("ifc_inspect") || mode == QStringLiteral("inspect_ifc")) {
+        op = QStringLiteral("inspect_ifc");
+        producesDwg = false;
+    } else if (mode == QStringLiteral("ifc_to_dwg") || mode == QStringLiteral("convert_ifc_to_dwg")) {
+        op = QStringLiteral("convert_ifc_to_dwg");
+    } else if (mode == QStringLiteral("gis_to_dwg") || mode == QStringLiteral("geojson_csv_to_dwg") ||
+               mode == QStringLiteral("geojson_to_dwg") || mode == QStringLiteral("csv_to_dwg") ||
+               mode == QStringLiteral("import_gis_to_dwg")) {
+        op = QStringLiteral("import_gis_to_dwg");
+    } else {
+        if (cleanupSrc) QFile::remove(srcPath);
+        return makeError(QStringLiteral("Неизвестный режим convert_cad_bim: '%1'.").arg(mode));
+    }
+
+    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (producesDwg && outPath.isEmpty()) {
+        QString baseName = QFileInfo(srcPath).completeBaseName();
+        baseName = sanitizeDwgSlug(baseName, QStringLiteral("converted"));
+        outPath = tempDir + QStringLiteral("%1_%2.dwg").arg(baseName, uid);
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), op);
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+    if (producesDwg) {
+        req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    }
+
+    const QJsonObject resp = runDwgCore(req, 120000);
+    if (cleanupSrc) QFile::remove(srcPath);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("mode"), op);
+    if (plotId > 0) resObj.insert(QStringLiteral("source_plot_id"), plotId);
+
+    if (producesDwg && QFileInfo::exists(outPath)) {
+        resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+
+        if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
+            const QString visDir = tempDir + QStringLiteral("conv_vis_%1").arg(uid);
+            QDir().mkpath(visDir);
+            const int renderMaxPx = qBound(1000, args.value(QStringLiteral("max_px")).toInt(3200), 3200);
+            const int visionMaxPx = qMin(renderMaxPx, 1800);
+            const QJsonObject renResp = runDwgCore(QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("render")},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                {QStringLiteral("output_dir"), QDir::toNativeSeparators(visDir)},
+                {QStringLiteral("max_px"), renderMaxPx},
+                {QStringLiteral("max_layouts"), 1}
+            }, 60000);
+            if (renResp.value(QStringLiteral("ok")).toBool()) {
+                const QJsonArray renImages = renResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                if (!renImages.isEmpty()) {
+                    resObj.insert(QStringLiteral("rendered_images"), renImages);
+                }
+                QJsonArray visionImages;
+                for (const QJsonValue &iv : renImages) {
+                    const QJsonObject im = iv.toObject();
+                    const QString dataUrl = encodeFileToJpegDataUrl(im.value(QStringLiteral("image_path")).toString(), visionMaxPx, 86);
+                    if (!dataUrl.isEmpty()) {
+                        visionImages.append(QJsonObject{
+                            {QStringLiteral("label"), QStringLiteral("Конвертация %1 -> DWG (%2)").arg(mode, im.value(QStringLiteral("layout")).toString())},
+                            {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                            {QStringLiteral("data_url"), dataUrl}
+                        });
+                    }
+                }
+                if (!visionImages.isEmpty()) {
+                    resObj.insert(QStringLiteral("_vision_images"), visionImages);
+                }
+            }
+        }
+
+        QJsonObject upArgs = args;
+        if (upArgs.value(QStringLiteral("target_project_id")).toInt(0) <= 0 &&
+            upArgs.value(QStringLiteral("project_id")).toInt(0) > 0) {
+            upArgs.insert(QStringLiteral("target_project_id"), upArgs.value(QStringLiteral("project_id")).toInt());
+        }
+        const QJsonObject up = applyOptionalUpload(outPath, 0, upArgs);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            resObj.insert(it.key(), it.value());
+        }
+    }
+
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::coordinateDwgDrawings(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QJsonArray resolvedDrawings;
+    QStringList tempToRemove;
+
+    const QJsonArray inputDrawings = args.contains(QStringLiteral("_prepared_drawings"))
+        ? args.value(QStringLiteral("_prepared_drawings")).toArray()
+        : args.value(QStringLiteral("drawings")).toArray();
+
+    for (int i = 0; i < inputDrawings.size(); ++i) {
+        QJsonObject d = inputDrawings.at(i).toObject();
+        QString fp = d.value(QStringLiteral("file_path")).toString().trimmed();
+        const int pid = d.value(QStringLiteral("plot_id")).toInt(0);
+        if (fp.isEmpty() && pid > 0) {
+            fp = tempDir + QStringLiteral("coord_%1_%2_%3.dwg").arg(uid).arg(i).arg(pid);
+            if (!GenWordDoc::DownloadFile(pid, fp)) {
+                continue;
+            }
+            tempToRemove << fp;
+            if (d.value(QStringLiteral("discipline")).toString().trimmed().isEmpty() && gProjects) {
+                if (auto plot = gProjects->FindByIdPlot(pid)) {
+                    const QString sec = plot->SectionConst().trimmed();
+                    d.insert(QStringLiteral("discipline"), sec.isEmpty() ? plot->CodeConst().trimmed() : sec);
+                }
+            }
+        }
+        if (!fp.isEmpty() && QFileInfo::exists(fp)) {
+            d.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(fp));
+            resolvedDrawings.append(d);
+        }
+    }
+
+    // Fallback: auto-collect latest DWG per section from project_id if invoked synchronously
+    const int projectId = args.value(QStringLiteral("project_id")).toInt(0);
+    if (resolvedDrawings.isEmpty() && projectId > 0 && gProjects) {
+        if (auto proj = gProjects->FindByIdProject(projectId)) {
+            QSet<QString> seenSections;
+            const int maxDrawings = qBound(2, args.value(QStringLiteral("max_drawings")).toInt(8), 16);
+            for (const auto &plot : proj->PlotListConst()) {
+                if (resolvedDrawings.size() >= maxDrawings) break;
+                if (!plot || plot->Deleted() != 0 || plot->Cancelled() != 0 || plot->IsEmpty()) continue;
+                if (!plot->IsAcadDrawing()) continue;
+                const QString sec = plot->SectionConst().trimmed().isEmpty()
+                    ? plot->CodeConst().trimmed() : plot->SectionConst().trimmed();
+                if (seenSections.contains(sec.toUpper())) continue;
+                const QString fp = tempDir + QStringLiteral("coord_%1_%2.dwg").arg(uid).arg(plot->Id());
+                if (GenWordDoc::DownloadFile(plot->Id(), fp)) {
+                    seenSections.insert(sec.toUpper());
+                    tempToRemove << fp;
+                    resolvedDrawings.append(QJsonObject{
+                        {QStringLiteral("discipline"), sec},
+                        {QStringLiteral("plot_id"), plot->Id()},
+                        {QStringLiteral("file_path"), QDir::toNativeSeparators(fp)}
+                    });
+                }
+            }
+        }
+    }
+
+    auto cleanupTemps = [&]() {
+        for (const QString &f : tempToRemove) QFile::remove(f);
+    };
+
+    if (resolvedDrawings.size() < 2) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Для междисциплинарной сводки нужно минимум 2 DWG-чертежа разных разделов (укажите drawings или project_id)."));
+    }
+
+    const QString outDir = tempDir + QStringLiteral("coord_out_%1").arg(uid);
+    QDir().mkpath(outDir);
+
+    QString outPng = args.value(QStringLiteral("output_png")).toString().trimmed();
+    if (outPng.isEmpty()) outPng = outDir + QStringLiteral("/coordination_plan.png");
+
+    QString outDwg = args.value(QStringLiteral("output_dwg")).toString().trimmed();
+    if (outDwg.isEmpty() && args.value(QStringLiteral("save_merged_dwg")).toBool(false)) {
+        outDwg = outDir + QStringLiteral("/coordination_merged.dwg");
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("coordinate_drawings"));
+    req.insert(QStringLiteral("drawings"), resolvedDrawings);
+    req.insert(QStringLiteral("output_png"), QDir::toNativeSeparators(outPng));
+    req.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
+    if (!outDwg.isEmpty()) {
+        req.insert(QStringLiteral("output_dwg"), QDir::toNativeSeparators(outDwg));
+    }
+
+    const QJsonObject resp = runDwgCore(req, 120000);
+    cleanupTemps();
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    QJsonArray visionImages;
+    const int maxPx = qBound(900, args.value(QStringLiteral("max_px")).toInt(1800), 2600);
+
+    const QString compPath = resObj.value(QStringLiteral("composite_image_path")).toString();
+    if (!compPath.isEmpty() && QFileInfo::exists(compPath)) {
+        const QString dataUrl = encodeFileToJpegDataUrl(compPath, maxPx, 86);
+        if (!dataUrl.isEmpty()) {
+            visionImages.append(QJsonObject{
+                {QStringLiteral("label"), QStringLiteral("Сводный план координации разделов (цветовое кодирование + маркеры коллизий)")},
+                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                {QStringLiteral("data_url"), dataUrl}
+            });
+        }
+    }
+    const QJsonArray zoomImgs = resObj.value(QStringLiteral("clash_zoom_images")).toArray();
+    for (int i = 0; i < zoomImgs.size() && i < 3; ++i) {
+        const QJsonValue zv = zoomImgs.at(i);
+        const QString zp = zv.isObject() ? zv.toObject().value(QStringLiteral("image_path")).toString() : zv.toString();
+        const QString pairLbl = zv.isObject() ? zv.toObject().value(QStringLiteral("pair")).toString() : QString();
+        if (!zp.isEmpty() && QFileInfo::exists(zp)) {
+            const QString zUrl = encodeFileToJpegDataUrl(zp, 1200, 86);
+            if (!zUrl.isEmpty()) {
+                visionImages.append(QJsonObject{
+                    {QStringLiteral("label"), pairLbl.isEmpty()
+                        ? QStringLiteral("Междисциплинарная коллизия #%1 (увеличено)").arg(i + 1)
+                        : QStringLiteral("Коллизия #%1 (%2)").arg(i + 1).arg(pairLbl)},
+                    {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                    {QStringLiteral("data_url"), zUrl}
+                });
+            }
+        }
+    }
+    if (!visionImages.isEmpty()) {
+        resObj.insert(QStringLiteral("_vision_images"), visionImages);
+    }
+
+    const QString mergedDwgPath = resObj.value(QStringLiteral("output_dwg")).toString();
+    if (!mergedDwgPath.isEmpty() && QFileInfo::exists(mergedDwgPath)) {
+        resObj.insert(QStringLiteral("output_path"), mergedDwgPath);
+        QJsonObject upArgs = args;
+        if (upArgs.value(QStringLiteral("target_project_id")).toInt(0) <= 0 && projectId > 0 &&
+            args.value(QStringLiteral("upload_to_project")).toBool(false)) {
+            upArgs.insert(QStringLiteral("target_project_id"), projectId);
+        }
+        const QJsonObject up = applyOptionalUpload(mergedDwgPath, 0, upArgs);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            resObj.insert(it.key(), it.value());
+        }
+    }
+
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::analyzeMepNetwork(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    const bool wantAnnotate = args.value(QStringLiteral("annotate_dwg")).toBool(false) ||
+                              !args.value(QStringLiteral("output_annotated_dwg")).toString().trimmed().isEmpty() ||
+                              !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    QString annOutPath = args.value(QStringLiteral("output_annotated_dwg")).toString().trimmed();
+    if (annOutPath.isEmpty()) annOutPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (wantAnnotate && annOutPath.isEmpty()) {
+        annOutPath = tempDir + QStringLiteral("%1_mep_calc_%2.%3").arg(slug, uid, ext);
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("analyze_mep_network"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+    if (!annOutPath.isEmpty()) {
+        req.insert(QStringLiteral("output_annotated_dwg"), QDir::toNativeSeparators(annOutPath));
+    }
+
+    const QJsonObject resp = runDwgCore(req, 90000);
+    if (cleanup) QFile::remove(srcPath);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+
+    const QString savedAnn = resObj.value(QStringLiteral("annotated_dwg_path")).toString();
+    if (!savedAnn.isEmpty() && QFileInfo::exists(savedAnn)) {
+        resObj.insert(QStringLiteral("output_path"), savedAnn);
+        resObj.insert(QStringLiteral("edited"), true);
+
+        if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
+            const QString visPng = tempDir + QStringLiteral("mep_calc_vis_%1.png").arg(uid);
+            const int renderMaxPx = qBound(1000, args.value(QStringLiteral("max_px")).toInt(3200), 3200);
+            QJsonObject renReq{
+                {QStringLiteral("op"), QStringLiteral("render_region")},
+                {QStringLiteral("file_path"), savedAnn},
+                {QStringLiteral("output_path"), QDir::toNativeSeparators(visPng)},
+                {QStringLiteral("max_px"), renderMaxPx},
+                {QStringLiteral("show_grid"), false}
+            };
+            if (args.contains(QStringLiteral("xref_map"))) renReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+            if (args.contains(QStringLiteral("xref_fade"))) renReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+            const QJsonObject renResp = runDwgCore(renReq, 60000);
+            if (renResp.value(QStringLiteral("ok")).toBool() && QFileInfo::exists(visPng)) {
+                const QString dataUrl = encodeFileToJpegDataUrl(visPng, qMin(renderMaxPx, 1800), 86);
+                if (!dataUrl.isEmpty()) {
+                    resObj.insert(QStringLiteral("preview_image_path"), QDir::toNativeSeparators(visPng));
+                    resObj.insert(QStringLiteral("_vision_images"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("label"), QStringLiteral("Инженерный расчёт сети + таблица ГОСТ — %1").arg(title)},
+                            {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                            {QStringLiteral("data_url"), dataUrl}
+                        }
+                    });
+                }
+            }
+        }
+
+        const QJsonObject up = applyOptionalUpload(savedAnn, plotId, args);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            resObj.insert(it.key(), it.value());
+        }
+    }
+
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::extractDwgBlockCatalog(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QJsonObject req{
+        {QStringLiteral("op"), QStringLiteral("extract_block_catalog")},
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+        {QStringLiteral("query"), args.value(QStringLiteral("query")).toString(args.value(QStringLiteral("filter")).toString())},
+        {QStringLiteral("max_blocks"), args.value(QStringLiteral("max_blocks")).toInt(150)}
+    };
+    const QJsonObject resp = runDwgCore(req, 45000);
+    if (cleanup) QFile::remove(srcPath);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QJsonArray resolvedDrawings;
+    QStringList tempToRemove;
+
+    const QJsonArray inputDrawings = args.contains(QStringLiteral("_prepared_drawings"))
+        ? args.value(QStringLiteral("_prepared_drawings")).toArray()
+        : args.value(QStringLiteral("drawings")).toArray();
+
+    for (int i = 0; i < inputDrawings.size(); ++i) {
+        const QJsonValue dv = inputDrawings.at(i);
+        QJsonObject d = dv.isObject() ? dv.toObject() : QJsonObject{{QStringLiteral("file_path"), dv.toString()}};
+        QString fp = d.value(QStringLiteral("file_path")).toString().trimmed();
+        const int pid = d.value(QStringLiteral("plot_id")).toInt(0);
+        if (fp.isEmpty() && pid > 0) {
+            fp = tempDir + QStringLiteral("alb_%1_%2_%3.dwg").arg(uid).arg(i).arg(pid);
+            if (!GenWordDoc::DownloadFile(pid, fp)) continue;
+            tempToRemove << fp;
+            if (gProjects) {
+                if (auto pl = gProjects->FindByIdPlot(pid)) {
+                    if (d.value(QStringLiteral("code")).toString().trimmed().isEmpty())
+                        d.insert(QStringLiteral("code"), pl->CodeConst().trimmed());
+                    if (d.value(QStringLiteral("sheet")).toString().trimmed().isEmpty())
+                        d.insert(QStringLiteral("sheet"), pl->SheetConst().trimmed());
+                    if (d.value(QStringLiteral("name")).toString().trimmed().isEmpty())
+                        d.insert(QStringLiteral("name"), pl->NameConst().trimmed());
+                }
+            }
+        }
+        if (!fp.isEmpty() && QFileInfo::exists(fp)) {
+            d.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(fp));
+            resolvedDrawings.append(d);
+        }
+    }
+
+    const int projectId = args.value(QStringLiteral("project_id")).toInt(0);
+    const QString section = args.value(QStringLiteral("section")).toString().trimmed();
+    if (resolvedDrawings.isEmpty() && projectId > 0 && gProjects) {
+        if (auto proj = gProjects->FindByIdProject(projectId)) {
+            const int maxSheets = qBound(1, args.value(QStringLiteral("max_drawings")).toInt(20), 40);
+            for (const auto &plot : proj->PlotListConst()) {
+                if (resolvedDrawings.size() >= maxSheets) break;
+                if (!plot || plot->Deleted() != 0 || plot->Cancelled() != 0 || plot->IsEmpty()) continue;
+                if (!plot->IsAcadDrawing()) continue;
+                if (!section.isEmpty() && !plot->SectionConst().contains(section, Qt::CaseInsensitive)) continue;
+                const QString fp = tempDir + QStringLiteral("alb_%1_%2.dwg").arg(uid).arg(plot->Id());
+                if (GenWordDoc::DownloadFile(plot->Id(), fp)) {
+                    tempToRemove << fp;
+                    resolvedDrawings.append(QJsonObject{
+                        {QStringLiteral("file_path"), QDir::toNativeSeparators(fp)},
+                        {QStringLiteral("code"), plot->CodeConst().trimmed()},
+                        {QStringLiteral("sheet"), plot->SheetConst().trimmed()},
+                        {QStringLiteral("name"), plot->NameConst().trimmed()}
+                    });
+                }
+            }
+        }
+    }
+
+    auto cleanupTemps = [&]() {
+        for (const QString &f : tempToRemove) QFile::remove(f);
+    };
+
+    if (resolvedDrawings.isEmpty()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Укажите drawings[] (plot_id или file_path) либо project_id (+ section) для публикации альбома DWG в PDF."));
+    }
+
+    const QString outDir = tempDir + QStringLiteral("album_%1").arg(uid);
+    QDir().mkpath(outDir);
+    QString outPdf = args.value(QStringLiteral("output_pdf")).toString().trimmed();
+    if (outPdf.isEmpty()) outPdf = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (outPdf.isEmpty()) outPdf = outDir + QStringLiteral("/album_%1.pdf").arg(uid);
+    const QString contactPng = outDir + QStringLiteral("/album_contact.png");
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
+    req.insert(QStringLiteral("drawings"), resolvedDrawings);
+    req.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(outPdf));
+    req.insert(QStringLiteral("contact_sheet_png"), QDir::toNativeSeparators(contactPng));
+
+    const QJsonObject resp = runDwgCore(req, 150000);
+    cleanupTemps();
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    const QString savedPdf = resObj.value(QStringLiteral("output_pdf")).toString();
+    if (!savedPdf.isEmpty()) {
+        resObj.insert(QStringLiteral("output_path"), savedPdf);
+    }
+
+    const QString savedContact = resObj.value(QStringLiteral("contact_sheet_png")).toString();
+    if (!savedContact.isEmpty() && QFileInfo::exists(savedContact)) {
+        const QString dataUrl = encodeFileToJpegDataUrl(savedContact, 1800, 86);
+        if (!dataUrl.isEmpty()) {
+            resObj.insert(QStringLiteral("_vision_images"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("label"), QStringLiteral("Контактный лист альбома PDF (%1 стр.)").arg(resObj.value(QStringLiteral("total_pages")).toInt(0))},
+                    {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                    {QStringLiteral("data_url"), dataUrl}
+                }
+            });
+        }
+    }
+
+    if (!savedPdf.isEmpty() && QFileInfo::exists(savedPdf)) {
+        QJsonObject upArgs = args;
+        if (upArgs.value(QStringLiteral("target_project_id")).toInt(0) <= 0 && projectId > 0 &&
+            args.value(QStringLiteral("upload_to_project")).toBool(false)) {
+            upArgs.insert(QStringLiteral("target_project_id"), projectId);
+        }
+        const QJsonObject up = applyOptionalUpload(savedPdf, 0, upArgs);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            resObj.insert(it.key(), it.value());
+        }
+    }
+
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::extractDwgBoq(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QJsonArray resolvedFiles;
+    QStringList tempToRemove;
+    int singlePlotId = 0;
+
+    if (args.contains(QStringLiteral("_prepared_files"))) {
+        resolvedFiles = args.value(QStringLiteral("_prepared_files")).toArray();
+    } else if (args.value(QStringLiteral("files")).isArray() && !args.value(QStringLiteral("files")).toArray().isEmpty()) {
+        for (const QJsonValue &fv : args.value(QStringLiteral("files")).toArray()) {
+            const QString p = fv.isObject() ? fv.toObject().value(QStringLiteral("file_path")).toString().trimmed() : fv.toString().trimmed();
+            if (!p.isEmpty() && QFileInfo::exists(p)) resolvedFiles.append(QDir::toNativeSeparators(p));
+        }
+    } else if (args.value(QStringLiteral("plot_ids")).isArray() && !args.value(QStringLiteral("plot_ids")).toArray().isEmpty()) {
+        int i = 0;
+        for (const QJsonValue &pv : args.value(QStringLiteral("plot_ids")).toArray()) {
+            const int pid = pv.toInt(0);
+            if (pid <= 0) continue;
+            const QString fp = tempDir + QStringLiteral("boq_%1_%2_%3.dwg").arg(uid).arg(++i).arg(pid);
+            if (GenWordDoc::DownloadFile(pid, fp)) {
+                tempToRemove << fp;
+                resolvedFiles.append(QDir::toNativeSeparators(fp));
+            }
+        }
+    } else {
+        QString srcPath, title, slug, ext, err;
+        bool cleanup = false;
+        if (!downloadSourceDwg(args, tempDir, uid, singlePlotId, srcPath, cleanup, title, slug, ext, err)) {
+            return makeError(err);
+        }
+        if (cleanup) tempToRemove << srcPath;
+        resolvedFiles.append(QDir::toNativeSeparators(srcPath));
+    }
+
+    auto cleanupTemps = [&]() {
+        for (const QString &f : tempToRemove) QFile::remove(f);
+    };
+
+    if (resolvedFiles.isEmpty()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Не найдено ни одного DWG-чертежа для извлечения ВОР / спецификации ГОСТ 21.110."));
+    }
+
+    const bool wantSpecDwg = args.value(QStringLiteral("generate_spec_dwg")).toBool(false) ||
+                             !args.value(QStringLiteral("output_spec_dwg")).toString().trimmed().isEmpty() ||
+                             !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    QString specDwgPath = args.value(QStringLiteral("output_spec_dwg")).toString().trimmed();
+    if (specDwgPath.isEmpty()) specDwgPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (wantSpecDwg && specDwgPath.isEmpty()) {
+        specDwgPath = tempDir + QStringLiteral("spec_gost_21_110_%1.dwg").arg(uid);
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("extract_boq_takeoff"));
+    req.remove(QStringLiteral("file_path"));
+    req.insert(QStringLiteral("files"), resolvedFiles);
+    if (!specDwgPath.isEmpty()) {
+        req.insert(QStringLiteral("output_spec_dwg"), QDir::toNativeSeparators(specDwgPath));
+    }
+
+    const QJsonObject resp = runDwgCore(req, 120000);
+    cleanupTemps();
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    const QString savedSpec = resObj.value(QStringLiteral("spec_dwg_path")).toString();
+    if (!savedSpec.isEmpty() && QFileInfo::exists(savedSpec)) {
+        resObj.insert(QStringLiteral("output_path"), savedSpec);
+
+        if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
+            const QString visPng = tempDir + QStringLiteral("boq_spec_%1.png").arg(uid);
+            const QJsonObject renResp = runDwgCore(QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("render_region")},
+                {QStringLiteral("file_path"), savedSpec},
+                {QStringLiteral("layout"), QStringLiteral("Спецификация ГОСТ 21.110")},
+                {QStringLiteral("output_path"), QDir::toNativeSeparators(visPng)},
+                {QStringLiteral("show_grid"), false},
+                {QStringLiteral("max_px"), 3200}
+            }, 45000);
+            if (renResp.value(QStringLiteral("ok")).toBool() && QFileInfo::exists(visPng)) {
+                const QString dataUrl = encodeFileToJpegDataUrl(visPng, 1800, 86);
+                if (!dataUrl.isEmpty()) {
+                    resObj.insert(QStringLiteral("preview_image_path"), QDir::toNativeSeparators(visPng));
+                    resObj.insert(QStringLiteral("_vision_images"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("label"), QStringLiteral("Лист спецификации ГОСТ 21.110-2013 (Форма 1)")},
+                            {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                            {QStringLiteral("data_url"), dataUrl}
+                        }
+                    });
+                }
+            }
+        }
+
+        QJsonObject upArgs = args;
+        if (upArgs.value(QStringLiteral("target_project_id")).toInt(0) <= 0 &&
+            args.value(QStringLiteral("project_id")).toInt(0) > 0 &&
+            args.value(QStringLiteral("upload_to_project")).toBool(false)) {
+            upArgs.insert(QStringLiteral("target_project_id"), args.value(QStringLiteral("project_id")).toInt());
+        }
+        const QJsonObject up = applyOptionalUpload(savedSpec, 0, upArgs);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+            resObj.insert(it.key(), it.value());
+        }
+    }
+
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::autoDimensionDwg(const QJsonObject &args)
+{
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = tempDir + QStringLiteral("%1_autodims_%2.%3").arg(slug, uid, ext);
+    }
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("auto_dimension_drawing"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+    req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+
+    const QJsonObject resp = runDwgCore(req, 75000);
+    if (cleanup) QFile::remove(srcPath);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    resObj.insert(QStringLiteral("edited"), true);
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+
+    if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
+        const QString visPng = tempDir + QStringLiteral("autodims_vis_%1.png").arg(uid);
+        const QString targetLay = resObj.value(QStringLiteral("auto_sheet_created")).toBool(false)
+            ? resObj.value(QStringLiteral("sheet_name")).toString()
+            : QStringLiteral("Model");
+        QJsonObject renReq{
+            {QStringLiteral("op"), QStringLiteral("render_region")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+            {QStringLiteral("layout"), targetLay},
+            {QStringLiteral("output_path"), QDir::toNativeSeparators(visPng)},
+            {QStringLiteral("show_grid"), false},
+            {QStringLiteral("max_px"), 3200}
+        };
+        if (args.contains(QStringLiteral("xref_map"))) renReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+        const QJsonObject renResp = runDwgCore(renReq, 45000);
+        if (renResp.value(QStringLiteral("ok")).toBool() && QFileInfo::exists(visPng)) {
+            const QString dataUrl = encodeFileToJpegDataUrl(visPng, 1800, 86);
+            if (!dataUrl.isEmpty()) {
+                resObj.insert(QStringLiteral("preview_image_path"), QDir::toNativeSeparators(visPng));
+                resObj.insert(QStringLiteral("_vision_images"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("label"), QStringLiteral("Автообразмеривание СПДС — %1").arg(targetLay)},
+                        {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                        {QStringLiteral("data_url"), dataUrl}
+                    }
+                });
+            }
+        }
+    }
+
+    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+        resObj.insert(it.key(), it.value());
+    }
+    return makeOk(resObj);
+}
+
+int AiDwgEngine::cleanupTempFiles(int maxAgeHours)
+{
+    int removed = 0;
+    const QDateTime cutoff = (maxAgeHours > 0)
+        ? QDateTime::currentDateTime().addSecs(-qint64(maxAgeHours) * 3600)
+        : QDateTime();
+    QDir d(defaultTempDir());
+    if (!d.exists()) return 0;
+    const QFileInfoList entries = d.entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+    for (const QFileInfo &fi : entries) {
+        if (!cutoff.isValid() || fi.lastModified() <= cutoff) {
+            if (QFile::remove(fi.absoluteFilePath())) ++removed;
+        }
+    }
+    return removed;
+}
+
+bool AiDwgEngine::prepareCachedPlotDwg(int plotId,
+                                       QString &outPath,
+                                       quint64 *outDwgId,
+                                       bool *outNeedsCleanup,
+                                       QString *errOut)
+{
+    if (outDwgId) *outDwgId = 0;
+    if (outNeedsCleanup) *outNeedsCleanup = false;
+    if (plotId <= 0) {
+        if (errOut) *errOut = QStringLiteral("Некорректный plot_id.");
+        return false;
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    if (dbCon.isOpen()) {
+        CachedDwgVersionRow row;
+        if (queryLatestDwgRow(plotId, row)) {
+            if (outDwgId) *outDwgId = row.dwgId;
+            bool cacheHit = false;
+            bool needsCleanup = false;
+            if (ensureCachedDwgBlob(row.dwgId, row.idPart, row.dataLength, plotId,
+                                    row.ext, row.sha256, tempDir, uid, outPath,
+                                    &cacheHit, &needsCleanup)) {
+                if (outNeedsCleanup) *outNeedsCleanup = needsCleanup;
+                if (!cacheHit && QCoreApplication::instance() &&
+                    QThread::currentThread() == QCoreApplication::instance()->thread()) {
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 15);
+                }
+                return true;
+            }
+        }
+    }
+
+    QString ext = QStringLiteral("dwg");
+    if (auto pl = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
+        QString pe = pl->ExtensionConst().trimmed().toLower();
+        while (pe.startsWith(QLatin1Char('.'))) pe.remove(0, 1);
+        if (!pe.isEmpty()) ext = pe;
+    }
+    outPath = tempDir + QStringLiteral("bg_src_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
+    if (!GenWordDoc::DownloadFile(plotId, outPath) || !QFileInfo::exists(outPath)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId);
+        return false;
+    }
+    if (outNeedsCleanup) *outNeedsCleanup = true;
+    return true;
+}
+
+void AiDwgEngine::resolveVProjectXrefsCached(int hostPlotId,
+                                             QJsonObject &xrefMapOut,
+                                             QJsonArray &xrefMetaOut,
+                                             QStringList *tempFilesToCleanupOut,
+                                             quint64 knownHostDwgId)
+{
+    if (hostPlotId <= 0 || !dbCon.isOpen()) return;
+
+    quint64 hostDwgId = knownHostDwgId;
+    if (hostDwgId == 0) {
+        CachedDwgVersionRow hostRow;
+        if (queryLatestDwgRow(hostPlotId, hostRow)) {
+            hostDwgId = hostRow.dwgId;
+        }
+    }
+    if (hostDwgId == 0) return;
+
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    auto &treeCache = vprojectXrefTreeCache();
+    auto itCached = treeCache.constFind(hostDwgId);
+    if (itCached != treeCache.constEnd() && (nowMs - itCached->cachedAtMs) < 120000) {
+        bool allPresent = true;
+        for (auto it = itCached->xrefMap.constBegin(); it != itCached->xrefMap.constEnd(); ++it) {
+            if (!QFileInfo::exists(it.value().toString())) {
+                allPresent = false;
+                break;
+            }
+        }
+        if (allPresent) {
+            for (auto it = itCached->xrefMap.constBegin(); it != itCached->xrefMap.constEnd(); ++it) {
+                xrefMapOut.insert(it.key(), it.value());
+            }
+            for (const QJsonValue &mv : itCached->xrefMeta) {
+                xrefMetaOut.append(mv);
+            }
+            return;
+        }
+    }
+
+    struct RawXrefRow {
+        QString bName;
+        int attachMode = 1;
+        quint64 linkedDwgId = 0;
+        int idPart = 0;
+        qint64 dataLen = 0;
+        QString ext;
+        QString sha256;
+        int xPlotId = 0;
+        int linkedVer = 0;
+        bool useWorking = false;
+    };
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    const bool isGuiThread = QCoreApplication::instance() &&
+                             QThread::currentThread() == QCoreApplication::instance()->thread();
+
+    QSet<quint64> visitedDwgIds;
+    QHash<int, CachedDwgVersionRow> latestRowMemo;
+    QJsonObject collectedMap;
+    QJsonArray collectedMeta;
+    QElapsedTimer uiPumpTimer;
+    uiPumpTimer.start();
+
+    auto pumpUiIfNeeded = [&]() {
+        if (isGuiThread && uiPumpTimer.elapsed() >= 40) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 15);
+            uiPumpTimer.restart();
+        }
+    };
+
+    std::function<void(quint64, int)> fetchChildren = [&](quint64 parentDwgId, int depth) {
+        if (parentDwgId == 0 || depth > 3 || visitedDwgIds.contains(parentDwgId)) return;
+        visitedDwgIds.insert(parentDwgId);
+
+        QVector<RawXrefRow> rows;
+        {
+            auto loadChildRows = [&](const char *sql, bool hasSha) -> bool {
+                QSqlQuery q(dbCon);
+                if (!q.prepare(QString::fromLatin1(sql))) return false;
+                q.bindValue(QStringLiteral(":id_dwg"), parentDwgId);
+                if (!q.exec()) return false;
+                while (q.next()) {
+                    RawXrefRow r;
+                    r.bName = q.value(QStringLiteral("block_name")).toString().trimmed();
+                    r.attachMode = q.value(QStringLiteral("attach_mode")).toInt();
+                    r.linkedDwgId = q.value(QStringLiteral("id_dwg_xref")).toULongLong();
+                    r.idPart = q.value(QStringLiteral("id_part")).toInt();
+                    r.dataLen = q.value(QStringLiteral("data_length")).toLongLong();
+                    r.ext = q.value(QStringLiteral("ext")).toString().trimmed().toLower();
+                    while (r.ext.startsWith(QLatin1Char('.'))) r.ext.remove(0, 1);
+                    if (r.ext.isEmpty()) r.ext = QStringLiteral("dwg");
+                    if (hasSha) r.sha256 = q.value(QStringLiteral("sha256")).toString().trimmed();
+                    r.xPlotId = q.value(QStringLiteral("xref_plot_id")).toInt();
+                    r.linkedVer = q.value(QStringLiteral("linked_version")).toInt();
+                    r.useWorking = (q.value(QStringLiteral("use_working")).toInt() == 1);
+                    rows.append(r);
+                }
+                return true;
+            };
+
+            if (!loadChildRows(
+                    "SELECT coalesce(z.block_name, '') AS block_name, z.id_dwg_xref, "
+                    "coalesce(z.use_working, 0) AS use_working, coalesce(z.attach_mode, 1) AS attach_mode, "
+                    "y.id_plot AS xref_plot_id, coalesce(y.id_part, 0) AS id_part, "
+                    "coalesce(y.version, 0) AS linked_version, coalesce(y.extension, 'dwg') AS ext, "
+                    "coalesce(y.data_length, 0) AS data_length, coalesce(y.sha256, '') AS sha256 "
+                    "FROM v_xref2dwg z JOIN v_dwg y ON y.id = z.id_dwg_xref "
+                    "WHERE z.id_dwg_main = :id_dwg "
+                    "AND NOT (coalesce(z.hidden, 0) = 1 AND coalesce(z.attach_mode, 1) = 2)", true)) {
+                loadChildRows(
+                    "SELECT coalesce(z.block_name, '') AS block_name, z.id_dwg_xref, "
+                    "coalesce(z.use_working, 0) AS use_working, coalesce(z.attach_mode, 1) AS attach_mode, "
+                    "y.id_plot AS xref_plot_id, coalesce(y.id_part, 0) AS id_part, "
+                    "coalesce(y.version, 0) AS linked_version, coalesce(y.extension, 'dwg') AS ext, "
+                    "coalesce(y.data_length, 0) AS data_length "
+                    "FROM v_xref2dwg z JOIN v_dwg y ON y.id = z.id_dwg_xref "
+                    "WHERE z.id_dwg_main = :id_dwg "
+                    "AND NOT (coalesce(z.hidden, 0) = 1 AND coalesce(z.attach_mode, 1) = 2)", false);
+            }
+        }
+
+        for (const RawXrefRow &r : rows) {
+            if (depth > 0 && r.attachMode == 2) continue; // AutoCAD rule: skip nested Overlays
+
+            quint64 useDwgId = r.linkedDwgId;
+            int useIdPart = r.idPart;
+            qint64 useDataLen = r.dataLen;
+            QString useExt = r.ext;
+            QString useSha = r.sha256;
+            int latestVer = r.linkedVer;
+            bool isOutdated = false;
+
+            if (r.xPlotId > 0) {
+                auto itLat = latestRowMemo.constFind(r.xPlotId);
+                CachedDwgVersionRow latRow;
+                bool hasLat = false;
+                if (itLat != latestRowMemo.constEnd()) {
+                    latRow = itLat.value();
+                    hasLat = (latRow.dwgId > 0);
+                } else {
+                    hasLat = queryLatestDwgRow(r.xPlotId, latRow);
+                    latestRowMemo.insert(r.xPlotId, latRow);
+                }
+                if (hasLat) {
+                    latestVer = latRow.version;
+                    if (latRow.dwgId != useDwgId && latestVer > r.linkedVer) {
+                        isOutdated = true;
+                        if (r.useWorking) {
+                            useDwgId = latRow.dwgId;
+                            useIdPart = latRow.idPart;
+                            useDataLen = latRow.dataLength;
+                            if (!latRow.ext.isEmpty()) useExt = latRow.ext;
+                            useSha = latRow.sha256;
+                        }
+                    }
+                }
+            }
+
+            QString xPath;
+            bool cacheHit = false;
+            bool needsCleanup = false;
+            const bool downloaded = ensureCachedDwgBlob(
+                useDwgId, useIdPart, useDataLen, r.xPlotId, useExt, useSha,
+                tempDir, uid, xPath, &cacheHit, &needsCleanup);
+            if (downloaded && needsCleanup && tempFilesToCleanupOut) {
+                tempFilesToCleanupOut->append(xPath);
+            }
+            if (downloaded && !r.bName.isEmpty()) {
+                const QString nativePath = QDir::toNativeSeparators(xPath);
+                collectedMap.insert(r.bName, nativePath);
+                xrefMapOut.insert(r.bName, nativePath);
+            }
+
+            const QJsonObject metaObj{
+                {"block_name", r.bName},
+                {"xref_plot_id", r.xPlotId},
+                {"linked_version", r.linkedVer},
+                {"latest_version", latestVer},
+                {"use_working", r.useWorking},
+                {"is_overlay", r.attachMode == 2},
+                {"is_outdated", isOutdated},
+                {"downloaded", downloaded}
+            };
+            collectedMeta.append(metaObj);
+            xrefMetaOut.append(metaObj);
+
+            if (!cacheHit) {
+                pumpUiIfNeeded();
+            }
+
+            if (downloaded) {
+                fetchChildren(useDwgId, depth + 1);
+            }
+        }
+    };
+
+    fetchChildren(hostDwgId, 0);
+
+    if (treeCache.size() >= 32) {
+        treeCache.clear();
+    }
+    treeCache.insert(hostDwgId, CachedXrefTreeEntry{nowMs, collectedMap, collectedMeta});
+}

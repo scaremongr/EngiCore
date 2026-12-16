@@ -1,0 +1,2604 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using ACadSharp;
+using ACadSharp.Blocks;
+using ACadSharp.Entities;
+using ACadSharp.Tables;
+using AiDwgCore.Core;
+using AiDwgCore.Spatial;
+using CSMath;
+using Newtonsoft.Json.Linq;
+
+namespace AiDwgCore.Builder.Scripting
+{
+    internal sealed class CadScriptResult
+    {
+        public bool Success;
+        public string Error;
+        public int ErrorLine;
+        public int EntitiesCreated;
+        public int EntitiesRemoved;
+        public int EntitiesModified;
+        public int OpsExecuted;
+        public long ElapsedMs;
+        public List<string> Logs = new List<string>();
+        public List<Entity> CreatedEntities = new List<Entity>();
+    }
+
+    /// <summary>
+    /// Sandboxed CAD Script Engine ("cad_script"): binds a rich imperative & procedural `cad.*` API
+    /// directly to ACadSharp CadDocument/BlockRecord with strict op/depth/time/entity limits.
+    /// Zero external dependencies (.NET Framework 4.8).
+    /// </summary>
+    internal static class CadScriptEngine
+    {
+        public const int MaxEntitiesPerScript = 25000;
+
+        public static CadScriptResult Execute(
+            CadDocument doc,
+            BlockRecord targetBlock,
+            string code,
+            double modelScale,
+            JObject scriptParams = null,
+            List<JObject> outPaperTables = null,
+            string defaultPaperLayout = null,
+            List<string> warnings = null)
+        {
+            var res = new CadScriptResult();
+            if (doc == null || targetBlock == null)
+            {
+                res.Error = "Внутренняя ошибка: не задан документ или целевой блок.";
+                return res;
+            }
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                res.Success = true;
+                return res;
+            }
+
+            try
+            {
+                var lexer = new CadScriptLexer(code);
+                var tokens = lexer.Tokenize();
+                var parser = new CadScriptParser(tokens, lexer);
+                var program = parser.ParseProgram();
+
+                var eval = new CadScriptEvaluator(lexer)
+                {
+                    MaxOps = 300000,
+                    MaxCallDepth = 64,
+                    TimeoutMs = 3000
+                };
+
+                var env = new ScriptEnv();
+                CadScriptEvaluator.PopulateStandardLibrary(env);
+
+                var ctx = new CadScriptContext(
+                    doc, targetBlock, modelScale, eval, res, outPaperTables, defaultPaperLayout, warnings);
+
+                env.Define("cad", ctx.BuildCadObject());
+                env.Define("scale", modelScale);
+                env.Define("params", scriptParams != null ? CadScriptEvaluator.FromJToken(scriptParams) : new Dictionary<string, object>());
+
+                var logFn = (NativeScriptFunc)(args =>
+                {
+                    ctx.Log(args);
+                    return null;
+                });
+                env.Define("print", logFn);
+                env.Define("console", new Dictionary<string, object>(StringComparer.Ordinal) { ["log"] = logFn, ["warn"] = logFn });
+
+                eval.Execute(program, env);
+
+                res.Success = true;
+                res.EntitiesCreated = res.CreatedEntities.Count;
+                res.OpsExecuted = eval.OpsExecuted;
+                res.ElapsedMs = eval.ElapsedMs;
+                return res;
+            }
+            catch (CadScriptException ex)
+            {
+                res.Success = false;
+                res.Error = ex.Message;
+                res.ErrorLine = ex.Line;
+                res.EntitiesCreated = res.CreatedEntities.Count;
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.Success = false;
+                res.Error = "Ошибка выполнения cad_script: " + ex.Message;
+                res.EntitiesCreated = res.CreatedEntities.Count;
+                return res;
+            }
+        }
+
+        private sealed class CadScriptContext
+        {
+            private readonly CadDocument _doc;
+            private BlockRecord _targetBlock;
+            private double _effScale;
+            private readonly CadScriptEvaluator _eval;
+            private readonly CadScriptResult _result;
+            private readonly List<JObject> _outPaperTables;
+            private readonly string _defaultPaperLayout;
+            private readonly List<string> _warnings;
+
+            private string _currentLayer = "0";
+            private Color _currentColor = Color.ByLayer;
+            private string _currentLinetype = null;
+            private double? _currentLineweightMm = null;
+
+            private readonly List<Entity> _registry = new List<Entity>();
+            private readonly Dictionary<Entity, int> _entityToIdx = new Dictionary<Entity, int>();
+            private readonly Stack<List<int>> _groupStack = new Stack<List<int>>();
+
+            public CadScriptContext(
+                CadDocument doc,
+                BlockRecord targetBlock,
+                double modelScale,
+                CadScriptEvaluator eval,
+                CadScriptResult result,
+                List<JObject> outPaperTables,
+                string defaultPaperLayout,
+                List<string> warnings)
+            {
+                _doc = doc;
+                _targetBlock = targetBlock;
+                bool isPaper = targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase);
+                _effScale = isPaper ? 1.0 : Math.Max(0.1, modelScale);
+                _eval = eval;
+                _result = result;
+                _outPaperTables = outPaperTables;
+                _defaultPaperLayout = defaultPaperLayout;
+                _warnings = warnings;
+            }
+
+            public void Log(List<object> args)
+            {
+                if (_result.Logs.Count >= 100) return;
+                _result.Logs.Add(string.Join(" ", args.Select(CadScriptEvaluator.ToScriptString)));
+            }
+
+            private int RegisterEntity(Entity e, Dictionary<string, object> opts = null, string fallbackLayer = null, bool preferCanonicalLayer = false)
+            {
+                if (e == null) return -1;
+                if (_registry.Count >= MaxEntitiesPerScript)
+                    throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})");
+
+                string lyrName = GetOptStr(opts, "layer", null)
+                                 ?? (preferCanonicalLayer && !string.IsNullOrEmpty(fallbackLayer)
+                                     ? fallbackLayer
+                                     : (_currentLayer != "0" ? _currentLayer : (fallbackLayer ?? "0")));
+                e.Layer = GostStandards.EnsureLayer(_doc, lyrName);
+
+                string colRaw = GetOptStr(opts, "color", null);
+                if (!string.IsNullOrEmpty(colRaw))
+                    e.Color = PrimitiveBuilder.ParseNamedColor(colRaw);
+                else if (opts != null && opts.TryGetValue("color", out object colObj) && colObj is double ci)
+                    e.Color = new Color((short)Math.Max(1, Math.Min(255, (int)ci)));
+                else if (!_currentColor.IsByLayer)
+                    e.Color = _currentColor;
+
+                string lt = GetOptStr(opts, "linetype", GetOptStr(opts, "line_type", _currentLinetype));
+                if (!string.IsNullOrEmpty(lt) && !lt.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
+                {
+                    var resolved = GostStandards.ResolveLineType(_doc, lt);
+                    if (resolved != null) e.LineType = resolved;
+                }
+
+                double? ltScale = GetOptDoubleNullable(opts, "linetype_scale", GetOptDoubleNullable(opts, "lt_scale", null));
+                if (ltScale.HasValue && ltScale.Value > 1e-4)
+                    e.LineTypeScale = ltScale.Value;
+
+                double? lw = GetOptDoubleNullable(opts, "lineweight", GetOptDoubleNullable(opts, "lineweight_mm", _currentLineweightMm));
+                if (lw.HasValue && lw.Value > 0)
+                    e.LineWeight = GostStandards.MillimetersToLineWeight(lw.Value);
+
+                _targetBlock.Entities.Add(e);
+                int idx = _registry.Count;
+                _registry.Add(e);
+                _entityToIdx[e] = idx;
+                if (_targetBlock == _doc.ModelSpace || _targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase))
+                    _result.CreatedEntities.Add(e);
+
+                foreach (var g in _groupStack)
+                    g.Add(idx);
+
+                return idx;
+            }
+
+            private int EnsureExistingRegistered(Entity e)
+            {
+                if (e == null) return -1;
+                int existingIdx;
+                if (_entityToIdx.TryGetValue(e, out existingIdx)) return existingIdx;
+                int idx = _registry.Count;
+                _registry.Add(e);
+                _entityToIdx[e] = idx;
+                return idx;
+            }
+
+            private int RegisterClonedEntity(Entity clone)
+            {
+                if (clone == null) return -1;
+                if (_registry.Count >= MaxEntitiesPerScript)
+                    throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})");
+
+                _targetBlock.Entities.Add(clone);
+                int idx = _registry.Count;
+                _registry.Add(clone);
+                _entityToIdx[clone] = idx;
+                if (_targetBlock == _doc.ModelSpace || _targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase))
+                    _result.CreatedEntities.Add(clone);
+
+                foreach (var g in _groupStack)
+                    g.Add(idx);
+
+                return idx;
+            }
+
+            public Dictionary<string, object> BuildCadObject()
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    // ---- State & Layers ----
+                    ["layer"] = (NativeScriptFunc)FnLayer,
+                    ["setLayer"] = (NativeScriptFunc)(a => { _currentLayer = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]) : "0"; GostStandards.EnsureLayer(_doc, _currentLayer); return _currentLayer; }),
+                    ["setColor"] = (NativeScriptFunc)FnSetColor,
+                    ["setLinetype"] = (NativeScriptFunc)(a => { _currentLinetype = (a.Count > 0 && a[0] != null) ? CadScriptEvaluator.ToScriptString(a[0]) : null; return _currentLinetype; }),
+                    ["setLineweight"] = (NativeScriptFunc)(a => { _currentLineweightMm = (a.Count > 0 && a[0] != null) ? (double?)CadScriptEvaluator.ToNumber(a[0]) : null; return _currentLineweightMm; }),
+                    ["setScale"] = (NativeScriptFunc)(a => { if (a.Count > 0) _effScale = Math.Max(0.1, CadScriptEvaluator.ToNumber(a[0], _effScale)); return _effScale; }),
+                    ["getScale"] = (NativeScriptFunc)(a => _effScale),
+                    ["log"] = (NativeScriptFunc)(a => { Log(a); return null; }),
+
+                    // ---- Basic & Smooth Geometry ----
+                    ["line"] = (NativeScriptFunc)FnLine,
+                    ["centerline"] = (NativeScriptFunc)FnCenterline,
+                    ["breakLine"] = (NativeScriptFunc)FnBreakLine,
+                    ["rect"] = (NativeScriptFunc)FnRect,
+                    ["circle"] = (NativeScriptFunc)FnCircle,
+                    ["arc"] = (NativeScriptFunc)FnArc,
+                    ["ellipse"] = (NativeScriptFunc)FnEllipse,
+                    ["polyline"] = (NativeScriptFunc)FnPolyline,
+                    ["polygon"] = (NativeScriptFunc)FnPolygon,
+                    ["regularPolygon"] = (NativeScriptFunc)FnRegularPolygon,
+                    ["spline"] = (NativeScriptFunc)FnSpline,
+                    ["bezier"] = (NativeScriptFunc)FnBezier,
+                    ["quadBezier"] = (NativeScriptFunc)FnQuadBezier,
+                    ["parabola"] = (NativeScriptFunc)FnParabola,
+                    ["catenary"] = (NativeScriptFunc)FnCatenary,
+                    ["arch"] = (NativeScriptFunc)FnArch,
+                    ["hatch"] = (NativeScriptFunc)FnHatch,
+                    ["hatchWithHoles"] = (NativeScriptFunc)FnHatchWithHoles,
+                    ["hatchCircle"] = (NativeScriptFunc)FnHatchCircle,
+                    ["solid"] = (NativeScriptFunc)FnSolid,
+
+                    // ---- 2D Boolean CSG & Parametric Profiles ----
+                    ["booleanUnion"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Union)),
+                    ["union"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Union)),
+                    ["booleanSubtract"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Subtract)),
+                    ["subtract"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Subtract)),
+                    ["booleanIntersect"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Intersect)),
+                    ["intersect"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Intersect)),
+                    ["booleanXor"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Xor)),
+                    ["xor"] = (NativeScriptFunc)(a => FnBooleanDraw(a, PolyBoolOp.Xor)),
+                    ["polyUnion"] = (NativeScriptFunc)(a => FnBooleanPure(a, PolyBoolOp.Union)),
+                    ["polySubtract"] = (NativeScriptFunc)(a => FnBooleanPure(a, PolyBoolOp.Subtract)),
+                    ["polyIntersect"] = (NativeScriptFunc)(a => FnBooleanPure(a, PolyBoolOp.Intersect)),
+                    ["polyXor"] = (NativeScriptFunc)(a => FnBooleanPure(a, PolyBoolOp.Xor)),
+                    ["polyArea"] = (NativeScriptFunc)(a => Math.Abs(PolygonBoolean2D.SignedArea(ToXYList(a.ElementAtOrDefault(0))))),
+                    ["polyCentroid"] = (NativeScriptFunc)(a => { var c = PolygonBoolean2D.Centroid(ToXYList(a.ElementAtOrDefault(0))); return new List<object> { c.X, c.Y }; }),
+                    ["pointInPoly"] = (NativeScriptFunc)(a => PolygonBoolean2D.PointInPolySet(ToXY(a.ElementAtOrDefault(0)), ToPolySet(a.ElementAtOrDefault(1)))),
+                    ["intersectLines"] = (NativeScriptFunc)FnIntersectLines,
+                    ["clipLines"] = (NativeScriptFunc)FnClipLines,
+                    ["rectPoly"] = (NativeScriptFunc)FnRectPoly,
+                    ["circlePoly"] = (NativeScriptFunc)FnCirclePoly,
+                    ["ellipsePoly"] = (NativeScriptFunc)FnEllipsePoly,
+                    ["slotPoly"] = (NativeScriptFunc)FnSlotPoly,
+                    ["steelProfilePoly"] = (NativeScriptFunc)FnSteelProfilePoly,
+                    ["steelProfile"] = (NativeScriptFunc)FnSteelProfileDraw,
+                    ["doubleLine"] = (NativeScriptFunc)FnDoubleLine,
+                    ["windowRow"] = (NativeScriptFunc)FnWindowRow,
+
+                    // ---- Pure & Procedural Geometry Operators ----
+                    ["bezierPoints"] = (NativeScriptFunc)FnBezierPoints,
+                    ["quadBezierPoints"] = (NativeScriptFunc)FnQuadBezierPoints,
+                    ["parabolaPoints"] = (NativeScriptFunc)FnParabolaPoints,
+                    ["offsetPoints"] = (NativeScriptFunc)FnOffsetPoints,
+                    ["offset"] = (NativeScriptFunc)FnOffset,
+                    ["fillet"] = (NativeScriptFunc)FnFillet,
+                    ["chamfer"] = (NativeScriptFunc)FnChamfer,
+                    ["curveLength"] = (NativeScriptFunc)FnCurveLength,
+                    ["curvePoint"] = (NativeScriptFunc)FnCurvePoint,
+                    ["divideCurve"] = (NativeScriptFunc)FnDivideCurve,
+                    ["truss"] = (NativeScriptFunc)FnTruss,
+                    ["slopeTicks"] = (NativeScriptFunc)FnSlopeTicks,
+                    ["stationTicks"] = (NativeScriptFunc)FnStationTicks,
+
+                    // ---- Groups, Symmetry, Transforms & Arrays ----
+                    ["beginGroup"] = (NativeScriptFunc)(a => { _groupStack.Push(new List<int>()); return null; }),
+                    ["endGroup"] = (NativeScriptFunc)(a =>
+                    {
+                        if (_groupStack.Count == 0) return new List<object>();
+                        return _groupStack.Pop().Select(i => (object)(double)i).ToList();
+                    }),
+                    ["group"] = (NativeScriptFunc)FnGroup,
+                    ["withMirrorX"] = (NativeScriptFunc)FnWithMirrorX,
+                    ["withMirrorY"] = (NativeScriptFunc)FnWithMirrorY,
+                    ["withMirror"] = (NativeScriptFunc)FnWithMirror,
+                    ["mirrorX"] = (NativeScriptFunc)FnMirrorX,
+                    ["mirrorY"] = (NativeScriptFunc)FnMirrorY,
+                    ["mirror"] = (NativeScriptFunc)FnMirror,
+                    ["translate"] = (NativeScriptFunc)FnTranslate,
+                    ["move"] = (NativeScriptFunc)(a => FnTranslateImpl(a, forceCopy: false)),
+                    ["copy"] = (NativeScriptFunc)(a => FnTranslateImpl(a, forceCopy: true)),
+                    ["rotate"] = (NativeScriptFunc)FnRotate,
+                    ["scaleEnt"] = (NativeScriptFunc)FnScaleEnt,
+                    ["arrayLinear"] = (NativeScriptFunc)FnArrayLinear,
+                    ["arrayGrid"] = (NativeScriptFunc)FnArrayGrid,
+                    ["arrayPolar"] = (NativeScriptFunc)FnArrayPolar,
+
+                    // ---- Blocks & GOST Symbols ----
+                    ["blockDef"] = (NativeScriptFunc)FnBlockDef,
+                    ["insert"] = (NativeScriptFunc)(a => FnInsertImpl(a, isGostSymbolHint: false)),
+                    ["symbol"] = (NativeScriptFunc)(a => FnInsertImpl(a, isGostSymbolHint: true)),
+                    ["listBlocks"] = (NativeScriptFunc)FnListBlocks,
+                    ["blockEntities"] = (NativeScriptFunc)FnBlockEntities,
+                    ["editBlock"] = (NativeScriptFunc)FnEditBlock,
+                    ["cloneBlock"] = (NativeScriptFunc)FnCloneBlock,
+                    ["explode"] = (NativeScriptFunc)FnExplode,
+
+                    // ---- Annotations, Dimensions & Tables ----
+                    ["text"] = (NativeScriptFunc)FnText,
+                    ["mtext"] = (NativeScriptFunc)FnMText,
+                    ["dim"] = (NativeScriptFunc)FnDim,
+                    ["dimAligned"] = (NativeScriptFunc)FnDimAligned,
+                    ["dimRadius"] = (NativeScriptFunc)FnDimRadius,
+                    ["dimDiameter"] = (NativeScriptFunc)FnDimDiameter,
+                    ["dimChain"] = (NativeScriptFunc)FnDimChain,
+                    ["leader"] = (NativeScriptFunc)FnLeader,
+                    ["levelMark"] = (NativeScriptFunc)FnLevelMark,
+                    ["axisBubble"] = (NativeScriptFunc)FnAxisBubble,
+                    ["addPaperTable"] = (NativeScriptFunc)FnAddPaperTable,
+                    ["bounds"] = (NativeScriptFunc)FnBounds,
+
+                    // ---- Live-Scene Query & Surgical Mutation (Blender-style scene access!) ----
+                    ["query"] = (NativeScriptFunc)FnQuery,
+                    ["entityInfo"] = (NativeScriptFunc)FnEntityInfo,
+                    ["entityBounds"] = (NativeScriptFunc)FnEntityBounds,
+                    ["remove"] = (NativeScriptFunc)FnRemove,
+                    ["setProps"] = (NativeScriptFunc)FnSetProps,
+                    ["listLayers"] = (NativeScriptFunc)(a => _doc.Layers.Select(l => (object)l.Name).ToList()),
+                    ["clearLayer"] = (NativeScriptFunc)FnClearLayer,
+                    ["autoDimensions"] = (NativeScriptFunc)FnAutoDimensions
+                };
+            }
+
+            // ===================== STATE =====================
+
+            private object FnLayer(List<object> a)
+            {
+                string name = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]).Trim() : "0";
+                if (string.IsNullOrEmpty(name)) name = "0";
+
+                Color parsedColor = new Color(7);
+                double lw = 0.25;
+                string lt = "Continuous";
+                bool plottable = true;
+
+                static Color ResolveSafeColor(object rawVal)
+                {
+                    if (rawVal == null) return new Color(7);
+                    if (rawVal is double d)
+                        return new Color((short)Math.Max(1, Math.Min(255, (int)Math.Round(d))));
+                    if (rawVal is int iv)
+                        return new Color((short)Math.Max(1, Math.Min(255, iv)));
+                    if (rawVal is long lv)
+                        return new Color((short)Math.Max(1, Math.Min(255, (int)lv)));
+                    string s = CadScriptEvaluator.ToScriptString(rawVal).Trim();
+                    return GostStandards.SanitizeLayerColor(PrimitiveBuilder.ParseNamedColor(s), 7);
+                }
+
+                // Support both positional cad.layer(name, color, lw, lt) AND options object cad.layer(name, {color, lineweight, linetype})
+                if (a.Count > 1 && a[1] is Dictionary<string, object> opts)
+                {
+                    if (opts.TryGetValue("color", out var colObj) || opts.TryGetValue("color_index", out colObj))
+                        parsedColor = ResolveSafeColor(colObj);
+                    if (opts.TryGetValue("lineweight", out var lwObj) || opts.TryGetValue("lineweight_mm", out lwObj) || opts.TryGetValue("lw", out lwObj))
+                        lw = CadScriptEvaluator.ToNumber(lwObj, 0.25);
+                    if (opts.TryGetValue("linetype", out var ltObj) || opts.TryGetValue("lt", out ltObj))
+                        lt = CadScriptEvaluator.ToScriptString(ltObj);
+                    if (opts.TryGetValue("plottable", out var plObj))
+                        plottable = CadScriptEvaluator.IsTruthy(plObj);
+                }
+                else
+                {
+                    if (a.Count > 1 && a[1] != null)
+                        parsedColor = ResolveSafeColor(a[1]);
+                    if (a.Count > 2 && a[2] != null)
+                        lw = CadScriptEvaluator.ToNumber(a[2], 0.25);
+                    if (a.Count > 3 && a[3] != null)
+                        lt = CadScriptEvaluator.ToScriptString(a[3]);
+                }
+
+                parsedColor = GostStandards.SanitizeLayerColor(parsedColor, 7);
+                short initIdx = (!parsedColor.IsTrueColor && parsedColor.Index >= 1 && parsedColor.Index <= 255)
+                    ? parsedColor.Index : (short)7;
+                var lyr = GostStandards.EnsureLayer(_doc, name, initIdx, lw, lt, plottable);
+                lyr.Color = parsedColor;
+                lyr.LineWeight = GostStandards.MillimetersToLineWeight(lw);
+                lyr.LineType = GostStandards.ResolveLineType(_doc, lt);
+                lyr.PlotFlag = plottable;
+                return name;
+            }
+
+            private object FnSetColor(List<object> a)
+            {
+                if (a.Count == 0 || a[0] == null) { _currentColor = Color.ByLayer; return null; }
+                if (a[0] is double d) _currentColor = new Color((short)Math.Max(1, Math.Min(255, (int)d)));
+                else _currentColor = PrimitiveBuilder.ParseNamedColor(CadScriptEvaluator.ToScriptString(a[0]));
+                return a[0];
+            }
+
+            // ===================== BASIC GEOMETRY =====================
+
+            private object FnLine(List<object> a)
+            {
+                XY p1, p2;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                {
+                    p1 = ToXY(a[0]);
+                    p2 = ToXY(a[1]);
+                    opts = AsOpts(a.ElementAtOrDefault(2));
+                }
+                else
+                {
+                    p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                    p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                    opts = AsOpts(a.ElementAtOrDefault(4));
+                }
+                if (GeometryMath2D.Distance(p1, p2) < 1e-7) return -1.0;
+                return (double)RegisterEntity(new Line(new XYZ(p1.X, p1.Y, 0), new XYZ(p2.X, p2.Y, 0)), opts);
+            }
+
+            private object FnCenterline(List<object> a)
+            {
+                XY p1, p2;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                {
+                    p1 = ToXY(a[0]); p2 = ToXY(a[1]); opts = AsOpts(a.ElementAtOrDefault(2));
+                }
+                else
+                {
+                    p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                    p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                    opts = AsOpts(a.ElementAtOrDefault(4));
+                }
+                var ln = new Line(new XYZ(p1.X, p1.Y, 0), new XYZ(p2.X, p2.Y, 0))
+                {
+                    LineType = GostStandards.ResolveLineType(_doc, "CENTER"),
+                    LineTypeScale = _effScale,
+                    LineWeight = GostStandards.MillimetersToLineWeight(0.18)
+                };
+                return (double)RegisterEntity(ln, opts, "СПДС_Оси", preferCanonicalLayer: true);
+            }
+
+            private object FnBreakLine(List<object> a)
+            {
+                XY p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                XY p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                var opts = AsOpts(a.ElementAtOrDefault(4));
+                var spec = new JObject
+                {
+                    ["type"] = "break_line",
+                    ["p1"] = new JArray(p1.X, p1.Y),
+                    ["p2"] = new JArray(p2.X, p2.Y)
+                };
+                var built = PrimitiveBuilder.BuildAndAddPrimitive(_doc, _targetBlock, spec, _effScale, _warnings);
+                var ids = new List<object>();
+                foreach (var e in built) ids.Add((double)TrackPreAddedEntity(e, opts));
+                return ids;
+            }
+
+            private object FnRect(List<object> a)
+            {
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double w = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double h = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                var opts = AsOpts(a.ElementAtOrDefault(4));
+                var pts = new List<XY>
+                {
+                    new XY(x, y), new XY(x + w, y), new XY(x + w, y + h), new XY(x, y + h)
+                };
+                double filletR = GetOptDouble(opts, "fillet", GetOptDouble(opts, "radius", 0.0));
+                double cw = GetOptDouble(opts, "width", 0.0);
+                var pl = filletR > 1e-6
+                    ? ProceduralGeometry.BuildFilletedPolyline(pts, filletR, true, null, cw)
+                    : ProceduralGeometry.MakeLwPolyline(pts, true, cw);
+                int id = RegisterEntity(pl, opts);
+                MaybeAddHatch(pl, opts);
+                return (double)id;
+            }
+
+            private object FnCircle(List<object> a)
+            {
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                var opts = AsOpts(a.ElementAtOrDefault(3));
+                if (r < 1e-6) return -1.0;
+                var c = new Circle { Center = new XYZ(cx, cy, 0), Radius = r };
+                int id = RegisterEntity(c, opts);
+                string hatchMat = GetOptStr(opts, "hatch", null);
+                if (!string.IsNullOrEmpty(hatchMat))
+                {
+                    var approx = new List<XY>(36);
+                    for (int i = 0; i < 36; i++)
+                    {
+                        double ang = i * Math.PI * 2.0 / 36.0;
+                        approx.Add(new XY(cx + r * Math.Cos(ang), cy + r * Math.Sin(ang)));
+                    }
+                    var hh = PrimitiveBuilder.BuildHatchFromRings(approx, null, hatchMat, GetOptDouble(opts, "hatch_scale", _effScale));
+                    if (hh != null) RegisterEntity(hh, opts, "АР_Штриховка");
+                }
+                return (double)id;
+            }
+
+            private object FnArc(List<object> a)
+            {
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                double sDeg = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                double eDeg = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4));
+                var opts = AsOpts(a.ElementAtOrDefault(5));
+                if (r < 1e-6) return -1.0;
+                var arc = new Arc
+                {
+                    Center = new XYZ(cx, cy, 0),
+                    Radius = r,
+                    StartAngle = GeometryMath2D.DegToRad(sDeg),
+                    EndAngle = GeometryMath2D.DegToRad(eDeg)
+                };
+                return (double)RegisterEntity(arc, opts);
+            }
+
+            private object FnEllipse(List<object> a)
+            {
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double rx = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                double ry = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                double rotDeg = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4]) : 0.0;
+                var opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
+                if (rx < 1e-6 || ry < 1e-6) return -1.0;
+
+                double major = Math.Max(rx, ry);
+                double minor = Math.Min(rx, ry);
+                double rotRad = GeometryMath2D.DegToRad(rotDeg + (ry > rx ? 90.0 : 0.0));
+                var ell = new Ellipse
+                {
+                    Center = new XYZ(cx, cy, 0),
+                    MajorAxisEndPoint = new XYZ(major * Math.Cos(rotRad), major * Math.Sin(rotRad), 0),
+                    RadiusRatio = Math.Max(1e-4, minor / major),
+                    StartParameter = 0.0,
+                    EndParameter = 2.0 * Math.PI
+                };
+                return (double)RegisterEntity(ell, opts);
+            }
+
+            private object FnPolyline(List<object> a)
+            {
+                var pts = ToPointListWithBulge(a.ElementAtOrDefault(0));
+                if (pts.Count < 2) return -1.0;
+                bool closed = false;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2)
+                {
+                    if (a[1] is Dictionary<string, object> o) { opts = o; closed = GetOptBool(o, "closed", false); }
+                    else { closed = CadScriptEvaluator.IsTruthy(a[1]); opts = AsOpts(a.ElementAtOrDefault(2)); }
+                }
+                var pl = new LwPolyline { IsClosed = closed, ConstantWidth = GetOptDouble(opts, "width", 0.0) };
+                foreach (var v in pts) pl.Vertices.Add(v);
+                int id = RegisterEntity(pl, opts);
+                if (closed) MaybeAddHatch(pl, opts);
+                return (double)id;
+            }
+
+            private object FnPolygon(List<object> a)
+            {
+                var pts = ToPointListWithBulge(a.ElementAtOrDefault(0));
+                if (pts.Count < 3) return -1.0;
+                var opts = AsOpts(a.ElementAtOrDefault(1));
+                var pl = new LwPolyline { IsClosed = true, ConstantWidth = GetOptDouble(opts, "width", 0.0) };
+                foreach (var v in pts) pl.Vertices.Add(v);
+                int id = RegisterEntity(pl, opts);
+                MaybeAddHatch(pl, opts);
+                return (double)id;
+            }
+
+            private object FnRegularPolygon(List<object> a)
+            {
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                int sides = Math.Max(3, Math.Min(128, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 6)));
+                double rotDeg = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4]) : 0.0;
+                var opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
+                var pts = new List<XY>(sides);
+                for (int i = 0; i < sides; i++)
+                {
+                    double ang = GeometryMath2D.DegToRad(rotDeg + 360.0 * i / sides);
+                    pts.Add(new XY(cx + r * Math.Cos(ang), cy + r * Math.Sin(ang)));
+                }
+                var pl = ProceduralGeometry.MakeLwPolyline(pts, true, GetOptDouble(opts, "width", 0.0));
+                int id = RegisterEntity(pl, opts);
+                MaybeAddHatch(pl, opts);
+                return (double)id;
+            }
+
+            private object FnSpline(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                if (pts.Count < 2) return -1.0;
+                bool closed = false;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2)
+                {
+                    if (a[1] is Dictionary<string, object> o) { opts = o; closed = GetOptBool(o, "closed", false); }
+                    else { closed = CadScriptEvaluator.IsTruthy(a[1]); opts = AsOpts(a.ElementAtOrDefault(2)); }
+                }
+                var spec = new JObject
+                {
+                    ["fit_points"] = new JArray(pts.Select(p => new JArray(p.X, p.Y))),
+                    ["closed"] = closed
+                };
+                var spl = PrimitiveBuilder.BuildSpline(spec);
+                return (double)RegisterEntity(spl, opts);
+            }
+
+            private object FnBezier(List<object> a)
+            {
+                XY p0 = ToXY(a.ElementAtOrDefault(0)), p1 = ToXY(a.ElementAtOrDefault(1)),
+                   p2 = ToXY(a.ElementAtOrDefault(2)), p3 = ToXY(a.ElementAtOrDefault(3));
+                int segs = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? (int)CadScriptEvaluator.ToNumber(a[4], 24) : 24;
+                var opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
+                var pts = ProceduralGeometry.SampleCubicBezier(p0, p1, p2, p3, segs);
+                RegisterEntity(ProceduralGeometry.MakeLwPolyline(pts, false, GetOptDouble(opts, "width", 0.0)), opts);
+                return FromXYList(pts);
+            }
+
+            private object FnQuadBezier(List<object> a)
+            {
+                XY p0 = ToXY(a.ElementAtOrDefault(0)), p1 = ToXY(a.ElementAtOrDefault(1)), p2 = ToXY(a.ElementAtOrDefault(2));
+                int segs = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? (int)CadScriptEvaluator.ToNumber(a[3], 20) : 20;
+                var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+                var pts = ProceduralGeometry.SampleQuadraticBezier(p0, p1, p2, segs);
+                RegisterEntity(ProceduralGeometry.MakeLwPolyline(pts, false, GetOptDouble(opts, "width", 0.0)), opts);
+                return FromXYList(pts);
+            }
+
+            private object FnParabola(List<object> a)
+            {
+                XY p1, p2;
+                double sag;
+                int segs = 24;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 3 && a[0] is List<object> && a[1] is List<object>)
+                {
+                    p1 = ToXY(a[0]); p2 = ToXY(a[1]); sag = CadScriptEvaluator.ToNumber(a[2]);
+                    if (a.Count > 3 && !(a[3] is Dictionary<string, object>)) { segs = (int)CadScriptEvaluator.ToNumber(a[3], 24); opts = AsOpts(a.ElementAtOrDefault(4)); }
+                    else opts = AsOpts(a.ElementAtOrDefault(3));
+                }
+                else
+                {
+                    p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                    p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                    sag = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4));
+                    if (a.Count > 5 && !(a[5] is Dictionary<string, object>)) { segs = (int)CadScriptEvaluator.ToNumber(a[5], 24); opts = AsOpts(a.ElementAtOrDefault(6)); }
+                    else opts = AsOpts(a.ElementAtOrDefault(5));
+                }
+                var pts = ProceduralGeometry.SampleParabola(p1, p2, sag, segs);
+                RegisterEntity(ProceduralGeometry.MakeLwPolyline(pts, false, GetOptDouble(opts, "width", 0.0)), opts);
+                return FromXYList(pts);
+            }
+
+            private object FnCatenary(List<object> a)
+            {
+                XY p1 = ToXY(a.ElementAtOrDefault(0)), p2 = ToXY(a.ElementAtOrDefault(1));
+                double sag = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                int segs = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? (int)CadScriptEvaluator.ToNumber(a[3], 24) : 24;
+                var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+                var pts = ProceduralGeometry.SampleCatenary(p1, p2, sag, segs);
+                RegisterEntity(ProceduralGeometry.MakeLwPolyline(pts, false, GetOptDouble(opts, "width", 0.0)), opts);
+                return FromXYList(pts);
+            }
+
+            private object FnArch(List<object> a) => FnParabola(a);
+
+            private object FnHatch(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                if (pts.Count < 3) return -1.0;
+                string pat = a.Count > 1 && a[1] != null ? CadScriptEvaluator.ToScriptString(a[1]) : "ANSI31";
+                double sc = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], _effScale) : _effScale;
+                var opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
+                var hh = PrimitiveBuilder.BuildHatchFromRings(pts, null, pat, sc);
+                return (double)RegisterEntity(hh, opts, "АР_Штриховка");
+            }
+
+            private object FnHatchWithHoles(List<object> a)
+            {
+                var outer = ToXYList(a.ElementAtOrDefault(0));
+                if (outer.Count < 3) return -1.0;
+                var holes = ToPolySet(a.ElementAtOrDefault(1));
+                string pat = a.Count > 2 && a[2] != null ? CadScriptEvaluator.ToScriptString(a[2]) : "ANSI31";
+                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], _effScale) : _effScale;
+                var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+                var hh = PrimitiveBuilder.BuildHatchFromRings(outer, holes, pat, sc);
+                return (double)RegisterEntity(hh, opts, "АР_Штриховка");
+            }
+
+            // ===================== 2D BOOLEAN CSG & PARAMETRIC PROFILES =====================
+
+            private void ParseBoolArgs(List<object> a, PolyBoolOp op, out List<List<XY>> setA, out List<List<XY>> setB, out Dictionary<string, object> opts)
+            {
+                setA = ToPolySet(a.ElementAtOrDefault(0));
+                setB = new List<List<XY>>();
+                opts = null;
+
+                if (a.Count >= 2)
+                {
+                    if (a[1] is Dictionary<string, object> d && !d.ContainsKey("outers") && !d.ContainsKey("x"))
+                    {
+                        opts = d;
+                    }
+                    else if (a[1] != null)
+                    {
+                        setB = ToPolySet(a[1]);
+                        opts = AsOpts(a.ElementAtOrDefault(2));
+                    }
+                }
+
+                // Convenience: cad.union([p1, p2, p3], opts?) with 1 array argument unions all items together!
+                if (op == PolyBoolOp.Union && setB.Count == 0 && setA.Count >= 2)
+                {
+                    setB = setA.Skip(1).ToList();
+                    setA = new List<List<XY>> { setA[0] };
+                }
+            }
+
+            private object FnBooleanPure(List<object> a, PolyBoolOp op)
+            {
+                List<List<XY>> setA, setB;
+                Dictionary<string, object> opts;
+                ParseBoolArgs(a, op, out setA, out setB, out opts);
+
+                PolyBoolResult br;
+                if (op == PolyBoolOp.Union && setB.Count > 1)
+                {
+                    // Fold multiple polygons sequentially for clean multi-union
+                    var acc = new List<List<XY>>(setA);
+                    br = new PolyBoolResult { Outers = new List<List<XY>>(setA) };
+                    foreach (var nextP in setB)
+                    {
+                        br = PolygonBoolean2D.Execute(acc, new List<List<XY>> { nextP }, PolyBoolOp.Union);
+                        acc = new List<List<XY>>(br.Outers);
+                        acc.AddRange(br.Holes);
+                    }
+                }
+                else
+                {
+                    br = PolygonBoolean2D.Execute(setA, setB, op);
+                }
+
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["outers"] = br.Outers.Select(r => (object)FromXYList(r)).ToList(),
+                    ["holes"] = br.Holes.Select(r => (object)FromXYList(r)).ToList(),
+                    ["area"] = br.TotalArea
+                };
+            }
+
+            private object FnBooleanDraw(List<object> a, PolyBoolOp op)
+            {
+                List<List<XY>> setA, setB;
+                Dictionary<string, object> opts;
+                ParseBoolArgs(a, op, out setA, out setB, out opts);
+
+                PolyBoolResult br;
+                if (op == PolyBoolOp.Union && setB.Count > 1)
+                {
+                    var acc = new List<List<XY>>(setA);
+                    br = new PolyBoolResult { Outers = new List<List<XY>>(setA) };
+                    foreach (var nextP in setB)
+                    {
+                        br = PolygonBoolean2D.Execute(acc, new List<List<XY>> { nextP }, PolyBoolOp.Union);
+                        acc = new List<List<XY>>(br.Outers);
+                        acc.AddRange(br.Holes);
+                    }
+                }
+                else
+                {
+                    br = PolygonBoolean2D.Execute(setA, setB, op);
+                }
+
+                var ids = new List<object>();
+                double cw = GetOptDouble(opts, "width", 0.0);
+                double filletR = GetOptDouble(opts, "fillet", 0.0);
+                string hatchMat = GetOptStr(opts, "hatch", null);
+                double hatchScale = GetOptDouble(opts, "hatch_scale", _effScale);
+
+                foreach (var outer in br.Outers)
+                {
+                    var pl = filletR > 1e-4
+                        ? ProceduralGeometry.BuildFilletedPolyline(outer, filletR, true, null, cw)
+                        : ProceduralGeometry.MakeLwPolyline(outer, true, cw);
+                    ids.Add((double)RegisterEntity(pl, opts));
+                }
+                foreach (var hole in br.Holes)
+                {
+                    var pl = ProceduralGeometry.MakeLwPolyline(hole, true, cw);
+                    ids.Add((double)RegisterEntity(pl, opts));
+                }
+
+                // Hole-aware GOST hatch! Assign each hole strictly to its enclosing outer ring.
+                if (!string.IsNullOrEmpty(hatchMat))
+                {
+                    foreach (var outer in br.Outers)
+                    {
+                        var myHoles = br.Holes.Where(h => h.Count > 0 && PolygonBoolean2D.PointInRing(h[0], outer)).ToList();
+                        var hh = PrimitiveBuilder.BuildHatchFromRings(outer, myHoles, hatchMat, hatchScale);
+                        if (hh != null) ids.Add((double)RegisterEntity(hh, opts, "АР_Штриховка"));
+                    }
+                }
+
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["outers"] = br.Outers.Select(r => (object)FromXYList(r)).ToList(),
+                    ["holes"] = br.Holes.Select(r => (object)FromXYList(r)).ToList(),
+                    ["area"] = br.TotalArea,
+                    ["ids"] = ids
+                };
+            }
+
+            private object FnIntersectLines(List<object> a)
+            {
+                XY hit;
+                if (PolygonBoolean2D.LineLineIntersection(
+                    ToXY(a.ElementAtOrDefault(0)), ToXY(a.ElementAtOrDefault(1)),
+                    ToXY(a.ElementAtOrDefault(2)), ToXY(a.ElementAtOrDefault(3)), out hit))
+                {
+                    return new List<object> { hit.X, hit.Y };
+                }
+                return null;
+            }
+
+            private object FnClipLines(List<object> a)
+            {
+                var rawSegs = a.ElementAtOrDefault(0) as List<object>;
+                var clipPolys = ToPolySet(a.ElementAtOrDefault(1));
+                bool keepInside = true;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 3)
+                {
+                    if (a[2] is Dictionary<string, object> o) opts = o;
+                    else { keepInside = CadScriptEvaluator.IsTruthy(a[2]); opts = AsOpts(a.ElementAtOrDefault(3)); }
+                }
+                bool doDraw = GetOptBool(opts, "draw", true);
+                var resultSegs = new List<object>();
+                if (rawSegs == null) return resultSegs;
+
+                foreach (var item in rawSegs)
+                {
+                    if (!(item is List<object> seg) || seg.Count < 2) continue;
+                    XY p1 = ToXY(seg[0]);
+                    XY p2 = ToXY(seg[1]);
+                    var clipped = PolygonBoolean2D.ClipSegmentToPolygons(p1, p2, clipPolys, keepInside);
+                    foreach (var c in clipped)
+                    {
+                        if (doDraw)
+                            RegisterEntity(new Line(new XYZ(c.Item1.X, c.Item1.Y, 0), new XYZ(c.Item2.X, c.Item2.Y, 0)), opts);
+                        resultSegs.Add(new List<object>
+                        {
+                            new List<object> { c.Item1.X, c.Item1.Y },
+                            new List<object> { c.Item2.X, c.Item2.Y }
+                        });
+                    }
+                }
+                return resultSegs;
+            }
+
+            private object FnRectPoly(List<object> a) =>
+                FromXYList(PolygonBoolean2D.RectPoly(
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 0.0)));
+
+            private object FnCirclePoly(List<object> a) =>
+                FromXYList(PolygonBoolean2D.CirclePoly(
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)),
+                    Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2))),
+                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 36)));
+
+            private object FnEllipsePoly(List<object> a) =>
+                FromXYList(PolygonBoolean2D.EllipsePoly(
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)),
+                    Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2))),
+                    Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3))),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 0.0),
+                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), 36)));
+
+            private object FnSlotPoly(List<object> a) =>
+                FromXYList(PolygonBoolean2D.SlotPoly(
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)),
+                    CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)),
+                    Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 20.0)),
+                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), 12)));
+
+            private object FnSteelProfilePoly(List<object> a)
+            {
+                string kind = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(0));
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double h = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 200.0);
+                double w = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), h * 0.55);
+                double tw = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), Math.Max(6.0, h * 0.04));
+                double tf = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(6), Math.Max(8.0, h * 0.06));
+                return FromXYList(PolygonBoolean2D.SteelProfilePoly(kind, cx, cy, h, w, tw, tf));
+            }
+
+            private object FnSteelProfileDraw(List<object> a)
+            {
+                string kind = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(0));
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double h = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 200.0);
+                double w = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), h * 0.55);
+                double tw = (a.Count > 5 && !(a[5] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[5], Math.Max(6.0, h * 0.04)) : Math.Max(6.0, h * 0.04);
+                double tf = (a.Count > 6 && !(a[6] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[6], Math.Max(8.0, h * 0.06)) : Math.Max(8.0, h * 0.06);
+                var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
+
+                if (kind.Equals("box", StringComparison.OrdinalIgnoreCase) || kind.Equals("tube", StringComparison.OrdinalIgnoreCase))
+                {
+                    var outer = PolygonBoolean2D.RectPoly(cx - w * 0.5, cy - h * 0.5, w, h);
+                    var inner = PolygonBoolean2D.RectPoly(cx - w * 0.5 + tw, cy - h * 0.5 + tw, Math.Max(1.0, w - 2 * tw), Math.Max(1.0, h - 2 * tw));
+                    var id1 = RegisterEntity(ProceduralGeometry.MakeLwPolyline(outer, true), opts, "КМ_Стержни");
+                    var id2 = RegisterEntity(ProceduralGeometry.MakeLwPolyline(inner, true), opts, "КМ_Стержни");
+                    string hm = GetOptStr(opts, "hatch", null);
+                    if (!string.IsNullOrEmpty(hm))
+                    {
+                        var hh = PrimitiveBuilder.BuildHatchFromRings(outer, new List<List<XY>> { inner }, hm, GetOptDouble(opts, "hatch_scale", _effScale));
+                        if (hh != null) RegisterEntity(hh, opts, "АР_Штриховка");
+                    }
+                    return new List<object> { (double)id1, (double)id2 };
+                }
+
+                var pts = PolygonBoolean2D.SteelProfilePoly(kind, cx, cy, h, w, tw, tf);
+                var pl = ProceduralGeometry.MakeLwPolyline(pts, true);
+                int id = RegisterEntity(pl, opts, "КМ_Стержни");
+                MaybeAddHatch(pl, opts);
+                return (double)id;
+            }
+
+            /// <summary>
+            /// Draws a mitered thick double-line wall/rib/arch ring along 'pts' of thickness 'thick',
+            /// capped cleanly into a closed polygon (for open paths) or outer+inner rings (for closed paths),
+            /// with optional GOST material hatch!
+            /// </summary>
+            private object FnDoubleLine(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double thick = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 200.0));
+                bool closed = false;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 3)
+                {
+                    if (a[2] is Dictionary<string, object> o) { opts = o; closed = GetOptBool(o, "closed", false); }
+                    else { closed = CadScriptEvaluator.IsTruthy(a[2]); opts = AsOpts(a.ElementAtOrDefault(3)); }
+                }
+                if (pts.Count < 2 || thick < 1e-5) return new List<object>();
+
+                double half = thick * 0.5;
+                var leftPts = ProceduralGeometry.OffsetPolyline(pts, +half, closed);
+                var rightPts = ProceduralGeometry.OffsetPolyline(pts, -half, closed);
+                var ids = new List<object>();
+                string hm = GetOptStr(opts, "hatch", null);
+                double hsc = GetOptDouble(opts, "hatch_scale", _effScale);
+
+                if (!closed)
+                {
+                    // Stitch left forward + right reversed into 1 watertight closed polygon!
+                    var ring = new List<XY>(leftPts.Count + rightPts.Count);
+                    ring.AddRange(leftPts);
+                    for (int i = rightPts.Count - 1; i >= 0; i--) ring.Add(rightPts[i]);
+                    var pl = ProceduralGeometry.MakeLwPolyline(ring, true);
+                    ids.Add((double)RegisterEntity(pl, opts));
+                    if (!string.IsNullOrEmpty(hm))
+                    {
+                        var hh = PrimitiveBuilder.BuildHatchFromPolyline(pl, hm, hsc);
+                        if (hh != null) ids.Add((double)RegisterEntity(hh, opts, "АР_Штриховка"));
+                    }
+                }
+                else
+                {
+                    var plL = ProceduralGeometry.MakeLwPolyline(leftPts, true);
+                    var plR = ProceduralGeometry.MakeLwPolyline(rightPts, true);
+                    ids.Add((double)RegisterEntity(plL, opts));
+                    ids.Add((double)RegisterEntity(plR, opts));
+                    if (!string.IsNullOrEmpty(hm))
+                    {
+                        bool lIsOuter = Math.Abs(PolygonBoolean2D.SignedArea(leftPts)) >= Math.Abs(PolygonBoolean2D.SignedArea(rightPts));
+                        var hh = PrimitiveBuilder.BuildHatchFromRings(
+                            lIsOuter ? leftPts : rightPts,
+                            new List<List<XY>> { lIsOuter ? rightPts : leftPts },
+                            hm, hsc);
+                        if (hh != null) ids.Add((double)RegisterEntity(hh, opts, "АР_Штриховка"));
+                    }
+                }
+                return ids;
+            }
+
+            /// <summary>
+            /// Architectural helper: draws a uniform row of 'count' window/arch bays spanning [x..x+totalW, y..y+h]
+            /// with frames, vertical/horizontal mullions, sill line, and optional semicircular top arches!
+            /// </summary>
+            private object FnWindowRow(List<object> a)
+            {
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double totalW = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2), 6000.0));
+                double h = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 1800.0));
+                int count = Math.Max(1, Math.Min(100, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 4)));
+                double gap = (a.Count > 5 && !(a[5] is Dictionary<string, object>)) ? Math.Max(0.0, CadScriptEvaluator.ToNumber(a[5], totalW / (count * 4.0))) : totalW / (count * 4.0);
+                bool arched = a.Count > 6 && !(a[6] is Dictionary<string, object>) && CadScriptEvaluator.IsTruthy(a[6]);
+                var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
+
+                double winW = (totalW - gap * (count - 1)) / count;
+                if (winW <= 1e-3) return new List<object>();
+                double frameT = Math.Min(winW * 0.08, h * 0.06);
+                var ids = new List<object>();
+
+                for (int i = 0; i < count; i++)
+                {
+                    double wx = x + i * (winW + gap);
+                    if (arched && h > winW * 0.55)
+                    {
+                        double r = winW * 0.5;
+                        double springY = y + h - r;
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx, y, 0), new XYZ(wx + winW, y, 0)), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx, y, 0), new XYZ(wx, springY, 0)), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx + winW, y, 0), new XYZ(wx + winW, springY, 0)), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Arc { Center = new XYZ(wx + r, springY, 0), Radius = r, StartAngle = 0, EndAngle = Math.PI }, opts, "АР_Окна"));
+                        // Center mullion & transom bar
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx + r, y, 0), new XYZ(wx + r, springY, 0)), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx, springY, 0), new XYZ(wx + winW, springY, 0)), opts, "АР_Окна"));
+                    }
+                    else
+                    {
+                        // Outer frame + inner sash + center mullion + upper transom + sill
+                        ids.Add((double)RegisterEntity(ProceduralGeometry.MakeLwPolyline(PolygonBoolean2D.RectPoly(wx, y, winW, h), true), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(ProceduralGeometry.MakeLwPolyline(PolygonBoolean2D.RectPoly(wx + frameT, y + frameT, winW - 2 * frameT, h - 2 * frameT), true), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx + winW * 0.5, y + frameT, 0), new XYZ(wx + winW * 0.5, y + h - frameT, 0)), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx + frameT, y + h * 0.68, 0), new XYZ(wx + winW - frameT, y + h * 0.68, 0)), opts, "АР_Окна"));
+                        ids.Add((double)RegisterEntity(new Line(new XYZ(wx - frameT * 1.2, y - frameT * 0.5, 0), new XYZ(wx + winW + frameT * 1.2, y - frameT * 0.5, 0)), opts, "АР_Окна"));
+                    }
+                }
+                return ids;
+            }
+
+            private object FnHatchCircle(List<object> a)
+            {
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                string pat = a.Count > 3 && a[3] != null ? CadScriptEvaluator.ToScriptString(a[3]) : "SOLID";
+                double sc = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], _effScale) : _effScale;
+                var opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
+                var approx = new List<XY>(36);
+                for (int i = 0; i < 36; i++)
+                {
+                    double ang = i * Math.PI * 2.0 / 36.0;
+                    approx.Add(new XY(cx + r * Math.Cos(ang), cy + r * Math.Sin(ang)));
+                }
+                var hh = PrimitiveBuilder.BuildHatchFromRings(approx, null, pat, sc);
+                return (double)RegisterEntity(hh, opts, "АР_Штриховка");
+            }
+
+            private object FnSolid(List<object> a)
+            {
+                XY p1 = ToXY(a.ElementAtOrDefault(0));
+                XY p2 = ToXY(a.ElementAtOrDefault(1));
+                XY p3 = ToXY(a.ElementAtOrDefault(2));
+                bool has4 = a.Count > 3 && a[3] is List<object>;
+                XY p4 = has4 ? ToXY(a[3]) : p3;
+                var opts = AsOpts(has4 ? a.ElementAtOrDefault(4) : a.ElementAtOrDefault(3));
+                var s = new Solid
+                {
+                    FirstCorner = new XYZ(p1.X, p1.Y, 0),
+                    SecondCorner = new XYZ(p2.X, p2.Y, 0),
+                    ThirdCorner = new XYZ(p3.X, p3.Y, 0),
+                    FourthCorner = new XYZ(p4.X, p4.Y, 0)
+                };
+                return (double)RegisterEntity(s, opts);
+            }
+
+            // ===================== PROCEDURAL OPERATORS =====================
+
+            private object FnBezierPoints(List<object> a)
+            {
+                int segs = (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 24);
+                return FromXYList(ProceduralGeometry.SampleCubicBezier(ToXY(a.ElementAtOrDefault(0)), ToXY(a.ElementAtOrDefault(1)), ToXY(a.ElementAtOrDefault(2)), ToXY(a.ElementAtOrDefault(3)), segs));
+            }
+
+            private object FnQuadBezierPoints(List<object> a)
+            {
+                int segs = (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 20);
+                return FromXYList(ProceduralGeometry.SampleQuadraticBezier(ToXY(a.ElementAtOrDefault(0)), ToXY(a.ElementAtOrDefault(1)), ToXY(a.ElementAtOrDefault(2)), segs));
+            }
+
+            private object FnParabolaPoints(List<object> a)
+            {
+                int segs = (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 24);
+                return FromXYList(ProceduralGeometry.SampleParabola(ToXY(a.ElementAtOrDefault(0)), ToXY(a.ElementAtOrDefault(1)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), segs));
+            }
+
+            private object FnOffsetPoints(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double d = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool closed = CadScriptEvaluator.IsTruthy(a.ElementAtOrDefault(2));
+                return FromXYList(ProceduralGeometry.OffsetPolyline(pts, d, closed));
+            }
+
+            private object FnOffset(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double d = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool closed = false;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 3)
+                {
+                    if (a[2] is Dictionary<string, object> o) { opts = o; closed = GetOptBool(o, "closed", false); }
+                    else { closed = CadScriptEvaluator.IsTruthy(a[2]); opts = AsOpts(a.ElementAtOrDefault(3)); }
+                }
+                var off = ProceduralGeometry.OffsetPolyline(pts, d, closed);
+                if (off.Count >= 2)
+                    RegisterEntity(ProceduralGeometry.MakeLwPolyline(off, closed, GetOptDouble(opts, "width", 0.0)), opts);
+                return FromXYList(off);
+            }
+
+            private object FnFillet(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double r = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool closed = false;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 3)
+                {
+                    if (a[2] is Dictionary<string, object> o) { opts = o; closed = GetOptBool(o, "closed", false); }
+                    else { closed = CadScriptEvaluator.IsTruthy(a[2]); opts = AsOpts(a.ElementAtOrDefault(3)); }
+                }
+                var pl = ProceduralGeometry.BuildFilletedPolyline(pts, r, closed, null, GetOptDouble(opts, "width", 0.0));
+                if (pl == null) return new List<object>();
+                RegisterEntity(pl, opts);
+                if (closed) MaybeAddHatch(pl, opts);
+                return FromXYList(ProceduralGeometry.SampleLwPolyline(pl, 5.0));
+            }
+
+            private object FnChamfer(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double d = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool closed = false;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 3)
+                {
+                    if (a[2] is Dictionary<string, object> o) { opts = o; closed = GetOptBool(o, "closed", false); }
+                    else { closed = CadScriptEvaluator.IsTruthy(a[2]); opts = AsOpts(a.ElementAtOrDefault(3)); }
+                }
+                var pl = ProceduralGeometry.BuildChamferedPolyline(pts, d, closed, GetOptDouble(opts, "width", 0.0));
+                if (pl == null) return new List<object>();
+                RegisterEntity(pl, opts);
+                return FromXYList(pl.Vertices.Select(v => v.Location).ToList());
+            }
+
+            private object FnCurveLength(List<object> a) =>
+                ProceduralGeometry.PolylineLength(ToXYList(a.ElementAtOrDefault(0)), CadScriptEvaluator.IsTruthy(a.ElementAtOrDefault(1)));
+
+            private object FnCurvePoint(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double d = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool closed = CadScriptEvaluator.IsTruthy(a.ElementAtOrDefault(2));
+                XY pt, tan, norm;
+                ProceduralGeometry.SamplePointAtDistance(pts, d, closed, out pt, out tan, out norm);
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["x"] = pt.X,
+                    ["y"] = pt.Y,
+                    ["tx"] = tan.X,
+                    ["ty"] = tan.Y,
+                    ["nx"] = norm.X,
+                    ["ny"] = norm.Y,
+                    ["angleDeg"] = GeometryMath2D.RadToDeg(Math.Atan2(tan.Y, tan.X))
+                };
+            }
+
+            private object FnDivideCurve(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                int count = Math.Max(1, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 4));
+                bool closed = CadScriptEvaluator.IsTruthy(a.ElementAtOrDefault(2));
+                return FromXYList(ProceduralGeometry.DividePolyline(pts, count, closed));
+            }
+
+            private object FnTruss(List<object> a)
+            {
+                var topPts = ToXYList(a.ElementAtOrDefault(0));
+                var botPts = ToXYList(a.ElementAtOrDefault(1));
+                int panels = Math.Max(1, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2), 6));
+                string style = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToScriptString(a[3]) : "warren";
+                var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+                bool drawChords = GetOptBool(opts, "draw_chords", GetOptBool(opts, "chords", true));
+                bool drawVerts = GetOptBool(opts, "draw_verticals", GetOptBool(opts, "verticals", true));
+                var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", _currentLayer != "0" ? _currentLayer : "КМ_Стержни"));
+                var ents = ProceduralGeometry.BuildTrussLattice(topPts, botPts, panels, style, lyr, lyr, drawChords, drawVerts);
+                var ids = new List<object>(ents.Count);
+                foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, lyr.Name));
+                return ids;
+            }
+
+            private object FnSlopeTicks(List<object> a)
+            {
+                var topPts = ToXYList(a.ElementAtOrDefault(0));
+                var botPts = ToXYList(a.ElementAtOrDefault(1));
+                double spacing = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 2.5 * _effScale) : 2.5 * _effScale;
+                var opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
+                var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "ГП_Рельеф"));
+                var ents = ProceduralGeometry.BuildSlopeHachures(topPts, botPts, spacing, lyr);
+                var ids = new List<object>(ents.Count);
+                foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, lyr.Name));
+                return ids;
+            }
+
+            private object FnStationTicks(List<object> a)
+            {
+                var cl = ToXYList(a.ElementAtOrDefault(0));
+                double step = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 50000.0);
+                double startM = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2), 0.0);
+                double upm = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 1000.0);
+                var opts = AsOpts(a.ElementAtOrDefault(4));
+                var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "СПДС_Оси"));
+                var ents = ProceduralGeometry.BuildStationTicks(_doc, cl, step, startM, upm, _effScale, lyr);
+                var ids = new List<object>(ents.Count);
+                foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, lyr.Name));
+                return ids;
+            }
+
+            // ===================== GROUPS, SYMMETRY & ARRAYS =====================
+
+            private List<int> CaptureGroup(object fn)
+            {
+                var grp = new List<int>();
+                _groupStack.Push(grp);
+                try { _eval.InvokeCallback(fn, new List<object>()); }
+                finally { _groupStack.Pop(); }
+                return grp;
+            }
+
+            private object FnGroup(List<object> a)
+            {
+                if (a.Count == 0) return new List<object>();
+                return CaptureGroup(a[0]).Select(i => (object)(double)i).ToList();
+            }
+
+            private object FnWithMirrorX(List<object> a)
+            {
+                double x0 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                object fn = a.ElementAtOrDefault(1);
+                var orig = CaptureGroup(fn);
+                var mirrored = MirrorIndices(orig, new XY(x0, 0), new XY(x0, 1000), keepOriginal: true);
+                var all = new List<object>(orig.Count + mirrored.Count);
+                foreach (var i in orig) all.Add((double)i);
+                foreach (var i in mirrored) all.Add((double)i);
+                return all;
+            }
+
+            private object FnWithMirrorY(List<object> a)
+            {
+                double y0 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                object fn = a.ElementAtOrDefault(1);
+                var orig = CaptureGroup(fn);
+                var mirrored = MirrorIndices(orig, new XY(0, y0), new XY(1000, y0), keepOriginal: true);
+                var all = new List<object>(orig.Count + mirrored.Count);
+                foreach (var i in orig) all.Add((double)i);
+                foreach (var i in mirrored) all.Add((double)i);
+                return all;
+            }
+
+            private object FnWithMirror(List<object> a)
+            {
+                XY p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                XY p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                object fn = a.ElementAtOrDefault(4);
+                var orig = CaptureGroup(fn);
+                var mirrored = MirrorIndices(orig, p1, p2, keepOriginal: true);
+                var all = new List<object>(orig.Count + mirrored.Count);
+                foreach (var i in orig) all.Add((double)i);
+                foreach (var i in mirrored) all.Add((double)i);
+                return all;
+            }
+
+            private object FnMirrorX(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                double x0 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool keep = a.Count < 3 || CadScriptEvaluator.IsTruthy(a[2]);
+                return MirrorIndices(ids, new XY(x0, 0), new XY(x0, 1000), keep).Select(i => (object)(double)i).ToList();
+            }
+
+            private object FnMirrorY(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                double y0 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                bool keep = a.Count < 3 || CadScriptEvaluator.IsTruthy(a[2]);
+                return MirrorIndices(ids, new XY(0, y0), new XY(1000, y0), keep).Select(i => (object)(double)i).ToList();
+            }
+
+            private object FnMirror(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                XY p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                XY p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4)));
+                bool keep = a.Count < 6 || CadScriptEvaluator.IsTruthy(a[5]);
+                return MirrorIndices(ids, p1, p2, keep).Select(i => (object)(double)i).ToList();
+            }
+
+            private List<int> MirrorIndices(List<int> ids, XY p1, XY p2, bool keepOriginal)
+            {
+                var res = new List<int>();
+                foreach (int idx in ids)
+                {
+                    if (idx < 0 || idx >= _registry.Count) continue;
+                    var ent = _registry[idx];
+                    if (!ProceduralGeometry.CanMirrorEntity2D(ent)) continue;
+                    if (keepOriginal)
+                    {
+                        var clone = ProceduralGeometry.CloneEntitySafe(ent);
+                        if (clone == null) continue;
+                        ProceduralGeometry.MirrorEntity2D(clone, p1, p2);
+                        res.Add(RegisterClonedEntity(clone));
+                    }
+                    else
+                    {
+                        ProceduralGeometry.MirrorEntity2D(ent, p1, p2);
+                        res.Add(idx);
+                    }
+                }
+                return res;
+            }
+
+            private object FnTranslate(List<object> a) =>
+                FnTranslateImpl(a, forceCopy: a.Count >= 4 && CadScriptEvaluator.IsTruthy(a[3]));
+
+            private object FnTranslateImpl(List<object> a, bool forceCopy)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                double dx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double dy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                var res = new List<object>();
+                foreach (int idx in ids)
+                {
+                    if (idx < 0 || idx >= _registry.Count) continue;
+                    if (forceCopy)
+                    {
+                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        if (cl == null) continue;
+                        ProceduralGeometry.TranslateEntity2D(cl, dx, dy);
+                        res.Add((double)RegisterClonedEntity(cl));
+                    }
+                    else
+                    {
+                        ProceduralGeometry.TranslateEntity2D(_registry[idx], dx, dy);
+                        res.Add((double)idx);
+                    }
+                }
+                return res;
+            }
+
+            private object FnRotate(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double angDeg = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                bool copy = a.Count >= 5 && CadScriptEvaluator.IsTruthy(a[4]);
+                var res = new List<object>();
+                foreach (int idx in ids)
+                {
+                    if (idx < 0 || idx >= _registry.Count) continue;
+                    if (copy)
+                    {
+                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        if (cl == null) continue;
+                        ProceduralGeometry.RotateEntity2D(cl, cx, cy, angDeg);
+                        res.Add((double)RegisterClonedEntity(cl));
+                    }
+                    else
+                    {
+                        ProceduralGeometry.RotateEntity2D(_registry[idx], cx, cy, angDeg);
+                        res.Add((double)idx);
+                    }
+                }
+                return res;
+            }
+
+            private object FnScaleEnt(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double factor = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 1.0);
+                bool copy = a.Count >= 5 && CadScriptEvaluator.IsTruthy(a[4]);
+                var res = new List<object>();
+                foreach (int idx in ids)
+                {
+                    if (idx < 0 || idx >= _registry.Count) continue;
+                    if (copy)
+                    {
+                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        if (cl == null) continue;
+                        ProceduralGeometry.ScaleEntity2D(cl, cx, cy, factor);
+                        res.Add((double)RegisterClonedEntity(cl));
+                    }
+                    else
+                    {
+                        ProceduralGeometry.ScaleEntity2D(_registry[idx], cx, cy, factor);
+                        res.Add((double)idx);
+                    }
+                }
+                return res;
+            }
+
+            private object FnArrayLinear(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                int count = Math.Max(1, Math.Min(500, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 2)));
+                double dx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double dy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                var res = new List<object>();
+                for (int i = 1; i < count; i++)
+                {
+                    foreach (int idx in ids)
+                    {
+                        if (idx < 0 || idx >= _registry.Count) continue;
+                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        if (cl == null) continue;
+                        ProceduralGeometry.TranslateEntity2D(cl, dx * i, dy * i);
+                        res.Add((double)RegisterClonedEntity(cl));
+                    }
+                }
+                return res;
+            }
+
+            private object FnArrayGrid(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                int cols = Math.Max(1, Math.Min(200, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 1)));
+                int rows = Math.Max(1, Math.Min(200, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2), 1)));
+                double dx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                double dy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4));
+                var res = new List<object>();
+                for (int r = 0; r < rows; r++)
+                {
+                    for (int c = 0; c < cols; c++)
+                    {
+                        if (r == 0 && c == 0) continue;
+                        foreach (int idx in ids)
+                        {
+                            if (idx < 0 || idx >= _registry.Count) continue;
+                            var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                            if (cl == null) continue;
+                            ProceduralGeometry.TranslateEntity2D(cl, c * dx, r * dy);
+                            res.Add((double)RegisterClonedEntity(cl));
+                        }
+                    }
+                }
+                return res;
+            }
+
+            private object FnArrayPolar(List<object> a)
+            {
+                var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
+                int count = Math.Max(1, Math.Min(360, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 4)));
+                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                double totalDeg = a.Count > 4 && a[4] != null ? CadScriptEvaluator.ToNumber(a[4], 360.0) : 360.0;
+                bool rotItems = a.Count < 6 || CadScriptEvaluator.IsTruthy(a[5]);
+                double stepDeg = (Math.Abs(totalDeg - 360.0) < 1e-3) ? (360.0 / count) : (count > 1 ? totalDeg / (count - 1) : 0.0);
+
+                var res = new List<object>();
+                for (int i = 1; i < count; i++)
+                {
+                    double angDeg = stepDeg * i;
+                    foreach (int idx in ids)
+                    {
+                        if (idx < 0 || idx >= _registry.Count) continue;
+                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        if (cl == null) continue;
+                        if (rotItems)
+                        {
+                            ProceduralGeometry.RotateEntity2D(cl, cx, cy, angDeg);
+                        }
+                        else
+                        {
+                            var b = GeometryMath2D.ComputeEntityBounds(cl, Xform2D.Identity);
+                            if (b.IsValid)
+                            {
+                                double ox = b.Center.X - cx, oy = b.Center.Y - cy;
+                                double rad = GeometryMath2D.DegToRad(angDeg);
+                                double nx = ox * Math.Cos(rad) - oy * Math.Sin(rad);
+                                double ny = ox * Math.Sin(rad) + oy * Math.Cos(rad);
+                                ProceduralGeometry.TranslateEntity2D(cl, nx - ox, ny - oy);
+                            }
+                        }
+                        res.Add((double)RegisterClonedEntity(cl));
+                    }
+                }
+                return res;
+            }
+
+            // ===================== BLOCKS & SYMBOLS =====================
+
+            private object FnBlockDef(List<object> a)
+            {
+                string name = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]).Trim() : "";
+                object fn = a.ElementAtOrDefault(1);
+                if (string.IsNullOrEmpty(name) || fn == null) return null;
+
+                var existing = _doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                if (existing != null) return name;
+
+                var blk = new BlockRecord(name);
+                var prevTarget = _targetBlock;
+                var prevLayer = _currentLayer;
+                _targetBlock = blk;
+                _currentLayer = "0";
+                try
+                {
+                    _eval.InvokeCallback(fn, new List<object>());
+                }
+                finally
+                {
+                    _targetBlock = prevTarget;
+                    _currentLayer = prevLayer;
+                }
+                _doc.BlockRecords.Add(blk);
+                return name;
+            }
+
+            private object FnInsertImpl(List<object> a, bool isGostSymbolHint)
+            {
+                string name = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]).Trim() : "";
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+
+                // Custom blocks (defined via blockDef/blocks[]) are already in model units -> default scale 1.0;
+                // Built-in normalized GOST UGO symbols (EOM_*, OV_*, AR_*, SPDS_*) -> default scale _effScale!
+                bool isExistingCustomBlock = !isGostSymbolHint &&
+                    _doc.BlockRecords.Any(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                double defaultSc = isExistingCustomBlock ? 1.0 : _effScale;
+
+                double sc = a.Count > 3 && a[3] != null ? CadScriptEvaluator.ToNumber(a[3], defaultSc) : defaultSc;
+                double rotDeg = a.Count > 4 && a[4] != null ? CadScriptEvaluator.ToNumber(a[4], 0.0) : 0.0;
+                var attrsDict = a.ElementAtOrDefault(5) as Dictionary<string, object>;
+                var opts = AsOpts(a.ElementAtOrDefault(6));
+
+                // If caller passed `{ layer: ... }` as 6th arg without separate attrs, recognize opts keys
+                if (opts == null && attrsDict != null &&
+                    (attrsDict.ContainsKey("layer") || attrsDict.ContainsKey("color") || attrsDict.ContainsKey("linetype")))
+                {
+                    opts = attrsDict;
+                    attrsDict = null;
+                }
+
+                var spec = new JObject
+                {
+                    ["block"] = name,
+                    ["pos"] = new JArray(x, y),
+                    ["scale"] = sc,
+                    ["rotation_deg"] = rotDeg,
+                    ["layer"] = GetOptStr(opts, "layer", _currentLayer)
+                };
+                if (attrsDict != null && attrsDict.Count > 0)
+                {
+                    var jo = new JObject();
+                    foreach (var kv in attrsDict) jo[kv.Key] = CadScriptEvaluator.ToScriptString(kv.Value);
+                    spec["attributes"] = jo;
+                }
+                var ins = PrimitiveBuilder.BuildInsert(_doc, spec, _effScale, _warnings);
+                return (double)RegisterEntity(ins, opts);
+            }
+
+            private object FnListBlocks(List<object> a)
+            {
+                return _doc.BlockRecords
+                    .Where(b => b != null && !string.IsNullOrEmpty(b.Name) && !b.Name.StartsWith("*", StringComparison.Ordinal))
+                    .Select(b => (object)b.Name)
+                    .ToList();
+            }
+
+            private object FnBlockEntities(List<object> a)
+            {
+                string name = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]).Trim() : "";
+                if (string.IsNullOrEmpty(name)) return new List<object>();
+                var blk = _doc.BlockRecords.FirstOrDefault(b => b != null && b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                if (blk == null) return new List<object>();
+
+                var results = new List<object>();
+                foreach (var ent in blk.Entities.ToList())
+                {
+                    if (ent == null) continue;
+                    int id = EnsureExistingRegistered(ent);
+                    var eb = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
+                    var info = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = (double)id,
+                        ["handle"] = DwgHelpers.FormatHandle(ent.Handle),
+                        ["type"] = ent.GetType().Name,
+                        ["layer"] = ent.Layer?.Name ?? "0",
+                        ["minX"] = eb.IsValid ? eb.MinX : 0.0,
+                        ["minY"] = eb.IsValid ? eb.MinY : 0.0,
+                        ["maxX"] = eb.IsValid ? eb.MaxX : 0.0,
+                        ["maxY"] = eb.IsValid ? eb.MaxY : 0.0,
+                        ["cx"] = eb.IsValid ? eb.Center.X : 0.0,
+                        ["cy"] = eb.IsValid ? eb.Center.Y : 0.0,
+                        ["width"] = eb.IsValid ? eb.Width : 0.0,
+                        ["height"] = eb.IsValid ? eb.Height : 0.0,
+                        ["text"] = ExtractPlainText(ent)
+                    };
+                    if (ent is Insert ins) info["block"] = ins.Block?.Name ?? "";
+                    results.Add(info);
+                }
+                return results;
+            }
+
+            private object FnEditBlock(List<object> a)
+            {
+                string name = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]).Trim() : "";
+                object fn = a.ElementAtOrDefault(1);
+                if (string.IsNullOrEmpty(name) || fn == null) return false;
+
+                var blk = _doc.BlockRecords.FirstOrDefault(b => b != null && b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                if (blk == null)
+                    throw new CadScriptException($"editBlock: блок '{name}' не найден в чертеже.");
+                if (blk.Name.StartsWith("*", StringComparison.Ordinal))
+                    throw new CadScriptException($"editBlock: системный блок '{name}' нельзя редактировать напрямую.");
+
+                var prevTarget = _targetBlock;
+                var prevLayer = _currentLayer;
+                int beforeCount = blk.Entities.Count;
+                _targetBlock = blk;
+                _currentLayer = "0";
+                try
+                {
+                    _eval.InvokeCallback(fn, new List<object>());
+                }
+                finally
+                {
+                    _targetBlock = prevTarget;
+                    _currentLayer = prevLayer;
+                }
+                _result.EntitiesModified++;
+                return true;
+            }
+
+            private object FnCloneBlock(List<object> a)
+            {
+                var ents = ResolveScriptTargets(a.ElementAtOrDefault(0));
+                var ins = ents.OfType<Insert>().FirstOrDefault();
+                if (ins == null || ins.Block == null)
+                    throw new CadScriptException("cloneBlock: укажите id или #HANDLE существующей вставки блока (Insert).");
+
+                string baseName = a.Count > 1 && a[1] != null
+                    ? CadScriptEvaluator.ToScriptString(a[1]).Trim()
+                    : (ins.Block.Name + "_edited");
+                if (string.IsNullOrEmpty(baseName)) baseName = "Block_edited";
+
+                string newName = baseName;
+                int suffix = 2;
+                while (_doc.BlockRecords.Any(b => b != null && b.Name.Equals(newName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    newName = $"{baseName}_{suffix++}";
+                }
+
+                var clonedBlk = new BlockRecord(newName);
+                foreach (var child in ins.Block.Entities)
+                {
+                    if (child == null) continue;
+                    if (child.Clone() is Entity cl)
+                        clonedBlk.Entities.Add(cl);
+                }
+                _doc.BlockRecords.Add(clonedBlk);
+
+                // ACadSharp's Insert.Block is read-only: replace the insert in-place preserving all transforms & traits
+                var newIns = new Insert(clonedBlk)
+                {
+                    InsertPoint = ins.InsertPoint,
+                    XScale = ins.XScale,
+                    YScale = ins.YScale,
+                    ZScale = ins.ZScale,
+                    Rotation = ins.Rotation,
+                    Layer = ins.Layer ?? _doc.Layers["0"],
+                    Color = ins.Color,
+                    LineType = ins.LineType,
+                    LineWeight = ins.LineWeight,
+                    LineTypeScale = ins.LineTypeScale
+                };
+                if (ins.Attributes != null)
+                {
+                    foreach (var att in ins.Attributes)
+                    {
+                        if (att != null && att.Clone() is AttributeEntity clAtt)
+                            newIns.Attributes.Add(clAtt);
+                    }
+                }
+                _targetBlock.Entities.Remove(ins);
+                _targetBlock.Entities.Add(newIns);
+                if (_entityToIdx.TryGetValue(ins, out int oldIdx))
+                {
+                    _registry[oldIdx] = newIns;
+                    _entityToIdx.Remove(ins);
+                    _entityToIdx[newIns] = oldIdx;
+                }
+                else
+                {
+                    EnsureExistingRegistered(newIns);
+                }
+                _result.EntitiesModified++;
+                return newName;
+            }
+
+            private object FnExplode(List<object> a)
+            {
+                var ents = ResolveScriptTargets(a.ElementAtOrDefault(0));
+                var opts = AsOpts(a.ElementAtOrDefault(1));
+                bool keepSource = GetOptBool(opts, "keep_source", false);
+                bool recursive = GetOptBool(opts, "recursive", false);
+                var createdIds = new List<object>();
+
+                void ExplodeOne(Insert ins, int depth)
+                {
+                    if (ins?.Block?.Entities == null || depth > 3) return;
+                    double sx = Math.Abs(ins.XScale) > 1e-6 ? ins.XScale : 1.0;
+                    double sy = Math.Abs(ins.YScale) > 1e-6 ? ins.YScale : 1.0;
+                    double rotDeg = GeometryMath2D.RadToDeg(ins.Rotation);
+                    double tx = ins.InsertPoint.X;
+                    double ty = ins.InsertPoint.Y;
+                    var insLayer = ins.Layer ?? _doc.Layers["0"];
+                    var insColor = ins.Color;
+
+                    foreach (var child in ins.Block.Entities.ToList())
+                    {
+                        if (child == null) continue;
+                        if (!(child.Clone() is Entity cl)) continue;
+
+                        // AutoCAD block inheritance: entities on layer "0" inherit Insert layer; ByBlock color inherits Insert color
+                        if (cl.Layer == null || cl.Layer.Name.Equals("0", StringComparison.OrdinalIgnoreCase))
+                            cl.Layer = insLayer;
+                        if (cl.Color.IsByBlock)
+                            cl.Color = insColor;
+
+                        if (sx < 0) ProceduralGeometry.MirrorEntity2D(cl, new XY(0, 0), new XY(0, 1));
+                        if (sy < 0) ProceduralGeometry.MirrorEntity2D(cl, new XY(0, 0), new XY(1, 0));
+
+                        double asx = Math.Abs(sx), asy = Math.Abs(sy);
+                        if (Math.Abs(asx - asy) <= 1e-4)
+                        {
+                            if (Math.Abs(asx - 1.0) > 1e-6)
+                                ProceduralGeometry.ScaleEntity2D(cl, 0, 0, asx);
+                        }
+                        else
+                        {
+                            if (cl is Line ln)
+                            {
+                                ln.StartPoint = new XYZ(ln.StartPoint.X * asx, ln.StartPoint.Y * asy, ln.StartPoint.Z);
+                                ln.EndPoint = new XYZ(ln.EndPoint.X * asx, ln.EndPoint.Y * asy, ln.EndPoint.Z);
+                            }
+                            else if (cl is LwPolyline pl && pl.Vertices != null)
+                            {
+                                foreach (var v in pl.Vertices)
+                                    v.Location = new XY(v.Location.X * asx, v.Location.Y * asy);
+                            }
+                            else
+                            {
+                                ProceduralGeometry.ScaleEntity2D(cl, 0, 0, Math.Sqrt(asx * asy));
+                            }
+                        }
+
+                        if (Math.Abs(rotDeg) > 1e-6)
+                            ProceduralGeometry.RotateEntity2D(cl, 0, 0, rotDeg);
+                        if (Math.Abs(tx) > 1e-9 || Math.Abs(ty) > 1e-9)
+                            ProceduralGeometry.TranslateEntity2D(cl, tx, ty);
+
+                        if (recursive && cl is Insert nestedIns && depth < 3)
+                        {
+                            ExplodeOne(nestedIns, depth + 1);
+                            continue;
+                        }
+
+                        int newId = RegisterClonedEntity(cl);
+                        if (newId >= 0) createdIds.Add((double)newId);
+                    }
+                }
+
+                foreach (var ins in ents.OfType<Insert>().Distinct().ToList())
+                {
+                    ExplodeOne(ins, 0);
+                    if (!keepSource && _targetBlock.Entities.Remove(ins))
+                        _result.EntitiesRemoved++;
+                }
+                return createdIds;
+            }
+
+            // ===================== ANNOTATIONS, DIMENSIONS & TABLES =====================
+
+            private object FnText(List<object> a)
+            {
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                string txt = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
+                double h = (a.Count > 3 && !(a[3] is Dictionary<string, object>))
+                    ? CadScriptEvaluator.ToNumber(a[3], 2.5 * _effScale)
+                    : 2.5 * _effScale;
+                var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+
+                var spec = new JObject
+                {
+                    ["pos"] = new JArray(x, y),
+                    ["text"] = txt,
+                    ["height"] = h,
+                    ["align"] = GetOptStr(opts, "align", "left"),
+                    ["rotation_deg"] = GetOptDouble(opts, "rotation_deg", GetOptDouble(opts, "angle_deg", 0.0))
+                };
+                var te = PrimitiveBuilder.BuildTextEntity(_doc, spec, _effScale);
+                return (double)RegisterEntity(te, opts, "СПДС_Текст");
+            }
+
+            private object FnMText(List<object> a)
+            {
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                string txt = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
+                double w = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], 0.0) : 0.0;
+                double h = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], 2.5 * _effScale) : 2.5 * _effScale;
+                var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
+
+                var spec = new JObject
+                {
+                    ["pos"] = new JArray(x, y),
+                    ["text"] = txt,
+                    ["width"] = w,
+                    ["height"] = h,
+                    ["align"] = GetOptStr(opts, "align", GetOptStr(opts, "anchor", "top_left")),
+                    ["background_mask"] = GetOptBool(opts, "background_mask", false)
+                };
+                var mt = PrimitiveBuilder.BuildMTextEntity(_doc, spec, _effScale);
+                return (double)RegisterEntity(mt, opts, "СПДС_Текст");
+            }
+
+            private object FnDim(List<object> a) => BuildDimHelper(a, "linear");
+            private object FnDimAligned(List<object> a) => BuildDimHelper(a, "aligned");
+
+            private object BuildDimHelper(List<object> a, string defaultKind)
+            {
+                XY p1, p2;
+                double offset;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                {
+                    p1 = ToXY(a[0]); p2 = ToXY(a[1]);
+                    offset = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 8.0 * _effScale) : 8.0 * _effScale;
+                    opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
+                }
+                else
+                {
+                    p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                    p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                    offset = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], 8.0 * _effScale) : 8.0 * _effScale;
+                    opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
+                }
+
+                var spec = new JObject
+                {
+                    ["kind"] = GetOptStr(opts, "kind", defaultKind),
+                    ["p1"] = new JArray(p1.X, p1.Y),
+                    ["p2"] = new JArray(p2.X, p2.Y),
+                    ["offset"] = offset
+                };
+                string ov = GetOptStr(opts, "text", GetOptStr(opts, "text_override", null));
+                if (!string.IsNullOrEmpty(ov)) spec["text_override"] = ov;
+                string pre = GetOptStr(opts, "prefix", null);
+                if (!string.IsNullOrEmpty(pre)) spec["prefix"] = pre;
+                string suf = GetOptStr(opts, "suffix", null);
+                if (!string.IsNullOrEmpty(suf)) spec["suffix"] = suf;
+
+                var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
+                return (double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true);
+            }
+
+            private object FnDimRadius(List<object> a)
+            {
+                double cx, cy, r, angDeg = 45.0;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                {
+                    // 2-point form: dimRadius([cx, cy], [px, py], opts?)
+                    var cPt = ToXY(a[0]);
+                    var pPt = ToXY(a[1]);
+                    cx = cPt.X; cy = cPt.Y;
+                    r = Math.Sqrt((pPt.X - cx) * (pPt.X - cx) + (pPt.Y - cy) * (pPt.Y - cy));
+                    angDeg = Math.Atan2(pPt.Y - cy, pPt.X - cx) * 180.0 / Math.PI;
+                    opts = AsOpts(a.ElementAtOrDefault(2));
+                }
+                else if (a.Count >= 2 && a[0] is List<object>)
+                {
+                    // Point + radius form: dimRadius([cx, cy], r, angDeg?, opts?)
+                    var cPt = ToXY(a[0]);
+                    cx = cPt.X; cy = cPt.Y;
+                    r = Math.Abs(CadScriptEvaluator.ToNumber(a[1]));
+                    angDeg = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 45.0) : 45.0;
+                    opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
+                }
+                else
+                {
+                    // Scalar form: dimRadius(cx, cy, r, angDeg?, opts?)
+                    cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                    cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                    r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                    angDeg = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], 45.0) : 45.0;
+                    opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+                }
+                var spec = new JObject
+                {
+                    ["kind"] = "radius",
+                    ["center"] = new JArray(cx, cy),
+                    ["radius"] = r,
+                    ["angle_deg"] = angDeg
+                };
+                string ov = GetOptStr(opts, "text", GetOptStr(opts, "text_override", null));
+                if (!string.IsNullOrEmpty(ov)) spec["text_override"] = ov;
+                string pre = GetOptStr(opts, "prefix", null);
+                if (!string.IsNullOrEmpty(pre)) spec["prefix"] = pre;
+                string suf = GetOptStr(opts, "suffix", null);
+                if (!string.IsNullOrEmpty(suf)) spec["suffix"] = suf;
+                var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
+                return (double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true);
+            }
+
+            private object FnDimDiameter(List<object> a)
+            {
+                double cx, cy, d, angDeg = 45.0;
+                Dictionary<string, object> opts = null;
+                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                {
+                    // 2-point opposite-chord form: dimDiameter([p1x, p1y], [p2x, p2y], opts?)
+                    var p1 = ToXY(a[0]);
+                    var p2 = ToXY(a[1]);
+                    cx = 0.5 * (p1.X + p2.X);
+                    cy = 0.5 * (p1.Y + p2.Y);
+                    d = Math.Sqrt((p2.X - p1.X) * (p2.X - p1.X) + (p2.Y - p1.Y) * (p2.Y - p1.Y));
+                    angDeg = Math.Atan2(p2.Y - p1.Y, p2.X - p1.X) * 180.0 / Math.PI;
+                    opts = AsOpts(a.ElementAtOrDefault(2));
+                }
+                else if (a.Count >= 2 && a[0] is List<object>)
+                {
+                    // Point + diameter form: dimDiameter([cx, cy], d, angDeg?, opts?)
+                    var cPt = ToXY(a[0]);
+                    cx = cPt.X; cy = cPt.Y;
+                    d = Math.Abs(CadScriptEvaluator.ToNumber(a[1]));
+                    angDeg = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 45.0) : 45.0;
+                    opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
+                }
+                else
+                {
+                    // Scalar form: dimDiameter(cx, cy, d, angDeg?, opts?)
+                    cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                    cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                    d = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                    angDeg = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], 45.0) : 45.0;
+                    opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
+                }
+                var spec = new JObject
+                {
+                    ["kind"] = "diameter",
+                    ["center"] = new JArray(cx, cy),
+                    ["diameter"] = d,
+                    ["angle_deg"] = angDeg
+                };
+                string ov = GetOptStr(opts, "text", GetOptStr(opts, "text_override", null));
+                if (!string.IsNullOrEmpty(ov)) spec["text_override"] = ov;
+                string pre = GetOptStr(opts, "prefix", null);
+                if (!string.IsNullOrEmpty(pre)) spec["prefix"] = pre;
+                string suf = GetOptStr(opts, "suffix", null);
+                if (!string.IsNullOrEmpty(suf)) spec["suffix"] = suf;
+                var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
+                return (double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true);
+            }
+
+            private object FnDimChain(List<object> a)
+            {
+                var pts = ToXYList(a.ElementAtOrDefault(0));
+                double offset = (a.Count > 1 && !(a[1] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[1], 8.0 * _effScale) : 8.0 * _effScale;
+                bool vertical = a.Count > 2 && !(a[2] is Dictionary<string, object>) && CadScriptEvaluator.IsTruthy(a[2]);
+                var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
+                var ids = new List<object>();
+                for (int i = 0; i < pts.Count - 1; i++)
+                {
+                    var spec = new JObject
+                    {
+                        ["kind"] = "linear",
+                        ["p1"] = new JArray(pts[i].X, pts[i].Y),
+                        ["p2"] = new JArray(pts[i + 1].X, pts[i + 1].Y),
+                        ["offset"] = offset,
+                        ["angle_deg"] = vertical ? 90.0 : 0.0
+                    };
+                    var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
+                    ids.Add((double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true));
+                }
+                return ids;
+            }
+
+            private object FnLeader(List<object> a)
+            {
+                double tx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double ty = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                double lx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                double ly = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                string topText = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(4));
+                string underText = (a.Count > 5 && !(a[5] is Dictionary<string, object>)) ? CadScriptEvaluator.ToScriptString(a[5]) : "";
+                var opts = AsOpts(a.Count > 5 && a[5] is Dictionary<string, object> ? a[5] : a.ElementAtOrDefault(6));
+
+                var ents = PrimitiveBuilder.BuildGostLeader(_doc, new JObject
+                {
+                    ["target"] = new JArray(tx, ty),
+                    ["landing"] = new JArray(lx, ly),
+                    ["text"] = topText,
+                    ["under_text"] = underText
+                }, _effScale);
+                var ids = new List<object>();
+                foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, "СПДС_Выноски", preferCanonicalLayer: true));
+                return ids;
+            }
+
+            private object FnLevelMark(List<object> a)
+            {
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                string elev = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
+                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], _effScale) : _effScale;
+                var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
+                var blk = GostSymbols.EnsureSymbolBlock(_doc, "SPDS_LEVEL_MARK");
+                var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "СПДС_Отметки"));
+                var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(x, y, 0), lyr, sc, sc, 0.0,
+                    new Dictionary<string, string> { ["LEVEL"] = elev });
+                return (double)RegisterEntity(ins, opts, "СПДС_Отметки", preferCanonicalLayer: true);
+            }
+
+            private object FnAxisBubble(List<object> a)
+            {
+                double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                string lbl = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
+                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], _effScale) : _effScale;
+                var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
+                var blk = GostSymbols.EnsureSymbolBlock(_doc, "SPDS_AXIS_BUBBLE");
+                var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "СПДС_Оси"));
+                var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(x, y, 0), lyr, sc, sc, 0.0,
+                    new Dictionary<string, string> { ["AXIS"] = lbl });
+                return (double)RegisterEntity(ins, opts, "СПДС_Оси", preferCanonicalLayer: true);
+            }
+
+            private object FnAddPaperTable(List<object> a)
+            {
+                if (_outPaperTables == null) return false;
+                string title = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(0));
+                var headers = CadScriptEvaluator.ToJToken(a.ElementAtOrDefault(1)) as JArray ?? new JArray();
+                var rows = CadScriptEvaluator.ToJToken(a.ElementAtOrDefault(2)) as JArray ?? new JArray();
+                var colWidths = a.Count > 3 && a[3] != null ? CadScriptEvaluator.ToJToken(a[3]) as JArray : null;
+                string dock = a.Count > 4 && a[4] != null ? CadScriptEvaluator.ToScriptString(a[4]) : "top_right";
+
+                var tblObj = new JObject
+                {
+                    ["title"] = title,
+                    ["headers"] = headers,
+                    ["rows"] = rows,
+                    ["dock"] = dock
+                };
+                if (colWidths != null && colWidths.Count > 0)
+                    tblObj["col_widths"] = colWidths;
+                if (!string.IsNullOrEmpty(_defaultPaperLayout))
+                    tblObj["layout"] = _defaultPaperLayout;
+
+                _outPaperTables.Add(tblObj);
+                return true;
+            }
+
+            private object FnBounds(List<object> a)
+            {
+                var box = Box2D.Empty;
+                int count = 0;
+                foreach (var e in _targetBlock.Entities)
+                {
+                    var eb = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity);
+                    if (eb.IsValid) { box.Include(eb); count++; }
+                }
+                if (!box.IsValid)
+                {
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["minX"] = 0.0, ["minY"] = 0.0, ["maxX"] = 0.0, ["maxY"] = 0.0,
+                        ["width"] = 0.0, ["height"] = 0.0, ["cx"] = 0.0, ["cy"] = 0.0, ["count"] = 0.0
+                    };
+                }
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["minX"] = box.MinX, ["minY"] = box.MinY, ["maxX"] = box.MaxX, ["maxY"] = box.MaxY,
+                    ["width"] = box.Width, ["height"] = box.Height,
+                    ["cx"] = box.Center.X, ["cy"] = box.Center.Y, ["count"] = (double)count
+                };
+            }
+
+            // ===================== LIVE-SCENE QUERY & SURGICAL MUTATION =====================
+
+            private List<Entity> ResolveScriptTargets(object token)
+            {
+                var res = new List<Entity>();
+                if (token == null) return res;
+                if (token is double d)
+                {
+                    int idx = (int)d;
+                    if (idx >= 0 && idx < _registry.Count && _registry[idx] != null)
+                        res.Add(_registry[idx]);
+                }
+                else if (token is string hStr)
+                {
+                    ulong h;
+                    if (DwgHelpers.TryParseHandle(hStr, out h))
+                    {
+                        var found = _targetBlock.Entities.FirstOrDefault(e => e != null && e.Handle == h);
+                        if (found != null) { EnsureExistingRegistered(found); res.Add(found); }
+                    }
+                }
+                else if (token is Dictionary<string, object> obj)
+                {
+                    object idVal;
+                    if (obj.TryGetValue("id", out idVal) && idVal is double idd)
+                        res.AddRange(ResolveScriptTargets(idd));
+                    else if (obj.TryGetValue("handle", out object hv))
+                        res.AddRange(ResolveScriptTargets(hv));
+                    else if (obj.TryGetValue("ids", out object idsVal))
+                        res.AddRange(ResolveScriptTargets(idsVal));
+                }
+                else if (token is List<object> list)
+                {
+                    foreach (var item in list) res.AddRange(ResolveScriptTargets(item));
+                }
+                return res;
+            }
+
+            private object FnQuery(List<object> a)
+            {
+                var filter = AsOpts(a.ElementAtOrDefault(0));
+                string layerF = GetOptStr(filter, "layer", null);
+                string typeF = GetOptStr(filter, "type", null);
+                string textF = GetOptStr(filter, "text", null);
+                string blockF = GetOptStr(filter, "block", null);
+                string handleF = GetOptStr(filter, "handle", null);
+                ulong handleVal = 0;
+                bool hasHandle = !string.IsNullOrEmpty(handleF) && DwgHelpers.TryParseHandle(handleF, out handleVal);
+
+                bool hasBbox = false;
+                Box2D bboxF = Box2D.Empty;
+                if (filter != null && filter.TryGetValue("bbox", out object bbObj) && bbObj is List<object> bb && bb.Count >= 4)
+                {
+                    double x1 = CadScriptEvaluator.ToNumber(bb[0]), y1 = CadScriptEvaluator.ToNumber(bb[1]);
+                    double x2 = CadScriptEvaluator.ToNumber(bb[2]), y2 = CadScriptEvaluator.ToNumber(bb[3]);
+                    bboxF = new Box2D(Math.Min(x1, x2), Math.Min(y1, y2), Math.Max(x1, x2), Math.Max(y1, y2));
+                    hasBbox = true;
+                }
+
+                var results = new List<object>();
+                foreach (var ent in _targetBlock.Entities.ToList())
+                {
+                    if (ent == null || (ent is Viewport vp && vp.RepresentsPaper)) continue;
+                    if (hasHandle && ent.Handle != handleVal) continue;
+                    if (!string.IsNullOrEmpty(layerF) && !string.Equals(ent.Layer?.Name ?? "0", layerF, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string eType = ent.GetType().Name;
+                    if (!string.IsNullOrEmpty(typeF) && eType.IndexOf(typeF, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                    if (!string.IsNullOrEmpty(blockF))
+                    {
+                        if (!(ent is Insert bi) || (bi.Block?.Name ?? "").IndexOf(blockF, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                    }
+
+                    string eTxt = ExtractPlainText(ent);
+                    if (!string.IsNullOrEmpty(textF) && (string.IsNullOrEmpty(eTxt) || eTxt.IndexOf(textF, StringComparison.OrdinalIgnoreCase) < 0)) continue;
+
+                    var eb = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
+                    if (hasBbox && (!eb.IsValid || !bboxF.Intersects(eb))) continue;
+
+                    int id = EnsureExistingRegistered(ent);
+                    var info = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = (double)id,
+                        ["handle"] = DwgHelpers.FormatHandle(ent.Handle),
+                        ["type"] = eType,
+                        ["layer"] = ent.Layer?.Name ?? "0",
+                        ["minX"] = eb.IsValid ? eb.MinX : 0.0,
+                        ["minY"] = eb.IsValid ? eb.MinY : 0.0,
+                        ["maxX"] = eb.IsValid ? eb.MaxX : 0.0,
+                        ["maxY"] = eb.IsValid ? eb.MaxY : 0.0,
+                        ["cx"] = eb.IsValid ? eb.Center.X : 0.0,
+                        ["cy"] = eb.IsValid ? eb.Center.Y : 0.0,
+                        ["width"] = eb.IsValid ? eb.Width : 0.0,
+                        ["height"] = eb.IsValid ? eb.Height : 0.0,
+                        ["text"] = eTxt
+                    };
+                    if (ent is Insert qIns) info["block"] = qIns.Block?.Name ?? "";
+                    results.Add(info);
+                }
+                return results;
+            }
+
+            private object FnEntityInfo(List<object> a)
+            {
+                var ents = ResolveScriptTargets(a.ElementAtOrDefault(0));
+                if (ents.Count == 0) return null;
+                var ent = ents[0];
+                int id = EnsureExistingRegistered(ent);
+                var eb = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
+                var d = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["id"] = (double)id,
+                    ["handle"] = DwgHelpers.FormatHandle(ent.Handle),
+                    ["type"] = ent.GetType().Name,
+                    ["layer"] = ent.Layer?.Name ?? "0",
+                    ["minX"] = eb.IsValid ? eb.MinX : 0.0,
+                    ["minY"] = eb.IsValid ? eb.MinY : 0.0,
+                    ["maxX"] = eb.IsValid ? eb.MaxX : 0.0,
+                    ["maxY"] = eb.IsValid ? eb.MaxY : 0.0,
+                    ["width"] = eb.IsValid ? eb.Width : 0.0,
+                    ["height"] = eb.IsValid ? eb.Height : 0.0,
+                    ["text"] = ExtractPlainText(ent)
+                };
+                if (ent is Line ln)
+                {
+                    d["p1"] = new List<object> { ln.StartPoint.X, ln.StartPoint.Y };
+                    d["p2"] = new List<object> { ln.EndPoint.X, ln.EndPoint.Y };
+                }
+                else if (ent is Circle cir)
+                {
+                    d["center"] = new List<object> { cir.Center.X, cir.Center.Y };
+                    d["radius"] = cir.Radius;
+                }
+                else if (ent is Arc arc)
+                {
+                    d["center"] = new List<object> { arc.Center.X, arc.Center.Y };
+                    d["radius"] = arc.Radius;
+                    d["startDeg"] = GeometryMath2D.RadToDeg(arc.StartAngle);
+                    d["endDeg"] = GeometryMath2D.RadToDeg(arc.EndAngle);
+                }
+                else if (ent is LwPolyline pl && pl.Vertices != null)
+                {
+                    d["closed"] = pl.IsClosed;
+                    d["points"] = pl.Vertices.Select(v => (object)new List<object> { v.Location.X, v.Location.Y }).ToList();
+                }
+                else if (ent is Insert ins)
+                {
+                    d["block"] = ins.Block?.Name ?? "";
+                    d["pos"] = new List<object> { ins.InsertPoint.X, ins.InsertPoint.Y };
+                    d["rotationDeg"] = GeometryMath2D.RadToDeg(ins.Rotation);
+                    d["xScale"] = ins.XScale;
+                    d["yScale"] = ins.YScale;
+                }
+                return d;
+            }
+
+            private object FnEntityBounds(List<object> a)
+            {
+                var ents = ResolveScriptTargets(a.ElementAtOrDefault(0));
+                var box = Box2D.Empty;
+                foreach (var e in ents)
+                {
+                    var eb = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity);
+                    if (eb.IsValid) box.Include(eb);
+                }
+                if (!box.IsValid)
+                    return new Dictionary<string, object>(StringComparer.Ordinal) { ["minX"] = 0.0, ["minY"] = 0.0, ["maxX"] = 0.0, ["maxY"] = 0.0, ["width"] = 0.0, ["height"] = 0.0, ["cx"] = 0.0, ["cy"] = 0.0 };
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["minX"] = box.MinX, ["minY"] = box.MinY, ["maxX"] = box.MaxX, ["maxY"] = box.MaxY,
+                    ["width"] = box.Width, ["height"] = box.Height, ["cx"] = box.Center.X, ["cy"] = box.Center.Y
+                };
+            }
+
+            private object FnRemove(List<object> a)
+            {
+                var ents = ResolveScriptTargets(a.ElementAtOrDefault(0));
+                int removed = 0;
+                foreach (var e in ents.Distinct())
+                {
+                    if (_targetBlock.Entities.Remove(e))
+                    {
+                        removed++;
+                        _result.EntitiesRemoved++;
+                    }
+                }
+                return (double)removed;
+            }
+
+            private object FnSetProps(List<object> a)
+            {
+                var ents = ResolveScriptTargets(a.ElementAtOrDefault(0));
+                var opts = AsOpts(a.ElementAtOrDefault(1));
+                if (opts == null) return 0.0;
+                int changed = 0;
+                foreach (var e in ents.Distinct())
+                {
+                    string lyr = GetOptStr(opts, "layer", null);
+                    if (!string.IsNullOrEmpty(lyr)) e.Layer = GostStandards.EnsureLayer(_doc, lyr);
+                    string col = GetOptStr(opts, "color", null);
+                    if (!string.IsNullOrEmpty(col)) e.Color = PrimitiveBuilder.ParseNamedColor(col);
+                    else if (opts.TryGetValue("color", out object co) && co is double ci) e.Color = new Color((short)Math.Max(1, Math.Min(255, (int)ci)));
+                    string lt = GetOptStr(opts, "linetype", null);
+                    if (!string.IsNullOrEmpty(lt)) { var rlt = GostStandards.ResolveLineType(_doc, lt); if (rlt != null) e.LineType = rlt; }
+                    double? lw = GetOptDoubleNullable(opts, "lineweight", GetOptDoubleNullable(opts, "lineweight_mm", null));
+                    if (lw.HasValue && lw.Value > 0) e.LineWeight = GostStandards.MillimetersToLineWeight(lw.Value);
+                    string txt = GetOptStr(opts, "text", null);
+                    if (txt != null)
+                    {
+                        if (e is TextEntity te) te.Value = txt;
+                        else if (e is MText mt) mt.Value = txt.Replace("\n", "\\P");
+                        else if (e is Dimension dm) dm.Text = txt;
+                    }
+                    changed++;
+                    _result.EntitiesModified++;
+                }
+                return (double)changed;
+            }
+
+            private object FnClearLayer(List<object> a)
+            {
+                string layerName = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(0)).Trim();
+                if (string.IsNullOrEmpty(layerName)) return 0.0;
+                var toDel = _targetBlock.Entities
+                    .Where(e => e != null && string.Equals(e.Layer?.Name ?? "0", layerName, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                int removed = 0;
+                foreach (var e in toDel)
+                {
+                    if (_targetBlock.Entities.Remove(e)) { removed++; _result.EntitiesRemoved++; }
+                }
+                return (double)removed;
+            }
+
+            private object FnAutoDimensions(List<object> a)
+            {
+                bool bothSides = a.Count > 0 && CadScriptEvaluator.IsTruthy(a[0]);
+                int before = _doc.ModelSpace.Entities.Count;
+                AutoDimensionEngine.ApplyToDocument(_doc, new JObject
+                {
+                    ["add_dimensions"] = true,
+                    ["auto_sheet"] = false,
+                    ["scale"] = GostStandards.FormatScaleLabel(_effScale),
+                    ["both_sides"] = bothSides
+                });
+                int added = Math.Max(0, _doc.ModelSpace.Entities.Count - before);
+                for (int i = before; i < _doc.ModelSpace.Entities.Count; i++)
+                {
+                    var e = _doc.ModelSpace.Entities[i];
+                    EnsureExistingRegistered(e);
+                    _result.CreatedEntities.Add(e);
+                }
+                return (double)added;
+            }
+
+            private static string ExtractPlainText(Entity ent)
+            {
+                if (ent is TextEntity te) return te.Value ?? "";
+                if (ent is MText mt) return DwgHelpers.GetMTextPlain(mt);
+                if (ent is Dimension dm) return dm.Text ?? "";
+                if (ent is Insert ins && ins.Attributes != null)
+                    return string.Join(" ", ins.Attributes.Where(x => x != null).Select(x => x.Value ?? ""));
+                return "";
+            }
+
+            // ===================== HELPERS =====================
+
+            private int TrackPreAddedEntity(Entity e, Dictionary<string, object> opts)
+            {
+                if (e == null) return -1;
+                string lyr = GetOptStr(opts, "layer", null);
+                if (!string.IsNullOrEmpty(lyr)) e.Layer = GostStandards.EnsureLayer(_doc, lyr);
+                int idx = _registry.Count;
+                _registry.Add(e);
+                _result.CreatedEntities.Add(e);
+                foreach (var g in _groupStack) g.Add(idx);
+                return idx;
+            }
+
+            private void MaybeAddHatch(LwPolyline pl, Dictionary<string, object> opts)
+            {
+                string hatchMat = GetOptStr(opts, "hatch", null);
+                if (string.IsNullOrEmpty(hatchMat) || pl == null || !pl.IsClosed) return;
+                var hh = PrimitiveBuilder.BuildHatchFromPolyline(pl, hatchMat, GetOptDouble(opts, "hatch_scale", _effScale));
+                if (hh != null) RegisterEntity(hh, opts, "АР_Штриховка");
+            }
+
+            private List<int> ExtractEntityIndices(object val)
+            {
+                var ids = new List<int>();
+                if (val is double d) { int i = (int)d; if (i >= 0) ids.Add(i); }
+                else if (val is string hStr)
+                {
+                    ulong h;
+                    if (DwgHelpers.TryParseHandle(hStr, out h))
+                    {
+                        var found = _targetBlock.Entities.FirstOrDefault(e => e != null && e.Handle == h);
+                        if (found != null) ids.Add(EnsureExistingRegistered(found));
+                    }
+                }
+                else if (val is Dictionary<string, object> dict)
+                {
+                    object idVal;
+                    if (dict.TryGetValue("id", out idVal) && idVal is double idd && (int)idd >= 0)
+                        ids.Add((int)idd);
+                    else if (dict.TryGetValue("ids", out object idsVal))
+                        ids.AddRange(ExtractEntityIndices(idsVal));
+                }
+                else if (val is List<object> list)
+                {
+                    foreach (var item in list)
+                        ids.AddRange(ExtractEntityIndices(item));
+                }
+                return ids;
+            }
+
+            private static XY ToXY(object val)
+            {
+                if (val is List<object> list && list.Count >= 2)
+                    return new XY(CadScriptEvaluator.ToNumber(list[0]), CadScriptEvaluator.ToNumber(list[1]));
+                if (val is Dictionary<string, object> d)
+                {
+                    object xv = null, yv = null;
+                    d.TryGetValue("x", out xv);
+                    d.TryGetValue("y", out yv);
+                    return new XY(CadScriptEvaluator.ToNumber(xv), CadScriptEvaluator.ToNumber(yv));
+                }
+                return new XY(0, 0);
+            }
+
+            private static List<XY> ToXYList(object val)
+            {
+                var res = new List<XY>();
+                if (val is List<object> list)
+                {
+                    foreach (var item in list) res.Add(ToXY(item));
+                }
+                return res;
+            }
+
+            /// <summary>
+            /// Accepts a single polygon [[x,y],...], a list of polygons [[[x,y],...], ...],
+            /// or a boolean result object { outers: [...], holes: [...] }.
+            /// </summary>
+            private static List<List<XY>> ToPolySet(object val)
+            {
+                var res = new List<List<XY>>();
+                if (val == null) return res;
+                if (val is Dictionary<string, object> dict)
+                {
+                    if (dict.TryGetValue("outers", out object outObj)) res.AddRange(ToPolySet(outObj));
+                    if (dict.TryGetValue("holes", out object holeObj)) res.AddRange(ToPolySet(holeObj));
+                    return res;
+                }
+                if (val is List<object> list && list.Count > 0)
+                {
+                    // Detect single polygon (first item is a point [num, num] or {x,y}) vs array of polygons (first item is a list of points or boolean result)
+                    var first = list[0];
+                    if (first is Dictionary<string, object> fd && fd.ContainsKey("x"))
+                    {
+                        res.Add(ToXYList(list));
+                    }
+                    else if (first is List<object> fl && fl.Count >= 2 && (fl[0] is double || fl[0] is int || fl[0] is string))
+                    {
+                        res.Add(ToXYList(list));
+                    }
+                    else
+                    {
+                        foreach (var item in list) res.AddRange(ToPolySet(item));
+                    }
+                }
+                return res;
+            }
+
+            private static List<LwPolyline.Vertex> ToPointListWithBulge(object val)
+            {
+                var res = new List<LwPolyline.Vertex>();
+                if (val is List<object> list)
+                {
+                    foreach (var item in list)
+                    {
+                        if (item is List<object> pt && pt.Count >= 2)
+                        {
+                            var v = new LwPolyline.Vertex(new XY(CadScriptEvaluator.ToNumber(pt[0]), CadScriptEvaluator.ToNumber(pt[1])));
+                            if (pt.Count >= 3) v.Bulge = CadScriptEvaluator.ToNumber(pt[2]);
+                            res.Add(v);
+                        }
+                        else if (item is Dictionary<string, object> d)
+                        {
+                            var v = new LwPolyline.Vertex(ToXY(d));
+                            object bv;
+                            if (d.TryGetValue("bulge", out bv)) v.Bulge = CadScriptEvaluator.ToNumber(bv);
+                            res.Add(v);
+                        }
+                    }
+                }
+                return res;
+            }
+
+            private static List<object> FromXYList(IList<XY> pts)
+            {
+                var list = new List<object>(pts.Count);
+                foreach (var p in pts) list.Add(new List<object> { p.X, p.Y });
+                return list;
+            }
+
+            private static Dictionary<string, object> AsOpts(object val) => val as Dictionary<string, object>;
+
+            private static string GetOptStr(Dictionary<string, object> opts, string key, string fallback)
+            {
+                if (opts != null && opts.TryGetValue(key, out object v) && v != null)
+                    return CadScriptEvaluator.ToScriptString(v);
+                return fallback;
+            }
+
+            private static double GetOptDouble(Dictionary<string, object> opts, string key, double fallback)
+            {
+                if (opts != null && opts.TryGetValue(key, out object v) && v != null)
+                    return CadScriptEvaluator.ToNumber(v, fallback);
+                return fallback;
+            }
+
+            private static double? GetOptDoubleNullable(Dictionary<string, object> opts, string key, double? fallback)
+            {
+                if (opts != null && opts.TryGetValue(key, out object v) && v != null)
+                    return CadScriptEvaluator.ToNumber(v);
+                return fallback;
+            }
+
+            private static bool GetOptBool(Dictionary<string, object> opts, string key, bool fallback)
+            {
+                if (opts != null && opts.TryGetValue(key, out object v) && v != null)
+                    return CadScriptEvaluator.IsTruthy(v);
+                return fallback;
+            }
+        }
+    }
+}

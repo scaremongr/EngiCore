@@ -1,0 +1,328 @@
+#ifndef AIDRAWINGMARKUPMODEL_H
+#define AIDRAWINGMARKUPMODEL_H
+
+#include "AiLib_global.h"
+
+#include <QColor>
+#include <QImage>
+#include <QJsonObject>
+#include <QList>
+#include <QPair>
+#include <QPointF>
+#include <QPolygonF>
+#include <QRectF>
+#include <QString>
+#include <QStringList>
+
+#include <memory>
+
+struct AiDrawingPickableGrid;
+struct AiDrawingSnapGrid;
+
+struct AILIB_EXPIMP AiDrawingSnapPoint {
+    enum class Kind {
+        Endpoint = 0, // "E": line end, polyline corner, arc end
+        Midpoint,     // "M": segment midpoint
+        Center,       // "C": circle / arc / ellipse center
+        Insert        // "I": block insertion point
+    };
+    QPointF pixelPos;
+    QPointF worldPos;
+    Kind kind = Kind::Endpoint;
+    QString space;          // "M" or "P"
+    QString viewportHandle; // non-empty when projected through PaperSpace Viewport
+
+    QString kindNameRu() const;
+};
+
+struct AILIB_EXPIMP AiDrawingPickable {
+    QString handle;
+    QString type;
+    QString layer;
+    QString blockName;
+    QString text;
+    QString space;          // "M" (ModelSpace) or "P" (PaperSpace)
+    QString viewportHandle; // non-empty when ModelSpace entity viewed through a PaperSpace Viewport
+    QString xrefName;       // non-empty when entity belongs to an XRef underlay (read-only)
+    QRectF worldBounds;     // left=minX, top=minY, width=dx, height=dy (CAD Y-up)
+    QRectF pixelBounds;     // exact image pixel rect (Y-down)
+
+    bool isXref() const { return !xrefName.isEmpty(); }
+    QString shortTitle() const;
+    QString detailTooltip(const QString &unitsLabel = QStringLiteral("мм")) const;
+};
+
+struct AILIB_EXPIMP AiDrawingViewportInfo {
+    QString handle;
+    QString scaleLabel;
+    double modelToPaperScale = 1.0;
+    QRectF paperBounds;
+    QRectF pixelBounds;
+    QRectF modelBounds;
+    double modelToPaper[6] = {1, 0, 0, 1, 0, 0};
+    double paperToModel[6] = {1, 0, 0, 1, 0, 0};
+
+    QPointF mapPaperToModel(const QPointF &paperPt) const;
+    QRectF mapPaperRectToModel(const QRectF &paperRect) const;
+};
+
+struct AILIB_EXPIMP AiDrawingLayoutInfo {
+    QString name;
+    bool isPaperSpace = false;
+    int entityCount = 0;
+};
+
+struct AILIB_EXPIMP AiDrawingLayerInfo {
+    QString name;
+    QString colorHex;
+    int entityCount = 0;
+};
+
+/// Parsed CAD interactive scene emitted by `AiDwgCore` (`op: "render_interactive_scene"`).
+/// Provides exact pixel<->world coordinate conversion, PaperSpace Viewport reverse projection
+/// to native ModelSpace coordinates, and CAD-aware spatial entity picking.
+struct AILIB_EXPIMP AiDrawingScene {
+    bool valid = false;
+    QString sourceFilePath;
+    int sourcePlotId = 0;
+    QString displayTitle;
+    QString dwgVersion;
+    QString layoutName;
+    bool isPaperSpace = false;
+    QString unitsCode;
+    QString unitsLabel;
+    bool hasProxies = false;
+    int proxyCount = 0;
+
+    QString imagePath;
+    int imageWidth = 0;
+    int imageHeight = 0;
+    int entitiesDrawn = 0;
+
+    // Exact inverse of GdiPlusCanvas::WorldToScreen:
+    //   sx = offsetX + (wx - worldMinX) * scale
+    //   sy = offsetY + (worldMaxY - wy) * scale
+    QRectF worldBounds; // left=minX, top=minY, width=maxX-minX, height=maxY-minY
+    double scale = 1.0;
+    double offsetX = 0.0;
+    double offsetY = 0.0;
+    int marginPx = 24;
+    double unitsPerMm = 1.0;
+    bool boundsTrimmed = false;
+    int trimmedOutliersCount = 0;
+
+    int pickablesTotal = 0;
+    bool pickablesTruncated = false;
+
+    QList<AiDrawingLayoutInfo> availableLayouts;
+    QList<AiDrawingLayerInfo> layers;
+    QList<AiDrawingViewportInfo> viewports;
+    QList<AiDrawingPickable> pickables;
+    QList<AiDrawingSnapPoint> snapPoints;
+
+    // Lazy 64x64 uniform spatial grids accelerating mouse hover, box selection, and CAD OSNAP 50-200x
+    mutable std::shared_ptr<AiDrawingPickableGrid> spatialGrid;
+    mutable std::shared_ptr<AiDrawingSnapGrid> snapGrid;
+
+    static AiDrawingScene fromJson(const QJsonObject &resultObj,
+                                   const QString &srcFilePath = QString(),
+                                   int srcPlotId = 0,
+                                   const QString &title = QString());
+
+    QPointF pixelToCanvasWorld(const QPointF &px) const;
+    QPointF canvasWorldToPixel(const QPointF &w) const;
+    QRectF pixelRectToCanvasWorld(const QRectF &pxRect) const;
+
+    /// Finds the PaperSpace viewport containing `px` (index in `viewports`, or -1).
+    int findViewportAtPixel(const QPointF &px) const;
+
+    /// Maps an image pixel point to native CAD world coordinates (automatically reversing
+    /// through the active PaperSpace Viewport into ModelSpace when applicable).
+    bool mapPixelPointToNativeWorld(const QPointF &px,
+                                    QPointF &worldOut,
+                                    QString &spaceOut,
+                                    QString &vpHandleOut,
+                                    QString &vpScaleOut) const;
+
+    /// Maps an image pixel rectangle to native CAD world coordinates (reversing through
+    /// PaperSpace Viewport into ModelSpace when the rectangle lies primarily inside a Viewport).
+    bool mapPixelRectToNativeWorld(const QRectF &pxRect,
+                                   QRectF &worldOut,
+                                   QString &spaceOut,
+                                   QString &vpHandleOut,
+                                   QString &vpScaleOut) const;
+
+    /// Maps an image pixel polygon to exact native CAD world vertices, bbox, shoelace area, and perimeter
+    /// (projecting all vertices through the same primary PaperSpace Viewport when applicable).
+    bool mapPixelPolygonToNativeWorld(const QPolygonF &pxPoly,
+                                      QPolygonF &worldPolyOut,
+                                      QRectF &worldBoundsOut,
+                                      double &areaOut,
+                                      double &perimeterOut,
+                                      QString &spaceOut,
+                                      QString &vpHandleOut,
+                                      QString &vpScaleOut) const;
+
+    /// Smart single-point CAD entity picking (favors smaller nested blocks/texts over huge enclosing borders).
+    int hitTestPickableAtPixel(const QPointF &px, double tolerancePx = 8.0) const;
+
+    /// Finds CAD entities enclosed/intersected by a user-drawn selection box, filtering out
+    /// gigantic enclosing sheet frames or whole-building outlines that merely surround the box.
+    QList<int> findPickablesInPixelRect(const QRectF &pxRect) const;
+
+    /// Fast allocation-free O(N) count of CAD entities matching a selection box (for smooth 120 FPS drag HUD).
+    int countPickablesInPixelRect(const QRectF &pxRect) const;
+
+    /// Finds CAD entities inside or touched by a freehand lasso / revision cloud polygon.
+    QList<int> findPickablesInPixelPolygon(const QPolygonF &pxPoly) const;
+
+    /// Merges high-detail local pickables from a zoomed HD tile (deduplicated by handle/space/viewport),
+    /// making tiny texts/blocks on huge A0/multi-sheet drawings fully selectable when zoomed in.
+    int mergeTilePickables(const QList<AiDrawingPickable> &tilePickables, int maxTotalPickables = 24000);
+
+    /// Fast O(1)-amortized CAD OSNAP nearest-point query within `maxRadiusImgPx` overview pixels.
+    /// Prefers Endpoint/Center over Midpoint when distances are nearly tied.
+    int findNearestSnapPoint(const QPointF &imgPos, double maxRadiusImgPx) const;
+
+    /// Merges high-detail CAD OSNAP points from a zoomed HD tile into the scene (deduplicated).
+    int mergeTileSnapPoints(const QList<AiDrawingSnapPoint> &tileSnaps, int maxTotalSnaps = 24000);
+
+    QString formatCoord(double v) const;
+};
+
+/// Crisp vector-rendered zoomed tile for seamless deep-zoom viewing on huge A0 / multi-sheet drawings.
+struct AILIB_EXPIMP AiDrawingSceneTile {
+    bool valid = false;
+    QString imagePath;
+    int width = 0;
+    int height = 0;
+    QRectF actualWorldBounds;   // exact canvas-world bounds of [0..width, 0..height]
+    QRectF overviewPixelRect;   // exact sub-rect inside overview image coordinates
+    double pixelsPerOverviewPx = 1.0;
+    QList<AiDrawingPickable> pickables; // pixelBounds already mapped into overview image coordinates
+    QList<AiDrawingSnapPoint> snapPoints; // pixelPos already mapped into overview image coordinates
+
+    static AiDrawingSceneTile fromJson(const QJsonObject &resultObj, const AiDrawingScene &scene);
+};
+
+struct AILIB_EXPIMP AiDrawingMatchedEntity {
+    AiDrawingPickable entity;
+    bool included = true;
+};
+
+/// Single user markup annotation on a drawing, combining visual shape geometry,
+/// natural-language instruction, and resolved CAD world/handle context.
+struct AILIB_EXPIMP AiDrawingMarkupItem {
+    enum class ShapeKind {
+        EntityPick = 0,
+        RectBox,
+        Polygon,
+        FreehandLasso,
+        CalloutArrow,
+        MoveVector
+    };
+
+    enum class Category {
+        Modify = 0, // Red: redraw / change geometry
+        Add,        // Blue: add new element
+        Move,       // Amber/Orange: move / rotate / transform
+        Delete,     // Dark crimson/slate: delete / erase
+        TextDim     // Purple: text / dimension / stamp update
+    };
+
+    int id = 0;
+    ShapeKind shape = ShapeKind::RectBox;
+    Category category = Category::Modify;
+    QString comment;
+
+    // Image pixel coordinates (for exact rendering on canvas & annotated PNG)
+    QRectF pixelRect;
+    QPolygonF pixelPolygon;
+    QPointF pixelAnchor; // Callout tip or MoveVector origin ("From")
+    QPointF pixelTarget; // Callout badge tail or MoveVector destination ("To")
+
+    // Resolved CAD world coordinates (auto-populated from AiDrawingScene)
+    QString space;          // "M" or "P"
+    QString viewportHandle;
+    QString viewportScale;
+    QRectF worldBounds;
+    QPolygonF worldPolygon; // Exact native CAD world vertices for Polygon (ModelSpace or PaperSpace)
+    double worldArea = 0.0; // Shoelace area in square drawing units (Polygon)
+    double worldPerimeter = 0.0; // Closed perimeter in drawing units (Polygon)
+    QPointF worldAnchor;
+    QPointF worldTarget;
+    QPointF worldDelta;     // worldTarget - worldAnchor for MoveVector
+
+    QList<AiDrawingMatchedEntity> matchedEntities;
+
+    static QColor categoryColor(Category c);
+    static QString categoryNameRu(Category c);
+    static QString categoryCode(Category c);
+    static QString shapeNameRu(ShapeKind s);
+
+    int includedEntityCount() const;
+    QPointF badgePixelPos() const;
+    QRectF visualPixelBounds() const;
+};
+
+struct AILIB_EXPIMP AiDrawingMarkupSubmission {
+    bool ok = false;
+    QString error;
+    QString displayMarkdown;
+    QString llmPrompt;
+    QString overviewImagePath;
+    QList<QPair<QString, QString>> zoomCropImages; // (filePath, caption)
+    bool sendImmediately = true;
+    bool includeVisionImages = true;
+};
+
+class AILIB_EXPIMP AiDrawingMarkupExporter
+{
+public:
+    /// Populates `worldBounds`, `worldAnchor`, `worldTarget`, `worldDelta`, `space`,
+    /// `viewportHandle`, and `matchedEntities` (unless `preserveExistingEntities` is true).
+    static void resolveCadContext(const AiDrawingScene &scene,
+                                  AiDrawingMarkupItem &item,
+                                  bool preserveExistingEntities = false);
+
+    /// Draws all annotations onto `baseImage` with crisp numbered badges, outlines, arrows,
+    /// move-vector deltas, and an optional footer legend strip.
+    static QImage renderAnnotatedOverview(const QImage &baseImage,
+                                          const AiDrawingScene &scene,
+                                          const QList<AiDrawingMarkupItem> &items,
+                                          bool drawLegendStrip = true);
+
+    /// Renders up to `maxCrops` zoomed HD detail PNGs for localized annotations so Vision LLMs see fine
+    /// CAD details crisply. Uses true vector re-rendering via AiDwgCore when the source DWG is available,
+    /// falling back cleanly to overview raster cropping otherwise.
+    static QList<QPair<QImage, QString>> renderZoomCrops(const QImage &baseImage,
+                                                         const AiDrawingScene &scene,
+                                                         const QList<AiDrawingMarkupItem> &items,
+                                                         int maxCrops = 3,
+                                                         const QString &plotStyle = QString(),
+                                                         const QJsonObject &extraRenderArgs = QJsonObject());
+
+    /// Builds the full submission package (overview PNG, detail crops, concise human display text,
+    /// and CAD-precision structured LLM prompt ready for `modify_dwg_geometry` / `cad_script`).
+    static AiDrawingMarkupSubmission buildSubmission(const AiDrawingScene &scene,
+                                                     const QList<AiDrawingMarkupItem> &items,
+                                                     const QString &generalInstruction,
+                                                     bool runNormCheckAfter,
+                                                     bool includeVisionImages,
+                                                     bool includeZoomCrops,
+                                                     const QString &outputDir,
+                                                     const QString &plotStyle = QString(),
+                                                     const QJsonObject &extraRenderArgs = QJsonObject());
+
+    /// Renders a single annotation directly on a QPainter in image coordinates (shared by canvas & PNG exporter).
+    static void paintAnnotation(class QPainter &p,
+                                const AiDrawingMarkupItem &item,
+                                int displayNumber,
+                                const QString &unitsLabel,
+                                double invScale,
+                                bool isSelected,
+                                bool isHovered,
+                                bool drawCompactLabel = false);
+};
+
+#endif // AIDRAWINGMARKUPMODEL_H

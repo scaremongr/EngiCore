@@ -1,0 +1,31 @@
+#ifndef AIDOMAINGUIDE_H
+#define AIDOMAINGUIDE_H
+
+#include "AiLib_global.h"
+
+#include <QString>
+
+/// Loads the comprehensive VProject Russian domain guide for the LLM.
+/// Checks external editable `ai_domain_guide.md` files first (so administrators/GIPs
+/// can customize company regulations without recompiling), and falls back to the
+/// built-in guide compiled into AiLib.
+class AILIB_EXPIMP AiDomainGuide
+{
+public:
+    /// Returns the full domain guide (system prompt knowledge base).
+    static QString loadFullGuide(QString *sourcePathOut = nullptr);
+
+    /// Returns a compact high-signal guide (~1.5K tokens instead of ~16K) tailored for
+    /// economy mode, Russian (GigaChat / YandexGPT) and direct Chinese APIs, or 32K-64K local models.
+    /// Detailed module rules remain available on demand via the `get_domain_guide` tool.
+    static QString loadCompactGuide();
+
+    /// Returns the built-in compiled domain guide.
+    static QString builtInGuide();
+
+    /// Returns a specific section of the guide by topic keyword
+    /// (e.g. "consist", "techspecs", "approvals", "plots", "tasks", "word", "dwg", "upload", or "all").
+    static QString guideByTopic(const QString &topic);
+};
+
+#endif // AIDOMAINGUIDE_H

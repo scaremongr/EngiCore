@@ -1,0 +1,3514 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using ACadSharp;
+using ACadSharp.Entities;
+using AiDwgCore.Audit;
+using AiDwgCore.Builder;
+using AiDwgCore.Converters;
+using AiDwgCore.Rendering;
+using AiDwgCore.Core;
+using AiDwgCore.Diff;
+using AiDwgCore.Spatial;
+using CSMath;
+using Newtonsoft.Json.Linq;
+
+namespace AiDwgCore.Tests
+{
+    /// <summary>
+    /// Built-in deterministic verification suite for AiDwgCore v2 (invoked via --self-test or op="self_test").
+    /// Validates geometry math, R-tree, all 6 GOST/SPDS macro generators, primitives, annotation anti-collision,
+    /// surgical modify_geometry, Vision PNG rendering (including Viewport clipping & zoom region), and Vector PDF/SVG export.
+    /// </summary>
+    internal static class DwgCoreSelfTests
+    {
+        public static JObject RunAll(string outputDir = null)
+        {
+            string dir = string.IsNullOrWhiteSpace(outputDir)
+                ? Path.Combine(Path.GetTempPath(), "aidwgcore_selftest_" + Guid.NewGuid().ToString("N").Substring(0, 8))
+                : outputDir;
+            Directory.CreateDirectory(dir);
+
+            var swTotal = Stopwatch.StartNew();
+            var passed = new JArray();
+
+            void Assert(bool cond, string message)
+            {
+                if (!cond)
+                    throw new InvalidOperationException("SELF-TEST FAILED: " + message);
+            }
+
+            // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
+            {
+                var circlePoly = new ACadSharp.Entities.LwPolyline { IsClosed = true };
+                // Two vertices (-100,0) and (100,0) with bulge = 1.0 form an exact R=100 circle!
+                circlePoly.Vertices.Add(new ACadSharp.Entities.LwPolyline.Vertex(new XY(-100, 0)) { Bulge = 1.0 });
+                circlePoly.Vertices.Add(new ACadSharp.Entities.LwPolyline.Vertex(new XY(100, 0)) { Bulge = 1.0 });
+
+                double expectedLen = 2.0 * Math.PI * 100.0;
+                double expectedArea = Math.PI * 100.0 * 100.0;
+                double actualLen = GeometryMath2D.ComputeExactLwPolylineLength(circlePoly);
+                double actualArea = GeometryMath2D.ComputeExactLwPolylineArea(circlePoly);
+
+                Assert(Math.Abs(actualLen - expectedLen) < 1e-3, $"Bulge circle length {actualLen} != {expectedLen}");
+                Assert(Math.Abs(actualArea - expectedArea) < 1e-2, $"Bulge circle area {actualArea} != {expectedArea}");
+
+                var rtree = new RTree2D<int>();
+                for (int i = 0; i < 500; i++)
+                {
+                    double x = (i % 25) * 100.0;
+                    double y = (i / 25) * 100.0;
+                    rtree.Insert(new Box2D(x, y, x + 40, y + 40), i);
+                }
+                Assert(rtree.Count == 500, "RTree count mismatch");
+                var hits = rtree.Query(new Box2D(90, 90, 250, 250));
+                Assert(hits.Count == 4, $"Expected 4 RTree hits in 2x2 cell query, got {hits.Count}");
+                passed.Add("math_bulge_obb_rtree");
+            }
+
+            // 2. Showcase #1: Full Architectural & Structural Floor Plan + A3 Form 3 Sheet + PDF/SVG/PNG + Region Zoom
+            string archDwg = Path.Combine(dir, "showcase_1_arch_plan.dwg");
+            string archPdf = Path.Combine(dir, "showcase_1_arch_plan.pdf");
+            {
+                var req = new JObject
+                {
+                    ["output_path"] = archDwg,
+                    ["pdf_output_path"] = archPdf,
+                    ["also_export_pdf"] = true,
+                    ["also_export_svg"] = true,
+                    ["also_render_png"] = true,
+                    ["render_output_dir"] = dir,
+                    ["scale"] = "1:100",
+                    ["spds_grid"] = new JObject
+                    {
+                        ["origin"] = new JArray(0, 0),
+                        ["x_spacings"] = new JArray(6000, 6000),
+                        ["y_spacings"] = new JArray(6000, 4500),
+                        ["include_dimensions"] = true
+                    },
+                    ["plan_elements"] = new JObject
+                    {
+                        ["walls"] = new JArray(
+                            new JObject { ["from"] = new JArray(0, 0), ["to"] = new JArray(12000, 0), ["thickness"] = 380, ["material"] = "REINFORCED_CONCRETE" },
+                            new JObject { ["from"] = new JArray(12000, 0), ["to"] = new JArray(12000, 10500), ["thickness"] = 380, ["material"] = "REINFORCED_CONCRETE" },
+                            new JObject { ["from"] = new JArray(12000, 10500), ["to"] = new JArray(0, 10500), ["thickness"] = 380, ["material"] = "REINFORCED_CONCRETE" },
+                            new JObject { ["from"] = new JArray(0, 10500), ["to"] = new JArray(0, 0), ["thickness"] = 380, ["material"] = "REINFORCED_CONCRETE" },
+                            new JObject { ["from"] = new JArray(0, 6000), ["to"] = new JArray(12000, 6000), ["thickness"] = 200, ["material"] = "BRICK" },
+                            new JObject { ["from"] = new JArray(6000, 0), ["to"] = new JArray(6000, 6000), ["thickness"] = 120, ["material"] = "BRICK" }
+                        ),
+                        ["openings"] = new JArray(
+                            new JObject { ["type"] = "door_double", ["wall"] = 0, ["offset"] = 8300, ["width"] = 1400, ["swing"] = "+" },
+                            new JObject { ["type"] = "door", ["wall"] = 4, ["offset"] = 2500, ["width"] = 900, ["swing"] = "-" },
+                            new JObject { ["type"] = "door", ["wall"] = 4, ["offset"] = 8500, ["width"] = 900, ["swing"] = "+" },
+                            new JObject { ["type"] = "window", ["wall"] = 0, ["offset"] = 2100, ["width"] = 1800 },
+                            new JObject { ["type"] = "window", ["wall"] = 2, ["offset"] = 2100, ["width"] = 1800 },
+                            new JObject { ["type"] = "window", ["wall"] = 2, ["offset"] = 8100, ["width"] = 1800 }
+                        ),
+                        ["columns"] = new JArray(
+                            new JObject { ["pos"] = new JArray(6000, 6000), ["size"] = 400 }
+                        ),
+                        ["rooms"] = new JArray(
+                            new JObject { ["num"] = "101", ["name"] = "Проектный зал", ["rect"] = new JArray(190, 190, 5750, 5710), ["category"] = "В4" },
+                            new JObject { ["num"] = "102", ["name"] = "Вестибюль", ["rect"] = new JArray(6060, 190, 5750, 5710), ["category"] = "—" },
+                            new JObject { ["num"] = "103", ["name"] = "Серверная и архив", ["rect"] = new JArray(190, 6100, 11620, 4210), ["category"] = "В3" }
+                        ),
+                        ["build_explication"] = true
+                    },
+                    ["entities"] = new JArray(
+                        // Two intentionally overlapping texts at identical coordinates to verify AnnotationLayoutSolver!
+                        new JObject { ["type"] = "mtext", ["pos"] = new JArray(1000, 11400), ["text"] = "Узел А: монолитный пояс ж/б В25", ["paper_height_mm"] = 2.5 },
+                        new JObject { ["type"] = "mtext", ["pos"] = new JArray(1000, 11400), ["text"] = "Отм. чистого пола +0,000", ["paper_height_mm"] = 2.5 },
+                        new JObject { ["type"] = "mleader", ["target"] = new JArray(6000, 6000), ["landing"] = new JArray(7400, 7600), ["text"] = "Колонна Км-1", ["under_text"] = "400х400 В25" }
+                    ),
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "А3_План_1_этажа",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-ИИ-АР",
+                        ["project_name"] = "Лабораторно-инженерный корпус",
+                        ["building_name"] = "Корпус №1",
+                        ["drawing_title"] = "План 1-го этажа на отм. 0,000",
+                        ["stage"] = "Р",
+                        ["sheet"] = "1",
+                        ["total_sheets"] = "3",
+                        ["organization"] = "АО «ВПроект»",
+                        ["developer"] = "ИИ-Ядро",
+                        ["checker"] = "Петров",
+                        ["gip"] = "Иванов И.И.",
+                        ["norm_control"] = "Сидорова",
+                        ["notes"] = new JArray(
+                            "Размеры даны в миллиметрах, отметки — в метрах.",
+                            "Перегородки выполнить из кирпича КОРПо 1НФ/100/2,0 по ГОСТ 530-2012.",
+                            "Оформление выполнено по ГОСТ Р 21.101-2020."
+                        )
+                    }
+                };
+
+                var buildRes = DwgBuilder.BuildDrawing(req);
+                Assert(File.Exists(archDwg), "Architectural DWG not created");
+                Assert(File.Exists(archPdf), "Architectural Vector PDF not created");
+                Assert(new FileInfo(archPdf).Length > 1500, "Architectural PDF is suspiciously small");
+                Assert(buildRes.Value<int>("overlaps_auto_resolved") >= 1, "AnnotationLayoutSolver did not resolve overlapping labels");
+
+                // Audit the generated DWG: must have 0 errors and 0 proxy issues!
+                var auditRes = DwgAuditor.Audit(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["expected_code"] = "2026-ИИ-АР",
+                    ["expected_sheet"] = "1",
+                    ["expected_stage"] = "Р"
+                });
+                Assert(auditRes.Value<int>("error_count") == 0, $"Audit found errors on generated plan: {auditRes["issues"]}");
+                Assert(!auditRes.Value<bool>("has_proxies"), "Generated plan must not report proxy objects");
+
+                // Region zoom around axes А-Б / 1-2 with grid & handle badges
+                string regionPng = Path.Combine(dir, "showcase_1_region_zoom.png");
+                var regRes = DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["layout"] = "Model",
+                    ["bbox"] = new JArray(-3000, -3000, 8500, 8000),
+                    ["show_grid"] = true,
+                    ["show_handles"] = true,
+                    ["output_path"] = regionPng
+                });
+                Assert(File.Exists(regionPng) && regRes.Value<int>("entities_drawn") > 15, "Region zoom PNG failed");
+                passed.Add("showcase_arch_plan_sheet_pdf_audit_region");
+            }
+
+            // 3. Showcase #2: Electrical Single-Line Schematic + Form 5 GOST Sheet
+            string schemDwg = Path.Combine(dir, "showcase_2_eom_schematic.dwg");
+            string schemPdf = Path.Combine(dir, "showcase_2_eom_schematic.pdf");
+            {
+                var req = new JObject
+                {
+                    ["output_path"] = schemDwg,
+                    ["pdf_output_path"] = schemPdf,
+                    ["also_export_pdf"] = true,
+                    ["also_render_png"] = true,
+                    ["render_output_dir"] = dir,
+                    ["scale"] = "1:1",
+                    ["schematic"] = new JObject
+                    {
+                        ["title"] = "Однолинейная расчётная схема ЩР-1",
+                        ["origin"] = new JArray(60, 200),
+                        ["col_spacing"] = 60,
+                        ["row_spacing"] = 44,
+                        ["nodes"] = new JArray(
+                            new JObject { ["id"] = "T1", ["symbol"] = "EOM_TRANSFORMER", ["label"] = "Т1", ["params"] = "ТМГ-630/10/0,4", ["col"] = 1, ["row"] = 0 },
+                            new JObject { ["id"] = "QF0", ["symbol"] = "EOM_BREAKER", ["label"] = "QF0", ["params"] = "In=1000A", ["col"] = 1, ["row"] = 1 },
+                            new JObject { ["id"] = "QF1", ["symbol"] = "EOM_BREAKER", ["label"] = "QF1", ["params"] = "C25А", ["col"] = 0, ["row"] = 2 },
+                            new JObject { ["id"] = "QF2", ["symbol"] = "EOM_BREAKER", ["label"] = "QF2", ["params"] = "C40А", ["col"] = 1, ["row"] = 2 },
+                            new JObject { ["id"] = "QF3", ["symbol"] = "EOM_BREAKER", ["label"] = "QF3", ["params"] = "C16А", ["col"] = 2, ["row"] = 2 },
+                            new JObject { ["id"] = "M1", ["symbol"] = "EOM_MOTOR", ["label"] = "M1", ["params"] = "Вент. 11 кВт", ["col"] = 0, ["row"] = 3 },
+                            new JObject { ["id"] = "P1", ["symbol"] = "EOM_PANEL", ["label"] = "ЩО-1", ["params"] = "Освещение", ["col"] = 1, ["row"] = 3 },
+                            new JObject { ["id"] = "L1", ["symbol"] = "EOM_LUMINAIRE", ["label"] = "Гр.АВР", ["params"] = "LED 1.8 кВт", ["col"] = 2, ["row"] = 3 }
+                        ),
+                        ["connections"] = new JArray(
+                            new JObject { ["from"] = "T1", ["to"] = "QF0", ["label"] = "Шина 0,4 кВ" },
+                            new JObject { ["from"] = "QF0", ["to"] = "QF1" },
+                            new JObject { ["from"] = "QF0", ["to"] = "QF2" },
+                            new JObject { ["from"] = "QF0", ["to"] = "QF3" },
+                            new JObject { ["from"] = "QF1", ["to"] = "M1", ["label"] = "ВВГнг(А)-LS 5х6" },
+                            new JObject { ["from"] = "QF2", ["to"] = "P1", ["label"] = "ВВГнг(А)-LS 5х10" },
+                            new JObject { ["from"] = "QF3", ["to"] = "L1", ["label"] = "ВВГнг(А)-FRLS 3х2,5" }
+                        )
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "А3_Схема_ЭОМ",
+                        ["format"] = "A3",
+                        ["form"] = 5,
+                        ["scale"] = "1:1",
+                        ["code"] = "2026-ИИ-ЭОМ",
+                        ["drawing_title"] = "Щит ЩР-1. Схема электрическая однолинейная",
+                        ["stage"] = "Р",
+                        ["sheet"] = "2",
+                        ["total_sheets"] = "3",
+                        ["organization"] = "АО «ВПроект»",
+                        ["gip"] = "Иванов И.И."
+                    }
+                };
+
+                var res = DwgBuilder.BuildDrawing(req);
+                Assert(File.Exists(schemDwg) && File.Exists(schemPdf), "Schematic DWG/PDF not created");
+                passed.Add("showcase_eom_schematic");
+            }
+
+            // 4. Showcase #3: Longitudinal Utility Network Profile + GOST Footer
+            string profDwg = Path.Combine(dir, "showcase_3_vk_profile.dwg");
+            string profPdf = Path.Combine(dir, "showcase_3_vk_profile.pdf");
+            {
+                var req = new JObject
+                {
+                    ["output_path"] = profDwg,
+                    ["pdf_output_path"] = profPdf,
+                    ["also_export_pdf"] = true,
+                    ["also_render_png"] = true,
+                    ["render_output_dir"] = dir,
+                    ["scale"] = "1:1",
+                    ["profile"] = new JObject
+                    {
+                        ["network_name"] = "К1",
+                        ["pipe_diameter_mm"] = 250,
+                        ["h_scale"] = "1:500",
+                        ["v_scale"] = "1:100",
+                        ["origin"] = new JArray(30, 65),
+                        ["stations"] = new JArray(
+                            new JObject { ["well"] = "К-1", ["chainage_m"] = 0, ["ground_elev"] = 144.20, ["pipe_elev"] = 142.30, ["soil"] = "Суглинок тугопл." },
+                            new JObject { ["well"] = "К-2", ["chainage_m"] = 35, ["ground_elev"] = 144.05, ["pipe_elev"] = 142.02, ["soil"] = "Суглинок тугопл." },
+                            new JObject { ["well"] = "К-3", ["chainage_m"] = 75, ["ground_elev"] = 143.60, ["pipe_elev"] = 141.70, ["soil"] = "Песок ср. крупн." },
+                            new JObject { ["well"] = "К-4", ["chainage_m"] = 115, ["ground_elev"] = 143.35, ["pipe_elev"] = 141.38 }
+                        ),
+                        ["crossings"] = new JArray(
+                            new JObject { ["chainage_m"] = 52, ["elev"] = 142.65, ["label"] = "В1 Ø150 ст." }
+                        )
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "А3_Профиль_К1",
+                        ["format"] = "A3",
+                        ["form"] = 3,
+                        ["scale"] = "1:1",
+                        ["code"] = "2026-ИИ-НВК",
+                        ["project_name"] = "Лабораторно-инженерный корпус",
+                        ["drawing_title"] = "Продольный профиль сети бытовой канализации К1",
+                        ["stage"] = "Р",
+                        ["sheet"] = "3",
+                        ["total_sheets"] = "3",
+                        ["organization"] = "АО «ВПроект»",
+                        ["gip"] = "Иванов И.И."
+                    }
+                };
+
+                DwgBuilder.BuildDrawing(req);
+                Assert(File.Exists(profDwg) && File.Exists(profPdf), "Profile DWG/PDF not created");
+                passed.Add("showcase_vk_profile");
+            }
+
+            // 5. Surgical modify_geometry (add + copy/array + move + mirror + delete) + Warm Cache Speed Check
+            string modDwg = Path.Combine(dir, "modified_plan.dwg");
+            {
+                var modRes = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["output_path"] = modDwg,
+                    ["scale"] = "1:100",
+                    ["operations"] = new JArray(
+                        new JObject
+                        {
+                            ["action"] = "add",
+                            ["entities"] = new JArray(
+                                new JObject { ["type"] = "insert", ["symbol"] = "EOM_LUMINAIRE", ["pos"] = new JArray(1800, 2000), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "СВ1" },
+                                new JObject { ["type"] = "revision_cloud", ["bbox"] = new JArray(1100, 1300, 5200, 4800), ["rev_number"] = "1" }
+                            )
+                        },
+                        new JObject
+                        {
+                            ["action"] = "array",
+                            ["filter_layer"] = "ЭОМ_Оборудование",
+                            ["rows"] = 2,
+                            ["cols"] = 2,
+                            ["col_spacing"] = 2200,
+                            ["row_spacing"] = 2000
+                        }
+                    )
+                });
+                Assert(File.Exists(modDwg), "Modified DWG not created");
+                Assert(modRes.Value<int>("added_count") >= 2, "modify_geometry add failed");
+                Assert(modRes.Value<int>("copied_count") == 3, $"modify_geometry 2x2 array expected 3 copies, got {modRes["copied_count"]}");
+
+                // Verify warm DocumentSessionCache speed on 12 consecutive inspect calls
+                var cache = new DocumentSessionCache(8);
+                DwgHelpers.ActiveCache = cache;
+                try
+                {
+                    var swWarm = Stopwatch.StartNew();
+                    for (int i = 0; i < 12; i++)
+                    {
+                        DwgInspector.Inspect(new JObject { ["file_path"] = modDwg });
+                    }
+                    swWarm.Stop();
+                    Assert(cache.CacheHits >= 11, $"Expected >=11 cache hits, got {cache.CacheHits}");
+                    Assert(swWarm.ElapsedMilliseconds < 1500, $"Warm cache 12x inspect too slow: {swWarm.ElapsedMilliseconds} ms");
+                }
+                finally
+                {
+                    DwgHelpers.ActiveCache = null;
+                }
+                passed.Add("modify_geometry_and_warm_cache");
+            }
+
+            // 6. Milestone 3: Spatial R-tree Query + Room Topology/Network Extraction + Clash Detection
+            string m3Dwg = Path.Combine(dir, "m3_clash_plan.dwg");
+            string m3ClashPng = Path.Combine(dir, "m3_clash_zoom.png");
+            {
+                // Add MEP duct clashing with a structural column + connected cable route + equipment
+                var modReq = new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["output_path"] = m3Dwg,
+                    ["scale"] = "1:100",
+                    ["operations"] = new JArray(
+                        new JObject
+                        {
+                            ["action"] = "add",
+                            ["entities"] = new JArray(
+                                new JObject { ["type"] = "polyline", ["layer"] = "КЖ_Колонны", ["closed"] = true, ["points"] = new JArray(new JArray(5800, 5800), new JArray(6200, 5800), new JArray(6200, 6200), new JArray(5800, 6200)) },
+                                new JObject { ["type"] = "polyline", ["layer"] = "ОВ_Воздуховоды", ["closed"] = false, ["points"] = new JArray(new JArray(1500, 6000), new JArray(9500, 6000)) },
+                                new JObject { ["type"] = "line", ["layer"] = "ЭОМ_Кабели", ["p1"] = new JArray(1200, 1200), ["p2"] = new JArray(4200, 1200) },
+                                new JObject { ["type"] = "line", ["layer"] = "ЭОМ_Кабели", ["p1"] = new JArray(4200, 1200), ["p2"] = new JArray(4200, 4200) },
+                                new JObject { ["type"] = "insert", ["symbol"] = "EOM_PANEL", ["pos"] = new JArray(1200, 1200), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "ЩР-1" },
+                                new JObject { ["type"] = "insert", ["symbol"] = "EOM_LUMINAIRE", ["pos"] = new JArray(4200, 4200), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "СВ-1" }
+                            )
+                        }
+                    )
+                };
+                var modRes = DwgGeometryModifier.ModifyGeometry(modReq);
+                Assert(modRes.Value<bool>("saved"), "M3 clash plan save failed");
+
+                var qSpatial = SpatialIndexer.QuerySpatial(new JObject
+                {
+                    ["file_path"] = m3Dwg,
+                    ["layout"] = "Model",
+                    ["bbox"] = new JArray(5000, 5000, 7000, 7000),
+                    ["expand_blocks"] = false
+                });
+                Assert(qSpatial.Value<int>("matched_count") >= 2, $"M3 query_spatial expected >=2 hits, got {qSpatial}");
+
+                var topo = TopologyEngine.ExtractTopology(new JObject
+                {
+                    ["file_path"] = m3Dwg,
+                    ["layout"] = "Model",
+                    ["trace_networks"] = true
+                });
+                Assert(topo.Value<int>("rooms_count") >= 2, $"M3 extract_topology expected >=2 rooms, got {topo}");
+                Assert(topo.Value<int>("networks_count") >= 1, $"M3 extract_topology expected >=1 network, got {topo}");
+
+                var clashRes = TopologyEngine.DetectClashes(new JObject
+                {
+                    ["file_path"] = m3Dwg,
+                    ["layout"] = "Model",
+                    ["layers_a"] = new JArray("ОВ_Воздуховоды"),
+                    ["layers_b"] = new JArray("КЖ_Колонны"),
+                    ["clearance"] = 50.0
+                });
+                Assert(clashRes.Value<int>("clashes_count") >= 1, $"M3 detect_clashes expected >=1 clash, got {clashRes}");
+                var firstClash = (clashRes["clashes"] as JArray)?[0] as JObject;
+                Assert(firstClash != null && firstClash["zoom_bbox"] is JArray, "M3 clash missing zoom_bbox");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m3Dwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m3ClashPng,
+                    ["bbox"] = firstClash["zoom_bbox"],
+                    ["show_grid"] = true,
+                    ["show_handles"] = true,
+                    ["max_px"] = 1200
+                });
+                Assert(File.Exists(m3ClashPng) && new FileInfo(m3ClashPng).Length > 10000, "M3 clash zoom PNG missing");
+                passed.Add("m3_spatial_topology_clashes");
+            }
+
+            // 7. Milestone 4: Deep Auditor v2 & Geometry Auto-Healing (before/after)
+            string m4DirtyDwg = Path.Combine(dir, "m4_dirty.dwg");
+            string m4CleanDwg = Path.Combine(dir, "m4_clean.dwg");
+            string m4BeforePng = Path.Combine(dir, "m4_before_cleanup.png");
+            string m4AfterPng = Path.Combine(dir, "m4_after_cleanup.png");
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                GostStandards.EnsureStandardSpdsLayers(doc);
+                var ts = GostStandards.EnsureGostTextStyle(doc);
+                var lyrWall = GostStandards.EnsureLayer(doc, "АР_Стены");
+                var lyrTxt = GostStandards.EnsureLayer(doc, "СПДС_Текст");
+
+                // 1) Non-zero Z line + collinear overlapping duplicate line
+                doc.Entities.Add(new Line(new XYZ(0, 0, 150), new XYZ(6000, 0, 150)) { Layer = lyrWall });
+                doc.Entities.Add(new Line(new XYZ(2000, 0, 0), new XYZ(8000, 0, 0)) { Layer = lyrWall });
+                // 2) Micro-gap (8 mm) between two walls at (8000, 0) -> (8008, 0)
+                doc.Entities.Add(new Line(new XYZ(8008, 0, 0), new XYZ(8008, 5000, 0)) { Layer = lyrWall });
+                // 3) Zero-length degenerate line
+                doc.Entities.Add(new Line(new XYZ(1000, 1000, 0), new XYZ(1000, 1000, 0)) { Layer = lyrWall });
+                // 4) Overlapping texts + tiny model text under 1:100 Viewport
+                doc.Entities.Add(new TextEntity { Value = "Помещение 101 Офис", InsertPoint = new XYZ(2500, 2500, 0), Height = 300, Style = ts, Layer = lyrTxt });
+                doc.Entities.Add(new TextEntity { Value = "Наложенная подпись", InsertPoint = new XYZ(2550, 2520, 0), Height = 300, Style = ts, Layer = lyrTxt });
+                doc.Entities.Add(new TextEntity { Value = "Слишком мелкий текст", InsertPoint = new XYZ(2500, 1000, 0), Height = 80, Style = ts, Layer = lyrTxt });
+
+                // Add A3 sheet with 1:100 viewport to test viewport_scaled_text_height (80 * 0.01 = 0.8 mm < 1.8 mm!)
+                AiDwgCore.Builder.Macros.GostSheetGenerator.GenerateSheet(doc, new JObject
+                {
+                    ["name"] = "Лист 1",
+                    ["format"] = "A3",
+                    ["form"] = 3,
+                    ["scale"] = "1:100"
+                }, 1, 100.0);
+
+                DwgHelpers.SaveDocument(doc, m4DirtyDwg);
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m4DirtyDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m4BeforePng,
+                    ["bbox"] = new JArray(-500, -500, 8800, 5600),
+                    ["show_grid"] = true,
+                    ["max_px"] = 1200
+                });
+
+                var deepBefore = DwgDeepAuditor.AuditDeep(new JObject { ["file_path"] = m4DirtyDwg });
+                var dmBefore = deepBefore["deep_metrics"] as JObject;
+                Assert(dmBefore != null, "M4 missing deep_metrics");
+                Assert(dmBefore.Value<int>("non_zero_z_entities") >= 1, "M4 failed to detect non_zero_z");
+                Assert(dmBefore.Value<int>("zero_length_entities") >= 1, "M4 failed to detect zero_length");
+                Assert(dmBefore.Value<int>("duplicate_overlapping_lines") >= 1, "M4 failed to detect duplicate_overlapping_lines");
+                Assert(dmBefore.Value<int>("dangling_micro_gaps") >= 1, "M4 failed to detect dangling_micro_gaps");
+                Assert(dmBefore.Value<int>("text_overlaps") >= 1, "M4 failed to detect text_overlaps");
+                Assert(dmBefore.Value<int>("viewport_bad_text_heights") >= 1, "M4 failed to detect viewport_bad_text_heights");
+
+                var cleanRes = DwgGeometryCleaner.CleanupGeometry(new JObject
+                {
+                    ["file_path"] = m4DirtyDwg,
+                    ["output_path"] = m4CleanDwg,
+                    ["snap_tolerance"] = 15.0
+                });
+                Assert(cleanRes.Value<bool>("saved") && cleanRes.Value<int>("total_fixes") >= 5, $"M4 cleanup failed: {cleanRes}");
+
+                var deepAfter = DwgDeepAuditor.AuditDeep(new JObject { ["file_path"] = m4CleanDwg });
+                var dmAfter = deepAfter["deep_metrics"] as JObject;
+                Assert(dmAfter.Value<int>("non_zero_z_entities") == 0, "M4 cleanup left non_zero_z");
+                Assert(dmAfter.Value<int>("zero_length_entities") == 0, "M4 cleanup left zero_length");
+                Assert(dmAfter.Value<int>("duplicate_overlapping_lines") == 0, "M4 cleanup left duplicate lines");
+                Assert(dmAfter.Value<int>("dangling_micro_gaps") == 0, "M4 cleanup left micro-gaps");
+                Assert(dmAfter.Value<int>("text_overlaps") == 0, "M4 cleanup left text overlaps");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m4CleanDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m4AfterPng,
+                    ["bbox"] = new JArray(-500, -500, 8800, 5600),
+                    ["show_grid"] = true,
+                    ["max_px"] = 1200
+                });
+                passed.Add("m4_deep_audit_and_cleanup");
+            }
+
+            // 8. Milestone 5: Geometric & Visual Diff PNG + Automatic Revision Clouds
+            string m5V2Dwg = Path.Combine(dir, "m5_arch_v2.dwg");
+            string m5DiffPng = Path.Combine(dir, "m5_visual_diff.png");
+            string m5CloudsDwg = Path.Combine(dir, "m5_arch_v2_revclouds.dwg");
+            string m5CloudsPng = Path.Combine(dir, "m5_revclouds.png");
+            {
+                // Make real engineering edits from archDwg -> m5V2Dwg
+                DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["output_path"] = m5V2Dwg,
+                    ["scale"] = "1:100",
+                    ["operations"] = new JArray(
+                        new JObject
+                        {
+                            ["action"] = "add",
+                            ["entities"] = new JArray(
+                                new JObject { ["type"] = "polyline", ["layer"] = "АР_Стены", ["closed"] = true, ["points"] = new JArray(new JArray(2800, 6200), new JArray(3000, 6200), new JArray(3000, 10300), new JArray(2800, 10300)) },
+                                new JObject { ["type"] = "insert", ["symbol"] = "EOM_PANEL", ["pos"] = new JArray(9500, 8200), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "ЩР-НОВ" },
+                                new JObject { ["type"] = "text", ["layer"] = "СПДС_Текст", ["pos"] = new JArray(9500, 7400), ["text"] = "НОВЫЙ ЩИТ ЩР-2", ["height"] = 280 }
+                            )
+                        }
+                    )
+                });
+
+                var diffRes = DwgDiffer.DiffDrawings(new JObject
+                {
+                    ["file_old"] = archDwg,
+                    ["file_new"] = m5V2Dwg,
+                    ["layout"] = "Model",
+                    ["render_diff_png"] = true,
+                    ["output_png"] = m5DiffPng,
+                    ["max_px"] = 1600
+                });
+                Assert(!diffRes.Value<bool>("identical"), "M5 diff unexpectedly identical");
+                Assert(diffRes.Value<int>("added_count") >= 3, $"M5 diff expected >=3 added, got {diffRes}");
+                Assert(diffRes.Value<int>("change_zones_count") >= 2, $"M5 diff expected >=2 change zones, got {diffRes}");
+                Assert(File.Exists(m5DiffPng) && new FileInfo(m5DiffPng).Length > 15000, "M5 visual diff PNG missing");
+
+                var cloudRes = RevisionCloudGenerator.AddRevisionClouds(new JObject
+                {
+                    ["file_old"] = archDwg,
+                    ["file_path"] = m5V2Dwg,
+                    ["output_path"] = m5CloudsDwg,
+                    ["layout"] = "Model",
+                    ["rev_number"] = "1",
+                    ["scale_denominator"] = 100.0
+                });
+                Assert(cloudRes.Value<bool>("saved") && cloudRes.Value<int>("clouds_added") >= 2, $"M5 revclouds failed: {cloudRes}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m5CloudsDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m5CloudsPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1600
+                });
+                Assert(File.Exists(m5CloudsPng) && new FileInfo(m5CloudsPng).Length > 15000, "M5 revclouds PNG missing");
+                passed.Add("m5_diff_and_revision_clouds");
+            }
+
+            // 9. Milestone 6: Vector PDF -> DWG roundtrip, OpenBIM IFC -> BOQ & 2D DWG, GeoJSON & Geodetic CSV -> DWG
+            string m6PdfDwg = Path.Combine(dir, "m6_from_pdf.dwg");
+            string m6PdfPng = Path.Combine(dir, "m6_from_pdf.png");
+            string m6IfcPath = Path.Combine(dir, "m6_sample_building.ifc");
+            string m6IfcDwg = Path.Combine(dir, "m6_from_ifc.dwg");
+            string m6IfcPng = Path.Combine(dir, "m6_from_ifc.png");
+            string m6GeoJsonPath = Path.Combine(dir, "m6_site.geojson");
+            string m6GeoJsonDwg = Path.Combine(dir, "m6_from_geojson.dwg");
+            string m6GeoJsonPng = Path.Combine(dir, "m6_from_geojson.png");
+            string m6CsvPath = Path.Combine(dir, "m6_survey.csv");
+            string m6CsvDwg = Path.Combine(dir, "m6_from_csv.dwg");
+            string m6CsvPng = Path.Combine(dir, "m6_from_csv.png");
+            {
+                // 9a. Vector PDF -> DWG round-trip from our own archPdf
+                var pdfImp = PdfToDwgConverter.ImportVectorPdf(new JObject
+                {
+                    ["file_path"] = archPdf,
+                    ["output_path"] = m6PdfDwg,
+                    ["page"] = 1,
+                    ["scale_denominator"] = 1.0
+                });
+                Assert(pdfImp.Value<bool>("saved") && pdfImp.Value<int>("entities_created") >= 40, $"M6 PDF->DWG failed: {pdfImp}");
+                Assert(pdfImp.Value<int>("texts_created") >= 10, $"M6 PDF->DWG expected Cyrillic texts >=10, got {pdfImp}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m6PdfDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m6PdfPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1600
+                });
+
+                // 9b. Pure-C# OpenBIM IFC4 STEP inspection + 2D floor plan DWG generation
+                File.WriteAllText(m6IfcPath, BuildSampleCyrillicIfc4(), new UTF8Encoding(false));
+                var ifcInsp = IfcStepEngine.InspectIfc(new JObject { ["file_path"] = m6IfcPath });
+                Assert(ifcInsp.Value<int>("storeys_count") == 1, $"M6 IFC storeys expected 1, got {ifcInsp}");
+                Assert(ifcInsp.Value<int>("spaces_count") == 2, $"M6 IFC spaces expected 2, got {ifcInsp}");
+                Assert(ifcInsp.Value<double>("total_spaces_area_m2") > 40.0, $"M6 IFC spaces area too small: {ifcInsp}");
+                Assert(ifcInsp.Value<string>("project_name").Contains("Административно"), $"M6 IFC Cyrillic STEP decode failed: {ifcInsp}");
+
+                var ifcConv = IfcStepEngine.ConvertIfcToDwg(new JObject
+                {
+                    ["file_path"] = m6IfcPath,
+                    ["output_path"] = m6IfcDwg,
+                    ["cut_offset_mm"] = 1200.0,
+                    ["add_gost_sheet"] = true,
+                    ["scale_denominator"] = 100.0
+                });
+                Assert(ifcConv.Value<bool>("saved") && ifcConv.Value<int>("walls_drawn") >= 5 && ifcConv.Value<int>("spaces_drawn") == 2,
+                    $"M6 IFC->DWG failed: {ifcConv}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m6IfcDwg,
+                    ["layout"] = "Лист 1",
+                    ["output_path"] = m6IfcPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1600
+                });
+
+                // 9c. GeoJSON (WGS84) -> DWG
+                var geoJson = new JObject
+                {
+                    ["type"] = "FeatureCollection",
+                    ["features"] = new JArray(
+                        new JObject
+                        {
+                            ["type"] = "Feature",
+                            ["properties"] = new JObject { ["layer"] = "Здания", ["name"] = "Корпус А" },
+                            ["geometry"] = new JObject
+                            {
+                                ["type"] = "Polygon",
+                                ["coordinates"] = new JArray
+                                {
+                                    new JArray(
+                                        new JArray(37.61730, 55.75580),
+                                        new JArray(37.61775, 55.75580),
+                                        new JArray(37.61775, 55.75605),
+                                        new JArray(37.61730, 55.75605),
+                                        new JArray(37.61730, 55.75580))
+                                }
+                            }
+                        },
+                        new JObject
+                        {
+                            ["type"] = "Feature",
+                            ["properties"] = new JObject { ["layer"] = "Трасса_КЛ10кВ", ["name"] = "КЛ-10кВ" },
+                            ["geometry"] = new JObject
+                            {
+                                ["type"] = "LineString",
+                                ["coordinates"] = new JArray(
+                                    new JArray(37.61710, 55.75570),
+                                    new JArray(37.61750, 55.75572),
+                                    new JArray(37.61795, 55.75595))
+                            }
+                        },
+                        new JObject
+                        {
+                            ["type"] = "Feature",
+                            ["properties"] = new JObject { ["layer"] = "Опоры", ["name"] = "ТП-10/0.4" },
+                            ["geometry"] = new JObject
+                            {
+                                ["type"] = "Point",
+                                ["coordinates"] = new JArray(37.61795, 55.75595)
+                            }
+                        }
+                    )
+                };
+                File.WriteAllText(m6GeoJsonPath, geoJson.ToString(), new UTF8Encoding(false));
+                var gjRes = GisToDwgConverter.ImportGisToDwg(new JObject
+                {
+                    ["file_path"] = m6GeoJsonPath,
+                    ["output_path"] = m6GeoJsonDwg,
+                    ["scale_denominator"] = 500.0,
+                    ["grid_step_m"] = 20.0
+                });
+                Assert(gjRes.Value<bool>("saved") && gjRes.Value<bool>("wgs84_projected") && gjRes.Value<int>("features_imported") == 3,
+                    $"M6 GeoJSON->DWG failed: {gjRes}");
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m6GeoJsonDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m6GeoJsonPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1400
+                });
+
+                // 9d. Geodetic CSV (MSK coords, X=North / Y=East) -> DWG
+                string csvContent =
+                    "N;X;Y;H;Code\n" +
+                    "ПК0;452100.00;218300.00;142.35;Трасса_ВК\n" +
+                    "ПК1;452125.00;218330.00;142.80;Трасса_ВК\n" +
+                    "ПК2;452140.00;218375.00;143.10;Трасса_ВК\n" +
+                    "ПК3;452170.00;218405.00;142.95;Трасса_ВК\n" +
+                    "У1;452110.00;218350.00;143.00;Контур_Здания\n" +
+                    "У2;452110.00;218380.00;143.00;Контур_Здания\n" +
+                    "У3;452130.00;218380.00;143.00;Контур_Здания\n" +
+                    "У4;452130.00;218350.00;143.00;Контур_Здания\n" +
+                    "У1;452110.00;218350.00;143.00;Контур_Здания\n";
+                File.WriteAllText(m6CsvPath, csvContent, new UTF8Encoding(false));
+                var csvRes = GisToDwgConverter.ImportGisToDwg(new JObject
+                {
+                    ["file_path"] = m6CsvPath,
+                    ["output_path"] = m6CsvDwg,
+                    ["geodetic_xy_swap"] = true,
+                    ["grid_step_m"] = 50.0
+                });
+                Assert(csvRes.Value<bool>("saved") && csvRes.Value<int>("points_imported") == 9 && csvRes.Value<int>("routes_created") == 2,
+                    $"M6 CSV->DWG failed: {csvRes}");
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m6CsvDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m6CsvPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1400
+                });
+
+                passed.Add("m6_pdf_ifc_gis_converters");
+            }
+
+            // 10. Milestone 7: Full XRef Geobase/AR Underlay + XCLIP + Fading + Cross-XRef Topology/Clashes + Bind
+            string m7MepDwg = Path.Combine(dir, "m7_mep_over_xref.dwg");
+            string m7MepPdf = Path.Combine(dir, "m7_mep_over_xref.pdf");
+            string m7MepPng = Path.Combine(dir, "m7_mep_over_xref.png");
+            string m7BoundDwg = Path.Combine(dir, "m7_mep_bound.dwg");
+            string m7BoundPng = Path.Combine(dir, "m7_mep_bound.png");
+            {
+                // Build MEP drawing with ZERO walls of its own — attaching archDwg as an XCLIPped Overlay XRef!
+                var mepReq = new JObject
+                {
+                    ["output_path"] = m7MepDwg,
+                    ["pdf_output_path"] = m7MepPdf,
+                    ["also_export_pdf"] = true,
+                    ["also_render_png"] = true,
+                    ["render_output_dir"] = dir,
+                    ["scale"] = "1:100",
+                    ["xref_fade"] = 0.58,
+                    ["xrefs"] = new JArray(
+                        new JObject
+                        {
+                            ["name"] = "AR_BASE",
+                            ["file_path"] = archDwg,
+                            ["mode"] = "overlay",
+                            ["pos"] = new JArray(0, 0),
+                            ["scale"] = 1.0,
+                            ["xclip"] = new JArray(-600, -600, 12600, 11100),
+                            ["display_clip_boundary"] = true
+                        }
+                    ),
+                    ["entities"] = new JArray(
+                        // Bright HVAC main duct crossing structural column at (6000,6000) inside AR_BASE XRef!
+                        new JObject { ["type"] = "polyline", ["layer"] = "ОВ_Воздуховоды", ["color"] = "blue", ["line_width"] = 120,
+                                      ["points"] = new JArray(new JArray(1500, 6000), new JArray(10500, 6000)) },
+                        new JObject { ["type"] = "polyline", ["layer"] = "ОВ_Воздуховоды", ["color"] = "blue", ["line_width"] = 90,
+                                      ["points"] = new JArray(new JArray(3000, 6000), new JArray(3000, 3000)) },
+                        new JObject { ["type"] = "polyline", ["layer"] = "ОВ_Воздуховоды", ["color"] = "blue", ["line_width"] = 90,
+                                      ["points"] = new JArray(new JArray(9000, 6000), new JArray(9000, 3000)) },
+                        // Electrical cable route + panel + luminaires
+                        new JObject { ["type"] = "polyline", ["layer"] = "ЭОМ_Кабели", ["color"] = "red", ["line_width"] = 60,
+                                      ["points"] = new JArray(new JArray(1200, 1400), new JArray(4200, 1400), new JArray(4200, 4200)) },
+                        new JObject { ["type"] = "insert", ["symbol"] = "EOM_PANEL", ["pos"] = new JArray(1200, 1400), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "ЩР-ОВ1" },
+                        new JObject { ["type"] = "insert", ["symbol"] = "EOM_LUMINAIRE", ["pos"] = new JArray(4200, 4200), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "СВ-1" },
+                        new JObject { ["type"] = "insert", ["symbol"] = "EOM_LUMINAIRE", ["pos"] = new JArray(9000, 8200), ["layer"] = "ЭОМ_Оборудование", ["tag"] = "СВ-2" }
+                    ),
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "А3_ОВ_Поверх_XRef",
+                        ["format"] = "A3",
+                        ["form"] = 3,
+                        ["scale"] = "1:100",
+                        ["code"] = "2026-ИИ-ОВ",
+                        ["project_name"] = "Лабораторно-инженерный корпус",
+                        ["drawing_title"] = "План вентиляции и ЭОМ поверх XRef-подосновы АР (XCLIP)",
+                        ["stage"] = "Р",
+                        ["sheet"] = "1",
+                        ["total_sheets"] = "1",
+                        ["organization"] = "АО «ВПроект»"
+                    }
+                };
+
+                var builtMep = DwgBuilder.BuildDrawing(mepReq);
+                Assert(File.Exists(m7MepDwg) && File.Exists(m7MepPdf), "M7 MEP over XRef DWG/PDF not created");
+                var resolvedXrefs = builtMep["resolved_xrefs"] as JArray;
+                Assert(resolvedXrefs != null && resolvedXrefs.Count >= 1 &&
+                       resolvedXrefs[0].Value<string>("status") == "resolved",
+                       $"M7 XRef not resolved during build render: {builtMep}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["layout"] = "А3_ОВ_Поверх_XRef",
+                    ["output_path"] = m7MepPng,
+                    ["show_grid"] = false,
+                    ["xref_fade"] = 0.58,
+                    ["max_px"] = 1800
+                });
+                Assert(File.Exists(m7MepPng) && new FileInfo(m7MepPng).Length > 20000, "M7 MEP XRef sheet PNG missing");
+
+                // Verify cross-XRef topology: rooms are discovered from AR_BASE XRef even though host has 0 walls!
+                var xTopo = TopologyEngine.ExtractTopology(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["layout"] = "Model",
+                    ["trace_networks"] = true
+                });
+                Assert(xTopo.Value<int>("rooms_count") >= 2, $"M7 cross-XRef extract_topology expected >=2 rooms from AR_BASE, got {xTopo}");
+
+                // Verify cross-file clash detection: host HVAC duct vs XRef AR_BASE structural column!
+                var xClash = TopologyEngine.DetectClashes(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["layout"] = "Model",
+                    ["source_a"] = "host",
+                    ["source_b"] = "xref",
+                    ["layers_a"] = new JArray("ОВ_Воздуховоды"),
+                    ["layers_b"] = new JArray("КР_Колонны"),
+                    ["clearance_mm"] = 50.0
+                });
+                Assert(xClash.Value<int>("clashes_count") >= 1, $"M7 cross-XRef clash detection expected >=1 clash, got {xClash}");
+                var xFirst = (xClash["clashes"] as JArray)?[0] as JObject;
+                Assert(xFirst != null && (xFirst["entity_b"]?["xref"]?.ToString() ?? "") == "AR_BASE",
+                    $"M7 clash entity_b should report xref=AR_BASE: {xFirst}");
+
+                // Verify BIND XRef -> self-contained DWG with 0 external refs
+                var bindRes = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["output_path"] = m7BoundDwg,
+                    ["operations"] = new JArray(
+                        new JObject { ["action"] = "bind_xref", ["name"] = "AR_BASE", ["insert_mode"] = false }
+                    )
+                });
+                Assert(bindRes.Value<bool>("saved") && bindRes.Value<int>("added_count") > 20, $"M7 bind_xref failed: {bindRes}");
+                var boundInsp = DwgInspector.Inspect(new JObject { ["file_path"] = m7BoundDwg });
+                Assert((boundInsp["xrefs"] as JArray)?.Count == 0, $"M7 bound DWG still has XRefs: {boundInsp["xrefs"]}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m7BoundDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m7BoundPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1600
+                });
+                Assert(File.Exists(m7BoundPng) && new FileInfo(m7BoundPng).Length > 15000, "M7 bound DWG PNG missing");
+
+                passed.Add("m7_xref_geobase_xclip_clash_bind");
+            }
+
+            // 11. Milestones 8-10: Multi-Discipline Coordinator + Geometry-Linked MEP Calculator + Corporate Block Library
+            string m8OvDwg = Path.Combine(dir, "m8_ov.dwg");
+            string m8VkDwg = Path.Combine(dir, "m8_vk.dwg");
+            string m8EomDwg = Path.Combine(dir, "m8_eom.dwg");
+            string m8CoordPng = Path.Combine(dir, "m8_coord_plan.png");
+            string m8CoordDwg = Path.Combine(dir, "m8_coord_merged.dwg");
+            string m9EomCalcDwg = Path.Combine(dir, "m9_eom_calc_annotated.dwg");
+            string m9EomCalcPng = Path.Combine(dir, "m9_eom_calc_annotated.png");
+            string m10LibDwg = Path.Combine(dir, "m10_from_corp_lib.dwg");
+            {
+                // 11a (M8): Build 3 discipline DWGs in unified building coordinates with intentional cross-discipline clashes
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m8OvDwg,
+                    ["scale"] = "1:100",
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "polyline", ["layer"] = "ОВ_Воздуховоды", ["line_width"] = 140,
+                                      ["points"] = new JArray(new JArray(1200, 4000), new JArray(10800, 4000)) },
+                        new JObject { ["type"] = "polyline", ["layer"] = "ОВ_Воздуховоды", ["line_width"] = 100,
+                                      ["points"] = new JArray(new JArray(3200, 4000), new JArray(3200, 8800)) }
+                    )
+                });
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m8VkDwg,
+                    ["scale"] = "1:100",
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "polyline", ["layer"] = "ВК_Трубы", ["line_width"] = 80,
+                                      ["points"] = new JArray(new JArray(7500, 1200), new JArray(7500, 9200)) }
+                    )
+                });
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m8EomDwg,
+                    ["scale"] = "1:100",
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "polyline", ["layer"] = "ЭОМ_Кабели", ["line_width"] = 60,
+                                      ["points"] = new JArray(new JArray(1500, 7500), new JArray(10200, 7500)) }
+                    )
+                });
+
+                var coordRes = ProjectCoordinator.CoordinateDrawings(new JObject
+                {
+                    ["drawings"] = new JArray(
+                        new JObject { ["discipline"] = "АР", ["file_path"] = archDwg, ["is_underlay"] = true },
+                        new JObject { ["discipline"] = "ОВ", ["file_path"] = m8OvDwg },
+                        new JObject { ["discipline"] = "ВК", ["file_path"] = m8VkDwg },
+                        new JObject { ["discipline"] = "ЭОМ", ["file_path"] = m8EomDwg }
+                    ),
+                    ["clearance_mm"] = 50.0,
+                    ["render_composite_png"] = true,
+                    ["output_png"] = m8CoordPng,
+                    ["output_dir"] = dir,
+                    ["output_dwg"] = m8CoordDwg,
+                    ["render_top_clashes"] = 2
+                });
+                Assert(coordRes.Value<int>("total_clashes") >= 3, $"M8 expected >=3 cross-discipline clashes, got {coordRes}");
+                Assert(File.Exists(m8CoordPng) && new FileInfo(m8CoordPng).Length > 20000, "M8 composite PNG missing");
+                Assert(File.Exists(m8CoordDwg), "M8 merged DWG missing");
+
+                // 11b (M9): Geometry-closed MEP calculations (Electrical + HVAC) with callout write-back!
+                var eomCalc = MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["mode"] = "electrical",
+                    ["voltage_v"] = 230.0,
+                    ["phases"] = 1,
+                    ["power_kw"] = 3.2,
+                    ["annotate_output_path"] = m9EomCalcDwg
+                });
+                Assert(eomCalc.Value<int>("branches_count") >= 1, $"M9 EOM calc expected >=1 branch, got {eomCalc}");
+                Assert(eomCalc.Value<double>("total_design_length_m") > 4.0, $"M9 EOM calc length too small: {eomCalc}");
+                Assert(File.Exists(m9EomCalcDwg), "M9 annotated EOM DWG missing");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m9EomCalcDwg,
+                    ["layout"] = "Model",
+                    ["output_path"] = m9EomCalcPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1600
+                });
+
+                var hvacCalc = MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["mode"] = "hvac",
+                    ["flow_m3h"] = 1800.0,
+                    ["max_velocity_ms"] = 5.0
+                });
+                Assert(hvacCalc.Value<int>("branches_count") >= 1, $"M9 HVAC calc expected >=1 branch, got {hvacCalc}");
+                var firstHvac = (hvacCalc["branches"] as JArray)?[0] as JObject;
+                Assert(firstHvac != null && firstHvac.Value<int>("recommended_diameter_mm") >= 250 &&
+                       firstHvac.Value<double>("pressure_drop_total_pa") > 1.0,
+                       $"M9 HVAC sizing invalid: {firstHvac}");
+
+                // 11c (M10): Corporate DWG Block Library Catalog + Cloning into a new drawing
+                var catRes = BlockLibraryImporter.ExtractBlockCatalog(new JObject { ["file_path"] = archDwg });
+                Assert(catRes.Value<int>("blocks_count") >= 2, $"M10 block catalog expected >=2 blocks, got {catRes}");
+                var firstBlkName = ((catRes["blocks"] as JArray)?[0] as JObject)?.Value<string>("name");
+                Assert(!string.IsNullOrEmpty(firstBlkName), "M10 missing block name");
+
+                var libBuild = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m10LibDwg,
+                    ["library_path"] = archDwg,
+                    ["scale"] = "1:100",
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "insert", ["block"] = firstBlkName, ["pos"] = new JArray(2000, 2000), ["scale"] = 100.0 }
+                    )
+                });
+                Assert(File.Exists(m10LibDwg), $"M10 library-backed DWG not saved: {libBuild}");
+
+                passed.Add("m8_m9_m10_coordinator_mep_calc_library");
+            }
+
+            // Test 12 (Milestones 11–13): Multi-Sheet Heterogeneous Vector PDF Album Publisher,
+            // GOST 21.110-2013 BOQ Takeoff (+ native Spec Sheet DWG), & SPDS Auto-Dimensioning + Auto-Sheet
+            string m11AlbumPdf = Path.Combine(dir, "m11_project_album.pdf");
+            string m11ContactPng = Path.Combine(dir, "m11_album_contact.png");
+            string m12SpecDwg = Path.Combine(dir, "m12_gost_21_110_spec.dwg");
+            string m12SpecPng = Path.Combine(dir, "m12_gost_21_110_spec.png");
+            string m13RawDwg = Path.Combine(dir, "m13_raw_plan.dwg");
+            string m13AutoDwg = Path.Combine(dir, "m13_autodims_sheet.dwg");
+            string m13AutoPng = Path.Combine(dir, "m13_autodims_sheet.png");
+            {
+                // 12a (M11): Publish 3 heterogeneous sheets (A4 Sheet List + A3 Arch Plan + A3 EOM Schematic + A3 VK Profile) into ONE Vector PDF with bookmarks & production stamp!
+                var albumRes = AlbumPublisher.PublishAlbum(new JObject
+                {
+                    ["output_pdf"] = m11AlbumPdf,
+                    ["contact_sheet_png"] = m11ContactPng,
+                    ["album_title"] = "Административно-бытовой корпус (Комплект РД)",
+                    ["code"] = "2026-АБК-Р",
+                    ["stage"] = "Р",
+                    ["organization"] = "ООО «ПроектСтройИнжиниринг»",
+                    ["gip"] = "Иванов И.И.",
+                    ["include_sheet_list"] = true,
+                    ["watermark_text"] = "В ПРОИЗВОДСТВО РАБОТ",
+                    ["watermark_subtext"] = "11.12.2026  Подп. ГИП",
+                    ["drawings"] = new JArray(
+                        new JObject { ["file_path"] = archDwg, ["sheet"] = "2", ["name"] = "План 1-го этажа (АР)" },
+                        new JObject { ["file_path"] = schemDwg, ["sheet"] = "3", ["name"] = "Однолинейная расчётная схема (ЭОМ)" },
+                        new JObject { ["file_path"] = profDwg, ["sheet"] = "4", ["name"] = "Продольный профиль К1 (НВК)" }
+                    )
+                });
+                Assert(File.Exists(m11AlbumPdf) && new FileInfo(m11AlbumPdf).Length > 10000, $"M11 album PDF invalid: {albumRes}");
+                Assert(albumRes.Value<int>("total_pages") == 4, $"M11 expected 4 pages (1 sheet list + 3 drawings), got {albumRes}");
+                Assert(albumRes.Value<bool>("has_pdf_bookmarks"), "M11 expected PDF bookmarks (/Outlines)");
+                Assert(File.Exists(m11ContactPng), "M11 contact sheet PNG missing");
+
+                // Verify PDF bookmarks & page count directly via binary PDF inspection
+                string pdfText = Encoding.ASCII.GetString(File.ReadAllBytes(m11AlbumPdf));
+                Assert(pdfText.Contains("/Type /Outlines"), "M11 PDF missing /Outlines dictionary");
+                Assert(pdfText.Contains("/Count 4"), "M11 PDF /Pages count != 4");
+
+                // 12b (M12): GOST 21.110-2013 BOQ Takeoff across MEP drawing (with XRef AR rooms!) + native Spec Sheet DWG
+                var boqRes = BoqTakeoffEngine.ExtractBoqTakeoff(new JObject
+                {
+                    ["file_path"] = m7MepDwg,
+                    ["output_spec_dwg"] = m12SpecDwg,
+                    ["code"] = "2026-АБК-ОВ.СО",
+                    ["project_name"] = "Административно-бытовой корпус",
+                    ["organization"] = "ООО «ПроектСтройИнжиниринг»"
+                });
+                Assert(boqRes.Value<int>("total_spec_positions") >= 4, $"M12 expected >=4 spec positions, got {boqRes}");
+                Assert(boqRes.Value<int>("equipment_total_units") >= 3, $"M12 expected >=3 equipment units, got {boqRes}");
+                Assert(boqRes.Value<int>("rooms_count") >= 2, $"M12 expected >=2 rooms from AR XRef, got {boqRes}");
+                Assert(File.Exists(m12SpecDwg), "M12 GOST 21.110 spec DWG missing");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m12SpecDwg,
+                    ["layout"] = "Спецификация ГОСТ 21.110",
+                    ["output_path"] = m12SpecPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+
+                // 12c (M13): Raw undimensioned ModelSpace plan -> SPDS Auto-Dimensioning + Auto-GOST-Sheet Framing!
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m13RawDwg,
+                    ["scale"] = "1:100",
+                    ["plan_elements"] = new JObject
+                    {
+                        ["walls"] = new JArray(
+                            new JObject { ["from"] = new JArray(0, 0), ["to"] = new JArray(15000, 0), ["thickness"] = 380 },
+                            new JObject { ["from"] = new JArray(15000, 0), ["to"] = new JArray(15000, 9000), ["thickness"] = 380 },
+                            new JObject { ["from"] = new JArray(15000, 9000), ["to"] = new JArray(0, 9000), ["thickness"] = 380 },
+                            new JObject { ["from"] = new JArray(0, 9000), ["to"] = new JArray(0, 0), ["thickness"] = 380 },
+                            new JObject { ["from"] = new JArray(6000, 0), ["to"] = new JArray(6000, 9000), ["thickness"] = 200 },
+                            new JObject { ["from"] = new JArray(10500, 0), ["to"] = new JArray(10500, 9000), ["thickness"] = 200 },
+                            new JObject { ["from"] = new JArray(0, 4500), ["to"] = new JArray(15000, 4500), ["thickness"] = 200 }
+                        )
+                    }
+                });
+                var autoRes = AutoDimensionEngine.AutoDimensionDrawing(new JObject
+                {
+                    ["file_path"] = m13RawDwg,
+                    ["output_path"] = m13AutoDwg,
+                    ["add_dimensions"] = true,
+                    ["auto_sheet"] = true,
+                    ["both_sides"] = true,
+                    ["code"] = "2026-АБК-АР",
+                    ["name"] = "План типового этажа (автообразмеривание СПДС)",
+                    ["stage"] = "Р"
+                });
+                Assert(autoRes.Value<int>("dimensions_added") >= 7, $"M13 expected >=7 auto dimensions, got {autoRes}");
+                Assert(autoRes.Value<bool>("auto_sheet_created"), $"M13 auto sheet not created: {autoRes}");
+                Assert(File.Exists(m13AutoDwg), "M13 auto-dimensioned DWG missing");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m13AutoDwg,
+                    ["layout"] = autoRes.Value<string>("sheet_name"),
+                    ["output_path"] = m13AutoPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+
+                passed.Add("m11_m12_m13_album_boq_autodimension");
+            }
+
+            // Test 13: Strict Geometric & GDI+ Cell-Containment Verification for GOST Tables & Form 3/5/6 Title Blocks
+            // Verifies that EVERY cell text/MText/Attribute bbox lies STRICTLY inside its cell rectangle
+            // with ZERO intersection against any vertical or horizontal grid line!
+            string m14StressDwg = Path.Combine(dir, "m14_table_stamp_stress.dwg");
+            string m14TableZoomPng = Path.Combine(dir, "m14_table_zoom.png");
+            string m14StampZoomPng = Path.Combine(dir, "m14_stamp_zoom.png");
+            string m14FullSheetPng = Path.Combine(dir, "m14_full_sheet.png");
+            {
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m14StressDwg,
+                    ["scale"] = "1:100",
+                    ["sheets"] = new JArray(
+                        new JObject
+                        {
+                            ["name"] = "Форма 3 (Стресс-тест)",
+                            ["format"] = "A3",
+                            ["landscape"] = true,
+                            ["form"] = 3,
+                            ["include_viewport"] = false,
+                            ["code"] = "2026-АБК-01-ЭОМ.СО",
+                            ["project_name"] = "Многофункциональный административно-бытовой и лабораторный корпус №2",
+                            ["building_name"] = "Административно-лабораторный корпус, блок А",
+                            ["drawing_title"] = "План 1-го этажа на отм. 0.000. Силовое электрооборудование и освещение",
+                            ["stage"] = "РД",
+                            ["sheet"] = "12",
+                            ["total_sheets"] = "24",
+                            ["organization"] = "ООО «ПроектСтройИнжиниринг»",
+                            ["developer"] = "Александровский",
+                            ["checker"] = "Константинов",
+                            ["gip"] = "Смирнов А.В.",
+                            ["norm_control"] = "Петрова Е.Н.",
+                            ["date"] = "11.12.2026"
+                        },
+                        new JObject
+                        {
+                            ["name"] = "Форма 5 (Ведомость)",
+                            ["format"] = "A4",
+                            ["landscape"] = false,
+                            ["form"] = 5,
+                            ["include_viewport"] = false,
+                            ["code"] = "2026-АБК-01-ОД",
+                            ["drawing_title"] = "Ведомость рабочих чертежей основного комплекта и ссылочных документов",
+                            ["stage"] = "Р",
+                            ["sheet"] = "1",
+                            ["total_sheets"] = "15",
+                            ["organization"] = "АО «МосПроектСтрой»",
+                            ["developer"] = "Сидоров",
+                            ["checker"] = "Иванов",
+                            ["gip"] = "Козлов",
+                            ["norm_control"] = "Волкова",
+                            ["date"] = "11.12.2026"
+                        },
+                        new JObject
+                        {
+                            ["name"] = "Форма 6 (Последующий)",
+                            ["format"] = "A3",
+                            ["landscape"] = true,
+                            ["form"] = 6,
+                            ["include_viewport"] = false,
+                            ["code"] = "2026-АБК-01-ЭОМ.СО",
+                            ["sheet"] = "13"
+                        }
+                    ),
+                    ["tables"] = new JArray(
+                        new JObject
+                        {
+                            ["layout"] = "Форма 3 (Стресс-тест)",
+                            ["title"] = "Спецификация оборудования, изделий и материалов (ГОСТ 21.110-2013, Форма 1)",
+                            ["pos"] = new JArray(20, 282),
+                            ["preset"] = "gost_21_110",
+                            ["headers"] = new JArray("Поз.", "Наименование и техническая характеристика", "Тип, марка", "Код продукции", "Поставщик", "Ед. изм.", "Кол.", "Масса ед., кг", "Примечание"),
+                            ["col_widths"] = new JArray(20, 120, 60, 40, 45, 20, 22, 23, 45),
+                            ["rows"] = new JArray(
+                                new JArray("1", "Щит распределительный навесной IP54 с вводным автоматом 63А и шинами N/PE", "ЩР-ОВ1 / ЩРН-36", "3434-001", "IEK Group", "шт.", "2", "18.5", "Пом. 101 Проектный зал"),
+                                new JArray("2", "Светильник светодиодный офисный встраиваемый 36Вт 4000К 3600лм", "СВ-1 / ДВО-36", "3461-045", "Световые Технологии", "шт.", "24", "2.4", "Пом. 101, 102, 103"),
+                                new JArray("3", "Кабель силовой медный с изоляцией пониженной пожарной опасности", "ВВГнг(А)-LS 5х10", "3521-112", "Камкабель", "м", "185.5", "0.62", "Lфакт=168.6м, к=1.10"),
+                                new JArray("4", "Воздуховод круглый спирально-навивной из оцинкованной стали Ø315 мм", "СН-315-0.7", "4863-018", "Вентзавод", "м", "42.0", "5.1", "СП 60.13330")
+                            )
+                        }
+                    )
+                });
+
+                Assert(File.Exists(m14StressDwg), "M14 stress test DWG missing");
+                var loadedStress = DwgHelpers.LoadDocument(m14StressDwg, new List<string>());
+
+                // 13a. Strictly verify EVERY MText cell inside EVERY TableEntity against its cell rectangle & grid lines!
+                var f3Layout = DwgHelpers.GetLayouts(loadedStress).First(l => l.Name == "Форма 3 (Стресс-тест)");
+                var stressTbl = f3Layout.Block.Entities.OfType<TableEntity>().FirstOrDefault();
+                Assert(stressTbl != null && stressTbl.Block != null, "M14 TableEntity not found on Paper Space layout!");
+                VerifyTableCellsStrictlyContained(stressTbl);
+
+                // 13b. Strictly verify EVERY static text & dynamic AttributeEntity inside Form 3, Form 5, and Form 6 title blocks!
+                foreach (var layName in new[] { "Форма 3 (Стресс-тест)", "Форма 5 (Ведомость)", "Форма 6 (Последующий)" })
+                {
+                    var lay = DwgHelpers.GetLayouts(loadedStress).First(l => l.Name == layName);
+                    var stampIns = lay.Block.Entities.OfType<Insert>()
+                        .FirstOrDefault(ins => (ins.Block?.Name ?? "").StartsWith("Штамп_ГОСТ_Форма_", StringComparison.OrdinalIgnoreCase));
+                    Assert(stampIns != null, $"M14 stamp insert not found on '{layName}'");
+                    VerifyStampCellsStrictlyContained(stampIns);
+                }
+
+                // 13c. Render full sheet + zoomed table + zoomed Form 3 stamp for visual inspection
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m14StressDwg,
+                    ["layout"] = "Форма 3 (Стресс-тест)",
+                    ["bbox"] = new JArray(0, 0, 420, 297),
+                    ["padding"] = 0,
+                    ["output_path"] = m14FullSheetPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m14StressDwg,
+                    ["layout"] = "Форма 3 (Стресс-тест)",
+                    ["bbox"] = new JArray(15, 205, 418, 294),
+                    ["padding"] = 2,
+                    ["output_path"] = m14TableZoomPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m14StressDwg,
+                    ["layout"] = "Форма 3 (Стресс-тест)",
+                    ["bbox"] = new JArray(228, 3, 417, 63),
+                    ["padding"] = 2,
+                    ["output_path"] = m14StampZoomPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+
+                // 13d. Regression test for LLM JSON patterns: rect with p1/p2, from/to, bbox, pos+width/height,
+                // pre-scaled ModelSpace table col_widths safeguard (must NOT multiply 6400 by 100 -> 640000!),
+                // and Paper Space table alongside cabinet general view on A3 sheet!
+                string cabDwg = Path.Combine(dir, "m14_cabinet_llm_patterns.dwg");
+                var cabRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = cabDwg,
+                    ["scale"] = "1:20",
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "rect", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(800, 2000) },
+                        new JObject { ["type"] = "rect", ["from"] = new JArray(1200, 0), ["to"] = new JArray(1600, 2000) },
+                        new JObject { ["type"] = "rect", ["pos"] = new JArray(50, 1500), ["width"] = 700, ["height"] = 400 },
+                        new JObject { ["type"] = "rect", ["bbox"] = new JArray(50, 200, 750, 1400) },
+                        new JObject { ["type"] = "dimension", ["from"] = new JArray(0, 0), ["to"] = new JArray(800, 0), ["offset"] = -250 },
+                        new JObject { ["type"] = "unknown_shape_test" }
+                    ),
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Шкаф ШР-1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-ЭОМ-ШР1",
+                        ["drawing_title"] = "Шкаф распределительный ШР-1. Общий вид"
+                    },
+                    ["tables"] = new JArray(
+                        new JObject
+                        {
+                            ["layout"] = "Шкаф ШР-1",
+                            ["title"] = "Спецификация шкафа ШР-1",
+                            ["pos"] = new JArray(230, 282),
+                            ["headers"] = new JArray("Поз.", "Наименование", "Тип", "Кол."),
+                            ["col_widths"] = new JArray(14, 90, 50, 16),
+                            ["rows"] = new JArray(
+                                new JArray("1", "Корпус шкафа навесной IP54", "ЩРН-800x2000", "1"),
+                                new JArray("2", "Выключатель вводной 3P 100А", "ВА47-100", "1")
+                            )
+                        }
+                    )
+                });
+                Assert(cabRes.Value<int>("model_entities_count") == 5, $"Expected 4 rects + 1 dim in cabinet test, got {cabRes}");
+                Assert(cabRes["builder_warnings"] is JArray bw && bw.Count == 1, $"Expected 1 diagnostic warning for unknown_shape_test, got {cabRes}");
+
+                // Verify pre-scaled ModelSpace col_widths auto-detection prevents 640,000 mm explosion
+                var testPreScaledDoc = new CadDocument();
+                var preTbl = Builder.Macros.GostTableGenerator.BuildTable(testPreScaledDoc, new JObject
+                {
+                    ["headers"] = new JArray("Поз.", "Наименование", "Тип", "Кол."),
+                    ["col_widths"] = new JArray(700, 1600, 3400, 700),
+                    ["rows"] = new JArray(new JArray("1", "Шкаф", "ШР-1", "1"))
+                }, effScale: 100.0);
+                double preTblW = preTbl.Columns.Sum(c => c.Width);
+                Assert(preTblW >= 6300 && preTblW <= 6500, $"Expected pre-scaled col_widths to stay ~6400 mm (not 640000 mm!), got {preTblW}");
+
+                passed.Add("table_and_stamp_cell_containment");
+            }
+
+            // Test 14: Quality Overhaul — Cabinet General View + Auto-Docked Paper Space Spec Table,
+            // Multi-Viewport GOST Sheet (Main + Enlarged Node A), Extended GOST Symbols,
+            // Radius/Diameter/Angular Dimensions, Monochrome CTB Plot Style, & Geometric Quality Gate!
+            string m15CabinetDwg = Path.Combine(dir, "m15_cabinet_sh1.dwg");
+            string m15CabinetPng = Path.Combine(dir, "m15_cabinet_sh1.png");
+            string m15MultiVpDwg = Path.Combine(dir, "m15_multivp_detail.dwg");
+            string m15MultiVpPng = Path.Combine(dir, "m15_multivp_monochrome.png");
+            {
+                // 14a: Complete Electrical Cabinet ШР-1 General View + Auto-Docked Spec Table on GOST A3 (1 call!)
+                var cabFull = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m15CabinetDwg,
+                    ["scale"] = "1:20",
+                    ["equipment_view"] = new JObject
+                    {
+                        ["name"] = "ШР-1",
+                        ["width_mm"] = 800,
+                        ["height_mm"] = 2000,
+                        ["depth_mm"] = 400,
+                        ["plinth_mm"] = 100,
+                        ["include_side_view"] = true,
+                        ["build_spec_table"] = true,
+                        ["compartments"] = new JArray(
+                            new JObject { ["label"] = "Вводной автомат QF1 100А", ["type"] = "ВА47-100 3P", ["qty"] = 1 },
+                            new JObject { ["label"] = "Счётчик электроэнергии", ["type"] = "Меркурий 234", ["qty"] = 1 },
+                            new JObject { ["label"] = "Отходящие линии QF2..QF7", ["type"] = "ВА47-29 C16", ["qty"] = 6 }
+                        )
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Общий вид ШР-1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-АБК-ЭОМ.ШР1",
+                        ["project_name"] = "Административно-бытовой корпус",
+                        ["drawing_title"] = "Шкаф распределительный ШР-1. Общий вид",
+                        ["stage"] = "Р",
+                        ["sheet"] = "1",
+                        ["total_sheets"] = "1",
+                        ["organization"] = "ООО «ПроектСтрой»"
+                    }
+                });
+                Assert(File.Exists(m15CabinetDwg), "M15 cabinet DWG missing");
+                var qr = cabFull["quality_report"] as JObject;
+                Assert(qr != null && qr.Value<int>("score") >= 85 && qr.Value<int>("paper_space_collisions") == 0 &&
+                       qr.Value<int>("table_cell_overflows") == 0,
+                    $"M15 cabinet quality gate failed: {qr}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m15CabinetDwg,
+                    ["layout"] = "Общий вид ШР-1",
+                    ["bbox"] = new JArray(0, 0, 420, 297),
+                    ["padding"] = 0,
+                    ["output_path"] = m15CabinetPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+
+                // 14b: Multi-Viewport Sheet (Main Plan + Enlarged Node A) + SPDS Markers + Radius/Diameter/Angular Dims + Monochrome CTB!
+                var mvRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m15MultiVpDwg,
+                    ["scale"] = "1:50",
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "rect", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(8000, 5000), ["layer"] = "КМ_Основная" },
+                        new JObject { ["type"] = "circle", ["center"] = new JArray(6000, 3200), ["radius"] = 650, ["layer"] = "КМ_Основная" },
+                        new JObject { ["type"] = "dimension", ["kind"] = "radius", ["center"] = new JArray(6000, 3200), ["radius"] = 650, ["angle_deg"] = 35 },
+                        new JObject { ["type"] = "dimension", ["kind"] = "diameter", ["center"] = new JArray(6000, 3200), ["radius"] = 650, ["angle_deg"] = -40 },
+                        new JObject { ["type"] = "node_callout", ["center"] = new JArray(6000, 3200), ["radius"] = 900, ["label"] = "А", ["sheet"] = "1" },
+                        new JObject { ["type"] = "section_mark", ["p1"] = new JArray(-400, 2500), ["p2"] = new JArray(8400, 2500), ["label"] = "1" },
+                        new JObject { ["type"] = "elevation_mark", ["pos"] = new JArray(200, 5000), ["value"] = "+3,200" },
+                        new JObject { ["type"] = "insert", ["symbol"] = "EOM_METER", ["pos"] = new JArray(1500, 1500) },
+                        new JObject { ["type"] = "insert", ["symbol"] = "SS_DETECTOR_SMOKE", ["pos"] = new JArray(3000, 3500) },
+                        new JObject { ["type"] = "insert", ["symbol"] = "VK_HYDRANT", ["pos"] = new JArray(1500, 3500) },
+                        new JObject { ["type"] = "insert", ["symbol"] = "SPDS_NORTH_ARROW", ["pos"] = new JArray(7200, 800) }
+                    ),
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист с узлом А",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-КМ-05",
+                        ["drawing_title"] = "План и узел А (М 1:25)",
+                        ["viewports"] = new JArray(
+                            new JObject { ["model_bbox"] = new JArray(-600, -400, 8800, 5800), ["scale"] = "1:50", ["title"] = "План (М 1:50)", ["show_border"] = true },
+                            new JObject { ["model_bbox"] = new JArray(4850, 2000, 7750, 4700), ["scale"] = "1:20", ["title"] = "Узел А (М 1:20)", ["show_border"] = true }
+                        )
+                    }
+                });
+                Assert(File.Exists(m15MultiVpDwg), "M15 multi-viewport DWG missing");
+                var mvQr = mvRes["quality_report"] as JObject;
+                Assert(mvQr != null && mvQr.Value<int>("paper_space_collisions") == 0 && (mvQr["viewports"] as JArray)?.Count == 2,
+                    $"M15 multi-viewport quality check failed: {mvQr}");
+
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = m15MultiVpDwg,
+                    ["layout"] = "Лист с узлом А",
+                    ["bbox"] = new JArray(0, 0, 420, 297),
+                    ["padding"] = 0,
+                    ["plot_style"] = "monochrome",
+                    ["output_path"] = m15MultiVpPng,
+                    ["show_grid"] = false,
+                    ["max_px"] = 1800
+                });
+
+                passed.Add("m15_equipment_multiviewport_quality_monochrome");
+            }
+
+            // 15. Polish regressions: GOST 21.101 Form 3 dividers (15/15/20), multiline ATTRIB+MText,
+            //     non-destructive template layout preservation, TopologyEngine interior column islands,
+            //     and DwgDiffer Phase 2b handle-independent move matching (DXF round-trip safe).
+            {
+                // 15a. Form 3 dividers (x=150, x=165), multiline stamp attribute + template layout protection
+                var polishDoc = new CadDocument { Header = { Version = ACadVersion.AC1032 } };
+                polishDoc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                var layA = AiDwgCore.Builder.Macros.GostSheetGenerator.GenerateSheet(polishDoc, new JObject
+                {
+                    ["name"] = "Лист 1",
+                    ["format"] = "A3",
+                    ["landscape"] = true,
+                    ["form"] = 3,
+                    ["code"] = "2026-П-01",
+                    ["project_name"] = "Многофункциональный производственно-логистический комплекс с инженерными сетями",
+                    ["drawing_title"] = "План расположения оборудования на отм. +0.000",
+                    ["stage"] = "Р",
+                    ["sheet"] = "1",
+                    ["total_sheets"] = "12"
+                }, 1);
+                var layB = AiDwgCore.Builder.Macros.GostSheetGenerator.GenerateSheet(polishDoc, new JObject
+                {
+                    ["name"] = "Лист 1",
+                    ["format"] = "A3",
+                    ["landscape"] = true,
+                    ["form"] = 3,
+                    ["code"] = "2026-П-02",
+                    ["sheet"] = "2"
+                }, 2);
+                Assert(layA != null && layB != null && !layA.Name.Equals(layB.Name, StringComparison.OrdinalIgnoreCase),
+                    $"M16 layout preservation failed: layA='{layA?.Name}', layB='{layB?.Name}'");
+                Assert(layA.AssociatedBlock.Entities.Count > 2, "M16 original 'Лист 1' entities were wiped!");
+
+                var stampA = layA.AssociatedBlock.Entities.OfType<Insert>()
+                    .FirstOrDefault(ins => (ins.Block?.Name ?? "").StartsWith("Штамп_ГОСТ_Форма_3", StringComparison.OrdinalIgnoreCase));
+                Assert(stampA != null, "M16 Form 3 stamp missing");
+                bool hasDivider165 = stampA.Block.Entities.OfType<Line>()
+                    .Any(l => Math.Abs(l.StartPoint.X - 165.0) < 0.05 && Math.Abs(l.EndPoint.X - 165.0) < 0.05 &&
+                              Math.Abs(Math.Min(l.StartPoint.Y, l.EndPoint.Y) - 15.0) < 0.05);
+                Assert(hasDivider165, "M16 Form 3 GOST divider at x=165 (15/15/20 mm) missing!");
+                var objAttr = stampA.Attributes.FirstOrDefault(a => (a.Tag ?? "").Equals("ОБЪЕКТ", StringComparison.OrdinalIgnoreCase));
+                Assert(objAttr != null && objAttr.AttributeType == AttributeType.MultiLine && objAttr.MText != null && objAttr.MText.Value.Contains("\\P"),
+                    $"M16 multiline stamp attribute expected MultiLine+MText, got type={objAttr?.AttributeType}, mtext='{objAttr?.MText?.Value}'");
+                VerifyStampCellsStrictlyContained(stampA);
+
+                string polishDwg = Path.Combine(dir, "m16_polish_sheet.dwg");
+                DwgHelpers.SaveDocument(polishDoc, polishDwg);
+                var reloadedPolish = DwgHelpers.LoadDocument(polishDwg, null);
+                Assert(reloadedPolish.Layouts.Count(l => l.IsPaperSpace) >= 2, "M16 reloaded DWG lost preserved paper layout!");
+
+                // 15b. TopologyEngine interior column island subtraction (6x4m = 24 m2 minus 1x1m = 1 m2 -> 23 m2)
+                string islandDwg = Path.Combine(dir, "m16_island_room.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = islandDwg,
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "rect", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(6000, 4000), ["layer"] = "АР_Стены" },
+                        new JObject { ["type"] = "rect", ["p1"] = new JArray(2500, 1500), ["p2"] = new JArray(3500, 2500), ["layer"] = "АР_Стены" }
+                    )
+                });
+                var islTopo = TopologyEngine.ExtractTopology(new JObject { ["file_path"] = islandDwg, ["trace_networks"] = false });
+                var islRooms = islTopo["rooms"] as JArray;
+                Assert(islRooms != null && islRooms.Count >= 1, $"M16 island room not found: {islTopo}");
+                var hall = islRooms.OfType<JObject>().FirstOrDefault(r => r.Value<double>("area_m2") > 15.0);
+                Assert(hall != null && Math.Abs(hall.Value<double>("area_m2") - 23.0) < 0.25 && hall.Value<int>("islands_subtracted_count") == 1,
+                    $"M16 expected net hall area 23.0 m2 (1 island subtracted), got {hall}");
+
+                // 15c. DwgDiffer Phase 2b handle-independent move matching (DXF round-trip where handles differ)
+                string diffOldDxf = Path.Combine(dir, "m16_diff_old.dxf");
+                string diffNewDxf = Path.Combine(dir, "m16_diff_new.dxf");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = diffOldDxf,
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "rect", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(10000, 6000), ["layer"] = "АР_Стены" },
+                        new JObject { ["type"] = "circle", ["center"] = new JArray(2000, 2000), ["radius"] = 350, ["layer"] = "ОВ_Оборудование" },
+                        new JObject { ["type"] = "text", ["pos"] = new JArray(2000, 2600), ["text"] = "ВЕНТИЛЯТОР П1", ["height"] = 250, ["layer"] = "ОВ_Текст" }
+                    )
+                });
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = diffNewDxf,
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "rect", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(10000, 6000), ["layer"] = "АР_Стены" },
+                        new JObject { ["type"] = "circle", ["center"] = new JArray(2250, 2150), ["radius"] = 350, ["layer"] = "ОВ_Оборудование" },
+                        new JObject { ["type"] = "text", ["pos"] = new JArray(2250, 2750), ["text"] = "ВЕНТИЛЯТОР П1", ["height"] = 250, ["layer"] = "ОВ_Текст" }
+                    )
+                });
+                var dxfDiff = DwgDiffer.DiffDrawings(new JObject
+                {
+                    ["file_old"] = diffOldDxf,
+                    ["file_new"] = diffNewDxf,
+                    ["render_diff_png"] = false
+                });
+                Assert(dxfDiff.Value<int>("moved_count") >= 2 && dxfDiff.Value<int>("added_count") == 0 && dxfDiff.Value<int>("deleted_count") == 0,
+                    $"M16 DXF round-trip diff expected moved_count>=2 with 0 added/deleted, got {dxfDiff}");
+
+                passed.Add("m16_gost_stamp_islands_dxf_diff");
+            }
+
+            // Test 16 (Audit Roadmap P0 / P1 / P2): Arc:Circle bounds, DWG TableStyle/Dim*D/PlotSettings,
+            // Multi-sheet GOST 21.110 Form 5->6, General Data, EOM 21.613, 30° Axonometric, AR Comb-Leader,
+            // KJ Rebar + VRS, KM Steel Joint, 65+ UGOs, O(N log N) Overkill 10k lines, Minimal DXF & RAM Cache!
+            {
+                // P0.1: Arc : Circle accurate bounding box (90° quadrant arc must stay in [0..1000, 0..1000], NOT [-1000..1000])
+                var qArc = new Arc { Center = XYZ.Zero, Radius = 1000.0, StartAngle = 0.0, EndAngle = Math.PI * 0.5 };
+                var arcBox = GeometryMath2D.ComputeEntityBounds(qArc, Xform2D.Identity);
+                Assert(arcBox.MinX >= -1.0 && arcBox.MinY >= -1.0 && arcBox.MaxX <= 1001.0 && arcBox.MaxY <= 1001.0,
+                    $"P0 Arc:Circle bbox regression: got [{arcBox.MinX},{arcBox.MinY}..{arcBox.MaxX},{arcBox.MaxY}]");
+
+                // P0.2: DWG AutoCAD validity on generated arch sheet (PlotSettings PaperSize invariant dot + TableStyle + Dimension *D)
+                var archLoaded = DwgHelpers.LoadDocumentFromDisk(archDwg, null);
+                var pLay = archLoaded.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.PaperWidth > 200);
+                Assert(pLay != null && pLay.PaperSize.Contains(".") && !pLay.PaperSize.Contains(","),
+                    $"P0 Layout PlotSettings invalid: {pLay?.PaperSize}");
+                var anyTbl = archLoaded.BlockRecords.SelectMany(b => b.Entities).OfType<TableEntity>().FirstOrDefault();
+                Assert(anyTbl != null && anyTbl.Style != null, "P0 TableEntity missing valid TableStyle");
+                var anyDim = archLoaded.ModelSpace.Entities.OfType<Dimension>().FirstOrDefault();
+                Assert(anyDim != null && anyDim.Block != null && anyDim.Block.Entities.Count > 0,
+                    "P0 Dimension missing synthesized *D block");
+
+                // P1.1: Multi-sheet GOST 21.110-2013 pagination (38 rows -> Sheet 1 Form 5 + Sheet 2 Form 6)
+                string p1SpecDwg = Path.Combine(dir, "m17_multisheet_spec.dwg");
+                var specRows = new JArray();
+                for (int ri = 1; ri <= 38; ri++)
+                    specRows.Add(new JArray(ri.ToString(), $"Кабель ВВГнг(А)-LS 3х2,5 группа {ri}", "ВВГнг(А)-LS", $"K-{ri}", "Камкабель", "м", (20 + ri).ToString(), "0,14", $"Гр.{ri}"));
+                var p1SpecRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = p1SpecDwg,
+                    ["gost_sheet"] = new JObject { ["name"] = "СО", ["format"] = "A3", ["landscape"] = true, ["code"] = "TEST-CO" },
+                    ["tables"] = new JArray(new JObject
+                    {
+                        ["title"] = "Спецификация ГОСТ 21.110-2013",
+                        ["preset"] = "gost_21_110",
+                        ["paginate"] = true,
+                        ["headers"] = new JArray("Поз.", "Наименование", "Марка", "Код", "Поставщик", "Ед.", "Кол.", "Масса", "Прим."),
+                        ["rows"] = specRows
+                    })
+                });
+                var specSheets = p1SpecRes["sheets_created"] as JArray;
+                Assert(specSheets != null && specSheets.Count >= 2, $"P1 multi-sheet spec expected >=2 sheets, got {p1SpecRes}");
+                Assert(p1SpecRes["quality_report"].Value<int>("paper_space_collisions") == 0, "P1 multi-sheet spec had paper collisions");
+
+                // P1.2: General Data + EOM 21.613 + 30° Axonometric + AR Comb-Leader + KJ Rebar/VRS + KM Steel Joint
+                string p1AllDwg = Path.Combine(dir, "m17_p1_generators.dwg");
+                var p1GenRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = p1AllDwg,
+                    ["scale"] = "1:50",
+                    ["general_data"] = new JObject
+                    {
+                        ["format"] = "A3",
+                        ["code"] = "TEST-GD",
+                        ["sheets_list"] = new JArray(new JObject { ["sheet"] = "1", ["name"] = "Общие данные" }),
+                        ["reference_docs"] = new JArray(new JObject { ["designation"] = "ГОСТ Р 21.101-2020", ["name"] = "СПДС" }),
+                        ["general_notes"] = new JArray("Указание 1.", "Указание 2.")
+                    },
+                    ["axonometric"] = new JObject
+                    {
+                        ["projection"] = "iso30",
+                        ["system"] = "В1",
+                        ["risers"] = new JArray(new JObject { ["id"] = "Ст.В1-1", ["x"] = 0, ["y"] = 0, ["z_start"] = 0, ["z_end"] = 6600, ["diameter"] = "Ø50", ["floors"] = new JArray(0, 3300, 6600) }),
+                        ["nodes"] = new JArray(new JObject { ["id"] = "N1", ["x"] = 2000, ["y"] = 0, ["z"] = 0, ["symbol"] = "OV_VALVE", ["label"] = "КШ1" }),
+                        ["pipes"] = new JArray(new JObject { ["from"] = "Ст.В1-1_bot", ["to"] = "N1", ["diameter"] = "Ø50" })
+                    },
+                    ["detail_assembly"] = new JObject
+                    {
+                        ["origin"] = new JArray(12000, 0),
+                        ["layers"] = new JArray(
+                            new JObject { ["name"] = "Плита ж/б", ["thickness_mm"] = 220, ["hatch"] = "REINFORCED_CONCRETE" },
+                            new JObject { ["name"] = "Минвата", ["thickness_mm"] = 150, ["hatch"] = "INSULATION" })
+                    },
+                    ["reinforcement"] = new JObject
+                    {
+                        ["mode"] = "beam",
+                        ["origin"] = new JArray(24000, 0),
+                        ["width_mm"] = 400, ["height_mm"] = 600, ["length_mm"] = 6000
+                    },
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 2", ["format"] = "A2", ["landscape"] = true, ["code"] = "TEST-P1" }
+                });
+                Assert(p1GenRes.Value<bool>("created") && p1GenRes.Value<int>("created_entities_count") > 40,
+                    $"P1 engineering generators build failed: {p1GenRes}");
+
+                // Verify expanded P1 GOST UGO symbol library (all 29 new symbols resolve cleanly!)
+                var ugoDoc = new CadDocument();
+                string[] newSymbols =
+                {
+                    "EOM_SURGE_ARRESTER", "EOM_DISCONNECTOR", "EOM_CURRENT_TRANSFORMER", "EOM_RELAY",
+                    "EOM_FUSE", "EOM_DIFF_BREAKER", "EOM_BUS_PE", "EOM_AMMETER", "EOM_VOLTMETER",
+                    "SS_HEAT_DETECTOR", "SS_MANUAL_CALL_POINT", "SS_SOUNDER", "SS_EXIT_SIGN", "SS_READER", "SS_PANEL_PPKP",
+                    "OV_HEATER", "OV_COOLER", "OV_RECUPERATOR", "OV_VALVE_3WAY", "OV_RISER",
+                    "VK_MANOMETER", "VK_THERMOMETER", "VK_EXPANSION_TANK",
+                    "GP_WIND_ROSE", "GP_ELEV_MARK", "GP_SLOPE_ARROW", "GP_TREE", "GP_LAMP_POST", "KM_WELD_MARK"
+                };
+                foreach (var sym in newSymbols)
+                    Assert(GostSymbols.EnsureSymbolBlock(ugoDoc, sym) != null, $"P1 UGO symbol missing: {sym}");
+
+                // P2.1: O(N log N) OverkillBlock performance benchmark on 10,000 lines (must complete well under 2.5s!)
+                string p2BigDwg = Path.Combine(dir, "m17_overkill_10k.dwg");
+                string p2CleanDwg = Path.Combine(dir, "m17_overkill_10k_clean.dwg");
+                var bigDoc = new CadDocument(ACadVersion.AC1027);
+                var lyr0 = bigDoc.Layers["0"];
+                for (int k = 0; k < 5000; k++)
+                {
+                    double y = k * 100.0;
+                    bigDoc.ModelSpace.Entities.Add(new Line(new XYZ(0, y, 0), new XYZ(500, y, 0)) { Layer = lyr0 });
+                    bigDoc.ModelSpace.Entities.Add(new Line(new XYZ(400, y, 0), new XYZ(1000, y, 0)) { Layer = lyr0 });
+                }
+                DwgHelpers.SaveDocument(bigDoc, p2BigDwg);
+                var swOk = Stopwatch.StartNew();
+                var cleanRes = DwgGeometryCleaner.CleanupGeometry(new JObject
+                {
+                    ["file_path"] = p2BigDwg,
+                    ["output_path"] = p2CleanDwg,
+                    ["operations"] = new JArray("overkill_duplicates")
+                });
+                swOk.Stop();
+                Assert(cleanRes.Value<int>("overkill_merged_lines") == 5000,
+                    $"P2 Overkill 10k expected 5000 collinear merges, got {cleanRes}");
+                Assert(swOk.ElapsedMilliseconds < 4000,
+                    $"P2 Overkill 10k too slow ({swOk.ElapsedMilliseconds} ms — expected O(N log N)!)");
+
+                // P2.2: Headerless / tableless minimal DXF graceful load fallback
+                string minDxf = Path.Combine(dir, "m17_minimal_headerless.dxf");
+                File.WriteAllText(minDxf,
+                    "0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n1000.0\r\n21\r\n500.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n",
+                    Encoding.ASCII);
+                var minWarns = new List<string>();
+                var minDoc = DwgHelpers.LoadDocumentFromDisk(minDxf, minWarns);
+                Assert(minDoc != null && minDoc.ModelSpace.Entities.Count >= 1, "P2 minimal headerless DXF failed to load");
+
+                // P2.3: DocumentSessionCache RAM-budget eviction check
+                var ramCache = new DocumentSessionCache(maxEntries: 10, maxMemoryBytes: 32L * 1024L * 1024L);
+                ramCache.GetOrLoad(archDwg, null);
+                Assert(ramCache.Count == 1 && ramCache.EstimatedMemoryBytes > 0, "P2 RAM cache estimate failed");
+
+                passed.Add("m17_p0_p1_p2_audit_roadmap");
+            }
+
+            // Test 17 (Live-LLM Eval Regressions — DeepSeek / Nemotron / Solar):
+            // 1) rooms[].rect [x1,y1,x2,y2] auto-detection + auto_dimension over spds_grid + notes double-numbering guard;
+            // 2) Axonometric riser-aware floor tapping + coincident node auto-spread + accurate VK spec naming;
+            // 3) KJ Reinforcement name inheritance ("Балка Бм-1"), synchronized L=5930, true 6000mm span;
+            // 4) EOM GOST 21.613 auto-layout for collapsed vertical breakers & detached busbar + short "ЩР-1" in Cable Journal;
+            // 5) Multi-layout diff (Model + Paper Space stamp) + idempotent rev_number stamp + no cloud on stamp;
+            // 6) MEP discipline auto-inference ("ОВ_Воздуховоды" -> hvac) + interior T-junction tee count == 1;
+            // 7) AlbumPublisher duplicate_sheet_numbers == 0 when include_sheet_list=true over Sheet 1 drawings.
+            {
+                // 17.1: Arch Plan with [x1,y1,x2,y2] rooms, spds_grid + auto_dimension=true, and pre-numbered notes
+                string llmArchDwg = Path.Combine(dir, "m18_llm_arch.dwg");
+                var llmArchRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = llmArchDwg,
+                    ["scale"] = "1:100",
+                    ["auto_dimension"] = true,
+                    ["spds_grid"] = new JObject
+                    {
+                        ["x_axes"] = new JArray(new JObject { ["label"] = "1", ["pos"] = 0 }, new JObject { ["label"] = "2", ["pos"] = 6000 }, new JObject { ["label"] = "3", ["pos"] = 12000 }),
+                        ["y_axes"] = new JArray(new JObject { ["label"] = "А", ["pos"] = 0 }, new JObject { ["label"] = "Б", ["pos"] = 9000 })
+                    },
+                    ["plan_elements"] = new JObject
+                    {
+                        ["walls"] = new JArray(
+                            new JObject { ["from"] = new JArray(0, 0), ["to"] = new JArray(12000, 0), ["thickness"] = 380, ["material"] = "BRICK" },
+                            new JObject { ["from"] = new JArray(0, 9000), ["to"] = new JArray(12000, 9000), ["thickness"] = 380, ["material"] = "BRICK" },
+                            new JObject { ["from"] = new JArray(0, 0), ["to"] = new JArray(0, 9000), ["thickness"] = 380, ["material"] = "BRICK" },
+                            new JObject { ["from"] = new JArray(12000, 0), ["to"] = new JArray(12000, 9000), ["thickness"] = 380, ["material"] = "BRICK" },
+                            new JObject { ["from"] = new JArray(6000, 0), ["to"] = new JArray(6000, 9000), ["thickness"] = 120, ["material"] = "GYPSUM" },
+                            new JObject { ["from"] = new JArray(6000, 4500), ["to"] = new JArray(12000, 4500), ["thickness"] = 120, ["material"] = "GYPSUM" }
+                        ),
+                        ["openings"] = new JArray(
+                            new JObject { ["type"] = "door", ["wall"] = 2, ["offset"] = 2000, ["width"] = 900, ["mark"] = "Д-1" },
+                            new JObject { ["type"] = "window", ["wall"] = 0, ["offset"] = 3000, ["width"] = 1500, ["mark"] = "ОК-1" }
+                        ),
+                        ["stairs"] = new JArray(new JObject { ["origin"] = new JArray(1000, 1000), ["flights"] = 2, ["treads"] = 10, ["width"] = 1200, ["mark"] = "ЛК-1" }),
+                        ["rooms"] = new JArray(
+                            new JObject { ["num"] = "101", ["name"] = "Вестибюль", ["rect"] = new JArray(190, 190, 5940, 8810) },
+                            new JObject { ["num"] = "102", ["name"] = "Офис", ["rect"] = new JArray(6060, 190, 11810, 4440) },
+                            new JObject { ["num"] = "103", ["name"] = "Серверная", ["rect"] = new JArray(6060, 4560, 11810, 8810), ["category"] = "В4" }
+                        ),
+                        ["build_explication"] = true
+                    },
+                    ["general_data"] = new JObject { ["format"] = "A2", ["code"] = "2026-АР-01", ["sheets_list"] = new JArray(new JObject { ["sheet"] = "2", ["name"] = "План 1-го этажа" }) },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1", ["format"] = "A2", ["landscape"] = true, ["code"] = "2026-АР-01",
+                        ["notes"] = new JArray("1. Все размеры в мм.", "2. Отметка чистого пола +0,000.")
+                    }
+                });
+                var llmArchQr = llmArchRes["quality_report"] as JObject;
+                Assert(llmArchQr != null && llmArchQr.Value<int>("orphan_room_tags") == 0, $"M18 arch orphan room tags: {llmArchQr}");
+                Assert(llmArchQr.Value<int>("overlapping_dimensions") == 0, $"M18 arch overlapping dimensions over spds_grid: {llmArchQr}");
+                Assert(llmArchQr.Value<int>("geometry_text_crossings") == 0, $"M18 arch vertical-wall door/stair text crossings: {llmArchQr}");
+                var roomsSum = llmArchRes["rooms_explication"] as JArray;
+                Assert(roomsSum != null && roomsSum.Count == 3, $"M18 arch rooms_explication missing: {llmArchRes}");
+                double totM2 = roomsSum.OfType<JObject>().Sum(r => r.Value<double>("area_m2"));
+                Assert(totM2 > 90.0 && totM2 < 105.0, $"M18 arch rooms bbox auto-detect expected ~98.4 m2, got {totM2}");
+                var llmArchDoc = DwgHelpers.LoadDocumentFromDisk(llmArchDwg, null);
+                bool hasDoubleNum = llmArchDoc.BlockRecords.SelectMany(b => b.Entities).OfType<MText>()
+                    .Any(m => (m.Value ?? "").Contains("1. 1."));
+                Assert(!hasDoubleNum, "M18 double-numbered notes '1. 1.' found!");
+
+                // 17.2: Axonometric Riser-Aware Tapping (Nemotron & Solar inputs!)
+                string llmAxoDwg = Path.Combine(dir, "m18_llm_axo.dwg");
+                var llmAxoRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = llmAxoDwg,
+                    ["scale"] = "1:50",
+                    ["axonometric"] = new JObject
+                    {
+                        ["projection"] = "iso30",
+                        ["system"] = "В1",
+                        ["build_spec_table"] = true,
+                        ["risers"] = new JArray(
+                            new JObject { ["id"] = "Ст.В1-1", ["x"] = 0, ["y"] = 0, ["z_start"] = 0, ["z_end"] = 6600, ["diameter"] = "Ø50", ["floors"] = new JArray(0, 3300, 6600) },
+                            new JObject { ["id"] = "Ст.В1-2", ["x"] = 3000, ["y"] = 0, ["z_start"] = 0, ["z_end"] = 6600, ["diameter"] = "Ø40", ["floors"] = new JArray(0, 3300, 6600) }
+                        ),
+                        ["nodes"] = new JArray(
+                            new JObject { ["id"] = "WM1", ["label"] = "Водосчётчик", ["symbol"] = "water_meter", ["x"] = 0, ["y"] = 0, ["z"] = 0 },
+                            new JObject { ["id"] = "GV1", ["label"] = "Задвижка", ["symbol"] = "gate_valve", ["x"] = 0, ["y"] = 0, ["z"] = 0 },
+                            new JObject { ["id"] = "BR1_F1", ["label"] = "Кран 1 эт.", ["symbol"] = "valve", ["x"] = 0, ["y"] = 1000, ["z"] = 3300 },
+                            new JObject { ["id"] = "BR1_F2", ["label"] = "Кран 2 эт.", ["symbol"] = "valve", ["x"] = 0, ["y"] = 1000, ["z"] = 6600 }
+                        ),
+                        ["pipes"] = new JArray(
+                            new JObject { ["from"] = "WM1", ["to"] = "GV1", ["diameter"] = "Ø50" },
+                            new JObject { ["from"] = "GV1", ["to"] = "Ст.В1-1", ["diameter"] = "Ø50" },
+                            new JObject { ["from"] = "Ст.В1-1", ["to"] = "Ст.В1-2", ["diameter"] = "Ø50" },
+                            new JObject { ["from"] = "Ст.В1-1", ["to"] = "BR1_F1", ["diameter"] = "Ø32" },
+                            new JObject { ["from"] = "Ст.В1-1", ["to"] = "BR1_F2", ["diameter"] = "Ø32" }
+                        )
+                    },
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["code"] = "2026-ВК-04" }
+                });
+                var axoDoc = DwgHelpers.LoadDocumentFromDisk(llmAxoDwg, null);
+                var axoTblTexts = axoDoc.BlockRecords.SelectMany(b => b.Entities).OfType<TableEntity>()
+                    .SelectMany(t => t.Block?.Entities?.OfType<MText>() ?? Enumerable.Empty<MText>())
+                    .Select(m => DwgHelpers.GetMTextPlain(m)).ToList();
+                Assert(axoTblTexts.Any(t => t.Contains("Трубопровод водопровода")), "M18 axo spec should say 'Трубопровод водопровода'");
+                Assert(!axoTblTexts.Any(t => t.Contains("воздуховод")), "M18 axo VK spec should NOT say 'воздуховод'");
+                // Two 1.0m horizontal floor branches * 1.05 = 2.1m (NOT 10+m diagonals from basement z=0!)
+                Assert(axoTblTexts.Any(t => t == "2,1" || t == "2,2"), $"M18 axo riser floor tap length expected ~2,1 m, got: {string.Join("|", axoTblTexts)}");
+
+                // 17.3: KJ Reinforcement name inheritance + synchronized cut length L=5930 + true 6000mm span
+                string llmKjDwg = Path.Combine(dir, "m18_llm_kj.dwg");
+                var llmKjRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = llmKjDwg,
+                    ["scale"] = "1:50",
+                    ["name_top"] = "Балка Бм-1",
+                    ["reinforcement"] = new JObject
+                    {
+                        ["mode"] = "beam", ["width_mm"] = 400, ["height_mm"] = 600, ["length_mm"] = 6000, ["cover_mm"] = 35,
+                        ["top_bars"] = new JObject { ["count"] = 3, ["diameter"] = 16, ["class"] = "A500C" },
+                        ["bottom_bars"] = new JObject { ["count"] = 4, ["diameter"] = 20, ["class"] = "A500C" },
+                        ["stirrups"] = new JObject { ["diameter"] = 8, ["step_mm"] = 200, ["class"] = "A240" }
+                    },
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A2", ["landscape"] = true, ["code"] = "2026-КЖ-05", ["building_name"] = "Балка Бм-1" }
+                });
+                var kjDoc = DwgHelpers.LoadDocumentFromDisk(llmKjDwg, null);
+                var kjTexts = kjDoc.ModelSpace.Entities.OfType<TextEntity>().Select(t => t.Value ?? "")
+                    .Concat(kjDoc.ModelSpace.Entities.OfType<MText>().Select(m => DwgHelpers.GetMTextPlain(m))).ToList();
+                Assert(kjTexts.Any(t => t.Contains("Балка Бм-1")), "M18 KJ did not inherit 'Балка Бм-1'");
+                Assert(kjTexts.Any(t => t.Contains("L=5930")), "M18 KJ callout did not match spec cut length L=5930");
+                var kjAudit = DwgDeepAuditor.AuditDeep(new JObject { ["file_path"] = llmKjDwg });
+                Assert(kjAudit["deep_metrics"].Value<int>("overridden_dimensions") == 0, $"M18 KJ true 6000mm beam had overridden dim: {kjAudit}");
+
+                // 17.4: EOM Schematic Auto-Layout on vertically stacked breakers (Solar bug!) + short "ЩР-1" in Cable Journal
+                string llmEomDwg = Path.Combine(dir, "m18_llm_eom.dwg");
+                var llmEomRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = llmEomDwg,
+                    ["scale"] = "1:1",
+                    ["schematic"] = new JObject
+                    {
+                        ["title"] = "Схема однолинейная ЩР-1",
+                        ["build_cable_journal"] = true,
+                        ["buses"] = new JArray(new JObject { ["id"] = "BUS1", ["start"] = new JArray(200, 150), ["end"] = new JArray(650, 150), ["label"] = "Шина L1-L3,N,PE" }),
+                        ["nodes"] = new JArray(
+                            new JObject { ["id"] = "QF0", ["symbol"] = "EOM_BREAKER", ["label"] = "QF0 63А", ["pos"] = new JArray(100, 150) },
+                            new JObject { ["id"] = "QF1", ["symbol"] = "EOM_BREAKER", ["label"] = "QF1 16А", ["pos"] = new JArray(400, 250) },
+                            new JObject { ["id"] = "QF2", ["symbol"] = "EOM_BREAKER", ["label"] = "QF2 20А", ["pos"] = new JArray(400, 150) },
+                            new JObject { ["id"] = "QF3", ["symbol"] = "EOM_BREAKER", ["label"] = "QF3 32А", ["pos"] = new JArray(400, 50) },
+                            new JObject { ["id"] = "QF4", ["symbol"] = "EOM_BREAKER", ["label"] = "QF4 25А", ["pos"] = new JArray(400, -50) }
+                        ),
+                        ["connections"] = new JArray(
+                            new JObject { ["from"] = "QF0", ["to"] = "BUS1" },
+                            new JObject { ["from"] = "BUS1", ["to"] = "QF1", ["label"] = "ВВГнг(А)-LS 3х1,5" },
+                            new JObject { ["from"] = "BUS1", ["to"] = "QF2", ["label"] = "ВВГнг(А)-LS 3х2,5" },
+                            new JObject { ["from"] = "BUS1", ["to"] = "QF3", ["label"] = "ВВГнг(А)-LS 5х4" },
+                            new JObject { ["from"] = "BUS1", ["to"] = "QF4", ["label"] = "ВВГнг(А)-LS 5х4" }
+                        ),
+                        ["groups"] = new JArray(
+                            new JObject { ["group"] = "Гр.1", ["node_id"] = "QF1", ["cable"] = "ВВГнг(А)-LS 3х1,5", ["length_m"] = 30, ["power_kw"] = 1.8, ["consumer"] = "Освещение рабочее" },
+                            new JObject { ["group"] = "Гр.2", ["node_id"] = "QF2", ["cable"] = "ВВГнг(А)-LS 3х2,5", ["length_m"] = 25, ["power_kw"] = 3.2, ["consumer"] = "Розеточная сеть" },
+                            new JObject { ["group"] = "Гр.3", ["node_id"] = "QF3", ["cable"] = "ВВГнг(А)-LS 5х4", ["length_m"] = 20, ["power_kw"] = 7.5, ["consumer"] = "Вентиляция П1" },
+                            new JObject { ["group"] = "Гр.4", ["node_id"] = "QF4", ["cable"] = "ВВГнг(А)-LS 5х4", ["length_m"] = 18, ["power_kw"] = 5.0, ["consumer"] = "Щит серверной" }
+                        )
+                    },
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A2", ["landscape"] = true, ["code"] = "2026-ЭОМ-02" }
+                });
+                var eomQr = llmEomRes["quality_report"] as JObject;
+                Assert(eomQr.Value<int>("score") >= 90 && eomQr.Value<int>("tiny_paper_texts") == 0, $"M18 EOM auto-layout quality: {eomQr}");
+                var eomDoc = DwgHelpers.LoadDocumentFromDisk(llmEomDwg, null);
+                var cjTexts = eomDoc.Layouts.First(l => l.IsPaperSpace).AssociatedBlock.Entities.OfType<TableEntity>()
+                    .SelectMany(t => t.Block?.Entities?.OfType<MText>() ?? Enumerable.Empty<MText>())
+                    .Select(m => DwgHelpers.GetMTextPlain(m)).ToList();
+                Assert(cjTexts.Any(t => t == "ЩР-1") && !cjTexts.Any(t => t.Contains("Схема однолинейная")),
+                    $"M18 EOM Cable Journal panel name not shortened: {string.Join("|", cjTexts)}");
+
+                // 17.5: Multi-layout Diff + Idempotent Revision Stamp
+                string llmModDwg = Path.Combine(dir, "m18_llm_arch_mod.dwg");
+                DwgEditor.EditAttributes(new JObject
+                {
+                    ["file_path"] = llmArchDwg,
+                    ["output_path"] = llmModDwg,
+                    ["updates"] = new JArray(new JObject { ["tag"] = "ШИФР", ["new_value"] = "2026-АР-99" })
+                });
+                var mlDiff = DwgDiffer.DiffDrawings(new JObject { ["file_old"] = llmArchDwg, ["file_new"] = llmModDwg, ["render_diff_png"] = false });
+                Assert(mlDiff.Value<int>("paper_space_changes_count") >= 1, $"M18 multi-layout diff missed Paper Space stamp edit: {mlDiff}");
+                string llmRevDwg1 = Path.Combine(dir, "m18_llm_rev1.dwg");
+                string llmRevDwg2 = Path.Combine(dir, "m18_llm_rev2.dwg");
+                RevisionCloudGenerator.AddRevisionClouds(new JObject { ["file_old"] = llmArchDwg, ["file_path"] = llmModDwg, ["output_path"] = llmRevDwg1, ["layout"] = "Лист 1", ["rev_number"] = "1", ["update_stamp"] = true });
+                var rc2 = RevisionCloudGenerator.AddRevisionClouds(new JObject { ["file_old"] = llmArchDwg, ["file_path"] = llmRevDwg1, ["output_path"] = llmRevDwg2, ["layout"] = "Лист 1", ["rev_number"] = "1", ["update_stamp"] = true });
+                Assert(rc2.Value<int>("clouds_added") == 0 && rc2.Value<int>("skipped_stamp_zones") >= 1, $"M18 should not cloud the stamp itself: {rc2}");
+                var revDoc = DwgHelpers.LoadDocumentFromDisk(llmRevDwg2, null);
+                var stBlock = revDoc.Layouts.First(l => l.Name == "Лист 1").AssociatedBlock.Entities.OfType<Insert>().First(i => (i.Block?.Name ?? "").Contains("Штамп"));
+                string izm2 = stBlock.Attributes.FirstOrDefault(a => a.Tag == "ИЗМ_2")?.Value ?? "";
+                Assert(string.IsNullOrWhiteSpace(izm2), $"M18 idempotent rev_number='1' leaked into ИЗМ_2='{izm2}'!");
+
+                // 17.6: MEP auto-discipline inference + interior T-junction TeeCount == 1
+                string llmMepDwg = Path.Combine(dir, "m18_llm_mep.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = llmMepDwg,
+                    ["entities"] = new JArray(
+                        new JObject { ["type"] = "line", ["start"] = new JArray(1000, 3000), ["end"] = new JArray(9000, 3000), ["layer"] = "ОВ_Воздуховоды" },
+                        new JObject { ["type"] = "line", ["start"] = new JArray(5000, 3000), ["end"] = new JArray(5000, 6000), ["layer"] = "ОВ_Воздуховоды" }
+                    )
+                });
+                var mepAuto = MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject { ["file_path"] = llmMepDwg, ["layers"] = new JArray("ОВ_Воздуховоды") });
+                Assert(mepAuto.Value<string>("mode") == "hvac", $"M18 MEP auto-discipline expected hvac, got {mepAuto}");
+                Assert(mepAuto["branches"][0].Value<int>("tees") == 1, $"M18 MEP T-junction expected tees=1, got {mepAuto}");
+
+                // 17.7: AlbumPublisher zero duplicate sheet numbers when bundling Sheet 1 drawings with cover sheet list
+                string llmAlbPdf = Path.Combine(dir, "m18_llm_album.pdf");
+                var albRes = AlbumPublisher.PublishAlbum(new JObject
+                {
+                    ["output_pdf"] = llmAlbPdf,
+                    ["include_sheet_list"] = true,
+                    ["drawings"] = new JArray(
+                        new JObject { ["file_path"] = llmAxoDwg, ["sheet"] = "1", ["name"] = "Аксонометрия В1" },
+                        new JObject { ["file_path"] = llmKjDwg, ["sheet"] = "2", ["name"] = "Балка Бм-1" }
+                    )
+                });
+                Assert((albRes["duplicate_sheet_numbers"] as JArray)?.Count == 0, $"M18 AlbumPublisher duplicate sheets: {albRes}");
+
+                passed.Add("m18_live_llm_eval_regressions");
+            }
+
+            // Test 18: Procedural CAD Geometry Operators, Sandboxed cad_script Engine, Road Corridor & Steel Truss Generators!
+            {
+                // 18.1: Sandbox infinite loop protection (must abort cleanly, never hang!)
+                var infRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m19_inf_should_not_save.dwg"),
+                    ["cad_script"] = "let x = 0; while (true) { x++; }"
+                });
+                Assert(infRes.Value<bool>("created") == false, $"M19 infinite loop should fail cleanly: {infRes}");
+                Assert((infRes.Value<string>("script_error") ?? "").Contains("лимит"), $"M19 infinite loop missing limit msg: {infRes}");
+
+                // 18.2: Syntax error diagnostic includes line number
+                var synRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m19_syn_err.dwg"),
+                    ["cad_script"] = "let a = 10;\nlet b = (20 + ;\ncad.circle(0, 0, a);"
+                });
+                Assert(synRes.Value<bool>("created") == false && synRes.Value<int>("script_error_line") == 2,
+                    $"M19 syntax error should report line 2: {synRes}");
+
+                // 18.3: Full cad_script (loops, functions, closures, withMirrorX, bezier, fillet, truss, blockDef, arrayPolar, arrayGrid, dim, addPaperTable, cad.log)
+                string scriptDwg = Path.Combine(dir, "m19_cad_script_flange.dwg");
+                string flangeScript = @"
+cad.layer('КМ_Контур', 7, 0.50);
+cad.layer('КМ_Болты', 3, 0.25);
+cad.layer('СПДС_Оси', 1, 0.18, 'CENTER');
+cad.setLayer('КМ_Контур');
+
+const R_out = params.outer_r || 220;
+const R_in  = 110;
+const R_pcd = 170;
+const N_bolts = params.bolts || 8;
+
+// Custom reusable M20 bolt block
+cad.blockDef('BOLT_M20', () => {
+    cad.circle(0, 0, 11);
+    cad.regularPolygon(0, 0, 18, 6, 30);
+});
+
+// Outer & inner flange rings + bolt pitch circle
+cad.circle(0, 0, R_out);
+cad.circle(0, 0, R_in);
+cad.circle(0, 0, R_pcd, { layer: 'СПДС_Оси', linetype: 'CENTER' });
+cad.centerline(-R_out - 35, 0, R_out + 35, 0);
+cad.centerline(0, -R_out - 35, 0, R_out + 35);
+
+// Polar array of bolts around pitch circle
+const b0 = cad.group(() => {
+    cad.insert('BOLT_M20', R_pcd, 0, 1.0, 0, { layer: 'КМ_Болты' });
+});
+cad.arrayPolar(b0, N_bolts, 0, 0, 360, true);
+
+// Symmetric gusset ribs via withMirrorX
+cad.withMirrorX(0, () => {
+    cad.fillet([[R_in, -20], [R_out - 15, -14], [R_out - 15, 14], [R_in, 20]], 5, true, { layer: 'КМ_Контур' });
+});
+
+// Dimensions & computed summary log + Paper Space table
+cad.dimDiameter(0, 0, R_out * 2, 35);
+cad.dimDiameter(0, 0, R_pcd * 2, -45);
+cad.leader(R_pcd, 0, R_out + 60, 140, `${N_bolts} отв. Ø22 (М20)`, `по Ø${R_pcd * 2}`);
+const b = cad.bounds();
+cad.log(`Flange bounds: ${round(b.width)}x${round(b.height)}, bolts=${N_bolts}`);
+cad.addPaperTable('Параметры фланца', ['Параметр', 'Значение'], [
+    ['Наружный диаметр', `Ø${R_out * 2} мм`],
+    ['Внутренний диаметр', `Ø${R_in * 2} мм`],
+    ['Окружность болтов', `Ø${R_pcd * 2} мм`],
+    ['Болты М20 ГОСТ 7798', `${N_bolts} шт.`]
+], [55, 45], 'top_right');
+";
+                var scRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = scriptDwg,
+                    ["scale"] = "1:5",
+                    ["cad_script"] = new JObject
+                    {
+                        ["code"] = flangeScript,
+                        ["params"] = new JObject { ["outer_r"] = 220, ["bolts"] = 8 }
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-КМ-ФЛ1",
+                        ["drawing_title"] = "Фланец стальной Ду200 (cad_script)"
+                    }
+                });
+                Assert(scRes.Value<bool>("created") && File.Exists(scriptDwg), $"M19 cad_script build failed: {scRes}");
+                Assert(scRes["script_stats"].Value<int>("entities_created") >= 15, $"M19 cad_script entity count too low: {scRes}");
+                Assert((scRes["script_log"] as JArray)?.Count == 1, $"M19 cad_script log missing: {scRes}");
+                var scQr = scRes["quality_report"] as JObject;
+                Assert(scQr.Value<int>("score") >= 90 && scQr.Value<int>("paper_space_collisions") == 0, $"M19 cad_script quality failed: {scQr}");
+                // Regression: verify polar-arrayed Insert bolts keep exact 1.0x1.0 scale at 45°/135°/225°/315° (no ACadSharp matrix skew!)
+                var scDoc = DwgHelpers.LoadDocumentFromDisk(scriptDwg, null);
+                var boltIns = scDoc.ModelSpace.Entities.OfType<Insert>().Where(i => i.Block?.Name == "BOLT_M20").ToList();
+                Assert(boltIns.Count == 8, $"M19 expected 8 polar-arrayed BOLT_M20 inserts, got {boltIns.Count}");
+                Assert(boltIns.All(b => Math.Abs(b.XScale - 1.0) < 1e-4 && Math.Abs(b.YScale - 1.0) < 1e-4),
+                    "M19 polar-arrayed Insert scale was distorted during 2D rotation!");
+
+                // 18.4: Road Corridor Macro (filleted curves, lanes, slopes, PK stationing, Paper Space BOQ table)
+                string roadDwg = Path.Combine(dir, "m19_road_corridor.dwg");
+                var roadRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = roadDwg,
+                    ["scale"] = "1:500",
+                    ["road_corridor"] = new JObject
+                    {
+                        ["name"] = "Подъездная дорога №1",
+                        ["centerline"] = new JArray(new JArray(0, 0), new JArray(65000, 0), new JArray(115000, 42000)),
+                        ["curve_radius"] = 18000,
+                        ["lanes"] = 2,
+                        ["lane_width"] = 3500,
+                        ["shoulder_width"] = 1500,
+                        ["sidewalk_width"] = 1500,
+                        ["slope_width"] = 2500,
+                        ["build_boq_table"] = true
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A2",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-ГП-АД1",
+                        ["drawing_title"] = "План подъездной автодороги"
+                    }
+                });
+                Assert(roadRes.Value<bool>("created") && File.Exists(roadDwg), $"M19 road_corridor failed: {roadRes}");
+                var roadQr = roadRes["quality_report"] as JObject;
+                Assert(roadQr.Value<int>("score") >= 90 && roadQr.Value<int>("paper_space_collisions") == 0, $"M19 road_corridor quality failed: {roadQr}");
+
+                // 18.5: Steel Truss Macro (24 m pitched Молодечно truss + ВРС table)
+                string trussDwg = Path.Combine(dir, "m19_steel_truss.dwg");
+                var trussRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = trussDwg,
+                    ["scale"] = "1:100",
+                    ["steel_truss"] = new JObject
+                    {
+                        ["mark"] = "ФМ-1",
+                        ["span_mm"] = 24000,
+                        ["height_edge_mm"] = 1800,
+                        ["height_ridge_mm"] = 3000,
+                        ["panels"] = 12,
+                        ["bracing"] = "warren_v",
+                        ["top_chord_profile"] = "Гнз 140х140х5",
+                        ["bottom_chord_profile"] = "Гнз 120х120х5",
+                        ["web_profile"] = "Гнз 100х100х4",
+                        ["steel_grade"] = "С255",
+                        ["gusset_plates"] = true,
+                        ["build_spec_table"] = true
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A2",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "2026-КМ-ФМ1",
+                        ["drawing_title"] = "Ферма стропильная ФМ-1 (L=24м)"
+                    }
+                });
+                Assert(trussRes.Value<bool>("created") && File.Exists(trussDwg), $"M19 steel_truss failed: {trussRes}");
+                var trussQr = trussRes["quality_report"] as JObject;
+                Assert(trussQr.Value<int>("score") >= 90 && trussQr.Value<int>("paper_space_collisions") == 0, $"M19 steel_truss quality failed: {trussQr}");
+
+                // 18.6: Declarative procedural entities + modify_geometry run_script
+                string procModDwg = Path.Combine(dir, "m19_modified_by_script.dwg");
+                var modScRes = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = scriptDwg,
+                    ["output_path"] = procModDwg,
+                    ["scale"] = "1:5",
+                    ["operations"] = new JArray(
+                        new JObject
+                        {
+                            ["action"] = "run_script",
+                            ["code"] = "const b = cad.bounds(); cad.text(b.cx, b.minY - 40, 'ДОБАВЛЕНО СКРИПТОМ', 15, { align: 'center' });"
+                        }
+                    )
+                });
+                Assert(modScRes.Value<int>("added_count") == 1 && File.Exists(procModDwg), $"M19 modify_geometry run_script failed: {modScRes}");
+
+                passed.Add("m19_procedural_cad_script_road_truss");
+            }
+
+            // Test 19: Exact 2D Boolean CSG (Union/Subtract/Intersect/Xor + Collinear + Holes + Clipping)
+            //          & Live-Scene Script Editing (cad.query / entityInfo / entityBounds / setProps / remove / clearLayer)!
+            {
+                // 19.1: Touching collinear union -> 1 simplified 4-vertex rect of area 20000
+                var sq1 = PolygonBoolean2D.RectPoly(0, 0, 100, 100);
+                var sq2 = PolygonBoolean2D.RectPoly(100, 0, 100, 100);
+                var uRes = PolygonBoolean2D.Execute(new List<List<XY>> { sq1 }, new List<List<XY>> { sq2 }, PolyBoolOp.Union);
+                Assert(uRes.Outers.Count == 1 && uRes.Holes.Count == 0 && uRes.Outers[0].Count == 4 && Math.Abs(uRes.TotalArea - 20000.0) < 1.0,
+                    $"M20 collinear union failed: outers={uRes.Outers.Count} verts={uRes.Outers.FirstOrDefault()?.Count} area={uRes.TotalArea}");
+
+                // 19.2: Plate minus interior circle + obround slot -> 1 outer, 2 holes, exact net area!
+                var plate = PolygonBoolean2D.RectPoly(0, 0, 200, 100);
+                var holeC = PolygonBoolean2D.CirclePoly(60, 50, 20, 36);
+                var holeS = PolygonBoolean2D.SlotPoly(120, 50, 160, 50, 20, 12);
+                var sRes = PolygonBoolean2D.Execute(new List<List<XY>> { plate }, new List<List<XY>> { holeC, holeS }, PolyBoolOp.Subtract);
+                double expNet = 20000.0 - Math.Abs(PolygonBoolean2D.SignedArea(holeC)) - Math.Abs(PolygonBoolean2D.SignedArea(holeS));
+                Assert(sRes.Outers.Count == 1 && sRes.Holes.Count == 2 && Math.Abs(sRes.TotalArea - expNet) < 5.0,
+                    $"M20 plate subtract holes failed: outers={sRes.Outers.Count} holes={sRes.Holes.Count} area={sRes.TotalArea} exp={expNet}");
+
+                // 19.3: Corner notch subtraction -> 1 L-shape outer of 6 vertices, 0 holes, area 17500
+                var notch = PolygonBoolean2D.RectPoly(150, 50, 100, 100);
+                var nRes = PolygonBoolean2D.Execute(new List<List<XY>> { plate }, new List<List<XY>> { notch }, PolyBoolOp.Subtract);
+                Assert(nRes.Outers.Count == 1 && nRes.Holes.Count == 0 && nRes.Outers[0].Count == 6 && Math.Abs(nRes.TotalArea - 17500.0) < 1.0,
+                    $"M20 notch subtract failed: outers={nRes.Outers.Count} verts={nRes.Outers.FirstOrDefault()?.Count} area={nRes.TotalArea}");
+
+                // 19.4: Intersection & XOR
+                var ov1 = PolygonBoolean2D.RectPoly(0, 0, 100, 100);
+                var ov2 = PolygonBoolean2D.RectPoly(50, 50, 100, 100);
+                var iRes = PolygonBoolean2D.Execute(new List<List<XY>> { ov1 }, new List<List<XY>> { ov2 }, PolyBoolOp.Intersect);
+                Assert(iRes.Outers.Count == 1 && Math.Abs(iRes.TotalArea - 2500.0) < 1.0, $"M20 intersect failed: area={iRes.TotalArea}");
+                var innerSq = PolygonBoolean2D.RectPoly(25, 25, 50, 50);
+                var xRes = PolygonBoolean2D.Execute(new List<List<XY>> { ov1 }, new List<List<XY>> { innerSq }, PolyBoolOp.Xor);
+                Assert(xRes.Outers.Count == 1 && xRes.Holes.Count == 1 && Math.Abs(xRes.TotalArea - 7500.0) < 1.0,
+                    $"M20 xor failed: outers={xRes.Outers.Count} holes={xRes.Holes.Count} area={xRes.TotalArea}");
+
+                // 19.5: Line clipping against polygon (inside & outside)
+                var clipIn = PolygonBoolean2D.ClipSegmentToPolygons(new XY(-50, 50), new XY(150, 50), new List<List<XY>> { ov1 }, true);
+                var clipOut = PolygonBoolean2D.ClipSegmentToPolygons(new XY(-50, 50), new XY(150, 50), new List<List<XY>> { ov1 }, false);
+                Assert(clipIn.Count == 1 && Math.Abs(clipIn[0].Item1.X - 0.0) < 1e-3 && Math.Abs(clipIn[0].Item2.X - 100.0) < 1e-3, "M20 clipInside failed");
+                Assert(clipOut.Count == 2, $"M20 clipOutside expected 2 segments, got {clipOut.Count}");
+
+                // 19.6: cad_script full CSG + hole-aware hatch + steelProfile + doubleLine + windowRow
+                string csgDwg = Path.Combine(dir, "m20_csg_bracket.dwg");
+                string csgCode = @"
+cad.layer('КМ_Пластина', 7, 0.50);
+cad.layer('КМ_Прокат', 5, 0.40);
+cad.layer('АР_Окна', 4, 0.25);
+cad.setLayer('КМ_Пластина');
+const body = cad.polyUnion([cad.rectPoly(0, 0, 400, 220, 20), cad.circlePoly(200, 220, 110, 36)]);
+const res = cad.subtract(body, [
+    cad.circlePoly(200, 220, 50, 32),
+    cad.slotPoly(60, 80, 130, 80, 30, 12),
+    cad.slotPoly(270, 80, 340, 80, 30, 12)
+], { hatch: 'STEEL', hatch_scale: 12 });
+cad.steelProfile('I', 620, 160, 240, 120, 8, 12, { layer: 'КМ_Прокат', hatch: 'STEEL', hatch_scale: 10 });
+cad.doubleLine([[0, -140], [350, -140], [450, -80]], 40, false, { layer: 'КМ_Прокат' });
+cad.windowRow(800, 40, 400, 180, 3, 25, true, { layer: 'АР_Окна' });
+cad.dim(0, 0, 400, 0, -55);
+cad.log(`CSG area=${round(res.area)}, holes=${res.holes.length}`);
+";
+                var csgBuild = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = csgDwg,
+                    ["scale"] = "1:10",
+                    ["cad_script"] = csgCode,
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["code"] = "2026-КМ-CSG" }
+                });
+                Assert(csgBuild.Value<bool>("created") && File.Exists(csgDwg), $"M20 CSG build failed: {csgBuild}");
+                var csgDoc = DwgHelpers.LoadDocumentFromDisk(csgDwg, null);
+                var csgHatch = csgDoc.ModelSpace.Entities.OfType<Hatch>().FirstOrDefault(h => h.Paths.Count == 4); // 1 outer + 3 holes!
+                Assert(csgHatch != null, $"M20 expected hole-aware hatch with 4 paths (1 outer + 3 holes), found paths: {string.Join(",", csgDoc.ModelSpace.Entities.OfType<Hatch>().Select(h => h.Paths.Count))}");
+                Assert(csgBuild["quality_report"].Value<int>("score") >= 90, $"M20 CSG quality low: {csgBuild["quality_report"]}");
+
+                // 19.7: Live-Scene Script Editing (query + entityInfo + entityBounds + setProps + clearLayer + remove)
+                string editedDwg = Path.Combine(dir, "m20_live_edited.dwg");
+                var liveRes = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = csgDwg,
+                    ["output_path"] = editedDwg,
+                    ["scale"] = "1:10",
+                    ["operations"] = new JArray(new JObject
+                    {
+                        ["action"] = "run_script",
+                        ["code"] = @"
+const winItems = cad.query({ layer: 'АР_Окна' });
+const wb = cad.entityBounds(winItems);
+const cleared = cad.clearLayer('АР_Окна');
+const steel = cad.query({ layer: 'КМ_Прокат' });
+const changed = cad.setProps(steel, { color: 1 });
+cad.windowRow(wb.minX, wb.minY, wb.width, wb.height, 4, 20, false, { layer: 'АР_Окна' });
+cad.log(`cleared=${cleared}, restyled=${changed}, layers=${cad.listLayers().length}`);
+"
+                    })
+                });
+                Assert(liveRes.Value<int>("deleted_count") > 0 && liveRes.Value<int>("properties_changed_count") > 0 && liveRes.Value<int>("added_count") > 0,
+                    $"M20 live-scene script mutation counts wrong: {liveRes}");
+                Assert((liveRes["script_log"] as JArray)?.Count == 1, $"M20 live-scene script_log missing: {liveRes}");
+
+                // 19.8: Sparse script triggers constructive script_refinement_hint
+                var sparseRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m20_sparse.dwg"),
+                    ["scale"] = "1:100",
+                    ["cad_script"] = "cad.rect(0, 0, 5000, 3000); cad.line(0, 0, 5000, 3000);",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true }
+                });
+                Assert(!string.IsNullOrWhiteSpace(sparseRes.Value<string>("script_refinement_hint")),
+                    $"M20 sparse script should emit script_refinement_hint: {sparseRes}");
+
+                // 19.9: Quality Gate detects text crossing closed detail contour & circle when auto_resolve_overlaps=false,
+                //       AND AnnotationLayoutSolver auto-nudges it clear when auto_resolve_overlaps=true!
+                var crossOff = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m20_text_cross_off.dwg"),
+                    ["scale"] = "1:10",
+                    ["auto_resolve_overlaps"] = false,
+                    ["cad_script"] = "cad.circle(0, 0, 180); cad.text(180, 0, 'НАЕЗД НА КРУГ', 35, { align: 'center' });",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true }
+                });
+                var crossOffQr = crossOff["quality_report"] as JObject;
+                Assert(crossOffQr.Value<int>("geometry_text_crossings") >= 1 && crossOffQr.Value<int>("score") < 100,
+                    $"M20 expected scorer to catch text crossing circle contour: {crossOffQr}");
+
+                var crossAuto = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m20_text_cross_auto.dwg"),
+                    ["scale"] = "1:10",
+                    ["auto_resolve_overlaps"] = true,
+                    ["cad_script"] = "cad.circle(0, 0, 180); cad.text(180, 0, 'НАЕЗД НА КРУГ', 35, { align: 'center' });",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true }
+                });
+                var crossAutoQr = crossAuto["quality_report"] as JObject;
+                Assert(crossAutoQr.Value<int>("geometry_text_crossings") == 0 && crossAuto.Value<int>("overlaps_auto_resolved") >= 1,
+                    $"M20 expected AnnotationLayoutSolver to auto-nudge text off circle contour: {crossAuto}");
+
+                // 19.10: Quality Gate catches scale mismatch (400mm bracket with scale='1:100' -> VP zooms to ~1:2 vs 1:100 dims) + giant paper text!
+                var badScaleRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m20_scale_mismatch.dwg"),
+                    ["scale"] = "1:100",
+                    ["cad_script"] = "cad.rect(0, 0, 400, 240); cad.dim(0, 0, 400, 0, -40); cad.text(200, 320, 'ГИГАНТСКИЙ ТЕКСТ', 250, { align: 'center' });",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["scale"] = "1:2" }
+                });
+                var badScaleQr = badScaleRes["quality_report"] as JObject;
+                Assert(badScaleQr.Value<int>("scale_mismatches") >= 1 && badScaleQr.Value<int>("oversized_paper_texts") >= 1 && badScaleQr.Value<int>("score") < 85,
+                    $"M20 expected scorer to catch scale_mismatches & oversized_paper_texts: {badScaleQr}");
+
+                // 19.11: Huge 300m meter-scale street drawing -> tight bbox zoom (no 600m clamp!) + cloneBlock/editBlock on 1 bench + explode on another!
+                string streetDwg = Path.Combine(dir, "m20_street_meters.dwg");
+                var streetRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = streetDwg,
+                    ["units"] = "Meters",
+                    ["scale"] = "1:500",
+                    ["cad_script"] = @"
+cad.layer('УЛИЦА_Дорога', 7, 0.35);
+cad.layer('МАФ_Лавочки', 3, 0.25);
+cad.line(0, 0, 300, 0, { layer: 'УЛИЦА_Дорога' });
+cad.line(0, 12, 300, 12, { layer: 'УЛИЦА_Дорога' });
+cad.blockDef('МАФ_Лавочка', () => {
+    cad.rect(-0.9, -0.3, 1.8, 0.6);
+    cad.line(-0.9, -0.3, -0.9, 0.3);
+    cad.line(0.9, -0.3, 0.9, 0.3);
+});
+cad.insert('МАФ_Лавочка', 50, 5, 1, 0, null, { layer: 'МАФ_Лавочки' });
+cad.insert('МАФ_Лавочка', 150, 5, 1, 0, null, { layer: 'МАФ_Лавочки' });
+cad.insert('МАФ_Лавочка', 250, 5, 1, 15, null, { layer: 'МАФ_Лавочки' });
+"
+                });
+                Assert(streetRes.Value<bool>("created"), $"M20 street build failed: {streetRes}");
+
+                // Meter-scale tight zoom around bench #2 (2.4 x 1.2 m) must NOT inflate to 600 m!
+                string benchBeforePng = Path.Combine(dir, "m20_bench_before.png");
+                var zoomRes = DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = streetDwg,
+                    ["layout"] = "Model",
+                    ["bbox"] = new JArray(148.8, 4.4, 151.2, 5.6),
+                    ["show_grid"] = true,
+                    ["show_handles"] = true,
+                    ["output_path"] = benchBeforePng
+                });
+                var zb = zoomRes["bbox"] as JArray;
+                Assert(zb != null && zb.Count == 4, $"M20 zoom bbox missing: {zoomRes}");
+                double zoomW = zb[2].Value<double>() - zb[0].Value<double>();
+                Assert(zoomW > 2.0 && zoomW < 3.5 && File.Exists(benchBeforePng),
+                    $"M20 meter-scale bbox zoom expected ~2.7m width (no 600m blowup), got {zoomW}m: {zoomRes}");
+
+                // Clone bench #2 block & add bolts inside ONLY bench #2, plus explode bench #3 in ModelSpace
+                string streetModDwg = Path.Combine(dir, "m20_street_meters_mod.dwg");
+                var streetMod = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = streetDwg,
+                    ["output_path"] = streetModDwg,
+                    ["operations"] = new JArray(new JObject
+                    {
+                        ["action"] = "run_script",
+                        ["code"] = @"
+const b2 = cad.query({ bbox: [148.5, 4.0, 151.5, 6.0], block: 'МАФ_Лавочка' });
+if (b2.length === 1) {
+    const newBlk = cad.cloneBlock(b2[0].id, 'МАФ_Лавочка_Болты');
+    cad.editBlock(newBlk, () => {
+        cad.arc(-0.9, 0.0, 0.25, 90, 270);
+        cad.arc(0.9, 0.0, 0.25, -90, 90);
+        for (const bx of [-0.82, 0.82]) {
+            for (const by of [-0.22, 0.22]) {
+                cad.circle(bx, by, 0.025);
+                cad.regularPolygon(bx, by, 0.04, 6, 0);
+            }
+        }
+    });
+    cad.log('cloned=' + newBlk);
+}
+const b3 = cad.query({ bbox: [248.0, 3.5, 252.0, 6.5], block: 'МАФ_Лавочка' });
+if (b3.length === 1) {
+    const explodedIds = cad.explode(b3[0].id);
+    cad.log('exploded=' + explodedIds.length);
+}
+"
+                    })
+                });
+                Assert(streetMod.Value<bool>("saved"), $"M20 street block edit failed: {streetMod}");
+                var modStreetDoc = DwgHelpers.LoadDocumentFromDisk(streetModDwg, null);
+                var origBlk = modStreetDoc.BlockRecords.FirstOrDefault(b => b.Name == "МАФ_Лавочка");
+                var boltBlk = modStreetDoc.BlockRecords.FirstOrDefault(b => b.Name == "МАФ_Лавочка_Болты");
+                Assert(origBlk != null && boltBlk != null && boltBlk.Entities.Count >= origBlk.Entities.Count + 10,
+                    $"M20 expected cloned bench block with +10 entities (2 arcs + 8 bolt primitives), orig={origBlk?.Entities.Count} bolt={boltBlk?.Entities.Count}");
+                int remainingOrigInserts = modStreetDoc.ModelSpace.Entities.OfType<Insert>().Count(i => i.Block?.Name == "МАФ_Лавочка");
+                int newBoltInserts = modStreetDoc.ModelSpace.Entities.OfType<Insert>().Count(i => i.Block?.Name == "МАФ_Лавочка_Болты");
+                Assert(remainingOrigInserts == 1 && newBoltInserts == 1,
+                    $"M20 expected 1 untouched bench + 1 cloned bench + 1 exploded bench, got orig={remainingOrigInserts} bolt={newBoltInserts}");
+
+                passed.Add("m20_boolean_csg_and_live_scene_script");
+            }
+
+            // 21. M21: Interactive Visual Editing Scene Exporter (ModelSpace + PaperSpace Viewport inverse projection)
+            {
+                var modelScene = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["layout"] = "Model",
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1800,
+                    ["show_grid"] = true
+                });
+                string mPng = modelScene.Value<string>("image_path");
+                Assert(!string.IsNullOrEmpty(mPng) && File.Exists(mPng), "M21 Model interactive PNG missing");
+                Assert(modelScene.Value<int>("width") > 800 && modelScene.Value<int>("height") > 500, "M21 invalid dimensions");
+                var mPicks = modelScene["pickables"] as JArray;
+                Assert(mPicks != null && mPicks.Count >= 15, $"M21 expected >=15 Model pickables, got {mPicks?.Count ?? 0}");
+                var mTr = modelScene["transform"] as JObject;
+                Assert(mTr != null && mTr.Value<double>("scale") > 0, "M21 transform scale must be positive");
+                var mWb = mTr["world_bbox"] as JArray;
+                Assert(mWb != null && mWb.Count == 4, "M21 transform world_bbox missing");
+
+                // Verify exact world<->pixel round-trip against an emitted pickable
+                var samplePick = mPicks.OfType<JObject>().First(p => (p["px"] as JArray)?.Count == 4);
+                var spWb = samplePick["wb"] as JArray;
+                var spPx = samplePick["px"] as JArray;
+                double sc = mTr.Value<double>("scale");
+                double ox = mTr.Value<double>("offset_x");
+                double oy = mTr.Value<double>("offset_y");
+                double minX = mWb[0].Value<double>();
+                double maxY = mWb[3].Value<double>();
+                double expectedPxMinX = ox + (spWb[0].Value<double>() - minX) * sc;
+                double expectedPxMinY = oy + (maxY - spWb[3].Value<double>()) * sc;
+                Assert(Math.Abs(expectedPxMinX - spPx[0].Value<double>()) < 1.5,
+                    $"M21 pixel X mismatch: expected={expectedPxMinX:F2} actual={spPx[0]}");
+                Assert(Math.Abs(expectedPxMinY - spPx[1].Value<double>()) < 1.5,
+                    $"M21 pixel Y mismatch: expected={expectedPxMinY:F2} actual={spPx[1]}");
+
+                // PaperSpace layout with Viewport: must emit viewports[] with invertible paper_to_model matrix AND ModelSpace pickables!
+                var availLayouts = modelScene["available_layouts"] as JArray;
+                var paperLayObj = availLayouts?.OfType<JObject>().FirstOrDefault(l => l.Value<bool>("is_paper_space"));
+                Assert(paperLayObj != null, "M21 showcase_1_arch_plan must have a PaperSpace layout");
+                var paperScene = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["layout"] = paperLayObj.Value<string>("name"),
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1800,
+                    ["plot_style"] = "monochrome"
+                });
+                Assert(paperScene.Value<bool>("is_paper_space"), "M21 expected PaperSpace scene");
+                var vps = paperScene["viewports"] as JArray;
+                Assert(vps != null && vps.Count >= 1, "M21 expected >=1 active PaperSpace viewport");
+                var vp0 = vps[0] as JObject;
+                var m2pArr = vp0["model_to_paper"] as JArray;
+                var p2mArr = vp0["paper_to_model"] as JArray;
+                Assert(m2pArr != null && m2pArr.Count == 6 && p2mArr != null && p2mArr.Count == 6, "M21 viewport matrices missing");
+                // Round-trip a ModelSpace point (6000, 4500) -> Paper -> Model
+                double mx = 6000.0, my = 4500.0;
+                double ppx = m2pArr[0].Value<double>() * mx + m2pArr[1].Value<double>() * my + m2pArr[4].Value<double>();
+                double ppy = m2pArr[2].Value<double>() * mx + m2pArr[3].Value<double>() * my + m2pArr[5].Value<double>();
+                double rmx = p2mArr[0].Value<double>() * ppx + p2mArr[1].Value<double>() * ppy + p2mArr[4].Value<double>();
+                double rmy = p2mArr[2].Value<double>() * ppx + p2mArr[3].Value<double>() * ppy + p2mArr[5].Value<double>();
+                Assert(Math.Abs(rmx - mx) < 1e-3 && Math.Abs(rmy - my) < 1e-3,
+                    $"M21 Viewport inverse round-trip failed: ({rmx:F3},{rmy:F3}) != ({mx},{my})");
+
+                var pPicks = paperScene["pickables"] as JArray;
+                int modelViaVpCount = pPicks.OfType<JObject>().Count(p => p.Value<string>("sp") == "M" && !string.IsNullOrEmpty(p.Value<string>("vp")));
+                int paperDirectCount = pPicks.OfType<JObject>().Count(p => p.Value<string>("sp") == "P");
+                Assert(modelViaVpCount >= 10 && paperDirectCount >= 5,
+                    $"M21 PaperSpace expected both ModelSpace-via-VP ({modelViaVpCount}) and PaperSpace ({paperDirectCount}) pickables");
+
+                // Deep-zoom tile test (zero-margin vector tile on both ModelSpace & PaperSpace)
+                var tileModel = InteractiveSceneExporter.RenderInteractiveTile(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["layout"] = "Model",
+                    ["world_bbox"] = new JArray(0, 0, 6000, 6000),
+                    ["max_px"] = 1200,
+                    ["output_dir"] = dir
+                });
+                string tPng = tileModel.Value<string>("image_path");
+                Assert(!string.IsNullOrEmpty(tPng) && File.Exists(tPng), "M21 Model deep-zoom tile PNG missing");
+                Assert(tileModel.Value<int>("width") == 1200 && tileModel.Value<int>("height") == 1200, "M21 square tile dims mismatch");
+                var tBox = tileModel["actual_world_bbox"] as JArray;
+                Assert(tBox != null && tBox.Count == 4 &&
+                       Math.Abs(tBox[0].Value<double>() - 0.0) < 1e-2 &&
+                       Math.Abs(tBox[2].Value<double>() - 6000.0) < 1e-2,
+                       $"M21 tile actual_world_bbox mismatch: {tBox}");
+                var tPicks = tileModel["pickables"] as JArray;
+                Assert(tPicks != null && tPicks.Count >= 5, "M21 tile pickables missing");
+
+                var tilePaper = InteractiveSceneExporter.RenderInteractiveTile(new JObject
+                {
+                    ["file_path"] = archDwg,
+                    ["layout"] = paperLayObj.Value<string>("name"),
+                    ["world_bbox"] = new JArray(20, 15, 220, 155),
+                    ["max_px"] = 1200,
+                    ["output_dir"] = dir
+                });
+                Assert(File.Exists(tilePaper.Value<string>("image_path")), "M21 PaperSpace deep-zoom tile PNG missing");
+
+                passed.Add("m21_interactive_scene_and_viewport_picking");
+            }
+
+            // 22. M22: Robust bounds (zero origin-pull from XLine/Ray/unresolved XRef/Defpoints + stray outlier auto-trim)
+            {
+                // Case A: Drawing at Moscow MSK-50 coords (2,200,000, 480,000) polluted with XLine, Ray, empty Insert,
+                // unresolved XRef at (0,0), and Defpoints dot at (0,0) -> MUST NOT stretch back to (0,0)!
+                var mskDoc = new CadDocument();
+                var defLay = new ACadSharp.Tables.Layer("Defpoints");
+                mskDoc.Layers.Add(defLay);
+                for (int i = 0; i < 20; i++)
+                {
+                    mskDoc.ModelSpace.Entities.Add(new Line(
+                        new XYZ(2200000 + i * 400, 480000, 0),
+                        new XYZ(2200000 + i * 400, 486000, 0)));
+                }
+                mskDoc.ModelSpace.Entities.Add(new XLine { FirstPoint = new XYZ(0, 0, 0), Direction = new XYZ(1, 0, 0) });
+                mskDoc.ModelSpace.Entities.Add(new Ray { StartPoint = new XYZ(0, 0, 0), Direction = new XYZ(0, 1, 0) });
+                mskDoc.ModelSpace.Entities.Add(new Point(new XYZ(0, 0, 0)) { Layer = defLay });
+                var emptyBlk = new ACadSharp.Tables.BlockRecord("EMPTY_ANCHOR_BLK");
+                mskDoc.BlockRecords.Add(emptyBlk);
+                mskDoc.ModelSpace.Entities.Add(new Insert(emptyBlk) { InsertPoint = new XYZ(0, 0, 0) });
+
+                var mskSlice = new LayoutSlice { Name = "Model", IsPaperSpace = false, Block = mskDoc.ModelSpace };
+                var mskBounds = DwgRenderer.CollectLayoutBounds(mskDoc, mskSlice);
+                Assert(mskBounds.IsValid && mskBounds.MinX > 2199000 && mskBounds.Width < 20000,
+                    $"M22 Case A pulled to origin! got [{mskBounds.MinX:F0}, {mskBounds.MinY:F0} .. {mskBounds.MaxX:F0}, {mskBounds.MaxY:F0}]");
+
+                // Case B: Drawing at (150000..180000, 80000..100000) with 2 real visible stray outliers at (0,0) & (950000,900000)
+                string outlierDwg = Path.Combine(dir, "m22_outliers.dwg");
+                var outDoc = new CadDocument();
+                for (int i = 0; i < 30; i++)
+                {
+                    outDoc.ModelSpace.Entities.Add(new Line(
+                        new XYZ(150000 + i * 1000, 80000, 0),
+                        new XYZ(150000 + i * 1000, 100000, 0)));
+                }
+                outDoc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 100, 0)));
+                outDoc.ModelSpace.Entities.Add(new Line(new XYZ(950000, 900000, 0), new XYZ(950100, 900100, 0)));
+                ACadSharp.IO.DwgWriter.Write(outlierDwg, outDoc);
+
+                var trimmedScene = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = outlierDwg,
+                    ["layout"] = "Model",
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1200
+                });
+                var trObj = trimmedScene["transform"] as JObject;
+                Assert(trObj.Value<bool>("bounds_trimmed"), "M22 Case B expected bounds_trimmed=true");
+                Assert(trObj.Value<int>("trimmed_outliers_count") == 2,
+                    $"M22 Case B expected 2 trimmed outliers, got {trObj.Value<int>("trimmed_outliers_count")}");
+                var tWb = trObj["world_bbox"] as JArray;
+                double tW = tWb[2].Value<double>() - tWb[0].Value<double>();
+                Assert(tW < 45000 && tWb[0].Value<double>() > 140000,
+                    $"M22 Case B trimmed bounds still too wide: {tWb}");
+
+                var fullScene = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = outlierDwg,
+                    ["layout"] = "Model",
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1200,
+                    ["full_extents"] = true
+                });
+                var fWb = fullScene["transform"]["world_bbox"] as JArray;
+                Assert((fWb[2].Value<double>() - fWb[0].Value<double>()) > 900000,
+                    $"M22 Case B full_extents=true expected full width >900000, got {fWb}");
+
+                // Case C: 5 equal sheets arranged in a row (X = 0..100000) -> MUST NOT falsely crop any sheet!
+                var multiDoc = new CadDocument();
+                for (int s = 0; s < 5; s++)
+                {
+                    double sx = s * 22000;
+                    for (int k = 0; k < 10; k++)
+                    {
+                        multiDoc.ModelSpace.Entities.Add(new Line(
+                            new XYZ(sx + k * 1500, 0, 0),
+                            new XYZ(sx + k * 1500, 12000, 0)));
+                    }
+                }
+                var multiSlice = new LayoutSlice { Name = "Model", IsPaperSpace = false, Block = multiDoc.ModelSpace };
+                var multiBounds = DwgRenderer.CollectLayoutBoundsDetailed(multiDoc, multiSlice, true, out _, out bool multiTrimmed, out _);
+                Assert(!multiTrimmed && multiBounds.MinX <= 100 && multiBounds.MaxX >= 95000,
+                    $"M22 Case C falsely trimmed multi-sheet layout! trimmed={multiTrimmed} box=[{multiBounds.MinX:F0}..{multiBounds.MaxX:F0}]");
+
+                // Case D: PaperSpace A0 sheet with 35 dense stamp texts in bottom-right corner + 1 Viewport + 1 A0 border
+                // + 1 stray note far away at X=6000 -> MUST keep full A0 sheet & Viewport, trim ONLY stray note at X=6000!
+                var a0Doc = new CadDocument();
+                var a0Blk = new ACadSharp.Tables.BlockRecord("*Paper_Space_TestA0");
+                // Outer A0 border [0..1189, 0..841]
+                var a0Border = new LwPolyline { IsClosed = true };
+                a0Border.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                a0Border.Vertices.Add(new LwPolyline.Vertex(new XY(1189, 0)));
+                a0Border.Vertices.Add(new LwPolyline.Vertex(new XY(1189, 841)));
+                a0Border.Vertices.Add(new LwPolyline.Vertex(new XY(0, 841)));
+                a0Blk.Entities.Add(a0Border);
+                // Active Viewport covering A0 sheet
+                a0Blk.Entities.Add(new Viewport { Center = new XYZ(594.5, 420.5, 0), Width = 1140, Height = 780, ViewHeight = 78000 });
+                // 35 dense stamp texts in bottom-right corner [1004..1184, 5..60]
+                for (int t = 0; t < 35; t++)
+                {
+                    a0Blk.Entities.Add(new TextEntity { Value = $"Поле {t}", InsertPoint = new XYZ(1010 + (t % 5) * 30, 8 + (t / 5) * 7, 0), Height = 2.5 });
+                }
+                // 1 stray scratch note way off-sheet at X=6000
+                a0Blk.Entities.Add(new TextEntity { Value = "Черновик", InsertPoint = new XYZ(6000, 3000, 0), Height = 5.0 });
+
+                var a0Slice = new LayoutSlice { Name = "Лист_А0", IsPaperSpace = true, Block = a0Blk };
+                var a0Bounds = DwgRenderer.CollectLayoutBoundsDetailed(a0Doc, a0Slice, true, out _, out bool a0Trimmed, out int a0Outliers);
+                Assert(a0Trimmed && a0Outliers == 1 &&
+                       a0Bounds.MinX <= 1.0 && a0Bounds.MaxX >= 1188.0 && a0Bounds.MaxX < 1500.0 &&
+                       a0Bounds.MinY <= 1.0 && a0Bounds.MaxY >= 840.0,
+                    $"M22 Case D A0 PaperSpace failed! trimmed={a0Trimmed} outliers={a0Outliers} box=[{a0Bounds.MinX:F1},{a0Bounds.MinY:F1}..{a0Bounds.MaxX:F1},{a0Bounds.MaxY:F1}]");
+
+                passed.Add("m22_bounds_no_origin_pull_and_outlier_trim");
+            }
+
+            // 23. Ultra-dense Civil/AR-SAND hatch performance & multi-viewport caching regression test
+            {
+                string denseDwg = Path.Combine(dir, "m23_dense_sand_hatches.dwg");
+                var denseDoc = new CadDocument();
+                var sandPat = new HatchPattern("AR-SAND");
+                for (int li = 0; li < 4; li++)
+                {
+                    var pl = new HatchPattern.Line
+                    {
+                        Angle = li * 0.78539816339,
+                        BasePoint = new XY(0, 0),
+                        Offset = new XY(0.25, 0.42)
+                    };
+                    pl.DashLengths.Add(0.0);
+                    pl.DashLengths.Add(-0.69);
+                    sandPat.Lines.Add(pl);
+                }
+
+                // 20 large 120-vertex AR-SAND hatches at PatternScale=0.01 (each > 1e9 theoretical segments!)
+                for (int hi = 0; hi < 20; hi++)
+                {
+                    var hatch = new Hatch
+                    {
+                        IsSolid = false,
+                        Pattern = sandPat,
+                        PatternScale = 0.01
+                    };
+                    var bp = new Hatch.BoundaryPath();
+                    var plEdge = new Hatch.BoundaryPath.Polyline { IsClosed = true };
+                    double cx = (hi % 5) * 400.0;
+                    double cy = (hi / 5) * 200.0;
+                    for (int vi = 0; vi < 120; vi++)
+                    {
+                        double ang = (2.0 * Math.PI * vi) / 120.0;
+                        plEdge.Vertices.Add(new XYZ(cx + 180.0 * Math.Cos(ang), cy + 80.0 * Math.Sin(ang), 0));
+                    }
+                    bp.Edges.Add(plEdge);
+                    hatch.Paths.Add(bp);
+                    denseDoc.Entities.Add(hatch);
+                }
+
+                // Populate PaperSpace layout with 6 Viewports projecting the 20 dense hatches 6x
+                var psBlk = denseDoc.PaperSpace;
+                for (int v = 0; v < 6; v++)
+                {
+                    psBlk.Entities.Add(new Viewport
+                    {
+                        Center = new XYZ(140 + (v % 3) * 260, 150 + (v / 3) * 280, 0),
+                        Width = 240,
+                        Height = 220,
+                        ViewCenter = new XY(800, 300),
+                        ViewHeight = 900
+                    });
+                }
+
+                DwgHelpers.SaveDocument(denseDoc, denseDwg);
+
+                var swDense = Stopwatch.StartNew();
+                var renRes = DwgRenderer.Render(new JObject
+                {
+                    ["file_path"] = denseDwg,
+                    ["output_dir"] = dir,
+                    ["max_layouts"] = 4,
+                    ["max_px"] = 1800
+                });
+                var sceneRes = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = denseDwg,
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1800
+                });
+                swDense.Stop();
+
+                Assert(swDense.ElapsedMilliseconds < 5000,
+                    $"M23 dense AR-SAND multi-viewport render took too long: {swDense.ElapsedMilliseconds}ms!");
+                Assert((renRes["images"] as JArray)?.Count >= 2, "M23 expected >= 2 rendered layouts");
+                Assert(File.Exists(sceneRes.Value<string>("image_path")), "M23 interactive scene PNG missing");
+
+                passed.Add("m23_dense_hatch_performance_and_no_timeout");
+            }
+
+            // 24. Spline (0,0) spike immunity + DwgGeometryModifier malformed LLM key normalization & block_name in-place scaling
+            {
+                // Case A: Spline at (-2080, 9282) with 1e-14 noisy starting knots (reproduces ACadSharp TryPolygonalVertexes (0,0) bug!)
+                var spl = new Spline { Degree = 3 };
+                for (int i = 0; i < 6; i++)
+                    spl.ControlPoints.Add(new XYZ(-2080.0 - i * 0.2, 9282.5 - i * 0.1, 0));
+                spl.Knots.Add(1.30108923485315);
+                spl.Knots.Add(1.30108923485315);
+                spl.Knots.Add(1.30108923485316);
+                spl.Knots.Add(1.30108923485316);
+                spl.Knots.Add(1.7);
+                spl.Knots.Add(2.1);
+                spl.Knots.Add(2.45);
+                spl.Knots.Add(2.45);
+                spl.Knots.Add(2.45);
+                spl.Knots.Add(2.45);
+
+                var sPts = GeometryMath2D.SampleSpline(spl, 32);
+                Assert(sPts.Count >= 2, "M24 SampleSpline returned empty");
+                foreach (var sp in sPts)
+                    Assert(sp.X < -2000.0 && sp.Y > 9000.0, $"M24 SampleSpline leaked bogus spike ({sp.X:F2},{sp.Y:F2})!");
+
+                var sb = GeometryMath2D.ComputeEntityBounds(spl, Xform2D.Identity);
+                Assert(sb.IsValid && sb.MinX < -2000.0 && sb.MaxX < -2000.0 && sb.MinY > 9000.0,
+                    $"M24 Spline bounds pulled toward origin: [{sb.MinX:F1},{sb.MinY:F1}..{sb.MaxX:F1},{sb.MaxY:F1}]");
+
+                // Case B: DwgGeometryModifier handles malformed LLM key "handles [" AND block_name in-place scaling!
+                string mod24In = Path.Combine(dir, "m24_trees_in.dwg");
+                string mod24Out1 = Path.Combine(dir, "m24_trees_out1.dwg");
+                string mod24Out2 = Path.Combine(dir, "m24_trees_out2.dwg");
+                var tDoc = new CadDocument();
+                var treeBlk = new ACadSharp.Tables.BlockRecord("дерево");
+                treeBlk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 1.5 });
+                tDoc.BlockRecords.Add(treeBlk);
+                var ins1 = new Insert(treeBlk) { InsertPoint = new XYZ(100, 200, 0), XScale = 1, YScale = 1, ZScale = 1 };
+                var ins2 = new Insert(treeBlk) { InsertPoint = new XYZ(500, 600, 0), XScale = 1, YScale = 1, ZScale = 1 };
+                tDoc.Entities.Add(ins1);
+                tDoc.Entities.Add(ins2);
+                DwgHelpers.SaveDocument(tDoc, mod24In);
+
+                string h1 = DwgHelpers.FormatHandle(ins1.Handle);
+                var r1 = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = mod24In,
+                    ["output_path"] = mod24Out1,
+                    ["operations"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["action"] = "scale",
+                            ["handles ["] = new JArray(h1),
+                            ["factor"] = 2.0
+                        }
+                    }
+                });
+                Assert(r1.Value<int>("transformed_count") == 1, $"M24 malformed key 'handles [' failed: {r1}");
+
+                var r2 = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = mod24In,
+                    ["output_path"] = mod24Out2,
+                    ["operations"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["action"] = "scale",
+                            ["block_name"] = "дерево",
+                            ["factor"] = 2.0
+                        }
+                    }
+                });
+                Assert(r2.Value<int>("transformed_count") == 2, $"M24 block_name mass scale failed: {r2}");
+                var checkDoc = DwgHelpers.LoadDocumentFromDisk(mod24Out2, new List<string>());
+                var scaledIns = checkDoc.ModelSpace.Entities.OfType<Insert>().ToList();
+                Assert(scaledIns.Count == 2 &&
+                       Math.Abs(scaledIns[0].XScale - 2.0) < 1e-4 &&
+                       Math.Abs(scaledIns[0].InsertPoint.X - 100.0) < 1e-3 &&
+                       Math.Abs(scaledIns[1].XScale - 2.0) < 1e-4 &&
+                       Math.Abs(scaledIns[1].InsertPoint.X - 500.0) < 1e-3,
+                    "M24 block_name per-entity scale did not keep each tree centered in place!");
+
+                // Case C: 0-match modify_geometry must NOT save an untouched file or return output_path (prevents bogus Plan Review!)
+                string mod24NoOp = Path.Combine(dir, "m24_noop_should_not_exist.dwg");
+                var rNoOp = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = mod24In,
+                    ["output_path"] = mod24NoOp,
+                    ["operations"] = new JArray
+                    {
+                        new JObject { ["action"] = "scale", ["block_name"] = "несуществующий_блок", ["factor"] = 2.0 }
+                    }
+                });
+                Assert(rNoOp.Value<bool>("no_effective_changes") &&
+                       !rNoOp.Value<bool>("saved") &&
+                       string.IsNullOrEmpty(rNoOp.Value<string>("output_path")) &&
+                       !File.Exists(mod24NoOp),
+                    $"M24 0-change modify_geometry should not save untouched file: {rNoOp}");
+
+                passed.Add("m24_spline_zero_spike_and_modifier_key_normalization");
+            }
+
+            // Test 25: cad_script try / catch / finally / throw support (including catching runtime errors & preserving sandbox limits)
+            {
+                string m25Dwg = Path.Combine(dir, "m25_try_catch.dwg");
+                var tcRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m25Dwg,
+                    ["cad_script"] = @"
+let trace = [];
+try {
+    cad.nonExistentMethod(123);
+    trace.push('SHOULD_NOT_REACH');
+} catch (e) {
+    trace.push('CAUGHT_STR=' + e);
+    trace.push('CAUGHT_MSG=' + e.message);
+} finally {
+    trace.push('FIN1');
+}
+
+try {
+    throw 'custom_err';
+} catch (e2) {
+    trace.push('THROWN=' + e2);
+}
+
+try {
+    throw new Error('boom_err');
+} catch {
+    trace.push('NO_BIND_CATCH');
+} finally {
+    trace.push('FIN3');
+}
+
+function testFinallyOnReturn() {
+    try {
+        return 42;
+    } finally {
+        trace.push('FIN_RET');
+    }
+}
+trace.push('RET=' + testFinallyOnReturn());
+cad.circle(0, 0, 50);
+cad.log(trace.join('|'));
+"
+                });
+                Assert(tcRes.Value<bool>("created") && File.Exists(m25Dwg), $"M25 try/catch script failed: {tcRes}");
+                var logs = tcRes["script_log"] as JArray;
+                string logLine = logs != null && logs.Count > 0 ? logs[0].ToString() : "";
+                Assert(logLine.Contains("CAUGHT_STR=") && logLine.Contains("CAUGHT_MSG=") &&
+                       !logLine.Contains("SHOULD_NOT_REACH") &&
+                       logLine.Contains("FIN1") &&
+                       logLine.Contains("THROWN=custom_err") &&
+                       logLine.Contains("NO_BIND_CATCH") &&
+                       logLine.Contains("FIN3") &&
+                       logLine.Contains("FIN_RET") &&
+                       logLine.Contains("RET=42"),
+                    $"M25 try/catch/finally trace mismatch: {logLine}");
+
+                // Sandbox infinite loop MUST NOT be caught by try/catch!
+                var sandRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m25_sandbox_no_catch.dwg"),
+                    ["cad_script"] = "try { while (true) {} } catch (e) { cad.circle(0, 0, 10); }"
+                });
+                Assert(sandRes.Value<bool>("created") == false &&
+                       (sandRes.Value<string>("script_error") ?? "").Contains("лимит"),
+                    $"M25 sandbox limit must NOT be swallowed by try/catch: {sandRes}");
+
+                // Uncaught throw must report error cleanly
+                var uncaughtRes = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m25_uncaught_throw.dwg"),
+                    ["cad_script"] = "throw new Error('explicit_abort');"
+                });
+                Assert(uncaughtRes.Value<bool>("created") == false &&
+                       (uncaughtRes.Value<string>("script_error") ?? "").Contains("explicit_abort"),
+                    $"M25 uncaught throw should fail cleanly with message: {uncaughtRes}");
+
+                passed.Add("m25_cad_script_try_catch_finally_throw");
+            }
+
+            // Test 26: XRef UNC stall guard, O(1) Host XRef layer override cache, and cropped-viewport preservation on modify_geometry
+            {
+                // 26a. UNC path in LocateExternalFile must return null immediately (never pass rooted UNC into Path.Combine/File.Exists!)
+                using (var ctx = XrefResolver.BeginScope(Path.Combine(dir, "dummy_host.dwg")))
+                {
+                    var swUnc = Stopwatch.StartNew();
+                    string uncRes = ctx.LocateExternalFile("BROKEN_XREF", @"\\nonexistent-unc-host-9f8e7d6c\share\missing.dwg", dir);
+                    swUnc.Stop();
+                    Assert(uncRes == null, $"M26 UNC path should return null, got {uncRes}");
+                    Assert(swUnc.ElapsedMilliseconds < 250, $"M26 UNC path stalled File.Exists for {swUnc.ElapsedMilliseconds}ms!");
+                }
+
+                // 26b. O(1) Host XRef layer override cache finds "XREF1|WALLS" and invalidates cleanly when a new layer is added
+                var hostDoc = new CadDocument();
+                var ovLayer = new ACadSharp.Tables.Layer("XREF1|WALLS") { Color = new ACadSharp.Color(1) };
+                hostDoc.Layers.Add(ovLayer);
+                var hit1 = XrefResolver.FindHostXrefLayerOverride(hostDoc, "xref1", "walls");
+                Assert(ReferenceEquals(hit1, ovLayer), "M26 FindHostXrefLayerOverride missed existing XREF1|WALLS");
+                Assert(XrefResolver.FindHostXrefLayerOverride(hostDoc, "XREF1", "DOORS") == null, "M26 unexpected hit for missing layer");
+                var ovLayer2 = new ACadSharp.Tables.Layer("XREF1|DOORS") { Color = new ACadSharp.Color(3) };
+                hostDoc.Layers.Add(ovLayer2);
+                var hit2 = XrefResolver.FindHostXrefLayerOverride(hostDoc, "XREF1", "DOORS");
+                Assert(ReferenceEquals(hit2, ovLayer2), "M26 FindHostXrefLayerOverride failed to refresh after layer add");
+
+                // 26c. modify_geometry MUST NOT overwrite ViewCenter/ViewHeight of an intentional cropped-fragment viewport!
+                string m26In = Path.Combine(dir, "m26_cropped_vp_in.dwg");
+                string m26Out = Path.Combine(dir, "m26_cropped_vp_out.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = m26In,
+                    ["scale"] = "1:100",
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "line", ["start"] = new JArray(0, 0), ["end"] = new JArray(20000, 10000) },
+                        new JObject { ["type"] = "circle", ["center"] = new JArray(3000, 1750), ["radius"] = 120 }
+                    },
+                    ["sheets"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["name"] = "Фрагмент 1:100",
+                            ["format"] = "A3",
+                            ["landscape"] = true,
+                            ["include_viewport"] = true
+                        }
+                    }
+                });
+                // Intentionally crop the PaperSpace viewport to a tight sub-fragment [2000..4000, 1000..2500]
+                var vpDoc = DwgHelpers.LoadDocumentFromDisk(m26In, new List<string>());
+                var pLay = DwgHelpers.GetLayouts(vpDoc).First(l => l.Name == "Фрагмент 1:100");
+                var cropVp = pLay.Block.Entities.OfType<Viewport>().First(v => !v.RepresentsPaper);
+                cropVp.ViewCenter = new XY(3000, 1750);
+                cropVp.ViewHeight = 1500;
+                var targetCir = vpDoc.ModelSpace.Entities.OfType<Circle>().First();
+                string cirH = DwgHelpers.FormatHandle(targetCir.Handle);
+                DwgHelpers.SaveDocument(vpDoc, m26In);
+
+                var m26Res = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = m26In,
+                    ["output_path"] = m26Out,
+                    ["operations"] = new JArray
+                    {
+                        new JObject { ["action"] = "move", ["handles"] = new JArray(cirH), ["delta"] = new JArray(50, 25) }
+                    }
+                });
+                Assert(m26Res.Value<bool>("saved") && m26Res.Value<int>("transformed_count") == 1, $"M26 move failed: {m26Res}");
+                var afterVpDoc = DwgHelpers.LoadDocumentFromDisk(m26Out, new List<string>());
+                var afterLay = DwgHelpers.GetLayouts(afterVpDoc).First(l => l.Name == "Фрагмент 1:100");
+                var afterVp = afterLay.Block.Entities.OfType<Viewport>().First(v => !v.RepresentsPaper);
+                Assert(Math.Abs(afterVp.ViewCenter.X - 3000.0) < 1e-3 &&
+                       Math.Abs(afterVp.ViewCenter.Y - 1750.0) < 1e-3 &&
+                       Math.Abs(afterVp.ViewHeight - 1500.0) < 1e-3,
+                    $"M26 modify_geometry corrupted cropped viewport framing! Got center=({afterVp.ViewCenter.X:F1},{afterVp.ViewCenter.Y:F1}), H={afterVp.ViewHeight:F1}");
+
+                passed.Add("m26_xref_override_cache_unc_guard_and_viewport_preserve");
+            }
+
+            // Test 27: Dashed rotated rectangle detection in query_spatial, meter-scale Hatch step, and JS Array.sort/find/some/every/splice
+            {
+                // 27a. Build a rotated 8m x 5m rectangle made of 20 separate dashed LINE segments with gaps (like a real CAD heat chamber!)
+                string m27In = Path.Combine(dir, "m27_dashed_chamber.dwg");
+                string m27Out = Path.Combine(dir, "m27_dashed_chamber_hatched.dwg");
+                var chDoc = new CadDocument();
+                chDoc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Meters;
+                double ang = 28.0 * Math.PI / 180.0;
+                double ca = Math.Cos(ang), sa = Math.Sin(ang);
+                var origin = new XY(-3425.0, 9080.0);
+                XY ToW(double u, double v) => new XY(origin.X + u * ca - v * sa, origin.Y + u * sa + v * ca);
+                void AddDashedEdge(XY a, XY b, int dashes)
+                {
+                    for (int k = 0; k < dashes; k++)
+                    {
+                        double t0 = (k + 0.12) / dashes;
+                        double t1 = (k + 0.68) / dashes;
+                        var p0 = new XYZ(a.X + (b.X - a.X) * t0, a.Y + (b.Y - a.Y) * t0, 0);
+                        var p1 = new XYZ(a.X + (b.X - a.X) * t1, a.Y + (b.Y - a.Y) * t1, 0);
+                        chDoc.Entities.Add(new Line { StartPoint = p0, EndPoint = p1 });
+                    }
+                }
+                var c0 = ToW(0, 0); var c1 = ToW(8.0, 0); var c2 = ToW(8.0, 5.0); var c3 = ToW(0, 5.0);
+                AddDashedEdge(c0, c1, 6);
+                AddDashedEdge(c1, c2, 4);
+                AddDashedEdge(c2, c3, 6);
+                AddDashedEdge(c3, c0, 4);
+                DwgHelpers.SaveDocument(chDoc, m27In);
+
+                var q27 = SpatialIndexer.QuerySpatial(new JObject
+                {
+                    ["file_path"] = m27In,
+                    ["bbox"] = new JArray(-3430, 9076, -3414, 9091)
+                });
+                var firstItem = (q27["items"] as JArray)?.FirstOrDefault() as JObject;
+                Assert(firstItem != null && firstItem["p1"] is JArray && firstItem["p2"] is JArray && firstItem["angle_deg"] != null,
+                    $"M27 query_spatial missing LINE p1/p2/angle_deg: {firstItem}");
+
+                var contours = q27["detected_contours"] as JArray;
+                Assert(contours != null && contours.Count >= 1, $"M27 failed to detect dashed rotated rectangle: {q27}");
+                var best = contours[0] as JObject;
+                Assert(Math.Abs(best.Value<double>("width") - 8.0) < 0.15 &&
+                       Math.Abs(best.Value<double>("height") - 5.0) < 0.15 &&
+                       best["vertices"] is JArray verts && verts.Count == 4,
+                    $"M27 detected rectangle dimensions inaccurate: {best}");
+
+                // 27b. Hatch the detected rotated contour with step=0.5m (meter drawing) and verify PatternScale < 0.25 (not clamped to 0.1!)
+                var h27Res = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = m27In,
+                    ["output_path"] = m27Out,
+                    ["operations"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["action"] = "add",
+                            ["entity"] = new JObject
+                            {
+                                ["type"] = "hatch",
+                                ["pattern"] = "ANSI31",
+                                ["step"] = 0.20,
+                                ["vertices"] = best["vertices"]
+                            }
+                        }
+                    }
+                });
+                Assert(h27Res.Value<bool>("saved") && h27Res.Value<int>("added_count") == 1, $"M27 meter hatch failed: {h27Res}");
+                var h27Doc = DwgHelpers.LoadDocumentFromDisk(m27Out, new List<string>());
+                var hEnt = h27Doc.ModelSpace.Entities.OfType<Hatch>().FirstOrDefault();
+                Assert(hEnt != null && hEnt.PatternScale < 0.08 && hEnt.PatternScale > 0.05,
+                    $"M27 meter Hatch PatternScale was clamped or wrong: {hEnt?.PatternScale}");
+
+                // 27c. cad_script Array.sort(function(a,b){...}), find, findIndex, some, every, splice
+                var js27Res = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(dir, "m27_js_arrays.dwg"),
+                    ["cad_script"] = @"
+let arr = [{n:'a', len:3}, {n:'b', len:12}, {n:'c', len:7}];
+arr.sort(function(a, b) { return b.len - a.len; });
+let f = arr.find(x => x.len === 7);
+let fi = arr.findIndex(x => x.n === 'a');
+let hasBig = arr.some(x => x.len > 10);
+let allPos = arr.every(x => x.len > 0);
+let nums = [1, 2, 3, 4];
+let rem = nums.splice(1, 2, 20, 30);
+cad.circle(0, 0, arr[0].len);
+cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' + allPos + '|' + rem.join(',') + '|' + nums.join(','));
+"
+                });
+                Assert(js27Res.Value<bool>("created"), $"M27 JS array methods failed: {js27Res}");
+                string js27Log = (js27Res["script_log"] as JArray)?[0]?.ToString() ?? "";
+                Assert(js27Log == "b,c,a|c|2|true|true|2,3|1,20,30,4", $"M27 JS array output mismatch: '{js27Log}'");
+
+                passed.Add("m27_dashed_rect_detector_hatch_step_and_js_sort");
+            }
+
+            // Test 28: Universal zone_profile (dominant angles, layer styles, regular line & block patterns) + CAD OSNAP snap_points
+            {
+                string m28Dwg = Path.Combine(dir, "m28_zone_profile_osnap.dwg");
+                var zpDoc = new CadDocument();
+                var markLay = new ACadSharp.Tables.Layer("MARKING") { Color = new ACadSharp.Color(1) }; // red
+                zpDoc.Layers.Add(markLay);
+
+                double ang = 30.0 * Math.PI / 180.0;
+                double ux = Math.Cos(ang), uy = Math.Sin(ang);
+                double nx = -uy, ny = ux;
+
+                // 6 parallel 5m lines spaced 2.5m apart at 30 deg
+                for (int i = 0; i < 6; i++)
+                {
+                    double bx = 10.0 + nx * (i * 2.5), by = 10.0 + ny * (i * 2.5);
+                    zpDoc.ModelSpace.Entities.Add(new Line(
+                        new XYZ(bx, by, 0),
+                        new XYZ(bx + ux * 5.0, by + uy * 5.0, 0)) { Layer = markLay });
+                }
+
+                // 4 identical blocks in a regular row spaced 5.0m apart along 30 deg
+                var lampBlk = new ACadSharp.Tables.BlockRecord("LAMP");
+                lampBlk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 0.4 });
+                zpDoc.BlockRecords.Add(lampBlk);
+                for (int i = 0; i < 4; i++)
+                {
+                    zpDoc.ModelSpace.Entities.Add(new Insert(lampBlk)
+                    {
+                        InsertPoint = new XYZ(25.0 + ux * (i * 5.0), 5.0 + uy * (i * 5.0), 0),
+                        Layer = markLay
+                    });
+                }
+                zpDoc.ModelSpace.Entities.Add(new Circle { Center = new XYZ(40.0, 20.0, 0), Radius = 2.0, Layer = markLay });
+                DwgHelpers.SaveDocument(zpDoc, m28Dwg, null);
+
+                var spRes = SpatialIndexer.QuerySpatial(new JObject
+                {
+                    ["file_path"] = m28Dwg,
+                    ["bbox"] = new JArray(-5, -5, 60, 40)
+                });
+                var zp = spRes["zone_profile"] as JObject;
+                Assert(zp != null, $"M28 missing zone_profile: {spRes}");
+                var domAngles = zp["dominant_angles_deg"] as JArray;
+                Assert(domAngles != null && domAngles.Count >= 1 &&
+                       Math.Abs(domAngles[0].Value<double>("angle_deg") - 30.0) <= 1.5,
+                    $"M28 dominant angle expected ~30 deg, got: {zp}");
+                var regPats = zp["regular_patterns"] as JArray;
+                Assert(regPats != null && regPats.Any(p => p.Value<string>("kind") == "parallel_lines" && Math.Abs(p.Value<double>("spacing") - 2.5) < 0.15),
+                    $"M28 missing parallel_lines spacing=2.5 pattern: {zp}");
+                Assert(regPats.Any(p => p.Value<string>("kind") == "block_row" && p.Value<string>("block_name") == "LAMP" && Math.Abs(p.Value<double>("spacing") - 5.0) < 0.2),
+                    $"M28 missing LAMP block_row spacing=5.0 pattern: {zp}");
+
+                // OSNAP snap_points on interactive scene + HD tile with show_grid & show_handles
+                var scRes = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = m28Dwg,
+                    ["layout"] = "Model",
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1200
+                });
+                var snaps = scRes["snap_points"] as JArray;
+                Assert(snaps != null && snaps.Count >= 12, $"M28 expected >=12 OSNAP points, got {snaps?.Count ?? 0}");
+                var snapKinds = new HashSet<string>(snaps.Select(s => s[4].Value<string>()));
+                Assert(snapKinds.Contains("E") && snapKinds.Contains("M") && snapKinds.Contains("C") && snapKinds.Contains("I"),
+                    $"M28 expected E/M/C/I snap kinds, got: {string.Join(",", snapKinds)}");
+
+                var tileRes = InteractiveSceneExporter.RenderInteractiveTile(new JObject
+                {
+                    ["file_path"] = m28Dwg,
+                    ["layout"] = "Model",
+                    ["world_bbox"] = new JArray(0, 0, 50, 35),
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1000,
+                    ["show_grid"] = true,
+                    ["show_handles"] = true,
+                    ["include_pickables"] = false,
+                    ["include_snap_points"] = true
+                });
+                Assert(File.Exists(tileRes.Value<string>("image_path")), "M28 HD tile with grid+handles missing");
+                Assert((tileRes["snap_points"] as JArray)?.Count >= 10, $"M28 tile snap_points missing: {tileRes}");
+
+                passed.Add("m28_zone_profile_and_snap_points");
+            }
+
+            // Test 29: Universal CAD ops (stretch, offset, clip_to_polygon, match_properties) + new_intersections self-check
+            {
+                string m29Base = Path.Combine(dir, "m29_base.dwg");
+                string m29Mod = Path.Combine(dir, "m29_mod.dwg");
+                var doc29 = new CadDocument();
+                var styleLay = new ACadSharp.Tables.Layer("REF_STYLE") { Color = new ACadSharp.Color(5) }; // blue
+                doc29.Layers.Add(styleLay);
+
+                // 10x6 closed rectangle (0,0)-(10,6) for stretch + offset
+                var rect = new LwPolyline { IsClosed = true, Layer = styleLay };
+                rect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                rect.Vertices.Add(new LwPolyline.Vertex(new XY(10, 0)));
+                rect.Vertices.Add(new LwPolyline.Vertex(new XY(10, 6)));
+                rect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 6)));
+                doc29.ModelSpace.Entities.Add(rect);
+
+                // Horizontal line across [0..10] for clip_to_polygon (inside & outside)
+                var longLine1 = new Line(new XYZ(-5, 3, 0), new XYZ(15, 3, 0));
+                var longLine2 = new Line(new XYZ(-5, 4, 0), new XYZ(15, 4, 0));
+                doc29.ModelSpace.Entities.Add(longLine1);
+                doc29.ModelSpace.Entities.Add(longLine2);
+
+                // Target line on layer "0" for match_properties
+                var plainLine = new Line(new XYZ(0, 20, 0), new XYZ(10, 20, 0));
+                doc29.ModelSpace.Entities.Add(plainLine);
+
+                // Existing obstacle line + existing text for new_intersections check
+                var obstacleLine = new Line(new XYZ(30, 0, 0), new XYZ(30, 10, 0));
+                var obstacleText = new TextEntity { Value = "ОТКОС", InsertPoint = new XYZ(34, 4.5, 0), Height = 1.0 };
+                doc29.ModelSpace.Entities.Add(obstacleLine);
+                doc29.ModelSpace.Entities.Add(obstacleText);
+
+                DwgHelpers.SaveDocument(doc29, m29Base, null);
+                var doc29Loaded = DwgHelpers.LoadDocumentFromDisk(m29Base, null);
+                string rectH = DwgHelpers.FormatHandle(doc29Loaded.ModelSpace.Entities.OfType<LwPolyline>().First().Handle);
+                var loadedLines = doc29Loaded.ModelSpace.Entities.OfType<Line>().ToList();
+                string long1H = DwgHelpers.FormatHandle(loadedLines.First(l => Math.Abs(l.StartPoint.Y - 3.0) < 0.1).Handle);
+                string long2H = DwgHelpers.FormatHandle(loadedLines.First(l => Math.Abs(l.StartPoint.Y - 4.0) < 0.1).Handle);
+                string plainH = DwgHelpers.FormatHandle(loadedLines.First(l => Math.Abs(l.StartPoint.Y - 20.0) < 0.1).Handle);
+
+                var mod29 = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = m29Base,
+                    ["output_path"] = m29Mod,
+                    ["operations"] = new JArray(
+                        // 1. Stretch right edge of rect by +4 -> becomes 14x6
+                        new JObject
+                        {
+                            ["action"] = "stretch",
+                            ["handles"] = new JArray(rectH),
+                            ["window"] = new JArray(8, -1, 12, 8),
+                            ["delta"] = new JArray(4, 0)
+                        },
+                        // 2. Offset stretched 14x6 rect outward by +1.5 -> 17x9 (area=153) AND inward by -1.0 -> 12x4 (area=48)
+                        new JObject
+                        {
+                            ["action"] = "offset",
+                            ["handles"] = new JArray(rectH),
+                            ["distance"] = 1.5
+                        },
+                        new JObject
+                        {
+                            ["action"] = "offset",
+                            ["handles"] = new JArray(rectH),
+                            ["distance"] = -1.0
+                        },
+                        // 3. Clip longLine1 INSIDE [0..10, 0..6] -> [0,3]..[10,3]
+                        new JObject
+                        {
+                            ["action"] = "clip_to_polygon",
+                            ["handles"] = new JArray(long1H),
+                            ["mode"] = "inside",
+                            ["polygon"] = new JArray(new JArray(0, 0), new JArray(10, 0), new JArray(10, 6), new JArray(0, 6))
+                        },
+                        // 4. Clip longLine2 OUTSIDE [0..10, 0..6] -> two pieces [-5,4]..[0,4] and [10,4]..[15,4]
+                        new JObject
+                        {
+                            ["action"] = "clip_to_polygon",
+                            ["handles"] = new JArray(long2H),
+                            ["mode"] = "outside",
+                            ["polygon"] = new JArray(new JArray(0, 0), new JArray(10, 0), new JArray(10, 6), new JArray(0, 6))
+                        },
+                        // 5. Match properties from REF_STYLE rect onto plainLine
+                        new JObject
+                        {
+                            ["action"] = "match_properties",
+                            ["source_handle"] = rectH,
+                            ["target_handles"] = new JArray(plainH)
+                        },
+                        // 6. Add a line crossing obstacleLine at (30,5) and overlapping obstacleText at (34,4.5)
+                        new JObject
+                        {
+                            ["action"] = "add",
+                            ["entities"] = new JArray(
+                                new JObject { ["type"] = "line", ["start"] = new JArray(25, 5), ["end"] = new JArray(38, 5) }
+                            )
+                        }
+                    )
+                });
+                Assert(mod29.Value<bool>("saved"), $"M29 modify_geometry failed: {mod29}");
+                Assert((mod29["changed_handles"] as JArray)?.Count >= 5, $"M29 changed_handles missing: {mod29}");
+                Assert((mod29["changed_bbox"] as JArray)?.Count == 4, $"M29 changed_bbox missing: {mod29}");
+                var inters = mod29["new_intersections"] as JArray;
+                Assert(inters != null && inters.Any(x => x.Value<string>("kind") == "crossing"),
+                    $"M29 expected crossing intersection, got: {mod29}");
+                Assert(inters.Any(x => x.Value<string>("kind") == "text_overlap"),
+                    $"M29 expected text_overlap intersection, got: {mod29}");
+
+                var after29 = DwgHelpers.LoadDocumentFromDisk(m29Mod, null);
+                var pls29 = after29.ModelSpace.Entities.OfType<LwPolyline>().ToList();
+                Assert(pls29.Count == 3, $"M29 expected 3 polylines (stretched + outer + inner), got {pls29.Count}");
+                var areas29 = pls29.Select(p => Math.Abs(PolygonBoolean2D.SignedArea(p.Vertices.Select(v => v.Location).ToList()))).OrderBy(a => a).ToList();
+                Assert(Math.Abs(areas29[0] - 48.0) < 0.2 && Math.Abs(areas29[1] - 84.0) < 0.2 && Math.Abs(areas29[2] - 153.0) < 0.2,
+                    $"M29 expected areas [48, 84, 153], got [{string.Join(", ", areas29.Select(a => a.ToString("F2")))}]");
+
+                var y3Lines = after29.ModelSpace.Entities.OfType<Line>().Where(l => Math.Abs(l.StartPoint.Y - 3.0) < 0.05).ToList();
+                Assert(y3Lines.Count == 1 && Math.Abs(Math.Min(y3Lines[0].StartPoint.X, y3Lines[0].EndPoint.X) - 0.0) < 0.05 &&
+                       Math.Abs(Math.Max(y3Lines[0].StartPoint.X, y3Lines[0].EndPoint.X) - 10.0) < 0.05,
+                    $"M29 clip inside failed: count={y3Lines.Count}");
+
+                var y4Lines = after29.ModelSpace.Entities.OfType<Line>().Where(l => Math.Abs(l.StartPoint.Y - 4.0) < 0.05).ToList();
+                Assert(y4Lines.Count == 2, $"M29 clip outside expected 2 segments, got {y4Lines.Count}");
+
+                var matchedLine = after29.ModelSpace.Entities.OfType<Line>().First(l => Math.Abs(l.StartPoint.Y - 20.0) < 0.05);
+                Assert(string.Equals(matchedLine.Layer?.Name, "REF_STYLE", StringComparison.OrdinalIgnoreCase),
+                    $"M29 match_properties failed, layer={matchedLine.Layer?.Name}");
+
+                // Verify highlighted preview renders cleanly with changed_handles
+                var hiRender = DwgRenderer.Render(new JObject
+                {
+                    ["file_path"] = m29Mod,
+                    ["output_dir"] = dir,
+                    ["max_px"] = 1000,
+                    ["highlight_handles"] = mod29["changed_handles"]
+                });
+                Assert((hiRender["images"] as JArray)?.Count >= 1, $"M29 highlighted render failed: {hiRender}");
+
+                passed.Add("m29_stretch_offset_clip_match_and_intersections");
+            }
+
+            swTotal.Stop();
+            return new JObject
+            {
+                ["all_passed"] = true,
+                ["tests_passed_count"] = passed.Count,
+                ["tests"] = passed,
+                ["output_dir"] = dir,
+                ["elapsed_ms"] = swTotal.ElapsedMilliseconds,
+                ["showcase_files"] = new JObject
+                {
+                    ["arch_dwg"] = archDwg,
+                    ["arch_pdf"] = archPdf,
+                    ["schem_dwg"] = schemDwg,
+                    ["schem_pdf"] = schemPdf,
+                    ["prof_dwg"] = profDwg,
+                    ["prof_pdf"] = profPdf,
+                    ["modified_dwg"] = modDwg,
+                    ["m3_clash_png"] = m3ClashPng,
+                    ["m4_before_png"] = m4BeforePng,
+                    ["m4_after_png"] = m4AfterPng,
+                    ["m5_diff_png"] = m5DiffPng,
+                    ["m5_revclouds_png"] = m5CloudsPng,
+                    ["m6_from_pdf_png"] = m6PdfPng,
+                    ["m6_from_ifc_png"] = m6IfcPng,
+                    ["m6_from_geojson_png"] = m6GeoJsonPng,
+                    ["m6_from_csv_png"] = m6CsvPng,
+                    ["m7_mep_xref_png"] = m7MepPng,
+                    ["m7_mep_bound_png"] = m7BoundPng,
+                    ["m8_coord_png"] = m8CoordPng,
+                    ["m9_eom_calc_png"] = m9EomCalcPng,
+                    ["m11_album_pdf"] = m11AlbumPdf,
+                    ["m11_contact_png"] = m11ContactPng,
+                    ["m12_spec_png"] = m12SpecPng,
+                    ["m13_auto_png"] = m13AutoPng,
+                    ["m14_full_sheet_png"] = m14FullSheetPng,
+                    ["m14_table_zoom_png"] = m14TableZoomPng,
+                    ["m14_stamp_zoom_png"] = m14StampZoomPng,
+                    ["m15_cabinet_png"] = m15CabinetPng,
+                    ["m15_multivp_monochrome_png"] = m15MultiVpPng
+                }
+            };
+        }
+
+        private static void Check(bool cond, string msg)
+        {
+            if (!cond) throw new InvalidOperationException("SelfTest FAILED: " + msg);
+        }
+
+        private static void VerifyTableCellsStrictlyContained(TableEntity tbl)
+        {
+            var colWidths = tbl.Columns.Select(c => c.Width).ToArray();
+            var rowHeights = tbl.Rows.Select(r => r.Height).ToArray();
+            double totalW = colWidths.Sum();
+            double totalH = rowHeights.Sum();
+
+            // Build exact cell rectangles in table local block coordinates: top-left=(0,0), y goes downward to -totalH
+            var cellRects = new List<(int r, int c, Box2D rect)>();
+            double curY = 0.0;
+            for (int r = 0; r < rowHeights.Length; r++)
+            {
+                double curX = 0.0;
+                double rh = rowHeights[r];
+                for (int c = 0; c < colWidths.Length; c++)
+                {
+                    double cw = colWidths[c];
+                    cellRects.Add((r, c, new Box2D(curX, curY - rh, curX + cw, curY)));
+                    curX += cw;
+                }
+                curY -= rh;
+            }
+
+            int verifiedCells = 0;
+            foreach (var ent in tbl.Block.Entities)
+            {
+                if (!(ent is MText mt)) continue;
+                string plain = DwgHelpers.GetMTextPlain(mt);
+                if (string.IsNullOrWhiteSpace(plain)) continue;
+
+                var anchor = new XY(mt.InsertPoint.X, mt.InsertPoint.Y);
+                var cell = cellRects.FirstOrDefault(cr =>
+                    anchor.X >= cr.rect.MinX - 0.01 && anchor.X <= cr.rect.MaxX + 0.01 &&
+                    anchor.Y >= cr.rect.MinY - 0.01 && anchor.Y <= cr.rect.MaxY + 0.01);
+                Check(cell.rect.IsValid, $"Table MText '{plain}' anchor ({anchor.X:0.1},{anchor.Y:0.1}) outside all table cells!");
+
+                double wf = TextMetrics.ExtractMTextWidthFactor(mt);
+                // Check 1: CAD-space TextMetrics bbox strictly inside cell
+                var cadBox = TextMetrics.ComputeTextObb(plain, anchor, mt.Height, wf, mt.Rotation, mt.AttachmentPoint, mt.RectangleWidth).ToAabb();
+                // Check 2: Actual GDI+ rendered pixel bbox at standard A3 sheet scale (3.8 px/mm) strictly inside cell
+                var gdiBox = GdiPlusCanvas.MeasureGdiTextWorldBox(plain, anchor, mt.Height, mt.Rotation, mt.AttachmentPoint, wf, 3.8);
+
+                const double minMargin = 0.25; // strictly inside grid lines (no border contact!)
+                Check(cadBox.MinX >= cell.rect.MinX + minMargin && cadBox.MaxX <= cell.rect.MaxX - minMargin &&
+                      cadBox.MinY >= cell.rect.MinY + minMargin && cadBox.MaxY <= cell.rect.MaxY - minMargin,
+                    $"CAD bbox overflow in table cell ({cell.r},{cell.c}) '{plain}': text=[{cadBox.MinX:0.2},{cadBox.MinY:0.2}..{cadBox.MaxX:0.2},{cadBox.MaxY:0.2}] vs cell=[{cell.rect.MinX:0.2},{cell.rect.MinY:0.2}..{cell.rect.MaxX:0.2},{cell.rect.MaxY:0.2}]");
+
+                Check(gdiBox.MinX >= cell.rect.MinX + minMargin && gdiBox.MaxX <= cell.rect.MaxX - minMargin &&
+                      gdiBox.MinY >= cell.rect.MinY + minMargin && gdiBox.MaxY <= cell.rect.MaxY - minMargin,
+                    $"GDI+ bbox overflow in table cell ({cell.r},{cell.c}) '{plain}': gdi=[{gdiBox.MinX:0.2},{gdiBox.MinY:0.2}..{gdiBox.MaxX:0.2},{gdiBox.MaxY:0.2}] vs cell=[{cell.rect.MinX:0.2},{cell.rect.MinY:0.2}..{cell.rect.MaxX:0.2},{cell.rect.MaxY:0.2}]");
+
+                verifiedCells++;
+            }
+
+            Check(verifiedCells >= 20, $"Expected >=20 verified table cells, got {verifiedCells}");
+        }
+
+        private static void VerifyStampCellsStrictlyContained(Insert stampIns)
+        {
+            string bName = stampIns.Block?.Name ?? "";
+            int formNum = bName.EndsWith("_6") ? 6 : (bName.EndsWith("_5") ? 5 : 3);
+            double ox = stampIns.InsertPoint.X;
+            double oy = stampIns.InsertPoint.Y;
+
+            // Define exact GOST cell rects in stamp local coordinates (0..185 x 0..H)
+            var attrRects = new Dictionary<string, Box2D>(StringComparer.OrdinalIgnoreCase);
+            if (formNum == 6)
+            {
+                attrRects["ШИФР"] = new Box2D(65, 0, 175, 15);
+                attrRects["ЛИСТ"] = new Box2D(175, 0, 185, 8);
+            }
+            else if (formNum == 5)
+            {
+                attrRects["ШИФР"] = new Box2D(65, 30, 185, 40);
+                attrRects["НАИМ"] = new Box2D(65, 0, 135, 30);
+                attrRects["СТАДИЯ"] = new Box2D(135, 15, 150, 22);
+                attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 22);
+                attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 22);
+                attrRects["ОРГАНИЗАЦИЯ"] = new Box2D(135, 0, 185, 15);
+                attrRects["РАЗРАБ"] = new Box2D(15, 15, 40, 20);
+                attrRects["ПРОВ"] = new Box2D(15, 10, 40, 15);
+                attrRects["НКОНТР"] = new Box2D(15, 5, 40, 10);
+                attrRects["ГИП"] = new Box2D(15, 0, 40, 5);
+                attrRects["ДАТА"] = new Box2D(55, 15, 65, 20);
+            }
+            else
+            {
+                attrRects["ШИФР"] = new Box2D(65, 45, 185, 55);
+                attrRects["ОБЪЕКТ"] = new Box2D(65, 30, 185, 45);
+                attrRects["ЗДАНИЕ"] = new Box2D(65, 15, 135, 30);
+                attrRects["НАИМ"] = new Box2D(65, 0, 135, 15);
+                attrRects["СТАДИЯ"] = new Box2D(135, 15, 150, 25);
+                attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 25);
+                attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 25);
+                attrRects["ОРГАНИЗАЦИЯ"] = new Box2D(135, 0, 185, 15);
+                attrRects["РАЗРАБ"] = new Box2D(15, 25, 40, 30);
+                attrRects["ПРОВ"] = new Box2D(15, 20, 40, 25);
+                attrRects["ГИП"] = new Box2D(15, 10, 40, 15);
+                attrRects["НКОНТР"] = new Box2D(15, 0, 40, 5);
+                attrRects["ДАТА"] = new Box2D(55, 25, 65, 30);
+            }
+
+            // 1. Check every dynamic AttributeEntity inside the stamp
+            int checkedAttrs = 0;
+            foreach (var att in stampIns.Attributes)
+            {
+                if (att == null || string.IsNullOrWhiteSpace(att.Value)) continue;
+                if (!attrRects.TryGetValue(att.Tag ?? "", out var localCell)) continue;
+                var worldCell = new Box2D(localCell.MinX + ox, localCell.MinY + oy, localCell.MaxX + ox, localCell.MaxY + oy);
+
+                TextMetrics.ResolveTextEntityPlacement(
+                    att, Xform2D.Identity,
+                    out XY anchor, out AttachmentPointType align,
+                    out double h, out double wf, out double rot);
+                var cadBox = TextMetrics.ComputeTextObb(att.Value, anchor, h, wf, rot, align).ToAabb();
+                var gdiBox = GdiPlusCanvas.MeasureGdiTextWorldBox(att.Value, anchor, h, rot, align, wf, 3.8);
+
+                const double minMargin = 0.2;
+                Check(cadBox.MinX >= worldCell.MinX + minMargin && cadBox.MaxX <= worldCell.MaxX - minMargin &&
+                      cadBox.MinY >= worldCell.MinY + minMargin && cadBox.MaxY <= worldCell.MaxY - minMargin,
+                    $"Stamp Form {formNum} CAD bbox overflow for [{att.Tag}]='{att.Value}': text=[{cadBox.MinX:0.2},{cadBox.MinY:0.2}..{cadBox.MaxX:0.2},{cadBox.MaxY:0.2}] vs cell=[{worldCell.MinX:0.2},{worldCell.MinY:0.2}..{worldCell.MaxX:0.2},{worldCell.MaxY:0.2}]");
+
+                Check(gdiBox.MinX >= worldCell.MinX + minMargin && gdiBox.MaxX <= worldCell.MaxX - minMargin &&
+                      gdiBox.MinY >= worldCell.MinY + minMargin && gdiBox.MaxY <= worldCell.MaxY - minMargin,
+                    $"Stamp Form {formNum} GDI+ bbox overflow for [{att.Tag}]='{att.Value}': gdi=[{gdiBox.MinX:0.2},{gdiBox.MinY:0.2}..{gdiBox.MaxX:0.2},{gdiBox.MaxY:0.2}] vs cell=[{worldCell.MinX:0.2},{worldCell.MinY:0.2}..{worldCell.MaxX:0.2},{worldCell.MaxY:0.2}]");
+                checkedAttrs++;
+            }
+            Check(checkedAttrs >= 2, $"Stamp Form {formNum} expected >=2 verified attributes, got {checkedAttrs}");
+
+            // 2. Check every static TextEntity inside the stamp block does NOT cross any block Line segment!
+            var gridLines = stampIns.Block.Entities.OfType<Line>().ToList();
+            foreach (var te in stampIns.Block.Entities.OfType<TextEntity>())
+            {
+                if (te is AttributeDefinition || string.IsNullOrWhiteSpace(te.Value)) continue;
+                TextMetrics.ResolveTextEntityPlacement(
+                    te, Xform2D.Identity,
+                    out XY anchor, out AttachmentPointType align,
+                    out double h, out double wf, out double rot);
+                var gdiBox = GdiPlusCanvas.MeasureGdiTextWorldBox(te.Value, anchor, h, rot, align, wf, 3.8);
+                foreach (var ln in gridLines)
+                {
+                    // Check if grid line cuts through the interior of text bbox (shrink by 0.05 mm to allow exact edge)
+                    var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
+                    var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
+                    bool crossesH = Math.Abs(a.Y - b.Y) < 0.01 &&
+                                    a.Y > gdiBox.MinY + 0.05 && a.Y < gdiBox.MaxY - 0.05 &&
+                                    Math.Max(a.X, b.X) > gdiBox.MinX + 0.05 && Math.Min(a.X, b.X) < gdiBox.MaxX - 0.05;
+                    bool crossesV = Math.Abs(a.X - b.X) < 0.01 &&
+                                    a.X > gdiBox.MinX + 0.05 && a.X < gdiBox.MaxX - 0.05 &&
+                                    Math.Max(a.Y, b.Y) > gdiBox.MinY + 0.05 && Math.Min(a.Y, b.Y) < gdiBox.MaxY - 0.05;
+                    Check(!crossesH && !crossesV,
+                        $"Stamp Form {formNum} static label '{te.Value}' gdi=[{gdiBox.MinX:0.2},{gdiBox.MinY:0.2}..{gdiBox.MaxX:0.2},{gdiBox.MaxY:0.2}] intersects grid line ({a.X:0.1},{a.Y:0.1})-({b.X:0.1},{b.Y:0.1})!");
+                }
+            }
+        }
+
+        private static string EncodeStepUnicode(string text)
+        {
+            var sb = new StringBuilder();
+            bool inHex = false;
+            foreach (char ch in text)
+            {
+                if (ch < 128 && ch != '\'' && ch != '\\')
+                {
+                    if (inHex) { sb.Append("\\X0\\"); inHex = false; }
+                    sb.Append(ch);
+                }
+                else
+                {
+                    if (!inHex) { sb.Append("\\X2\\"); inHex = true; }
+                    sb.Append(((ushort)ch).ToString("X4"));
+                }
+            }
+            if (inHex) sb.Append("\\X0\\");
+            return sb.ToString();
+        }
+
+        private static string BuildSampleCyrillicIfc4()
+        {
+            string proj = EncodeStepUnicode("Административно-бытовой корпус");
+            string bld = EncodeStepUnicode("Корпус 1");
+            string flr = EncodeStepUnicode("Этаж 1 (+0.000)");
+            string rm1 = EncodeStepUnicode("Офис инженеров");
+            string rm2 = EncodeStepUnicode("Серверная");
+            string eq1 = EncodeStepUnicode("Кондиционер К-1");
+
+            return $@"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView_V2.0]'),'2;1');
+FILE_NAME('m6_sample_building.ifc','2026-12-11T12:00:00',('AiDwgCore'),('VProject'),'AiDwgCore','AiDwgCore','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1 = IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#2 = IFCUNITASSIGNMENT((#1));
+#3 = IFCCARTESIANPOINT((0.,0.,0.));
+#4 = IFCDIRECTION((0.,0.,1.));
+#5 = IFCDIRECTION((1.,0.,0.));
+#6 = IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7 = IFCLOCALPLACEMENT($,#6);
+#10 = IFCPROJECT('0001',$,'{proj}',$,$,$,$,$,#2);
+#11 = IFCSITE('0002',$,'Site',$,$,#7,$,$,.ELEMENT.,$,$,$,$,$);
+#12 = IFCBUILDING('0003',$,'{bld}',$,$,#7,$,$,.ELEMENT.,$,$,$);
+#13 = IFCBUILDINGSTOREY('0004',$,'{flr}',$,$,#7,$,$,.ELEMENT.,0.);
+#14 = IFCRELAGGREGATES('0010',$,$,$,#10,(#11));
+#15 = IFCRELAGGREGATES('0011',$,$,$,#11,(#12));
+#16 = IFCRELAGGREGATES('0012',$,$,$,#12,(#13));
+
+/* Outer Walls (10000 x 6000 mm, t=300 mm, h=3200 mm) + Partition at X=6000 */
+#20 = IFCCARTESIANPOINT((5000.,150.,0.));
+#21 = IFCAXIS2PLACEMENT3D(#20,#4,#5);
+#22 = IFCLOCALPLACEMENT(#7,#21);
+#23 = IFCRECTANGLEPROFILEDEF(.AREA.,'W1',$,10000.,300.);
+#24 = IFCEXTRUDEDAREASOLID(#23,#6,#4,3200.);
+#25 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#24));
+#26 = IFCPRODUCTDEFINITIONSHAPE($,$,(#25));
+#27 = IFCWALLSTANDARDCASE('W001',$,'Wall South',$,'Brick 300',#22,#26,'W-01');
+
+#30 = IFCCARTESIANPOINT((5000.,5850.,0.));
+#31 = IFCAXIS2PLACEMENT3D(#30,#4,#5);
+#32 = IFCLOCALPLACEMENT(#7,#31);
+#34 = IFCEXTRUDEDAREASOLID(#23,#6,#4,3200.);
+#35 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#34));
+#36 = IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#37 = IFCWALLSTANDARDCASE('W002',$,'Wall North',$,'Brick 300',#32,#36,'W-02');
+
+#40 = IFCCARTESIANPOINT((150.,3000.,0.));
+#41 = IFCAXIS2PLACEMENT3D(#40,#4,#5);
+#42 = IFCLOCALPLACEMENT(#7,#41);
+#43 = IFCRECTANGLEPROFILEDEF(.AREA.,'W3',$,300.,6000.);
+#44 = IFCEXTRUDEDAREASOLID(#43,#6,#4,3200.);
+#45 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#44));
+#46 = IFCPRODUCTDEFINITIONSHAPE($,$,(#45));
+#47 = IFCWALLSTANDARDCASE('W003',$,'Wall West',$,'Brick 300',#42,#46,'W-03');
+
+#50 = IFCCARTESIANPOINT((9850.,3000.,0.));
+#51 = IFCAXIS2PLACEMENT3D(#50,#4,#5);
+#52 = IFCLOCALPLACEMENT(#7,#51);
+#54 = IFCEXTRUDEDAREASOLID(#43,#6,#4,3200.);
+#55 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#54));
+#56 = IFCPRODUCTDEFINITIONSHAPE($,$,(#55));
+#57 = IFCWALLSTANDARDCASE('W004',$,'Wall East',$,'Brick 300',#52,#56,'W-04');
+
+#60 = IFCCARTESIANPOINT((6000.,3000.,0.));
+#61 = IFCAXIS2PLACEMENT3D(#60,#4,#5);
+#62 = IFCLOCALPLACEMENT(#7,#61);
+#63 = IFCRECTANGLEPROFILEDEF(.AREA.,'W5',$,200.,5400.);
+#64 = IFCEXTRUDEDAREASOLID(#63,#6,#4,3200.);
+#65 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#64));
+#66 = IFCPRODUCTDEFINITIONSHAPE($,$,(#65));
+#67 = IFCWALLSTANDARDCASE('W005',$,'Partition',$,'Brick 200',#62,#66,'W-05');
+
+/* Two Structural Columns (400 x 400 mm) */
+#70 = IFCCARTESIANPOINT((3000.,1200.,0.));
+#71 = IFCAXIS2PLACEMENT3D(#70,#4,#5);
+#72 = IFCLOCALPLACEMENT(#7,#71);
+#73 = IFCRECTANGLEPROFILEDEF(.AREA.,'C1',$,400.,400.);
+#74 = IFCEXTRUDEDAREASOLID(#73,#6,#4,3200.);
+#75 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#74));
+#76 = IFCPRODUCTDEFINITIONSHAPE($,$,(#75));
+#77 = IFCCOLUMN('C001',$,'Col K-1',$,'Concrete 400x400',#72,#76,'K-1');
+
+#80 = IFCCARTESIANPOINT((8000.,1200.,0.));
+#81 = IFCAXIS2PLACEMENT3D(#80,#4,#5);
+#82 = IFCLOCALPLACEMENT(#7,#81);
+#84 = IFCEXTRUDEDAREASOLID(#73,#6,#4,3200.);
+#85 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#84));
+#86 = IFCPRODUCTDEFINITIONSHAPE($,$,(#85));
+#87 = IFCCOLUMN('C002',$,'Col K-2',$,'Concrete 400x400',#82,#86,'K-2');
+
+/* Door + HVAC Equipment */
+#90 = IFCCARTESIANPOINT((6000.,1600.,0.));
+#91 = IFCAXIS2PLACEMENT3D(#90,#4,#5);
+#92 = IFCLOCALPLACEMENT(#7,#91);
+#93 = IFCRECTANGLEPROFILEDEF(.AREA.,'D1',$,200.,900.);
+#94 = IFCEXTRUDEDAREASOLID(#93,#6,#4,2100.);
+#95 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#94));
+#96 = IFCPRODUCTDEFINITIONSHAPE($,$,(#95));
+#97 = IFCDOOR('D001',$,'Door D-1',$,'900x2100',#92,#96,'D-1');
+
+#100 = IFCCARTESIANPOINT((8200.,4800.,0.));
+#101 = IFCAXIS2PLACEMENT3D(#100,#4,#5);
+#102 = IFCLOCALPLACEMENT(#7,#101);
+#103 = IFCRECTANGLEPROFILEDEF(.AREA.,'EQ1',$,1200.,600.);
+#104 = IFCEXTRUDEDAREASOLID(#103,#6,#4,2000.);
+#105 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#104));
+#106 = IFCPRODUCTDEFINITIONSHAPE($,$,(#105));
+#107 = IFCFLOWTERMINAL('E001',$,'{eq1}',$,'HVAC',#102,#106,'K-1');
+
+/* Two IfcSpaces with BaseQuantities */
+#110 = IFCCARTESIANPOINT((3100.,3000.,0.));
+#111 = IFCAXIS2PLACEMENT3D(#110,#4,#5);
+#112 = IFCLOCALPLACEMENT(#7,#111);
+#113 = IFCRECTANGLEPROFILEDEF(.AREA.,'S1',$,5600.,5400.);
+#114 = IFCEXTRUDEDAREASOLID(#113,#6,#4,3200.);
+#115 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#114));
+#116 = IFCPRODUCTDEFINITIONSHAPE($,$,(#115));
+#117 = IFCSPACE('S001',$,'101',$,$,#112,#116,'{rm1}',.ELEMENT.,.INTERNAL.,0.);
+
+#120 = IFCCARTESIANPOINT((7900.,3000.,0.));
+#121 = IFCAXIS2PLACEMENT3D(#120,#4,#5);
+#122 = IFCLOCALPLACEMENT(#7,#121);
+#123 = IFCRECTANGLEPROFILEDEF(.AREA.,'S2',$,3600.,5400.);
+#124 = IFCEXTRUDEDAREASOLID(#123,#6,#4,3200.);
+#125 = IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#124));
+#126 = IFCPRODUCTDEFINITIONSHAPE($,$,(#125));
+#127 = IFCSPACE('S002',$,'102',$,$,#122,#126,'{rm2}',.ELEMENT.,.INTERNAL.,0.);
+
+/* Spatial containment & quantities */
+#130 = IFCRELCONTAINEDINSPATIALSTRUCTURE('R001',$,$,$,(#27,#37,#47,#57,#67,#77,#87,#97,#107),#13);
+#131 = IFCRELAGGREGATES('R002',$,$,$,#13,(#117,#127));
+#140 = IFCQUANTITYAREA('NetFloorArea',$,$,30.24,$);
+#141 = IFCELEMENTQUANTITY('Q001',$,'BaseQuantities',$,$,(#140));
+#142 = IFCRELDEFINESBYPROPERTIES('QP01',$,$,$,(#117),#141);
+#143 = IFCQUANTITYVOLUME('NetVolume',$,$,0.512,$);
+#144 = IFCELEMENTQUANTITY('Q002',$,'BaseQuantities',$,$,(#143));
+#145 = IFCRELDEFINESBYPROPERTIES('QP02',$,$,$,(#77,#87),#144);
+#146 = IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('REI 90'),$);
+#147 = IFCPROPERTYSET('P001',$,'Pset_WallCommon',$,(#146));
+#148 = IFCRELDEFINESBYPROPERTIES('PP01',$,$,$,(#27,#37,#47,#57),#147);
+ENDSEC;
+END-ISO-10303-21;
+";
+        }
+    }
+}

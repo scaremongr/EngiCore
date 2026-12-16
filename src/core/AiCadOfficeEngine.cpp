@@ -1,0 +1,6928 @@
+#include "AiCadOfficeEngine.h"
+#include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
+#include "AiSilentLogger.h"
+#include "AiToolCancellation.h"
+#include "AiWindowsOcr.h"
+#include "AiWordProEngine.h"
+
+#include "../VProject/GlobalSettings.h"
+#include "../VProject/MainWindow.h"
+#include "../VProject/common.h"
+#include "../ProjectLib/ProjectData.h"
+#include "../ProjectLib/ProjectTypeData.h"
+#include "../PlotLib/PlotData.h"
+#include "../PlotLib/DwgData.h"
+#include "../TreeLib/TreeData.h"
+#include "../UsersLib/UserData.h"
+#include "../UsersLib/UserRight.h"
+#include "../UtilsLib/OracleHelper.h"
+#include "../Logger/logger.h"
+#include "../GenWordDocLib/GenWordDoc.h"
+
+#include <QBuffer>
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QDomDocument>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLibrary>
+#include <QMap>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPainter>
+#include <QPdfDocument>
+#include <QPdfWriter>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSemaphore>
+#include <QSet>
+#include <QSharedPointer>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QStandardPaths>
+#include <QThread>
+#include <QUuid>
+#include <QXmlStreamReader>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <functional>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "user32.lib")
+#endif
+#include <ole2.h>
+#include <oleauto.h>
+#endif
+
+namespace {
+
+quint32 crc32Of(const QByteArray &data)
+{
+    static quint32 table[256];
+    static bool inited = false;
+    if (!inited) {
+        for (quint32 i = 0; i < 256; ++i) {
+            quint32 c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        inited = true;
+    }
+    quint32 crc = 0xFFFFFFFFu;
+    for (unsigned char b : data) {
+        crc = table[(crc ^ b) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+void appendLe16(QByteArray &out, quint16 v)
+{
+    out.append(static_cast<char>(v & 0xFF));
+    out.append(static_cast<char>((v >> 8) & 0xFF));
+}
+
+void appendLe32(QByteArray &out, quint32 v)
+{
+    out.append(static_cast<char>(v & 0xFF));
+    out.append(static_cast<char>((v >> 8) & 0xFF));
+    out.append(static_cast<char>((v >> 16) & 0xFF));
+    out.append(static_cast<char>((v >> 24) & 0xFF));
+}
+
+// Built-in AutoLISP script that dumps layers, INSERT blocks with all ATTRIBs, and TEXT/MTEXT
+// into a tab-separated UTF-8 file so AiCadOfficeEngine can build exact GOST specifications.
+const char *kSpecExtractorLisp = R"LISP(
+(defun vp_clean (s / r)
+  (if (null s) ""
+    (progn
+      (setq r (vl-string-translate "\t\r\n" "   " (vl-princ-to-string s)))
+      r
+    )
+  )
+)
+
+(defun vp_extract_spec (outpath / fh lyr ss i ent ed bname blayer attrs aent aed tag val txt)
+  (vl-load-com)
+  (setq fh (open outpath "w"))
+  (if fh
+    (progn
+      ;; 1. Layers
+      (setq lyr (tblnext "LAYER" T))
+      (while lyr
+        (write-line (strcat "LAYER\t" (vp_clean (cdr (assoc 2 lyr)))) fh)
+        (setq lyr (tblnext "LAYER"))
+      )
+      ;; 2. Block references (INSERT) + attributes
+      (setq ss (ssget "X" '((0 . "INSERT"))))
+      (if ss
+        (progn
+          (setq i 0)
+          (while (< i (sslength ss))
+            (setq ent (ssname ss i)
+                  ed (entget ent)
+                  bname (vp_clean (cdr (assoc 2 ed)))
+                  blayer (vp_clean (cdr (assoc 8 ed)))
+                  attrs "")
+            (if (= 1 (cdr (assoc 66 ed)))
+              (progn
+                (setq aent (entnext ent))
+                (while (and aent (/= "SEQEND" (cdr (assoc 0 (setq aed (entget aent))))))
+                  (if (= "ATTRIB" (cdr (assoc 0 aed)))
+                    (progn
+                      (setq tag (vp_clean (cdr (assoc 2 aed)))
+                            val (vp_clean (cdr (assoc 1 aed))))
+                      (setq attrs (strcat attrs (if (= attrs "") "" "; ") tag "=" val))
+                    )
+                  )
+                  (setq aent (entnext aent))
+                )
+              )
+            )
+            (write-line (strcat "BLOCK\t" bname "\t" blayer "\t" attrs) fh)
+            (setq i (1+ i))
+          )
+        )
+      )
+      ;; 3. TEXT and MTEXT
+      (setq ss (ssget "X" '((0 . "TEXT,MTEXT"))))
+      (if ss
+        (progn
+          (setq i 0)
+          (while (< i (sslength ss))
+            (setq ent (ssname ss i)
+                  ed (entget ent)
+                  blayer (vp_clean (cdr (assoc 8 ed)))
+                  txt (vp_clean (cdr (assoc 1 ed))))
+            (if (/= txt "")
+              (write-line (strcat "TEXT\t" blayer "\t" txt) fh)
+            )
+            (setq i (1+ i))
+          )
+        )
+      )
+      (close fh)
+    )
+  )
+  (princ)
+)
+)LISP";
+
+QString colIndexToLetters(int colIdx)
+{
+    QString s;
+    int n = colIdx + 1;
+    while (n > 0) {
+        int rem = (n - 1) % 26;
+        s.prepend(QChar('A' + rem));
+        n = (n - 1) / 26;
+    }
+    return s;
+}
+
+QChar cp1251ByteToUnicode(unsigned char b)
+{
+    if (b < 0x80) return QChar(b);
+    if (b >= 0xC0) return QChar(static_cast<ushort>(0x0410 + (b - 0xC0)));
+    static const ushort kTable[64] = {
+        0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F,
+        0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x0020, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F,
+        0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7,
+        0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407,
+        0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7,
+        0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457
+    };
+    return QChar(kTable[b - 0x80]);
+}
+
+QString decodeCp1251(const char *data, int len)
+{
+    QString out;
+    out.reserve(len);
+    for (int i = 0; i < len; ++i) {
+        out.append(cp1251ByteToUnicode(static_cast<unsigned char>(data[i])));
+    }
+    return out;
+}
+
+bool looksLikeBinaryData(const QByteArray &data)
+{
+    const int n = qMin<int>(data.size(), 4096);
+    if (n == 0) return false;
+    int badCtrl = 0;
+    for (int i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        if (c == 0) return true;
+        if (c < 0x09 || (c > 0x0D && c < 0x20 && c != 0x1B)) {
+            badCtrl++;
+        }
+    }
+    return badCtrl * 100 > n * 12;
+}
+
+QString extractRtfText(const QByteArray &raw)
+{
+    static const QSet<QByteArray> kSkipDests{
+        "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "datafield",
+        "fldinst", "themedata", "colorschememapping", "datastore", "latentstyles",
+        "listtable", "listoverridetable", "rsidtbl", "mmathPr", "xmlnstbl", "pgdsctbl",
+        "revtbl", "generator", "blipuid", "panose"
+    };
+
+    struct GroupState {
+        int uc = 1;
+        bool skip = false;
+    };
+    QList<GroupState> stack;
+    stack.append(GroupState{1, false});
+
+    QString out;
+    out.reserve(raw.size() / 2);
+    const int len = raw.size();
+    int i = 0;
+    int skipChars = 0;
+
+    while (i < len) {
+        const char ch = raw[i];
+        if (ch == '{') {
+            stack.append(stack.last());
+            ++i;
+            continue;
+        }
+        if (ch == '}') {
+            if (stack.size() > 1) stack.removeLast();
+            skipChars = 0;
+            ++i;
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            ++i;
+            continue;
+        }
+        if (ch == '\\') {
+            ++i;
+            if (i >= len) break;
+            const char next = raw[i];
+            if (next == '\\' || next == '{' || next == '}') {
+                if (!stack.last().skip && skipChars == 0) out.append(QChar(next));
+                else if (skipChars > 0) --skipChars;
+                ++i;
+                continue;
+            }
+            if (next == '~') {
+                if (!stack.last().skip) out.append(QChar(' '));
+                ++i;
+                continue;
+            }
+            if (next == '_' || next == '-') {
+                if (!stack.last().skip) out.append(QChar('-'));
+                ++i;
+                continue;
+            }
+            if (next == '*') {
+                stack.last().skip = true;
+                ++i;
+                continue;
+            }
+            if (next == '\'' && i + 2 < len) {
+                bool ok = false;
+                const int val = QByteArray(raw.constData() + i + 1, 2).toInt(&ok, 16);
+                i += 3;
+                if (ok) {
+                    if (skipChars > 0) {
+                        --skipChars;
+                    } else if (!stack.last().skip) {
+                        out.append(cp1251ByteToUnicode(static_cast<unsigned char>(val)));
+                    }
+                }
+                continue;
+            }
+            if (next == '\r' || next == '\n') {
+                if (!stack.last().skip) out.append('\n');
+                ++i;
+                continue;
+            }
+
+            // Control word
+            const int wordStart = i;
+            while (i < len && ((raw[i] >= 'a' && raw[i] <= 'z') || (raw[i] >= 'A' && raw[i] <= 'Z'))) {
+                ++i;
+            }
+            const QByteArray word = raw.mid(wordStart, i - wordStart);
+
+            bool hasNum = false;
+            int sign = 1;
+            int num = 0;
+            if (i < len && raw[i] == '-') {
+                sign = -1;
+                ++i;
+            }
+            const int numStart = i;
+            while (i < len && raw[i] >= '0' && raw[i] <= '9') {
+                num = num * 10 + (raw[i] - '0');
+                ++i;
+                hasNum = true;
+            }
+            if (hasNum) num *= sign;
+            else if (sign == -1) i = numStart - 1;
+
+            if (i < len && raw[i] == ' ') ++i;
+
+            if (kSkipDests.contains(word)) {
+                stack.last().skip = true;
+                continue;
+            }
+            if (word == "uc" && hasNum) {
+                stack.last().uc = qMax(0, num);
+                continue;
+            }
+            if (word == "u" && hasNum) {
+                if (!stack.last().skip) {
+                    const int cp = num < 0 ? (num + 65536) : num;
+                    if (cp >= 0 && cp <= 0xFFFF) out.append(QChar(static_cast<ushort>(cp)));
+                }
+                skipChars = stack.last().uc;
+                continue;
+            }
+            if (!stack.last().skip) {
+                if (word == "par" || word == "line" || word == "row") out.append('\n');
+                else if (word == "tab") out.append('\t');
+                else if (word == "cell") out.append(QStringLiteral(" | "));
+                else if (word == "emdash") out.append(QChar(0x2014));
+                else if (word == "endash") out.append(QChar(0x2013));
+                else if (word == "lquote") out.append(QChar(0x2018));
+                else if (word == "rquote") out.append(QChar(0x2019));
+                else if (word == "ldblquote") out.append(QChar(0x201C));
+                else if (word == "rdblquote") out.append(QChar(0x201D));
+                else if (word == "bullet") out.append(QChar(0x2022));
+            }
+            continue;
+        }
+
+        if (skipChars > 0) {
+            --skipChars;
+        } else if (!stack.last().skip) {
+            out.append(cp1251ByteToUnicode(static_cast<unsigned char>(ch)));
+        }
+        ++i;
+    }
+
+    static const QRegularExpression multiNl(R"(\n{3,})");
+    out.replace(multiNl, "\n\n");
+    return out.trimmed();
+}
+
+// Pure C++ OLE2 / CFBF (MS-DOC 97-2003) text extractor via FIB + Piece Table (PlcPcd).
+// Zero external dependencies; never outputs raw binary garbage.
+bool extractLegacyDocTextOle2(const QByteArray &raw, QString &outText, QString &errOut)
+{
+    auto u16 = [](const QByteArray &b, int off) -> quint16 {
+        if (off < 0 || off + 2 > b.size()) return 0;
+        const auto *p = reinterpret_cast<const unsigned char *>(b.constData() + off);
+        return static_cast<quint16>(p[0] | (p[1] << 8));
+    };
+    auto u32 = [](const QByteArray &b, int off) -> quint32 {
+        if (off < 0 || off + 4 > b.size()) return 0;
+        const auto *p = reinterpret_cast<const unsigned char *>(b.constData() + off);
+        return static_cast<quint32>(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+    };
+
+    static const unsigned char kOleMagic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    if (raw.size() < 512 || memcmp(raw.constData(), kOleMagic, 8) != 0) {
+        errOut = QStringLiteral("Файл не является корректным OLE2-документом Word (.doc).");
+        return false;
+    }
+
+    const quint16 sectorShift = u16(raw, 0x1E);
+    const quint16 miniShift = u16(raw, 0x20);
+    if (sectorShift < 9 || sectorShift > 12 || miniShift < 4 || miniShift > 9) {
+        errOut = QStringLiteral("Некорректный заголовок OLE2-контейнера.");
+        return false;
+    }
+    const quint32 sectorSize = 1u << sectorShift;
+    const quint32 miniSectorSize = 1u << miniShift;
+    const quint32 firstDirSector = u32(raw, 0x30);
+    const quint32 miniCutoff = u32(raw, 0x38);
+    const quint32 firstMiniFatSector = u32(raw, 0x3C);
+    const quint32 firstDifatSector = u32(raw, 0x44);
+    const quint32 numDifatSectors = u32(raw, 0x48);
+
+    constexpr quint32 kEndOfChain = 0xFFFFFFFEu;
+    constexpr quint32 kMaxRegSect = 0xFFFFFFFAu;
+
+    auto sectorOffset = [sectorSize](quint32 sec) -> qint64 {
+        return static_cast<qint64>(sec + 1) * static_cast<qint64>(sectorSize);
+    };
+
+    // 1. Collect FAT sector indices from DIFAT
+    QVector<quint32> fatSectors;
+    for (int i = 0; i < 109; ++i) {
+        const quint32 s = u32(raw, 0x4C + i * 4);
+        if (s <= kMaxRegSect) fatSectors.append(s);
+    }
+    quint32 curDifat = firstDifatSector;
+    for (quint32 d = 0; d < numDifatSectors && curDifat <= kMaxRegSect; ++d) {
+        const qint64 off = sectorOffset(curDifat);
+        if (off < 0 || off + sectorSize > raw.size()) break;
+        const int entries = static_cast<int>(sectorSize / 4) - 1;
+        for (int i = 0; i < entries; ++i) {
+            const quint32 s = u32(raw, static_cast<int>(off) + i * 4);
+            if (s <= kMaxRegSect) fatSectors.append(s);
+        }
+        curDifat = u32(raw, static_cast<int>(off) + entries * 4);
+    }
+
+    // 2. Build FAT table
+    QVector<quint32> fat;
+    fat.reserve(fatSectors.size() * static_cast<int>(sectorSize / 4));
+    for (quint32 fs : fatSectors) {
+        const qint64 off = sectorOffset(fs);
+        if (off < 0 || off + sectorSize > raw.size()) continue;
+        const int entries = static_cast<int>(sectorSize / 4);
+        for (int i = 0; i < entries; ++i) {
+            fat.append(u32(raw, static_cast<int>(off) + i * 4));
+        }
+    }
+
+    auto readFatStream = [&](quint32 startSec, quint32 maxSize) -> QByteArray {
+        QByteArray out;
+        quint32 sec = startSec;
+        QSet<quint32> visited;
+        while (sec <= kMaxRegSect && sec < static_cast<quint32>(fat.size()) && !visited.contains(sec)) {
+            visited.insert(sec);
+            const qint64 off = sectorOffset(sec);
+            if (off < 0 || off + sectorSize > raw.size()) break;
+            out.append(raw.constData() + off, static_cast<int>(sectorSize));
+            if (maxSize > 0 && static_cast<quint32>(out.size()) >= maxSize) break;
+            sec = fat[static_cast<int>(sec)];
+        }
+        if (maxSize > 0 && static_cast<quint32>(out.size()) > maxSize) {
+            out.truncate(static_cast<int>(maxSize));
+        }
+        return out;
+    };
+
+    // 3. Build MiniFAT table
+    QVector<quint32> miniFat;
+    if (firstMiniFatSector <= kMaxRegSect) {
+        const QByteArray mfBytes = readFatStream(firstMiniFatSector, 0);
+        const int entries = mfBytes.size() / 4;
+        miniFat.reserve(entries);
+        for (int i = 0; i < entries; ++i) {
+            miniFat.append(u32(mfBytes, i * 4));
+        }
+    }
+
+    // 4. Parse Directory entries
+    const QByteArray dirBytes = readFatStream(firstDirSector, 0);
+    struct DirEntry {
+        QString name;
+        quint8 type = 0;
+        quint32 startSec = kEndOfChain;
+        quint32 size = 0;
+    };
+    QVector<DirEntry> dirs;
+    for (int off = 0; off + 128 <= dirBytes.size(); off += 128) {
+        const quint16 nameLen = u16(dirBytes, off + 64);
+        const quint8 objType = static_cast<quint8>(dirBytes[off + 66]);
+        if (objType == 0 || nameLen < 2 || nameLen > 64) continue;
+        QString name;
+        for (int k = 0; k + 2 < nameLen; k += 2) {
+            name.append(QChar(u16(dirBytes, off + k)));
+        }
+        DirEntry e;
+        e.name = name;
+        e.type = objType;
+        e.startSec = u32(dirBytes, off + 116);
+        e.size = u32(dirBytes, off + 120);
+        dirs.append(e);
+    }
+
+    QByteArray miniStream;
+    for (const auto &d : dirs) {
+        if (d.type == 5) { // Root Storage
+            miniStream = readFatStream(d.startSec, d.size);
+            break;
+        }
+    }
+
+    auto readStreamByName = [&](const QString &targetName) -> QByteArray {
+        for (const auto &d : dirs) {
+            if (d.type == 2 && d.name.compare(targetName, Qt::CaseInsensitive) == 0) {
+                if (d.size == 0) return {};
+                if (d.size < miniCutoff && !miniStream.isEmpty() && !miniFat.isEmpty()) {
+                    QByteArray out;
+                    quint32 sec = d.startSec;
+                    QSet<quint32> visited;
+                    while (sec <= kMaxRegSect && sec < static_cast<quint32>(miniFat.size()) && !visited.contains(sec)) {
+                        visited.insert(sec);
+                        const qint64 off = static_cast<qint64>(sec) * static_cast<qint64>(miniSectorSize);
+                        if (off < 0 || off + miniSectorSize > miniStream.size()) break;
+                        out.append(miniStream.constData() + off, static_cast<int>(miniSectorSize));
+                        if (static_cast<quint32>(out.size()) >= d.size) break;
+                        sec = miniFat[static_cast<int>(sec)];
+                    }
+                    out.truncate(static_cast<int>(d.size));
+                    return out;
+                }
+                return readFatStream(d.startSec, d.size);
+            }
+        }
+        return {};
+    };
+
+    const QByteArray wd = readStreamByName(QStringLiteral("WordDocument"));
+    if (wd.size() < 0x01AA) {
+        errOut = QStringLiteral("Поток WordDocument не найден или повреждён.");
+        return false;
+    }
+
+    const quint16 fibFlags = u16(wd, 0x000A);
+    if ((fibFlags & 0x0100u) != 0) {
+        errOut = QStringLiteral("Документ Word (.doc) защищён паролем / зашифрован.");
+        return false;
+    }
+
+    const QString tableName = (fibFlags & 0x0200u) ? QStringLiteral("1Table") : QStringLiteral("0Table");
+    const QByteArray tbl = readStreamByName(tableName);
+    const quint32 fcClx = u32(wd, 0x01A2);
+    const quint32 lcbClx = u32(wd, 0x01A6);
+    if (tbl.isEmpty() || lcbClx == 0 || fcClx + lcbClx > static_cast<quint32>(tbl.size())) {
+        errOut = QStringLiteral("Таблица фрагментов текста (Clx) не найдена в .doc.");
+        return false;
+    }
+
+    // Locate Pcdt (0x02) inside Clx
+    quint32 pos = fcClx;
+    const quint32 endClx = fcClx + lcbClx;
+    while (pos < endClx && static_cast<unsigned char>(tbl[static_cast<int>(pos)]) == 0x01) {
+        if (pos + 3 > endClx) break;
+        const quint16 cbGrpprl = u16(tbl, static_cast<int>(pos + 1));
+        pos += 3 + cbGrpprl;
+    }
+    if (pos + 5 > endClx || static_cast<unsigned char>(tbl[static_cast<int>(pos)]) != 0x02) {
+        errOut = QStringLiteral("Не найден блок PlcPcd в .doc.");
+        return false;
+    }
+
+    const quint32 lcbPcd = u32(tbl, static_cast<int>(pos + 1));
+    const quint32 plcStart = pos + 5;
+    if (lcbPcd < 16 || plcStart + lcbPcd > static_cast<quint32>(tbl.size())) {
+        errOut = QStringLiteral("Повреждена таблица PlcPcd в .doc.");
+        return false;
+    }
+
+    const quint32 pieceCount = (lcbPcd - 4) / 12;
+    const quint32 pcdBase = plcStart + (pieceCount + 1) * 4;
+
+    QString rawText;
+    rawText.reserve(qMin<int>(wd.size(), 512 * 1024));
+
+    for (quint32 i = 0; i < pieceCount; ++i) {
+        const quint32 cpStart = u32(tbl, static_cast<int>(plcStart + i * 4));
+        const quint32 cpEnd = u32(tbl, static_cast<int>(plcStart + (i + 1) * 4));
+        if (cpEnd <= cpStart) continue;
+        const quint32 charLen = cpEnd - cpStart;
+
+        const quint32 pcdOff = pcdBase + i * 8;
+        const quint32 fc = u32(tbl, static_cast<int>(pcdOff + 2));
+        const bool isCompressedAnsi = (fc & 0x40000000u) != 0;
+        const quint32 byteOff = isCompressedAnsi ? ((fc & 0x3FFFFFFFu) / 2) : (fc & 0x3FFFFFFFu);
+
+        if (isCompressedAnsi) {
+            if (byteOff < static_cast<quint32>(wd.size())) {
+                const int avail = qMin<int>(static_cast<int>(charLen), wd.size() - static_cast<int>(byteOff));
+                rawText += decodeCp1251(wd.constData() + byteOff, avail);
+            }
+        } else {
+            if (byteOff < static_cast<quint32>(wd.size())) {
+                const int availChars = qMin<int>(static_cast<int>(charLen), (wd.size() - static_cast<int>(byteOff)) / 2);
+                const auto *p = reinterpret_cast<const unsigned char *>(wd.constData() + byteOff);
+                for (int k = 0; k < availChars; ++k) {
+                    const ushort u = static_cast<ushort>(p[k * 2] | (p[k * 2 + 1] << 8));
+                    rawText.append(QChar(u));
+                }
+            }
+        }
+    }
+
+    // Clean MS-DOC control characters and field instructions (0x13 .. 0x14 .. 0x15)
+    QString clean;
+    clean.reserve(rawText.size());
+    int fieldDepth = 0;
+    bool inFieldCode = false;
+    for (int i = 0; i < rawText.size(); ++i) {
+        const ushort ch = rawText[i].unicode();
+        if (ch == 0x0013) { // Field begin
+            fieldDepth++;
+            inFieldCode = true;
+            continue;
+        }
+        if (ch == 0x0014) { // Field separator -> display text begins
+            inFieldCode = false;
+            continue;
+        }
+        if (ch == 0x0015) { // Field end
+            if (fieldDepth > 0) fieldDepth--;
+            if (fieldDepth == 0) inFieldCode = false;
+            continue;
+        }
+        if (inFieldCode) continue;
+
+        if (ch == 0x000D || ch == 0x000B || ch == 0x000C) {
+            clean.append('\n');
+        } else if (ch == 0x0007) {
+            // Table cell or row end
+            if (i + 1 < rawText.size() && rawText[i + 1].unicode() == 0x0007) {
+                clean.append('\n');
+                ++i;
+            } else {
+                clean.append(QStringLiteral(" | "));
+            }
+        } else if (ch == 0x0009) {
+            clean.append('\t');
+        } else if (ch >= 0x0020 && ch != 0xFFFD && ch != 0xFFFF && ch != 0xFEFF) {
+            clean.append(QChar(ch));
+        }
+    }
+
+    static const QRegularExpression multiNl(R"(\n{3,})");
+    clean.replace(multiNl, "\n\n");
+    outText = clean.trimmed();
+    if (outText.isEmpty()) {
+        errOut = QStringLiteral("Не удалось извлечь текст из .doc (документ пуст или содержит только изображения).");
+        return false;
+    }
+    return true;
+}
+
+#ifdef Q_OS_WIN
+HRESULT comDispatchInvoke(IDispatch *disp, WORD flags, const wchar_t *name, VARIANT *result,
+                          const QList<VARIANT> &argsInOrder = {})
+{
+    if (!disp) return E_POINTER;
+    DISPID dispid = DISPID_UNKNOWN;
+    LPOLESTR olName = const_cast<LPOLESTR>(name);
+    HRESULT hr = disp->GetIDsOfNames(IID_NULL, &olName, 1, LOCALE_USER_DEFAULT, &dispid);
+    if (FAILED(hr)) return hr;
+
+    QVector<VARIANT> revArgs(argsInOrder.size());
+    for (int i = 0; i < argsInOrder.size(); ++i) {
+        revArgs[argsInOrder.size() - 1 - i] = argsInOrder[i];
+    }
+
+    DISPPARAMS dp{};
+    dp.cArgs = static_cast<UINT>(revArgs.size());
+    dp.rgvarg = revArgs.isEmpty() ? nullptr : revArgs.data();
+
+    DISPID propPutId = DISPID_PROPERTYPUT;
+    if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF)) {
+        dp.cNamedArgs = 1;
+        dp.rgdispidNamedArgs = &propPutId;
+    }
+
+    EXCEPINFO excep{};
+    UINT argErr = 0;
+    hr = disp->Invoke(dispid, IID_NULL, LOCALE_USER_DEFAULT, flags, &dp, result, &excep, &argErr);
+    if (excep.bstrSource) SysFreeString(excep.bstrSource);
+    if (excep.bstrDescription) SysFreeString(excep.bstrDescription);
+    if (excep.bstrHelpFile) SysFreeString(excep.bstrHelpFile);
+    return hr;
+}
+
+// Converts Office documents via Microsoft Word/Excel COM on an isolated STA worker thread
+// with a strict timeout so UI / VProject can never hang.
+// targetFormat < 0 uses modern default: Word -> 16 (.docx), Excel -> 51 (.xlsx).
+// For Word -> PDF pass targetFormat = 17 (wdFormatPDF); for Excel -> PDF pass targetFormat = 57 (ExportAsFixedFormat xlTypePDF=0).
+// For saving back to legacy format pass targetFormat = 0 (.doc) or 56 (.xls).
+static QSet<DWORD> snapshotProcessIdsByExe(const wchar_t *exeName)
+{
+    QSet<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
+                pids.insert(pe.th32ProcessID);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pids;
+}
+
+bool convertLegacyOfficeViaCom(const QString &srcPath, const QString &dstPath, bool isExcel,
+                               QString *errOut, int targetFormat = -1, bool updateFields = false)
+{
+    struct SharedState {
+        QSemaphore done;
+        std::atomic<DWORD> spawnedPid{0};
+        bool ok = false;
+        QString err;
+    };
+    auto state = QSharedPointer<SharedState>::create();
+    const QString srcNative = QDir::toNativeSeparators(QFileInfo(srcPath).absoluteFilePath());
+    const QString dstNative = QDir::toNativeSeparators(QFileInfo(dstPath).absoluteFilePath());
+    const int fmtCode = targetFormat >= 0 ? targetFormat : (isExcel ? 51 : 16);
+
+    QThread *worker = QThread::create([state, srcNative, dstNative, isExcel, fmtCode, updateFields]() {
+        const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool needUninit = SUCCEEDED(initHr);
+
+        CLSID clsid{};
+        const wchar_t *progId = isExcel ? L"Excel.Application" : L"Word.Application";
+        const wchar_t *exeName = isExcel ? L"EXCEL.EXE" : L"WINWORD.EXE";
+        HRESULT hr = CLSIDFromProgID(progId, &clsid);
+        if (FAILED(hr)) {
+            state->err = isExcel ? QStringLiteral("Microsoft Excel не установлен.")
+                                 : QStringLiteral("Microsoft Word не установлен.");
+            if (needUninit) CoUninitialize();
+            state->done.release();
+            return;
+        }
+
+        const QSet<DWORD> beforePids = snapshotProcessIdsByExe(exeName);
+        IDispatch *app = nullptr;
+        hr = CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER, IID_IDispatch, reinterpret_cast<void **>(&app));
+        if (FAILED(hr) || !app) {
+            state->err = QStringLiteral("Не удалось запустить COM-сервер Microsoft Office.");
+            if (needUninit) CoUninitialize();
+            state->done.release();
+            return;
+        }
+
+        // Capture ONLY the exact Office PID we spawned so timeout/cancel can clean it up without touching user's open Office!
+        DWORD detectedPid = 0;
+        if (isExcel) {
+            VARIANT vHwnd;
+            VariantInit(&vHwnd);
+            if (SUCCEEDED(comDispatchInvoke(app, DISPATCH_PROPERTYGET, L"Hwnd", &vHwnd))) {
+                HWND hwnd = nullptr;
+                if (vHwnd.vt == VT_I4) hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(vHwnd.lVal));
+                else if (vHwnd.vt == VT_I8) hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(vHwnd.llVal));
+                if (hwnd) GetWindowThreadProcessId(hwnd, &detectedPid);
+            }
+        }
+        if (detectedPid == 0) {
+            const QSet<DWORD> afterPids = snapshotProcessIdsByExe(exeName);
+            for (DWORD pid : afterPids) {
+                if (!beforePids.contains(pid)) {
+                    detectedPid = pid;
+                    break;
+                }
+            }
+        }
+        state->spawnedPid.store(detectedPid, std::memory_order_release);
+
+        auto makeBoolVar = [](bool v) -> VARIANT {
+            VARIANT var;
+            VariantInit(&var);
+            var.vt = VT_BOOL;
+            var.boolVal = v ? VARIANT_TRUE : VARIANT_FALSE;
+            return var;
+        };
+        auto makeIntVar = [](long v) -> VARIANT {
+            VARIANT var;
+            VariantInit(&var);
+            var.vt = VT_I4;
+            var.lVal = v;
+            return var;
+        };
+        auto makeBstrVar = [](const QString &s) -> VARIANT {
+            VARIANT var;
+            VariantInit(&var);
+            var.vt = VT_BSTR;
+            var.bstrVal = SysAllocString(reinterpret_cast<const OLECHAR *>(s.utf16()));
+            return var;
+        };
+
+        // Visible = false, DisplayAlerts = 0/false, AutomationSecurity = 3 (ForceDisable macros)
+        VARIANT vFalse = makeBoolVar(false);
+        VARIANT vZero = makeIntVar(0);
+        VARIANT vForceDisable = makeIntVar(3);
+        comDispatchInvoke(app, DISPATCH_PROPERTYPUT, L"Visible", nullptr, {vFalse});
+        comDispatchInvoke(app, DISPATCH_PROPERTYPUT, L"DisplayAlerts", nullptr, {isExcel ? vFalse : vZero});
+        comDispatchInvoke(app, DISPATCH_PROPERTYPUT, L"AutomationSecurity", nullptr, {vForceDisable});
+
+        VARIANT colRes;
+        VariantInit(&colRes);
+        hr = comDispatchInvoke(app, DISPATCH_PROPERTYGET, isExcel ? L"Workbooks" : L"Documents", &colRes);
+        if (SUCCEEDED(hr) && colRes.vt == VT_DISPATCH && colRes.pdispVal) {
+            IDispatch *collection = colRes.pdispVal;
+            VARIANT vSrc = makeBstrVar(srcNative);
+            VARIANT vDst = makeBstrVar(dstNative);
+            VARIANT vTrue = makeBoolVar(true);
+            VARIANT vDummyPwd = makeBstrVar(QStringLiteral(" "));
+            VARIANT docRes;
+            VariantInit(&docRes);
+
+            if (isExcel) {
+                // Workbooks.Open(Filename, UpdateLinks=0, ReadOnly=true)
+                hr = comDispatchInvoke(collection, DISPATCH_METHOD, L"Open", &docRes, {vSrc, vZero, vTrue});
+            } else {
+                // Documents.Open(FileName, ConfirmConversions=false, ReadOnly=true, AddToRecentFiles=false, PasswordDocument=" ")
+                hr = comDispatchInvoke(collection, DISPATCH_METHOD, L"Open", &docRes,
+                                       {vSrc, vFalse, vTrue, vFalse, vDummyPwd});
+            }
+
+            if (SUCCEEDED(hr) && docRes.vt == VT_DISPATCH && docRes.pdispVal) {
+                IDispatch *doc = docRes.pdispVal;
+                if (isExcel) {
+                    if (fmtCode == 57) {
+                        // Workbook.ExportAsFixedFormat(Type=0 [xlTypePDF], Filename=vDst)
+                        hr = comDispatchInvoke(doc, DISPATCH_METHOD, L"ExportAsFixedFormat", nullptr, {vZero, vDst});
+                    } else {
+                        VARIANT vFmt = makeIntVar(fmtCode); // 51 = xlOpenXMLWorkbook (.xlsx), 56 = xlExcel8 (.xls)
+                        hr = comDispatchInvoke(doc, DISPATCH_METHOD, L"SaveAs", nullptr, {vDst, vFmt});
+                    }
+                    comDispatchInvoke(doc, DISPATCH_METHOD, L"Close", nullptr, {vFalse});
+                } else {
+                    if (updateFields || fmtCode == 17) {
+                        // Update body fields, TablesOfContents, and all section headers/footers (PAGE/NUMPAGES/DOCPROPERTY)
+                        VARIANT flds;
+                        VariantInit(&flds);
+                        if (SUCCEEDED(comDispatchInvoke(doc, DISPATCH_PROPERTYGET, L"Fields", &flds)) &&
+                            flds.vt == VT_DISPATCH && flds.pdispVal) {
+                            comDispatchInvoke(flds.pdispVal, DISPATCH_METHOD, L"Update", nullptr, {});
+                            flds.pdispVal->Release();
+                        }
+                        VARIANT tocs;
+                        VariantInit(&tocs);
+                        if (SUCCEEDED(comDispatchInvoke(doc, DISPATCH_PROPERTYGET, L"TablesOfContents", &tocs)) &&
+                            tocs.vt == VT_DISPATCH && tocs.pdispVal) {
+                            VARIANT cnt;
+                            VariantInit(&cnt);
+                            if (SUCCEEDED(comDispatchInvoke(tocs.pdispVal, DISPATCH_PROPERTYGET, L"Count", &cnt)) && cnt.vt == VT_I4) {
+                                for (long ti = 1; ti <= cnt.lVal; ++ti) {
+                                    VARIANT toc;
+                                    VariantInit(&toc);
+                                    if (SUCCEEDED(comDispatchInvoke(tocs.pdispVal, DISPATCH_METHOD, L"Item", &toc, {makeIntVar(ti)})) &&
+                                        toc.vt == VT_DISPATCH && toc.pdispVal) {
+                                        comDispatchInvoke(toc.pdispVal, DISPATCH_METHOD, L"Update", nullptr, {});
+                                        toc.pdispVal->Release();
+                                    }
+                                }
+                            }
+                            tocs.pdispVal->Release();
+                        }
+                        VARIANT secs;
+                        VariantInit(&secs);
+                        if (SUCCEEDED(comDispatchInvoke(doc, DISPATCH_PROPERTYGET, L"Sections", &secs)) &&
+                            secs.vt == VT_DISPATCH && secs.pdispVal) {
+                            VARIANT sCnt;
+                            VariantInit(&sCnt);
+                            if (SUCCEEDED(comDispatchInvoke(secs.pdispVal, DISPATCH_PROPERTYGET, L"Count", &sCnt)) && sCnt.vt == VT_I4) {
+                                const wchar_t *hfProps[2] = {L"Headers", L"Footers"};
+                                for (long si = 1; si <= sCnt.lVal; ++si) {
+                                    VARIANT sec;
+                                    VariantInit(&sec);
+                                    if (SUCCEEDED(comDispatchInvoke(secs.pdispVal, DISPATCH_METHOD, L"Item", &sec, {makeIntVar(si)})) &&
+                                        sec.vt == VT_DISPATCH && sec.pdispVal) {
+                                        for (const wchar_t *hfProp : hfProps) {
+                                            VARIANT hfs;
+                                            VariantInit(&hfs);
+                                            if (SUCCEEDED(comDispatchInvoke(sec.pdispVal, DISPATCH_PROPERTYGET, hfProp, &hfs)) &&
+                                                hfs.vt == VT_DISPATCH && hfs.pdispVal) {
+                                                for (long hi = 1; hi <= 3; ++hi) {
+                                                    VARIANT hf;
+                                                    VariantInit(&hf);
+                                                    if (SUCCEEDED(comDispatchInvoke(hfs.pdispVal, DISPATCH_METHOD, L"Item", &hf, {makeIntVar(hi)})) &&
+                                                        hf.vt == VT_DISPATCH && hf.pdispVal) {
+                                                        VARIANT rng;
+                                                        VariantInit(&rng);
+                                                        if (SUCCEEDED(comDispatchInvoke(hf.pdispVal, DISPATCH_PROPERTYGET, L"Range", &rng)) &&
+                                                            rng.vt == VT_DISPATCH && rng.pdispVal) {
+                                                            VARIANT rflds;
+                                                            VariantInit(&rflds);
+                                                            if (SUCCEEDED(comDispatchInvoke(rng.pdispVal, DISPATCH_PROPERTYGET, L"Fields", &rflds)) &&
+                                                                rflds.vt == VT_DISPATCH && rflds.pdispVal) {
+                                                                comDispatchInvoke(rflds.pdispVal, DISPATCH_METHOD, L"Update", nullptr, {});
+                                                                rflds.pdispVal->Release();
+                                                            }
+                                                            rng.pdispVal->Release();
+                                                        }
+                                                        hf.pdispVal->Release();
+                                                    }
+                                                }
+                                                hfs.pdispVal->Release();
+                                            }
+                                        }
+                                        sec.pdispVal->Release();
+                                    }
+                                }
+                            }
+                            secs.pdispVal->Release();
+                        }
+                    }
+
+                    VARIANT vFmt = makeIntVar(fmtCode); // 16 = .docx, 17 = .pdf, 0 = .doc
+                    hr = comDispatchInvoke(doc, DISPATCH_METHOD, L"SaveAs2", nullptr, {vDst, vFmt});
+                    if (FAILED(hr)) {
+                        hr = comDispatchInvoke(doc, DISPATCH_METHOD, L"SaveAs", nullptr, {vDst, vFmt});
+                    }
+                    comDispatchInvoke(doc, DISPATCH_METHOD, L"Close", nullptr, {vZero});
+                }
+                if (SUCCEEDED(hr) && QFileInfo::exists(dstNative)) {
+                    state->ok = true;
+                } else {
+                    state->err = QStringLiteral("Office COM не смог сохранить конвертированный файл (HRESULT 0x%1).")
+                                     .arg(static_cast<unsigned long>(hr), 8, 16, QChar('0'));
+                }
+                doc->Release();
+            } else {
+                state->err = QStringLiteral("Office COM не смог открыть файл (возможно, защищён паролем или повреждён).");
+            }
+
+            VariantClear(&vSrc);
+            VariantClear(&vDst);
+            VariantClear(&vDummyPwd);
+            collection->Release();
+        } else {
+            state->err = QStringLiteral("Не удалось получить коллекцию документов Office COM.");
+        }
+
+        if (isExcel) {
+            comDispatchInvoke(app, DISPATCH_METHOD, L"Quit", nullptr, {});
+        } else {
+            comDispatchInvoke(app, DISPATCH_METHOD, L"Quit", nullptr, {vZero});
+        }
+        app->Release();
+        if (needUninit) CoUninitialize();
+        state->done.release();
+    });
+
+    QObject::connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+
+    const int timeoutMs = (fmtCode == 17 || fmtCode == 57) ? 45000 : 25000;
+    const auto semRes = AiToolCancellation::waitForSemaphore(state->done, timeoutMs);
+    if (semRes != AiProcWaitResult::Finished) {
+        // Terminate ONLY the hidden COM process we spawned so no zombie WINWORD/EXCEL remains locking files
+        const DWORD orphanPid = state->spawnedPid.load(std::memory_order_acquire);
+        if (orphanPid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, orphanPid);
+            if (hProc) {
+                TerminateProcess(hProc, 1);
+                CloseHandle(hProc);
+            }
+        }
+        if (errOut) {
+            *errOut = (semRes == AiProcWaitResult::Cancelled)
+                ? QStringLiteral("Конвертация через Microsoft Office остановлена пользователем.")
+                : QStringLiteral("Превышено время ожидания конвертации через Microsoft Office.");
+        }
+        return false;
+    }
+    if (!state->ok && errOut) *errOut = state->err;
+    return state->ok;
+}
+#endif
+
+QString findLibreOfficeSoffice()
+{
+    const QStringList candidates = {
+        QStringLiteral("C:/Program Files/LibreOffice/program/soffice.exe"),
+        QStringLiteral("C:/Program Files (x86)/LibreOffice/program/soffice.exe"),
+        QStandardPaths::findExecutable(QStringLiteral("soffice"))
+    };
+    for (const QString &c : candidates) {
+        if (!c.isEmpty() && QFileInfo::exists(c)) return c;
+    }
+    return {};
+}
+
+bool convertOfficeToPdfViaLibreOffice(const QString &srcPath, const QString &dstPdfPath, QString *errOut)
+{
+    const QString soffice = findLibreOfficeSoffice();
+    if (soffice.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("LibreOffice (soffice) не найден.");
+        return false;
+    }
+    const QString outDir = QFileInfo(dstPdfPath).absolutePath();
+    QDir().mkpath(outDir);
+    QProcess proc;
+    proc.start(soffice, QStringList{
+        QStringLiteral("--headless"),
+        QStringLiteral("--norestore"),
+        QStringLiteral("--convert-to"), QStringLiteral("pdf"),
+        QStringLiteral("--outdir"), QDir::toNativeSeparators(outDir),
+        QDir::toNativeSeparators(QFileInfo(srcPath).absoluteFilePath())
+    });
+    const auto w = AiToolCancellation::waitForProcess(proc, 45000);
+    if (w != AiProcWaitResult::Finished) {
+        if (errOut) *errOut = QStringLiteral("Превышено время ожидания LibreOffice при экспорте PDF.");
+        return false;
+    }
+    const QString produced = outDir + QStringLiteral("/") + QFileInfo(srcPath).completeBaseName() + QStringLiteral(".pdf");
+    if (!QFileInfo::exists(produced)) {
+        if (errOut) *errOut = QStringLiteral("LibreOffice не создал PDF-файл.");
+        return false;
+    }
+    if (QFileInfo(produced).absoluteFilePath().compare(QFileInfo(dstPdfPath).absoluteFilePath(), Qt::CaseInsensitive) != 0) {
+        QFile::remove(dstPdfPath);
+        QFile::rename(produced, dstPdfPath);
+    }
+    return QFileInfo::exists(dstPdfPath);
+}
+
+QImage compositeOnWhite(const QImage &src)
+{
+    if (src.isNull()) return {};
+    if (!src.hasAlphaChannel()) {
+        return src.format() == QImage::Format_RGB888 ? src : src.convertToFormat(QImage::Format_RGB888);
+    }
+    QImage out(src.size(), QImage::Format_RGB888);
+    out.fill(Qt::white);
+    QPainter p(&out);
+    p.drawImage(0, 0, src);
+    p.end();
+    return out;
+}
+
+QImage renderPdfPageImage(QPdfDocument &pdf, int pageIndex, int maxDimPx)
+{
+    QSizeF ptSize = pdf.pagePointSize(pageIndex);
+    if (!ptSize.isValid() || ptSize.width() <= 0 || ptSize.height() <= 0) {
+        ptSize = QSizeF(595.0, 842.0); // A4 fallback
+    }
+    const double scale = static_cast<double>(maxDimPx) / qMax(ptSize.width(), ptSize.height());
+    const QSize targetSize(qMax(100, static_cast<int>(ptSize.width() * scale)),
+                           qMax(100, static_cast<int>(ptSize.height() * scale)));
+    return compositeOnWhite(pdf.render(pageIndex, targetSize));
+}
+
+QString encodeImageToJpegDataUrl(const QImage &src, int maxDimPx = 1536, int quality = 82)
+{
+    if (src.isNull()) return {};
+    QImage img = compositeOnWhite(src);
+    if (img.width() > maxDimPx || img.height() > maxDimPx) {
+        img = img.scaled(maxDimPx, maxDimPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    QByteArray bytes;
+    QBuffer buf(&bytes);
+    buf.open(QIODevice::WriteOnly);
+    if (!img.save(&buf, "JPEG", quality) || bytes.isEmpty()) {
+        return {};
+    }
+    return QStringLiteral("data:image/jpeg;base64,") + QString::fromLatin1(bytes.toBase64());
+}
+
+int countNonWhitespace(const QString &s)
+{
+    int n = 0;
+    for (const QChar ch : s) {
+        if (!ch.isSpace()) ++n;
+    }
+    return n;
+}
+
+bool isRasterImageExt(const QString &ext)
+{
+    static const QSet<QString> kImgExts{
+        "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "gif"
+    };
+    return kImgExts.contains(ext);
+}
+
+} // namespace
+
+QJsonObject AiCadOfficeEngine::makeOk(const QJsonValue &result)
+{
+    return QJsonObject{{"ok", true}, {"result", result}};
+}
+
+QJsonObject AiCadOfficeEngine::makeError(const QString &message)
+{
+    return QJsonObject{{"ok", false}, {"error", message}};
+}
+
+QString AiCadOfficeEngine::defaultTempDir()
+{
+    QString base = (MainWindow::IsInitialized() && gSettings && !gSettings->Pathes.TempData.isEmpty())
+        ? gSettings->Pathes.TempData
+        : (QDir::tempPath() + "/vproject_ai/");
+    if (!base.endsWith('/') && !base.endsWith('\\')) {
+        base += '/';
+    }
+    QDir().mkpath(base);
+    return base;
+}
+
+QString AiCadOfficeEngine::xmlEscape(const QString &s)
+{
+    QString r = s;
+    r.replace("&", "&amp;");
+    r.replace("<", "&lt;");
+    r.replace(">", "&gt;");
+    r.replace("\"", "&quot;");
+    r.replace("'", "&apos;");
+    return r;
+}
+
+bool AiCadOfficeEngine::writeStoreZip(const QString &zipPath, const QList<QPair<QString, QByteArray>> &entries)
+{
+    QFileInfo fi(zipPath);
+    QDir().mkpath(fi.absolutePath());
+
+    // Valid DOS timestamp (current local time) so Office/7-Zip/strict validators never reject 0 date
+    const QDateTime now = QDateTime::currentDateTime();
+    const QDate d = now.date();
+    const QTime t = now.time();
+    const quint16 dosDate = static_cast<quint16>(
+        (qBound(0, d.year() - 1980, 127) << 9) | ((d.month() & 0x0F) << 5) | (d.day() & 0x1F));
+    const quint16 dosTime = static_cast<quint16>(
+        ((t.hour() & 0x1F) << 11) | ((t.minute() & 0x3F) << 5) | ((t.second() / 2) & 0x1F));
+
+    QByteArray out;
+    QByteArray centralDir;
+    quint16 count = 0;
+
+    for (const auto &entry : entries) {
+        const QByteArray nameUtf8 = entry.first.toUtf8();
+        const QByteArray &data = entry.second;
+        const quint32 crc = crc32Of(data);
+        const quint32 uncompSize = static_cast<quint32>(data.size());
+        const quint32 localOffset = static_cast<quint32>(out.size());
+
+        // Use RFC 1951 DEFLATE (method=8) via Qt's built-in zlib qCompress for compressible XML/text parts
+        // (cuts OOXML .docx/.xlsx sizes by 5-10x!); keep STORE (0) for tiny/already-compressed media files.
+        quint16 method = 0;
+        QByteArray payload = data;
+        const QString nameLow = entry.first.toLower();
+        const bool alreadyCompressed =
+            nameLow.endsWith(QStringLiteral(".png")) || nameLow.endsWith(QStringLiteral(".jpg")) ||
+            nameLow.endsWith(QStringLiteral(".jpeg")) || nameLow.endsWith(QStringLiteral(".webp")) ||
+            nameLow.endsWith(QStringLiteral(".zip"));
+        if (!alreadyCompressed && data.size() >= 64) {
+            const QByteArray z = qCompress(data, 6);
+            // qCompress format: [4-byte big-endian orig len][2-byte zlib header][raw deflate][4-byte adler32]
+            if (z.size() > 10) {
+                const QByteArray rawDeflate = z.mid(6, z.size() - 10);
+                if (rawDeflate.size() < data.size()) {
+                    payload = rawDeflate;
+                    method = 8; // DEFLATE
+                }
+            }
+        }
+        const quint32 compSize = static_cast<quint32>(payload.size());
+
+        // Local file header
+        appendLe32(out, 0x04034B50u);
+        appendLe16(out, 20);          // version needed (2.0 supports DEFLATE)
+        appendLe16(out, 0x0800);      // UTF-8 filename flag
+        appendLe16(out, method);
+        appendLe16(out, dosTime);
+        appendLe16(out, dosDate);
+        appendLe32(out, crc);
+        appendLe32(out, compSize);
+        appendLe32(out, uncompSize);
+        appendLe16(out, static_cast<quint16>(nameUtf8.size()));
+        appendLe16(out, 0);           // extra len
+        out.append(nameUtf8);
+        out.append(payload);
+
+        // Central directory header
+        appendLe32(centralDir, 0x02014B50u);
+        appendLe16(centralDir, 20);   // version made by
+        appendLe16(centralDir, 20);   // version needed
+        appendLe16(centralDir, 0x0800);
+        appendLe16(centralDir, method);
+        appendLe16(centralDir, dosTime);
+        appendLe16(centralDir, dosDate);
+        appendLe32(centralDir, crc);
+        appendLe32(centralDir, compSize);
+        appendLe32(centralDir, uncompSize);
+        appendLe16(centralDir, static_cast<quint16>(nameUtf8.size()));
+        appendLe16(centralDir, 0);    // extra len
+        appendLe16(centralDir, 0);    // comment len
+        appendLe16(centralDir, 0);    // disk number
+        appendLe16(centralDir, 0);    // internal attr
+        appendLe32(centralDir, 0);    // external attr
+        appendLe32(centralDir, localOffset);
+        centralDir.append(nameUtf8);
+        count++;
+    }
+
+    const quint32 cdOffset = static_cast<quint32>(out.size());
+    out.append(centralDir);
+
+    // End of central directory
+    appendLe32(out, 0x06054B50u);
+    appendLe16(out, 0);
+    appendLe16(out, 0);
+    appendLe16(out, count);
+    appendLe16(out, count);
+    appendLe32(out, static_cast<quint32>(centralDir.size()));
+    appendLe32(out, cdOffset);
+    appendLe16(out, 0);
+
+    // Atomic write via sibling temp file so a failed write never corrupts an existing archive
+    const QString tmpZip = fi.absolutePath() + QLatin1Char('/') +
+                           QStringLiteral(".aizip_tmp_%1.zip").arg(QUuid::createUuid().toString(QUuid::Id128).left(10));
+    QFile f(tmpZip);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    const bool ok = f.write(out) == out.size();
+    f.close();
+    if (!ok) {
+        QFile::remove(tmpZip);
+        return false;
+    }
+    QFile::remove(zipPath);
+    if (!QFile::rename(tmpZip, zipPath)) {
+        const bool copied = QFile::copy(tmpZip, zipPath);
+        QFile::remove(tmpZip);
+        return copied;
+    }
+    return true;
+}
+
+bool AiCadOfficeEngine::extractZipToDir(const QString &zipPath, const QString &destDir, QString *errOut)
+{
+    const QFileInfo fi(zipPath);
+    if (!fi.exists() || fi.size() < 4) {
+        if (errOut) {
+            *errOut = QStringLiteral("Файл архива отсутствует или пуст (%1 байт).").arg(fi.size());
+        }
+        return false;
+    }
+
+    QByteArray magic;
+    {
+        QFile mf(zipPath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            magic = mf.read(8);
+            mf.close();
+        }
+    }
+    if (!magic.startsWith("PK\x03\x04")) {
+        if (errOut) {
+            static const unsigned char kOleMagic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+            QString kind = QStringLiteral("не ZIP/OOXML");
+            if (magic.size() >= 8 && memcmp(magic.constData(), kOleMagic, 8) == 0) {
+                kind = QStringLiteral("старый бинарный формат Office 97–2003 (OLE2 .doc/.xls)");
+            } else if (magic.trimmed().startsWith("{\\rtf")) {
+                kind = QStringLiteral("RTF-документ");
+            } else if (magic.startsWith("%PDF-")) {
+                kind = QStringLiteral("PDF-документ");
+            }
+            *errOut = QStringLiteral("Файл «%1» не является современным архивом OOXML (.docx/.xlsx) — обнаружен формат: %2. "
+                                     "Если файл повреждён, не пытайтесь повторно открывать/конвертировать его другими Excel/Word-инструментами — сразу сообщите пользователю.")
+                          .arg(fi.fileName(), kind);
+        }
+        return false;
+    }
+
+    QDir().mkpath(destDir);
+
+    // 1. Prefer Windows built-in System32\tar.exe (avoids GNU tar in PATH that cannot read .zip)
+    QString tarExe = QStringLiteral("tar");
+#ifdef Q_OS_WIN
+    const QString sysTar = qEnvironmentVariable("SystemRoot", QStringLiteral("C:\\Windows"))
+                           + QStringLiteral("\\System32\\tar.exe");
+    if (QFileInfo::exists(sysTar)) {
+        tarExe = sysTar;
+    }
+#endif
+
+    QProcess proc;
+    proc.start(tarExe,
+               QStringList{"-xf", QDir::toNativeSeparators(zipPath), "-C", QDir::toNativeSeparators(destDir)});
+    const auto tarWait = AiToolCancellation::waitForProcess(proc, 30000);
+    if (tarWait == AiProcWaitResult::Cancelled) {
+        if (errOut) *errOut = QStringLiteral("Распаковка документа остановлена пользователем.");
+        return false;
+    }
+    if (tarWait == AiProcWaitResult::Finished && proc.exitCode() == 0) {
+        return true;
+    }
+    const QString tarErr = QString::fromLocal8Bit(proc.readAllStandardError()).trimmed();
+
+    // 2. Fallback: .NET System.IO.Compression.ZipFile via Windows PowerShell (handles ZIP64 / quirks that bsdtar rejects)
+#ifdef Q_OS_WIN
+    QDir(destDir).removeRecursively();
+    QDir().mkpath(destDir);
+    auto psQuote = [](QString s) -> QString {
+        s.replace('\'', QStringLiteral("''"));
+        return QStringLiteral("'") + s + QStringLiteral("'");
+    };
+    const QString psScript = QStringLiteral(
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        "[System.IO.Compression.ZipFile]::ExtractToDirectory(%1, %2)")
+        .arg(psQuote(QDir::toNativeSeparators(fi.absoluteFilePath())),
+             psQuote(QDir::toNativeSeparators(QFileInfo(destDir).absoluteFilePath())));
+
+    QProcess ps;
+    ps.start(QStringLiteral("powershell.exe"),
+             QStringList{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript});
+    const auto psWait = AiToolCancellation::waitForProcess(ps, 30000);
+    if (psWait == AiProcWaitResult::Cancelled) {
+        if (errOut) *errOut = QStringLiteral("Распаковка документа остановлена пользователем.");
+        return false;
+    }
+    if (psWait == AiProcWaitResult::Finished && ps.exitCode() == 0) {
+        return true;
+    }
+    const QString psErr = QString::fromLocal8Bit(ps.readAllStandardError()).trimmed();
+    if (errOut) {
+        *errOut = QStringLiteral("Не удалось распаковать OOXML-архив (tar: %1; ZipFile: %2).")
+                      .arg(tarErr, psErr);
+    }
+#else
+    if (errOut) {
+        *errOut = QStringLiteral("Failed to unpack archive via tar: %1").arg(tarErr);
+    }
+#endif
+    return false;
+}
+
+bool AiCadOfficeEngine::packDirToStoreZip(const QString &srcDir, const QString &zipPath)
+{
+    QDir base(srcDir);
+    QList<QPair<QString, QByteArray>> entries;
+    QDirIterator it(srcDir, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString absPath = it.next();
+        QString relPath = base.relativeFilePath(absPath);
+        relPath.replace('\\', '/');
+        QFile f(absPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        entries.append({relPath, f.readAll()});
+        f.close();
+    }
+    return writeStoreZip(zipPath, entries);
+}
+
+QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
+{
+    const int origPlotId = args.value("_orig_plot_id").toInt(0);
+    const int plotId = args.value("plot_id").toInt(0);
+    const int reportedPlotId = (plotId > 0) ? plotId : origPlotId;
+    QString filePath = args.value("file_path").toString().trimmed();
+    const int offsetChars = qMax(0, args.value("offset_chars").toInt(0));
+    const int maxChars = qBound(1000, args.value("max_chars").toInt(24000), 50000);
+
+    bool cleanupFile = false;
+    QString ext;
+    QString docTitle = args.value("_plot_title").toString().trimmed();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    if (plotId > 0) {
+        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
+        if (!plot) {
+            return makeError(QString("Документ #%1 не найден.").arg(plotId));
+        }
+        ext = plot->ExtensionConst().trimmed().toLower();
+        while (ext.startsWith('.')) ext.remove(0, 1);
+        if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
+            return AiDwgEngine::inspectDwg(args);
+        }
+        const QString nTop = plot->NameTopConst().trimmed();
+        const QString nBot = plot->NameConst().trimmed();
+        if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
+            docTitle = nTop + QStringLiteral(" / ") + nBot;
+        } else {
+            docTitle = !nBot.isEmpty() ? nBot : (!nTop.isEmpty() ? nTop : plot->BlockNameConst().trimmed());
+        }
+        if (ext.isEmpty()) ext = "bin";
+        filePath = defaultTempDir() + QString("read_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
+        if (!GenWordDoc::DownloadFile(plotId, filePath)) {
+            return makeError(QString("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId));
+        }
+        cleanupFile = true;
+    } else {
+        if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+            return makeError(QString("Файл не найден: %1").arg(filePath));
+        }
+        ext = QFileInfo(filePath).suffix().toLower();
+        if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
+            return AiDwgEngine::inspectDwg(args);
+        }
+        if (docTitle.isEmpty()) docTitle = QFileInfo(filePath).fileName();
+    }
+
+    QString convertedTempPath;
+    auto cleanup = [&]() {
+        if (cleanupFile && !filePath.isEmpty()) QFile::remove(filePath);
+        if (!convertedTempPath.isEmpty()) QFile::remove(convertedTempPath);
+    };
+
+    // Detect real file container by magic bytes (many legacy ".doc" files in archives are actually RTF or DOCX)
+    QByteArray magic;
+    {
+        QFile mf(filePath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            magic = mf.read(16);
+            mf.close();
+        }
+    }
+    const bool isZipMagic = magic.startsWith("PK\x03\x04");
+    const bool isRtfMagic = magic.trimmed().startsWith("{\\rtf");
+    const QString origExt = ext;
+    QString effectiveExt = ext;
+    QString parseEngine;
+
+    if (isRtfMagic || effectiveExt == "rtf") {
+        effectiveExt = "rtf";
+    } else if (isZipMagic && (effectiveExt == "doc" || effectiveExt == "docm" || effectiveExt == "dotx" || effectiveExt == "dotm")) {
+        effectiveExt = "docx";
+        parseEngine = "zip_docx_autodetected";
+    } else if (isZipMagic && (effectiveExt == "xls" || effectiveExt == "xlsm")) {
+        effectiveExt = "xlsx";
+        parseEngine = "zip_xlsx_autodetected";
+    }
+
+    // 0a. RTF (.rtf or .doc saved as RTF)
+    if (effectiveExt == "rtf") {
+        QFile rf(filePath);
+        if (!rf.open(QIODevice::ReadOnly)) {
+            cleanup();
+            return makeError("Не удалось открыть RTF-документ.");
+        }
+        const QString fullText = extractRtfText(rf.readAll());
+        rf.close();
+        cleanup();
+        const QString slice = fullText.mid(offsetChars, maxChars);
+        const bool truncated = (offsetChars + slice.size()) < fullText.size();
+        QJsonObject out{
+            {"plot_id", reportedPlotId},
+            {"title", docTitle},
+            {"format", "rtf"},
+            {"source_extension", origExt},
+            {"engine", "cpp_rtf_parser"},
+            {"offset_chars", offsetChars},
+            {"returned_chars", slice.size()},
+            {"total_chars", fullText.size()},
+            {"truncated", truncated},
+            {"text", slice}
+        };
+        if (truncated) out.insert("next_offset", offsetChars + slice.size());
+        return makeOk(out);
+    }
+
+    // 0b. Legacy Word 97-2003 binary (.doc): convert via Microsoft Word COM -> .docx for full table/header fidelity,
+    // with instant zero-dependency pure C++ OLE2 Piece-Table fallback if Word is unavailable.
+    if (effectiveExt == "doc") {
+        QString comErr;
+#ifdef Q_OS_WIN
+        const QString tmpDocx = defaultTempDir() + QString("conv_%1.docx").arg(uid);
+        if (convertLegacyOfficeViaCom(filePath, tmpDocx, false, &comErr)) {
+            convertedTempPath = tmpDocx;
+            effectiveExt = "docx";
+            parseEngine = "word_com_to_docx";
+        }
+#endif
+        if (effectiveExt == "doc") {
+            QFile df(filePath);
+            if (!df.open(QIODevice::ReadOnly)) {
+                cleanup();
+                return makeError("Не удалось открыть файл .doc.");
+            }
+            const QByteArray raw = df.readAll();
+            df.close();
+
+            QString extracted;
+            QString oleErr;
+            if (!extractLegacyDocTextOle2(raw, extracted, oleErr)) {
+                cleanup();
+                return makeError(QString("Не удалось прочитать бинарный .doc: %1%2")
+                                     .arg(oleErr, comErr.isEmpty() ? QString() : QString(" (Word COM: %1)").arg(comErr)));
+            }
+            cleanup();
+            const QString slice = extracted.mid(offsetChars, maxChars);
+            const bool truncated = (offsetChars + slice.size()) < extracted.size();
+            QJsonObject out{
+                {"plot_id", reportedPlotId},
+                {"title", docTitle},
+                {"format", "doc"},
+                {"engine", "cpp_ole2_piece_table"},
+                {"offset_chars", offsetChars},
+                {"returned_chars", slice.size()},
+                {"total_chars", extracted.size()},
+                {"truncated", truncated},
+                {"text", slice}
+            };
+            if (truncated) out.insert("next_offset", offsetChars + slice.size());
+            return makeOk(out);
+        }
+    }
+
+    // 0c. Legacy Excel 97-2003 binary (.xls): convert via Microsoft Excel COM -> .xlsx
+    if (effectiveExt == "xls") {
+        QString comErr;
+#ifdef Q_OS_WIN
+        const QString tmpXlsx = defaultTempDir() + QString("conv_%1.xlsx").arg(uid);
+        if (convertLegacyOfficeViaCom(filePath, tmpXlsx, true, &comErr)) {
+            convertedTempPath = tmpXlsx;
+            effectiveExt = "xlsx";
+            parseEngine = "excel_com_to_xlsx";
+        }
+#endif
+        if (effectiveExt == "xls") {
+            cleanup();
+            return makeError(QString("Не удалось прочитать старый бинарный .xls без конвертации в .xlsx (%1). "
+                                     "Пересохраните файл в .xlsx или убедитесь, что на ПК установлен Microsoft Excel.")
+                                 .arg(comErr.isEmpty() ? QStringLiteral("Excel COM недоступен") : comErr));
+        }
+    }
+
+    const QString activePath = convertedTempPath.isEmpty() ? filePath : convertedTempPath;
+
+    // 1. Word (.docx / converted .doc)
+    if (effectiveExt == "docx") {
+        const QString workDir = defaultTempDir() + QString("unzip_%1").arg(uid);
+        QString err;
+        if (!extractZipToDir(activePath, workDir, &err)) {
+            cleanup();
+            return makeError(err);
+        }
+
+        auto extractParagraphText = [](const QDomElement &pElem) -> QString {
+            QString out;
+            const QDomNodeList tNodes = pElem.elementsByTagName("w:t");
+            for (int i = 0; i < tNodes.count(); ++i) {
+                out += tNodes.at(i).toElement().text();
+            }
+            return out;
+        };
+
+        QFile docFile(workDir + "/word/document.xml");
+        if (!docFile.open(QIODevice::ReadOnly)) {
+            QDir(workDir).removeRecursively();
+            cleanup();
+            return makeError("Некорректный .docx: отсутствует word/document.xml.");
+        }
+        QDomDocument dom;
+        if (!dom.setContent(&docFile, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            docFile.close();
+            QDir(workDir).removeRecursively();
+            cleanup();
+            return makeError("Не удалось разобрать XML-структуру .docx.");
+        }
+        docFile.close();
+
+        QJsonArray paragraphs;
+        QJsonArray tables;
+        int seenChars = 0;
+        int returnedChars = 0;
+        bool truncated = false;
+
+        const QDomElement body = dom.documentElement().firstChildElement("w:body");
+        for (QDomElement child = body.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
+            if (child.tagName() == "w:p") {
+                const QString txt = extractParagraphText(child).trimmed();
+                if (txt.isEmpty()) continue;
+                const int itemLen = txt.size();
+                if (seenChars + itemLen > offsetChars) {
+                    if (returnedChars < maxChars) {
+                        const int skip = qMax(0, offsetChars - seenChars);
+                        const QString part = txt.mid(skip, maxChars - returnedChars);
+                        paragraphs.append(part);
+                        returnedChars += part.size();
+                        if (skip + part.size() < itemLen) truncated = true;
+                    } else {
+                        truncated = true;
+                    }
+                }
+                seenChars += itemLen;
+            } else if (child.tagName() == "w:tbl") {
+                QJsonArray tblRows;
+                for (QDomElement tr = child.firstChildElement("w:tr"); !tr.isNull(); tr = tr.nextSiblingElement("w:tr")) {
+                    QJsonArray rowCells;
+                    int rowLen = 0;
+                    for (QDomElement tc = tr.firstChildElement("w:tc"); !tc.isNull(); tc = tc.nextSiblingElement("w:tc")) {
+                        QStringList cellLines;
+                        for (QDomElement p = tc.firstChildElement("w:p"); !p.isNull(); p = p.nextSiblingElement("w:p")) {
+                            const QString pt = extractParagraphText(p).trimmed();
+                            if (!pt.isEmpty()) cellLines.append(pt);
+                        }
+                        const QString joined = cellLines.join("\n");
+                        rowCells.append(joined);
+                        rowLen += joined.size();
+                    }
+                    if (seenChars + rowLen > offsetChars) {
+                        if (returnedChars < maxChars) {
+                            tblRows.append(rowCells);
+                            returnedChars += qMax(1, rowLen);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    seenChars += qMax(1, rowLen);
+                }
+                if (!tblRows.isEmpty()) {
+                    tables.append(tblRows);
+                }
+            }
+        }
+
+        // Headers / footers (included on first chunk)
+        QJsonArray headersFooters;
+        if (offsetChars == 0) {
+            QDir wordDir(workDir + "/word");
+            for (const QString &hfName : wordDir.entryList(QStringList{"header*.xml", "footer*.xml"}, QDir::Files)) {
+                QFile hf(wordDir.filePath(hfName));
+                if (hf.open(QIODevice::ReadOnly)) {
+                    QDomDocument hdom;
+                    if (hdom.setContent(&hf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                        QStringList lines;
+                        const QDomNodeList pList = hdom.elementsByTagName("w:p");
+                        for (int i = 0; i < pList.count(); ++i) {
+                            const QString t = extractParagraphText(pList.at(i).toElement()).trimmed();
+                            if (!t.isEmpty()) lines.append(t);
+                        }
+                        if (!lines.isEmpty()) {
+                            headersFooters.append(QJsonObject{{"part", hfName}, {"text", lines.join(" | ")}});
+                        }
+                    }
+                    hf.close();
+                }
+            }
+        }
+
+        QDir(workDir).removeRecursively();
+        cleanup();
+
+        QJsonObject out{
+            {"plot_id", reportedPlotId},
+            {"title", docTitle},
+            {"format", "docx"},
+            {"source_extension", origExt},
+            {"engine", parseEngine.isEmpty() ? QStringLiteral("cpp_docx_xml") : parseEngine},
+            {"offset_chars", offsetChars},
+            {"returned_chars", returnedChars},
+            {"total_chars", seenChars},
+            {"paragraph_count", paragraphs.size()},
+            {"table_count", tables.size()},
+            {"truncated", truncated},
+            {"paragraphs", paragraphs},
+            {"tables", tables},
+            {"headers_footers", headersFooters}
+        };
+        if (truncated) out.insert("next_offset", offsetChars + returnedChars);
+        return makeOk(out);
+    }
+
+    // 2. Excel (.xlsx / converted .xls)
+    if (effectiveExt == "xlsx") {
+        const QString workDir = defaultTempDir() + QString("unzip_%1").arg(uid);
+        QString err;
+        if (!extractZipToDir(activePath, workDir, &err)) {
+            cleanup();
+            return makeError(err);
+        }
+
+        QStringList sharedStrings;
+        QFile ssFile(workDir + "/xl/sharedStrings.xml");
+        if (ssFile.open(QIODevice::ReadOnly)) {
+            QDomDocument ssDom;
+            if (ssDom.setContent(&ssFile, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                const QDomNodeList siList = ssDom.elementsByTagName("si");
+                for (int i = 0; i < siList.count(); ++i) {
+                    QString txt;
+                    const QDomNodeList tNodes = siList.at(i).toElement().elementsByTagName("t");
+                    for (int k = 0; k < tNodes.count(); ++k) {
+                        txt += tNodes.at(k).toElement().text();
+                    }
+                    sharedStrings.append(txt);
+                }
+            }
+            ssFile.close();
+        }
+
+        QMap<QString, QString> relTargetMap;
+        {
+            QFile relsFile(workDir + "/xl/_rels/workbook.xml.rels");
+            if (relsFile.open(QIODevice::ReadOnly)) {
+                QDomDocument rDom;
+                if (rDom.setContent(&relsFile)) {
+                    const QDomNodeList rels = rDom.elementsByTagName("Relationship");
+                    for (int i = 0; i < rels.count(); ++i) {
+                        const QDomElement re = rels.at(i).toElement();
+                        const QString id = re.attribute("Id");
+                        QString tgt = re.attribute("Target");
+                        tgt.replace('\\', '/');
+                        while (tgt.startsWith('/')) tgt.remove(0, 1);
+                        if (tgt.startsWith("xl/")) tgt = tgt.mid(3);
+                        if (!id.isEmpty() && !tgt.isEmpty()) relTargetMap.insert(id, tgt);
+                    }
+                }
+                relsFile.close();
+            }
+        }
+
+        // Resolve ordered (sheetName, worksheetRelativePath) pairs via workbook.xml + workbook.xml.rels
+        // (avoids sheet10.xml sorting before sheet2.xml when >9 sheets exist!)
+        QList<QPair<QString, QString>> orderedSheets;
+        QFile wbFile(workDir + "/xl/workbook.xml");
+        if (wbFile.open(QIODevice::ReadOnly)) {
+            QDomDocument wbDom;
+            if (wbDom.setContent(&wbFile)) {
+                const QDomNodeList shList = wbDom.elementsByTagName("sheet");
+                for (int i = 0; i < shList.count(); ++i) {
+                    const QDomElement sh = shList.at(i).toElement();
+                    const QString nm = sh.attribute("name");
+                    QString rId = sh.attribute("r:id");
+                    if (rId.isEmpty()) rId = sh.attribute("id");
+                    const QString relTgt = relTargetMap.value(rId);
+                    if (!relTgt.isEmpty() && QFileInfo::exists(workDir + "/xl/" + relTgt)) {
+                        orderedSheets.append({nm.isEmpty() ? relTgt : nm, workDir + "/xl/" + relTgt});
+                    }
+                }
+            }
+            wbFile.close();
+        }
+        if (orderedSheets.isEmpty()) {
+            QDir wsDir(workDir + "/xl/worksheets");
+            QStringList wsFiles = wsDir.entryList(QStringList{"sheet*.xml"}, QDir::Files);
+            std::sort(wsFiles.begin(), wsFiles.end(), [](const QString &a, const QString &b) {
+                static const QRegularExpression numRe(QStringLiteral(R"((\d+))"));
+                const auto ma = numRe.match(a), mb = numRe.match(b);
+                if (ma.hasMatch() && mb.hasMatch()) return ma.captured(1).toInt() < mb.captured(1).toInt();
+                return a < b;
+            });
+            for (const QString &sf : wsFiles) {
+                orderedSheets.append({sf, wsDir.filePath(sf)});
+            }
+        }
+
+        QJsonArray sheetsOut;
+        int seenChars = 0;
+        int returnedChars = 0;
+        bool truncated = false;
+
+        for (int sIdx = 0; sIdx < orderedSheets.size(); ++sIdx) {
+            QFile wsFile(orderedSheets[sIdx].second);
+            if (!wsFile.open(QIODevice::ReadOnly)) continue;
+            QDomDocument wsDom;
+            if (!wsDom.setContent(&wsFile, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                wsFile.close();
+                continue;
+            }
+            wsFile.close();
+
+            QJsonArray rowsArr;
+            const QDomNodeList rowNodes = wsDom.elementsByTagName("row");
+            for (int r = 0; r < rowNodes.count(); ++r) {
+                const QDomElement rowEl = rowNodes.at(r).toElement();
+                QJsonArray cellsArr;
+                int rowLen = 0;
+                for (QDomElement c = rowEl.firstChildElement("c"); !c.isNull(); c = c.nextSiblingElement("c")) {
+                    const QString ctype = c.attribute("t");
+                    QString val;
+                    if (ctype == "s") {
+                        const int idx = c.firstChildElement("v").text().toInt();
+                        if (idx >= 0 && idx < sharedStrings.size()) val = sharedStrings.at(idx);
+                    } else if (ctype == "inlineStr") {
+                        const QDomNodeList tNodes = c.elementsByTagName("t");
+                        for (int k = 0; k < tNodes.count(); ++k) val += tNodes.at(k).toElement().text();
+                    } else {
+                        val = c.firstChildElement("v").text();
+                    }
+                    cellsArr.append(val);
+                    rowLen += val.size();
+                }
+                if (seenChars + rowLen > offsetChars) {
+                    if (returnedChars < maxChars) {
+                        rowsArr.append(cellsArr);
+                        returnedChars += qMax(1, rowLen);
+                    } else {
+                        truncated = true;
+                    }
+                }
+                seenChars += qMax(1, rowLen);
+            }
+            if (!rowsArr.isEmpty()) {
+                sheetsOut.append(QJsonObject{
+                    {"name", orderedSheets[sIdx].first},
+                    {"row_count", rowsArr.size()},
+                    {"rows", rowsArr}
+                });
+            }
+        }
+
+        QDir(workDir).removeRecursively();
+        cleanup();
+
+        QJsonObject out{
+            {"plot_id", reportedPlotId},
+            {"title", docTitle},
+            {"format", "xlsx"},
+            {"source_extension", origExt},
+            {"engine", parseEngine.isEmpty() ? QStringLiteral("cpp_xlsx_xml") : parseEngine},
+            {"offset_chars", offsetChars},
+            {"returned_chars", returnedChars},
+            {"total_chars", seenChars},
+            {"sheet_count", sheetsOut.size()},
+            {"truncated", truncated},
+            {"sheets", sheetsOut}
+        };
+        if (truncated) out.insert("next_offset", offsetChars + returnedChars);
+        return makeOk(out);
+    }
+
+    // 3. PDF (100% Python-free: native Qt6Pdf / PDFium text + auto scan detection -> offline Windows OCR + Vision JPEGs)
+    if (effectiveExt == "pdf") {
+#ifdef _DEBUG
+        const QString pdfDllName = QStringLiteral("Qt6Pdfd");
+#else
+        const QString pdfDllName = QStringLiteral("Qt6Pdf");
+#endif
+        const int startPage1 = qMax(1, args.value("start_page").toInt(1));
+        const int maxPagesArg = args.value("max_pages").toInt(0);
+        const bool includeVisionForScans = args.value("include_vision_for_scans").toBool(true);
+
+        QLibrary pdfLib(pdfDllName);
+        if (pdfLib.load()) {
+            QPdfDocument pdf;
+            const auto status = pdf.load(activePath);
+            if (status == QPdfDocument::Error::None) {
+                const int totalPages = pdf.pageCount();
+                const int startIdx = qBound(0, startPage1 - 1, qMax(0, totalPages - 1));
+                const int maxScanPages = maxPagesArg > 0 ? qBound(1, maxPagesArg, 20) : 10;
+                const int endIdx = (maxPagesArg > 0)
+                    ? qMin(totalPages - 1, startIdx + qBound(1, maxPagesArg, 30) - 1)
+                    : (totalPages - 1);
+
+                QJsonArray pagesArr;
+                QJsonArray visionImages;
+                int seenChars = 0;
+                int returnedChars = 0;
+                int scannedPagesCount = 0;
+                int ocrSucceededPages = 0;
+                bool ocrChecked = false;
+                bool ocrAvailable = false;
+                QString ocrLanguageUsed;
+                QString lastOcrError;
+                bool truncated = false;
+                int lastProcessedPage1 = startIdx;
+
+                for (int i = startIdx; i <= endIdx; ++i) {
+                    if (AiToolCancellation::isCancelled()) {
+                        pdf.close();
+                        cleanup();
+                        return makeError(QStringLiteral("Чтение / OCR PDF остановлено пользователем."));
+                    }
+                    QString txt = pdf.getAllText(i).text().trimmed();
+                    bool isScannedPage = countNonWhitespace(txt) < 25;
+                    QString sourceKind = QStringLiteral("text_layer");
+
+                    if (isScannedPage) {
+                        if (!ocrChecked) {
+                            ocrChecked = true;
+                            ocrAvailable = AiWindowsOcr::isAvailable();
+                            if (!ocrAvailable) {
+                                lastOcrError = QStringLiteral("На этом ПК не установлены языковые пакеты Windows OCR (при наличии Vision у выбранной модели скан передаётся как изображение; в текстовом режиме распознать растровый скан невозможно).");
+                            }
+                        }
+                        const int effectiveMaxScanPages = ocrAvailable ? maxScanPages : qMin(maxScanPages, 5);
+                        if (scannedPagesCount >= effectiveMaxScanPages) {
+                            truncated = true;
+                            break;
+                        }
+                        scannedPagesCount++;
+                        sourceKind = ocrAvailable ? QStringLiteral("scan_ocr") : QStringLiteral("scan_vision");
+
+                        const int renderPx = ocrAvailable ? 2200 : 1440;
+                        const QImage pageImg = renderPdfPageImage(pdf, i, renderPx);
+                        if (!pageImg.isNull()) {
+                            if (ocrAvailable) {
+                                QString ocrText;
+                                QString lang;
+                                QString err;
+                                if (AiWindowsOcr::recognizeImage(pageImg, ocrText, &lang, &err)) {
+                                    if (!lang.isEmpty()) ocrLanguageUsed = lang;
+                                    if (!ocrText.trimmed().isEmpty()) {
+                                        txt = ocrText.trimmed();
+                                        ocrSucceededPages++;
+                                    }
+                                } else if (!err.isEmpty()) {
+                                    lastOcrError = err;
+                                }
+                            }
+
+                            // Attach compressed Vision JPEGs: up to 5 when OCR isn't installed, up to 3 alongside OCR
+                            const int maxVision = ocrAvailable ? 3 : 5;
+                            if (includeVisionForScans && visionImages.size() < maxVision) {
+                                const QString dataUrl = encodeImageToJpegDataUrl(pageImg, 1440, 80);
+                                if (!dataUrl.isEmpty()) {
+                                    visionImages.append(QJsonObject{
+                                        {"label", QStringLiteral("PDF «%1» — стр. %2/%3").arg(docTitle).arg(i + 1).arg(totalPages)},
+                                        {"mime", QStringLiteral("image/jpeg")},
+                                        {"data_url", dataUrl}
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    const int pageLen = txt.size();
+                    if (isScannedPage || seenChars + pageLen > offsetChars) {
+                        if (returnedChars < maxChars) {
+                            const int skip = isScannedPage ? 0 : qMax(0, offsetChars - seenChars);
+                            const QString part = txt.mid(skip, maxChars - returnedChars);
+                            QJsonObject pObj{
+                                {"page", i + 1},
+                                {"source", sourceKind},
+                                {"text", part}
+                            };
+                            pagesArr.append(pObj);
+                            returnedChars += qMax(1, part.size());
+                            if (!isScannedPage && skip + part.size() < pageLen) {
+                                truncated = true;
+                                lastProcessedPage1 = i + 1;
+                                break;
+                            }
+                        } else {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    seenChars += pageLen;
+                    lastProcessedPage1 = i + 1;
+                }
+
+                if (lastProcessedPage1 < totalPages) {
+                    truncated = true;
+                }
+
+                pdf.close();
+                cleanup();
+
+                const bool isScannedDoc = scannedPagesCount > 0;
+                QJsonObject out{
+                    {"plot_id", reportedPlotId},
+                    {"title", docTitle},
+                    {"format", "pdf"},
+                    {"engine", isScannedDoc ? QStringLiteral("qt6pdf+windows_ocr+vision") : QStringLiteral("qt6pdf_native")},
+                    {"is_scanned", isScannedDoc},
+                    {"total_pages", totalPages},
+                    {"start_page", startIdx + 1},
+                    {"extracted_pages", pagesArr.size()},
+                    {"scanned_pages_processed", scannedPagesCount},
+                    {"offset_chars", offsetChars},
+                    {"returned_chars", returnedChars},
+                    {"total_chars", seenChars},
+                    {"truncated", truncated},
+                    {"pages", pagesArr}
+                };
+                if (!ocrLanguageUsed.isEmpty()) out.insert("ocr_language", ocrLanguageUsed);
+                if (!lastOcrError.isEmpty()) out.insert("ocr_warning", lastOcrError);
+                if (isScannedDoc) {
+                    out.insert("vision_pages_attached", visionImages.size());
+                    out.insert("hint", QStringLiteral(
+                        "Документ содержит отсканированные страницы. Выполнен локальный Windows OCR (%1/%2 стр.)%3. "
+                        "Для визуального просмотра конкретных страниц (печати, подписи, таблицы, штампы) можно вызвать inspect_document_images(plot_id, start_page, max_pages).")
+                                           .arg(ocrSucceededPages)
+                                           .arg(scannedPagesCount)
+                                           .arg(visionImages.isEmpty()
+                                                    ? QString()
+                                                    : QStringLiteral(" и приложено %1 изображений страниц для Vision-анализа").arg(visionImages.size())));
+                }
+                if (truncated) {
+                    if (lastProcessedPage1 < totalPages) {
+                        out.insert("next_page", lastProcessedPage1 + 1);
+                    } else {
+                        out.insert("next_offset", offsetChars + returnedChars);
+                    }
+                }
+                if (!visionImages.isEmpty()) {
+                    out.insert("_vision_images", visionImages);
+                }
+                return makeOk(out);
+            }
+        }
+
+        // Pure C++ fallback (when Qt6Pdf.dll is not deployed): decompress FlateDecode streams via Qt's built-in qUncompress
+        QFile pf(activePath);
+        if (!pf.open(QIODevice::ReadOnly)) {
+            cleanup();
+            return makeError("Не удалось открыть PDF-документ.");
+        }
+        const QByteArray raw = pf.readAll();
+        pf.close();
+
+        const int pageCount = raw.count("/Type /Page") + raw.count("/Type/Page");
+        QString extracted;
+        int pos = 0;
+        while ((pos = raw.indexOf("stream", pos)) != -1 && extracted.size() < offsetChars + maxChars) {
+            int start = pos + 6;
+            if (start < raw.size() && raw[start] == '\r') start++;
+            if (start < raw.size() && raw[start] == '\n') start++;
+            int end = raw.indexOf("endstream", start);
+            if (end == -1) break;
+
+            QByteArray chunk = raw.mid(start, end - start);
+            QByteArray header(4, '\0');
+            const quint32 expected = static_cast<quint32>(qMin<qsizetype>(chunk.size() * 12 + 4096, 4 * 1024 * 1024));
+            header[0] = static_cast<char>((expected >> 24) & 0xFF);
+            header[1] = static_cast<char>((expected >> 16) & 0xFF);
+            header[2] = static_cast<char>((expected >> 8) & 0xFF);
+            header[3] = static_cast<char>(expected & 0xFF);
+            QByteArray inflated = qUncompress(header + chunk);
+            const QByteArray &streamData = inflated.isEmpty() ? chunk : inflated;
+
+            static const QRegularExpression litRe(R"(\(([^()\\]{2,200})\)\s*Tj)");
+            auto it = litRe.globalMatch(QString::fromLatin1(streamData));
+            while (it.hasNext() && extracted.size() < offsetChars + maxChars) {
+                extracted += it.next().captured(1) + " ";
+            }
+            pos = end + 9;
+        }
+
+        cleanup();
+        const QString trimmed = extracted.trimmed();
+        const QString slice = trimmed.mid(offsetChars, maxChars);
+        return makeOk(QJsonObject{
+            {"plot_id", reportedPlotId},
+            {"title", docTitle},
+            {"format", "pdf"},
+            {"engine", "cpp_builtin"},
+            {"total_pages", pageCount},
+            {"offset_chars", offsetChars},
+            {"returned_chars", slice.size()},
+            {"text_preview", slice},
+            {"note", "Для чтения PDF-сканов (Windows OCR + Vision) положите Qt6Pdf.dll рядом с VProject.exe — Python не требуется."}
+        });
+    }
+
+    // 3b. Raster images / scans (.png, .jpg, .jpeg, .bmp, .tif, .tiff, .webp)
+    if (isRasterImageExt(effectiveExt)) {
+        QJsonObject imgArgs = args;
+        if (plotId <= 0) imgArgs.insert("file_path", activePath);
+        cleanup();
+        return inspectDocumentImages(imgArgs);
+    }
+
+    // 4. DWG
+    if (effectiveExt == "dwg") {
+        QJsonObject specArgs{{"dwg_path", activePath}};
+        QJsonObject res = extractDwgSpecData(specArgs);
+        cleanup();
+        return res;
+    }
+
+    // 5. Plain text fallback (STRICT whitelist + binary guard — NEVER dump raw binary bytes into LLM!)
+    static const QSet<QString> kPlainTextExts{
+        "txt", "csv", "tsv", "json", "xml", "md", "log", "ini", "cfg",
+        "lsp", "scr", "sql", "html", "htm", "yaml", "yml", "dxf", "bat", "ps1"
+    };
+    if (!kPlainTextExts.contains(effectiveExt)) {
+        cleanup();
+        return makeError(QString("Формат .%1 является бинарным или не поддерживается для извлечения текста. "
+                                 "Поддерживаются: .docx, .doc, .rtf, .xlsx, .xls, .pdf (включая сканы), .png/.jpg/.tif, .dwg и текстовые файлы.")
+                             .arg(origExt));
+    }
+
+    QFile tf(activePath);
+    if (!tf.open(QIODevice::ReadOnly)) {
+        cleanup();
+        return makeError(QString("Не удалось открыть текстовый файл .%1.").arg(origExt));
+    }
+    const QByteArray rawBytes = tf.readAll();
+    tf.close();
+    cleanup();
+
+    if (looksLikeBinaryData(rawBytes)) {
+        return makeError(QString("Файл .%1 содержит бинарные данные и не может быть прочитан как текст.").arg(origExt));
+    }
+
+    // Auto-detect UTF-8 vs Windows-1251 (CP1251 is very common for Russian .csv, .lsp, .scr, .bat files)
+    QString text;
+    if (rawBytes.startsWith("\xEF\xBB\xBF")) {
+        text = QString::fromUtf8(rawBytes.mid(3));
+    } else {
+        const QString utf8Candidate = QString::fromUtf8(rawBytes);
+#ifdef Q_OS_WIN
+        // If UTF-8 decoding produced replacement chars U+FFFD, decode as Windows-1251
+        if (utf8Candidate.contains(QChar(0xFFFD))) {
+            const int wLen = MultiByteToWideChar(1251, 0, rawBytes.constData(), static_cast<int>(rawBytes.size()), nullptr, 0);
+            if (wLen > 0) {
+                QString wStr(wLen, Qt::Uninitialized);
+                MultiByteToWideChar(1251, 0, rawBytes.constData(), static_cast<int>(rawBytes.size()),
+                                    reinterpret_cast<LPWSTR>(wStr.data()), wLen);
+                text = wStr;
+            } else {
+                text = utf8Candidate;
+            }
+        } else {
+            text = utf8Candidate;
+        }
+#else
+        text = utf8Candidate;
+#endif
+    }
+    const QString slice = text.mid(offsetChars, maxChars);
+    const bool truncated = (offsetChars + slice.size()) < text.size();
+    QJsonObject out{
+        {"plot_id", reportedPlotId},
+        {"title", docTitle},
+        {"format", origExt},
+        {"offset_chars", offsetChars},
+        {"returned_chars", slice.size()},
+        {"total_chars", text.size()},
+        {"truncated", truncated},
+        {"text", slice}
+    };
+    if (truncated) out.insert("next_offset", offsetChars + slice.size());
+    return makeOk(out);
+}
+
+QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
+{
+    const int origPlotId = args.value("_orig_plot_id").toInt(0);
+    const int plotId = args.value("plot_id").toInt(0);
+    const int reportedPlotId = (plotId > 0) ? plotId : origPlotId;
+    QString filePath = args.value("file_path").toString().trimmed();
+    const int startPage1 = qMax(1, args.value("start_page").toInt(1));
+    const int maxPages = qBound(1, args.value("max_pages").toInt(4), 6);
+    const int maxPx = qBound(800, args.value("max_px").toInt(1536), 2048);
+    const bool runOcr = args.value("run_ocr").toBool(true);
+
+    bool cleanupFile = false;
+    QString ext;
+    QString docTitle = args.value("_plot_title").toString().trimmed();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    if (plotId > 0) {
+        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
+        if (!plot) {
+            return makeError(QString("Документ #%1 не найден.").arg(plotId));
+        }
+        ext = plot->ExtensionConst().trimmed().toLower();
+        while (ext.startsWith('.')) ext.remove(0, 1);
+        if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
+            return AiDwgEngine::renderDwgPreview(args);
+        }
+        const QString nTop = plot->NameTopConst().trimmed();
+        const QString nBot = plot->NameConst().trimmed();
+        if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
+            docTitle = nTop + QStringLiteral(" / ") + nBot;
+        } else {
+            docTitle = !nBot.isEmpty() ? nBot : (!nTop.isEmpty() ? nTop : plot->BlockNameConst().trimmed());
+        }
+        if (ext.isEmpty()) ext = "bin";
+        filePath = defaultTempDir() + QString("vis_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
+        if (!GenWordDoc::DownloadFile(plotId, filePath)) {
+            return makeError(QString("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId));
+        }
+        cleanupFile = true;
+    } else {
+        if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+            return makeError(QString("Файл не найден: %1").arg(filePath));
+        }
+        ext = QFileInfo(filePath).suffix().toLower();
+        if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
+            return AiDwgEngine::renderDwgPreview(args);
+        }
+        if (docTitle.isEmpty()) docTitle = QFileInfo(filePath).fileName();
+    }
+
+    auto cleanup = [&]() {
+        if (cleanupFile && !filePath.isEmpty()) QFile::remove(filePath);
+    };
+
+    QJsonArray pagesMeta;
+    QJsonArray visionImages;
+    QString ocrLangUsed;
+    QString ocrErrLast;
+    int totalPages = 0;
+
+    if (ext == "pdf") {
+#ifdef _DEBUG
+        const QString pdfDllName = QStringLiteral("Qt6Pdfd");
+#else
+        const QString pdfDllName = QStringLiteral("Qt6Pdf");
+#endif
+        QLibrary pdfLib(pdfDllName);
+        if (!pdfLib.load()) {
+            cleanup();
+            return makeError(QString("Не удалось загрузить %1.dll для рендера страниц PDF.").arg(pdfDllName));
+        }
+
+        QPdfDocument pdf;
+        if (pdf.load(filePath) != QPdfDocument::Error::None) {
+            cleanup();
+            return makeError("Не удалось открыть PDF-документ для рендера страниц.");
+        }
+
+        totalPages = pdf.pageCount();
+        const int startIdx = qBound(0, startPage1 - 1, qMax(0, totalPages - 1));
+        const int endIdx = qMin(totalPages - 1, startIdx + maxPages - 1);
+
+        for (int i = startIdx; i <= endIdx; ++i) {
+            if (AiToolCancellation::isCancelled()) {
+                pdf.close();
+                cleanup();
+                return makeError(QStringLiteral("Рендер / OCR страниц PDF остановлен пользователем."));
+            }
+            const QImage img = renderPdfPageImage(pdf, i, qMax(maxPx, runOcr ? 1900 : maxPx));
+            if (img.isNull()) continue;
+
+            const QString dataUrl = encodeImageToJpegDataUrl(img, maxPx, 82);
+            if (!dataUrl.isEmpty()) {
+                visionImages.append(QJsonObject{
+                    {"label", QStringLiteral("PDF «%1» — стр. %2/%3").arg(docTitle).arg(i + 1).arg(totalPages)},
+                    {"mime", QStringLiteral("image/jpeg")},
+                    {"data_url", dataUrl}
+                });
+            }
+
+            QJsonObject pm{
+                {"page", i + 1},
+                {"width", img.width()},
+                {"height", img.height()},
+                {"image_attached", !dataUrl.isEmpty()}
+            };
+            if (runOcr) {
+                QString txt = pdf.getAllText(i).text().trimmed();
+                if (countNonWhitespace(txt) >= 25) {
+                    pm.insert("source", QStringLiteral("text_layer"));
+                    pm.insert("text", txt.left(6000));
+                } else {
+                    QString ocrTxt, lang, err;
+                    if (AiWindowsOcr::recognizeImage(img, ocrTxt, &lang, &err)) {
+                        if (!lang.isEmpty()) ocrLangUsed = lang;
+                        pm.insert("source", QStringLiteral("windows_ocr"));
+                        pm.insert("ocr_text", ocrTxt.left(6000));
+                    } else if (!err.isEmpty()) {
+                        ocrErrLast = err;
+                        pm.insert("ocr_error", err);
+                    }
+                }
+            }
+            pagesMeta.append(pm);
+        }
+        pdf.close();
+        cleanup();
+
+        const bool hasMore = (endIdx + 1) < totalPages;
+        QJsonObject out{
+            {"plot_id", reportedPlotId},
+            {"title", docTitle},
+            {"format", "pdf"},
+            {"total_pages", totalPages},
+            {"start_page", startIdx + 1},
+            {"rendered_pages", pagesMeta.size()},
+            {"has_more_pages", hasMore},
+            {"pages", pagesMeta}
+        };
+        if (hasMore) out.insert("next_page", endIdx + 2);
+        if (!ocrLangUsed.isEmpty()) out.insert("ocr_language", ocrLangUsed);
+        if (!ocrErrLast.isEmpty()) out.insert("ocr_warning", ocrErrLast);
+        if (!visionImages.isEmpty()) out.insert("_vision_images", visionImages);
+        return makeOk(out);
+    }
+
+    if (isRasterImageExt(ext)) {
+        QImageReader reader(filePath);
+        reader.setAutoTransform(true);
+        const int imgCount = qMax(1, reader.imageCount());
+        totalPages = imgCount;
+        const int startIdx = qBound(0, startPage1 - 1, imgCount - 1);
+        const int endIdx = qMin(imgCount - 1, startIdx + maxPages - 1);
+
+        for (int i = 0; i <= endIdx; ++i) {
+            if (AiToolCancellation::isCancelled()) {
+                cleanup();
+                return makeError(QStringLiteral("Распознавание изображений остановлено пользователем."));
+            }
+            if (i > 0 && !reader.jumpToNextImage()) break;
+            if (i < startIdx) continue;
+            const QImage img = reader.read();
+            if (img.isNull()) continue;
+
+            const QString dataUrl = encodeImageToJpegDataUrl(img, maxPx, 82);
+            if (!dataUrl.isEmpty()) {
+                visionImages.append(QJsonObject{
+                    {"label", imgCount > 1
+                                  ? QStringLiteral("Изображение «%1» — стр. %2/%3").arg(docTitle).arg(i + 1).arg(imgCount)
+                                  : QStringLiteral("Изображение «%1»").arg(docTitle)},
+                    {"mime", QStringLiteral("image/jpeg")},
+                    {"data_url", dataUrl}
+                });
+            }
+
+            QJsonObject pm{
+                {"page", i + 1},
+                {"width", img.width()},
+                {"height", img.height()},
+                {"image_attached", !dataUrl.isEmpty()}
+            };
+            if (runOcr) {
+                QString ocrTxt, lang, err;
+                if (AiWindowsOcr::recognizeImage(img, ocrTxt, &lang, &err)) {
+                    if (!lang.isEmpty()) ocrLangUsed = lang;
+                    pm.insert("ocr_text", ocrTxt.left(12000));
+                } else if (!err.isEmpty()) {
+                    ocrErrLast = err;
+                    pm.insert("ocr_error", err);
+                }
+            }
+            pagesMeta.append(pm);
+        }
+        cleanup();
+
+        if (pagesMeta.isEmpty()) {
+            return makeError(QString("Не удалось декодировать изображение .%1.").arg(ext));
+        }
+
+        const bool hasMore = (endIdx + 1) < totalPages;
+        QJsonObject out{
+            {"plot_id", reportedPlotId},
+            {"title", docTitle},
+            {"format", ext},
+            {"total_pages", totalPages},
+            {"start_page", startIdx + 1},
+            {"rendered_pages", pagesMeta.size()},
+            {"has_more_pages", hasMore},
+            {"pages", pagesMeta}
+        };
+        if (hasMore) out.insert("next_page", endIdx + 2);
+        if (!ocrLangUsed.isEmpty()) out.insert("ocr_language", ocrLangUsed);
+        if (!ocrErrLast.isEmpty()) out.insert("ocr_warning", ocrErrLast);
+        if (!visionImages.isEmpty()) out.insert("_vision_images", visionImages);
+        return makeOk(out);
+    }
+
+    if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
+        cleanup();
+        return AiDwgEngine::renderDwgPreview(args);
+    }
+
+    cleanup();
+    return makeError(QString("inspect_document_images поддерживает PDF, DWG/DXF и изображения (.png, .jpg, .tif, .bmp), получено: .%1").arg(ext));
+}
+
+namespace WordOoxml {
+
+static QString xmlEsc(const QString &s)
+{
+    QString out;
+    out.reserve(s.size() + 16);
+    for (const QChar ch : s) {
+        const ushort u = ch.unicode();
+        if (u < 0x20 && u != '\t' && u != '\n' && u != '\r') continue;
+        switch (u) {
+        case '&':  out += QStringLiteral("&amp;"); break;
+        case '<':  out += QStringLiteral("&lt;"); break;
+        case '>':  out += QStringLiteral("&gt;"); break;
+        case '"':  out += QStringLiteral("&quot;"); break;
+        case '\'': out += QStringLiteral("&apos;"); break;
+        default:   out += ch; break;
+        }
+    }
+    return out;
+}
+
+static QString sanitizeDocText(const QString &raw)
+{
+    QString s = raw;
+    if (s.contains(QChar('\r'))) {
+        s.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        s.replace(QChar('\r'), QChar('\n'));
+    }
+    // Unescape stray LLM double-escaped quotes (e.g. 'АО \"Дороги и Мосты\"' -> 'АО "Дороги и Мосты"')
+    if (s.contains(QStringLiteral("\\\""))) {
+        s.replace(QStringLiteral("\\\""), QStringLiteral("\""));
+    }
+    return s;
+}
+
+static QString normalizeHexColor(QString s, bool treatWhiteAsEmpty = false)
+{
+    s = s.trimmed();
+    if (s.startsWith(QChar('#'))) s.remove(0, 1);
+    const QString low = s.toLower();
+    if (low.isEmpty() || low == QStringLiteral("none") || low == QStringLiteral("transparent") ||
+        (treatWhiteAsEmpty && (low == QStringLiteral("white") || low == QStringLiteral("ffffff")))) {
+        return QString();
+    }
+    static const QRegularExpression hexRe(QStringLiteral("^[0-9A-Fa-f]{6}$"));
+    return hexRe.match(s).hasMatch() ? s.toUpper() : QString();
+}
+
+static QString normAlign(const QString &raw, const QString &fallback = QStringLiteral("left"))
+{
+    const QString a = raw.trimmed().toLower();
+    if (a == QStringLiteral("left") || a == QStringLiteral("start")) return QStringLiteral("left");
+    if (a == QStringLiteral("right") || a == QStringLiteral("end")) return QStringLiteral("right");
+    if (a == QStringLiteral("center") || a == QStringLiteral("centre")) return QStringLiteral("center");
+    if (a == QStringLiteral("both") || a == QStringLiteral("justify") || a == QStringLiteral("justified")) return QStringLiteral("both");
+    return fallback;
+}
+
+struct EmbeddedImage {
+    QString rId;
+    QString fileName;   // stored under word/media/<fileName>
+    QString ext;        // "png" or "jpg"
+    QByteArray data;
+    qint64 cxEmu = 0;
+    qint64 cyEmu = 0;
+};
+
+struct PageGeom {
+    QString paperSize = QStringLiteral("A4"); // "A4" or "A3"
+    bool landscape = false;
+
+    bool isA3() const { return paperSize.compare(QStringLiteral("A3"), Qt::CaseInsensitive) == 0; }
+    int pageW() const { return isA3() ? (landscape ? 23811 : 16838) : (landscape ? 16838 : 11906); }
+    int pageH() const { return isA3() ? (landscape ? 16838 : 23811) : (landscape ? 11906 : 16838); }
+    // Body width inside GOST margins (left=25mm=1417, right=10mm=567)
+    int bodyW() const { return pageW() - 1417 - 567; }
+    // Exact stamp tblInd aligning 10482-twip (185mm) stamp flush with right GOST border (bodyW + 280)
+    // compensating for Word's tblCellMar.left = 35 dxa border offset
+    int stampTblInd() const { return (bodyW() + 280) - 10482 + 35; }
+    double maxImgWidthMm() const { return isA3() ? (landscape ? 372.0 : 250.0) : (landscape ? 250.0 : 168.0); }
+    double maxImgHeightMm() const { return isA3() ? (landscape ? 200.0 : 320.0) : (landscape ? 128.0 : 200.0); }
+    bool operator==(const PageGeom &o) const { return isA3() == o.isA3() && landscape == o.landscape; }
+    bool operator!=(const PageGeom &o) const { return !(*this == o); }
+};
+
+struct ExtraFooterPart {
+    QString rId;
+    QString fileName; // e.g. "footer3.xml"
+    PageGeom geom;
+};
+
+struct TocEntry {
+    int level = 1;
+    QString text;
+};
+
+struct RenderContext {
+    bool landscape = false;
+    PageGeom currentGeom;
+    bool includeGostFrame = true;
+    QString defaultHeaderFill; // Empty by default = white GOST 2.105 / GOST R 21.101 table header
+    int nextImgIndex = 1;
+    int nextRelIdNum = 20;
+    int nextDocPrId = 100;
+    int nextFooterNum = 3;
+    QList<EmbeddedImage> images;
+    QList<ExtraFooterPart> extraFooters;
+    QList<TocEntry> tocHeadings;
+    QStringList warnings;
+    int blocksRendered = 0;
+    int tablesRendered = 0;
+    int rowsWritten = 0;
+    int imagesEmbedded = 0;
+    int pagesRendered = 1;
+    int sectionsRendered = 1;
+};
+
+static bool loadImageForWord(const QString &filePath, double requestedWidthMm, RenderContext &ctx, EmbeddedImage &out)
+{
+    if (filePath.trimmed().isEmpty() || !QFileInfo::exists(filePath)) {
+        ctx.warnings.append(QStringLiteral("Изображение не найдено: %1").arg(filePath));
+        return false;
+    }
+
+    QImageReader reader(filePath);
+    reader.setAutoTransform(true);
+    const QImage img = reader.read();
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0) {
+        ctx.warnings.append(QStringLiteral("Не удалось декодировать изображение %1: %2").arg(filePath, reader.errorString()));
+        return false;
+    }
+
+    const QString srcExt = QFileInfo(filePath).suffix().toLower();
+    const bool noTransform = (reader.transformation() == QImageIOHandler::TransformationNone);
+    QByteArray bytes;
+    QString targetExt = QStringLiteral("png");
+
+    if (noTransform && (srcExt == QStringLiteral("jpg") || srcExt == QStringLiteral("jpeg")) && QFileInfo(filePath).size() <= 10 * 1024 * 1024) {
+        QFile f(filePath);
+        if (f.open(QIODevice::ReadOnly)) {
+            bytes = f.readAll();
+            targetExt = QStringLiteral("jpg");
+        }
+    } else if (noTransform && srcExt == QStringLiteral("png") && QFileInfo(filePath).size() <= 10 * 1024 * 1024) {
+        QFile f(filePath);
+        if (f.open(QIODevice::ReadOnly)) {
+            bytes = f.readAll();
+            targetExt = QStringLiteral("png");
+        }
+    }
+
+    if (bytes.isEmpty()) {
+        QImage scaled = img;
+        if (scaled.width() > 2400 || scaled.height() > 2400) {
+            scaled = scaled.scaled(2400, 2400, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        QBuffer buf(&bytes);
+        buf.open(QIODevice::WriteOnly);
+        if (!scaled.save(&buf, "PNG")) {
+            ctx.warnings.append(QStringLiteral("Не удалось закодировать изображение %1 в PNG.").arg(filePath));
+            return false;
+        }
+        targetExt = QStringLiteral("png");
+    }
+
+    const double maxWidthMm = ctx.currentGeom.maxImgWidthMm();
+    const double maxHeightMm = ctx.currentGeom.maxImgHeightMm();
+    double wMm = requestedWidthMm > 5.0
+        ? requestedWidthMm
+        : qMin(maxWidthMm, qMax(60.0, img.width() * 25.4 / 96.0));
+    double hMm = wMm * static_cast<double>(img.height()) / static_cast<double>(img.width());
+
+    if (wMm > maxWidthMm) {
+        const double ratio = maxWidthMm / wMm;
+        wMm *= ratio;
+        hMm *= ratio;
+    }
+    if (hMm > maxHeightMm) {
+        const double ratio = maxHeightMm / hMm;
+        wMm *= ratio;
+        hMm *= ratio;
+    }
+
+    out.rId = QStringLiteral("rId%1").arg(ctx.nextRelIdNum++);
+    out.ext = targetExt;
+    out.fileName = QStringLiteral("image%1.%2").arg(ctx.nextImgIndex++).arg(targetExt);
+    out.data = bytes;
+    out.cxEmu = qMax<qint64>(360000, qRound64(wMm * 36000.0));
+    out.cyEmu = qMax<qint64>(360000, qRound64(hMm * 36000.0));
+    return true;
+}
+
+// Strict ECMA-376 CT_RPr child order: rFonts -> b -> i -> strike -> sz -> szCs -> vertAlign
+static QString makeStyledRunXml(const QString &text, bool bold, bool italic, bool strike,
+                                int halfPtSize, const QString &vertAlign = QString())
+{
+    if (text.isEmpty()) return QString();
+    QString r = QStringLiteral("<w:r><w:rPr>"
+                               "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>");
+    if (bold) r += QStringLiteral("<w:b/>");
+    if (italic) r += QStringLiteral("<w:i/>");
+    if (strike) r += QStringLiteral("<w:strike/>");
+    r += QStringLiteral("<w:sz w:val=\"%1\"/><w:szCs w:val=\"%1\"/>").arg(halfPtSize);
+    if (!vertAlign.isEmpty()) r += QStringLiteral("<w:vertAlign w:val=\"%1\"/>").arg(vertAlign);
+    r += QStringLiteral("</w:rPr><w:t xml:space=\"preserve\">%1</w:t></w:r>").arg(xmlEsc(text));
+    return r;
+}
+
+// Parses inline engineering typography: **bold**, *italic*, ~~strike~~, ^{superscript}, _{subscript}
+static QString renderRichRunsXml(const QString &text, bool baseBold, bool baseItalic, int halfPtSize, bool parseInline = true)
+{
+    if (!parseInline || text.isEmpty()) {
+        return makeStyledRunXml(text, baseBold, baseItalic, false, halfPtSize);
+    }
+    QString out;
+    QString buf;
+    const int n = text.size();
+    int i = 0;
+
+    auto flush = [&]() {
+        if (!buf.isEmpty()) {
+            out += makeStyledRunXml(buf, baseBold, baseItalic, false, halfPtSize);
+            buf.clear();
+        }
+    };
+
+    while (i < n) {
+        // 1. Superscript ^{...}
+        if (i + 2 < n && text[i] == '^' && text[i + 1] == '{') {
+            const int end = text.indexOf('}', i + 2);
+            if (end > i + 2) {
+                flush();
+                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), baseBold, baseItalic, false, halfPtSize, QStringLiteral("superscript"));
+                i = end + 1;
+                continue;
+            }
+        }
+        // 2. Subscript _{...}
+        if (i + 2 < n && text[i] == '_' && text[i + 1] == '{') {
+            const int end = text.indexOf('}', i + 2);
+            if (end > i + 2) {
+                flush();
+                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), baseBold, baseItalic, false, halfPtSize, QStringLiteral("subscript"));
+                i = end + 1;
+                continue;
+            }
+        }
+        // 3. Bold **...**
+        if (i + 3 < n && text[i] == '*' && text[i + 1] == '*') {
+            const int end = text.indexOf(QStringLiteral("**"), i + 2);
+            if (end > i + 2) {
+                flush();
+                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), true, baseItalic, false, halfPtSize);
+                i = end + 2;
+                continue;
+            }
+        }
+        // 4. Strikethrough ~~...~~
+        if (i + 3 < n && text[i] == '~' && text[i + 1] == '~') {
+            const int end = text.indexOf(QStringLiteral("~~"), i + 2);
+            if (end > i + 2) {
+                flush();
+                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), baseBold, baseItalic, true, halfPtSize);
+                i = end + 2;
+                continue;
+            }
+        }
+        // 5. Italic *...* (non-space after opening * and non-space before closing *;
+        //    never split numeric/engineering dimensions like 50*50*5 or L100*63*8)
+        if (i + 2 < n && text[i] == '*' && !text[i + 1].isSpace() && text[i + 1] != '*') {
+            const bool prevAlnum = (i > 0 && text[i - 1].isLetterOrNumber());
+            const int end = text.indexOf('*', i + 1);
+            if (!prevAlnum && end > i + 1 && !text[end - 1].isSpace()) {
+                const bool nextAlnum = (end + 1 < n && text[end + 1].isLetterOrNumber());
+                if (!nextAlnum) {
+                    flush();
+                    out += makeStyledRunXml(text.mid(i + 1, end - i - 1), baseBold, true, false, halfPtSize);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        buf += text[i++];
+    }
+    flush();
+    return out;
+}
+
+static QString renderSingleParagraphXml(const QString &text,
+                                        bool bold,
+                                        bool italic,
+                                        int halfPtSize,
+                                        const QString &align = QStringLiteral("left"),
+                                        int spaceBefore = 0,
+                                        int spaceAfter = 100,
+                                        int firstLineIndentDxa = 0,
+                                        int leftIndentDxa = 0,
+                                        int hangingDxa = 0,
+                                        bool keepNext = false,
+                                        int lineSpacing = 276,
+                                        const QString &styleId = QString(),
+                                        bool parseInline = true)
+{
+    QString xml;
+    xml += QStringLiteral("<w:p><w:pPr>");
+    // Strict ECMA-376 CT_PPr order: pStyle -> keepNext -> spacing -> ind -> jc
+    if (!styleId.isEmpty()) xml += QStringLiteral("<w:pStyle w:val=\"%1\"/>").arg(styleId);
+    if (keepNext) xml += QStringLiteral("<w:keepNext/>");
+    xml += QStringLiteral("<w:spacing w:before=\"%1\" w:after=\"%2\" w:line=\"%3\" w:lineRule=\"auto\"/>")
+               .arg(spaceBefore).arg(spaceAfter).arg(lineSpacing);
+    if (firstLineIndentDxa > 0 || leftIndentDxa > 0 || hangingDxa > 0) {
+        xml += QStringLiteral("<w:ind");
+        if (leftIndentDxa > 0) xml += QStringLiteral(" w:left=\"%1\"").arg(leftIndentDxa);
+        if (hangingDxa > 0) xml += QStringLiteral(" w:hanging=\"%1\"").arg(hangingDxa);
+        else if (firstLineIndentDxa > 0) xml += QStringLiteral(" w:firstLine=\"%1\"").arg(firstLineIndentDxa);
+        xml += QStringLiteral("/>");
+    }
+    xml += QStringLiteral("<w:jc w:val=\"%1\"/>").arg(normAlign(align));
+    xml += QStringLiteral("</w:pPr>");
+    xml += renderRichRunsXml(sanitizeDocText(text), bold, italic, halfPtSize, parseInline);
+    xml += QStringLiteral("</w:p>\n");
+    return xml;
+}
+
+static QString renderMultiLineParagraphXml(const QString &text,
+                                           bool bold,
+                                           bool italic,
+                                           int halfPtSize,
+                                           const QString &align,
+                                           int spaceBefore,
+                                           int spaceAfter,
+                                           bool indentFirstLine,
+                                           bool parseInline = true)
+{
+    QString out;
+    const QString cleanText = sanitizeDocText(text);
+    const QStringList lines = cleanText.split('\n');
+    const int indentDxa = indentFirstLine ? 709 : 0; // 12.5 mm per GOST 2.105
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString ln = lines[i].trimmed();
+        if (ln.isEmpty() && lines.size() > 1) continue;
+        out += renderSingleParagraphXml(ln, bold, italic, halfPtSize, align,
+                                        i == 0 ? spaceBefore : 0,
+                                        spaceAfter, indentDxa, 0, 0, false, 276, QString(), parseInline);
+    }
+    return out;
+}
+
+static QString renderPageBreakXml()
+{
+    return QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr><w:r><w:br w:type=\"page\"/></w:r></w:p>\n");
+}
+
+static QString renderImageBlockXml(const QJsonObject &obj, RenderContext &ctx)
+{
+    const QString filePath = obj.value("file_path").toString().trimmed();
+    const double widthMm = obj.value("width_mm").toDouble(0.0);
+    const QString caption = obj.value("caption").toString().trimmed();
+
+    EmbeddedImage img;
+    if (!loadImageForWord(filePath, widthMm, ctx, img)) {
+        if (!caption.isEmpty()) {
+            return renderSingleParagraphXml(
+                QStringLiteral("[Изображение недоступно: %1]").arg(caption),
+                false, true, 20, QStringLiteral("center"), 60, 100);
+        }
+        return QString();
+    }
+
+    ctx.images.append(img);
+    ctx.imagesEmbedded++;
+    const int docPrId = ctx.nextDocPrId++;
+    const QString align = normAlign(obj.value("align").toString(), QStringLiteral("center"));
+
+    QString xml;
+    xml += QStringLiteral("<w:p><w:pPr>");
+    if (!caption.isEmpty()) xml += QStringLiteral("<w:keepNext/>");
+    xml += QStringLiteral("<w:spacing w:before=\"120\" w:after=\"%1\"/>").arg(caption.isEmpty() ? 120 : 60);
+    xml += QStringLiteral("<w:jc w:val=\"%1\"/></w:pPr>").arg(align);
+    xml += QStringLiteral(
+        "<w:r><w:drawing>"
+        "<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
+        "<wp:extent cx=\"%1\" cy=\"%2\"/>"
+        "<wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>"
+        "<wp:docPr id=\"%3\" name=\"Picture %3\"/>"
+        "<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>"
+        "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+        "<pic:pic>"
+        "<pic:nvPicPr><pic:cNvPr id=\"0\" name=\"%4\"/><pic:cNvPicPr/></pic:nvPicPr>"
+        "<pic:blipFill><a:blip r:embed=\"%5\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+        "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"%1\" cy=\"%2\"/></a:xfrm>"
+        "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>"
+        "</pic:pic>"
+        "</a:graphicData></a:graphic>"
+        "</wp:inline>"
+        "</w:drawing></w:r></w:p>\n")
+        .arg(img.cxEmu)
+        .arg(img.cyEmu)
+        .arg(docPrId)
+        .arg(xmlEsc(img.fileName))
+        .arg(img.rId);
+
+    if (!caption.isEmpty()) {
+        xml += renderSingleParagraphXml(caption, false, false, 22, QStringLiteral("center"), 0, 140);
+    }
+    return xml;
+}
+
+struct TableCellSpec {
+    QString text;
+    int colspan = 1;
+    int rowspan = 1;
+    bool hasBold = false;
+    bool bold = false;
+    bool italic = false;
+    QString align;
+    QString fill;
+};
+
+static TableCellSpec parseTableCellSpec(const QJsonValue &v)
+{
+    TableCellSpec c;
+    if (v.isObject()) {
+        const QJsonObject o = v.toObject();
+        c.text = sanitizeDocText(o.value("text").toVariant().toString());
+        c.colspan = qMax(1, o.value("colspan").toInt(1));
+        c.rowspan = qMax(1, o.value("rowspan").toInt(1));
+        if (o.contains("bold")) { c.hasBold = true; c.bold = o.value("bold").toBool(false); }
+        c.italic = o.value("italic").toBool(false);
+        c.align = o.value("align").toString().trimmed();
+        c.fill = normalizeHexColor(o.value("fill").toString(), false);
+    } else {
+        c.text = sanitizeDocText(v.toVariant().toString());
+    }
+    return c;
+}
+
+// Strips inline markup (**bold**, *italic*, ~~strike~~, ^{sup}, _{sub}) for accurate visual width metrics
+static QString stripInlineMarkupForMetrics(const QString &raw)
+{
+    QString out;
+    out.reserve(raw.size());
+    const int n = raw.size();
+    int i = 0;
+    while (i < n) {
+        if (i + 2 < n && (raw[i] == '^' || raw[i] == '_') && raw[i + 1] == '{') {
+            const int end = raw.indexOf('}', i + 2);
+            if (end > i + 2) {
+                out += raw.mid(i + 2, end - i - 2);
+                i = end + 1;
+                continue;
+            }
+        }
+        if (i + 3 < n && ((raw[i] == '*' && raw[i + 1] == '*') || (raw[i] == '~' && raw[i + 1] == '~'))) {
+            const QString delim = raw.mid(i, 2);
+            const int end = raw.indexOf(delim, i + 2);
+            if (end > i + 2) {
+                out += raw.mid(i + 2, end - i - 2);
+                i = end + 2;
+                continue;
+            }
+        }
+        if (i + 2 < n && raw[i] == '*' && !raw[i + 1].isSpace() && raw[i + 1] != '*') {
+            const bool prevAlnum = (i > 0 && raw[i - 1].isLetterOrNumber());
+            const int end = raw.indexOf('*', i + 1);
+            if (!prevAlnum && end > i + 1 && !raw[end - 1].isSpace()) {
+                const bool nextAlnum = (end + 1 < n && raw[end + 1].isLetterOrNumber());
+                if (!nextAlnum) {
+                    out += raw.mid(i + 1, end - i - 1);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out += raw[i++];
+    }
+    return out;
+}
+
+// Estimates rendered width in twips for Times New Roman (1 pt = 20 twips; 1 em = fontSizeHalfPt * 10 twips)
+static int estimateTextWidthTwips(const QString &plain, int fontSizeHalfPt, bool bold)
+{
+    if (plain.isEmpty()) return 0;
+    const double emTw = qMax(120.0, static_cast<double>(fontSizeHalfPt) * 10.0);
+    double ems = 0.0;
+    for (const QChar ch : plain) {
+        if (ch.isSpace()) {
+            ems += 0.28;
+        } else if (ch.isDigit()) {
+            ems += 0.52;
+        } else {
+            const ushort u = ch.unicode();
+            if (u == '.' || u == ',' || u == ':' || u == ';' || u == '!' || u == '\'' || u == '"' ||
+                u == '(' || u == ')' || u == '[' || u == ']' || u == '/' || u == '-' || u == '|' ||
+                u == 'i' || u == 'l' || u == 'I' || u == 'j' || u == 't' || u == 'f' || u == 'r') {
+                ems += 0.34;
+            } else if (u == 0x2116 /* № */ || u == '%' || u == 'W' || u == 'M' ||
+                       u == 0x0416 /* Ж */ || u == 0x0428 /* Ш */ || u == 0x0429 /* Щ */ ||
+                       u == 0x041C /* М */ || u == 0x042E /* Ю */ || u == 0x0424 /* Ф */ ||
+                       u == 0x0414 /* Д */ || u == 0x042B /* Ы */) {
+                ems += 0.90;
+            } else if (u == 'w' || u == 'm' ||
+                       u == 0x0436 /* ж */ || u == 0x0448 /* ш */ || u == 0x0449 /* щ */ ||
+                       u == 0x043C /* м */ || u == 0x044E /* ю */ || u == 0x0444 /* ф */ ||
+                       u == 0x0434 /* д */ || u == 0x044B /* ы */) {
+                ems += 0.74;
+            } else if (ch.isUpper()) {
+                ems += 0.72;
+            } else {
+                ems += 0.54;
+            }
+        }
+    }
+    const double boldMult = bold ? 1.08 : 1.0;
+    return qRound(ems * emTw * boldMult * 1.06);
+}
+
+// Computes the widest unbreakable word/number/date token in a cell (keeps years "2026", dates "13.12.2026",
+// short hyphenated tokens "п/п", "2025-2026" intact while letting long ciphers >10 chars wrap after '-'/'/')
+static int maxUnbreakableTokenTwips(const QString &plainText, int fontSizeHalfPt, bool bold)
+{
+    int best = 0;
+    const QStringList words = plainText.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+    for (const QString &w : words) {
+        if (w.size() <= 10) {
+            best = qMax(best, estimateTextWidthTwips(w, fontSizeHalfPt, bold));
+            continue;
+        }
+        // Long token (>10 chars): Word can break after '-', '/', '–', '_'
+        int segStart = 0;
+        bool hadBreak = false;
+        for (int i = 0; i < w.size(); ++i) {
+            const QChar c = w[i];
+            if ((c == '-' || c == '/' || c == QChar(0x2013) || c == '_') && i > segStart && i + 1 < w.size()) {
+                hadBreak = true;
+                best = qMax(best, estimateTextWidthTwips(w.mid(segStart, i - segStart + 1), fontSizeHalfPt, bold));
+                segStart = i + 1;
+            }
+        }
+        if (hadBreak) {
+            if (segStart < w.size()) {
+                best = qMax(best, estimateTextWidthTwips(w.mid(segStart), fontSizeHalfPt, bold));
+            }
+        } else {
+            best = qMax(best, estimateTextWidthTwips(w, fontSizeHalfPt, bold));
+        }
+    }
+    return best;
+}
+
+// Longest single-line visual width of a cell (capped so giant multi-sentence paragraphs don't starve siblings)
+static int maxLineWidthTwips(const QString &plainText, int fontSizeHalfPt, bool bold, int maxCharsCap = 110)
+{
+    int best = 0;
+    const QStringList lines = plainText.split(QChar('\n'));
+    for (const QString &ln : lines) {
+        const QString t = ln.trimmed();
+        if (t.isEmpty()) continue;
+        best = qMax(best, estimateTextWidthTwips(t.size() > maxCharsCap ? t.left(maxCharsCap) : t, fontSizeHalfPt, bold));
+    }
+    return best;
+}
+
+// Enforces per-column minimum widths by borrowing proportionally from columns with surplus,
+// then places any integer-rounding remainder on the widest column so sum(widths) == targetSum exactly.
+static void enforceMinWidthsAndExactSum(QList<int> &widths, const QVector<int> &floors, int targetSum)
+{
+    const int n = widths.size();
+    if (n <= 0 || targetSum <= 0) return;
+
+    // Ensure floors themselves fit inside targetSum
+    QVector<int> effFloors = floors;
+    if (effFloors.size() != n) effFloors.fill(300, n);
+    qint64 sumFloors = 0;
+    for (int c = 0; c < n; ++c) sumFloors += effFloors[c];
+    if (sumFloors > targetSum && sumFloors > 0) {
+        const double scale = static_cast<double>(targetSum) / static_cast<double>(sumFloors);
+        for (int c = 0; c < n; ++c) {
+            effFloors[c] = qMax(180, static_cast<int>(std::floor(effFloors[c] * scale)));
+        }
+    }
+
+    int deficit = 0;
+    int totalSurplus = 0;
+    for (int c = 0; c < n; ++c) {
+        if (widths[c] < effFloors[c]) {
+            deficit += (effFloors[c] - widths[c]);
+            widths[c] = effFloors[c];
+        } else {
+            totalSurplus += (widths[c] - effFloors[c]);
+        }
+    }
+    if (deficit > 0 && totalSurplus > 0) {
+        int borrowed = 0;
+        for (int c = 0; c < n; ++c) {
+            const int surp = widths[c] - effFloors[c];
+            if (surp <= 0) continue;
+            const int take = qMin(surp, qRound(static_cast<double>(deficit) * surp / totalSurplus));
+            widths[c] -= take;
+            borrowed += take;
+        }
+        int remDeficit = deficit - borrowed;
+        while (remDeficit > 0) {
+            int bestCol = -1;
+            int bestSurp = 0;
+            for (int c = 0; c < n; ++c) {
+                const int surp = widths[c] - effFloors[c];
+                if (surp > bestSurp) { bestSurp = surp; bestCol = c; }
+            }
+            if (bestCol < 0) break;
+            const int take = qMin(bestSurp, remDeficit);
+            widths[bestCol] -= take;
+            remDeficit -= take;
+        }
+    }
+
+    // Exact sum adjustment on the widest column (never distorts a narrow last column like "Год" or "Статус")
+    int used = 0;
+    int widestCol = 0;
+    for (int c = 0; c < n; ++c) {
+        used += widths[c];
+        if (widths[c] > widths[widestCol]) widestCol = c;
+    }
+    int delta = targetSum - used;
+    if (delta != 0) {
+        if (widths[widestCol] + delta >= effFloors[widestCol]) {
+            widths[widestCol] += delta;
+        } else {
+            // Distribute negative delta across columns with surplus
+            for (int c = 0; c < n && delta < 0; ++c) {
+                const int surp = widths[c] - effFloors[c];
+                if (surp > 0) {
+                    const int take = qMin(surp, -delta);
+                    widths[c] -= take;
+                    delta += take;
+                }
+            }
+            if (delta != 0) widths[widestCol] = qMax(180, widths[widestCol] + delta);
+        }
+    }
+}
+
+static QString renderTableXml(const QString &caption,
+                              const QStringList &headers,
+                              const QJsonArray &rows,
+                              const QJsonArray &colWidthsPct,
+                              int fontSizeHalfPt,
+                              RenderContext &ctx,
+                              const QJsonArray &headerRowsJson = QJsonArray(),
+                              const QString &headerFill = QString())
+{
+    const QString cleanCaption = sanitizeDocText(caption);
+    const QString effHeaderFill = normalizeHexColor(headerFill, true);
+
+    // Normalize flat 1-row arrays (e.g. ["1", "Item", "10"] emitted by mid-tier LLMs or C++ brace init)
+    QJsonArray effHeaderRows = headerRowsJson;
+    if (!effHeaderRows.isEmpty() && !effHeaderRows.at(0).isArray() && !effHeaderRows.at(0).isObject()) {
+        effHeaderRows = QJsonArray{QJsonValue(effHeaderRows)};
+    }
+    QJsonArray effRows = rows;
+    if (!effRows.isEmpty() && !effRows.at(0).isArray() && !effRows.at(0).isObject()) {
+        effRows = QJsonArray{QJsonValue(effRows)};
+    }
+
+    // Normalize all rows (header rows + data rows) into TableCellSpec grids
+    QList<QPair<bool, QList<TableCellSpec>>> allRows;
+    if (!effHeaderRows.isEmpty()) {
+        for (const QJsonValue &hrv : effHeaderRows) {
+            QList<TableCellSpec> specs;
+            for (const QJsonValue &cv : hrv.toArray()) specs.append(parseTableCellSpec(cv));
+            if (!specs.isEmpty()) allRows.append({true, specs});
+        }
+    } else if (!headers.isEmpty()) {
+        QList<TableCellSpec> specs;
+        for (const QString &h : headers) {
+            TableCellSpec sc;
+            sc.text = sanitizeDocText(h);
+            specs.append(sc);
+        }
+        allRows.append({true, specs});
+    }
+
+    for (const QJsonValue &rv : effRows) {
+        QList<TableCellSpec> specs;
+        if (rv.isArray()) {
+            for (const QJsonValue &cv : rv.toArray()) specs.append(parseTableCellSpec(cv));
+        } else if (rv.isObject()) {
+            const QJsonObject ro = rv.toObject();
+            for (const QString &h : headers) specs.append(parseTableCellSpec(ro.value(h)));
+        }
+        allRows.append({false, specs});
+    }
+
+    // Compute exact logical column count accounting for colspan & rowspan carry-overs
+    int colCount = headers.size();
+    {
+        QVector<int> carry;
+        for (const auto &pr : allRows) {
+            int c = 0;
+            int idx = 0;
+            while (idx < pr.second.size() || c < carry.size()) {
+                if (c < carry.size() && carry[c] > 0) {
+                    carry[c]--;
+                    c++;
+                    continue;
+                }
+                if (idx >= pr.second.size()) break;
+                const TableCellSpec &cell = pr.second[idx++];
+                const int cs = qMax(1, cell.colspan);
+                const int rs = qMax(1, cell.rowspan);
+                while (carry.size() < c + cs) carry.append(0);
+                if (rs > 1) {
+                    for (int k = 0; k < cs; ++k) carry[c + k] = qMax(carry[c + k], rs - 1);
+                }
+                c += cs;
+            }
+            colCount = qMax(colCount, c);
+        }
+    }
+    if (colCount <= 0) return QString();
+
+    const int totalTableTwips = ctx.includeGostFrame
+        ? ctx.currentGeom.bodyW()
+        : (ctx.currentGeom.pageW() - 1134 - 567);
+
+    // Measure font-aware column metrics across header + up to 200 data rows, respecting colspan/rowspan carry-overs!
+    constexpr int kCellMarH = 170;   // tblCellMar left=85 + right=85 dxa
+    constexpr int kCellPadSafety = 85;
+    const double emTw = qMax(120.0, static_cast<double>(fontSizeHalfPt) * 10.0);
+    const int maxTokenCapTw = qRound(7.2 * emTw); // ~1440 twips at 10pt: fits 11-12 char words, dates, years intact
+
+    QVector<QString> colHeaderText(colCount);
+    for (int c = 0; c < headers.size() && c < colCount; ++c) {
+        colHeaderText[c] = sanitizeDocText(headers[c]).trimmed();
+    }
+    QVector<int> colMaxTokenTw(colCount, 0);
+    QVector<int> colHeaderLineTw(colCount, 0);
+    QVector<QVector<int>> colDataLineTw(colCount);
+    QVector<int> colMaxDataLen(colCount, 0);
+    QVector<bool> colAllShortNumeric(colCount, true);
+    QVector<int> colNonEmptyDataCount(colCount, 0);
+
+    static const QRegularExpression shortNumDateRe(
+        QStringLiteral("^[\\d\\s.,/\u2013\u2014\\-\u2116%\u00B0\u00B1]+$"));
+
+    {
+        QVector<int> carry(colCount, 0);
+        int dataSampled = 0;
+        for (const auto &pr : allRows) {
+            const bool isHdr = pr.first;
+            if (!isHdr && dataSampled++ >= 200) break;
+            int c = 0;
+            int idx = 0;
+            while (c < colCount) {
+                if (carry[c] > 0) {
+                    carry[c]--;
+                    c++;
+                    continue;
+                }
+                if (idx >= pr.second.size()) break;
+                const TableCellSpec &cell = pr.second[idx++];
+                int cs = qBound(1, cell.colspan, colCount - c);
+                for (int k = 1; k < cs; ++k) {
+                    if (carry[c + k] > 0) { cs = k; break; }
+                }
+                const int rs = qMax(1, cell.rowspan);
+                if (rs > 1) {
+                    for (int k = 0; k < cs && (c + k) < colCount; ++k) {
+                        carry[c + k] = qMax(carry[c + k], rs - 1);
+                    }
+                }
+                if (cs == 1) {
+                    const QString plain = stripInlineMarkupForMetrics(cell.text).trimmed();
+                    const bool cellBold = cell.hasBold ? cell.bold : isHdr;
+                    if (!plain.isEmpty()) {
+                        colMaxTokenTw[c] = qMax(colMaxTokenTw[c], maxUnbreakableTokenTwips(plain, fontSizeHalfPt, cellBold));
+                        const int lineTw = maxLineWidthTwips(plain, fontSizeHalfPt, cellBold, 110);
+                        if (isHdr) {
+                            colHeaderText[c] = plain;
+                            colHeaderLineTw[c] = qMax(colHeaderLineTw[c], lineTw);
+                        } else {
+                            colDataLineTw[c].append(lineTw);
+                            colMaxDataLen[c] = qMax(colMaxDataLen[c], plain.size());
+                            colNonEmptyDataCount[c]++;
+                            if (plain.size() > 12 || !shortNumDateRe.match(plain).hasMatch()) {
+                                colAllShortNumeric[c] = false;
+                            }
+                        }
+                    }
+                }
+                c += cs;
+            }
+        }
+    }
+
+    // Phase 1: Per-column minimum widths so numbers/years/dates/short words never split mid-token
+    const int hardFloor = qMin(560, qMax(260, totalTableTwips / qMax(1, colCount)));
+    QVector<int> minTwips(colCount, hardFloor);
+    for (int c = 0; c < colCount; ++c) {
+        const int need = qMin(colMaxTokenTw[c], maxTokenCapTw) + kCellMarH + kCellPadSafety;
+        minTwips[c] = qMax(hardFloor, need);
+    }
+    // Compress minTwips gently if sum exceeds 92% of totalTableTwips (e.g. dense 9-col portrait table)
+    {
+        qint64 sumMin = 0;
+        for (int m : minTwips) sumMin += m;
+        const int maxMinBudget = qRound(totalTableTwips * 0.92);
+        if (sumMin > maxMinBudget) {
+            const qint64 baseTotal = static_cast<qint64>(hardFloor) * colCount;
+            if (baseTotal < maxMinBudget && sumMin > baseTotal) {
+                const double scale = static_cast<double>(maxMinBudget - baseTotal) / static_cast<double>(sumMin - baseTotal);
+                for (int c = 0; c < colCount; ++c) {
+                    minTwips[c] = hardFloor + static_cast<int>(std::floor((minTwips[c] - hardFloor) * scale));
+                }
+            } else {
+                const double scale = static_cast<double>(totalTableTwips) / static_cast<double>(sumMin);
+                for (int c = 0; c < colCount; ++c) {
+                    minTwips[c] = qMax(200, static_cast<int>(std::floor(minTwips[c] * scale)));
+                }
+            }
+        }
+    }
+
+    // Gentle short-token floor for explicit col_widths_pct & canonical tables:
+    // protects short tokens like "2026", "Год", "№ п/п", "Статус" without overriding deliberate narrow text columns
+    const int shortTokenFloorCap = qRound(4.8 * emTw) + kCellMarH + kCellPadSafety;
+    QVector<int> pctFloors(colCount, hardFloor);
+    for (int c = 0; c < colCount; ++c) {
+        pctFloors[c] = qMin(minTwips[c], shortTokenFloorCap);
+    }
+
+    QList<int> colTwips;
+
+    // 1. Explicit percentages (protected against crushing short tokens like 4-digit years)
+    if (colWidthsPct.size() == colCount) {
+        double sum = 0.0;
+        QList<double> raw;
+        for (int c = 0; c < colCount; ++c) {
+            const double w = qMax(1.0, colWidthsPct.at(c).toDouble(0.0));
+            raw.append(w);
+            sum += w;
+        }
+        if (sum > 0.0) {
+            for (int c = 0; c < colCount; ++c) {
+                colTwips.append(qMax(240, qRound(totalTableTwips * raw[c] / sum)));
+            }
+            enforceMinWidthsAndExactSum(colTwips, pctFloors, totalTableTwips);
+        }
+    }
+
+    // 2. Canonical GOST 21.110 (9 cols) or GOST drawing list (3 cols) or two-phase water-filling auto-sizing
+    if (colTwips.size() != colCount) {
+        colTwips.clear();
+        QList<double> canonicalWeights;
+        if (colCount == 9 && colHeaderText.size() == 9 &&
+            colHeaderText[0].contains(QStringLiteral("Поз"), Qt::CaseInsensitive)) {
+            canonicalWeights = {5.0, 32.0, 18.0, 9.0, 10.0, 6.0, 5.0, 7.0, 8.0};
+        } else if (colCount == 3 && colHeaderText.size() == 3 &&
+                   colHeaderText[0].contains(QStringLiteral("Лист"), Qt::CaseInsensitive)) {
+            canonicalWeights = {10.0, 68.0, 22.0};
+        }
+
+        if (!canonicalWeights.isEmpty()) {
+            double sum = 0.0;
+            for (double w : canonicalWeights) sum += w;
+            for (int c = 0; c < colCount; ++c) {
+                colTwips.append(qMax(260, qRound(totalTableTwips * canonicalWeights[c] / sum)));
+            }
+            enforceMinWidthsAndExactSum(colTwips, pctFloors, totalTableTwips);
+        } else if (colCount == 1) {
+            colTwips.append(totalTableTwips);
+        } else {
+            // Phase 2: Two-phase water-filling distribution using P90 data line widths + sublinear pow(need, 0.65)
+            QVector<int> desiredTw(colCount, 0);
+            for (int c = 0; c < colCount; ++c) {
+                int p90Data = 0;
+                if (!colDataLineTw[c].isEmpty()) {
+                    QVector<int> sorted = colDataLineTw[c];
+                    std::sort(sorted.begin(), sorted.end());
+                    const int p90Idx = qBound(0, static_cast<int>(std::floor((sorted.size() - 1) * 0.90)), sorted.size() - 1);
+                    p90Data = sorted[p90Idx];
+                }
+                const int contentLineTw = qMax(colHeaderLineTw[c], p90Data);
+                desiredTw[c] = qMax(minTwips[c], contentLineTw + kCellMarH + kCellPadSafety);
+            }
+
+            QVector<double> alloc(colCount, 0.0);
+            double used = 0.0;
+            for (int c = 0; c < colCount; ++c) {
+                alloc[c] = static_cast<double>(minTwips[c]);
+                used += alloc[c];
+            }
+            double rem = qMax(0.0, static_cast<double>(totalTableTwips) - used);
+
+            // Pass 2A: Iterative water-filling up to desiredTw[c] so short columns never waste space
+            // while long descriptive columns receive the remaining page width smoothly
+            for (int iter = 0; iter < colCount && rem > 1.0; ++iter) {
+                QVector<double> weights(colCount, 0.0);
+                double sumW = 0.0;
+                for (int c = 0; c < colCount; ++c) {
+                    const double need = static_cast<double>(desiredTw[c]) - alloc[c];
+                    if (need > 0.5) {
+                        weights[c] = std::pow(need, 0.65);
+                        sumW += weights[c];
+                    }
+                }
+                if (sumW <= 0.0) break;
+
+                double spent = 0.0;
+                bool cappedAny = false;
+                for (int c = 0; c < colCount; ++c) {
+                    if (weights[c] <= 0.0) continue;
+                    const double need = static_cast<double>(desiredTw[c]) - alloc[c];
+                    const double share = rem * (weights[c] / sumW);
+                    if (share >= need) {
+                        alloc[c] += need;
+                        spent += need;
+                        cappedAny = true;
+                    } else {
+                        alloc[c] += share;
+                        spent += share;
+                    }
+                }
+                rem = qMax(0.0, rem - spent);
+                if (!cappedAny) break;
+            }
+
+            // Pass 2B: If every column already fits on 1 line, expand gracefully to fill totalTableTwips
+            if (rem > 1.0) {
+                double sumBase = 0.0;
+                for (int c = 0; c < colCount; ++c) sumBase += qMax(1.0, alloc[c]);
+                for (int c = 0; c < colCount; ++c) {
+                    alloc[c] += rem * (qMax(1.0, alloc[c]) / sumBase);
+                }
+            }
+
+            for (int c = 0; c < colCount; ++c) {
+                colTwips.append(qMax(200, qRound(alloc[c])));
+            }
+            enforceMinWidthsAndExactSum(colTwips, minTwips, totalTableTwips);
+        }
+    }
+
+    QList<bool> centerCol;
+    for (int c = 0; c < colCount; ++c) {
+        const QString h = colHeaderText[c].trimmed().toLower();
+        const bool isClassicNarrow = (h == QStringLiteral("№") || h.startsWith(QStringLiteral("№ ")) ||
+                                      h.startsWith(QStringLiteral("поз")) || h.startsWith(QStringLiteral("кол")) ||
+                                      h.startsWith(QStringLiteral("ед.")) || h == QStringLiteral("лист") ||
+                                      h.startsWith(QStringLiteral("масса")) || h == QStringLiteral("п/п"));
+        const bool isShortTabularHeader =
+            colMaxDataLen[c] <= 16 &&
+            (h == QStringLiteral("год") || h.startsWith(QStringLiteral("год ")) ||
+             h == QStringLiteral("дата") || h == QStringLiteral("срок") ||
+             h == QStringLiteral("стадия") || h == QStringLiteral("формат") ||
+             h == QStringLiteral("версия") || h == QStringLiteral("изм.") ||
+             h == QStringLiteral("изм") || h == QStringLiteral("код"));
+        const bool isAllShortNumDate =
+            (colNonEmptyDataCount[c] > 0 && colAllShortNumeric[c] && colMaxDataLen[c] <= 12);
+        centerCol.append(isClassicNarrow || isShortTabularHeader || isAllShortNumDate);
+    }
+
+    QString xml;
+    if (!cleanCaption.isEmpty()) {
+        xml += renderSingleParagraphXml(cleanCaption, false, false, 24, QStringLiteral("left"), 120, 60, 0, 0, 0, true);
+    }
+
+    // Strict ECMA-376 CT_TblPr order: tblW -> tblBorders -> tblLayout -> tblCellMar
+    xml += QStringLiteral(
+        "<w:tbl><w:tblPr>"
+        "<w:tblW w:w=\"%1\" w:type=\"dxa\"/>"
+        "<w:tblBorders>"
+        "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>"
+        "</w:tblBorders>"
+        "<w:tblLayout w:type=\"fixed\"/>"
+        "<w:tblCellMar>"
+        "<w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"85\" w:type=\"dxa\"/>"
+        "<w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"85\" w:type=\"dxa\"/>"
+        "</w:tblCellMar>"
+        "</w:tblPr>\n<w:tblGrid>").arg(totalTableTwips);
+    for (int tw : colTwips) {
+        xml += QStringLiteral("<w:gridCol w:w=\"%1\"/>").arg(tw);
+    }
+    xml += QStringLiteral("</w:tblGrid>\n");
+
+    struct ActiveVMerge {
+        int remaining = 0;
+        int spanCols = 1;
+        QString fill;
+    };
+    QVector<ActiveVMerge> vMerges(colCount);
+
+    auto sumSpanTwips = [&](int startCol, int spanCols) {
+        int s = 0;
+        for (int k = 0; k < spanCols && (startCol + k) < colTwips.size(); ++k) s += colTwips[startCol + k];
+        return qMax(200, s);
+    };
+
+    // Determine last header row so we can draw a crisp 1pt GOST divider line below white headers
+    // and attach header rows to the first data row with <w:keepNext/>
+    int lastHeaderRowIdx = -1;
+    for (int r = 0; r < allRows.size(); ++r) {
+        if (allRows[r].first) lastHeaderRowIdx = r;
+    }
+    const bool hasDataAfterHeader = (lastHeaderRowIdx >= 0 && lastHeaderRowIdx + 1 < allRows.size());
+    const QString headerDividerBordersXml =
+        QStringLiteral("<w:tcBorders><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/></w:tcBorders>");
+
+    for (int rowIdx = 0; rowIdx < allRows.size(); ++rowIdx) {
+        const auto &pr = allRows[rowIdx];
+        const bool isHeader = pr.first;
+        const bool isLastHeaderRow = (rowIdx == lastHeaderRowIdx && hasDataAfterHeader);
+        const QList<TableCellSpec> &rowCells = pr.second;
+        if (!isHeader) ctx.rowsWritten++;
+
+        xml += QStringLiteral("<w:tr><w:trPr><w:cantSplit/>");
+        if (isHeader) xml += QStringLiteral("<w:tblHeader/>");
+        xml += QStringLiteral("</w:trPr>");
+
+        int c = 0;
+        int srcIdx = 0;
+        while (c < colCount) {
+            if (vMerges[c].remaining > 0) {
+                const int span = qBound(1, vMerges[c].spanCols, colCount - c);
+                const QString contFill = vMerges[c].fill;
+                const bool emitHdrBottom = (isLastHeaderRow && vMerges[c].remaining == 1);
+                // Strict ECMA-376 CT_TcPr order: tcW -> gridSpan -> vMerge -> tcBorders -> shd -> vAlign
+                xml += QStringLiteral("<w:tc><w:tcPr><w:tcW w:w=\"%1\" w:type=\"dxa\"/>").arg(sumSpanTwips(c, span));
+                if (span > 1) xml += QStringLiteral("<w:gridSpan w:val=\"%1\"/>").arg(span);
+                xml += QStringLiteral("<w:vMerge/>");
+                if (emitHdrBottom) xml += headerDividerBordersXml;
+                if (!contFill.isEmpty()) xml += QStringLiteral("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"%1\"/>").arg(xmlEsc(contFill));
+                xml += QStringLiteral("<w:vAlign w:val=\"center\"/></w:tcPr><w:p>");
+                if (isHeader && hasDataAfterHeader) xml += QStringLiteral("<w:pPr><w:keepNext/></w:pPr>");
+                xml += QStringLiteral("</w:p></w:tc>");
+                for (int k = 0; k < span && (c + k) < colCount; ++k) vMerges[c + k].remaining--;
+                c += span;
+                continue;
+            }
+
+            TableCellSpec cell;
+            if (srcIdx < rowCells.size()) cell = rowCells[srcIdx++];
+            int spanCols = qBound(1, cell.colspan, colCount - c);
+            // Don't cross into an active vMerge column
+            for (int k = 1; k < spanCols; ++k) {
+                if (vMerges[c + k].remaining > 0) { spanCols = k; break; }
+            }
+            const int spanRows = qMax(1, cell.rowspan);
+            // GOST 2.105 / GOST R 21.101: table headers have white background by default unless explicitly requested
+            const QString fill = !cell.fill.isEmpty() ? cell.fill : (isHeader ? effHeaderFill : QString());
+            const bool cellBold = cell.hasBold ? cell.bold : isHeader;
+            const QString cellAlign = !cell.align.isEmpty()
+                ? normAlign(cell.align)
+                : (isHeader ? QStringLiteral("center") : (centerCol[c] ? QStringLiteral("center") : QStringLiteral("left")));
+            const bool emitHdrBottom = (isLastHeaderRow && spanRows == 1);
+
+            if (spanRows > 1) {
+                for (int k = 0; k < spanCols && (c + k) < colCount; ++k) {
+                    vMerges[c + k].remaining = spanRows - 1;
+                    vMerges[c + k].spanCols = spanCols;
+                    vMerges[c + k].fill = fill;
+                }
+            }
+
+            // Strict ECMA-376 CT_TcPr order: tcW -> gridSpan -> vMerge -> tcBorders -> shd -> vAlign
+            xml += QStringLiteral("<w:tc><w:tcPr><w:tcW w:w=\"%1\" w:type=\"dxa\"/>").arg(sumSpanTwips(c, spanCols));
+            if (spanCols > 1) xml += QStringLiteral("<w:gridSpan w:val=\"%1\"/>").arg(spanCols);
+            if (spanRows > 1) xml += QStringLiteral("<w:vMerge w:val=\"restart\"/>");
+            if (emitHdrBottom) xml += headerDividerBordersXml;
+            if (!fill.isEmpty()) xml += QStringLiteral("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"%1\"/>").arg(xmlEsc(fill));
+            xml += QStringLiteral("<w:vAlign w:val=\"center\"/></w:tcPr>");
+
+            const QStringList lines = cell.text.split(QChar('\n'));
+            for (const QString &ln : lines) {
+                // Strict ECMA-376 CT_PPr order: keepNext -> spacing -> jc
+                xml += QStringLiteral("<w:p><w:pPr>");
+                if (isHeader && hasDataAfterHeader) xml += QStringLiteral("<w:keepNext/>");
+                xml += QStringLiteral("<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>"
+                                      "<w:jc w:val=\"%1\"/></w:pPr>").arg(cellAlign);
+                xml += renderRichRunsXml(ln, cellBold, cell.italic, fontSizeHalfPt, true);
+                xml += QStringLiteral("</w:p>");
+            }
+            xml += QStringLiteral("</w:tc>");
+            c += spanCols;
+        }
+        xml += QStringLiteral("</w:tr>\n");
+    }
+
+    xml += QStringLiteral("</w:tbl>\n");
+    xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n");
+    ctx.tablesRendered++;
+    return xml;
+}
+
+static QString renderTocBlockXml(const QJsonObject &block, const RenderContext &ctx)
+{
+    const QString title = block.value("title").toString(QStringLiteral("СОДЕРЖАНИЕ")).trimmed();
+    const int maxLevel = qBound(1, block.value("max_level").toInt(3), 3);
+    QString xml;
+    if (!title.isEmpty()) {
+        // Rendered without Heading style so TOC does not list itself
+        xml += renderSingleParagraphXml(title, true, false, 28, QStringLiteral("center"), 0, 140, 0, 0, 0, true);
+    }
+
+    // Genuine OOXML TOC field (updates page numbers automatically in MS Word / convert_to_pdf)
+    xml += QStringLiteral(
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"60\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr>"
+        "<w:r><w:fldChar w:fldCharType=\"begin\" w:dirty=\"true\"/></w:r>"
+        "<w:r><w:instrText xml:space=\"preserve\"> TOC \\o \"1-%1\" \\h \\z \\u </w:instrText></w:r>"
+        "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>").arg(maxLevel);
+
+    bool firstEntry = true;
+    for (const TocEntry &te : ctx.tocHeadings) {
+        if (te.level > maxLevel || te.text.trimmed().isEmpty()) continue;
+        if (!firstEntry) {
+            const int leftInd = (te.level - 1) * 340;
+            xml += QStringLiteral("</w:p>\n<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"50\" w:line=\"260\" w:lineRule=\"auto\"/>");
+            if (leftInd > 0) xml += QStringLiteral("<w:ind w:left=\"%1\"/>").arg(leftInd);
+            xml += QStringLiteral("</w:pPr>");
+        }
+        xml += makeStyledRunXml(te.text, te.level == 1, false, false, 24);
+        firstEntry = false;
+    }
+    if (firstEntry) {
+        xml += makeStyledRunXml(QStringLiteral("(Содержание обновится автоматически при экспорте в PDF или F9 в Word)"), false, true, false, 20);
+    }
+    xml += QStringLiteral("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>\n");
+    return xml;
+}
+
+static QString renderBlockXml(const QJsonObject &block, RenderContext &ctx)
+{
+    QString type = block.value("type").toString().trimmed().toLower();
+    if (type.isEmpty()) type = block.value("kind").toString().trimmed().toLower();
+    ctx.blocksRendered++;
+
+    if (type == QStringLiteral("page_break") || type == QStringLiteral("pagebreak") || type == QStringLiteral("break")) {
+        ctx.pagesRendered++;
+        return renderPageBreakXml();
+    }
+
+    if (type == QStringLiteral("toc") || type == QStringLiteral("table_of_contents")) {
+        return renderTocBlockXml(block, ctx);
+    }
+
+    if (type == QStringLiteral("heading") || type == QStringLiteral("title") || type == QStringLiteral("header")) {
+        const QString text = block.value("text").toString().trimmed();
+        if (text.isEmpty()) return QString();
+        const int level = qBound(1, block.value("level").toInt(1), 3);
+        const int defaultHalfPt = (level == 1) ? 28 : (level == 2 ? 26 : 24);
+        const int halfPt = block.contains("font_size_pt")
+            ? qBound(16, qRound(block.value("font_size_pt").toDouble(14.0) * 2.0), 48)
+            : defaultHalfPt;
+        const QString defaultAlign = (level == 1) ? QStringLiteral("center") : QStringLiteral("left");
+        const QString align = normAlign(block.value("align").toString(), defaultAlign);
+        const int before = (level == 1) ? 140 : 120;
+        const int after = (level == 1) ? 140 : 100;
+        const QString styleId = QStringLiteral("Heading%1").arg(level);
+        return renderSingleParagraphXml(text, true, false, halfPt, align, before, after, 0, 0, 0, true, 276, styleId);
+    }
+
+    if (type == QStringLiteral("paragraph") || type == QStringLiteral("text") || type == QStringLiteral("p")) {
+        const QString text = block.value("text").toString();
+        if (text.trimmed().isEmpty()) return QString();
+        const QString align = normAlign(block.value("align").toString(), QStringLiteral("both"));
+        const bool bold = block.value("bold").toBool(false);
+        const bool italic = block.value("italic").toBool(false);
+        const bool parseInline = block.value("parse_inline").toBool(true);
+        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(12.0) * 2.0), 44);
+        const bool defaultIndent = (align == QStringLiteral("both") || align == QStringLiteral("left")) && !bold;
+        const bool indent = block.contains("indent_first_line")
+            ? block.value("indent_first_line").toBool(defaultIndent)
+            : defaultIndent;
+        return renderMultiLineParagraphXml(text, bold, italic, halfPt, align, 0, 100, indent, parseInline);
+    }
+
+    if (type == QStringLiteral("bullet_list") || type == QStringLiteral("bullets") ||
+        type == QStringLiteral("list") || type == QStringLiteral("ul")) {
+        const QJsonArray items = block.value("items").toArray();
+        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(12.0) * 2.0), 36);
+        QString out;
+        for (int i = 0; i < items.size(); ++i) {
+            const QString itemTxt = items.at(i).toVariant().toString().trimmed();
+            if (itemTxt.isEmpty()) continue;
+            const QString prefix = itemTxt.startsWith(QStringLiteral("–")) || itemTxt.startsWith(QStringLiteral("- "))
+                ? itemTxt
+                : QStringLiteral("– ") + itemTxt;
+            out += renderSingleParagraphXml(prefix, false, false, halfPt, QStringLiteral("both"),
+                                            0, i == items.size() - 1 ? 100 : 50,
+                                            0, 709, 240);
+        }
+        return out;
+    }
+
+    if (type == QStringLiteral("numbered_list") || type == QStringLiteral("ordered_list") || type == QStringLiteral("ol")) {
+        const QJsonArray items = block.value("items").toArray();
+        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(12.0) * 2.0), 36);
+        const int startNum = qMax(1, block.value("start").toInt(1));
+        QString out;
+        for (int i = 0; i < items.size(); ++i) {
+            const QString itemTxt = items.at(i).toVariant().toString().trimmed();
+            if (itemTxt.isEmpty()) continue;
+            const QString line = QStringLiteral("%1. %2").arg(startNum + i).arg(itemTxt);
+            out += renderSingleParagraphXml(line, false, false, halfPt, QStringLiteral("both"),
+                                            0, i == items.size() - 1 ? 100 : 50,
+                                            0, 709, 320);
+        }
+        return out;
+    }
+
+    if (type == QStringLiteral("table")) {
+        QStringList hdrs;
+        for (const QJsonValue &hv : block.value("headers").toArray()) {
+            hdrs.append(hv.toVariant().toString());
+        }
+        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(10.0) * 2.0), 28);
+        const QString tblHeaderFill = block.contains("header_fill")
+            ? block.value("header_fill").toString()
+            : ctx.defaultHeaderFill;
+        return renderTableXml(block.value("caption").toString().trimmed(),
+                              hdrs,
+                              block.value("rows").toArray(),
+                              block.value("col_widths_pct").toArray(),
+                              halfPt, ctx,
+                              block.value("header_rows").toArray(),
+                              tblHeaderFill);
+    }
+
+    if (type == QStringLiteral("image") || type == QStringLiteral("picture") ||
+        type == QStringLiteral("figure") || type == QStringLiteral("img")) {
+        return renderImageBlockXml(block, ctx);
+    }
+
+    // Fallback: if LLM omitted `type`, infer from keys
+    if (block.contains("headers") || block.contains("header_rows") || block.contains("rows")) {
+        QJsonObject copy = block;
+        copy.insert("type", QStringLiteral("table"));
+        return renderBlockXml(copy, ctx);
+    }
+    if (block.contains("file_path") || block.contains("image_plot_id")) {
+        QJsonObject copy = block;
+        copy.insert("type", QStringLiteral("image"));
+        return renderBlockXml(copy, ctx);
+    }
+    if (block.contains("items") && block.value("items").isArray()) {
+        QJsonObject copy = block;
+        copy.insert("type", QStringLiteral("bullet_list"));
+        return renderBlockXml(copy, ctx);
+    }
+    if (block.contains("text")) {
+        QJsonObject copy = block;
+        copy.insert("type", QStringLiteral("paragraph"));
+        return renderBlockXml(copy, ctx);
+    }
+    return QString();
+}
+
+static QString renderPageObjectXml(const QJsonObject &pageObj, RenderContext &ctx)
+{
+    QString xml;
+
+    // Optional page heading / subtitle shorthands
+    const QString heading = pageObj.value("heading").toString().trimmed();
+    if (!heading.isEmpty()) {
+        QJsonObject hBlk{
+            {"type", QStringLiteral("heading")},
+            {"text", heading},
+            {"level", pageObj.value("heading_level").toInt(1)}
+        };
+        if (pageObj.contains("heading_align")) hBlk.insert("align", pageObj.value("heading_align"));
+        xml += renderBlockXml(hBlk, ctx);
+    }
+    const QString subtitle = pageObj.value("subtitle").toString().trimmed();
+    if (!subtitle.isEmpty()) {
+        xml += renderSingleParagraphXml(subtitle, false, true, 22, QStringLiteral("center"), 0, 120);
+        ctx.blocksRendered++;
+    }
+
+    // Ordered typed blocks array (most flexible form)
+    if (pageObj.value("blocks").isArray()) {
+        for (const QJsonValue &bv : pageObj.value("blocks").toArray()) {
+            if (bv.isObject()) {
+                xml += renderBlockXml(bv.toObject(), ctx);
+            } else if (bv.isString() && !bv.toString().trimmed().isEmpty()) {
+                xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", bv.toString()}}, ctx);
+            }
+        }
+    }
+
+    // Shorthand fields on a page object
+    if (pageObj.contains("text") && pageObj.value("text").isString() && !pageObj.value("text").toString().trimmed().isEmpty()) {
+        xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", pageObj.value("text").toString()}}, ctx);
+    }
+    if (pageObj.value("paragraphs").isArray()) {
+        for (const QJsonValue &pv : pageObj.value("paragraphs").toArray()) {
+            if (pv.isObject()) {
+                QJsonObject po = pv.toObject();
+                if (!po.contains("type")) po.insert("type", QStringLiteral("paragraph"));
+                xml += renderBlockXml(po, ctx);
+            } else if (!pv.toVariant().toString().trimmed().isEmpty()) {
+                xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", pv.toVariant().toString()}}, ctx);
+            }
+        }
+    }
+    if (pageObj.value("bullets").isArray() || pageObj.value("items").isArray()) {
+        const QJsonArray arr = pageObj.value("bullets").isArray() ? pageObj.value("bullets").toArray() : pageObj.value("items").toArray();
+        if (!arr.isEmpty()) {
+            xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("bullet_list")}, {"items", arr}}, ctx);
+        }
+    }
+    if (pageObj.value("numbered_list").isArray() && !pageObj.value("numbered_list").toArray().isEmpty()) {
+        xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("numbered_list")}, {"items", pageObj.value("numbered_list").toArray()}}, ctx);
+    }
+    if (pageObj.value("table").isObject()) {
+        QJsonObject tb = pageObj.value("table").toObject();
+        tb.insert("type", QStringLiteral("table"));
+        xml += renderBlockXml(tb, ctx);
+    }
+    if (pageObj.value("tables").isArray()) {
+        for (const QJsonValue &tv : pageObj.value("tables").toArray()) {
+            if (tv.isObject()) {
+                QJsonObject tb = tv.toObject();
+                tb.insert("type", QStringLiteral("table"));
+                xml += renderBlockXml(tb, ctx);
+            }
+        }
+    }
+    if (pageObj.value("image").isObject()) {
+        QJsonObject ib = pageObj.value("image").toObject();
+        ib.insert("type", QStringLiteral("image"));
+        xml += renderBlockXml(ib, ctx);
+    }
+    if (pageObj.value("images").isArray()) {
+        for (const QJsonValue &iv : pageObj.value("images").toArray()) {
+            if (iv.isObject()) {
+                QJsonObject ib = iv.toObject();
+                ib.insert("type", QStringLiteral("image"));
+                xml += renderBlockXml(ib, ctx);
+            }
+        }
+    }
+    return xml;
+}
+
+static void collectHeadingsForToc(const QJsonArray &pages, const QJsonArray &blocks, QList<TocEntry> &out)
+{
+    auto scanBlocks = [&](const QJsonArray &arr) {
+        for (const QJsonValue &bv : arr) {
+            if (!bv.isObject()) continue;
+            const QJsonObject bo = bv.toObject();
+            const QString t = bo.value("type").toString().trimmed().toLower();
+            if (t == QStringLiteral("heading") || t == QStringLiteral("title") || t == QStringLiteral("header")) {
+                const QString txt = bo.value("text").toString().trimmed();
+                if (!txt.isEmpty()) out.append({qBound(1, bo.value("level").toInt(1), 3), txt});
+            }
+        }
+    };
+    for (const QJsonValue &pv : pages) {
+        if (!pv.isObject()) continue;
+        const QJsonObject po = pv.toObject();
+        const QString h = po.value("heading").toString().trimmed();
+        if (!h.isEmpty()) out.append({qBound(1, po.value("heading_level").toInt(1), 3), h});
+        if (po.value("blocks").isArray()) scanBlocks(po.value("blocks").toArray());
+    }
+    scanBlocks(blocks);
+}
+
+static PageGeom resolvePageGeom(const QJsonObject &obj, const PageGeom &fallback)
+{
+    PageGeom g = fallback;
+    const QString ps = obj.value("paper_size").toString().trimmed().toUpper();
+    if (ps == QStringLiteral("A3") || ps == QStringLiteral("A4")) g.paperSize = ps;
+    const QString ori = obj.value("orientation").toString().trimmed().toLower();
+    if (ori == QStringLiteral("landscape") || ori == QStringLiteral("album")) g.landscape = true;
+    else if (ori == QStringLiteral("portrait") || ori == QStringLiteral("book")) g.landscape = false;
+    return g;
+}
+
+static QString buildSectPrForGeom(const PageGeom &geom, bool includeGostFrame,
+                                  const QString &rIdFtrFirst, const QString &rIdFtrDefault,
+                                  bool nextPageSection = false);
+
+static QString renderPagesOrBlocksXml(const QJsonArray &pages, const QJsonArray &blocks,
+                                      RenderContext &ctx, bool allowSectionBreaks = false,
+                                      const QString &firstSecFtr1 = QString(),
+                                      const QString &firstSecFtr2 = QString())
+{
+    collectHeadingsForToc(pages, blocks, ctx.tocHeadings);
+    QString xml;
+    const PageGeom defaultGeom = ctx.currentGeom;
+    bool inFirstSection = true;
+    QString activeFtrDefault = firstSecFtr2;
+
+    if (!pages.isEmpty()) {
+        ctx.pagesRendered = pages.size();
+        for (int i = 0; i < pages.size(); ++i) {
+            const QJsonObject po = pages.at(i).isObject() ? pages.at(i).toObject() : QJsonObject();
+            const PageGeom nextGeom = po.isEmpty() ? defaultGeom : resolvePageGeom(po, defaultGeom);
+
+            if (i == 0) {
+                ctx.currentGeom = nextGeom;
+                ctx.landscape = nextGeom.landscape;
+            } else {
+                if (allowSectionBreaks && nextGeom != ctx.currentGeom) {
+                    // Close previous section with exact OOXML section break paragraph
+                    const QString closeFirst = inFirstSection ? firstSecFtr1 : QString();
+                    xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>");
+                    xml += buildSectPrForGeom(ctx.currentGeom, ctx.includeGostFrame, closeFirst, activeFtrDefault, !inFirstSection);
+                    xml += QStringLiteral("</w:pPr></w:p>\n");
+                    inFirstSection = false;
+                    ctx.sectionsRendered++;
+                    ctx.currentGeom = nextGeom;
+                    ctx.landscape = nextGeom.landscape;
+                    // Allocate a dedicated Form 6 footer aligned to the new section's width!
+                    if (ctx.includeGostFrame) {
+                        const int fNum = ctx.nextFooterNum++;
+                        ExtraFooterPart efp;
+                        efp.rId = QStringLiteral("rIdFtr%1").arg(fNum);
+                        efp.fileName = QStringLiteral("footer%1.xml").arg(fNum);
+                        efp.geom = nextGeom;
+                        ctx.extraFooters.append(efp);
+                        activeFtrDefault = efp.rId;
+                    } else {
+                        activeFtrDefault.clear();
+                    }
+                } else {
+                    xml += renderPageBreakXml();
+                }
+            }
+
+            if (pages.at(i).isObject()) {
+                xml += renderPageObjectXml(po, ctx);
+            } else if (pages.at(i).isString()) {
+                xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", pages.at(i).toString()}}, ctx);
+            }
+        }
+    }
+    if (!blocks.isEmpty()) {
+        if (!pages.isEmpty() && !xml.isEmpty()) {
+            xml += renderPageBreakXml();
+            ctx.pagesRendered++;
+        }
+        for (const QJsonValue &bv : blocks) {
+            if (bv.isObject()) {
+                xml += renderBlockXml(bv.toObject(), ctx);
+            } else if (bv.isString() && !bv.toString().trimmed().isEmpty()) {
+                xml += renderBlockXml(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", bv.toString()}}, ctx);
+            }
+        }
+    }
+    return xml;
+}
+
+// Helper for GOST R 21.101-2020 stamp table cells
+static QString stampCellXml(int widthTwips,
+                            const QString &text,
+                            int halfPt,
+                            bool bold,
+                            const QString &align,
+                            int gridSpan = 1,
+                            const QString &vMerge = QString(),
+                            const QString &fieldInstr = QString())
+{
+    QString xml;
+    xml += QStringLiteral("<w:tc><w:tcPr><w:tcW w:w=\"%1\" w:type=\"dxa\"/>").arg(widthTwips);
+    if (gridSpan > 1) xml += QStringLiteral("<w:gridSpan w:val=\"%1\"/>").arg(gridSpan);
+    if (vMerge == QStringLiteral("restart")) xml += QStringLiteral("<w:vMerge w:val=\"restart\"/>");
+    else if (vMerge == QStringLiteral("continue")) xml += QStringLiteral("<w:vMerge/>");
+    xml += QStringLiteral("<w:vAlign w:val=\"center\"/></w:tcPr>");
+
+    if (vMerge == QStringLiteral("continue")) {
+        xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"180\" w:lineRule=\"auto\"/></w:pPr></w:p></w:tc>");
+        return xml;
+    }
+
+    auto makeRun = [&](const QString &t) {
+        QString r = QStringLiteral("<w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>");
+        if (bold) r += QStringLiteral("<w:b/>");
+        r += QStringLiteral("<w:sz w:val=\"%1\"/><w:szCs w:val=\"%1\"/></w:rPr>").arg(halfPt);
+        r += QStringLiteral("<w:t xml:space=\"preserve\">%1</w:t></w:r>").arg(xmlEsc(t));
+        return r;
+    };
+
+    if (!fieldInstr.isEmpty()) {
+        xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"200\" w:lineRule=\"auto\"/><w:jc w:val=\"%1\"/></w:pPr>"
+                              "<w:fldSimple w:instr=\" %2 \">%3</w:fldSimple></w:p></w:tc>")
+                   .arg(align, fieldInstr, makeRun(text.isEmpty() ? QStringLiteral("1") : text));
+        return xml;
+    }
+
+    const QStringList lines = text.split('\n');
+    for (const QString &ln : lines) {
+        xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"200\" w:lineRule=\"auto\"/><w:jc w:val=\"%1\"/></w:pPr>%2</w:p>")
+                   .arg(align, makeRun(ln));
+    }
+    xml += QStringLiteral("</w:tc>");
+    return xml;
+}
+
+static bool loadLogoForStamp(const QString &filePath, double maxWidthMm, double maxHeightMm, EmbeddedImage &out, QStringList &warnings)
+{
+    if (filePath.trimmed().isEmpty() || !QFileInfo::exists(filePath)) {
+        warnings.append(QStringLiteral("Логотип организации не найден: %1").arg(filePath));
+        return false;
+    }
+    QImageReader reader(filePath);
+    reader.setAutoTransform(true);
+    const QImage img = reader.read();
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0) {
+        warnings.append(QStringLiteral("Не удалось декодировать логотип организации %1: %2").arg(filePath, reader.errorString()));
+        return false;
+    }
+
+    const QString srcExt = QFileInfo(filePath).suffix().toLower();
+    const bool noTransform = (reader.transformation() == QImageIOHandler::TransformationNone);
+    QByteArray bytes;
+    QString targetExt = QStringLiteral("png");
+    if (noTransform && (srcExt == QStringLiteral("jpg") || srcExt == QStringLiteral("jpeg")) && QFileInfo(filePath).size() <= 4 * 1024 * 1024) {
+        QFile f(filePath);
+        if (f.open(QIODevice::ReadOnly)) {
+            bytes = f.readAll();
+            targetExt = QStringLiteral("jpg");
+        }
+    } else if (noTransform && srcExt == QStringLiteral("png") && QFileInfo(filePath).size() <= 4 * 1024 * 1024) {
+        QFile f(filePath);
+        if (f.open(QIODevice::ReadOnly)) {
+            bytes = f.readAll();
+            targetExt = QStringLiteral("png");
+        }
+    }
+    if (bytes.isEmpty()) {
+        QImage scaled = img;
+        if (scaled.width() > 1200 || scaled.height() > 1200) {
+            scaled = scaled.scaled(1200, 1200, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        QBuffer buf(&bytes);
+        buf.open(QIODevice::WriteOnly);
+        if (!scaled.save(&buf, "PNG")) {
+            warnings.append(QStringLiteral("Не удалось закодировать логотип %1 в PNG.").arg(filePath));
+            return false;
+        }
+        targetExt = QStringLiteral("png");
+    }
+
+    const double aspect = static_cast<double>(img.width()) / static_cast<double>(img.height());
+    double wMm = maxWidthMm;
+    double hMm = wMm / aspect;
+    if (hMm > maxHeightMm) {
+        hMm = maxHeightMm;
+        wMm = hMm * aspect;
+    }
+    out.rId = QStringLiteral("rIdLogo1");
+    out.ext = targetExt;
+    out.fileName = QStringLiteral("logo1.%1").arg(targetExt);
+    out.data = bytes;
+    out.cxEmu = qMax<qint64>(108000, qRound64(wMm * 36000.0));
+    out.cyEmu = qMax<qint64>(108000, qRound64(hMm * 36000.0));
+    return true;
+}
+
+// GOST R 21.101-2020 Annex Zh, Form 5 (First page of text document: 185 x 40 mm, 8 rows x 5 mm)
+static QByteArray buildGostForm5FooterXml(const QString &code,
+                                          const QString &projectName,
+                                          const QString &docTitle,
+                                          const QString &stage,
+                                          const QString &organization,
+                                          const QString &developer,
+                                          const QString &checker,
+                                          const QString &gip,
+                                          const QString &normControl,
+                                          const QString &approver,
+                                          const PageGeom &geom,
+                                          int totalPages = 1,
+                                          const EmbeddedImage *orgLogo = nullptr)
+{
+    const int tblInd = geom.stampTblInd();
+    QString titleBlockText;
+    if (!projectName.isEmpty() && !docTitle.isEmpty() && projectName.compare(docTitle, Qt::CaseInsensitive) != 0) {
+        titleBlockText = projectName + QStringLiteral("\n") + docTitle;
+    } else {
+        titleBlockText = !docTitle.isEmpty() ? docTitle : projectName;
+    }
+
+    QString xml;
+    xml += QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+        "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+        "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n"
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"100\" w:lineRule=\"exact\"/></w:pPr></w:p>\n"
+        "<w:tbl><w:tblPr>"
+        "<w:tblW w:w=\"10482\" w:type=\"dxa\"/>"
+        "<w:tblInd w:w=\"%1\" w:type=\"dxa\"/>"
+        "<w:tblBorders>"
+        "<w:top w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:left w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:bottom w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:right w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:insideH w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:insideV w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"000000\"/>"
+        "</w:tblBorders>"
+        "<w:tblLayout w:type=\"fixed\"/>"
+        "<w:tblCellMar>"
+        "<w:top w:w=\"10\" w:type=\"dxa\"/><w:left w:w=\"35\" w:type=\"dxa\"/>"
+        "<w:bottom w:w=\"10\" w:type=\"dxa\"/><w:right w:w=\"35\" w:type=\"dxa\"/>"
+        "</w:tblCellMar>"
+        "</w:tblPr>\n"
+        "<w:tblGrid>"
+        "<w:gridCol w:w=\"397\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"737\"/>"
+        "<w:gridCol w:w=\"850\"/><w:gridCol w:w=\"567\"/>"
+        "<w:gridCol w:w=\"3963\"/><w:gridCol w:w=\"850\"/><w:gridCol w:w=\"850\"/><w:gridCol w:w=\"1134\"/>"
+        "</w:tblGrid>\n").arg(tblInd);
+
+    auto rowOpen = []() {
+        return QStringLiteral("<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val=\"284\" w:hRule=\"exact\"/></w:trPr>");
+    };
+
+    // Row 1 (5mm): empty change cells | Cipher (cols 7-10, rows 1-2)
+    xml += rowOpen();
+    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(6797, code, 22, true, QStringLiteral("center"), 4, QStringLiteral("restart"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 2 (5mm): empty change cells | Cipher continue
+    xml += rowOpen();
+    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(6797, QString(), 22, true, QStringLiteral("center"), 4, QStringLiteral("continue"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 3 (5mm): Изм. | Кол.уч. | Лист | № док. | Подп. | Дата | Наименование (rows 3-8) | Стадия | Лист | Листов
+    xml += rowOpen();
+    xml += stampCellXml(397, QStringLiteral("Изм."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Кол.уч."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Лист"), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(737, QStringLiteral("№ док."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QStringLiteral("Подп."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Дата"), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(3963, titleBlockText, 19, true, QStringLiteral("center"), 1, QStringLiteral("restart"));
+    xml += stampCellXml(850, QStringLiteral("Стадия"), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QStringLiteral("Лист"), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(1134, QStringLiteral("Листов"), 15, false, QStringLiteral("center"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 4 (5mm): Разраб. | dev | sig | date | title(cont) | Stage(r4-5) | PAGE(r4-5) | NUMPAGES(r4-5)
+    xml += rowOpen();
+    xml += stampCellXml(964, QStringLiteral("Разраб."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1304, developer, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(850, stage, 19, true, QStringLiteral("center"), 1, QStringLiteral("restart"));
+    xml += stampCellXml(850, QStringLiteral("1"), 19, false, QStringLiteral("center"), 1, QStringLiteral("restart"), QStringLiteral("PAGE"));
+    xml += stampCellXml(1134, QString::number(qMax(1, totalPages)), 19, false, QStringLiteral("center"), 1, QStringLiteral("restart"), QStringLiteral("NUMPAGES"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 5 (5mm): Пров. | checker | sig | date | title(cont) | Stage(cont) | PAGE(cont) | NUMPAGES(cont)
+    xml += rowOpen();
+    xml += stampCellXml(964, QStringLiteral("Пров."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1304, checker, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(850, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(850, QString(), 19, false, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(1134, QString(), 19, false, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 6 (5mm): ГИП | gip | sig | date | title(cont) | Organization / Logo (cols 8-10, rows 6-8)
+    xml += rowOpen();
+    xml += stampCellXml(964, QStringLiteral("ГИП"), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1304, gip, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    if (orgLogo && !orgLogo->data.isEmpty()) {
+        xml += QStringLiteral("<w:tc><w:tcPr><w:tcW w:w=\"2834\" w:type=\"dxa\"/><w:gridSpan w:val=\"3\"/><w:vMerge w:val=\"restart\"/><w:vAlign w:val=\"center\"/></w:tcPr>"
+                              "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/><w:jc w:val=\"center\"/></w:pPr>"
+                              "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
+                              "<wp:extent cx=\"%1\" cy=\"%2\"/>"
+                              "<wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>"
+                              "<wp:docPr id=\"9001\" name=\"OrgLogo\"/>"
+                              "<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>"
+                              "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+                              "<pic:pic>"
+                              "<pic:nvPicPr><pic:cNvPr id=\"0\" name=\"%3\"/><pic:cNvPicPr/></pic:nvPicPr>"
+                              "<pic:blipFill><a:blip r:embed=\"%4\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+                              "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"%1\" cy=\"%2\"/></a:xfrm>"
+                              "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>"
+                              "</pic:pic></a:graphicData></a:graphic>"
+                              "</wp:inline></w:drawing></w:r></w:p>")
+                   .arg(orgLogo->cxEmu)
+                   .arg(orgLogo->cyEmu)
+                   .arg(xmlEsc(orgLogo->fileName))
+                   .arg(orgLogo->rId);
+        if (!organization.trimmed().isEmpty()) {
+            xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"15\" w:after=\"0\" w:line=\"160\" w:lineRule=\"auto\"/><w:jc w:val=\"center\"/></w:pPr>"
+                                  "<w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"14\"/><w:szCs w:val=\"14\"/></w:rPr>"
+                                  "<w:t xml:space=\"preserve\">%1</w:t></w:r></w:p>")
+                       .arg(xmlEsc(organization.trimmed()));
+        }
+        xml += QStringLiteral("</w:tc>");
+    } else {
+        xml += stampCellXml(2834, organization, 18, true, QStringLiteral("center"), 3, QStringLiteral("restart"));
+    }
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 7 (5mm): Н.контр. | normControl | sig | date | title(cont) | Org(cont)
+    xml += rowOpen();
+    xml += stampCellXml(964, QStringLiteral("Н.контр."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1304, normControl, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(2834, QString(), 18, true, QStringLiteral("center"), 3, QStringLiteral("continue"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 8 (5mm): Утв. | approver | sig | date | title(cont) | Org(cont)
+    xml += rowOpen();
+    xml += stampCellXml(964, QStringLiteral("Утв."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1304, approver, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(2834, QString(), 18, true, QStringLiteral("center"), 3, QStringLiteral("continue"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Required trailing minimal paragraph inside <w:ftr> after <w:tbl> (ECMA-376)
+    xml += QStringLiteral(
+        "</w:tbl>\n"
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"2\" w:lineRule=\"exact\"/></w:pPr>"
+        "<w:r><w:rPr><w:sz w:val=\"2\"/><w:szCs w:val=\"2\"/></w:rPr></w:r></w:p>\n"
+        "</w:ftr>\n");
+    return xml.toUtf8();
+}
+
+// GOST R 21.101-2020 Annex Zh, Form 6 (Subsequent pages of text document: 185 x 15 mm, 3 rows x 5 mm)
+static QByteArray buildGostForm6FooterXml(const QString &code, const PageGeom &geom)
+{
+    const int tblInd = geom.stampTblInd();
+    QString xml;
+    xml += QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n"
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"100\" w:lineRule=\"exact\"/></w:pPr></w:p>\n"
+        "<w:tbl><w:tblPr>"
+        "<w:tblW w:w=\"10482\" w:type=\"dxa\"/>"
+        "<w:tblInd w:w=\"%1\" w:type=\"dxa\"/>"
+        "<w:tblBorders>"
+        "<w:top w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:left w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:bottom w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:right w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:insideH w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"000000\"/>"
+        "<w:insideV w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"000000\"/>"
+        "</w:tblBorders>"
+        "<w:tblLayout w:type=\"fixed\"/>"
+        "<w:tblCellMar>"
+        "<w:top w:w=\"10\" w:type=\"dxa\"/><w:left w:w=\"35\" w:type=\"dxa\"/>"
+        "<w:bottom w:w=\"10\" w:type=\"dxa\"/><w:right w:w=\"35\" w:type=\"dxa\"/>"
+        "</w:tblCellMar>"
+        "</w:tblPr>\n"
+        "<w:tblGrid>"
+        "<w:gridCol w:w=\"397\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"737\"/>"
+        "<w:gridCol w:w=\"850\"/><w:gridCol w:w=\"567\"/>"
+        "<w:gridCol w:w=\"6230\"/><w:gridCol w:w=\"567\"/>"
+        "</w:tblGrid>\n").arg(tblInd);
+
+    auto rowOpen = []() {
+        return QStringLiteral("<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val=\"284\" w:hRule=\"exact\"/></w:trPr>");
+    };
+
+    // Row 1 (5mm): empty | Cipher (rows 1-3) | Лист
+    xml += rowOpen();
+    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(6230, code, 22, true, QStringLiteral("center"), 1, QStringLiteral("restart"));
+    xml += stampCellXml(567, QStringLiteral("Лист"), 14, false, QStringLiteral("center"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 2 (5mm): empty | Cipher(cont) | PAGE (rows 2-3)
+    xml += rowOpen();
+    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(6230, QString(), 22, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(567, QStringLiteral("2"), 18, false, QStringLiteral("center"), 1, QStringLiteral("restart"), QStringLiteral("PAGE"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    // Row 3 (5mm): Изм. | Кол.уч. | Лист | № док. | Подп. | Дата | Cipher(cont) | PAGE(cont)
+    xml += rowOpen();
+    xml += stampCellXml(397, QStringLiteral("Изм."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Кол.уч."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Лист"), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(737, QStringLiteral("№ док."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(850, QStringLiteral("Подп."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Дата"), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(6230, QString(), 22, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += stampCellXml(567, QString(), 18, false, QStringLiteral("center"), 1, QStringLiteral("continue"));
+    xml += QStringLiteral("</w:tr>\n");
+
+    xml += QStringLiteral(
+        "</w:tbl>\n"
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"2\" w:lineRule=\"exact\"/></w:pPr>"
+        "<w:r><w:rPr><w:sz w:val=\"2\"/><w:szCs w:val=\"2\"/></w:rPr></w:r></w:p>\n"
+        "</w:ftr>\n");
+    return xml.toUtf8();
+}
+
+static QByteArray buildSettingsXml(bool hasGostFrame)
+{
+    // Note: Do NOT emit <w:updateFields w:val="true"/> because MS Word shows a scary
+    // "This document contains fields that may refer to other files" confirmation popup on open.
+    // Word still evaluates PAGE and NUMPAGES automatically during layout/print!
+    QString xml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">");
+    if (hasGostFrame) {
+        // Keep top border anchored to body top (5mm from edge) while surrounding Form 5 / Form 6 footers
+        xml += QStringLiteral("<w:bordersDoNotSurroundHeader/>");
+    }
+    xml += QStringLiteral("</w:settings>");
+    return xml.toUtf8();
+}
+
+static QByteArray buildStylesXml()
+{
+    return QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">"
+        "<w:name w:val=\"Normal\"/>"
+        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"
+        "</w:style>"
+        "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\">"
+        "<w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+        "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"0\"/></w:pPr>"
+        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr>"
+        "</w:style>"
+        "<w:style w:type=\"paragraph\" w:styleId=\"Heading2\">"
+        "<w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+        "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"1\"/></w:pPr>"
+        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"26\"/><w:szCs w:val=\"26\"/></w:rPr>"
+        "</w:style>"
+        "<w:style w:type=\"paragraph\" w:styleId=\"Heading3\">"
+        "<w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+        "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"2\"/></w:pPr>"
+        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"
+        "</w:style>"
+        "</w:styles>");
+}
+
+// Strict ECMA-376 CT_SectPr child order: footerReference -> type -> pgSz -> pgMar -> pgBorders -> titlePg
+static QString buildSectPrForGeom(const PageGeom &geom, bool includeGostFrame,
+                                  const QString &rIdFtrFirst, const QString &rIdFtrDefault,
+                                  bool nextPageSection)
+{
+    QString xml = QStringLiteral("<w:sectPr>");
+    if (!rIdFtrFirst.isEmpty()) {
+        xml += QStringLiteral("<w:footerReference w:type=\"first\" r:id=\"%1\"/>").arg(rIdFtrFirst);
+    }
+    if (!rIdFtrDefault.isEmpty()) {
+        xml += QStringLiteral("<w:footerReference w:type=\"default\" r:id=\"%1\"/>").arg(rIdFtrDefault);
+    }
+    if (nextPageSection) {
+        xml += QStringLiteral("<w:type w:val=\"nextPage\"/>");
+    }
+    if (geom.landscape) {
+        xml += QStringLiteral("<w:pgSz w:w=\"%1\" w:h=\"%2\" w:orient=\"landscape\"/>").arg(geom.pageW()).arg(geom.pageH());
+    } else {
+        xml += QStringLiteral("<w:pgSz w:w=\"%1\" w:h=\"%2\"/>").arg(geom.pageW()).arg(geom.pageH());
+    }
+    if (includeGostFrame) {
+        xml += QStringLiteral("<w:pgMar w:top=\"567\" w:right=\"567\" w:bottom=\"1134\" w:left=\"1417\" w:header=\"284\" w:footer=\"284\" w:gutter=\"0\"/>");
+        const int bottomSpace = (!rIdFtrFirst.isEmpty() || !rIdFtrDefault.isEmpty()) ? 0 : 14;
+        xml += QStringLiteral(
+            "<w:pgBorders w:offsetFrom=\"text\" w:display=\"allPages\" w:zOrder=\"front\">"
+            "<w:top w:val=\"single\" w:sz=\"12\" w:space=\"14\" w:color=\"000000\"/>"
+            "<w:left w:val=\"single\" w:sz=\"12\" w:space=\"14\" w:color=\"000000\"/>"
+            "<w:bottom w:val=\"single\" w:sz=\"12\" w:space=\"%1\" w:color=\"000000\"/>"
+            "<w:right w:val=\"single\" w:sz=\"12\" w:space=\"14\" w:color=\"000000\"/>"
+            "</w:pgBorders>").arg(bottomSpace);
+    } else {
+        xml += QStringLiteral("<w:pgMar w:top=\"850\" w:right=\"567\" w:bottom=\"850\" w:left=\"1134\" w:header=\"425\" w:footer=\"425\" w:gutter=\"0\"/>");
+    }
+    if (!rIdFtrFirst.isEmpty()) {
+        xml += QStringLiteral("<w:titlePg/>");
+    }
+    xml += QStringLiteral("</w:sectPr>\n");
+    return xml;
+}
+
+static int scanNextRelIdNum(const QString &workDir)
+{
+    int maxNum = 10;
+    QFile rf(workDir + QStringLiteral("/word/_rels/document.xml.rels"));
+    if (rf.open(QIODevice::ReadOnly)) {
+        const QString txt = QString::fromUtf8(rf.readAll());
+        rf.close();
+        static const QRegularExpression re(QStringLiteral("Id\\s*=\\s*\"rId(\\d+)\""));
+        auto it = re.globalMatch(txt);
+        while (it.hasNext()) {
+            const int n = it.next().captured(1).toInt();
+            if (n >= maxNum) maxNum = n + 1;
+        }
+    }
+    return maxNum;
+}
+
+static int scanNextMediaIndex(const QString &workDir)
+{
+    int maxIdx = 1;
+    QDir mediaDir(workDir + QStringLiteral("/word/media"));
+    if (mediaDir.exists()) {
+        static const QRegularExpression re(QStringLiteral("image(\\d+)\\."), QRegularExpression::CaseInsensitiveOption);
+        for (const QString &fn : mediaDir.entryList(QDir::Files)) {
+            const auto m = re.match(fn);
+            if (m.hasMatch()) {
+                const int n = m.captured(1).toInt();
+                if (n >= maxIdx) maxIdx = n + 1;
+            }
+        }
+    }
+    return maxIdx;
+}
+
+static bool detectLandscapeFromDom(const QDomDocument &dom)
+{
+    const QDomNodeList pgSzList = dom.elementsByTagName(QStringLiteral("w:pgSz"));
+    for (int i = 0; i < pgSzList.count(); ++i) {
+        const QDomElement el = pgSzList.at(i).toElement();
+        if (el.attribute(QStringLiteral("w:orient")).compare(QStringLiteral("landscape"), Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+        const int w = el.attribute(QStringLiteral("w:w")).toInt();
+        const int h = el.attribute(QStringLiteral("w:h")).toInt();
+        if (w > 0 && h > 0 && w > h) return true;
+    }
+    return false;
+}
+
+static void ensureDocumentNamespaces(QDomElement &docRoot)
+{
+    if (docRoot.isNull()) return;
+    if (!docRoot.hasAttribute(QStringLiteral("xmlns:w")))
+        docRoot.setAttribute(QStringLiteral("xmlns:w"), QStringLiteral("http://schemas.openxmlformats.org/wordprocessingml/2006/main"));
+    if (!docRoot.hasAttribute(QStringLiteral("xmlns:r")))
+        docRoot.setAttribute(QStringLiteral("xmlns:r"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships"));
+    if (!docRoot.hasAttribute(QStringLiteral("xmlns:wp")))
+        docRoot.setAttribute(QStringLiteral("xmlns:wp"), QStringLiteral("http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"));
+    if (!docRoot.hasAttribute(QStringLiteral("xmlns:a")))
+        docRoot.setAttribute(QStringLiteral("xmlns:a"), QStringLiteral("http://schemas.openxmlformats.org/drawingml/2006/main"));
+    if (!docRoot.hasAttribute(QStringLiteral("xmlns:pic")))
+        docRoot.setAttribute(QStringLiteral("xmlns:pic"), QStringLiteral("http://schemas.openxmlformats.org/drawingml/2006/picture"));
+}
+
+static bool insertFragmentIntoBody(QDomDocument &dom, QDomElement &body, const QString &fragmentXml, bool clearExistingBody)
+{
+    if (body.isNull()) return false;
+    QDomElement docRoot = dom.documentElement();
+    ensureDocumentNamespaces(docRoot);
+
+    QDomElement sectPr = body.firstChildElement(QStringLiteral("w:sectPr"));
+    if (clearExistingBody) {
+        QList<QDomNode> toRemove;
+        for (QDomNode n = body.firstChild(); !n.isNull(); n = n.nextSibling()) {
+            if (n.isElement() && n.toElement().tagName() == QStringLiteral("w:sectPr")) continue;
+            toRemove.append(n);
+        }
+        for (const QDomNode &n : toRemove) {
+            body.removeChild(n);
+        }
+        sectPr = body.firstChildElement(QStringLiteral("w:sectPr"));
+    }
+
+    if (fragmentXml.trimmed().isEmpty()) return true;
+
+    const QString wrapped = QStringLiteral(
+        "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+        "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+        "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">") +
+        fragmentXml + QStringLiteral("</w:root>");
+
+    QDomDocument fragDom;
+    if (!fragDom.setContent(wrapped, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        return false;
+    }
+
+    const QDomElement fragRoot = fragDom.documentElement();
+    for (QDomNode n = fragRoot.firstChild(); !n.isNull(); n = n.nextSibling()) {
+        if (!n.isElement()) continue;
+        QDomNode imported = dom.importNode(n, true);
+        if (!sectPr.isNull()) {
+            body.insertBefore(imported, sectPr);
+        } else {
+            body.appendChild(imported);
+        }
+    }
+    return true;
+}
+
+static void injectMediaAndRelsIntoWorkDir(const QString &workDir, const QList<EmbeddedImage> &images)
+{
+    if (images.isEmpty()) return;
+
+    const QString mediaDirPath = workDir + QStringLiteral("/word/media");
+    QDir().mkpath(mediaDirPath);
+    bool needPngType = false;
+    bool needJpgType = false;
+
+    for (const EmbeddedImage &img : images) {
+        QFile mf(mediaDirPath + QStringLiteral("/") + img.fileName);
+        if (mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            mf.write(img.data);
+            mf.close();
+        }
+        if (img.ext == QStringLiteral("png")) needPngType = true;
+        if (img.ext == QStringLiteral("jpg") || img.ext == QStringLiteral("jpeg")) needJpgType = true;
+    }
+
+    // Update word/_rels/document.xml.rels
+    const QString relsDirPath = workDir + QStringLiteral("/word/_rels");
+    QDir().mkpath(relsDirPath);
+    const QString relsPath = relsDirPath + QStringLiteral("/document.xml.rels");
+    QDomDocument relsDom;
+    if (QFileInfo::exists(relsPath)) {
+        QFile rf(relsPath);
+        if (rf.open(QIODevice::ReadOnly)) {
+            relsDom.setContent(&rf);
+            rf.close();
+        }
+    }
+    if (relsDom.documentElement().isNull()) {
+        relsDom.setContent(QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"));
+    }
+    QDomElement relsRoot = relsDom.documentElement();
+    for (const EmbeddedImage &img : images) {
+        QDomElement rel = relsDom.createElement(QStringLiteral("Relationship"));
+        rel.setAttribute(QStringLiteral("Id"), img.rId);
+        rel.setAttribute(QStringLiteral("Type"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"));
+        rel.setAttribute(QStringLiteral("Target"), QStringLiteral("media/") + img.fileName);
+        relsRoot.appendChild(rel);
+    }
+    {
+        QFile rf(relsPath);
+        if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            rf.write(relsDom.toByteArray(-1));
+            rf.close();
+        }
+    }
+
+    // Ensure [Content_Types].xml declares png / jpg default extensions
+    const QString ctPath = workDir + QStringLiteral("/[Content_Types].xml");
+    QDomDocument ctDom;
+    {
+        QFile cf(ctPath);
+        if (cf.open(QIODevice::ReadOnly)) {
+            ctDom.setContent(&cf);
+            cf.close();
+        }
+    }
+    if (!ctDom.documentElement().isNull()) {
+        QDomElement ctRoot = ctDom.documentElement();
+        auto hasDefaultExt = [&](const QString &ext) -> bool {
+            const QDomNodeList defs = ctRoot.elementsByTagName(QStringLiteral("Default"));
+            for (int i = 0; i < defs.count(); ++i) {
+                if (defs.at(i).toElement().attribute(QStringLiteral("Extension")).compare(ext, Qt::CaseInsensitive) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (needPngType && !hasDefaultExt(QStringLiteral("png"))) {
+            QDomElement d = ctDom.createElement(QStringLiteral("Default"));
+            d.setAttribute(QStringLiteral("Extension"), QStringLiteral("png"));
+            d.setAttribute(QStringLiteral("ContentType"), QStringLiteral("image/png"));
+            ctRoot.insertBefore(d, ctRoot.firstChild());
+        }
+        if (needJpgType && !hasDefaultExt(QStringLiteral("jpg"))) {
+            QDomElement d = ctDom.createElement(QStringLiteral("Default"));
+            d.setAttribute(QStringLiteral("Extension"), QStringLiteral("jpg"));
+            d.setAttribute(QStringLiteral("ContentType"), QStringLiteral("image/jpeg"));
+            ctRoot.insertBefore(d, ctRoot.firstChild());
+        }
+        QFile cf(ctPath);
+        if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            cf.write(ctDom.toByteArray(-1));
+            cf.close();
+        }
+    }
+}
+
+} // namespace WordOoxml
+
+QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
+{
+    QJsonObject args = rawArgs;
+    const QString specStr = args.value(QStringLiteral("spec_json")).toString().trimmed();
+    if (!specStr.isEmpty()) {
+        const QJsonDocument sdoc = QJsonDocument::fromJson(specStr.toUtf8());
+        if (sdoc.isObject()) {
+            const QJsonObject sobj = sdoc.object();
+            for (auto it = sobj.constBegin(); it != sobj.constEnd(); ++it) {
+                if (!args.contains(it.key()) || args.value(it.key()).isNull()) {
+                    args.insert(it.key(), it.value());
+                }
+            }
+        }
+        args.remove(QStringLiteral("spec_json"));
+    }
+
+    const int plotId = args.value("plot_id").toInt(0);
+    QString srcPath = args.value("file_path").toString().trimmed();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString downloadedSrc;
+    QString convertedSrcDocx;
+    QString origExt = QStringLiteral("docx");
+    QString baseName = QString("word_edited_%1").arg(uid);
+    if (plotId > 0) {
+        if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
+            QString slug = plot->CodeConst().trimmed();
+            if (slug.isEmpty()) slug = QString("doc_%1").arg(plotId);
+            slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+            while (slug.contains(QStringLiteral("__"))) slug.replace(QStringLiteral("__"), QStringLiteral("_"));
+            baseName = slug + "_edited_" + uid;
+            QString e = plot->ExtensionConst().trimmed().toLower();
+            while (e.startsWith('.')) e.remove(0, 1);
+            if (!e.isEmpty()) origExt = e;
+        }
+        downloadedSrc = defaultTempDir() + QString("src_%1_%2.%3").arg(uid).arg(plotId).arg(origExt);
+        if (!GenWordDoc::DownloadFile(plotId, downloadedSrc)) {
+            return makeError(QString("Не удалось скачать Word-документ #%1.").arg(plotId));
+        }
+        srcPath = downloadedSrc;
+    } else if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
+        return makeError("Укажите существующий plot_id или file_path (.docx / .doc / .rtf).");
+    } else {
+        origExt = QFileInfo(srcPath).suffix().toLower();
+        const QString hint = args.value("_base_name_hint").toString().trimmed();
+        baseName = (hint.isEmpty() ? QFileInfo(srcPath).completeBaseName() : hint) + "_edited_" + uid;
+    }
+
+    auto cleanupTemps = [&]() {
+        if (!downloadedSrc.isEmpty()) QFile::remove(downloadedSrc);
+        if (!convertedSrcDocx.isEmpty()) QFile::remove(convertedSrcDocx);
+    };
+
+    // Detect real container by magic bytes — legacy .doc (OLE2) and .rtf are auto-converted via Word COM
+    QByteArray magic;
+    {
+        QFile mf(srcPath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            magic = mf.read(16);
+            mf.close();
+        }
+    }
+    static const unsigned char kOleMagic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    const bool isZipMagic = magic.startsWith("PK\x03\x04");
+    const bool isOleMagic = magic.size() >= 8 && memcmp(magic.constData(), kOleMagic, 8) == 0;
+    const bool isRtfMagic = magic.trimmed().startsWith("{\\rtf");
+    const bool isPdfMagic = magic.startsWith("%PDF-");
+
+    if (isPdfMagic) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Документ #%1 имеет формат PDF, а не Word (.docx/.doc). Редактирование через edit_word_document неприменимо.").arg(plotId));
+    }
+
+    bool convertedFromLegacy = false;
+    QString editableDocxPath = srcPath;
+    if (!isZipMagic) {
+        if (isOleMagic || isRtfMagic || origExt == "doc" || origExt == "rtf") {
+            QString comErr;
+#ifdef Q_OS_WIN
+            convertedSrcDocx = defaultTempDir() + QString("edit_conv_%1.docx").arg(uid);
+            if (convertLegacyOfficeViaCom(srcPath, convertedSrcDocx, false, &comErr, 16)) {
+                editableDocxPath = convertedSrcDocx;
+                convertedFromLegacy = true;
+            }
+#endif
+            if (!convertedFromLegacy) {
+                cleanupTemps();
+                return makeError(QStringLiteral("Документ имеет старый формат (.%1), а для его редактирования требуется конвертация через Microsoft Word COM (%2). "
+                                                "Пересохраните документ в .docx или проверьте установку Microsoft Word.")
+                                     .arg(origExt, comErr.isEmpty() ? QStringLiteral("Word COM недоступен") : comErr));
+            }
+        } else {
+            cleanupTemps();
+            return makeError(QStringLiteral("Файл не является документом Word (.docx/.doc/.rtf): расширение .%1, размер %2 байт.")
+                                 .arg(origExt).arg(QFileInfo(srcPath).size()));
+        }
+    }
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    const bool wantLegacyDocOut = convertedFromLegacy && origExt == "doc" &&
+                                  (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".doc"), Qt::CaseInsensitive));
+    if (outPath.isEmpty()) {
+        outPath = defaultTempDir() + baseName + (wantLegacyDocOut ? QStringLiteral(".doc") : QStringLiteral(".docx"));
+    }
+
+    const QString workDir = defaultTempDir() + QString("edit_docx_%1").arg(uid);
+    QString err;
+    if (!extractZipToDir(editableDocxPath, workDir, &err)) {
+        cleanupTemps();
+        return makeError(err);
+    }
+
+    const QJsonObject replacements = args.value("replacements").toObject();
+    const QJsonArray appendParagraphs = args.value("append_paragraphs").toArray();
+    QJsonArray appendTableRows = args.value("append_table_rows").toArray();
+    if (!appendTableRows.isEmpty() && !appendTableRows.at(0).isArray() && !appendTableRows.at(0).isObject()) {
+        appendTableRows = QJsonArray{QJsonValue(appendTableRows)};
+    }
+    const QJsonArray appendBlocks = args.value("append_blocks").toArray();
+    const QJsonArray pagesArr = args.value("pages").toArray();
+    const QJsonArray blocksArr = args.value("blocks").toArray();
+    const bool replaceBodyKeepFrame = args.value("replace_body_keep_frame").toBool(false);
+    const bool trackChangesMode = args.value("track_changes").toBool(false);
+    const QString author = args.value("author").toString(QStringLiteral("ИИ-Инженер"));
+    const int tableIndex = args.value("table_index").toInt(0);
+
+    int replacedCount = 0;
+    int paragraphsAdded = 0;
+    int rowsAdded = 0;
+    int nextRevId = 10;
+    AiWordProEngine::AdvancedEditStats advStats;
+    WordOoxml::RenderContext renderCtx;
+    renderCtx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
+    renderCtx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);
+
+    auto applyReplacementsToDom = [&](QDomDocument &dom) {
+        if (replacements.isEmpty()) return;
+        // Build a single-pass alternating regex sorted longest-first so replacements like "1"->"10"
+        // NEVER cascade or double-count across pass 1 and pass 2!
+        QStringList keys;
+        keys.reserve(replacements.size());
+        for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) {
+            if (!it.key().isEmpty()) keys.append(it.key());
+        }
+        if (keys.isEmpty()) return;
+        std::sort(keys.begin(), keys.end(), [](const QString &a, const QString &b) { return a.size() > b.size(); });
+        QStringList escaped;
+        escaped.reserve(keys.size());
+        for (const QString &k : keys) escaped.append(QRegularExpression::escape(k));
+        const QRegularExpression singlePassRe(escaped.join(QLatin1Char('|')));
+
+        auto singlePassReplace = [&](const QString &src, int &hits) -> QString {
+            hits = 0;
+            QString out;
+            out.reserve(src.size() + 32);
+            int lastPos = 0;
+            auto it = singlePassRe.globalMatch(src);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                out.append(src.mid(lastPos, m.capturedStart() - lastPos));
+                out.append(replacements.value(m.captured(0)).toVariant().toString());
+                lastPos = m.capturedEnd();
+                ++hits;
+            }
+            if (hits == 0) return src;
+            out.append(src.mid(lastPos));
+            return out;
+        };
+
+        // Collect ONLY <w:t> nodes belonging directly to paragraph p (stopping at nested <w:txbxContent>,
+        // nested <w:p>, <w:del>, and <w:ins> so drawing textboxes are never merged into outer paragraphs!)
+        auto collectOwnParagraphTextNodes = [](const QDomElement &para) -> QList<QDomElement> {
+            QList<QDomElement> out;
+            std::function<void(const QDomElement &)> walk = [&](const QDomElement &node) {
+                for (QDomElement ch = node.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                    const QString tag = ch.tagName();
+                    if (tag == QStringLiteral("w:t")) {
+                        out.append(ch);
+                    } else if (tag == QStringLiteral("w:txbxContent") ||
+                               tag == QStringLiteral("w:p") ||
+                               tag == QStringLiteral("w:del") ||
+                               tag == QStringLiteral("w:ins") ||
+                               tag == QStringLiteral("w:drawing") ||
+                               tag == QStringLiteral("w:pict")) {
+                        continue;
+                    } else {
+                        walk(ch);
+                    }
+                }
+            };
+            walk(para);
+            return out;
+        };
+
+        const QDomNodeList pList = dom.elementsByTagName("w:p");
+        for (int i = 0; i < pList.count(); ++i) {
+            QDomElement p = pList.at(i).toElement();
+            const QList<QDomElement> tNodes = collectOwnParagraphTextNodes(p);
+            if (tNodes.isEmpty()) continue;
+
+            // 1. Try per-run single-pass replacement first (preserves fine-grained inline formatting!)
+            bool anyMatchedInRuns = false;
+            for (int k = 0; k < tNodes.size(); ++k) {
+                QDomElement t = tNodes[k];
+                const QString txt = t.text();
+                int hits = 0;
+                const QString updated = singlePassReplace(txt, hits);
+                if (hits > 0 && updated != txt) {
+                    replacedCount += hits;
+                    anyMatchedInRuns = true;
+                    t.setAttribute("xml:space", "preserve");
+                    while (t.hasChildNodes()) t.removeChild(t.firstChild());
+                    t.appendChild(dom.createTextNode(updated));
+                }
+            }
+
+            // 2. Minimal-span cross-run fallback ONLY when pass 1 did not match (handles placeholders
+            //    split across adjacent <w:t> runs while preserving bold/italic formatting on all other runs!)
+            if (!anyMatchedInRuns && tNodes.size() > 1) {
+                struct TSpan {
+                    QDomElement el;
+                    QString text;
+                    int start = 0;
+                    int end = 0;
+                };
+                QList<TSpan> spans;
+                spans.reserve(tNodes.size());
+                QString combined;
+                for (const QDomElement &t : tNodes) {
+                    const QString txt = t.text();
+                    const int s = static_cast<int>(combined.size());
+                    combined += txt;
+                    spans.append({t, txt, s, static_cast<int>(combined.size())});
+                }
+
+                struct SpanMatch {
+                    int start = 0;
+                    int end = 0;
+                    QString repl;
+                };
+                QList<SpanMatch> matches;
+                auto mit = singlePassRe.globalMatch(combined);
+                while (mit.hasNext()) {
+                    const auto m = mit.next();
+                    matches.append({int(m.capturedStart()), int(m.capturedEnd()),
+                                    replacements.value(m.captured(0)).toVariant().toString()});
+                }
+
+                if (!matches.isEmpty()) {
+                    // Apply in reverse order so earlier offsets inside spans stay valid
+                    for (int mi = matches.size() - 1; mi >= 0; --mi) {
+                        const SpanMatch &m = matches[mi];
+                        int firstIdx = -1, lastIdx = -1;
+                        for (int si = 0; si < spans.size(); ++si) {
+                            if (spans[si].end > m.start && spans[si].start < m.end) {
+                                if (firstIdx < 0) firstIdx = si;
+                                lastIdx = si;
+                            }
+                        }
+                        if (firstIdx < 0 || lastIdx < 0) continue;
+
+                        const int prefixLen = m.start - spans[firstIdx].start;
+                        const int suffixStart = m.end - spans[lastIdx].start;
+                        if (firstIdx == lastIdx) {
+                            spans[firstIdx].text = spans[firstIdx].text.left(prefixLen) +
+                                                   m.repl +
+                                                   spans[firstIdx].text.mid(suffixStart);
+                        } else {
+                            spans[firstIdx].text = spans[firstIdx].text.left(prefixLen) + m.repl;
+                            for (int si = firstIdx + 1; si < lastIdx; ++si) {
+                                spans[si].text.clear();
+                            }
+                            spans[lastIdx].text = spans[lastIdx].text.mid(suffixStart);
+                        }
+                        replacedCount++;
+                    }
+
+                    for (TSpan &sp : spans) {
+                        sp.el.setAttribute("xml:space", "preserve");
+                        while (sp.el.hasChildNodes()) sp.el.removeChild(sp.el.firstChild());
+                        if (!sp.text.isEmpty()) sp.el.appendChild(dom.createTextNode(sp.text));
+                    }
+                }
+            }
+        }
+    };
+
+    // Process document.xml, headers, footers, footnotes, and endnotes
+    QStringList xmlTargets{"word/document.xml"};
+    QDir wordDir(workDir + "/word");
+    for (const QString &hf : wordDir.entryList(QStringList{"header*.xml", "footer*.xml"}, QDir::Files)) {
+        xmlTargets.append("word/" + hf);
+    }
+    if (QFileInfo::exists(workDir + "/word/footnotes.xml")) xmlTargets.append("word/footnotes.xml");
+    if (QFileInfo::exists(workDir + "/word/endnotes.xml")) xmlTargets.append("word/endnotes.xml");
+
+    for (const QString &relXml : xmlTargets) {
+        const QString fullXml = workDir + "/" + relXml;
+        QFile f(fullXml);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        QDomDocument dom;
+        // CRITICAL: PreserveSpacingOnlyNodes keeps <w:t xml:space="preserve"> </w:t> single-space runs intact!
+        if (!dom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            f.close();
+            continue;
+        }
+        f.close();
+
+        if (relXml == "word/document.xml") {
+            QDomElement body = dom.documentElement().firstChildElement("w:body");
+            renderCtx.landscape = WordOoxml::detectLandscapeFromDom(dom);
+            renderCtx.currentGeom.landscape = renderCtx.landscape;
+
+            if (replaceBodyKeepFrame && !body.isNull()) {
+                QJsonArray effectiveBlocks = blocksArr;
+                if (effectiveBlocks.isEmpty() && !appendBlocks.isEmpty()) {
+                    effectiveBlocks = appendBlocks;
+                }
+                const QString frag = WordOoxml::renderPagesOrBlocksXml(pagesArr, effectiveBlocks, renderCtx);
+                WordOoxml::insertFragmentIntoBody(dom, body, frag, true);
+                applyReplacementsToDom(dom);
+            } else {
+                if (trackChangesMode && !replacements.isEmpty()) {
+                    advStats.trackedChangesApplied += AiWordProEngine::applyTrackedReplacementsToDom(dom, replacements, author, nextRevId);
+                } else {
+                    applyReplacementsToDom(dom);
+                }
+
+                // Append rows to an existing table preserving last row's GOST formatting
+                // (uses unified AiWordProEngine::collectIndexedTables + prepareClonedTableRow)
+                if (!appendTableRows.isEmpty() && !body.isNull()) {
+                    const QList<QDomElement> tbls = AiWordProEngine::collectIndexedTables(body);
+                    if (!tbls.isEmpty()) {
+                        const int idx = qBound(0, tableIndex, tbls.size() - 1);
+                        QDomElement tbl = tbls[idx];
+                        QDomElement lastTr;
+                        for (QDomElement tr = tbl.firstChildElement("w:tr"); !tr.isNull(); tr = tr.nextSiblingElement("w:tr")) {
+                            lastTr = tr;
+                        }
+                        if (!lastTr.isNull()) {
+                            for (const QJsonValue &rv : appendTableRows) {
+                                const QJsonArray cellsVals = rv.toArray();
+                                QDomElement newTr = lastTr.cloneNode(true).toElement();
+                                AiWordProEngine::prepareClonedTableRow(newTr);
+                                int cIdx = 0;
+                                for (QDomElement tc = newTr.firstChildElement("w:tc"); !tc.isNull(); tc = tc.nextSiblingElement("w:tc"), ++cIdx) {
+                                    const QString val = cIdx < cellsVals.size() ? cellsVals.at(cIdx).toVariant().toString() : QString();
+                                    const QDomNodeList tNodes = tc.elementsByTagName("w:t");
+                                    if (tNodes.count() > 0) {
+                                        QDomElement t0 = tNodes.at(0).toElement();
+                                        t0.setAttribute("xml:space", "preserve");
+                                        while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
+                                        t0.appendChild(dom.createTextNode(val));
+                                        for (int k = 1; k < tNodes.count(); ++k) {
+                                            QDomElement extra = tNodes.at(k).toElement();
+                                            while (extra.hasChildNodes()) extra.removeChild(extra.firstChild());
+                                        }
+                                    } else {
+                                        QDomElement p = tc.firstChildElement("w:p");
+                                        if (p.isNull()) {
+                                            p = dom.createElement("w:p");
+                                            tc.appendChild(p);
+                                        }
+                                        QDomElement r = dom.createElement("w:r");
+                                        QDomElement t = dom.createElement("w:t");
+                                        t.setAttribute("xml:space", "preserve");
+                                        t.appendChild(dom.createTextNode(val));
+                                        r.appendChild(t);
+                                        p.appendChild(r);
+                                    }
+                                }
+                                tbl.appendChild(newTr);
+                                rowsAdded++;
+                            }
+                        }
+                    }
+                }
+
+                // Append plain paragraphs right before <w:sectPr>
+                if (!appendParagraphs.isEmpty() && !body.isNull()) {
+                    const QDomElement sectPr = body.firstChildElement("w:sectPr");
+                    for (const QJsonValue &pv : appendParagraphs) {
+                        QDomElement p = dom.createElement("w:p");
+                        QDomElement r = dom.createElement("w:r");
+                        QDomElement t = dom.createElement("w:t");
+                        t.setAttribute("xml:space", "preserve");
+                        t.appendChild(dom.createTextNode(pv.toVariant().toString()));
+                        r.appendChild(t);
+                        p.appendChild(r);
+                        if (!sectPr.isNull()) body.insertBefore(p, sectPr);
+                        else body.appendChild(p);
+                        paragraphsAdded++;
+                    }
+                }
+
+                // Append structured blocks / pages (headings, paragraphs, lists, GOST tables, images, page breaks)
+                if ((!appendBlocks.isEmpty() || !pagesArr.isEmpty() || !blocksArr.isEmpty()) && !body.isNull()) {
+                    QJsonArray combinedBlocks = blocksArr;
+                    for (const QJsonValue &bv : appendBlocks) combinedBlocks.append(bv);
+                    const QString frag = WordOoxml::renderPagesOrBlocksXml(pagesArr, combinedBlocks, renderCtx);
+                    WordOoxml::insertFragmentIntoBody(dom, body, frag, false);
+                }
+            }
+
+            // Apply advanced structural / table / DOCPROPERTY / Comments / Track Changes operations
+            auto renderBlocksCb = [&](const QJsonArray &blks, bool land) -> QString {
+                renderCtx.landscape = land;
+                renderCtx.currentGeom.landscape = land;
+                return WordOoxml::renderPagesOrBlocksXml(QJsonArray(), blks, renderCtx);
+            };
+            AiWordProEngine::applyAdvancedEditsToWorkDir(workDir, dom, args, renderCtx.landscape, renderBlocksCb, advStats);
+            if (trackChangesMode && advStats.trackedChangesApplied > 0) {
+                AiWordProEngine::enableTrackRevisionsInSettings(workDir);
+            }
+        } else {
+            if (trackChangesMode && !replacements.isEmpty()) {
+                advStats.trackedChangesApplied += AiWordProEngine::applyTrackedReplacementsToDom(dom, replacements, author, nextRevId);
+            } else {
+                applyReplacementsToDom(dom);
+            }
+        }
+
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(dom.toByteArray(-1));
+            f.close();
+        }
+    }
+
+    if (!renderCtx.images.isEmpty()) {
+        WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, renderCtx.images);
+    }
+
+    const QString packedDocxPath = wantLegacyDocOut
+        ? (defaultTempDir() + QString("edited_tmp_%1.docx").arg(uid))
+        : outPath;
+
+    const bool packed = packDirToStoreZip(workDir, packedDocxPath);
+    QDir(workDir).removeRecursively();
+    cleanupTemps();
+
+    if (!packed) {
+        return makeError(QString("Не удалось собрать отредактированный .docx: %1").arg(packedDocxPath));
+    }
+
+    bool savedBackAsLegacy = false;
+    if (wantLegacyDocOut) {
+        QString backErr;
+#ifdef Q_OS_WIN
+        if (convertLegacyOfficeViaCom(packedDocxPath, outPath, false, &backErr, 0)) {
+            QFile::remove(packedDocxPath);
+            savedBackAsLegacy = true;
+        }
+#endif
+        if (!savedBackAsLegacy) {
+            // Fallback: keep edited .docx if saving back to .doc failed
+            outPath = defaultTempDir() + baseName + QStringLiteral(".docx");
+            QFile::remove(outPath);
+            QFile::rename(packedDocxPath, outPath);
+        }
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"replacements_applied", replacedCount},
+        {"paragraphs_added", paragraphsAdded},
+        {"table_rows_added", rowsAdded},
+        {"blocks_added", renderCtx.blocksRendered},
+        {"tables_added", renderCtx.tablesRendered},
+        {"images_embedded", renderCtx.imagesEmbedded},
+        {"body_replaced_keep_frame", replaceBodyKeepFrame},
+        {"edited", true}
+    };
+    if (advStats.cellsEdited > 0) res.insert("cells_edited", advStats.cellsEdited);
+    if (advStats.tableRowsInserted > 0) res.insert("table_rows_inserted", advStats.tableRowsInserted);
+    if (advStats.tableRowsDeleted > 0) res.insert("table_rows_deleted", advStats.tableRowsDeleted);
+    if (advStats.tablesReplaced > 0) res.insert("tables_replaced", advStats.tablesReplaced);
+    if (advStats.sectionsReplaced > 0) res.insert("sections_replaced", advStats.sectionsReplaced);
+    if (advStats.insertionsApplied > 0) res.insert("insertions_applied", advStats.insertionsApplied);
+    if (advStats.elementsDeleted > 0) res.insert("elements_deleted", advStats.elementsDeleted);
+    if (advStats.docPropertiesUpdated > 0) res.insert("doc_properties_updated", advStats.docPropertiesUpdated);
+    if (advStats.commentsAdded > 0) res.insert("comments_added", advStats.commentsAdded);
+    if (advStats.trackedChangesApplied > 0) res.insert("tracked_changes_applied", advStats.trackedChangesApplied);
+
+    const int totalWordChanges = replacedCount + paragraphsAdded + rowsAdded + renderCtx.blocksRendered +
+        renderCtx.tablesRendered + renderCtx.imagesEmbedded + (replaceBodyKeepFrame ? 1 : 0) +
+        advStats.cellsEdited + advStats.tableRowsInserted + advStats.tableRowsDeleted +
+        advStats.tablesReplaced + advStats.sectionsReplaced + advStats.insertionsApplied +
+        advStats.elementsDeleted + advStats.docPropertiesUpdated + advStats.commentsAdded +
+        advStats.trackedChangesApplied;
+
+    QStringList allWarnings = renderCtx.warnings + advStats.warnings;
+    if (totalWordChanges == 0) {
+        res.insert("no_effective_changes", true);
+        auto hasNonEmptyArrArg = [&](const char *k) {
+            const QJsonValue v = args.value(QLatin1String(k));
+            return (v.isArray() && !v.toArray().isEmpty()) || (v.isObject() && !v.toObject().isEmpty());
+        };
+        const bool anyWordEditOpsProvided =
+            !args.value("replacements").toObject().isEmpty() ||
+            !args.value("tracked_replacements").toObject().isEmpty() ||
+            hasNonEmptyArrArg("comments") ||
+            hasNonEmptyArrArg("edit_table_cells") ||
+            hasNonEmptyArrArg("insert_table_rows") ||
+            hasNonEmptyArrArg("delete_table_rows") ||
+            hasNonEmptyArrArg("replace_table") ||
+            hasNonEmptyArrArg("replace_section") ||
+            hasNonEmptyArrArg("insert_blocks_at") ||
+            !args.value("delete_elements").toObject().isEmpty() ||
+            !args.value("doc_properties").toObject().isEmpty() ||
+            replaceBodyKeepFrame ||
+            hasNonEmptyArrArg("pages") ||
+            hasNonEmptyArrArg("blocks") ||
+            hasNonEmptyArrArg("append_blocks") ||
+            hasNonEmptyArrArg("append_paragraphs") ||
+            hasNonEmptyArrArg("append_table_rows");
+        QString zeroWarn;
+        if (!anyWordEditOpsProvided) {
+            zeroWarn = QStringLiteral(
+                "ВНИМАНИЕ: в edit_word_document/review_word_document НЕ передан ни один параметр изменений "
+                "(replacements, comments, edit_table_cells, insert_table_rows, replace_section и т.д.)! "
+                "Если шлюз провайдера вырезает вложенные массивы (comments / edit_table_cells) — передайте их "
+                "одной JSON-строкой в параметре spec_json, напр.: "
+                "spec_json: '{\"comments\":[{\"paragraph_match\":\"2. Основной раздел\",\"text\":\"...\"}],\"edit_table_cells\":[{\"table_index\":1,\"row\":0,\"col\":2,\"text\":\"...\"}]}'.");
+        } else if (!allWarnings.isEmpty()) {
+            zeroWarn = QStringLiteral(
+                "ВНИМАНИЕ: в документе Word выполнено 0 фактических изменений! Причина: %1 "
+                "НЕ сообщайте пользователю об успешной правке — исправьте параметры и повторите.")
+                .arg(allWarnings.join(QStringLiteral(" ")));
+        } else {
+            zeroWarn = QStringLiteral(
+                "ВНИМАНИЕ: в документе Word выполнено 0 фактических изменений! Ни один искомый текст/ячейка/заголовок не совпал. "
+                "НЕ сообщайте пользователю об успешной правке — проверьте точное содержимое через inspect_word_structure или read_document_content.");
+        }
+        res.insert("warning", zeroWarn);
+        allWarnings.append(zeroWarn);
+    }
+    if (!allWarnings.isEmpty()) {
+        res.insert("warnings", QJsonArray::fromStringList(allWarnings));
+    }
+    if (convertedFromLegacy) {
+        res.insert("source_legacy_format", origExt);
+        res.insert("saved_in_legacy_format", savedBackAsLegacy);
+    }
+
+    if (args.value("also_export_pdf").toBool(false)) {
+        const QJsonObject pdfRes = convertToPdf(QJsonObject{
+            {"file_path", outPath},
+            {"preview_pages", args.value("preview_pages").toInt(0)}
+        });
+        if (pdfRes.value("ok").toBool()) {
+            const QJsonObject pr = pdfRes.value("result").toObject();
+            res.insert("pdf_output_path", pr.value("output_path"));
+            res.insert("pdf_page_count", pr.value("page_count"));
+            if (pr.contains("_vision_images")) res.insert("_vision_images", pr.value("_vision_images"));
+        } else {
+            res.insert("pdf_export_warning", pdfRes.value("error").toString());
+        }
+    }
+
+    // Optional immediate upload (in Plan Mode _no_db_upload=true blocks any direct DB mutation!)
+    if (!args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+        if (args.value("save_as_new_version").toBool(false) && plotId > 0) {
+            const bool createNewDocVer = args.value("create_new_version").toBool(true);
+            if (createNewDocVer) {
+                const QString comment = !args.value("version_comment").toString().trimmed().isEmpty()
+                    ? args.value("version_comment").toString().trimmed()
+                    : args.value("comment").toString().trimmed();
+                const QJsonObject up = createDocumentNewVersion(
+                    plotId, outPath,
+                    args.value("version_int").toString().trimmed(),
+                    args.value("version_ext").toString().trimmed(),
+                    comment);
+                for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
+            } else if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
+                if (plot->LoadNA() != 0) {
+                    res.insert("uploaded", false);
+                    res.insert("upload_error", "Нет прав на загрузку новой версии документа.");
+                } else {
+                    const bool ok = PlotData::LOADFROMFILESIMPLE(plot->Id(), plot->DwgVersionMax(), outPath);
+                    if (ok) plot->RefreshData(true);
+                    res.insert("uploaded", ok);
+                    res.insert("mode", QStringLiteral("update_current_version_file"));
+                    res.insert("updated_plot_id", plotId);
+                }
+            }
+        } else if (args.value("target_project_id").toInt(0) > 0) {
+            QJsonObject uploadArgs = args;
+            uploadArgs.insert("project_id", args.value("target_project_id").toInt());
+            const QJsonObject up = uploadAndApplyMetadata(outPath, uploadArgs);
+            for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+                res.insert(it.key(), it.value());
+            }
+        }
+    }
+
+    return makeOk(res);
+}
+
+QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
+{
+    const int plotId = args.value("plot_id").toInt(0);
+    QString srcPath = args.value("file_path").toString().trimmed();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString downloadedSrc;
+    QString convertedSrcXlsx;
+    QString origExt = QStringLiteral("xlsx");
+    QString baseName = QString("excel_edited_%1").arg(uid);
+    if (plotId > 0) {
+        if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
+            QString e = plot->ExtensionConst().trimmed().toLower();
+            while (e.startsWith('.')) e.remove(0, 1);
+            if (!e.isEmpty()) origExt = e;
+        }
+        downloadedSrc = defaultTempDir() + QString("src_%1_%2.%3").arg(uid).arg(plotId).arg(origExt);
+        if (!GenWordDoc::DownloadFile(plotId, downloadedSrc)) {
+            return makeError(QString("Не удалось скачать Excel-документ #%1.").arg(plotId));
+        }
+        srcPath = downloadedSrc;
+        baseName = QString("excel_%1_edited_%2").arg(plotId).arg(uid);
+    } else if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
+        return makeError("Укажите существующий plot_id или file_path (.xlsx / .xls).");
+    } else {
+        origExt = QFileInfo(srcPath).suffix().toLower();
+        const QString hint = args.value("_base_name_hint").toString().trimmed();
+        baseName = (hint.isEmpty() ? QFileInfo(srcPath).completeBaseName() : hint) + "_edited_" + uid;
+    }
+
+    auto cleanupTemps = [&]() {
+        if (!downloadedSrc.isEmpty()) QFile::remove(downloadedSrc);
+        if (!convertedSrcXlsx.isEmpty()) QFile::remove(convertedSrcXlsx);
+    };
+
+    QByteArray magic;
+    {
+        QFile mf(srcPath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            magic = mf.read(16);
+            mf.close();
+        }
+    }
+    static const unsigned char kOleMagic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    const bool isZipMagic = magic.startsWith("PK\x03\x04");
+    const bool isOleMagic = magic.size() >= 8 && memcmp(magic.constData(), kOleMagic, 8) == 0;
+
+    bool convertedFromLegacy = false;
+    QString editableXlsxPath = srcPath;
+    if (!isZipMagic) {
+        if (isOleMagic || origExt == "xls") {
+            QString comErr;
+#ifdef Q_OS_WIN
+            convertedSrcXlsx = defaultTempDir() + QString("edit_conv_%1.xlsx").arg(uid);
+            if (convertLegacyOfficeViaCom(srcPath, convertedSrcXlsx, true, &comErr, 51)) {
+                editableXlsxPath = convertedSrcXlsx;
+                convertedFromLegacy = true;
+            }
+#endif
+            if (!convertedFromLegacy) {
+                cleanupTemps();
+                return makeError(QStringLiteral("Документ имеет старый формат .%1, а для его редактирования требуется конвертация через Microsoft Excel COM (%2).")
+                                     .arg(origExt, comErr.isEmpty() ? QStringLiteral("Excel COM недоступен") : comErr));
+            }
+        } else {
+            cleanupTemps();
+            return makeError(QStringLiteral("Файл не является таблицей Excel (.xlsx/.xls): расширение .%1, размер %2 байт.")
+                                 .arg(origExt).arg(QFileInfo(srcPath).size()));
+        }
+    }
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    const bool wantLegacyXlsOut = convertedFromLegacy && origExt == "xls" &&
+                                  (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".xls"), Qt::CaseInsensitive));
+    if (outPath.isEmpty()) {
+        outPath = defaultTempDir() + baseName + (wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
+    }
+
+    const QString workDir = defaultTempDir() + QString("edit_xlsx_%1").arg(uid);
+    QString err;
+    if (!extractZipToDir(editableXlsxPath, workDir, &err)) {
+        cleanupTemps();
+        return makeError(err);
+    }
+
+    AiExcelProEngine::ExcelEditStats excelStats;
+    AiExcelProEngine::applyAdvancedEditsToWorkDir(workDir, args, excelStats);
+    const int replacedCount = excelStats.replacementsApplied;
+
+    const QString packedXlsxPath = wantLegacyXlsOut
+        ? (defaultTempDir() + QString("edited_tmp_%1.xlsx").arg(uid))
+        : outPath;
+
+    const bool packed = packDirToStoreZip(workDir, packedXlsxPath);
+    QDir(workDir).removeRecursively();
+    cleanupTemps();
+
+    if (!packed) {
+        return makeError(QString("Не удалось собрать отредактированный .xlsx: %1").arg(packedXlsxPath));
+    }
+
+    bool savedBackAsLegacy = false;
+    if (wantLegacyXlsOut) {
+        QString backErr;
+#ifdef Q_OS_WIN
+        if (convertLegacyOfficeViaCom(packedXlsxPath, outPath, true, &backErr, 56)) {
+            QFile::remove(packedXlsxPath);
+            savedBackAsLegacy = true;
+        }
+#endif
+        if (!savedBackAsLegacy) {
+            outPath = defaultTempDir() + baseName + QStringLiteral(".xlsx");
+            QFile::remove(outPath);
+            QFile::rename(packedXlsxPath, outPath);
+        }
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"replacements_applied", replacedCount},
+        {"cells_edited", excelStats.cellsEdited},
+        {"rows_inserted", excelStats.rowsInserted},
+        {"rows_deleted", excelStats.rowsDeleted},
+        {"edited", true}
+    };
+    if (!excelStats.editedSheets.isEmpty()) {
+        QJsonArray esArr;
+        for (const QString &sn : excelStats.editedSheets) esArr.append(sn);
+        res.insert("edited_sheets", esArr);
+    }
+    const int totalExcelChanges = replacedCount + excelStats.cellsEdited + excelStats.rowsInserted + excelStats.rowsDeleted;
+    QStringList allExcelWarnings = excelStats.warnings;
+    if (totalExcelChanges == 0) {
+        res.insert("no_effective_changes", true);
+        const bool anyEditOpsProvided =
+            !args.value("edit_cells").toArray().isEmpty() || args.value("edit_cells").isObject() ||
+            !args.value("replacements").toObject().isEmpty() ||
+            !args.value("insert_rows").toArray().isEmpty() || args.value("insert_rows").isObject() ||
+            !args.value("delete_rows").toArray().isEmpty() || args.value("delete_rows").isObject() ||
+            !args.value("append_rows").toArray().isEmpty() || args.value("append_rows").isObject();
+        QString zeroWarn;
+        if (!anyEditOpsProvided) {
+            zeroWarn = QStringLiteral(
+                "ВНИМАНИЕ: в edit_excel_document НЕ передан ни один параметр изменений (edit_cells, replacements, insert_rows, delete_rows)! "
+                "Передайте edit_cells: [{\"sheet\":\"ИмяЛиста\",\"cell\":\"C3\",\"value\":50}] или insert_rows: [{\"sheet\":\"ИмяЛиста\",\"before_row\":5,\"rows\":[[\"...\"]]}].");
+        } else if (!excelStats.warnings.isEmpty()) {
+            zeroWarn = QStringLiteral(
+                "ВНИМАНИЕ: в книге Excel выполнено 0 фактических изменений! Причина: %1 "
+                "НЕ сообщайте пользователю об успешной правке — исправьте параметры вызова и повторите.")
+                .arg(excelStats.warnings.join(QStringLiteral(" ")));
+        } else {
+            zeroWarn = QStringLiteral(
+                "ВНИМАНИЕ: в книге Excel выполнено 0 фактических изменений! Ни один искомый текст/лист/ячейка не совпали. "
+                "НЕ сообщайте пользователю об успешной правке — проверьте точные имена листов и ячеек через inspect_excel_structure.");
+        }
+        res.insert("warning", zeroWarn);
+        allExcelWarnings.append(zeroWarn);
+    }
+    if (!allExcelWarnings.isEmpty()) {
+        QJsonArray wArr;
+        for (const QString &w : allExcelWarnings) wArr.append(w);
+        res.insert("warnings", wArr);
+    }
+    if (convertedFromLegacy) {
+        res.insert("source_legacy_format", origExt);
+        res.insert("saved_in_legacy_format", savedBackAsLegacy);
+    }
+
+    if (!args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+        if (args.value("save_as_new_version").toBool(false) && plotId > 0) {
+            const bool createNewDocVer = args.value("create_new_version").toBool(true);
+            if (createNewDocVer) {
+                const QString comment = !args.value("version_comment").toString().trimmed().isEmpty()
+                    ? args.value("version_comment").toString().trimmed()
+                    : args.value("comment").toString().trimmed();
+                const QJsonObject up = createDocumentNewVersion(
+                    plotId, outPath,
+                    args.value("version_int").toString().trimmed(),
+                    args.value("version_ext").toString().trimmed(),
+                    comment);
+                for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
+            } else if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
+                if (plot->LoadNA() != 0) {
+                    res.insert("uploaded", false);
+                    res.insert("upload_error", "Нет прав на загрузку новой версии документа.");
+                } else {
+                    const bool ok = PlotData::LOADFROMFILESIMPLE(plot->Id(), plot->DwgVersionMax(), outPath);
+                    if (ok) plot->RefreshData(true);
+                    res.insert("uploaded", ok);
+                    res.insert("mode", QStringLiteral("update_current_version_file"));
+                    res.insert("updated_plot_id", plotId);
+                }
+            }
+        } else if (args.value("target_project_id").toInt(0) > 0) {
+            QJsonObject uploadArgs = args;
+            uploadArgs.insert("project_id", args.value("target_project_id").toInt());
+            const QJsonObject up = uploadAndApplyMetadata(outPath, uploadArgs);
+            for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+                res.insert(it.key(), it.value());
+            }
+        }
+    }
+
+    return makeOk(res);
+}
+
+QString AiCadOfficeEngine::findAcCoreConsole(const QString &overridePath)
+{
+    return AiDwgEngine::findAcCoreConsole(overridePath);
+}
+
+bool AiCadOfficeEngine::convertOfficeToFile(const QString &srcPath, const QString &dstPath, bool isExcel,
+                                            int targetFormat, bool updateFields, QString *errOut)
+{
+#ifdef Q_OS_WIN
+    return convertLegacyOfficeViaCom(srcPath, dstPath, isExcel, errOut, targetFormat, updateFields);
+#else
+    Q_UNUSED(isExcel);
+    Q_UNUSED(targetFormat);
+    Q_UNUSED(updateFields);
+    return convertOfficeToPdfViaLibreOffice(srcPath, dstPath, errOut);
+#endif
+}
+
+QJsonObject AiCadOfficeEngine::convertToPdf(const QJsonObject &args)
+{
+    const int plotId = args.value("plot_id").toInt(0);
+    const int reportedPlotId = args.value("_orig_plot_id").toInt(plotId);
+    QString srcPath = args.value("file_path").toString().trimmed();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString downloadedTmp;
+    auto cleanup = [&]() {
+        if (!downloadedTmp.isEmpty()) QFile::remove(downloadedTmp);
+    };
+
+    QString baseName;
+    if (srcPath.isEmpty() && plotId > 0) {
+        QString ext = QStringLiteral("docx");
+        if (auto pl = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
+            QString e = pl->ExtensionConst().trimmed().toLower();
+            while (e.startsWith('.')) e.remove(0, 1);
+            if (!e.isEmpty()) ext = e;
+            baseName = pl->CodeConst().trimmed();
+        }
+        downloadedTmp = defaultTempDir() + QStringLiteral("pdf_src_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
+        if (!GenWordDoc::DownloadFile(plotId, downloadedTmp)) {
+            return makeError(QStringLiteral("Не удалось скачать документ #%1 для конвертации в PDF.").arg(plotId));
+        }
+        srcPath = downloadedTmp;
+    }
+
+    if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
+        cleanup();
+        return makeError(QStringLiteral("Укажите существующий plot_id или file_path (.docx/.doc/.rtf/.xlsx/.xls)."));
+    }
+
+    const QString ext = QFileInfo(srcPath).suffix().toLower();
+    if (baseName.isEmpty()) {
+        const QString hint = args.value("_base_name_hint").toString().trimmed();
+        baseName = hint.isEmpty() ? QFileInfo(srcPath).completeBaseName() : hint;
+    }
+    baseName.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+    if (baseName.isEmpty()) baseName = QStringLiteral("document");
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        if (srcPath.endsWith(QStringLiteral(".docx"), Qt::CaseInsensitive) && downloadedTmp.isEmpty()) {
+            outPath = QFileInfo(srcPath).absolutePath() + QStringLiteral("/") + QFileInfo(srcPath).completeBaseName() + QStringLiteral(".pdf");
+        } else {
+            outPath = defaultTempDir() + QStringLiteral("%1_%2.pdf").arg(baseName, uid);
+        }
+    }
+    QDir().mkpath(QFileInfo(outPath).absolutePath());
+    QFile::remove(outPath);
+
+    if (ext == QStringLiteral("pdf")) {
+        if (QFileInfo(srcPath).absoluteFilePath() != QFileInfo(outPath).absoluteFilePath()) {
+            QFile::copy(srcPath, outPath);
+        }
+        cleanup();
+        return makeOk(QJsonObject{
+            {"output_path", QDir::toNativeSeparators(outPath)},
+            {"engine", QStringLiteral("already_pdf")},
+            {"converted", true}
+        });
+    }
+
+    const bool isExcel = (ext == QStringLiteral("xlsx") || ext == QStringLiteral("xls") ||
+                          ext == QStringLiteral("xlsm") || ext == QStringLiteral("ods"));
+    const bool isWord = (ext == QStringLiteral("docx") || ext == QStringLiteral("doc") ||
+                         ext == QStringLiteral("docm") || ext == QStringLiteral("rtf") ||
+                         ext == QStringLiteral("odt"));
+    if (!isExcel && !isWord) {
+        cleanup();
+        return makeError(QStringLiteral("convert_to_pdf поддерживает Word (.docx/.doc/.rtf) и Excel (.xlsx/.xls), получено: .%1").arg(ext));
+    }
+
+    QString engineUsed;
+    QString errCom, errLo;
+    bool ok = false;
+#ifdef Q_OS_WIN
+    if (ext != QStringLiteral("odt") && ext != QStringLiteral("ods")) {
+        const int pdfFmt = isExcel ? 57 : 17;
+        ok = convertLegacyOfficeViaCom(srcPath, outPath, isExcel, &errCom, pdfFmt, true);
+        if (ok) engineUsed = isExcel ? QStringLiteral("excel_com_pdf") : QStringLiteral("word_com_pdf");
+    }
+#endif
+    if (!ok) {
+        ok = convertOfficeToPdfViaLibreOffice(srcPath, outPath, &errLo);
+        if (ok) engineUsed = QStringLiteral("libreoffice_pdf");
+    }
+    cleanup();
+
+    if (!ok || !QFileInfo::exists(outPath)) {
+        QString msg = QStringLiteral("Не удалось сконвертировать .%1 в PDF.").arg(ext);
+        if (!errCom.isEmpty()) msg += QStringLiteral(" Office COM: %1.").arg(errCom);
+        if (!errLo.isEmpty()) msg += QStringLiteral(" LibreOffice: %1.").arg(errLo);
+        return makeError(msg);
+    }
+
+    int pageCount = 0;
+    QJsonArray visionImages;
+    const int previewPages = qBound(0, args.value("preview_pages").toInt(0), 4);
+    {
+        QPdfDocument pdf;
+        if (pdf.load(outPath) == QPdfDocument::Error::None) {
+            pageCount = pdf.pageCount();
+            const int toRender = qMin(pageCount, previewPages);
+            for (int i = 0; i < toRender; ++i) {
+                const QImage img = renderPdfPageImage(pdf, i, 1400);
+                const QString dataUrl = encodeImageToJpegDataUrl(img, 1400, 80);
+                if (!dataUrl.isEmpty()) {
+                    visionImages.append(QJsonObject{
+                        {"label", QStringLiteral("PDF предпросмотр %1 — стр. %2/%3").arg(QFileInfo(outPath).fileName()).arg(i + 1).arg(pageCount)},
+                        {"mime", QStringLiteral("image/jpeg")},
+                        {"data_url", dataUrl}
+                    });
+                }
+            }
+        }
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"file_size", QFileInfo(outPath).size()},
+        {"page_count", pageCount},
+        {"source_format", ext},
+        {"engine", engineUsed},
+        {"converted", true}
+    };
+    if (reportedPlotId > 0) res.insert("source_plot_id", reportedPlotId);
+    if (!visionImages.isEmpty()) res.insert("_vision_images", visionImages);
+
+    if (args.value("project_id").toInt(0) > 0 || args.value("upload_project_id").toInt(0) > 0) {
+        QJsonObject upArgs = args;
+        if (upArgs.value("project_id").toInt(0) <= 0) {
+            upArgs.insert("project_id", upArgs.value("upload_project_id").toInt());
+        }
+        const QJsonObject up = uploadAndApplyMetadata(outPath, upArgs);
+        for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
+    }
+    return makeOk(res);
+}
+
+QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
+{
+    const QString scriptBody = args.value("lisp_or_script").toString().trimmed();
+    const bool hasDeclarativeSpec = args.contains("entities") ||
+                                    args.contains("spds_grid") || args.contains("grid") ||
+                                    args.contains("plan_elements") || args.contains("plan") ||
+                                    args.contains("schematic") ||
+                                    args.contains("profile") ||
+                                    args.contains("tables") || args.contains("gost_table") ||
+                                    args.contains("gost_sheet") || args.contains("sheets") ||
+                                    args.contains("macros");
+
+    // Autonomous AI-first fallback: if declarative GOST/SPDS spec is passed (or lisp_or_script is omitted),
+    // build the binary DWG directly via standalone AiDwgCore without requiring AutoCAD!
+    const QString exe = findAcCoreConsole(args.value("accoreconsole_path").toString());
+    if (scriptBody.isEmpty() || (exe.isEmpty() && hasDeclarativeSpec)) {
+        if (hasDeclarativeSpec) {
+            return AiDwgEngine::buildDwgDrawing(args);
+        }
+        return makeError("Передайте декларативную спецификацию чертежа (используйте инструмент build_dwg_drawing — работает автономно без AutoCAD) или параметр lisp_or_script.");
+    }
+
+    if (exe.isEmpty()) {
+        return makeError("AutoCAD Core Console (accoreconsole.exe) на этом ПК не установлен. "
+                         "Для автономного создания чертежей DWG по ГОСТ/СПДС без AutoCAD вызывайте инструмент build_dwg_drawing!");
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        QString codeSlug = args.value("code").toString().trimmed();
+        codeSlug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+        while (codeSlug.contains(QStringLiteral("__"))) codeSlug.replace(QStringLiteral("__"), QStringLiteral("_"));
+        const QString baseName = codeSlug.isEmpty() ? QString("Чертеж_%1").arg(uid) : codeSlug;
+        outPath = tempDir + baseName + ".dwg";
+    }
+    QDir().mkpath(QFileInfo(outPath).absolutePath());
+    QFile::remove(outPath);
+
+    // Optional template (.dwt or .dwg from VProject plot or local path)
+    QString inputFile = args.value("template_path").toString().trimmed();
+    const int tplPlotId = args.value("template_plot_id").toInt(0);
+    QString downloadedTpl;
+    if (tplPlotId > 0) {
+        downloadedTpl = tempDir + QString("tpl_%1.dwg").arg(uid);
+        if (!GenWordDoc::DownloadFile(tplPlotId, downloadedTpl)) {
+            return makeError(QString("Failed to download template plot %1.").arg(tplPlotId));
+        }
+        inputFile = downloadedTpl;
+    }
+
+    // Prepare script (.scr) and optional .lsp file
+    const QString scrPath = tempDir + QString("create_%1.scr").arg(uid);
+    QString lspPath;
+    QString fullScr;
+
+    const bool looksLikeLisp = scriptBody.startsWith('(') || scriptBody.contains("(defun") || scriptBody.contains("(command");
+    if (looksLikeLisp) {
+        lspPath = tempDir + QString("create_%1.lsp").arg(uid);
+        QFile lf(lspPath);
+        if (!lf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            return makeError("Failed to write temporary AutoLISP file.");
+        }
+        lf.write(scriptBody.toUtf8());
+        lf.write("\n(princ)\n");
+        lf.close();
+
+        QString lspForAcad = lspPath;
+        lspForAcad.replace('\\', '/');
+        fullScr += QString("(load \"%1\")\n").arg(lspForAcad);
+    } else {
+        fullScr += scriptBody + "\n";
+    }
+
+    QString outForAcad = QFileInfo(outPath).absoluteFilePath();
+    outForAcad.replace('\\', '/');
+    fullScr += QString("_SAVEAS 2018 \"%1\"\n_QUIT _Y\n").arg(outForAcad);
+
+    QFile sf(scrPath);
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        return makeError("Failed to write temporary AutoCAD script file.");
+    }
+    sf.write(fullScr.toUtf8());
+    sf.close();
+
+    QStringList procArgs;
+    if (!inputFile.isEmpty() && QFileInfo::exists(inputFile)) {
+        procArgs << "/i" << QDir::toNativeSeparators(inputFile);
+    }
+    procArgs << "/s" << QDir::toNativeSeparators(scrPath) << "/l" << "ru-RU";
+
+    QProcess proc;
+    proc.start(exe, procArgs);
+    const int timeoutMs = qBound(15, args.value("timeout_sec").toInt(120), 600) * 1000;
+    const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    if (waitRes != AiProcWaitResult::Finished) {
+        QFile::remove(scrPath);
+        if (!lspPath.isEmpty()) QFile::remove(lspPath);
+        if (!downloadedTpl.isEmpty()) QFile::remove(downloadedTpl);
+        if (waitRes == AiProcWaitResult::Cancelled) {
+            return makeError("Создание DWG в AutoCAD Core Console остановлено пользователем.");
+        }
+        return makeError("AutoCAD Core Console timed out while creating DWG.");
+    }
+
+    const QString stdOut = QString::fromLocal8Bit(proc.readAllStandardOutput()).right(6000);
+    const QString stdErr = QString::fromLocal8Bit(proc.readAllStandardError()).right(2000);
+
+    QFile::remove(scrPath);
+    if (!lspPath.isEmpty()) QFile::remove(lspPath);
+    if (!downloadedTpl.isEmpty()) QFile::remove(downloadedTpl);
+
+    if (!QFileInfo::exists(outPath)) {
+        return makeError(QString("DWG file was not created by AutoCAD.\nExit code: %1\nOutput:\n%2\n%3")
+                             .arg(proc.exitCode())
+                             .arg(stdOut, stdErr));
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"file_size", QFileInfo(outPath).size()},
+        {"autocad_exit_code", proc.exitCode()},
+        {"autocad_log_tail", stdOut.right(1500)}
+    };
+
+    const QJsonObject uploadInfo = uploadAndApplyMetadata(outPath, args);
+    for (auto it = uploadInfo.constBegin(); it != uploadInfo.constEnd(); ++it) {
+        res.insert(it.key(), it.value());
+    }
+
+    return makeOk(res);
+}
+
+QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
+{
+    const QString exe = findAcCoreConsole(args.value("accoreconsole_path").toString());
+    if (exe.isEmpty()) {
+        return makeError("AutoCAD Core Console (accoreconsole.exe) not found. "
+                         "Install AutoCAD or set AUTOCAD_CORE_CONSOLE environment variable.");
+    }
+
+    struct TargetDwg {
+        int plotId = 0;
+        QString code;
+        QString sheet;
+        QString path;
+        bool cleanupFile = false;
+    };
+
+    QList<TargetDwg> targets;
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+
+    const QString localPath = args.value("dwg_path").toString().trimmed();
+    const int plotId = args.value("plot_id").toInt(0);
+    const int projectId = args.value("project_id").toInt(0);
+    const QString section = args.value("section").toString().trimmed();
+    const int maxDrawings = qBound(1, args.value("max_drawings").toInt(15), 40);
+
+    const QJsonArray preparedTargets = args.value("_prepared_targets").toArray();
+    if (!preparedTargets.isEmpty()) {
+        for (const QJsonValue &tv : preparedTargets) {
+            const QJsonObject to = tv.toObject();
+            const QString p = to.value("path").toString();
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                targets.append({to.value("plot_id").toInt(0), to.value("code").toString(), to.value("sheet").toString(), p, false});
+            }
+        }
+        if (targets.isEmpty()) {
+            return makeError("No prepared DWG files found.");
+        }
+    } else if (!localPath.isEmpty()) {
+        if (!QFileInfo::exists(localPath)) {
+            return makeError(QString("DWG file not found: %1").arg(localPath));
+        }
+        targets.append({0, QFileInfo(localPath).baseName(), "", localPath, false});
+    } else if (plotId > 0) {
+        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
+        if (!plot) return makeError(QString("Plot %1 not found.").arg(plotId));
+        const QString dlPath = tempDir + QString("spec_%1_%2.dwg").arg(uid).arg(plotId);
+        if (!GenWordDoc::DownloadFile(plotId, dlPath)) {
+            return makeError(QString("Failed to download DWG for plot %1.").arg(plotId));
+        }
+        targets.append({plotId, plot->CodeConst(), plot->SheetConst(), dlPath, true});
+    } else if (projectId > 0) {
+        auto proj = gProjects ? gProjects->FindByIdProject(projectId) : nullptr;
+        if (!proj) return makeError(QString("Project %1 not found.").arg(projectId));
+        for (const auto &plot : proj->PlotListConst()) {
+            if (targets.size() >= maxDrawings) break;
+            if (!plot || plot->Deleted() != 0 || plot->Cancelled() != 0 || plot->IsEmpty()) continue;
+            if (!plot->IsAcadDrawing()) continue;
+            if (!section.isEmpty() && !plot->SectionConst().contains(section, Qt::CaseInsensitive)) continue;
+
+            const QString dlPath = tempDir + QString("spec_%1_%2.dwg").arg(uid).arg(plot->Id());
+            if (GenWordDoc::DownloadFile(plot->Id(), dlPath)) {
+                targets.append({plot->Id(), plot->CodeConst(), plot->SheetConst(), dlPath, true});
+            }
+        }
+        if (targets.isEmpty()) {
+            return makeError("No downloadable DWG drawings found in the specified project/section.");
+        }
+    } else {
+        return makeError("Provide dwg_path, plot_id, or project_id.");
+    }
+
+    // Write reusable AutoLISP extractor once
+    const QString lspPath = tempDir + QString("vp_extract_%1.lsp").arg(uid);
+    {
+        QFile lf(lspPath);
+        if (!lf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            return makeError("Failed to write AutoLISP extractor.");
+        }
+        lf.write(kSpecExtractorLisp);
+        lf.close();
+    }
+    QString lspForAcad = lspPath;
+    lspForAcad.replace('\\', '/');
+
+    QJsonArray drawingsJson;
+    QMap<QString, int> globalBlockCounts;
+    QMap<QString, QString> globalBlockSampleAttrs;
+
+    for (const auto &t : targets) {
+        if (AiToolCancellation::isCancelled()) {
+            QFile::remove(lspPath);
+            for (const auto &rem : targets) {
+                if (rem.cleanupFile) QFile::remove(rem.path);
+            }
+            return makeError("Извлечение данных из DWG остановлено пользователем.");
+        }
+        const QString dumpPath = tempDir + QString("dump_%1_%2.tsv").arg(uid).arg(t.plotId);
+        const QString scrPath = tempDir + QString("run_%1_%2.scr").arg(uid).arg(t.plotId);
+        QString dumpForAcad = dumpPath;
+        dumpForAcad.replace('\\', '/');
+
+        {
+            QFile sf(scrPath);
+            if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+                sf.write(QString("(load \"%1\")\n(vp_extract_spec \"%2\")\n_QUIT _Y\n")
+                             .arg(lspForAcad, dumpForAcad)
+                             .toUtf8());
+                sf.close();
+            }
+        }
+
+        QProcess proc;
+        proc.start(exe, QStringList{"/i", QDir::toNativeSeparators(t.path), "/s", QDir::toNativeSeparators(scrPath), "/l", "ru-RU"});
+        const auto waitRes = AiToolCancellation::waitForProcess(proc, 90000);
+        if (waitRes == AiProcWaitResult::Cancelled) {
+            QFile::remove(scrPath);
+            QFile::remove(dumpPath);
+            QFile::remove(lspPath);
+            for (const auto &rem : targets) {
+                if (rem.cleanupFile) QFile::remove(rem.path);
+            }
+            return makeError("Извлечение данных из DWG остановлено пользователем.");
+        }
+
+        QJsonArray layersArr;
+        QJsonArray textsArr;
+        QMap<QString, int> blockCounts;
+        QMap<QString, QString> blockAttrs;
+
+        QFile df(dumpPath);
+        if (df.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!df.atEnd()) {
+                const QString line = QString::fromUtf8(df.readLine()).trimmed();
+                const QStringList parts = line.split('\t');
+                if (parts.isEmpty()) continue;
+                if (parts[0] == "LAYER" && parts.size() >= 2) {
+                    layersArr.append(parts[1]);
+                } else if (parts[0] == "BLOCK" && parts.size() >= 3) {
+                    const QString bname = parts[1];
+                    const QString blayer = parts[2];
+                    const QString attrs = parts.size() >= 4 ? parts[3] : QString();
+                    const QString key = bname + " | " + blayer;
+                    blockCounts[key] += 1;
+                    globalBlockCounts[key] += 1;
+                    if (!attrs.isEmpty()) {
+                        blockAttrs[key] = attrs;
+                        if (!globalBlockSampleAttrs.contains(key)) {
+                            globalBlockSampleAttrs[key] = attrs;
+                        }
+                    }
+                } else if (parts[0] == "TEXT" && parts.size() >= 3 && textsArr.size() < 200) {
+                    textsArr.append(QJsonObject{{"layer", parts[1]}, {"text", parts[2]}});
+                }
+            }
+            df.close();
+        }
+
+        QJsonArray blocksSummary;
+        for (auto it = blockCounts.cbegin(); it != blockCounts.cend(); ++it) {
+            blocksSummary.append(QJsonObject{
+                {"block_and_layer", it.key()},
+                {"count", it.value()},
+                {"sample_attrs", blockAttrs.value(it.key())}
+            });
+        }
+
+        drawingsJson.append(QJsonObject{
+            {"plot_id", t.plotId},
+            {"code", t.code},
+            {"sheet", t.sheet},
+            {"layers_count", layersArr.size()},
+            {"blocks", blocksSummary},
+            {"texts_sample", textsArr}
+        });
+
+        QFile::remove(dumpPath);
+        QFile::remove(scrPath);
+        if (t.cleanupFile) QFile::remove(t.path);
+    }
+
+    QFile::remove(lspPath);
+
+    QJsonArray aggBlocks;
+    for (auto it = globalBlockCounts.cbegin(); it != globalBlockCounts.cend(); ++it) {
+        aggBlocks.append(QJsonObject{
+            {"block_and_layer", it.key()},
+            {"total_count", it.value()},
+            {"sample_attrs", globalBlockSampleAttrs.value(it.key())}
+        });
+    }
+
+    return makeOk(QJsonObject{
+        {"drawings_processed", drawingsJson.size()},
+        {"aggregated_blocks", aggBlocks},
+        {"drawings", drawingsJson}
+    });
+}
+
+QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
+{
+    const QString docType = args.value("doc_type").toString(QStringLiteral("gost_text_doc")).trimmed().toLower();
+    const QString code = args.value("code").toString().trimmed();
+    const QString stage = args.value("stage").toString().trimmed();
+    const QString section = args.value("section").toString().trimmed();
+    const QString projectName = args.value("project_name").toString().trimmed();
+    const QString organization = args.value("organization").toString().trimmed();
+    const QString developer = args.value("developer").toString().trimmed();
+    const QString checker = args.value("checker").toString().trimmed();
+    const QString gip = args.value("gip").toString().trimmed();
+    const QString normControl = args.value("norm_control").toString().trimmed();
+    const QString approver = args.value("approver").toString().trimmed();
+    QString introText = args.value("intro_text").toString().trimmed();
+    QJsonArray customHeaders = args.value("headers").toArray();
+    QJsonArray rows = args.value("rows").toArray();
+    QJsonArray pagesArr = args.value("pages").toArray();
+    QJsonArray blocksArr = args.value("blocks").toArray();
+    // Fallback for gateways/models that pass document body serialized inside `content_json`
+    if (pagesArr.isEmpty() && blocksArr.isEmpty() && rows.isEmpty() && introText.isEmpty()) {
+        const QString cj = args.value("content_json").toString().trimmed();
+        if (!cj.isEmpty()) {
+            QJsonParseError pe;
+            const QJsonDocument doc = QJsonDocument::fromJson(cj.toUtf8(), &pe);
+            if (pe.error == QJsonParseError::NoError) {
+                if (doc.isObject()) {
+                    const QJsonObject co = doc.object();
+                    if (co.value("pages").isArray()) pagesArr = co.value("pages").toArray();
+                    if (co.value("blocks").isArray()) blocksArr = co.value("blocks").toArray();
+                    if (co.value("rows").isArray()) rows = co.value("rows").toArray();
+                    if (co.value("headers").isArray() && customHeaders.isEmpty()) customHeaders = co.value("headers").toArray();
+                    if (co.value("intro_text").isString()) introText = co.value("intro_text").toString().trimmed();
+                } else if (doc.isArray()) {
+                    blocksArr = doc.array();
+                }
+            }
+        }
+    }
+    if (!rows.isEmpty() && !rows.at(0).isArray() && !rows.at(0).isObject()) {
+        rows = QJsonArray{QJsonValue(rows)};
+    }
+    const bool hasStructuredBody = !pagesArr.isEmpty() || !blocksArr.isEmpty();
+    if (!hasStructuredBody && introText.isEmpty() && rows.isEmpty()) {
+        return makeError(QStringLiteral(
+            "build_gost_docx вызван БЕЗ содержимого документа (пустые pages, blocks, rows и intro_text). "
+            "Пустой .docx не создан — передайте непустой массив pages или blocks (или строку content_json с JSON-структурой документа)."));
+    }
+    const bool includeGostFrame = args.value("include_gost_frame").toBool(true);
+    const QString templatePathRaw = args.value("template_path").toString().trimmed();
+
+    QString title = args.value("title").toString().trimmed();
+    if (title.isEmpty()) {
+        if (!args.value("name").toString().trimmed().isEmpty()) {
+            title = args.value("name").toString().trimmed();
+        } else if (docType == QStringLiteral("gost_drawing_list")) {
+            title = QStringLiteral("Ведомость рабочих чертежей основного комплекта");
+        } else if (!hasStructuredBody) {
+            title = QStringLiteral("Спецификация оборудования, изделий и материалов");
+        } else {
+            title = QStringLiteral("Текстовый документ");
+        }
+    }
+
+    QStringList legacyHeaders;
+    if (!hasStructuredBody) {
+        if (!customHeaders.isEmpty()) {
+            for (const QJsonValue &v : customHeaders) legacyHeaders.append(v.toVariant().toString());
+        } else if (docType == QStringLiteral("gost_drawing_list")) {
+            legacyHeaders = {QStringLiteral("Лист"), QStringLiteral("Наименование"), QStringLiteral("Примечание")};
+        } else {
+            // Standard GOST 21.110-2013 Specification columns
+            legacyHeaders = {
+                QStringLiteral("Поз."),
+                QStringLiteral("Наименование и техническая характеристика"),
+                QStringLiteral("Тип, марка, обозначение документа"),
+                QStringLiteral("Код продукции"),
+                QStringLiteral("Поставщик"),
+                QStringLiteral("Ед. изм."),
+                QStringLiteral("Кол."),
+                QStringLiteral("Масса 1 ед., кг"),
+                QStringLiteral("Примечание")
+            };
+        }
+    }
+
+    const QString orientArg = args.value("orientation").toString(QStringLiteral("auto")).trimmed().toLower();
+    bool landscape = false;
+    if (orientArg == QStringLiteral("landscape") || orientArg == QStringLiteral("album")) {
+        landscape = true;
+    } else if (orientArg == QStringLiteral("portrait") || orientArg == QStringLiteral("book")) {
+        landscape = false;
+    } else {
+        // Auto: structured multi-page GOST docs default to portrait (Form 5/6 text doc),
+        // wide >=5-column specs default to landscape.
+        landscape = !hasStructuredBody && (legacyHeaders.size() >= 5);
+    }
+
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        QString slug = code.isEmpty() ? QStringLiteral("gost_doc") : code;
+        slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+        while (slug.contains(QStringLiteral("__"))) slug.replace(QStringLiteral("__"), QStringLiteral("_"));
+        slug = slug.trimmed();
+        if (slug.isEmpty() || slug == QStringLiteral("_")) slug = QStringLiteral("gost_doc");
+        outPath = defaultTempDir() + QStringLiteral("%1_%2.docx").arg(slug, uid);
+    }
+    QDir().mkpath(QFileInfo(outPath).absolutePath());
+
+    // Helper to render either structured pages/blocks OR legacy spec/table body
+    auto renderBodyFragment = [&](WordOoxml::RenderContext &ctx) -> QString {
+        if (hasStructuredBody) {
+            return WordOoxml::renderPagesOrBlocksXml(pagesArr, blocksArr, ctx);
+        }
+        QString xml;
+        xml += WordOoxml::renderSingleParagraphXml(title, true, false, 28, QStringLiteral("center"), 0, 120, 0, 0, 0, true);
+        if (!projectName.isEmpty() || !code.isEmpty()) {
+            QStringList metaParts;
+            if (!projectName.isEmpty()) metaParts << (QStringLiteral("Объект: ") + projectName);
+            if (!code.isEmpty()) metaParts << (QStringLiteral("Шифр: ") + code);
+            if (!stage.isEmpty()) metaParts << (QStringLiteral("Стадия: ") + stage);
+            if (!section.isEmpty()) metaParts << (QStringLiteral("Раздел: ") + section);
+            if (!gip.isEmpty()) metaParts << (QStringLiteral("ГИП: ") + gip);
+            xml += WordOoxml::renderSingleParagraphXml(metaParts.join(QStringLiteral("  |  ")),
+                                                       false, false, 20, QStringLiteral("center"), 0, 120);
+        }
+        if (!introText.isEmpty()) {
+            xml += WordOoxml::renderMultiLineParagraphXml(introText, false, false, 24, QStringLiteral("both"), 0, 120, true);
+        }
+        if (!legacyHeaders.isEmpty() || !rows.isEmpty()) {
+            xml += WordOoxml::renderTableXml(QString(), legacyHeaders, rows,
+                                             args.value("col_widths_pct").toArray(), 18, ctx,
+                                             QJsonArray(), ctx.defaultHeaderFill);
+        }
+        return xml;
+    };
+
+    // Path B: Reuse a corporate .docx/.doc template (preserves its GOST frame, headers, footers, styles!)
+    if (!templatePathRaw.isEmpty()) {
+        if (!QFileInfo::exists(templatePathRaw)) {
+            return makeError(QStringLiteral("Файл шаблона Word не найден: %1").arg(templatePathRaw));
+        }
+        QString editableTpl = templatePathRaw;
+        QString convTpl;
+        {
+            QFile mf(templatePathRaw);
+            QByteArray magic;
+            if (mf.open(QIODevice::ReadOnly)) {
+                magic = mf.read(16);
+                mf.close();
+            }
+            if (!magic.startsWith("PK\x03\x04")) {
+                QString comErr;
+#ifdef Q_OS_WIN
+                convTpl = defaultTempDir() + QStringLiteral("gost_tpl_conv_%1.docx").arg(uid);
+                if (convertLegacyOfficeViaCom(templatePathRaw, convTpl, false, &comErr, 16)) {
+                    editableTpl = convTpl;
+                } else
+#endif
+                {
+                    return makeError(QStringLiteral("Шаблон Word должен быть в формате .docx (конвертация старого формата не удалась: %1).")
+                                         .arg(comErr.isEmpty() ? QStringLiteral("Word COM недоступен") : comErr));
+                }
+            }
+        }
+
+        const QString workDir = defaultTempDir() + QStringLiteral("gost_tpl_work_%1").arg(uid);
+        QString err;
+        if (!extractZipToDir(editableTpl, workDir, &err)) {
+            if (!convTpl.isEmpty()) QFile::remove(convTpl);
+            return makeError(QStringLiteral("Не удалось распаковать шаблон Word: %1").arg(err));
+        }
+        if (!convTpl.isEmpty()) QFile::remove(convTpl);
+
+        WordOoxml::RenderContext ctx;
+        ctx.defaultHeaderFill = WordOoxml::normalizeHexColor(args.value("header_fill").toString(), true);
+        ctx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
+        ctx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);
+
+        // Read word/document.xml, replace body preserving <w:sectPr>
+        const QString docXmlPath = workDir + QStringLiteral("/word/document.xml");
+        QDomDocument dom;
+        {
+            QFile df(docXmlPath);
+            if (!df.open(QIODevice::ReadOnly) || !dom.setContent(&df, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                QDir(workDir).removeRecursively();
+                return makeError(QStringLiteral("Повреждённый шаблон Word: отсутствует или некорректен word/document.xml."));
+            }
+        }
+        ctx.landscape = (orientArg == QStringLiteral("auto"))
+            ? WordOoxml::detectLandscapeFromDom(dom)
+            : landscape;
+        ctx.currentGeom.landscape = ctx.landscape;
+        QDomElement body = dom.documentElement().firstChildElement(QStringLiteral("w:body"));
+        const QString bodyFrag = renderBodyFragment(ctx);
+        if (!WordOoxml::insertFragmentIntoBody(dom, body, bodyFrag, true)) {
+            QDir(workDir).removeRecursively();
+            return makeError(QStringLiteral("Не удалось вставить содержимое в тело шаблона Word."));
+        }
+        {
+            QFile df(docXmlPath);
+            if (df.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                df.write(dom.toByteArray(-1));
+                df.close();
+            }
+        }
+
+        // Optional text replacements in headers/footers (e.g. placeholders in template stamp)
+        const QJsonObject tplReplacements = args.value("replacements").toObject();
+        if (!tplReplacements.isEmpty()) {
+            QDir wordDir(workDir + QStringLiteral("/word"));
+            for (const QString &hf : wordDir.entryList(QStringList{QStringLiteral("header*.xml"), QStringLiteral("footer*.xml")}, QDir::Files)) {
+                const QString fullHf = wordDir.filePath(hf);
+                QDomDocument hdom;
+                QFile f(fullHf);
+                if (!f.open(QIODevice::ReadOnly) || !hdom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) continue;
+                f.close();
+                const QDomNodeList pList = hdom.elementsByTagName(QStringLiteral("w:p"));
+                for (int i = 0; i < pList.count(); ++i) {
+                    const QDomNodeList tNodes = pList.at(i).toElement().elementsByTagName(QStringLiteral("w:t"));
+                    if (tNodes.isEmpty()) continue;
+                    QString combined;
+                    for (int k = 0; k < tNodes.count(); ++k) combined += tNodes.at(k).toElement().text();
+                    QString updated = combined;
+                    for (auto it = tplReplacements.constBegin(); it != tplReplacements.constEnd(); ++it) {
+                        if (!it.key().isEmpty()) updated.replace(it.key(), it.value().toVariant().toString());
+                    }
+                    if (updated != combined) {
+                        QDomElement firstT = tNodes.at(0).toElement();
+                        firstT.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                        while (firstT.hasChildNodes()) firstT.removeChild(firstT.firstChild());
+                        firstT.appendChild(hdom.createTextNode(updated));
+                        for (int k = 1; k < tNodes.count(); ++k) {
+                            QDomElement extra = tNodes.at(k).toElement();
+                            while (extra.hasChildNodes()) extra.removeChild(extra.firstChild());
+                        }
+                    }
+                }
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    f.write(hdom.toByteArray(-1));
+                    f.close();
+                }
+            }
+        }
+
+        if (!ctx.images.isEmpty()) {
+            WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, ctx.images);
+        }
+
+        const bool packed = packDirToStoreZip(workDir, outPath);
+        QDir(workDir).removeRecursively();
+        if (!packed) {
+            return makeError(QStringLiteral("Не удалось сохранить .docx на основе шаблона: %1").arg(outPath));
+        }
+
+        QJsonObject res{
+            {"output_path", QDir::toNativeSeparators(outPath)},
+            {"used_template", true},
+            {"gost_frame", true},
+            {"orientation", ctx.landscape ? QStringLiteral("landscape") : QStringLiteral("portrait")},
+            {"pages_rendered", ctx.pagesRendered},
+            {"blocks_rendered", ctx.blocksRendered},
+            {"tables_rendered", ctx.tablesRendered},
+            {"rows_written", ctx.rowsWritten},
+            {"images_embedded", ctx.imagesEmbedded},
+            {"generated", true}
+        };
+        if (!ctx.warnings.isEmpty()) res.insert("warnings", QJsonArray::fromStringList(ctx.warnings));
+        if (args.value("also_export_pdf").toBool(false)) {
+            const QJsonObject pdfRes = convertToPdf(QJsonObject{
+                {"file_path", outPath},
+                {"preview_pages", args.value("preview_pages").toInt(0)}
+            });
+            if (pdfRes.value("ok").toBool()) {
+                const QJsonObject pr = pdfRes.value("result").toObject();
+                res.insert("pdf_output_path", pr.value("output_path"));
+                res.insert("pdf_page_count", pr.value("page_count"));
+                if (pr.contains("_vision_images")) res.insert("_vision_images", pr.value("_vision_images"));
+            } else {
+                res.insert("pdf_export_warning", pdfRes.value("error").toString());
+            }
+        }
+        const QJsonObject uploadInfo = uploadAndApplyMetadata(outPath, args);
+        for (auto it = uploadInfo.constBegin(); it != uploadInfo.constEnd(); ++it) {
+            res.insert(it.key(), it.value());
+        }
+        return makeOk(res);
+    }
+
+    // Path A: Build complete GOST R 21.101-2020 .docx from scratch (with real frame + Form 5 & Form 6 footers,
+    // styles.xml for Heading/TOC, and optional mixed A4/A3 portrait/landscape sections!)
+    WordOoxml::RenderContext ctx;
+    ctx.landscape = landscape;
+    ctx.includeGostFrame = includeGostFrame;
+    ctx.defaultHeaderFill = WordOoxml::normalizeHexColor(args.value("header_fill").toString(), true);
+    ctx.currentGeom.landscape = landscape;
+    const QString paperSizeArg = args.value("paper_size").toString(QStringLiteral("A4")).trimmed().toUpper();
+    if (paperSizeArg == QStringLiteral("A3") || paperSizeArg == QStringLiteral("A4")) {
+        ctx.currentGeom.paperSize = paperSizeArg;
+    }
+
+    // Determine Section 1's page geometry (first page may override default orientation/paper_size)
+    WordOoxml::PageGeom firstSecGeom = ctx.currentGeom;
+    if (!pagesArr.isEmpty() && pagesArr.at(0).isObject()) {
+        firstSecGeom = WordOoxml::resolvePageGeom(pagesArr.at(0).toObject(), ctx.currentGeom);
+        ctx.currentGeom = firstSecGeom;
+        ctx.landscape = firstSecGeom.landscape;
+    }
+
+    const QString rIdFtr1 = includeGostFrame ? QStringLiteral("rIdFtr1") : QString();
+    const QString rIdFtr2 = includeGostFrame ? QStringLiteral("rIdFtr2") : QString();
+
+    QString bodyXml;
+    if (hasStructuredBody) {
+        bodyXml = WordOoxml::renderPagesOrBlocksXml(pagesArr, blocksArr, ctx, true, rIdFtr1, rIdFtr2);
+    } else {
+        bodyXml = renderBodyFragment(ctx);
+    }
+
+    // Optional organization emblem / logo inside Form 5 bottom-right cell
+    WordOoxml::EmbeddedImage orgLogo;
+    bool hasOrgLogo = false;
+    const QString orgLogoPath = args.value("organization_logo_path").toString().trimmed();
+    if (includeGostFrame && !orgLogoPath.isEmpty()) {
+        const double maxLogoH = organization.isEmpty() ? 13.0 : 8.8;
+        hasOrgLogo = WordOoxml::loadLogoForStamp(orgLogoPath, 44.0, maxLogoH, orgLogo, ctx.warnings);
+    }
+
+    const bool hasExtraSections = !ctx.extraFooters.isEmpty();
+    const QString finalFtrFirst = hasExtraSections ? QString() : rIdFtr1;
+    const QString finalFtrDefault = hasExtraSections ? ctx.extraFooters.last().rId : rIdFtr2;
+
+    QString docXml;
+    docXml += QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+        "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+        "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n"
+        "<w:body>\n");
+    docXml += bodyXml;
+    docXml += WordOoxml::buildSectPrForGeom(ctx.currentGeom, includeGostFrame, finalFtrFirst, finalFtrDefault, hasExtraSections);
+    docXml += QStringLiteral("</w:body></w:document>\n");
+
+    // [Content_Types].xml
+    QString ctXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+    bool hasPng = false, hasJpg = false;
+    for (const auto &im : ctx.images) {
+        if (im.ext == QStringLiteral("png")) hasPng = true;
+        if (im.ext == QStringLiteral("jpg") || im.ext == QStringLiteral("jpeg")) hasJpg = true;
+    }
+    if (hasOrgLogo) {
+        if (orgLogo.ext == QStringLiteral("png")) hasPng = true;
+        if (orgLogo.ext == QStringLiteral("jpg") || orgLogo.ext == QStringLiteral("jpeg")) hasJpg = true;
+    }
+    if (hasPng) ctXml += QStringLiteral("<Default Extension=\"png\" ContentType=\"image/png\"/>");
+    if (hasJpg) ctXml += QStringLiteral("<Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>");
+    ctXml += QStringLiteral(
+        "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+        "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+        "<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>");
+    if (includeGostFrame) {
+        ctXml += QStringLiteral(
+            "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>"
+            "<Override PartName=\"/word/footer2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
+        for (const auto &ef : ctx.extraFooters) {
+            ctXml += QStringLiteral("<Override PartName=\"/word/%1\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>")
+                         .arg(ef.fileName);
+        }
+    }
+    const QJsonObject customDocProps = args.value("doc_properties").toObject();
+    if (!customDocProps.isEmpty()) {
+        ctXml += QStringLiteral("<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>");
+    }
+    ctXml += QStringLiteral("</Types>");
+
+    QString rootRelsStr = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>");
+    if (!customDocProps.isEmpty()) {
+        rootRelsStr += QStringLiteral(
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>");
+    }
+    rootRelsStr += QStringLiteral("</Relationships>");
+
+    // word/_rels/document.xml.rels
+    QString docRelsXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rIdSet1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\"/>"
+        "<Relationship Id=\"rIdSty1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>");
+    if (includeGostFrame) {
+        docRelsXml += QStringLiteral(
+            "<Relationship Id=\"rIdFtr1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>"
+            "<Relationship Id=\"rIdFtr2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer2.xml\"/>");
+        for (const auto &ef : ctx.extraFooters) {
+            docRelsXml += QStringLiteral(
+                "<Relationship Id=\"%1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"%2\"/>")
+                .arg(ef.rId, ef.fileName);
+        }
+    }
+    for (const auto &im : ctx.images) {
+        docRelsXml += QStringLiteral(
+            "<Relationship Id=\"%1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/%2\"/>")
+            .arg(im.rId, WordOoxml::xmlEsc(im.fileName));
+    }
+    docRelsXml += QStringLiteral("</Relationships>");
+
+    QList<QPair<QString, QByteArray>> entries = {
+        {QStringLiteral("[Content_Types].xml"), ctXml.toUtf8()},
+        {QStringLiteral("_rels/.rels"), rootRelsStr.toUtf8()},
+        {QStringLiteral("word/_rels/document.xml.rels"), docRelsXml.toUtf8()},
+        {QStringLiteral("word/styles.xml"), WordOoxml::buildStylesXml()},
+        {QStringLiteral("word/settings.xml"), WordOoxml::buildSettingsXml(includeGostFrame)},
+        {QStringLiteral("word/document.xml"), docXml.toUtf8()}
+    };
+    if (!customDocProps.isEmpty()) {
+        QString cpXml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" "
+            "xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">");
+        int pid = 2;
+        for (auto it = customDocProps.constBegin(); it != customDocProps.constEnd(); ++it) {
+            cpXml += QStringLiteral("<property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"%1\" name=\"%2\"><vt:lpwstr>%3</vt:lpwstr></property>")
+                         .arg(pid++).arg(WordOoxml::xmlEsc(it.key()), WordOoxml::xmlEsc(it.value().toVariant().toString()));
+        }
+        cpXml += QStringLiteral("</Properties>");
+        entries.append({QStringLiteral("docProps/custom.xml"), cpXml.toUtf8()});
+    }
+    if (includeGostFrame) {
+        entries.append({QStringLiteral("word/footer1.xml"),
+                        WordOoxml::buildGostForm5FooterXml(code, projectName, title, stage, organization,
+                                                           developer, checker, gip, normControl, approver,
+                                                           firstSecGeom, qMax(1, ctx.pagesRendered),
+                                                           hasOrgLogo ? &orgLogo : nullptr)});
+        entries.append({QStringLiteral("word/footer2.xml"),
+                        WordOoxml::buildGostForm6FooterXml(code, firstSecGeom)});
+        for (const auto &ef : ctx.extraFooters) {
+            entries.append({QStringLiteral("word/") + ef.fileName,
+                            WordOoxml::buildGostForm6FooterXml(code, ef.geom)});
+        }
+        if (hasOrgLogo) {
+            const QString ftrRelsXml = QStringLiteral(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"%1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/%2\"/>"
+                "</Relationships>")
+                .arg(orgLogo.rId, WordOoxml::xmlEsc(orgLogo.fileName));
+            entries.append({QStringLiteral("word/_rels/footer1.xml.rels"), ftrRelsXml.toUtf8()});
+            entries.append({QStringLiteral("word/media/") + orgLogo.fileName, orgLogo.data});
+        }
+    }
+    for (const auto &im : ctx.images) {
+        entries.append({QStringLiteral("word/media/") + im.fileName, im.data});
+    }
+
+    if (!writeStoreZip(outPath, entries)) {
+        return makeError(QString("Failed to write GOST .docx file: %1").arg(outPath));
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"gost_frame", includeGostFrame},
+        {"gost_stamps", includeGostFrame ? QStringLiteral("GOST R 21.101-2020 Form 5 (page 1) + Form 6 (pages 2+)") : QStringLiteral("none")},
+        {"orientation", firstSecGeom.landscape ? QStringLiteral("landscape") : QStringLiteral("portrait")},
+        {"sections_rendered", ctx.sectionsRendered},
+        {"pages_rendered", ctx.pagesRendered},
+        {"blocks_rendered", ctx.blocksRendered},
+        {"tables_rendered", ctx.tablesRendered},
+        {"rows_written", ctx.rowsWritten},
+        {"columns", legacyHeaders.size()},
+        {"images_embedded", ctx.imagesEmbedded},
+        {"generated", true}
+    };
+    if (!ctx.warnings.isEmpty()) {
+        res.insert("warnings", QJsonArray::fromStringList(ctx.warnings));
+    }
+
+    if (args.value("also_export_pdf").toBool(false)) {
+        const QJsonObject pdfRes = convertToPdf(QJsonObject{
+            {"file_path", outPath},
+            {"preview_pages", args.value("preview_pages").toInt(0)}
+        });
+        if (pdfRes.value("ok").toBool()) {
+            const QJsonObject pr = pdfRes.value("result").toObject();
+            res.insert("pdf_output_path", pr.value("output_path"));
+            res.insert("pdf_page_count", pr.value("page_count"));
+            if (pr.contains("_vision_images")) res.insert("_vision_images", pr.value("_vision_images"));
+        } else {
+            res.insert("pdf_export_warning", pdfRes.value("error").toString());
+        }
+    }
+
+    const QJsonObject uploadInfo = uploadAndApplyMetadata(outPath, args);
+    for (auto it = uploadInfo.constBegin(); it != uploadInfo.constEnd(); ++it) {
+        res.insert(it.key(), it.value());
+    }
+    return makeOk(res);
+}
+
+QJsonObject AiCadOfficeEngine::buildGostXlsx(const QJsonObject &args)
+{
+    const QString sheetName = args.value("sheet_name").toString(QStringLiteral("Спецификация")).trimmed().left(31);
+    const QString title = args.value("title").toString(QStringLiteral("Спецификация оборудования, изделий и материалов")).trimmed();
+    const QString code = args.value("code").toString().trimmed();
+    const QString projectName = args.value("project_name").toString().trimmed();
+    const QJsonArray customHeaders = args.value("headers").toArray();
+    QJsonArray rows = args.value("rows").toArray();
+    if (!rows.isEmpty() && !rows.at(0).isArray() && !rows.at(0).isObject()) {
+        rows = QJsonArray{QJsonValue(rows)};
+    }
+
+    QStringList headers;
+    if (!customHeaders.isEmpty()) {
+        for (const QJsonValue &v : customHeaders) headers.append(v.toString());
+    } else {
+        headers = {
+            "Поз.",
+            "Наименование и техническая характеристика",
+            "Тип, марка, обозначение документа",
+            "Код продукции",
+            "Поставщик",
+            "Ед. изм.",
+            "Кол.",
+            "Масса 1 ед., кг",
+            "Примечание"
+        };
+    }
+
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        outPath = defaultTempDir() + QString("gost_spec_%1.xlsx").arg(uid);
+    }
+
+    // Build SpreadsheetML sheet1.xml using inlineStr so no sharedStrings indexing bugs can happen
+    QString sheetXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<sheetData>";
+
+    int rowNum = 1;
+    auto addExcelRow = [&](const QStringList &cells, int styleIdx) {
+        sheetXml += QString("<row r=\"%1\">").arg(rowNum);
+        for (int c = 0; c < cells.size(); ++c) {
+            const QString ref = colIndexToLetters(c) + QString::number(rowNum);
+            sheetXml += QString("<c r=\"%1\" t=\"inlineStr\" s=\"%2\"><is><t>%3</t></is></c>")
+                            .arg(ref)
+                            .arg(styleIdx)
+                            .arg(xmlEscape(cells[c]));
+        }
+        sheetXml += "</row>";
+        rowNum++;
+    };
+
+    addExcelRow({title}, 1);
+    if (!projectName.isEmpty() || !code.isEmpty()) {
+        addExcelRow({QString("Проект: %1  |  Шифр: %2").arg(projectName, code)}, 0);
+    }
+    rowNum++; // blank spacer row
+    addExcelRow(headers, 2);
+
+    for (const QJsonValue &rv : rows) {
+        QStringList cellVals;
+        if (rv.isArray()) {
+            for (const QJsonValue &cv : rv.toArray()) cellVals.append(cv.toVariant().toString());
+        } else if (rv.isObject()) {
+            const QJsonObject ro = rv.toObject();
+            for (const QString &h : headers) cellVals.append(ro.value(h).toVariant().toString());
+        }
+        addExcelRow(cellVals, 3);
+    }
+
+    sheetXml += "</sheetData></worksheet>";
+
+    const QByteArray stylesXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<fonts count=\"2\">"
+        "<font><sz val=\"10\"/><name val=\"Arial\"/></font>"
+        "<font><b/><sz val=\"11\"/><name val=\"Arial\"/></font>"
+        "</fonts>"
+        "<fills count=\"3\">"
+        "<fill><patternFill patternType=\"none\"/></fill>"
+        "<fill><patternFill patternType=\"gray125\"/></fill>"
+        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEAEAEA\"/></patternFill></fill>"
+        "</fills>"
+        "<borders count=\"2\">"
+        "<border><left/><right/><top/><bottom/><diagonal/></border>"
+        "<border><left style=\"thin\"/><right style=\"thin\"/><top style=\"thin\"/><bottom style=\"thin\"/></border>"
+        "</borders>"
+        "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+        "<cellXfs count=\"4\">"
+        "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+        "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+        "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"/>"
+        "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\"/>"
+        "</cellXfs>"
+        "</styleSheet>";
+
+    const QByteArray workbookXml = QString(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<sheets><sheet name=\"%1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+        "</workbook>").arg(xmlEscape(sheetName)).toUtf8();
+
+    const QByteArray wbRelsXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+        "</Relationships>";
+
+    const QByteArray rootRelsXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+        "</Relationships>";
+
+    const QByteArray contentTypesXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+        "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+        "</Types>";
+
+    const QList<QPair<QString, QByteArray>> entries = {
+        {"[Content_Types].xml", contentTypesXml},
+        {"_rels/.rels", rootRelsXml},
+        {"xl/workbook.xml", workbookXml},
+        {"xl/_rels/workbook.xml.rels", wbRelsXml},
+        {"xl/styles.xml", stylesXml},
+        {"xl/worksheets/sheet1.xml", sheetXml.toUtf8()}
+    };
+
+    if (!writeStoreZip(outPath, entries)) {
+        return makeError(QString("Failed to write GOST .xlsx file: %1").arg(outPath));
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"rows_written", rows.size()},
+        {"columns", headers.size()},
+        {"generated", true}
+    };
+
+    const QJsonObject uploadInfo = uploadAndApplyMetadata(outPath, args);
+    for (auto it = uploadInfo.constBegin(); it != uploadInfo.constEnd(); ++it) {
+        res.insert(it.key(), it.value());
+    }
+    return makeOk(res);
+}
+
+QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
+{
+    QJsonObject readArgs = args;
+    if (!readArgs.contains("max_chars")) readArgs.insert("max_chars", 50000);
+    if (!readArgs.contains("max_pages")) readArgs.insert("max_pages", 20);
+    if (!readArgs.contains("include_vision_for_scans")) readArgs.insert("include_vision_for_scans", false);
+
+    const QJsonObject docRes = readDocumentContent(readArgs);
+    if (!docRes.value("ok").toBool()) {
+        return docRes;
+    }
+
+    const QJsonObject r = docRes.value("result").toObject();
+    const int maxRemarks = qBound(1, args.value("max_remarks").toInt(150), 300);
+
+    static const QRegularExpression kNormRe(
+        R"((?:СП|ГОСТ|СНиП|ПУЭ|ПП\s*РФ|ФЗ|СанПиН|НПБ|РД|ТСН)\s*(?:Р\s*)?\d[\d\.\-/:]*(?:\s*(?:п\.|пункт|разд\.|табл\.)\s*[\d\.]+)?)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kSectionHintRe(
+        R"((?:Том\s*\d[\d\.]*|Раздел\s*\d[\d\.]*|\b(?:ПЗ|ПЗУ|СПОЗУ|АР|КР|КЖ|КМ|КД|ИОС|ЭОМ|ЭО|ЭМ|ЭН|ЭС|ВК|НВК|ОВ|ОВиК|ТС|ГСВ|ГСН|СС|АК|АТХ|ТХ|ПОС|ПОД|ООС|ПБ|МЭЭ|ОДИ|СМ|СД|ИГДИ|ИГИ|ИЭИ)\b))");
+
+    auto extractNorms = [&](const QString &txt) -> QString {
+        QStringList found;
+        auto it = kNormRe.globalMatch(txt);
+        while (it.hasNext() && found.size() < 4) {
+            const QString s = it.next().captured(0).simplified();
+            if (!found.contains(s, Qt::CaseInsensitive)) found.append(s);
+        }
+        return found.join(QStringLiteral("; "));
+    };
+
+    auto extractSectionHint = [&](const QString &txt) -> QString {
+        const auto m = kSectionHintRe.match(txt);
+        return m.hasMatch() ? m.captured(0).simplified() : QString();
+    };
+
+    QJsonArray remarks;
+    QString parseMode;
+
+    // Strategy 1: Parse structured tables from Word (.docx) or Excel (.xlsx)
+    auto parseTableRows = [&](const QJsonArray &rowsArr) {
+        if (rowsArr.size() < 2) return;
+        int hdrRow = -1;
+        int colNum = -1, colSec = -1, colText = -1, colNorm = -1, colResp = -1;
+
+        for (int rIdx = 0; rIdx < qMin(5, rowsArr.size()); ++rIdx) {
+            const QJsonArray row = rowsArr[rIdx].toArray();
+            int cNum = -1, cSec = -1, cText = -1, cNorm = -1, cResp = -1;
+            for (int c = 0; c < row.size(); ++c) {
+                const QString h = row[c].toString().toLower().simplified();
+                if (h.isEmpty()) continue;
+                if (cNum < 0 && (h == "№" || h.contains("п/п") || h.contains("номер"))) cNum = c;
+                else if (cSec < 0 && (h.contains("раздел") || h.contains("том") || h.contains("шифр") || h.contains("марка") || h.contains("лист"))) cSec = c;
+                else if (cNorm < 0 && (h.contains("норм") || h.contains("основан") || h.contains("пункт") || h.contains("ссылк"))) cNorm = c;
+                else if (cResp < 0 && (h.contains("ответ") || h.contains("устранен") || h.contains("принят") || h.contains("мероприят"))) cResp = c;
+                else if (cText < 0 && (h.contains("замечан") || h.contains("содержан") || h.contains("суть") || h.contains("текст") || h.contains("вопрос") || h.contains("описан"))) cText = c;
+            }
+            if (cText >= 0) {
+                hdrRow = rIdx;
+                colNum = cNum; colSec = cSec; colText = cText; colNorm = cNorm; colResp = cResp;
+                break;
+            }
+        }
+        if (hdrRow < 0 || colText < 0) return;
+
+        QString currentSection;
+        for (int rIdx = hdrRow + 1; rIdx < rowsArr.size() && remarks.size() < maxRemarks; ++rIdx) {
+            const QJsonArray row = rowsArr[rIdx].toArray();
+            auto cellAt = [&](int idx) -> QString {
+                return (idx >= 0 && idx < row.size()) ? row[idx].toString().simplified() : QString();
+            };
+            const QString txt = cellAt(colText);
+            const QString num = cellAt(colNum);
+            const QString sec = cellAt(colSec);
+            if (!sec.isEmpty()) currentSection = sec;
+
+            // Detect section subheader rows spanning the table
+            if (txt.isEmpty() && !sec.isEmpty()) continue;
+            if (txt.size() < 8) continue;
+
+            const QString norm = !cellAt(colNorm).isEmpty() ? cellAt(colNorm) : extractNorms(txt);
+            const QString secHint = !sec.isEmpty() ? sec : (!currentSection.isEmpty() ? currentSection : extractSectionHint(txt));
+            remarks.append(QJsonObject{
+                {"index", remarks.size() + 1},
+                {"remark_num", num.isEmpty() ? QString::number(remarks.size() + 1) : num},
+                {"section_hint", secHint},
+                {"norm_ref", norm},
+                {"text", txt},
+                {"existing_response", cellAt(colResp)}
+            });
+        }
+    };
+
+    if (r.contains("tables")) {
+        for (const QJsonValue &tv : r.value("tables").toArray()) {
+            parseTableRows(tv.toArray());
+        }
+        if (!remarks.isEmpty()) parseMode = QStringLiteral("docx_table");
+    }
+    if (remarks.isEmpty() && r.contains("sheets")) {
+        for (const QJsonValue &sv : r.value("sheets").toArray()) {
+            parseTableRows(sv.toObject().value("rows").toArray());
+        }
+        if (!remarks.isEmpty()) parseMode = QStringLiteral("xlsx_table");
+    }
+
+    // Collect full raw text for Strategy 2 (numbered paragraphs from PDF / DOC / DOCX / TXT)
+    QStringList allLines;
+    if (r.contains("paragraphs")) {
+        for (const QJsonValue &pv : r.value("paragraphs").toArray()) {
+            allLines.append(pv.toString());
+        }
+    } else if (r.contains("pages")) {
+        for (const QJsonValue &pgv : r.value("pages").toArray()) {
+            const QString pt = pgv.toObject().value("text").toString();
+            for (const QString &ln : pt.split('\n')) allLines.append(ln);
+        }
+    } else if (r.contains("text")) {
+        for (const QString &ln : r.value("text").toString().split('\n')) allLines.append(ln);
+    }
+
+    if (remarks.isEmpty() && !allLines.isEmpty()) {
+        static const QRegularExpression kSecHeaderRe(
+            R"(^(?:Раздел|Том|Подраздел|Часть)\s+[\d\.]+.*$)",
+            QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression kItemStartRe(
+            R"(^\s*(?:(?:Замечание|Пункт|П\.)\s*№?\s*)?(\d+(?:\.\d+){0,2})\s*[\.\):—–\-]\s+(.+)$)",
+            QRegularExpression::CaseInsensitiveOption);
+
+        QString currentSection;
+        QString curNum;
+        QString curText;
+
+        auto flushItem = [&]() {
+            const QString cleaned = curText.simplified();
+            if (!curNum.isEmpty() && cleaned.size() >= 12 && remarks.size() < maxRemarks) {
+                QString secHint = extractSectionHint(cleaned);
+                if (secHint.isEmpty()) secHint = currentSection;
+                remarks.append(QJsonObject{
+                    {"index", remarks.size() + 1},
+                    {"remark_num", curNum},
+                    {"section_hint", secHint},
+                    {"norm_ref", extractNorms(cleaned)},
+                    {"text", cleaned},
+                    {"existing_response", QString()}
+                });
+            }
+            curNum.clear();
+            curText.clear();
+        };
+
+        for (const QString &rawLine : allLines) {
+            const QString line = rawLine.trimmed();
+            if (line.isEmpty()) continue;
+
+            if (kSecHeaderRe.match(line).hasMatch() && line.size() < 160) {
+                flushItem();
+                currentSection = line.left(120);
+                continue;
+            }
+
+            const auto m = kItemStartRe.match(line);
+            if (m.hasMatch()) {
+                const QString candNum = m.captured(1);
+                const QString candBody = m.captured(2).trimmed();
+                // Avoid splitting on dates like "12.05.2026 ..." or lone numbers
+                if (!candBody.isEmpty() && candNum.size() <= 8) {
+                    flushItem();
+                    curNum = candNum;
+                    curText = candBody;
+                    continue;
+                }
+            }
+
+            if (!curNum.isEmpty()) {
+                curText += QStringLiteral(" ") + line;
+            }
+        }
+        flushItem();
+        if (!remarks.isEmpty()) parseMode = QStringLiteral("numbered_text");
+    }
+
+    QString rawPreview = allLines.join(QStringLiteral("\n"));
+    if (rawPreview.size() > 14000) rawPreview = rawPreview.left(14000) + QStringLiteral("\n...[обрезано]");
+
+    QJsonObject out{
+        {"plot_id", r.value("plot_id").toInt(0)},
+        {"source_title", r.value("title").toString()},
+        {"format", r.value("format").toString()},
+        {"parse_mode", parseMode.isEmpty() ? QStringLiteral("raw_text_only") : parseMode},
+        {"remarks_count", remarks.size()},
+        {"remarks", remarks},
+        {"raw_text_preview", rawPreview},
+        {"truncated", r.value("truncated").toBool(false)}
+    };
+    if (r.contains("total_pages")) out.insert("total_pages", r.value("total_pages"));
+    if (r.contains("is_scanned")) out.insert("is_scanned", r.value("is_scanned"));
+    return makeOk(out);
+}
+
+QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &args)
+{
+    const QJsonArray remarks = args.value("remarks").toArray();
+    if (remarks.isEmpty()) {
+        return makeError("Параметр remarks (массив ответов на замечания) обязателен и не может быть пустым.");
+    }
+
+    const QString title = args.value("title").toString(QStringLiteral("Сводная таблица ответов на замечания экспертизы")).trimmed();
+    const QString expertiseName = args.value("expertise_name").toString().trimmed();
+    const QString objectName = args.value("object_name").toString().trimmed();
+    const QString cipher = !args.value("cipher").toString().trimmed().isEmpty()
+        ? args.value("cipher").toString().trimmed()
+        : args.value("code").toString().trimmed();
+    const QString letterRef = args.value("letter_ref").toString().trimmed();
+    const QString gipName = args.value("gip_name").toString().trimmed();
+    const bool alsoXlsx = args.value("also_build_xlsx").toBool(false);
+
+    bool includeStatus = false;
+    for (const QJsonValue &rv : remarks) {
+        if (!rv.toObject().value("status").toString().trimmed().isEmpty()) {
+            includeStatus = true;
+            break;
+        }
+    }
+
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    QString outPath = args.value("output_path").toString().trimmed();
+    if (outPath.isEmpty()) {
+        QString slug = cipher.isEmpty() ? QStringLiteral("expertise_answers") : cipher;
+        slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+        while (slug.contains(QStringLiteral("__"))) slug.replace(QStringLiteral("__"), QStringLiteral("_"));
+        outPath = defaultTempDir() + QStringLiteral("%1_ответы_%2.docx").arg(slug, uid);
+    }
+
+    QStringList headers = {
+        QStringLiteral("№ п/п"),
+        QStringLiteral("Раздел / Том"),
+        QStringLiteral("Содержание замечания экспертизы"),
+        QStringLiteral("Ответ проектировщика (принятые меры)"),
+        QStringLiteral("Внесённые изменения (шифр / листы)"),
+        QStringLiteral("Исполнитель")
+    };
+    QList<int> colWidthsTwips = {900, 1700, 4400, 4600, 2200, 1600}; // Sum = 15400 twips (~271 mm on A4 Landscape)
+    if (includeStatus) {
+        headers.append(QStringLiteral("Статус"));
+        colWidthsTwips = {800, 1500, 4000, 4200, 2000, 1500, 1400};
+    }
+
+    const QString expertiseHeaderFill = WordOoxml::normalizeHexColor(args.value("header_fill").toString(), true);
+
+    auto makeParagraphXml = [](const QString &text, bool bold, int halfPt, const QString &align = QStringLiteral("left"),
+                               int spaceBefore = 40, int spaceAfter = 60, bool keepNext = false) -> QString {
+        QString out;
+        const QStringList lines = WordOoxml::sanitizeDocText(text).split(QChar('\n'));
+        for (int i = 0; i < lines.size(); ++i) {
+            // Strict ECMA-376 CT_PPr order: keepNext -> spacing -> jc
+            out += QString(
+                "<w:p><w:pPr>%1<w:spacing w:before=\"%2\" w:after=\"%3\" w:line=\"240\" w:lineRule=\"auto\"/><w:jc w:val=\"%4\"/></w:pPr>"
+                "<w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
+                "%5<w:sz w:val=\"%6\"/><w:szCs w:val=\"%6\"/></w:rPr>"
+                "<w:t xml:space=\"preserve\">%7</w:t></w:r></w:p>")
+                .arg(keepNext ? QStringLiteral("<w:keepNext/>") : QString())
+                .arg(i == 0 ? spaceBefore : 20)
+                .arg(i == lines.size() - 1 ? spaceAfter : 20)
+                .arg(align)
+                .arg(bold ? QStringLiteral("<w:b/>") : QString())
+                .arg(halfPt)
+                .arg(xmlEscape(lines[i]));
+        }
+        return out;
+    };
+
+    QString bodyXml;
+    bodyXml += makeParagraphXml(title.toUpper(), true, 26, QStringLiteral("center"), 0, 100, true);
+    if (!expertiseName.isEmpty()) {
+        bodyXml += makeParagraphXml(QStringLiteral("Экспертный орган: %1").arg(expertiseName), true, 22, QStringLiteral("center"), 0, 60);
+    }
+    if (!objectName.isEmpty()) {
+        bodyXml += makeParagraphXml(QStringLiteral("Объект капитального строительства: %1").arg(objectName), false, 22, QStringLiteral("left"), 40, 40);
+    }
+    QStringList metaLine;
+    if (!cipher.isEmpty()) metaLine << QStringLiteral("Шифр: %1").arg(cipher);
+    if (!letterRef.isEmpty()) metaLine << QStringLiteral("Основание: %1").arg(letterRef);
+    metaLine << QStringLiteral("Дата формирования: %1").arg(QDate::currentDate().toString("dd.MM.yyyy"));
+    bodyXml += makeParagraphXml(metaLine.join(QStringLiteral("   |   ")), false, 20, QStringLiteral("left"), 20, 140);
+
+    // Build table with repeating header (<w:tblHeader/>) and <w:cantSplit/> rows
+    // Strict ECMA-376 CT_TblPr order: tblW -> tblBorders -> tblLayout -> tblCellMar
+    bodyXml += "<w:tbl><w:tblPr>"
+               "<w:tblW w:w=\"15400\" w:type=\"dxa\"/>"
+               "<w:tblBorders>"
+               "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+               "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+               "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+               "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
+               "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>"
+               "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>"
+               "</w:tblBorders>"
+               "<w:tblLayout w:type=\"fixed\"/>"
+               "<w:tblCellMar>"
+               "<w:top w:w=\"70\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/>"
+               "<w:bottom w:w=\"70\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/>"
+               "</w:tblCellMar>"
+               "</w:tblPr><w:tblGrid>";
+    for (int w : colWidthsTwips) {
+        bodyXml += QString("<w:gridCol w:w=\"%1\"/>").arg(w);
+    }
+    bodyXml += "</w:tblGrid>";
+
+    // Header row (GOST white background by default + crisp 1pt divider below; optional header_fill)
+    // Strict ECMA-376 CT_TcPr order: tcW -> tcBorders -> shd -> vAlign
+    const QString hdrShdXml = !expertiseHeaderFill.isEmpty()
+        ? QStringLiteral("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"%1\"/>").arg(xmlEscape(expertiseHeaderFill))
+        : QString();
+    bodyXml += "<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>";
+    for (int c = 0; c < headers.size(); ++c) {
+        bodyXml += QString("<w:tc><w:tcPr><w:tcW w:w=\"%1\" w:type=\"dxa\"/>"
+                           "<w:tcBorders><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/></w:tcBorders>"
+                           "%2<w:vAlign w:val=\"center\"/></w:tcPr>%3</w:tc>")
+                       .arg(colWidthsTwips[c])
+                       .arg(hdrShdXml)
+                       .arg(makeParagraphXml(headers[c], true, 20, QStringLiteral("center"), 20, 20, !remarks.isEmpty()));
+    }
+    bodyXml += "</w:tr>";
+
+    // Data rows (and mirror for optional XLSX export)
+    QJsonArray xlsxRows;
+    int idx = 0;
+    for (const QJsonValue &rv : remarks) {
+        ++idx;
+        const QJsonObject ro = rv.toObject();
+        const QString num = !ro.value("remark_num").toString().trimmed().isEmpty()
+            ? ro.value("remark_num").toString().trimmed()
+            : (!ro.value("num").toVariant().toString().trimmed().isEmpty()
+                   ? ro.value("num").toVariant().toString().trimmed()
+                   : QString::number(idx));
+        const QString sec = ro.value("section").toString().trimmed();
+        QString remText = ro.value("remark_text").toString().trimmed();
+        const QString normRef = ro.value("norm_ref").toString().trimmed();
+        if (!normRef.isEmpty() && !remText.contains(normRef, Qt::CaseInsensitive)) {
+            remText += QStringLiteral("\n(Основание: %1)").arg(normRef);
+        }
+        const QString respText = ro.value("response_text").toString().trimmed();
+        const QString changed = ro.value("changed_sheets").toString().trimmed();
+        const QString exec = ro.value("executor").toString().trimmed();
+        const QString st = ro.value("status").toString().trimmed();
+
+        QStringList cells = {num, sec, remText, respText, changed, exec};
+        if (includeStatus) cells.append(st);
+
+        QJsonArray xRow;
+        for (const QString &s : cells) xRow.append(s);
+        xlsxRows.append(xRow);
+
+        bodyXml += "<w:tr><w:trPr><w:cantSplit/></w:trPr>";
+        for (int c = 0; c < cells.size(); ++c) {
+            const bool centerCell = (c == 0) || (includeStatus && c == cells.size() - 1 && cells[c].size() <= 20);
+            const QString align = centerCell ? QStringLiteral("center") : QStringLiteral("left");
+            bodyXml += QString("<w:tc><w:tcPr><w:tcW w:w=\"%1\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>%2</w:tc>")
+                           .arg(colWidthsTwips[c])
+                           .arg(makeParagraphXml(cells[c], false, 20, align, 20, 20));
+        }
+        bodyXml += "</w:tr>";
+    }
+    bodyXml += "</w:tbl>";
+
+    // Signature footer block
+    bodyXml += makeParagraphXml(QStringLiteral(""), false, 20, QStringLiteral("left"), 120, 60);
+    bodyXml += makeParagraphXml(
+        QStringLiteral("Главный инженер проекта   _______________________   %1        «___» ____________ %2 г.")
+            .arg(gipName.isEmpty() ? QStringLiteral("/ _____________________ /") : (QStringLiteral("/ ") + gipName + QStringLiteral(" /")))
+            .arg(QDate::currentDate().year()),
+        false, 22, QStringLiteral("left"), 80, 40);
+
+    // Landscape A4 section (w=16838, h=11906 twips, margins 12mm/10mm)
+    const QByteArray documentXml = QString(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        "<w:body>%1"
+        "<w:sectPr><w:pgSz w:w=\"16838\" w:h=\"11906\" w:orient=\"landscape\"/>"
+        "<w:pgMar w:top=\"720\" w:right=\"720\" w:bottom=\"720\" w:left=\"720\"/></w:sectPr>"
+        "</w:body></w:document>").arg(bodyXml).toUtf8();
+
+    const QByteArray contentTypesXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+        "</Types>";
+
+    const QByteArray relsXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+        "</Relationships>";
+
+    const QList<QPair<QString, QByteArray>> entries = {
+        {"[Content_Types].xml", contentTypesXml},
+        {"_rels/.rels", relsXml},
+        {"word/document.xml", documentXml}
+    };
+
+    if (!writeStoreZip(outPath, entries)) {
+        return makeError(QString("Не удалось записать .docx файл ответов на замечания: %1").arg(outPath));
+    }
+
+    QJsonObject res{
+        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"remarks_written", remarks.size()},
+        {"orientation", QStringLiteral("A4 landscape")},
+        {"generated", true}
+    };
+    int emptyRemarks = 0;
+    for (const QJsonValue &rv : remarks) {
+        const QJsonObject ro = rv.toObject();
+        if (ro.value("remark_text").toString().trimmed().isEmpty() &&
+            ro.value("response_text").toString().trimmed().isEmpty()) {
+            ++emptyRemarks;
+        }
+    }
+    if (emptyRemarks > 0) {
+        res.insert("warning", QStringLiteral("ВНИМАНИЕ: %1 из %2 строк remarks оказались пустыми! Передавайте в каждом элементе remarks поля: remark_num, section, remark_text, norm_ref, response_text, changed_sheets.")
+                                  .arg(emptyRemarks).arg(remarks.size()));
+    }
+
+    if (alsoXlsx) {
+        QJsonArray xHdrs;
+        for (const QString &h : headers) xHdrs.append(h);
+        QString xlsxPath = outPath;
+        if (xlsxPath.endsWith(QStringLiteral(".docx"), Qt::CaseInsensitive)) {
+            xlsxPath.chop(5);
+        }
+        xlsxPath += QStringLiteral(".xlsx");
+        const QJsonObject xRes = buildGostXlsx(QJsonObject{
+            {"sheet_name", QStringLiteral("Ответы на замечания")},
+            {"title", title},
+            {"project_name", objectName},
+            {"code", cipher},
+            {"headers", xHdrs},
+            {"rows", xlsxRows},
+            {"output_path", xlsxPath}
+        });
+        if (xRes.value("ok").toBool()) {
+            res.insert("xlsx_output_path", xRes.value("result").toObject().value("output_path"));
+        }
+    }
+
+    QJsonObject upArgs = args;
+    if (!upArgs.contains("project_id") && upArgs.value("upload_project_id").toInt(0) > 0) {
+        upArgs.insert("project_id", upArgs.value("upload_project_id").toInt());
+    }
+    if (upArgs.value("name").toString().trimmed().isEmpty() && !upArgs.value("name_bottom").toString().trimmed().isEmpty()) {
+        upArgs.insert("name", upArgs.value("name_bottom").toString().trimmed());
+    }
+    if (upArgs.value("project_id").toInt(0) > 0 && !upArgs.value("_no_db_upload").toBool(false)) {
+        const QJsonObject uploadInfo = uploadAndApplyMetadata(outPath, upArgs);
+        for (auto it = uploadInfo.constBegin(); it != uploadInfo.constEnd(); ++it) {
+            res.insert(it.key(), it.value());
+        }
+    } else {
+        res.insert("uploaded", false);
+    }
+    return makeOk(res);
+}
+

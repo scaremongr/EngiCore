@@ -1,0 +1,97 @@
+#ifndef AICONTEXTCOMPACTOR_H
+#define AICONTEXTCOMPACTOR_H
+
+#include "AiLib_global.h"
+
+#include <QJsonArray>
+#include <QString>
+
+enum class AiCompactionAction {
+    None = 0,
+    Tier1Surgical, // 70..82% of model window: drop old vision base64 & noisy listings, keep docs/facts intact
+    Tier2Semantic  // >82% of model window (or manual / overflow): LLM structured engineering handoff summary
+};
+
+struct AiContextUsage {
+    int estimatedTokens = 0;
+    int contextWindowTokens = 128000;
+    int percent = 0;
+    AiCompactionAction recommendedAction = AiCompactionAction::None;
+};
+
+struct AiPruneStats {
+    bool changed = false;
+    int imagesStripped = 0;
+    int noisyToolsPruned = 0;
+    int duplicateReadsPruned = 0;
+    int tokensBefore = 0;
+    int tokensAfter = 0;
+};
+
+/// Adaptive 3-tier context manager for long engineering dialogues:
+///  - Tier 0 (<70% of model window): untouched verbatim history (preserves Prompt Caching & full fidelity).
+///  - Tier 1 (70..82%): surgical pruning of old Vision base64 payloads, failed/noisy tool listings,
+///    and superseded duplicate document reads — NEVER touches unique read documents or recent turns.
+///  - Tier 2 (>82%, manual compact, or context_length_exceeded recovery): builds a structured Russian
+///    engineering handoff prompt for the LLM itself to summarize older history while preserving every
+///    ID, cipher, number, finding, and list of already-read docs; includes structured deterministic fallback.
+class AILIB_EXPIMP AiContextCompactor
+{
+public:
+    static constexpr int kTier1ThresholdPercent = 70;
+    static constexpr int kTier2ThresholdPercent = 82;
+
+    static int estimateSingleMessageTokens(const QJsonObject &msg);
+    static int estimateMessagesTokens(const QJsonArray &messages,
+                                      int lastKnownPromptTokens = 0,
+                                      int msgCountAtLastPrompt = 0);
+
+    static AiContextUsage assessUsage(const QJsonArray &messages,
+                                      int contextWindowTokens,
+                                      int lastKnownPromptTokens = 0,
+                                      int msgCountAtLastPrompt = 0);
+
+    static AiPruneStats applyTier1SurgicalPrune(QJsonArray &messages, int keepTail = 12);
+
+    /// Computes a safe split index in [2 .. messages.size()-1] that never splits an assistant(tool_calls)->tool group.
+    /// Returns -1 if the conversation is too short to split safely.
+    static int findSafeSplitIndex(const QJsonArray &messages, int keepTail = 8);
+
+    /// Builds a 2-message (system + user) request asking the LLM to synthesize a lossless engineering handoff summary
+    /// of messages[1 .. splitIndex-1]. Returns empty array if history is too short to compact.
+    static QJsonArray buildSemanticCompactionRequest(const QJsonArray &messages,
+                                                     int keepTail = 8,
+                                                     int *outSplitIndex = nullptr);
+
+    /// Replaces messages[1 .. splitIndex-1] with the LLM-generated structured summary, keeping system prompt & tail verbatim.
+    static QJsonArray applySemanticSummary(const QJsonArray &messages,
+                                           int splitIndex,
+                                           const QString &summaryMarkdown);
+
+    /// Deterministic offline fallback preserving key IDs, paths, user goals, and assistant conclusions.
+    static bool applyDeterministicFallbackDigest(QJsonArray &messages, int keepTail = 8);
+
+    /// Detects provider error messages indicating context window overflow.
+    static bool isContextOverflowError(const QString &errorText);
+
+    struct ReasoningLoopInfo {
+        bool loopDetected = false;
+        bool isHardCapOnly = false;
+        QString reason;
+        int originalChars = 0;
+        int loopStartHint = -1;
+    };
+
+    /// Fast pure-C++ real-time detector for DeepSeek/reasoning-model Chain-of-Thought loops
+    /// (cyclic tail repetition, repeated thought blocks, low 4-gram diversity churn, or runaway cap).
+    /// Designed for zero false positives on legitimate long engineering calculations / complex CAD scripts.
+    static ReasoningLoopInfo detectReasoningLoop(const QString &reasoning, int maxSafeChars = 120000);
+
+    /// Strips any repeating/looped tail from interrupted reasoning and extracts a clean, compact
+    /// engineering handoff excerpt (head plan + latest unique pre-loop conclusions, capped to maxChars).
+    static QString extractUsefulReasoningExcerpt(const QString &rawReasoning,
+                                                 int maxChars = 6000,
+                                                 int *removedLoopCharsOut = nullptr);
+};
+
+#endif // AICONTEXTCOMPACTOR_H

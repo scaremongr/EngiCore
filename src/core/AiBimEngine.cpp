@@ -1,0 +1,1308 @@
+#include "AiBimEngine.h"
+#include "AiExcelProEngine.h"
+
+#include <QDate>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QMap>
+#include <QRegularExpression>
+#include <QSet>
+#include <QtMath>
+#include <algorithm>
+
+namespace {
+
+QJsonObject makeOk(const QJsonValue &res)
+{
+    return QJsonObject{{"ok", true}, {"result", res}};
+}
+
+QJsonObject makeError(const QString &msg)
+{
+    return QJsonObject{{"ok", false}, {"error", msg}};
+}
+
+struct StepEntity {
+    int id = 0;
+    QString type; // UPPERCASE e.g. "IFCWALL"
+    QStringList args;
+};
+
+struct IfcElementInfo {
+    int stepId = 0;
+    QString ifcClass;       // e.g. "IFCWALL"
+    QString globalId;
+    QString name;
+    QString description;
+    QString objectType;
+    QString tag;
+    QString longName;       // IfcSpace / IfcBuildingStorey
+    QString storey;
+    int placementRef = 0;
+    int psetCount = 0;
+    bool hasClassification = false;
+    QString classificationCode;
+    bool hasLoadBearing = false;
+    bool hasIsExternal = false;
+    bool hasFireRating = false;
+    double lengthM = 0.0;
+    double areaM2 = 0.0;
+    double volumeM3 = 0.0;
+    double weightKg = 0.0;
+    QMap<QString, QString> keyProps;
+};
+
+struct ParsedIfcModel {
+    QString filePath;
+    QString fileName;
+    qint64 fileSizeBytes = 0;
+    QString schema;
+    QString authoringApp;
+    QString timestamp;
+    QString organization;
+    QString projectName;
+    QString buildingName;
+
+    double lengthToMeters = 1.0; // 0.001 for mm, 1.0 for m
+    QString lengthUnitLabel;
+    bool hasAreaUnit = false;
+    bool hasVolumeUnit = false;
+
+    int projectCount = 0;
+    int siteCount = 0;
+    int buildingCount = 0;
+    QList<QPair<QString, double>> storeys; // name, elevation (m)
+    QHash<int, StepEntity> entities;
+    QList<IfcElementInfo> elements;
+    QList<IfcElementInfo> spaces;
+};
+
+QStringList splitTopLevelArgs(const QString &body)
+{
+    QStringList out;
+    QString cur;
+    int depth = 0;
+    bool inStr = false;
+    const int n = body.size();
+    for (int i = 0; i < n; ++i) {
+        const QChar ch = body.at(i);
+        if (inStr) {
+            cur.append(ch);
+            if (ch == QLatin1Char('\'')) {
+                if (i + 1 < n && body.at(i + 1) == QLatin1Char('\'')) {
+                    cur.append(body.at(++i));
+                } else {
+                    inStr = false;
+                }
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('\'')) {
+            inStr = true;
+            cur.append(ch);
+        } else if (ch == QLatin1Char('(')) {
+            ++depth;
+            cur.append(ch);
+        } else if (ch == QLatin1Char(')')) {
+            if (depth > 0) --depth;
+            cur.append(ch);
+        } else if (ch == QLatin1Char(',') && depth == 0) {
+            out.append(cur.trimmed());
+            cur.clear();
+        } else {
+            cur.append(ch);
+        }
+    }
+    if (!cur.trimmed().isEmpty() || !out.isEmpty()) {
+        out.append(cur.trimmed());
+    }
+    return out;
+}
+
+QString unquoteStepArg(const QString &arg)
+{
+    const QString t = arg.trimmed();
+    if (t.isEmpty() || t == QLatin1String("$") || t == QLatin1String("*")) return {};
+    if (t.size() >= 2 && t.startsWith(QLatin1Char('\'')) && t.endsWith(QLatin1Char('\''))) {
+        return AiBimEngine::decodeStepString(t.mid(1, t.size() - 2));
+    }
+    // Handle typed values like IFCLABEL('text') / IFCIDENTIFIER('id') / IFCTEXT('...')
+    const int lp = t.indexOf(QLatin1Char('('));
+    if (lp > 0 && t.endsWith(QLatin1Char(')'))) {
+        return unquoteStepArg(t.mid(lp + 1, t.size() - lp - 2));
+    }
+    return {};
+}
+
+double parseStepDouble(const QString &arg, bool *okOut = nullptr)
+{
+    QString t = arg.trimmed();
+    if (t.isEmpty() || t == QLatin1String("$") || t == QLatin1String("*")) {
+        if (okOut) *okOut = false;
+        return 0.0;
+    }
+    const int lp = t.indexOf(QLatin1Char('('));
+    if (lp > 0 && t.endsWith(QLatin1Char(')'))) {
+        t = t.mid(lp + 1, t.size() - lp - 2).trimmed();
+    }
+    bool ok = false;
+    const double v = t.toDouble(&ok);
+    if (okOut) *okOut = ok;
+    return ok ? v : 0.0;
+}
+
+int parseStepRef(const QString &arg)
+{
+    const QString t = arg.trimmed();
+    if (t.size() >= 2 && t.startsWith(QLatin1Char('#'))) {
+        bool ok = false;
+        const int id = t.mid(1).toInt(&ok);
+        return ok ? id : 0;
+    }
+    return 0;
+}
+
+QList<int> parseStepRefList(const QString &arg)
+{
+    QList<int> ids;
+    QString t = arg.trimmed();
+    if (t.startsWith(QLatin1Char('(')) && t.endsWith(QLatin1Char(')'))) {
+        t = t.mid(1, t.size() - 2);
+    }
+    for (const QString &part : t.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        const int ref = parseStepRef(part);
+        if (ref > 0) ids.append(ref);
+    }
+    return ids;
+}
+
+bool isAuditableBuildingElement(const QString &ifcClass)
+{
+    static const QSet<QString> kClasses = {
+        QStringLiteral("IFCWALL"), QStringLiteral("IFCWALLSTANDARDCASE"), QStringLiteral("IFCCURTAINWALL"),
+        QStringLiteral("IFCSLAB"), QStringLiteral("IFCSLABSTANDARDCASE"), QStringLiteral("IFCROOF"),
+        QStringLiteral("IFCCOLUMN"), QStringLiteral("IFCCOLUMNSTANDARDCASE"),
+        QStringLiteral("IFCBEAM"), QStringLiteral("IFCBEAMSTANDARDCASE"),
+        QStringLiteral("IFCFOOTING"), QStringLiteral("IFCPILE"), QStringLiteral("IFCMEMBER"),
+        QStringLiteral("IFCPLATE"), QStringLiteral("IFCREINFORCINGBAR"), QStringLiteral("IFCREINFORCINGMESH"),
+        QStringLiteral("IFCDOOR"), QStringLiteral("IFCDOORSTANDARDCASE"),
+        QStringLiteral("IFCWINDOW"), QStringLiteral("IFCWINDOWSTANDARDCASE"),
+        QStringLiteral("IFCSTAIR"), QStringLiteral("IFCSTAIRFLIGHT"), QStringLiteral("IFCRAMP"),
+        QStringLiteral("IFCRAILING"), QStringLiteral("IFCCOVERING"), QStringLiteral("IFCFURNISHINGELEMENT"),
+        QStringLiteral("IFCFURNITURE"), QStringLiteral("IFCBUILDINGELEMENTPROXY"),
+        QStringLiteral("IFCDUCTSEGMENT"), QStringLiteral("IFCDUCTFITTING"), QStringLiteral("IFCPIPESEGMENT"),
+        QStringLiteral("IFCPIPEFITTING"), QStringLiteral("IFCCABLESEGMENT"), QStringLiteral("IFCCABLECARRIERSEGMENT"),
+        QStringLiteral("IFCFLOWTERMINAL"), QStringLiteral("IFCFLOWSEGMENT"), QStringLiteral("IFCFLOWFITTING"),
+        QStringLiteral("IFCFLOWCONTROLLER"), QStringLiteral("IFCFLOWMOVINGDEVICE"), QStringLiteral("IFCFLOWSTORAGEDEVICE"),
+        QStringLiteral("IFCENERGYCONVERSIONDEVICE"), QStringLiteral("IFCDISTRIBUTIONELEMENT"),
+        QStringLiteral("IFCDISTRIBUTIONCONTROLELEMENT"), QStringLiteral("IFCAIRTERMINAL"),
+        QStringLiteral("IFCSANITARYTERMINAL"), QStringLiteral("IFCLIGHTFIXTURE"), QStringLiteral("IFCELECTRICDISTRIBUTIONBOARD"),
+        QStringLiteral("IFCPUMP"), QStringLiteral("IFCFAN"), QStringLiteral("IFCBOILER"), QStringLiteral("IFCCHILLER"),
+        QStringLiteral("IFCVALVE"), QStringLiteral("IFCDAMPER")
+    };
+    return kClasses.contains(ifcClass);
+}
+
+bool isStructuralOrEnclosingElement(const QString &ifcClass)
+{
+    return ifcClass.startsWith(QLatin1String("IFCWALL")) ||
+           ifcClass.startsWith(QLatin1String("IFCSLAB")) ||
+           ifcClass.startsWith(QLatin1String("IFCCOLUMN")) ||
+           ifcClass.startsWith(QLatin1String("IFCBEAM")) ||
+           ifcClass.startsWith(QLatin1String("IFCDOOR")) ||
+           ifcClass.startsWith(QLatin1String("IFCWINDOW")) ||
+           ifcClass == QLatin1String("IFCROOF") ||
+           ifcClass == QLatin1String("IFCFOOTING");
+}
+
+QString russianCategoryForIfcClass(const QString &ifcClass)
+{
+    if (ifcClass.startsWith(QLatin1String("IFCWALL")) || ifcClass == QLatin1String("IFCCURTAINWALL")) return QStringLiteral("Стены и витражи");
+    if (ifcClass.startsWith(QLatin1String("IFCSLAB"))) return QStringLiteral("Перекрытия и плиты");
+    if (ifcClass == QLatin1String("IFCROOF")) return QStringLiteral("Кровля");
+    if (ifcClass.startsWith(QLatin1String("IFCCOLUMN"))) return QStringLiteral("Колонны");
+    if (ifcClass.startsWith(QLatin1String("IFCBEAM")) || ifcClass == QLatin1String("IFCMEMBER")) return QStringLiteral("Балки и стержни");
+    if (ifcClass == QLatin1String("IFCFOOTING") || ifcClass == QLatin1String("IFCPILE")) return QStringLiteral("Фундаменты и сваи");
+    if (ifcClass.startsWith(QLatin1String("IFCDOOR"))) return QStringLiteral("Двери");
+    if (ifcClass.startsWith(QLatin1String("IFCWINDOW"))) return QStringLiteral("Окна");
+    if (ifcClass.startsWith(QLatin1String("IFCSTAIR")) || ifcClass == QLatin1String("IFCRAMP") || ifcClass == QLatin1String("IFCRAILING")) return QStringLiteral("Лестницы, пандусы, ограждения");
+    if (ifcClass == QLatin1String("IFCCOVERING")) return QStringLiteral("Отделка и покрытия");
+    if (ifcClass == QLatin1String("IFCSPACE")) return QStringLiteral("Помещения");
+    if (ifcClass.contains(QLatin1String("DUCT")) || ifcClass == QLatin1String("IFCAIRTERMINAL") || ifcClass == QLatin1String("IFCFAN") || ifcClass == QLatin1String("IFCDAMPER")) return QStringLiteral("Вентиляция (ОВ)");
+    if (ifcClass.contains(QLatin1String("PIPE")) || ifcClass == QLatin1String("IFCSANITARYTERMINAL") || ifcClass == QLatin1String("IFCPUMP") || ifcClass == QLatin1String("IFCVALVE")) return QStringLiteral("Трубопроводы и ВК");
+    if (ifcClass.contains(QLatin1String("CABLE")) || ifcClass == QLatin1String("IFCLIGHTFIXTURE") || ifcClass == QLatin1String("IFCELECTRICDISTRIBUTIONBOARD")) return QStringLiteral("Электроснабжение (ЭОМ)");
+    if (ifcClass.contains(QLatin1String("FLOW")) || ifcClass.contains(QLatin1String("DISTRIBUTION")) || ifcClass == QLatin1String("IFCBOILER") || ifcClass == QLatin1String("IFCCHILLER")) return QStringLiteral("Инженерное оборудование и сети");
+    if (ifcClass == QLatin1String("IFCBUILDINGELEMENTPROXY")) return QStringLiteral("Прокси-элементы (BuildingElementProxy)");
+    return QStringLiteral("Прочие элементы (%1)").arg(ifcClass);
+}
+
+bool parseIfcFile(const QString &filePath, ParsedIfcModel &out, QString *errOut)
+{
+    QFileInfo fi(filePath);
+    if (!fi.exists() || !fi.isFile()) {
+        if (errOut) *errOut = QStringLiteral("IFC-файл не найден: %1").arg(filePath);
+        return false;
+    }
+    if (fi.size() < 40) {
+        if (errOut) *errOut = QStringLiteral("Файл слишком мал и не является корректной IFC-моделью (%1 байт).").arg(fi.size());
+        return false;
+    }
+    if (fi.size() > 250LL * 1024LL * 1024LL) {
+        if (errOut) *errOut = QStringLiteral("IFC-файл превышает лимит 250 МБ (%1 МБ).").arg(fi.size() / (1024 * 1024));
+        return false;
+    }
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось открыть IFC-файл: %1").arg(f.errorString());
+        return false;
+    }
+    const QByteArray rawBytes = f.readAll();
+    if (!rawBytes.left(512).contains("ISO-10303-21")) {
+        if (errOut) *errOut = QStringLiteral("Файл не содержит заголовка ISO-10303-21 (это не текстовый STEP IFC-файл).");
+        return false;
+    }
+
+    out = ParsedIfcModel{};
+    out.filePath = fi.absoluteFilePath();
+    out.fileName = fi.fileName();
+    out.fileSizeBytes = fi.size();
+
+    // Parse statement-by-statement respecting single quotes and /* ... */ comments
+    const QString text = QString::fromUtf8(rawBytes);
+    const int totalLen = text.size();
+    bool inData = false;
+    bool inHeader = false;
+
+    QString stmt;
+    stmt.reserve(256);
+    bool inStr = false;
+    bool inComment = false;
+
+    auto processStatement = [&](const QString &rawStmt) {
+        const QString s = rawStmt.trimmed();
+        if (s.isEmpty()) return;
+        if (s == QLatin1String("HEADER")) { inHeader = true; inData = false; return; }
+        if (s == QLatin1String("DATA")) { inData = true; inHeader = false; return; }
+        if (s == QLatin1String("ENDSEC") || s == QLatin1String("END-ISO-10303-21")) { inHeader = false; inData = false; return; }
+
+        if (inHeader) {
+            const int lp = s.indexOf(QLatin1Char('('));
+            const int rp = s.lastIndexOf(QLatin1Char(')'));
+            if (lp <= 0 || rp <= lp) return;
+            const QString hName = s.left(lp).trimmed().toUpper();
+            const QStringList hArgs = splitTopLevelArgs(s.mid(lp + 1, rp - lp - 1));
+            if (hName == QLatin1String("FILE_SCHEMA") && !hArgs.isEmpty()) {
+                QString sch = hArgs.at(0);
+                sch.remove(QLatin1Char('(')).remove(QLatin1Char(')'));
+                out.schema = unquoteStepArg(sch.section(QLatin1Char(','), 0, 0)).trimmed();
+            } else if (hName == QLatin1String("FILE_NAME")) {
+                if (hArgs.size() > 1) out.timestamp = unquoteStepArg(hArgs.at(1));
+                if (hArgs.size() > 3) {
+                    QString org = hArgs.at(3);
+                    org.remove(QLatin1Char('(')).remove(QLatin1Char(')'));
+                    out.organization = unquoteStepArg(org.section(QLatin1Char(','), 0, 0));
+                }
+                if (hArgs.size() > 4) out.authoringApp = unquoteStepArg(hArgs.at(4));
+                if (out.authoringApp.isEmpty() && hArgs.size() > 5) out.authoringApp = unquoteStepArg(hArgs.at(5));
+            }
+            return;
+        }
+
+        if (inData && s.startsWith(QLatin1Char('#'))) {
+            const int eq = s.indexOf(QLatin1Char('='));
+            const int lp = s.indexOf(QLatin1Char('('), eq + 1);
+            const int rp = s.lastIndexOf(QLatin1Char(')'));
+            if (eq <= 1 || lp <= eq || rp <= lp) return;
+            bool okId = false;
+            const int id = s.mid(1, eq - 1).trimmed().toInt(&okId);
+            if (!okId || id <= 0) return;
+
+            StepEntity ent;
+            ent.id = id;
+            ent.type = s.mid(eq + 1, lp - eq - 1).trimmed().toUpper();
+            ent.args = splitTopLevelArgs(s.mid(lp + 1, rp - lp - 1));
+            out.entities.insert(id, std::move(ent));
+        }
+    };
+
+    for (int i = 0; i < totalLen; ++i) {
+        const QChar ch = text.at(i);
+        if (inComment) {
+            if (ch == QLatin1Char('*') && i + 1 < totalLen && text.at(i + 1) == QLatin1Char('/')) {
+                inComment = false;
+                ++i;
+            }
+            continue;
+        }
+        if (inStr) {
+            stmt.append(ch);
+            if (ch == QLatin1Char('\'')) {
+                if (i + 1 < totalLen && text.at(i + 1) == QLatin1Char('\'')) {
+                    stmt.append(text.at(++i));
+                } else {
+                    inStr = false;
+                }
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('/') && i + 1 < totalLen && text.at(i + 1) == QLatin1Char('*')) {
+            inComment = true;
+            ++i;
+            continue;
+        }
+        if (ch == QLatin1Char('\'')) {
+            inStr = true;
+            stmt.append(ch);
+        } else if (ch == QLatin1Char(';')) {
+            processStatement(stmt);
+            stmt.clear();
+        } else if (ch == QLatin1Char('\r') || ch == QLatin1Char('\n')) {
+            if (!stmt.isEmpty()) stmt.append(QLatin1Char(' '));
+        } else {
+            stmt.append(ch);
+        }
+    }
+
+    if (out.entities.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("В секции DATA IFC-файла не найдено ни одной сущности STEP.");
+        return false;
+    }
+
+    // 1. Units (IfcSIUnit)
+    for (const auto &ent : out.entities) {
+        if (ent.type == QLatin1String("IFCSIUNIT") && ent.args.size() >= 4) {
+            const QString uType = ent.args.at(1).trimmed().toUpper();
+            const QString prefix = ent.args.at(2).trimmed().toUpper();
+            const QString uName = ent.args.at(3).trimmed().toUpper();
+            if (uType == QLatin1String(".LENGTHUNIT.") && uName == QLatin1String(".METRE.")) {
+                if (prefix == QLatin1String(".MILLI.")) {
+                    out.lengthToMeters = 0.001;
+                    out.lengthUnitLabel = QStringLiteral("мм");
+                } else if (prefix == QLatin1String(".CENTI.")) {
+                    out.lengthToMeters = 0.01;
+                    out.lengthUnitLabel = QStringLiteral("см");
+                } else {
+                    out.lengthToMeters = 1.0;
+                    out.lengthUnitLabel = QStringLiteral("м");
+                }
+            } else if (uType == QLatin1String(".AREAUNIT.")) {
+                out.hasAreaUnit = true;
+            } else if (uType == QLatin1String(".VOLUMEUNIT.")) {
+                out.hasVolumeUnit = true;
+            }
+        }
+    }
+
+    // 2. Spatial containers (Project, Site, Building, Storeys) & Authoring app fallback
+    QHash<int, QString> storeyNamesById;
+    for (const auto &ent : out.entities) {
+        if (ent.type == QLatin1String("IFCPROJECT")) {
+            ++out.projectCount;
+            if (out.projectName.isEmpty() && ent.args.size() > 2) {
+                out.projectName = unquoteStepArg(ent.args.at(2));
+            }
+        } else if (ent.type == QLatin1String("IFCSITE")) {
+            ++out.siteCount;
+        } else if (ent.type == QLatin1String("IFCBUILDING")) {
+            ++out.buildingCount;
+            if (out.buildingName.isEmpty() && ent.args.size() > 2) {
+                out.buildingName = unquoteStepArg(ent.args.at(2));
+            }
+        } else if (ent.type == QLatin1String("IFCBUILDINGSTOREY")) {
+            QString sName = ent.args.size() > 2 ? unquoteStepArg(ent.args.at(2)) : QString();
+            if (sName.isEmpty() && ent.args.size() > 7) sName = unquoteStepArg(ent.args.at(7));
+            if (sName.isEmpty()) sName = QStringLiteral("Этаж #%1").arg(ent.id);
+            const double elevRaw = (ent.args.size() > 9) ? parseStepDouble(ent.args.at(9)) : 0.0;
+            const double elevM = elevRaw * out.lengthToMeters;
+            storeyNamesById.insert(ent.id, sName);
+            out.storeys.append({sName, elevM});
+        } else if (ent.type == QLatin1String("IFCAPPLICATION") && out.authoringApp.isEmpty() && ent.args.size() > 2) {
+            const QString appFull = unquoteStepArg(ent.args.at(2));
+            const QString appVer = unquoteStepArg(ent.args.at(1));
+            out.authoringApp = appVer.isEmpty() ? appFull : QStringLiteral("%1 %2").arg(appFull, appVer);
+        }
+    }
+    std::sort(out.storeys.begin(), out.storeys.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
+
+    // 3. Spatial containment: IfcRelContainedInSpatialStructure + IfcRelAggregates (for IfcSpace under IfcBuildingStorey)
+    QHash<int, QString> elemToStorey;
+    for (const auto &ent : out.entities) {
+        if (ent.type == QLatin1String("IFCRELCONTAINEDINSPATIALSTRUCTURE") && ent.args.size() >= 6) {
+            const int containerId = parseStepRef(ent.args.at(5));
+            const QString sName = storeyNamesById.value(containerId);
+            const QString fallbackContainer = sName.isEmpty() && out.entities.contains(containerId)
+                ? out.entities.value(containerId).type
+                : sName;
+            if (!fallbackContainer.isEmpty()) {
+                for (int eid : parseStepRefList(ent.args.at(4))) {
+                    elemToStorey.insert(eid, fallbackContainer);
+                }
+            }
+        } else if (ent.type == QLatin1String("IFCRELAGGREGATES") && ent.args.size() >= 6) {
+            const int parentId = parseStepRef(ent.args.at(4));
+            if (storeyNamesById.contains(parentId)) {
+                const QString sName = storeyNamesById.value(parentId);
+                for (int childId : parseStepRefList(ent.args.at(5))) {
+                    elemToStorey.insert(childId, sName);
+                }
+            }
+        }
+    }
+
+    // 4. PropertySets, ElementQuantities, Classifications, Types
+    struct PropAgg {
+        int psetCount = 0;
+        bool hasLoadBearing = false;
+        bool hasIsExternal = false;
+        bool hasFireRating = false;
+        double lengthM = 0.0;
+        double areaM2 = 0.0;
+        double volumeM3 = 0.0;
+        double weightKg = 0.0;
+        QMap<QString, QString> keyProps;
+    };
+    QHash<int, PropAgg> elemProps;
+    QHash<int, QString> elemClassCode;
+    QHash<int, QString> elemTypeName;
+
+    for (const auto &ent : out.entities) {
+        if (ent.type == QLatin1String("IFCRELDEFINESBYPROPERTIES") && ent.args.size() >= 6) {
+            const int defId = parseStepRef(ent.args.at(5));
+            const auto defIt = out.entities.constFind(defId);
+            if (defIt == out.entities.cend()) continue;
+            const QList<int> relIds = parseStepRefList(ent.args.at(4));
+
+            if (defIt->type == QLatin1String("IFCPROPERTYSET") && defIt->args.size() >= 5) {
+                const QList<int> propIds = parseStepRefList(defIt->args.at(4));
+                bool lb = false, ext = false, fr = false;
+                QMap<QString, QString> kv;
+                for (int pid : propIds) {
+                    const auto pIt = out.entities.constFind(pid);
+                    if (pIt == out.entities.cend() || pIt->type != QLatin1String("IFCPROPERTYSINGLEVALUE") || pIt->args.size() < 3) continue;
+                    const QString pName = unquoteStepArg(pIt->args.at(0));
+                    const QString pLow = pName.toLower();
+                    const QString valRaw = pIt->args.at(2).trimmed();
+                    const QString valStr = unquoteStepArg(valRaw).isEmpty() ? valRaw : unquoteStepArg(valRaw);
+                    if (pLow == QLatin1String("loadbearing")) lb = true;
+                    else if (pLow == QLatin1String("isexternal")) ext = true;
+                    else if (pLow == QLatin1String("firerating")) fr = true;
+                    if (pLow == QLatin1String("reference") || pLow == QLatin1String("firerating") ||
+                        pLow == QLatin1String("loadbearing") || pLow == QLatin1String("isexternal") ||
+                        pLow == QLatin1String("mark") || pLow == QLatin1String("марка")) {
+                        kv.insert(pName, valStr.left(80));
+                    }
+                }
+                for (int eid : relIds) {
+                    auto &pa = elemProps[eid];
+                    pa.psetCount++;
+                    if (lb) pa.hasLoadBearing = true;
+                    if (ext) pa.hasIsExternal = true;
+                    if (fr) pa.hasFireRating = true;
+                    for (auto kit = kv.cbegin(); kit != kv.cend(); ++kit) pa.keyProps.insert(kit.key(), kit.value());
+                }
+            } else if (defIt->type == QLatin1String("IFCELEMENTQUANTITY") && defIt->args.size() >= 6) {
+                double len = 0.0, area = 0.0, vol = 0.0, wt = 0.0;
+                for (int qid : parseStepRefList(defIt->args.at(5))) {
+                    const auto qIt = out.entities.constFind(qid);
+                    if (qIt == out.entities.cend() || qIt->args.size() < 4) continue;
+                    const QString qName = unquoteStepArg(qIt->args.at(0)).toLower();
+                    const double qVal = parseStepDouble(qIt->args.at(3));
+                    if (qVal <= 0.0) continue;
+                    if (qIt->type == QLatin1String("IFCQUANTITYLENGTH")) {
+                        if (qName.contains(QLatin1String("length")) || len <= 0.0) len = qVal;
+                    } else if (qIt->type == QLatin1String("IFCQUANTITYAREA")) {
+                        if (qName.contains(QLatin1String("netfloor")) || qName.contains(QLatin1String("netside")) ||
+                            qName.contains(QLatin1String("netarea")) || area <= 0.0) {
+                            area = qVal;
+                        }
+                    } else if (qIt->type == QLatin1String("IFCQUANTITYVOLUME")) {
+                        if (qName.contains(QLatin1String("netvolume")) || vol <= 0.0) vol = qVal;
+                    } else if (qIt->type == QLatin1String("IFCQUANTITYWEIGHT")) {
+                        if (wt <= 0.0) wt = qVal;
+                    }
+                }
+                for (int eid : relIds) {
+                    auto &pa = elemProps[eid];
+                    if (len > 0.0 && pa.lengthM <= 0.0) pa.lengthM = (len > 500.0 && out.lengthToMeters < 0.01) ? len * out.lengthToMeters : len;
+                    if (area > 0.0 && pa.areaM2 <= 0.0) pa.areaM2 = area;
+                    if (vol > 0.0 && pa.volumeM3 <= 0.0) pa.volumeM3 = vol;
+                    if (wt > 0.0 && pa.weightKg <= 0.0) pa.weightKg = wt;
+                }
+            }
+        } else if (ent.type == QLatin1String("IFCRELASSOCIATESCLASSIFICATION") && ent.args.size() >= 6) {
+            const int clsId = parseStepRef(ent.args.at(5));
+            QString code;
+            const auto cIt = out.entities.constFind(clsId);
+            if (cIt != out.entities.cend()) {
+                if (cIt->args.size() > 1) code = unquoteStepArg(cIt->args.at(1));
+                if (code.isEmpty() && cIt->args.size() > 2) code = unquoteStepArg(cIt->args.at(2));
+            }
+            if (code.isEmpty()) code = QStringLiteral("CLASSIFIED");
+            for (int eid : parseStepRefList(ent.args.at(4))) {
+                elemClassCode.insert(eid, code);
+            }
+        } else if (ent.type == QLatin1String("IFCRELDEFINESBYTYPE") && ent.args.size() >= 6) {
+            const int typeId = parseStepRef(ent.args.at(5));
+            const auto tIt = out.entities.constFind(typeId);
+            if (tIt != out.entities.cend() && tIt->args.size() > 2) {
+                const QString tName = unquoteStepArg(tIt->args.at(2));
+                if (!tName.isEmpty()) {
+                    for (int eid : parseStepRefList(ent.args.at(4))) {
+                        elemTypeName.insert(eid, tName);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Collect all building/MEP elements & IfcSpaces
+    for (const auto &ent : out.entities) {
+        const bool isSpace = (ent.type == QLatin1String("IFCSPACE"));
+        if (!isSpace && !isAuditableBuildingElement(ent.type)) continue;
+
+        IfcElementInfo info;
+        info.stepId = ent.id;
+        info.ifcClass = ent.type;
+        if (ent.args.size() > 0) info.globalId = unquoteStepArg(ent.args.at(0));
+        if (ent.args.size() > 2) info.name = unquoteStepArg(ent.args.at(2));
+        if (ent.args.size() > 3) info.description = unquoteStepArg(ent.args.at(3));
+        if (ent.args.size() > 4) info.objectType = unquoteStepArg(ent.args.at(4));
+        if (info.objectType.isEmpty()) info.objectType = elemTypeName.value(ent.id);
+        if (ent.args.size() > 5) info.placementRef = parseStepRef(ent.args.at(5));
+        if (isSpace && ent.args.size() > 7) info.longName = unquoteStepArg(ent.args.at(7));
+        if (!isSpace && ent.args.size() > 7) info.tag = unquoteStepArg(ent.args.at(7));
+        info.storey = elemToStorey.value(ent.id);
+
+        if (elemProps.contains(ent.id)) {
+            const auto &pa = elemProps[ent.id];
+            info.psetCount = pa.psetCount;
+            info.hasLoadBearing = pa.hasLoadBearing;
+            info.hasIsExternal = pa.hasIsExternal;
+            info.hasFireRating = pa.hasFireRating;
+            info.lengthM = pa.lengthM;
+            info.areaM2 = pa.areaM2;
+            info.volumeM3 = pa.volumeM3;
+            info.weightKg = pa.weightKg;
+            info.keyProps = pa.keyProps;
+        }
+        if (elemClassCode.contains(ent.id)) {
+            info.hasClassification = true;
+            info.classificationCode = elemClassCode.value(ent.id);
+        }
+
+        if (isSpace) out.spaces.append(std::move(info));
+        else out.elements.append(std::move(info));
+    }
+
+    return true;
+}
+
+bool extractPlacementOriginMeters(const ParsedIfcModel &m, int placementRef, double &xM, double &yM, double &zM)
+{
+    xM = yM = zM = 0.0;
+    if (placementRef <= 0) return false;
+    int cur = placementRef;
+    int guard = 0;
+    bool any = false;
+    while (cur > 0 && guard++ < 12) {
+        const auto pIt = m.entities.constFind(cur);
+        if (pIt == m.entities.cend() || pIt->type != QLatin1String("IFCLOCALPLACEMENT") || pIt->args.size() < 2) break;
+        const int parentRef = parseStepRef(pIt->args.at(0));
+        const int axisRef = parseStepRef(pIt->args.at(1));
+        const auto aIt = m.entities.constFind(axisRef);
+        if (aIt != m.entities.cend() && aIt->args.size() >= 1) {
+            const int ptRef = parseStepRef(aIt->args.at(0));
+            const auto ptIt = m.entities.constFind(ptRef);
+            if (ptIt != m.entities.cend() && !ptIt->args.isEmpty()) {
+                QString coords = ptIt->args.at(0).trimmed();
+                if (coords.startsWith(QLatin1Char('(')) && coords.endsWith(QLatin1Char(')'))) {
+                    coords = coords.mid(1, coords.size() - 2);
+                }
+                const QStringList nums = coords.split(QLatin1Char(','), Qt::SkipEmptyParts);
+                if (nums.size() >= 2) {
+                    xM += parseStepDouble(nums.at(0)) * m.lengthToMeters;
+                    yM += parseStepDouble(nums.at(1)) * m.lengthToMeters;
+                    if (nums.size() >= 3) zM += parseStepDouble(nums.at(2)) * m.lengthToMeters;
+                    any = true;
+                }
+            }
+        }
+        cur = parentRef;
+    }
+    return any;
+}
+
+} // namespace
+
+QString AiBimEngine::decodeStepString(const QString &raw)
+{
+    if (raw.isEmpty()) return {};
+    QString out;
+    out.reserve(raw.size());
+    const int n = raw.size();
+    for (int i = 0; i < n; ++i) {
+        const QChar ch = raw.at(i);
+        if (ch == QLatin1Char('\'') && i + 1 < n && raw.at(i + 1) == QLatin1Char('\'')) {
+            out.append(QLatin1Char('\''));
+            ++i;
+            continue;
+        }
+        if (ch == QLatin1Char('\\') && i + 1 < n) {
+            const QChar next = raw.at(i + 1);
+            if (next == QLatin1Char('\\')) {
+                out.append(QLatin1Char('\\'));
+                ++i;
+                continue;
+            }
+            // \X2\HHHH...\X0\ (UTF-16BE hex — used by Revit/Renga/Tekla for Cyrillic!)
+            if (next == QLatin1Char('X') && i + 3 < n && raw.at(i + 2) == QLatin1Char('2') && raw.at(i + 3) == QLatin1Char('\\')) {
+                const int endIdx = raw.indexOf(QLatin1String("\\X0\\"), i + 4);
+                if (endIdx > i + 4) {
+                    const QString hex = raw.mid(i + 4, endIdx - (i + 4));
+                    for (int h = 0; h + 3 < hex.size(); h += 4) {
+                        bool ok = false;
+                        const ushort code = hex.mid(h, 4).toUShort(&ok, 16);
+                        if (ok) out.append(QChar(code));
+                    }
+                    i = endIdx + 3;
+                    continue;
+                }
+            }
+            // \X4\HHHHHHHH...\X0\ (UTF-32BE)
+            if (next == QLatin1Char('X') && i + 3 < n && raw.at(i + 2) == QLatin1Char('4') && raw.at(i + 3) == QLatin1Char('\\')) {
+                const int endIdx = raw.indexOf(QLatin1String("\\X0\\"), i + 4);
+                if (endIdx > i + 4) {
+                    const QString hex = raw.mid(i + 4, endIdx - (i + 4));
+                    for (int h = 0; h + 7 < hex.size(); h += 8) {
+                        bool ok = false;
+                        const uint cp = hex.mid(h, 8).toUInt(&ok, 16);
+                        if (ok) {
+                            char32_t c32 = static_cast<char32_t>(cp);
+                            out.append(QString::fromUcs4(&c32, 1));
+                        }
+                    }
+                    i = endIdx + 3;
+                    continue;
+                }
+            }
+            // \X\HH (single byte ISO-8859-1)
+            if (next == QLatin1Char('X') && i + 4 < n && raw.at(i + 2) == QLatin1Char('\\')) {
+                bool ok = false;
+                const ushort code = raw.mid(i + 3, 2).toUShort(&ok, 16);
+                if (ok) {
+                    out.append(QChar(code));
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.append(ch);
+    }
+    return out;
+}
+
+QJsonObject AiBimEngine::auditIfcModel(const QJsonObject &args)
+{
+    const QString filePath = args.value("file_path").toString().trimmed();
+    if (filePath.isEmpty()) {
+        return makeError(QStringLiteral("Укажите file_path (или plot_id) к .ifc файлу для входного контроля МГЭ."));
+    }
+
+    ParsedIfcModel m;
+    QString err;
+    if (!parseIfcFile(filePath, m, &err)) {
+        return makeError(err);
+    }
+
+    const QString expectedCode = args.value("expected_code").toString().trimmed();
+    const int maxIssues = qBound(5, args.value("max_issues").toInt(50), 300);
+
+    QJsonArray issues;
+    int errorCount = 0;
+    int warningCount = 0;
+    auto addIssue = [&](const QString &severity, const QString &code, const QString &message, const QStringList &gids = {}) {
+        if (severity == QLatin1String("error")) ++errorCount;
+        else ++warningCount;
+        if (issues.size() >= maxIssues) return;
+        QJsonObject io{
+            {"severity", severity},
+            {"code", code},
+            {"message", message}
+        };
+        if (!gids.isEmpty()) {
+            QJsonArray ga;
+            for (int i = 0; i < gids.size() && i < 15; ++i) ga.append(gids.at(i));
+            io.insert("sample_global_ids", ga);
+            io.insert("affected_count", gids.size());
+        }
+        issues.append(io);
+    };
+
+    // Check 1: Schema (IFC2X3 / IFC4 / IFC4X3)
+    const QString schUp = m.schema.toUpper();
+    const bool validSchema = schUp.startsWith(QLatin1String("IFC2X3")) ||
+                             schUp.startsWith(QLatin1String("IFC4"));
+    if (!validSchema) {
+        addIssue(QStringLiteral("error"), QStringLiteral("invalid_schema"),
+                 QStringLiteral("Нестандартная или отсутствующая схема IFC («%1»). Для МГЭ требуется IFC2X3 или IFC4.").arg(m.schema));
+    }
+
+    // Check 2: Spatial hierarchy
+    if (m.projectCount != 1) {
+        addIssue(QStringLiteral("error"), QStringLiteral("invalid_project_count"),
+                 QStringLiteral("Количество IfcProject = %1 (требуется ровно 1).").arg(m.projectCount));
+    }
+    if (m.siteCount == 0) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("missing_site"),
+                 QStringLiteral("Отсутствует уровень пространственной иерархии IfcSite (Участок)."));
+    }
+    if (m.buildingCount == 0) {
+        addIssue(QStringLiteral("error"), QStringLiteral("missing_building"),
+                 QStringLiteral("Отсутствует уровень пространственной иерархии IfcBuilding (Здание/Сооружение)."));
+    }
+    if (m.storeys.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("missing_storeys"),
+                 QStringLiteral("Отсутствуют этажи (IfcBuildingStorey) — элементы не привязаны к уровням."));
+    }
+
+    // Check 3: Units
+    if (m.lengthUnitLabel.isEmpty()) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("missing_length_unit"),
+                 QStringLiteral("В модели не найдены явные единицы длины SI (IfcSIUnit LENGTHUNIT)."));
+    }
+
+    // Check 4: GlobalId uniqueness & validity across elements + spaces
+    QHash<QString, int> gidCounts;
+    QStringList invalidGids;
+    QStringList duplicateGids;
+    QStringList orphanElemGids;
+    QStringList unnamedElemGids;
+    QStringList outlierGids;
+    QStringList noPsetGids;
+    QStringList missingStructAttrsGids;
+    int classifiedCount = 0;
+    int withPsetCount = 0;
+    int structElemsCount = 0;
+
+    auto checkGid = [&](const IfcElementInfo &el) {
+        if (el.globalId.isEmpty() || el.globalId.size() != 22) {
+            invalidGids.append(el.globalId.isEmpty() ? QStringLiteral("#%1").arg(el.stepId) : el.globalId);
+        } else {
+            const int c = gidCounts.value(el.globalId, 0) + 1;
+            gidCounts.insert(el.globalId, c);
+            if (c == 2) duplicateGids.append(el.globalId);
+        }
+    };
+
+    for (const auto &el : m.elements) {
+        checkGid(el);
+        if (el.storey.isEmpty()) {
+            orphanElemGids.append(el.globalId.isEmpty() ? QStringLiteral("#%1").arg(el.stepId) : el.globalId);
+        }
+        if (el.name.trimmed().isEmpty()) {
+            unnamedElemGids.append(el.globalId.isEmpty() ? QStringLiteral("#%1").arg(el.stepId) : el.globalId);
+        }
+        if (el.psetCount > 0) ++withPsetCount;
+        else noPsetGids.append(el.globalId.isEmpty() ? QStringLiteral("#%1").arg(el.stepId) : el.globalId);
+
+        if (el.hasClassification) ++classifiedCount;
+
+        if (isStructuralOrEnclosingElement(el.ifcClass)) {
+            ++structElemsCount;
+            if (!el.hasLoadBearing && !el.hasIsExternal && !el.hasFireRating) {
+                missingStructAttrsGids.append(el.globalId.isEmpty() ? QStringLiteral("#%1").arg(el.stepId) : el.globalId);
+            }
+        }
+
+        double xM = 0, yM = 0, zM = 0;
+        if (extractPlacementOriginMeters(m, el.placementRef, xM, yM, zM)) {
+            if (qAbs(xM) > 5000.0 || qAbs(yM) > 5000.0 || qAbs(zM) > 1000.0) {
+                outlierGids.append(QStringLiteral("%1 (%2, %3, %4 м)")
+                                       .arg(el.globalId.isEmpty() ? QStringLiteral("#%1").arg(el.stepId) : el.globalId)
+                                       .arg(xM, 0, 'f', 0)
+                                       .arg(yM, 0, 'f', 0)
+                                       .arg(zM, 0, 'f', 0));
+            }
+        }
+    }
+
+    QStringList unnamedSpaces;
+    QStringList noAreaSpaces;
+    for (const auto &sp : m.spaces) {
+        checkGid(sp);
+        if (sp.name.trimmed().isEmpty() && sp.longName.trimmed().isEmpty()) {
+            unnamedSpaces.append(sp.globalId.isEmpty() ? QStringLiteral("#%1").arg(sp.stepId) : sp.globalId);
+        }
+        if (sp.areaM2 <= 0.0) {
+            noAreaSpaces.append(sp.globalId.isEmpty() ? QStringLiteral("#%1").arg(sp.stepId) : sp.globalId);
+        }
+    }
+
+    if (!invalidGids.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("invalid_global_id"),
+                 QStringLiteral("Обнаружены элементы с пустым или некорректным GlobalId (длина ≠ 22): %1 шт.").arg(invalidGids.size()),
+                 invalidGids);
+    }
+    if (!duplicateGids.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("duplicate_global_id"),
+                 QStringLiteral("Обнаружены дубликаты GlobalId (%1 уникальных повторов) — критично для входного контроля МГЭ!").arg(duplicateGids.size()),
+                 duplicateGids);
+    }
+    if (!orphanElemGids.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("orphan_elements_no_storey"),
+                 QStringLiteral("Найдены строительные/инженерные элементы без привязки к этажу (IfcRelContainedInSpatialStructure): %1 шт.").arg(orphanElemGids.size()),
+                 orphanElemGids);
+    }
+    if (!outlierGids.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("coordinate_outliers"),
+                 QStringLiteral("Найдены элементы с аномально далёкими координатами (> 5 км от начала / > 1 км по Z): %1 шт. Проверьте базовую точку модели.").arg(outlierGids.size()),
+                 outlierGids);
+    }
+    if (!unnamedSpaces.isEmpty()) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("spaces_missing_name"),
+                 QStringLiteral("Помещения (IfcSpace) без номера/наименования: %1 шт.").arg(unnamedSpaces.size()),
+                 unnamedSpaces);
+    }
+    if (!noAreaSpaces.isEmpty()) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("spaces_missing_area"),
+                 QStringLiteral("Помещения (IfcSpace) без выгруженных количеств площади (BaseQuantities): %1 шт.").arg(noAreaSpaces.size()),
+                 noAreaSpaces);
+    }
+    if (!m.elements.isEmpty() && !noPsetGids.isEmpty()) {
+        const int pctNoPset = qRound(100.0 * noPsetGids.size() / m.elements.size());
+        addIssue(pctNoPset > 50 ? QStringLiteral("error") : QStringLiteral("warning"),
+                 QStringLiteral("elements_without_psets"),
+                 QStringLiteral("Элементы без наборов свойств PropertySets (Pset_*): %1 из %2 (%3%).")
+                     .arg(noPsetGids.size()).arg(m.elements.size()).arg(pctNoPset),
+                 noPsetGids);
+    }
+    if (structElemsCount > 0 && !missingStructAttrsGids.isEmpty()) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("missing_mge_structural_attrs"),
+                 QStringLiteral("У %1 из %2 несущих/ограждающих элементов отсутствуют атрибуты LoadBearing / IsExternal / FireRating.")
+                     .arg(missingStructAttrsGids.size()).arg(structElemsCount),
+                 missingStructAttrsGids);
+    }
+    if (!m.elements.isEmpty() && classifiedCount == 0) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("missing_ksi_classification"),
+                 QStringLiteral("В модели не найдено ни одной привязки классификатора (КСИ / МГЭ — IfcRelAssociatesClassification)."));
+    }
+    if (!unnamedElemGids.isEmpty()) {
+        addIssue(QStringLiteral("warning"), QStringLiteral("unnamed_elements"),
+                 QStringLiteral("Элементы с пустым атрибутом Name: %1 шт.").arg(unnamedElemGids.size()),
+                 unnamedElemGids);
+    }
+    if (!expectedCode.isEmpty()) {
+        const QString hay = (m.fileName + QLatin1Char(' ') + m.projectName + QLatin1Char(' ') + m.buildingName).toLower();
+        if (!hay.contains(expectedCode.toLower())) {
+            addIssue(QStringLiteral("warning"), QStringLiteral("code_mismatch"),
+                     QStringLiteral("Ожидаемый шифр «%1» не найден ни в имени файла («%2»), ни в IfcProject/IfcBuilding.")
+                         .arg(expectedCode, m.fileName));
+        }
+    }
+
+    int score = 100 - errorCount * 18 - warningCount * 6;
+    score = qBound(0, score, 100);
+    const QString trafficLight = (errorCount > 0 || score < 60) ? QStringLiteral("red")
+                               : (warningCount > 0 || score < 90 ? QStringLiteral("yellow") : QStringLiteral("green"));
+
+    QJsonArray storeysArr;
+    QStringList storeyListText;
+    for (const auto &st : m.storeys) {
+        storeysArr.append(QJsonObject{{"name", st.first}, {"elevation_m", qRound(st.second * 1000.0) / 1000.0}});
+        storeyListText << QStringLiteral("%1 (отм. %2 м)").arg(st.first, QString::number(st.second, 'f', 2));
+    }
+
+    // Category breakdown
+    QMap<QString, int> byCat;
+    for (const auto &el : m.elements) byCat[russianCategoryForIfcClass(el.ifcClass)]++;
+    QJsonObject byCatObj;
+    for (auto it = byCat.cbegin(); it != byCat.cend(); ++it) byCatObj.insert(it.key(), it.value());
+
+    // Pre-drafted Russian MGE BIM Help text (ready for update_bim_help!)
+    const QJsonObject suggestedHelp{
+        {"modeling_data", QStringLiteral("ЦИМ разработана в %1. Схема обмена: %2. Пространственная структура: %3 этаж(ей) (%4). Всего элементов: %5, помещений: %6.")
+                              .arg(m.authoringApp.isEmpty() ? QStringLiteral("BIM-ПО") : m.authoringApp,
+                                   m.schema.isEmpty() ? QStringLiteral("IFC") : m.schema)
+                              .arg(m.storeys.size())
+                              .arg(storeyListText.isEmpty() ? QStringLiteral("не заданы") : storeyListText.join(QStringLiteral(", ")))
+                              .arg(m.elements.size()).arg(m.spaces.size())},
+        {"transfer_data", QStringLiteral("Обменный формат: %1 (%2). Единицы длины: %3. Покрытие PropertySets: %4%, классификатор КСИ/МГЭ: %5%.")
+                              .arg(m.fileName, m.schema.isEmpty() ? QStringLiteral("IFC") : m.schema,
+                                   m.lengthUnitLabel.isEmpty() ? QStringLiteral("не указаны") : m.lengthUnitLabel)
+                              .arg(m.elements.isEmpty() ? 0 : qRound(100.0 * withPsetCount / m.elements.size()))
+                              .arg(m.elements.isEmpty() ? 0 : qRound(100.0 * classifiedCount / m.elements.size()))},
+        {"design_data", QStringLiteral("Проект: %1. Здание/сооружение: %2. Статус входного контроля: %3 (%4/100; ошибок: %5, предупреждений: %6).")
+                            .arg(m.projectName.isEmpty() ? QStringLiteral("—") : m.projectName,
+                                 m.buildingName.isEmpty() ? QStringLiteral("—") : m.buildingName,
+                                 trafficLight == QLatin1String("green") ? QStringLiteral("Готово для МГЭ")
+                                     : (trafficLight == QLatin1String("yellow") ? QStringLiteral("Требуются уточнения") : QStringLiteral("Есть критичные ошибки МГЭ")))
+                            .arg(score).arg(errorCount).arg(warningCount)}
+    };
+
+    QJsonObject res{
+        {"engine", QStringLiteral("AiBimEngine C++ STEP/IFC Auditor")},
+        {"file_path", QDir::toNativeSeparators(m.filePath)},
+        {"file_name", m.fileName},
+        {"file_size_bytes", m.fileSizeBytes},
+        {"schema", m.schema},
+        {"authoring_app", m.authoringApp},
+        {"timestamp", m.timestamp},
+        {"project_name", m.projectName},
+        {"building_name", m.buildingName},
+        {"length_unit", m.lengthUnitLabel},
+        {"total_step_entities", m.entities.size()},
+        {"elements_count", m.elements.size()},
+        {"spaces_count", m.spaces.size()},
+        {"storeys_count", m.storeys.size()},
+        {"storeys", storeysArr},
+        {"by_category", byCatObj},
+        {"pset_coverage_pct", m.elements.isEmpty() ? 0 : qRound(100.0 * withPsetCount / m.elements.size())},
+        {"classification_coverage_pct", m.elements.isEmpty() ? 0 : qRound(100.0 * classifiedCount / m.elements.size())},
+        {"error_count", errorCount},
+        {"warning_count", warningCount},
+        {"readiness_score", score},
+        {"traffic_light", trafficLight},
+        {"mge_ready", errorCount == 0},
+        {"issues", issues},
+        {"suggested_bim_help", suggestedHelp}
+    };
+
+    // Optional Excel entrance-control report export
+    const QString exportXlsx = args.value("export_report_xlsx").toString().trimmed();
+    if (!exportXlsx.isEmpty()) {
+        QJsonArray summaryRows{
+            QJsonArray{QStringLiteral("Файл ЦИМ"), m.fileName},
+            QJsonArray{QStringLiteral("Схема IFC"), m.schema},
+            QJsonArray{QStringLiteral("ПО разработки"), m.authoringApp},
+            QJsonArray{QStringLiteral("Этажей / Элементов / Помещений"),
+                       QStringLiteral("%1 / %2 / %3").arg(m.storeys.size()).arg(m.elements.size()).arg(m.spaces.size())},
+            QJsonArray{QStringLiteral("Оценка готовности к МГЭ"), QStringLiteral("%1 / 100 (%2)").arg(score).arg(trafficLight.toUpper())},
+            QJsonArray{QStringLiteral("Критические ошибки / Предупреждения"), QStringLiteral("%1 / %2").arg(errorCount).arg(warningCount)}
+        };
+        QJsonArray issueRows;
+        int idx = 1;
+        for (const QJsonValue &iv : issues) {
+            const QJsonObject io = iv.toObject();
+            QStringList gids;
+            for (const QJsonValue &gv : io.value("sample_global_ids").toArray()) gids << gv.toString();
+            issueRows.append(QJsonArray{
+                idx++,
+                io.value("severity").toString() == QLatin1String("error") ? QStringLiteral("Ошибка") : QStringLiteral("Предупреждение"),
+                io.value("code").toString(),
+                io.value("message").toString(),
+                gids.join(QStringLiteral(", "))
+            });
+        }
+        const QJsonObject xlRes = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {"output_path", exportXlsx},
+            {"sheets", QJsonArray{
+                QJsonObject{
+                    {"name", QStringLiteral("Сводка МГЭ")},
+                    {"headers", QJsonArray{QStringLiteral("Параметр"), QStringLiteral("Значение")}},
+                    {"rows", summaryRows}
+                },
+                QJsonObject{
+                    {"name", QStringLiteral("Ведомость замечаний")},
+                    {"headers", QJsonArray{QStringLiteral("№"), QStringLiteral("Критичность"), QStringLiteral("Код"), QStringLiteral("Описание"), QStringLiteral("Примеры GlobalId")}},
+                    {"rows", issueRows}
+                }
+            }}
+        });
+        if (xlRes.value("ok").toBool()) {
+            const QString saved = xlRes.value("result").toObject().value("output_path").toString(exportXlsx);
+            res.insert("report_xlsx_path", saved);
+            res.insert("output_path", saved);
+        }
+    }
+
+    return makeOk(res);
+}
+
+QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
+{
+    const QString filePath = args.value("file_path").toString().trimmed();
+    if (filePath.isEmpty()) {
+        return makeError(QStringLiteral("Укажите file_path (или plot_id) к .ifc файлу для извлечения ВОР и экспликации."));
+    }
+
+    ParsedIfcModel m;
+    QString err;
+    if (!parseIfcFile(filePath, m, &err)) {
+        return makeError(err);
+    }
+
+    const bool groupByStorey = args.value("group_by_storey").toBool(true);
+
+    // 1. Rooms explication (IfcSpace)
+    QJsonArray roomsArr;
+    double totalRoomArea = 0.0;
+    double totalRoomVol = 0.0;
+    for (const auto &sp : m.spaces) {
+        totalRoomArea += sp.areaM2;
+        totalRoomVol += sp.volumeM3;
+        roomsArr.append(QJsonObject{
+            {"storey", sp.storey.isEmpty() ? QStringLiteral("Без этажа") : sp.storey},
+            {"number", sp.name},
+            {"name", sp.longName.isEmpty() ? sp.name : sp.longName},
+            {"area_m2", qRound(sp.areaM2 * 100.0) / 100.0},
+            {"volume_m3", qRound(sp.volumeM3 * 100.0) / 100.0},
+            {"global_id", sp.globalId}
+        });
+    }
+
+    // 2. Elements BOQ grouped by (category, ifcClass, type/name, optional storey)
+    struct BoqRow {
+        QString category;
+        QString ifcClass;
+        QString itemName;
+        QString storey;
+        int count = 0;
+        double lengthM = 0.0;
+        double areaM2 = 0.0;
+        double volumeM3 = 0.0;
+    };
+    QMap<QString, BoqRow> grouped;
+    QMap<QString, int> byCategoryCounts;
+
+    for (const auto &el : m.elements) {
+        const QString cat = russianCategoryForIfcClass(el.ifcClass);
+        byCategoryCounts[cat]++;
+        const QString dispName = !el.objectType.isEmpty() ? el.objectType
+                               : (!el.name.isEmpty() ? el.name : el.ifcClass);
+        const QString st = groupByStorey ? (el.storey.isEmpty() ? QStringLiteral("Без этажа") : el.storey) : QStringLiteral("Все этажи");
+        const QString key = cat + QLatin1Char('|') + el.ifcClass + QLatin1Char('|') + dispName + QLatin1Char('|') + st;
+        auto &r = grouped[key];
+        if (r.count == 0) {
+            r.category = cat;
+            r.ifcClass = el.ifcClass;
+            r.itemName = dispName;
+            r.storey = st;
+        }
+        r.count++;
+        r.lengthM += el.lengthM;
+        r.areaM2 += el.areaM2;
+        r.volumeM3 += el.volumeM3;
+    }
+
+    QJsonArray boqArr;
+    int totalElements = 0;
+    for (const auto &r : grouped) {
+        totalElements += r.count;
+        boqArr.append(QJsonObject{
+            {"category", r.category},
+            {"ifc_class", r.ifcClass},
+            {"name", r.itemName},
+            {"storey", r.storey},
+            {"count", r.count},
+            {"length_m", qRound(r.lengthM * 100.0) / 100.0},
+            {"area_m2", qRound(r.areaM2 * 100.0) / 100.0},
+            {"volume_m3", qRound(r.volumeM3 * 1000.0) / 1000.0}
+        });
+    }
+
+    QJsonObject byCatObj;
+    for (auto it = byCategoryCounts.cbegin(); it != byCategoryCounts.cend(); ++it) {
+        byCatObj.insert(it.key(), it.value());
+    }
+
+    QJsonObject res{
+        {"engine", QStringLiteral("AiBimEngine C++ IFC BOQ Extractor")},
+        {"file_path", QDir::toNativeSeparators(m.filePath)},
+        {"file_name", m.fileName},
+        {"schema", m.schema},
+        {"rooms_count", roomsArr.size()},
+        {"total_room_area_m2", qRound(totalRoomArea * 100.0) / 100.0},
+        {"total_room_volume_m3", qRound(totalRoomVol * 100.0) / 100.0},
+        {"rooms", roomsArr},
+        {"total_elements", totalElements},
+        {"boq_rows_count", boqArr.size()},
+        {"by_category", byCatObj},
+        {"elements_boq", boqArr}
+    };
+
+    const QString outXlsx = args.value("output_xlsx").toString(args.value("output_path").toString()).trimmed();
+    if (!outXlsx.isEmpty()) {
+        QJsonArray sheets;
+        if (!roomsArr.isEmpty()) {
+            QJsonArray rRows;
+            int idx = 1;
+            for (const QJsonValue &rv : roomsArr) {
+                const QJsonObject ro = rv.toObject();
+                rRows.append(QJsonArray{
+                    idx++, ro.value("storey").toString(), ro.value("number").toString(),
+                    ro.value("name").toString(), ro.value("area_m2").toDouble(), ro.value("volume_m3").toDouble()
+                });
+            }
+            const int lastRow = rRows.size() + 1;
+            rRows.append(QJsonArray{
+                QString(), QString(), QString(), QStringLiteral("ИТОГО"),
+                QStringLiteral("=SUM(E2:E%1)").arg(lastRow),
+                QStringLiteral("=SUM(F2:F%1)").arg(lastRow)
+            });
+            sheets.append(QJsonObject{
+                {"name", QStringLiteral("Экспликация помещений")},
+                {"headers", QJsonArray{QStringLiteral("№"), QStringLiteral("Этаж"), QStringLiteral("Номер"), QStringLiteral("Наименование"), QStringLiteral("Площадь, м²"), QStringLiteral("Объём, м³")}},
+                {"rows", rRows}
+            });
+        }
+        {
+            QJsonArray eRows;
+            int idx = 1;
+            for (const QJsonValue &bv : boqArr) {
+                const QJsonObject bo = bv.toObject();
+                eRows.append(QJsonArray{
+                    idx++, bo.value("category").toString(), bo.value("name").toString(),
+                    bo.value("storey").toString(), bo.value("count").toInt(),
+                    bo.value("length_m").toDouble(), bo.value("area_m2").toDouble(), bo.value("volume_m3").toDouble()
+                });
+            }
+            if (!eRows.isEmpty()) {
+                const int lastRow = eRows.size() + 1;
+                eRows.append(QJsonArray{
+                    QString(), QString(), QStringLiteral("ИТОГО"), QString(),
+                    QStringLiteral("=SUM(E2:E%1)").arg(lastRow),
+                    QStringLiteral("=SUM(F2:F%1)").arg(lastRow),
+                    QStringLiteral("=SUM(G2:G%1)").arg(lastRow),
+                    QStringLiteral("=SUM(H2:H%1)").arg(lastRow)
+                });
+            }
+            sheets.append(QJsonObject{
+                {"name", QStringLiteral("ВОР элементов ЦИМ")},
+                {"headers", QJsonArray{QStringLiteral("№"), QStringLiteral("Категория"), QStringLiteral("Элемент / Тип"), QStringLiteral("Этаж"), QStringLiteral("Кол-во, шт."), QStringLiteral("Длина, м"), QStringLiteral("Площадь, м²"), QStringLiteral("Объём, м³")}},
+                {"rows", eRows}
+            });
+        }
+        const QJsonObject xlRes = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {"output_path", outXlsx},
+            {"sheets", sheets}
+        });
+        if (xlRes.value("ok").toBool()) {
+            const QString saved = xlRes.value("result").toObject().value("output_path").toString(outXlsx);
+            res.insert("output_path", saved);
+            res.insert("output_xlsx", saved);
+        }
+    }
+
+    return makeOk(res);
+}
+
+QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
+{
+    const QString oldPath = args.value("file_path_old").toString(args.value("file_old").toString()).trimmed();
+    const QString newPath = args.value("file_path_new").toString(args.value("file_new").toString()).trimmed();
+    if (oldPath.isEmpty() || newPath.isEmpty()) {
+        return makeError(QStringLiteral("Укажите оба файла IFC: file_path_old и file_path_new (или plot_id_old + plot_id_new / plot_id)."));
+    }
+
+    ParsedIfcModel mOld, mNew;
+    QString err;
+    if (!parseIfcFile(oldPath, mOld, &err)) return makeError(QStringLiteral("Старая версия IFC: %1").arg(err));
+    if (!parseIfcFile(newPath, mNew, &err)) return makeError(QStringLiteral("Новая версия IFC: %1").arg(err));
+
+    const int maxChanges = qBound(10, args.value("max_changes").toInt(80), 500);
+
+    auto indexAll = [](const ParsedIfcModel &m) {
+        QHash<QString, IfcElementInfo> map;
+        for (const auto &e : m.elements) {
+            if (!e.globalId.isEmpty()) map.insert(e.globalId, e);
+        }
+        for (const auto &s : m.spaces) {
+            if (!s.globalId.isEmpty()) map.insert(s.globalId, s);
+        }
+        return map;
+    };
+
+    const QHash<QString, IfcElementInfo> oldMap = indexAll(mOld);
+    const QHash<QString, IfcElementInfo> newMap = indexAll(mNew);
+
+    QJsonArray addedArr, deletedArr, modifiedArr;
+    int addedCount = 0, deletedCount = 0, modifiedCount = 0, unchangedCount = 0;
+    QMap<QString, QJsonObject> byClass;
+
+    auto bumpClass = [&](const QString &cls, const char *field) {
+        QJsonObject o = byClass.value(cls, QJsonObject{{"added", 0}, {"deleted", 0}, {"modified", 0}});
+        o.insert(QLatin1String(field), o.value(QLatin1String(field)).toInt() + 1);
+        byClass.insert(cls, o);
+    };
+
+    for (auto it = newMap.cbegin(); it != newMap.cend(); ++it) {
+        const QString &gid = it.key();
+        const IfcElementInfo &ne = it.value();
+        if (!oldMap.contains(gid)) {
+            ++addedCount;
+            bumpClass(ne.ifcClass, "added");
+            if (addedArr.size() < maxChanges) {
+                addedArr.append(QJsonObject{
+                    {"global_id", gid}, {"ifc_class", ne.ifcClass},
+                    {"category", russianCategoryForIfcClass(ne.ifcClass)},
+                    {"name", ne.name}, {"storey", ne.storey}
+                });
+            }
+            continue;
+        }
+        const IfcElementInfo &oe = oldMap.value(gid);
+        QStringList deltas;
+        if (oe.ifcClass != ne.ifcClass) deltas << QStringLiteral("класс: %1 → %2").arg(oe.ifcClass, ne.ifcClass);
+        if (oe.name != ne.name) deltas << QStringLiteral("имя: «%1» → «%2»").arg(oe.name, ne.name);
+        if (oe.objectType != ne.objectType) deltas << QStringLiteral("тип: «%1» → «%2»").arg(oe.objectType, ne.objectType);
+        if (oe.storey != ne.storey) deltas << QStringLiteral("этаж: «%1» → «%2»").arg(oe.storey, ne.storey);
+        if (qAbs(oe.areaM2 - ne.areaM2) > 0.01) deltas << QStringLiteral("площадь: %1 → %2 м²").arg(oe.areaM2, 0, 'f', 2).arg(ne.areaM2, 0, 'f', 2);
+        if (qAbs(oe.volumeM3 - ne.volumeM3) > 0.005) deltas << QStringLiteral("объём: %1 → %2 м³").arg(oe.volumeM3, 0, 'f', 3).arg(ne.volumeM3, 0, 'f', 3);
+        if (qAbs(oe.lengthM - ne.lengthM) > 0.01) deltas << QStringLiteral("длина: %1 → %2 м").arg(oe.lengthM, 0, 'f', 2).arg(ne.lengthM, 0, 'f', 2);
+        if (oe.psetCount != ne.psetCount) deltas << QStringLiteral("PropertySets: %1 → %2").arg(oe.psetCount).arg(ne.psetCount);
+
+        if (!deltas.isEmpty()) {
+            ++modifiedCount;
+            bumpClass(ne.ifcClass, "modified");
+            if (modifiedArr.size() < maxChanges) {
+                modifiedArr.append(QJsonObject{
+                    {"global_id", gid}, {"ifc_class", ne.ifcClass},
+                    {"category", russianCategoryForIfcClass(ne.ifcClass)},
+                    {"name", ne.name}, {"storey", ne.storey},
+                    {"changes", QJsonArray::fromStringList(deltas)}
+                });
+            }
+        } else {
+            ++unchangedCount;
+        }
+    }
+
+    for (auto it = oldMap.cbegin(); it != oldMap.cend(); ++it) {
+        if (!newMap.contains(it.key())) {
+            const IfcElementInfo &oe = it.value();
+            ++deletedCount;
+            bumpClass(oe.ifcClass, "deleted");
+            if (deletedArr.size() < maxChanges) {
+                deletedArr.append(QJsonObject{
+                    {"global_id", it.key()}, {"ifc_class", oe.ifcClass},
+                    {"category", russianCategoryForIfcClass(oe.ifcClass)},
+                    {"name", oe.name}, {"storey", oe.storey}
+                });
+            }
+        }
+    }
+
+    QJsonObject byClassObj;
+    for (auto it = byClass.cbegin(); it != byClass.cend(); ++it) byClassObj.insert(it.key(), it.value());
+
+    return makeOk(QJsonObject{
+        {"engine", QStringLiteral("AiBimEngine C++ IFC GlobalId Diff")},
+        {"old_file", mOld.fileName},
+        {"new_file", mNew.fileName},
+        {"old_elements_total", oldMap.size()},
+        {"new_elements_total", newMap.size()},
+        {"added_count", addedCount},
+        {"deleted_count", deletedCount},
+        {"modified_count", modifiedCount},
+        {"unchanged_count", unchangedCount},
+        {"has_changes", (addedCount + deletedCount + modifiedCount) > 0},
+        {"summary_by_class", byClassObj},
+        {"added", addedArr},
+        {"deleted", deletedArr},
+        {"modified", modifiedArr}
+    });
+}

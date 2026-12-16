@@ -1,0 +1,668 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using ACadSharp;
+using ACadSharp.Blocks;
+using ACadSharp.Entities;
+using ACadSharp.IO;
+using ACadSharp.Objects;
+using ACadSharp.Tables;
+using AiDwgCore.Core;
+using AiDwgCore.Spatial;
+using CSMath;
+
+namespace AiDwgCore
+{
+    internal sealed class LayoutSlice
+    {
+        public string Name;
+        public bool IsPaperSpace;
+        public BlockRecord Block;
+        public Layout LayoutObj;
+    }
+
+    internal sealed class ProxyReport
+    {
+        public bool HasProxies => ProxyEntityCount > 0 || UnknownEntityCount > 0 || ComplexTableCount > 0 || CustomProxyClassCount > 0 || NodProxyObjectCount > 0;
+        public int ProxyEntityCount;
+        public int UnknownEntityCount;
+        public int ComplexTableCount;
+        public int CustomProxyClassCount;
+        public int NodProxyObjectCount;
+        public List<string> ProxyClasses = new List<string>();
+    }
+
+    internal static class DwgHelpers
+    {
+        private static readonly Regex MTextFormatRegex = new Regex(
+            @"\\[A-Za-z][^;]*;|\\P|\\~|\{|\}",
+            RegexOptions.Compiled);
+
+        private static readonly Regex NumberRegex = new Regex(
+            @"-?\d+(?:[.,]\d+)?",
+            RegexOptions.Compiled);
+
+        public static string FormatHandle(ulong handle) => handle.ToString("X", CultureInfo.InvariantCulture);
+
+        public static bool TryParseHandle(string hex, out ulong handle)
+        {
+            handle = 0;
+            if (string.IsNullOrWhiteSpace(hex)) return false;
+            var s = hex.Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+            return ulong.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out handle);
+        }
+
+        [ThreadStatic]
+        internal static DocumentSessionCache ActiveCache;
+
+        public static CadDocument LoadDocument(string path, List<string> warnings, bool forMutation = false)
+        {
+            if (ActiveCache != null)
+                return ActiveCache.GetOrLoad(path, warnings, forMutation);
+            return LoadDocumentFromDisk(path, warnings);
+        }
+
+        public static CadDocument LoadDocumentFromDisk(string path, List<string> warnings)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new FileNotFoundException("Файл чертежа не найден.", path);
+
+            var ext = Path.GetExtension(path)?.ToLowerInvariant() ?? "";
+            NotificationEventHandler onNotify = (sender, e) =>
+            {
+                if (warnings != null && warnings.Count < 40 && e != null && !string.IsNullOrWhiteSpace(e.Message))
+                {
+                    if (e.NotificationType == NotificationType.Error || e.NotificationType == NotificationType.Warning)
+                        warnings.Add($"{e.NotificationType}: {e.Message}");
+                }
+            };
+
+            if (ext == ".dxf")
+            {
+                return ReadDxfWithMinimalFallback(path, onNotify, warnings);
+            }
+
+            // Detect ASCII DXF even with unexpected extension
+            using (var fs = File.OpenRead(path))
+            {
+                var head = new byte[Math.Min(64, fs.Length)];
+                fs.Read(head, 0, head.Length);
+                var headStr = System.Text.Encoding.ASCII.GetString(head);
+                if (headStr.Contains("SECTION") && !headStr.StartsWith("AC10"))
+                {
+                    return ReadDxfWithMinimalFallback(path, onNotify, warnings);
+                }
+            }
+
+            return DwgReader.Read(path, onNotify);
+        }
+
+        /// <summary>
+        /// Reads ASCII/binary DXF with automatic recovery for headerless/tableless minimal DXF files
+        /// (common output of CNC/GIS/scripted exporters lacking SECTION TABLES or Layer "0").
+        /// </summary>
+        private static CadDocument ReadDxfWithMinimalFallback(string path, NotificationEventHandler onNotify, List<string> warnings)
+        {
+            try
+            {
+                return DxfReader.Read(path, onNotify);
+            }
+            catch (Exception ex) when (ex is KeyNotFoundException || ex is NullReferenceException || ex is InvalidOperationException)
+            {
+                // Retry only if ASCII DXF lacks a TABLES section
+                string raw = File.ReadAllText(path, System.Text.Encoding.UTF8);
+                if (raw.IndexOf("ENTITIES", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    raw.IndexOf("TABLES", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    int entSecIdx = raw.IndexOf("SECTION", StringComparison.OrdinalIgnoreCase);
+                    string body = entSecIdx > 0 ? raw.Substring(Math.Max(0, raw.LastIndexOf('\n', entSecIdx) - 2)).TrimStart() : raw;
+                    if (!body.StartsWith("0")) body = "0\r\n" + body;
+                    string minimalPreamble =
+                        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1015\r\n9\r\n$INSUNITS\r\n70\r\n4\r\n0\r\nENDSEC\r\n" +
+                        "0\r\nSECTION\r\n2\r\nTABLES\r\n" +
+                        "0\r\nTABLE\r\n2\r\nLTYPE\r\n70\r\n1\r\n0\r\nLTYPE\r\n2\r\nContinuous\r\n70\r\n0\r\n3\r\nSolid line\r\n72\r\n65\r\n73\r\n0\r\n40\r\n0.0\r\n0\r\nENDTAB\r\n" +
+                        "0\r\nTABLE\r\n2\r\nLAYER\r\n70\r\n1\r\n0\r\nLAYER\r\n2\r\n0\r\n70\r\n0\r\n62\r\n7\r\n6\r\nContinuous\r\n0\r\nENDTAB\r\n" +
+                        "0\r\nTABLE\r\n2\r\nSTYLE\r\n70\r\n1\r\n0\r\nSTYLE\r\n2\r\nStandard\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n1.0\r\n50\r\n0.0\r\n71\r\n0\r\n42\r\n2.5\r\n3\r\ntxt\r\n4\r\n\r\n0\r\nENDTAB\r\n" +
+                        "0\r\nENDSEC\r\n";
+                    byte[] patched = System.Text.Encoding.UTF8.GetBytes(minimalPreamble + body);
+                    using (var ms = new MemoryStream(patched))
+                    using (var reader = new DxfReader(ms))
+                    {
+                        reader.OnNotification += onNotify;
+                        warnings?.Add("Minimal DXF without TABLES detected — synthesized standard Layer '0' / HEADER automatically.");
+                        return reader.Read();
+                    }
+                }
+                throw;
+            }
+        }
+
+        public static void SaveDocument(CadDocument doc, string outputPath, List<string> warningsOut = null)
+        {
+            string fullOut = Path.GetFullPath(outputPath);
+            var dir = Path.GetDirectoryName(fullOut);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var ext = Path.GetExtension(fullOut)?.ToLowerInvariant() ?? ".dwg";
+            // Atomic save via sibling temp file so a writer crash can NEVER truncate/corrupt an existing DWG
+            string tmpPath = Path.Combine(dir ?? Path.GetTempPath(),
+                $".aidwg_tmp_{Guid.NewGuid():N}{ext}");
+
+            NotificationEventHandler onNotify = (sender, e) =>
+            {
+                if (warningsOut != null && warningsOut.Count < 40 && e != null && !string.IsNullOrWhiteSpace(e.Message))
+                {
+                    if (e.NotificationType == NotificationType.Error || e.NotificationType == NotificationType.Warning)
+                        warningsOut.Add($"Writer {e.NotificationType}: {e.Message}");
+                }
+            };
+
+            try
+            {
+                if (ext == ".dxf")
+                {
+                    using (var writer = new DxfWriter(tmpPath, doc, false))
+                    {
+                        writer.OnNotification += onNotify;
+                        writer.Write();
+                    }
+                }
+                else
+                {
+                    // Ensure supported DWG version for writing (AC1015..AC1032)
+                    if (doc.Header.Version < ACadVersion.AC1015)
+                        doc.Header.Version = ACadVersion.AC1032;
+                    using (var writer = new DwgWriter(tmpPath, doc))
+                    {
+                        writer.OnNotification += onNotify;
+                        writer.Write();
+                    }
+                }
+
+                if (File.Exists(fullOut))
+                    File.Delete(fullOut);
+                File.Move(tmpPath, fullOut);
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+
+            ActiveCache?.Invalidate(fullOut);
+        }
+
+        /// <summary>
+        /// Returns conversion factor from drawing units ($INSUNITS) to meters (default 0.001 for mm / unitless).
+        /// </summary>
+        public static double GetUnitToMetersFromHeader(CadDocument doc, double fallback = 0.001)
+        {
+            if (doc?.Header == null) return fallback;
+            switch (doc.Header.InsUnits)
+            {
+                case ACadSharp.Types.Units.UnitsType.Millimeters: return 0.001;
+                case ACadSharp.Types.Units.UnitsType.Centimeters: return 0.01;
+                case ACadSharp.Types.Units.UnitsType.Decimeters:  return 0.1;
+                case ACadSharp.Types.Units.UnitsType.Meters:      return 1.0;
+                case ACadSharp.Types.Units.UnitsType.Kilometers:  return 1000.0;
+                case ACadSharp.Types.Units.UnitsType.Inches:      return 0.0254;
+                case ACadSharp.Types.Units.UnitsType.Feet:        return 0.3048;
+                default: return fallback;
+            }
+        }
+
+        /// <summary>
+        /// Decodes classic AutoCAD single-line text control codes (%%c -> Ø, %%d -> °, %%p -> ±, strip %%u/%%o).
+        /// </summary>
+        public static string DecodeAutoCadControlCodes(string raw)
+        {
+            if (string.IsNullOrEmpty(raw) || raw.IndexOf("%%", StringComparison.Ordinal) < 0)
+                return raw ?? string.Empty;
+            var s = Regex.Replace(raw, "%%[cC]", "Ø");
+            s = Regex.Replace(s, "%%[dD]", "°");
+            s = Regex.Replace(s, "%%[pP]", "±");
+            s = Regex.Replace(s, "%%[uUoOkK]", string.Empty);
+            s = s.Replace("%%%", "%");
+            return s;
+        }
+
+        public static List<LayoutSlice> GetLayouts(CadDocument doc)
+        {
+            var result = new List<LayoutSlice>();
+            var seenBlocks = new HashSet<ulong>();
+
+            if (doc.Layouts != null)
+            {
+                foreach (var lay in doc.Layouts.OrderBy(l => l.TabOrder))
+                {
+                    if (lay?.AssociatedBlock == null) continue;
+                    seenBlocks.Add(lay.AssociatedBlock.Handle);
+                    result.Add(new LayoutSlice
+                    {
+                        Name = string.IsNullOrWhiteSpace(lay.Name) ? lay.AssociatedBlock.Name : lay.Name,
+                        IsPaperSpace = lay.IsPaperSpace,
+                        Block = lay.AssociatedBlock,
+                        LayoutObj = lay
+                    });
+                }
+            }
+
+            if (doc.ModelSpace != null && !seenBlocks.Contains(doc.ModelSpace.Handle))
+            {
+                result.Insert(0, new LayoutSlice
+                {
+                    Name = "Model",
+                    IsPaperSpace = false,
+                    Block = doc.ModelSpace,
+                    LayoutObj = null
+                });
+            }
+
+            if (doc.PaperSpace != null && !seenBlocks.Contains(doc.PaperSpace.Handle))
+            {
+                result.Add(new LayoutSlice
+                {
+                    Name = "Layout1",
+                    IsPaperSpace = true,
+                    Block = doc.PaperSpace,
+                    LayoutObj = null
+                });
+            }
+
+            return result;
+        }
+
+        public static string CleanMText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            var s = raw.Replace("\\P", "\n").Replace("\\p", "\n").Replace("\\~", " ");
+            s = Regex.Replace(s, @"\\[A-Za-z][^;]*;", string.Empty);
+            s = s.Replace("{", string.Empty).Replace("}", string.Empty);
+            s = Regex.Replace(s, @"\\[LlOoKk]", string.Empty);
+            s = DecodeAutoCadControlCodes(s);
+            s = Regex.Replace(s, @"[ \t]+", " ");
+            return s.Trim();
+        }
+
+        public static string GetMTextPlain(MText mt)
+        {
+            if (mt == null) return string.Empty;
+            try
+            {
+                var p = mt.PlainText;
+                if (!string.IsNullOrWhiteSpace(p)) return p.Trim();
+            }
+            catch { }
+            return CleanMText(mt.Value);
+        }
+
+        public static string ExtractCellText(TableEntity.Cell cell)
+        {
+            if (cell == null) return string.Empty;
+            var parts = new List<string>();
+            if (cell.Content?.CadValue?.Value != null)
+            {
+                var txt = CleanMText(cell.Content.CadValue.Value.ToString());
+                if (!string.IsNullOrWhiteSpace(txt)) parts.Add(txt);
+            }
+            if (cell.Contents != null)
+            {
+                foreach (var c in cell.Contents)
+                {
+                    var v = c?.CadValue?.Value?.ToString();
+                    if (!string.IsNullOrWhiteSpace(v))
+                    {
+                        var cleaned = CleanMText(v);
+                        if (!string.IsNullOrWhiteSpace(cleaned) && !parts.Contains(cleaned))
+                            parts.Add(cleaned);
+                    }
+                }
+            }
+            return string.Join(" ", parts).Trim();
+        }
+
+        /// <summary>
+        /// Extracts table title and 2D cell text grid from a TableEntity.
+        /// First reads semantic TableEntity.Row/Cell contents; when ACadSharp DWG round-trip
+        /// drops cell.Contents (all cells empty), transparently falls back to reading MText/TextEntity
+        /// labels from the table's pre-rendered BlockRecord (*T_AIDWG_* or AutoCAD *T* block).
+        /// </summary>
+        public static List<List<string>> ExtractTableContent(TableEntity tbl, int maxRows, out string titleOut)
+        {
+            titleOut = string.Empty;
+            var result = new List<List<string>>();
+            if (tbl == null) return result;
+
+            int rowCount = Math.Min(tbl.Rows?.Count ?? 0, Math.Max(1, maxRows));
+            int colCount = tbl.Columns?.Count ?? 0;
+            bool anySemanticText = false;
+
+            for (int r = 0; r < rowCount; r++)
+            {
+                var rowCells = new List<string>();
+                var row = tbl.Rows[r];
+                if (row?.Cells != null)
+                {
+                    foreach (var cell in row.Cells)
+                    {
+                        var txt = ExtractCellText(cell);
+                        if (!string.IsNullOrEmpty(txt)) anySemanticText = true;
+                        rowCells.Add(txt);
+                    }
+                    if (rowCells.Count > colCount) colCount = rowCells.Count;
+                }
+                result.Add(rowCells);
+            }
+
+            // Collect rendered texts from tbl.Block (used for title caption and fallback when semantic cells are empty)
+            var blockTexts = new List<(double x, double y, string text)>();
+            if (tbl.Block?.Entities != null)
+            {
+                foreach (var be in tbl.Block.Entities)
+                {
+                    if (be is MText mt)
+                    {
+                        var t = GetMTextPlain(mt).Replace("\r\n", " ").Replace("\n", " ").Trim();
+                        if (!string.IsNullOrEmpty(t))
+                            blockTexts.Add((mt.InsertPoint.X, mt.InsertPoint.Y, t));
+                    }
+                    else if (be is TextEntity te)
+                    {
+                        var t = CleanMText(te.Value).Replace("\r\n", " ").Replace("\n", " ").Trim();
+                        if (!string.IsNullOrEmpty(t))
+                            blockTexts.Add((te.InsertPoint.X, te.InsertPoint.Y, t));
+                    }
+                }
+            }
+
+            if (blockTexts.Count == 0)
+                return result;
+
+            bool hasBelowZero = blockTexts.Any(b => b.y <= 0.01);
+            var titleCandidates = hasBelowZero
+                ? blockTexts.Where(b => b.y > 0.01).OrderByDescending(b => b.y).ThenBy(b => b.x).ToList()
+                : new List<(double x, double y, string text)>();
+            if (titleCandidates.Count > 0)
+                titleOut = string.Join(" ", titleCandidates.Select(c => c.text)).Trim();
+
+            if (anySemanticText)
+                return result;
+
+            var bodyTexts = hasBelowZero
+                ? blockTexts.Where(b => b.y <= 0.01).ToList()
+                : blockTexts;
+            if (bodyTexts.Count == 0)
+                return result;
+
+            // Preferred path: map body texts onto exact (row, col) bands defined by tbl.Rows[r].Height & tbl.Columns[c].Width
+            bool hasRowHeights = rowCount > 0 && tbl.Rows != null && tbl.Rows.Take(rowCount).All(r => r != null && r.Height > 1e-3);
+            bool hasColWidths = colCount > 0 && tbl.Columns != null && tbl.Columns.Take(colCount).All(c => c != null && c.Width > 1e-3);
+
+            if (hasRowHeights && hasColWidths && hasBelowZero)
+            {
+                var yTop = new double[rowCount];
+                var yBot = new double[rowCount];
+                double curY = 0.0;
+                for (int r = 0; r < rowCount; r++)
+                {
+                    yTop[r] = curY;
+                    curY -= tbl.Rows[r].Height;
+                    yBot[r] = curY;
+                }
+
+                var xLeft = new double[colCount];
+                var xRight = new double[colCount];
+                double curX = 0.0;
+                for (int c = 0; c < colCount; c++)
+                {
+                    xLeft[c] = curX;
+                    curX += tbl.Columns[c].Width;
+                    xRight[c] = curX;
+                }
+
+                var grid = new List<List<string>>(rowCount);
+                for (int r = 0; r < rowCount; r++)
+                {
+                    var rr = new List<string>(colCount);
+                    for (int c = 0; c < colCount; c++) rr.Add(string.Empty);
+                    grid.Add(rr);
+                }
+
+                foreach (var bt in bodyTexts.OrderByDescending(b => b.y).ThenBy(b => b.x))
+                {
+                    int bestR = -1;
+                    double bestRDist = double.MaxValue;
+                    for (int r = 0; r < rowCount; r++)
+                    {
+                        if (bt.y <= yTop[r] + 0.5 && bt.y >= yBot[r] - 0.5)
+                        {
+                            bestR = r;
+                            break;
+                        }
+                        double midY = 0.5 * (yTop[r] + yBot[r]);
+                        double d = Math.Abs(bt.y - midY);
+                        if (d < bestRDist) { bestRDist = d; bestR = r; }
+                    }
+
+                    int bestC = -1;
+                    double bestCDist = double.MaxValue;
+                    for (int c = 0; c < colCount; c++)
+                    {
+                        if (bt.x >= xLeft[c] - 0.5 && bt.x <= xRight[c] + 0.5)
+                        {
+                            bestC = c;
+                            break;
+                        }
+                        double midX = 0.5 * (xLeft[c] + xRight[c]);
+                        double d = Math.Abs(bt.x - midX);
+                        if (d < bestCDist) { bestCDist = d; bestC = c; }
+                    }
+
+                    if (bestR >= 0 && bestC >= 0)
+                    {
+                        grid[bestR][bestC] = string.IsNullOrEmpty(grid[bestR][bestC])
+                            ? bt.text
+                            : (grid[bestR][bestC] + " " + bt.text);
+                    }
+                }
+                return grid;
+            }
+
+            // Generic fallback (e.g. external AutoCAD table without explicit row heights): cluster texts by Y descending
+            var clustered = new List<List<string>>();
+            var sorted = bodyTexts.OrderByDescending(b => b.y).ThenBy(b => b.x).ToList();
+            double rowTol = 1.5;
+            var curCluster = new List<(double x, double y, string text)>();
+            double curClusterY = sorted[0].y;
+            foreach (var bt in sorted)
+            {
+                if (Math.Abs(bt.y - curClusterY) > rowTol && curCluster.Count > 0)
+                {
+                    clustered.Add(curCluster.OrderBy(i => i.x).Select(i => i.text).ToList());
+                    if (clustered.Count >= maxRows) break;
+                    curCluster.Clear();
+                    curClusterY = bt.y;
+                }
+                curCluster.Add(bt);
+            }
+            if (curCluster.Count > 0 && clustered.Count < maxRows)
+                clustered.Add(curCluster.OrderBy(i => i.x).Select(i => i.text).ToList());
+
+            return clustered;
+        }
+
+        public static ProxyReport DetectProxies(CadDocument doc)
+        {
+            var rep = new ProxyReport();
+            var classSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void ScanEntities(IEnumerable<Entity> entities)
+            {
+                if (entities == null) return;
+                foreach (var e in entities)
+                {
+                    if (e == null) continue;
+                    if (e is ProxyEntity pe)
+                    {
+                        rep.ProxyEntityCount++;
+                        var cn = pe.DxfClass?.CppClassName ?? pe.DxfClass?.DxfName ?? $"ProxyClass#{pe.ProxyClassId}";
+                        if (!string.IsNullOrWhiteSpace(cn)) classSet.Add(cn);
+                    }
+                    else if (e is UnknownEntity ue)
+                    {
+                        rep.UnknownEntityCount++;
+                        var cn = ue.DxfClass?.CppClassName ?? ue.DxfClass?.DxfName ?? ue.ObjectName ?? "UnknownEntity";
+                        if (!string.IsNullOrWhiteSpace(cn)) classSet.Add(cn);
+                    }
+                    else if (e is TableEntity teTbl)
+                    {
+                        bool isNativeAiTable = teTbl.Block?.Name != null &&
+                            teTbl.Block.Name.StartsWith("*T_AIDWG", StringComparison.OrdinalIgnoreCase);
+                        if (!isNativeAiTable)
+                            rep.ComplexTableCount++;
+                    }
+                    else if (e.HasProxyGeometries)
+                    {
+                        rep.ProxyEntityCount++;
+                        classSet.Add(e.ObjectName ?? e.GetType().Name);
+                    }
+                }
+            }
+
+            foreach (var br in doc.BlockRecords)
+            {
+                if (br == null) continue;
+                ScanEntities(br.Entities);
+            }
+
+            // Also check registered custom vertical classes (SPDS / Civil 3D / MagiCAD / nanoCAD)
+            if (doc.Classes != null)
+            {
+                foreach (var cls in doc.Classes)
+                {
+                    var app = cls?.ApplicationName ?? "";
+                    var dxf = cls?.DxfName ?? "";
+                    if (app.IndexOf("SPDS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        app.IndexOf("CSoft", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        app.IndexOf("Civil", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        app.IndexOf("MagiCAD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        app.IndexOf("nanoCAD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        dxf.StartsWith("MCS", StringComparison.OrdinalIgnoreCase) ||
+                        dxf.StartsWith("Aecc", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rep.CustomProxyClassCount++;
+                        classSet.Add(string.IsNullOrWhiteSpace(app) ? dxf : $"{dxf} ({app})");
+                    }
+                }
+            }
+
+            // Scan RootDictionary (NOD) for non-standard vertical proxy dictionaries/objects
+            if (doc.RootDictionary != null)
+            {
+                try
+                {
+                    foreach (var entry in doc.RootDictionary)
+                    {
+                        if (entry == null) continue;
+                        string key = entry.Name ?? "";
+                        if (key.IndexOf("SPDS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            key.IndexOf("MCS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            key.IndexOf("AECC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            key.IndexOf("MAGICAD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            entry is ACadSharp.Objects.NonGraphicalObject ngo &&
+                            ngo.GetType().Name.IndexOf("Proxy", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            rep.NodProxyObjectCount++;
+                            if (!string.IsNullOrWhiteSpace(key)) classSet.Add($"NOD:{key}");
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            rep.ProxyClasses = classSet.OrderBy(s => s).Take(25).ToList();
+            return rep;
+        }
+
+        public static bool IsDimensionOverriddenMismatch(Dimension dim, out string overrideText, out double parsedOverride)
+        {
+            overrideText = CleanMText(dim?.Text ?? string.Empty);
+            parsedOverride = 0;
+            if (dim == null || string.IsNullOrWhiteSpace(overrideText)) return false;
+
+            // "<>" means AutoCAD inserts the real measurement dynamically (e.g. "Ø<>" or "<> мм")
+            if (overrideText.Contains("<>")) return false;
+
+            var m = NumberRegex.Match(overrideText);
+            if (!m.Success) return false;
+
+            var numStr = m.Value.Replace(',', '.');
+            if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedOverride))
+                return false;
+
+            double meas = dim.Measurement;
+            if (double.IsNaN(meas) || double.IsInfinity(meas) || Math.Abs(meas) < 1e-6)
+                return false;
+
+            // Compare accounting for possible mm <-> m or cm unit scaling (10x / 100x / 1000x)
+            double ratio = Math.Abs(parsedOverride) / Math.Abs(meas);
+            if (Math.Abs(ratio - 1.0) <= 0.015) return false;
+            if (Math.Abs(ratio - 0.001) <= 0.00002 || Math.Abs(ratio - 1000.0) <= 15.0) return false;
+            if (Math.Abs(ratio - 0.01) <= 0.0002 || Math.Abs(ratio - 100.0) <= 1.5) return false;
+            if (Math.Abs(ratio - 0.1) <= 0.002 || Math.Abs(ratio - 10.0) <= 0.15) return false;
+
+            // For angular dimensions, Measurement can be in radians while Text is in degrees
+            if (dim.IsAngular)
+            {
+                double deg = Math.Abs(meas * 180.0 / Math.PI);
+                if (deg > 1e-6 && Math.Abs(Math.Abs(parsedOverride) - deg) / deg <= 0.02)
+                    return false;
+            }
+
+            return true;
+        }
+
+        public static double ComputeLwPolylineLength(LwPolyline pl) =>
+            GeometryMath2D.ComputeExactLwPolylineLength(pl);
+
+        public static double ComputeLwPolylineArea(LwPolyline pl) =>
+            GeometryMath2D.ComputeExactLwPolylineArea(pl);
+
+        public static double ComputePolyline2DLength(Polyline2D pl)
+        {
+            if (pl?.Vertices == null || pl.Vertices.Count < 2) return 0;
+            var verts = pl.Vertices.ToList();
+            double total = 0;
+            int n = verts.Count;
+            int segs = pl.IsClosed ? n : n - 1;
+            for (int i = 0; i < segs; i++)
+            {
+                var a = verts[i].Location;
+                var b = verts[(i + 1) % n].Location;
+                double dx = b.X - a.X;
+                double dy = b.Y - a.Y;
+                total += Math.Sqrt(dx * dx + dy * dy);
+            }
+            return total;
+        }
+
+        public static double ComputePolyline2DArea(Polyline2D pl)
+        {
+            if (pl?.Vertices == null || !pl.IsClosed) return 0;
+            var verts = pl.Vertices.ToList();
+            if (verts.Count < 3) return 0;
+            double area = 0;
+            for (int i = 0; i < verts.Count; i++)
+            {
+                var a = verts[i].Location;
+                var b = verts[(i + 1) % verts.Count].Location;
+                area += (a.X * b.Y - b.X * a.Y);
+            }
+            return Math.Abs(area) * 0.5;
+        }
+    }
+}

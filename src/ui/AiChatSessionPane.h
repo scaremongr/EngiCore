@@ -1,0 +1,545 @@
+#ifndef AICHATSESSIONPANE_H
+#define AICHATSESSIONPANE_H
+
+#include "AiAgentService.h"
+#include "AiLlmClient.h"
+#include "AiPrivacyShield.h"
+#include "AiSessionsSidebar.h"
+#include "AiSettingsDialog.h"
+#include "AiTranscriptRenderer.h"
+
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QPair>
+#include <QSet>
+#include <QUrl>
+#include <QWidget>
+
+#include <atomic>
+#include <memory>
+
+class QDragEnterEvent;
+class QDragLeaveEvent;
+class QDragMoveEvent;
+class QDropEvent;
+class QComboBox;
+class QFrame;
+class QHBoxLayout;
+class QLabel;
+class QLineEdit;
+class QMenu;
+class QPlainTextEdit;
+class QPushButton;
+class QTextBrowser;
+class QTimer;
+class QVBoxLayout;
+class AiAgentService;
+class AiBridgeServer;
+class AiElidedStripLabel;
+class AiSlimActivityProgress;
+
+struct AiAttachedDoc {
+    int plotId = 0;
+    QString label;
+};
+
+struct AiQuickChoice {
+    QString shortLabel;
+    QString fullText;
+};
+
+class AiChatSessionPane : public QWidget
+{
+    Q_OBJECT
+public:
+    explicit AiChatSessionPane(AiAgentService *service,
+                               AiBridgeServer *bridge,
+                               const AiSettingsData &sharedSettings,
+                               bool hasCustomSystemPrompt,
+                               AiExecutionMode executionMode,
+                               const QString &existingSessionId = QString(),
+                               QWidget *parent = nullptr);
+    ~AiChatSessionPane() override;
+
+    QString sessionId() const { return mCurrentSessionId; }
+    QString sessionTitle() const;
+    int sessionProjectId() const { return mCurrentSessionProjectId; }
+    bool isBusy() const { return mBusy || mApplyingPlan; }
+    bool isApplyingPlan() const { return mApplyingPlan; }
+    int busyElapsedSeconds() const { return (isBusy() && mBusyElapsed.isValid()) ? static_cast<int>(mBusyElapsed.elapsed() / 1000) : 0; }
+    int stagedActionsCount() const { return mStagedActions.size(); }
+    bool isWaitingUserChoice() const;
+    bool hasUnreadUpdate() const { return mHasUnreadUpdate; }
+    bool hasLastError() const { return mHasLastError; }
+    bool hasUserMessages() const;
+    bool hasUnsentDraft() const;
+    QString lastAssistantPreviewText() const;
+    bool isDirty() const { return mSessionDirty; }
+    QString activeProfileId() const { return mActiveProfileId; }
+
+    AiSessionListItemData liveSummaryData(bool isActiveSelected) const;
+
+    void setActiveInView(bool active);
+    void renameSessionTitle(const QString &newTitle);
+    void stopExecution();
+    void saveSessionNow();
+    void scheduleSessionSave(int delayMs = 250);
+    void applySharedSettings(const AiSettingsData &shared,
+                             bool hasCustomSystemPrompt,
+                             bool syncProfileToGlobal);
+    void applyThemeAndFont();
+    void populateWorkflowsMenu(QMenu *targetMenu);
+    void focusInput();
+
+    /// Triggers invoked from outer AiChatDockWidget header bar
+    void triggerRetryLast() { onRetryLastClicked(); }
+    void triggerToggleSearch() { onToggleChatSearch(); }
+    void triggerExportReport() { onExportReportClicked(); }
+    void triggerSessionInfo() { onSessionInfoClicked(); }
+    void triggerCompactConversation() { onCompactConversationClicked(); }
+    void triggerOpenProjectKnowledge() { onOpenProjectKnowledgeClicked(); }
+    void triggerOpenMarkdownFile() { onOpenMarkdownFileClicked(); }
+    void triggerOpenUserHelp() { onOpenUserHelpClicked(); }
+    void triggerOpenDomainGuide() { onOpenDomainGuideClicked(); }
+
+    /// Attach one or more VProject documents (plotId, display label) to the chat context.
+    /// If startReview is true, immediately launches a comprehensive Document Review prompt.
+    void attachDocuments(const QList<QPair<int, QString>> &docs, bool startReview = false);
+
+    /// Attach one or more local files (e.g. via Drag & Drop or File picker) to the chat context.
+    void attachLocalFiles(const QStringList &filePaths);
+
+    /// Attach one or more local folders (e.g. via Drag & Drop or Folder picker) to the chat context.
+    /// Grants read-only folder listing (list_attached_folder) strictly scoped to these folder roots.
+    void attachLocalFolders(const QStringList &folderPaths);
+
+    /// Launch an automated prompt triggered by AiSchedulerManager.
+    /// Automatically uses safe PlanStaging if session was in modal AskBeforeWrite mode.
+    bool launchScheduledPrompt(const QString &scheduleId,
+                               const QString &scheduleTitle,
+                               const QString &cronHuman,
+                               const QString &prompt,
+                               int projectId = 0);
+
+signals:
+    void statusChanged(const QString &sessionId);
+    void sessionPersisted(const QString &sessionId);
+    void scheduledRunFinished(const QString &scheduleId,
+                              const QString &sessionId,
+                              bool ok,
+                              const QString &previewOrError);
+    void settingsRequested(int initialTab);
+    void globalPrefsChanged(const QString &activeProfileId,
+                            AiExecutionMode execMode,
+                            AiReasoningEffort reasoning,
+                            AiToolScope scope,
+                            bool economyMode);
+    void fontSizeDeltaRequested(int delta);
+
+protected:
+    void changeEvent(QEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dragLeaveEvent(QDragLeaveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+
+private slots:
+    void onSendClicked();
+    void onStopClicked();
+    void onClearClicked();
+    void onRetryLastClicked();
+    void onCompactConversationClicked();
+    void onSettingsClicked();
+    void onSettingsClickedAtTab(int initialTab);
+    void onAttachFileClicked();
+    void onAttachFolderClicked();
+    void onExportReportClicked();
+    void onSessionInfoClicked();
+    void onReviewAttachedDocsClicked();
+    void onRegisterScanInCorrespondenceClicked();
+    void onClearAttachedDocsClicked();
+    void rebuildAttachActionsMenu();
+    void onToggleChatSearch();
+    void onChatSearchFind(bool backward);
+    void onFontDecreaseClicked();
+    void onFontIncreaseClicked();
+    void onProfileChanged(int index);
+    void onExecutionModeChanged(int index);
+    void onReasoningEffortChanged(int index);
+    void onToolScopeChanged(int index);
+    void onEconomyModeToggled(bool checked);
+    void rebuildWorkflowsMenu();
+    void onManageCustomWorkflowsClicked();
+    void onReviewPlanClicked();
+    void onApproveAllStagedClicked();
+    void onDiscardPlanClicked();
+    void onManageSessionsClicked();
+    void rebuildSessionsMenu();
+    void onOpenProjectKnowledgeClicked();
+    void onOpenMarkdownFileClicked();
+    void onOpenUserHelpClicked();
+    void onOpenDomainGuideClicked();
+    void onAnchorClicked(const QUrl &url);
+    void onLlmStreamDelta(const QString &textChunk);
+    void onLlmStreamReasoningDelta(const QString &reasoningChunk);
+    void onLlmStreamToolCallStarted(const QString &toolName);
+    void onLlmChatFinished(const AiLlmResponse &response);
+    void onBgKnowledgeFinished(const AiLlmResponse &response);
+
+private:
+    void setupUi();
+    void loadSettings();
+    void saveSettings();
+    void refreshProfileComboLabels();
+    void updatePrivacyBadge();
+    QList<int> collectInvolvedProjectIds(int extraProjectId = 0) const;
+    bool prepareProtectedOutbound(const QString &purpose,
+                                  const AiProviderProfile &profile,
+                                  const QJsonArray &rawMessages,
+                                  int extraProjectId,
+                                  QJsonArray &outboundMessagesOut,
+                                  AiChatOptions &optsInOut,
+                                  bool *usedMaskingOut = nullptr,
+                                  bool showBlockInChat = true);
+    AiLlmResponse unmaskResponseIfNeeded(const AiLlmResponse &resp, bool wasMasked) const;
+    void scheduleTempFilesCleanup();
+    void resetConversation();
+    void saveCurrentSession(bool sync = false);
+    void loadSessionById(const QString &sessionId);
+    void openProjectKnowledgeViewer(int projectId);
+    int detectActiveProjectId() const;
+    void sendChatCompletionRequest();
+    void updateStagingBar();
+    void updateAttachmentsBar();
+    void showQuickChoices(const QList<AiQuickChoice> &choices,
+                          const QString &questionTitle = QString(),
+                          bool allowMultiple = false);
+    void rebuildQuickChoicesUi();
+    void clearQuickChoicesLayout();
+    void hideQuickChoices();
+    static QList<AiQuickChoice> extractQuickChoices(const QString &assistantMarkdown,
+                                                    bool *suggestMultiple = nullptr);
+    void rerenderTranscript();
+    void showToolLogDialog(int index);
+    void applyStagedActions(const QList<int> &indices);
+    void processNextStagedAction();
+    void finishStagedActionStep(int idx, const AiStagedAction &act, const QJsonObject &res);
+    void finalizePlanApply();
+    QJsonObject handleToolInPlanMode(const AiToolCall &tc);
+    static QString describeAction(const QString &toolName, const QJsonObject &args);
+    static QString formatPlotLabel(int plotId, const QJsonObject &fallbackObj = QJsonObject());
+    static QString formatProjectLabel(int projectId, const QJsonObject &fallbackObj = QJsonObject());
+    static QString formatToolTarget(const QString &toolName, const QJsonObject &args, const QJsonObject &resObj = QJsonObject());
+    static QString formatToolOutcome(const QString &toolName, const QJsonObject &args, const QJsonObject &resObj);
+    bool isDarkTheme() const;
+    AiProviderProfile currentProfile() const;
+    AiProviderProfile helperProfile() const;
+    QJsonArray activeToolsForCurrentTurn() const;
+    void expandToolGroupsForTurn(const QString &userText);
+    QString effectiveSystemPrompt() const;
+    QString sessionMediaDir() const;
+    void openGalleryAt(const QList<AiChatImageItem> &images, int index);
+    void openLocalFileOrViewer(const QString &filePath, const QString &caption = QString());
+    void previewDeliverableFile(const QString &filePath, const QString &caption = QString());
+    void previewAttachedLocalFile(const QString &filePath);
+    void previewAttachedPlot(int plotId, const QString &label);
+    void openDrawingMarkupEditor(const QString &dwgPath,
+                                 int plotId = 0,
+                                 const QString &caption = QString(),
+                                 const QString &initialLayout = QString());
+    void submitDrawingMarkupSubmission(const struct AiDrawingMarkupSubmission &sub);
+    void revealFileInExplorer(const QString &filePath);
+    void exportMessageToWord(int entryIndex);
+    void exportMessageToMarkdown(int entryIndex);
+    int lastAssistantEntryIndex() const;
+    void recordTurnFinalVisualsAndFiles(const QString &toolName,
+                                        const QList<AiChatImageItem> &imgs,
+                                        const QList<AiChatFileCard> &files,
+                                        const QString &sourceInputPath = QString(),
+                                        const QStringList &extraSupersedeKeys = QStringList());
+    void flushTurnFinalVisualsIfAny();
+    AiStagedAction upsertStagedUploadAction(AiStagedAction act, const QString &sourceDraftPath = QString());
+    static QString makeCleanStagedFilePath(const QString &rawPath, const QJsonObject &uploadArgs);
+    static void extractToolVisualsAndFiles(const QString &toolName,
+                                           const QJsonObject &resObj,
+                                           const QJsonArray &visionImages,
+                                           const QString &mediaDir,
+                                           QList<AiChatImageItem> &imagesOut,
+                                           QList<AiChatFileCard> &filesOut);
+
+    void appendCleanHtmlBlock(const QString &html);
+    void appendWelcomeQuickStartCards();
+    void dismissWelcomeQuickStartCards();
+    void appendUserOrAssistantMessage(const QString &roleTitle,
+                                      bool isUser,
+                                      const QString &markdown,
+                                      const QList<AiChatImageItem> &images = {},
+                                      const QList<AiChatFileCard> &files = {});
+    void appendSystemNote(const QString &html, bool isError = false);
+    void appendToolLogNote(int toolLogIndex);
+    void scheduleStreamingPreviewRender();
+    void flushStreamingPreview();
+    void removeStreamingPreviewTail();
+    void resetStreamingCursorState();
+    void applyStatusLabelStyle(int contextPercent = 0);
+    void updateIdleStatusLabel();
+    int estimateContextChars() const;
+    bool compactConversation(bool userInitiated);
+    void setBusy(bool busy);
+    void setBusyPhase(const QString &phase);
+    void onSpinnerTick();
+    void sanitizeMessageHistory(bool wasStepLimitPause = false);
+    int preserveInterruptedTurnContext(const QString &partialReasoning,
+                                       const QString &partialAnswer,
+                                       bool autoLoopAbort,
+                                       const QString &loopReason = QString(),
+                                       bool isHardCapOnly = false);
+    void handleReasoningLoopAbort(const QString &loopReason, bool isHardCapOnly = false);
+    bool stripVisionImagesFromHistory(bool keepRecent = false);
+    void maybeTriggerBackgroundKnowledgeUpdate(const QString &assistantReply);
+    void runNextPendingToolCall();
+    void dispatchHeavyToolAsync(const AiToolCall &tc,
+                                const QJsonObject &effectiveArgs,
+                                bool planFileEditor,
+                                bool planFileGenerator,
+                                bool isAutoBgKb);
+    void dispatchAsyncDbTool(const AiToolCall &tc,
+                             const QJsonObject &effectiveArgs,
+                             bool isAutoBgKb);
+    void finishSingleToolCall(const AiToolCall &tc,
+                              QJsonObject toolResult,
+                              bool wasStaged,
+                              bool isAutoBgKb);
+    void finishToolCallBatch();
+    void cancelActiveToolWorker();
+    void startSemanticCompaction(bool resumeChatAfter, bool userInitiated);
+    void onSemanticCompactionFinished(const AiLlmResponse &response);
+
+    AiAgentService *mService;
+    AiBridgeServer *mBridge;
+    AiLlmClient *mLlmClient;
+    AiLlmClient *mBgKbClient = nullptr;
+    AiLlmClient *mCompactClient = nullptr;
+
+    QWidget *mTopToolbar = nullptr;
+    QFrame *mComposerCard = nullptr;
+    QWidget *mModeBar = nullptr;
+    QMenu *mWorkflowsMenu = nullptr;
+    QMenu *mSessionsMenu = nullptr;
+    QComboBox *mProfileCombo = nullptr;
+    QComboBox *mModeCombo = nullptr;
+    QComboBox *mScopeCombo = nullptr;
+    QComboBox *mReasoningCombo = nullptr;
+    QPushButton *mEconomyBtn = nullptr;
+    QPushButton *mAttachFileBtn = nullptr;
+    QTextBrowser *mChatView = nullptr;
+    QFrame *mChatSearchBar = nullptr;
+    QLineEdit *mChatSearchEdit = nullptr;
+    QLabel *mChatSearchStatus = nullptr;
+    QPlainTextEdit *mInputEdit = nullptr;
+    QPushButton *mSendBtn = nullptr;
+    QPushButton *mStopBtn = nullptr;
+    AiElidedStripLabel *mStatusLabel = nullptr;
+    QLabel *mPrivacyStatusLabel = nullptr;
+    int mLastPrivacyBadgeThemeKey = -1;
+
+    // Quick-choice options widget (shown when assistant asks user to pick a next step)
+    QFrame *mChoicesBar = nullptr;
+    QLabel *mChoicesLabel = nullptr;
+    QPushButton *mChoicesMultiToggle = nullptr;
+    QVBoxLayout *mChoicesLayout = nullptr;
+    QList<AiQuickChoice> mCurrentChoices;
+    QString mCurrentChoicesTitle;
+    bool mCurrentChoicesAllowMultiple = false;
+
+    // Activity / spinner indicator bar (zero-reflow custom-painted widgets — no QProgressBar 60fps QSS storm!)
+    QFrame *mActivityBar = nullptr;
+    AiElidedStripLabel *mActivityLabel = nullptr;
+    AiElidedStripLabel *mActivityThinkingLabel = nullptr;
+    AiSlimActivityProgress *mActivityProgress = nullptr;
+    QTimer *mSpinnerTimer = nullptr;
+    QTimer *mDeferredSaveTimer = nullptr;
+    QElapsedTimer mBusyElapsed;
+    QString mBusyPhase;
+    int mSpinnerFrame = 0;
+    int mLastThinkingPreviewLen = -1;
+    QString mCachedThinkingPreviewFlat;
+    bool mBusy = false;
+    bool mLastRequestHadImages = false;
+
+    // Persistent session metadata
+    QString mCurrentSessionId;
+    QString mCurrentSessionTitle;
+    QDateTime mCurrentSessionCreatedAt;
+    int mCurrentSessionProjectId = 0;
+    QSet<int> mInjectedKnowledgeProjects;
+    QSet<int> mAnnouncedAttachedPlots;
+    QSet<QString> mAnnouncedAttachedFiles;
+    QSet<QString> mAnnouncedAttachedFolders;
+    QHash<QString, QJsonObject> mReadToolCache;
+    QHash<int, QString> mActiveDwgDraftByPlotId; // Latest local DWG draft per plot_id for iterative multi-step editing
+    QString activeDwgDraftPathForPlot(int plotId) const;
+    int findTrackedDraftPlotIdByPath(const QString &filePath) const;
+
+    void setDropHighlightVisible(bool visible);
+    static QStringList extractLocalFilesFromMime(const class QMimeData *mime);
+    static QStringList extractLocalFoldersFromMime(const class QMimeData *mime);
+    void attachLocalPaths(const QStringList &paths);
+
+    // Attached VProject documents & local files bar
+    QLabel *mDropHintLabel = nullptr;
+    QFrame *mAttachBar = nullptr;
+    QLabel *mAttachLabel = nullptr;
+    QLabel *mAttachHintLabel = nullptr;
+    QPushButton *mAttachActionsBtn = nullptr;
+    QMenu *mAttachActionsMenu = nullptr;
+    QPushButton *mRegisterCorrBtn = nullptr;
+    QHBoxLayout *mAttachChipsLayout = nullptr;
+    QList<AiAttachedDoc> mAttachedDocs;
+    QStringList mAttachedLocalFiles;
+    QStringList mAttachedLocalFolders;
+
+    // Staging / Plan review bar
+    QFrame *mStagingBar = nullptr;
+    QLabel *mStagingLabel = nullptr;
+    QPushButton *mReviewBtn = nullptr;
+    QPushButton *mApproveBtn = nullptr;
+    QPushButton *mDiscardBtn = nullptr;
+
+    QJsonArray mMessages;
+    QList<AiStagedAction> mStagedActions;
+    QStringList mPendingPlanEvents;
+    QList<AiToolLogEntry> mToolLogs;
+    QList<AiTranscriptEntry> mTranscript;
+    QList<AiCapturedTable> mCapturedTables;
+    QList<AiCapturedCodeBlock> mCapturedCodeBlocks;
+    int mAgentStepCount = 0;
+    int mConsecutiveChoiceErrors = 0;
+    QString mLastToolCallSig;
+    int mConsecutiveIdenticalToolCalls = 0;
+    QString mLastFailedToolName;
+    int mConsecutiveSameToolFailures = 0;
+    AiToolLoopGuard mLoopGuard;
+    QString mPendingLoopWarnHint;
+    bool mTurnToolLoopTripped = false;
+    QString mTurnToolLoopReason;
+    struct QuickStartCardRef {
+        QString id;
+        QString prompt;
+    };
+    int mMaxAgentSteps = 30;
+    bool mPausedAtStepLimit = false;
+    bool mWelcomeCardsVisible = false;
+    int mWelcomeCardsAnchorPos = -1;
+    bool mSessionDirty = false;
+    QList<QuickStartCardRef> mDisplayedQuickCards;
+
+    // Live SSE streaming state (O(1) incremental QTextDocument cursor updates)
+    QString mStreamingBuffer;
+    QString mStreamingReasoningBuffer;
+    QTimer *mStreamRenderTimer = nullptr;
+    int mStreamBlockAnchorPos = -1;
+    int mStreamBodyTailAnchorPos = -1;
+    int mStreamCommittedOffset = 0;
+    bool mStreamBodyStarted = false;
+    bool mStreamThinkingCommitted = false;
+    int mStreamThinkingEntryIdx = -1;
+    int mLastLoopCheckChars = 0;
+    int mAutoLoopRecoveryCount = 0;
+    bool mForceLowReasoningNextStep = false;
+    int mLastStreamRenderedChars = 0;
+    int mLastStatusContextPercent = 0;
+
+    // Bulk file-download runaway guard (per LLM step & per user turn)
+    int mBatchFileReadsExecuted = 0;
+    int mTurnFileReadsExecuted = 0;
+    bool mBatchBulkGuardNotified = false;
+
+    // Session token/cost telemetry
+    int mSessionPromptTokens = 0;
+    int mSessionCompletionTokens = 0;
+    int mSessionCachedTokens = 0;
+    int mLastPromptTokens = 0;
+    int mMsgCountAtLastPrompt = 0;
+    double mSessionCostUsd = 0.0;
+    bool mHasCostInfo = false;
+
+    // Semantic LLM context compaction state
+    int mPendingCompactSplitIndex = -1;
+    int mPendingCompactTokensBefore = 0;
+    bool mPendingCompactResumeChat = false;
+    bool mPendingCompactUserInitiated = false;
+    bool mOverflowRetryPending = false;
+
+    QList<AiProviderProfile> mProfiles;
+    int mActiveProfileIndex = 0;
+    QString mActiveProfileId;
+    int mHelperProfileIndex = -1;
+    bool mIsActiveInView = true;
+    bool mHasUnreadUpdate = false;
+    bool mHasLastError = false;
+    QString mActiveScheduleRunId;
+    qint64 mLastSpinnerEmitSec = -1;
+    QString mSystemPrompt;
+    bool mHasCustomSystemPrompt = false;
+    AiExecutionMode mExecutionMode = AiExecutionMode::PlanStaging;
+    AiReasoningEffort mReasoningEffort = AiReasoningEffort::Auto;
+    AiToolScope mToolScope = AiToolScope::Auto;
+    QSet<QString> mActiveToolGroups;
+    bool mEconomyMode = false;
+    bool mReasoningFallbackPending = false;
+    int mChatFontPointSize = 9;
+    bool mAutoUpdateProjectKnowledge = true;
+    bool mEnableStreaming = true;
+    bool mEnablePromptCaching = true;
+
+    // Privacy, DLP masking & outbound guardrails (vault lives ONLY in RAM)
+    AiPrivacyConfig mPrivacyConfig;
+    AiDlpVault mDlpVault;
+    QSet<int> mSessionInvolvedProjectIds;
+    bool mSessionHasConfidentialRecord = false;
+    int mLastReportedDlpUniqueCount = 0;
+    bool mCurrentRequestMasked = false;
+    bool mCompactRequestMasked = false;
+    bool mBgKbRequestMasked = false;
+
+    // Background automatic project knowledge tracking (per turn)
+    bool mKbUpdatedThisTurn = false;
+    bool mHadSubstantiveProjectReadThisTurn = false;
+    int mLastTurnProjectId = 0;
+    QString mLastTurnUserText;
+    int mBgKbProjectId = 0;
+
+    // Async sequential tool execution queue (keeps GUI responsive during OCR/DWG/Office)
+    QList<AiToolCall> mPendingToolCalls;
+    int mPendingToolIndex = 0;
+    QJsonArray mTurnPendingVisionImages;
+    QList<AiChatImageItem> mTurnFinalImages;
+    QList<AiChatFileCard> mTurnFinalFiles;
+    QSet<QString> mCurrentTurnStagedActionIds;
+    bool mTurnPausedForUserChoice = false;
+    bool mTurnChoiceToolFailed = false;
+    bool mTurnChoiceHandled = false;
+    QString mTurnChoiceQuestion;
+    QList<AiQuickChoice> mTurnStructuredChoices;
+    bool mTurnChoiceAllowMultiple = false;
+    QString mTurnAssistantContent;
+    std::shared_ptr<std::atomic_bool> mActiveToolCancelFlag;
+    quint64 mActiveToolRunToken = 0;
+
+    // Non-blocking async Plan Mode execution state (keeps UI responsive with live progress)
+    bool mApplyingPlan = false;
+    QList<int> mPlanApplyQueue;
+    int mPlanApplyTotal = 0;
+    int mPlanApplyDone = 0;
+    int mPlanApplyOk = 0;
+    int mPlanApplyFail = 0;
+    QSet<int> mPlanApplySucceededSet;
+    QList<AiExecutedPlanOutcome> mPlanApplyOutcomes;
+};
+
+#endif // AICHATSESSIONPANE_H

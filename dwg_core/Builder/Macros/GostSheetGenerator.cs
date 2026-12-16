@@ -1,0 +1,1323 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using ACadSharp;
+using ACadSharp.Blocks;
+using ACadSharp.Entities;
+using ACadSharp.Objects;
+using ACadSharp.Tables;
+using AiDwgCore.Core;
+using AiDwgCore.Spatial;
+using CSMath;
+using Newtonsoft.Json.Linq;
+
+namespace AiDwgCore.Builder.Macros
+{
+    /// <summary>
+    /// Generates complete Paper Space GOST R 21.101-2020 engineering sheets:
+    /// - Any GOST 2.301 format (A4..A0 and multiples A4x3, A3x3, etc., portrait/landscape);
+    /// - Outer paper cut border + inner 0.6 mm frame with 20 / 5 / 5 / 5 mm margins;
+    /// - Left-margin additional archive & approval stamp block (Инв. № подл. / Согласовано);
+    /// - Main attributed title blocks Form 3 (185x55), Form 4 (185x130), Form 5 (185x40), Form 6 (185x15);
+    /// - Configured Paper Space Viewport centered on ModelSpace at an exact GOST 2.302 scale;
+    /// - Optional general notes / specification tables directly on the sheet.
+    /// </summary>
+    internal static class GostSheetGenerator
+    {
+        public static Layout GenerateSheet(
+            CadDocument doc,
+            JObject spec,
+            int sheetSequenceIndex = 1,
+            double defaultModelScale = 100.0,
+            IList<JObject> dockedTables = null)
+        {
+            if (doc == null || spec == null) return null;
+
+            string layoutName = (spec.Value<string>("name") ?? spec.Value<string>("layout") ?? $"Лист {sheetSequenceIndex}").Trim();
+            string formatSpec = spec.Value<string>("format") ?? spec.Value<string>("paper_format") ?? "A3";
+            bool? landOv = null;
+            if (spec["landscape"] != null)
+                landOv = spec.Value<bool>("landscape");
+            else if (!string.IsNullOrEmpty(spec.Value<string>("orientation")))
+                landOv = !spec.Value<string>("orientation").Trim().Equals("portrait", StringComparison.OrdinalIgnoreCase);
+
+            var paper = GostStandards.ResolvePaperSize(
+                formatSpec,
+                landOv,
+                PrimitiveBuilder.ToDouble(spec["width_mm"]),
+                PrimitiveBuilder.ToDouble(spec["height_mm"]));
+
+            int formNum = spec.Value<int?>("form") ?? 3; // Form 3 (185x55) is standard for working drawings
+            if (formNum < 3 || formNum > 6) formNum = 3;
+
+            bool overwriteLayout = spec.Value<bool?>("overwrite_layout") ?? false;
+            Layout layout = AcquireOrCreatePaperLayout(doc, layoutName, sheetSequenceIndex, overwriteLayout);
+            ConfigureLayoutPageSetup(layout, paper);
+
+            var pBlock = layout.AssociatedBlock;
+            // Clear any leftover non-paper-viewport entities when reusing an empty layout or when overwrite_layout=true
+            var toClear = pBlock.Entities.Where(e => !(e is Viewport vp && vp.RepresentsPaper)).ToList();
+            foreach (var old in toClear)
+                pBlock.Entities.Remove(old);
+
+            var lyrThick = GostStandards.EnsureLayer(doc, "СПДС_Штамп", 7, 0.60);
+            var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Штамп_Тонкие", 7, 0.20);
+            var lyrVp = GostStandards.EnsureLayer(doc, "СПДС_ВидовыеЭкраны", 8, 0.09, "Continuous", plottable: false);
+            var textStyle = GostStandards.EnsureGostTextStyle(doc);
+
+            double W = paper.WidthMm;
+            double H = paper.HeightMm;
+
+            // 1. Outer paper cut boundary (thin 0.2 mm)
+            pBlock.Entities.Add(MakeRect(0, 0, W, H, lyrThin, 0.18));
+
+            // 2. Inner GOST R 21.101-2020 frame: left=20 mm, top=5 mm, right=5 mm, bottom=5 mm (thick 0.6 mm)
+            const double LeftM = 20.0, RightM = 5.0, TopM = 5.0, BotM = 5.0;
+            double innerW = W - LeftM - RightM;
+            double innerH = H - TopM - BotM;
+            pBlock.Entities.Add(MakeRect(LeftM, BotM, innerW, innerH, lyrThick, 0.60));
+
+            // 3. Left-margin archive table (GOST R 21.101-2020 Form 3/5 side block: 12 x 145 mm at bottom-left)
+            if ((spec.Value<bool?>("include_side_stamp") ?? true) && H >= 165.0)
+            {
+                DrawLeftSideArchiveBlock(pBlock, LeftM, BotM, lyrThick, lyrThin, textStyle);
+            }
+
+            // 4. Main attributed GOST Title Block (Form 3, 4, 5, or 6) at bottom-right (W - 5 - 185, 5)
+            double stampW = 185.0;
+            double stampH = formNum == 4 ? 130.0 : (formNum == 5 ? 40.0 : (formNum == 6 ? 15.0 : 55.0));
+            double stampX = W - RightM - stampW;
+            double stampY = BotM;
+
+            var stampBlock = EnsureGostTitleBlockDefinition(doc, formNum);
+            var stampValues = ExtractStampValues(spec, sheetSequenceIndex);
+            var stampIns = GostSymbols.CreateBlockInsert(
+                stampBlock,
+                new XYZ(stampX, stampY, 0),
+                lyrThick,
+                1.0, 1.0, 0.0,
+                stampValues);
+            FitStampAttributesToCells(stampIns, formNum);
+            pBlock.Entities.Add(stampIns);
+
+            // 5. Format designation caption under bottom-right corner ("Формат А3")
+            pBlock.Entities.Add(new TextEntity($"Формат {paper.FormatName.Replace('A', 'А')}")
+            {
+                InsertPoint = new XYZ(W - RightM - 2.0, 1.4, 0),
+                AlignmentPoint = new XYZ(W - RightM - 2.0, 1.4, 0),
+                Height = 2.2,
+                WidthFactor = 0.85,
+                HorizontalAlignment = TextHorizontalAlignment.Right,
+                VerticalAlignment = TextVerticalAlignmentType.Bottom,
+                Style = textStyle,
+                Layer = lyrThin
+            });
+
+            // 6 & 7. Unified Paper-Space Layout Solver: place docked tables & "Общие указания"
+            // in strictly non-overlapping zones BEFORE Viewports so notes, tables, stamp, and VPs NEVER collide!
+            var sheetTablesToPlace = new List<JObject>();
+            if (spec["tables"] is JArray inlineTables)
+                sheetTablesToPlace.AddRange(inlineTables.OfType<JObject>());
+            if (dockedTables != null)
+                sheetTablesToPlace.AddRange(dockedTables);
+
+            double tableReserveRightX = W - RightM - 3.0;
+            double tableReserveLeftX = LeftM + 3.0;
+            double topSafeY = H - TopM - 3.0;
+            double stampClearY = BotM + stampH + 4.0;
+            double nextDockTopRightY = topSafeY;
+            double nextDockTopLeftY = topSafeY;
+            double rightOverflowColumnX = W - RightM - 3.0;
+            bool hasTopRightTable = false;
+
+            foreach (var tOrig in sheetTablesToPlace)
+            {
+                var tSpec = (JObject)tOrig.DeepClone();
+                bool hasExplicitPos = tSpec["pos"] != null || tSpec["origin"] != null || tSpec["insert_point"] != null;
+                string dock = (tSpec.Value<string>("dock") ?? (hasExplicitPos ? "" : "top_right")).Trim().ToLowerInvariant();
+
+                var tbl = GostTableGenerator.BuildTable(doc, tSpec, 1.0);
+                if (tbl == null) continue;
+
+                double tblW = tbl.Columns.Sum(c => c.Width);
+                double tblH = tbl.Rows.Sum(r => r.Height);
+                bool hasTitle = !string.IsNullOrWhiteSpace(tSpec.Value<string>("title"));
+                double titlePad = hasTitle ? 8.5 : 0.0;
+
+                if (!string.IsNullOrEmpty(dock))
+                {
+                    if (dock == "top_left")
+                    {
+                        double tx = LeftM + 3.0;
+                        double ty = nextDockTopLeftY - titlePad;
+                        tbl.InsertPoint = new XYZ(tx, ty, 0);
+                        nextDockTopLeftY -= (tblH + titlePad + 5.0);
+                        if (tblW < innerW * 0.55)
+                            tableReserveLeftX = Math.Max(tableReserveLeftX, tx + tblW + 5.0);
+                    }
+                    else if (dock == "above_stamp")
+                    {
+                        double tx = Math.Max(LeftM + 3.0, W - RightM - tblW);
+                        double ty = Math.Min(topSafeY - titlePad, stampClearY + tblH);
+                        tbl.InsertPoint = new XYZ(tx, ty, 0);
+                        nextDockTopRightY = Math.Min(nextDockTopRightY, ty - tblH - 5.0);
+                        if (tx > LeftM + innerW * 0.30)
+                        {
+                            tableReserveRightX = Math.Min(tableReserveRightX, tx - 5.0);
+                            hasTopRightTable = true;
+                        }
+                    }
+                    else // "top_right" (default GOST spec/explication placement)
+                    {
+                        double tx = Math.Max(LeftM + 3.0, W - RightM - tblW);
+                        double ty = nextDockTopRightY - titlePad;
+                        // Guard against crashing into the title block below: if table bottom < stampClearY,
+                        // shift left into an adjacent non-overlapping column when sheet width allows!
+                        if (ty - tblH < stampClearY && tx - tblW - 6.0 > LeftM + 60.0)
+                        {
+                            tx = Math.Min(rightOverflowColumnX, tx) - tblW - 5.0;
+                            ty = topSafeY - titlePad;
+                            rightOverflowColumnX = tx;
+                        }
+                        else
+                        {
+                            nextDockTopRightY -= (tblH + titlePad + 5.0);
+                        }
+                        tbl.InsertPoint = new XYZ(tx, ty, 0);
+                        if (tx > LeftM + innerW * 0.25)
+                        {
+                            tableReserveRightX = Math.Min(tableReserveRightX, tx - 5.0);
+                            hasTopRightTable = true;
+                        }
+                    }
+                }
+                else
+                {
+                    // Explicit pos: clamp inside GOST inner frame so title never pokes out top border,
+                    // and reserve right column away from Viewport when table sits in right half of sheet!
+                    double maxAllowedY = topSafeY - titlePad;
+                    double minAllowedX = LeftM + 2.0;
+                    double maxAllowedX = Math.Max(minAllowedX, W - RightM - tblW);
+                    double clampedX = Math.Max(minAllowedX, Math.Min(maxAllowedX, tbl.InsertPoint.X));
+                    double clampedY = Math.Min(maxAllowedY, tbl.InsertPoint.Y);
+                    if (clampedY - tblH < stampClearY && clampedX + tblW > stampX - 2.0)
+                        clampedY = Math.Min(maxAllowedY, stampClearY + tblH + 2.0);
+                    tbl.InsertPoint = new XYZ(clampedX, clampedY, 0);
+
+                    if (clampedX > LeftM + innerW * 0.35 && tblW < innerW * 0.65)
+                    {
+                        tableReserveRightX = Math.Min(tableReserveRightX, clampedX - 5.0);
+                        hasTopRightTable = true;
+                    }
+                }
+
+                pBlock.Entities.Add(tbl);
+            }
+
+            // Place optional general notes ("Общие указания") strictly BELOW any top_right tables and ABOVE title block,
+            // reserving its right column away from Viewports so 3-way collisions (Notes x VP x Table) are impossible!
+            double rightReserveW = 0.0;
+            double topNotesBottomY = topSafeY;
+            if (spec["notes"] != null)
+            {
+                string notesText = "";
+                if (spec["notes"] is JArray nArr)
+                {
+                    var formattedNotes = new List<string>();
+                    int nIdx = 1;
+                    foreach (var t in nArr)
+                    {
+                        string s = (t?.ToString() ?? "").Trim();
+                        if (string.IsNullOrEmpty(s)) continue;
+                        // Guard against double-numbering ("1. 1. Все размеры...") when LLM already prefixes items!
+                        bool alreadyNumbered = System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d+[\.\)]\s+");
+                        formattedNotes.Add(alreadyNumbered ? s : $"{nIdx}. {s}");
+                        nIdx++;
+                    }
+                    notesText = string.Join("\n", formattedNotes);
+                }
+                else
+                {
+                    notesText = spec.Value<string>("notes") ?? "";
+                }
+
+                if (!string.IsNullOrWhiteSpace(notesText))
+                {
+                    double notesColW = Math.Min(stampW, Math.Max(110.0, innerW - 6.0));
+                    double notesX = W - RightM - notesColW;
+                    double notesFontH = W < 380.0 ? 2.1 : 2.5;
+                    double notesTitleH = W < 380.0 ? 2.8 : 3.5;
+
+                    // Compute exact wrapped line count using shared TextMetrics
+                    var wrappedLines = new List<string>();
+                    foreach (var para in notesText.Replace("\r\n", "\n").Split('\n'))
+                        wrappedLines.AddRange(TextMetrics.WrapTextToWidth(para, notesColW - 4.0, notesFontH, 0.85));
+                    double lineStep = notesFontH * TextMetrics.DefaultLineSpacing;
+                    double notesBodyH = Math.Max(notesFontH, wrappedLines.Count * lineStep);
+                    double notesH = notesTitleH + 5.0 + notesBodyH;
+
+                    double availRightColH = nextDockTopRightY - stampClearY;
+                    double notesTopY;
+                    bool placedInRightCol = false;
+
+                    if (W >= 380.0 && notesH <= availRightColH)
+                    {
+                        // Fits cleanly below any top_right tables and strictly above the title block!
+                        notesTopY = nextDockTopRightY - notesTitleH - 2.0;
+                        placedInRightCol = true;
+                        tableReserveRightX = Math.Min(tableReserveRightX, notesX - 5.0);
+                        rightReserveW = notesColW + 5.0;
+                    }
+                    else if (W >= 380.0 && !hasTopRightTable)
+                    {
+                        // Long general notes column on the right
+                        notesTopY = topSafeY - notesTitleH - 2.0;
+                        placedInRightCol = true;
+                        tableReserveRightX = Math.Min(tableReserveRightX, notesX - 5.0);
+                        rightReserveW = notesColW + 5.0;
+                    }
+                    else if (W < 380.0)
+                    {
+                        // A4 sheet: place compact notes cleanly right above the title block and shrink Viewport top/bottom
+                        notesTopY = Math.Min(topSafeY - notesTitleH - 2.0, stampClearY + notesH);
+                        topNotesBottomY = Math.Min(topNotesBottomY, notesTopY - notesBodyH - 4.0);
+                        // Also push viewport above notes on A4 portrait
+                        stampClearY = Math.Max(stampClearY, notesTopY + notesTitleH + 4.0);
+                    }
+                    else
+                    {
+                        // Right column full of tables: shift notes into an adjacent column left of tables
+                        notesX = Math.Max(LeftM + 4.0, tableReserveRightX - notesColW);
+                        notesTopY = topSafeY - notesTitleH - 2.0;
+                        if (notesX > LeftM + innerW * 0.25)
+                        {
+                            tableReserveRightX = Math.Min(tableReserveRightX, notesX - 5.0);
+                            rightReserveW = (W - RightM) - tableReserveRightX;
+                            placedInRightCol = true;
+                        }
+                    }
+
+                    pBlock.Entities.Add(new TextEntity("Общие указания")
+                    {
+                        InsertPoint = new XYZ(notesX + notesColW * 0.5, notesTopY + 1.5, 0),
+                        AlignmentPoint = new XYZ(notesX + notesColW * 0.5, notesTopY + 1.5, 0),
+                        Height = notesTitleH,
+                        WidthFactor = 0.85,
+                        HorizontalAlignment = TextHorizontalAlignment.Center,
+                        VerticalAlignment = TextVerticalAlignmentType.Bottom,
+                        Style = textStyle,
+                        Layer = lyrThick
+                    });
+                    pBlock.Entities.Add(new MText(string.Join("\\P", wrappedLines))
+                    {
+                        InsertPoint = new XYZ(notesX + 2.0, notesTopY - 1.0, 0),
+                        Height = notesFontH,
+                        RectangleWidth = notesColW - 4.0,
+                        AttachmentPoint = AttachmentPointType.TopLeft,
+                        Style = textStyle,
+                        Layer = lyrThick
+                    });
+
+                    if (!placedInRightCol && !hasTopRightTable && notesH <= (H - TopM - BotM - stampH) * 0.35)
+                        topNotesBottomY = Math.Min(topNotesBottomY, notesTopY - notesBodyH - 4.0);
+                }
+            }
+
+            if (spec["sheet_entities"] is JArray sheetEnts)
+            {
+                foreach (var se in sheetEnts.OfType<JObject>())
+                    PrimitiveBuilder.BuildAndAddPrimitive(doc, pBlock, se, 1.0);
+            }
+
+            // 8. Create and configure Paper Space Viewport(s) projecting ModelSpace!
+            var multiVps = spec["viewports"] as JArray;
+            bool createVp = spec.Value<bool?>("include_viewport") ??
+                            ((multiVps != null && multiVps.Count > 0) || doc.ModelSpace.Entities.Count > 0 || spec["model_bbox"] != null);
+            if (createVp)
+            {
+                Box2D fullModelBox = Box2D.Empty;
+                foreach (var me in doc.ModelSpace.Entities)
+                {
+                    if (me != null && !me.IsInvisible)
+                        fullModelBox.Include(GeometryMath2D.ComputeEntityBounds(me, Xform2D.Identity));
+                }
+
+                // Compute clean working Viewport zone (strictly avoiding left/right-docked tables, notes, & title block!)
+                double workLeft = tableReserveLeftX;
+                double workRight = Math.Max(workLeft + 60.0, tableReserveRightX);
+                bool rightSideCleared = workRight < (W - RightM - 40.0);
+                double workBot = (workRight <= stampX - 2.0)
+                    ? (BotM + 4.0)
+                    : Math.Max(BotM + stampH + 4.0, stampClearY);
+                double workTop = (rightReserveW > 0 || rightSideCleared) ? topSafeY : topNotesBottomY;
+
+                if (multiVps != null && multiVps.Count > 0)
+                {
+                    var vpSpecs = multiVps.OfType<JObject>().ToList();
+                    var autoRects = ComputeAutoViewportRects(vpSpecs.Count, workLeft, workBot, workRight, workTop);
+
+                    for (int vi = 0; vi < vpSpecs.Count; vi++)
+                    {
+                        var vs = vpSpecs[vi];
+                        Box2D mBox = fullModelBox;
+                        if (vs["model_bbox"] is JArray vmb && vmb.Count >= 4)
+                        {
+                            double x1 = PrimitiveBuilder.ToDouble(vmb[0]), y1 = PrimitiveBuilder.ToDouble(vmb[1]);
+                            double x2 = PrimitiveBuilder.ToDouble(vmb[2]), y2 = PrimitiveBuilder.ToDouble(vmb[3]);
+                            mBox = new Box2D(Math.Min(x1, x2), Math.Min(y1, y2), Math.Max(x1, x2), Math.Max(y1, y2));
+                        }
+                        if (!mBox.IsValid) continue;
+
+                        Box2D pRect = autoRects[vi];
+                        if (vs["paper_rect"] is JArray pr && pr.Count >= 4)
+                        {
+                            pRect = new Box2D(
+                                PrimitiveBuilder.ToDouble(pr[0]), PrimitiveBuilder.ToDouble(pr[1]),
+                                PrimitiveBuilder.ToDouble(pr[2]), PrimitiveBuilder.ToDouble(pr[3]));
+                        }
+
+                        string vpTitle = (vs.Value<string>("title") ?? "").Trim();
+                        double titleReserve = string.IsNullOrEmpty(vpTitle) ? 0.0 : 8.0;
+                        double vpW = Math.Max(30.0, pRect.Width);
+                        double vpH = Math.Max(30.0, pRect.Height - titleReserve);
+                        double vpCy = pRect.MinY + vpH * 0.5;
+
+                        double scDenom = vs["scale"] != null
+                            ? GostStandards.ParseScaleDenominator(vs["scale"].ToString(), defaultModelScale)
+                            : PickAutoGostScale(mBox.Width * 1.08, mBox.Height * 1.08, vpW, vpH, defaultModelScale);
+
+                        layout.AddViewport(CreateConfiguredViewport(lyrVp, pRect.Center.X, vpCy, vpW, vpH, mBox.Center, scDenom));
+
+                        if (vs.Value<bool?>("show_border") ?? false)
+                            pBlock.Entities.Add(MakeRect(pRect.MinX, pRect.MinY, vpW, vpH, lyrThin, 0.18));
+
+                        if (!string.IsNullOrEmpty(vpTitle))
+                        {
+                            double ty = pRect.MinY + vpH + 2.2;
+                            var titleEnt = new TextEntity(vpTitle)
+                            {
+                                InsertPoint = new XYZ(pRect.Center.X, ty, 0),
+                                AlignmentPoint = new XYZ(pRect.Center.X, ty, 0),
+                                Height = 3.5,
+                                WidthFactor = 0.85,
+                                HorizontalAlignment = TextHorizontalAlignment.Center,
+                                VerticalAlignment = TextVerticalAlignmentType.Bottom,
+                                Style = textStyle,
+                                Layer = lyrThick
+                            };
+                            pBlock.Entities.Add(titleEnt);
+                            double tw = TextMetrics.MeasureLineWidth(vpTitle, 3.5, 0.85);
+                            pBlock.Entities.Add(new Line(
+                                new XYZ(pRect.Center.X - tw * 0.52, ty - 0.8, 0),
+                                new XYZ(pRect.Center.X + tw * 0.52, ty - 0.8, 0))
+                            {
+                                Layer = lyrThin,
+                                LineWeight = GostStandards.MillimetersToLineWeight(0.25)
+                            });
+                        }
+                    }
+                }
+                else
+                {
+                    Box2D modelBox = fullModelBox;
+                    if (spec["model_bbox"] is JArray mb && mb.Count >= 4)
+                    {
+                        double x1 = PrimitiveBuilder.ToDouble(mb[0]), y1 = PrimitiveBuilder.ToDouble(mb[1]);
+                        double x2 = PrimitiveBuilder.ToDouble(mb[2]), y2 = PrimitiveBuilder.ToDouble(mb[3]);
+                        modelBox = new Box2D(Math.Min(x1, x2), Math.Min(y1, y2), Math.Max(x1, x2), Math.Max(y1, y2));
+                    }
+
+                    if (modelBox.IsValid)
+                    {
+                        double vpLeft = workLeft;
+                        double vpRight = workRight;
+                        double vpBot = workBot;
+                        double vpTop = workTop;
+
+                        if (spec["viewport_rect"] is JArray vr && vr.Count >= 4)
+                        {
+                            vpLeft = PrimitiveBuilder.ToDouble(vr[0]);
+                            vpBot = PrimitiveBuilder.ToDouble(vr[1]);
+                            vpRight = PrimitiveBuilder.ToDouble(vr[2]);
+                            vpTop = PrimitiveBuilder.ToDouble(vr[3]);
+                        }
+
+                        double vpW = Math.Max(40.0, vpRight - vpLeft);
+                        double vpH = Math.Max(40.0, vpTop - vpBot);
+
+                        double scaleDenom = spec["scale"] != null
+                            ? GostStandards.ParseScaleDenominator(spec["scale"].ToString(), defaultModelScale)
+                            : PickAutoGostScale(modelBox.Width * 1.06, modelBox.Height * 1.06, vpW, vpH, defaultModelScale);
+
+                        // Tall-zone L-shaped sheet optimization: if a tall drawing (e.g. riser axonometric on A3)
+                        // overflows vertically above the title block, check if it fits cleanly to the LEFT of the title block
+                        // using the full sheet height (BotM + 4 .. workTop)!
+                        if (spec["viewport_rect"] == null && vpRight > stampX - 2.0 && vpBot > BotM + 10.0 &&
+                            modelBox.Height / Math.Max(0.1, scaleDenom) > vpH * 0.96)
+                        {
+                            double tallRight = Math.Min(vpRight, stampX - 4.0);
+                            double tallW = tallRight - vpLeft;
+                            double tallH = vpTop - (BotM + 4.0);
+                            if (tallW >= 60.0 && modelBox.Width / Math.Max(0.1, scaleDenom) <= tallW * 0.98 &&
+                                tallH > vpH + 15.0)
+                            {
+                                vpRight = tallRight;
+                                vpBot = BotM + 4.0;
+                                vpW = vpRight - vpLeft;
+                                vpH = vpTop - vpBot;
+                            }
+                        }
+
+                        layout.AddViewport(CreateConfiguredViewport(
+                            lyrVp, (vpLeft + vpRight) * 0.5, (vpBot + vpTop) * 0.5, vpW, vpH, modelBox.Center, scaleDenom));
+                    }
+                }
+            }
+
+            return layout;
+        }
+
+        /// <summary>
+        /// Generates a complete GOST R 21.101-2020 "Общие данные" (General Data) Paper Space sheet:
+        /// - Form 1: Ведомость рабочих чертежей основного комплекта (left column, 185 mm);
+        /// - Form 2: Ведомость ссылочных и прилагаемых документов (below Form 1, 185 mm);
+        /// - Optional Form 2b: Ведомость спецификаций / основных комплектов;
+        /// - Structured "Общие указания" multi-paragraph engineering notes (right column, strictly clear of stamp!).
+        /// </summary>
+        public static Layout GenerateGeneralDataSheet(CadDocument doc, JObject gdSpec, int sheetSeq = 1)
+        {
+            if (doc == null || gdSpec == null) return null;
+
+            string fmt = (gdSpec.Value<string>("format") ?? "A2").Trim().ToUpperInvariant();
+            bool landscape = gdSpec.Value<bool?>("landscape") ?? (fmt != "A4");
+            var paper = GostStandards.ResolvePaperSize(fmt, landscape);
+
+            var sheetSpec = (JObject)gdSpec.DeepClone();
+            sheetSpec["format"] = fmt;
+            sheetSpec["landscape"] = landscape;
+            sheetSpec["form"] = gdSpec.Value<int?>("form") ?? 3;
+            sheetSpec["name"] = (gdSpec.Value<string>("name") ?? gdSpec.Value<string>("layout") ?? "Общие данные").Trim();
+            sheetSpec["drawing_title"] = (gdSpec.Value<string>("drawing_title") ?? "Общие данные").Trim();
+            sheetSpec["include_viewport"] = false;
+            sheetSpec.Remove("notes"); // General Data renders structured notes itself across the right half of the sheet
+
+            var layout = GenerateSheet(doc, sheetSpec, sheetSeq, 1.0);
+            if (layout == null) return null;
+
+            var pBlock = layout.AssociatedBlock;
+            var lyrThick = GostStandards.EnsureLayer(doc, "СПДС_Штамп", 7, 0.50);
+            var textStyle = GostStandards.EnsureGostTextStyle(doc);
+
+            double W = paper.WidthMm;
+            double H = paper.HeightMm;
+            const double LeftM = 20.0, RightM = 5.0, TopM = 5.0, BotM = 5.0;
+            int formNum = sheetSpec.Value<int?>("form") ?? 3;
+            double stampH = formNum == 4 ? 130.0 : (formNum == 5 ? 40.0 : (formNum == 6 ? 15.0 : 55.0));
+
+            double leftColX = LeftM + 4.0;
+            double leftColW = Math.Min(185.0, W - LeftM - RightM - 8.0);
+            double curLeftY = H - TopM - 12.0;
+
+            void PlaceLeftTable(string title, string[] headers, double[] rawColW, JArray rowsArr)
+            {
+                if (rowsArr == null || rowsArr.Count == 0) return;
+                double sum = rawColW.Sum();
+                double k = leftColW / sum;
+                var scaledW = rawColW.Select(w => Math.Round(w * k, 1)).ToArray();
+
+                var tblSpec = new JObject
+                {
+                    ["title"] = title,
+                    ["pos"] = new JArray(leftColX, curLeftY),
+                    ["headers"] = new JArray(headers),
+                    ["col_widths"] = new JArray(scaledW),
+                    ["rows"] = rowsArr,
+                    ["layer"] = "СПДС_Таблицы"
+                };
+                var tbl = GostTableGenerator.BuildTable(doc, tblSpec, 1.0);
+                if (tbl != null)
+                {
+                    pBlock.Entities.Add(tbl);
+                    double tblH = tbl.Rows.Sum(r => r.Height);
+                    curLeftY -= (tblH + 16.0);
+                }
+            }
+
+            // 1. Form 1: Ведомость рабочих чертежей основного комплекта (GOST R 21.101-2020: 15 + 140 + 30 = 185 mm)
+            if (gdSpec["sheets_list"] is JArray slArr && slArr.Count > 0)
+            {
+                var rows = new JArray();
+                int idx = 1;
+                foreach (var it in slArr)
+                {
+                    if (it is JObject o)
+                        rows.Add(new JArray(o.Value<string>("sheet") ?? idx.ToString(CultureInfo.InvariantCulture), o.Value<string>("name") ?? o.Value<string>("title") ?? "", o.Value<string>("note") ?? ""));
+                    else if (it is JArray a && a.Count >= 2)
+                        rows.Add(new JArray(a[0]?.ToString() ?? "", a[1]?.ToString() ?? "", a.Count > 2 ? a[2]?.ToString() ?? "" : ""));
+                    idx++;
+                }
+                PlaceLeftTable("Ведомость рабочих чертежей основного комплекта", new[] { "Лист", "Наименование", "Примечание" }, new[] { 15.0, 140.0, 30.0 }, rows);
+            }
+
+            // 2. Form 2: Ведомость ссылочных и прилагаемых документов (45 + 110 + 30 = 185 mm)
+            if (gdSpec["reference_docs"] is JArray refArr && refArr.Count > 0)
+            {
+                var rows = new JArray();
+                foreach (var it in refArr)
+                {
+                    if (it is JObject o)
+                        rows.Add(new JArray(o.Value<string>("designation") ?? o.Value<string>("code") ?? "", o.Value<string>("name") ?? o.Value<string>("title") ?? "", o.Value<string>("note") ?? ""));
+                    else if (it is JArray a && a.Count >= 2)
+                        rows.Add(new JArray(a[0]?.ToString() ?? "", a[1]?.ToString() ?? "", a.Count > 2 ? a[2]?.ToString() ?? "" : ""));
+                }
+                PlaceLeftTable("Ведомость ссылочных и прилагаемых документов", new[] { "Обозначение", "Наименование", "Примечание" }, new[] { 45.0, 110.0, 30.0 }, rows);
+            }
+
+            // 3. Optional Form 2b: Ведомость основных комплектов / спецификаций
+            if (gdSpec["specs_list"] is JArray spArr && spArr.Count > 0)
+            {
+                var rows = new JArray();
+                foreach (var it in spArr)
+                {
+                    if (it is JObject o)
+                        rows.Add(new JArray(o.Value<string>("designation") ?? o.Value<string>("sheet") ?? "", o.Value<string>("name") ?? "", o.Value<string>("note") ?? ""));
+                    else if (it is JArray a && a.Count >= 2)
+                        rows.Add(new JArray(a[0]?.ToString() ?? "", a[1]?.ToString() ?? "", a.Count > 2 ? a[2]?.ToString() ?? "" : ""));
+                }
+                PlaceLeftTable("Ведомость спецификаций и основных комплектов", new[] { "Обозначение", "Наименование", "Примечание" }, new[] { 45.0, 110.0, 30.0 }, rows);
+            }
+
+            // 4. Structured "Общие указания" placed cleanly to the right of Form 1/2 (or below on A4 portrait), strictly above Title Block!
+            var rawNotes = new List<string>();
+            var notesTok = gdSpec["general_notes"] ?? gdSpec["notes"];
+            if (notesTok is JArray na)
+            {
+                int nIdx = 1;
+                foreach (var t in na)
+                {
+                    string s = t?.ToString()?.Trim() ?? "";
+                    if (string.IsNullOrEmpty(s)) continue;
+                    bool alreadyNumbered = char.IsDigit(s[0]) && s.Length > 2 && (s[1] == '.' || (char.IsDigit(s[1]) && s.Length > 3 && s[2] == '.'));
+                    rawNotes.Add(alreadyNumbered ? s : $"{nIdx}. {s}");
+                    nIdx++;
+                }
+            }
+            else if (notesTok != null && notesTok.Type == JTokenType.String)
+            {
+                rawNotes.AddRange(notesTok.ToString().Replace("\r\n", "\n").Split('\n'));
+            }
+
+            if (rawNotes.Count > 0)
+            {
+                bool twoColLayout = (W - LeftM - RightM) >= 340.0; // A3 landscape (395mm) & A2+ (569mm)
+                double colStartX = twoColLayout ? (leftColX + leftColW + 10.0) : leftColX;
+                double availW = (W - RightM - 4.0) - colStartX;
+                double startTopY = twoColLayout ? (H - TopM - 8.0) : (curLeftY + 4.0);
+                double safeBottomY = BotM + stampH + 6.0;
+
+                // Split into 2 balanced text columns on A2/A1 when availW >= 320 mm
+                int textCols = (twoColLayout && availW >= 320.0) ? 2 : 1;
+                double singleColW = (availW - (textCols - 1) * 10.0) / textCols;
+                double fontH = 2.6;
+                double lineStep = fontH * TextMetrics.DefaultLineSpacing;
+
+                var wrappedAll = new List<string>();
+                foreach (var para in rawNotes)
+                {
+                    wrappedAll.AddRange(TextMetrics.WrapTextToWidth(para, singleColW - 2.0, fontH, 0.85));
+                    wrappedAll.Add(""); // crisp paragraph spacing
+                }
+                while (wrappedAll.Count > 0 && string.IsNullOrEmpty(wrappedAll[wrappedAll.Count - 1]))
+                    wrappedAll.RemoveAt(wrappedAll.Count - 1);
+
+                pBlock.Entities.Add(new TextEntity("Общие указания")
+                {
+                    InsertPoint = new XYZ(colStartX + availW * 0.5, startTopY, 0),
+                    AlignmentPoint = new XYZ(colStartX + availW * 0.5, startTopY, 0),
+                    Height = 3.8,
+                    WidthFactor = 0.85,
+                    HorizontalAlignment = TextHorizontalAlignment.Center,
+                    VerticalAlignment = TextVerticalAlignmentType.Bottom,
+                    Style = textStyle,
+                    Layer = lyrThick
+                });
+
+                double bodyTopY = startTopY - 4.0;
+                int maxLinesPerCol = Math.Max(8, (int)Math.Floor((bodyTopY - safeBottomY) / lineStep));
+
+                // Shrink slightly if total lines exceed capacity across textCols
+                while (wrappedAll.Count > maxLinesPerCol * textCols && fontH > 1.7)
+                {
+                    fontH *= 0.88;
+                    lineStep = fontH * TextMetrics.DefaultLineSpacing;
+                    wrappedAll.Clear();
+                    foreach (var para in rawNotes)
+                        wrappedAll.AddRange(TextMetrics.WrapTextToWidth(para, singleColW - 2.0, fontH, 0.85));
+                    maxLinesPerCol = Math.Max(8, (int)Math.Floor((bodyTopY - safeBottomY) / lineStep));
+                }
+
+                for (int tc = 0; tc < textCols; tc++)
+                {
+                    int startIdx = tc * maxLinesPerCol;
+                    if (startIdx >= wrappedAll.Count) break;
+                    var slice = wrappedAll.Skip(startIdx).Take(maxLinesPerCol).ToList();
+                    double cx = colStartX + tc * (singleColW + 10.0);
+                    pBlock.Entities.Add(new MText(string.Join("\\P", slice))
+                    {
+                        InsertPoint = new XYZ(cx, bodyTopY, 0),
+                        Height = fontH,
+                        RectangleWidth = singleColW,
+                        AttachmentPoint = AttachmentPointType.TopLeft,
+                        Style = textStyle,
+                        Layer = lyrThick
+                    });
+                }
+            }
+
+            return layout;
+        }
+
+        private static Viewport CreateConfiguredViewport(
+            Layer lyrVp, double cx, double cy, double vpW, double vpH, XY viewCenter, double scaleDenom)
+        {
+            return new Viewport
+            {
+                Layer = lyrVp,
+                Center = new XYZ(cx, cy, 0),
+                Width = vpW,
+                Height = vpH,
+                ViewTarget = XYZ.Zero,
+                ViewCenter = viewCenter,
+                ViewHeight = vpH * Math.Max(0.1, scaleDenom),
+                ViewDirection = new XYZ(0, 0, 1),
+                Status = ViewportStatusFlags.AdaptiveGridDisplay |
+                         ViewportStatusFlags.DisplayGridBeyondDrawingLimits |
+                         ViewportStatusFlags.CurrentlyAlwaysEnabled |
+                         ViewportStatusFlags.ViewportZoomLocking
+            };
+        }
+
+        private static List<Box2D> ComputeAutoViewportRects(int count, double left, double bot, double right, double top)
+        {
+            var res = new List<Box2D>();
+            double w = Math.Max(40.0, right - left);
+            double h = Math.Max(40.0, top - bot);
+            const double gap = 6.0;
+
+            if (count <= 1)
+            {
+                res.Add(new Box2D(left, bot, right, top));
+            }
+            else if (count == 2)
+            {
+                double splitX = left + w * 0.60;
+                res.Add(new Box2D(left, bot, splitX - gap * 0.5, top));
+                res.Add(new Box2D(splitX + gap * 0.5, bot, right, top));
+            }
+            else if (count == 3)
+            {
+                double splitX = left + w * 0.56;
+                double midY = bot + h * 0.5;
+                res.Add(new Box2D(left, bot, splitX - gap * 0.5, top));
+                res.Add(new Box2D(splitX + gap * 0.5, midY + gap * 0.5, right, top));
+                res.Add(new Box2D(splitX + gap * 0.5, bot, right, midY - gap * 0.5));
+            }
+            else
+            {
+                int cols = (int)Math.Ceiling(Math.Sqrt(count));
+                int rows = (int)Math.Ceiling(count / (double)cols);
+                double cw = (w - (cols - 1) * gap) / cols;
+                double ch = (h - (rows - 1) * gap) / rows;
+                for (int i = 0; i < count; i++)
+                {
+                    int r = i / cols;
+                    int c = i % cols;
+                    double x0 = left + c * (cw + gap);
+                    double y1 = top - r * (ch + gap);
+                    res.Add(new Box2D(x0, y1 - ch, x0 + cw, y1));
+                }
+            }
+            return res;
+        }
+
+        private static double PickAutoGostScale(double modelW, double modelH, double vpW, double vpH, double fallback)
+        {
+            double[] standardGostScales = { 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 400, 500, 1000, 2000, 5000 };
+            double needed = Math.Max(modelW / Math.Max(1.0, vpW), modelH / Math.Max(1.0, vpH));
+            if (needed <= 1e-6) return fallback;
+
+            foreach (double s in standardGostScales)
+            {
+                if (s >= needed * 0.98)
+                    return s;
+            }
+            return Math.Ceiling(needed / 100.0) * 100.0;
+        }
+
+        private static Layout AcquireOrCreatePaperLayout(CadDocument doc, string layoutName, int seqIndex, bool overwriteExisting = false)
+        {
+            var exact = doc.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name.Equals(layoutName, StringComparison.OrdinalIgnoreCase));
+            if (exact != null)
+            {
+                bool hasContent = exact.AssociatedBlock != null &&
+                                  exact.AssociatedBlock.Entities.Any(e => !(e is Viewport vp && vp.RepresentsPaper));
+                if (!hasContent || overwriteExisting)
+                    return exact;
+
+                // Protect populated user-template layouts from accidental wipe: allocate a unique sibling layout name
+                int copyNum = 2;
+                string uniqueName = $"{layoutName} ({copyNum})";
+                while (doc.Layouts.Any(l => l.Name.Equals(uniqueName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    copyNum++;
+                    uniqueName = $"{layoutName} ({copyNum})";
+                }
+                layoutName = uniqueName;
+            }
+
+            // Reuse untouched default Layout1 for the first generated sheet
+            if (seqIndex == 1)
+            {
+                var defLay1 = doc.Layouts.FirstOrDefault(l =>
+                    l.IsPaperSpace &&
+                    (l.Name.Equals("Layout1", StringComparison.OrdinalIgnoreCase) || l.Name.Equals("Лист1", StringComparison.OrdinalIgnoreCase)) &&
+                    l.AssociatedBlock.Entities.Count(e => !(e is Viewport vp && vp.RepresentsPaper)) == 0);
+                if (defLay1 != null)
+                {
+                    defLay1.Name = layoutName;
+                    return defLay1;
+                }
+            }
+
+            int pIdx = 0;
+            while (doc.BlockRecords.Any(b => b.Name.Equals($"*Paper_Space{pIdx}", StringComparison.OrdinalIgnoreCase)))
+                pIdx++;
+
+            var newLay = new Layout(layoutName, $"*Paper_Space{pIdx}")
+            {
+                TabOrder = doc.Layouts.Count()
+            };
+            doc.Layouts.Add(newLay);
+            newLay.UpdatePaperViewport();
+            return newLay;
+        }
+
+        private static void ConfigureLayoutPageSetup(Layout layout, PaperSizeMm paper)
+        {
+            if (layout == null) return;
+            layout.MinLimits = new XY(0, 0);
+            layout.MaxLimits = new XY(paper.WidthMm, paper.HeightMm);
+            layout.MinExtents = new XYZ(0, 0, 0);
+            layout.MaxExtents = new XYZ(paper.WidthMm, paper.HeightMm, 0);
+
+            // Sync native AutoCAD PlotSettings & overall Paper Space Viewport (Id=1) to actual sheet dimensions!
+            layout.PaperWidth = paper.WidthMm;
+            layout.PaperHeight = paper.HeightMm;
+            layout.PaperUnits = PlotPaperUnits.Millimeters;
+            layout.PaperRotation = PlotRotation.NoRotation;
+            layout.PlotType = PlotType.LayoutInformation;
+            layout.PaperSize = string.Format(
+                CultureInfo.InvariantCulture,
+                "ISO_{0}_({1:0.00}_x_{2:0.00}_MM)",
+                paper.FormatName, paper.WidthMm, paper.HeightMm);
+
+            var pvp = layout.PaperViewport
+                      ?? layout.AssociatedBlock?.Entities?.OfType<Viewport>().FirstOrDefault(v => v != null && v.RepresentsPaper);
+            if (pvp != null)
+            {
+                pvp.Width = paper.WidthMm;
+                pvp.Height = paper.HeightMm;
+                pvp.Center = new XYZ(paper.WidthMm * 0.5, paper.HeightMm * 0.5, 0);
+                pvp.ViewHeight = paper.HeightMm;
+                pvp.ViewCenter = new XY(paper.WidthMm * 0.5, paper.HeightMm * 0.5);
+            }
+        }
+
+        private static Dictionary<string, string> ExtractStampValues(JObject spec, int sheetSeq)
+        {
+            var stampObj = (spec["title_block"] as JObject) ?? (spec["stamp"] as JObject) ?? spec;
+
+            string Get(params string[] keys)
+            {
+                foreach (var k in keys)
+                {
+                    var tok = stampObj[k] ?? spec[k];
+                    string v = (tok != null && tok.Type != JTokenType.Null && tok.Type != JTokenType.Object && tok.Type != JTokenType.Array)
+                        ? tok.ToString()
+                        : null;
+                    if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+                }
+                return "";
+            }
+
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["ШИФР"] = Get("code", "cipher", "шифр"),
+                ["ОБЪЕКТ"] = Get("project_name", "object_name", "объект"),
+                ["ЗДАНИЕ"] = Get("building_name", "complex_name", "здание", "name_top"),
+                ["НАИМ"] = Get("drawing_title", "title", "name_bottom", "наименование"),
+                ["СТАДИЯ"] = Get("stage", "стадия"),
+                ["ЛИСТ"] = Get("sheet", "лист") != "" ? Get("sheet", "лист") : sheetSeq.ToString(CultureInfo.InvariantCulture),
+                ["ЛИСТОВ"] = Get("total_sheets", "sheets_total", "листов"),
+                ["ОРГАНИЗАЦИЯ"] = Get("organization", "company", "организация"),
+                ["РАЗРАБ"] = Get("developer", "author", "разраб"),
+                ["ПРОВ"] = Get("checker", "checked_by", "пров"),
+                ["ГИП"] = Get("gip", "chief_engineer", "гип"),
+                ["НКОНТР"] = Get("norm_control", "n_kontr", "нконтр"),
+                ["ДАТА"] = Get("date", "дата") != "" ? Get("date", "дата") : DateTime.Now.ToString("MM.yy", CultureInfo.InvariantCulture)
+            };
+        }
+
+        private static BlockRecord EnsureGostTitleBlockDefinition(CadDocument doc, int formNum)
+        {
+            string blkName = $"Штамп_ГОСТ_Форма_{formNum}";
+            var existing = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) return existing;
+
+            var blk = new BlockRecord(blkName);
+            var lyrThick = GostStandards.EnsureLayer(doc, "СПДС_Штамп", 7, 0.60);
+            var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Штамп_Тонкие", 7, 0.20);
+            var ts = GostStandards.EnsureGostTextStyle(doc);
+
+            void HLine(double x1, double x2, double y, bool thick = true) =>
+                blk.Entities.Add(new Line(new XYZ(x1, y, 0), new XYZ(x2, y, 0)) { Layer = thick ? lyrThick : lyrThin });
+
+            void VLine(double x, double y1, double y2, bool thick = true) =>
+                blk.Entities.Add(new Line(new XYZ(x, y1, 0), new XYZ(x, y2, 0)) { Layer = thick ? lyrThick : lyrThin });
+
+            void StaticTxt(string txt, double x, double y, double h = 2.2, bool center = true, double cellMaxW = 0.0)
+            {
+                double effH = h;
+                double effWf = 0.78;
+                if (cellMaxW > 1.0)
+                {
+                    double w = TextMetrics.MeasureLineWidth(txt, effH, effWf);
+                    if (w > cellMaxW)
+                    {
+                        double ratio = cellMaxW / w;
+                        effH = Math.Max(1.35, effH * Math.Max(0.75, ratio));
+                        w = TextMetrics.MeasureLineWidth(txt, effH, effWf);
+                        if (w > cellMaxW)
+                            effWf = Math.Max(0.55, effWf * (cellMaxW / w) * 0.96);
+                    }
+                }
+
+                blk.Entities.Add(new TextEntity(txt)
+                {
+                    InsertPoint = new XYZ(x, y, 0),
+                    AlignmentPoint = new XYZ(x, y, 0),
+                    Height = effH,
+                    WidthFactor = effWf,
+                    HorizontalAlignment = center ? TextHorizontalAlignment.Center : TextHorizontalAlignment.Left,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThin
+                });
+            }
+
+            void Attr(string tag, string def, double x, double y, double h, bool center = true)
+            {
+                blk.Entities.Add(new AttributeDefinition
+                {
+                    Tag = tag,
+                    Prompt = tag,
+                    Value = def,
+                    InsertPoint = new XYZ(x, y, 0),
+                    AlignmentPoint = new XYZ(x, y, 0),
+                    Height = h,
+                    WidthFactor = 0.82,
+                    HorizontalAlignment = center ? TextHorizontalAlignment.Center : TextHorizontalAlignment.Left,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThick
+                });
+            }
+
+            if (formNum == 6)
+            {
+                // GOST R 21.101-2020 Form 6 (185 x 15 mm subsequent sheet title block)
+                blk.Entities.Add(MakeRect(0, 0, 185, 15, lyrThick, 0.60));
+                // Left changes grid: 10 + 10 + 10 + 10 + 15 + 10 = 65 mm; Cipher: 65..175 (110 mm); Sheet: 175..185 (10 mm)
+                double[] vx = { 10, 20, 30, 40, 55, 65, 175 };
+                foreach (double x in vx) VLine(x, 0, 15, x == 65 || x == 175);
+                HLine(0, 65, 5, false);
+                HLine(0, 65, 10, false);
+                HLine(175, 185, 8, true);
+
+                StaticTxt("Изм.", 5, 2.5, 1.8, true, 8.6);
+                StaticTxt("Кол.уч.", 15, 2.5, 1.7, true, 8.6);
+                StaticTxt("Лист", 25, 2.5, 1.8, true, 8.6);
+                StaticTxt("№ док.", 35, 2.5, 1.7, true, 8.6);
+                StaticTxt("Подп.", 47.5, 2.5, 1.8, true, 13.0);
+                StaticTxt("Дата", 60, 2.5, 1.8, true, 8.6);
+                StaticTxt("Лист", 180, 11.5, 1.9, true, 8.6);
+
+                Attr("ШИФР", "", 120.0, 7.5, 3.5, center: true);
+                Attr("ЛИСТ", "2", 180.0, 4.0, 3.0, center: true);
+                // Revision row attributes (2 rows: y=7.5, y=12.5)
+                for (int rr = 1; rr <= 2; rr++)
+                {
+                    double ry = 5.0 + (rr - 1) * 5.0 + 2.5;
+                    Attr($"ИЗМ_{rr}", "", 5.0, ry, 1.8, true);
+                    Attr($"КОЛУЧ_{rr}", "", 15.0, ry, 1.8, true);
+                    Attr($"ЛИСТ_ИЗМ_{rr}", "", 25.0, ry, 1.8, true);
+                    Attr($"ДОК_{rr}", "", 35.0, ry, 1.7, true);
+                    Attr($"ДАТА_ИЗМ_{rr}", "", 60.0, ry, 1.7, true);
+                }
+            }
+            else if (formNum == 5)
+            {
+                // GOST R 21.101-2020 Form 5 (185 x 40 mm first sheet for text / schematics / specs)
+                blk.Entities.Add(MakeRect(0, 0, 185, 40, lyrThick, 0.60));
+                VLine(65, 0, 40, true);
+                double[] leftCols = { 10, 20, 30, 40, 55 };
+                foreach (double x in leftCols) VLine(x, 20, 40, false);
+                // Exact GOST R 21.101-2020 signature widths: 15 (role) + 25 (surname) + 15 (sign) + 10 (date) = 65 mm
+                VLine(15, 0, 20, false);
+                VLine(40, 0, 20, false);
+                VLine(55, 0, 20, false);
+                for (int r = 1; r < 8; r++)
+                    HLine(0, 65, r * 5.0, r == 4);
+
+                // Form 5 right side: x=65..185, y=30..40 is Cipher; x=65..135, y=0..30 is undivided Title box;
+                // x=135..185, y=15..30 is Stage(15)/Sheet(15)/Sheets(20) per GOST R 21.101-2020; x=135..185, y=0..15 is Organization.
+                HLine(135, 185, 15, true);
+                HLine(65, 185, 30, true);
+                VLine(135, 0, 30, true);
+                HLine(135, 185, 22, true);
+                VLine(150, 15, 30, true);
+                VLine(165, 15, 30, true);
+
+                StaticTxt("Изм.", 5, 22.5, 1.8, true, 8.6);
+                StaticTxt("Кол.уч.", 15, 22.5, 1.7, true, 8.6);
+                StaticTxt("Лист", 25, 22.5, 1.8, true, 8.6);
+                StaticTxt("№ док.", 35, 22.5, 1.7, true, 8.6);
+                StaticTxt("Подп.", 47.5, 22.5, 1.8, true, 13.0);
+                StaticTxt("Дата", 60, 22.5, 1.8, true, 8.6);
+
+                StaticTxt("Разраб.", 1.2, 17.5, 1.85, false, 13.0);
+                StaticTxt("Пров.", 1.2, 12.5, 1.85, false, 13.0);
+                StaticTxt("Н.контр.", 1.2, 7.5, 1.85, false, 13.0);
+                StaticTxt("ГИП", 1.2, 2.5, 1.85, false, 13.0);
+
+                StaticTxt("Стадия", 142.5, 26.0, 1.9, true, 13.4);
+                StaticTxt("Лист", 157.5, 26.0, 1.9, true, 13.4);
+                StaticTxt("Листов", 175.0, 26.0, 1.9, true, 18.0);
+
+                Attr("ШИФР", "", 125.0, 35.0, 3.5, true);
+                Attr("НАИМ", "", 100.0, 15.0, 3.0, true);
+                Attr("СТАДИЯ", "П", 142.5, 18.5, 3.0, true);
+                Attr("ЛИСТ", "1", 157.5, 18.5, 3.0, true);
+                Attr("ЛИСТОВ", "1", 175.0, 18.5, 3.0, true);
+                Attr("ОРГАНИЗАЦИЯ", "", 160.0, 7.5, 2.8, true);
+                Attr("РАЗРАБ", "", 16.2, 17.5, 2.2, false);
+                Attr("ПРОВ", "", 16.2, 12.5, 2.2, false);
+                Attr("НКОНТР", "", 16.2, 7.5, 2.2, false);
+                Attr("ГИП", "", 16.2, 2.5, 2.2, false);
+                Attr("ДАТА", "", 60.0, 17.5, 2.0, true);
+
+                // Revision row attributes (3 rows: y=27.5, 32.5, 37.5)
+                for (int rr = 1; rr <= 3; rr++)
+                {
+                    double ry = 25.0 + (rr - 1) * 5.0 + 2.5;
+                    Attr($"ИЗМ_{rr}", "", 5.0, ry, 1.8, true);
+                    Attr($"КОЛУЧ_{rr}", "", 15.0, ry, 1.8, true);
+                    Attr($"ЛИСТ_ИЗМ_{rr}", "", 25.0, ry, 1.8, true);
+                    Attr($"ДОК_{rr}", "", 35.0, ry, 1.7, true);
+                    Attr($"ДАТА_ИЗМ_{rr}", "", 60.0, ry, 1.7, true);
+                }
+            }
+            else
+            {
+                // GOST R 21.101-2020 Form 3 (185 x 55 mm — primary construction working drawing title block)
+                // Form 4 extends upward with standard approval/reconciliation rows (185 x 130 mm)
+                double totalH = formNum == 4 ? 130.0 : 55.0;
+                blk.Entities.Add(MakeRect(0, 0, 185, totalH, lyrThick, 0.60));
+
+                // Left 65 mm column (11 rows x 5 mm = 55 mm)
+                VLine(65, 0, 55, true);
+                // Top 4 rows (y = 35..55): revision table (10, 10, 10, 10, 15, 10)
+                double[] revCols = { 10, 20, 30, 40, 55 };
+                foreach (double x in revCols) VLine(x, 30, 55, false);
+                // Exact GOST R 21.101-2020 signature widths (y = 0..30): 15 (role) + 25 (surname) + 15 (sign) + 10 (date)
+                VLine(15, 0, 30, false);
+                VLine(40, 0, 30, false);
+                VLine(55, 0, 30, false);
+
+                for (int r = 1; r < 11; r++)
+                    HLine(0, 65, r * 5.0, r == 6 || r == 7);
+
+                // Right 120 mm area (x = 65..185):
+                HLine(65, 185, 45, true);
+                HLine(65, 185, 30, true);
+                HLine(65, 185, 15, true);
+                VLine(135, 0, 30, true);
+                HLine(135, 185, 25, true);
+                // GOST R 21.101-2020 Form 3 widths: Стадия=15 (135..150), Лист=15 (150..165), Листов=20 (165..185)
+                VLine(150, 15, 30, true);
+                VLine(165, 15, 30, true);
+
+                if (formNum == 4)
+                {
+                    // GOST R 21.101-2020 Form 4 upper approval/signature extension (y = 55..130, 15 rows x 5 mm)
+                    HLine(0, 185, 55, true);
+                    for (int r = 1; r < 15; r++)
+                        HLine(0, 185, 55.0 + r * 5.0, r == 14);
+                    VLine(40, 55, 130, false);
+                    VLine(95, 55, 130, false);
+                    VLine(135, 55, 130, false);
+                    VLine(165, 55, 130, false);
+                    StaticTxt("Должность", 20.0, 127.5, 1.9, true, 36.0);
+                    StaticTxt("Организация / Отдел", 67.5, 127.5, 1.9, true, 52.0);
+                    StaticTxt("Фамилия", 115.0, 127.5, 1.9, true, 36.0);
+                    StaticTxt("Подп.", 150.0, 127.5, 1.9, true, 26.0);
+                    StaticTxt("Дата", 175.0, 127.5, 1.9, true, 16.0);
+                }
+
+                // Static labels
+                StaticTxt("Изм.", 5, 32.5, 1.8, true, 8.6);
+                StaticTxt("Кол.уч.", 15, 32.5, 1.7, true, 8.6);
+                StaticTxt("Лист", 25, 32.5, 1.8, true, 8.6);
+                StaticTxt("№ док.", 35, 32.5, 1.7, true, 8.6);
+                StaticTxt("Подп.", 47.5, 32.5, 1.8, true, 13.0);
+                StaticTxt("Дата", 60, 32.5, 1.8, true, 8.6);
+
+                StaticTxt("Разраб.", 1.2, 27.5, 1.85, false, 13.0);
+                StaticTxt("Пров.", 1.2, 22.5, 1.85, false, 13.0);
+                StaticTxt("Т.контр.", 1.2, 17.5, 1.85, false, 13.0);
+                StaticTxt("ГИП", 1.2, 12.5, 1.85, false, 13.0);
+                StaticTxt("Н.контр.", 1.2, 2.5, 1.85, false, 13.0);
+
+                StaticTxt("Стадия", 142.5, 27.5, 1.85, true, 13.4);
+                StaticTxt("Лист", 157.5, 27.5, 1.85, true, 13.4);
+                StaticTxt("Листов", 175.0, 27.5, 1.85, true, 18.0);
+
+                // Dynamic attributes
+                Attr("ШИФР", "", 125.0, 50.0, 3.5, true);
+                Attr("ОБЪЕКТ", "", 125.0, 37.5, 2.6, true);
+                Attr("ЗДАНИЕ", "", 100.0, 22.5, 2.5, true);
+                Attr("НАИМ", "", 100.0, 7.5, 2.8, true);
+                Attr("СТАДИЯ", "Р", 142.5, 20.0, 3.0, true);
+                Attr("ЛИСТ", "1", 157.5, 20.0, 3.0, true);
+                Attr("ЛИСТОВ", "1", 175.0, 20.0, 3.0, true);
+                Attr("ОРГАНИЗАЦИЯ", "", 160.0, 7.5, 2.8, true);
+
+                Attr("РАЗРАБ", "", 16.2, 27.5, 2.1, false);
+                Attr("ПРОВ", "", 16.2, 22.5, 2.1, false);
+                Attr("ГИП", "", 16.2, 12.5, 2.1, false);
+                Attr("НКОНТР", "", 16.2, 2.5, 2.1, false);
+                Attr("ДАТА", "", 60.0, 27.5, 1.9, true);
+
+                // Revision row attributes (4 rows: y=37.5, 42.5, 47.5, 52.5) so RevisionCloudGenerator fills the real stamp!
+                for (int rr = 1; rr <= 4; rr++)
+                {
+                    double ry = 35.0 + (rr - 1) * 5.0 + 2.5;
+                    Attr($"ИЗМ_{rr}", "", 5.0, ry, 1.8, true);
+                    Attr($"КОЛУЧ_{rr}", "", 15.0, ry, 1.8, true);
+                    Attr($"ЛИСТ_ИЗМ_{rr}", "", 25.0, ry, 1.8, true);
+                    Attr($"ДОК_{rr}", "", 35.0, ry, 1.7, true);
+                    Attr($"ДАТА_ИЗМ_{rr}", "", 60.0, ry, 1.7, true);
+                }
+            }
+
+            doc.BlockRecords.Add(blk);
+            return blk;
+        }
+
+        private static void DrawLeftSideArchiveBlock(
+            BlockRecord pBlock, double leftFrameX, double botFrameY,
+            Layer lyrThick, Layer lyrThin, TextStyle ts)
+        {
+            // GOST R 21.101-2020 left-margin archive & approval table (12 x 145 mm: 25+35+25 + 25+35)
+            // Every label sits strictly inside the 5 mm left header column (x0..xMid), never floating outside!
+            double x0 = leftFrameX - 12.0;
+            double xMid = leftFrameX - 7.0;
+            double x1 = leftFrameX;
+            double y0 = botFrameY;
+            double totalH = 145.0;
+
+            pBlock.Entities.Add(MakeRect(x0, y0, 12.0, totalH, lyrThick, 0.50));
+            pBlock.Entities.Add(new Line(new XYZ(xMid, y0, 0), new XYZ(xMid, y0 + totalH, 0)) { Layer = lyrThin });
+
+            double[] rowTops = { 25.0, 60.0, 85.0, 110.0, 145.0 };
+            string[] labels = { "Инв. № подл.", "Подп. и дата", "Взам. инв. №", "Согласовано", "Подп. и дата" };
+
+            double prevY = 0.0;
+            for (int i = 0; i < rowTops.Length; i++)
+            {
+                double ry = y0 + rowTops[i];
+                if (i < rowTops.Length - 1)
+                    pBlock.Entities.Add(new Line(new XYZ(x0, ry, 0), new XYZ(x1, ry, 0)) { Layer = lyrThick });
+                pBlock.Entities.Add(new TextEntity(labels[i])
+                {
+                    InsertPoint = new XYZ((x0 + xMid) * 0.5, y0 + (prevY + rowTops[i]) * 0.5, 0),
+                    AlignmentPoint = new XYZ((x0 + xMid) * 0.5, y0 + (prevY + rowTops[i]) * 0.5, 0),
+                    Height = 1.85,
+                    WidthFactor = 0.78,
+                    Rotation = Math.PI * 0.5,
+                    HorizontalAlignment = TextHorizontalAlignment.Center,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThin
+                });
+                prevY = rowTops[i];
+            }
+        }
+
+        /// <summary>
+        /// Fits every dynamic stamp attribute strictly inside its GOST Form 3/4/5/6 cell rectangle
+        /// (with safe horizontal & vertical padding). Wraps long titles into 2–3 lines inside tall cells
+        /// (ОБЪЕКТ, ЗДАНИЕ, НАИМ, ОРГАНИЗАЦИЯ) and scales down height / widthFactor for narrow cells
+        /// (ДАТА, РАЗРАБ, ЛИСТ, СТАДИЯ) so NO attribute ever crosses a title-block grid line!
+        /// </summary>
+        private static void FitStampAttributesToCells(Insert stampIns, int formNum)
+        {
+            if (stampIns?.Attributes == null) return;
+            foreach (var att in stampIns.Attributes)
+            {
+                if (att == null || string.IsNullOrWhiteSpace(att.Value)) continue;
+                string tag = (att.Tag ?? "").ToUpperInvariant();
+
+                double cellW = 0.0, cellH = 0.0;
+                bool allowMultiline = false;
+                bool isLeftAligned = att.HorizontalAlignment == TextHorizontalAlignment.Left;
+
+                if (formNum == 6)
+                {
+                    if (tag == "ШИФР") { cellW = 110.0; cellH = 15.0; }
+                    else if (tag == "ЛИСТ") { cellW = 10.0; cellH = 8.0; }
+                }
+                else if (formNum == 5)
+                {
+                    if (tag == "ШИФР") { cellW = 120.0; cellH = 10.0; }
+                    else if (tag == "НАИМ") { cellW = 70.0; cellH = 30.0; allowMultiline = true; }
+                    else if (tag == "СТАДИЯ") { cellW = 15.0; cellH = 7.0; }
+                    else if (tag == "ЛИСТ") { cellW = 15.0; cellH = 7.0; }
+                    else if (tag == "ЛИСТОВ") { cellW = 20.0; cellH = 7.0; }
+                    else if (tag == "ОРГАНИЗАЦИЯ") { cellW = 50.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "РАЗРАБ" || tag == "ПРОВ" || tag == "ГИП" || tag == "НКОНТР") { cellW = 25.0; cellH = 5.0; }
+                    else if (tag == "ДАТА") { cellW = 10.0; cellH = 5.0; }
+                }
+                else // Form 3 / Form 4
+                {
+                    if (tag == "ШИФР") { cellW = 120.0; cellH = 10.0; }
+                    else if (tag == "ОБЪЕКТ") { cellW = 120.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "ЗДАНИЕ") { cellW = 70.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "НАИМ") { cellW = 70.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "СТАДИЯ") { cellW = 15.0; cellH = 10.0; }
+                    else if (tag == "ЛИСТ") { cellW = 15.0; cellH = 10.0; }
+                    else if (tag == "ЛИСТОВ") { cellW = 20.0; cellH = 10.0; }
+                    else if (tag == "ОРГАНИЗАЦИЯ") { cellW = 50.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "РАЗРАБ" || tag == "ПРОВ" || tag == "ГИП" || tag == "НКОНТР") { cellW = 25.0; cellH = 5.0; }
+                    else if (tag == "ДАТА") { cellW = 10.0; cellH = 5.0; }
+                }
+
+                if (cellW <= 0.0 || cellH <= 0.0) continue;
+
+                // Left-aligned role surnames start 1.2 mm from left edge, so reserve 2.2 mm total
+                double availW = isLeftAligned
+                    ? Math.Max(3.0, cellW - 2.2)
+                    : Math.Max(3.0, cellW - Math.Min(3.0, cellW * 0.14));
+                double availH = Math.Max(2.0, cellH - Math.Min(2.4, cellH * 0.24));
+
+                double wf = att.WidthFactor > 0.05 ? att.WidthFactor : 0.82;
+                double h = Math.Min(att.Height, availH);
+                string rawVal = att.Value.Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+
+                // Never allow raw \n in single-line cells; for multiline cells ALWAYS attach native AutoCAD MText payload!
+                if (!allowMultiline && rawVal.Contains("\n"))
+                {
+                    rawVal = rawVal.Replace("\n", " ");
+                    att.Value = rawVal;
+                }
+
+                bool hasExplicitNewline = rawVal.Contains("\n");
+
+                // 1. Try single-line fit first (ONLY if no explicit newline)
+                double estW = TextMetrics.MeasureLineWidth(rawVal, h, wf);
+                if (!hasExplicitNewline && estW <= availW)
+                {
+                    att.Height = h;
+                    att.WidthFactor = wf;
+                    continue;
+                }
+
+                // 2. For tall title cells (15-30 mm high), wrap into clean 2-3 lines with native AutoCAD MultiLine MText!
+                if (allowMultiline && cellH >= 12.0 && (hasExplicitNewline || rawVal.Contains(" ")))
+                {
+                    double tryH = Math.Min(h, 2.6);
+                    bool wrappedOk = false;
+                    for (int pass = 0; pass < 7; pass++)
+                    {
+                        var lines = new List<string>();
+                        foreach (var part in rawVal.Split('\n'))
+                            lines.AddRange(TextMetrics.WrapTextToWidth(part.Trim(), availW, tryH, wf));
+                        lines = lines.Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+                        double blockH = tryH + Math.Max(0, lines.Count - 1) * tryH * TextMetrics.DefaultLineSpacing;
+                        double blockW = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, tryH, wf)) : 0.0;
+                        if (blockH <= availH && blockW <= availW)
+                        {
+                            att.Value = string.Join("\n", lines);
+                            att.Height = tryH;
+                            att.WidthFactor = wf;
+                            if (lines.Count > 1)
+                            {
+                                att.AttributeType = AttributeType.MultiLine;
+                                att.MText = new MText(string.Join("\\P", lines))
+                                {
+                                    InsertPoint = att.AlignmentPoint,
+                                    Height = tryH,
+                                    RectangleWidth = availW,
+                                    AttachmentPoint = AttachmentPointType.MiddleCenter,
+                                    Style = att.Style,
+                                    Layer = att.Layer
+                                };
+                            }
+                            wrappedOk = true;
+                            break;
+                        }
+                        tryH *= 0.86;
+                        if (tryH < 1.35) break;
+                    }
+                    if (wrappedOk) continue;
+                    // Fallback: flatten to single line before shrinking so no raw \n ever sits in a single-line ATTRIB
+                    rawVal = rawVal.Replace("\n", " ");
+                    att.Value = rawVal;
+                    estW = TextMetrics.MeasureLineWidth(rawVal, h, wf);
+                }
+
+                // 3. Deterministic shrink-to-fit (height first, then widthFactor) guaranteeing strict containment
+                double ratio = availW / estW;
+                h = Math.Max(1.35, h * Math.Max(0.62, ratio));
+                estW = TextMetrics.MeasureLineWidth(rawVal, h, wf);
+                if (estW > availW)
+                {
+                    wf = Math.Max(0.45, wf * (availW / estW) * 0.96);
+                    estW = TextMetrics.MeasureLineWidth(rawVal, h, wf);
+                    if (estW > availW)
+                    {
+                        h = Math.Max(1.0, h * (availW / estW) * 0.96);
+                    }
+                }
+                att.Height = h;
+                att.WidthFactor = wf;
+            }
+        }
+
+        private static LwPolyline MakeRect(double x, double y, double w, double h, Layer layer, double lwMm)
+        {
+            var pl = new LwPolyline
+            {
+                IsClosed = true,
+                Layer = layer,
+                LineWeight = GostStandards.MillimetersToLineWeight(lwMm)
+            };
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(x, y)));
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(x + w, y)));
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(x + w, y + h)));
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(x, y + h)));
+            return pl;
+        }
+    }
+}

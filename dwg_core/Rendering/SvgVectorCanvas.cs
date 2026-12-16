@@ -1,0 +1,329 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using ACadSharp.Entities;
+using AiDwgCore.Core;
+using AiDwgCore.Spatial;
+using CSMath;
+
+namespace AiDwgCore.Rendering
+{
+    /// <summary>
+    /// Pure C# SVG 1.1 vector exporter with physical millimeter dimensions (GOST 2.301),
+    /// layer &lt;g&gt; grouping, GOST 2.303 stroke-dasharray, viewport &lt;clipPath&gt;, and UTF-8 Cyrillic text.
+    /// </summary>
+    internal sealed class SvgVectorCanvas : ICanvas2D
+    {
+        private readonly Box2D _viewBounds;
+        private readonly double _widthMm;
+        private readonly double _heightMm;
+        private readonly double _scaleToMm;
+        private readonly double _unitsPerMm;
+
+        private readonly StringBuilder _defs = new StringBuilder();
+        private readonly StringBuilder _body = new StringBuilder();
+        private bool _inLayerGroup;
+        private int _clipCounter;
+        private readonly Stack<int> _activeClips = new Stack<int>();
+
+        public Box2D ViewBounds => _viewBounds;
+        public double UnitsPerMm => _unitsPerMm;
+
+        public SvgVectorCanvas(Box2D viewBounds, double pageWidthMm, double pageHeightMm, double unitsPerMm = 1.0)
+        {
+            _viewBounds = viewBounds;
+            _widthMm = Math.Max(10.0, pageWidthMm);
+            _heightMm = Math.Max(10.0, pageHeightMm);
+            _unitsPerMm = unitsPerMm > 1e-6 ? unitsPerMm : 1.0;
+
+            double sx = _widthMm / Math.Max(1e-6, viewBounds.Width);
+            double sy = _heightMm / Math.Max(1e-6, viewBounds.Height);
+            _scaleToMm = Math.Min(sx, sy);
+        }
+
+        private XY ToSvgMm(XY world)
+        {
+            double ox = (_widthMm - _viewBounds.Width * _scaleToMm) * 0.5;
+            double oy = (_heightMm - _viewBounds.Height * _scaleToMm) * 0.5;
+            double x = ox + (world.X - _viewBounds.MinX) * _scaleToMm;
+            double y = oy + (_viewBounds.MaxY - world.Y) * _scaleToMm;
+            return new XY(x, y);
+        }
+
+        private static string F(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
+
+        private static string XmlEsc(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+        }
+
+        private static string HexCol(RgbColor c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+
+        public void BeginLayer(string layerName)
+        {
+            EndLayer();
+            string safe = XmlEsc(layerName ?? "0");
+            _body.AppendLine($"  <g data-layer=\"{safe}\">");
+            _inLayerGroup = true;
+        }
+
+        public void EndLayer()
+        {
+            if (_inLayerGroup)
+            {
+                _body.AppendLine("  </g>");
+                _inLayerGroup = false;
+            }
+        }
+
+        public void PushClipRect(Box2D worldClipRect)
+        {
+            EndLayer();
+            int id = ++_clipCounter;
+            var tl = ToSvgMm(new XY(worldClipRect.MinX, worldClipRect.MaxY));
+            var br = ToSvgMm(new XY(worldClipRect.MaxX, worldClipRect.MinY));
+            double x = Math.Min(tl.X, br.X);
+            double y = Math.Min(tl.Y, br.Y);
+            double w = Math.Max(0.1, Math.Abs(br.X - tl.X));
+            double h = Math.Max(0.1, Math.Abs(br.Y - tl.Y));
+
+            _defs.AppendLine($"    <clipPath id=\"vp_clip_{id}\"><rect x=\"{F(x)}\" y=\"{F(y)}\" width=\"{F(w)}\" height=\"{F(h)}\" /></clipPath>");
+            _body.AppendLine($"  <g clip-path=\"url(#vp_clip_{id})\">");
+            _activeClips.Push(id);
+        }
+
+        public void PushClipPolygon(IList<XY> worldPolygon)
+        {
+            EndLayer();
+            int id = ++_clipCounter;
+            if (worldPolygon != null && worldPolygon.Count >= 3)
+            {
+                var sb = new StringBuilder();
+                for (int i = 0; i < worldPolygon.Count; i++)
+                {
+                    var p = ToSvgMm(worldPolygon[i]);
+                    if (i > 0) sb.Append(' ');
+                    sb.Append(F(p.X)).Append(',').Append(F(p.Y));
+                }
+                _defs.AppendLine($"    <clipPath id=\"vp_clip_{id}\"><polygon points=\"{sb}\" /></clipPath>");
+                _body.AppendLine($"  <g clip-path=\"url(#vp_clip_{id})\">");
+            }
+            else
+            {
+                _body.AppendLine("  <g>");
+            }
+            _activeClips.Push(id);
+        }
+
+        public void PopClip()
+        {
+            EndLayer();
+            if (_activeClips.Count > 0)
+            {
+                _activeClips.Pop();
+                _body.AppendLine("  </g>");
+            }
+        }
+
+        public void DrawRasterImage(
+            string imagePath,
+            XY worldOriginBL,
+            XY worldTopLeft,
+            XY worldTopRight,
+            double fade = 0.0)
+        {
+            var worldBR = new XY(worldOriginBL.X + (worldTopRight.X - worldTopLeft.X),
+                                 worldOriginBL.Y + (worldTopRight.Y - worldTopLeft.Y));
+            // Embed raster underlay cleanly as base64 data URI when available and reasonably sized (<= 8 MB)
+            if (!string.IsNullOrWhiteSpace(imagePath) && System.IO.File.Exists(imagePath))
+            {
+                try
+                {
+                    var fi = new System.IO.FileInfo(imagePath);
+                    if (fi.Length > 0 && fi.Length <= 8 * 1024 * 1024)
+                    {
+                        string ext = (System.IO.Path.GetExtension(imagePath) ?? "").ToLowerInvariant();
+                        string mime = ext == ".jpg" || ext == ".jpeg" ? "image/jpeg" :
+                                      ext == ".png" ? "image/png" : "";
+                        if (!string.IsNullOrEmpty(mime))
+                        {
+                            var pTL = ToSvgMm(worldTopLeft);
+                            var pBR = ToSvgMm(worldBR);
+                            double rx = Math.Min(pTL.X, pBR.X);
+                            double ry = Math.Min(pTL.Y, pBR.Y);
+                            double rw = Math.Abs(pBR.X - pTL.X);
+                            double rh = Math.Abs(pBR.Y - pTL.Y);
+                            if (rw > 0.1 && rh > 0.1)
+                            {
+                                string b64 = Convert.ToBase64String(System.IO.File.ReadAllBytes(imagePath));
+                                double op = Math.Max(0.15, Math.Min(1.0, 1.0 - fade));
+                                _body.AppendLine($"    <image x=\"{F(rx)}\" y=\"{F(ry)}\" width=\"{F(rw)}\" height=\"{F(rh)}\" opacity=\"{F(op)}\" preserveAspectRatio=\"none\" href=\"data:{mime};base64,{b64}\" />");
+                                return;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            DrawPolyline(new[] { worldOriginBL, worldBR, worldTopRight, worldTopLeft }, true, new RgbColor(175, 185, 195), 0.13);
+        }
+
+        public void DrawPolyline(
+            IList<XY> worldPoints,
+            bool closed,
+            RgbColor color,
+            double lineWeightMm,
+            double[] dashPatternWorld = null)
+        {
+            if (worldPoints == null || worldPoints.Count < 2) return;
+
+            var sbPts = new StringBuilder(worldPoints.Count * 14);
+            for (int i = 0; i < worldPoints.Count; i++)
+            {
+                if (i > 0) sbPts.Append(' ');
+                var p = ToSvgMm(worldPoints[i]);
+                sbPts.Append(F(p.X)).Append(',').Append(F(p.Y));
+            }
+
+            double strokeMm = Math.Max(0.08, Math.Min(2.5, lineWeightMm));
+            string dashAttr = "";
+            if (dashPatternWorld != null && dashPatternWorld.Length >= 2)
+            {
+                var dParts = new string[dashPatternWorld.Length];
+                for (int i = 0; i < dashPatternWorld.Length; i++)
+                    dParts[i] = F(Math.Max(0.2, Math.Abs(dashPatternWorld[i]) * _scaleToMm));
+                dashAttr = $" stroke-dasharray=\"{string.Join(",", dParts)}\"";
+            }
+
+            string tag = (closed && worldPoints.Count >= 3) ? "polygon" : "polyline";
+            _body.AppendLine($"    <{tag} points=\"{sbPts}\" fill=\"none\" stroke=\"{HexCol(color)}\" stroke-width=\"{F(strokeMm)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dashAttr} />");
+        }
+
+        public void FillPolygon(
+            IList<XY> outerWorldRing,
+            IList<IList<XY>> innerHolesWorld,
+            RgbColor fillColor)
+        {
+            if (outerWorldRing == null || outerWorldRing.Count < 3) return;
+            var d = new StringBuilder();
+            AppendRingPath(d, outerWorldRing);
+            if (innerHolesWorld != null)
+            {
+                foreach (var hole in innerHolesWorld)
+                    if (hole != null && hole.Count >= 3)
+                        AppendRingPath(d, hole);
+            }
+
+            string opAttr = fillColor.A < 255
+                ? $" fill-opacity=\"{F(fillColor.A / 255.0)}\""
+                : "";
+            _body.AppendLine($"    <path d=\"{d}\" fill=\"{HexCol(fillColor)}\" fill-rule=\"evenodd\" stroke=\"none\"{opAttr} />");
+        }
+
+        private void AppendRingPath(StringBuilder sb, IList<XY> ring)
+        {
+            for (int i = 0; i < ring.Count; i++)
+            {
+                var p = ToSvgMm(ring[i]);
+                sb.Append(i == 0 ? 'M' : 'L').Append(F(p.X)).Append(' ').Append(F(p.Y)).Append(' ');
+            }
+            sb.Append("Z ");
+        }
+
+        public void DrawText(
+            string text,
+            XY worldAnchor,
+            double worldCapHeight,
+            double rotationRad,
+            RgbColor color,
+            AttachmentPointType attachment = AttachmentPointType.BottomLeft,
+            double widthFactor = 0.85,
+            bool backgroundMask = false)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            double capMm = worldCapHeight * _scaleToMm;
+            if (capMm < 0.35) return;
+
+            double fontSizeMm = capMm * TextMetrics.CapToEmRatio;
+            double wf = Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            var pos = ToSvgMm(worldAnchor);
+            double degSvg = -rotationRad * 180.0 / Math.PI;
+
+            string anchorAttr = "start";
+            if (attachment == AttachmentPointType.TopCenter ||
+                attachment == AttachmentPointType.MiddleCenter ||
+                attachment == AttachmentPointType.BottomCenter)
+                anchorAttr = "middle";
+            else if (attachment == AttachmentPointType.TopRight ||
+                     attachment == AttachmentPointType.MiddleRight ||
+                     attachment == AttachmentPointType.BottomRight)
+                anchorAttr = "end";
+
+            bool isTop = attachment == AttachmentPointType.TopLeft ||
+                         attachment == AttachmentPointType.TopCenter ||
+                         attachment == AttachmentPointType.TopRight;
+            bool isMid = attachment == AttachmentPointType.MiddleLeft ||
+                         attachment == AttachmentPointType.MiddleCenter ||
+                         attachment == AttachmentPointType.MiddleRight;
+
+            string baselineAttr = isTop ? "hanging" : (isMid ? "central" : "alphabetic");
+
+            var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            double lineStep = capMm * TextMetrics.DefaultLineSpacing;
+
+            string rotPart = Math.Abs(degSvg) > 0.05 ? $" rotate({F(degSvg)})" : "";
+            string scalePart = Math.Abs(wf - 1.0) > 0.02 ? $" scale({F(wf)},1)" : "";
+            string xform = $" transform=\"translate({F(pos.X)},{F(pos.Y)}){rotPart}{scalePart}\"";
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (string.IsNullOrWhiteSpace(lines[i])) continue;
+                double ly = isTop
+                    ? i * lineStep
+                    : (isMid ? (i - (lines.Length - 1) * 0.5) * lineStep : (i - (lines.Length - 1)) * lineStep);
+                if (backgroundMask)
+                {
+                    double lwMm = TextMetrics.MeasureLineWidth(lines[i], capMm, 1.0) + 0.8;
+                    double rx = anchorAttr == "middle" ? -lwMm * 0.5 : (anchorAttr == "end" ? -lwMm : -0.4);
+                    double ry = isTop ? ly - 0.3 : (isMid ? ly - capMm * 0.6 : ly - capMm - 0.25);
+                    _body.AppendLine(
+                        $"    <rect x=\"{F(rx)}\" y=\"{F(ry)}\" width=\"{F(lwMm)}\" height=\"{F(capMm + 0.6)}\"{xform} fill=\"#FFFFFF\" stroke=\"none\" />");
+                }
+                _body.AppendLine(
+                    $"    <text x=\"0\" y=\"{F(ly)}\"{xform} fill=\"{HexCol(color)}\" font-family=\"ISOCPEUR, 'GOST Common', Arial, sans-serif\" font-size=\"{F(fontSizeMm)}\" text-anchor=\"{anchorAttr}\" dominant-baseline=\"{baselineAttr}\">{XmlEsc(lines[i])}</text>");
+            }
+        }
+
+        public string BuildSvgXml()
+        {
+            EndLayer();
+            while (_activeClips.Count > 0) PopClip();
+
+            var sb = new StringBuilder(_defs.Length + _body.Length + 512);
+            sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+            sb.AppendLine($"<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{F(_widthMm)}mm\" height=\"{F(_heightMm)}mm\" viewBox=\"0 0 {F(_widthMm)} {F(_heightMm)}\">");
+            if (_defs.Length > 0)
+            {
+                sb.AppendLine("  <defs>");
+                sb.Append(_defs);
+                sb.AppendLine("  </defs>");
+            }
+            sb.AppendLine($"  <rect x=\"0\" y=\"0\" width=\"{F(_widthMm)}\" height=\"{F(_heightMm)}\" fill=\"#FFFFFF\" />");
+            sb.Append(_body);
+            sb.AppendLine("</svg>");
+            return sb.ToString();
+        }
+
+        public void SaveToFile(string outputPath)
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(outputPath, BuildSvgXml(), new UTF8Encoding(false));
+        }
+
+        public void Dispose() { }
+    }
+}

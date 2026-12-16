@@ -1,0 +1,88 @@
+#ifndef AISESSIONSTORE_H
+#define AISESSIONSTORE_H
+
+#include "AiLib_global.h"
+
+#include <QDateTime>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <functional>
+
+struct AiSessionSummary {
+    QString id;
+    int projectId = 0;
+    QString title;
+    QDateTime createdAt;
+    QDateTime updatedAt;
+    int messageCount = 0;
+    bool fromDatabase = false;
+};
+
+struct AiProjectKnowledgeRecord {
+    int projectId = 0;
+    QString contentMd;
+    int versionNum = 0;
+    QString updatedBy;
+    QDateTime updatedAt;
+    bool fromDatabase = false;
+    bool exists = false;
+};
+
+struct AiKnowledgeHistoryItem {
+    int versionNum = 0;
+    QString contentMd;
+    QString updatedBy;
+    QDateTime updatedAt;
+};
+
+/// Hybrid PostgreSQL + local JSON fallback storage for:
+///   1. Per-user AI chat sessions (v_ai_chat_sessions, synced across workstations)
+///   2. Shared per-project Markdown knowledge base (v_ai_project_knowledge + history)
+class AILIB_EXPIMP AiSessionStore
+{
+public:
+    // --- Chat sessions ---
+    static QString sessionsDir();
+    static QString generateSessionId();
+    static bool isDbSessionStorageAvailable();
+    static QString sessionStorageLabel();
+
+    static QList<AiSessionSummary> listSessions(bool forceRefresh = false);
+    static void invalidateSessionsCache();
+    static bool saveSession(const QString &sessionId, const QJsonObject &payload, int projectId = 0);
+    static void saveSessionAsync(const QString &sessionId,
+                                 const QJsonObject &payload,
+                                 int projectId = 0,
+                                 std::function<void(bool)> onFinishedGui = nullptr);
+    static bool loadSession(const QString &sessionId, QJsonObject &payloadOut);
+    static bool renameSession(const QString &sessionId, const QString &newTitle);
+    static bool deleteSession(const QString &sessionId);
+    static int deleteSessionsOlderThan(int days);
+
+    // --- Dynamic Quick Start / workflow usage tracking ---
+    static void recordWorkflowUsage(const QString &workflowId);
+    static void loadWorkflowUsage(QHash<QString, int> &countsOut, QHash<QString, qint64> &lastUsedOut);
+    static QStringList rankQuickStartIds(const QStringList &candidateIds,
+                                         const QHash<QString, int> &counts,
+                                         const QHash<QString, qint64> &lastUsed,
+                                         const QHash<QString, int> &defaultPriority,
+                                         int limit = 6);
+
+    // --- Shared per-project Markdown knowledge base ---
+    static QString knowledgeDir();
+    static bool isDbKnowledgeAvailable();
+    static QString knowledgeStorageLabel();
+
+    static AiProjectKnowledgeRecord loadProjectKnowledge(int projectId);
+    static bool tryGetCachedProjectKnowledge(int projectId, AiProjectKnowledgeRecord &out);
+    static void loadProjectKnowledgeAsync(int projectId,
+                                          std::function<void(AiProjectKnowledgeRecord)> onLoadedGui);
+    static bool saveProjectKnowledge(int projectId, const QString &contentMd, QString *errOut = nullptr);
+    static QList<AiKnowledgeHistoryItem> listProjectKnowledgeHistory(int projectId);
+};
+
+#endif // AISESSIONSTORE_H

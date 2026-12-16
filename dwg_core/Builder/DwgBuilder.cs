@@ -1,0 +1,847 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using ACadSharp;
+using ACadSharp.Blocks;
+using ACadSharp.Entities;
+using ACadSharp.Tables;
+using AiDwgCore.Builder.Macros;
+using AiDwgCore.Builder.Scripting;
+using AiDwgCore.Core;
+using Newtonsoft.Json.Linq;
+
+namespace AiDwgCore.Builder
+{
+    /// <summary>
+    /// Declarative AI-first DWG/DXF drawing builder (op: "build_drawing").
+    /// Converts high-level engineering intent JSON (GOST/SPDS grids, floor plans, schematics,
+    /// longitudinal profiles, GOST tables, Paper Space sheets Forms 3-6, and arbitrary primitives)
+    /// into deterministic, audited binary DWG / DXF drawings, with optional instant PNG + Vector PDF output.
+    /// </summary>
+    internal static class DwgBuilder
+    {
+        public static JObject BuildDrawing(JObject req)
+        {
+            string outPath = (req.Value<string>("output_path") ?? "").Trim();
+            if (string.IsNullOrEmpty(outPath))
+                outPath = Path.Combine(Path.GetTempPath(), $"ai_built_{Guid.NewGuid():N}.dwg");
+
+            string templatePath = (req.Value<string>("template_path") ?? req.Value<string>("base_file_path") ?? "").Trim();
+            double modelScale = GostStandards.ParseScaleDenominator(req["scale"]?.ToString(), 100.0);
+            bool autoResolveOverlaps = req.Value<bool?>("auto_resolve_overlaps") ?? true;
+
+            bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;
+            var warnings = new List<string>();
+            var builderWarnings = new List<string>();
+            bool loadedFromTemplate = false;
+            CadDocument doc;
+            if (!string.IsNullOrEmpty(templatePath) && File.Exists(templatePath))
+            {
+                // Guard against silently overwriting the corporate template in place
+                if (string.Equals(Path.GetFullPath(outPath), Path.GetFullPath(templatePath), StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("output_path не может совпадать с template_path (защита шаблона от перезаписи).");
+
+                doc = DwgHelpers.LoadDocument(templatePath, warnings, forMutation: true);
+                var tplProxies = DwgHelpers.DetectProxies(doc);
+                if (tplProxies.HasProxies && !allowProxySave)
+                {
+                    return new JObject
+                    {
+                        ["created"] = false,
+                        ["needs_autocad_backend"] = true,
+                        ["has_proxies"] = true,
+                        ["proxy_entity_count"] = tplProxies.ProxyEntityCount,
+                        ["unknown_entity_count"] = tplProxies.UnknownEntityCount,
+                        ["complex_table_count"] = tplProxies.ComplexTableCount,
+                        ["proxy_classes"] = new JArray(tplProxies.ProxyClasses),
+                        ["reason"] = $"В шаблоне «{Path.GetFileName(templatePath)}» обнаружены прокси-объекты/классы СПДС/Civil3D ({tplProxies.ProxyEntityCount + tplProxies.UnknownEntityCount + tplProxies.CustomProxyClassCount} шт.), которые ACadSharp не сохраняет при записи. Используйте чистый шаблон, AutoCAD Core Console или явно укажите allow_proxy_save=true."
+                    };
+                }
+                loadedFromTemplate = true;
+            }
+            else
+            {
+                doc = new CadDocument(ACadVersion.AC1032);
+            }
+
+            doc.Header.InsUnits = ParseInsUnits(req.Value<string>("units"));
+            doc.Header.LineTypeScale = req.Value<double?>("lt_scale") ?? 1.0;
+
+            GostStandards.EnsureStandardSpdsLayers(doc);
+            GostStandards.EnsureGostTextStyle(doc);
+            GostStandards.EnsureGostDimStyle(doc, modelScale);
+
+            var explicitUserLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // 1. Custom layers
+            if (req["layers"] is JArray layersArr)
+            {
+                foreach (var lt in layersArr.OfType<JObject>())
+                {
+                    string name = lt.Value<string>("name");
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    explicitUserLayers.Add(name.Trim());
+                    int parsedCol = 7;
+                    var colTok = lt["color"] ?? lt["color_index"];
+                    if (colTok != null && (colTok.Type == JTokenType.Integer || int.TryParse(colTok.ToString(), out _)))
+                        int.TryParse(colTok.ToString(), out parsedCol);
+                    short col = (short)Math.Max(1, Math.Min(255, parsedCol));
+                    double lw = lt.Value<double?>("lineweight_mm") ?? 0.25;
+                    string ltype = lt.Value<string>("linetype") ?? "Continuous";
+                    bool plot = lt.Value<bool?>("plottable") ?? true;
+                    var layer = GostStandards.EnsureLayer(doc, name, col, lw, ltype, plot);
+                    if (lt["color"] != null)
+                        layer.Color = GostStandards.SanitizeLayerColor(PrimitiveBuilder.ParseNamedColor(lt["color"].ToString()), col);
+                    layer.LineWeight = GostStandards.MillimetersToLineWeight(lw);
+                    layer.LineType = GostStandards.ResolveLineType(doc, ltype);
+                    layer.PlotFlag = plot;
+                }
+            }
+
+            // 2. Corporate DWG/DWT block library import + custom block definitions
+            int importedLibBlocks = 0;
+            string libPath = (req.Value<string>("library_path") ?? "").Trim();
+            if (!string.IsNullOrEmpty(libPath) && File.Exists(libPath))
+            {
+                importedLibBlocks += BlockLibraryImporter.ImportBlocksFromLibrary(doc, libPath);
+            }
+            if (req["library_paths"] is JArray libPaths)
+            {
+                foreach (var lp in libPaths)
+                {
+                    string p = lp?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(p) && File.Exists(p))
+                        importedLibBlocks += BlockLibraryImporter.ImportBlocksFromLibrary(doc, p);
+                }
+            }
+
+            if (req["blocks"] is JArray blocksArr)
+            {
+                foreach (var bd in blocksArr.OfType<JObject>())
+                    PrimitiveBuilder.BuildCustomBlockDefinition(doc, bd, modelScale);
+            }
+
+            int createdModelEntities = 0;
+            var roomsSummary = new JArray();
+            var xAxesMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var yAxesMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var attachedXrefMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // 2b. External references (geodetic topobases / AR/KR XRef underlays)
+            if (req["xrefs"] is JArray xrefsArr)
+            {
+                foreach (var xrSpec in xrefsArr.OfType<JObject>())
+                {
+                    var targetBlk = ResolveTargetBlock(doc, xrSpec.Value<string>("layout"));
+                    var xrIns = XrefManager.AttachXref(doc, targetBlk, xrSpec, outPath, attachedXrefMap);
+                    if (xrIns != null) createdModelEntities++;
+                }
+            }
+
+            var deferredPaperTables = new List<JObject>();
+            var deferredPaperEntities = new List<JObject>();
+            var autoEquipSpecRows = new JArray();
+
+            string firstSheetName = (req["gost_sheet"] as JObject)?.Value<string>("name")
+                                    ?? (req["sheet"] as JObject)?.Value<string>("name")
+                                    ?? (req["sheets"] as JArray)?.OfType<JObject>().FirstOrDefault()?.Value<string>("name")
+                                    ?? ((req["gost_sheet"] != null || req["sheet"] != null || req["sheets"] != null || (req.Value<bool?>("auto_sheet") ?? false)) ? "Лист 1" : "");
+
+            // 3. Top-level high-level GOST/SPDS generators in ModelSpace
+            if (req["spds_grid"] is JObject gridObj || (req["grid"] is JObject g2 && (gridObj = g2) != null))
+            {
+                createdModelEntities += SpdsGridGenerator.Generate(doc, doc.ModelSpace, gridObj, modelScale, xAxesMap, yAxesMap).Count;
+            }
+
+            if (req["plan_elements"] is JObject planObj || (req["plan"] is JObject p2 && (planObj = p2) != null))
+            {
+                var planPaperExpl = new List<JObject>();
+                createdModelEntities += PlanElementsGenerator.Generate(
+                    doc, doc.ModelSpace, planObj, modelScale, roomsSummary,
+                    !string.IsNullOrEmpty(firstSheetName) ? planPaperExpl : null).Count;
+                foreach (var exTbl in planPaperExpl)
+                {
+                    exTbl["layout"] = firstSheetName;
+                    deferredPaperTables.Add(exTbl);
+                }
+            }
+
+            if (req["schematic"] is JObject schemObj)
+            {
+                var schemPaperTables = new List<JObject>();
+                createdModelEntities += SchematicGenerator.Generate(
+                    doc, doc.ModelSpace, schemObj, req["scale"] != null ? modelScale : 1.0,
+                    !string.IsNullOrEmpty(firstSheetName) ? schemPaperTables : null).Count;
+                foreach (var st in schemPaperTables)
+                {
+                    st["layout"] = firstSheetName;
+                    deferredPaperTables.Add(st);
+                }
+            }
+
+            if (req["profile"] is JObject profObj)
+            {
+                createdModelEntities += ProfileGenerator.Generate(doc, doc.ModelSpace, profObj).Count;
+            }
+
+            if (req["axonometric"] is JObject axoObj)
+            {
+                var axoPaperTables = new List<JObject>();
+                createdModelEntities += AxonometricGenerator.Generate(
+                    doc, doc.ModelSpace, axoObj, modelScale,
+                    !string.IsNullOrEmpty(firstSheetName) ? axoPaperTables : null).Count;
+                foreach (var at in axoPaperTables)
+                {
+                    at["layout"] = firstSheetName;
+                    deferredPaperTables.Add(at);
+                }
+            }
+
+            if (req["detail_assembly"] is JObject detObj)
+            {
+                double detScale = req["scale"] != null ? modelScale : 20.0;
+                createdModelEntities += DetailAndStructuralGenerator.GenerateDetailAssembly(doc, doc.ModelSpace, detObj, detScale).Count;
+            }
+
+            if (req["reinforcement"] is JObject rebObj)
+            {
+                var rebPaperTables = new List<JObject>();
+                var rebEffective = (JObject)rebObj.DeepClone();
+                // Inherit element mark/name from top-level name_top or gost_sheet.building_name if omitted inside reinforcement!
+                if (string.IsNullOrWhiteSpace(rebEffective.Value<string>("name")) &&
+                    string.IsNullOrWhiteSpace(rebEffective.Value<string>("mark")) &&
+                    string.IsNullOrWhiteSpace(rebEffective.Value<string>("element_name")))
+                {
+                    string fallbackName = (req.Value<string>("name_top") ??
+                                           (req["gost_sheet"] as JObject)?.Value<string>("building_name") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(fallbackName) && fallbackName.Length <= 32)
+                        rebEffective["name"] = fallbackName;
+                }
+                double rebScale = req["scale"] != null ? modelScale : 20.0;
+                createdModelEntities += DetailAndStructuralGenerator.GenerateReinforcement(
+                    doc, doc.ModelSpace, rebEffective, rebScale,
+                    !string.IsNullOrEmpty(firstSheetName) ? rebPaperTables : null).Count;
+                foreach (var rt in rebPaperTables)
+                {
+                    rt["layout"] = firstSheetName;
+                    deferredPaperTables.Add(rt);
+                }
+            }
+
+            if (req["equipment_view"] is JObject equipObj || (req["cabinet_view"] is JObject cabObj && (equipObj = cabObj) != null))
+            {
+                double eqScale = req["scale"] != null ? modelScale : 20.0;
+                createdModelEntities += EquipmentViewGenerator.Generate(doc, doc.ModelSpace, equipObj, eqScale, autoEquipSpecRows).Count;
+                if (autoEquipSpecRows.Count > 0 && (equipObj.Value<bool?>("build_spec_table") ?? true) &&
+                    req["tables"] == null && req["gost_table"] == null)
+                {
+                    string targetSheet = firstSheetName;
+                    var autoTbl = new JObject
+                    {
+                        ["title"] = $"Спецификация ({equipObj.Value<string>("name") ?? "ШР-1"})",
+                        ["dock"] = "top_right",
+                        ["headers"] = new JArray("Поз.", "Наименование", "Тип, марка", "Кол."),
+                        ["col_widths"] = new JArray(12, 72, 42, 14),
+                        ["rows"] = autoEquipSpecRows
+                    };
+                    if (!string.IsNullOrEmpty(targetSheet))
+                    {
+                        autoTbl["layout"] = targetSheet;
+                        deferredPaperTables.Add(autoTbl);
+                    }
+                }
+            }
+
+            if (req["road_corridor"] is JObject roadObj || (req["road"] is JObject r2 && (roadObj = r2) != null))
+            {
+                var roadTables = new List<JObject>();
+                double roadScale = req["scale"] != null ? modelScale : 500.0;
+                createdModelEntities += RoadAndTrussGenerator.GenerateRoadCorridor(
+                    doc, doc.ModelSpace, roadObj, roadScale,
+                    !string.IsNullOrEmpty(firstSheetName) ? roadTables : null).Count;
+                foreach (var rt in roadTables)
+                {
+                    rt["layout"] = firstSheetName;
+                    deferredPaperTables.Add(rt);
+                }
+            }
+
+            if (req["steel_truss"] is JObject trussObj || (req["truss"] is JObject t2 && (trussObj = t2) != null))
+            {
+                var trussTables = new List<JObject>();
+                double trussScale = req["scale"] != null ? modelScale : 50.0;
+                createdModelEntities += RoadAndTrussGenerator.GenerateSteelTruss(
+                    doc, doc.ModelSpace, trussObj, trussScale,
+                    !string.IsNullOrEmpty(firstSheetName) ? trussTables : null).Count;
+                foreach (var tt in trussTables)
+                {
+                    tt["layout"] = firstSheetName;
+                    deferredPaperTables.Add(tt);
+                }
+            }
+
+            // 3b. Sandboxed Procedural CAD Script Engine (cad_script / script)
+            CadScriptResult scriptRes = null;
+            JToken scriptTok = req["cad_script"] ?? req["script"];
+            if (scriptTok != null && scriptTok.Type != JTokenType.Null)
+            {
+                string code = null;
+                JObject scriptParams = null;
+                string scriptLayout = null;
+                if (scriptTok.Type == JTokenType.String)
+                {
+                    code = scriptTok.Value<string>();
+                }
+                else if (scriptTok is JObject so)
+                {
+                    code = so.Value<string>("code") ?? so.Value<string>("source") ?? so.Value<string>("script");
+                    scriptParams = so["params"] as JObject;
+                    scriptLayout = so.Value<string>("layout");
+                }
+                if (!string.IsNullOrWhiteSpace(code))
+                {
+                    var targetBlk = ResolveTargetBlock(doc, scriptLayout);
+                    scriptRes = CadScriptEngine.Execute(
+                        doc, targetBlk, code, modelScale, scriptParams,
+                        !string.IsNullOrEmpty(firstSheetName) ? deferredPaperTables : null,
+                        firstSheetName, builderWarnings);
+                    if (!scriptRes.Success)
+                    {
+                        var errObj = new JObject
+                        {
+                            ["engine"] = "AiDwgCore Parametric Builder v3 (ACadSharp)",
+                            ["created"] = false,
+                            ["script_error"] = scriptRes.Error,
+                            ["script_error_line"] = scriptRes.ErrorLine,
+                            ["hint"] = "Исправьте указанную ошибку в cad_script и повторите вызов build_dwg_drawing."
+                        };
+                        if (scriptRes.Logs.Count > 0)
+                            errObj["script_log"] = new JArray(scriptRes.Logs);
+                        return errObj;
+                    }
+                    createdModelEntities += scriptRes.EntitiesCreated;
+                }
+            }
+
+            var paginatedSpecTables = new List<JObject>();
+            if (req["tables"] is JArray tblsArr)
+            {
+                foreach (var tSpec in tblsArr.OfType<JObject>())
+                {
+                    if (tSpec.Value<bool?>("paginate") ?? false)
+                    {
+                        paginatedSpecTables.Add(tSpec);
+                        continue;
+                    }
+                    string layHint = (tSpec.Value<string>("layout") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(layHint) && !layHint.Equals("Model", StringComparison.OrdinalIgnoreCase))
+                    {
+                        deferredPaperTables.Add(tSpec);
+                        continue;
+                    }
+                    var tbl = GostTableGenerator.BuildTable(doc, tSpec, modelScale);
+                    if (tbl != null)
+                    {
+                        doc.ModelSpace.Entities.Add(tbl);
+                        createdModelEntities++;
+                    }
+                }
+            }
+            else if (req["gost_table"] is JObject singleTbl)
+            {
+                if (singleTbl.Value<bool?>("paginate") ?? false)
+                {
+                    paginatedSpecTables.Add(singleTbl);
+                }
+                else
+                {
+                    string layHint = (singleTbl.Value<string>("layout") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(layHint) && !layHint.Equals("Model", StringComparison.OrdinalIgnoreCase))
+                    {
+                        deferredPaperTables.Add(singleTbl);
+                    }
+                    else
+                    {
+                        var tbl = GostTableGenerator.BuildTable(doc, singleTbl, modelScale);
+                        if (tbl != null)
+                        {
+                            doc.ModelSpace.Entities.Add(tbl);
+                            createdModelEntities++;
+                        }
+                    }
+                }
+            }
+
+            // 4. Ordered macros array (allows multiple grids, schematics, profiles, or plans in one drawing!)
+            if (req["macros"] is JArray macrosArr)
+            {
+                foreach (var mSpec in macrosArr.OfType<JObject>())
+                {
+                    string mType = (mSpec.Value<string>("macro") ?? mSpec.Value<string>("type") ?? "").Trim().ToLowerInvariant();
+                    var targetBlk = ResolveTargetBlock(doc, mSpec.Value<string>("layout"));
+                    createdModelEntities += ExecuteMacro(doc, targetBlk, mType, mSpec, modelScale, roomsSummary);
+                }
+            }
+
+            // 5. Low-level & compound primitives array
+            if (req["entities"] is JArray entsArr)
+            {
+                int eIdx = 0;
+                foreach (var eSpec in entsArr.OfType<JObject>())
+                {
+                    string layHint = (eSpec.Value<string>("layout") ?? "").Trim();
+                    string eType = (eSpec.Value<string>("type") ?? "").Trim().ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(layHint) && !layHint.Equals("Model", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Route Paper Space tables placed via entities[] into deferredPaperTables
+                        // so GostSheetGenerator reserves their zone and NEVER overlaps them with Viewports!
+                        if (eType == "table" || eType == "gost_table")
+                            deferredPaperTables.Add(eSpec);
+                        else
+                            deferredPaperEntities.Add(eSpec);
+                        eIdx++;
+                        continue;
+                    }
+                    int beforeW = builderWarnings.Count;
+                    createdModelEntities += PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, eSpec, modelScale, builderWarnings).Count;
+                    for (int wi = beforeW; wi < builderWarnings.Count; wi++)
+                        builderWarnings[wi] = $"entities[{eIdx}]: " + builderWarnings[wi];
+                    eIdx++;
+                }
+            }
+
+            // 6. Optional SPDS Auto-Dimensioning & Annotation anti-collision in ModelSpace
+            if (req.Value<bool?>("auto_dimension") ?? false)
+            {
+                var adReq = new JObject
+                {
+                    ["add_dimensions"] = true,
+                    ["auto_sheet"] = false,
+                    ["scale"] = GostStandards.FormatScaleLabel(modelScale),
+                    ["both_sides"] = req.Value<bool?>("auto_dimension_both_sides") ?? false
+                };
+                AutoDimensionEngine.ApplyToDocument(doc, adReq);
+            }
+
+            int overlapsResolved = 0;
+            if (autoResolveOverlaps)
+            {
+                overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
+            }
+
+            // 7. Paper Space GOST Sheets (general_data / paginated GOST 21.110 spec / gost_sheet / sheets / auto_sheet)
+            var createdSheets = new JArray();
+
+            if (req["general_data"] is JObject gdObj)
+            {
+                var gdLay = GostSheetGenerator.GenerateGeneralDataSheet(doc, gdObj, createdSheets.Count + 1);
+                if (gdLay != null) createdSheets.Add(gdLay.Name);
+            }
+
+            if (paginatedSpecTables.Count > 0)
+            {
+                var baseSheetSpec = (req["gost_sheet"] as JObject) ?? (req["sheet"] as JObject) ?? new JObject();
+                foreach (var pt in paginatedSpecTables)
+                {
+                    var pLays = GostTableGenerator.BuildPaginatedGostSpecSheets(doc, pt, baseSheetSpec, createdSheets.Count + 1);
+                    foreach (var pl in pLays) createdSheets.Add(pl.Name);
+                }
+            }
+
+            var sheetSpecs = new List<JObject>();
+            if (paginatedSpecTables.Count == 0)
+            {
+                if (req["gost_sheet"] is JObject singleSheet)
+                    sheetSpecs.Add(singleSheet);
+                if (req["sheet"] is JObject altSheet && req["gost_sheet"] == null)
+                    sheetSpecs.Add(altSheet);
+            }
+            if (req["sheets"] is JArray sheetsArr)
+                sheetSpecs.AddRange(sheetsArr.OfType<JObject>());
+
+            if (sheetSpecs.Count == 0 && (req.Value<bool?>("auto_sheet") ?? false))
+            {
+                var asReq = (JObject)req.DeepClone();
+                asReq["add_dimensions"] = false;
+                asReq["auto_sheet"] = true;
+                var asRes = AutoDimensionEngine.ApplyToDocument(doc, asReq);
+                string sn = asRes.Value<string>("sheet_name");
+                if (!string.IsNullOrEmpty(sn)) createdSheets.Add(sn);
+            }
+
+            var placedDeferredTables = new HashSet<JObject>();
+            var generatedSheetLayouts = new List<ACadSharp.Objects.Layout>();
+            if (createdSheets.Count > 0)
+            {
+                foreach (var cs in createdSheets)
+                {
+                    var exLay = doc.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name.Equals(cs.ToString(), StringComparison.OrdinalIgnoreCase));
+                    if (exLay != null) generatedSheetLayouts.Add(exLay);
+                }
+            }
+            for (int i = 0; i < sheetSpecs.Count; i++)
+            {
+                int seqNum = createdSheets.Count + 1;
+                string sName = (sheetSpecs[i].Value<string>("name") ?? sheetSpecs[i].Value<string>("layout") ?? $"Лист {seqNum}").Trim();
+                var matchingTables = deferredPaperTables
+                    .Where(t => (t.Value<string>("layout") ?? "").Trim().Equals(sName, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                foreach (var mt in matchingTables) placedDeferredTables.Add(mt);
+
+                var lay = GostSheetGenerator.GenerateSheet(doc, sheetSpecs[i], seqNum, modelScale, matchingTables);
+                if (lay != null)
+                {
+                    if (autoResolveOverlaps)
+                        overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(lay.AssociatedBlock);
+                    createdSheets.Add(lay.Name);
+                    generatedSheetLayouts.Add(lay);
+                }
+            }
+
+            // Harmonize sequential sheet numbers (Лист 1..N / Листов = N) when multiple sheets were generated together
+            // (e.g. general_data + gost_sheet), preventing duplicate "Лист 1" and empty "Листов" cells!
+            if (generatedSheetLayouts.Count > 1)
+            {
+                string totStr = generatedSheetLayouts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var seenSheetNums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int si = 0; si < generatedSheetLayouts.Count; si++)
+                {
+                    var pBlk = generatedSheetLayouts[si]?.AssociatedBlock;
+                    if (pBlk == null) continue;
+                    foreach (var stIns in pBlk.Entities.OfType<Insert>())
+                    {
+                        if ((stIns.Block?.Name ?? "").IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) < 0 || stIns.Attributes == null)
+                            continue;
+                        var aList = stIns.Attributes.FirstOrDefault(a => string.Equals(a.Tag, "ЛИСТ", StringComparison.OrdinalIgnoreCase));
+                        var aTot = stIns.Attributes.FirstOrDefault(a => string.Equals(a.Tag, "ЛИСТОВ", StringComparison.OrdinalIgnoreCase));
+                        if (aList != null)
+                        {
+                            string cur = (aList.Value ?? "").Trim();
+                            if (string.IsNullOrEmpty(cur) || !seenSheetNums.Add(cur))
+                            {
+                                aList.Value = (si + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                                seenSheetNums.Add(aList.Value);
+                            }
+                        }
+                        if (aTot != null && (string.IsNullOrWhiteSpace(aTot.Value) || aTot.Value.Trim() == "1"))
+                            aTot.Value = totStr;
+                    }
+                }
+            }
+
+            // 7b. Place any remaining deferred Paper Space tables & entities (targeting pre-existing template layouts)
+            foreach (var tSpec in deferredPaperTables)
+            {
+                if (placedDeferredTables.Contains(tSpec)) continue;
+                string reqLay = (tSpec.Value<string>("layout") ?? "").Trim();
+                var targetBlk = ResolveTargetBlock(doc, reqLay);
+                bool isPaper = targetBlk != doc.ModelSpace;
+                if (!isPaper && !string.IsNullOrEmpty(reqLay) && !reqLay.Equals("Model", StringComparison.OrdinalIgnoreCase))
+                {
+                    builderWarnings.Add($"Таблица с layout='{reqLay}' не нашла соответствующий лист (созданные листы: {string.Join(", ", createdSheets)}) и была перенесена в ModelSpace.");
+                }
+                var tbl = GostTableGenerator.BuildTable(doc, tSpec, isPaper ? 1.0 : modelScale);
+                if (tbl != null) targetBlk.Entities.Add(tbl);
+            }
+            foreach (var eSpec in deferredPaperEntities)
+            {
+                var targetBlk = ResolveTargetBlock(doc, eSpec.Value<string>("layout"));
+                bool isPaper = targetBlk != doc.ModelSpace;
+                PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, eSpec, isPaper ? 1.0 : modelScale, builderWarnings);
+            }
+
+            // 7c. Diagnostic hint if a ModelSpace table dwarfs the actual drawing geometry (e.g. cabinet 0.8x2m + 1:100 table)
+            var modelTables = doc.ModelSpace.Entities.OfType<TableEntity>().ToList();
+            if (modelTables.Count > 0 && doc.ModelSpace.Entities.Count > modelTables.Count)
+            {
+                var nonTblBounds = Spatial.Box2D.Empty;
+                var tblBounds = Spatial.Box2D.Empty;
+                foreach (var ent in doc.ModelSpace.Entities)
+                {
+                    var eb = Spatial.GeometryMath2D.ComputeEntityBounds(ent, Spatial.Xform2D.Identity);
+                    if (!eb.IsValid) continue;
+                    if (ent is TableEntity) tblBounds.Include(eb);
+                    else nonTblBounds.Include(eb);
+                }
+                if (nonTblBounds.IsValid && tblBounds.IsValid)
+                {
+                    double drawSpan = Math.Max(nonTblBounds.Width, nonTblBounds.Height);
+                    double tblSpan = Math.Max(tblBounds.Width, tblBounds.Height);
+                    if (drawSpan > 1e-3 && tblSpan > drawSpan * 3.0)
+                    {
+                        builderWarnings.Add(
+                            $"Таблица в ModelSpace ({Math.Round(tblBounds.Width)}x{Math.Round(tblBounds.Height)}) намного крупнее чертежа ({Math.Round(nonTblBounds.Width)}x{Math.Round(nonTblBounds.Height)}) и сжимает масштаб видового экрана. " +
+                            "Для спецификаций/таблиц на листе задайте layout='<имя листа>' (Paper Space) и col_widths в мм листа (напр. [15, 65, 35, 15]).");
+                    }
+                }
+            }
+
+            // 7d. Deterministic Auto-Heal Pass before Quality Gate & Save:
+            // (1) Scale dashed/centerline LineTypeScale in ModelSpace to modelScale so AutoCAD/PNG/PDF show clean dashes;
+            // (2) Prune unused auto-created standard SPDS layers (on fresh docs) to eliminate unused_layers noise.
+            RunAutoHealPass(doc, modelScale, loadedFromTemplate, explicitUserLayers);
+
+            // 8. Evaluate built-in Geometric Quality Gate & Save binary DWG or ASCII DXF
+            var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc);
+            DwgHelpers.SaveDocument(doc, outPath, warnings);
+
+            var result = new JObject
+            {
+                ["engine"] = "AiDwgCore Parametric Builder v3 (ACadSharp)",
+                ["created"] = true,
+                ["output_path"] = outPath,
+                ["dwg_version"] = doc.Header.Version.ToString(),
+                ["scale"] = GostStandards.FormatScaleLabel(modelScale),
+                ["model_entities_count"] = doc.ModelSpace.Entities.Count,
+                ["created_entities_count"] = createdModelEntities,
+                ["sheets_created"] = createdSheets,
+                ["library_blocks_imported"] = importedLibBlocks,
+                ["overlaps_auto_resolved"] = overlapsResolved,
+                ["quality_report"] = qualityReport,
+                ["parser_warnings"] = new JArray(warnings)
+            };
+
+            if (builderWarnings.Count > 0)
+                result["builder_warnings"] = new JArray(builderWarnings);
+
+            if (roomsSummary.Count > 0)
+                result["rooms_explication"] = roomsSummary;
+
+            if (scriptRes != null)
+            {
+                int dimCount = doc.ModelSpace.Entities.OfType<Dimension>().Count();
+                int labelCount = doc.ModelSpace.Entities.OfType<TextEntity>().Count() + doc.ModelSpace.Entities.OfType<MText>().Count();
+                result["script_stats"] = new JObject
+                {
+                    ["entities_created"] = scriptRes.EntitiesCreated,
+                    ["entities_removed"] = scriptRes.EntitiesRemoved,
+                    ["entities_modified"] = scriptRes.EntitiesModified,
+                    ["ops_executed"] = scriptRes.OpsExecuted,
+                    ["elapsed_ms"] = scriptRes.ElapsedMs,
+                    ["dimensions_count"] = dimCount,
+                    ["labels_count"] = labelCount
+                };
+                if (scriptRes.Logs.Count > 0)
+                    result["script_log"] = new JArray(scriptRes.Logs);
+
+                var refineHints = new List<string>();
+                if (scriptRes.EntitiesCreated < 22)
+                    refineHints.Add($"скрипт создал мало примитивов ({scriptRes.EntitiesCreated} шт.) — добавь внутреннюю детализацию (решётки cad.truss, двойные контуры cad.doubleLine, вырезы cad.subtract, массивы cad.arrayGrid/arrayPolar, оконные ряды cad.windowRow, штриховки)");
+                if (dimCount == 0 && createdSheets.Count > 0)
+                    refineHints.Add("на чертеже отсутствуют размеры (добавь cad.dim / cad.dimChain / cad.levelMark)");
+                if (refineHints.Count > 0)
+                    result["script_refinement_hint"] = "Оцени Vision PNG: " + string.Join("; ", refineHints) + ". При необходимости доработай чертёж через modify_dwg_geometry(cad_script=...) с cad.query/cad.clearLayer.";
+            }
+
+            // Merge any incoming xref_map with newly attached XRefs so instant PNG/PDF renders the underlay!
+            JObject renderXrefMap = req["xref_map"] is JObject xm0 ? (JObject)xm0.DeepClone() : new JObject();
+            foreach (var kv in attachedXrefMap)
+                renderXrefMap[kv.Key] = kv.Value;
+
+            // 9. Optional immediate Vector PDF / SVG & Vision PNG render in one shot!
+            bool alsoPdf = req.Value<bool?>("also_export_pdf") ?? !string.IsNullOrWhiteSpace(req.Value<string>("pdf_output_path"));
+            bool alsoSvg = req.Value<bool?>("also_export_svg") ?? !string.IsNullOrWhiteSpace(req.Value<string>("svg_output_path"));
+            if (alsoPdf || alsoSvg)
+            {
+                string fmt = (alsoPdf && alsoSvg) ? "both" : (alsoPdf ? "pdf" : "svg");
+                string vecOut = req.Value<string>("pdf_output_path") ?? req.Value<string>("svg_output_path") ?? "";
+                if (string.IsNullOrEmpty(vecOut) && alsoPdf)
+                    vecOut = Path.ChangeExtension(outPath, ".pdf");
+
+                var vecReq = new JObject
+                {
+                    ["file_path"] = outPath,
+                    ["format"] = fmt,
+                    ["output_path"] = vecOut,
+                    ["scale"] = modelScale.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                };
+                if (renderXrefMap.Count > 0) vecReq["xref_map"] = renderXrefMap;
+                if (req["xref_fade"] != null) vecReq["xref_fade"] = req["xref_fade"];
+                if (req["plot_style"] != null) vecReq["plot_style"] = req["plot_style"];
+
+                var vecRes = DwgRenderer.ExportVector(vecReq);
+                if (vecRes["pdf_path"] != null && vecRes["pdf_path"].Type != JTokenType.Null)
+                    result["pdf_path"] = vecRes["pdf_path"];
+                if (vecRes["svg_paths"] != null)
+                    result["svg_paths"] = vecRes["svg_paths"];
+            }
+
+            if (req.Value<bool?>("also_render_png") ?? false)
+            {
+                string renderDir = req.Value<string>("render_output_dir")
+                                   ?? Path.GetDirectoryName(Path.GetFullPath(outPath))
+                                   ?? Path.GetTempPath();
+                var renReq = new JObject
+                {
+                    ["file_path"] = outPath,
+                    ["output_dir"] = renderDir,
+                    ["max_px"] = req.Value<int?>("render_max_px") ?? 1600,
+                    ["max_layouts"] = req.Value<int?>("render_max_layouts") ?? 24
+                };
+                if (renderXrefMap.Count > 0) renReq["xref_map"] = renderXrefMap;
+                if (req["xref_fade"] != null) renReq["xref_fade"] = req["xref_fade"];
+                if (req["plot_style"] != null) renReq["plot_style"] = req["plot_style"];
+
+                var renRes = DwgRenderer.Render(renReq);
+                result["rendered_images"] = renRes["images"];
+                if (renRes["resolved_xrefs"] != null)
+                    result["resolved_xrefs"] = renRes["resolved_xrefs"];
+            }
+
+            return result;
+        }
+
+        internal static int ExecuteMacro(
+            CadDocument doc,
+            BlockRecord targetBlk,
+            string mType,
+            JObject mSpec,
+            double modelScale,
+            JArray roomsSummary = null)
+        {
+            switch (mType)
+            {
+                case "spds_grid":
+                case "grid":
+                    return SpdsGridGenerator.Generate(doc, targetBlk, mSpec, modelScale).Count;
+                case "plan_elements":
+                case "plan":
+                    return PlanElementsGenerator.Generate(doc, targetBlk, mSpec, modelScale, roomsSummary).Count;
+                case "schematic":
+                    return SchematicGenerator.Generate(doc, targetBlk, mSpec, 1.0).Count;
+                case "profile":
+                    return ProfileGenerator.Generate(doc, targetBlk, mSpec).Count;
+                case "axonometric":
+                case "iso":
+                    return AxonometricGenerator.Generate(doc, targetBlk, mSpec, modelScale).Count;
+                case "detail_assembly":
+                case "assembly":
+                case "facade":
+                    return DetailAndStructuralGenerator.GenerateDetailAssembly(doc, targetBlk, mSpec, modelScale).Count;
+                case "reinforcement":
+                case "rebar":
+                case "steel_joint":
+                    return DetailAndStructuralGenerator.GenerateReinforcement(doc, targetBlk, mSpec, modelScale).Count;
+                case "equipment_view":
+                case "cabinet_view":
+                    return EquipmentViewGenerator.Generate(doc, targetBlk, mSpec, modelScale).Count;
+                case "road_corridor":
+                case "road":
+                    return RoadAndTrussGenerator.GenerateRoadCorridor(doc, targetBlk, mSpec, modelScale).Count;
+                case "steel_truss":
+                case "truss":
+                    return RoadAndTrussGenerator.GenerateSteelTruss(doc, targetBlk, mSpec, modelScale).Count;
+                case "cad_script":
+                case "script":
+                {
+                    string scCode = mSpec.Value<string>("code") ?? mSpec.Value<string>("source") ?? mSpec.Value<string>("script") ?? "";
+                    var sr = CadScriptEngine.Execute(doc, targetBlk, scCode, modelScale, mSpec["params"] as JObject);
+                    if (!sr.Success) throw new ArgumentException("cad_script macro error: " + sr.Error);
+                    return sr.EntitiesCreated;
+                }
+                case "gost_table":
+                case "table":
+                {
+                    var tbl = GostTableGenerator.BuildTable(doc, mSpec, targetBlk == doc.ModelSpace ? modelScale : 1.0);
+                    if (tbl != null) { targetBlk.Entities.Add(tbl); return 1; }
+                    return 0;
+                }
+                default:
+                    return PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, mSpec, modelScale).Count;
+            }
+        }
+
+        internal static BlockRecord ResolveTargetBlock(CadDocument doc, string layoutName)
+        {
+            if (string.IsNullOrWhiteSpace(layoutName) ||
+                layoutName.Equals("Model", StringComparison.OrdinalIgnoreCase))
+                return doc.ModelSpace;
+
+            var lay = doc.Layouts?.FirstOrDefault(l => l.Name.Equals(layoutName.Trim(), StringComparison.OrdinalIgnoreCase));
+            return lay?.AssociatedBlock ?? doc.ModelSpace;
+        }
+
+        private static ACadSharp.Types.Units.UnitsType ParseInsUnits(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return ACadSharp.Types.Units.UnitsType.Millimeters;
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "m": case "meter": case "meters": case "мет": case "метр": case "метры":
+                    return ACadSharp.Types.Units.UnitsType.Meters;
+                case "cm": case "centimeter": case "centimeters": case "см":
+                    return ACadSharp.Types.Units.UnitsType.Centimeters;
+                case "in": case "inch": case "inches":
+                    return ACadSharp.Types.Units.UnitsType.Inches;
+                case "ft": case "foot": case "feet":
+                    return ACadSharp.Types.Units.UnitsType.Feet;
+                case "unitless": case "none":
+                    return ACadSharp.Types.Units.UnitsType.Unitless;
+                default:
+                    return ACadSharp.Types.Units.UnitsType.Millimeters;
+            }
+        }
+
+        private static void RunAutoHealPass(
+            CadDocument doc,
+            double modelScale,
+            bool loadedFromTemplate,
+            HashSet<string> explicitUserLayers)
+        {
+            if (doc == null) return;
+
+            // 1. Auto-scale non-Continuous linetypes in ModelSpace so CENTER/DASHED/PHANTOM lines never render solid
+            if (modelScale > 1.5 && doc.ModelSpace?.Entities != null)
+            {
+                foreach (var ent in doc.ModelSpace.Entities)
+                {
+                    if (ent == null || ent is Insert || ent is TextEntity || ent is MText || ent is Hatch) continue;
+                    var lt = ent.LineType;
+                    if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
+                        lt = ent.Layer?.LineType;
+                    if (lt != null && !lt.Name.Equals("Continuous", StringComparison.OrdinalIgnoreCase) &&
+                        !lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase) &&
+                        !lt.Name.Equals("ByBlock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (ent.LineTypeScale <= 1.01)
+                            ent.LineTypeScale = modelScale;
+                    }
+                }
+            }
+
+            // 2. Prune empty auto-created SPDS layers on fresh drawings (keep 0, Defpoints, and user-declared layers)
+            if (!loadedFromTemplate)
+            {
+                var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "0", "Defpoints" };
+                if (!string.IsNullOrWhiteSpace(doc.Header?.CurrentLayerName))
+                    used.Add(doc.Header.CurrentLayerName);
+                if (explicitUserLayers != null)
+                    foreach (var ul in explicitUserLayers) used.Add(ul);
+
+                foreach (var br in doc.BlockRecords)
+                {
+                    if (br?.Entities == null) continue;
+                    foreach (var e in br.Entities)
+                    {
+                        if (e == null) continue;
+                        if (e.Layer?.Name != null) used.Add(e.Layer.Name);
+                        if (e is Insert ins && ins.Attributes != null)
+                            foreach (var att in ins.Attributes)
+                                if (att?.Layer?.Name != null) used.Add(att.Layer.Name);
+                        if (e is Viewport vp && vp.FrozenLayers != null)
+                            foreach (var fl in vp.FrozenLayers)
+                                if (fl?.Name != null) used.Add(fl.Name);
+                    }
+                }
+
+                var toRemove = doc.Layers
+                    .Where(l => l != null && !used.Contains(l.Name))
+                    .Select(l => l.Name)
+                    .ToList();
+                foreach (var lname in toRemove)
+                {
+                    try { doc.Layers.Remove(lname); } catch { }
+                }
+            }
+        }
+    }
+}

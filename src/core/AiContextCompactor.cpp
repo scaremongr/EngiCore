@@ -1,0 +1,846 @@
+#include "AiContextCompactor.h"
+
+#include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
+#include <QStringList>
+
+#include <cmath>
+
+namespace {
+
+int estimateTextTokens(const QString &s)
+{
+    if (s.isEmpty()) return 0;
+    int cyrillic = 0;
+    int other = 0;
+    for (const QChar &ch : s) {
+        const ushort u = ch.unicode();
+        if (u >= 0x0400 && u <= 0x052F) {
+            ++cyrillic;
+        } else {
+            ++other;
+        }
+    }
+    // Cyrillic typically tokenizes at ~2.1 chars/token; Latin/JSON/numbers at ~3.8 chars/token
+    const double est = (static_cast<double>(cyrillic) / 2.1) + (static_cast<double>(other) / 3.8);
+    return qMax(1, static_cast<int>(est + 0.5));
+}
+
+bool isNoisyEphemeralTool(const QString &toolName)
+{
+    static const QSet<QString> kNoisy = {
+        QStringLiteral("list_projects"),
+        QStringLiteral("search_documents"),
+        QStringLiteral("get_db_schema_overview"),
+        QStringLiteral("list_users"),
+        QStringLiteral("list_customers"),
+        QStringLiteral("list_document_tree_types"),
+        QStringLiteral("list_plots"),
+        QStringLiteral("run_readonly_sql"),
+        QStringLiteral("web_search"),
+        QStringLiteral("list_project_emails"),
+        QStringLiteral("list_correspondence_dictionaries"),
+        QStringLiteral("get_context")
+    };
+    return kNoisy.contains(toolName);
+}
+
+QString extractCompactToolMetadata(const QString &toolName, const QString &rawContent)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(rawContent.toUtf8());
+    if (!doc.isObject()) {
+        return QStringLiteral("{\"ok\":true,\"pruned_tier1\":true,\"tool\":\"%1\",\"preview\":\"%2\"}")
+            .arg(toolName, rawContent.left(260).replace('"', '\'').simplified());
+    }
+    const QJsonObject root = doc.object();
+    const bool ok = root.value("ok").toBool(true);
+    if (!ok) {
+        QJsonObject out{
+            {"ok", false},
+            {"pruned_tier1", true},
+            {"tool", toolName},
+            {"error", root.value("error").toString().left(240)}
+        };
+        return QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
+    }
+
+    const QJsonObject res = root.value("result").toObject();
+    QJsonObject slim{
+        {"pruned_tier1", true},
+        {"tool", toolName}
+    };
+    for (const char *k : {"project_id", "plot_id", "count", "returned", "row_count", "total_matched",
+                          "hits_count", "title", "code", "output_path", "new_plot_id"}) {
+        const QLatin1String key(k);
+        if (res.contains(key)) slim.insert(key, res.value(key));
+    }
+
+    // Preserve up to 20 sample IDs from array fields so model retains references
+    QJsonArray sampleIds;
+    for (auto it = res.constBegin(); it != res.constEnd() && sampleIds.size() < 20; ++it) {
+        if (!it.value().isArray()) continue;
+        const QJsonArray arr = it.value().toArray();
+        for (const QJsonValue &iv : arr) {
+            if (sampleIds.size() >= 20) break;
+            if (!iv.isObject()) continue;
+            const QJsonObject io = iv.toObject();
+            const int id = io.value("id").toInt(io.value("plot_id").toInt(io.value("project_id").toInt(0)));
+            if (id > 0) {
+                QString lbl = io.value("code").toString();
+                if (lbl.isEmpty()) lbl = io.value("short_name").toString();
+                if (lbl.isEmpty()) lbl = io.value("name").toString();
+                if (lbl.isEmpty()) lbl = io.value("title").toString();
+                sampleIds.append(lbl.isEmpty() ? QString::number(id)
+                                               : QStringLiteral("#%1 %2").arg(id).arg(lbl.left(40)));
+            }
+        }
+    }
+    if (!sampleIds.isEmpty()) slim.insert("sample_items", sampleIds);
+
+    QJsonObject wrapped{{"ok", true}, {"result", slim}};
+    return QString::fromUtf8(QJsonDocument(wrapped).toJson(QJsonDocument::Compact));
+}
+
+QString extractReadDocSignature(const QString &rawContent)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(rawContent.toUtf8());
+    if (!doc.isObject()) return QString();
+    const QJsonObject root = doc.object();
+    if (!root.value("ok").toBool()) return QString();
+    const QJsonObject res = root.value("result").toObject();
+    const int pid = res.value("plot_id").toInt(0);
+    const QString title = res.value("title").toString();
+    const int off = res.value("offset_chars").toInt(0);
+    const int page = res.value("start_page").toInt(0);
+    if (pid <= 0 && title.isEmpty()) return QString();
+    return QStringLiteral("%1|%2|%3|%4").arg(pid).arg(title).arg(off).arg(page);
+}
+
+QString formatMessageForSummarizer(const QJsonObject &m, int maxToolChars)
+{
+    const QString role = m.value("role").toString();
+    if (role == QStringLiteral("user")) {
+        if (m.value("content").isString()) {
+            return QStringLiteral("### Инженер:\n%1").arg(m.value("content").toString().left(4000));
+        }
+        QStringList parts;
+        for (const QJsonValue &pv : m.value("content").toArray()) {
+            const QJsonObject po = pv.toObject();
+            if (po.value("type").toString() == QStringLiteral("text")) {
+                parts << po.value("text").toString();
+            } else if (po.value("type").toString() == QStringLiteral("image_url")) {
+                parts << QStringLiteral("[приложено изображение]");
+            }
+        }
+        return QStringLiteral("### Инженер:\n%1").arg(parts.join(QStringLiteral("\n")).left(4000));
+    }
+
+    if (role == QStringLiteral("assistant")) {
+        QStringList parts;
+        const QString txt = m.value("content").toString().trimmed();
+        if (!txt.isEmpty()) parts << txt.left(4500);
+        const QJsonArray tcs = m.value("tool_calls").toArray();
+        if (!tcs.isEmpty()) {
+            QStringList calls;
+            for (const QJsonValue &tv : tcs) {
+                const QJsonObject fn = tv.toObject().value("function").toObject();
+                calls << QStringLiteral("%1(%2)")
+                             .arg(fn.value("name").toString(),
+                                  fn.value("arguments").toString().left(220));
+            }
+            parts << (QStringLiteral("[Вызовы инструментов: ") + calls.join(QStringLiteral("; ")) + QStringLiteral("]"));
+        }
+        return parts.isEmpty() ? QString() : (QStringLiteral("### ИИ-Инженер:\n") + parts.join(QStringLiteral("\n")));
+    }
+
+    if (role == QStringLiteral("tool")) {
+        const QString name = m.value("name").toString();
+        const QString content = m.value("content").toString();
+        if (content.size() <= maxToolChars) {
+            return QStringLiteral("### Результат %1:\n%2").arg(name, content);
+        }
+        // Keep head + tail for long tool outputs so totals/summary fields at the end are preserved!
+        const int head = (maxToolChars * 3) / 4;
+        const int tail = maxToolChars - head;
+        return QStringLiteral("### Результат %1 (усечено для сводки, исходно %2 симв.):\n%3\n...[пропущено]...\n%4")
+            .arg(name)
+            .arg(content.size())
+            .arg(content.left(head), content.right(tail));
+    }
+
+    return QString();
+}
+
+} // namespace
+
+int AiContextCompactor::estimateSingleMessageTokens(const QJsonObject &msg)
+{
+    int tokens = 6; // per-message role/framing overhead
+    const QJsonValue content = msg.value("content");
+    if (content.isString()) {
+        tokens += estimateTextTokens(content.toString());
+    } else if (content.isArray()) {
+        for (const QJsonValue &pv : content.toArray()) {
+            const QJsonObject po = pv.toObject();
+            if (po.value("type").toString() == QStringLiteral("image_url")) {
+                tokens += 1200; // typical tile cost of an engineering scan/drawing page
+            } else if (po.value("type").toString() == QStringLiteral("text")) {
+                tokens += estimateTextTokens(po.value("text").toString());
+            }
+        }
+    }
+    if (msg.contains("tool_calls")) {
+        const QByteArray tcJson = QJsonDocument(msg.value("tool_calls").toArray()).toJson(QJsonDocument::Compact);
+        tokens += estimateTextTokens(QString::fromUtf8(tcJson));
+    }
+    return tokens;
+}
+
+int AiContextCompactor::estimateMessagesTokens(const QJsonArray &messages,
+                                               int lastKnownPromptTokens,
+                                               int msgCountAtLastPrompt)
+{
+    if (lastKnownPromptTokens > 0 && msgCountAtLastPrompt > 0 && msgCountAtLastPrompt <= messages.size()) {
+        int delta = 0;
+        for (int i = msgCountAtLastPrompt; i < messages.size(); ++i) {
+            delta += estimateSingleMessageTokens(messages.at(i).toObject());
+        }
+        return lastKnownPromptTokens + delta;
+    }
+
+    int total = 0;
+    for (const QJsonValue &mv : messages) {
+        total += estimateSingleMessageTokens(mv.toObject());
+    }
+    // Add modest overhead for tool schema definitions (~3500 tokens) when estimating cold
+    if (total > 0 && lastKnownPromptTokens <= 0) {
+        total += 3500;
+    }
+    return total;
+}
+
+AiContextUsage AiContextCompactor::assessUsage(const QJsonArray &messages,
+                                               int contextWindowTokens,
+                                               int lastKnownPromptTokens,
+                                               int msgCountAtLastPrompt)
+{
+    AiContextUsage u;
+    u.contextWindowTokens = qMax(4096, contextWindowTokens);
+    u.estimatedTokens = estimateMessagesTokens(messages, lastKnownPromptTokens, msgCountAtLastPrompt);
+    u.percent = qMax(0, static_cast<int>((static_cast<qint64>(u.estimatedTokens) * 100LL) / u.contextWindowTokens));
+
+    if (u.percent >= kTier2ThresholdPercent && messages.size() > 10) {
+        u.recommendedAction = AiCompactionAction::Tier2Semantic;
+    } else if (u.percent >= kTier1ThresholdPercent && messages.size() > 8) {
+        u.recommendedAction = AiCompactionAction::Tier1Surgical;
+    } else {
+        u.recommendedAction = AiCompactionAction::None;
+    }
+    return u;
+}
+
+AiPruneStats AiContextCompactor::applyTier1SurgicalPrune(QJsonArray &messages, int keepTail)
+{
+    AiPruneStats stats;
+    if (messages.size() <= 4) return stats;
+    stats.tokensBefore = estimateMessagesTokens(messages);
+
+    // Pass A: Strip base64 Vision images older than the last 2 messages (keeping all OCR / text blocks)
+    const int imgStopAt = qMax(1, messages.size() - 2);
+    for (int i = 1; i < imgStopAt; ++i) {
+        QJsonObject msg = messages.at(i).toObject();
+        if (!msg.value("content").isArray()) continue;
+        const QJsonArray arr = msg.value("content").toArray();
+        QStringList textParts;
+        int strippedHere = 0;
+        for (const QJsonValue &pv : arr) {
+            const QJsonObject p = pv.toObject();
+            if (p.value("type").toString() == QStringLiteral("image_url")) {
+                ++strippedHere;
+            } else if (p.value("type").toString() == QStringLiteral("text")) {
+                const QString t = p.value("text").toString().trimmed();
+                if (!t.isEmpty()) textParts.append(t);
+            }
+        }
+        if (strippedHere > 0) {
+            if (textParts.isEmpty()) {
+                textParts.append(QStringLiteral("[Изображения страниц уже проанализированы ранее; для повторного просмотра используй inspect_document_images.]"));
+            }
+            msg.insert("content", textParts.join(QStringLiteral("\n")));
+            messages[i] = msg;
+            stats.imagesStripped += strippedHere;
+            stats.changed = true;
+        }
+    }
+
+    // Pass B: Prune ONLY noisy/ephemeral/failed tool outputs and superseded duplicate reads older than keepTail.
+    // Unique read_document_content, inspect_dwg, audit_*, engineering_calc, parse_expertise_remarks stay 100% UNTOUCHED!
+    const int safeTail = qBound(4, keepTail, qMax(4, messages.size() - 1));
+    const int compressEnd = messages.size() - safeTail;
+    if (compressEnd <= 1) {
+        stats.tokensAfter = estimateMessagesTokens(messages);
+        return stats;
+    }
+
+    // Index latest occurrence of every read_document_content signature across the ENTIRE history
+    QHash<QString, int> latestReadIndex;
+    for (int i = 1; i < messages.size(); ++i) {
+        const QJsonObject msg = messages.at(i).toObject();
+        if (msg.value("role").toString() == QStringLiteral("tool") &&
+            msg.value("name").toString() == QStringLiteral("read_document_content")) {
+            const QString sig = extractReadDocSignature(msg.value("content").toString());
+            if (!sig.isEmpty()) {
+                latestReadIndex.insert(sig, i);
+            }
+        }
+    }
+
+    for (int i = 1; i < compressEnd; ++i) {
+        QJsonObject msg = messages.at(i).toObject();
+        if (msg.value("role").toString() != QStringLiteral("tool")) continue;
+        const QString toolName = msg.value("name").toString();
+        const QString content = msg.value("content").toString();
+        if (content.size() <= 650 || content.contains(QStringLiteral("\"pruned_tier1\":true"))) {
+            continue;
+        }
+
+        // Case 1: Duplicate earlier read_document_content superseded by a later identical read
+        if (toolName == QStringLiteral("read_document_content")) {
+            const QString sig = extractReadDocSignature(content);
+            if (!sig.isEmpty() && latestReadIndex.value(sig, -1) > i) {
+                msg.insert("content", QStringLiteral("{\"ok\":true,\"pruned_tier1\":true,\"tool\":\"read_document_content\","
+                                                     "\"note\":\"Дубликат: этот же фрагмент документа присутствует ниже в более свежем сообщении.\"}"));
+                messages[i] = msg;
+                stats.duplicateReadsPruned++;
+                stats.changed = true;
+            }
+            continue;
+        }
+
+        // Case 2: Failed tool call OR noisy/ephemeral listing tool
+        const bool isFailed = content.contains(QStringLiteral("\"ok\":false"));
+        if (isFailed || isNoisyEphemeralTool(toolName)) {
+            const QString slim = extractCompactToolMetadata(toolName, content);
+            if (slim.size() + 100 < content.size()) {
+                msg.insert("content", slim);
+                messages[i] = msg;
+                stats.noisyToolsPruned++;
+                stats.changed = true;
+            }
+        }
+    }
+
+    stats.tokensAfter = estimateMessagesTokens(messages);
+    return stats;
+}
+
+int AiContextCompactor::findSafeSplitIndex(const QJsonArray &messages, int keepTail)
+{
+    if (messages.size() <= 5) return -1;
+    const int desiredTail = qBound(4, keepTail, messages.size() - 2);
+    int split = qMax(2, messages.size() - desiredTail);
+
+    auto isToolMsg = [&](int idx) -> bool {
+        return idx >= 0 && idx < messages.size() &&
+               messages.at(idx).toObject().value("role").toString() == QStringLiteral("tool");
+    };
+    auto isAssistantWithTools = [&](int idx) -> bool {
+        if (idx < 0 || idx >= messages.size()) return false;
+        const QJsonObject o = messages.at(idx).toObject();
+        return o.value("role").toString() == QStringLiteral("assistant") &&
+               !o.value("tool_calls").toArray().isEmpty();
+    };
+
+    // Walk backward first (prefer preserving complete recent tool group rather than dropping it)
+    int back = split;
+    while (back > 2 && isToolMsg(back)) {
+        --back;
+    }
+    if (back > 2 && isToolMsg(back)) {
+        // Unable to step before tool group cleanly; walk forward instead
+        int fwd = split;
+        while (fwd < messages.size() && isToolMsg(fwd)) {
+            ++fwd;
+        }
+        if (fwd >= messages.size() - 1) return -1;
+        return fwd;
+    }
+    // Also ensure messages[back - 1] is NOT an assistant(tool_calls) whose tool responses start at `back`
+    if (back > 2 && isAssistantWithTools(back - 1) && isToolMsg(back)) {
+        --back;
+    }
+    if (back <= 2) {
+        int fwd = split;
+        while (fwd < messages.size() && isToolMsg(fwd)) {
+            ++fwd;
+        }
+        if (fwd <= 2 || fwd >= messages.size()) return -1;
+        return fwd;
+    }
+    return back;
+}
+
+QJsonArray AiContextCompactor::buildSemanticCompactionRequest(const QJsonArray &messages,
+                                                              int keepTail,
+                                                              int *outSplitIndex)
+{
+    const int split = findSafeSplitIndex(messages, keepTail);
+    if (outSplitIndex) *outSplitIndex = split;
+    if (split <= 2) return QJsonArray();
+
+    // Budget per tool message so the summarizer prompt itself stays well inside limits (~100K chars max)
+    const int countToSummarize = split - 1;
+    const int maxToolChars = qBound(1200, 90000 / qMax(1, countToSummarize), 6000);
+
+    QStringList transcriptBlocks;
+    int totalChars = 0;
+    constexpr int kMaxTotalInputChars = 110000;
+    for (int i = 1; i < split; ++i) {
+        const QString block = formatMessageForSummarizer(messages.at(i).toObject(), maxToolChars);
+        if (block.isEmpty()) continue;
+        if (totalChars + block.size() > kMaxTotalInputChars) {
+            const int remain = kMaxTotalInputChars - totalChars;
+            if (remain > 400) {
+                transcriptBlocks << block.left(remain);
+            }
+            transcriptBlocks << QStringLiteral("[...часть промежуточных технических выводов усечена...]");
+            break;
+        }
+        transcriptBlocks << block;
+        totalChars += block.size();
+    }
+
+    const QString sysPrompt = QStringLiteral(
+        "Ты — технический ассистент сжатия контекста для ИИ-инженера в системе документооборота проектировщиков VProject.\n"
+        "Твоя задача — сжать приведённый фрагмент рабочего диалога в ТОЧНУЮ структурированную инженерную сводку (Markdown), "
+        "по которой агент сможет без потерь продолжить работу.\n\n"
+        "ОБЯЗАТЕЛЬНЫЕ РАЗДЕЛЫ СВОДКИ (ничего не выдумывай, пиши только факты из диалога):\n"
+        "1. **Цель и текущий прогресс** — чего хочет инженер, что уже выполнено, что осталось сделать.\n"
+        "2. **Точные идентификаторы и пути** — ВСЕ упоминавшиеся `project_id`, `plot_id`, `task_id`, `techspec_id`, "
+        "`letter_id`, `contract_id`, `bim_id`, номера томов, шифры, версии и пути к созданным локальным файлам (`output_path`).\n"
+        "3. **Инженерные факты, расчёты и замечания** — все конкретные числа (мощности, диаметры, суммы, сроки ТУ, даты), "
+        "выявленные ошибки/нестыковки/устаревшие ГОСТ и СП с привязкой к документам/разделам/листам.\n"
+        "4. **Уже прочитанные документы** — перечень `plot_id`/файлов (и смещений/страниц), содержимое которых уже прочитано, "
+        "чтобы агент НЕ перечитывал их повторно.\n"
+        "5. **Решения и ограничения инженера** — выбранные варианты, предпочтения, согласованные или отложенные правки.\n\n"
+        "Будь максимально конкретным и компактным (до 6000 символов). Не пиши вводных фраз — сразу давай структурированную сводку.");
+
+    QJsonArray req;
+    req.append(QJsonObject{{"role", "system"}, {"content", sysPrompt}});
+    req.append(QJsonObject{
+        {"role", "user"},
+        {"content", QStringLiteral("Сожми следующую часть диалога в структурированную инженерную сводку:\n\n%1")
+                        .arg(transcriptBlocks.join(QStringLiteral("\n\n")))}
+    });
+    return req;
+}
+
+QJsonArray AiContextCompactor::applySemanticSummary(const QJsonArray &messages,
+                                                    int splitIndex,
+                                                    const QString &summaryMarkdown)
+{
+    if (messages.isEmpty() || splitIndex <= 1 || splitIndex >= messages.size()) {
+        return messages;
+    }
+    const QString cleanSummary = summaryMarkdown.trimmed();
+    if (cleanSummary.isEmpty()) return messages;
+
+    QJsonArray out;
+    out.append(messages.at(0)); // Preserve original system prompt verbatim
+    out.append(QJsonObject{
+        {"role", "user"},
+        {"content", QStringLiteral(
+            "[Сжатая инженерная сводка предыдущей части диалога — все ID, цифры, замечания и решения сохранены. "
+            "Документы из раздела «Уже прочитанные документы» НЕ перечитывай повторно без необходимости:]\n\n%1")
+                        .arg(cleanSummary.left(12000))}
+    });
+    // Preserve strict user/assistant alternation (required by Anthropic Claude & strict gateways):
+    // insert synthetic assistant ACK only when the next preserved message starts with role="user".
+    if (messages.at(splitIndex).toObject().value("role").toString() == QStringLiteral("user")) {
+        out.append(QJsonObject{
+            {"role", "assistant"},
+            {"content", QStringLiteral(
+                "Принял структурированную сводку предыдущей части диалога. Продолжаю работу с учётом всех "
+                "зафиксированных ID, технических параметров, замечаний и уже прочитанных документов.")}
+        });
+    }
+    for (int i = splitIndex; i < messages.size(); ++i) {
+        out.append(messages.at(i));
+    }
+    return out;
+}
+
+bool AiContextCompactor::applyDeterministicFallbackDigest(QJsonArray &messages, int keepTail)
+{
+    const int split = findSafeSplitIndex(messages, keepTail);
+    if (split <= 2) return false;
+
+    QStringList userGoals;
+    QStringList assistantConclusions;
+    QStringList readDocs;
+    QSet<QString> seenReadDocs;
+    QStringList keyIds;
+    QSet<QString> seenIds;
+
+    for (int i = 1; i < split; ++i) {
+        const QJsonObject m = messages.at(i).toObject();
+        const QString role = m.value("role").toString();
+        if (role == QStringLiteral("user")) {
+            const QString txt = m.value("content").isString()
+                ? m.value("content").toString().simplified()
+                : QStringLiteral("[сообщение с изображениями]");
+            if (!txt.isEmpty()) userGoals << (QStringLiteral("- ") + txt.left(300));
+        } else if (role == QStringLiteral("assistant")) {
+            const QString txt = m.value("content").toString().simplified();
+            if (!txt.isEmpty()) assistantConclusions << (QStringLiteral("- ") + txt.left(450));
+        } else if (role == QStringLiteral("tool")) {
+            const QString toolName = m.value("name").toString();
+            const QJsonDocument doc = QJsonDocument::fromJson(m.value("content").toString().toUtf8());
+            if (!doc.isObject() || !doc.object().value("ok").toBool()) continue;
+            const QJsonObject res = doc.object().value("result").toObject();
+            const int pid = res.value("plot_id").toInt(res.value("new_plot_id").toInt(0));
+            const int projId = res.value("project_id").toInt(0);
+            const QString title = res.value("title").toString();
+            const QString outPath = res.value("output_path").toString();
+
+            if (projId > 0) {
+                const QString tag = QStringLiteral("project_id=%1").arg(projId);
+                if (!seenIds.contains(tag)) { seenIds.insert(tag); keyIds << tag; }
+            }
+            if (pid > 0) {
+                const QString tag = title.isEmpty()
+                    ? QStringLiteral("plot_id=%1").arg(pid)
+                    : QStringLiteral("plot_id=%1 (%2)").arg(pid).arg(title.left(60));
+                if (!seenIds.contains(tag)) { seenIds.insert(tag); keyIds << tag; }
+            }
+            if (!outPath.isEmpty()) {
+                const QString tag = QStringLiteral("черновик: %1").arg(outPath);
+                if (!seenIds.contains(tag)) { seenIds.insert(tag); keyIds << tag; }
+            }
+            if (toolName == QStringLiteral("read_document_content") ||
+                toolName == QStringLiteral("inspect_dwg") ||
+                toolName == QStringLiteral("audit_dwg")) {
+                const QString rd = QStringLiteral("%1: plot_id=%2 %3 (offset=%4, page=%5)")
+                    .arg(toolName)
+                    .arg(pid)
+                    .arg(title.left(60))
+                    .arg(res.value("offset_chars").toInt(0))
+                    .arg(res.value("start_page").toInt(0));
+                if (!seenReadDocs.contains(rd)) { seenReadDocs.insert(rd); readDocs << (QStringLiteral("- ") + rd); }
+            }
+        }
+    }
+
+    QStringList md;
+    if (!userGoals.isEmpty()) md << (QStringLiteral("## Запросы инженера\n") + userGoals.join('\n'));
+    if (!keyIds.isEmpty()) md << (QStringLiteral("## Зафиксированные ID и файлы\n- ") + keyIds.join(QStringLiteral("\n- ")));
+    if (!readDocs.isEmpty()) md << (QStringLiteral("## Уже прочитанные документы\n") + readDocs.join('\n'));
+    if (!assistantConclusions.isEmpty()) md << (QStringLiteral("## Промежуточные выводы ИИ\n") + assistantConclusions.join('\n'));
+
+    const QString summary = md.join(QStringLiteral("\n\n"));
+    if (summary.isEmpty()) return false;
+
+    messages = applySemanticSummary(messages, split, summary);
+    return true;
+}
+
+bool AiContextCompactor::isContextOverflowError(const QString &errorText)
+{
+    const QString low = errorText.toLower();
+    return low.contains(QStringLiteral("context_length_exceeded")) ||
+           low.contains(QStringLiteral("maximum context length")) ||
+           low.contains(QStringLiteral("context length")) ||
+           low.contains(QStringLiteral("context window")) ||
+           low.contains(QStringLiteral("prompt is too long")) ||
+           low.contains(QStringLiteral("too many tokens")) ||
+           low.contains(QStringLiteral("tokens exceed")) ||
+           low.contains(QStringLiteral("input is too long")) ||
+           low.contains(QStringLiteral("max_tokens")) && low.contains(QStringLiteral("exceed"));
+}
+
+AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(const QString &reasoning, int maxSafeChars)
+{
+    ReasoningLoopInfo info;
+    info.originalChars = reasoning.size();
+    if (reasoning.size() < 3000) {
+        return info;
+    }
+
+    // Rule A: Fast backward tail-anchor period check (catches exact & near-exact cyclic loops in microseconds)
+    {
+        const int winLen = qMin(12000, reasoning.size());
+        const int baseOffset = reasoning.size() - winLen;
+        const QString tail = reasoning.mid(baseOffset).toLower();
+        static const int kAnchorOffsets[] = { 70, 260, 620 };
+        constexpr int kAnchorLen = 42;
+
+        for (int backOff : kAnchorOffsets) {
+            if (tail.size() < backOff + kAnchorLen + 100) continue;
+            const int anchorPos = tail.size() - backOff - kAnchorLen;
+            const QString anchor = tail.mid(anchorPos, kAnchorLen);
+            if (anchor.trimmed().size() < 28) continue;
+
+            QList<int> hits;
+            int searchFrom = anchorPos;
+            while (searchFrom >= 0 && hits.size() < 10) {
+                const int found = tail.lastIndexOf(anchor, searchFrom);
+                if (found < 0) break;
+                hits.append(found);
+                searchFrom = found - 1;
+            }
+            if (hits.size() >= 4) {
+                // Check if spacings are periodic OR dense enough to prove cyclic repetition
+                const int d0 = hits[0] - hits[1];
+                if (d0 >= 24 && d0 <= 2800) {
+                    int matchingSpacings = 0;
+                    for (int k = 1; k + 1 < hits.size(); ++k) {
+                        const int dk = hits[k] - hits[k + 1];
+                        if (std::abs(dk - d0) <= qMax(24, d0 / 5)) {
+                            ++matchingSpacings;
+                        }
+                    }
+                    // Either >= 3 periodic intervals (4+ identical cycle reps), OR >= 5 occurrences of the exact 42-char anchor in last 12K
+                    if (matchingSpacings >= 2 || hits.size() >= 5) {
+                        info.loopDetected = true;
+                        info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
+                        info.loopStartHint = baseOffset + hits.last();
+                        return info;
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule B: Repeated normalized sentence / paragraph blocks (zero-regex O(N) scan — 30-50x faster than PCRE2!)
+    {
+        const int winLen = qMin(16000, reasoning.size());
+        const int baseOffset = reasoning.size() - winLen;
+        const QString tail = reasoning.mid(baseOffset);
+
+        QHash<QString, int> totalCount;
+        QHash<QString, int> recentCount;
+        QHash<QString, int> firstPos;
+        QString prevKey;
+        int consecutive = 0;
+
+        const int recentBoundary = qMax(0, tail.size() - 4500);
+        auto processSegment = [&](int start, int end) -> bool {
+            if (end - start < 35) return false;
+            const QString key = tail.mid(start, end - start).simplified().toLower();
+            if (key.size() < 35) return false;
+            const int cnt = ++totalCount[key];
+            if (cnt == 1) firstPos.insert(key, start);
+            if (start >= recentBoundary) {
+                ++recentCount[key];
+            }
+            if (key == prevKey) {
+                ++consecutive;
+                if (consecutive >= 4) {
+                    info.loopDetected = true;
+                    info.reason = QStringLiteral("повтор одной и той же мысли %1 раза подряд").arg(consecutive);
+                    info.loopStartHint = baseOffset + firstPos.value(key, start);
+                    return true;
+                }
+            } else {
+                prevKey = key;
+                consecutive = 1;
+            }
+            if (key.size() >= 45 && cnt >= 5 && recentCount.value(key, 0) >= 2) {
+                info.loopDetected = true;
+                info.reason = QStringLiteral("многократный повтор блока рассуждений (%1 раз)").arg(cnt);
+                info.loopStartHint = baseOffset + firstPos.value(key, start);
+                return true;
+            }
+            return false;
+        };
+
+        const int n = tail.size();
+        int segStart = 0;
+        for (int i = 0; i < n; ++i) {
+            const QChar ch = tail.at(i);
+            if (ch == QLatin1Char('\n') || ch == QLatin1Char('\r')) {
+                if (processSegment(segStart, i)) return info;
+                while (i + 1 < n && (tail.at(i + 1) == QLatin1Char('\n') || tail.at(i + 1) == QLatin1Char('\r'))) {
+                    ++i;
+                }
+                segStart = i + 1;
+            } else if ((ch == QLatin1Char('.') || ch == QLatin1Char('!') || ch == QLatin1Char('?')) &&
+                       i + 1 < n && tail.at(i + 1).isSpace()) {
+                if (processSegment(segStart, i + 1)) return info;
+                int j = i + 1;
+                while (j < n && tail.at(j).isSpace()) ++j;
+                segStart = j;
+                i = j - 1;
+            }
+        }
+        if (segStart < n) {
+            if (processSegment(segStart, n)) return info;
+        }
+    }
+
+    // Rule C: Paraphrased self-doubt / churn loop (zero-regex O(N) word tokenizer + 4-gram ratio over final 10K chars)
+    if (reasoning.size() >= 22000) {
+        const int winLen = qMin(10000, reasoning.size());
+        const QString tail = reasoning.right(winLen).toLower();
+        QStringList words;
+        words.reserve(1800);
+        const int n = tail.size();
+        int wStart = -1;
+        for (int i = 0; i <= n; ++i) {
+            const bool isWord = (i < n) && (tail.at(i).isLetterOrNumber() || tail.at(i) == QLatin1Char('_'));
+            if (isWord) {
+                if (wStart < 0) wStart = i;
+            } else if (wStart >= 0) {
+                if (i - wStart >= 2) {
+                    words.append(tail.mid(wStart, i - wStart));
+                }
+                wStart = -1;
+            }
+        }
+        if (words.size() >= 360) {
+            const int total4 = words.size() - 3;
+            QSet<QString> unique4;
+            unique4.reserve(total4);
+            for (int i = 0; i < total4; ++i) {
+                unique4.insert(words[i] + QChar(' ') + words[i + 1] + QChar(' ') + words[i + 2] + QChar(' ') + words[i + 3]);
+            }
+            const double uniqueRatio = double(unique4.size()) / double(total4);
+            // Catch severe churn (< 30% unique 4-grams) early at 22k+, and slower repetitive self-doubt (< 48% unique) at 48k+
+            if (uniqueRatio < 0.30 || (reasoning.size() >= 48000 && uniqueRatio < 0.48)) {
+                info.loopDetected = true;
+                info.isHardCapOnly = false;
+                info.reason = QStringLiteral("циклическое повторение одних и тех же формулировок (уникальность %1%)")
+                                  .arg(qRound(uniqueRatio * 100.0));
+                info.loopStartHint = qMax(0, reasoning.size() - winLen);
+                return info;
+            }
+        }
+    }
+
+    // Rule D: Hard runaway safety cap on pure CoT with no answer / tool call
+    // Checked AFTER Rules A/B/C so genuine loops are always classified as loops, while productive long CAD-script planning
+    // gets a generous cap (default 120k chars) and is cleanly flagged as isHardCapOnly=true (no misleading "loop" label!).
+    if (maxSafeChars > 0 && reasoning.size() >= maxSafeChars) {
+        info.loopDetected = true;
+        info.isHardCapOnly = true;
+        info.reason = QStringLiteral("достигнут безопасный лимит непрерывных рассуждений (%1 тыс. симв.)")
+                          .arg(reasoning.size() / 1000);
+        info.loopStartHint = maxSafeChars / 2;
+        return info;
+    }
+
+    return info;
+}
+
+QString AiContextCompactor::extractUsefulReasoningExcerpt(const QString &rawReasoning,
+                                                          int maxChars,
+                                                          int *removedLoopCharsOut)
+{
+    QString text = rawReasoning;
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    text = text.trimmed();
+    if (text.isEmpty()) {
+        if (removedLoopCharsOut) *removedLoopCharsOut = 0;
+        return QString();
+    }
+
+    const int origLen = text.size();
+
+    // Split into paragraphs (or sentences when the model emitted a single giant paragraph without newlines)
+    QStringList rawUnits;
+    const QStringList lines = text.split(QChar('\n'), Qt::SkipEmptyParts);
+    if (lines.size() >= 6) {
+        rawUnits = lines;
+    } else {
+        static const QRegularExpression sentRe(QStringLiteral(R"((?<=[.!?])\s+|\n+)"));
+        rawUnits = text.split(sentRe, Qt::SkipEmptyParts);
+    }
+
+    // Walk forward keeping unique pre-loop reasoning; stop immediately once we hit a dense repeating tail
+    QStringList kept;
+    kept.reserve(rawUnits.size());
+    QHash<QString, int> seenCounts;
+    QList<bool> recentDupWindow;
+    int recentDupCount = 0;
+
+    auto trimInlineSelfRepeat = [](const QString &u) -> QString {
+        if (u.size() < 260) return u;
+        const QString low = u.toLower();
+        const QString probe = low.mid(u.size() - 80, 40);
+        if (probe.trimmed().size() < 24) return u;
+        int first = low.indexOf(probe);
+        if (first < 0) return u;
+        int second = low.indexOf(probe, first + 24);
+        int third = (second > 0) ? low.indexOf(probe, second + 24) : -1;
+        if (third > 0) {
+            return u.left(second).trimmed();
+        }
+        return u;
+    };
+
+    for (const QString &rawUnit : rawUnits) {
+        const QString unit = trimInlineSelfRepeat(rawUnit.trimmed());
+        if (unit.isEmpty()) continue;
+
+        const QString key = unit.simplified().toLower();
+        bool isDup = false;
+        if (key.size() >= 35) {
+            const int cnt = ++seenCounts[key];
+            if (cnt >= 2) {
+                isDup = true;
+            }
+        }
+
+        recentDupWindow.append(isDup);
+        if (isDup) ++recentDupCount;
+        if (recentDupWindow.size() > 6) {
+            if (recentDupWindow.takeFirst()) --recentDupCount;
+        }
+
+        if (recentDupCount >= 3) {
+            // Entered the repeating loop tail — discard everything from here onward!
+            break;
+        }
+        if (!isDup) {
+            kept.append(unit);
+        }
+    }
+
+    QString cleaned = kept.join(QStringLiteral("\n")).trimmed();
+    if (cleaned.isEmpty()) {
+        cleaned = text.left(qMin(maxChars, text.size())).trimmed();
+    }
+
+    if (removedLoopCharsOut) {
+        *removedLoopCharsOut = qMax(0, origLen - cleaned.size());
+    }
+
+    const int cap = qBound(800, maxChars, 20000);
+    if (cleaned.size() <= cap) {
+        return cleaned;
+    }
+
+    // Keep opening framing/plan (~38%) + latest unique pre-loop conclusions (~58%) snapped to clean boundaries
+    const int headBudget = int(cap * 0.38);
+    const int tailBudget = cap - headBudget - 64;
+
+    int headCut = cleaned.lastIndexOf(QChar('\n'), headBudget);
+    if (headCut < headBudget / 2) headCut = cleaned.lastIndexOf(QChar(' '), headBudget);
+    if (headCut <= 0) headCut = headBudget;
+
+    const int tailTargetStart = qMax(headCut + 1, cleaned.size() - tailBudget);
+    int tailStart = cleaned.indexOf(QChar('\n'), tailTargetStart);
+    if (tailStart < 0 || cleaned.size() - tailStart < tailBudget / 2) {
+        tailStart = cleaned.indexOf(QChar(' '), tailTargetStart);
+    }
+    if (tailStart < 0 || tailStart >= cleaned.size()) {
+        tailStart = tailTargetStart;
+    }
+
+    return cleaned.left(headCut).trimmed() +
+           QStringLiteral("\n\n[…промежуточная часть рассуждений сокращена…]\n\n") +
+           cleaned.mid(tailStart).trimmed();
+}

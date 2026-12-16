@@ -1,0 +1,2625 @@
+#include "AiLlmClient.h"
+#include "AiPrivacyShield.h"
+
+#include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QLocale>
+#include <QMetaObject>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QSet>
+#include <QSettings>
+#include <QThread>
+#include <QTimer>
+#include <QTimeZone>
+#include <QUrl>
+#include <QUuid>
+#include <algorithm>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <winhttp.h>
+#else
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#endif
+
+struct AiLlmClient::CancelHandle {
+    std::atomic_bool cancelled{false};
+    QMutex mutex;
+    void *hRequest = nullptr;
+
+    void cancel()
+    {
+        cancelled.store(true);
+#ifdef Q_OS_WIN
+        void *reqToClose = nullptr;
+        {
+            QMutexLocker lock(&mutex);
+            reqToClose = hRequest;
+            hRequest = nullptr;
+        }
+        if (reqToClose) {
+            WinHttpCloseHandle(static_cast<HINTERNET>(reqToClose));
+        }
+#endif
+    }
+
+#ifdef Q_OS_WIN
+    bool attachRequest(HINTERNET req)
+    {
+        QMutexLocker lock(&mutex);
+        if (cancelled.load()) {
+            return false;
+        }
+        hRequest = static_cast<void *>(req);
+        return true;
+    }
+
+    void closeRequestIfAttached()
+    {
+        void *reqToClose = nullptr;
+        {
+            QMutexLocker lock(&mutex);
+            reqToClose = hRequest;
+            hRequest = nullptr;
+        }
+        if (reqToClose) {
+            WinHttpCloseHandle(static_cast<HINTERNET>(reqToClose));
+        }
+    }
+#endif
+};
+
+struct AiLlmClient::PendingHttpRequest {
+    quint64 gen = 0;
+    QString method;
+    QString url;
+    QList<QPair<QString, QString>> headers;
+    QByteArray body;
+    BodyBuilder bodyBuilder;
+    bool ignoreSslErrors = false;
+    int maxRetries = 0;
+    HttpCallback callback;
+    ChunkCallback onChunk;
+    StreamFlushCallback onStreamEnd;
+};
+
+namespace {
+
+/// Worker-thread SSE delta batcher: coalesces 100-200 tiny per-token SSE lines/sec into
+/// at most ~15 batched GUI-thread notifications/sec so Windows interactive resize (WM_SIZING)
+/// and Qt's event loop are never starved during fast reasoning/content streaming!
+struct SseDeltaCoalescer {
+    QPointer<AiLlmClient> self;
+    quint64 expectedGen = 0;
+    QString pendingContent;
+    QString pendingReasoning;
+    QElapsedTimer lastFlush;
+    bool flushedAny = false;
+
+    static constexpr qint64 kFlushIntervalMs = 65;
+    static constexpr int kFlushMaxChars = 512;
+
+    void pushContent(const QString &chunk)
+    {
+        if (chunk.isEmpty()) return;
+        if (!pendingReasoning.isEmpty()) {
+            flush(true);
+        }
+        pendingContent += chunk;
+        maybeFlush();
+    }
+
+    void pushReasoning(const QString &chunk)
+    {
+        if (chunk.isEmpty()) return;
+        if (!pendingContent.isEmpty()) {
+            flush(true);
+        }
+        pendingReasoning += chunk;
+        maybeFlush();
+    }
+
+    void maybeFlush()
+    {
+        const int buffered = pendingContent.size() + pendingReasoning.size();
+        if (buffered == 0) return;
+        if (!flushedAny || !lastFlush.isValid() || lastFlush.elapsed() >= kFlushIntervalMs || buffered >= kFlushMaxChars) {
+            flush(true);
+        }
+    }
+
+    void flush(bool force)
+    {
+        if (!force && lastFlush.isValid() && lastFlush.elapsed() < kFlushIntervalMs) return;
+        if (pendingContent.isEmpty() && pendingReasoning.isEmpty()) return;
+        QString outContent;
+        QString outReasoning;
+        outContent.swap(pendingContent);
+        outReasoning.swap(pendingReasoning);
+        flushedAny = true;
+        lastFlush.restart();
+        if (!self) return;
+        QPointer<AiLlmClient> guard = self;
+        const quint64 gen = expectedGen;
+        QMetaObject::invokeMethod(guard, [guard, gen, outReasoning, outContent]() {
+            if (!guard || guard->property("_aiReqGen").toULongLong() != gen) return;
+            if (!outReasoning.isEmpty()) emit guard->streamReasoningDelta(outReasoning);
+            if (!outContent.isEmpty()) emit guard->streamDelta(outContent);
+        }, Qt::QueuedConnection);
+    }
+};
+
+QJsonObject parseToolArgsDetailed(const QJsonValue &argsVal,
+                                  bool *parseFailedOut = nullptr,
+                                  QString *rawSnippetOut = nullptr)
+{
+    if (parseFailedOut) *parseFailedOut = false;
+    if (rawSnippetOut) rawSnippetOut->clear();
+
+    if (argsVal.isObject()) {
+        return argsVal.toObject();
+    }
+    if (argsVal.isNull() || argsVal.isUndefined()) {
+        return {};
+    }
+    const QString rawStr = argsVal.toString().trimmed();
+    if (rawStr.isEmpty() || rawStr == QLatin1String("{}")) {
+        return {};
+    }
+
+    const QJsonDocument aDoc = QJsonDocument::fromJson(rawStr.toUtf8());
+    if (aDoc.isObject()) {
+        return aDoc.object();
+    }
+
+    // Handle double-encoded JSON strings ("{\"a\":1}")
+    if (rawStr.startsWith('"') && rawStr.endsWith('"')) {
+        const QJsonDocument wrapDoc = QJsonDocument::fromJson(QByteArray("[" + rawStr.toUtf8() + "]"));
+        if (wrapDoc.isArray() && !wrapDoc.array().isEmpty() && wrapDoc.array().first().isString()) {
+            const QJsonDocument inner = QJsonDocument::fromJson(wrapDoc.array().first().toString().toUtf8());
+            if (inner.isObject()) {
+                return inner.object();
+            }
+        }
+    }
+
+    // Handle surrounding prose / markdown code fences
+    const int firstBrace = rawStr.indexOf('{');
+    const int lastBrace = rawStr.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+        const QJsonDocument sliced = QJsonDocument::fromJson(rawStr.mid(firstBrace, lastBrace - firstBrace + 1).toUtf8());
+        if (sliced.isObject()) {
+            return sliced.object();
+        }
+    }
+
+    if (parseFailedOut) *parseFailedOut = true;
+    if (rawSnippetOut) *rawSnippetOut = rawStr.left(240);
+    return {};
+}
+
+QString extractShortProviderErrorReason(const QByteArray &body)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) {
+        return QString::fromUtf8(body.left(220)).simplified();
+    }
+    const QJsonObject errObj = doc.object().value("error").toObject();
+    const QJsonObject meta = errObj.value("metadata").toObject();
+    QString rawMeta = meta.value("raw").toString().trimmed();
+    if (rawMeta.startsWith('{')) {
+        const QJsonDocument innerDoc = QJsonDocument::fromJson(rawMeta.toUtf8());
+        if (innerDoc.isObject()) {
+            const QString innerMsg = innerDoc.object().value("error").toObject().value("message").toString().trimmed();
+            if (!innerMsg.isEmpty()) rawMeta = innerMsg;
+        }
+    }
+    if (!rawMeta.isEmpty()) return rawMeta;
+    const QString msg = errObj.value("message").toString().trimmed();
+    if (!msg.isEmpty()) return msg;
+    return QString::fromUtf8(body.left(220)).simplified();
+}
+
+QMutex &proxyConfigMutex()
+{
+    static QMutex m;
+    return m;
+}
+
+AiProxyConfig &globalProxyConfig()
+{
+    static AiProxyConfig cfg;
+    return cfg;
+}
+
+#ifdef Q_OS_WIN
+QString winErrorText(DWORD err)
+{
+    wchar_t *msgBuf = nullptr;
+    const DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
+        GetModuleHandleW(L"winhttp.dll"),
+        err,
+        0,
+        reinterpret_cast<LPWSTR>(&msgBuf),
+        0,
+        nullptr);
+    QString res = len > 0 && msgBuf
+        ? QString::fromWCharArray(msgBuf, static_cast<int>(len)).trimmed()
+        : QString("WinHTTP error %1").arg(err);
+    if (msgBuf) LocalFree(msgBuf);
+    return res;
+}
+
+struct WinHttpSyncResult {
+    bool transportOk = false;
+    int statusCode = 0;
+    QByteArray body;
+    QString error;
+    int retryAfterSec = -1;
+};
+
+WinHttpSyncResult performWinHttpRequest(const QString &method,
+                                        const QString &urlStr,
+                                        const QList<QPair<QString, QString>> &headers,
+                                        const QByteArray &body,
+                                        bool ignoreSslErrors,
+                                        const std::shared_ptr<AiLlmClient::CancelHandle> &cancelHandle,
+                                        const std::function<void(const QByteArray &)> &onChunk = nullptr)
+{
+    WinHttpSyncResult res;
+    const QUrl url(urlStr);
+    if (!url.isValid() || url.host().isEmpty()) {
+        res.error = QString("Некорректный URL: %1").arg(urlStr);
+        return res;
+    }
+
+    const bool isHttps = url.scheme().compare("https", Qt::CaseInsensitive) == 0;
+    const INTERNET_PORT port = static_cast<INTERNET_PORT>(url.port(isHttps ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT));
+    QString pathAndQuery = url.path(QUrl::FullyEncoded);
+    if (pathAndQuery.isEmpty()) pathAndQuery = "/";
+    if (url.hasQuery()) {
+        pathAndQuery += "?" + url.query(QUrl::FullyEncoded);
+    }
+
+    AiProxyConfig proxyCfg;
+    {
+        QMutexLocker lock(&proxyConfigMutex());
+        proxyCfg = globalProxyConfig();
+    }
+
+    HINTERNET hSession = nullptr;
+    if (proxyCfg.mode == AiProxyConfig::DirectNoProxy) {
+        hSession = WinHttpOpen(
+            L"VProject-AI-Engineer/1.0",
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+    } else if (proxyCfg.mode == AiProxyConfig::CustomProxy && !proxyCfg.hostPort.trimmed().isEmpty()) {
+        QString proxySpec = proxyCfg.hostPort.trimmed();
+        if (proxySpec.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)) proxySpec.remove(0, 7);
+        else if (proxySpec.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) proxySpec.remove(0, 8);
+        while (proxySpec.endsWith('/')) proxySpec.chop(1);
+        QString bypass = proxyCfg.bypassList.trimmed();
+        if (bypass.isEmpty()) bypass = QStringLiteral("localhost;127.0.0.1;<local>");
+        const std::wstring wProxy = proxySpec.toStdWString();
+        const std::wstring wBypass = bypass.toStdWString();
+        hSession = WinHttpOpen(
+            L"VProject-AI-Engineer/1.0",
+            WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            wProxy.c_str(),
+            wBypass.c_str(),
+            0);
+    } else {
+        hSession = WinHttpOpen(
+            L"VProject-AI-Engineer/1.0",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+        if (!hSession) {
+            hSession = WinHttpOpen(
+                L"VProject-AI-Engineer/1.0",
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS,
+                0);
+        }
+    }
+    if (!hSession) {
+        res.error = QString("WinHttpOpen failed: %1").arg(winErrorText(GetLastError()));
+        return res;
+    }
+
+    // Timeouts: resolve 15s, connect 20s, send 60s, receive 120s
+    WinHttpSetTimeouts(hSession, 15000, 20000, 60000, 120000);
+
+    // Enable TLS 1.2 + TLS 1.3 where supported
+    DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols))) {
+        secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+    }
+
+    const std::wstring wHost = url.host().toStdWString();
+    HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), port, 0);
+    if (!hConnect) {
+        res.error = QString("WinHttpConnect failed: %1").arg(winErrorText(GetLastError()));
+        WinHttpCloseHandle(hSession);
+        return res;
+    }
+
+    const std::wstring wMethod = method.toStdWString();
+    const std::wstring wPath = pathAndQuery.toStdWString();
+    const DWORD flags = isHttps ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect, wMethod.c_str(), wPath.c_str(),
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest) {
+        res.error = QString("WinHttpOpenRequest failed: %1").arg(winErrorText(GetLastError()));
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return res;
+    }
+
+    if (cancelHandle && !cancelHandle->attachRequest(hRequest)) {
+        res.error = "Cancelled";
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return res;
+    }
+
+    auto closeAll = [&]() {
+        if (cancelHandle) {
+            cancelHandle->closeRequestIfAttached();
+        } else {
+            WinHttpCloseHandle(hRequest);
+        }
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+    };
+
+    if (isHttps && ignoreSslErrors) {
+        DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+    }
+
+    if (proxyCfg.mode == AiProxyConfig::CustomProxy && !proxyCfg.username.trimmed().isEmpty()) {
+        const std::wstring wUser = proxyCfg.username.trimmed().toStdWString();
+        const std::wstring wPass = proxyCfg.password.toStdWString();
+        WinHttpSetCredentials(hRequest,
+                              WINHTTP_AUTH_TARGET_PROXY,
+                              WINHTTP_AUTH_SCHEME_BASIC,
+                              wUser.c_str(),
+                              wPass.c_str(),
+                              nullptr);
+    }
+
+    QString headerBlock;
+    for (const auto &h : headers) {
+        headerBlock += h.first + ": " + h.second + "\r\n";
+    }
+    const std::wstring wHeaders = headerBlock.toStdWString();
+
+    BOOL sent = WinHttpSendRequest(
+        hRequest,
+        wHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : wHeaders.c_str(),
+        static_cast<DWORD>(wHeaders.size()),
+        WINHTTP_NO_REQUEST_DATA,
+        0,
+        static_cast<DWORD>(body.size()),
+        0);
+
+    if (!sent) {
+        res.error = (cancelHandle && cancelHandle->cancelled.load())
+            ? QStringLiteral("Cancelled")
+            : QString("WinHttpSendRequest failed: %1").arg(winErrorText(GetLastError()));
+        closeAll();
+        return res;
+    }
+
+    // Stream request body in 64 KB chunks so large payloads upload reliably and abort immediately
+    int offset = 0;
+    constexpr int kChunkSize = 65536;
+    while (offset < body.size()) {
+        if (cancelHandle && cancelHandle->cancelled.load()) {
+            res.error = QStringLiteral("Cancelled");
+            closeAll();
+            return res;
+        }
+        const DWORD toWrite = static_cast<DWORD>(qMin(kChunkSize, body.size() - offset));
+        DWORD written = 0;
+        if (!WinHttpWriteData(hRequest, body.constData() + offset, toWrite, &written)) {
+            res.error = (cancelHandle && cancelHandle->cancelled.load())
+                ? QStringLiteral("Cancelled")
+                : QString("WinHttpWriteData failed: %1").arg(winErrorText(GetLastError()));
+            closeAll();
+            return res;
+        }
+        offset += static_cast<int>(written);
+    }
+
+    if (cancelHandle && cancelHandle->cancelled.load()) {
+        res.error = QStringLiteral("Cancelled");
+        closeAll();
+        return res;
+    }
+
+    if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+        res.error = (cancelHandle && cancelHandle->cancelled.load())
+            ? QStringLiteral("Cancelled")
+            : QString("WinHttpReceiveResponse failed: %1").arg(winErrorText(GetLastError()));
+        closeAll();
+        return res;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(
+        hRequest,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        &statusCode,
+        &statusSize,
+        WINHTTP_NO_HEADER_INDEX);
+    res.statusCode = static_cast<int>(statusCode);
+
+    if (res.statusCode == 429 || res.statusCode == 503) {
+        auto queryHeaderStr = [&](DWORD infoLevel, LPCWSTR customName) -> QString {
+            DWORD sz = 0;
+            WinHttpQueryHeaders(hRequest, infoLevel, customName, WINHTTP_NO_OUTPUT_BUFFER, &sz, WINHTTP_NO_HEADER_INDEX);
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || sz == 0 || sz > 4096) {
+                return {};
+            }
+            std::wstring buf((sz / sizeof(wchar_t)) + 1, L'\0');
+            if (!WinHttpQueryHeaders(hRequest, infoLevel, customName, buf.data(), &sz, WINHTTP_NO_HEADER_INDEX)) {
+                return {};
+            }
+            return QString::fromWCharArray(buf.c_str()).trimmed();
+        };
+        const QString retryAfterHdr = queryHeaderStr(WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX);
+        const QString resetHdr = queryHeaderStr(WINHTTP_QUERY_CUSTOM, L"X-RateLimit-Reset");
+        res.retryAfterSec = AiLlmClient::parseRetryAfterSeconds(retryAfterHdr, resetHdr);
+    }
+
+    QByteArray outBody;
+    for (;;) {
+        if (cancelHandle && cancelHandle->cancelled.load()) {
+            res.error = QStringLiteral("Cancelled");
+            closeAll();
+            return res;
+        }
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+            res.error = (cancelHandle && cancelHandle->cancelled.load())
+                ? QStringLiteral("Cancelled")
+                : QString("WinHttpQueryDataAvailable failed: %1").arg(winErrorText(GetLastError()));
+            closeAll();
+            return res;
+        }
+        if (avail == 0) break;
+
+        QByteArray chunk(static_cast<int>(avail), '\0');
+        DWORD downloaded = 0;
+        if (!WinHttpReadData(hRequest, chunk.data(), avail, &downloaded)) {
+            res.error = (cancelHandle && cancelHandle->cancelled.load())
+                ? QStringLiteral("Cancelled")
+                : QString("WinHttpReadData failed: %1").arg(winErrorText(GetLastError()));
+            closeAll();
+            return res;
+        }
+        outBody.append(chunk.constData(), static_cast<int>(downloaded));
+        if (onChunk && res.statusCode >= 200 && res.statusCode < 300 && downloaded > 0) {
+            onChunk(QByteArray(chunk.constData(), static_cast<int>(downloaded)));
+        }
+    }
+
+    closeAll();
+    res.transportOk = true;
+    res.body = outBody;
+    return res;
+}
+#endif
+
+} // namespace
+
+AiLlmClient::AiLlmClient(QObject *parent)
+    : QObject(parent)
+{
+    mRetryTimer = new QTimer(this);
+    mRetryTimer->setSingleShot(true);
+    connect(mRetryTimer, &QTimer::timeout, this, [this]() {
+        auto req = mPendingRetryReq;
+        const int nextAttempt = mPendingRetryAttempt;
+        mPendingRetryReq.reset();
+        if (!req || req->gen != mRequestGen) {
+            return;
+        }
+        dispatchHttpAttempt(req, nextAttempt);
+    });
+}
+
+AiLlmClient::~AiLlmClient()
+{
+    abort();
+}
+
+bool AiLlmClient::isBusy() const
+{
+    return mBusy;
+}
+
+void AiLlmClient::abort()
+{
+    ++mRequestGen;
+    setProperty("_aiReqGen", QVariant::fromValue(mRequestGen));
+    if (mRetryTimer) {
+        mRetryTimer->stop();
+    }
+    mPendingRetryReq.reset();
+    if (mCancelHandle) {
+        mCancelHandle->cancel();
+        mCancelHandle.reset();
+    }
+    mBusy = false;
+}
+
+QString AiLlmClient::providerTypeName(AiProviderType type)
+{
+    switch (type) {
+    case AiProviderType::Ollama:          return QStringLiteral("Ollama (локально, NDA-safe)");
+    case AiProviderType::LmStudioOrVllm:  return QStringLiteral("LM Studio / vLLM (локально)");
+    case AiProviderType::GigaChat:        return QStringLiteral("GigaChat (Сбер, РФ)");
+    case AiProviderType::YandexGpt:       return QStringLiteral("YandexGPT / AI Studio (Яндекс, РФ)");
+    case AiProviderType::DeepSeek:        return QStringLiteral("DeepSeek API");
+    case AiProviderType::OpenAI:          return QStringLiteral("OpenAI (GPT)");
+    case AiProviderType::AnthropicClaude: return QStringLiteral("Anthropic Claude");
+    case AiProviderType::GoogleGemini:    return QStringLiteral("Google Gemini");
+    case AiProviderType::OpenRouter:      return QStringLiteral("OpenRouter (все модели)");
+    case AiProviderType::CustomOpenAi:    return QStringLiteral("Свой OpenAI-совместимый сервер");
+    }
+    return QStringLiteral("Custom");
+}
+
+AiProviderType AiLlmClient::providerTypeFromInt(int value)
+{
+    if (value < 0 || value > static_cast<int>(AiProviderType::CustomOpenAi)) {
+        return AiProviderType::Ollama;
+    }
+    return static_cast<AiProviderType>(value);
+}
+
+QString AiLlmClient::reasoningEffortLabel(AiReasoningEffort effort)
+{
+    switch (effort) {
+    case AiReasoningEffort::Auto:   return QStringLiteral("Авто");
+    case AiReasoningEffort::Off:    return QStringLiteral("Выкл");
+    case AiReasoningEffort::Low:    return QStringLiteral("Низкая");
+    case AiReasoningEffort::Medium: return QStringLiteral("Средняя");
+    case AiReasoningEffort::High:   return QStringLiteral("Высокая");
+    }
+    return QStringLiteral("Авто");
+}
+
+AiReasoningEffort AiLlmClient::reasoningEffortFromInt(int value)
+{
+    if (value < static_cast<int>(AiReasoningEffort::Auto) ||
+        value > static_cast<int>(AiReasoningEffort::High)) {
+        return AiReasoningEffort::Auto;
+    }
+    return static_cast<AiReasoningEffort>(value);
+}
+
+AiProxyConfig AiLlmClient::proxyConfig()
+{
+    QMutexLocker lock(&proxyConfigMutex());
+    return globalProxyConfig();
+}
+
+void AiLlmClient::setProxyConfig(const AiProxyConfig &cfg)
+{
+    QMutexLocker lock(&proxyConfigMutex());
+    globalProxyConfig() = cfg;
+}
+
+AiProxyConfig AiLlmClient::loadProxyFromSettings()
+{
+    QSettings s("VProject", "AiAssistant");
+    s.beginGroup("proxy");
+    AiProxyConfig cfg;
+    cfg.mode = qBound(static_cast<int>(AiProxyConfig::SystemAuto),
+                      s.value("mode", static_cast<int>(AiProxyConfig::SystemAuto)).toInt(),
+                      static_cast<int>(AiProxyConfig::CustomProxy));
+    cfg.hostPort = s.value("hostPort").toString().trimmed();
+    cfg.username = s.value("username").toString().trimmed();
+    cfg.password = AiPrivacyShield::unprotectSecret(s.value("password").toString());
+    cfg.bypassList = s.value("bypassList", QStringLiteral("localhost;127.0.0.1;<local>")).toString().trimmed();
+    s.endGroup();
+    setProxyConfig(cfg);
+    return cfg;
+}
+
+void AiLlmClient::saveProxyToSettings(const AiProxyConfig &cfg)
+{
+    setProxyConfig(cfg);
+    QSettings s("VProject", "AiAssistant");
+    s.beginGroup("proxy");
+    s.setValue("mode", cfg.mode);
+    s.setValue("hostPort", cfg.hostPort.trimmed());
+    s.setValue("username", cfg.username.trimmed());
+    s.setValue("password", AiPrivacyShield::protectSecret(cfg.password));
+    s.setValue("bypassList", cfg.bypassList.trimmed());
+    s.endGroup();
+}
+
+bool AiLlmClient::isUnsupportedReasoningError(const QString &errorText)
+{
+    const QString low = errorText.toLower();
+    const bool mentionsParam =
+        low.contains("reasoning_effort") ||
+        low.contains("enable_thinking") ||
+        low.contains("thinking_budget") ||
+        low.contains("chat_template_kwargs") ||
+        low.contains("budget_tokens") ||
+        low.contains("\"reasoning\"") ||
+        low.contains("'reasoning'") ||
+        low.contains("\"thinking\"") ||
+        low.contains("'thinking'") ||
+        low.contains("\"think\"") ||
+        low.contains("'think'") ||
+        low.contains("reasoning effort") ||
+        low.contains("thinking mode") ||
+        low.contains("extended thinking");
+    if (!mentionsParam) return false;
+
+    return low.contains("unsupported") ||
+           low.contains("unknown") ||
+           low.contains("unrecognized") ||
+           low.contains("invalid") ||
+           low.contains("not supported") ||
+           low.contains("not permitted") ||
+           low.contains("cannot be disabled") ||
+           low.contains("does not support") ||
+           low.contains("extra_forbidden") ||
+           low.contains("http 400") ||
+           low.contains("http 422") ||
+           low.contains("ошибка api");
+}
+
+bool AiLlmClient::isTransientHttpError(int statusCode, const QByteArray &body)
+{
+    if (statusCode == 408 || statusCode == 502 || statusCode == 503 || statusCode == 504 || statusCode == 529) {
+        return true;
+    }
+    if (statusCode != 429) {
+        return false;
+    }
+    const QString low = QString::fromUtf8(body).toLower();
+    // Do NOT waste time retrying permanent billing / daily-cap exhaustion
+    if (low.contains(QStringLiteral("insufficient_quota")) ||
+        low.contains(QStringLiteral("insufficient balance")) ||
+        low.contains(QStringLiteral("credit balance is too low")) ||
+        low.contains(QStringLiteral("free-models-per-day")) ||
+        low.contains(QStringLiteral("daily limit")) ||
+        low.contains(QStringLiteral("exceeded your current quota"))) {
+        return false;
+    }
+    return true;
+}
+
+int AiLlmClient::parseRetryAfterSeconds(const QString &retryAfterHeader,
+                                        const QString &rateLimitResetHeader,
+                                        qint64 nowEpochSecs)
+{
+    const qint64 nowSec = (nowEpochSecs >= 0) ? nowEpochSecs : QDateTime::currentSecsSinceEpoch();
+
+    const QString ra = retryAfterHeader.trimmed();
+    if (!ra.isEmpty()) {
+        bool okInt = false;
+        const int secs = ra.toInt(&okInt);
+        if (okInt && secs >= 0) {
+            return secs;
+        }
+        QDateTime dt = QDateTime::fromString(ra, Qt::RFC2822Date);
+        if (!dt.isValid()) {
+            dt = QLocale::c().toDateTime(ra, QStringLiteral("ddd, dd MMM yyyy HH:mm:ss 'GMT'"));
+            if (dt.isValid()) dt.setTimeZone(QTimeZone::utc());
+        }
+        if (dt.isValid()) {
+            const qint64 delta = dt.toSecsSinceEpoch() - nowSec;
+            if (delta > 0) return static_cast<int>(qMin<qint64>(delta, 3600));
+            return 0;
+        }
+    }
+
+    const QString rst = rateLimitResetHeader.trimmed();
+    if (!rst.isEmpty()) {
+        bool okNum = false;
+        const qint64 val = rst.toLongLong(&okNum);
+        if (okNum && val > 0) {
+            if (val <= 120) {
+                return static_cast<int>(val);
+            }
+            const qint64 resetSec = (val > 1000000000000LL) ? ((val + 999) / 1000) : val;
+            const qint64 delta = resetSec - nowSec;
+            if (delta > 0 && delta <= 120) {
+                return static_cast<int>(delta);
+            }
+        }
+    }
+    return -1;
+}
+
+int AiLlmClient::computeRetryDelayMs(int attemptIndex,
+                                     int statusCode,
+                                     int retryAfterSec,
+                                     const QByteArray &body)
+{
+    const int idx = qMax(0, attemptIndex);
+    int baseMs = 1500;
+    if (statusCode == 429) {
+        static constexpr int k429Delays[] = { 2500, 6000, 14000 };
+        baseMs = (idx < 3) ? k429Delays[idx] : 15000;
+        const QString low = QString::fromUtf8(body).toLower();
+        if (low.contains(QStringLiteral("upstream_provider_shared_pool"))) {
+            // Shared free upstream pools fluctuate quickly — keep wait reasonable
+            static constexpr int kPoolDelays[] = { 3000, 7000, 12000 };
+            baseMs = (idx < 3) ? kPoolDelays[idx] : 12000;
+        }
+    } else {
+        static constexpr int k5xxDelays[] = { 1500, 4000, 9000 };
+        baseMs = (idx < 3) ? k5xxDelays[idx] : 10000;
+    }
+
+    if (retryAfterSec > 0) {
+        const int hdrMs = qBound(1000, retryAfterSec * 1000, 30000);
+        return qBound(1000, qMax(baseMs, hdrMs), 30000);
+    }
+    return baseMs;
+}
+
+QString AiLlmClient::formatHttpErrorForUser(int statusCode,
+                                            const QByteArray &body,
+                                            const QString &prefix)
+{
+    const QString head = prefix.trimmed().isEmpty()
+        ? QStringLiteral("HTTP %1").arg(statusCode)
+        : QStringLiteral("%1 HTTP %2").arg(prefix.trimmed()).arg(statusCode);
+
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (doc.isObject()) {
+        const QJsonObject root = doc.object();
+        const QJsonObject errObj = root.value("error").toObject();
+        const QString errMsg = errObj.value("message").toString().trimmed();
+        const QJsonObject meta = errObj.value("metadata").toObject();
+        const QString provName = meta.value("provider_name").toString().trimmed();
+        const QString limitSource = meta.value("limit_source").toString().trimmed();
+        QString rawMeta = meta.value("raw").toString().trimmed();
+        if (rawMeta.startsWith('{')) {
+            const QJsonDocument innerDoc = QJsonDocument::fromJson(rawMeta.toUtf8());
+            if (innerDoc.isObject()) {
+                const QString innerMsg = innerDoc.object().value("error").toObject().value("message").toString().trimmed();
+                if (!innerMsg.isEmpty()) rawMeta = innerMsg;
+            }
+        }
+
+        if (!rawMeta.isEmpty() || !errMsg.isEmpty()) {
+            QString detail = !rawMeta.isEmpty() ? rawMeta : errMsg;
+            if (!errMsg.isEmpty() && !rawMeta.isEmpty() &&
+                errMsg.compare(QStringLiteral("Provider returned error"), Qt::CaseInsensitive) != 0 &&
+                !detail.contains(errMsg, Qt::CaseInsensitive)) {
+                detail = errMsg + QStringLiteral(" — ") + detail;
+            }
+            QString qualifier;
+            if (!provName.isEmpty()) qualifier = provName;
+            if (limitSource == QLatin1String("upstream_provider_shared_pool")) {
+                if (!qualifier.isEmpty()) qualifier += QStringLiteral(", ");
+                qualifier += QStringLiteral("общий бесплатный пул перегружен");
+            }
+            QString formatted = qualifier.isEmpty()
+                ? QStringLiteral("%1:\n%2").arg(head, detail.left(700))
+                : QStringLiteral("%1 (%2):\n%3").arg(head, qualifier, detail.left(700));
+            if (statusCode == 429 && limitSource == QLatin1String("upstream_provider_shared_pool")) {
+                formatted += QStringLiteral("\nСовет: бесплатный пул этой модели временно занят на стороне провайдера — повторите позже, выберите другую модель или используйте платный/свой API-ключ.");
+            }
+            return formatted;
+        }
+    }
+
+    return QStringLiteral("%1:\n%2")
+        .arg(head, QString::fromUtf8(body.left(700)));
+}
+
+bool AiLlmClient::guessModelSupportsVision(const QString &modelId, AiProviderType provider)
+{
+    const QString m = modelId.trimmed().toLower();
+    if (m.isEmpty()) {
+        return provider == AiProviderType::AnthropicClaude ||
+               provider == AiProviderType::GoogleGemini ||
+               provider == AiProviderType::OpenAI ||
+               provider == AiProviderType::OpenRouter;
+    }
+    // Explicit text-only families
+    if (m.contains("deepseek-chat") || m.contains("deepseek-reasoner") ||
+        m.contains("deepseek-r1") || m.contains("deepseek-v3") || m.contains("deepseek/deepseek-v3") ||
+        m.contains("deepseek/deepseek-r1") || m.contains("yandexgpt") || m.contains("codestral") ||
+        m.contains("devstral") || m.contains("qwen3-coder")) {
+        return false;
+    }
+    // Explicit multimodal / vision families
+    if (m.contains("vision") || m.contains("-vl") || m.contains("vl:") || m.contains("llava") ||
+        m.contains("pixtral") || m.contains("minicpm-v") || m.contains("internvl") ||
+        m.contains("claude-3") || m.contains("claude-4") || m.contains("claude-sonnet") ||
+        m.contains("claude-opus") || m.contains("claude-haiku") ||
+        m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-4.5") || m.contains("gpt-5") ||
+        m.contains("openai/o3") || m.contains("openai/o4") || m == "o3" || m == "o4-mini" ||
+        m.contains("gemini") || m.contains("gemma-3") || m.contains("gemma3") ||
+        m.contains("llama-4") || m.contains("grok-4") || m.contains("grok-2-vision") ||
+        m.contains("gigachat-2-max") || m.contains("gigachat-2-pro") ||
+        m.contains("gigachat-3") || m.contains("gigachat-4") ||
+        m.contains("kimi-k2.5") || m.contains("glm-4.5v") || m.contains("glm-4.6v") ||
+        m.contains("qwen-vl") || m.contains("qwen2.5-vl") || m.contains("qwen3-vl") ||
+        m.contains("mistral-small-3.1") || m.contains("mistral-medium-3")) {
+        return true;
+    }
+    if (provider == AiProviderType::AnthropicClaude || provider == AiProviderType::GoogleGemini) {
+        return true;
+    }
+    return false;
+}
+
+int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType provider)
+{
+    const QString m = modelId.trimmed().toLower();
+
+    // Very large context families (1M+)
+    if (m.contains("gemini-2") || m.contains("gemini-1.5") || m.contains("gemini-3") ||
+        m.contains("gpt-4.1") || m.contains("llama-4-scout") || m.contains("qwen-plus") || m.contains("qwen3.5")) {
+        return 1000000;
+    }
+    // 400K family (GPT-5)
+    if (m.contains("gpt-5")) {
+        return 400000;
+    }
+    // 200K-256K family (Claude 3/4, OpenAI o3/o4, Grok-4, Kimi K2/K2.5, Qwen3-Max, GLM-4.7/5)
+    if (m.contains("claude") || m.contains("openai/o3") || m.contains("openai/o4") ||
+        m == "o3" || m == "o4-mini" || m.contains("grok-4") || m.contains("kimi-k2") ||
+        m.contains("qwen3-max") || m.contains("glm-4.7") || m.contains("glm-5")) {
+        return 200000;
+    }
+    // 128K family (DeepSeek V3/R1, Qwen 2.5/3 cloud, GPT-4o, GigaChat-2/3/4, GLM-4.5, Mistral Large)
+    if (m.contains("deepseek") || m.contains("gpt-4o") || m.contains("mistral-large") ||
+        m.contains("gigachat-2") || m.contains("gigachat-3") || m.contains("gigachat-4") ||
+        m.contains("glm-4") || m.contains("llama-3.3") || m.contains("llama-3.1")) {
+        return (provider == AiProviderType::Ollama) ? 65536 : 128000;
+    }
+    if (m.contains("qwen3") || m.contains("qwen2.5") || m.contains("qwen/")) {
+        return (provider == AiProviderType::Ollama) ? 65536 : 128000;
+    }
+    if (m.contains("yandexgpt") || m.contains("gigachat")) {
+        return 32768;
+    }
+
+    switch (provider) {
+    case AiProviderType::GoogleGemini:
+        return 1000000;
+    case AiProviderType::AnthropicClaude:
+        return 200000;
+    case AiProviderType::OpenAI:
+    case AiProviderType::OpenRouter:
+    case AiProviderType::DeepSeek:
+        return 128000;
+    case AiProviderType::GigaChat:
+        return 128000;
+    case AiProviderType::YandexGpt:
+        return 32768;
+    case AiProviderType::Ollama:
+    case AiProviderType::LmStudioOrVllm:
+        return 32768;
+    default:
+        return 128000;
+    }
+}
+
+int AiLlmClient::effectiveContextWindow(const AiProviderProfile &profile)
+{
+    if (profile.contextWindowTokens >= 4096) {
+        return profile.contextWindowTokens;
+    }
+    return guessModelContextWindow(profile.model, profile.provider);
+}
+
+QList<AiProviderProfile> AiLlmClient::builtInPresets()
+{
+    return {
+        AiProviderProfile{
+            "openrouter", "OpenRouter (Claude / GPT / Gemini / DeepSeek)", AiProviderType::OpenRouter,
+            "https://openrouter.ai/api/v1", "", "anthropic/claude-sonnet-4.5", "", false, 0.2, true
+        },
+        AiProviderProfile{
+            "ollama_local", "Ollama (локально · Qwen 3)", AiProviderType::Ollama,
+            "http://localhost:11434/v1", "", "qwen3:14b", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "vllm_local", "vLLM / LM Studio (корпоративный сервер)", AiProviderType::LmStudioOrVllm,
+            "http://localhost:1234/v1", "", "qwen3-32b", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "gigachat", "GigaChat 2 Max (Сбер, РФ)", AiProviderType::GigaChat,
+            "https://gigachat.devices.sberbank.ru/api/v1", "", "GigaChat-2-Max", "GIGACHAT_API_PERS", true, 0.2, true
+        },
+        AiProviderProfile{
+            "yandexgpt", "YandexGPT / AI Studio (Яндекс, РФ)", AiProviderType::YandexGpt,
+            "https://llm.api.cloud.yandex.net/v1", "", "yandexgpt/latest", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "deepseek", "DeepSeek API", AiProviderType::DeepSeek,
+            "https://api.deepseek.com/v1", "", "deepseek-chat", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "openai", "OpenAI (GPT-5)", AiProviderType::OpenAI,
+            "https://api.openai.com/v1", "", "gpt-5", "", false, 0.2, true
+        },
+        AiProviderProfile{
+            "claude", "Anthropic Claude", AiProviderType::AnthropicClaude,
+            "https://api.anthropic.com/v1", "", "claude-sonnet-4-5", "", false, 0.2, true
+        },
+        AiProviderProfile{
+            "gemini", "Google Gemini", AiProviderType::GoogleGemini,
+            "https://generativelanguage.googleapis.com/v1beta/openai", "", "gemini-2.5-pro", "", false, 0.2, true
+        },
+        AiProviderProfile{
+            "custom", "Свой OpenAI-совместимый шлюз", AiProviderType::CustomOpenAi,
+            "http://localhost:8000/v1", "", "model-name", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "qwen_china", "Qwen / Alibaba Cloud (Китай, прямой)", AiProviderType::CustomOpenAi,
+            "https://dashscope.aliyuncs.com/compatible-mode/v1", "", "qwen-plus", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "zhipu_glm", "Zhipu GLM (Китай, прямой · bigmodel.cn)", AiProviderType::CustomOpenAi,
+            "https://open.bigmodel.cn/api/paas/v4", "", "glm-4.7", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "moonshot_kimi", "Moonshot Kimi (Китай, прямой)", AiProviderType::CustomOpenAi,
+            "https://api.moonshot.cn/v1", "", "kimi-k2.5", "", false, 0.2, true
+        }
+    };
+}
+
+void AiLlmClient::sendHttpAsync(const QString &method,
+                                const QString &url,
+                                const QList<QPair<QString, QString>> &headers,
+                                const QByteArray &body,
+                                bool ignoreSslErrors,
+                                HttpCallback callback,
+                                ChunkCallback onChunk,
+                                int maxRetries,
+                                BodyBuilder bodyBuilder,
+                                StreamFlushCallback onStreamEnd)
+{
+    ++mRequestGen;
+    setProperty("_aiReqGen", QVariant::fromValue(mRequestGen));
+    if (mRetryTimer) {
+        mRetryTimer->stop();
+    }
+    mPendingRetryReq.reset();
+    if (mCancelHandle) {
+        mCancelHandle->cancel();
+        mCancelHandle.reset();
+    }
+
+    auto req = std::make_shared<PendingHttpRequest>();
+    req->gen = mRequestGen;
+    req->method = method;
+    req->url = url;
+    req->headers = headers;
+    req->body = body;
+    req->bodyBuilder = std::move(bodyBuilder);
+    req->ignoreSslErrors = ignoreSslErrors;
+    req->maxRetries = qBound(0, maxRetries, 5);
+    req->callback = std::move(callback);
+    req->onChunk = std::move(onChunk);
+    req->onStreamEnd = std::move(onStreamEnd);
+
+    dispatchHttpAttempt(req, 0);
+}
+
+void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt)
+{
+    if (!req || req->gen != mRequestGen) {
+        return;
+    }
+
+    auto cancel = std::make_shared<CancelHandle>();
+    mCancelHandle = cancel;
+    mBusy = true;
+
+#ifdef Q_OS_WIN
+    QPointer<AiLlmClient> self(this);
+    QThread *worker = QThread::create([self, req, attempt, cancel]() mutable {
+        // Build & serialize heavy JSON request payload on the worker thread (keeps GUI thread 0ms non-blocking!)
+        if (req->body.isEmpty() && req->bodyBuilder) {
+            req->body = req->bodyBuilder();
+            req->bodyBuilder = nullptr;
+        }
+        const WinHttpSyncResult r = performWinHttpRequest(
+            req->method, req->url, req->headers, req->body, req->ignoreSslErrors, cancel, req->onChunk);
+        if (req->onStreamEnd && !cancel->cancelled.load()) {
+            req->onStreamEnd();
+        }
+        HttpResult out{r.transportOk, r.statusCode, r.body, r.error, r.retryAfterSec};
+        if (!self) {
+            return;
+        }
+        QMetaObject::invokeMethod(self, [self, req, attempt, cancel, out]() {
+            if (!self || cancel->cancelled.load() || req->gen != self->mRequestGen) {
+                return;
+            }
+            if (self->mCancelHandle == cancel) {
+                self->mCancelHandle.reset();
+            }
+
+            if (attempt < req->maxRetries &&
+                out.transportOk &&
+                AiLlmClient::isTransientHttpError(out.statusCode, out.body)) {
+                const int delayMs = AiLlmClient::computeRetryDelayMs(attempt, out.statusCode, out.retryAfterSec, out.body);
+                const QString reason = extractShortProviderErrorReason(out.body);
+                self->mBusy = true;
+                self->mPendingRetryReq = req;
+                self->mPendingRetryAttempt = attempt + 1;
+                emit self->retryScheduled(attempt + 1, req->maxRetries, delayMs, out.statusCode, reason);
+                if (self->mRetryTimer && self->mRequestGen == req->gen) {
+                    self->mRetryTimer->start(delayMs);
+                }
+                return;
+            }
+
+            self->mBusy = false;
+            if (req->callback) {
+                req->callback(out);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+#else
+    Q_UNUSED(attempt);
+    HttpResult out{false, 0, {}, "Unsupported platform", -1};
+    mBusy = false;
+    if (req->callback) {
+        req->callback(out);
+    }
+#endif
+}
+
+void AiLlmClient::sendChat(const AiProviderProfile &profile,
+                           const QJsonArray &openAiMessages,
+                           const QJsonArray &openAiTools,
+                           const AiChatOptions &options)
+{
+    abort();
+    if (profile.provider == AiProviderType::GigaChat) {
+        ensureGigaChatTokenThenRun(
+            profile,
+            [this, profile, openAiMessages, openAiTools, options](const QString &token) {
+                sendOpenAiCompatible(profile, openAiMessages, openAiTools, token, false, options);
+            },
+            [this](const QString &err) {
+                emit chatFinished(AiLlmResponse{false, err, {}, {}, {}, {}});
+            });
+        return;
+    }
+    if (profile.provider == AiProviderType::AnthropicClaude) {
+        sendAnthropic(profile, openAiMessages, openAiTools, false, options);
+        return;
+    }
+    sendOpenAiCompatible(profile, openAiMessages, openAiTools, QString(), false, options);
+}
+
+void AiLlmClient::testConnection(const AiProviderProfile &profile)
+{
+    abort();
+    const QJsonArray pingMsgs{
+        QJsonObject{{"role", "user"}, {"content", "Ответь одним словом: OK"}}
+    };
+    const QJsonArray noTools;
+    if (profile.provider == AiProviderType::GigaChat) {
+        ensureGigaChatTokenThenRun(
+            profile,
+            [this, profile, pingMsgs, noTools](const QString &token) {
+                sendOpenAiCompatible(profile, pingMsgs, noTools, token, true);
+            },
+            [this](const QString &err) {
+                emit testFinished(false, err);
+            });
+        return;
+    }
+    if (profile.provider == AiProviderType::AnthropicClaude) {
+        sendAnthropic(profile, pingMsgs, noTools, true);
+        return;
+    }
+    sendOpenAiCompatible(profile, pingMsgs, noTools, QString(), true);
+}
+
+void AiLlmClient::fetchModels(const AiProviderProfile &profile)
+{
+    abort();
+
+    auto doFetch = [this, profile](const QString &overrideBearer) {
+        QString endpoint = profile.baseUrl.trimmed();
+        while (endpoint.endsWith('/')) endpoint.chop(1);
+        if (endpoint.isEmpty()) {
+            emit modelsFetched(false, {}, QStringLiteral("Не указан Endpoint URL."));
+            return;
+        }
+        if (endpoint.endsWith("/chat/completions")) {
+            endpoint.chop(QStringLiteral("/chat/completions").size());
+        } else if (endpoint.endsWith("/messages")) {
+            endpoint.chop(QStringLiteral("/messages").size());
+        }
+        endpoint += "/models";
+
+        QList<QPair<QString, QString>> headers{{"Accept", "application/json"}};
+        const QString token = !overrideBearer.isEmpty() ? overrideBearer : profile.apiKey.trimmed();
+
+        if (profile.provider == AiProviderType::AnthropicClaude) {
+            headers.emplaceBack(QStringLiteral("x-api-key"), token);
+            headers.emplaceBack(QStringLiteral("anthropic-version"), QStringLiteral("2023-06-01"));
+        } else if (!token.isEmpty()) {
+            if (profile.provider == AiProviderType::YandexGpt &&
+                !token.startsWith("Bearer ", Qt::CaseInsensitive) &&
+                !token.startsWith("Api-Key ", Qt::CaseInsensitive)) {
+                headers.emplaceBack(QStringLiteral("Authorization"), QStringLiteral("Api-Key ") + token);
+            } else if (token.startsWith("Bearer ", Qt::CaseInsensitive) || token.startsWith("Api-Key ", Qt::CaseInsensitive)) {
+                headers.emplaceBack(QStringLiteral("Authorization"), token);
+            } else {
+                headers.emplaceBack(QStringLiteral("Authorization"), QStringLiteral("Bearer ") + token);
+            }
+        }
+        if (profile.provider == AiProviderType::YandexGpt && !profile.extraParam.trimmed().isEmpty()) {
+            headers.emplaceBack(QStringLiteral("OpenAI-Project"), profile.extraParam.trimmed());
+            headers.emplaceBack(QStringLiteral("x-folder-id"), profile.extraParam.trimmed());
+        }
+
+        sendHttpAsync("GET", endpoint, headers, QByteArray(), profile.ignoreSslErrors,
+                      [this, prov = profile.provider](const HttpResult &r) {
+            if (!r.transportOk) {
+                emit modelsFetched(false, {}, r.error);
+                return;
+            }
+            if (r.statusCode < 200 || r.statusCode >= 300) {
+                emit modelsFetched(false, {}, QString("HTTP %1: %2").arg(r.statusCode).arg(QString::fromUtf8(r.body.left(300))));
+                return;
+            }
+            const QList<AiModelInfo> models = parseModelsInfo(r.body, prov);
+            if (models.isEmpty()) {
+                emit modelsFetched(false, {}, QStringLiteral("Список моделей пуст."));
+                return;
+            }
+            emit modelsFetched(true, models, QString());
+        });
+    };
+
+    if (profile.provider == AiProviderType::GigaChat) {
+        ensureGigaChatTokenThenRun(
+            profile,
+            [doFetch](const QString &token) { doFetch(token); },
+            [this](const QString &err) { emit modelsFetched(false, {}, err); });
+        return;
+    }
+    doFetch(QString());
+}
+
+QList<AiModelInfo> AiLlmClient::parseModelsInfo(const QByteArray &raw, AiProviderType provider)
+{
+    QList<AiModelInfo> out;
+    QSet<QString> seen;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw);
+    if (!doc.isObject()) return out;
+
+    const QJsonObject root = doc.object();
+    const QJsonArray data = root.contains("data") ? root.value("data").toArray() : root.value("models").toArray();
+    for (const QJsonValue &v : data) {
+        const QJsonObject obj = v.toObject();
+        QString id = obj.value("id").toString();
+        if (id.isEmpty()) id = obj.value("name").toString();
+        if (id.isEmpty() || seen.contains(id)) continue;
+        seen.insert(id);
+
+        bool hasExplicitModality = false;
+        bool supportsVision = false;
+
+        // OpenRouter format: architecture.input_modalities: ["text", "image"] or architecture.modality: "text+image->text"
+        if (obj.contains("architecture") && obj.value("architecture").isObject()) {
+            const QJsonObject arch = obj.value("architecture").toObject();
+            if (arch.contains("input_modalities") && arch.value("input_modalities").isArray()) {
+                hasExplicitModality = true;
+                for (const QJsonValue &mv : arch.value("input_modalities").toArray()) {
+                    if (mv.toString().compare(QStringLiteral("image"), Qt::CaseInsensitive) == 0) {
+                        supportsVision = true;
+                        break;
+                    }
+                }
+            } else if (arch.contains("modality")) {
+                hasExplicitModality = true;
+                const QString mod = arch.value("modality").toString().section(QStringLiteral("->"), 0, 0).toLower();
+                supportsVision = mod.contains(QStringLiteral("image"));
+            }
+        }
+        // Alternative provider fields (capabilities.vision / vision)
+        if (!hasExplicitModality && obj.contains("capabilities") && obj.value("capabilities").isObject()) {
+            const QJsonObject caps = obj.value("capabilities").toObject();
+            if (caps.contains("vision")) {
+                hasExplicitModality = true;
+                supportsVision = caps.value("vision").toBool(false);
+            }
+        }
+        if (!hasExplicitModality) {
+            supportsVision = guessModelSupportsVision(id, provider);
+        }
+
+        int ctxLen = obj.value("context_length").toInt(0);
+        if (ctxLen <= 0) ctxLen = obj.value("max_context_length").toInt(0);
+        if (ctxLen <= 0 && obj.value("top_provider").isObject()) {
+            ctxLen = obj.value("top_provider").toObject().value("context_length").toInt(0);
+        }
+        if (ctxLen <= 0) {
+            ctxLen = guessModelContextWindow(id, provider);
+        }
+
+        out.append(AiModelInfo{id, supportsVision, ctxLen});
+    }
+
+    std::sort(out.begin(), out.end(), [](const AiModelInfo &a, const AiModelInfo &b) {
+        return a.id.compare(b.id, Qt::CaseInsensitive) < 0;
+    });
+    return out;
+}
+
+void AiLlmClient::ensureGigaChatTokenThenRun(const AiProviderProfile &profile,
+                                             std::function<void(const QString &token)> onToken,
+                                             std::function<void(const QString &err)> onError)
+{
+    if (profile.apiKey.trimmed().isEmpty()) {
+        onError(QStringLiteral("Для GigaChat укажите Authorization Key (Base64) в поле API Key."));
+        return;
+    }
+
+    const QString keyHash = QString::fromLatin1(
+        QCryptographicHash::hash((profile.apiKey + "|" + profile.extraParam).toUtf8(),
+                                 QCryptographicHash::Sha256).toHex());
+
+    if (!mGigaChatToken.isEmpty() &&
+        mGigaChatTokenKeyHash == keyHash &&
+        QDateTime::currentDateTimeUtc().addSecs(60) < mGigaChatTokenExpiryUtc) {
+        onToken(mGigaChatToken);
+        return;
+    }
+
+    QString authVal = profile.apiKey.trimmed();
+    if (!authVal.startsWith("Basic ", Qt::CaseInsensitive)) {
+        authVal = "Basic " + authVal;
+    }
+    const QString scope = profile.extraParam.trimmed().isEmpty()
+        ? QStringLiteral("GIGACHAT_API_PERS")
+        : profile.extraParam.trimmed();
+
+    QList<QPair<QString, QString>> headers{
+        {"Content-Type", "application/x-www-form-urlencoded"},
+        {"Accept", "application/json"},
+        {"RqUID", QUuid::createUuid().toString(QUuid::WithoutBraces)},
+        {"Authorization", authVal}
+    };
+
+    sendHttpAsync(
+        "POST",
+        QStringLiteral("https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
+        headers,
+        ("scope=" + scope).toUtf8(),
+        profile.ignoreSslErrors,
+        [this, keyHash, onToken = std::move(onToken), onError = std::move(onError)](const HttpResult &r) {
+            if (!r.transportOk) {
+                onError(QStringLiteral("Ошибка OAuth GigaChat: %1").arg(r.error));
+                return;
+            }
+            if (r.statusCode < 200 || r.statusCode >= 300) {
+                onError(QStringLiteral("GigaChat OAuth HTTP %1: %2")
+                            .arg(r.statusCode)
+                            .arg(QString::fromUtf8(r.body.left(400))));
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(r.body);
+            const QString token = doc.object().value("access_token").toString();
+            const qint64 expiresAtMs = static_cast<qint64>(doc.object().value("expires_at").toDouble(0));
+            if (token.isEmpty()) {
+                onError(QStringLiteral("GigaChat OAuth не вернул access_token: %1")
+                            .arg(QString::fromUtf8(r.body.left(400))));
+                return;
+            }
+            mGigaChatToken = token;
+            mGigaChatTokenKeyHash = keyHash;
+            mGigaChatTokenExpiryUtc = expiresAtMs > 0
+                ? QDateTime::fromMSecsSinceEpoch(expiresAtMs, QTimeZone::utc())
+                : QDateTime::currentDateTimeUtc().addSecs(25 * 60);
+            onToken(mGigaChatToken);
+        });
+}
+
+QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
+                                             const QJsonArray &messages,
+                                             const QJsonArray &tools,
+                                             bool isTest,
+                                             const AiChatOptions &options)
+{
+    QString modelName = profile.model.trimmed();
+    if (profile.provider == AiProviderType::YandexGpt &&
+        !modelName.startsWith("gpt://") &&
+        !profile.extraParam.trimmed().isEmpty()) {
+        modelName = QStringLiteral("gpt://%1/%2").arg(profile.extraParam.trimmed(), modelName);
+    }
+
+    const QString urlLow = profile.baseUrl.trimmed().toLower();
+    const QString mLow = modelName.toLower();
+    const bool isDashScope = urlLow.contains("dashscope") || urlLow.contains("aliyuncs.com");
+    const bool isZhipu = urlLow.contains("bigmodel.cn") || urlLow.contains("api.z.ai") || mLow.startsWith("glm-");
+    const bool isMoonshot = urlLow.contains("moonshot.") || mLow.contains("kimi");
+    const bool isDeepSeekDirect = (profile.provider == AiProviderType::DeepSeek) || urlLow.contains("deepseek.com");
+    const bool keepToolTurnReasoning = isDeepSeekDirect || isZhipu || isMoonshot || isDashScope;
+
+    // 1. Clean messages: keep `reasoning_content` ONLY for active tool-call turns on DeepSeek/Kimi/Zhipu/Qwen
+    //    (required by DeepSeek/Kimi thinking API during tool loops, stripped everywhere else to save tokens).
+    int lastUserIdx = -1;
+    for (int i = messages.size() - 1; i >= 0; --i) {
+        if (messages[i].toObject().value("role").toString() == QLatin1String("user")) {
+            lastUserIdx = i;
+            break;
+        }
+    }
+    QJsonArray preparedMessages;
+    for (int i = 0; i < messages.size(); ++i) {
+        QJsonObject msg = messages[i].toObject();
+        QString turnReasoning = msg.value("_turn_reasoning").toString();
+        if (turnReasoning.isEmpty()) {
+            turnReasoning = msg.value("reasoning_content").toString();
+        }
+        msg.remove("_turn_reasoning");
+        msg.remove("reasoning_content");
+        const bool isActiveToolTurn =
+            keepToolTurnReasoning &&
+            !turnReasoning.isEmpty() &&
+            msg.value("role").toString() == QLatin1String("assistant") &&
+            i > lastUserIdx &&
+            !msg.value("tool_calls").toArray().isEmpty();
+        if (isActiveToolTurn) {
+            msg.insert("reasoning_content", turnReasoning);
+        }
+        // Guarantee every historical assistant tool_call carries a valid JSON object string in function.arguments
+        // (strict upstream validators like OpenRouter/Meta/Google/OpenAI return HTTP 400 otherwise).
+        if (msg.value("role").toString() == QLatin1String("assistant") && msg.value("tool_calls").isArray()) {
+            const QJsonArray rawTcs = msg.value("tool_calls").toArray();
+            QJsonArray cleanTcs;
+            for (const QJsonValue &tcv : rawTcs) {
+                QJsonObject tc = tcv.toObject();
+                QJsonObject fn = tc.value("function").toObject();
+                const QString fnName = fn.value("name").toString().trimmed();
+                if (fnName.isEmpty()) continue;
+                QString tcId = tc.value("id").toString().trimmed();
+                if (tcId.isEmpty()) {
+                    tcId = QStringLiteral("call_") + QUuid::createUuid().toString(QUuid::Id128).left(12);
+                }
+                tc.insert("id", tcId);
+                tc.insert("type", QStringLiteral("function"));
+                fn.insert("name", fnName);
+                const QJsonValue rawArgsVal = fn.value("arguments");
+                bool needsRewrite = !rawArgsVal.isString();
+                if (!needsRewrite) {
+                    const QString argStr = rawArgsVal.toString().trimmed();
+                    const QJsonDocument chk = QJsonDocument::fromJson(argStr.toUtf8());
+                    needsRewrite = argStr.isEmpty() || !chk.isObject();
+                }
+                if (needsRewrite) {
+                    const QJsonObject recovered = parseToolArgsDetailed(rawArgsVal);
+                    fn.insert("arguments", QString::fromUtf8(QJsonDocument(recovered).toJson(QJsonDocument::Compact)));
+                }
+                tc.insert("function", fn);
+                cleanTcs.append(tc);
+            }
+            if (!cleanTcs.isEmpty()) {
+                msg.insert("tool_calls", cleanTcs);
+            } else {
+                msg.remove("tool_calls");
+            }
+        }
+        preparedMessages.append(msg);
+    }
+
+    // 2. Apply OpenRouter 3-breakpoint Prompt Caching (system + penultimate history message + last tool)
+    //    for Anthropic Claude and Google Gemini models (~90% input cost reduction on multi-step agent turns).
+    const bool openRouterCache = !isTest && options.enablePromptCaching &&
+                                 profile.provider == AiProviderType::OpenRouter &&
+                                 (mLow.contains("claude") || mLow.contains("anthropic/") || mLow.contains("gemini"));
+    if (openRouterCache) {
+        auto addCacheBreakpointToMsg = [](QJsonObject &msg, int minChars) -> bool {
+            const QJsonValue contentVal = msg.value("content");
+            if (contentVal.isString()) {
+                const QString txt = contentVal.toString();
+                if (txt.size() < minChars) return false;
+                msg.insert("content", QJsonArray{
+                    QJsonObject{
+                        {"type", "text"},
+                        {"text", txt},
+                        {"cache_control", QJsonObject{{"type", "ephemeral"}}}
+                    }
+                });
+                return true;
+            }
+            if (contentVal.isArray()) {
+                QJsonArray arr = contentVal.toArray();
+                for (int k = arr.size() - 1; k >= 0; --k) {
+                    QJsonObject blk = arr[k].toObject();
+                    if (blk.value("type").toString() == QLatin1String("text") &&
+                        blk.value("text").toString().size() >= minChars) {
+                        blk.insert("cache_control", QJsonObject{{"type", "ephemeral"}});
+                        arr[k] = blk;
+                        msg.insert("content", arr);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        if (!preparedMessages.isEmpty()) {
+            QJsonObject firstMsg = preparedMessages[0].toObject();
+            if (firstMsg.value("role").toString() == QLatin1String("system") &&
+                addCacheBreakpointToMsg(firstMsg, 1000)) {
+                preparedMessages[0] = firstMsg;
+            }
+        }
+        if (preparedMessages.size() >= 3) {
+            for (int i = preparedMessages.size() - 2; i >= 1; --i) {
+                QJsonObject msg = preparedMessages[i].toObject();
+                const QString role = msg.value("role").toString();
+                if ((role == QLatin1String("user") || role == QLatin1String("tool")) &&
+                    addCacheBreakpointToMsg(msg, 200)) {
+                    preparedMessages[i] = msg;
+                    break;
+                }
+            }
+        }
+    }
+
+    const bool useStream = !isTest && options.enableStreaming &&
+                           profile.provider != AiProviderType::GigaChat &&
+                           profile.provider != AiProviderType::YandexGpt;
+
+    QJsonObject body;
+    body.insert("model", modelName);
+    body.insert("messages", preparedMessages);
+
+    // OpenAI strict o1/o3/o4 reasoning models reject custom `temperature`
+    const bool omitTemperature =
+        (profile.provider == AiProviderType::OpenAI) &&
+        (mLow == QLatin1String("o1") || mLow.startsWith("o1-") ||
+         mLow == QLatin1String("o3") || mLow.startsWith("o3-") ||
+         mLow.startsWith("o4-"));
+    if (!omitTemperature) {
+        body.insert("temperature", profile.temperature);
+    }
+
+    const int maxOut = (options.maxOutputTokens > 0) ? options.maxOutputTokens : profile.maxOutputTokens;
+    if (!isTest && maxOut > 0) {
+        if (profile.provider == AiProviderType::OpenAI &&
+            (omitTemperature || mLow.contains("gpt-5"))) {
+            body.insert("max_completion_tokens", maxOut);
+        } else {
+            body.insert("max_tokens", maxOut);
+        }
+    }
+
+    // 3. Per-provider Reasoning / Thinking depth control (Russian, direct Chinese, local, and global servers)
+    if (!isTest && options.reasoningEffort != AiReasoningEffort::Auto) {
+        const AiReasoningEffort eff = options.reasoningEffort;
+        const QString effortStr =
+            (eff == AiReasoningEffort::Low) ? QStringLiteral("low")
+            : (eff == AiReasoningEffort::Medium) ? QStringLiteral("medium")
+            : (eff == AiReasoningEffort::High) ? QStringLiteral("high")
+            : QStringLiteral("none");
+
+        if (profile.provider == AiProviderType::OpenRouter) {
+            if (eff == AiReasoningEffort::Off) {
+                body.insert("reasoning", QJsonObject{{"enabled", false}});
+            } else {
+                body.insert("reasoning", QJsonObject{{"effort", effortStr}});
+            }
+        } else if (isDashScope) {
+            // Alibaba Cloud DashScope (Qwen3 / Qwen-Plus / Qwen3.5) direct OpenAI-compatible mode
+            if (eff == AiReasoningEffort::Off) {
+                body.insert("enable_thinking", false);
+            } else {
+                const int budget = (eff == AiReasoningEffort::Low) ? 1024
+                                   : (eff == AiReasoningEffort::Medium) ? 4096 : 12000;
+                body.insert("enable_thinking", true);
+                body.insert("thinking_budget", budget);
+            }
+        } else if (isDeepSeekDirect || isZhipu || isMoonshot) {
+            // Direct Chinese APIs: DeepSeek (api.deepseek.com), Zhipu GLM (open.bigmodel.cn), Moonshot Kimi (api.moonshot.cn)
+            if (eff == AiReasoningEffort::Off) {
+                body.insert("thinking", QJsonObject{{"type", "disabled"}});
+            } else {
+                body.insert("thinking", QJsonObject{{"type", "enabled"}});
+                body.insert("reasoning_effort", effortStr);
+            }
+        } else if (profile.provider == AiProviderType::Ollama) {
+            if (eff == AiReasoningEffort::Off) {
+                body.insert("think", false);
+            } else {
+                body.insert("reasoning_effort", effortStr);
+            }
+        } else if (profile.provider == AiProviderType::LmStudioOrVllm) {
+            if (eff == AiReasoningEffort::Off &&
+                (mLow.contains("qwen") || mLow.contains("deepseek") || mLow.contains("glm"))) {
+                body.insert("chat_template_kwargs", QJsonObject{{"enable_thinking", false}});
+            } else {
+                body.insert("reasoning_effort", effortStr);
+            }
+        } else if (profile.provider == AiProviderType::YandexGpt) {
+            if (eff == AiReasoningEffort::Off && mLow.contains("qwen")) {
+                body.insert("enable_thinking", false);
+            } else {
+                body.insert("reasoning_effort", effortStr);
+            }
+        } else {
+            // GigaChat (3.5/4 Reasoning), OpenAI (GPT-5/o3/o4), Google Gemini, or generic OpenAI-compatible gateway
+            body.insert("reasoning_effort", effortStr);
+        }
+    }
+
+    if (!isTest && (profile.provider == AiProviderType::OpenRouter || urlLow.contains("openrouter.ai")) &&
+        (options.openRouterDenyDataCollection || options.openRouterStrictZdr)) {
+        QJsonObject provRouting;
+        if (options.openRouterDenyDataCollection) {
+            provRouting.insert("data_collection", "deny");
+        }
+        if (options.openRouterStrictZdr) {
+            provRouting.insert("zdr", true);
+        }
+        body.insert("provider", provRouting);
+    }
+
+    if (useStream) {
+        body.insert("stream", true);
+        if (profile.provider == AiProviderType::OpenAI ||
+            profile.provider == AiProviderType::OpenRouter ||
+            profile.provider == AiProviderType::DeepSeek ||
+            isDashScope || isZhipu || isMoonshot) {
+            body.insert("stream_options", QJsonObject{{"include_usage", true}});
+        }
+    }
+
+    if (!tools.isEmpty()) {
+        if (profile.provider == AiProviderType::GigaChat) {
+            QJsonArray functions;
+            for (const QJsonValue &v : tools) {
+                functions.append(v.toObject().value("function").toObject());
+            }
+            body.insert("functions", functions);
+            body.insert("function_call", "auto");
+        } else {
+            QJsonArray preparedTools = tools;
+            if (openRouterCache && !preparedTools.isEmpty()) {
+                QJsonObject lastTool = preparedTools.last().toObject();
+                lastTool.insert("cache_control", QJsonObject{{"type", "ephemeral"}});
+                preparedTools[preparedTools.size() - 1] = lastTool;
+            }
+            body.insert("tools", preparedTools);
+            body.insert("tool_choice", "auto");
+        }
+    }
+    return body;
+}
+
+void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
+                                       const QJsonArray &messages,
+                                       const QJsonArray &tools,
+                                       const QString &overrideBearerToken,
+                                       bool isTest,
+                                       const AiChatOptions &options)
+{
+    QString endpoint = profile.baseUrl.trimmed();
+    while (endpoint.endsWith('/')) endpoint.chop(1);
+    if (endpoint.isEmpty() || profile.model.trimmed().isEmpty()) {
+        const QString msg = QStringLiteral("Укажите URL и имя модели в настройках провайдера.");
+        if (isTest) emit testFinished(false, msg);
+        else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+        return;
+    }
+    if (!endpoint.endsWith("/chat/completions")) {
+        endpoint += "/chat/completions";
+    }
+
+    const bool useStream = !isTest && options.enableStreaming &&
+                           profile.provider != AiProviderType::GigaChat &&
+                           profile.provider != AiProviderType::YandexGpt;
+
+    QList<QPair<QString, QString>> headers{
+        {"Content-Type", "application/json"},
+        {"Accept", useStream ? "text/event-stream, application/json" : "application/json"}
+    };
+
+    const QString token = !overrideBearerToken.isEmpty() ? overrideBearerToken : profile.apiKey.trimmed();
+    if (!token.isEmpty()) {
+        if (profile.provider == AiProviderType::YandexGpt &&
+            !token.startsWith("Bearer ", Qt::CaseInsensitive) &&
+            !token.startsWith("Api-Key ", Qt::CaseInsensitive)) {
+            headers.emplaceBack(QStringLiteral("Authorization"), QStringLiteral("Api-Key ") + token);
+        } else if (token.startsWith("Bearer ", Qt::CaseInsensitive) || token.startsWith("Api-Key ", Qt::CaseInsensitive)) {
+            headers.emplaceBack(QStringLiteral("Authorization"), token);
+        } else {
+            headers.emplaceBack(QStringLiteral("Authorization"), QStringLiteral("Bearer ") + token);
+        }
+    }
+
+    if (profile.provider == AiProviderType::YandexGpt && !profile.extraParam.trimmed().isEmpty()) {
+        headers.emplaceBack(QStringLiteral("OpenAI-Project"), profile.extraParam.trimmed());
+        headers.emplaceBack(QStringLiteral("x-folder-id"), profile.extraParam.trimmed());
+    }
+    if (profile.provider == AiProviderType::OpenRouter) {
+        headers.emplaceBack(QStringLiteral("HTTP-Referer"), QStringLiteral("https://vproject.local"));
+        headers.emplaceBack(QStringLiteral("X-Title"), QStringLiteral("VProject AI Engineer"));
+    }
+
+    BodyBuilder bodyBuilder = [profile, messages, tools, isTest, options]() -> QByteArray {
+        const QJsonObject body = AiLlmClient::buildOpenAiChatBody(profile, messages, tools, isTest, options);
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    };
+
+    ChunkCallback chunkCb;
+    StreamFlushCallback onStreamEnd;
+    if (useStream) {
+        QPointer<AiLlmClient> self(this);
+        const quint64 expectedGen = mRequestGen + 1;
+        auto sseBuf = std::make_shared<QByteArray>();
+        auto seenToolNames = std::make_shared<QSet<int>>();
+        auto coalescer = std::make_shared<SseDeltaCoalescer>();
+        coalescer->self = self;
+        coalescer->expectedGen = expectedGen;
+        chunkCb = [self, expectedGen, sseBuf, seenToolNames, coalescer](const QByteArray &chunk) {
+            sseBuf->append(chunk);
+            for (;;) {
+                const int nl = sseBuf->indexOf('\n');
+                if (nl < 0) break;
+                QByteArray line = sseBuf->left(nl).trimmed();
+                sseBuf->remove(0, nl + 1);
+                if (!line.startsWith("data:")) continue;
+                const QByteArray payload = line.mid(5).trimmed();
+                if (payload.isEmpty() || payload == "[DONE]") continue;
+                const QJsonDocument d = QJsonDocument::fromJson(payload);
+                if (!d.isObject()) continue;
+                const QJsonArray choices = d.object().value("choices").toArray();
+                if (choices.isEmpty()) continue;
+                const QJsonObject delta = choices.first().toObject().value("delta").toObject();
+                const QString txt = delta.value("content").toString();
+                if (!txt.isEmpty()) {
+                    coalescer->pushContent(txt);
+                }
+                QString rTxt;
+                if (delta.value("reasoning").isString()) rTxt = delta.value("reasoning").toString();
+                else if (delta.value("reasoning_content").isString()) rTxt = delta.value("reasoning_content").toString();
+                else if (delta.value("reasoning_details").isArray()) {
+                    for (const QJsonValue &rv : delta.value("reasoning_details").toArray()) {
+                        const QJsonObject ro = rv.toObject();
+                        const QString part = ro.value("text").isString() ? ro.value("text").toString() : ro.value("summary").toString();
+                        if (!part.isEmpty()) rTxt += part;
+                    }
+                }
+                if (!rTxt.isEmpty()) {
+                    coalescer->pushReasoning(rTxt);
+                }
+                for (const QJsonValue &tcv : delta.value("tool_calls").toArray()) {
+                    const QJsonObject tco = tcv.toObject();
+                    const int idx = tco.value("index").toInt(0);
+                    const QString tName = tco.value("function").toObject().value("name").toString();
+                    if (!tName.isEmpty() && !seenToolNames->contains(idx) && self) {
+                        seenToolNames->insert(idx);
+                        coalescer->flush(true);
+                        QMetaObject::invokeMethod(self, [self, expectedGen, tName]() {
+                            if (self && self->mRequestGen == expectedGen) emit self->streamToolCallStarted(tName);
+                        }, Qt::QueuedConnection);
+                    }
+                }
+            }
+        };
+        onStreamEnd = [coalescer]() {
+            coalescer->flush(true);
+        };
+    }
+
+    sendHttpAsync(
+        "POST",
+        endpoint,
+        headers,
+        QByteArray(),
+        profile.ignoreSslErrors,
+        [this, isTest, useStream](const HttpResult &r) {
+            if (!r.transportOk) {
+                const QString msg = QStringLiteral("Сетевая ошибка: %1").arg(r.error);
+                if (isTest) emit testFinished(false, msg);
+                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                return;
+            }
+            if (r.statusCode < 200 || r.statusCode >= 300) {
+                const QString msg = formatHttpErrorForUser(r.statusCode, r.body);
+                if (isTest) emit testFinished(false, msg);
+                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                return;
+            }
+            const QByteArray trimmed = r.body.trimmed();
+            const bool isSsePayload = useStream &&
+                (trimmed.startsWith("data:") || trimmed.startsWith(":") || trimmed.contains("\ndata:"));
+            const AiLlmResponse parsed = isSsePayload
+                ? parseOpenAiSseStream(r.body)
+                : parseOpenAiResponse(r.body);
+            if (isTest) {
+                emit testFinished(parsed.ok, parsed.ok
+                    ? QStringLiteral("Подключение успешно! Ответ модели: %1").arg(parsed.content.left(120))
+                    : parsed.error);
+            } else {
+                emit chatFinished(parsed);
+            }
+        },
+        std::move(chunkCb),
+        isTest ? 0 : 3,
+        std::move(bodyBuilder),
+        std::move(onStreamEnd));
+}
+
+AiLlmResponse AiLlmClient::parseOpenAiResponse(const QByteArray &raw)
+{
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return AiLlmResponse{false, QStringLiteral("Некорректный JSON: %1").arg(parseErr.errorString()), {}, {}, {}};
+    }
+
+    const QJsonObject root = doc.object();
+    if (root.contains("error") && root.value("error").isObject()) {
+        const QString errMsg = root.value("error").toObject().value("message").toString();
+        if (!errMsg.isEmpty()) {
+            return AiLlmResponse{false, QStringLiteral("Ошибка API: %1").arg(errMsg), {}, {}, {}};
+        }
+    }
+
+    const QJsonArray choices = root.value("choices").toArray();
+    if (choices.isEmpty()) {
+        return AiLlmResponse{false, QStringLiteral("Пустой ответ модели: %1").arg(QString::fromUtf8(raw.left(400))), {}, {}, {}};
+    }
+
+    const QJsonObject firstChoice = choices.first().toObject();
+    const QString finishReason = firstChoice.value("finish_reason").toString();
+    QJsonObject message = firstChoice.value("message").toObject();
+    AiLlmResponse res;
+    res.ok = true;
+    res.content = message.value("content").toString().trimmed();
+    if (res.content.isEmpty()) {
+        const QString refusal = message.value("refusal").toString().trimmed();
+        if (!refusal.isEmpty()) {
+            res.content = refusal;
+        }
+    }
+
+    const QJsonArray toolCalls = message.value("tool_calls").toArray();
+    QJsonArray normToolCalls;
+    for (const QJsonValue &tcVal : toolCalls) {
+        const QJsonObject tc = tcVal.toObject();
+        const QJsonObject fn = tc.value("function").toObject();
+        const QString fnName = fn.value("name").toString().trimmed();
+        if (fnName.isEmpty()) {
+            continue;
+        }
+        AiToolCall call;
+        call.id = tc.value("id").toString().trimmed();
+        if (call.id.isEmpty()) {
+            call.id = "call_" + QUuid::createUuid().toString(QUuid::Id128).left(12);
+        }
+        call.name = fnName;
+        call.arguments = parseToolArgsDetailed(fn.value("arguments"), &call.argumentsParseFailed, &call.rawArgumentsSnippet);
+        res.toolCalls.append(call);
+
+        // Preserve any provider-specific extension fields on tc (e.g. extra_content / thought_signature),
+        // while guaranteeing valid id, type, name, and compact valid JSON string in function.arguments.
+        QJsonObject normTc = tc;
+        normTc.insert("id", call.id);
+        normTc.insert("type", QStringLiteral("function"));
+        QJsonObject normFn = fn;
+        normFn.insert("name", call.name);
+        normFn.insert("arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact)));
+        normTc.insert("function", normFn);
+        normToolCalls.append(normTc);
+    }
+    if (!normToolCalls.isEmpty()) {
+        message.insert("tool_calls", normToolCalls);
+    } else if (message.contains("tool_calls")) {
+        message.remove("tool_calls");
+    }
+
+    if (res.toolCalls.isEmpty() && message.contains("function_call") && message.value("function_call").isObject()) {
+        const QJsonObject fc = message.value("function_call").toObject();
+        const QString fcName = fc.value("name").toString().trimmed();
+        if (!fcName.isEmpty()) {
+            AiToolCall call;
+            call.id = "giga_" + QUuid::createUuid().toString(QUuid::Id128).left(12);
+            call.name = fcName;
+            call.arguments = parseToolArgsDetailed(fc.value("arguments"), &call.argumentsParseFailed, &call.rawArgumentsSnippet);
+            res.toolCalls.append(call);
+
+            QJsonArray normCalls;
+            normCalls.append(QJsonObject{
+                {"id", call.id},
+                {"type", "function"},
+                {"function", QJsonObject{
+                    {"name", call.name},
+                    {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
+                }}
+            });
+            message.insert("tool_calls", normCalls);
+        }
+    }
+
+    // Always extract reasoning/thinking even when tool_calls are present so UI can show why the model acts
+    {
+        QString rTxt = message.value("reasoning").toString().trimmed();
+        if (rTxt.isEmpty()) rTxt = message.value("reasoning_content").toString().trimmed();
+        if (rTxt.isEmpty() && message.value("reasoning_details").isArray()) {
+            QStringList rParts;
+            for (const QJsonValue &rv : message.value("reasoning_details").toArray()) {
+                const QJsonObject ro = rv.toObject();
+                const QString part = ro.value("text").isString() ? ro.value("text").toString().trimmed()
+                                                                 : ro.value("summary").toString().trimmed();
+                if (!part.isEmpty()) rParts << part;
+            }
+            rTxt = rParts.join(QStringLiteral("\n")).trimmed();
+        }
+        res.reasoning = rTxt;
+    }
+
+    // Extract inline <think>...</think> blocks (GigaChat Reasoning, Ollama Qwen3/DeepSeek-R1, vLLM)
+    if (res.content.contains(QStringLiteral("<think>"), Qt::CaseInsensitive)) {
+        static const QRegularExpression thinkRe(
+            QStringLiteral("<think>([\\s\\S]*?)</think>"),
+            QRegularExpression::CaseInsensitiveOption);
+        QStringList extracted;
+        auto it = thinkRe.globalMatch(res.content);
+        while (it.hasNext()) {
+            const QString t = it.next().captured(1).trimmed();
+            if (!t.isEmpty()) extracted << t;
+        }
+        res.content.remove(thinkRe);
+        const int unclosedIdx = res.content.indexOf(QStringLiteral("<think>"), 0, Qt::CaseInsensitive);
+        if (unclosedIdx >= 0) {
+            const QString tailThink = res.content.mid(unclosedIdx + 7).trimmed();
+            if (!tailThink.isEmpty()) extracted << tailThink;
+            res.content = res.content.left(unclosedIdx);
+        }
+        res.content = res.content.trimmed();
+        if (!extracted.isEmpty()) {
+            if (!res.reasoning.isEmpty()) res.reasoning += QStringLiteral("\n");
+            res.reasoning += extracted.join(QStringLiteral("\n"));
+        }
+        message.insert("content", res.content);
+    }
+
+    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
+        if (!res.reasoning.isEmpty()) {
+            res.content = res.reasoning;
+            res.reasoning.clear();
+        } else {
+            return AiLlmResponse{
+                false,
+                QStringLiteral("Модель вернула пустой ответ (finish_reason=%1). Попробуйте повторить запрос или очистить чат.")
+                    .arg(finishReason.isEmpty() ? QStringLiteral("unknown") : finishReason),
+                {}, {}, {}
+            };
+        }
+    }
+
+    // Keep rawAssistantMessage clean for subsequent turns (don't echo huge reasoning blobs back into history)
+    message.remove("reasoning");
+    message.remove("reasoning_content");
+    message.remove("reasoning_details");
+    res.rawAssistantMessage = message;
+
+    // Parse OpenAI / OpenRouter / DeepSeek token usage
+    if (root.contains("usage") && root.value("usage").isObject()) {
+        const QJsonObject u = root.value("usage").toObject();
+        res.usage.promptTokens = u.value("prompt_tokens").toInt(0);
+        res.usage.completionTokens = u.value("completion_tokens").toInt(0);
+        res.usage.totalTokens = u.value("total_tokens").toInt(res.usage.promptTokens + res.usage.completionTokens);
+        res.usage.cachedTokens = u.value("prompt_tokens_details").toObject().value("cached_tokens").toInt(
+            u.value("prompt_cache_hit_tokens").toInt(0));
+        if (u.contains("cost") && u.value("cost").isDouble()) {
+            res.usage.costUsd = u.value("cost").toDouble(-1.0);
+        }
+    }
+    return res;
+}
+
+AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
+{
+    const QByteArray trimmedAll = rawSse.trimmed();
+    if (trimmedAll.startsWith('{') && !trimmedAll.contains("\ndata:")) {
+        return parseOpenAiResponse(rawSse);
+    }
+
+    QString content;
+    QString reasoning;
+    QString finishReason;
+    QString apiError;
+    AiTokenUsage usage;
+
+    struct PendingTool {
+        QString id;
+        QString name;
+        QString argsBuf;
+    };
+    QMap<int, PendingTool> toolsByIdx;
+
+    const QList<QByteArray> lines = rawSse.split('\n');
+    for (QByteArray line : lines) {
+        line = line.trimmed();
+        if (!line.startsWith("data:")) continue;
+        const QByteArray payload = line.mid(5).trimmed();
+        if (payload.isEmpty() || payload == "[DONE]") continue;
+
+        const QJsonDocument doc = QJsonDocument::fromJson(payload);
+        if (!doc.isObject()) continue;
+        const QJsonObject root = doc.object();
+
+        if (root.contains("error") && root.value("error").isObject()) {
+            const QString msg = root.value("error").toObject().value("message").toString();
+            if (!msg.isEmpty()) apiError = msg;
+        }
+        if (root.contains("usage") && root.value("usage").isObject()) {
+            const QJsonObject u = root.value("usage").toObject();
+            if (u.value("prompt_tokens").toInt(0) > 0) usage.promptTokens = u.value("prompt_tokens").toInt(0);
+            if (u.value("completion_tokens").toInt(0) > 0) usage.completionTokens = u.value("completion_tokens").toInt(0);
+            if (u.value("total_tokens").toInt(0) > 0) usage.totalTokens = u.value("total_tokens").toInt(0);
+            const int cached = u.value("prompt_tokens_details").toObject().value("cached_tokens").toInt(
+                u.value("prompt_cache_hit_tokens").toInt(0));
+            if (cached > 0) usage.cachedTokens = cached;
+            if (u.contains("cost") && u.value("cost").isDouble()) usage.costUsd = u.value("cost").toDouble(-1.0);
+        }
+
+        const QJsonArray choices = root.value("choices").toArray();
+        if (choices.isEmpty()) continue;
+        const QJsonObject c0 = choices.first().toObject();
+        if (!c0.value("finish_reason").toString().isEmpty()) {
+            finishReason = c0.value("finish_reason").toString();
+        }
+        const QJsonObject delta = c0.value("delta").toObject();
+        if (delta.contains("content") && delta.value("content").isString()) {
+            content += delta.value("content").toString();
+        }
+        if (delta.contains("reasoning") && delta.value("reasoning").isString()) {
+            reasoning += delta.value("reasoning").toString();
+        } else if (delta.contains("reasoning_content") && delta.value("reasoning_content").isString()) {
+            reasoning += delta.value("reasoning_content").toString();
+        } else if (delta.value("reasoning_details").isArray()) {
+            for (const QJsonValue &rv : delta.value("reasoning_details").toArray()) {
+                const QJsonObject ro = rv.toObject();
+                const QString part = ro.value("text").isString() ? ro.value("text").toString() : ro.value("summary").toString();
+                if (!part.isEmpty()) reasoning += part;
+            }
+        }
+        for (const QJsonValue &tcv : delta.value("tool_calls").toArray()) {
+            const QJsonObject tc = tcv.toObject();
+            const int idx = tc.value("index").toInt(0);
+            auto &pt = toolsByIdx[idx];
+            if (!tc.value("id").toString().isEmpty()) pt.id = tc.value("id").toString();
+            const QJsonObject fn = tc.value("function").toObject();
+            if (!fn.value("name").toString().isEmpty()) pt.name += fn.value("name").toString();
+            if (!fn.value("arguments").toString().isEmpty()) pt.argsBuf += fn.value("arguments").toString();
+        }
+    }
+
+    if (!apiError.isEmpty() && content.isEmpty() && toolsByIdx.isEmpty()) {
+        return AiLlmResponse{false, QStringLiteral("Ошибка API: %1").arg(apiError), {}, {}, {}, usage};
+    }
+
+    AiLlmResponse res;
+    res.ok = true;
+    res.content = content.trimmed();
+    res.usage = usage;
+    if (res.usage.totalTokens == 0) {
+        res.usage.totalTokens = res.usage.promptTokens + res.usage.completionTokens;
+    }
+
+    QJsonArray normToolCalls;
+    for (auto it = toolsByIdx.constBegin(); it != toolsByIdx.constEnd(); ++it) {
+        const auto &pt = it.value();
+        if (pt.name.trimmed().isEmpty()) continue;
+        AiToolCall call;
+        call.id = pt.id.isEmpty() ? ("call_" + QUuid::createUuid().toString(QUuid::Id128).left(12)) : pt.id;
+        call.name = pt.name.trimmed();
+        call.arguments = parseToolArgsDetailed(pt.argsBuf, &call.argumentsParseFailed, &call.rawArgumentsSnippet);
+        res.toolCalls.append(call);
+        normToolCalls.append(QJsonObject{
+            {"id", call.id},
+            {"type", "function"},
+            {"function", QJsonObject{
+                {"name", call.name},
+                {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
+            }}
+        });
+    }
+
+    res.reasoning = reasoning.trimmed();
+    if (res.content.contains(QStringLiteral("<think>"), Qt::CaseInsensitive)) {
+        static const QRegularExpression thinkRe(
+            QStringLiteral("<think>([\\s\\S]*?)</think>"),
+            QRegularExpression::CaseInsensitiveOption);
+        QStringList extracted;
+        auto it = thinkRe.globalMatch(res.content);
+        while (it.hasNext()) {
+            const QString t = it.next().captured(1).trimmed();
+            if (!t.isEmpty()) extracted << t;
+        }
+        res.content.remove(thinkRe);
+        const int unclosedIdx = res.content.indexOf(QStringLiteral("<think>"), 0, Qt::CaseInsensitive);
+        if (unclosedIdx >= 0) {
+            const QString tailThink = res.content.mid(unclosedIdx + 7).trimmed();
+            if (!tailThink.isEmpty()) extracted << tailThink;
+            res.content = res.content.left(unclosedIdx);
+        }
+        res.content = res.content.trimmed();
+        if (!extracted.isEmpty()) {
+            if (!res.reasoning.isEmpty()) res.reasoning += QStringLiteral("\n");
+            res.reasoning += extracted.join(QStringLiteral("\n"));
+        }
+    }
+    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
+        if (!res.reasoning.isEmpty()) {
+            res.content = res.reasoning;
+            res.reasoning.clear();
+        } else {
+            return AiLlmResponse{
+                false,
+                QStringLiteral("Модель вернула пустой поток (finish_reason=%1). Попробуйте повторить запрос.")
+                    .arg(finishReason.isEmpty() ? QStringLiteral("unknown") : finishReason),
+                {}, {}, {}, usage
+            };
+        }
+    }
+
+    QJsonObject normMsg;
+    normMsg.insert("role", "assistant");
+    normMsg.insert("content", res.content);
+    if (!normToolCalls.isEmpty()) {
+        normMsg.insert("tool_calls", normToolCalls);
+    }
+    res.rawAssistantMessage = normMsg;
+    return res;
+}
+
+QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &profile,
+                                                      const QJsonArray &messages,
+                                                      const QJsonArray &tools,
+                                                      bool enablePromptCaching,
+                                                      const AiChatOptions &options)
+{
+    QString systemText;
+    QJsonArray anthropicMessages;
+
+    for (const QJsonValue &v : messages) {
+        const QJsonObject m = v.toObject();
+        const QString role = m.value("role").toString();
+
+        if (role == "system") {
+            if (!systemText.isEmpty()) systemText += "\n\n";
+            systemText += m.value("content").toString();
+            continue;
+        }
+        if (role == "user") {
+            QJsonArray userBlocks;
+            const QJsonValue contentVal = m.value("content");
+            if (contentVal.isArray()) {
+                for (const QJsonValue &partVal : contentVal.toArray()) {
+                    const QJsonObject part = partVal.toObject();
+                    const QString pType = part.value("type").toString();
+                    if (pType == "text") {
+                        const QString t = part.value("text").toString();
+                        if (!t.isEmpty()) userBlocks.append(QJsonObject{{"type", "text"}, {"text", t}});
+                    } else if (pType == "image_url") {
+                        const QString url = part.value("image_url").toObject().value("url").toString();
+                        // Parse data:<mime>;base64,<data>
+                        const int base64Pos = url.indexOf(QStringLiteral(";base64,"));
+                        if (url.startsWith(QStringLiteral("data:")) && base64Pos > 5) {
+                            const QString mediaType = url.mid(5, base64Pos - 5);
+                            const QString b64Data = url.mid(base64Pos + 8);
+                            userBlocks.append(QJsonObject{
+                                {"type", "image"},
+                                {"source", QJsonObject{
+                                    {"type", "base64"},
+                                    {"media_type", mediaType},
+                                    {"data", b64Data}
+                                }}
+                            });
+                        }
+                    }
+                }
+            } else {
+                const QString t = contentVal.toString();
+                if (!t.isEmpty()) userBlocks.append(QJsonObject{{"type", "text"}, {"text", t}});
+            }
+
+            if (userBlocks.isEmpty()) continue;
+
+            // Merge consecutive user messages (e.g., tool_result followed by Vision image user message)
+            if (!anthropicMessages.isEmpty()) {
+                QJsonObject last = anthropicMessages.last().toObject();
+                if (last.value("role").toString() == "user") {
+                    QJsonArray merged;
+                    if (last.value("content").isArray()) {
+                        merged = last.value("content").toArray();
+                    } else {
+                        merged.append(QJsonObject{{"type", "text"}, {"text", last.value("content").toString()}});
+                    }
+                    for (const QJsonValue &b : userBlocks) merged.append(b);
+                    last.insert("content", merged);
+                    anthropicMessages[anthropicMessages.size() - 1] = last;
+                    continue;
+                }
+            }
+            anthropicMessages.append(QJsonObject{
+                {"role", "user"},
+                {"content", userBlocks}
+            });
+            continue;
+        }
+        if (role == "assistant") {
+            QJsonArray blocks;
+            const QString txt = m.value("content").toString();
+            if (!txt.isEmpty()) {
+                blocks.append(QJsonObject{{"type", "text"}, {"text", txt}});
+            }
+            for (const QJsonValue &tcVal : m.value("tool_calls").toArray()) {
+                const QJsonObject tc = tcVal.toObject();
+                const QJsonObject fn = tc.value("function").toObject();
+                const QJsonObject inputObj = parseToolArgsDetailed(fn.value("arguments"));
+                blocks.append(QJsonObject{
+                    {"type", "tool_use"},
+                    {"id", tc.value("id").toString()},
+                    {"name", fn.value("name").toString()},
+                    {"input", inputObj}
+                });
+            }
+            if (!blocks.isEmpty()) {
+                anthropicMessages.append(QJsonObject{{"role", "assistant"}, {"content", blocks}});
+            }
+            continue;
+        }
+        if (role == "tool") {
+            QJsonObject trBlock{
+                {"type", "tool_result"},
+                {"tool_use_id", m.value("tool_call_id").toString()},
+                {"content", m.value("content").toString()}
+            };
+            if (!anthropicMessages.isEmpty()) {
+                QJsonObject last = anthropicMessages.last().toObject();
+                if (last.value("role").toString() == "user" && last.value("content").isArray()) {
+                    QJsonArray arr = last.value("content").toArray();
+                    arr.append(trBlock);
+                    last.insert("content", arr);
+                    anthropicMessages[anthropicMessages.size() - 1] = last;
+                    continue;
+                }
+            }
+            anthropicMessages.append(QJsonObject{
+                {"role", "user"},
+                {"content", QJsonArray{trBlock}}
+            });
+        }
+    }
+
+    QJsonObject body;
+    body.insert("model", profile.model.trimmed());
+    const int userMaxOut = (options.maxOutputTokens > 0) ? options.maxOutputTokens : profile.maxOutputTokens;
+    const AiReasoningEffort eff = options.reasoningEffort;
+    if (eff == AiReasoningEffort::Low || eff == AiReasoningEffort::Medium || eff == AiReasoningEffort::High) {
+        const int budget = (eff == AiReasoningEffort::Low) ? 1024
+                           : (eff == AiReasoningEffort::Medium) ? 4096 : 10000;
+        body.insert("thinking", QJsonObject{
+            {"type", "enabled"},
+            {"budget_tokens", budget}
+        });
+        // Anthropic requires max_tokens > budget_tokens and forbids custom temperature when thinking is enabled
+        const int minTotal = budget + 4096;
+        body.insert("max_tokens", (userMaxOut > budget + 512) ? userMaxOut : minTotal);
+    } else {
+        body.insert("max_tokens", userMaxOut > 0 ? userMaxOut : 4096);
+        body.insert("temperature", profile.temperature);
+    }
+    if (!systemText.isEmpty()) {
+        if (enablePromptCaching && systemText.size() >= 1000) {
+            body.insert("system", QJsonArray{
+                QJsonObject{
+                    {"type", "text"},
+                    {"text", systemText},
+                    {"cache_control", QJsonObject{{"type", "ephemeral"}}}
+                }
+            });
+        } else {
+            body.insert("system", systemText);
+        }
+    }
+
+    // Add cache breakpoint on penultimate user message in multi-turn conversations
+    if (enablePromptCaching && anthropicMessages.size() >= 3) {
+        for (int i = anthropicMessages.size() - 2; i >= 0; --i) {
+            QJsonObject m = anthropicMessages[i].toObject();
+            if (m.value("role").toString() == "user" && m.value("content").isArray()) {
+                QJsonArray arr = m.value("content").toArray();
+                if (!arr.isEmpty()) {
+                    QJsonObject lastBlock = arr.last().toObject();
+                    lastBlock.insert("cache_control", QJsonObject{{"type", "ephemeral"}});
+                    arr[arr.size() - 1] = lastBlock;
+                    m.insert("content", arr);
+                    anthropicMessages[i] = m;
+                    break;
+                }
+            }
+        }
+    }
+    body.insert("messages", anthropicMessages);
+
+    if (!tools.isEmpty()) {
+        QJsonArray anthropicTools;
+        for (const QJsonValue &tv : tools) {
+            const QJsonObject fn = tv.toObject().value("function").toObject();
+            anthropicTools.append(QJsonObject{
+                {"name", fn.value("name")},
+                {"description", fn.value("description")},
+                {"input_schema", fn.value("parameters")}
+            });
+        }
+        if (enablePromptCaching && !anthropicTools.isEmpty()) {
+            QJsonObject lastTool = anthropicTools.last().toObject();
+            lastTool.insert("cache_control", QJsonObject{{"type", "ephemeral"}});
+            anthropicTools[anthropicTools.size() - 1] = lastTool;
+        }
+        body.insert("tools", anthropicTools);
+    }
+
+    return body;
+}
+
+void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
+                                const QJsonArray &messages,
+                                const QJsonArray &tools,
+                                bool isTest,
+                                const AiChatOptions &options)
+{
+    QString endpoint = profile.baseUrl.trimmed();
+    while (endpoint.endsWith('/')) endpoint.chop(1);
+    if (!endpoint.endsWith("/messages")) {
+        endpoint += "/messages";
+    }
+
+    const bool useStream = !isTest && options.enableStreaming;
+
+    QList<QPair<QString, QString>> headers{
+        {"Content-Type", "application/json"},
+        {"Accept", useStream ? "text/event-stream, application/json" : "application/json"},
+        {"x-api-key", profile.apiKey.trimmed()},
+        {"anthropic-version", "2023-06-01"}
+    };
+
+    BodyBuilder bodyBuilder = [profile, messages, tools, isTest, useStream, options]() -> QByteArray {
+        QJsonObject body = AiLlmClient::convertOpenAiToAnthropicBody(
+            profile, messages, tools, !isTest && options.enablePromptCaching, options);
+        if (useStream) {
+            body.insert("stream", true);
+        }
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    };
+
+    ChunkCallback chunkCb;
+    StreamFlushCallback onStreamEnd;
+    if (useStream) {
+        QPointer<AiLlmClient> self(this);
+        const quint64 expectedGen = mRequestGen + 1;
+        auto sseBuf = std::make_shared<QByteArray>();
+        auto coalescer = std::make_shared<SseDeltaCoalescer>();
+        coalescer->self = self;
+        coalescer->expectedGen = expectedGen;
+        chunkCb = [self, expectedGen, sseBuf, coalescer](const QByteArray &chunk) {
+            sseBuf->append(chunk);
+            for (;;) {
+                const int nl = sseBuf->indexOf('\n');
+                if (nl < 0) break;
+                const QByteArray line = sseBuf->left(nl).trimmed();
+                sseBuf->remove(0, nl + 1);
+                if (!line.startsWith("data:")) continue;
+                const QByteArray payload = line.mid(5).trimmed();
+                const QJsonDocument d = QJsonDocument::fromJson(payload);
+                if (!d.isObject()) continue;
+                const QJsonObject obj = d.object();
+                const QString evType = obj.value("type").toString();
+                if (evType == "content_block_delta") {
+                    const QJsonObject delta = obj.value("delta").toObject();
+                    const QString dType = delta.value("type").toString();
+                    if (dType == "text_delta") {
+                        const QString txt = delta.value("text").toString();
+                        if (!txt.isEmpty()) coalescer->pushContent(txt);
+                    } else if (dType == "thinking_delta") {
+                        const QString th = delta.value("thinking").toString();
+                        if (!th.isEmpty()) coalescer->pushReasoning(th);
+                    }
+                } else if (evType == "content_block_start") {
+                    const QJsonObject cb = obj.value("content_block").toObject();
+                    if (cb.value("type").toString() == "tool_use") {
+                        const QString tName = cb.value("name").toString();
+                        if (!tName.isEmpty() && self) {
+                            coalescer->flush(true);
+                            QMetaObject::invokeMethod(self, [self, expectedGen, tName]() {
+                                if (self && self->mRequestGen == expectedGen) emit self->streamToolCallStarted(tName);
+                            }, Qt::QueuedConnection);
+                        }
+                    }
+                }
+            }
+        };
+        onStreamEnd = [coalescer]() {
+            coalescer->flush(true);
+        };
+    }
+
+    sendHttpAsync(
+        "POST",
+        endpoint,
+        headers,
+        QByteArray(),
+        profile.ignoreSslErrors,
+        [this, isTest, useStream](const HttpResult &r) {
+            if (!r.transportOk) {
+                const QString msg = QStringLiteral("Сетевая ошибка Anthropic: %1").arg(r.error);
+                if (isTest) emit testFinished(false, msg);
+                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                return;
+            }
+            if (r.statusCode < 200 || r.statusCode >= 300) {
+                const QString msg = formatHttpErrorForUser(r.statusCode, r.body, QStringLiteral("Anthropic"));
+                if (isTest) emit testFinished(false, msg);
+                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                return;
+            }
+            const QByteArray trimmed = r.body.trimmed();
+            const bool isSsePayload = useStream &&
+                (trimmed.startsWith("event:") || trimmed.startsWith("data:") || trimmed.contains("\ndata:"));
+            const AiLlmResponse parsed = isSsePayload
+                ? parseAnthropicSseStream(r.body)
+                : parseAnthropicResponse(r.body);
+            if (isTest) {
+                emit testFinished(parsed.ok, parsed.ok
+                    ? QStringLiteral("Подключение к Claude успешно! Ответ: %1").arg(parsed.content.left(120))
+                    : parsed.error);
+            } else {
+                emit chatFinished(parsed);
+            }
+        },
+        std::move(chunkCb),
+        isTest ? 0 : 3,
+        std::move(bodyBuilder),
+        std::move(onStreamEnd));
+}
+
+AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
+{
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return AiLlmResponse{false, QStringLiteral("Некорректный JSON Anthropic: %1").arg(parseErr.errorString()), {}, {}, {}};
+    }
+
+    const QJsonObject root = doc.object();
+    const QJsonArray contentArr = root.value("content").toArray();
+    AiLlmResponse res;
+    res.ok = true;
+
+    QStringList textParts;
+    QStringList thinkingParts;
+    QJsonArray openAiToolCalls;
+
+    for (const QJsonValue &bVal : contentArr) {
+        const QJsonObject block = bVal.toObject();
+        const QString bType = block.value("type").toString();
+        if (bType == "text") {
+            textParts.append(block.value("text").toString());
+        } else if (bType == "thinking") {
+            const QString th = block.value("thinking").toString().trimmed();
+            if (!th.isEmpty()) thinkingParts.append(th);
+        } else if (bType == "tool_use") {
+            AiToolCall call;
+            call.id = block.value("id").toString();
+            call.name = block.value("name").toString();
+            call.arguments = block.value("input").toObject();
+            res.toolCalls.append(call);
+
+            openAiToolCalls.append(QJsonObject{
+                {"id", call.id},
+                {"type", "function"},
+                {"function", QJsonObject{
+                    {"name", call.name},
+                    {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
+                }}
+            });
+        }
+    }
+
+    res.content = textParts.join("\n").trimmed();
+    res.reasoning = thinkingParts.join("\n").trimmed();
+    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
+        if (!res.reasoning.isEmpty()) {
+            res.content = res.reasoning;
+            res.reasoning.clear();
+        } else {
+            const QString stopReason = root.value("stop_reason").toString();
+            return AiLlmResponse{
+                false,
+                QStringLiteral("Anthropic вернул пустой ответ (stop_reason=%1). Попробуйте повторить запрос или очистить чат.")
+                    .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
+                {}, {}, {}
+            };
+        }
+    }
+    QJsonObject normMsg;
+    normMsg.insert("role", "assistant");
+    normMsg.insert("content", res.content);
+    if (!openAiToolCalls.isEmpty()) {
+        normMsg.insert("tool_calls", openAiToolCalls);
+    }
+    res.rawAssistantMessage = normMsg;
+    if (root.contains("usage") && root.value("usage").isObject()) {
+        const QJsonObject u = root.value("usage").toObject();
+        res.usage.promptTokens = u.value("input_tokens").toInt(0) + u.value("cache_read_input_tokens").toInt(0) + u.value("cache_creation_input_tokens").toInt(0);
+        res.usage.completionTokens = u.value("output_tokens").toInt(0);
+        res.usage.cachedTokens = u.value("cache_read_input_tokens").toInt(0);
+        res.usage.totalTokens = res.usage.promptTokens + res.usage.completionTokens;
+    }
+    return res;
+}
+
+AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
+{
+    const QByteArray trimmedAll = rawSse.trimmed();
+    if (trimmedAll.startsWith('{') && !trimmedAll.contains("\ndata:")) {
+        return parseAnthropicResponse(rawSse);
+    }
+
+    struct BlockAcc {
+        QString type;
+        QString text;
+        QString id;
+        QString name;
+        QString inputJson;
+    };
+    QMap<int, BlockAcc> blocks;
+    QString stopReason;
+    QString apiError;
+    AiTokenUsage usage;
+
+    const QList<QByteArray> lines = rawSse.split('\n');
+    for (QByteArray line : lines) {
+        line = line.trimmed();
+        if (!line.startsWith("data:")) continue;
+        const QByteArray payload = line.mid(5).trimmed();
+        const QJsonDocument d = QJsonDocument::fromJson(payload);
+        if (!d.isObject()) continue;
+        const QJsonObject obj = d.object();
+        const QString evType = obj.value("type").toString();
+
+        if (evType == "error") {
+            apiError = obj.value("error").toObject().value("message").toString();
+        } else if (evType == "message_start") {
+            const QJsonObject u = obj.value("message").toObject().value("usage").toObject();
+            usage.cachedTokens = u.value("cache_read_input_tokens").toInt(0);
+            usage.promptTokens = u.value("input_tokens").toInt(0) + usage.cachedTokens + u.value("cache_creation_input_tokens").toInt(0);
+        } else if (evType == "content_block_start") {
+            const int idx = obj.value("index").toInt(0);
+            const QJsonObject cb = obj.value("content_block").toObject();
+            BlockAcc b;
+            b.type = cb.value("type").toString();
+            b.text = b.type == "thinking" ? cb.value("thinking").toString() : cb.value("text").toString();
+            b.id = cb.value("id").toString();
+            b.name = cb.value("name").toString();
+            blocks.insert(idx, b);
+        } else if (evType == "content_block_delta") {
+            const int idx = obj.value("index").toInt(0);
+            const QJsonObject delta = obj.value("delta").toObject();
+            const QString dt = delta.value("type").toString();
+            if (dt == "text_delta") {
+                blocks[idx].text += delta.value("text").toString();
+            } else if (dt == "thinking_delta") {
+                blocks[idx].text += delta.value("thinking").toString();
+            } else if (dt == "input_json_delta") {
+                blocks[idx].inputJson += delta.value("partial_json").toString();
+            }
+        } else if (evType == "message_delta") {
+            stopReason = obj.value("delta").toObject().value("stop_reason").toString();
+            const QJsonObject u = obj.value("usage").toObject();
+            if (u.value("output_tokens").toInt(0) > 0) {
+                usage.completionTokens = u.value("output_tokens").toInt(0);
+            }
+        }
+    }
+
+    usage.totalTokens = usage.promptTokens + usage.completionTokens;
+    if (!apiError.isEmpty() && blocks.isEmpty()) {
+        return AiLlmResponse{false, QStringLiteral("Ошибка Anthropic: %1").arg(apiError), {}, {}, {}, usage};
+    }
+
+    AiLlmResponse res;
+    res.ok = true;
+    res.usage = usage;
+    QStringList textParts;
+    QStringList thinkingParts;
+    QJsonArray openAiToolCalls;
+
+    for (auto it = blocks.constBegin(); it != blocks.constEnd(); ++it) {
+        const auto &b = it.value();
+        if (b.type == "text") {
+            if (!b.text.isEmpty()) textParts.append(b.text);
+        } else if (b.type == "thinking") {
+            if (!b.text.trimmed().isEmpty()) thinkingParts.append(b.text.trimmed());
+        } else if (b.type == "tool_use" && !b.name.isEmpty()) {
+            AiToolCall call;
+            call.id = b.id.isEmpty() ? ("toolu_" + QUuid::createUuid().toString(QUuid::Id128).left(12)) : b.id;
+            call.name = b.name;
+            call.arguments = parseToolArgsDetailed(b.inputJson, &call.argumentsParseFailed, &call.rawArgumentsSnippet);
+            res.toolCalls.append(call);
+            openAiToolCalls.append(QJsonObject{
+                {"id", call.id},
+                {"type", "function"},
+                {"function", QJsonObject{
+                    {"name", call.name},
+                    {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
+                }}
+            });
+        }
+    }
+
+    res.content = textParts.join("\n").trimmed();
+    res.reasoning = thinkingParts.join("\n").trimmed();
+    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
+        if (!res.reasoning.isEmpty()) {
+            res.content = res.reasoning;
+            res.reasoning.clear();
+        } else {
+            return AiLlmResponse{
+                false,
+                QStringLiteral("Anthropic вернул пустой поток (stop_reason=%1).")
+                    .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
+                {}, {}, {}, usage
+            };
+        }
+    }
+
+    QJsonObject normMsg;
+    normMsg.insert("role", "assistant");
+    normMsg.insert("content", res.content);
+    if (!openAiToolCalls.isEmpty()) normMsg.insert("tool_calls", openAiToolCalls);
+    res.rawAssistantMessage = normMsg;
+    return res;
+}

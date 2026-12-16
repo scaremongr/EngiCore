@@ -1,0 +1,240 @@
+#ifndef AILLMCLIENT_H
+#define AILLMCLIENT_H
+
+#include <QDateTime>
+#include "AiLib_global.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <atomic>
+#include <functional>
+#include <memory>
+
+class QTimer;
+
+/// Supported LLM provider backends (Russian on-prem/cloud + international + local).
+enum class AiProviderType {
+    Ollama = 0,
+    LmStudioOrVllm,
+    GigaChat,
+    YandexGpt,
+    DeepSeek,
+    OpenAI,
+    AnthropicClaude,
+    GoogleGemini,
+    OpenRouter,
+    CustomOpenAi
+};
+
+enum class AiReasoningEffort {
+    Auto = 0, // Provider/model default (no explicit reasoning parameter sent)
+    Off,      // Disable thinking/reasoning for fast, economical answers
+    Low,      // Low reasoning depth (~1K tokens)
+    Medium,   // Balanced reasoning depth (~4K tokens)
+    High      // Deep reasoning (~10-12K tokens)
+};
+
+struct AiProviderProfile {
+    QString id;
+    QString displayName;
+    AiProviderType provider = AiProviderType::Ollama;
+    QString baseUrl;
+    QString apiKey;       // API key, or Basic Auth key for GigaChat
+    QString model;        // Model name, or gpt://<folder_id>/<model> for YandexGPT
+    QString extraParam;   // GigaChat scope (GIGACHAT_API_PERS/B2B/CORP) or Yandex folder_id
+    bool ignoreSslErrors = false;
+    double temperature = 0.2;
+    bool supportsVision = true;
+    int contextWindowTokens = 0; // 0 = auto-detect from model / provider
+    int maxOutputTokens = 0;     // 0 = provider default (no explicit output cap)
+};
+
+struct AiModelInfo {
+    QString id;
+    bool supportsVision = false;
+    int contextLength = 0; // tokens, 0 = unknown
+};
+
+struct AiToolCall {
+    QString id;
+    QString name;
+    QJsonObject arguments;
+    bool argumentsParseFailed = false;
+    QString rawArgumentsSnippet;
+};
+
+struct AiTokenUsage {
+    int promptTokens = 0;
+    int completionTokens = 0;
+    int cachedTokens = 0;
+    int totalTokens = 0;
+    double costUsd = -1.0; // >= 0 if reported by provider (e.g. OpenRouter)
+};
+
+struct AiProxyConfig {
+    enum Mode {
+        SystemAuto = 0, // Use Windows system/PAC proxy automatically
+        DirectNoProxy,  // Direct connection (bypass system proxy)
+        CustomProxy     // Explicit corporate HTTP/HTTPS proxy (host:port + optional auth)
+    };
+    int mode = SystemAuto;
+    QString hostPort;   // e.g. "proxy.company.local:8080" or "http://10.0.0.1:3128"
+    QString username;
+    QString password;
+    QString bypassList; // semicolon-separated, e.g. "localhost;127.0.0.1;*.local"
+};
+
+struct AiChatOptions {
+    bool enableStreaming = false;
+    bool enablePromptCaching = true;
+    AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto;
+    int maxOutputTokens = 0; // 0 = use profile.maxOutputTokens / provider default
+    bool openRouterDenyDataCollection = false; // OpenRouter provider.data_collection = "deny" (opt-in)
+    bool openRouterStrictZdr = false;          // OpenRouter provider.zdr = true (Zero Data Retention endpoints only)
+};
+
+struct AiLlmResponse {
+    bool ok = false;
+    QString error;
+    QString content;
+    QList<AiToolCall> toolCalls;
+    QJsonObject rawAssistantMessage; // Normalized OpenAI-style assistant message for history
+    AiTokenUsage usage;
+    QString reasoning;               // Optional model chain-of-thought / thinking text (UI-only, not fed back into history)
+};
+
+/// Unified async LLM client supporting OpenAI-compatible APIs, OpenRouter, native GigaChat OAuth2,
+/// YandexGPT (Yandex AI Studio), and native Anthropic Claude Messages API.
+/// Uses Windows native WinHTTP on Windows so HTTPS/TLS works out-of-the-box without deploying Qt TLS/OpenSSL plugins.
+class AILIB_EXPIMP AiLlmClient : public QObject
+{
+    Q_OBJECT
+public:
+    explicit AiLlmClient(QObject *parent = nullptr);
+    ~AiLlmClient() override;
+
+    static QList<AiProviderProfile> builtInPresets();
+    static QString providerTypeName(AiProviderType type);
+    static AiProviderType providerTypeFromInt(int value);
+    static QString reasoningEffortLabel(AiReasoningEffort effort);
+    static AiReasoningEffort reasoningEffortFromInt(int value);
+    static bool isUnsupportedReasoningError(const QString &errorText);
+    static bool isTransientHttpError(int statusCode, const QByteArray &body);
+    static int parseRetryAfterSeconds(const QString &retryAfterHeader,
+                                      const QString &rateLimitResetHeader = QString(),
+                                      qint64 nowEpochSecs = -1);
+    static int computeRetryDelayMs(int attemptIndex,
+                                   int statusCode,
+                                   int retryAfterSec,
+                                   const QByteArray &body = QByteArray());
+    static QString formatHttpErrorForUser(int statusCode,
+                                          const QByteArray &body,
+                                          const QString &prefix = QString());
+
+    static AiProxyConfig proxyConfig();
+    static void setProxyConfig(const AiProxyConfig &cfg);
+    static AiProxyConfig loadProxyFromSettings();
+    static void saveProxyToSettings(const AiProxyConfig &cfg);
+    static bool guessModelSupportsVision(const QString &modelId, AiProviderType provider);
+    static int guessModelContextWindow(const QString &modelId, AiProviderType provider);
+    static int effectiveContextWindow(const AiProviderProfile &profile);
+
+    void sendChat(const AiProviderProfile &profile,
+                  const QJsonArray &openAiMessages,
+                  const QJsonArray &openAiTools,
+                  const AiChatOptions &options = AiChatOptions{});
+
+    void testConnection(const AiProviderProfile &profile);
+    void fetchModels(const AiProviderProfile &profile);
+    void abort();
+    bool isBusy() const;
+
+    // Public static builders & parsers (also covered by automated unit tests)
+    static QJsonObject buildOpenAiChatBody(const AiProviderProfile &profile,
+                                           const QJsonArray &messages,
+                                           const QJsonArray &tools,
+                                           bool isTest = false,
+                                           const AiChatOptions &options = AiChatOptions{});
+    static QJsonObject convertOpenAiToAnthropicBody(const AiProviderProfile &profile,
+                                                    const QJsonArray &messages,
+                                                    const QJsonArray &tools,
+                                                    bool enablePromptCaching = true,
+                                                    const AiChatOptions &options = AiChatOptions{});
+    static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
+    static AiLlmResponse parseAnthropicResponse(const QByteArray &raw);
+    static AiLlmResponse parseOpenAiSseStream(const QByteArray &rawSse);
+    static AiLlmResponse parseAnthropicSseStream(const QByteArray &rawSse);
+
+    struct CancelHandle;
+
+signals:
+    void streamDelta(const QString &textChunk);
+    void streamReasoningDelta(const QString &reasoningChunk);
+    void streamToolCallStarted(const QString &toolName);
+    void retryScheduled(int attempt, int maxAttempts, int delayMs, int statusCode, const QString &reason);
+    void chatFinished(const AiLlmResponse &response);
+    void testFinished(bool ok, const QString &message);
+    void modelsFetched(bool ok, const QList<AiModelInfo> &models, const QString &error);
+
+private:
+    struct HttpResult {
+        bool transportOk = false;
+        int statusCode = 0;
+        QByteArray body;
+        QString error;
+        int retryAfterSec = -1;
+    };
+
+    using HttpCallback = std::function<void(const HttpResult &)>;
+    using ChunkCallback = std::function<void(const QByteArray &)>;
+    using BodyBuilder = std::function<QByteArray()>;
+    using StreamFlushCallback = std::function<void()>;
+
+    struct PendingHttpRequest;
+
+    void sendHttpAsync(const QString &method,
+                       const QString &url,
+                       const QList<QPair<QString, QString>> &headers,
+                       const QByteArray &body,
+                       bool ignoreSslErrors,
+                       HttpCallback callback,
+                       ChunkCallback onChunk = nullptr,
+                       int maxRetries = 0,
+                       BodyBuilder bodyBuilder = nullptr,
+                       StreamFlushCallback onStreamEnd = nullptr);
+    void dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt);
+
+    void sendOpenAiCompatible(const AiProviderProfile &profile,
+                              const QJsonArray &messages,
+                              const QJsonArray &tools,
+                              const QString &overrideBearerToken = QString(),
+                              bool isTest = false,
+                              const AiChatOptions &options = AiChatOptions{});
+    void sendAnthropic(const AiProviderProfile &profile,
+                       const QJsonArray &messages,
+                       const QJsonArray &tools,
+                       bool isTest = false,
+                       const AiChatOptions &options = AiChatOptions{});
+    void ensureGigaChatTokenThenRun(const AiProviderProfile &profile,
+                                    std::function<void(const QString &token)> onToken,
+                                    std::function<void(const QString &err)> onError);
+
+    static QList<AiModelInfo> parseModelsInfo(const QByteArray &raw, AiProviderType provider);
+
+    std::shared_ptr<CancelHandle> mCancelHandle;
+    QTimer *mRetryTimer = nullptr;
+    std::shared_ptr<PendingHttpRequest> mPendingRetryReq;
+    int mPendingRetryAttempt = 0;
+    quint64 mRequestGen = 0;
+    bool mBusy = false;
+
+    // Cached GigaChat OAuth2 access token
+    QString mGigaChatToken;
+    QString mGigaChatTokenKeyHash;
+    QDateTime mGigaChatTokenExpiryUtc;
+};
+
+#endif // AILLMCLIENT_H

@@ -1,0 +1,180 @@
+#ifndef AICHATDOCKWIDGET_H
+#define AICHATDOCKWIDGET_H
+
+#include "AiAgentService.h"
+#include "AiCronSchedule.h"
+#include "AiLlmClient.h"
+#include "AiPrivacyShield.h"
+#include "AiSessionsSidebar.h"
+#include "AiSettingsDialog.h"
+#include "AiTranscriptRenderer.h"
+
+#include <QDockWidget>
+#include <QHash>
+#include <QList>
+#include <QPair>
+#include <QPointer>
+#include <QString>
+#include <QStringList>
+
+class QFrame;
+class QHideEvent;
+class QLineEdit;
+class QMenu;
+class QPushButton;
+class QResizeEvent;
+class QShowEvent;
+class QStackedWidget;
+class QTimer;
+class QToolButton;
+class QWidget;
+class AiAgentService;
+class AiBridgeServer;
+class AiChatSessionPane;
+class AiScheduleBannerWidget;
+class AiSchedulerManager;
+class AiSchedulesPanel;
+class AiScheduleToast;
+class AiSessionHeaderButton;
+
+/// Multi-session AI Engineer Dock Widget.
+/// Uses an instant floating Session Selector Popover (Qt::Popup) so opening/closing
+/// the sessions list never resizes or reflows the heavy chat view (zero layout jump!).
+class AILIB_EXPIMP AiChatDockWidget : public QDockWidget
+{
+    Q_OBJECT
+public:
+    explicit AiChatDockWidget(AiAgentService *service,
+                              AiBridgeServer *bridge,
+                              QWidget *parent = nullptr,
+                              AiSchedulerManager *scheduler = nullptr);
+    ~AiChatDockWidget() override;
+
+    QSize sizeHint() const override;
+    QSize minimumSizeHint() const override;
+
+    /// Attach one or more VProject documents (plotId, display label) to the active chat session.
+    /// If startReview is true, immediately launches a comprehensive Document Review prompt.
+    void attachDocuments(const QList<QPair<int, QString>> &docs, bool startReview = false);
+
+    /// Attach one or more local files (e.g. via Drag & Drop or File picker) to the active chat session.
+    void attachLocalFiles(const QStringList &filePaths);
+
+    /// Attach one or more local folders (e.g. via Drag & Drop or Folder picker) to the active chat session.
+    void attachLocalFolders(const QStringList &folderPaths);
+
+    /// Open standalone Schedules (Cron) management dialog (callable even while dock is hidden).
+    void openSchedulesManagerDialog();
+
+    /// Reveal the chat dock (even if closed) and focus the specified session.
+    void revealSession(const QString &sessionId, bool activateMainWindow = false);
+
+    int activeSchedulesCount() const;
+    QString activeSessionId() const { return mActiveSessionId; }
+    AiScheduleBannerWidget *scheduleBanner() const { return mScheduleBanner; }
+
+protected:
+    void changeEvent(QEvent *event) override;
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private slots:
+    void onToggleSessionsPopup();
+    void onNewSessionRequested();
+    void onSessionActivated(const QString &sessionId);
+    void onRenameSessionRequested(const QString &sessionId, const QString &newTitle);
+    void onDeleteSessionRequested(const QString &sessionId);
+    void onStopSessionRequested(const QString &sessionId);
+    void onCleanupOldSessionsRequested();
+    void onOpenSettingsAtTab(int initialTab);
+    void onPaneStatusChanged(const QString &sessionId);
+    void onPaneSessionPersisted(const QString &sessionId);
+    void onPaneGlobalPrefsChanged(const QString &activeProfileId,
+                                  AiExecutionMode execMode,
+                                  AiReasoningEffort reasoning,
+                                  AiToolScope scope,
+                                  bool economyMode);
+    void onPaneFontSizeDeltaRequested(int delta);
+    void onHeaderTitleEditFinished();
+    void onToggleSchedulesPopup();
+    void onCreateScheduleRequested();
+    void onEditScheduleRequested(const QString &taskId);
+    void onToggleScheduleEnabledRequested(const QString &taskId, bool enabled);
+    void onRunScheduleNowRequested(const QString &taskId);
+    void onDeleteScheduleRequested(const QString &taskId);
+    void onScheduledTaskTriggered(const AiScheduledTask &task);
+    void onPaneScheduledRunFinished(const QString &scheduleId,
+                                    const QString &sessionId,
+                                    bool ok,
+                                    const QString &previewOrError);
+    void refreshSchedulesUi();
+    void applyTheme();
+
+private:
+    void setupUi();
+    void loadSharedSettings();
+    void saveSharedSettings();
+    void scheduleTempFilesCleanup();
+    bool isDarkTheme() const;
+
+    AiChatSessionPane *activePane() const;
+    AiChatSessionPane *createSessionPane(const QString &existingSessionId = QString());
+    void switchToPane(AiChatSessionPane *pane);
+    void evictExcessIdlePanes();
+
+    void refreshSessionsUi(bool forceReloadStore = false);
+    void updateHeaderBar();
+    void syncHeaderSpinnerState();
+    void startHeaderInlineRename();
+
+    AiAgentService *mService = nullptr;
+    AiBridgeServer *mBridge = nullptr;
+    QPointer<AiSchedulerManager> mScheduler;
+
+    // Shared settings pushed to all live session panes
+    AiSettingsData mSettings;
+    bool mHasCustomSystemPrompt = false;
+    AiExecutionMode mExecutionMode = AiExecutionMode::PlanStaging;
+
+    // Layout widgets (static geometry — zero reflow on session popup!)
+    QWidget *mHeaderBar = nullptr;
+    QStackedWidget *mHeaderSelectorStack = nullptr;
+    AiSessionHeaderButton *mSessionSelectorBtn = nullptr;
+    QLineEdit *mHeaderTitleEdit = nullptr;
+    QToolButton *mRenameCurrentBtn = nullptr;
+    QToolButton *mNewSessionBtn = nullptr;
+    QPushButton *mWorkflowsBtn = nullptr;
+    QMenu *mWorkflowsMenu = nullptr;
+    QPushButton *mKbBtn = nullptr;
+    QToolButton *mSchedulesBtn = nullptr;
+    QToolButton *mMoreBtn = nullptr;
+    QMenu *mMoreMenu = nullptr;
+    QToolButton *mSettingsBtn = nullptr;
+
+    // Floating zero-reflow Session Switcher Popover
+    QFrame *mSessionsPopup = nullptr;
+    AiSessionsSidebar *mSessionsListWidget = nullptr;
+
+    // Floating zero-reflow Schedules Popover, top active/alert strip, and desktop toast
+    QFrame *mSchedulesPopup = nullptr;
+    AiSchedulesPanel *mSchedulesPanel = nullptr;
+    AiScheduleBannerWidget *mScheduleBanner = nullptr;
+    AiScheduleToast *mScheduleToast = nullptr;
+    QTimer *mSchedulesRefreshTimer = nullptr;
+
+    QStackedWidget *mSessionStack = nullptr;
+
+    // Live concurrent session panes
+    QHash<QString, AiChatSessionPane *> mLivePanes;
+    QStringList mLivePaneMru;
+    QString mActiveSessionId;
+    bool mHeaderEditing = false;
+    QTimer *mHeaderSpinnerTimer = nullptr;
+    int mHeaderSpinnerFrame = 0;
+    QString mLastHeaderTooltip;
+    bool mDbWarmedUp = false;
+};
+
+#endif // AICHATDOCKWIDGET_H

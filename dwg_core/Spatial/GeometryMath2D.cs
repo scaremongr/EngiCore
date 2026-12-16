@@ -1,0 +1,1384 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using ACadSharp.Entities;
+using ACadSharp.Tables;
+using AiDwgCore.Core;
+using CSMath;
+
+namespace AiDwgCore.Spatial
+{
+    public struct Box2D
+    {
+        public double MinX;
+        public double MinY;
+        public double MaxX;
+        public double MaxY;
+
+        public Box2D(double minX, double minY, double maxX, double maxY)
+        {
+            MinX = minX;
+            MinY = minY;
+            MaxX = maxX;
+            MaxY = maxY;
+        }
+
+        public static Box2D Empty => new Box2D(
+            double.PositiveInfinity,
+            double.PositiveInfinity,
+            double.NegativeInfinity,
+            double.NegativeInfinity);
+
+        public bool IsValid =>
+            !double.IsNaN(MinX) && !double.IsInfinity(MinX) &&
+            !double.IsNaN(MaxX) && !double.IsInfinity(MaxX) &&
+            MaxX >= MinX && MaxY >= MinY;
+
+        public double Width => IsValid ? MaxX - MinX : 0.0;
+        public double Height => IsValid ? MaxY - MinY : 0.0;
+        public double Area => IsValid ? (MaxX - MinX) * (MaxY - MinY) : 0.0;
+        public XY Center => IsValid ? new XY((MinX + MaxX) * 0.5, (MinY + MaxY) * 0.5) : XY.Zero;
+
+        public void Include(double x, double y)
+        {
+            if (double.IsNaN(x) || double.IsNaN(y) || double.IsInfinity(x) || double.IsInfinity(y))
+                return;
+            if (Math.Abs(x) > 1e9 || Math.Abs(y) > 1e9)
+                return;
+            if (x < MinX) MinX = x;
+            if (y < MinY) MinY = y;
+            if (x > MaxX) MaxX = x;
+            if (y > MaxY) MaxY = y;
+        }
+
+        public void Include(XY pt) => Include(pt.X, pt.Y);
+
+        public void Include(Box2D other)
+        {
+            if (!other.IsValid) return;
+            Include(other.MinX, other.MinY);
+            Include(other.MaxX, other.MaxY);
+        }
+
+        public Box2D Inflate(double margin)
+        {
+            if (!IsValid) return this;
+            return new Box2D(MinX - margin, MinY - margin, MaxX + margin, MaxY + margin);
+        }
+
+        public Box2D Inflate(double marginX, double marginY)
+        {
+            if (!IsValid) return this;
+            return new Box2D(MinX - marginX, MinY - marginY, MaxX + marginX, MaxY + marginY);
+        }
+
+        public bool Intersects(Box2D other, double eps = 0.0)
+        {
+            if (!IsValid || !other.IsValid) return false;
+            return !(other.MinX > MaxX + eps ||
+                     other.MaxX < MinX - eps ||
+                     other.MinY > MaxY + eps ||
+                     other.MaxY < MinY - eps);
+        }
+
+        public bool Contains(double x, double y, double eps = 0.0)
+        {
+            if (!IsValid) return false;
+            return x >= MinX - eps && x <= MaxX + eps && y >= MinY - eps && y <= MaxY + eps;
+        }
+
+        public bool Contains(Box2D inner, double eps = 0.0)
+        {
+            if (!IsValid || !inner.IsValid) return false;
+            return inner.MinX >= MinX - eps && inner.MaxX <= MaxX + eps &&
+                   inner.MinY >= MinY - eps && inner.MaxY <= MaxY + eps;
+        }
+
+        public double OverlapArea(Box2D other)
+        {
+            if (!Intersects(other)) return 0.0;
+            double ox = Math.Min(MaxX, other.MaxX) - Math.Max(MinX, other.MinX);
+            double oy = Math.Min(MaxY, other.MaxY) - Math.Max(MinY, other.MinY);
+            return ox > 0 && oy > 0 ? ox * oy : 0.0;
+        }
+
+        public double DistanceSquaredTo(double x, double y)
+        {
+            if (!IsValid) return double.PositiveInfinity;
+            double dx = x < MinX ? (MinX - x) : (x > MaxX ? (x - MaxX) : 0.0);
+            double dy = y < MinY ? (MinY - y) : (y > MaxY ? (y - MaxY) : 0.0);
+            return dx * dx + dy * dy;
+        }
+
+        public static Box2D Union(Box2D a, Box2D b)
+        {
+            if (!a.IsValid) return b;
+            if (!b.IsValid) return a;
+            return new Box2D(
+                Math.Min(a.MinX, b.MinX),
+                Math.Min(a.MinY, b.MinY),
+                Math.Max(a.MaxX, b.MaxX),
+                Math.Max(a.MaxY, b.MaxY));
+        }
+    }
+
+    public struct Obb2D
+    {
+        public XY Center;
+        public double HalfWidth;
+        public double HalfHeight;
+        public double AngleRad;
+
+        public Obb2D(XY center, double halfWidth, double halfHeight, double angleRad)
+        {
+            Center = center;
+            HalfWidth = Math.Max(0.0, halfWidth);
+            HalfHeight = Math.Max(0.0, halfHeight);
+            AngleRad = angleRad;
+        }
+
+        public XY[] GetCorners()
+        {
+            double c = Math.Cos(AngleRad);
+            double s = Math.Sin(AngleRad);
+            var ux = new XY(c * HalfWidth, s * HalfWidth);
+            var uy = new XY(-s * HalfHeight, c * HalfHeight);
+            return new[]
+            {
+                new XY(Center.X - ux.X - uy.X, Center.Y - ux.Y - uy.Y),
+                new XY(Center.X + ux.X - uy.X, Center.Y + ux.Y - uy.Y),
+                new XY(Center.X + ux.X + uy.X, Center.Y + ux.Y + uy.Y),
+                new XY(Center.X - ux.X + uy.X, Center.Y - ux.Y + uy.Y)
+            };
+        }
+
+        public Box2D ToAabb()
+        {
+            var box = Box2D.Empty;
+            foreach (var pt in GetCorners())
+                box.Include(pt);
+            return box;
+        }
+
+        public bool Intersects(Obb2D other, double shrinkEps = 0.0)
+        {
+            double hwA = Math.Max(0, HalfWidth - shrinkEps);
+            double hhA = Math.Max(0, HalfHeight - shrinkEps);
+            double hwB = Math.Max(0, other.HalfWidth - shrinkEps);
+            double hhB = Math.Max(0, other.HalfHeight - shrinkEps);
+
+            double cA = Math.Cos(AngleRad), sA = Math.Sin(AngleRad);
+            double cB = Math.Cos(other.AngleRad), sB = Math.Sin(other.AngleRad);
+
+            var axes = new[]
+            {
+                new XY(cA, sA),
+                new XY(-sA, cA),
+                new XY(cB, sB),
+                new XY(-sB, cB)
+            };
+
+            var cornersA = new Obb2D(Center, hwA, hhA, AngleRad).GetCorners();
+            var cornersB = new Obb2D(other.Center, hwB, hhB, other.AngleRad).GetCorners();
+
+            foreach (var axis in axes)
+            {
+                Project(cornersA, axis, out double minA, out double maxA);
+                Project(cornersB, axis, out double minB, out double maxB);
+                if (maxA < minB || maxB < minA)
+                    return false;
+            }
+            return true;
+        }
+
+        private static void Project(XY[] pts, XY axis, out double min, out double max)
+        {
+            min = double.PositiveInfinity;
+            max = double.NegativeInfinity;
+            for (int i = 0; i < pts.Length; i++)
+            {
+                double d = pts[i].X * axis.X + pts[i].Y * axis.Y;
+                if (d < min) min = d;
+                if (d > max) max = d;
+            }
+        }
+    }
+
+    public struct Xform2D
+    {
+        public double M11, M12, M21, M22, Dx, Dy;
+
+        public static Xform2D Identity => new Xform2D { M11 = 1.0, M22 = 1.0 };
+
+        public XY Apply(double x, double y) =>
+            new XY(M11 * x + M12 * y + Dx, M21 * x + M22 * y + Dy);
+
+        public XY Apply(XY pt) => Apply(pt.X, pt.Y);
+
+        public void ApplyD(double x, double y, out double ox, out double oy)
+        {
+            ox = M11 * x + M12 * y + Dx;
+            oy = M21 * x + M22 * y + Dy;
+        }
+
+        public double Determinant => M11 * M22 - M12 * M21;
+        public double ScaleApprox => Math.Sqrt(Math.Abs(Determinant));
+        public bool IsMirrored => Determinant < 0;
+
+        public Box2D TransformBox(Box2D b)
+        {
+            if (!b.IsValid) return Box2D.Empty;
+            var res = Box2D.Empty;
+            res.Include(Apply(b.MinX, b.MinY));
+            res.Include(Apply(b.MaxX, b.MinY));
+            res.Include(Apply(b.MaxX, b.MaxY));
+            res.Include(Apply(b.MinX, b.MaxY));
+            return res;
+        }
+
+        public double ApplyAngle(double angleRad)
+        {
+            double c = Math.Cos(angleRad);
+            double s = Math.Sin(angleRad);
+            double tx = M11 * c + M12 * s;
+            double ty = M21 * c + M22 * s;
+            return Math.Atan2(ty, tx);
+        }
+
+        public static Xform2D Translation(double dx, double dy) =>
+            new Xform2D { M11 = 1.0, M22 = 1.0, Dx = dx, Dy = dy };
+
+        public static Xform2D FromInsert(Insert ins)
+        {
+            double cos = Math.Cos(ins.Rotation);
+            double sin = Math.Sin(ins.Rotation);
+            double sx = Math.Abs(ins.XScale) < 1e-8 ? 1.0 : ins.XScale;
+            double sy = Math.Abs(ins.YScale) < 1e-8 ? 1.0 : ins.YScale;
+            double bx = ins.Block?.BlockEntity?.BasePoint.X ?? 0.0;
+            double by = ins.Block?.BlockEntity?.BasePoint.Y ?? 0.0;
+
+            double a = cos * sx;
+            double b = -sin * sy;
+            double c = sin * sx;
+            double d = cos * sy;
+            return new Xform2D
+            {
+                M11 = a,
+                M12 = b,
+                M21 = c,
+                M22 = d,
+                Dx = ins.InsertPoint.X - (a * bx + b * by),
+                Dy = ins.InsertPoint.Y - (c * bx + d * by)
+            };
+        }
+
+        /// <summary>
+        /// Maps ModelSpace coordinates into PaperSpace coordinates through a PaperSpace Viewport.
+        /// </summary>
+        public static bool TryFromViewport(Viewport vp, out Xform2D modelToPaper, out Box2D paperClipBox)
+        {
+            modelToPaper = Identity;
+            paperClipBox = Box2D.Empty;
+            if (vp == null || vp.RepresentsPaper || vp.Width <= 1e-6 || vp.Height <= 1e-6 || vp.ViewHeight <= 1e-6)
+                return false;
+
+            double scale = vp.Height / vp.ViewHeight;
+            if (scale <= 1e-9 || scale > 1e6) return false;
+
+            // Model point displayed at viewport center: ViewTarget + rotated ViewCenter
+            double twist = vp.TwistAngle;
+            double cos = Math.Cos(twist);
+            double sin = Math.Sin(twist);
+
+            // Model origin relative to ViewTarget, rotated by twist, shifted by ViewCenter
+            double mcx = vp.ViewTarget.X + vp.ViewCenter.X * Math.Cos(-twist) - vp.ViewCenter.Y * Math.Sin(-twist);
+            double mcy = vp.ViewTarget.Y + vp.ViewCenter.X * Math.Sin(-twist) + vp.ViewCenter.Y * Math.Cos(-twist);
+
+            double a = scale * cos;
+            double b = -scale * sin;
+            double c = scale * sin;
+            double d = scale * cos;
+
+            modelToPaper = new Xform2D
+            {
+                M11 = a,
+                M12 = b,
+                M21 = c,
+                M22 = d,
+                Dx = vp.Center.X - (a * mcx + b * mcy),
+                Dy = vp.Center.Y - (c * mcx + d * mcy)
+            };
+
+            paperClipBox = new Box2D(
+                vp.Center.X - vp.Width * 0.5,
+                vp.Center.Y - vp.Height * 0.5,
+                vp.Center.X + vp.Width * 0.5,
+                vp.Center.Y + vp.Height * 0.5);
+            return true;
+        }
+
+        public static Xform2D Multiply(Xform2D parent, Xform2D child)
+        {
+            return new Xform2D
+            {
+                M11 = parent.M11 * child.M11 + parent.M12 * child.M21,
+                M12 = parent.M11 * child.M12 + parent.M12 * child.M22,
+                M21 = parent.M21 * child.M11 + parent.M22 * child.M21,
+                M22 = parent.M21 * child.M12 + parent.M22 * child.M22,
+                Dx = parent.M11 * child.Dx + parent.M12 * child.Dy + parent.Dx,
+                Dy = parent.M21 * child.Dx + parent.M22 * child.Dy + parent.Dy
+            };
+        }
+
+        public bool TryInvert(out Xform2D inverse)
+        {
+            double det = Determinant;
+            if (Math.Abs(det) < 1e-12 || double.IsNaN(det) || double.IsInfinity(det))
+            {
+                inverse = Identity;
+                return false;
+            }
+            double invDet = 1.0 / det;
+            double m11 = M22 * invDet;
+            double m12 = -M12 * invDet;
+            double m21 = -M21 * invDet;
+            double m22 = M11 * invDet;
+            inverse = new Xform2D
+            {
+                M11 = m11,
+                M12 = m12,
+                M21 = m21,
+                M22 = m22,
+                Dx = -(m11 * Dx + m12 * Dy),
+                Dy = -(m21 * Dx + m22 * Dy)
+            };
+            return true;
+        }
+    }
+
+    internal static class GeometryMath2D
+    {
+        public static double DegToRad(double deg) => deg * Math.PI / 180.0;
+        public static double RadToDeg(double rad) => rad * 180.0 / Math.PI;
+
+        public static double Distance(XY a, XY b)
+        {
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        public static bool TryGetBulgeArcParams(
+            XY p1, XY p2, double bulge,
+            out XY center, out double radius, out double startAngle, out double sweepAngle)
+        {
+            center = XY.Zero;
+            radius = 0;
+            startAngle = 0;
+            sweepAngle = 0;
+
+            if (Math.Abs(bulge) < 1e-7) return false;
+            double dx = p2.X - p1.X;
+            double dy = p2.Y - p1.Y;
+            double chord = Math.Sqrt(dx * dx + dy * dy);
+            if (chord < 1e-8) return false;
+
+            sweepAngle = 4.0 * Math.Atan(bulge); // signed: >0 CCW, <0 CW
+            double halfTheta = Math.Abs(sweepAngle) * 0.5;
+            double sinHalf = Math.Sin(halfTheta);
+            if (sinHalf < 1e-9) return false;
+
+            radius = chord / (2.0 * sinHalf);
+            // Distance from chord midpoint to center along left normal (for bulge > 0 and theta < pi)
+            double cotHalf = (1.0 - bulge * bulge) / (2.0 * bulge);
+            double mx = (p1.X + p2.X) * 0.5;
+            double my = (p1.Y + p2.Y) * 0.5;
+            double nx = -dy / chord;
+            double ny = dx / chord;
+            double offset = (chord * 0.5) * cotHalf;
+
+            center = new XY(mx + nx * offset, my + ny * offset);
+            startAngle = Math.Atan2(p1.Y - center.Y, p1.X - center.X);
+            return true;
+        }
+
+        public static List<XY> SampleBulgeSegment(XY p1, XY p2, double bulge, int arcStepsPerHalfCircle = 16)
+        {
+            var pts = new List<XY> { p1 };
+            if (!TryGetBulgeArcParams(p1, p2, bulge, out XY center, out double radius, out double startAngle, out double sweep))
+            {
+                pts.Add(p2);
+                return pts;
+            }
+
+            int steps = Math.Max(4, (int)Math.Ceiling(Math.Abs(sweep) / Math.PI * arcStepsPerHalfCircle));
+            for (int i = 1; i < steps; i++)
+            {
+                double a = startAngle + sweep * i / steps;
+                pts.Add(new XY(center.X + radius * Math.Cos(a), center.Y + radius * Math.Sin(a)));
+            }
+            pts.Add(p2);
+            return pts;
+        }
+
+        public static List<XY> SampleLwPolyline(LwPolyline pl, int arcStepsPerHalfCircle = 16)
+        {
+            var res = new List<XY>();
+            if (pl?.Vertices == null || pl.Vertices.Count == 0) return res;
+            int n = pl.Vertices.Count;
+            if (n == 1)
+            {
+                res.Add(pl.Vertices[0].Location);
+                return res;
+            }
+
+            int segs = pl.IsClosed ? n : n - 1;
+            res.Add(pl.Vertices[0].Location);
+            for (int i = 0; i < segs; i++)
+            {
+                var v1 = pl.Vertices[i];
+                var v2 = pl.Vertices[(i + 1) % n];
+                if (Math.Abs(v1.Bulge) > 1e-7)
+                {
+                    var sub = SampleBulgeSegment(v1.Location, v2.Location, v1.Bulge, arcStepsPerHalfCircle);
+                    for (int k = 1; k < sub.Count; k++)
+                        res.Add(sub[k]);
+                }
+                else
+                {
+                    res.Add(v2.Location);
+                }
+            }
+            return res;
+        }
+
+        public static double ComputeExactLwPolylineLength(LwPolyline pl)
+        {
+            if (pl?.Vertices == null || pl.Vertices.Count < 2) return 0.0;
+            double total = 0.0;
+            int n = pl.Vertices.Count;
+            int segs = pl.IsClosed ? n : n - 1;
+            for (int i = 0; i < segs; i++)
+            {
+                var a = pl.Vertices[i];
+                var b = pl.Vertices[(i + 1) % n];
+                double chord = Distance(a.Location, b.Location);
+                if (Math.Abs(a.Bulge) > 1e-7 && chord > 1e-9)
+                {
+                    double theta = 4.0 * Math.Atan(Math.Abs(a.Bulge));
+                    double r = chord / (2.0 * Math.Sin(theta * 0.5));
+                    total += r * theta;
+                }
+                else
+                {
+                    total += chord;
+                }
+            }
+            return total;
+        }
+
+        /// <summary>
+        /// Exact area of a closed LwPolyline accounting for circular arc segments defined by vertex Bulge.
+        /// </summary>
+        public static double ComputeExactLwPolylineArea(LwPolyline pl)
+        {
+            if (pl?.Vertices == null || pl.Vertices.Count < 2 || !pl.IsClosed)
+                return 0.0;
+
+            int n = pl.Vertices.Count;
+            if (n == 2 && Math.Abs(pl.Vertices[0].Bulge) < 1e-7 && Math.Abs(pl.Vertices[1].Bulge) < 1e-7)
+                return 0.0;
+
+            double signedDoubleArea = 0.0;
+            double bulgeSegmentsArea = 0.0;
+
+            for (int i = 0; i < n; i++)
+            {
+                var v1 = pl.Vertices[i];
+                var v2 = pl.Vertices[(i + 1) % n];
+                var a = v1.Location;
+                var b = v2.Location;
+                signedDoubleArea += (a.X * b.Y - b.X * a.Y);
+
+                if (Math.Abs(v1.Bulge) > 1e-7)
+                {
+                    double chord = Distance(a, b);
+                    if (chord > 1e-9)
+                    {
+                        // Signed circular segment area: + for CCW bulge (>0), - for CW bulge (<0)
+                        double theta = 4.0 * Math.Atan(v1.Bulge); // signed
+                        double absTheta = Math.Abs(theta);
+                        double r = chord / (2.0 * Math.Sin(absTheta * 0.5));
+                        double segArea = 0.5 * r * r * (absTheta - Math.Sin(absTheta));
+                        bulgeSegmentsArea += Math.Sign(v1.Bulge) * segArea;
+                    }
+                }
+            }
+
+            return Math.Abs(0.5 * signedDoubleArea + bulgeSegmentsArea);
+        }
+
+        public static List<XY> SampleArc(XY center, double radius, double startRad, double endRad, bool ccw = true, int stepsPerCircle = 48)
+        {
+            var pts = new List<XY>();
+            if (radius <= 1e-9) return pts;
+            double sweep = ccw ? (endRad - startRad) : (startRad - endRad);
+            while (sweep <= 1e-9) sweep += 2.0 * Math.PI;
+            while (sweep > 2.0 * Math.PI + 1e-7) sweep -= 2.0 * Math.PI;
+            if (!ccw) sweep = -sweep;
+
+            int steps = Math.Max(6, (int)Math.Ceiling(Math.Abs(sweep) / (2.0 * Math.PI) * stepsPerCircle));
+            for (int i = 0; i <= steps; i++)
+            {
+                double a = startRad + sweep * i / steps;
+                pts.Add(new XY(center.X + radius * Math.Cos(a), center.Y + radius * Math.Sin(a)));
+            }
+            return pts;
+        }
+
+        public static List<XY> SampleEllipse(Ellipse el, int steps = 64)
+        {
+            var pts = new List<XY>();
+            if (el == null) return pts;
+            try
+            {
+                var verts = el.PolygonalVertexes(Math.Max(16, steps));
+                if (verts != null && verts.Count >= 2)
+                {
+                    foreach (var v in verts)
+                        pts.Add(new XY(v.X, v.Y));
+                    if (el.IsFullEllipse && Distance(pts[0], pts[pts.Count - 1]) > 1e-6)
+                        pts.Add(pts[0]);
+                    return pts;
+                }
+            }
+            catch { }
+
+            double ux = el.MajorAxisEndPoint.X;
+            double uy = el.MajorAxisEndPoint.Y;
+            double major = Math.Sqrt(ux * ux + uy * uy);
+            if (major < 1e-9) return pts;
+            double minor = major * Math.Max(1e-4, el.RadiusRatio);
+            double rot = Math.Atan2(uy, ux);
+            double cosR = Math.Cos(rot), sinR = Math.Sin(rot);
+
+            double t0 = el.IsFullEllipse ? 0.0 : el.StartParameter;
+            double t1 = el.IsFullEllipse ? 2.0 * Math.PI : el.EndParameter;
+            if (t1 <= t0) t1 += 2.0 * Math.PI;
+
+            int n = Math.Max(16, steps);
+            for (int i = 0; i <= n; i++)
+            {
+                double t = t0 + (t1 - t0) * i / n;
+                double lx = major * Math.Cos(t);
+                double ly = minor * Math.Sin(t);
+                pts.Add(new XY(
+                    el.Center.X + lx * cosR - ly * sinR,
+                    el.Center.Y + lx * sinR + ly * cosR));
+            }
+            return pts;
+        }
+
+        public static List<XY> SampleSpline(Spline spl, int precision = 64)
+        {
+            var pts = new List<XY>();
+            if (spl == null) return pts;
+
+            // Compute convex-hull bounding envelope from ControlPoints (or FitPoints).
+            // ACadSharp's TryPolygonalVertexes() has a known bug on knots with ~1e-14 floating-point noise
+            // where vertex #0 evaluates outside [knots[degree], knots[nCtrl]] and emits a bogus (0,0) spike!
+            var hullBox = Box2D.Empty;
+            if (spl.ControlPoints != null && spl.ControlPoints.Count > 0)
+            {
+                foreach (var cp in spl.ControlPoints)
+                    if (!double.IsNaN(cp.X) && !double.IsInfinity(cp.X) && !double.IsNaN(cp.Y) && !double.IsInfinity(cp.Y))
+                        hullBox.Include(cp.X, cp.Y);
+            }
+            else if (spl.FitPoints != null && spl.FitPoints.Count > 0)
+            {
+                foreach (var fp in spl.FitPoints)
+                    if (!double.IsNaN(fp.X) && !double.IsInfinity(fp.X) && !double.IsNaN(fp.Y) && !double.IsInfinity(fp.Y))
+                        hullBox.Include(fp.X, fp.Y);
+            }
+            Box2D safeHull = Box2D.Empty;
+            if (hullBox.IsValid)
+            {
+                double margin = Math.Max(2.0, Math.Max(hullBox.Width, hullBox.Height) * 0.5);
+                safeHull = hullBox.Inflate(margin, margin);
+            }
+
+            try
+            {
+                if (spl.TryPolygonalVertexes(Math.Max(16, precision), out var poly) && poly != null && poly.Count >= 2)
+                {
+                    bool allValid = true;
+                    foreach (var p in poly)
+                    {
+                        if (double.IsNaN(p.X) || double.IsInfinity(p.X) || double.IsNaN(p.Y) || double.IsInfinity(p.Y) ||
+                            (safeHull.IsValid && !safeHull.Contains(p.X, p.Y)))
+                        {
+                            allValid = false;
+                            break;
+                        }
+                    }
+                    if (allValid)
+                    {
+                        foreach (var p in poly)
+                            pts.Add(new XY(p.X, p.Y));
+                        return pts;
+                    }
+                }
+            }
+            catch { }
+
+            // Pure C# De Boor B-spline / NURBS evaluation when ACadSharp polygonal helper skips or emits bogus spikes
+            if (spl.ControlPoints != null && spl.ControlPoints.Count >= 2)
+            {
+                int nCtrl = spl.ControlPoints.Count;
+                int degree = Math.Max(1, Math.Min(spl.Degree > 0 ? spl.Degree : 3, nCtrl - 1));
+                IList<double> knots = (spl.Knots != null && spl.Knots.Count == nCtrl + degree + 1)
+                    ? spl.Knots
+                    : BuildClampedUniformKnots(nCtrl, degree);
+
+                double uMin = knots[degree];
+                double uMax = knots[nCtrl];
+                if (uMax > uMin + 1e-9)
+                {
+                    bool hasWeights = spl.Weights != null && spl.Weights.Count == nCtrl;
+                    int samples = Math.Max(16, precision);
+                    for (int s = 0; s <= samples; s++)
+                    {
+                        double u = (s == samples) ? (uMax - 1e-11) : (uMin + (uMax - uMin) * s / samples);
+                        var ev = EvaluateDeBoor2D(u, degree, knots, spl.ControlPoints, hasWeights ? spl.Weights : null);
+                        if (!double.IsNaN(ev.X) && !double.IsInfinity(ev.X) && !double.IsNaN(ev.Y) && !double.IsInfinity(ev.Y) &&
+                            (!safeHull.IsValid || safeHull.Contains(ev.X, ev.Y)))
+                        {
+                            pts.Add(ev);
+                        }
+                    }
+                    if (pts.Count >= 2)
+                    {
+                        pts[pts.Count - 1] = new XY(spl.ControlPoints[nCtrl - 1].X, spl.ControlPoints[nCtrl - 1].Y);
+                        return pts;
+                    }
+                    pts.Clear();
+                }
+
+                foreach (var cp in spl.ControlPoints)
+                    pts.Add(new XY(cp.X, cp.Y));
+                return pts;
+            }
+
+            if (spl.FitPoints != null && spl.FitPoints.Count >= 2)
+            {
+                // Catmull-Rom smooth interpolation through FitPoints
+                var fp = spl.FitPoints;
+                int segSteps = Math.Max(4, precision / Math.Max(1, fp.Count - 1));
+                for (int i = 0; i < fp.Count - 1; i++)
+                {
+                    var p0 = fp[Math.Max(0, i - 1)];
+                    var p1 = fp[i];
+                    var p2 = fp[i + 1];
+                    var p3 = fp[Math.Min(fp.Count - 1, i + 2)];
+                    for (int k = 0; k < segSteps; k++)
+                    {
+                        double t = (double)k / segSteps;
+                        double t2 = t * t, t3 = t2 * t;
+                        double x = 0.5 * ((2 * p1.X) + (-p0.X + p2.X) * t +
+                                          (2 * p0.X - 5 * p1.X + 4 * p2.X - p3.X) * t2 +
+                                          (-p0.X + 3 * p1.X - 3 * p2.X + p3.X) * t3);
+                        double y = 0.5 * ((2 * p1.Y) + (-p0.Y + p2.Y) * t +
+                                          (2 * p0.Y - 5 * p1.Y + 4 * p2.Y - p3.Y) * t2 +
+                                          (-p0.Y + 3 * p1.Y - 3 * p2.Y + p3.Y) * t3);
+                        pts.Add(new XY(x, y));
+                    }
+                }
+                pts.Add(new XY(fp[fp.Count - 1].X, fp[fp.Count - 1].Y));
+            }
+            return pts;
+        }
+
+        private static List<double> BuildClampedUniformKnots(int nCtrl, int degree)
+        {
+            int m = nCtrl + degree + 1;
+            var knots = new List<double>(m);
+            int internalCount = nCtrl - degree;
+            for (int i = 0; i < m; i++)
+            {
+                if (i <= degree) knots.Add(0.0);
+                else if (i >= nCtrl) knots.Add(1.0);
+                else knots.Add((double)(i - degree) / internalCount);
+            }
+            return knots;
+        }
+
+        private static XY EvaluateDeBoor2D(double u, int p, IList<double> knots, IList<XYZ> ctrl, IList<double> weights)
+        {
+            int n = ctrl.Count - 1;
+            int k = p;
+            for (int i = p; i <= n; i++)
+            {
+                if (u >= knots[i] && u < knots[i + 1])
+                {
+                    k = i;
+                    break;
+                }
+            }
+
+            var dx = new double[p + 1];
+            var dy = new double[p + 1];
+            var dw = new double[p + 1];
+            for (int j = 0; j <= p; j++)
+            {
+                int idx = Math.Max(0, Math.Min(n, j + k - p));
+                double w = (weights != null && weights[idx] > 1e-9) ? weights[idx] : 1.0;
+                dx[j] = ctrl[idx].X * w;
+                dy[j] = ctrl[idx].Y * w;
+                dw[j] = w;
+            }
+
+            for (int r = 1; r <= p; r++)
+            {
+                for (int j = p; j >= r; j--)
+                {
+                    int left = j + k - p;
+                    int right = j + 1 + k - r;
+                    double denom = knots[right] - knots[left];
+                    double alpha = Math.Abs(denom) < 1e-12 ? 0.0 : (u - knots[left]) / denom;
+                    dx[j] = (1.0 - alpha) * dx[j - 1] + alpha * dx[j];
+                    dy[j] = (1.0 - alpha) * dy[j - 1] + alpha * dy[j];
+                    dw[j] = (1.0 - alpha) * dw[j - 1] + alpha * dw[j];
+                }
+            }
+
+            if (Math.Abs(dw[p]) < 1e-12)
+            {
+                int safeIdx = Math.Max(0, Math.Min(n, k));
+                return new XY(ctrl[safeIdx].X, ctrl[safeIdx].Y);
+            }
+            double invW = 1.0 / dw[p];
+            return new XY(dx[p] * invW, dy[p] * invW);
+        }
+
+        /// <summary>
+        /// Estimates oriented 2D bounding box of single-line or multi-line CAD text in world coordinates.
+        /// </summary>
+        public static Obb2D EstimateTextObb(
+            string plainText,
+            XY anchor,
+            double capHeight,
+            double widthFactor,
+            double rotationRad,
+            AttachmentPointType attachment = AttachmentPointType.BottomLeft,
+            double wrapWidth = 0.0)
+        {
+            return AiDwgCore.Core.TextMetrics.ComputeTextObb(
+                plainText, anchor, capHeight, widthFactor, rotationRad, attachment, wrapWidth);
+        }
+
+        public static AttachmentPointType MapTextAlignToAttachment(
+            TextHorizontalAlignment hAlign,
+            TextVerticalAlignmentType vAlign)
+        {
+            int col = 0; // 0=Left, 1=Center, 2=Right
+            if (hAlign == TextHorizontalAlignment.Center || hAlign == TextHorizontalAlignment.Middle) col = 1;
+            else if (hAlign == TextHorizontalAlignment.Right) col = 2;
+
+            int row = 2; // 0=Top, 1=Middle, 2=Bottom
+            if (vAlign == TextVerticalAlignmentType.Top) row = 0;
+            else if (vAlign == TextVerticalAlignmentType.Middle || hAlign == TextHorizontalAlignment.Middle) row = 1;
+
+            if (row == 0) return col == 0 ? AttachmentPointType.TopLeft : (col == 1 ? AttachmentPointType.TopCenter : AttachmentPointType.TopRight);
+            if (row == 1) return col == 0 ? AttachmentPointType.MiddleLeft : (col == 1 ? AttachmentPointType.MiddleCenter : AttachmentPointType.MiddleRight);
+            return col == 0 ? AttachmentPointType.BottomLeft : (col == 1 ? AttachmentPointType.BottomCenter : AttachmentPointType.BottomRight);
+        }
+
+        public static Box2D ComputeEntityBounds(Entity ent, Xform2D xf, int depth = 0)
+        {
+            var box = Box2D.Empty;
+            if (ent == null || depth > 6) return box;
+            if (ent.IsInvisible) return box;
+            if (ent is AttributeDefinition && depth > 0) return box;
+            // Infinite construction rays/xlines have no finite extent — never let them explode drawing bounds!
+            if (ent is XLine || ent is Ray) return box;
+
+            void Add(double x, double y) => box.Include(xf.Apply(x, y));
+
+            if (ent is Line ln)
+            {
+                Add(ln.StartPoint.X, ln.StartPoint.Y);
+                Add(ln.EndPoint.X, ln.EndPoint.Y);
+            }
+            else if (ent is LwPolyline lwp)
+            {
+                foreach (var pt in SampleLwPolyline(lwp, 12))
+                    Add(pt.X, pt.Y);
+            }
+            else if (ent is Polyline2D p2 && p2.Vertices != null)
+            {
+                foreach (var v in p2.Vertices)
+                    Add(v.Location.X, v.Location.Y);
+            }
+            else if (ent is Polyline3D p3 && p3.Vertices != null)
+            {
+                foreach (var v in p3.Vertices)
+                    Add(v.Location.X, v.Location.Y);
+            }
+            else if (ent is Arc a)
+            {
+                if (a.Radius > 0 && a.Radius < 1e7 && !double.IsNaN(a.Radius) && !double.IsInfinity(a.Radius))
+                {
+                    foreach (var pt in SampleArc(new XY(a.Center.X, a.Center.Y), a.Radius, a.StartAngle, a.EndAngle, true, 24))
+                        Add(pt.X, pt.Y);
+                }
+            }
+            else if (ent is Circle c)
+            {
+                if (c.Radius > 0 && c.Radius < 1e7 && !double.IsNaN(c.Radius) && !double.IsInfinity(c.Radius))
+                {
+                    foreach (var pt in SampleArc(new XY(c.Center.X, c.Center.Y), c.Radius, 0, 2.0 * Math.PI, true, 24))
+                        Add(pt.X, pt.Y);
+                }
+            }
+            else if (ent is Ellipse el)
+            {
+                foreach (var pt in SampleEllipse(el, 32))
+                    Add(pt.X, pt.Y);
+            }
+            else if (ent is Spline spl)
+            {
+                foreach (var pt in SampleSpline(spl, 32))
+                    Add(pt.X, pt.Y);
+            }
+            else if (ent is Point ptEnt)
+            {
+                Add(ptEnt.Location.X, ptEnt.Location.Y);
+            }
+            else if (ent is Solid sol)
+            {
+                Add(sol.FirstCorner.X, sol.FirstCorner.Y);
+                Add(sol.SecondCorner.X, sol.SecondCorner.Y);
+                Add(sol.ThirdCorner.X, sol.ThirdCorner.Y);
+                Add(sol.FourthCorner.X, sol.FourthCorner.Y);
+            }
+            else if (ent is CadWipeoutBase wo && wo.ClipBoundaryVertices != null)
+            {
+                double ux = wo.UVector.X, uy = wo.UVector.Y;
+                double vx = wo.VVector.X, vy = wo.VVector.Y;
+                foreach (var cv in wo.ClipBoundaryVertices)
+                {
+                    double px = wo.InsertPoint.X + (cv.X + 0.5) * ux + (0.5 - cv.Y) * vx;
+                    double py = wo.InsertPoint.Y + (cv.X + 0.5) * uy + (0.5 - cv.Y) * vy;
+                    Add(px, py);
+                }
+            }
+            else if (ent is Hatch h && h.Paths != null)
+            {
+                foreach (var bp in h.Paths)
+                {
+                    if (bp == null) continue;
+                    try
+                    {
+                        foreach (var p in bp.GetPoints(16))
+                            Add(p.X, p.Y);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            var bb = bp.GetBoundingBox();
+                            if (bb.Extent == BoundingBoxExtent.Finite || bb.Extent == BoundingBoxExtent.Point)
+                            {
+                                Add(bb.Min.X, bb.Min.Y);
+                                Add(bb.Max.X, bb.Max.Y);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            else if (ent is TextEntity te)
+            {
+                if (!string.IsNullOrWhiteSpace(te.Value))
+                {
+                    AiDwgCore.Core.TextMetrics.ResolveTextEntityPlacement(
+                        te, xf,
+                        out XY worldAnchor, out AttachmentPointType att,
+                        out double worldCapH, out double worldWf, out double worldRot);
+                    var obb = AiDwgCore.Core.TextMetrics.ComputeTextObb(
+                        te.Value, worldAnchor, worldCapH, worldWf, worldRot, att);
+                    box.Include(obb.ToAabb());
+                }
+            }
+            else if (ent is MText mt)
+            {
+                string plain = DwgHelpers.GetMTextPlain(mt);
+                if (!string.IsNullOrWhiteSpace(plain))
+                {
+                    var worldAnchor = xf.Apply(mt.InsertPoint.X, mt.InsertPoint.Y);
+                    double mtWf = AiDwgCore.Core.TextMetrics.ExtractMTextWidthFactor(mt);
+                    double capH = mt.Height * xf.ScaleApprox;
+                    // Guard against corrupt giant MText RectangleWidth (e.g. 1e6) stretching bounds over empty space
+                    double wrapW = mt.RectangleWidth * xf.ScaleApprox;
+                    if (wrapW > Math.Max(capH * 200.0, 50000.0)) wrapW = 0.0;
+                    var obb = AiDwgCore.Core.TextMetrics.ComputeTextObb(
+                        plain,
+                        worldAnchor,
+                        capH,
+                        mtWf,
+                        xf.ApplyAngle(mt.Rotation),
+                        mt.AttachmentPoint,
+                        wrapW);
+                    box.Include(obb.ToAabb());
+                }
+            }
+            else if (ent is Leader ldr && ldr.Vertices != null)
+            {
+                foreach (var v in ldr.Vertices)
+                    Add(v.X, v.Y);
+            }
+            else if (ent is MultiLeader ml && ml.ContextData != null)
+            {
+                bool hasText = !string.IsNullOrWhiteSpace(ml.ContextData.TextLabel);
+                bool hasLines = false;
+                if (ml.ContextData.LeaderRoots != null)
+                {
+                    foreach (var root in ml.ContextData.LeaderRoots)
+                    {
+                        if (root == null) continue;
+                        if (root.Lines != null)
+                        {
+                            foreach (var ll in root.Lines)
+                            {
+                                if (ll?.Points == null) continue;
+                                foreach (var p in ll.Points)
+                                {
+                                    Add(p.X, p.Y);
+                                    hasLines = true;
+                                }
+                            }
+                        }
+                        if (Math.Abs(root.ConnectionPoint.X) > 1e-6 || Math.Abs(root.ConnectionPoint.Y) > 1e-6)
+                            Add(root.ConnectionPoint.X, root.ConnectionPoint.Y);
+                    }
+                }
+                // Only include TextLocation when MLeader actually has text (block/empty MLeaders leave TextLocation=(0,0)!)
+                if (hasText && (!hasLines || Math.Abs(ml.ContextData.TextLocation.X) > 1e-6 || Math.Abs(ml.ContextData.TextLocation.Y) > 1e-6))
+                {
+                    Add(ml.ContextData.TextLocation.X, ml.ContextData.TextLocation.Y);
+                }
+            }
+            else if (ent is Dimension dim)
+            {
+                if (dim.Block?.Entities != null && dim.Block.Entities.Count > 0)
+                {
+                    foreach (var sub in dim.Block.Entities)
+                    {
+                        if (sub == null || sub.IsInvisible) continue;
+                        if (sub.Layer != null && (!sub.Layer.IsOn || sub.Layer.Flags.HasFlag(LayerFlags.Frozen))) continue;
+                        // Skip AutoCAD internal Defpoints anchor dots inside *D dimension blocks
+                        if (sub is Point && sub.Layer != null && sub.Layer.Name.Equals("Defpoints", StringComparison.OrdinalIgnoreCase)) continue;
+                        box.Include(ComputeEntityBounds(sub, xf, depth + 1));
+                    }
+                }
+                else
+                {
+                    bool addedGeom = false;
+                    if (dim is DimensionAligned da)
+                    {
+                        Add(da.FirstPoint.X, da.FirstPoint.Y);
+                        Add(da.SecondPoint.X, da.SecondPoint.Y);
+                        addedGeom = true;
+                    }
+                    else if (dim is DimensionLinear dl)
+                    {
+                        Add(dl.FirstPoint.X, dl.FirstPoint.Y);
+                        Add(dl.SecondPoint.X, dl.SecondPoint.Y);
+                        addedGeom = true;
+                    }
+                    if (!addedGeom || Math.Abs(dim.DefinitionPoint.X) > 1e-6 || Math.Abs(dim.DefinitionPoint.Y) > 1e-6)
+                        Add(dim.DefinitionPoint.X, dim.DefinitionPoint.Y);
+                    if (!addedGeom || Math.Abs(dim.TextMiddlePoint.X) > 1e-6 || Math.Abs(dim.TextMiddlePoint.Y) > 1e-6)
+                        Add(dim.TextMiddlePoint.X, dim.TextMiddlePoint.Y);
+                }
+            }
+            else if (ent is TableEntity tbl)
+            {
+                if (tbl.Block?.Entities != null && tbl.Block.Entities.Count > 0)
+                {
+                    var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(tbl));
+                    foreach (var sub in tbl.Block.Entities)
+                    {
+                        if (sub == null || sub.IsInvisible) continue;
+                        if (sub.Layer != null && (!sub.Layer.IsOn || sub.Layer.Flags.HasFlag(LayerFlags.Frozen))) continue;
+                        box.Include(ComputeEntityBounds(sub, childXf, depth + 1));
+                    }
+                }
+                else
+                {
+                    double tblW = tbl.Columns?.Sum(c => c?.Width ?? 20.0) ?? 100.0;
+                    double tblH = tbl.Rows?.Sum(r => r?.Height ?? 8.0) ?? 40.0;
+                    Add(tbl.InsertPoint.X, tbl.InsertPoint.Y);
+                    Add(tbl.InsertPoint.X + tblW, tbl.InsertPoint.Y - tblH);
+                }
+            }
+            else if (ent is Insert ins)
+            {
+                if (XrefResolver.IsXrefBlock(ins.Block))
+                {
+                    // If XCLIP (SpatialFilter) is present, the clipped boundary defines the exact visible bounds!
+                    if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
+                    {
+                        box.Include(clipBox);
+                    }
+                    else
+                    {
+                        var ctx = XrefResolver.ActiveContext;
+                        string curDir = !string.IsNullOrEmpty(ctx?.HostFilePath) ? Path.GetDirectoryName(ctx.HostFilePath) : "";
+                        var rec = ctx?.Resolve(ins.Block, ins.Document, curDir, depth);
+                        if (rec != null && rec.Status == "resolved" && rec.Document?.ModelSpace?.Entities != null &&
+                            ctx.TryEnterFile(rec.ResolvedPath))
+                        {
+                            try
+                            {
+                                var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(ins));
+                                foreach (var sub in rec.Document.ModelSpace.Entities)
+                                {
+                                    if (sub == null || sub.IsInvisible) continue;
+                                    if (sub.Layer != null && (!sub.Layer.IsOn || sub.Layer.Flags.HasFlag(LayerFlags.Frozen))) continue;
+                                    box.Include(ComputeEntityBounds(sub, childXf, depth + 1));
+                                }
+                            }
+                            finally
+                            {
+                                ctx.ExitFile(rec.ResolvedPath);
+                            }
+                        }
+                        // NOTE: If XRef is unresolved, do NOT inject ins.InsertPoint (almost always (0,0) in AutoCAD,
+                        // which would stretch MSK/offset drawings across a huge empty desert back to origin!).
+                    }
+                }
+                else if (ins.Block?.Entities != null && ins.Block.Entities.Count > 0)
+                {
+                    if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
+                    {
+                        box.Include(clipBox);
+                    }
+                    else
+                    {
+                        var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(ins));
+                        var localBlkBox = GetCachedBlockLocalBounds(ins.Block, depth + 1);
+                        if (localBlkBox.IsValid)
+                            box.Include(childXf.TransformBox(localBlkBox));
+                    }
+                }
+                // Include visible non-empty block attributes (never invisible helper attributes at (0,0))
+                if (ins.Attributes != null)
+                {
+                    foreach (var att in ins.Attributes)
+                    {
+                        if (att != null && !att.IsInvisible && !string.IsNullOrWhiteSpace(att.Value) &&
+                            (att.Layer == null || (att.Layer.IsOn && !att.Layer.Flags.HasFlag(LayerFlags.Frozen))))
+                            box.Include(ComputeEntityBounds(att, xf, depth + 1));
+                    }
+                }
+            }
+            else if (ent is RasterImage ri)
+            {
+                var p0 = new XY(ri.InsertPoint.X, ri.InsertPoint.Y);
+                double rw = Math.Max(1.0, ri.Size.X);
+                double rh = Math.Max(1.0, ri.Size.Y);
+                var pBR = new XY(p0.X + ri.UVector.X * rw, p0.Y + ri.UVector.Y * rw);
+                var pTL = new XY(p0.X + ri.VVector.X * rh, p0.Y + ri.VVector.Y * rh);
+                var pTR = new XY(pBR.X + ri.VVector.X * rh, pBR.Y + ri.VVector.Y * rh);
+                Add(p0.X, p0.Y); Add(pBR.X, pBR.Y); Add(pTL.X, pTL.Y); Add(pTR.X, pTR.Y);
+            }
+            else if (ent is Viewport vp && !vp.RepresentsPaper)
+            {
+                if (vp.Width > 1e-6 && vp.Height > 1e-6)
+                {
+                    Add(vp.Center.X - vp.Width * 0.5, vp.Center.Y - vp.Height * 0.5);
+                    Add(vp.Center.X + vp.Width * 0.5, vp.Center.Y + vp.Height * 0.5);
+                }
+            }
+            else
+            {
+                try
+                {
+                    var bb = ent.GetBoundingBox();
+                    // CRITICAL: ACadSharp returns BoundingBox.Null (Extent==Null, Min=Max=(0,0,0)) for UnknownEntity,
+                    // proxies, Ole2Frame, empty shapes, etc. NEVER inject (0,0) or Infinite into layout extents!
+                    if (bb.Extent == BoundingBoxExtent.Finite || bb.Extent == BoundingBoxExtent.Point)
+                    {
+                        bool isZeroPointUnknown = (ent is UnknownEntity) &&
+                                                  Math.Abs(bb.Min.X) < 1e-6 && Math.Abs(bb.Min.Y) < 1e-6 &&
+                                                  Math.Abs(bb.Max.X) < 1e-6 && Math.Abs(bb.Max.Y) < 1e-6;
+                        if (!isZeroPointUnknown)
+                        {
+                            Add(bb.Min.X, bb.Min.Y);
+                            Add(bb.Max.X, bb.Max.Y);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return box;
+        }
+
+        public static bool SegmentsIntersect(
+            XY a1, XY a2, XY b1, XY b2,
+            out XY intersection,
+            double eps = 1e-6)
+        {
+            intersection = XY.Zero;
+            double rX = a2.X - a1.X;
+            double rY = a2.Y - a1.Y;
+            double sX = b2.X - b1.X;
+            double sY = b2.Y - b1.Y;
+
+            double rxs = rX * sY - rY * sX;
+            double qpx = b1.X - a1.X;
+            double qpy = b1.Y - a1.Y;
+
+            if (Math.Abs(rxs) < 1e-10)
+                return false;
+
+            double t = (qpx * sY - qpy * sX) / rxs;
+            double u = (qpx * rY - qpy * rX) / rxs;
+
+            if (t >= -eps && t <= 1.0 + eps && u >= -eps && u <= 1.0 + eps)
+            {
+                intersection = new XY(a1.X + t * rX, a1.Y + t * rY);
+                return true;
+            }
+            return false;
+        }
+
+        public static double DistancePointToSegment(XY p, XY a, XY b, out XY closest)
+        {
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double len2 = dx * dx + dy * dy;
+            if (len2 < 1e-12)
+            {
+                closest = a;
+                return Distance(p, a);
+            }
+            double t = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
+            t = Math.Max(0.0, Math.Min(1.0, t));
+            closest = new XY(a.X + t * dx, a.Y + t * dy);
+            return Distance(p, closest);
+        }
+
+        public static bool PointInPolygon(XY pt, IList<XY> poly)
+        {
+            if (poly == null || poly.Count < 3) return false;
+            bool inside = false;
+            int n = poly.Count;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                var pi = poly[i];
+                var pj = poly[j];
+                bool intersect = ((pi.Y > pt.Y) != (pj.Y > pt.Y)) &&
+                                 (pt.X < (pj.X - pi.X) * (pt.Y - pi.Y) / (pj.Y - pi.Y) + pi.X);
+                if (intersect) inside = !inside;
+            }
+            return inside;
+        }
+
+        public static double ComputePolygonSignedArea(IList<XY> poly)
+        {
+            if (poly == null || poly.Count < 3) return 0.0;
+            double sum = 0.0;
+            int n = poly.Count;
+            for (int i = 0; i < n; i++)
+            {
+                var a = poly[i];
+                var b = poly[(i + 1) % n];
+                sum += a.X * b.Y - b.X * a.Y;
+            }
+            return 0.5 * sum;
+        }
+
+        public static XY ComputePolygonCentroid(IList<XY> poly)
+        {
+            if (poly == null || poly.Count == 0) return XY.Zero;
+            double a6 = 0.0, cx = 0.0, cy = 0.0;
+            int n = poly.Count;
+            for (int i = 0; i < n; i++)
+            {
+                var p0 = poly[i];
+                var p1 = poly[(i + 1) % n];
+                double cross = p0.X * p1.Y - p1.X * p0.Y;
+                a6 += cross;
+                cx += (p0.X + p1.X) * cross;
+                cy += (p0.Y + p1.Y) * cross;
+            }
+            if (Math.Abs(a6) < 1e-9)
+            {
+                return new XY(poly.Average(p => p.X), poly.Average(p => p.Y));
+            }
+            return new XY(cx / (3.0 * a6), cy / (3.0 * a6));
+        }
+
+        // -----------------------------------------------------------------------
+        // Per-BlockRecord Cached Local Bounds & R-Tree Spatial Index
+        // (Weakly keyed by BlockRecord so DocumentSessionCache eviction auto-Frees RAM)
+        // -----------------------------------------------------------------------
+
+        private sealed class CachedBlockBoundsEntry
+        {
+            public int EntityCount;
+            public Box2D LocalBox;
+        }
+
+        private static readonly ConditionalWeakTable<BlockRecord, CachedBlockBoundsEntry> _blockBoundsCache =
+            new ConditionalWeakTable<BlockRecord, CachedBlockBoundsEntry>();
+
+        public static Box2D GetCachedBlockLocalBounds(BlockRecord br, int depth = 0)
+        {
+            if (br?.Entities == null || br.Entities.Count == 0 || depth > 7)
+                return Box2D.Empty;
+
+            if (_blockBoundsCache.TryGetValue(br, out var cached) && cached.EntityCount == br.Entities.Count)
+                return cached.LocalBox;
+
+            var localBox = Box2D.Empty;
+            bool hasNestedXref = false;
+            foreach (var sub in br.Entities)
+            {
+                if (sub == null || sub.IsInvisible) continue;
+                if (sub is Insert subIns && XrefResolver.IsXrefBlock(subIns.Block))
+                    hasNestedXref = true;
+                if (sub.Layer != null && (!sub.Layer.IsOn || sub.Layer.Flags.HasFlag(LayerFlags.Frozen))) continue;
+                localBox.Include(ComputeEntityBounds(sub, Xform2D.Identity, depth));
+            }
+
+            if (!hasNestedXref)
+            {
+                var entry = new CachedBlockBoundsEntry
+                {
+                    EntityCount = br.Entities.Count,
+                    LocalBox = localBox
+                };
+                try
+                {
+                    _blockBoundsCache.Remove(br);
+                    _blockBoundsCache.Add(br, entry);
+                }
+                catch { }
+            }
+
+            return localBox;
+        }
+
+        public struct IndexedEntity
+        {
+            public Entity Entity;
+            public Box2D LocalBox;
+            public int Order;
+            public bool IsXref;
+        }
+
+        public sealed class BlockSpatialIndex
+        {
+            public int EntityCount;
+            public IndexedEntity[] Entries;
+            public RTree2D<int> RTree;
+            public List<int> XrefIndices;
+
+            /// <summary>
+            /// Returns indices into Entries whose cached LocalBox intersects queryBox (plus any XRefs),
+            /// sorted in original CAD entity order so draw order is 100% preserved.
+            /// </summary>
+            public List<int> QueryOrderedIndices(Box2D queryBox)
+            {
+                var hits = RTree.Query(queryBox);
+                var result = new List<int>(hits.Count + (XrefIndices?.Count ?? 0));
+                for (int i = 0; i < hits.Count; i++)
+                    result.Add(hits[i].Value);
+                if (XrefIndices != null && XrefIndices.Count > 0)
+                {
+                    for (int i = 0; i < XrefIndices.Count; i++)
+                        result.Add(XrefIndices[i]);
+                }
+                result.Sort();
+                return result;
+            }
+        }
+
+        private static readonly ConditionalWeakTable<BlockRecord, BlockSpatialIndex> _layoutSpatialCache =
+            new ConditionalWeakTable<BlockRecord, BlockSpatialIndex>();
+
+        public static BlockSpatialIndex GetOrBuildBlockSpatialIndex(BlockRecord br)
+        {
+            if (br?.Entities == null) return null;
+            int cnt = br.Entities.Count;
+            if (_layoutSpatialCache.TryGetValue(br, out var cached) && cached.EntityCount == cnt)
+                return cached;
+
+            var entries = new List<IndexedEntity>(cnt);
+            var rtreeEntries = new List<RTreeEntry<int>>(cnt);
+            List<int> xrefIndices = null;
+            int order = 0;
+
+            foreach (var ent in br.Entities)
+            {
+                if (ent == null || ent.IsInvisible || ent is Viewport || ent is AttributeDefinition)
+                    continue;
+
+                bool isXref = ent is Insert ins && !(ent is TableEntity) && XrefResolver.IsXrefBlock(ins.Block);
+                if (isXref)
+                {
+                    int idx = entries.Count;
+                    entries.Add(new IndexedEntity
+                    {
+                        Entity = ent,
+                        LocalBox = Box2D.Empty,
+                        Order = order++,
+                        IsXref = true
+                    });
+                    if (xrefIndices == null) xrefIndices = new List<int>(8);
+                    xrefIndices.Add(idx);
+                    continue;
+                }
+
+                Box2D b = ComputeEntityBounds(ent, Xform2D.Identity, 0);
+                if (!b.IsValid) continue;
+
+                int entryIdx = entries.Count;
+                entries.Add(new IndexedEntity
+                {
+                    Entity = ent,
+                    LocalBox = b,
+                    Order = order++,
+                    IsXref = false
+                });
+                rtreeEntries.Add(new RTreeEntry<int>(b, entryIdx));
+            }
+
+            var rtree = new RTree2D<int>();
+            rtree.BulkLoad(rtreeEntries);
+
+            var index = new BlockSpatialIndex
+            {
+                EntityCount = cnt,
+                Entries = entries.ToArray(),
+                RTree = rtree,
+                XrefIndices = xrefIndices
+            };
+
+            try
+            {
+                _layoutSpatialCache.Remove(br);
+                _layoutSpatialCache.Add(br, index);
+            }
+            catch { }
+
+            return index;
+        }
+    }
+}

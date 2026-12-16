@@ -1,0 +1,50 @@
+#ifndef AIBRIDGESERVER_H
+#define AIBRIDGESERVER_H
+
+#include "AiPrivacyShield.h"
+
+#include <QHash>
+#include <QObject>
+#include <QString>
+
+class QLocalServer;
+class QLocalSocket;
+class AiAgentService;
+
+/// Local IPC server (Windows Named Pipe via QLocalServer) that exposes AiAgentService
+/// to external MCP servers and autonomous agents using newline-delimited JSON-RPC.
+class AiBridgeServer : public QObject
+{
+    Q_OBJECT
+public:
+    explicit AiBridgeServer(AiAgentService *service, QObject *parent = nullptr);
+    ~AiBridgeServer() override;
+
+    bool start();
+    void stop();
+
+    QString serverName() const { return mServerName; }
+    QString fullPipePath() const;
+    QString discoveryFilePath() const { return mDiscoveryFilePath; }
+    bool isRunning() const;
+
+private slots:
+    void onNewConnection();
+    void onReadyRead();
+    void onDisconnected();
+
+private:
+    void handleRequestLine(QLocalSocket *socket, const QByteArray &line);
+    void sendJson(QLocalSocket *socket, const QJsonObject &obj);
+    void writeDiscoveryFile();
+    void removeDiscoveryFile();
+
+    AiAgentService *mService;
+    QLocalServer *mServer;
+    QHash<QLocalSocket *, QByteArray> mBuffers;
+    QHash<QLocalSocket *, AiDlpVault> mSocketVaults;
+    QString mServerName;
+    QString mDiscoveryFilePath;
+};
+
+#endif // AIBRIDGESERVER_H

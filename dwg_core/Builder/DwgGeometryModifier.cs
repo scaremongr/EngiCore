@@ -1,0 +1,1565 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using ACadSharp;
+using ACadSharp.Entities;
+using ACadSharp.Tables;
+using AiDwgCore.Builder.Scripting;
+using AiDwgCore.Core;
+using AiDwgCore.Spatial;
+using CSMath;
+using Newtonsoft.Json.Linq;
+
+namespace AiDwgCore.Builder
+{
+    /// <summary>
+    /// Surgical geometric editor for existing DWG/DXF drawings (op: "modify_geometry").
+    /// Supports adding primitives/macros, deleting, moving, rotating, scaling, mirroring,
+    /// copying/arraying, changing properties by handle or spatial/layer filter, and resolving annotation overlaps.
+    /// Preserves the hybrid proxy-safety contract (needs_autocad_backend when proxies exist and allow_proxy_save=false).
+    /// </summary>
+    internal static class DwgGeometryModifier
+    {
+        public static JObject ModifyGeometry(JObject req)
+        {
+            string path = (req.Value<string>("file_path") ?? "").Trim();
+            string outPath = (req.Value<string>("output_path") ?? "").Trim();
+            bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;
+            string explicitScaleStr = (req["scale"]?.ToString() ?? "").Trim();
+
+            var ops = req["operations"] as JArray;
+            if (ops == null || ops.Count == 0)
+                throw new ArgumentException("Укажите непустой массив operations для modify_geometry.");
+
+            var warnings = new List<string>();
+            var builderWarnings = new List<string>();
+            CadDocument doc = DwgHelpers.LoadDocument(path, warnings, forMutation: true);
+            // If caller omitted `scale`, inherit the drawing's existing Paper Space viewport / DimStyle scale
+            // instead of blindly defaulting to 1:100 (which makes dims 20x too large on 1:5 details!).
+            double defaultScale = !string.IsNullOrEmpty(explicitScaleStr)
+                ? GostStandards.ParseScaleDenominator(explicitScaleStr, 100.0)
+                : DetectExistingDrawingScale(doc, 100.0);
+            var proxies = DwgHelpers.DetectProxies(doc);
+
+            if (proxies.HasProxies && !allowProxySave)
+            {
+                return new JObject
+                {
+                    ["needs_autocad_backend"] = true,
+                    ["has_proxies"] = true,
+                    ["proxy_entity_count"] = proxies.ProxyEntityCount,
+                    ["unknown_entity_count"] = proxies.UnknownEntityCount,
+                    ["complex_table_count"] = proxies.ComplexTableCount,
+                    ["proxy_classes"] = new JArray(proxies.ProxyClasses),
+                    ["reason"] = "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы) — для геометрического сохранения через автономное ядро укажите allow_proxy_save=true."
+                };
+            }
+
+            // Snapshot pre-edit ModelSpace bounds BEFORE mutations so RefitSingleMainViewportsIfClipped
+            // only refits sheets where the ENTIRE model previously fit inside the viewport (never destroying
+            // an engineer's intentional cropped detail/fragment viewport on a real production masterplan!).
+            bool? explicitRefit = req.Value<bool?>("refit_viewports");
+            bool checkViewportRefit = explicitRefit ?? true;
+            Box2D preEditModelBounds = (checkViewportRefit && explicitRefit != true)
+                ? ComputeModelSpaceBoundsFast(doc)
+                : Box2D.Empty;
+
+            int addedCount = 0;
+            int deletedCount = 0;
+            int transformedCount = 0;
+            int copiedCount = 0;
+
+            string libPath = (req.Value<string>("library_path") ?? "").Trim();
+            if (!string.IsNullOrEmpty(libPath) && File.Exists(libPath))
+                BlockLibraryImporter.ImportBlocksFromLibrary(doc, libPath);
+            int propsChangedCount = 0;
+            int overlapsResolved = 0;
+            var addedHandles = new JArray();
+            var scriptLogs = new JArray();
+
+            var preEditHandles = new HashSet<ulong>();
+            foreach (var lay in DwgHelpers.GetLayouts(doc))
+            {
+                if (lay?.Block?.Entities == null) continue;
+                foreach (var e in lay.Block.Entities)
+                    if (e != null && e.Handle != 0) preEditHandles.Add(e.Handle);
+            }
+            var changedHandleSet = new HashSet<ulong>();
+            var addedEntitiesTrack = new List<Entity>();
+
+            void TrackAdded(Entity ce)
+            {
+                if (ce == null) return;
+                if (ce.Handle != 0)
+                {
+                    changedHandleSet.Add(ce.Handle);
+                    if (addedHandles.Count < 100) addedHandles.Add(DwgHelpers.FormatHandle(ce.Handle));
+                }
+                if (addedEntitiesTrack.Count < 400) addedEntitiesTrack.Add(ce);
+            }
+            void TrackChanged(Entity ce)
+            {
+                if (ce != null && ce.Handle != 0) changedHandleSet.Add(ce.Handle);
+            }
+
+            foreach (var rawOpObj in ops.OfType<JObject>())
+            {
+                // Sanitize common LLM tokenization glitches in JSON key names (e.g. "handles [" -> "handles")
+                var opObj = NormalizeOperationKeys(rawOpObj);
+                string action = (opObj.Value<string>("action") ?? opObj.Value<string>("op") ?? "").Trim().ToLowerInvariant();
+                var targetBlk = DwgBuilder.ResolveTargetBlock(doc, opObj.Value<string>("layout"));
+
+                switch (action)
+                {
+                    case "add":
+                    {
+                        if (opObj["entities"] is JArray addEnts)
+                        {
+                            foreach (var es in addEnts.OfType<JObject>())
+                            {
+                                foreach (var ce in PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, es, defaultScale, builderWarnings))
+                                {
+                                    addedCount++;
+                                    TrackAdded(ce);
+                                }
+                            }
+                        }
+                        else if (opObj["macro"] != null)
+                        {
+                            int beforeN = targetBlk.Entities.Count;
+                            addedCount += DwgBuilder.ExecuteMacro(
+                                doc, targetBlk, opObj.Value<string>("macro").Trim().ToLowerInvariant(), opObj, defaultScale);
+                            for (int mi = beforeN; mi < targetBlk.Entities.Count; mi++)
+                                TrackAdded(targetBlk.Entities[mi]);
+                        }
+                        else if (opObj["entity"] is JObject singleEnt)
+                        {
+                            foreach (var ce in PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, singleEnt, defaultScale, builderWarnings))
+                            {
+                                addedCount++;
+                                TrackAdded(ce);
+                            }
+                        }
+                        else if (opObj["type"] != null || opObj["block_name"] != null || opObj["symbol"] != null)
+                        {
+                            var normalizedEnt = (JObject)opObj.DeepClone();
+                            if (normalizedEnt["type"] == null && (normalizedEnt["block_name"] != null || normalizedEnt["symbol"] != null))
+                                normalizedEnt["type"] = "insert";
+                            if (normalizedEnt["symbol"] == null && normalizedEnt["block_name"] != null)
+                                normalizedEnt["symbol"] = normalizedEnt["block_name"];
+                            if (normalizedEnt["pos"] == null && normalizedEnt["position"] != null)
+                                normalizedEnt["pos"] = normalizedEnt["position"];
+                            if (normalizedEnt["attributes"] is JArray attrArr)
+                            {
+                                var attrObj = new JObject();
+                                foreach (var a in attrArr.OfType<JObject>())
+                                {
+                                    string t = (a.Value<string>("tag") ?? "").Trim();
+                                    if (!string.IsNullOrEmpty(t))
+                                        attrObj[t] = (a["value"] ?? a["new_value"])?.ToString() ?? "";
+                                }
+                                normalizedEnt["attributes"] = attrObj;
+                            }
+                            foreach (var ce in PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, normalizedEnt, defaultScale, builderWarnings))
+                            {
+                                addedCount++;
+                                TrackAdded(ce);
+                            }
+                        }
+                        break;
+                    }
+
+                    case "delete":
+                    case "erase":
+                    case "remove":
+                    {
+                        var matched = SelectTargetEntities(doc, opObj);
+                        if (matched.Count == 0)
+                            builderWarnings.Add($"delete: не найдено объектов по фильтру (ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
+                        foreach (var (blk, ent) in matched)
+                        {
+                            if (blk.Entities.Remove(ent))
+                                deletedCount++;
+                        }
+                        break;
+                    }
+
+                    case "move":
+                    case "translate":
+                    {
+                        XYZ delta = (opObj["delta"] != null || opObj["offset"] != null)
+                            ? PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"])
+                            : new XYZ(PrimitiveBuilder.ToDouble(opObj["dx"]), PrimitiveBuilder.ToDouble(opObj["dy"]), PrimitiveBuilder.ToDouble(opObj["dz"]));
+                        if (Math.Abs(delta.X) < 1e-9 && Math.Abs(delta.Y) < 1e-9 && Math.Abs(delta.Z) < 1e-9)
+                        {
+                            builderWarnings.Add("move: смещение равно (0, 0, 0) — укажите delta:[dx,dy] или dx/dy.");
+                            break;
+                        }
+                        var xf = Transform.CreateTranslation(delta);
+                        bool moveCompanionHatches = opObj.Value<bool?>("move_companion_hatches") ?? true;
+                        var selected = SelectTargetEntities(doc, opObj);
+                        var movedSet = new HashSet<Entity>(selected.Select(s => s.entity));
+                        // Precompute hatch bounds ONCE per block (O(H) instead of O(M*H)) for companion hatch moves
+                        Dictionary<BlockRecord, List<(Hatch hatch, Box2D bounds)>> hatchCacheByBlk = null;
+                        if (moveCompanionHatches && selected.Count > 0)
+                        {
+                            hatchCacheByBlk = new Dictionary<BlockRecord, List<(Hatch, Box2D)>>();
+                        }
+                        foreach (var (blk, ent) in selected)
+                        {
+                            // Capture original bounds BEFORE moving so co-located column/wall fill hatches move together!
+                            Box2D preBounds = (moveCompanionHatches && (ent is LwPolyline || ent is Circle))
+                                ? GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity)
+                                : Box2D.Empty;
+                            ent.ApplyTransform(xf);
+                            transformedCount++;
+                            TrackChanged(ent);
+
+                            if (preBounds.IsValid && blk?.Entities != null && hatchCacheByBlk != null)
+                            {
+                                if (!hatchCacheByBlk.TryGetValue(blk, out var blkHatches))
+                                {
+                                    blkHatches = new List<(Hatch, Box2D)>();
+                                    foreach (var h in blk.Entities.OfType<Hatch>())
+                                    {
+                                        if (movedSet.Contains(h)) continue;
+                                        var hb = GeometryMath2D.ComputeEntityBounds(h, Xform2D.Identity);
+                                        if (hb.IsValid) blkHatches.Add((h, hb));
+                                    }
+                                    hatchCacheByBlk[blk] = blkHatches;
+                                }
+                                foreach (var (h, hb) in blkHatches)
+                                {
+                                    if (movedSet.Contains(h)) continue;
+                                    if (Math.Abs(hb.MinX - preBounds.MinX) <= 25.0 &&
+                                        Math.Abs(hb.MaxX - preBounds.MaxX) <= 25.0 &&
+                                        Math.Abs(hb.MinY - preBounds.MinY) <= 25.0 &&
+                                        Math.Abs(hb.MaxY - preBounds.MaxY) <= 25.0)
+                                    {
+                                        h.ApplyTransform(xf);
+                                        movedSet.Add(h);
+                                        transformedCount++;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case "rotate":
+                    {
+                        bool hasExplicitBase = opObj["base_point"] != null || opObj["center"] != null;
+                        bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
+                        var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
+                        double angleDeg = PrimitiveBuilder.ToDouble(opObj["angle_deg"] ?? opObj["angle"]);
+
+                        var matched = SelectTargetEntities(doc, opObj);
+                        if (matched.Count == 0)
+                            builderWarnings.Add($"rotate: не найдено объектов по фильтру (ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
+                        foreach (var (_, ent) in matched)
+                        {
+                            double cx = basePt.X, cy = basePt.Y;
+                            if (aroundEach)
+                            {
+                                var c = ResolveEntityPivot2D(ent);
+                                cx = c.X; cy = c.Y;
+                            }
+                            ProceduralGeometry.RotateEntity2D(ent, cx, cy, angleDeg);
+                            transformedCount++;
+                            TrackChanged(ent);
+                        }
+                        break;
+                    }
+
+                    case "scale":
+                    {
+                        bool hasExplicitBase = opObj["base_point"] != null || opObj["center"] != null;
+                        bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
+                        var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
+                        double factor = Math.Max(1e-4, PrimitiveBuilder.ToDouble(opObj["factor"] ?? opObj["scale"], 1.0));
+
+                        var matched = SelectTargetEntities(doc, opObj);
+                        if (matched.Count == 0)
+                            builderWarnings.Add($"scale: не найдено объектов по фильтру (укажите handles:[...], block_name, filter_layer или filter_bbox; получены ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
+                        foreach (var (_, ent) in matched)
+                        {
+                            double cx = basePt.X, cy = basePt.Y;
+                            if (aroundEach)
+                            {
+                                var c = ResolveEntityPivot2D(ent);
+                                cx = c.X; cy = c.Y;
+                            }
+                            ProceduralGeometry.ScaleEntity2D(ent, cx, cy, factor);
+                            transformedCount++;
+                            TrackChanged(ent);
+                        }
+                        break;
+                    }
+
+                    case "mirror":
+                    {
+                        var p1 = PrimitiveBuilder.ParseXY(opObj["p1"] ?? opObj["axis_start"]);
+                        var p2 = PrimitiveBuilder.ParseXY(opObj["p2"] ?? opObj["axis_end"], new XY(p1.X, p1.Y + 100.0));
+                        bool deleteSource = opObj.Value<bool?>("delete_source") ?? false;
+
+                        foreach (var (blk, ent) in SelectTargetEntities(doc, opObj))
+                        {
+                            if (!CanMirrorEntity2D(ent))
+                            {
+                                warnings.Add($"mirror: тип сущности '{ent.GetType().Name}' (#{DwgHelpers.FormatHandle(ent.Handle)}) не поддерживает 2D-зеркалирование и пропущен.");
+                                continue;
+                            }
+                            Entity target = ent;
+                            if (!deleteSource)
+                            {
+                                target = ent.Clone() as Entity;
+                                if (target == null) continue;
+                                blk.Entities.Add(target);
+                                copiedCount++;
+                            }
+                            MirrorEntity2D(target, p1, p2);
+                            transformedCount++;
+                            if (!deleteSource) TrackAdded(target);
+                            else TrackChanged(target);
+                        }
+                        break;
+                    }
+
+                    case "copy":
+                    case "array":
+                    {
+                        var deltas = new List<XYZ>();
+                        if (opObj["deltas"] is JArray dArr)
+                        {
+                            foreach (var dt in dArr)
+                                deltas.Add(PrimitiveBuilder.ParseXYZ(dt));
+                        }
+                        else if (opObj["rows"] != null || opObj["cols"] != null)
+                        {
+                            int rows = Math.Max(1, Math.Min(200, opObj.Value<int?>("rows") ?? 1));
+                            int cols = Math.Max(1, Math.Min(200, opObj.Value<int?>("cols") ?? 1));
+                            double dx = PrimitiveBuilder.ToDouble(opObj["col_spacing"] ?? opObj["dx"]);
+                            double dy = PrimitiveBuilder.ToDouble(opObj["row_spacing"] ?? opObj["dy"]);
+                            for (int r = 0; r < rows; r++)
+                                for (int c = 0; c < cols; c++)
+                                    if (r != 0 || c != 0)
+                                        deltas.Add(new XYZ(c * dx, r * dy, 0));
+                        }
+                        else if (opObj["delta"] != null || opObj["offset"] != null)
+                        {
+                            deltas.Add(PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"]));
+                        }
+                        else if (opObj["dx"] != null || opObj["dy"] != null)
+                        {
+                            deltas.Add(new XYZ(PrimitiveBuilder.ToDouble(opObj["dx"]), PrimitiveBuilder.ToDouble(opObj["dy"]), PrimitiveBuilder.ToDouble(opObj["dz"])));
+                        }
+
+                        var sources = SelectTargetEntities(doc, opObj);
+                        foreach (var (blk, ent) in sources)
+                        {
+                            foreach (var d in deltas)
+                            {
+                                if (ent.Clone() is Entity clone)
+                                {
+                                    clone.ApplyTransform(Transform.CreateTranslation(d));
+                                    blk.Entities.Add(clone);
+                                    copiedCount++;
+                                    TrackAdded(clone);
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case "set_properties":
+                    case "change_properties":
+                    {
+                        foreach (var (_, ent) in SelectTargetEntities(doc, opObj))
+                        {
+                            PrimitiveBuilder.ApplyCommonTraits(doc, ent, opObj, ent.Layer?.Name ?? "0");
+                            if (opObj["text"] != null)
+                            {
+                                string newTxt = opObj.Value<string>("text") ?? "";
+                                if (ent is TextEntity te) te.Value = newTxt;
+                                else if (ent is MText mt) mt.Value = newTxt.Replace("\n", "\\P");
+                                else if (ent is MultiLeader ml && ml.ContextData != null) ml.ContextData.TextLabel = newTxt;
+                                else if (ent is Dimension dm) dm.Text = newTxt;
+                            }
+                            if (ent is Insert insProp && insProp.Attributes != null && opObj["attributes"] is JObject attrUpd)
+                            {
+                                foreach (var prop in attrUpd.Properties())
+                                {
+                                    var att = insProp.Attributes.FirstOrDefault(a =>
+                                        a != null && string.Equals(a.Tag ?? "", prop.Name, StringComparison.OrdinalIgnoreCase));
+                                    if (att != null)
+                                        att.Value = prop.Value?.ToString() ?? "";
+                                }
+                            }
+                            propsChangedCount++;
+                            TrackChanged(ent);
+                        }
+                        break;
+                    }
+
+                    case "stretch":
+                    {
+                        XYZ delta = (opObj["delta"] != null || opObj["offset"] != null)
+                            ? PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"])
+                            : new XYZ(PrimitiveBuilder.ToDouble(opObj["dx"]), PrimitiveBuilder.ToDouble(opObj["dy"]), PrimitiveBuilder.ToDouble(opObj["dz"]));
+                        if (Math.Abs(delta.X) < 1e-9 && Math.Abs(delta.Y) < 1e-9 && Math.Abs(delta.Z) < 1e-9)
+                        {
+                            builderWarnings.Add("stretch: смещение равно (0, 0) — укажите delta:[dx,dy] или dx/dy.");
+                            break;
+                        }
+
+                        var stretchPoly = ParsePolygonXY(opObj["polygon"] ?? opObj["window_polygon"] ?? opObj["vertices"]);
+                        Box2D stretchBox = Box2D.Empty;
+                        bool hasWindow = false;
+                        if (stretchPoly != null && stretchPoly.Count >= 3)
+                        {
+                            foreach (var pt in stretchPoly) stretchBox.Include(pt);
+                            hasWindow = stretchBox.IsValid;
+                        }
+                        else if ((opObj["window"] ?? opObj["bbox"] ?? opObj["filter_bbox"]) is JArray wb && wb.Count >= 4)
+                        {
+                            double x1 = PrimitiveBuilder.ToDouble(wb[0]), y1 = PrimitiveBuilder.ToDouble(wb[1]);
+                            double x2 = PrimitiveBuilder.ToDouble(wb[2]), y2 = PrimitiveBuilder.ToDouble(wb[3]);
+                            stretchBox = new Box2D(Math.Min(x1, x2), Math.Min(y1, y2), Math.Max(x1, x2), Math.Max(y1, y2));
+                            hasWindow = stretchBox.IsValid;
+                        }
+                        if (!hasWindow)
+                        {
+                            builderWarnings.Add("stretch: укажите область захвата вершин window:[minX,minY,maxX,maxY] или polygon:[[x,y],...].");
+                            break;
+                        }
+
+                        bool PointInStretchZone(double px, double py)
+                        {
+                            if (!stretchBox.Contains(px, py)) return false;
+                            return stretchPoly == null || PolygonBoolean2D.PointInRing(new XY(px, py), stretchPoly);
+                        }
+
+                        // Use explicit entity filter if provided, otherwise select all intersecting entities in stretchBox
+                        var stretchTargets = SelectTargetEntities(doc, opObj);
+                        if (stretchTargets.Count == 0 && !HasExplicitEntityFilter(opObj))
+                        {
+                            var autoSpec = (JObject)opObj.DeepClone();
+                            autoSpec["filter_bbox"] = new JArray(stretchBox.MinX, stretchBox.MinY, stretchBox.MaxX, stretchBox.MaxY);
+                            stretchTargets = SelectTargetEntities(doc, autoSpec);
+                        }
+
+                        var xfFull = Transform.CreateTranslation(delta);
+                        foreach (var (_, ent) in stretchTargets)
+                        {
+                            bool modified = false;
+                            if (ent is Line ln)
+                            {
+                                if (PointInStretchZone(ln.StartPoint.X, ln.StartPoint.Y))
+                                {
+                                    ln.StartPoint = new XYZ(ln.StartPoint.X + delta.X, ln.StartPoint.Y + delta.Y, ln.StartPoint.Z + delta.Z);
+                                    modified = true;
+                                }
+                                if (PointInStretchZone(ln.EndPoint.X, ln.EndPoint.Y))
+                                {
+                                    ln.EndPoint = new XYZ(ln.EndPoint.X + delta.X, ln.EndPoint.Y + delta.Y, ln.EndPoint.Z + delta.Z);
+                                    modified = true;
+                                }
+                            }
+                            else if (ent is LwPolyline lwp && lwp.Vertices != null)
+                            {
+                                foreach (var v in lwp.Vertices)
+                                {
+                                    if (PointInStretchZone(v.Location.X, v.Location.Y))
+                                    {
+                                        v.Location = new XY(v.Location.X + delta.X, v.Location.Y + delta.Y);
+                                        modified = true;
+                                    }
+                                }
+                            }
+                            else if (ent is Polyline2D p2 && p2.Vertices != null)
+                            {
+                                foreach (var v in p2.Vertices)
+                                {
+                                    if (PointInStretchZone(v.Location.X, v.Location.Y))
+                                    {
+                                        v.Location = new XYZ(v.Location.X + delta.X, v.Location.Y + delta.Y, v.Location.Z + delta.Z);
+                                        modified = true;
+                                    }
+                                }
+                            }
+                            else if (ent is Polyline3D p3 && p3.Vertices != null)
+                            {
+                                foreach (var v in p3.Vertices)
+                                {
+                                    if (PointInStretchZone(v.Location.X, v.Location.Y))
+                                    {
+                                        v.Location = new XYZ(v.Location.X + delta.X, v.Location.Y + delta.Y, v.Location.Z + delta.Z);
+                                        modified = true;
+                                    }
+                                }
+                            }
+                            else if (ent is Insert ins && PointInStretchZone(ins.InsertPoint.X, ins.InsertPoint.Y))
+                            {
+                                ins.ApplyTransform(xfFull);
+                                modified = true;
+                            }
+                            else if (ent is TextEntity te && PointInStretchZone(te.InsertPoint.X, te.InsertPoint.Y))
+                            {
+                                te.ApplyTransform(xfFull);
+                                modified = true;
+                            }
+                            else if (ent is MText mt && PointInStretchZone(mt.InsertPoint.X, mt.InsertPoint.Y))
+                            {
+                                mt.ApplyTransform(xfFull);
+                                modified = true;
+                            }
+                            else if (ent is Circle cir && PointInStretchZone(cir.Center.X, cir.Center.Y))
+                            {
+                                cir.ApplyTransform(xfFull);
+                                modified = true;
+                            }
+                            else if (ent is Arc arc && PointInStretchZone(arc.Center.X, arc.Center.Y))
+                            {
+                                arc.ApplyTransform(xfFull);
+                                modified = true;
+                            }
+
+                            if (modified)
+                            {
+                                transformedCount++;
+                                TrackChanged(ent);
+                            }
+                        }
+                        break;
+                    }
+
+                    case "offset":
+                    {
+                        double dist = PrimitiveBuilder.ToDouble(opObj["distance"] ?? opObj["dist"] ?? opObj["offset"]);
+                        if (Math.Abs(dist) < 1e-6)
+                        {
+                            builderWarnings.Add("offset: укажите ненулевое смещение distance (>0 наружу для замкнутых контуров, <0 внутрь).");
+                            break;
+                        }
+                        bool keepOriginal = opObj.Value<bool?>("keep_original") ?? true;
+                        XY? sidePt = opObj["side_point"] != null ? PrimitiveBuilder.ParseXY(opObj["side_point"]) : (XY?)null;
+
+                        var rawVerts = ParsePolygonXY(opObj["vertices"] ?? opObj["points"]);
+                        if (rawVerts != null && rawVerts.Count >= 2)
+                        {
+                            bool isClosed = opObj.Value<bool?>("closed") ?? (rawVerts.Count >= 3);
+                            var offPts = OffsetPolyline2D(rawVerts, isClosed, dist, sidePt);
+                            if (offPts != null && offPts.Count >= 2)
+                            {
+                                var pl = new LwPolyline { IsClosed = isClosed };
+                                foreach (var pt in offPts) pl.Vertices.Add(new LwPolyline.Vertex(pt));
+                                PrimitiveBuilder.ApplyCommonTraits(doc, pl, opObj, opObj.Value<string>("layer") ?? "0");
+                                targetBlk.Entities.Add(pl);
+                                addedCount++;
+                                TrackAdded(pl);
+                            }
+                            else
+                            {
+                                builderWarnings.Add("offset: не удалось построить эквидистанту (контур выродился при сжатии внутрь).");
+                            }
+                            break;
+                        }
+
+                        var sources = SelectTargetEntities(doc, opObj);
+                        if (sources.Count == 0)
+                        {
+                            builderWarnings.Add("offset: не найдено объектов по фильтру (укажите handles:[...] или vertices:[[x,y],...]).");
+                            break;
+                        }
+                        foreach (var (blk, ent) in sources)
+                        {
+                            Entity created = null;
+                            if (ent is Line ln)
+                            {
+                                var pts = new List<XY> { new XY(ln.StartPoint.X, ln.StartPoint.Y), new XY(ln.EndPoint.X, ln.EndPoint.Y) };
+                                var off = OffsetPolyline2D(pts, false, dist, sidePt);
+                                if (off != null && off.Count == 2)
+                                    created = new Line(new XYZ(off[0].X, off[0].Y, ln.StartPoint.Z), new XYZ(off[1].X, off[1].Y, ln.EndPoint.Z));
+                            }
+                            else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
+                            {
+                                var pts = lwp.Vertices.Select(v => v.Location).ToList();
+                                var off = OffsetPolyline2D(pts, lwp.IsClosed, dist, sidePt);
+                                if (off != null && off.Count >= 2)
+                                {
+                                    var nl = new LwPolyline { IsClosed = lwp.IsClosed, Elevation = lwp.Elevation };
+                                    foreach (var pt in off) nl.Vertices.Add(new LwPolyline.Vertex(pt));
+                                    created = nl;
+                                }
+                            }
+                            else if (ent is Polyline2D p2 && p2.Vertices != null && p2.Vertices.Count >= 2)
+                            {
+                                var pts = p2.Vertices.Select(v => new XY(v.Location.X, v.Location.Y)).ToList();
+                                var off = OffsetPolyline2D(pts, p2.IsClosed, dist, sidePt);
+                                if (off != null && off.Count >= 2)
+                                {
+                                    var nl = new LwPolyline { IsClosed = p2.IsClosed };
+                                    foreach (var pt in off) nl.Vertices.Add(new LwPolyline.Vertex(pt));
+                                    created = nl;
+                                }
+                            }
+                            else if (ent is Circle cir)
+                            {
+                                double nr = cir.Radius + dist;
+                                if (nr > 1e-4) created = new Circle { Center = cir.Center, Radius = nr };
+                            }
+                            else if (ent is Arc arc)
+                            {
+                                double nr = arc.Radius + dist;
+                                if (nr > 1e-4) created = new Arc { Center = arc.Center, Radius = nr, StartAngle = arc.StartAngle, EndAngle = arc.EndAngle };
+                            }
+
+                            if (created != null)
+                            {
+                                CopyEntityTraits(ent, created, null);
+                                if (opObj["layer"] != null || opObj["color"] != null || opObj["linetype"] != null || opObj["lineweight"] != null)
+                                    PrimitiveBuilder.ApplyCommonTraits(doc, created, opObj, ent.Layer?.Name ?? "0");
+                                blk.Entities.Add(created);
+                                addedCount++;
+                                TrackAdded(created);
+                                if (!keepOriginal && blk.Entities.Remove(ent))
+                                    deletedCount++;
+                            }
+                        }
+                        break;
+                    }
+
+                    case "clip_to_polygon":
+                    case "trim_to_polygon":
+                    case "clip":
+                    {
+                        var clipPoly = ParsePolygonXY(opObj["polygon"] ?? opObj["vertices"] ?? opObj["boundary"]);
+                        if (clipPoly == null || clipPoly.Count < 3)
+                        {
+                            builderWarnings.Add("clip_to_polygon: укажите замкнутый контур polygon:[[x,y],...] (минимум 3 вершины).");
+                            break;
+                        }
+                        string modeStr = (opObj.Value<string>("mode") ?? "inside").Trim().ToLowerInvariant();
+                        bool keepInside = modeStr != "outside" && modeStr != "cut_inside" && modeStr != "erase_inside";
+
+                        var clipBox = Box2D.Empty;
+                        foreach (var pt in clipPoly) clipBox.Include(pt);
+                        var clipRings = new List<List<XY>> { clipPoly };
+
+                        var clipTargets = SelectTargetEntities(doc, opObj);
+                        if (clipTargets.Count == 0 && !HasExplicitEntityFilter(opObj))
+                        {
+                            var autoSpec = (JObject)opObj.DeepClone();
+                            autoSpec["filter_bbox"] = new JArray(clipBox.MinX, clipBox.MinY, clipBox.MaxX, clipBox.MaxY);
+                            clipTargets = SelectTargetEntities(doc, autoSpec);
+                        }
+
+                        foreach (var (blk, ent) in clipTargets)
+                        {
+                            if (ent is Line ln)
+                            {
+                                var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
+                                var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
+                                var clipped = PolygonBoolean2D.ClipSegmentToPolygons(a, b, clipRings, keepInside);
+                                bool unchanged = clipped.Count == 1 &&
+                                    GeometryMath2D.Distance(clipped[0].Item1, a) < 1e-4 &&
+                                    GeometryMath2D.Distance(clipped[0].Item2, b) < 1e-4;
+                                if (unchanged) continue;
+
+                                if (blk.Entities.Remove(ln)) deletedCount++;
+                                foreach (var seg in clipped)
+                                {
+                                    if (GeometryMath2D.Distance(seg.Item1, seg.Item2) < 1e-4) continue;
+                                    var nl = new Line(
+                                        new XYZ(seg.Item1.X, seg.Item1.Y, ln.StartPoint.Z),
+                                        new XYZ(seg.Item2.X, seg.Item2.Y, ln.EndPoint.Z));
+                                    CopyEntityTraits(ln, nl, null);
+                                    blk.Entities.Add(nl);
+                                    addedCount++;
+                                    TrackAdded(nl);
+                                }
+                            }
+                            else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
+                            {
+                                var pts = lwp.Vertices.Select(v => v.Location).ToList();
+                                if (lwp.IsClosed && pts.Count >= 3)
+                                {
+                                    var boolRes = PolygonBoolean2D.Execute(
+                                        new List<List<XY>> { pts },
+                                        clipRings,
+                                        keepInside ? PolyBoolOp.Intersect : PolyBoolOp.Subtract);
+                                    double origArea = Math.Abs(PolygonBoolean2D.SignedArea(pts));
+                                    if (boolRes.Outers.Count == 1 && Math.Abs(boolRes.TotalArea - origArea) <= Math.Max(1e-3, origArea * 1e-4))
+                                        continue;
+
+                                    if (blk.Entities.Remove(lwp)) deletedCount++;
+                                    foreach (var ring in boolRes.Outers)
+                                    {
+                                        if (ring.Count < 3) continue;
+                                        var nl = new LwPolyline { IsClosed = true, Elevation = lwp.Elevation };
+                                        foreach (var p in ring) nl.Vertices.Add(new LwPolyline.Vertex(p));
+                                        CopyEntityTraits(lwp, nl, null);
+                                        blk.Entities.Add(nl);
+                                        addedCount++;
+                                        TrackAdded(nl);
+                                    }
+                                }
+                                else
+                                {
+                                    var clippedSegs = new List<Tuple<XY, XY>>();
+                                    bool anyChanged = false;
+                                    for (int si = 0; si < pts.Count - 1; si++)
+                                    {
+                                        var sub = PolygonBoolean2D.ClipSegmentToPolygons(pts[si], pts[si + 1], clipRings, keepInside);
+                                        if (sub.Count != 1 ||
+                                            GeometryMath2D.Distance(sub[0].Item1, pts[si]) > 1e-4 ||
+                                            GeometryMath2D.Distance(sub[0].Item2, pts[si + 1]) > 1e-4)
+                                            anyChanged = true;
+                                        clippedSegs.AddRange(sub);
+                                    }
+                                    if (!anyChanged) continue;
+
+                                    if (blk.Entities.Remove(lwp)) deletedCount++;
+                                    // Chain contiguous sub-segments back into clean polylines
+                                    var chain = new List<XY>();
+                                    void FlushChain()
+                                    {
+                                        if (chain.Count < 2) { chain.Clear(); return; }
+                                        var nl = new LwPolyline { IsClosed = false, Elevation = lwp.Elevation };
+                                        foreach (var p in chain) nl.Vertices.Add(new LwPolyline.Vertex(p));
+                                        CopyEntityTraits(lwp, nl, null);
+                                        blk.Entities.Add(nl);
+                                        addedCount++;
+                                        TrackAdded(nl);
+                                        chain.Clear();
+                                    }
+                                    foreach (var seg in clippedSegs)
+                                    {
+                                        if (GeometryMath2D.Distance(seg.Item1, seg.Item2) < 1e-4) continue;
+                                        if (chain.Count == 0)
+                                        {
+                                            chain.Add(seg.Item1);
+                                            chain.Add(seg.Item2);
+                                        }
+                                        else if (GeometryMath2D.Distance(chain[chain.Count - 1], seg.Item1) < 1e-3)
+                                        {
+                                            chain.Add(seg.Item2);
+                                        }
+                                        else
+                                        {
+                                            FlushChain();
+                                            chain.Add(seg.Item1);
+                                            chain.Add(seg.Item2);
+                                        }
+                                    }
+                                    FlushChain();
+                                }
+                            }
+                            else if (ent is Insert || ent is TextEntity || ent is MText || ent is Circle)
+                            {
+                                var piv = ResolveEntityPivot2D(ent);
+                                bool isIn = PolygonBoolean2D.PointInRing(piv, clipPoly);
+                                if (isIn != keepInside)
+                                {
+                                    if (blk.Entities.Remove(ent)) deletedCount++;
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case "match_properties":
+                    case "clone_style":
+                    {
+                        string srcHandleStr = (opObj.Value<string>("source_handle") ?? opObj.Value<string>("from_handle") ?? "").Trim();
+                        if (!DwgHelpers.TryParseHandle(srcHandleStr, out ulong srcH))
+                        {
+                            builderWarnings.Add("match_properties: укажите корректный source_handle эталонного объекта.");
+                            break;
+                        }
+                        Entity srcEnt = null;
+                        foreach (var lay in DwgHelpers.GetLayouts(doc))
+                        {
+                            srcEnt = lay.Block?.Entities?.FirstOrDefault(e => e != null && e.Handle == srcH);
+                            if (srcEnt != null) break;
+                        }
+                        if (srcEnt == null)
+                        {
+                            builderWarnings.Add($"match_properties: эталонный объект #{srcHandleStr} не найден в чертеже.");
+                            break;
+                        }
+                        HashSet<string> propFilter = null;
+                        if (opObj["properties"] is JArray propArr && propArr.Count > 0)
+                        {
+                            propFilter = new HashSet<string>(
+                                propArr.Select(p => (p?.ToString() ?? "").Trim().ToLowerInvariant()),
+                                StringComparer.OrdinalIgnoreCase);
+                        }
+                        var targets = SelectTargetEntities(doc, opObj);
+                        if (targets.Count == 0)
+                            builderWarnings.Add("match_properties: не найдено целевых объектов по фильтру (укажите handles / target_handles / filter_layer / filter_bbox).");
+                        foreach (var (_, ent) in targets)
+                        {
+                            if (ent == srcEnt) continue;
+                            CopyEntityTraits(srcEnt, ent, propFilter);
+                            propsChangedCount++;
+                            TrackChanged(ent);
+                        }
+                        break;
+                    }
+
+                    case "resolve_overlaps":
+                    {
+                        overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(targetBlk);
+                        break;
+                    }
+
+                    case "attach_xref":
+                    {
+                        var xrIns = XrefManager.AttachXref(doc, targetBlk, opObj, string.IsNullOrEmpty(outPath) ? path : outPath);
+                        if (xrIns != null)
+                        {
+                            addedCount++;
+                            if (addedHandles.Count < 100) addedHandles.Add(DwgHelpers.FormatHandle(xrIns.Handle));
+                        }
+                        break;
+                    }
+
+                    case "bind_xref":
+                    {
+                        string xName = (opObj.Value<string>("name") ?? opObj.Value<string>("xref_name") ?? "").Trim();
+                        bool insMode = opObj.Value<bool?>("insert_mode") ?? false;
+                        int bound = XrefManager.BindXref(doc, xName, insMode, path, req);
+                        addedCount += bound;
+                        break;
+                    }
+
+                    case "detach_xref":
+                    {
+                        string xName = (opObj.Value<string>("name") ?? opObj.Value<string>("xref_name") ?? "").Trim();
+                        deletedCount += XrefManager.DetachXref(doc, xName);
+                        break;
+                    }
+
+                    case "fix_xref_paths":
+                    {
+                        propsChangedCount += XrefManager.FixXrefPaths(doc, string.IsNullOrEmpty(outPath) ? path : outPath, opObj);
+                        break;
+                    }
+
+                    case "run_script":
+                    case "cad_script":
+                    case "script":
+                    {
+                        string scCode = opObj.Value<string>("code") ?? opObj.Value<string>("cad_script") ?? opObj.Value<string>("script") ?? "";
+                        var sr = CadScriptEngine.Execute(doc, targetBlk, scCode, defaultScale, opObj["params"] as JObject, null, null, builderWarnings);
+                        if (!sr.Success)
+                            throw new ArgumentException("run_script error: " + sr.Error);
+                        addedCount += sr.EntitiesCreated;
+                        deletedCount += sr.EntitiesRemoved;
+                        propsChangedCount += sr.EntitiesModified;
+                        foreach (var l in sr.Logs) scriptLogs.Add(l);
+                        foreach (var ce in sr.CreatedEntities)
+                        {
+                            TrackAdded(ce);
+                            // Auto-scale dashed/centerline linetypes on new ModelSpace script entities
+                            if (targetBlk == doc.ModelSpace && defaultScale > 1.5 && ce != null &&
+                                !(ce is Insert || ce is TextEntity || ce is MText || ce is Hatch))
+                            {
+                                var lt = ce.LineType;
+                                if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
+                                    lt = ce.Layer?.LineType;
+                                if (lt != null && !lt.Name.Equals("Continuous", StringComparison.OrdinalIgnoreCase) &&
+                                    !lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase) &&
+                                    !lt.Name.Equals("ByBlock", StringComparison.OrdinalIgnoreCase) &&
+                                    ce.LineTypeScale <= 1.01)
+                                {
+                                    ce.LineTypeScale = defaultScale;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (req.Value<bool?>("auto_resolve_overlaps") ?? false)
+            {
+                overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
+            }
+
+            int totalEffect = addedCount + deletedCount + transformedCount + copiedCount + propsChangedCount + overlapsResolved;
+            if (totalEffect == 0)
+            {
+                var noOpRes = new JObject
+                {
+                    ["saved"] = false,
+                    ["engine"] = "AiDwgCore Geometry Modifier v2 (ACadSharp)",
+                    ["output_path"] = "",
+                    ["has_proxies"] = proxies.HasProxies,
+                    ["added_count"] = 0,
+                    ["deleted_count"] = 0,
+                    ["transformed_count"] = 0,
+                    ["copied_count"] = 0,
+                    ["properties_changed_count"] = 0,
+                    ["overlaps_resolved"] = 0,
+                    ["added_handles"] = addedHandles,
+                    ["no_effective_changes"] = true,
+                    ["warning"] = "ВНИМАНИЕ: modify_geometry выполнил 0 фактических изменений (файл не сохранён и не поставлен в план ревью; проверьте handles/block_name/фильтры, delta:[dx,dy] для move, entities:[...] для add).",
+                    ["parser_warnings"] = new JArray(warnings)
+                };
+                if (builderWarnings.Count > 0)
+                    noOpRes["builder_warnings"] = new JArray(builderWarnings);
+                if (scriptLogs.Count > 0)
+                    noOpRes["script_log"] = scriptLogs;
+                return noOpRes;
+            }
+
+            if (checkViewportRefit && (addedCount > 0 || transformedCount > 0))
+            {
+                RefitSingleMainViewportsIfClipped(doc, preEditModelBounds, forceEvenIfPreviouslyCropped: explicitRefit == true);
+            }
+
+            if (string.IsNullOrEmpty(outPath))
+                outPath = Path.Combine(Path.GetTempPath(), $"dwg_mod_{Guid.NewGuid():N}.dwg");
+
+            var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc);
+            var changedHandlesArr = new JArray();
+            var changedBBox = Box2D.Empty;
+            foreach (ulong ch in changedHandleSet)
+            {
+                if (changedHandlesArr.Count < 100) changedHandlesArr.Add(DwgHelpers.FormatHandle(ch));
+            }
+            if (doc.ModelSpace?.Entities != null && changedHandleSet.Count > 0)
+            {
+                foreach (var e in doc.ModelSpace.Entities)
+                {
+                    if (e != null && changedHandleSet.Contains(e.Handle))
+                    {
+                        var eb = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity);
+                        if (eb.IsValid) changedBBox.Include(eb);
+                    }
+                }
+            }
+            var newIntersections = DetectNewEntityIntersections(doc.ModelSpace, addedEntitiesTrack, preEditHandles, changedHandleSet);
+
+            DwgHelpers.SaveDocument(doc, outPath, warnings);
+
+            var resObj = new JObject
+            {
+                ["saved"] = true,
+                ["engine"] = "AiDwgCore Geometry Modifier v2 (ACadSharp)",
+                ["output_path"] = outPath,
+                ["has_proxies"] = proxies.HasProxies,
+                ["added_count"] = addedCount,
+                ["deleted_count"] = deletedCount,
+                ["transformed_count"] = transformedCount,
+                ["copied_count"] = copiedCount,
+                ["properties_changed_count"] = propsChangedCount,
+                ["overlaps_resolved"] = overlapsResolved,
+                ["added_handles"] = addedHandles,
+                ["changed_handles"] = changedHandlesArr,
+                ["quality_report"] = qualityReport,
+                ["parser_warnings"] = new JArray(warnings)
+            };
+            if (changedBBox.IsValid)
+            {
+                resObj["changed_bbox"] = new JArray(
+                    Math.Round(changedBBox.MinX, 3), Math.Round(changedBBox.MinY, 3),
+                    Math.Round(changedBBox.MaxX, 3), Math.Round(changedBBox.MaxY, 3));
+            }
+            if (newIntersections.Count > 0)
+            {
+                resObj["new_intersections_count"] = newIntersections.Count;
+                resObj["new_intersections"] = newIntersections;
+            }
+            if (builderWarnings.Count > 0)
+                resObj["builder_warnings"] = new JArray(builderWarnings);
+            if (scriptLogs.Count > 0)
+                resObj["script_log"] = scriptLogs;
+            return resObj;
+        }
+
+        private static JObject NormalizeOperationKeys(JObject raw)
+        {
+            if (raw == null) return new JObject();
+            bool needsClean = false;
+            foreach (var prop in raw.Properties())
+            {
+                string cleaned = CleanKeyName(prop.Name);
+                if (!string.Equals(cleaned, prop.Name, StringComparison.Ordinal))
+                {
+                    needsClean = true;
+                    break;
+                }
+            }
+            if (!needsClean) return raw;
+
+            var normalized = new JObject();
+            foreach (var prop in raw.Properties())
+            {
+                string key = CleanKeyName(prop.Name);
+                if (string.IsNullOrEmpty(key)) continue;
+                if (normalized[key] == null)
+                    normalized[key] = prop.Value.DeepClone();
+            }
+            return normalized;
+        }
+
+        private static string CleanKeyName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            return name.Trim().TrimEnd('[', ']', ':', '=', ' ', '\t');
+        }
+
+        private static XY ResolveEntityPivot2D(Entity ent)
+        {
+            if (ent == null) return XY.Zero;
+            var b = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
+            if (b.IsValid) return b.Center;
+            if (ent is Insert ins) return new XY(ins.InsertPoint.X, ins.InsertPoint.Y);
+            if (ent is Circle c) return new XY(c.Center.X, c.Center.Y);
+            if (ent is TextEntity te) return new XY(te.InsertPoint.X, te.InsertPoint.Y);
+            if (ent is MText mt) return new XY(mt.InsertPoint.X, mt.InsertPoint.Y);
+            return XY.Zero;
+        }
+
+        private static List<(BlockRecord block, Entity entity)> SelectTargetEntities(CadDocument doc, JObject filterSpec)
+        {
+            var matches = new List<(BlockRecord, Entity)>();
+            string layoutFilter = (filterSpec.Value<string>("layout") ?? "").Trim();
+            string layerFilter = (filterSpec.Value<string>("filter_layer") ?? "").Trim();
+            string typeFilter = (filterSpec.Value<string>("filter_type") ?? "").Trim().ToUpperInvariant();
+            string textFilter = (filterSpec.Value<string>("filter_text") ?? "").Trim();
+            string blockFilter = (filterSpec.Value<string>("filter_block")
+                                  ?? filterSpec.Value<string>("block_name")
+                                  ?? filterSpec.Value<string>("block") ?? "").Trim();
+
+            var handleSet = new HashSet<ulong>();
+            if (filterSpec["handle"] != null && DwgHelpers.TryParseHandle(filterSpec.Value<string>("handle"), out ulong sh))
+                handleSet.Add(sh);
+            var handlesTok = filterSpec["handles"] ?? filterSpec["target_handles"];
+            if (handlesTok is JArray hArr)
+            {
+                foreach (var hv in hArr)
+                    if (DwgHelpers.TryParseHandle(hv?.ToString(), out ulong h))
+                        handleSet.Add(h);
+            }
+            else if (handlesTok is JValue hVal && hVal.Value != null)
+            {
+                foreach (var part in hVal.Value.ToString().Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                    if (DwgHelpers.TryParseHandle(part, out ulong h))
+                        handleSet.Add(h);
+            }
+
+            Box2D bboxFilter = Box2D.Empty;
+            bool hasBbox = false;
+            if (filterSpec["filter_bbox"] is JArray bb && bb.Count >= 4)
+            {
+                double x1 = PrimitiveBuilder.ToDouble(bb[0]), y1 = PrimitiveBuilder.ToDouble(bb[1]);
+                double x2 = PrimitiveBuilder.ToDouble(bb[2]), y2 = PrimitiveBuilder.ToDouble(bb[3]);
+                bboxFilter = new Box2D(Math.Min(x1, x2), Math.Min(y1, y2), Math.Max(x1, x2), Math.Max(y1, y2));
+                hasBbox = true;
+            }
+
+            // Safety guard: never allow an unfiltered mass selection on delete/transform unless select_all=true
+            bool hasAnyCriterion = handleSet.Count > 0 || !string.IsNullOrEmpty(layerFilter) ||
+                                   !string.IsNullOrEmpty(typeFilter) || !string.IsNullOrEmpty(textFilter) ||
+                                   !string.IsNullOrEmpty(blockFilter) ||
+                                   hasBbox || (filterSpec.Value<bool?>("select_all") ?? false);
+            if (!hasAnyCriterion)
+                return matches;
+
+            foreach (var lay in DwgHelpers.GetLayouts(doc))
+            {
+                if (!string.IsNullOrEmpty(layoutFilter) &&
+                    !lay.Name.Equals(layoutFilter, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Snapshot ToList() so caller can safely add/remove from lay.Block.Entities!
+                foreach (var ent in lay.Block.Entities.ToList())
+                {
+                    if (ent == null || (ent is Viewport vp && vp.RepresentsPaper))
+                        continue;
+
+                    if (handleSet.Count > 0 && !handleSet.Contains(ent.Handle))
+                        continue;
+
+                    if (!string.IsNullOrEmpty(blockFilter))
+                    {
+                        if (!(ent is Insert insEnt) || insEnt.Block == null ||
+                            !insEnt.Block.Name.Equals(blockFilter, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(layerFilter))
+                    {
+                        string ln = ent.Layer?.Name ?? "0";
+                        if (!ln.Equals(layerFilter, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(typeFilter))
+                    {
+                        string en = (ent.ObjectName ?? ent.GetType().Name).ToUpperInvariant();
+                        if (en.IndexOf(typeFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(textFilter))
+                    {
+                        string txt = ExtractEntityText(ent);
+                        if (string.IsNullOrEmpty(txt) || txt.IndexOf(textFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                    }
+
+                    if (hasBbox)
+                    {
+                        var eb = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
+                        if (!eb.IsValid || !bboxFilter.Intersects(eb))
+                            continue;
+                    }
+
+                    matches.Add((lay.Block, ent));
+                }
+            }
+
+            return matches;
+        }
+
+        private static string ExtractEntityText(Entity ent)
+        {
+            if (ent is TextEntity te) return te.Value ?? "";
+            if (ent is MText mt) return DwgHelpers.GetMTextPlain(mt);
+            if (ent is MultiLeader ml) return ml.ContextData?.TextLabel ?? "";
+            if (ent is Dimension dm) return dm.Text ?? "";
+            if (ent is Insert ins && ins.Attributes != null)
+                return string.Join(" ", ins.Attributes.Where(a => a != null).Select(a => a.Value ?? ""));
+            return "";
+        }
+
+        private static bool CanMirrorEntity2D(Entity ent) => ProceduralGeometry.CanMirrorEntity2D(ent);
+
+        private static void MirrorEntity2D(Entity ent, XY axisA, XY axisB) => ProceduralGeometry.MirrorEntity2D(ent, axisA, axisB);
+
+        private static Box2D ComputeModelSpaceBoundsFast(CadDocument doc)
+        {
+            var mb = Box2D.Empty;
+            if (doc?.ModelSpace?.Entities == null) return mb;
+            foreach (var e in doc.ModelSpace.Entities)
+            {
+                if (e == null || e.IsInvisible) continue;
+                var eb = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity);
+                if (eb.IsValid) mb.Include(eb);
+            }
+            return mb;
+        }
+
+        /// <summary>
+        /// When iterative live-scene editing expands ModelSpace geometry (e.g. adding roof, axes, dims),
+        /// automatically refits any single-main-viewport Paper Space sheet whose ViewCenter/ViewHeight
+        /// previously contained the whole model and would now clip newly added geometry.
+        /// Intentional cropped-fragment sheets (where the original model was already wider than the viewport)
+        /// and multi-viewport detail sheets are preserved untouched unless `refit_viewports=true` is explicit.
+        /// </summary>
+        private static void RefitSingleMainViewportsIfClipped(
+            CadDocument doc,
+            Box2D preEditModelBounds,
+            bool forceEvenIfPreviouslyCropped)
+        {
+            if (doc?.ModelSpace?.Entities == null || doc.Layouts == null) return;
+            var mb = ComputeModelSpaceBoundsFast(doc);
+            if (!mb.IsValid || mb.Width < 1e-3 || mb.Height < 1e-3) return;
+
+            foreach (var lay in doc.Layouts)
+            {
+                if (lay == null || !lay.IsPaperSpace || lay.AssociatedBlock?.Entities == null) continue;
+                var modelVps = lay.AssociatedBlock.Entities
+                    .OfType<Viewport>()
+                    .Where(v => !v.RepresentsPaper && v.Width > 1e-3 && v.Height > 1e-3)
+                    .ToList();
+                if (modelVps.Count != 1) continue; // Only auto-refit single-main-viewport sheets!
+
+                var vp = modelVps[0];
+                double vpAspect = vp.Width / vp.Height;
+                double curH = vp.ViewHeight > 1e-3 ? vp.ViewHeight : mb.Height * 1.15;
+                double curW = curH * vpAspect;
+                double curMinX = vp.ViewCenter.X - curW * 0.5;
+                double curMaxX = vp.ViewCenter.X + curW * 0.5;
+                double curMinY = vp.ViewCenter.Y - curH * 0.5;
+                double curMaxY = vp.ViewCenter.Y + curH * 0.5;
+
+                // Protect intentional cropped detail/plan viewports on production drawings:
+                // if the pre-edit model already extended outside this viewport, do NOT overwrite ViewCenter/ViewHeight!
+                if (!forceEvenIfPreviouslyCropped && preEditModelBounds.IsValid)
+                {
+                    double tolX = curW * 0.03;
+                    double tolY = curH * 0.03;
+                    bool alreadyCropped =
+                        preEditModelBounds.MinX < curMinX - tolX || preEditModelBounds.MaxX > curMaxX + tolX ||
+                        preEditModelBounds.MinY < curMinY - tolY || preEditModelBounds.MaxY > curMaxY + tolY;
+                    if (alreadyCropped)
+                        continue;
+                }
+
+                // Only refit if new ModelSpace bounds stick outside the existing viewport window!
+                bool clipped = mb.MinX < curMinX || mb.MaxX > curMaxX || mb.MinY < curMinY || mb.MaxY > curMaxY;
+                if (!clipped) continue;
+
+                double neededH = Math.Max(mb.Height, mb.Width / vpAspect) * 1.14;
+                vp.ViewCenter = new XY(mb.Center.X, mb.Center.Y);
+                vp.ViewHeight = neededH;
+                vp.ViewTarget = XYZ.Zero;
+            }
+        }
+
+        /// <summary>
+        /// Infers the dominant GOST drawing scale denominator from existing Paper Space viewports
+        /// (or existing dimension styles when ModelSpace-only), so modify_geometry without explicit `scale`
+        /// adds dimensions & annotations at the exact scale of the host drawing.
+        /// </summary>
+        private static double DetectExistingDrawingScale(CadDocument doc, double fallback = 100.0)
+        {
+            if (doc == null) return fallback;
+
+            static double SnapGostScale(double raw)
+            {
+                if (raw <= 0.05 || double.IsNaN(raw) || double.IsInfinity(raw)) return 100.0;
+                double[] std = { 1, 2, 2.5, 4, 5, 10, 15, 20, 25, 40, 50, 75, 100, 150, 200, 250, 400, 500, 1000, 2000 };
+                foreach (double s in std)
+                {
+                    if (Math.Abs(raw - s) / s <= 0.12)
+                        return s;
+                }
+                return Math.Max(0.5, Math.Min(5000.0, raw));
+            }
+
+            if (doc.Layouts != null)
+            {
+                double bestArea = -1.0;
+                double bestScale = -1.0;
+                foreach (var lay in doc.Layouts)
+                {
+                    if (lay == null || !lay.IsPaperSpace || lay.AssociatedBlock?.Entities == null) continue;
+                    foreach (var vp in lay.AssociatedBlock.Entities.OfType<Viewport>())
+                    {
+                        if (vp.RepresentsPaper || vp.Height <= 1e-3 || vp.Width <= 1e-3 || vp.ViewHeight <= 1e-3) continue;
+                        double area = vp.Width * vp.Height;
+                        double sc = vp.ViewHeight / vp.Height;
+                        if (sc >= 0.2 && sc <= 10000.0 && area > bestArea)
+                        {
+                            bestArea = area;
+                            bestScale = sc;
+                        }
+                    }
+                }
+                if (bestScale > 0)
+                    return SnapGostScale(bestScale);
+            }
+
+            if (doc.ModelSpace?.Entities != null)
+            {
+                foreach (var dim in doc.ModelSpace.Entities.OfType<Dimension>())
+                {
+                    if (dim.Style != null && dim.Style.ScaleFactor >= 0.2 && dim.Style.ScaleFactor <= 10000.0)
+                        return SnapGostScale(dim.Style.ScaleFactor);
+                }
+            }
+
+            return fallback;
+        }
+
+        private static bool HasExplicitEntityFilter(JObject spec)
+        {
+            if (spec == null) return false;
+            return spec["handle"] != null || spec["handles"] != null || spec["target_handles"] != null ||
+                   !string.IsNullOrWhiteSpace(spec.Value<string>("filter_layer")) ||
+                   !string.IsNullOrWhiteSpace(spec.Value<string>("filter_type")) ||
+                   !string.IsNullOrWhiteSpace(spec.Value<string>("filter_text")) ||
+                   !string.IsNullOrWhiteSpace(spec.Value<string>("filter_block")) ||
+                   !string.IsNullOrWhiteSpace(spec.Value<string>("block_name")) ||
+                   !string.IsNullOrWhiteSpace(spec.Value<string>("block")) ||
+                   spec["filter_bbox"] is JArray ||
+                   (spec.Value<bool?>("select_all") ?? false);
+        }
+
+        private static List<XY> ParsePolygonXY(JToken tok)
+        {
+            if (!(tok is JArray arr) || arr.Count < 2) return null;
+            var pts = new List<XY>(arr.Count);
+            foreach (var item in arr)
+            {
+                var p = PrimitiveBuilder.ParseXY(item);
+                if (pts.Count == 0 || GeometryMath2D.Distance(pts[pts.Count - 1], p) > 1e-6)
+                    pts.Add(p);
+            }
+            if (pts.Count >= 3 && GeometryMath2D.Distance(pts[0], pts[pts.Count - 1]) < 1e-6)
+                pts.RemoveAt(pts.Count - 1);
+            return pts;
+        }
+
+        private static void CopyEntityTraits(Entity src, Entity dst, HashSet<string> propFilter)
+        {
+            if (src == null || dst == null) return;
+            bool Want(string key) => propFilter == null || propFilter.Count == 0 || propFilter.Contains(key);
+            if (Want("layer") && src.Layer != null) dst.Layer = src.Layer;
+            if (Want("color")) dst.Color = src.Color;
+            if (Want("linetype") && src.LineType != null) dst.LineType = src.LineType;
+            if (Want("linetype_scale")) dst.LineTypeScale = src.LineTypeScale;
+            if (Want("lineweight")) dst.LineWeight = src.LineWeight;
+            if (Want("height") || propFilter == null)
+            {
+                if (src is TextEntity st && dst is TextEntity dt)
+                {
+                    dt.Height = st.Height;
+                    if (st.Style != null) dt.Style = st.Style;
+                }
+                else if (src is MText sm && dst is MText dm)
+                {
+                    dm.Height = sm.Height;
+                    if (sm.Style != null) dm.Style = sm.Style;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Clean 2D polyline / polygon offset with miter-join intersection and miter-limit bevel protection.
+        /// For closed contours, distance &gt; 0 ALWAYS expands outward and distance &lt; 0 shrinks inward
+        /// regardless of CCW/CW vertex winding.
+        /// </summary>
+        internal static List<XY> OffsetPolyline2D(IList<XY> rawPts, bool closed, double distance, XY? sidePoint = null)
+        {
+            if (rawPts == null || rawPts.Count < 2 || Math.Abs(distance) < 1e-9) return null;
+            var pts = new List<XY>();
+            foreach (var p in rawPts)
+            {
+                if (pts.Count == 0 || GeometryMath2D.Distance(pts[pts.Count - 1], p) > 1e-6)
+                    pts.Add(p);
+            }
+            if (closed && pts.Count >= 3 && GeometryMath2D.Distance(pts[0], pts[pts.Count - 1]) < 1e-6)
+                pts.RemoveAt(pts.Count - 1);
+            if (pts.Count < (closed ? 3 : 2)) return null;
+
+            double signedDist = distance;
+            if (closed)
+            {
+                // For CCW polygon, outward normal of edge (a->b) is right-hand normal (dy, -dx)/len.
+                // For CW polygon, outward normal is left-hand normal (-dy, dx)/len.
+                double area = PolygonBoolean2D.SignedArea(pts);
+                if (Math.Abs(area) < 1e-7) return null;
+                signedDist = area > 0 ? -distance : distance; // left-normal sign: positive distance => outward!
+                if (sidePoint.HasValue)
+                {
+                    bool spIn = PolygonBoolean2D.PointInRing(sidePoint.Value, pts);
+                    double mag = Math.Abs(distance);
+                    double outward = spIn ? -mag : mag;
+                    signedDist = area > 0 ? -outward : outward;
+                }
+            }
+            else if (sidePoint.HasValue)
+            {
+                // Pick sign matching side_point relative to first non-degenerate segment
+                double dx0 = pts[1].X - pts[0].X, dy0 = pts[1].Y - pts[0].Y;
+                double cross = dx0 * (sidePoint.Value.Y - pts[0].Y) - dy0 * (sidePoint.Value.X - pts[0].X);
+                if (Math.Abs(cross) > 1e-9)
+                    signedDist = cross >= 0 ? Math.Abs(distance) : -Math.Abs(distance);
+            }
+
+            int n = pts.Count;
+            int edgeCount = closed ? n : (n - 1);
+            var offA = new XY[edgeCount];
+            var offB = new XY[edgeCount];
+            var normals = new XY[edgeCount];
+            for (int i = 0; i < edgeCount; i++)
+            {
+                XY a = pts[i], b = pts[(i + 1) % n];
+                double dx = b.X - a.X, dy = b.Y - a.Y;
+                double len = Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-9) return null;
+                double nx = -dy / len, ny = dx / len; // Left-hand unit normal
+                normals[i] = new XY(nx, ny);
+                offA[i] = new XY(a.X + nx * signedDist, a.Y + ny * signedDist);
+                offB[i] = new XY(b.X + nx * signedDist, b.Y + ny * signedDist);
+            }
+
+            double miterLimit = Math.Abs(signedDist) * 4.0;
+            var result = new List<XY>(n + 4);
+
+            if (!closed)
+            {
+                result.Add(offA[0]);
+                for (int i = 1; i < n - 1; i++)
+                {
+                    if (PolygonBoolean2D.LineLineIntersection(offA[i - 1], offB[i - 1], offA[i], offB[i], out XY hit) &&
+                        GeometryMath2D.Distance(hit, pts[i]) <= miterLimit)
+                    {
+                        result.Add(hit);
+                    }
+                    else
+                    {
+                        result.Add(offB[i - 1]);
+                        result.Add(offA[i]);
+                    }
+                }
+                result.Add(offB[edgeCount - 1]);
+                return result;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                int prev = (i + n - 1) % n;
+                if (PolygonBoolean2D.LineLineIntersection(offA[prev], offB[prev], offA[i], offB[i], out XY hit) &&
+                    GeometryMath2D.Distance(hit, pts[i]) <= miterLimit)
+                {
+                    result.Add(hit);
+                }
+                else
+                {
+                    result.Add(offB[prev]);
+                    result.Add(offA[i]);
+                }
+            }
+
+            // Reject inverted / collapsed inner offsets
+            double origAreaSign = Math.Sign(PolygonBoolean2D.SignedArea(pts));
+            double newArea = PolygonBoolean2D.SignedArea(result);
+            if (Math.Abs(newArea) < 1e-5 || Math.Sign(newArea) != origAreaSign)
+                return null;
+            return result;
+        }
+
+        /// <summary>
+        /// Fast post-edit self-check: detects strict interior crossings between newly created linear primitives
+        /// and pre-existing drawing entities (ignoring legitimate endpoint snaps/T-corners) as well as overlaps
+        /// over existing text labels. Gives the AI agent immediate spatial feedback to self-correct.
+        /// </summary>
+        private static JArray DetectNewEntityIntersections(
+            BlockRecord modelSpace,
+            List<Entity> addedEntities,
+            HashSet<ulong> preEditHandles,
+            HashSet<ulong> changedHandles)
+        {
+            var outArr = new JArray();
+            if (modelSpace?.Entities == null || addedEntities == null || addedEntities.Count == 0)
+                return outArr;
+
+            var newSegs = new List<(string handle, XY a, XY b, Box2D box)>();
+            var newUnion = Box2D.Empty;
+            foreach (var ent in addedEntities)
+            {
+                if (ent == null || ent.Handle == 0) continue;
+                string hStr = DwgHelpers.FormatHandle(ent.Handle);
+                if (ent is Line ln)
+                {
+                    var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
+                    var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
+                    if (GeometryMath2D.Distance(a, b) > 1e-4)
+                    {
+                        var sb = new Box2D(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
+                        newSegs.Add((hStr, a, b, sb));
+                        newUnion.Include(sb);
+                    }
+                }
+                else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2 && lwp.Vertices.Count <= 80)
+                {
+                    int vc = lwp.Vertices.Count;
+                    int ec = lwp.IsClosed ? vc : vc - 1;
+                    for (int i = 0; i < ec; i++)
+                    {
+                        var a = lwp.Vertices[i].Location;
+                        var b = lwp.Vertices[(i + 1) % vc].Location;
+                        if (GeometryMath2D.Distance(a, b) > 1e-4)
+                        {
+                            var sb = new Box2D(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
+                            newSegs.Add((hStr, a, b, sb));
+                            newUnion.Include(sb);
+                        }
+                    }
+                }
+                if (newSegs.Count >= 300) break;
+            }
+            if (newSegs.Count == 0 || !newUnion.IsValid) return outArr;
+
+            double span = Math.Max(newUnion.Width, newUnion.Height);
+            double endpointTol = Math.Max(1e-3, span * 0.002);
+            var queryZone = newUnion.Inflate(endpointTol * 2.0);
+            var seenPairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var ex in modelSpace.Entities)
+            {
+                if (outArr.Count >= 20) break;
+                if (ex == null || ex.IsInvisible || ex.Handle == 0) continue;
+                if (!preEditHandles.Contains(ex.Handle) || changedHandles.Contains(ex.Handle)) continue;
+                if (ex is Hatch || ex is Viewport) continue;
+
+                var exBox = GeometryMath2D.ComputeEntityBounds(ex, Xform2D.Identity);
+                if (!exBox.IsValid || !exBox.Intersects(queryZone)) continue;
+
+                string exHandle = DwgHelpers.FormatHandle(ex.Handle);
+                string exType = SpatialIndexer.NormalizeEntityType(ex);
+                string exLayer = ex.Layer?.Name ?? "0";
+
+                if (ex is TextEntity || ex is MText)
+                {
+                    foreach (var ns in newSegs)
+                    {
+                        if (outArr.Count >= 20) break;
+                        if (!ns.box.Intersects(exBox)) continue;
+                        string pairKey = ns.handle + "|" + exHandle;
+                        if (!seenPairs.Add(pairKey)) continue;
+                        outArr.Add(new JObject
+                        {
+                            ["kind"] = "text_overlap",
+                            ["new_handle"] = ns.handle,
+                            ["existing_handle"] = exHandle,
+                            ["existing_type"] = exType,
+                            ["existing_layer"] = exLayer,
+                            ["point"] = new JArray(Math.Round(exBox.Center.X, 3), Math.Round(exBox.Center.Y, 3))
+                        });
+                    }
+                    continue;
+                }
+
+                var exSegs = SpatialIndexer.ExtractEntitySegments(ex, Xform2D.Identity);
+                if (exSegs == null || exSegs.Count == 0 || exSegs.Count > 120) continue;
+
+                foreach (var ns in newSegs)
+                {
+                    if (outArr.Count >= 20) break;
+                    if (!ns.box.Intersects(exBox)) continue;
+                    string pairKey = ns.handle + "|" + exHandle;
+                    if (seenPairs.Contains(pairKey)) continue;
+
+                    foreach (var es in exSegs)
+                    {
+                        if (PolygonBoolean2D.SegmentIntersection(ns.a, ns.b, es.A, es.B, out XY hit, out double tA, out double tB))
+                        {
+                            // Only flag genuine interior crossings (ignore clean corner/endpoint touches)
+                            if (tA > 0.02 && tA < 0.98 && tB > 0.02 && tB < 0.98 &&
+                                GeometryMath2D.Distance(hit, ns.a) > endpointTol &&
+                                GeometryMath2D.Distance(hit, ns.b) > endpointTol &&
+                                GeometryMath2D.Distance(hit, es.A) > endpointTol &&
+                                GeometryMath2D.Distance(hit, es.B) > endpointTol)
+                            {
+                                seenPairs.Add(pairKey);
+                                outArr.Add(new JObject
+                                {
+                                    ["kind"] = "crossing",
+                                    ["new_handle"] = ns.handle,
+                                    ["existing_handle"] = exHandle,
+                                    ["existing_type"] = exType,
+                                    ["existing_layer"] = exLayer,
+                                    ["point"] = new JArray(Math.Round(hit.X, 3), Math.Round(hit.Y, 3))
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return outArr;
+        }
+    }
+}
