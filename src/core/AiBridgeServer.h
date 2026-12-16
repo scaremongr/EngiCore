@@ -12,6 +12,7 @@
 class QLocalServer;
 class QLocalSocket;
 class AiAgentService;
+class AiChannelAuthzGuard;
 
 /// Local IPC server (Windows Named Pipe via QLocalServer) that exposes AiAgentService
 /// to external MCP servers and autonomous agents using newline-delimited JSON-RPC.
@@ -27,6 +28,11 @@ public:
 
     void setAccessContextOverride(const AiToolExecutionContext &ctx);
     void clearAccessContextOverride();
+
+    void setChannelAuthzGuard(AiChannelAuthzGuard *guard);
+    AiChannelAuthzGuard *channelAuthzGuard() const { return mAuthzGuard; }
+    void setChannelEnabled(bool enabled);
+    bool isChannelEnabled() const { return mChannelEnabled; }
 
     QString serverName() const { return mServerName; }
     QString fullPipePath() const;
@@ -52,6 +58,8 @@ private:
     QString mDiscoveryFilePath;
     bool mHasAccessContextOverride = false;
     AiToolExecutionContext mAccessContextOverride;
+    bool mChannelEnabled = true;
+    AiChannelAuthzGuard *mAuthzGuard = nullptr;
 };
 
 #endif // AIBRIDGESERVER_H

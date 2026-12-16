@@ -6,6 +6,7 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
+#include "security/AiChannelAuthzGuard.h"
 #include "security/AiClassifiedStorageManager.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiScopedDlpReleaseVault.h"
@@ -19,6 +20,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalSocket>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -35,6 +37,7 @@ private slots:
     void testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak();
     void testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease();
     void testSec04ClassifiedSessionStorageResumableMigrationAndTtl();
+    void testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -461,6 +464,196 @@ void tst_AiSecurity::testSec04ClassifiedSessionStorageResumableMigrationAndTtl()
     QByteArray keptOut;
     QVERIFY(mgrRestarted.readArtifact(longLivedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("keep_me"), keptOut, t0 + 20000LL).ok);
     QCOMPARE(keptOut, QByteArrayLiteral("KEEP"));
+}
+
+void tst_AiSecurity::testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation()
+{
+    AiScopedRuntimeProfile runtimeGuard(AiRuntimeProfile::Standard);
+
+    AiChannelAuthzGuard guard;
+    AiAgentService svc;
+    AiBridgeServer server(&svc);
+    server.setChannelAuthzGuard(&guard);
+
+    const QString pipeName = QStringLiteral("aicore-sec05-test-%1").arg(QCoreApplication::applicationPid());
+
+    // 1. Disabled Bridge channel cannot start
+    guard.setChannelEnabled(AiInvocationChannel::BridgeIpc, false);
+    QCOMPARE(server.start(pipeName), false);
+    QCOMPARE(server.isRunning(), false);
+
+    // Enable Bridge channel and start IPC pipe
+    guard.setChannelEnabled(AiInvocationChannel::BridgeIpc, true);
+    QVERIFY(server.start(pipeName));
+
+    auto sendRpc = [&](const QJsonObject &reqObj) -> QJsonObject {
+        QLocalSocket sock;
+        sock.connectToServer(pipeName);
+        if (!sock.waitForConnected(2000)) {
+            return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("connect_failed")}};
+        }
+        sock.write(QJsonDocument(reqObj).toJson(QJsonDocument::Compact) + '\n');
+        sock.flush();
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        QObject::connect(&sock, &QLocalSocket::readyRead, &loop, [&]() {
+            if (sock.canReadLine()) {
+                loop.quit();
+            }
+        });
+        timer.start(2000);
+        if (!sock.canReadLine()) {
+            loop.exec();
+        }
+        const QByteArray line = sock.readLine();
+        return QJsonDocument::fromJson(line).object();
+    };
+
+    const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+    guard.issueGrant({
+        QStringLiteral("grant-proj-10"),
+        QStringLiteral("mcp-client-1"),
+        AiInvocationChannel::BridgeIpc,
+        {QStringLiteral("tools/list"), QStringLiteral("tools/call:get_context"), QStringLiteral("tools/call:list_project_documents")},
+        {10},
+        false,
+        t0,
+        t0 + 60000LL,
+        false
+    });
+
+    // 2. Unauthorized client (no grant) cannot list tools or query project
+    const QJsonObject unauthList = sendRpc({
+        {QStringLiteral("id"), 1},
+        {QStringLiteral("method"), QStringLiteral("tools/list")},
+        {QStringLiteral("params"), QJsonObject{{QStringLiteral("is_trusted"), true}, {QStringLiteral("_trusted_context"), true}}}
+    });
+    QCOMPARE(unauthList.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(unauthList.value(QStringLiteral("error_code")).toString(), QStringLiteral("missing_or_unknown_grant"));
+
+    // Authorized for project 10, querying foreign project 99 + trying client escalation args -> DENIED
+    const QJsonObject wrongProjCall = sendRpc({
+        {QStringLiteral("id"), 2},
+        {QStringLiteral("auth_grant_id"), QStringLiteral("grant-proj-10")},
+        {QStringLiteral("method"), QStringLiteral("tools/call")},
+        {QStringLiteral("params"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("list_project_documents")},
+            {QStringLiteral("arguments"), QJsonObject{
+                {QStringLiteral("project_id"), 99},
+                {QStringLiteral("is_trusted"), true},
+                {QStringLiteral("bypass_policy"), true},
+                {QStringLiteral("self_approve"), true},
+                {QStringLiteral("_allowed_folders"), QJsonArray{QStringLiteral("C:/")}}
+            }}
+        }}
+    });
+    QCOMPARE(wrongProjCall.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(wrongProjCall.value(QStringLiteral("error_code")).toString(), QStringLiteral("project_access_denied"));
+
+    // Stripping untrusted client escalation keys directly
+    QStringList stripped;
+    const QJsonObject sanitizedParams = AiChannelAuthzGuard::stripUntrustedClientEscalationFields(
+        QJsonObject{
+            {QStringLiteral("query"), QStringLiteral("docs")},
+            {QStringLiteral("is_trusted"), true},
+            {QStringLiteral("_trusted_context"), true},
+            {QStringLiteral("self_approve"), true},
+            {QStringLiteral("_allowed_folders"), QJsonArray{QStringLiteral("C:/Windows")}}
+        },
+        &stripped);
+    QCOMPARE(sanitizedParams.value(QStringLiteral("query")).toString(), QStringLiteral("docs"));
+    QVERIFY(!sanitizedParams.contains(QStringLiteral("is_trusted")));
+    QVERIFY(!sanitizedParams.contains(QStringLiteral("_trusted_context")));
+    QVERIFY(!sanitizedParams.contains(QStringLiteral("self_approve")));
+    QVERIFY(!sanitizedParams.contains(QStringLiteral("_allowed_folders")));
+    QCOMPARE(stripped.size(), 4);
+
+    // 3. Valid grant for allowed tools/list & read operation succeeds on real bridge IPC
+    const QJsonObject okList = sendRpc({
+        {QStringLiteral("id"), 3},
+        {QStringLiteral("auth_grant_id"), QStringLiteral("grant-proj-10")},
+        {QStringLiteral("method"), QStringLiteral("tools/list")},
+        {QStringLiteral("params"), QJsonObject{}}
+    });
+    QCOMPARE(okList.value(QStringLiteral("ok")).toBool(), true);
+
+    const QJsonObject okCall = sendRpc({
+        {QStringLiteral("id"), 4},
+        {QStringLiteral("auth_grant_id"), QStringLiteral("grant-proj-10")},
+        {QStringLiteral("method"), QStringLiteral("tools/call")},
+        {QStringLiteral("params"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("get_context")},
+            {QStringLiteral("arguments"), QJsonObject{}}
+        }}
+    });
+    QVERIFY2(okCall.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(okCall).toJson(QJsonDocument::Compact)));
+    server.stop();
+
+    // 4. Scheduled & background waiting task: cannot self-approve, and re-verifies permissions on resume
+    guard.issueGrant({
+        QStringLiteral("sched-grant-1"),
+        QStringLiteral("scheduler-bot"),
+        AiInvocationChannel::ScheduledTask,
+        {QStringLiteral("export_cad")},
+        {10},
+        true,
+        t0,
+        t0 + 5000LL,
+        false
+    });
+    QVERIFY(guard.suspendWaitingTask({
+        QStringLiteral("wait-task-1"),
+        AiInvocationChannel::ScheduledTask,
+        QStringLiteral("sched-grant-1"),
+        QStringLiteral("scheduler-bot"),
+        QStringLiteral("export_cad"),
+        10,
+        true,
+        true,
+        t0
+    }));
+
+    // Self-approval attempt (by same principal or flag) is forbidden
+    QCOMPARE(guard.resumeWaitingTask(QStringLiteral("wait-task-1"), QStringLiteral("scheduler-bot"), false, t0 + 1000).decisionCode,
+             QStringLiteral("waiting_task_self_approval_forbidden"));
+    QCOMPARE(guard.resumeWaitingTask(QStringLiteral("wait-task-1"), QStringLiteral("lead-engineer"), true, t0 + 1000).decisionCode,
+             QStringLiteral("waiting_task_self_approval_forbidden"));
+
+    // Grant expires while task is waiting -> resume re-check fails!
+    const AiChannelAuthzDecision expiredResume = guard.resumeWaitingTask(
+        QStringLiteral("wait-task-1"), QStringLiteral("lead-engineer"), false, t0 + 10000LL);
+    QCOMPARE(expiredResume.allowed, false);
+    QCOMPARE(expiredResume.decisionCode, QStringLiteral("reauth_failed_on_resume"));
+
+    // Valid grant + distinct external approver succeeds
+    guard.issueGrant({
+        QStringLiteral("bg-grant-2"),
+        QStringLiteral("bg-worker"),
+        AiInvocationChannel::BackgroundWorker,
+        {QStringLiteral("export_cad")},
+        {10},
+        true,
+        t0,
+        t0 + 60000LL,
+        false
+    });
+    QVERIFY(guard.suspendWaitingTask({
+        QStringLiteral("wait-task-2"),
+        AiInvocationChannel::BackgroundWorker,
+        QStringLiteral("bg-grant-2"),
+        QStringLiteral("bg-worker"),
+        QStringLiteral("export_cad"),
+        10,
+        true,
+        true,
+        t0
+    }));
+    const AiChannelAuthzDecision okResume = guard.resumeWaitingTask(
+        QStringLiteral("wait-task-2"), QStringLiteral("lead-engineer"), false, t0 + 1000LL);
+    QCOMPARE(okResume.allowed, true);
+    QCOMPARE(okResume.decisionCode, QStringLiteral("authorized"));
 }
 
 QTEST_MAIN(tst_AiSecurity)
