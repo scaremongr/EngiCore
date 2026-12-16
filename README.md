@@ -1,14 +1,18 @@
 # AiCore — Независимый инженерный AI / CAD / Office / BIM SDK
 
-**AiCore** — самодостаточный набор библиотек на C++/Qt 6 и C#/.NET 4.8 для автоматизации инженерных документов, чертежей, OpenBIM-моделей и AI-агентов. Работает **полностью автономно** (на локальных файлах и JSON/SQLite), без привязки к какой-либо базе проектов или ERP/DMS, и легко встраивается в любые десктопные/серверные системы через тонкий API плагинов (`IAiHostBridge` + `IAiToolProvider`).
+**AiCore** — библиотеки C++/Qt 6 и C#/.NET Framework 4.8 для инженерных документов, чертежей и OpenBIM. Инструменты работают с локальными файлами без базы VProject. Основной цикл чата и согласования правок пока находится в Qt UI. Сборка без UI доступна для запуска инструментов из кода.
+
+**Начало работы** · [Инструкции агентам](AGENTS.md) · [План и задачи](docs/PLAN.md) · [Контрольные примеры](docs/REGRESSION.md) · [История переноса и отчёты](docs/ORIGIN.md)
+
+> До исправления задач первого этапа используйте синтетические данные и расходные копии. Правка DWG с нулевым результатом может удалить уже существующий файл. Сравнение документов и проверка комплекта могут пропускать изменения. Для проверки сборки доступ к моделям и рабочим проектам не требуется.
 
 ---
 
 ## Архитектура
 
 ```
-ai_core/
-├── dwg_core/          # AiDwgCore.exe (.NET 4.8, ACadSharp + Jint JS CAD + SkiaSharp/PDF)
+AiCore/
+├── dwg_core/          # AiDwgCore.exe (.NET Framework 4.8, ACadSharp, свой CAD-интерпретатор, GDI+/PDF)
 ├── src/
 │   ├── core/          # AiCore.dll (Qt6: Core, Gui, Network, Sql, Xml, Pdf — БЕЗ QtWidgets!)
 │   │   ├── AiHostBridge.h/.cpp        — API интеграции с хост-системой и реестр плагинов
@@ -45,12 +49,21 @@ ai_core/
 
 ## Автономная сборка
 
+Команды выполняются в корне этого репозитория. Проверенная среда — Windows x64, Visual Studio 2022 с MSVC, .NET Framework 4.8 Developer Pack, CMake 3.28 и Qt 6.10.1 MSVC x64 с модулями Pdf и Test. Для восстановления зависимостей C# необходим NuGet или локальный кэш.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1
+```
+
+Скрипт собирает CAD, запускает self-test, собирает приложение и ядро без UI в отдельных каталогах, проверяет обе конфигурации через CTest и QTest. Параметры `-Mode Cad`, `-Mode Desktop`, `-Mode Headless` ограничивают прогон. Для другого пути укажите `-QtRoot`. Для автономной проверки с уже заполненным кэшем добавьте `-PackageSource "$env:USERPROFILE\.nuget\packages"`. Журналы лежат в `artifacts/verify/`.
+
 ### Вариант 1: CMake (рекомендуется для новых проектов)
 
 ```powershell
-cmake -S ai_core -B ai_core/build_cmake -DCMAKE_PREFIX_PATH="C:/Qt/6.10.1/msvc2022_64" -DAICORE_BUILD_TESTS=ON
-cmake --build ai_core/build_cmake --config Release --parallel
-ctest --test-dir ai_core/build_cmake -C Release --output-on-failure
+$env:PATH = "C:\Qt\6.10.1\msvc2022_64\bin;$env:PATH"
+cmake -S . -B build_cmake -DCMAKE_PREFIX_PATH="C:/Qt/6.10.1/msvc2022_64" -DAICORE_BUILD_TESTS=ON
+cmake --build build_cmake --config Release --parallel
+ctest --test-dir build_cmake -C Release --output-on-failure
 ```
 
 Опции CMake:
@@ -63,12 +76,12 @@ ctest --test-dir ai_core/build_cmake -C Release --output-on-failure
 ```powershell
 # Готовый лаунчер (сам находит Qt6, Release/Debug сборку и AiDwgCore.exe;
 # поддерживает перетаскивание файлов/папок на .cmd в Проводнике Windows):
-ai_core\run_ai_engineer.cmd [опционально_папка_или_файлы...]
+.\run_ai_engineer.cmd
 
 # Или напрямую после деплоя Qt:
-ai_core/build_cmake/bin/Release/AiEngineer.exe [опционально_папка_или_файлы...]
+.\build_cmake\bin\Release\AiEngineer.exe
 ```
-Приложение автоматически подхватывает `AiDwgCore.exe` (рядом в `AiDwgCore/AiDwgCore.exe`, в `dwg_core/bin/x64/{Release,Debug}/` или через переменную `AICORE_DWG_CORE`), хранит настройки и DPAPI-ключи в пространстве `AiCore/AiAssistant`, поддерживает Drag & Drop файлов и папок, проводник по диску с 1-клик проверками DWG/Word/Excel/PDF/IFC и интерактивную CAD-студию разметки.
+Сборка CMake охватывает C++ и Qt. Проект CAD собирается отдельно. Без `AiDwgCore.exe` интеграционный тест DWG может быть пропущен. Лаунчер находит движок в `dwg_core/bin/Release/` или `dwg_core/bin/Debug/`, также можно задать путь к exe через `AICORE_DWG_CORE`. Для проверки без подключения к VProject используйте `tools/verify.ps1`.
 
 Подключение в чужом `CMakeLists.txt`:
 ```cmake
@@ -79,7 +92,7 @@ target_link_libraries(my_app PRIVATE AiCore::Core AiCore::Ui)
 ### Вариант 2: qmake
 
 ```powershell
-qmake ai_core/AiCoreAll.pro -r -spec win32-msvc CONFIG+=release
+qmake AiCoreAll.pro -r -spec win32-msvc CONFIG+=release
 jom -j 8
 ```
 
@@ -91,7 +104,7 @@ include(path/to/ai_core/ai_core_use.pri)
 ### Сборка чертёжного ядра C# (`AiDwgCore`)
 
 ```powershell
-msbuild /m ai_core/dwg_core/AiDwgCore.csproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64
+msbuild /m dwg_core/AiDwgCore.csproj /restore /t:Build /p:Configuration=Release /p:Platform=x64
 ```
 Опциональный параметр `/p:AiDwgCoreDeployDir="C:\my_app\bin\AiDwgCore\"` автоматически копирует собранный `AiDwgCore.exe` и его зависимости в каталог вашего приложения.
 
@@ -135,4 +148,4 @@ AiHostRegistry::setHost(&myHostBridge);
 AiHostRegistry::registerToolProvider(&myErpToolProvider);
 ```
 
-Пример полной продакшен-интеграции с корпоративной системой документооборота см. в `qt/AiLib/` (`AiVProjectHostBridge` + `AiVProjectToolProvider`).
+Пример интеграции с VProject находится в отдельном репозитории VProject, каталог `qt/AiLib/` (`AiVProjectHostBridge` и `AiVProjectToolProvider`). Для локальных тестов провайдеров см. [DemoHostBridge и DemoToolProvider](tests/tst_AiCore.cpp).
