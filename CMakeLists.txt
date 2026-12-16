@@ -45,6 +45,7 @@ endif()
 set(AICORE_CORE_HEADERS
     src/core/AiCore_global.h
     src/core/AiHostBridge.h
+    src/core/AiHostRevisionCoordinator.h
     src/core/AiAgentService.h
     src/core/AiArchiveIndex.h
     src/core/AiBimEngine.h
@@ -76,6 +77,7 @@ set(AICORE_CORE_HEADERS
 
 set(AICORE_CORE_SOURCES
     src/core/AiHostBridge.cpp
+    src/core/AiHostRevisionCoordinator.cpp
     src/core/AiAgentService.cpp
     src/core/AiAgentToolSchemas.cpp
     src/core/AiArchiveIndex.cpp
