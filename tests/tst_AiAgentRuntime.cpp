@@ -21,6 +21,7 @@
 #include "runtime/AiProjectKnowledgeIndex.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "runtime/AiToolCatalog.h"
 
 #include <QDir>
@@ -44,6 +45,7 @@ private slots:
     void testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder();
     void testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics();
     void testAg10EditSelfVerificationGateDocxAndDwg();
+    void testAg11SpecialistDelegationIsolationDepthLimitAndComparison();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -1091,6 +1093,117 @@ void tst_AiAgentRuntime::testAg10EditSelfVerificationGateDocxAndDwg()
     QCOMPARE(gateRunner.toolTrace().size(), 1);
     QCOMPARE(gateRunner.toolTrace().first().denied, true);
     QCOMPARE(gateRunner.toolTrace().first().denialCode, QStringLiteral("rejected_zero_effect"));
+}
+
+void tst_AiAgentRuntime::testAg11SpecialistDelegationIsolationDepthLimitAndComparison()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+    const QString dwgPath = tmp.filePath(QStringLiteral("ag11_plan.dwg"));
+    const QString xlsxPath = tmp.filePath(QStringLiteral("ag11_spec.xlsx"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgPath, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(xlsxPath, QStringLiteral("Spec"),
+        QJsonArray{QStringLiteral("Item"), QStringLiteral("Qty")},
+        QJsonArray{QJsonArray{QStringLiteral("BREAKER_16A"), 4}}, &err), qPrintable(err));
+
+    AiDocumentRef dwgRef;
+    dwgRef.logicalId = QStringLiteral("dwg_kzh");
+    dwgRef.revision = QStringLiteral("rev1");
+    dwgRef.displayPath = dwgPath;
+
+    AiDocumentRef xlsxRef;
+    xlsxRef.logicalId = QStringLiteral("spec_eom");
+    xlsxRef.revision = QStringLiteral("rev1");
+    xlsxRef.displayPath = xlsxPath;
+
+    AiAgentService svc;
+    AiSpecialistDelegator delegator;
+
+    AiExecutionBudget parentBudget;
+    parentBudget.maxModelRequests = 10;
+    parentBudget.maxToolCalls = 20;
+    parentBudget.maxCostUsd = 1.00;
+
+    // 1. DrawingAnalyst receives ONLY dwgRef, tries a hidden write (`build_excel_pro`) -> denied! Still returns proposal with evidence.
+    AiRecordedTurn dwgRead;
+    dwgRead.responseId = QStringLiteral("sp_dwg_1");
+    dwgRead.response.ok = true;
+    dwgRead.response.usage = AiTokenUsage{100, 30, 0, 130, 0.02};
+    dwgRead.response.toolCalls = {
+        AiToolCall{QStringLiteral("sd1"), QStringLiteral("inspect_dwg"),
+                   QJsonObject{{QStringLiteral("file_path"), dwgPath}, {QStringLiteral("view"), QStringLiteral("summary")}}, false, QString()},
+        AiToolCall{QStringLiteral("sd_evil"), QStringLiteral("build_excel_pro"),
+                   QJsonObject{{QStringLiteral("output_path"), tmp.filePath(QStringLiteral("hidden_write.xlsx"))}}, false, QString()}
+    };
+    dwgRead.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn dwgAns;
+    dwgAns.responseId = QStringLiteral("sp_dwg_2");
+    dwgAns.response.ok = true;
+    dwgAns.response.usage = AiTokenUsage{120, 40, 0, 160, 0.02};
+    dwgAns.response.content = QStringLiteral(
+        "{\"summary\":\"На чертеже найдено 3 линии без марки.\",\"findings_count\":3,"
+        "\"proposed_actions\":[{\"action\":\"suggest_mark_update\"}]}");
+    dwgAns.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), dwgAns.response.content}};
+
+    AiSpecialistTaskRequest dwgReq;
+    dwgReq.role = AiSpecialistRole::DrawingAnalyst;
+    dwgReq.prompt = QStringLiteral("Проанализируй чертёж.");
+    dwgReq.allowedDocRefs = {dwgRef}; // Minimal ref set (xlsxRef NOT shared!)
+    dwgReq.budgetSlice.maxModelRequests = 4;
+    dwgReq.delegationDepth = 0;
+
+    const AiSpecialistProposal dwgProp = delegator.runSpecialist(
+        dwgReq, parentBudget, &svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{dwgRead, dwgAns}));
+    QCOMPARE(dwgProp.ok, true);
+    QCOMPARE(dwgProp.denied, false);
+    QCOMPARE(dwgProp.allowedDocIdsPassed, QStringList{QStringLiteral("dwg_kzh")});
+    QCOMPARE(dwgProp.blockedWriteAttempts, 1);
+    QCOMPARE(dwgProp.blockedTools, QStringList{QStringLiteral("build_excel_pro")});
+    QVERIFY(!QFile::exists(tmp.filePath(QStringLiteral("hidden_write.xlsx")))); // Zero hidden write!
+    QCOMPARE(dwgProp.evidenceRefs.size(), 1);
+    QCOMPARE(dwgProp.findingsCount, 3);
+    QCOMPARE(parentBudget.usedModelRequests, 2);
+    QVERIFY(qAbs(parentBudget.usedCostUsd - 0.04) < 1e-6);
+
+    // 2. SpecAnalyst & VerificationAuditor run within remaining shared budget
+    AiRecordedTurn specEnd;
+    specEnd.responseId = QStringLiteral("sp_spec_1");
+    specEnd.response.ok = true;
+    specEnd.response.usage = AiTokenUsage{80, 20, 0, 100, 0.01};
+    specEnd.response.content = QStringLiteral("{\"summary\":\"BREAKER_16A расхождение\",\"findings_count\":2,\"proposed_actions\":[{\"action\":\"update_qty\"}]}");
+    specEnd.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), specEnd.response.content}};
+
+    AiSpecialistTaskRequest specReq;
+    specReq.role = AiSpecialistRole::SpecAnalyst;
+    specReq.prompt = QStringLiteral("Проверь спецификацию.");
+    specReq.allowedDocRefs = {xlsxRef};
+    const AiSpecialistProposal specProp = delegator.runSpecialist(
+        specReq, parentBudget, &svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{specEnd}));
+    QCOMPARE(specProp.ok, true);
+    QCOMPARE(parentBudget.usedModelRequests, 3);
+
+    // 3. Uncontrolled recursive delegation (delegationDepth >= 1) is cleanly forbidden
+    AiSpecialistTaskRequest recReq = specReq;
+    recReq.role = AiSpecialistRole::VerificationAuditor;
+    recReq.delegationDepth = 1;
+    const AiSpecialistProposal recProp = delegator.runSpecialist(
+        recReq, parentBudget, &svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{}));
+    QCOMPARE(recProp.denied, true);
+    QCOMPARE(recProp.denialCode, QStringLiteral("recursive_delegation_forbidden"));
+
+    // 4. Measurable comparison gates enabling specialists only on improvement
+    const AiSpecialistComparison better = AiSpecialistDelegator::compareSingleVsSpecialist(
+        /*singleFindings=*/2, /*singleEvidence=*/0, /*singleCostUsd=*/0.03, {dwgProp, specProp});
+    QCOMPARE(better.specialistFindings, 5);
+    QCOMPARE(better.improvementDelta, 3);
+    QCOMPARE(better.evidenceGain, 1);
+    QCOMPARE(better.recommendEnable, true);
+
+    const AiSpecialistComparison noGain = AiSpecialistDelegator::compareSingleVsSpecialist(
+        /*singleFindings=*/6, /*singleEvidence=*/2, /*singleCostUsd=*/0.02, {dwgProp, specProp});
+    QCOMPARE(noGain.recommendEnable, false);
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)
