@@ -13,6 +13,7 @@
 #include "documents/AiWordDocumentModel.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
+#include "runtime/AiDependencyPlan.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunCheckpointStore.h"
@@ -34,6 +35,7 @@ private slots:
     void testAg04MeasuredSchemaBudgetAndLosslessCompaction();
     void testAg05CorePlanModePartialApproveR18AndQuickEditReapproval();
     void testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration();
+    void testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -542,6 +544,137 @@ void tst_AiAgentRuntime::testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigr
     QCOMPARE(futureCp.checkpointVersion, 99);
     QCOMPARE(cpStore.saveCheckpointAtomic(futureCp, &err), false);
     QVERIFY(!err.isEmpty());
+}
+
+void tst_AiAgentRuntime::testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker()
+{
+    // 1. DAG plan supports explicit completion conditions and selective branch replanning.
+    AiDependencyPlan plan;
+    AiPlanStep s1;
+    s1.stepId = QStringLiteral("read_kzh");
+    s1.targetKey = QStringLiteral("doc_kzh");
+    s1.completionCondition = QStringLiteral("kzh_layers_extracted");
+    AiPlanStep s2;
+    s2.stepId = QStringLiteral("audit_kzh");
+    s2.dependsOn = {QStringLiteral("read_kzh")};
+    s2.targetKey = QStringLiteral("doc_kzh_audit");
+    s2.completionCondition = QStringLiteral("kzh_audit_ready");
+    AiPlanStep s3;
+    s3.stepId = QStringLiteral("read_eom");
+    s3.targetKey = QStringLiteral("doc_eom");
+    s3.completionCondition = QStringLiteral("eom_spec_extracted");
+
+    plan.addStep(s1);
+    plan.addStep(s2);
+    plan.addStep(s3);
+    QCOMPARE(plan.readySteps().size(), 2); // read_kzh & read_eom (audit_kzh blocked on read_kzh)
+
+    QVERIFY(plan.markStepDone(QStringLiteral("read_kzh"), QStringLiteral("ok")));
+    QVERIFY(plan.markStepDone(QStringLiteral("audit_kzh"), QStringLiteral("ok")));
+    QVERIFY(plan.markStepDone(QStringLiteral("read_eom"), QStringLiteral("ok")));
+    QCOMPARE(plan.completedCount(), 3);
+
+    AiDocumentRef newKzhRef;
+    newKzhRef.logicalId = QStringLiteral("doc_kzh");
+    newKzhRef.revision = QStringLiteral("rev_2");
+    const QStringList invalidated = plan.invalidateAndReplanTarget(QStringLiteral("doc_kzh"), &newKzhRef);
+    QCOMPARE(invalidated, QStringList({QStringLiteral("read_kzh"), QStringLiteral("audit_kzh")}));
+    QCOMPARE(plan.step(QStringLiteral("read_kzh")).status, AiPlanStepStatus::Invalidated);
+    QCOMPARE(plan.step(QStringLiteral("audit_kzh")).status, AiPlanStepStatus::Invalidated);
+    // Unrelated branch doc_eom MUST remain Done!
+    QCOMPARE(plan.step(QStringLiteral("read_eom")).status, AiPlanStepStatus::Done);
+    QCOMPARE(plan.completedCount(), 1);
+    QCOMPARE(plan.incompleteCount(), 2);
+
+    // 2. Alternating A-B-A-B loop is detected & blocked predictably across tools on the same target.
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+    const QString validDwg = tmp.filePath(QStringLiteral("ag07_valid.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(validDwg, &err), qPrintable(err));
+    const QString missingPath = tmp.filePath(QStringLiteral("missing_target.dwg"));
+
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    auto makeToolTurn = [](const QString &rid, const QString &cid, const QString &tool, const QJsonObject &args) {
+        AiRecordedTurn t;
+        t.responseId = rid;
+        t.response.ok = true;
+        AiToolCall tc;
+        tc.id = cid;
+        tc.name = tool;
+        tc.arguments = args;
+        t.response.toolCalls = {tc};
+        t.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+        return t;
+    };
+
+    const QJsonObject badDwgArgs{{QStringLiteral("path"), missingPath}, {QStringLiteral("view"), QStringLiteral("summary")}};
+    const QJsonObject badExcelArgs{{QStringLiteral("path"), missingPath}};
+    AiRecordedTurn tFinal;
+    tFinal.responseId = QStringLiteral("abab_end");
+    tFinal.response.ok = true;
+    tFinal.response.content = QStringLiteral("Цикл остановлен.");
+    tFinal.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), tFinal.response.content}};
+
+    const QList<AiRecordedTurn> ababTurns{
+        makeToolTurn(QStringLiteral("ab1"), QStringLiteral("c1"), QStringLiteral("inspect_dwg"), badDwgArgs),
+        makeToolTurn(QStringLiteral("ab2"), QStringLiteral("c2"), QStringLiteral("inspect_excel_structure"), badExcelArgs),
+        makeToolTurn(QStringLiteral("ab3"), QStringLiteral("c3"), QStringLiteral("inspect_dwg"), badDwgArgs),
+        makeToolTurn(QStringLiteral("ab4"), QStringLiteral("c4"), QStringLiteral("inspect_excel_structure"), badExcelArgs),
+        tFinal
+    };
+    AiAgentRunner ababRunner(runCtx, AiAgentRunnerConfig{},
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(ababTurns)});
+    ababRunner.start(0, QStringLiteral("Проверь отсутствующий файл"));
+    QCOMPARE(ababRunner.state(), AiAgentRunState::Completed);
+    QCOMPARE(ababRunner.toolTrace().size(), 4);
+    QCOMPARE(ababRunner.toolTrace().at(3).denied, true);
+    QCOMPARE(ababRunner.toolTrace().at(3).denialCode, QStringLiteral("abab_cycle_detected"));
+
+    // 3. Valid retry after fixing input arguments (changed `path` to real valid DWG) is NOT blocked.
+    const QJsonObject fixedDwgArgs{{QStringLiteral("path"), validDwg}, {QStringLiteral("view"), QStringLiteral("summary")}};
+    AiRecordedTurn fixedFinal;
+    fixedFinal.responseId = QStringLiteral("fix_end");
+    fixedFinal.response.ok = true;
+    fixedFinal.response.content = QStringLiteral("Успешно прочитано после исправления пути.");
+    fixedFinal.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), fixedFinal.response.content}};
+
+    const QList<AiRecordedTurn> fixTurns{
+        makeToolTurn(QStringLiteral("fx1"), QStringLiteral("f1"), QStringLiteral("inspect_dwg"), badDwgArgs),
+        makeToolTurn(QStringLiteral("fx2"), QStringLiteral("f2"), QStringLiteral("inspect_dwg"), fixedDwgArgs),
+        fixedFinal
+    };
+    AiAgentRunner fixRunner(runCtx, AiAgentRunnerConfig{},
+                            AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(fixTurns)});
+    fixRunner.start(0, QStringLiteral("Исправь путь и повтори"));
+    QCOMPARE(fixRunner.state(), AiAgentRunState::Completed);
+    QCOMPARE(fixRunner.toolTrace().size(), 2);
+    QCOMPARE(fixRunner.toolTrace().at(0).ok, false);
+    QCOMPARE(fixRunner.toolTrace().at(1).denied, false);
+    QCOMPARE(fixRunner.toolTrace().at(1).ok, true);
+
+    // 4. Exhausting request / cost budget stops cleanly and produces an incomplete report.
+    AiRecordedTurn costlyTurn = makeToolTurn(QStringLiteral("cost_1"), QStringLiteral("cc1"), QStringLiteral("inspect_dwg"), fixedDwgArgs);
+    costlyTurn.response.usage.promptTokens = 500;
+    costlyTurn.response.usage.completionTokens = 100;
+    costlyTurn.response.usage.costUsd = 0.08;
+
+    AiAgentRunnerConfig budgetCfg;
+    budgetCfg.executionBudget.maxCostUsd = 0.05;
+    budgetCfg.executionBudget.maxModelRequests = 5;
+
+    AiAgentRunner budgetRunner(runCtx, budgetCfg,
+                               AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{costlyTurn, fixedFinal})});
+    budgetRunner.dependencyPlan() = plan;
+    budgetRunner.start(0, QStringLiteral("Выполни план с лимитом $0.05"));
+    QCOMPARE(budgetRunner.state(), AiAgentRunState::Failed);
+    const QJsonObject inc = budgetRunner.incompleteReport();
+    QCOMPARE(inc.value(QStringLiteral("status")).toString(), QStringLiteral("incomplete_budget_exhausted"));
+    QCOMPARE(inc.value(QStringLiteral("completed_steps")).toArray().size(), 1);
+    QCOMPARE(inc.value(QStringLiteral("remaining_steps")).toArray().size(), 2);
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

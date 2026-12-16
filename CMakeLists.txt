@@ -83,6 +83,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/runtime/AiAgentRunner.h
     src/core/runtime/AiContextBudgetManager.h
+    src/core/runtime/AiDependencyPlan.h
     src/core/runtime/AiModelTransport.h
     src/core/runtime/AiPlanStagingService.h
     src/core/runtime/AiRunCheckpointStore.h
@@ -143,6 +144,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/runtime/AiAgentRunner.cpp
     src/core/runtime/AiContextBudgetManager.cpp
+    src/core/runtime/AiDependencyPlan.cpp
     src/core/runtime/AiModelTransport.cpp
     src/core/runtime/AiPlanStagingService.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
