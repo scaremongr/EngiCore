@@ -877,9 +877,9 @@ void AiDrawingMarkupDialog::triggerHdTileFetchIfNeeded()
                     self->mCanvas->mergeTilePickables(tile.pickables);
                     if (added > 0) self->updateSceneMetaLabel();
                 }
-                if (!tile.snapPoints.isEmpty()) {
-                    self->mScene.mergeTileSnapPoints(tile.snapPoints);
-                    self->mCanvas->mergeTileSnapPoints(tile.snapPoints);
+                if (!tile.snapPoints.isEmpty() || tile.snapPointsTruncated) {
+                    self->mScene.mergeTileSnapPoints(tile);
+                    self->mCanvas->mergeTileSnapPoints(tile);
                 }
             } else if (self->mCanvas) {
                 self->mCanvas->setTileRenderingBusy(false);

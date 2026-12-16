@@ -7,6 +7,7 @@
 #include <QFont>
 #include <QFontMetricsF>
 #include <QHash>
+#include <QHashFunctions>
 #include <QJsonArray>
 #include <QPainter>
 #include <QPainterPath>
@@ -179,6 +180,17 @@ void drawScaledPillText(QPainter &p,
 // AiDrawingSnapPoint
 // ---------------------------------------------------------------------------
 
+QString AiDrawingSnapPoint::kindCode() const
+{
+    switch (kind) {
+    case Kind::Endpoint: return QStringLiteral("E");
+    case Kind::Midpoint: return QStringLiteral("M");
+    case Kind::Center:   return QStringLiteral("C");
+    case Kind::Insert:   return QStringLiteral("I");
+    }
+    return QStringLiteral("E");
+}
+
 QString AiDrawingSnapPoint::kindNameRu() const
 {
     switch (kind) {
@@ -192,10 +204,123 @@ QString AiDrawingSnapPoint::kindNameRu() const
 
 static AiDrawingSnapPoint::Kind parseSnapKind(const QString &code)
 {
-    if (code == QLatin1String("M")) return AiDrawingSnapPoint::Kind::Midpoint;
-    if (code == QLatin1String("C")) return AiDrawingSnapPoint::Kind::Center;
-    if (code == QLatin1String("I")) return AiDrawingSnapPoint::Kind::Insert;
+    const QString norm = code.trimmed().toUpper();
+    if (norm == QLatin1String("M") || norm == QLatin1String("MIDPOINT")) return AiDrawingSnapPoint::Kind::Midpoint;
+    if (norm == QLatin1String("C") || norm == QLatin1String("CENTER")) return AiDrawingSnapPoint::Kind::Center;
+    if (norm == QLatin1String("I") || norm == QLatin1String("INSERT")) return AiDrawingSnapPoint::Kind::Insert;
     return AiDrawingSnapPoint::Kind::Endpoint;
+}
+
+static QString normalizeSnapSpace(const QString &rawSpace, bool sceneIsPaperSpace)
+{
+    const QString s = rawSpace.trimmed().toUpper();
+    if (s == QLatin1String("P") || s == QLatin1String("M")) return s;
+    return sceneIsPaperSpace ? QStringLiteral("P") : QStringLiteral("M");
+}
+
+static QString formatInsertPathArray(const QJsonArray &arr)
+{
+    QStringList parts;
+    parts.reserve(arr.size());
+    for (const QJsonValue &step : arr) {
+        if (step.isObject()) {
+            const QJsonObject so = step.toObject();
+            const QString h = so.value(QStringLiteral("handle")).toString(so.value(QStringLiteral("h")).toString()).trimmed().toUpper();
+            const int row = so.value(QStringLiteral("row")).toInt(0);
+            const int col = so.value(QStringLiteral("col")).toInt(0);
+            parts << QStringLiteral("%1[%2,%3]").arg(h).arg(row).arg(col);
+        } else {
+            parts << step.toString().trimmed();
+        }
+    }
+    return parts.join(QLatin1Char('/'));
+}
+
+static void parseSnapMetadataObject(const QJsonObject &meta, AiDrawingSnapPoint &sp)
+{
+    if (sp.sourceRevision.isEmpty()) {
+        sp.sourceRevision = meta.value(QStringLiteral("rev")).toString(
+            meta.value(QStringLiteral("revision")).toString()).trimmed();
+        if (sp.sourceRevision.isEmpty() && meta.value(QStringLiteral("document_ref")).isObject()) {
+            const QJsonObject dref = meta.value(QStringLiteral("document_ref")).toObject();
+            sp.sourceRevision = dref.value(QStringLiteral("revision")).toString(
+                dref.value(QStringLiteral("sha256")).toString()).trimmed();
+        }
+    }
+    if (sp.entityHandle.isEmpty()) {
+        sp.entityHandle = meta.value(QStringLiteral("h")).toString(
+            meta.value(QStringLiteral("handle")).toString(
+                meta.value(QStringLiteral("entity_handle")).toString())).trimmed().toUpper();
+    }
+    if (sp.insertPath.isEmpty()) {
+        const QJsonValue ipVal = meta.contains(QStringLiteral("insert_path"))
+            ? meta.value(QStringLiteral("insert_path"))
+            : meta.value(QStringLiteral("path"));
+        if (ipVal.isArray()) {
+            sp.insertPath = formatInsertPathArray(ipVal.toArray());
+        } else {
+            sp.insertPath = ipVal.toString().trimmed();
+        }
+    }
+    if (sp.segmentIndex < 0) {
+        if (meta.contains(QStringLiteral("seg"))) {
+            sp.segmentIndex = meta.value(QStringLiteral("seg")).toInt(-1);
+        } else if (meta.contains(QStringLiteral("segment_index"))) {
+            sp.segmentIndex = meta.value(QStringLiteral("segment_index")).toInt(-1);
+        }
+    }
+}
+
+static bool parseSnapPointEntry(const QJsonValue &entryVal,
+                                bool sceneIsPaperSpace,
+                                double pxOriginX,
+                                double pxOriginY,
+                                double scaleX,
+                                double scaleY,
+                                AiDrawingSnapPoint &out)
+{
+    auto finitePoint = [](const QPointF &p) {
+        return std::isfinite(p.x()) && std::isfinite(p.y());
+    };
+
+    if (entryVal.isArray()) {
+        const QJsonArray sa = entryVal.toArray();
+        if (sa.size() < 5) return false;
+        const QPointF px(pxOriginX + sa.at(0).toDouble() * scaleX,
+                         pxOriginY + sa.at(1).toDouble() * scaleY);
+        const QPointF w(sa.at(2).toDouble(), sa.at(3).toDouble());
+        if (!finitePoint(px) || !finitePoint(w)) return false;
+
+        out.pixelPos = px;
+        out.worldPos = w;
+        out.kind = parseSnapKind(sa.at(4).toString());
+        out.space = normalizeSnapSpace(sa.size() >= 6 ? sa.at(5).toString() : QString(), sceneIsPaperSpace);
+        out.viewportHandle = sa.size() >= 7 ? sa.at(6).toString().trimmed() : QString();
+        if (sa.size() >= 8 && sa.at(7).isObject()) {
+            parseSnapMetadataObject(sa.at(7).toObject(), out);
+        }
+        return true;
+    }
+
+    if (entryVal.isObject()) {
+        const QJsonObject so = entryVal.toObject();
+        const QPointF px(pxOriginX + so.value(QStringLiteral("px_x")).toDouble() * scaleX,
+                         pxOriginY + so.value(QStringLiteral("px_y")).toDouble() * scaleY);
+        const QPointF w(so.value(QStringLiteral("x")).toDouble(so.value(QStringLiteral("world_x")).toDouble()),
+                        so.value(QStringLiteral("y")).toDouble(so.value(QStringLiteral("world_y")).toDouble()));
+        if (!finitePoint(px) || !finitePoint(w)) return false;
+
+        out.pixelPos = px;
+        out.worldPos = w;
+        out.kind = parseSnapKind(so.value(QStringLiteral("kind")).toString());
+        out.space = normalizeSnapSpace(so.value(QStringLiteral("space")).toString(), sceneIsPaperSpace);
+        out.viewportHandle = so.value(QStringLiteral("viewport_handle")).toString(
+            so.value(QStringLiteral("vp")).toString()).trimmed();
+        parseSnapMetadataObject(so, out);
+        return true;
+    }
+
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -369,19 +494,18 @@ AiDrawingScene AiDrawingScene::fromJson(const QJsonObject &resultObj,
     }
 
     const QJsonArray spArr = resultObj.value(QStringLiteral("snap_points")).toArray();
+    s.snapPointsTotal = resultObj.value(QStringLiteral("snap_points_total")).toInt(spArr.size());
+    s.snapPointsTruncated = resultObj.value(QStringLiteral("snap_points_truncated")).toBool(
+        resultObj.value(QStringLiteral("osnap_incomplete")).toBool(false));
+    s.snapIncompletenessReason = resultObj.value(QStringLiteral("snap_incompleteness_reason")).toString(
+        resultObj.value(QStringLiteral("osnap_incomplete_reason")).toString());
+
     s.snapPoints.reserve(spArr.size());
     for (const QJsonValue &sv : spArr) {
-        const QJsonArray sa = sv.toArray();
-        if (sa.size() < 5) continue;
         AiDrawingSnapPoint sp;
-        sp.pixelPos = QPointF(sa.at(0).toDouble(), sa.at(1).toDouble());
-        sp.worldPos = QPointF(sa.at(2).toDouble(), sa.at(3).toDouble());
-        sp.kind = parseSnapKind(sa.at(4).toString());
-        sp.space = (sa.size() >= 6 && !sa.at(5).toString().isEmpty())
-            ? sa.at(5).toString()
-            : (s.isPaperSpace ? QStringLiteral("P") : QStringLiteral("M"));
-        if (sa.size() >= 7) sp.viewportHandle = sa.at(6).toString();
-        s.snapPoints.append(sp);
+        if (parseSnapPointEntry(sv, s.isPaperSpace, 0.0, 0.0, 1.0, 1.0, sp)) {
+            s.snapPoints.append(sp);
+        }
     }
 
     s.valid = !s.imagePath.isEmpty() && s.imageWidth > 0 && s.imageHeight > 0 && s.scale > 0.0;
@@ -953,27 +1077,136 @@ static const AiDrawingSnapGrid *ensureSceneSnapGrid(const AiDrawingScene &scene)
     return scene.snapGrid.get();
 }
 
-int AiDrawingScene::findNearestSnapPoint(const QPointF &imgPos, double maxRadiusImgPx) const
-{
-    if (snapPoints.isEmpty() || maxRadiusImgPx <= 0.0) return -1;
-    const double r2Max = maxRadiusImgPx * maxRadiusImgPx;
+namespace {
 
-    int bestIdx = -1;
-    double bestScore = 1e30;
+struct SnapIdentityKey {
+    int kind = 0;
+    QString space;
+    QString viewportHandle;
+    qint64 worldQx = 0;
+    qint64 worldQy = 0;
+    QString sourceRevision;
+    QString entityHandle;
+    QString insertPath;
+    int segmentIndex = -1;
+
+    static SnapIdentityKey fromPoint(const AiDrawingSnapPoint &sp, bool sceneIsPaperSpace)
+    {
+        SnapIdentityKey k;
+        k.kind = int(sp.kind);
+        k.space = normalizeSnapSpace(sp.space, sceneIsPaperSpace);
+        k.viewportHandle = sp.viewportHandle.trimmed().toUpper();
+        // Native CAD world coordinates in JSON are emitted at 1e-4 precision; preserving
+        // distinct world coordinates/viewports/spaces prevents overview-pixel collapse.
+        k.worldQx = qint64(std::llround(sp.worldPos.x() * 10000.0));
+        k.worldQy = qint64(std::llround(sp.worldPos.y() * 10000.0));
+        k.sourceRevision = sp.sourceRevision.trimmed();
+        k.entityHandle = sp.entityHandle.trimmed().toUpper();
+        k.insertPath = sp.insertPath.trimmed();
+        k.segmentIndex = sp.segmentIndex >= 0 ? sp.segmentIndex : -1;
+        return k;
+    }
+
+    friend bool operator==(const SnapIdentityKey &a, const SnapIdentityKey &b) noexcept
+    {
+        return a.kind == b.kind &&
+               a.segmentIndex == b.segmentIndex &&
+               a.worldQx == b.worldQx &&
+               a.worldQy == b.worldQy &&
+               a.space == b.space &&
+               a.viewportHandle == b.viewportHandle &&
+               a.sourceRevision == b.sourceRevision &&
+               a.entityHandle == b.entityHandle &&
+               a.insertPath == b.insertPath;
+    }
+
+    friend size_t qHash(const SnapIdentityKey &k, size_t seed = 0) noexcept
+    {
+        return qHashMulti(seed, k.kind, k.space, k.viewportHandle, k.worldQx, k.worldQy,
+                          k.sourceRevision, k.entityHandle, k.insertPath, k.segmentIndex);
+    }
+};
+
+struct ScoredSnapCandidate {
+    int idx = -1;
+    double dist = 0.0;
+    double score = 0.0;
+};
+
+} // namespace
+
+AiDrawingSnapQueryResult AiDrawingScene::queryNearestSnapPoints(const QPointF &imgPos,
+                                                                double maxRadiusImgPx,
+                                                                const AiDrawingSnapQuery &query) const
+{
+    AiDrawingSnapQueryResult result;
+    if (snapPoints.isEmpty() || maxRadiusImgPx <= 0.0 ||
+        !std::isfinite(imgPos.x()) || !std::isfinite(imgPos.y())) {
+        return result;
+    }
+
+    const double r2Max = maxRadiusImgPx * maxRadiusImgPx;
+    const double tieTol = qMax(0.0, query.tieToleranceImgPx);
+    const QString reqVp = query.viewportHandle.trimmed().toUpper();
+    const QString reqRev = query.requiredDocumentRevision.trimmed();
+    const QString nativeSpace = isPaperSpace ? QStringLiteral("P") : QStringLiteral("M");
+
+    auto matchesQuery = [&](const AiDrawingSnapPoint &sp) -> bool {
+        if (!std::isfinite(sp.pixelPos.x()) || !std::isfinite(sp.pixelPos.y())) {
+            return false;
+        }
+        const QString effSpace = normalizeSnapSpace(sp.space, isPaperSpace);
+        if (query.spaceFilter == AiDrawingSnapSpaceFilter::PaperSpace && effSpace != QLatin1String("P")) {
+            return false;
+        }
+        if (query.spaceFilter == AiDrawingSnapSpaceFilter::ModelSpace && effSpace != QLatin1String("M")) {
+            return false;
+        }
+        if (!reqVp.isEmpty() && sp.viewportHandle.trimmed().toUpper() != reqVp) {
+            return false;
+        }
+        if (!reqRev.isEmpty()) {
+            const QString spRev = sp.sourceRevision.trimmed();
+            if (!spRev.isEmpty() && spRev != reqRev) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    double bestScoreFound = 1e30;
+    QList<ScoredSnapCandidate> candidates;
+
     auto eval = [&](int idx) {
         const auto &sp = snapPoints.at(idx);
+        if (!matchesQuery(sp)) return;
+
         const double dx = sp.pixelPos.x() - imgPos.x();
         const double dy = sp.pixelPos.y() - imgPos.y();
         const double d2 = dx * dx + dy * dy;
         if (d2 > r2Max) return;
+
+        const double dist = std::sqrt(d2);
         // Slight priority bias: Endpoint/Center > Insert > Midpoint when distances are nearly tied
         const double kindPenalty = (sp.kind == AiDrawingSnapPoint::Kind::Midpoint)
             ? (maxRadiusImgPx * 0.22)
             : (sp.kind == AiDrawingSnapPoint::Kind::Insert ? (maxRadiusImgPx * 0.08) : 0.0);
-        const double score = std::sqrt(d2) + kindPenalty;
-        if (score < bestScore) {
-            bestScore = score;
-            bestIdx = idx;
+        const double score = dist + kindPenalty;
+
+        if (score + tieTol < bestScoreFound) {
+            bestScoreFound = score;
+            candidates.removeIf([&](const ScoredSnapCandidate &c) {
+                return c.score > bestScoreFound + tieTol;
+            });
+            candidates.append({idx, dist, score});
+        } else if (score <= bestScoreFound + tieTol) {
+            if (score < bestScoreFound) {
+                bestScoreFound = score;
+                candidates.removeIf([&](const ScoredSnapCandidate &c) {
+                    return c.score > bestScoreFound + tieTol;
+                });
+            }
+            candidates.append({idx, dist, score});
         }
     };
 
@@ -993,32 +1226,173 @@ int AiDrawingScene::findNearestSnapPoint(const QPointF &imgPos, double maxRadius
     } else {
         for (int i = 0; i < snapPoints.size(); ++i) eval(i);
     }
-    return bestIdx;
+
+    if (candidates.isEmpty()) {
+        return result;
+    }
+
+    // Prune any earlier near-ties that slipped outside [minScore, minScore + tieTol]
+    const double strictCutoff = bestScoreFound + tieTol;
+    candidates.removeIf([&](const ScoredSnapCandidate &c) {
+        return c.score > strictCutoff;
+    });
+
+    std::sort(candidates.begin(), candidates.end(), [&](const ScoredSnapCandidate &a, const ScoredSnapCandidate &b) {
+        if (std::abs(a.score - b.score) > tieTol) {
+            return a.score < b.score;
+        }
+        const AiDrawingSnapPoint &pa = snapPoints.at(a.idx);
+        const AiDrawingSnapPoint &pb = snapPoints.at(b.idx);
+        if (int(pa.kind) != int(pb.kind)) {
+            return int(pa.kind) < int(pb.kind);
+        }
+        const QString sa = normalizeSnapSpace(pa.space, isPaperSpace);
+        const QString sb = normalizeSnapSpace(pb.space, isPaperSpace);
+        const bool aNative = (sa == nativeSpace);
+        const bool bNative = (sb == nativeSpace);
+        if (aNative != bNative) {
+            return aNative;
+        }
+        if (sa != sb) {
+            return sa < sb;
+        }
+        const QString va = pa.viewportHandle.trimmed().toUpper();
+        const QString vb = pb.viewportHandle.trimmed().toUpper();
+        if (va != vb) {
+            return va < vb;
+        }
+        const qint64 wxa = qint64(std::llround(pa.worldPos.x() * 10000.0));
+        const qint64 wxb = qint64(std::llround(pb.worldPos.x() * 10000.0));
+        if (wxa != wxb) {
+            return wxa < wxb;
+        }
+        const qint64 wya = qint64(std::llround(pa.worldPos.y() * 10000.0));
+        const qint64 wyb = qint64(std::llround(pb.worldPos.y() * 10000.0));
+        if (wya != wyb) {
+            return wya < wyb;
+        }
+        if (pa.sourceRevision != pb.sourceRevision) {
+            return pa.sourceRevision < pb.sourceRevision;
+        }
+        const QString ha = pa.entityHandle.trimmed().toUpper();
+        const QString hb = pb.entityHandle.trimmed().toUpper();
+        if (ha != hb) {
+            return ha < hb;
+        }
+        if (pa.insertPath != pb.insertPath) {
+            return pa.insertPath < pb.insertPath;
+        }
+        if (pa.segmentIndex != pb.segmentIndex) {
+            return pa.segmentIndex < pb.segmentIndex;
+        }
+        if (std::abs(pa.pixelPos.x() - pb.pixelPos.x()) > 1e-4) {
+            return pa.pixelPos.x() < pb.pixelPos.x();
+        }
+        if (std::abs(pa.pixelPos.y() - pb.pixelPos.y()) > 1e-4) {
+            return pa.pixelPos.y() < pb.pixelPos.y();
+        }
+        return a.idx < b.idx;
+    });
+
+    result.bestIndex = candidates.first().idx;
+    result.bestDistanceImgPx = candidates.first().dist;
+    result.bestScore = candidates.first().score;
+    result.candidateIndices.reserve(candidates.size());
+    for (const ScoredSnapCandidate &c : candidates) {
+        result.candidateIndices.append(c.idx);
+    }
+    result.ambiguous = (result.candidateIndices.size() > 1);
+    return result;
+}
+
+int AiDrawingScene::findNearestSnapPoint(const QPointF &imgPos, double maxRadiusImgPx) const
+{
+    return queryNearestSnapPoints(imgPos, maxRadiusImgPx, AiDrawingSnapQuery{}).bestIndex;
+}
+
+int AiDrawingScene::findNearestSnapPoint(const QPointF &imgPos,
+                                         double maxRadiusImgPx,
+                                         const AiDrawingSnapQuery &query,
+                                         QList<int> *ambiguousCandidatesOut) const
+{
+    const AiDrawingSnapQueryResult res = queryNearestSnapPoints(imgPos, maxRadiusImgPx, query);
+    if (ambiguousCandidatesOut) {
+        *ambiguousCandidatesOut = res.candidateIndices;
+    }
+    return res.bestIndex;
 }
 
 int AiDrawingScene::mergeTileSnapPoints(const QList<AiDrawingSnapPoint> &tileSnaps, int maxTotalSnaps)
 {
-    if (tileSnaps.isEmpty() || snapPoints.size() >= maxTotalSnaps) return 0;
+    if (tileSnaps.isEmpty()) return 0;
 
-    QSet<quint64> seen;
-    seen.reserve(snapPoints.size() + tileSnaps.size());
-    auto makeKey = [](const AiDrawingSnapPoint &sp) -> quint64 {
-        const quint64 qx = quint64(qBound<qint64>(0, qint64(std::llround(sp.pixelPos.x() * 4.0)) + 200000LL, 0xFFFFFLL));
-        const quint64 qy = quint64(qBound<qint64>(0, qint64(std::llround(sp.pixelPos.y() * 4.0)) + 200000LL, 0xFFFFFLL));
-        return (qx << 24) | (qy << 4) | quint64(int(sp.kind) & 0xF);
-    };
-    for (const auto &sp : snapPoints) seen.insert(makeKey(sp));
+    QHash<SnapIdentityKey, int> existingIdx;
+    existingIdx.reserve(snapPoints.size() + tileSnaps.size());
+    for (int i = 0; i < snapPoints.size(); ++i) {
+        existingIdx.insert(SnapIdentityKey::fromPoint(snapPoints.at(i), isPaperSpace), i);
+    }
 
     int added = 0;
-    for (const auto &sp : tileSnaps) {
-        if (snapPoints.size() >= maxTotalSnaps) break;
-        const quint64 k = makeKey(sp);
-        if (seen.contains(k)) continue;
-        seen.insert(k);
+    bool refined = false;
+    for (AiDrawingSnapPoint sp : tileSnaps) {
+        if (!std::isfinite(sp.pixelPos.x()) || !std::isfinite(sp.pixelPos.y()) ||
+            !std::isfinite(sp.worldPos.x()) || !std::isfinite(sp.worldPos.y())) {
+            continue;
+        }
+        sp.space = normalizeSnapSpace(sp.space, isPaperSpace);
+        sp.viewportHandle = sp.viewportHandle.trimmed();
+        sp.sourceRevision = sp.sourceRevision.trimmed();
+        sp.entityHandle = sp.entityHandle.trimmed().toUpper();
+        sp.insertPath = sp.insertPath.trimmed();
+
+        const SnapIdentityKey key = SnapIdentityKey::fromPoint(sp, isPaperSpace);
+        auto it = existingIdx.constFind(key);
+        if (it != existingIdx.constEnd()) {
+            // Refine overview pixel position only within sub-pixel/rounding jitter window.
+            auto &ex = snapPoints[it.value()];
+            const double shift = std::hypot(sp.pixelPos.x() - ex.pixelPos.x(),
+                                            sp.pixelPos.y() - ex.pixelPos.y());
+            if (shift > 1e-4 && shift < 2.0) {
+                ex.pixelPos = sp.pixelPos;
+                refined = true;
+            }
+            continue;
+        }
+
+        if (maxTotalSnaps <= 0 || snapPoints.size() >= maxTotalSnaps) {
+            snapPointsTruncated = true;
+            if (snapIncompletenessReason.isEmpty()) {
+                snapIncompletenessReason = QStringLiteral("max_total_snaps_reached");
+            }
+            break;
+        }
+
+        existingIdx.insert(key, snapPoints.size());
         snapPoints.append(sp);
         ++added;
     }
-    if (added > 0) snapGrid.reset();
+
+    if (added > 0 || refined) {
+        snapGrid.reset();
+    }
+    snapPointsTotal = qMax(snapPointsTotal, int(snapPoints.size()));
+    return added;
+}
+
+int AiDrawingScene::mergeTileSnapPoints(const AiDrawingSceneTile &tile, int maxTotalSnaps)
+{
+    const int added = mergeTileSnapPoints(tile.snapPoints, maxTotalSnaps);
+    if (tile.snapPointsTruncated) {
+        snapPointsTruncated = true;
+        if (!tile.snapIncompletenessReason.isEmpty()) {
+            if (snapIncompletenessReason.isEmpty()) {
+                snapIncompletenessReason = tile.snapIncompletenessReason;
+            } else if (!snapIncompletenessReason.contains(tile.snapIncompletenessReason)) {
+                snapIncompletenessReason += QStringLiteral("; ") + tile.snapIncompletenessReason;
+            }
+        }
+    }
+    snapPointsTotal = qMax(snapPointsTotal, qMax(tile.snapPointsTotal, int(snapPoints.size())));
     return added;
 }
 
@@ -1073,21 +1447,20 @@ AiDrawingSceneTile AiDrawingSceneTile::fromJson(const QJsonObject &resultObj, co
     }
 
     const QJsonArray spArr = resultObj.value(QStringLiteral("snap_points")).toArray();
+    tile.snapPointsTotal = resultObj.value(QStringLiteral("snap_points_total")).toInt(spArr.size());
+    tile.snapPointsTruncated = resultObj.value(QStringLiteral("snap_points_truncated")).toBool(
+        resultObj.value(QStringLiteral("osnap_incomplete")).toBool(false));
+    tile.snapIncompletenessReason = resultObj.value(QStringLiteral("snap_incompleteness_reason")).toString(
+        resultObj.value(QStringLiteral("osnap_incomplete_reason")).toString());
+
     tile.snapPoints.reserve(spArr.size());
     for (const QJsonValue &sv : spArr) {
-        const QJsonArray sa = sv.toArray();
-        if (sa.size() < 5) continue;
         AiDrawingSnapPoint sp;
-        sp.pixelPos = QPointF(
-            tile.overviewPixelRect.left() + sa.at(0).toDouble() * kx,
-            tile.overviewPixelRect.top() + sa.at(1).toDouble() * ky);
-        sp.worldPos = QPointF(sa.at(2).toDouble(), sa.at(3).toDouble());
-        sp.kind = parseSnapKind(sa.at(4).toString());
-        sp.space = (sa.size() >= 6 && !sa.at(5).toString().isEmpty())
-            ? sa.at(5).toString()
-            : (scene.isPaperSpace ? QStringLiteral("P") : QStringLiteral("M"));
-        if (sa.size() >= 7) sp.viewportHandle = sa.at(6).toString();
-        tile.snapPoints.append(sp);
+        if (parseSnapPointEntry(sv, scene.isPaperSpace,
+                                tile.overviewPixelRect.left(), tile.overviewPixelRect.top(),
+                                kx, ky, sp)) {
+            tile.snapPoints.append(sp);
+        }
     }
 
     tile.valid = true;
