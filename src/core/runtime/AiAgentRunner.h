@@ -5,6 +5,7 @@
 #include "AiCore_global.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
 
@@ -85,6 +86,8 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     std::shared_ptr<AiToolCatalog> toolCatalog;
     ClockFn clock;
     PolicyRefreshFn policyRefresh;
+    AiPlanStagingService::RevisionCheckFn planRevisionCheck;
+    AiPlanStagingService::ApplyActionFn planApplyAction;
 };
 
 /// Configuration for a single AiAgentRunner execution.
@@ -132,6 +135,17 @@ public:
     const AiWorkingContextDigest &workingDigest() const { return mWorkingDigest; }
     void setWorkingDigest(const AiWorkingContextDigest &digest) { mWorkingDigest = digest; }
     const AiMeasuredContextBudget &lastMeasuredBudget() const { return mLastMeasuredBudget; }
+
+    /// Core Plan Mode staging & quick-edit re-approval helpers (AG05).
+    AiStagedPlanSnapshot stagePlanForApproval(const QList<AiStagedPlanAction> &actions,
+                                              const QString &summaryText = QString());
+    bool applyPlanQuickEdit(const QString &actionId,
+                            const QJsonObject &editedArgs,
+                            const QString &editedVerifiedDraftSha256 = QString(),
+                            QString *errOut = nullptr);
+    bool hasStagedPlan() const { return !mStagedPlanId.isEmpty() && mPlanStaging.hasPlan(mStagedPlanId); }
+    AiStagedPlanSnapshot stagedPlan() const { return mPlanStaging.snapshot(mStagedPlanId); }
+    const AiPlanPublishOutcome &lastPublishOutcome() const { return mLastPublishOutcome; }
 
     /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
     int addObserver(std::weak_ptr<void> guard, ObserverFn observer);
@@ -193,6 +207,9 @@ private:
     QStringList mProducedArtifacts;
     AiWorkingContextDigest mWorkingDigest;
     AiMeasuredContextBudget mLastMeasuredBudget;
+    AiPlanStagingService mPlanStaging;
+    QString mStagedPlanId;
+    AiPlanPublishOutcome mLastPublishOutcome;
     bool mAwaitingAsyncTransport = false;
 };
 
