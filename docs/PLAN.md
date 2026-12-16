@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — A06** (завершены A01–A05). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — A07** (завершены A01–A06). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -28,7 +28,7 @@
 | A03 | Честный итог сравнения документов | 3–5 | — | Готово · [AiEngineeringTools.cpp](../src/core/AiEngineeringTools.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R04–R09, R15) |
 | A04 | Честная сводка проверки комплекта | 3–5 | A02 | Готово · [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R10–R13, R16) |
 | A05 | Режимы доступа инструментов | 4–6 | — | Готово · [AiToolAccessPolicy.cpp](../src/core/AiToolAccessPolicy.cpp), [AiAgentService.cpp](../src/core/AiAgentService.cpp), [AiBridgeServer.cpp](../src/core/AiBridgeServer.cpp), [AiEvalEngine.cpp](../src/core/AiEvalEngine.cpp), [AiChatSessionPane.cpp](../src/ui/AiChatSessionPane.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R17) |
-| A06 | Допустимые источники, рабочая папка и выходы | 5–8 | A01, A05 | Ожидает |
+| A06 | Допустимые источники, рабочая папка и выходы | 5–8 | A01, A05 | Готово · [AiFileBoundaryPolicy.cpp](../src/core/AiFileBoundaryPolicy.cpp), [FileBoundaryGuard.cs](../dwg_core/Core/FileBoundaryGuard.cs), [AiDwgEngine.cpp](../src/core/AiDwgEngine.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Можно начать |
 | A08 | Принудительный локальный профиль | 4–8 | A05, A06 | Ожидает |
 | A09 | Проверка границ и повторяемый контроль сборки | 4–8 | A01–A08 | Ожидает |

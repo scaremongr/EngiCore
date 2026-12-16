@@ -2,6 +2,7 @@
 #define AITOOLACCESSPOLICY_H
 
 #include "AiCore_global.h"
+#include "AiFileBoundaryPolicy.h"
 
 #include <QFlags>
 #include <QJsonArray>
@@ -63,6 +64,7 @@ struct AICORE_EXPORT AiToolExecutionContext {
     bool forceNoDbUpload = false;
     bool forceSandboxTempOnly = false;
     QString continuedFromDraft;
+    AiFileBoundaryContext fileBoundary;
 
     static AiToolExecutionContext makeTrustedProgrammatic(
         const QString &channel = QStringLiteral("programmatic"));

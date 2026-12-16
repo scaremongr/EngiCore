@@ -1,0 +1,154 @@
+#ifndef AIFILEBOUNDARYPOLICY_H
+#define AIFILEBOUNDARYPOLICY_H
+
+#include "AiCore_global.h"
+
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+
+/// Defines allowed input sources, working directory, output directory, and
+/// overwrite / network-path rules for a single tool invocation.
+struct AICORE_EXPORT AiFileBoundaryContext {
+    bool enforceBoundaries = false;
+    bool blockNetworkPaths = false;
+    bool allowOverwriteExisting = false;
+
+    QStringList allowedReadRoots;
+    QStringList allowedWriteRoots;
+    QString workspaceOutputRoot;
+    QString tempWorkingRoot;
+
+    bool allowTempReads = true;
+    bool allowTempWrites = true;
+};
+
+/// One extracted file or directory path reference from tool arguments.
+struct AICORE_EXPORT AiFileBoundaryPathEntry {
+    QString fieldPath;
+    QString rawPath;
+    bool isWrite = false;
+};
+
+/// Result of pre-flight file boundary validation for a tool call.
+struct AICORE_EXPORT AiFileBoundaryCheckResult {
+    bool allowed = true;
+    bool cancelled = false;
+    QString denialCode;
+    QString denialReason;
+    QString offendingField;
+    QString offendingPath;
+    QList<AiFileBoundaryPathEntry> checkedReads;
+    QList<AiFileBoundaryPathEntry> checkedWrites;
+};
+
+/// RAII ownership guard for temporary files created or downloaded by an operation.
+/// Never deletes unowned host caches or protected user input/target paths.
+class AICORE_EXPORT AiOwnedTempFile
+{
+public:
+    AiOwnedTempFile() = default;
+    explicit AiOwnedTempFile(const QString &filePath,
+                             bool takeOwnership = true,
+                             const QStringList &protectedPaths = QStringList());
+    ~AiOwnedTempFile();
+
+    AiOwnedTempFile(const AiOwnedTempFile &) = delete;
+    AiOwnedTempFile &operator=(const AiOwnedTempFile &) = delete;
+    AiOwnedTempFile(AiOwnedTempFile &&other) noexcept;
+    AiOwnedTempFile &operator=(AiOwnedTempFile &&other) noexcept;
+
+    void reset(const QString &filePath = QString(),
+               bool takeOwnership = true,
+               const QStringList &protectedPaths = QStringList());
+    QString release();
+    void discard();
+
+    QString path() const { return mPath; }
+    bool isOwned() const { return mOwned; }
+    void addProtectedPath(const QString &path);
+
+private:
+    QString mPath;
+    bool mOwned = false;
+    QStringList mProtectedPaths;
+};
+
+/// Operation-owned staging and atomic non-overwriting commit target for generated outputs.
+/// Guarantees existing source and destination files are preserved on error, cancellation, or no-op.
+class AICORE_EXPORT AiOwnedOutputTarget
+{
+public:
+    AiOwnedOutputTarget() = default;
+    ~AiOwnedOutputTarget() { discard(); }
+
+    AiOwnedOutputTarget(const AiOwnedOutputTarget &) = delete;
+    AiOwnedOutputTarget &operator=(const AiOwnedOutputTarget &) = delete;
+
+    bool prepare(const QStringList &protectedInputPaths,
+                 const QString &requestedOutPathRaw,
+                 const QString &defaultOutDir,
+                 const QString &tempDir,
+                 const QString &slug,
+                 const QString &opTag,
+                 const QString &ext,
+                 bool allowOverwriteExisting,
+                 QString &errOut);
+
+    QString stagingPath() const { return mStagingPath; }
+    QString finalPath() const { return mFinalPath; }
+    bool isPrepared() const { return mPrepared; }
+
+    void discard();
+    bool commit(QString &committedPathOut, QString &errOut);
+
+private:
+    QStringList mProtectedPaths;
+    QString mStagingPath;
+    QString mFinalPath;
+    bool mAllowOverwriteExisting = false;
+    bool mPrepared = false;
+    bool mCommitted = false;
+};
+
+/// Unified canonical file-boundary validator and nested path extractor.
+class AICORE_EXPORT AiFileBoundaryPolicy
+{
+public:
+    /// Pure lexical check BEFORE filesystem I/O: detects UNC shares, SMB paths, device namespaces, and non-local file:// URLs.
+    static bool isNetworkOrUncPath(const QString &rawPath);
+
+    /// Resolves canonical path following symlinks and NTFS junctions (via existing ancestor for new output files).
+    static QString resolveCanonicalPath(const QString &rawPath,
+                                        bool mustExist = false,
+                                        QString *errOut = nullptr);
+
+    /// Strict path-boundary containment check (prevents sibling prefix collisions like C:/work_evil vs C:/work).
+    static bool isCanonicalPathInsideRoots(const QString &canonicalPath,
+                                           const QStringList &canonicalRoots);
+
+    static bool areSameCanonicalPath(const QString &pathA, const QString &pathB);
+
+    /// Extracts all top-level, nested-array/object, and embedded spec_json file paths for read/write validation.
+    static void extractToolPaths(const QString &toolName,
+                                 const QJsonObject &normalizedArgs,
+                                 QList<AiFileBoundaryPathEntry> &readsOut,
+                                 QList<AiFileBoundaryPathEntry> &writesOut);
+
+    /// Validates all read and write paths against `boundary` before any file creation or external tool execution.
+    static AiFileBoundaryCheckResult validate(const QString &toolName,
+                                            const QJsonObject &normalizedArgs,
+                                            const AiFileBoundaryContext &boundary,
+                                            const QStringList &extraAllowedReadRoots = QStringList());
+
+    /// Injects caller-owned boundary metadata into `effectiveArgs` for downstream engines and child processes.
+    static void injectBoundaryContextArgs(QJsonObject &effectiveArgs,
+                                          const AiFileBoundaryContext &boundary,
+                                          const QStringList &extraAllowedReadRoots = QStringList());
+
+    /// Resolves the default directory for omitted output paths (`_workspace_output_root` if set, else `fallbackTempDir`).
+    static QString resolveDefaultOutputDir(const QJsonObject &args, const QString &fallbackTempDir);
+};
+
+#endif // AIFILEBOUNDARYPOLICY_H

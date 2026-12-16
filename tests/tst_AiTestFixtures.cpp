@@ -1,6 +1,7 @@
 #include "AiAgentService.h"
 #include "AiCadOfficeEngine.h"
 #include "AiExcelProEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 
@@ -20,6 +21,7 @@ private slots:
     void testSha256AndCadFixtureCopy();
     void testJsonContractAndR16Fixtures();
     void testToolAccessDescriptorTableCompleteness();
+    void testFileBoundaryPathExtractionAndCanonicalChecks();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -232,6 +234,66 @@ void tst_AiTestFixtures::testToolAccessDescriptorTableCompleteness()
         QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("audit_ifc_model"), normIfc, defs)
                     .testFlag(AiToolEffect::ExportFile));
     }
+}
+
+void tst_AiTestFixtures::testFileBoundaryPathExtractionAndCanonicalChecks()
+{
+    QVERIFY(AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("\\\\server\\share\\plan.dwg")));
+    QVERIFY(AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("//server/share/plan.dwg")));
+    QVERIFY(AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("\\\\?\\UNC\\server\\share\\plan.dwg")));
+    QVERIFY(AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("\\\\.\\pipe\\aicore-pipe")));
+    QVERIFY(AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("file://remote-host/share/spec.xlsx")));
+    QVERIFY(!AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("C:\\Work\\project\\plan.dwg")));
+    QVERIFY(!AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("\\\\?\\C:\\Work\\project\\plan.dwg")));
+    QVERIFY(!AiFileBoundaryPolicy::isNetworkOrUncPath(QStringLiteral("sub/relative.dwg")));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString workRoot = tmp.filePath(QStringLiteral("work"));
+    const QString siblingEvil = tmp.filePath(QStringLiteral("work_evil"));
+    QVERIFY(QDir().mkpath(workRoot));
+    QVERIFY(QDir().mkpath(siblingEvil));
+
+    const QStringList roots{workRoot};
+    QVERIFY(AiFileBoundaryPolicy::isCanonicalPathInsideRoots(workRoot + QStringLiteral("/a.dwg"), roots));
+    QVERIFY(!AiFileBoundaryPolicy::isCanonicalPathInsideRoots(siblingEvil + QStringLiteral("/a.dwg"), roots));
+    QVERIFY(!AiFileBoundaryPolicy::isCanonicalPathInsideRoots(
+        AiFileBoundaryPolicy::resolveCanonicalPath(workRoot + QStringLiteral("/../work_evil/a.dwg"), false),
+        roots));
+
+    const QJsonObject nestedArgs{
+        {QStringLiteral("file_path"), QStringLiteral("C:/in/host.dwg")},
+        {QStringLiteral("library_paths"), QJsonArray{QStringLiteral("C:/lib/a.dwg"), QStringLiteral("C:/lib/b.dwg")}},
+        {QStringLiteral("xrefs"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), QStringLiteral("C:/xref/x1.dwg")}}}},
+        {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("path"), QStringLiteral("C:/src/s1.docx")}}}},
+        {QStringLiteral("files"), QJsonArray{QStringLiteral("C:/pkg/one.xlsx"), QJsonObject{{QStringLiteral("file_path"), QStringLiteral("C:/pkg/two.dwg")}}}},
+        {QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("attach_xref")}, {QStringLiteral("file_path"), QStringLiteral("C:/ops/op1.dwg")}}}},
+        {QStringLiteral("pages"), QJsonArray{QJsonObject{{QStringLiteral("images"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), QStringLiteral("C:/img/pic1.png")}}}}}}},
+        {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("image")}, {QStringLiteral("file_path"), QStringLiteral("C:/img/pic2.png")}}}},
+        {QStringLiteral("spec_json"), QStringLiteral("{\"template_path\":\"C:/tpl/base.dwg\",\"output_pdf\":\"C:/out/spec.pdf\"}")},
+        {QStringLiteral("output_path"), QStringLiteral("C:/out/result.dwg")}
+    };
+    QList<AiFileBoundaryPathEntry> reads, writes;
+    AiFileBoundaryPolicy::extractToolPaths(QStringLiteral("build_dwg_drawing"), nestedArgs, reads, writes);
+
+    auto hasPath = [](const QList<AiFileBoundaryPathEntry> &entries, const QString &p) {
+        for (const auto &e : entries) {
+            if (e.rawPath == p) return true;
+        }
+        return false;
+    };
+    QVERIFY(hasPath(reads, QStringLiteral("C:/in/host.dwg")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/lib/b.dwg")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/xref/x1.dwg")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/src/s1.docx")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/pkg/one.xlsx")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/pkg/two.dwg")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/ops/op1.dwg")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/img/pic1.png")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/img/pic2.png")));
+    QVERIFY(hasPath(reads, QStringLiteral("C:/tpl/base.dwg")));
+    QVERIFY(hasPath(writes, QStringLiteral("C:/out/result.dwg")));
+    QVERIFY(hasPath(writes, QStringLiteral("C:/out/spec.pdf")));
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

@@ -4,6 +4,7 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiToolCancellation.h"
 
 #include <QCryptographicHash>
@@ -187,7 +188,8 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
 
     QString outputPath = args.value("output_path").toString().trimmed();
     if (outputPath.isEmpty()) {
-        outputPath = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(
+        const QString outBaseDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, AiCadOfficeEngine::defaultTempDir());
+        outputPath = QDir(outBaseDir).filePath(
             QStringLiteral("ИУЛ_%1_%2.docx").arg(sanitizeFileName(cipher), QUuid::createUuid().toString(QUuid::Id128).left(6)));
     }
     if (!outputPath.endsWith(QStringLiteral(".docx"), Qt::CaseInsensitive)) {
@@ -302,7 +304,8 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
 
     QString outDir = args.value("output_dir").toString().trimmed();
     if (outDir.isEmpty()) {
-        outDir = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(
+        const QString outBaseDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, AiCadOfficeEngine::defaultTempDir());
+        outDir = QDir(outBaseDir).filePath(
             QStringLiteral("booklet_%1_%2").arg(sanitizeFileName(cipher), QUuid::createUuid().toString(QUuid::Id128).left(6)));
     }
     QDir().mkpath(outDir);
@@ -1411,9 +1414,13 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             QStringLiteral("Объект"), QStringLiteral("Наименование"), QStringLiteral("Состояние"), QStringLiteral("Причина / пропуски")
         };
 
+        const QString reportOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, AiCadOfficeEngine::defaultTempDir());
         if (buildReportDocx) {
-            const QString outDocx = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(
-                QStringLiteral("Ведомость_ГИПа_%1.docx").arg(QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            QString outDocx = args.value("report_docx_path").toString().trimmed();
+            if (outDocx.isEmpty()) {
+                outDocx = QDir(reportOutDir).filePath(
+                    QStringLiteral("Ведомость_ГИПа_%1.docx").arg(QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            }
             QJsonArray blocks{
                 QJsonObject{{"type", "heading"}, {"level", 1}, {"align", "center"}, {"text", QStringLiteral("СВОДНАЯ ВЕДОМОСТЬ ЗАМЕЧАНИЙ ГИПа")}},
                 QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Запрошено файлов: %1 (полностью проверено: %2, частично: %3, с ошибками: %4, отсутствует: %5). Критичных: **%6**, замечаний: **%7**, инфо: **%8**. Полнота: %9.")
@@ -1443,8 +1450,11 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             }
         }
         if (buildReportXlsx) {
-            const QString outXlsx = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(
-                QStringLiteral("Ведомость_ГИПа_%1.xlsx").arg(QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            QString outXlsx = args.value("report_xlsx_path").toString().trimmed();
+            if (outXlsx.isEmpty()) {
+                outXlsx = QDir(reportOutDir).filePath(
+                    QStringLiteral("Ведомость_ГИПа_%1.xlsx").arg(QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            }
             QJsonArray sheets{
                 QJsonObject{
                     {"name", QStringLiteral("Замечания ГИПа")},

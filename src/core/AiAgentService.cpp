@@ -8,6 +8,7 @@
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiSchedulerManager.h"
+#include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
 
@@ -970,7 +971,9 @@ AiToolAccessDecision AiAgentService::evaluateToolAccess(const QString &toolName,
         !mDefaultAccessContext.allowScheduleMutate ||
         !mDefaultAccessContext.allowProjectMutate ||
         !mDefaultAccessContext.allowTempFiles ||
-        mDefaultAccessContext.forceNoDbUpload;
+        mDefaultAccessContext.forceNoDbUpload ||
+        mDefaultAccessContext.fileBoundary.enforceBoundaries ||
+        mDefaultAccessContext.fileBoundary.blockNetworkPaths;
     const AiToolExecutionContext effectiveCtx = hasPolicyFloor
         ? ctx.intersectWith(mDefaultAccessContext)
         : ctx;
@@ -1366,6 +1369,12 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
     if (!dec.allowed) {
         if (errOut) {
             *errOut = dec.denialReason;
+        }
+        return false;
+    }
+    if (AiToolCancellation::isCancelled()) {
+        if (errOut) {
+            *errOut = QStringLiteral("Операция отменена во время подготовки.");
         }
         return false;
     }

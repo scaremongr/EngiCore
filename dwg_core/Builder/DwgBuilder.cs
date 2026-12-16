@@ -28,6 +28,9 @@ namespace AiDwgCore.Builder
                 outPath = Path.Combine(Path.GetTempPath(), $"ai_built_{Guid.NewGuid():N}.dwg");
 
             string templatePath = (req.Value<string>("template_path") ?? req.Value<string>("base_file_path") ?? "").Trim();
+            var boundaryGuard = FileBoundaryGuard.FromRequest(req);
+            if (!string.IsNullOrEmpty(templatePath) && !boundaryGuard.IsReadAllowed(templatePath, "", out string tplBoundaryErr))
+                throw new UnauthorizedAccessException(tplBoundaryErr);
             double modelScale = GostStandards.ParseScaleDenominator(req["scale"]?.ToString(), 100.0);
             bool autoResolveOverlaps = req.Value<bool?>("auto_resolve_overlaps") ?? true;
 
@@ -101,17 +104,25 @@ namespace AiDwgCore.Builder
             // 2. Corporate DWG/DWT block library import + custom block definitions
             int importedLibBlocks = 0;
             string libPath = (req.Value<string>("library_path") ?? "").Trim();
-            if (!string.IsNullOrEmpty(libPath) && File.Exists(libPath))
+            if (!string.IsNullOrEmpty(libPath))
             {
-                importedLibBlocks += BlockLibraryImporter.ImportBlocksFromLibrary(doc, libPath);
+                if (!boundaryGuard.IsReadAllowed(libPath, "", out string libErr))
+                    throw new UnauthorizedAccessException(libErr);
+                if (File.Exists(libPath))
+                    importedLibBlocks += BlockLibraryImporter.ImportBlocksFromLibrary(doc, libPath);
             }
             if (req["library_paths"] is JArray libPaths)
             {
                 foreach (var lp in libPaths)
                 {
                     string p = lp?.ToString()?.Trim();
-                    if (!string.IsNullOrEmpty(p) && File.Exists(p))
-                        importedLibBlocks += BlockLibraryImporter.ImportBlocksFromLibrary(doc, p);
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        if (!boundaryGuard.IsReadAllowed(p, "", out string libsErr))
+                            throw new UnauthorizedAccessException(libsErr);
+                        if (File.Exists(p))
+                            importedLibBlocks += BlockLibraryImporter.ImportBlocksFromLibrary(doc, p);
+                    }
                 }
             }
 
@@ -133,7 +144,7 @@ namespace AiDwgCore.Builder
                 foreach (var xrSpec in xrefsArr.OfType<JObject>())
                 {
                     var targetBlk = ResolveTargetBlock(doc, xrSpec.Value<string>("layout"));
-                    var xrIns = XrefManager.AttachXref(doc, targetBlk, xrSpec, outPath, attachedXrefMap);
+                    var xrIns = XrefManager.AttachXref(doc, targetBlk, xrSpec, outPath, attachedXrefMap, boundaryGuard);
                     if (xrIns != null) createdModelEntities++;
                 }
             }

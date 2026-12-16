@@ -3277,6 +3277,79 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("a01_edit_noop_and_overwrite_guard");
             }
 
+            // Test 30 (A06): Unified FileBoundaryGuard for UNC blocking, XRefs, templates, and block libraries
+            {
+                string bRoot = Path.Combine(dir, "a06_boundary");
+                string allowedDir = Path.Combine(bRoot, "allowed");
+                string outsideDir = Path.Combine(bRoot, "outside");
+                Directory.CreateDirectory(allowedDir);
+                Directory.CreateDirectory(outsideDir);
+
+                Assert(FileBoundaryGuard.IsNetworkOrUncPath(@"\\nonexistent-server\share\plan.dwg"), "Expected UNC path detection");
+                Assert(FileBoundaryGuard.IsNetworkOrUncPath(@"//nonexistent-server/share/plan.dwg"), "Expected forward-slash UNC detection");
+                Assert(!FileBoundaryGuard.IsNetworkOrUncPath(Path.Combine(allowedDir, "local.dwg")), "Local drive path flagged as network");
+
+                string allowedXrefDwg = Path.Combine(allowedDir, "allowed_xref.dwg");
+                string outsideXrefDwg = Path.Combine(outsideDir, "outside_xref.dwg");
+                string hostDwg = Path.Combine(allowedDir, "host_with_xrefs.dwg");
+
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = allowedXrefDwg,
+                    ["entities"] = new JArray(new JObject { ["type"] = "line", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(1000, 0) })
+                });
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = outsideXrefDwg,
+                    ["entities"] = new JArray(new JObject { ["type"] = "line", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(2000, 0) })
+                });
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = hostDwg,
+                    ["xrefs"] = new JArray(
+                        new JObject { ["name"] = "AllowedXref", ["file_path"] = allowedXrefDwg, ["relative_path"] = false },
+                        new JObject { ["name"] = "OutsideXref", ["file_path"] = outsideXrefDwg, ["relative_path"] = false }
+                    ),
+                    ["entities"] = new JArray(new JObject { ["type"] = "line", ["p1"] = new JArray(0, 100), ["p2"] = new JArray(500, 100) })
+                });
+
+                var loadedHost = DwgHelpers.LoadDocument(hostDwg, new List<string>());
+                var auditReq = new JObject
+                {
+                    ["_block_network_paths"] = true,
+                    ["_allowed_read_roots"] = new JArray(allowedDir)
+                };
+                using (var xctx = XrefResolver.BeginScope(hostDwg, auditReq, resolveOverride: true))
+                {
+                    string hDir = Path.GetDirectoryName(Path.GetFullPath(hostDwg));
+                    foreach (var br in loadedHost.BlockRecords.Where(XrefResolver.IsXrefBlock))
+                        xctx.Resolve(br, loadedHost, hDir, 0);
+
+                    var allowedRec = xctx.AllRecords.FirstOrDefault(r => r.BlockName == "AllowedXref");
+                    var outsideRec = xctx.AllRecords.FirstOrDefault(r => r.BlockName == "OutsideXref");
+                    Assert(allowedRec != null && allowedRec.Status == "resolved", $"Expected AllowedXref resolved, got {allowedRec?.Status}");
+                    Assert(outsideRec != null && outsideRec.Status == "blocked_by_boundary" && outsideRec.Document == null,
+                        $"Expected OutsideXref blocked_by_boundary without Document load, got {outsideRec?.Status}");
+                }
+
+                bool threwLib = false;
+                try
+                {
+                    DwgBuilder.BuildDrawing(new JObject
+                    {
+                        ["output_path"] = Path.Combine(allowedDir, "should_not_build_lib.dwg"),
+                        ["library_path"] = outsideXrefDwg,
+                        ["_block_network_paths"] = true,
+                        ["_allowed_read_roots"] = new JArray(allowedDir),
+                        ["entities"] = new JArray(new JObject { ["type"] = "line", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(100, 0) })
+                    });
+                }
+                catch (UnauthorizedAccessException) { threwLib = true; }
+                Assert(threwLib, "Expected DwgBuilder to reject outside library_path with UnauthorizedAccessException");
+
+                passed.Add("a06_file_boundaries");
+            }
+
             swTotal.Stop();
             return new JObject
             {
