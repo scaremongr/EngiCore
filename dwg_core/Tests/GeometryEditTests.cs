@@ -4,6 +4,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using AiDwgCore.Builder;
+using AiDwgCore.Core;
 using CSMath;
 using Newtonsoft.Json.Linq;
 
@@ -11,6 +12,62 @@ namespace AiDwgCore.Tests
 {
     internal static class GeometryEditTests
     {
+        internal static void CheckXrefs(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "xref_" + Guid.NewGuid().ToString("N"))).FullName;
+            string source = Path.Combine(dir, "host.dwg"), child = Path.Combine(dir, "child.dwg");
+            string attached = Path.Combine(dir, "attached.dwg"), detached = Path.Combine(dir, "detached.dwg");
+            var doc = new CadDocument();
+            var local = new ACadSharp.Tables.BlockRecord("LOCAL");
+            local.Entities.Add(new Circle { Radius = 4 });
+            doc.BlockRecords.Add(local);
+            doc.ModelSpace.Entities.Add(new Insert(local));
+            doc.PaperSpace.Entities.Add(new Insert(local));
+            DwgHelpers.SaveDocument(doc, source, overwriteExisting: false);
+            var external = new CadDocument();
+            external.ModelSpace.Entities.Add(new Line(XYZ.Zero, new XYZ(50, 0, 0)));
+            DwgHelpers.SaveDocument(external, child, overwriteExisting: false);
+            byte[] before = File.ReadAllBytes(source), childBefore = File.ReadAllBytes(child);
+            JObject Apply(string input, string output, params JObject[] ops) =>
+                DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = input, ["output_path"] = output,
+                    ["overwrite_existing"] = false, ["operations"] = new JArray(ops)
+                });
+
+            bool rejected = false;
+            try
+            {
+                Apply(source, attached, JObject.Parse(@"{'action':'detach_xref','name':'local'}"));
+            }
+            catch (ArgumentException ex) { rejected = ex.Message.Contains("detach_xref"); }
+            check(rejected && !File.Exists(attached), "detach_xref accepted a local block");
+
+            var attach = new JObject { ["action"] = "attach_xref", ["file_path"] = child,
+                ["name"] = "BASE", ["relative_path"] = false };
+            var reserved = new ACadSharp.Tables.BlockRecord("BASE");
+            doc.BlockRecords.Add(reserved);
+            var renamed = XrefManager.AttachXref(doc, doc.ModelSpace, attach, source);
+            check(!XrefResolver.IsXrefBlock(reserved) && renamed.Block.Name == "BASE_XREF_1",
+                "XRef attachment overwrote an empty local definition");
+            var r = Apply(source, attached, attach, new JObject { ["action"] = "fix_xref_paths" });
+            var linked = DwgHelpers.LoadDocumentFromDisk(attached, null);
+            var xref = linked.BlockRecords.Single(b => b.Name == "BASE");
+            check(r.Value<int>("properties_changed_count") == 1 && XrefResolver.IsXrefBlock(xref) &&
+                !Path.IsPathRooted(xref.BlockEntity.XRefPath), "Missing relative attachment");
+            var result = Apply(attached, detached, JObject.Parse(@"{'action':'detach_xref','xref_name':'base'}"));
+            var after = DwgHelpers.LoadDocumentFromDisk(detached, null);
+            var inspect = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = detached });
+            var inserts = (JArray)inspect["block_inserts"];
+            check(DwgInsertContract.ValidateInspectResult(inspect, out string error) &&
+                inspect["completeness"].Value<bool>("complete") && inserts.Count == 2 &&
+                inserts.All(i => i.Value<string>("name") == "LOCAL") &&
+                inserts.Select(i => i.Value<string>("space")).Distinct().Count() == 2 &&
+                result.Value<int>("deleted_count") == 1 && !after.BlockRecords.Any(b => b.Name == "BASE") &&
+                before.SequenceEqual(File.ReadAllBytes(source)) && childBefore.SequenceEqual(File.ReadAllBytes(child)),
+                $"XRef detach or B01 insert preservation failed: {error}");
+        }
+
         internal static void Run(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "edits_" + Guid.NewGuid().ToString("N"))).FullName;

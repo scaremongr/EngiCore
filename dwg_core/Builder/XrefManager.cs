@@ -59,9 +59,9 @@ namespace AiDwgCore.Builder
             if (xrefMapOut != null && File.Exists(rawPath))
                 xrefMapOut[xrefName] = Path.GetFullPath(rawPath);
 
-            // Create or update XRef BlockRecord (never clobber an existing non-XRef block that contains geometry!)
+            // Even an empty local definition can have inserts or be owned by a layout.
             BlockRecord br = doc.BlockRecords.FirstOrDefault(b => b != null && b.Name.Equals(xrefName, StringComparison.OrdinalIgnoreCase));
-            if (br != null && !XrefResolver.IsXrefBlock(br) && br.Entities != null && br.Entities.Count > 0)
+            if (br != null && !XrefResolver.IsXrefBlock(br))
             {
                 string baseName = xrefName;
                 int suffix = 1;
@@ -243,7 +243,11 @@ namespace AiDwgCore.Builder
 
         public static int DetachXref(CadDocument doc, string xrefName)
         {
-            if (doc == null || string.IsNullOrWhiteSpace(xrefName)) return 0;
+            string name = xrefName?.Trim();
+            var br = doc?.BlockRecords.FirstOrDefault(b => b != null &&
+                string.Equals(b.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (br == null || !XrefResolver.IsXrefBlock(br))
+                throw new ArgumentException($"detach_xref: внешняя ссылка '{name}' не найдена.");
 
             int removedInserts = 0;
             // Remove inserts from ALL BlockRecords (layouts AND nested block definitions) to prevent dangling refs
@@ -252,7 +256,7 @@ namespace AiDwgCore.Builder
                 if (blk?.Entities == null) continue;
                 var toDel = blk.Entities
                     .OfType<Insert>()
-                    .Where(i => i.Block != null && i.Block.Name.Equals(xrefName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    .Where(i => ReferenceEquals(i.Block, br))
                     .ToList();
                 foreach (var ins in toDel)
                 {
@@ -261,17 +265,10 @@ namespace AiDwgCore.Builder
                 }
             }
 
-            var br = doc.BlockRecords.FirstOrDefault(b => b != null && b.Name.Equals(xrefName.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (br != null)
-            {
-                try { doc.BlockRecords.Remove(br.Name); }
-                catch
-                {
-                    // Fallback if referenced elsewhere: mark detached
-                    br.Flags = BlockTypeFlags.None;
-                    if (br.BlockEntity != null) br.BlockEntity.XRefPath = "";
-                }
-            }
+            // A failed removal must abort this draft. Clearing flags would leave a different local block.
+            doc.BlockRecords.Remove(br.Name);
+            if (doc.BlockRecords.Any(b => ReferenceEquals(b, br)))
+                throw new InvalidOperationException($"detach_xref: не удалось удалить внешнюю ссылку '{name}'.");
             return removedInserts;
         }
 
