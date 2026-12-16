@@ -78,6 +78,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_analytic_intersections");
             CurveIntersectionTests.CheckEditFeedback(dir, Assert);
             passed.Add("cad03_post_edit_intersections");
+            CurveIntersectionTests.CheckRegion(dir, Assert);
+            passed.Add("cad03_intersection_region");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
