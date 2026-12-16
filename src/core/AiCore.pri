@@ -39,6 +39,7 @@ HEADERS += \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordDiffRedlineEngine.h \
     $$PWD/documents/AiWordEditEngine.h \
+    $$PWD/documents/AiWordPackageMerger.h \
     $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
     $$PWD/documents/AiWordStructureEditor.h \
@@ -85,6 +86,7 @@ SOURCES += \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordDiffRedlineEngine.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
+    $$PWD/documents/AiWordPackageMerger.cpp \
     $$PWD/documents/AiWordReviewEngine.cpp \
     $$PWD/documents/AiWordSchemaAndIds.cpp \
     $$PWD/documents/AiWordStructureEditor.cpp \
