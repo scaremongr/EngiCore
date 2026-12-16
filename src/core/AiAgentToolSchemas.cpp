@@ -92,12 +92,46 @@ QJsonObject wordCommentItemSchema()
     });
 }
 
+QJsonObject wordTableCellSchema()
+{
+    return QJsonObject{
+        {"anyOf", QJsonArray{
+            itemStr(),
+            itemNum(),
+            propObjectItems(QJsonObject{
+                {"text", itemStr()},
+                {"colspan", itemInt()},
+                {"col_span", itemInt()},
+                {"rowspan", itemInt()},
+                {"row_span", itemInt()},
+                {"bold", itemBool()},
+                {"italic", itemBool()},
+                {"align", itemStr()},
+                {"fill", itemStr()},
+                {"shading", itemStr()}
+            })
+        }}
+    };
+}
+
+QJsonObject wordTableRowsSchema()
+{
+    return QJsonObject{
+        {"type", "array"},
+        {"items", QJsonObject{{"type", "array"}, {"items", wordTableCellSchema()}}}
+    };
+}
+
 QJsonObject wordBlockItemSchema()
 {
     return propObjectItems(QJsonObject{
-        {"type", itemStr()}, {"text", itemStr()}, {"level", itemInt()},
-        {"items", itemArrStr()}, {"caption", itemStr()}, {"headers", itemArrStr()},
-        {"rows", itemArr2DStr()}, {"file_path", itemStr()}, {"image_plot_id", itemInt()}
+        {"type", itemStr()}, {"text", itemStr()}, {"level", itemInt()}, {"align", itemStr()},
+        {"bold", itemBool()}, {"italic", itemBool()}, {"font_size_pt", itemNum()},
+        {"indent_first_line", itemBool()}, {"items", itemArrStr()}, {"caption", itemStr()},
+        {"headers", itemArrStr()}, {"header_rows", wordTableRowsSchema()},
+        {"rows", wordTableRowsSchema()}, {"col_widths_pct", itemArrNum()},
+        {"header_fill", itemStr()}, {"file_path", itemStr()}, {"image_plot_id", itemInt()},
+        {"width_mm", itemNum()}, {"max_level", itemInt()}
     });
 }
 
@@ -781,7 +815,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"replacements", propObject("Optional text replacements in template headers/footers when using template_plot_id/template_path.")},
             {"doc_properties", propObject("Optional Custom Document Properties (docProps/custom.xml DOCPROPERTY fields) to store in the generated .docx.")},
             {"title", propString("Document title (shown in Form 5 stamp and VProject card).")},
-            {"project_name", propString("Project / object name for Form 5 stamp.")},
+            {"project_name", propString("Project / object name for Form 5 stamp (alias: object_name).")},
+            {"object_name", propString("Alias of project_name for Form 5 stamp.")},
             {"organization", propString("Design organization name for Form 5 stamp (bottom-right box).")},
             {"organization_logo_path", propString("Optional local PNG/JPEG path of the organization emblem/logo to embed into Form 5's bottom-right organization box.")},
             {"organization_logo_plot_id", propInt("Optional VProject plot_id of a PNG/JPEG organization emblem/logo to embed into Form 5's bottom-right box.")},
@@ -804,7 +839,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"preview_pages", propInt("When also_export_pdf=true, render first N PDF pages (0..4) as Vision images for visual self-check.")},
             {"output_path", propString("Optional output .docx path.")},
             {"project_id", propInt("Optional Project ID to upload the generated .docx into VProject (staged in Plan Mode).")},
-            {"code", propString("Document cipher/code (shown in Form 5 & Form 6 stamps and VProject card).")},
+            {"code", propString("Document cipher/code (shown in Form 5 & Form 6 stamps and VProject card; aliases: cipher, doc_code).")},
+            {"cipher", propString("Alias of code for Form 5 & Form 6 stamps.")},
             {"sheet", propString("Sheet number.")},
             {"stage", propString("Stage (П, Р, ПД, РД — shown in Form 5 stamp and VProject card).")},
             {"section", propString("Section/complect.")},

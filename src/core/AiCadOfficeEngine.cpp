@@ -9,6 +9,7 @@
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordSchemaAndIds.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -2823,12 +2824,15 @@ static TableCellSpec parseTableCellSpec(const QJsonValue &v)
     if (v.isObject()) {
         const QJsonObject o = v.toObject();
         c.text = sanitizeDocText(o.value("text").toVariant().toString());
-        c.colspan = qMax(1, o.value("colspan").toInt(1));
-        c.rowspan = qMax(1, o.value("rowspan").toInt(1));
+        c.colspan = qMax(1, o.contains("colspan") ? o.value("colspan").toInt(1) : o.value("col_span").toInt(1));
+        c.rowspan = qMax(1, o.contains("rowspan") ? o.value("rowspan").toInt(1) : o.value("row_span").toInt(1));
         if (o.contains("bold")) { c.hasBold = true; c.bold = o.value("bold").toBool(false); }
         c.italic = o.value("italic").toBool(false);
         c.align = o.value("align").toString().trimmed();
-        c.fill = normalizeHexColor(o.value("fill").toString(), false);
+        const QString rawFill = !o.value("fill").toString().trimmed().isEmpty()
+                                    ? o.value("fill").toString()
+                                    : o.value("shading").toString();
+        c.fill = normalizeHexColor(rawFill, false);
     } else {
         c.text = sanitizeDocText(v.toVariant().toString());
     }
@@ -5865,10 +5869,15 @@ QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
 QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
 {
     const QString docType = args.value("doc_type").toString(QStringLiteral("gost_text_doc")).trimmed().toLower();
-    const QString code = args.value("code").toString().trimmed();
+    AiWordStampFields stampFields;
+    QString stampErr;
+    if (!AiWordStampFields::resolveFromArgs(args, stampFields, &stampErr)) {
+        return makeError(stampErr);
+    }
+    const QString code = stampFields.code;
     const QString stage = args.value("stage").toString().trimmed();
     const QString section = args.value("section").toString().trimmed();
-    const QString projectName = args.value("project_name").toString().trimmed();
+    const QString projectName = stampFields.projectName;
     const QString organization = args.value("organization").toString().trimmed();
     const QString developer = args.value("developer").toString().trimmed();
     const QString checker = args.value("checker").toString().trimmed();
@@ -5909,7 +5918,16 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
             "build_gost_docx вызван БЕЗ содержимого документа (пустые pages, blocks, rows и intro_text). "
             "Пустой .docx не создан — передайте непустой массив pages или blocks (или строку content_json с JSON-структурой документа)."));
     }
-    const bool includeGostFrame = args.value("include_gost_frame").toBool(true);
+    {
+        QJsonObject effectiveCheck;
+        if (!blocksArr.isEmpty()) effectiveCheck.insert(QStringLiteral("blocks"), blocksArr);
+        if (!pagesArr.isEmpty()) effectiveCheck.insert(QStringLiteral("pages"), pagesArr);
+        QString schemaErr;
+        if (!AiWordBlockSchemaValidator::validatePagesOrBlocks(effectiveCheck, &schemaErr)) {
+            return makeError(schemaErr);
+        }
+    }
+    const bool includeGostFrame = stampFields.includeGostFrame;
     const QString templatePathRaw = args.value("template_path").toString().trimmed();
 
     QString title = args.value("title").toString().trimmed();
@@ -6046,6 +6064,11 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
         ctx.defaultHeaderFill = WordOoxml::normalizeHexColor(args.value("header_fill").toString(), true);
         ctx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
         ctx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);
+        {
+            AiOoxmlIdAllocator idAlloc;
+            idAlloc.scanWorkDir(workDir);
+            ctx.nextDocPrId = static_cast<int>(idAlloc.nextDrawingId());
+        }
 
         // Read word/document.xml, replace body preserving <w:sectPr>
         const QString docXmlPath = workDir + QStringLiteral("/word/document.xml");
@@ -6741,10 +6764,13 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
 
     const QString title = args.value("title").toString(QStringLiteral("Сводная таблица ответов на замечания экспертизы")).trimmed();
     const QString expertiseName = args.value("expertise_name").toString().trimmed();
-    const QString objectName = args.value("object_name").toString().trimmed();
-    const QString cipher = !args.value("cipher").toString().trimmed().isEmpty()
-        ? args.value("cipher").toString().trimmed()
-        : args.value("code").toString().trimmed();
+    AiWordStampFields stampFields;
+    QString stampErr;
+    if (!AiWordStampFields::resolveFromArgs(args, stampFields, &stampErr)) {
+        return makeError(stampErr);
+    }
+    const QString objectName = stampFields.projectName;
+    const QString cipher = stampFields.code;
     const QString letterRef = args.value("letter_ref").toString().trimmed();
     const QString gipName = args.value("gip_name").toString().trimmed();
     const bool alsoXlsx = args.value("also_build_xlsx").toBool(false);

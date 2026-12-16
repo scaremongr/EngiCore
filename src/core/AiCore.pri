@@ -33,6 +33,7 @@ HEADERS += \
     $$PWD/AiLlmClient.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiWordDocumentModel.h \
+    $$PWD/documents/AiWordSchemaAndIds.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -69,6 +70,7 @@ SOURCES += \
     $$PWD/AiLlmClient.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
+    $$PWD/documents/AiWordSchemaAndIds.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \
