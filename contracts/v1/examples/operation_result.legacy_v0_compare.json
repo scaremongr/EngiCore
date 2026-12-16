@@ -1,0 +1,14 @@
+{
+  "ok": true,
+  "result": {
+    "comparison_type": "excel",
+    "complete": true,
+    "incomplete": false,
+    "input_truncated": false,
+    "changes_truncated": true,
+    "recalculated": false,
+    "comparison_scope": "xlsx_cells_values_and_formulas_no_recalc",
+    "identical": true,
+    "total_cell_changes": 0
+  }
+}

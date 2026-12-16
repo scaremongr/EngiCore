@@ -64,6 +64,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiFileBoundaryPolicy.h
     src/core/artifacts/AiDraftTransaction.h
     src/core/AiLlmClient.h
+    src/core/contracts/AiContractValidator.h
     src/core/contracts/AiCoreContracts.h
     src/core/documents/AiOoxmlPackage.h
     src/core/documents/AiOfficeConversionAdapter.h
@@ -117,6 +118,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiFileBoundaryPolicy.cpp
     src/core/artifacts/AiDraftTransaction.cpp
     src/core/AiLlmClient.cpp
+    src/core/contracts/AiContractValidator.cpp
     src/core/contracts/AiCoreContracts.cpp
     src/core/documents/AiOoxmlPackage.cpp
     src/core/documents/AiOfficeConversionAdapter.cpp

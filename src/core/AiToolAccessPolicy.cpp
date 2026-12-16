@@ -1,5 +1,6 @@
 #include "AiToolAccessPolicy.h"
 #include "AiAgentService.h"
+#include "contracts/AiContractValidator.h"
 
 #include <QHash>
 
@@ -860,6 +861,13 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
             dec.denialReason = QStringLiteral(
                 "Неизвестное действие расписания «%1». Допустимые действия: create, list, update, delete, run_now.")
                 .arg(rawAction);
+            return dec;
+        }
+    } else if (toolName == QLatin1String("modify_dwg_geometry")) {
+        QString writeErr;
+        if (!AiContractValidator::validateWriteActionRequest(toolName, QString(), dec.normalizedArgs, &writeErr)) {
+            dec.denialCode = QStringLiteral("incompatible_write_action");
+            dec.denialReason = writeErr;
             return dec;
         }
     }

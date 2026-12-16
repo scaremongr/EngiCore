@@ -1,0 +1,8 @@
+{
+  "protocol_version": "1.0",
+  "schema_version": 1,
+  "read_ops": ["inspect", "inspect_block_inserts", "audit", "render", "query_spatial", "diff_drawings", "capabilities"],
+  "write_ops": ["edit_attributes", "replace_text", "fix_layers", "build_drawing", "modify_geometry"],
+  "modify_actions": ["add", "delete", "erase", "remove", "move", "translate", "rotate", "scale", "mirror", "copy", "array", "set_properties", "change_properties", "stretch", "offset", "clip_to_polygon", "trim_to_polygon", "clip", "match_properties", "clone_style", "resolve_overlaps", "attach_xref", "bind_xref", "detach_xref", "fix_xref_paths", "run_script", "cad_script", "script"],
+  "capabilities": ["ping", "capabilities", "structured_block_inserts", "modify_geometry", "diff_drawings"]
+}

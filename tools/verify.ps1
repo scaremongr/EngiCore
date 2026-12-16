@@ -16,7 +16,7 @@ if (-not $SummaryPath) {
     $SummaryPath = Join-Path $logs 'summary.json'
 }
 $oldEnv = @{}
-foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR') {
+foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
     $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -320,7 +320,8 @@ function Test-AiCoreConfiguration {
         'testF01PilotBaselineOfflineR12AndR10',
         'testF02UnifiedContractsLocatorsCoverageAndB05B06',
         'testF03RunContextIsolationChannelsAndWorkerThread',
-        'testF04DraftTransactionDwgXlsxAndCrashRecovery'
+        'testF04DraftTransactionDwgXlsxAndCrashRecovery',
+        'testF05CppCSharpProtocolNegotiationAndRefClient'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -343,7 +344,8 @@ function Test-AiCoreConfiguration {
         'testVerifySummaryJsonContract',
         'testB01DwgInsertContractSchema',
         'testOff01OoxmlPackageGraphAndCorpusMatrix',
-        'testF02ContractAdapterRoundtripAndR15R16'
+        'testF02ContractAdapterRoundtripAndR15R16',
+        'testF05ContractCompatibilitySchemasAndLegacyFixtures'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
@@ -404,6 +406,7 @@ try {
     $env:AICORE_VERIFY_DWG_DIR = $samples
     $env:AICORE_REQUIRE_DWG_FIXTURES = '1'
     $env:AICORE_TEST_FIXTURES_DIR = Join-Path $root 'tests\fixtures'
+    $env:AICORE_CONTRACTS_DIR = Join-Path $root 'contracts'
 
     Invoke-TimedStep -StepName 'cad_self_test' -LogPath $cadLog -Action {
         $totals.mandatory_checked += 1
@@ -413,10 +416,10 @@ try {
             throw 'CAD self-test failed'
         }
         $report = Get-Content -LiteralPath $cadLog -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 31) {
-            throw "Invalid CAD self-test result (expected >=31 groups). See $cadLog"
+        if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
+            throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"
@@ -473,6 +476,51 @@ try {
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($SummaryPath, ($summaryObj | ConvertTo-Json -Depth 8), $utf8NoBom)
+
+    function Scrub-HostText([string]$text) {
+        if ([string]::IsNullOrEmpty($text)) { return $text }
+        $s = [regex]::Replace($text, '\\\\[A-Za-z0-9._-]+\\[^\s"''<>|]+', '<redacted-unc>')
+        $s = [regex]::Replace($s, '[A-Za-z]:\\(?:Users|Temp|Work|[^\s"''<>|]+)[^\s"''<>|]*', '<redacted-path>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $s = [regex]::Replace($s, '/(?:Users|home)/[^\s"''<>|]+', '<redacted-path>')
+        return $s
+    }
+
+    $anonSteps = @()
+    foreach ($st in $stepsList) {
+        $stObj = [ordered]@{
+            name = $st.name
+            ok = $st.ok
+            duration_sec = $st.duration_sec
+            passed = $st.passed
+            failed = $st.failed
+            skipped = $st.skipped
+            blacklisted = $st.blacklisted
+        }
+        if ($st.error) { $stObj.error = Scrub-HostText $st.error }
+        $anonSteps += $stObj
+    }
+    $anonReport = [ordered]@{
+        schema_version = 1
+        anonymized = $true
+        ok = [bool]$runOk
+        mode = $Mode
+        duration_sec = [Math]::Round($runTimer.Elapsed.TotalSeconds, 3)
+        versions = [ordered]@{
+            git_short = $versions.git_short
+            git_branch = $versions.git_branch
+            git_dirty = $versions.git_dirty
+            os = $versions.os
+            msbuild = $versions.msbuild
+            cmake = $versions.cmake
+            qt_version = $versions.qt_version
+        }
+        totals = $totals
+        steps = $anonSteps
+        errors = @($errorsList | ForEach-Object { Scrub-HostText $_ })
+        exceptions = @($unavailableChecks | ForEach-Object { Scrub-HostText $_ })
+    }
+    $metricsPath = Join-Path $logs 'contract_metrics.json'
+    [System.IO.File]::WriteAllText($metricsPath, ($anonReport | ConvertTo-Json -Depth 8), $utf8NoBom)
 
     foreach ($key in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $oldEnv[$key], 'Process') }
     Pop-Location
