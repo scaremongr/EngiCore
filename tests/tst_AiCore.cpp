@@ -15,6 +15,7 @@
 #include "AiSessionStore.h"
 #include "AiBridgeServer.h"
 #include "AiFileBoundaryPolicy.h"
+#include "AiOoxmlArchive.h"
 #include "AiTestFixtures.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
@@ -232,6 +233,7 @@ private slots:
     void testLoopGuardAndNormalization();
     void testToolAccessPolicyMatrixAndR17();
     void testFileBoundaryPolicyAndOwnedCleanup();
+    void testA07OoxmlDocxXlsxReadingAndSafety();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -2621,6 +2623,132 @@ void tst_AiCore::testFileBoundaryPolicyAndOwnedCleanup()
             cTask,
             &cErr));
         QVERIFY(!QFileInfo::exists(cancelOut));
+    }
+}
+
+void tst_AiCore::testA07OoxmlDocxXlsxReadingAndSafety()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    QString r04Old, r04New, r04Copy;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), r04Old, r04New, r04Copy, &err), qPrintable(err));
+    QString r07Old, r07New, r07Copy;
+    QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp.path(), r07Old, r07New, r07Copy, &err), qPrintable(err));
+
+    // 1. Unicode + spaces + shell metacharacters in file paths
+    const QString weirdDocx = tmp.filePath(QStringLiteral("Пояснительная '№1' & $test; (копия).docx"));
+    const QString weirdXlsx = tmp.filePath(QStringLiteral("Спецификация 'АБ' & $v2; лист.xlsx"));
+    QVERIFY(QFile::copy(r04New, weirdDocx));
+    QVERIFY(QFile::copy(r07New, weirdXlsx));
+
+    const QJsonObject rdDocx = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", weirdDocx}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(rdDocx, true, &err), qPrintable(err));
+    QVERIFY(rdDocx.value("result").toObject().value("paragraphs").toArray().size() > 0);
+
+    const QJsonObject stDocx = AiWordProEngine::inspectWordStructure(QJsonObject{{"file_path", weirdDocx}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(stDocx, true, &err), qPrintable(err));
+
+    const QJsonObject rdXlsx = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", weirdXlsx}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(rdXlsx, true, &err), qPrintable(err));
+    QVERIFY(rdXlsx.value("result").toObject().value("sheet_count").toInt() >= 1);
+
+    const QJsonObject stXlsx = AiExcelProEngine::inspectExcelStructure(QJsonObject{{"file_path", weirdXlsx}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(stXlsx, true, &err), qPrintable(err));
+
+    // 2. Corrupt XLSX / ZIP missing xl/workbook.xml must fail cleanly
+    {
+        const QString noWbXlsx = tmp.filePath(QStringLiteral("missing_workbook.xlsx"));
+        QVERIFY(AiCadOfficeEngine::writeStoreZip(noWbXlsx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray("<Types/>")},
+            {QStringLiteral("word/other.xml"), QByteArray("<root/>")}
+        }));
+        const QJsonObject badRd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", noWbXlsx}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(badRd, false, &err), qPrintable(err));
+        const QJsonObject badSt = AiExcelProEngine::inspectExcelStructure(QJsonObject{{"file_path", noWbXlsx}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(badSt, false, &err), qPrintable(err));
+    }
+
+    // 3. Unsupported parts detection in DOCX and XLSX
+    {
+        const QString docWithUnsupported = tmp.filePath(QStringLiteral("with_comments.docx"));
+        QVERIFY(AiCadOfficeEngine::writeStoreZip(docWithUnsupported, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray("<Types/>")},
+            {QStringLiteral("word/document.xml"), QByteArray("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>")},
+            {QStringLiteral("word/comments.xml"), QByteArray("<w:comments/>")},
+            {QStringLiteral("word/charts/chart1.xml"), QByteArray("<c:chartSpace/>")}
+        }));
+        const QJsonObject rd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", docWithUnsupported}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd, true, &err), qPrintable(err));
+        const QJsonArray unsup = rd.value("result").toObject().value("unsupported_parts").toArray();
+        QVERIFY(unsup.contains(QStringLiteral("word/comments.xml")));
+        QVERIFY(unsup.contains(QStringLiteral("word/charts")));
+    }
+    {
+        const QString xlsxWithUnsupported = tmp.filePath(QStringLiteral("with_charts.xlsx"));
+        QVERIFY(AiCadOfficeEngine::writeStoreZip(xlsxWithUnsupported, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray("<Types/>")},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), QByteArray("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>")},
+            {QStringLiteral("xl/workbook.xml"), QByteArray("<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Spec\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), QByteArray("<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>10</v></c></row></sheetData></worksheet>")},
+            {QStringLiteral("xl/charts/chart1.xml"), QByteArray("<c:chartSpace/>")},
+            {QStringLiteral("xl/pivotTables/pivotTable1.xml"), QByteArray("<pivotTableDefinition/>")}
+        }));
+        const QJsonObject rd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", xlsxWithUnsupported}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd, true, &err), qPrintable(err));
+        const QJsonArray unsup = rd.value("result").toObject().value("unsupported_parts").toArray();
+        QVERIFY(unsup.contains(QStringLiteral("xl/charts")));
+        QVERIFY(unsup.contains(QStringLiteral("xl/pivotTables")));
+    }
+
+    // 4. Small test limit enforcement across reader and editor + nothing published on error
+    {
+        AiOoxmlLimits tightLimits;
+        tightLimits.maxParts = 2;
+        AiOoxmlScopedLimitsOverride scope(tightLimits);
+
+        const QJsonObject limRdDocx = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", r04New}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(limRdDocx, false, &err), qPrintable(err));
+
+        const QJsonObject limStXlsx = AiExcelProEngine::inspectExcelStructure(QJsonObject{{"file_path", r07New}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(limStXlsx, false, &err), qPrintable(err));
+
+        const QString neverDocx = tmp.filePath(QStringLiteral("never_created_limit.docx"));
+        const QJsonObject limEditDocx = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {"file_path", r04New},
+            {"output_path", neverDocx},
+            {"replacements", QJsonObject{{"Size", "Dim"}}}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(limEditDocx, false, &err), qPrintable(err));
+        QVERIFY2(!QFileInfo::exists(neverDocx), "Failed DOCX edit must publish nothing to output_path");
+
+        const QString neverXlsx = tmp.filePath(QStringLiteral("never_created_limit.xlsx"));
+        const QJsonObject limEditXlsx = AiCadOfficeEngine::editExcelDocument(QJsonObject{
+            {"file_path", r07New},
+            {"output_path", neverXlsx},
+            {"replacements", QJsonObject{{"15", "16"}}}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(limEditXlsx, false, &err), qPrintable(err));
+        QVERIFY2(!QFileInfo::exists(neverXlsx), "Failed XLSX edit must publish nothing to output_path");
+    }
+
+    // 5. Cancellation during DOCX read & edit publishes nothing
+    {
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+
+        const QJsonObject cRd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", r04New}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(cRd, false, &err), qPrintable(err));
+
+        const QString neverCancelDocx = tmp.filePath(QStringLiteral("never_created_cancel.docx"));
+        const QJsonObject cEdit = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {"file_path", r04New},
+            {"output_path", neverCancelDocx},
+            {"replacements", QJsonObject{{"Size", "Dim"}}}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(cEdit, false, &err), qPrintable(err));
+        QVERIFY2(!QFileInfo::exists(neverCancelDocx), "Cancelled DOCX edit must publish nothing");
     }
 }
 

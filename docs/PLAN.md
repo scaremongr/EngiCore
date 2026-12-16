@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — A07** (завершены A01–A06). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — A08** (завершены A01–A07). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -29,8 +29,8 @@
 | A04 | Честная сводка проверки комплекта | 3–5 | A02 | Готово · [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R10–R13, R16) |
 | A05 | Режимы доступа инструментов | 4–6 | — | Готово · [AiToolAccessPolicy.cpp](../src/core/AiToolAccessPolicy.cpp), [AiAgentService.cpp](../src/core/AiAgentService.cpp), [AiBridgeServer.cpp](../src/core/AiBridgeServer.cpp), [AiEvalEngine.cpp](../src/core/AiEvalEngine.cpp), [AiChatSessionPane.cpp](../src/ui/AiChatSessionPane.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R17) |
 | A06 | Допустимые источники, рабочая папка и выходы | 5–8 | A01, A05 | Готово · [AiFileBoundaryPolicy.cpp](../src/core/AiFileBoundaryPolicy.cpp), [FileBoundaryGuard.cs](../dwg_core/Core/FileBoundaryGuard.cs), [AiDwgEngine.cpp](../src/core/AiDwgEngine.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
-| A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Можно начать |
-| A08 | Принудительный локальный профиль | 4–8 | A05, A06 | Ожидает |
+| A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Готово · [AiOoxmlArchive.cpp](../src/core/AiOoxmlArchive.cpp), [OOXML_ZIP_DECISION.md](OOXML_ZIP_DECISION.md), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiWordProEngine.cpp](../src/core/AiWordProEngine.cpp), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| A08 | Принудительный локальный профиль | 4–8 | A05, A06 | Можно начать |
 | A09 | Проверка границ и повторяемый контроль сборки | 4–8 | A01–A08 | Ожидает |
 | B01 | Структурированные данные о блоках | 7–12 | A02, A04 | Ожидает |
 | B02 | Полное чтение спецификаций и формул | 8–13 | A03, A07 | Ожидает |

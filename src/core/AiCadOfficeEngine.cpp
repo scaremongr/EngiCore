@@ -3,6 +3,7 @@
 #include "AiExcelProEngine.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
+#include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
@@ -1248,101 +1249,7 @@ bool AiCadOfficeEngine::writeStoreZip(const QString &zipPath, const QList<QPair<
 
 bool AiCadOfficeEngine::extractZipToDir(const QString &zipPath, const QString &destDir, QString *errOut)
 {
-    const QFileInfo fi(zipPath);
-    if (!fi.exists() || fi.size() < 4) {
-        if (errOut) {
-            *errOut = QStringLiteral("Файл архива отсутствует или пуст (%1 байт).").arg(fi.size());
-        }
-        return false;
-    }
-
-    QByteArray magic;
-    {
-        QFile mf(zipPath);
-        if (mf.open(QIODevice::ReadOnly)) {
-            magic = mf.read(8);
-            mf.close();
-        }
-    }
-    if (!magic.startsWith("PK\x03\x04")) {
-        if (errOut) {
-            static const unsigned char kOleMagic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
-            QString kind = QStringLiteral("не ZIP/OOXML");
-            if (magic.size() >= 8 && memcmp(magic.constData(), kOleMagic, 8) == 0) {
-                kind = QStringLiteral("старый бинарный формат Office 97–2003 (OLE2 .doc/.xls)");
-            } else if (magic.trimmed().startsWith("{\\rtf")) {
-                kind = QStringLiteral("RTF-документ");
-            } else if (magic.startsWith("%PDF-")) {
-                kind = QStringLiteral("PDF-документ");
-            }
-            *errOut = QStringLiteral("Файл «%1» не является современным архивом OOXML (.docx/.xlsx) — обнаружен формат: %2. "
-                                     "Если файл повреждён, не пытайтесь повторно открывать/конвертировать его другими Excel/Word-инструментами — сразу сообщите пользователю.")
-                          .arg(fi.fileName(), kind);
-        }
-        return false;
-    }
-
-    QDir().mkpath(destDir);
-
-    // 1. Prefer Windows built-in System32\tar.exe (avoids GNU tar in PATH that cannot read .zip)
-    QString tarExe = QStringLiteral("tar");
-#ifdef Q_OS_WIN
-    const QString sysTar = qEnvironmentVariable("SystemRoot", QStringLiteral("C:\\Windows"))
-                           + QStringLiteral("\\System32\\tar.exe");
-    if (QFileInfo::exists(sysTar)) {
-        tarExe = sysTar;
-    }
-#endif
-
-    QProcess proc;
-    proc.start(tarExe,
-               QStringList{"-xf", QDir::toNativeSeparators(zipPath), "-C", QDir::toNativeSeparators(destDir)});
-    const auto tarWait = AiToolCancellation::waitForProcess(proc, 30000);
-    if (tarWait == AiProcWaitResult::Cancelled) {
-        if (errOut) *errOut = QStringLiteral("Распаковка документа остановлена пользователем.");
-        return false;
-    }
-    if (tarWait == AiProcWaitResult::Finished && proc.exitCode() == 0) {
-        return true;
-    }
-    const QString tarErr = QString::fromLocal8Bit(proc.readAllStandardError()).trimmed();
-
-    // 2. Fallback: .NET System.IO.Compression.ZipFile via Windows PowerShell (handles ZIP64 / quirks that bsdtar rejects)
-#ifdef Q_OS_WIN
-    QDir(destDir).removeRecursively();
-    QDir().mkpath(destDir);
-    auto psQuote = [](QString s) -> QString {
-        s.replace('\'', QStringLiteral("''"));
-        return QStringLiteral("'") + s + QStringLiteral("'");
-    };
-    const QString psScript = QStringLiteral(
-        "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
-        "[System.IO.Compression.ZipFile]::ExtractToDirectory(%1, %2)")
-        .arg(psQuote(QDir::toNativeSeparators(fi.absoluteFilePath())),
-             psQuote(QDir::toNativeSeparators(QFileInfo(destDir).absoluteFilePath())));
-
-    QProcess ps;
-    ps.start(QStringLiteral("powershell.exe"),
-             QStringList{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript});
-    const auto psWait = AiToolCancellation::waitForProcess(ps, 30000);
-    if (psWait == AiProcWaitResult::Cancelled) {
-        if (errOut) *errOut = QStringLiteral("Распаковка документа остановлена пользователем.");
-        return false;
-    }
-    if (psWait == AiProcWaitResult::Finished && ps.exitCode() == 0) {
-        return true;
-    }
-    const QString psErr = QString::fromLocal8Bit(ps.readAllStandardError()).trimmed();
-    if (errOut) {
-        *errOut = QStringLiteral("Не удалось распаковать OOXML-архив (tar: %1; ZipFile: %2).")
-                      .arg(tarErr, psErr);
-    }
-#else
-    if (errOut) {
-        *errOut = QStringLiteral("Failed to unpack archive via tar: %1").arg(tarErr);
-    }
-#endif
-    return false;
+    return AiOoxmlArchive::extractZipToDir(zipPath, destDir, errOut);
 }
 
 bool AiCadOfficeEngine::packDirToStoreZip(const QString &srcDir, const QString &zipPath)
@@ -1549,9 +1456,9 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 
     // 1. Word (.docx / converted .doc)
     if (effectiveExt == "docx") {
-        const QString workDir = defaultTempDir() + QString("unzip_%1").arg(uid);
+        AiOoxmlArchive archive;
         QString err;
-        if (!extractZipToDir(activePath, workDir, &err)) {
+        if (!archive.open(activePath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
             cleanup();
             return makeError(err);
         }
@@ -1565,20 +1472,19 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             return out;
         };
 
-        QFile docFile(workDir + "/word/document.xml");
-        if (!docFile.open(QIODevice::ReadOnly)) {
-            QDir(workDir).removeRecursively();
+        QByteArray docBytes;
+        if (!archive.readPart(QStringLiteral("word/document.xml"), docBytes, &err)) {
             cleanup();
-            return makeError("Некорректный .docx: отсутствует word/document.xml.");
+            if (err.contains(QStringLiteral("отсутствует в OOXML-архиве"))) {
+                return makeError("Некорректный .docx: отсутствует word/document.xml.");
+            }
+            return makeError(err);
         }
         QDomDocument dom;
-        if (!dom.setContent(&docFile, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-            docFile.close();
-            QDir(workDir).removeRecursively();
+        if (!dom.setContent(docBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
             cleanup();
             return makeError("Не удалось разобрать XML-структуру .docx.");
         }
-        docFile.close();
 
         QJsonArray paragraphs;
         QJsonArray tables;
@@ -1591,7 +1497,6 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         const QDomElement body = dom.documentElement().firstChildElement("w:body");
         for (QDomElement child = body.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
             if (AiToolCancellation::isCancelled()) {
-                QDir(workDir).removeRecursively();
                 cleanup();
                 return makeError(QStringLiteral("Чтение документа остановлено пользователем."));
             }
@@ -1651,39 +1556,52 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         QJsonArray headersFooters;
         QJsonArray unsupportedParts;
         {
-            QDir wordDir(workDir + "/word");
+            const QStringList allParts = archive.partNames();
             if (offsetChars == 0) {
-                for (const QString &hfName : wordDir.entryList(QStringList{"header*.xml", "footer*.xml"}, QDir::Files)) {
-                    QFile hf(wordDir.filePath(hfName));
-                    if (hf.open(QIODevice::ReadOnly)) {
-                        QDomDocument hdom;
-                        if (hdom.setContent(&hf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-                            QStringList lines;
-                            const QDomNodeList pList = hdom.elementsByTagName("w:p");
-                            for (int i = 0; i < pList.count(); ++i) {
-                                const QString t = extractParagraphText(pList.at(i).toElement()).trimmed();
-                                if (!t.isEmpty()) lines.append(t);
-                            }
-                            if (!lines.isEmpty()) {
-                                headersFooters.append(QJsonObject{{"part", hfName}, {"text", lines.join(" | ")}});
-                            }
+                QStringList hfParts = archive.matchingParts(QStringLiteral("word/header"), QStringLiteral(".xml"))
+                                    + archive.matchingParts(QStringLiteral("word/footer"), QStringLiteral(".xml"));
+                std::sort(hfParts.begin(), hfParts.end());
+                for (const QString &hfPart : hfParts) {
+                    QByteArray hfBytes;
+                    QString hfErr;
+                    if (!archive.readPart(hfPart, hfBytes, &hfErr)) {
+                        cleanup();
+                        return makeError(hfErr);
+                    }
+                    QDomDocument hdom;
+                    if (hdom.setContent(hfBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                        QStringList lines;
+                        const QDomNodeList pList = hdom.elementsByTagName("w:p");
+                        for (int i = 0; i < pList.count(); ++i) {
+                            const QString t = extractParagraphText(pList.at(i).toElement()).trimmed();
+                            if (!t.isEmpty()) lines.append(t);
                         }
-                        hf.close();
+                        if (!lines.isEmpty()) {
+                            const QString shortName = hfPart.mid(QStringLiteral("word/").size());
+                            headersFooters.append(QJsonObject{{"part", shortName}, {"text", lines.join(" | ")}});
+                        }
                     }
                 }
             }
-            for (const QString &partName : {QStringLiteral("footnotes.xml"), QStringLiteral("endnotes.xml"), QStringLiteral("comments.xml")}) {
-                if (wordDir.exists(partName)) unsupportedParts.append(QStringLiteral("word/") + partName);
+            for (const QString &partName : {QStringLiteral("word/footnotes.xml"), QStringLiteral("word/endnotes.xml"), QStringLiteral("word/comments.xml")}) {
+                if (archive.hasPart(partName)) unsupportedParts.append(partName);
             }
-            if (QDir(workDir + "/word/charts").exists()) unsupportedParts.append(QStringLiteral("word/charts"));
-            if (QDir(workDir + "/word/diagrams").exists()) unsupportedParts.append(QStringLiteral("word/diagrams"));
+            for (const QString &p : allParts) {
+                if (p.startsWith(QStringLiteral("word/charts/"), Qt::CaseInsensitive) &&
+                    !unsupportedParts.contains(QStringLiteral("word/charts"))) {
+                    unsupportedParts.append(QStringLiteral("word/charts"));
+                }
+                if (p.startsWith(QStringLiteral("word/diagrams/"), Qt::CaseInsensitive) &&
+                    !unsupportedParts.contains(QStringLiteral("word/diagrams"))) {
+                    unsupportedParts.append(QStringLiteral("word/diagrams"));
+                }
+            }
         }
 
         if (truncated && nextOffsetChars <= offsetChars) {
             nextOffsetChars = offsetChars + qMax(1, returnedChars);
         }
 
-        QDir(workDir).removeRecursively();
         cleanup();
 
         QJsonObject out{
@@ -1711,18 +1629,22 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 
     // 2. Excel (.xlsx / converted .xls)
     if (effectiveExt == "xlsx") {
-        const QString workDir = defaultTempDir() + QString("unzip_%1").arg(uid);
+        AiOoxmlArchive archive;
         QString err;
-        if (!extractZipToDir(activePath, workDir, &err)) {
+        if (!archive.open(activePath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
             cleanup();
             return makeError(err);
         }
 
         QStringList sharedStrings;
-        QFile ssFile(workDir + "/xl/sharedStrings.xml");
-        if (ssFile.open(QIODevice::ReadOnly)) {
+        if (archive.hasPart(QStringLiteral("xl/sharedStrings.xml"))) {
+            QByteArray ssBytes;
+            if (!archive.readPart(QStringLiteral("xl/sharedStrings.xml"), ssBytes, &err)) {
+                cleanup();
+                return makeError(err);
+            }
             QDomDocument ssDom;
-            if (ssDom.setContent(&ssFile, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            if (ssDom.setContent(ssBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
                 const QDomNodeList siList = ssDom.elementsByTagName("si");
                 for (int i = 0; i < siList.count(); ++i) {
                     QString txt;
@@ -1733,63 +1655,74 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     sharedStrings.append(txt);
                 }
             }
-            ssFile.close();
         }
 
         QMap<QString, QString> relTargetMap;
-        {
-            QFile relsFile(workDir + "/xl/_rels/workbook.xml.rels");
-            if (relsFile.open(QIODevice::ReadOnly)) {
-                QDomDocument rDom;
-                if (rDom.setContent(&relsFile)) {
-                    const QDomNodeList rels = rDom.elementsByTagName("Relationship");
-                    for (int i = 0; i < rels.count(); ++i) {
-                        const QDomElement re = rels.at(i).toElement();
-                        const QString id = re.attribute("Id");
-                        QString tgt = re.attribute("Target");
-                        tgt.replace('\\', '/');
-                        while (tgt.startsWith('/')) tgt.remove(0, 1);
-                        if (tgt.startsWith("xl/")) tgt = tgt.mid(3);
-                        if (!id.isEmpty() && !tgt.isEmpty()) relTargetMap.insert(id, tgt);
+        if (archive.hasPart(QStringLiteral("xl/_rels/workbook.xml.rels"))) {
+            QByteArray relsBytes;
+            if (!archive.readPart(QStringLiteral("xl/_rels/workbook.xml.rels"), relsBytes, &err)) {
+                cleanup();
+                return makeError(err);
+            }
+            QDomDocument rDom;
+            if (rDom.setContent(relsBytes)) {
+                const QDomNodeList rels = rDom.elementsByTagName("Relationship");
+                for (int i = 0; i < rels.count(); ++i) {
+                    const QDomElement re = rels.at(i).toElement();
+                    const QString id = re.attribute("Id");
+                    const QString tgt = re.attribute("Target");
+                    const QString resolved = AiOoxmlArchive::resolveRelativePartPath(QStringLiteral("xl"), tgt);
+                    if (!id.isEmpty() && !resolved.isEmpty()) {
+                        relTargetMap.insert(id, resolved);
                     }
                 }
-                relsFile.close();
             }
         }
 
-        // Resolve ordered (sheetName, worksheetRelativePath) pairs via workbook.xml + workbook.xml.rels
+        // Resolve ordered (sheetName, worksheetPartPath) pairs via workbook.xml + workbook.xml.rels
         // (avoids sheet10.xml sorting before sheet2.xml when >9 sheets exist!)
         QList<QPair<QString, QString>> orderedSheets;
-        QFile wbFile(workDir + "/xl/workbook.xml");
-        if (wbFile.open(QIODevice::ReadOnly)) {
+        bool workbookXmlParsed = false;
+        if (archive.hasPart(QStringLiteral("xl/workbook.xml"))) {
+            QByteArray wbBytes;
+            if (!archive.readPart(QStringLiteral("xl/workbook.xml"), wbBytes, &err)) {
+                cleanup();
+                return makeError(err);
+            }
             QDomDocument wbDom;
-            if (wbDom.setContent(&wbFile)) {
-                const QDomNodeList shList = wbDom.elementsByTagName("sheet");
-                for (int i = 0; i < shList.count(); ++i) {
-                    const QDomElement sh = shList.at(i).toElement();
-                    const QString nm = sh.attribute("name");
-                    QString rId = sh.attribute("r:id");
-                    if (rId.isEmpty()) rId = sh.attribute("id");
-                    const QString relTgt = relTargetMap.value(rId);
-                    if (!relTgt.isEmpty() && QFileInfo::exists(workDir + "/xl/" + relTgt)) {
-                        orderedSheets.append({nm.isEmpty() ? relTgt : nm, workDir + "/xl/" + relTgt});
-                    }
+            if (!wbDom.setContent(wbBytes)) {
+                cleanup();
+                return makeError(QStringLiteral("Ошибка разбора XML в xl/workbook.xml."));
+            }
+            workbookXmlParsed = true;
+            const QDomNodeList shList = wbDom.elementsByTagName("sheet");
+            for (int i = 0; i < shList.count(); ++i) {
+                const QDomElement sh = shList.at(i).toElement();
+                const QString nm = sh.attribute("name");
+                QString rId = sh.attribute("r:id");
+                if (rId.isEmpty()) rId = sh.attribute("id");
+                const QString partPath = relTargetMap.value(rId);
+                if (!partPath.isEmpty() && archive.hasPart(partPath)) {
+                    orderedSheets.append({nm.isEmpty() ? partPath : nm, partPath});
                 }
             }
-            wbFile.close();
         }
         if (orderedSheets.isEmpty()) {
-            QDir wsDir(workDir + "/xl/worksheets");
-            QStringList wsFiles = wsDir.entryList(QStringList{"sheet*.xml"}, QDir::Files);
-            std::sort(wsFiles.begin(), wsFiles.end(), [](const QString &a, const QString &b) {
+            QStringList wsParts = archive.matchingParts(QStringLiteral("xl/worksheets/sheet"), QStringLiteral(".xml"));
+            std::sort(wsParts.begin(), wsParts.end(), [](const QString &a, const QString &b) {
                 static const QRegularExpression numRe(QStringLiteral(R"((\d+))"));
                 const auto ma = numRe.match(a), mb = numRe.match(b);
                 if (ma.hasMatch() && mb.hasMatch()) return ma.captured(1).toInt() < mb.captured(1).toInt();
                 return a < b;
             });
-            for (const QString &sf : wsFiles) {
-                orderedSheets.append({sf, wsDir.filePath(sf)});
+            for (const QString &sp : wsParts) {
+                const QString shortNm = sp.mid(sp.lastIndexOf(QLatin1Char('/')) + 1);
+                orderedSheets.append({shortNm, sp});
             }
+        }
+        if (!workbookXmlParsed && orderedSheets.isEmpty()) {
+            cleanup();
+            return makeError(QStringLiteral("В архиве отсутствует xl/workbook.xml — файл не является корректным .xlsx."));
         }
 
         QJsonArray sheetsOut;
@@ -1800,22 +1733,27 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 
         for (int sIdx = 0; sIdx < orderedSheets.size(); ++sIdx) {
             if (AiToolCancellation::isCancelled()) {
-                QDir(workDir).removeRecursively();
                 cleanup();
                 return makeError(QStringLiteral("Чтение Excel остановлено пользователем."));
             }
-            QFile wsFile(orderedSheets[sIdx].second);
-            if (!wsFile.open(QIODevice::ReadOnly)) continue;
-            QDomDocument wsDom;
-            if (!wsDom.setContent(&wsFile, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-                wsFile.close();
-                continue;
+            QByteArray wsBytes;
+            if (!archive.readPart(orderedSheets[sIdx].second, wsBytes, &err)) {
+                cleanup();
+                return makeError(err);
             }
-            wsFile.close();
+            QDomDocument wsDom;
+            if (!wsDom.setContent(wsBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                cleanup();
+                return makeError(QStringLiteral("Не удалось разобрать XML листа Excel (%1).").arg(orderedSheets[sIdx].second));
+            }
 
             QJsonArray rowsArr;
             const QDomNodeList rowNodes = wsDom.elementsByTagName("row");
             for (int r = 0; r < rowNodes.count(); ++r) {
+                if ((r & 127) == 0 && AiToolCancellation::isCancelled()) {
+                    cleanup();
+                    return makeError(QStringLiteral("Чтение Excel остановлено пользователем."));
+                }
                 const QDomElement rowEl = rowNodes.at(r).toElement();
                 QJsonArray cellsArr;
                 int rowLen = 0;
@@ -1859,7 +1797,26 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             nextOffsetChars = offsetChars + qMax(1, returnedChars);
         }
 
-        QDir(workDir).removeRecursively();
+        QJsonArray unsupportedParts;
+        for (const QString &p : archive.partNames()) {
+            if (p.startsWith(QStringLiteral("xl/charts/"), Qt::CaseInsensitive) &&
+                !unsupportedParts.contains(QStringLiteral("xl/charts"))) {
+                unsupportedParts.append(QStringLiteral("xl/charts"));
+            } else if (p.startsWith(QStringLiteral("xl/pivotTables/"), Qt::CaseInsensitive) &&
+                       !unsupportedParts.contains(QStringLiteral("xl/pivotTables"))) {
+                unsupportedParts.append(QStringLiteral("xl/pivotTables"));
+            } else if (p.startsWith(QStringLiteral("xl/externalLinks/"), Qt::CaseInsensitive) &&
+                       !unsupportedParts.contains(QStringLiteral("xl/externalLinks"))) {
+                unsupportedParts.append(QStringLiteral("xl/externalLinks"));
+            } else if (p.compare(QStringLiteral("xl/vbaProject.bin"), Qt::CaseInsensitive) == 0 &&
+                       !unsupportedParts.contains(QStringLiteral("xl/vbaProject.bin"))) {
+                unsupportedParts.append(QStringLiteral("xl/vbaProject.bin"));
+            } else if (p.startsWith(QStringLiteral("xl/comments"), Qt::CaseInsensitive) &&
+                       !unsupportedParts.contains(QStringLiteral("xl/comments"))) {
+                unsupportedParts.append(QStringLiteral("xl/comments"));
+            }
+        }
+
         cleanup();
 
         QJsonObject out{
@@ -1876,6 +1833,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"truncated", truncated},
             {"sheets", sheetsOut}
         };
+        if (!unsupportedParts.isEmpty()) out.insert("unsupported_parts", unsupportedParts);
         if (truncated) out.insert("next_offset", nextOffsetChars);
         return makeOk(out);
     }
@@ -4650,7 +4608,12 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                       .arg(baseName, uid, wantLegacyDocOut ? QStringLiteral(".doc") : QStringLiteral(".docx"));
     }
 
-    const QString workDir = defaultTempDir() + QString("edit_docx_%1").arg(uid);
+    AiOoxmlWorkDir workTempDir(QStringLiteral("edit_docx"));
+    if (!workTempDir.isValid()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Не удалось создать временный каталог для редактирования .docx."));
+    }
+    const QString workDir = workTempDir.path();
     QString err;
     if (!extractZipToDir(editableDocxPath, workDir, &err)) {
         cleanupTemps();
@@ -4977,12 +4940,16 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, renderCtx.images);
     }
 
+    if (AiToolCancellation::isCancelled()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Редактирование .docx остановлено пользователем."));
+    }
+
     const QString packedDocxPath = wantLegacyDocOut
         ? (defaultTempDir() + QString("edited_tmp_%1.docx").arg(uid))
         : outPath;
 
     const bool packed = packDirToStoreZip(workDir, packedDocxPath);
-    QDir(workDir).removeRecursively();
     cleanupTemps();
 
     if (!packed) {
@@ -5225,11 +5192,20 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
                       .arg(baseName, uid, wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
     }
 
-    const QString workDir = defaultTempDir() + QString("edit_xlsx_%1").arg(uid);
+    AiOoxmlWorkDir workTempDir(QStringLiteral("edit_xlsx"));
+    if (!workTempDir.isValid()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Не удалось создать временный каталог для редактирования .xlsx."));
+    }
+    const QString workDir = workTempDir.path();
     QString err;
     if (!extractZipToDir(editableXlsxPath, workDir, &err)) {
         cleanupTemps();
         return makeError(err);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Редактирование .xlsx остановлено пользователем."));
     }
 
     AiExcelProEngine::ExcelEditStats excelStats;
@@ -5240,8 +5216,12 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         ? (defaultTempDir() + QString("edited_tmp_%1.xlsx").arg(uid))
         : outPath;
 
+    if (AiToolCancellation::isCancelled()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Редактирование .xlsx остановлено пользователем."));
+    }
+
     const bool packed = packDirToStoreZip(workDir, packedXlsxPath);
-    QDir(workDir).removeRecursively();
     cleanupTemps();
 
     if (!packed) {
@@ -6027,7 +6007,12 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
             }
         }
 
-        const QString workDir = defaultTempDir() + QStringLiteral("gost_tpl_work_%1").arg(uid);
+        AiOoxmlWorkDir workTempDir(QStringLiteral("gost_tpl_work"));
+        if (!workTempDir.isValid()) {
+            if (!convTpl.isEmpty()) QFile::remove(convTpl);
+            return makeError(QStringLiteral("Не удалось создать временный каталог для шаблона Word."));
+        }
+        const QString workDir = workTempDir.path();
         QString err;
         if (!extractZipToDir(editableTpl, workDir, &err)) {
             if (!convTpl.isEmpty()) QFile::remove(convTpl);
@@ -6046,7 +6031,6 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
         {
             QFile df(docXmlPath);
             if (!df.open(QIODevice::ReadOnly) || !dom.setContent(&df, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-                QDir(workDir).removeRecursively();
                 return makeError(QStringLiteral("Повреждённый шаблон Word: отсутствует или некорректен word/document.xml."));
             }
         }
@@ -6057,7 +6041,6 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
         QDomElement body = dom.documentElement().firstChildElement(QStringLiteral("w:body"));
         const QString bodyFrag = renderBodyFragment(ctx);
         if (!WordOoxml::insertFragmentIntoBody(dom, body, bodyFrag, true)) {
-            QDir(workDir).removeRecursively();
             return makeError(QStringLiteral("Не удалось вставить содержимое в тело шаблона Word."));
         }
         {
@@ -6110,8 +6093,11 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
             WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, ctx.images);
         }
 
+        if (AiToolCancellation::isCancelled()) {
+            return makeError(QStringLiteral("Сборка документа Word остановлена пользователем."));
+        }
+
         const bool packed = packDirToStoreZip(workDir, outPath);
-        QDir(workDir).removeRecursively();
         if (!packed) {
             return makeError(QStringLiteral("Не удалось сохранить .docx на основе шаблона: %1").arg(outPath));
         }

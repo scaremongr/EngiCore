@@ -28,6 +28,7 @@ HEADERS += \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPrivacyShield.h \
     $$PWD/AiSchedulerManager.h \
     $$PWD/AiSessionStore.h \
@@ -56,6 +57,7 @@ SOURCES += \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPrivacyShield.cpp \
     $$PWD/AiSchedulerManager.cpp \
     $$PWD/AiSessionStore.cpp \
