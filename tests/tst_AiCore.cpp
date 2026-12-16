@@ -27,6 +27,7 @@
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordDiffRedlineEngine.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiPdfDocumentReader.h"
@@ -270,6 +271,7 @@ private slots:
     void testOff04WordRangeReplacementsAndAtomicBatch();
     void testOff05WordStructuralTableAndBlockEdits();
     void testOff06WordTrackChangesAndComments();
+    void testOff07WordStructuralDiffAndRedlineDocx();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
     void testOff14ExcelLocalRecalculationAndTargetedEdits();
@@ -6751,6 +6753,212 @@ void tst_AiCore::testOff14ExcelLocalRecalculationAndTargetedEdits()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiExcelFormulaEvaluator::applyTargetedEdits(badReq, badRes));
+    }
+}
+
+void tst_AiCore::testOff07WordStructuralDiffAndRedlineDocx()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    auto extractNonEmptyBlockSigs = [&](const QString &docxPath) -> QStringList {
+        AiWordDocumentModel m;
+        if (!AiWordDocumentModel::loadFromFile(docxPath, m, nullptr)) return {};
+        QStringList out;
+        for (const AiWordBlock &b : m.mainBody.blocks) {
+            const QString t = b.plainText().trimmed();
+            if (t.isEmpty()) continue;
+            const QString kindTag = (b.kind == AiWordBlock::Kind::Table) ? QStringLiteral("TBL:") : QStringLiteral("P:");
+            out.append(kindTag + t);
+        }
+        return out;
+    };
+
+    auto verifyRedlineRoundtrip = [&](const QString &oldPath, const QString &newPath, const QString &tag, bool expectMove) {
+        const QString redlinePath = tmp.filePath(tag + QStringLiteral("_redline.docx"));
+        AiWordRedlineRequest req;
+        req.oldDocxPath = oldPath;
+        req.newDocxPath = newPath;
+        req.outputRedlinePath = redlinePath;
+        req.author = QStringLiteral("RedlineTester");
+
+        AiWordRedlineResult redRes;
+        QVERIFY2(AiWordDiffRedlineEngine::generateRedlineDocx(req, redRes), qPrintable(redRes.error));
+        QVERIFY(!redRes.createdRevisionIds.isEmpty());
+
+        if (expectMove) {
+            bool sawMoved = false;
+            for (const AiWordDiffItem &c : redRes.diffReport.changes) {
+                if (c.kind == QLatin1String("block_moved")) sawMoved = true;
+            }
+            QVERIFY2(sawMoved, qPrintable(QStringLiteral("Expected block_moved in %1").arg(tag)));
+        }
+
+        // Verify <w:trackRevisions/> enabled in word/settings.xml
+        {
+            AiOoxmlPackage pkg;
+            QVERIFY2(pkg.open(redlinePath, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+            QVERIFY(pkg.hasPart(QStringLiteral("word/settings.xml")));
+            QVERIFY(QString::fromUtf8(pkg.partBytes(QStringLiteral("word/settings.xml"))).contains(QStringLiteral("trackRevisions")));
+        }
+
+        // Accept all created revisions -> must equal target newPath semantics
+        const QString acceptedPath = tmp.filePath(tag + QStringLiteral("_accepted.docx"));
+        {
+            AiWordReviewRequest rreq;
+            rreq.sourcePath = redlinePath;
+            rreq.outputPath = acceptedPath;
+            for (const QString &rid : redRes.createdRevisionIds) {
+                AiWordReviewOp op;
+                op.kind = AiWordReviewOp::Kind::AcceptRevision;
+                op.revisionId = rid;
+                rreq.ops.append(op);
+            }
+            AiWordReviewResult rres;
+            QVERIFY2(AiWordReviewEngine::applyReviewOps(rreq, rres), qPrintable(rres.error));
+        }
+        QCOMPARE(extractNonEmptyBlockSigs(acceptedPath), extractNonEmptyBlockSigs(newPath));
+
+        // Reject all created revisions -> must equal original oldPath semantics
+        const QString rejectedPath = tmp.filePath(tag + QStringLiteral("_rejected.docx"));
+        {
+            AiWordReviewRequest rreq;
+            rreq.sourcePath = redlinePath;
+            rreq.outputPath = rejectedPath;
+            for (const QString &rid : redRes.createdRevisionIds) {
+                AiWordReviewOp op;
+                op.kind = AiWordReviewOp::Kind::RejectRevision;
+                op.revisionId = rid;
+                rreq.ops.append(op);
+            }
+            AiWordReviewResult rres;
+            QVERIFY2(AiWordReviewEngine::applyReviewOps(rreq, rres), qPrintable(rres.error));
+        }
+        QCOMPARE(extractNonEmptyBlockSigs(rejectedPath), extractNonEmptyBlockSigs(oldPath));
+    };
+
+    // 1. R04, R05, R06 redline round-trips
+    {
+        QString r04Old, r04New, r04Copy;
+        QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), r04Old, r04New, r04Copy, &err), qPrintable(err));
+        verifyRedlineRoundtrip(r04Old, r04New, QStringLiteral("r04"), false);
+
+        QString r05Old, r05New;
+        QVERIFY2(AiTestFixtures::buildR05DocxPair(tmp.path(), r05Old, r05New, &err), qPrintable(err));
+        verifyRedlineRoundtrip(r05Old, r05New, QStringLiteral("r05"), false);
+
+        QString r06Old, r06New;
+        QVERIFY2(AiTestFixtures::buildR06DocxPair(tmp.path(), r06Old, r06New, &err), qPrintable(err));
+        verifyRedlineRoundtrip(r06Old, r06New, QStringLiteral("r06"), true);
+    }
+
+    // 2. Table cell modification + formatting change diff + redline round-trip
+    {
+        const QString fmtOld = tmp.filePath(QStringLiteral("off07_tbl_old.docx"));
+        const QString fmtNew = tmp.filePath(QStringLiteral("off07_tbl_new.docx"));
+        const QByteArray ctXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "</Types>");
+        const QByteArray relsXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>");
+        const QByteArray oldDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:r><w:t>Keep formatting line</w:t></w:r></w:p>"
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>15</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:sectPr/></w:body></w:document>");
+        const QByteArray newDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Keep formatting line</w:t></w:r></w:p>"
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>25</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:sectPr/></w:body></w:document>");
+
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(fmtOld, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), oldDoc}
+        }, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(fmtNew, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), newDoc}
+        }, &err), qPrintable(err));
+
+        AiWordDiffReport rep;
+        QVERIFY2(AiWordDiffRedlineEngine::compareDocuments(fmtOld, fmtNew, rep, &err), qPrintable(err));
+        bool sawFmt = false, sawTblMod = false;
+        for (const AiWordDiffItem &c : rep.changes) {
+            if (c.kind == QLatin1String("formatting_changed")) sawFmt = true;
+            if (c.kind == QLatin1String("table_cell_modified")) sawTblMod = true;
+        }
+        QVERIFY(sawFmt && sawTblMod);
+        verifyRedlineRoundtrip(fmtOld, fmtNew, QStringLiteral("tbl_fmt"), false);
+    }
+
+    // 3. Source with pre-existing unresolved tracked changes refused explicitly
+    {
+        const QString dirtyOld = tmp.filePath(QStringLiteral("off07_dirty_old.docx"));
+        const QString cleanNew = tmp.filePath(QStringLiteral("off07_clean_new.docx"));
+        const QByteArray ctXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "</Types>");
+        const QByteArray relsXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>");
+        const QByteArray dirtyDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:ins w:id=\"1\" w:author=\"Other\"><w:r><w:t>Unresolved</w:t></w:r></w:ins></w:p>"
+            "<w:sectPr/></w:body></w:document>");
+        const QByteArray cleanDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:r><w:t>Clean</w:t></w:r></w:p>"
+            "<w:sectPr/></w:body></w:document>");
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(dirtyOld, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), dirtyDoc}
+        }, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(cleanNew, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), cleanDoc}
+        }, &err), qPrintable(err));
+
+        AiWordRedlineRequest badReq;
+        badReq.oldDocxPath = dirtyOld;
+        badReq.newDocxPath = cleanNew;
+        badReq.outputRedlinePath = tmp.filePath(QStringLiteral("off07_should_not_exist.docx"));
+        AiWordRedlineResult badRes;
+        QVERIFY(!AiWordDiffRedlineEngine::generateRedlineDocx(badReq, badRes));
+        QVERIFY(!badRes.diffReport.incomparableItems.isEmpty());
+        QCOMPARE(badRes.diffReport.incomparableItems.first().incomparableReason,
+                 QStringLiteral("source_has_unresolved_tracked_changes"));
+        QVERIFY(!QFileInfo::exists(badReq.outputRedlinePath));
+
+        // 4. Cancellation & missing file
+        badReq.oldDocxPath = tmp.filePath(QStringLiteral("missing.docx"));
+        QVERIFY(!AiWordDiffRedlineEngine::generateRedlineDocx(badReq, badRes));
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordDiffRedlineEngine::compareDocuments(cleanNew, cleanNew, badRes.diffReport, &err));
     }
 }
 
