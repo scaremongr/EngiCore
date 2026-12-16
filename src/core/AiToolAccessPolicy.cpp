@@ -1,0 +1,879 @@
+#include "AiToolAccessPolicy.h"
+#include "AiAgentService.h"
+
+#include <QHash>
+
+namespace {
+
+bool hasNonEmptyStr(const QJsonObject &obj, const char *key)
+{
+    return !obj.value(QLatin1String(key)).toString().trimmed().isEmpty();
+}
+
+bool hasPositiveInt(const QJsonObject &obj, const char *key)
+{
+    return obj.value(QLatin1String(key)).toInt(0) > 0;
+}
+
+bool hasUploadTargetArgs(const QJsonObject &obj, bool projectIdMeansUpload)
+{
+    if (obj.value(QStringLiteral("save_as_new_version")).toBool(false) ||
+        obj.value(QStringLiteral("upload_to_project")).toBool(false)) {
+        return true;
+    }
+    if (hasPositiveInt(obj, "target_project_id") ||
+        hasPositiveInt(obj, "upload_project_id") ||
+        hasPositiveInt(obj, "upload_plot_id")) {
+        return true;
+    }
+    if (projectIdMeansUpload && hasPositiveInt(obj, "project_id")) {
+        return true;
+    }
+    return false;
+}
+
+AiToolDescriptor makeDesc(const char *name,
+                          const char *category,
+                          AiToolEffects effects,
+                          bool hiddenLegacy,
+                          bool readOnlyByDefault,
+                          const char *summary)
+{
+    AiToolDescriptor d;
+    d.name = QString::fromLatin1(name);
+    d.category = QString::fromLatin1(category);
+    d.baseEffects = effects;
+    d.hiddenLegacy = hiddenLegacy;
+    d.readOnlyByDefault = readOnlyByDefault;
+    d.summary = QString::fromUtf8(summary);
+    return d;
+}
+
+} // namespace
+
+AiToolExecutionContext AiToolExecutionContext::makeTrustedProgrammatic(const QString &channel)
+{
+    AiToolExecutionContext ctx;
+    ctx.mode = AiToolAccessMode::TrustedProgrammatic;
+    ctx.channel = channel;
+    ctx.allowLocalExport = true;
+    ctx.allowNetwork = true;
+    ctx.allowExternalProcesses = true;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = true;
+    ctx.allowScheduleMutate = true;
+    ctx.allowProjectMutate = true;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = false;
+    ctx.isTrustedCaller = true;
+    ctx.allowLegacyHiddenTools = false;
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::makeReadOnly(const QString &channel, bool allowLocalExport)
+{
+    AiToolExecutionContext ctx;
+    ctx.mode = AiToolAccessMode::ReadOnly;
+    ctx.channel = channel;
+    ctx.allowLocalExport = allowLocalExport;
+    ctx.allowNetwork = false;
+    ctx.allowExternalProcesses = false;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = true;
+    ctx.allowScheduleMutate = false;
+    ctx.allowProjectMutate = false;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = false;
+    ctx.isTrustedCaller = false;
+    ctx.allowLegacyHiddenTools = false;
+    ctx.forceNoDbUpload = true;
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::makeLocalPilot(const QString &channel,
+                                                              bool allowLocalExport,
+                                                              bool allowScheduleRead)
+{
+    AiToolExecutionContext ctx;
+    ctx.mode = AiToolAccessMode::LocalPilot;
+    ctx.channel = channel;
+    ctx.allowLocalExport = allowLocalExport;
+    ctx.allowNetwork = false;
+    ctx.allowExternalProcesses = false;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = allowScheduleRead;
+    ctx.allowScheduleMutate = false;
+    ctx.allowProjectMutate = false;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = false;
+    ctx.isTrustedCaller = false;
+    ctx.allowLegacyHiddenTools = false;
+    ctx.forceNoDbUpload = true;
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::makeEvalSandbox(const QString &channel)
+{
+    AiToolExecutionContext ctx;
+    ctx.mode = AiToolAccessMode::EvalSandbox;
+    ctx.channel = channel;
+    ctx.allowLocalExport = true;
+    ctx.allowNetwork = true;
+    ctx.allowExternalProcesses = true;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = true;
+    ctx.allowScheduleMutate = false;
+    ctx.allowProjectMutate = false;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = false;
+    ctx.isTrustedCaller = false;
+    ctx.allowLegacyHiddenTools = false;
+    ctx.forceNoDbUpload = true;
+    ctx.forceSandboxTempOnly = true;
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::makeExternalBridge(bool allowWrites, const QString &channel)
+{
+    AiToolExecutionContext ctx;
+    ctx.mode = AiToolAccessMode::ExternalBridge;
+    ctx.channel = channel;
+    ctx.allowLocalExport = allowWrites;
+    ctx.allowNetwork = true;
+    ctx.allowExternalProcesses = allowWrites;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = true;
+    ctx.allowScheduleMutate = allowWrites;
+    ctx.allowProjectMutate = allowWrites;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = allowWrites;
+    ctx.isTrustedCaller = false;
+    ctx.allowLegacyHiddenTools = false;
+    ctx.forceNoDbUpload = !allowWrites;
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::makeInteractiveChat(int executionModeInt,
+                                                                   const QStringList &attachedFolders,
+                                                                   bool allowNetwork)
+{
+    AiToolExecutionContext ctx;
+    if (executionModeInt <= 0) {
+        ctx.mode = AiToolAccessMode::InteractivePlanStaging;
+    } else if (executionModeInt == 1) {
+        ctx.mode = AiToolAccessMode::InteractiveAskBeforeWrite;
+    } else {
+        ctx.mode = AiToolAccessMode::InteractiveAutonomous;
+    }
+    ctx.channel = QStringLiteral("chat");
+    ctx.allowLocalExport = true;
+    ctx.allowNetwork = allowNetwork;
+    ctx.allowExternalProcesses = true;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = true;
+    ctx.allowScheduleMutate = true;
+    ctx.allowProjectMutate = true;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = false;
+    ctx.isTrustedCaller = false;
+    ctx.allowLegacyHiddenTools = false;
+    ctx.trustedAllowedFolders = attachedFolders;
+    if (ctx.mode == AiToolAccessMode::InteractivePlanStaging) {
+        ctx.forceNoDbUpload = true;
+        ctx.forceSandboxTempOnly = true;
+    }
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::makeApprovedPlanAction(const QStringList &attachedFolders,
+                                                                      bool allowNetwork)
+{
+    AiToolExecutionContext ctx;
+    ctx.mode = AiToolAccessMode::InteractiveAutonomous;
+    ctx.channel = QStringLiteral("plan_apply");
+    ctx.allowLocalExport = true;
+    ctx.allowNetwork = allowNetwork;
+    ctx.allowExternalProcesses = true;
+    ctx.allowManagedLocalCad = true;
+    ctx.allowScheduleRead = true;
+    ctx.allowScheduleMutate = true;
+    ctx.allowProjectMutate = true;
+    ctx.allowTempFiles = true;
+    ctx.allowBridgeWrites = false;
+    ctx.isTrustedCaller = false;
+    ctx.allowLegacyHiddenTools = false;
+    ctx.trustedAllowedFolders = attachedFolders;
+    return ctx;
+}
+
+AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecutionContext &policyFloor) const
+{
+    if (policyFloor.mode == AiToolAccessMode::TrustedProgrammatic) {
+        return *this;
+    }
+    AiToolExecutionContext out = *this;
+    if (policyFloor.mode == AiToolAccessMode::LocalPilot ||
+        policyFloor.mode == AiToolAccessMode::ReadOnly) {
+        out.mode = policyFloor.mode;
+    }
+    out.allowLocalExport = out.allowLocalExport && policyFloor.allowLocalExport;
+    out.allowNetwork = out.allowNetwork && policyFloor.allowNetwork;
+    out.allowExternalProcesses = out.allowExternalProcesses && policyFloor.allowExternalProcesses;
+    out.allowManagedLocalCad = out.allowManagedLocalCad && policyFloor.allowManagedLocalCad;
+    out.allowScheduleRead = out.allowScheduleRead && policyFloor.allowScheduleRead;
+    out.allowScheduleMutate = out.allowScheduleMutate && policyFloor.allowScheduleMutate;
+    out.allowProjectMutate = out.allowProjectMutate && policyFloor.allowProjectMutate;
+    out.allowTempFiles = out.allowTempFiles && policyFloor.allowTempFiles;
+    out.allowLegacyHiddenTools = out.allowLegacyHiddenTools && policyFloor.allowLegacyHiddenTools;
+    out.isTrustedCaller = out.isTrustedCaller && policyFloor.isTrustedCaller;
+    out.forceNoDbUpload = out.forceNoDbUpload || policyFloor.forceNoDbUpload;
+    out.forceSandboxTempOnly = out.forceSandboxTempOnly || policyFloor.forceSandboxTempOnly;
+    if (!out.allowProjectMutate) {
+        out.allowBridgeWrites = false;
+    }
+    return out;
+}
+
+bool AiToolAccessDecision::isEffectivelyReadOnly() const
+{
+    const AiToolEffects mutatingMask =
+        AiToolEffect::ExportFile |
+        AiToolEffect::MutateProject |
+        AiToolEffect::ScheduleMutate |
+        AiToolEffect::LegacyArbitraryScript |
+        AiToolEffect::ExternalProcess;
+    return (effects & mutatingMask) == AiToolEffect::None;
+}
+
+const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
+{
+    static const QList<AiToolDescriptor> kDescriptors = []() {
+        using E = AiToolEffect;
+        QList<AiToolDescriptor> list;
+        list.reserve(60);
+
+        // ── Context & UI discovery ──────────────────────────────────────────
+        list << makeDesc("get_context", "context", E::ReadInput, false, true, "Session context and host capabilities");
+        list << makeDesc("get_domain_guide", "context", E::ReadInput, false, true, "Static domain glossary and guides");
+        list << makeDesc("enable_tool_group", "context", E::None, false, true, "Expand progressive tool group visibility");
+        list << makeDesc("list_attached_folder", "context", E::ReadInput, false, true, "List files inside caller-attached folders");
+        list << makeDesc("ask_user_options", "ui", E::UiInteraction, false, true, "Present structured choice UI to user");
+
+        // ── Scheduler ───────────────────────────────────────────────────────
+        list << makeDesc("manage_schedule", "scheduler", E::ScheduleRead, false, false, "List or mutate local scheduled tasks");
+
+        // ── Web (network) ───────────────────────────────────────────────────
+        list << makeDesc("web_search", "web", E::Network, false, true, "External HTTP web search");
+        list << makeDesc("search_web_images", "web", E::Network | E::CreateTempFile, false, true, "External HTTP image search + local preview download");
+        list << makeDesc("fetch_web_page", "web", E::Network | E::CreateTempFile, false, true, "External HTTP page/document download");
+
+        // ── Word / Office / PDF readers ─────────────────────────────────────
+        list << makeDesc("read_document_content", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Read Office/PDF/OCR/DWG content");
+        list << makeDesc("inspect_document_images", "cad_office", E::ReadInput | E::CreateTempFile, false, true, "Render PDF/image pages for inspection");
+        list << makeDesc("inspect_word_structure", "cad_office", E::ReadInput | E::CreateTempFile, false, true, "Inspect DOCX/DOC/RTF structure");
+        list << makeDesc("inspect_pdf_booklet", "documents", E::ReadInput, false, true, "Inspect PDF booklet compliance");
+        list << makeDesc("inspect_excel_structure", "office", E::ReadInput | E::CreateTempFile, false, true, "Inspect XLSX/XLS structure and formulas");
+        list << makeDesc("audit_excel_formulas", "office", E::ReadInput | E::CreateTempFile, false, true, "Audit XLSX/XLS formulas");
+
+        // ── Engineering & BIM analysis ──────────────────────────────────────
+        list << makeDesc("engineering_calc", "engineering", E::None, false, true, "Pure C++ engineering math and unit conversions");
+        list << makeDesc("audit_normative_references", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Audit normative references locally (optional online verify)");
+        list << makeDesc("compare_document_versions", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Compare two versions of DOCX/XLSX/DWG/PDF");
+        list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");
+        list << makeDesc("extract_ifc_boq", "bim", E::ReadInput, false, true, "Extract IFC BOQ (optional XLSX export)");
+        list << makeDesc("diff_ifc_models", "bim", E::ReadInput, false, true, "Compare two IFC models");
+        list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
+
+        // ── DWG analysis (AiDwgCore managed local CAD) ──────────────────────
+        list << makeDesc("inspect_dwg", "cad_office", E::ReadInput | E::ManagedLocalCad, false, true, "Inspect DWG/DXF via AiDwgCore");
+        list << makeDesc("audit_dwg", "cad_office", E::ReadInput | E::ManagedLocalCad, false, true, "Audit DWG/DXF via AiDwgCore");
+        list << makeDesc("render_dwg_preview", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Render DWG preview PNG (optional AutoCAD plot or export)");
+        list << makeDesc("render_dwg_region", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Render DWG region PNG (optional PDF/SVG export)");
+        list << makeDesc("query_dwg_spatial", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Spatial/topology/clash query via AiDwgCore");
+
+        // ── DWG analysis with optional output / upload ──────────────────────
+        list << makeDesc("diff_dwg_drawings", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, false, "Diff DWG revisions (optional revision clouds DWG + upload)");
+        list << makeDesc("coordinate_project_drawings", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, false, "Cross-discipline DWG clash coordination (optional merged DWG + upload)");
+        list << makeDesc("analyze_mep_network", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, false, "MEP network calculation (optional annotated DWG + upload)");
+        list << makeDesc("extract_dwg_boq", "cad_office", E::ReadInput | E::ManagedLocalCad, false, false, "Extract DWG BOQ (optional GOST spec DWG + upload)");
+
+        // ── Cross-document audit ────────────────────────────────────────────
+        list << makeDesc("audit_project_consistency", "deliverables", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Cross-document package consistency audit (optional DOCX/XLSX export)");
+
+        // ── Word / Excel / PDF / DWG mutators and generators ────────────────
+        list << makeDesc("edit_word_document", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Edit existing Word document");
+        list << makeDesc("review_word_document", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Add review comments and track changes to Word document");
+        list << makeDesc("convert_to_pdf", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ExternalProcess, false, false, "Convert Office document to PDF via COM/LibreOffice");
+        list << makeDesc("merge_word_documents", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Merge multiple Word documents");
+        list << makeDesc("edit_excel_document", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Edit existing Excel workbook");
+        list << makeDesc("edit_dwg_attributes", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Edit DWG block attributes");
+        list << makeDesc("replace_dwg_text", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Replace DWG text and attributes");
+        list << makeDesc("fix_dwg_layers", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Standardize DWG layers and properties");
+        list << makeDesc("audit_purge_dwg", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Audit and purge DWG");
+        list << makeDesc("build_dwg_drawing", "cad_office", E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Build new DWG drawing via AiDwgCore");
+        list << makeDesc("modify_dwg_geometry", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Modify DWG geometry via AiDwgCore");
+        list << makeDesc("convert_cad_bim", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, false, "Convert PDF/IFC/GIS or inspect IFC");
+        list << makeDesc("publish_dwg_album", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Publish multi-page PDF album from DWG");
+        list << makeDesc("build_gost_docx", "cad_office", E::ExportFile | E::CreateTempFile, false, false, "Build GOST Word DOCX");
+        list << makeDesc("build_expertise_response_docx", "expertise", E::ExportFile | E::CreateTempFile, false, false, "Build expertise response DOCX");
+        list << makeDesc("merge_pdf_files", "documents", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Merge PDF and image files");
+        list << makeDesc("build_excel_pro", "office", E::ExportFile | E::CreateTempFile, false, false, "Build formatted GOST Excel workbook");
+        list << makeDesc("merge_excel_specs", "office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Merge multiple Excel specifications");
+        list << makeDesc("generate_iul_docx", "deliverables", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Generate GOST ИУЛ DOCX");
+        list << makeDesc("assemble_expertise_booklet", "deliverables", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad | E::ExternalProcess, false, false, "Assemble full expertise PDF booklet and ИУЛ");
+
+        // ── Hidden / Legacy tools (not exposed in core schema) ──────────────
+        list << makeDesc("create_dwg_drawing", "cad_office",
+                         E::LegacyArbitraryScript | E::ExternalProcess | E::ExportFile | E::CreateTempFile,
+                         true, false, "Legacy arbitrary AutoCAD LISP/script tool");
+        list << makeDesc("extract_dwg_spec_data", "cad_office",
+                         E::ReadInput | E::ManagedLocalCad,
+                         true, true, "Hidden legacy batch spec extractor");
+        list << makeDesc("build_gost_xlsx", "cad_office",
+                         E::ExportFile | E::CreateTempFile,
+                         true, false, "Hidden legacy GOST XLSX generator");
+
+        return list;
+    }();
+    return kDescriptors;
+}
+
+bool AiToolAccessPolicy::hasCoreDescriptor(const QString &toolName)
+{
+    for (const AiToolDescriptor &d : coreToolDescriptors()) {
+        if (d.name == toolName) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AiToolDescriptor AiToolAccessPolicy::descriptorForTool(const QString &toolName,
+                                                       const QJsonArray &registeredToolDefs)
+{
+    for (const AiToolDescriptor &d : coreToolDescriptors()) {
+        if (d.name == toolName) {
+            return d;
+        }
+    }
+
+    for (const QJsonValue &val : registeredToolDefs) {
+        const QJsonObject def = val.toObject();
+        if (def.value(QStringLiteral("name")).toString() == toolName) {
+            AiToolDescriptor d;
+            d.name = toolName;
+            d.category = def.value(QStringLiteral("category")).toString();
+            d.readOnlyByDefault = def.value(QStringLiteral("readOnly")).toBool(false);
+            d.hiddenLegacy = false;
+            if (toolName == QLatin1String("open_ui_view")) {
+                d.baseEffects = AiToolEffect::UiInteraction | AiToolEffect::ReadInput;
+            } else if (toolName == QLatin1String("open_plot_in_editor")) {
+                d.baseEffects = AiToolEffect::UiInteraction | AiToolEffect::ReadInput;
+            } else if (d.readOnlyByDefault) {
+                d.baseEffects = AiToolEffect::ReadInput;
+            } else {
+                d.baseEffects = AiToolEffect::MutateProject;
+            }
+            return d;
+        }
+    }
+
+    AiToolDescriptor unknown;
+    unknown.name = toolName;
+    unknown.readOnlyByDefault = false;
+    unknown.baseEffects = AiToolEffect::None;
+    return unknown;
+}
+
+QString AiToolAccessPolicy::normalizeScheduleAction(const QString &rawAction,
+                                                    bool *isValidOut,
+                                                    bool *implicitEnableSetOut,
+                                                    bool *implicitEnableValOut)
+{
+    if (implicitEnableSetOut) *implicitEnableSetOut = false;
+    if (implicitEnableValOut) *implicitEnableValOut = true;
+
+    QString action = rawAction.trimmed().toLower();
+    if (action.isEmpty() ||
+        action == QLatin1String("list") ||
+        action == QLatin1String("get") ||
+        action == QLatin1String("show") ||
+        action == QLatin1String("ls")) {
+        if (isValidOut) *isValidOut = true;
+        return QStringLiteral("list");
+    }
+    if (action == QLatin1String("create") ||
+        action == QLatin1String("add") ||
+        action == QLatin1String("schedule") ||
+        action == QLatin1String("new")) {
+        if (isValidOut) *isValidOut = true;
+        return QStringLiteral("create");
+    }
+    if (action == QLatin1String("update") ||
+        action == QLatin1String("edit") ||
+        action == QLatin1String("modify")) {
+        if (isValidOut) *isValidOut = true;
+        return QStringLiteral("update");
+    }
+    if (action == QLatin1String("pause") ||
+        action == QLatin1String("disable")) {
+        if (isValidOut) *isValidOut = true;
+        if (implicitEnableSetOut) *implicitEnableSetOut = true;
+        if (implicitEnableValOut) *implicitEnableValOut = false;
+        return QStringLiteral("update");
+    }
+    if (action == QLatin1String("resume") ||
+        action == QLatin1String("enable")) {
+        if (isValidOut) *isValidOut = true;
+        if (implicitEnableSetOut) *implicitEnableSetOut = true;
+        if (implicitEnableValOut) *implicitEnableValOut = true;
+        return QStringLiteral("update");
+    }
+    if (action == QLatin1String("delete") ||
+        action == QLatin1String("remove") ||
+        action == QLatin1String("cancel") ||
+        action == QLatin1String("rm")) {
+        if (isValidOut) *isValidOut = true;
+        return QStringLiteral("delete");
+    }
+    if (action == QLatin1String("run_now") ||
+        action == QLatin1String("trigger") ||
+        action == QLatin1String("run") ||
+        action == QLatin1String("test")) {
+        if (isValidOut) *isValidOut = true;
+        return QStringLiteral("run_now");
+    }
+
+    if (isValidOut) *isValidOut = false;
+    return action;
+}
+
+QJsonObject AiToolAccessPolicy::stripReservedServiceArgs(const QJsonObject &rawArgs,
+                                                         QStringList *strippedKeysOut)
+{
+    QJsonObject clean;
+    for (auto it = rawArgs.constBegin(); it != rawArgs.constEnd(); ++it) {
+        if (it.key().startsWith(QLatin1Char('_'))) {
+            if (strippedKeysOut) {
+                strippedKeysOut->append(it.key());
+            }
+            continue;
+        }
+        clean.insert(it.key(), it.value());
+    }
+    return clean;
+}
+
+QStringList AiToolAccessPolicy::effectNames(AiToolEffects effects)
+{
+    QStringList out;
+    auto addIf = [&](AiToolEffect flag, const char *label) {
+        if (effects.testFlag(flag)) {
+            out.append(QString::fromLatin1(label));
+        }
+    };
+    addIf(AiToolEffect::ReadInput, "ReadInput");
+    addIf(AiToolEffect::CreateTempFile, "CreateTempFile");
+    addIf(AiToolEffect::ExportFile, "ExportFile");
+    addIf(AiToolEffect::MutateProject, "MutateProject");
+    addIf(AiToolEffect::ScheduleRead, "ScheduleRead");
+    addIf(AiToolEffect::ScheduleMutate, "ScheduleMutate");
+    addIf(AiToolEffect::Network, "Network");
+    addIf(AiToolEffect::ExternalProcess, "ExternalProcess");
+    addIf(AiToolEffect::ManagedLocalCad, "ManagedLocalCad");
+    addIf(AiToolEffect::LegacyArbitraryScript, "LegacyArbitraryScript");
+    addIf(AiToolEffect::UiInteraction, "UiInteraction");
+    return out;
+}
+
+QString AiToolAccessPolicy::accessModeName(AiToolAccessMode mode)
+{
+    switch (mode) {
+    case AiToolAccessMode::TrustedProgrammatic: return QStringLiteral("TrustedProgrammatic");
+    case AiToolAccessMode::InteractivePlanStaging: return QStringLiteral("InteractivePlanStaging");
+    case AiToolAccessMode::InteractiveAskBeforeWrite: return QStringLiteral("InteractiveAskBeforeWrite");
+    case AiToolAccessMode::InteractiveAutonomous: return QStringLiteral("InteractiveAutonomous");
+    case AiToolAccessMode::ReadOnly: return QStringLiteral("ReadOnly");
+    case AiToolAccessMode::LocalPilot: return QStringLiteral("LocalPilot");
+    case AiToolAccessMode::EvalSandbox: return QStringLiteral("EvalSandbox");
+    case AiToolAccessMode::ExternalBridge: return QStringLiteral("ExternalBridge");
+    }
+    return QStringLiteral("Unknown");
+}
+
+AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
+                                                  const QJsonObject &normalizedArgs,
+                                                  const QJsonArray &registeredToolDefs)
+{
+    const AiToolDescriptor desc = descriptorForTool(toolName, registeredToolDefs);
+    AiToolEffects eff = desc.baseEffects;
+
+    if (toolName == QLatin1String("manage_schedule")) {
+        bool validAction = false;
+        const QString act = normalizeScheduleAction(
+            normalizedArgs.value(QStringLiteral("action")).toString(), &validAction);
+        if (validAction && act == QLatin1String("list")) {
+            return AiToolEffect::ScheduleRead;
+        }
+        return AiToolEffect::ScheduleMutate;
+    }
+
+    if (toolName == QLatin1String("audit_project_consistency")) {
+        if (normalizedArgs.value(QStringLiteral("generate_report_docx")).toBool(false) ||
+            normalizedArgs.value(QStringLiteral("generate_report_xlsx")).toBool(false) ||
+            hasNonEmptyStr(normalizedArgs, "report_docx_path") ||
+            hasNonEmptyStr(normalizedArgs, "report_xlsx_path") ||
+            hasNonEmptyStr(normalizedArgs, "export_report_docx") ||
+            hasNonEmptyStr(normalizedArgs, "export_report_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("audit_ifc_model")) {
+        if (hasNonEmptyStr(normalizedArgs, "export_report_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("extract_ifc_boq")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("audit_normative_references")) {
+        if (normalizedArgs.value(QStringLiteral("verify_online")).toBool(false)) {
+            eff |= AiToolEffect::Network;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("render_dwg_preview")) {
+        if (normalizedArgs.value(QStringLiteral("use_autocad_plot")).toBool(false)) {
+            eff |= AiToolEffect::ExternalProcess;
+        }
+        if (hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("render_dwg_region")) {
+        const QString ef = normalizedArgs.value(QStringLiteral("export_format")).toString().trimmed().toLower();
+        if (ef == QLatin1String("pdf") || ef == QLatin1String("svg") || ef == QLatin1String("both") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("diff_dwg_drawings")) {
+        if (normalizedArgs.value(QStringLiteral("add_revision_clouds")).toBool(false) ||
+            hasNonEmptyStr(normalizedArgs, "output_revcloud_path") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        if (hasUploadTargetArgs(normalizedArgs, false)) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("coordinate_project_drawings")) {
+        if (normalizedArgs.value(QStringLiteral("save_merged_dwg")).toBool(false) ||
+            hasNonEmptyStr(normalizedArgs, "output_dwg") ||
+            hasNonEmptyStr(normalizedArgs, "output_merged_dwg") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        if (hasUploadTargetArgs(normalizedArgs, false)) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("analyze_mep_network")) {
+        if (normalizedArgs.value(QStringLiteral("annotate_dwg")).toBool(false) ||
+            hasNonEmptyStr(normalizedArgs, "output_annotated_dwg") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        if (hasUploadTargetArgs(normalizedArgs, false)) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("extract_dwg_boq")) {
+        if (normalizedArgs.value(QStringLiteral("generate_spec_dwg")).toBool(false) ||
+            hasNonEmptyStr(normalizedArgs, "output_spec_dwg") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        if (hasUploadTargetArgs(normalizedArgs, false)) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile | AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("publish_dwg_album")) {
+        if (hasUploadTargetArgs(normalizedArgs, false)) {
+            eff |= AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("convert_cad_bim")) {
+        const QString mode = normalizedArgs.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        if (mode == QLatin1String("ifc_inspect")) {
+            return AiToolEffect::ReadInput;
+        }
+        eff |= AiToolEffect::ExportFile;
+        if (hasUploadTargetArgs(normalizedArgs, true)) {
+            eff |= AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("convert_to_pdf")) {
+        if (hasUploadTargetArgs(normalizedArgs, true)) {
+            eff |= AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("edit_word_document") ||
+        toolName == QLatin1String("review_word_document") ||
+        toolName == QLatin1String("merge_word_documents") ||
+        toolName == QLatin1String("build_gost_docx") ||
+        toolName == QLatin1String("build_expertise_response_docx") ||
+        toolName == QLatin1String("generate_iul_docx") ||
+        toolName == QLatin1String("edit_excel_document") ||
+        toolName == QLatin1String("build_excel_pro") ||
+        toolName == QLatin1String("merge_excel_specs") ||
+        toolName == QLatin1String("merge_pdf_files") ||
+        toolName == QLatin1String("assemble_expertise_booklet")) {
+        if (normalizedArgs.value(QStringLiteral("also_export_pdf")).toBool(false) ||
+            normalizedArgs.value(QStringLiteral("iul_to_pdf")).toBool(false)) {
+            eff |= AiToolEffect::ExternalProcess;
+        }
+        const bool projectIdIsUploadTarget =
+            (toolName == QLatin1String("merge_word_documents") ||
+             toolName == QLatin1String("build_gost_docx") ||
+             toolName == QLatin1String("build_expertise_response_docx") ||
+             toolName == QLatin1String("generate_iul_docx") ||
+             toolName == QLatin1String("build_excel_pro") ||
+             toolName == QLatin1String("merge_excel_specs"));
+        if (hasUploadTargetArgs(normalizedArgs, projectIdIsUploadTarget)) {
+            eff |= AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("edit_dwg_attributes") ||
+        toolName == QLatin1String("replace_dwg_text") ||
+        toolName == QLatin1String("fix_dwg_layers") ||
+        toolName == QLatin1String("audit_purge_dwg") ||
+        toolName == QLatin1String("modify_dwg_geometry") ||
+        toolName == QLatin1String("build_dwg_drawing")) {
+        if (normalizedArgs.value(QStringLiteral("use_autocad")).toBool(false)) {
+            eff |= AiToolEffect::ExternalProcess;
+        }
+        const bool projectIdIsUploadTarget = (toolName == QLatin1String("build_dwg_drawing"));
+        if (hasUploadTargetArgs(normalizedArgs, projectIdIsUploadTarget)) {
+            eff |= AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("open_plot_in_editor")) {
+        const QString m = normalizedArgs.value(QStringLiteral("mode")).toString(QStringLiteral("view")).trimmed().toLower();
+        if (m == QLatin1String("edit")) {
+            return AiToolEffect::UiInteraction | AiToolEffect::MutateProject;
+        }
+        return AiToolEffect::UiInteraction | AiToolEffect::ReadInput;
+    }
+
+    return eff;
+}
+
+AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
+                                                  const QJsonObject &rawArgs,
+                                                  const AiToolExecutionContext &ctx,
+                                                  const QJsonArray &registeredToolDefs)
+{
+    AiToolAccessDecision dec;
+    dec.toolName = toolName;
+    dec.accessModeName = accessModeName(ctx.mode);
+
+    QJsonObject sanitized = rawArgs;
+    if (!ctx.isTrustedCaller) {
+        sanitized = stripReservedServiceArgs(rawArgs, &dec.strippedReservedKeys);
+    }
+
+    dec.normalizedArgs = AiAgentService::normalizeToolArguments(toolName, sanitized);
+
+    const AiToolDescriptor coreOrProviderDesc = descriptorForTool(toolName, registeredToolDefs);
+    dec.hiddenLegacy = coreOrProviderDesc.hiddenLegacy;
+
+    for (const QJsonValue &val : registeredToolDefs) {
+        if (val.toObject().value(QStringLiteral("name")).toString() == toolName) {
+            dec.registered = true;
+            break;
+        }
+    }
+
+    auto buildEffectiveArgs = [&]() {
+        QJsonObject eff = dec.normalizedArgs;
+        if (!ctx.trustedAllowedFolders.isEmpty()) {
+            eff.insert(QStringLiteral("_allowed_folders"), QJsonArray::fromStringList(ctx.trustedAllowedFolders));
+        }
+        if (ctx.forceNoDbUpload) {
+            eff.insert(QStringLiteral("_no_db_upload"), true);
+        }
+        if (ctx.forceSandboxTempOnly) {
+            eff.insert(QStringLiteral("_sandbox_temp_only"), true);
+        }
+        if (!ctx.continuedFromDraft.isEmpty()) {
+            eff.insert(QStringLiteral("_continued_from_draft"), ctx.continuedFromDraft);
+        }
+        return eff;
+    };
+
+    // 1. Block legacy/hidden tools explicitly in agent/policy evaluation
+    if (dec.hiddenLegacy) {
+        dec.effects = coreOrProviderDesc.baseEffects;
+        if (!(ctx.isTrustedCaller && ctx.allowLegacyHiddenTools)) {
+            if (toolName == QLatin1String("create_dwg_drawing")) {
+                dec.denialCode = QStringLiteral("legacy_tool_forbidden");
+                dec.denialReason = QStringLiteral(
+                    "Операция «create_dwg_drawing» (произвольный CAD-скрипт) отключена в политике безопасности инструментов. "
+                    "Используйте контролируемый автономный инструмент «build_dwg_drawing».");
+            } else {
+                dec.denialCode = QStringLiteral("hidden_tool_forbidden");
+                dec.denialReason = QStringLiteral(
+                    "Скрытый устаревший инструмент «%1» недоступен в выбранном режиме доступа.").arg(toolName);
+            }
+            return dec;
+        }
+    }
+
+    // 2. Reject unknown/unregistered tools unless explicitly allowed hidden legacy
+    if (!dec.registered && !dec.hiddenLegacy) {
+        const QStringList hints = AiAgentService::suggestSimilarToolNames(toolName, 3);
+        const QString hintStr = hints.isEmpty()
+            ? QString()
+            : QStringLiteral(" Ближайшие доступные инструменты: %1. Если нужная группа ещё не подключена, вызовите enable_tool_group.")
+                  .arg(hints.join(QStringLiteral(", ")));
+        dec.denialCode = QStringLiteral("unknown_tool");
+        dec.denialReason = QStringLiteral("Неизвестный или незарегистрированный инструмент: %1.%2").arg(toolName, hintStr);
+        return dec;
+    }
+
+    // 3. Argument-level validation before capability checks
+    if (toolName == QLatin1String("manage_schedule")) {
+        bool validAction = false;
+        const QString rawAction = dec.normalizedArgs.value(QStringLiteral("action")).toString();
+        normalizeScheduleAction(rawAction, &validAction);
+        if (!validAction) {
+            dec.denialCode = QStringLiteral("invalid_tool_argument");
+            dec.denialReason = QStringLiteral(
+                "Неизвестное действие расписания «%1». Допустимые действия: create, list, update, delete, run_now.")
+                .arg(rawAction);
+            return dec;
+        }
+    }
+
+    // 4. Evaluate concrete side effects for tool + arguments
+    dec.effects = evaluateEffects(toolName, dec.normalizedArgs, registeredToolDefs);
+
+    // 5. Enforce capabilities in a fixed deterministic order so denial codes & messages
+    //    are identical across direct calls, background preparation, bridge, eval, and UI.
+    if (dec.effects.testFlag(AiToolEffect::LegacyArbitraryScript) &&
+        !(ctx.isTrustedCaller && ctx.allowLegacyHiddenTools)) {
+        dec.denialCode = QStringLiteral("legacy_tool_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Операция «%1» использует произвольный внешний CAD-скрипт и запрещена политикой доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::Network) && !ctx.allowNetwork) {
+        dec.denialCode = QStringLiteral("network_disabled");
+        dec.denialReason = QStringLiteral(
+            "Сетевые операции для инструмента «%1» запрещены в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::MutateProject) && !ctx.allowProjectMutate) {
+        dec.denialCode = QStringLiteral("project_mutation_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Изменение проекта или загрузка документов для инструмента «%1» запрещены в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::ScheduleMutate) && !ctx.allowScheduleMutate) {
+        dec.denialCode = QStringLiteral("schedule_mutation_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Изменение или запуск расписаний («%1») запрещены в текущем режиме доступа; разрешён только просмотр (action=\"list\").")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::ScheduleRead) && !ctx.allowScheduleRead) {
+        dec.denialCode = QStringLiteral("schedule_read_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Чтение расписаний («%1») запрещено в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::ExternalProcess) && !ctx.allowExternalProcesses) {
+        dec.denialCode = QStringLiteral("external_process_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Запуск внешнего процесса (COM/AutoCAD/LibreOffice) для инструмента «%1» запрещён в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::ManagedLocalCad) && !ctx.allowManagedLocalCad) {
+        dec.denialCode = QStringLiteral("local_cad_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Локальный CAD-обработчик для инструмента «%1» запрещён в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::ExportFile) && !ctx.allowLocalExport) {
+        dec.denialCode = QStringLiteral("local_export_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Создание или экспорт выходного файла для инструмента «%1» запрещены в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+    if (dec.effects.testFlag(AiToolEffect::CreateTempFile) && !ctx.allowTempFiles) {
+        dec.denialCode = QStringLiteral("temp_file_forbidden");
+        dec.denialReason = QStringLiteral(
+            "Создание временных файлов для инструмента «%1» запрещено в текущем режиме доступа.")
+            .arg(toolName);
+        return dec;
+    }
+
+    dec.allowed = true;
+    dec.effectiveArgs = buildEffectiveArgs();
+    return dec;
+}
+
+QJsonObject AiToolAccessPolicy::makeDeniedResponse(const AiToolAccessDecision &decision)
+{
+    return QJsonObject{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("denied"), true},
+        {QStringLiteral("denial_code"), decision.denialCode},
+        {QStringLiteral("access_mode"), decision.accessModeName},
+        {QStringLiteral("effects"), QJsonArray::fromStringList(effectNames(decision.effects))},
+        {QStringLiteral("error"), decision.denialReason}
+    };
+}

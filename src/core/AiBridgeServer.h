@@ -3,6 +3,7 @@
 
 #include "AiCore_global.h"
 #include "AiPrivacyShield.h"
+#include "AiToolAccessPolicy.h"
 
 #include <QHash>
 #include <QObject>
@@ -21,8 +22,11 @@ public:
     explicit AiBridgeServer(AiAgentService *service, QObject *parent = nullptr);
     ~AiBridgeServer() override;
 
-    bool start();
+    bool start(const QString &customServerName = QString());
     void stop();
+
+    void setAccessContextOverride(const AiToolExecutionContext &ctx);
+    void clearAccessContextOverride();
 
     QString serverName() const { return mServerName; }
     QString fullPipePath() const;
@@ -46,6 +50,8 @@ private:
     QHash<QLocalSocket *, AiDlpVault> mSocketVaults;
     QString mServerName;
     QString mDiscoveryFilePath;
+    bool mHasAccessContextOverride = false;
+    AiToolExecutionContext mAccessContextOverride;
 };
 
 #endif // AIBRIDGESERVER_H

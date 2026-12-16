@@ -309,7 +309,6 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("analyze_mep_network"),
         QStringLiteral("publish_dwg_album"),
         QStringLiteral("extract_dwg_boq"),
-        QStringLiteral("extract_dwg_spec_data"),
         QStringLiteral("edit_word_document"),
         QStringLiteral("edit_excel_document"),
         QStringLiteral("edit_dwg_attributes"),
@@ -319,10 +318,8 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("modify_dwg_geometry"),
         QStringLiteral("build_dwg_drawing"),
         QStringLiteral("build_gost_docx"),
-        QStringLiteral("build_gost_xlsx"),
         QStringLiteral("parse_expertise_remarks"),
         QStringLiteral("build_expertise_response_docx"),
-        QStringLiteral("create_dwg_drawing"),
         QStringLiteral("web_search"),
         QStringLiteral("search_web_images"),
         QStringLiteral("fetch_web_page"),
@@ -844,6 +841,26 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             args.insert("mode", QStringLiteral("expression"));
             if (notesOut) notesOut->append(QStringLiteral("mode:expressions→expression"));
         }
+    } else if (toolName == QLatin1String("manage_schedule")) {
+        bool validAction = false;
+        bool implicitEnableSet = false;
+        bool implicitEnableVal = true;
+        const QString rawAction = args.value(QStringLiteral("action")).toString();
+        const QString normAction = AiToolAccessPolicy::normalizeScheduleAction(
+            rawAction, &validAction, &implicitEnableSet, &implicitEnableVal);
+        if (validAction && !normAction.isEmpty()) {
+            if (args.value(QStringLiteral("action")).toString() != normAction) {
+                args.insert(QStringLiteral("action"), normAction);
+                if (notesOut) notesOut->append(QStringLiteral("action:%1→%2").arg(rawAction, normAction));
+            }
+            if (implicitEnableSet && !args.contains(QStringLiteral("enabled"))) {
+                args.insert(QStringLiteral("enabled"), implicitEnableVal);
+                if (notesOut) {
+                    notesOut->append(QStringLiteral("enabled→%1")
+                        .arg(implicitEnableVal ? QStringLiteral("true") : QStringLiteral("false")));
+                }
+            }
+        }
     }
     return args;
 }
@@ -896,6 +913,9 @@ QStringList AiAgentService::suggestSimilarToolNames(const QString &unknownName, 
 
 bool AiAgentService::isReadOnlyTool(const QString &toolName) const
 {
+    if (toolName == QLatin1String("manage_schedule")) {
+        return false;
+    }
     const QJsonArray defs = toolDefinitions();
     for (const QJsonValue &val : defs) {
         const QJsonObject def = val.toObject();
@@ -904,6 +924,63 @@ bool AiAgentService::isReadOnlyTool(const QString &toolName) const
         }
     }
     return false;
+}
+
+bool AiAgentService::isReadOnlyToolCall(const QString &toolName, const QJsonObject &rawArguments) const
+{
+    const QJsonArray defs = toolDefinitions();
+    const AiToolDescriptor desc = AiToolAccessPolicy::descriptorForTool(toolName, defs);
+    bool registered = false;
+    for (const QJsonValue &val : defs) {
+        if (val.toObject().value(QStringLiteral("name")).toString() == toolName) {
+            registered = true;
+            break;
+        }
+    }
+    if (!registered || desc.hiddenLegacy) {
+        return false;
+    }
+    const QJsonObject norm = normalizeToolArguments(toolName, AiToolAccessPolicy::stripReservedServiceArgs(rawArguments));
+    AiToolAccessDecision tmp;
+    tmp.effects = AiToolAccessPolicy::evaluateEffects(toolName, norm, defs);
+    return tmp.isEffectivelyReadOnly();
+}
+
+void AiAgentService::setDefaultAccessContext(const AiToolExecutionContext &ctx)
+{
+    mDefaultAccessContext = ctx;
+}
+
+AiToolExecutionContext AiAgentService::defaultAccessContext() const
+{
+    return mDefaultAccessContext;
+}
+
+AiToolAccessDecision AiAgentService::evaluateToolAccess(const QString &toolName,
+                                                          const QJsonObject &rawArguments,
+                                                          const AiToolExecutionContext &ctx) const
+{
+    const bool hasPolicyFloor =
+        (mDefaultAccessContext.mode != AiToolAccessMode::TrustedProgrammatic) ||
+        !mDefaultAccessContext.allowLocalExport ||
+        !mDefaultAccessContext.allowNetwork ||
+        !mDefaultAccessContext.allowExternalProcesses ||
+        !mDefaultAccessContext.allowManagedLocalCad ||
+        !mDefaultAccessContext.allowScheduleRead ||
+        !mDefaultAccessContext.allowScheduleMutate ||
+        !mDefaultAccessContext.allowProjectMutate ||
+        !mDefaultAccessContext.allowTempFiles ||
+        mDefaultAccessContext.forceNoDbUpload;
+    const AiToolExecutionContext effectiveCtx = hasPolicyFloor
+        ? ctx.intersectWith(mDefaultAccessContext)
+        : ctx;
+    return AiToolAccessPolicy::evaluate(toolName, rawArguments, effectiveCtx, toolDefinitions());
+}
+
+AiToolAccessDecision AiAgentService::evaluateToolAccess(const QString &toolName,
+                                                          const QJsonObject &rawArguments) const
+{
+    return AiToolAccessPolicy::evaluate(toolName, rawArguments, mDefaultAccessContext, toolDefinitions());
 }
 
 // =========================================================================
@@ -1080,8 +1157,38 @@ QJsonObject AiAgentService::makeError(const QString &message)
 
 QJsonObject AiAgentService::executeTool(const QString &toolName, const QJsonObject &rawArguments)
 {
+    return executeTool(toolName, rawArguments, mDefaultAccessContext);
+}
+
+QJsonObject AiAgentService::executeToolTrusted(const QString &toolName, const QJsonObject &rawArguments)
+{
+    return executeToolInternal(
+        toolName,
+        rawArguments,
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("trusted_api")),
+        /*bypassPolicyFloor=*/true);
+}
+
+QJsonObject AiAgentService::executeTool(const QString &toolName,
+                                         const QJsonObject &rawArguments,
+                                         const AiToolExecutionContext &ctx)
+{
+    return executeToolInternal(toolName, rawArguments, ctx, /*bypassPolicyFloor=*/false);
+}
+
+QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
+                                                 const QJsonObject &rawArguments,
+                                                 const AiToolExecutionContext &ctx,
+                                                 bool bypassPolicyFloor)
+{
     auto silentGuard = AiHostRegistry::host()->createSilentLogGuard();
-    const QJsonObject arguments = normalizeToolArguments(toolName, rawArguments);
+    const AiToolAccessDecision dec = bypassPolicyFloor
+        ? AiToolAccessPolicy::evaluate(toolName, rawArguments, ctx, toolDefinitions())
+        : evaluateToolAccess(toolName, rawArguments, ctx);
+    if (!dec.allowed) {
+        return AiToolAccessPolicy::makeDeniedResponse(dec);
+    }
+    const QJsonObject &arguments = dec.effectiveArgs;
 
     auto dispatch = [&]() -> QJsonObject {
         if (toolName == QLatin1String("enable_tool_group")) {
@@ -1160,7 +1267,33 @@ QJsonObject AiAgentService::executeTool(const QString &toolName, const QJsonObje
             toolName == QLatin1String("build_gost_docx")) {
             AiBackgroundToolTask task;
             QString err;
-            if (!prepareBackgroundTool(toolName, arguments, task, &err)) return makeError(err);
+            AiToolAccessDecision prepDec;
+            if (bypassPolicyFloor) {
+                task.toolName = toolName;
+                task.originalArgs = dec.normalizedArgs;
+                task.workerArgs = dec.effectiveArgs;
+                for (IAiToolProvider *p : providers) {
+                    if (p && p->isHeavyBackgroundTool(toolName)) {
+                        task.ownerProviderId = p->providerId();
+                        if (!p->prepareBackgroundTool(toolName, task.workerArgs, task, &err)) {
+                            return makeError(err);
+                        }
+                        return finalizeBackgroundTool(task, executeBackgroundTool(toolName, task.workerArgs));
+                    }
+                }
+                for (IAiToolProvider *p : providers) {
+                    if (p && !p->preprocessUniversalBackgroundTool(toolName, task.workerArgs, task, &err)) {
+                        return makeError(err);
+                    }
+                }
+                if (task.workerArgs.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+                    task.needsPostUpload = false;
+                }
+            } else if (!prepareBackgroundTool(toolName, rawArguments, ctx, task, &err, &prepDec)) {
+                return !prepDec.allowed && !prepDec.denialCode.isEmpty()
+                    ? AiToolAccessPolicy::makeDeniedResponse(prepDec)
+                    : makeError(err);
+            }
             return finalizeBackgroundTool(task, executeBackgroundTool(toolName, task.workerArgs));
         }
         if (toolName == QLatin1String("inspect_pdf_booklet")) return AiCadOfficeEngine::inspectPdfBooklet(arguments);
@@ -1168,8 +1301,6 @@ QJsonObject AiAgentService::executeTool(const QString &toolName, const QJsonObje
         if (toolName == QLatin1String("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(arguments);
         if (toolName == QLatin1String("inspect_word_structure")) return AiWordProEngine::inspectWordStructure(arguments);
         if (toolName == QLatin1String("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(arguments);
-        if (toolName == QLatin1String("create_dwg_drawing")) return AiCadOfficeEngine::createDwgDrawing(arguments);
-        if (toolName == QLatin1String("extract_dwg_spec_data")) return AiDwgEngine::extractSpecBatch(arguments);
         if (toolName == QLatin1String("inspect_dwg")) return AiDwgEngine::inspectDwg(arguments);
         if (toolName == QLatin1String("audit_dwg")) return AiDwgEngine::auditDwg(arguments);
         if (toolName == QLatin1String("render_dwg_preview")) return AiDwgEngine::renderDwgPreview(arguments);
@@ -1179,17 +1310,11 @@ QJsonObject AiAgentService::executeTool(const QString &toolName, const QJsonObje
         if (toolName == QLatin1String("replace_dwg_text")) return AiDwgEngine::replaceDwgText(arguments);
         if (toolName == QLatin1String("fix_dwg_layers")) return AiDwgEngine::fixDwgLayers(arguments);
         if (toolName == QLatin1String("audit_purge_dwg")) return AiDwgEngine::auditPurgeDwg(arguments);
-        if (toolName == QLatin1String("build_gost_xlsx")) return AiCadOfficeEngine::buildGostXlsx(arguments);
         if (toolName == QLatin1String("ask_user_options")) return toolAskUserOptions(arguments);
         if (toolName == QLatin1String("manage_schedule")) return toolManageSchedule(arguments);
         if (toolName == QLatin1String("list_attached_folder")) return toolListAttachedFolder(arguments);
 
-        const QStringList hints = suggestSimilarToolNames(toolName, 3);
-        const QString hintStr = hints.isEmpty()
-            ? QString()
-            : QStringLiteral(" Ближайшие доступные инструменты: %1. Если нужная группа ещё не подключена, вызовите enable_tool_group.")
-                  .arg(hints.join(QStringLiteral(", ")));
-        return makeError(QStringLiteral("Unknown tool: %1.%2").arg(toolName, hintStr));
+        return AiToolAccessPolicy::makeDeniedResponse(dec);
     };
 
     QJsonObject res = dispatch();
@@ -1217,14 +1342,35 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
                                            AiBackgroundToolTask &taskOut,
                                            QString *errOut)
 {
+    return prepareBackgroundTool(toolName, rawArguments, mDefaultAccessContext, taskOut, errOut, nullptr);
+}
+
+bool AiAgentService::prepareBackgroundTool(const QString &toolName,
+                                           const QJsonObject &rawArguments,
+                                           const AiToolExecutionContext &ctx,
+                                           AiBackgroundToolTask &taskOut,
+                                           QString *errOut,
+                                           AiToolAccessDecision *decisionOut)
+{
     auto silentGuard = AiHostRegistry::host()->createSilentLogGuard();
-    const QJsonObject arguments = normalizeToolArguments(toolName, rawArguments);
+    const AiToolAccessDecision dec = evaluateToolAccess(toolName, rawArguments, ctx);
+    if (decisionOut) {
+        *decisionOut = dec;
+    }
 
     taskOut = AiBackgroundToolTask{};
     taskOut.toolName = toolName;
-    taskOut.originalArgs = arguments;
-    taskOut.workerArgs = arguments;
+    taskOut.originalArgs = dec.normalizedArgs;
+    taskOut.workerArgs = dec.effectiveArgs;
 
+    if (!dec.allowed) {
+        if (errOut) {
+            *errOut = dec.denialReason;
+        }
+        return false;
+    }
+
+    const QJsonObject &arguments = dec.effectiveArgs;
     const QList<IAiToolProvider *> providers = activeToolProviders();
 
     // 1. Provider-owned heavy background tool (e.g. index_project_archive / search_archive_content)
@@ -1271,10 +1417,8 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(workerArgs);
     if (toolName == QStringLiteral("edit_word_document")) return AiCadOfficeEngine::editWordDocument(workerArgs);
     if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);
-    if (toolName == QStringLiteral("create_dwg_drawing")) return AiCadOfficeEngine::createDwgDrawing(workerArgs);
     if (toolName == QStringLiteral("build_dwg_drawing")) return AiDwgEngine::buildDwgDrawing(workerArgs);
     if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
-    if (toolName == QStringLiteral("extract_dwg_spec_data")) return AiDwgEngine::extractSpecBatch(workerArgs);
     if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
     if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);
     if (toolName == QStringLiteral("render_dwg_preview")) return AiDwgEngine::renderDwgPreview(workerArgs);
@@ -1291,7 +1435,6 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("fix_dwg_layers")) return AiDwgEngine::fixDwgLayers(workerArgs);
     if (toolName == QStringLiteral("audit_purge_dwg")) return AiDwgEngine::auditPurgeDwg(workerArgs);
     if (toolName == QStringLiteral("build_gost_docx")) return AiCadOfficeEngine::buildGostDocx(workerArgs);
-    if (toolName == QStringLiteral("build_gost_xlsx")) return AiCadOfficeEngine::buildGostXlsx(workerArgs);
     if (toolName == QStringLiteral("parse_expertise_remarks")) return AiCadOfficeEngine::parseExpertiseRemarks(workerArgs);
     if (toolName == QStringLiteral("build_expertise_response_docx")) return AiCadOfficeEngine::buildExpertiseResponseDocx(workerArgs);
     if (toolName == QStringLiteral("web_search")) return AiWebTools::webSearch(workerArgs);

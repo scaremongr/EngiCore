@@ -1187,7 +1187,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         "Active schedules appear in the AI window UI (and VProject status bar) where the engineer can inspect or delete them. "
         "When a schedule triggers, the AI chat dock opens automatically (even if it was closed) and executes `prompt` in its own session. "
         "Always write a clear, self-contained Russian `prompt` including the exact project_id/object when scheduling a project report.",
-        true, "scheduler",
+        false, "scheduler",
         QJsonObject{
             {"action", propEnum("Operation to perform.", {"create", "list", "update", "delete", "run_now"})},
             {"schedule_id", propString("Schedule ID (required for update/delete/run_now unless unambiguous title is supplied).")},

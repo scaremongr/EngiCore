@@ -1,4 +1,5 @@
 #include "AiSchedulerManager.h"
+#include "AiToolAccessPolicy.h"
 #include "AiHostBridge.h"
 
 #include <QDir>
@@ -583,30 +584,16 @@ QJsonObject AiSchedulerManager::taskToToolJson(const AiScheduledTask &t, const Q
 QJsonObject AiSchedulerManager::executeTool(const QJsonObject &args)
 {
     const QDateTime now = QDateTime::currentDateTime();
-    QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
-    if (action.isEmpty()) action = QStringLiteral("list");
-
-    // Normalize common LLM action aliases
+    bool validAction = false;
     bool implicitEnableSet = false;
     bool implicitEnableVal = true;
-    if (action == QLatin1String("add") || action == QLatin1String("schedule") || action == QLatin1String("new")) {
-        action = QStringLiteral("create");
-    } else if (action == QLatin1String("get") || action == QLatin1String("show") || action == QLatin1String("ls")) {
-        action = QStringLiteral("list");
-    } else if (action == QLatin1String("edit") || action == QLatin1String("modify")) {
-        action = QStringLiteral("update");
-    } else if (action == QLatin1String("pause") || action == QLatin1String("disable")) {
-        action = QStringLiteral("update");
-        implicitEnableSet = true;
-        implicitEnableVal = false;
-    } else if (action == QLatin1String("resume") || action == QLatin1String("enable")) {
-        action = QStringLiteral("update");
-        implicitEnableSet = true;
-        implicitEnableVal = true;
-    } else if (action == QLatin1String("remove") || action == QLatin1String("cancel") || action == QLatin1String("rm")) {
-        action = QStringLiteral("delete");
-    } else if (action == QLatin1String("trigger") || action == QLatin1String("run") || action == QLatin1String("test")) {
-        action = QStringLiteral("run_now");
+    const QString action = AiToolAccessPolicy::normalizeScheduleAction(
+        args.value(QStringLiteral("action")).toString(),
+        &validAction,
+        &implicitEnableSet,
+        &implicitEnableVal);
+    if (!validAction) {
+        return makeErr(QStringLiteral("Неизвестное действие «%1». Используйте: create, list, update, delete, run_now.").arg(action));
     }
 
     if (action == QLatin1String("list")) {

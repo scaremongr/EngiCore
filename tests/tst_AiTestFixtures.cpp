@@ -2,6 +2,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiTestFixtures.h"
+#include "AiToolAccessPolicy.h"
 
 #include <QDir>
 #include <QFile>
@@ -18,6 +19,7 @@ private slots:
     void testDocxAndXlsxGeneratorsAndDeterminism();
     void testSha256AndCadFixtureCopy();
     void testJsonContractAndR16Fixtures();
+    void testToolAccessDescriptorTableCompleteness();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -152,6 +154,84 @@ void tst_AiTestFixtures::testJsonContractAndR16Fixtures()
         QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), emptyBlocks}}, true, &err));
     QVERIFY(!AiTestFixtures::validateToolEnvelope(
         QJsonObject{{QStringLiteral("ok"), false}}, false, &err));
+}
+
+void tst_AiTestFixtures::testToolAccessDescriptorTableCompleteness()
+{
+    const QJsonArray defs = AiAgentService::coreToolDefinitions();
+    QVERIFY(defs.size() >= 52);
+
+    QSet<QString> coreNames;
+    for (const QJsonValue &v : defs) {
+        const QJsonObject def = v.toObject();
+        const QString name = def.value(QStringLiteral("name")).toString();
+        QVERIFY(!name.isEmpty());
+        coreNames.insert(name);
+        QVERIFY2(AiToolAccessPolicy::hasCoreDescriptor(name),
+                 qPrintable(QStringLiteral("Missing descriptor in AiToolAccessPolicy for core tool: %1").arg(name)));
+
+        if (name == QLatin1String("manage_schedule")) {
+            QCOMPARE(def.value(QStringLiteral("readOnly")).toBool(true), false);
+        }
+    }
+
+    // Legacy / hidden tools must stay out of core schema exposure yet remain explicitly classified
+    for (const QString &hidden : {QStringLiteral("create_dwg_drawing"),
+                                  QStringLiteral("extract_dwg_spec_data"),
+                                  QStringLiteral("build_gost_xlsx")}) {
+        QVERIFY(!coreNames.contains(hidden));
+        QVERIFY(AiToolAccessPolicy::hasCoreDescriptor(hidden));
+        const AiToolDescriptor hd = AiToolAccessPolicy::descriptorForTool(hidden, defs);
+        QVERIFY(hd.hiddenLegacy);
+    }
+
+    // Argument-aware side-effect evaluation (including string coercion)
+    {
+        const QJsonObject norm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("manage_schedule"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("ls")}});
+        QCOMPARE(AiToolAccessPolicy::evaluateEffects(QStringLiteral("manage_schedule"), norm, defs),
+                 AiToolEffects(AiToolEffect::ScheduleRead));
+    }
+    for (const QString &mutAct : {QStringLiteral("create"), QStringLiteral("add"), QStringLiteral("update"),
+                                  QStringLiteral("pause"), QStringLiteral("resume"), QStringLiteral("delete"),
+                                  QStringLiteral("rm"), QStringLiteral("run_now"), QStringLiteral("run")}) {
+        const QJsonObject norm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("manage_schedule"),
+            QJsonObject{{QStringLiteral("action"), mutAct}});
+        QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("manage_schedule"), norm, defs)
+                    .testFlag(AiToolEffect::ScheduleMutate));
+    }
+
+    // Analytical tools become ExportFile / Network / ExternalProcess when parameters request them
+    {
+        const QJsonObject normAudit = AiAgentService::normalizeToolArguments(
+            QStringLiteral("audit_project_consistency"),
+            QJsonObject{{QStringLiteral("generate_report_docx"), QStringLiteral("true")}});
+        QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("audit_project_consistency"), normAudit, defs)
+                    .testFlag(AiToolEffect::ExportFile));
+    }
+    {
+        const QJsonObject normNorm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("audit_normative_references"),
+            QJsonObject{{QStringLiteral("verify_online"), QStringLiteral("true")}});
+        QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("audit_normative_references"), normNorm, defs)
+                    .testFlag(AiToolEffect::Network));
+    }
+    {
+        const QJsonObject normRender = AiAgentService::normalizeToolArguments(
+            QStringLiteral("render_dwg_preview"),
+            QJsonObject{{QStringLiteral("use_autocad_plot"), true}});
+        QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("render_dwg_preview"), normRender, defs)
+                    .testFlag(AiToolEffect::ExternalProcess));
+    }
+    {
+        const QJsonObject normIfc = AiAgentService::normalizeToolArguments(
+            QStringLiteral("audit_ifc_model"),
+            QJsonObject{{QStringLiteral("export_report_xlsx"), QStringLiteral("C:/tmp/ifc.xlsx")}});
+        QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("audit_ifc_model"), normIfc, defs)
+                    .testFlag(AiToolEffect::ExportFile));
+    }
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

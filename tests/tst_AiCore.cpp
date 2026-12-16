@@ -13,8 +13,10 @@
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
+#include "AiBridgeServer.h"
 #include "AiTestFixtures.h"
 #include "AiToolCancellation.h"
+#include "AiWebTools.h"
 #include "AiWordProEngine.h"
 
 #ifdef AICORE_HAS_UI
@@ -29,14 +31,20 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalSocket>
 #include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QUuid>
 #include <QtTest>
 
 namespace {
@@ -220,6 +228,7 @@ private slots:
     void testDlpPrivacyShieldStandalone();
     void testCronScheduleStandalone();
     void testLoopGuardAndNormalization();
+    void testToolAccessPolicyMatrixAndR17();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -1953,6 +1962,323 @@ void tst_AiCore::testLoopGuardAndNormalization()
         QJsonObject{{"path", QStringLiteral("C:/tmp/test.dwg")}},
         &notes);
     QCOMPARE(norm.value(QStringLiteral("file_path")).toString(), QStringLiteral("C:/tmp/test.dwg"));
+}
+
+void tst_AiCore::testToolAccessPolicyMatrixAndR17()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString folderA = tmp.filePath(QStringLiteral("attached_a"));
+    QVERIFY(QDir().mkpath(folderA));
+    const QString notePath = QDir(folderA).filePath(QStringLiteral("note.txt"));
+    {
+        QFile f(notePath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("A05 access policy fixture");
+    }
+
+    QString err;
+    QString docOld, docNew, docCopy;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), docOld, docNew, docCopy, &err), qPrintable(err));
+
+    // Registering stubs for R17: host bridge, custom provider, scheduler, web TCP listener, and legacy script batch
+    class R17ToolProvider final : public IAiToolProvider
+    {
+    public:
+        int readCalls = 0;
+        int mutateCalls = 0;
+
+        QString providerId() const override { return QStringLiteral("r17_stub_provider"); }
+        QJsonArray toolDefinitions() const override
+        {
+            return QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("demo_read_project")},
+                    {QStringLiteral("description"), QStringLiteral("Read-only stub host tool")},
+                    {QStringLiteral("readOnly"), true},
+                    {QStringLiteral("category"), QStringLiteral("project")},
+                    {QStringLiteral("inputSchema"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}, {QStringLiteral("properties"), QJsonObject{}}}}
+                },
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("demo_mutate_project")},
+                    {QStringLiteral("description"), QStringLiteral("Mutating stub host tool")},
+                    {QStringLiteral("readOnly"), false},
+                    {QStringLiteral("category"), QStringLiteral("project")},
+                    {QStringLiteral("inputSchema"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}, {QStringLiteral("properties"), QJsonObject{}}}}
+                }
+            };
+        }
+        bool handlesTool(const QString &toolName) const override
+        {
+            return toolName == QLatin1String("demo_read_project") ||
+                   toolName == QLatin1String("demo_mutate_project");
+        }
+        QJsonObject executeTool(const QString &toolName, const QJsonObject &) override
+        {
+            if (toolName == QLatin1String("demo_read_project")) {
+                ++readCalls;
+                return AiAgentService::makeOk(QJsonObject{{QStringLiteral("read"), true}});
+            }
+            if (toolName == QLatin1String("demo_mutate_project")) {
+                ++mutateCalls;
+                return AiAgentService::makeOk(QJsonObject{{QStringLiteral("mutated"), true}});
+            }
+            return AiAgentService::makeError(QStringLiteral("Unexpected stub tool"));
+        }
+    };
+
+    RecordingUploadHostBridge recHost;
+    AiHostRegistry::setHost(&recHost);
+    auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+    AiAgentService svc;
+    R17ToolProvider providerStub;
+    svc.addToolProvider(&providerStub);
+
+    AiSchedulerManager sched(nullptr, tmp.filePath(QStringLiteral("sched.json")));
+    QVERIFY(sched.load());
+    QSignalSpy schedChangedSpy(&sched, &AiSchedulerManager::schedulesChanged);
+    QSignalSpy schedFiredSpy(&sched, &AiSchedulerManager::taskTriggered);
+    svc.setSchedulerManager(&sched);
+
+    QTcpServer netStub;
+    QVERIFY(netStub.listen(QHostAddress::LocalHost, 0));
+    int netHits = 0;
+    QObject::connect(&netStub, &QTcpServer::newConnection, &netStub, [&netStub, &netHits]() {
+        ++netHits;
+        while (QTcpSocket *sock = netStub.nextPendingConnection()) {
+            sock->disconnectFromHost();
+            sock->deleteLater();
+        }
+    });
+    const AiWebSearchConfig prevWebCfg = AiWebTools::config();
+    AiWebSearchConfig testWebCfg;
+    testWebCfg.enabled = true;
+    testWebCfg.provider = QStringLiteral("searxng");
+    testWebCfg.customEndpoint = QStringLiteral("http://127.0.0.1:%1/search").arg(netStub.serverPort());
+    AiWebTools::setConfig(testWebCfg);
+    auto restoreWebCfg = qScopeGuard([&prevWebCfg]() { AiWebTools::setConfig(prevWebCfg); });
+
+    const QString scriptMarker = tmp.filePath(QStringLiteral("legacy_script_executed.flag"));
+    const QString mockAcadCmd = tmp.filePath(QStringLiteral("mock_acad.cmd"));
+    {
+        QFile f(mockAcadCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        f.write("@echo off\r\necho ran > \"");
+        f.write(QDir::toNativeSeparators(scriptMarker).toUtf8());
+        f.write("\"\r\n");
+    }
+
+    // ── A. ReadOnly / Capability / Reserved-Field checks before LocalPilot lock ──
+    QVERIFY(!svc.isReadOnlyTool(QStringLiteral("manage_schedule")));
+    QVERIFY(svc.isReadOnlyToolCall(QStringLiteral("manage_schedule"), QJsonObject{{QStringLiteral("action"), QStringLiteral("list")}}));
+    QVERIFY(!svc.isReadOnlyToolCall(QStringLiteral("manage_schedule"), QJsonObject{{QStringLiteral("action"), QStringLiteral("create")}}));
+    QVERIFY(svc.isReadOnlyToolCall(QStringLiteral("audit_project_consistency"), QJsonObject{}));
+    QVERIFY(!svc.isReadOnlyToolCall(QStringLiteral("audit_project_consistency"), QJsonObject{{QStringLiteral("generate_report_docx"), true}}));
+    QVERIFY(!AiAgentService::isHeavyBackgroundTool(QStringLiteral("create_dwg_drawing")));
+    QVERIFY(!AiAgentService::isHeavyBackgroundTool(QStringLiteral("extract_dwg_spec_data")));
+    QVERIFY(!AiAgentService::isHeavyBackgroundTool(QStringLiteral("build_gost_xlsx")));
+
+    // Smuggled _allowed_folders must be stripped for untrusted callers; caller ctx folders must work
+    {
+        const AiToolExecutionContext chatNoFolder = AiToolExecutionContext::makeInteractiveChat(0, QStringList{}, true);
+        const QJsonObject deniedSmuggle = svc.executeTool(
+            QStringLiteral("list_attached_folder"),
+            QJsonObject{{QStringLiteral("_allowed_folders"), QJsonArray{folderA}}},
+            chatNoFolder);
+        QVERIFY(!deniedSmuggle.value(QStringLiteral("ok")).toBool());
+
+        const AiToolExecutionContext chatWithFolder = AiToolExecutionContext::makeInteractiveChat(0, QStringList{folderA}, true);
+        const QJsonObject allowedList = svc.executeTool(
+            QStringLiteral("list_attached_folder"),
+            QJsonObject{{QStringLiteral("extensions"), QJsonArray{QStringLiteral("txt")}}},
+            chatWithFolder);
+        QVERIFY2(allowedList.value(QStringLiteral("ok")).toBool(), qPrintable(allowedList.value(QStringLiteral("error")).toString()));
+        QCOMPARE(allowedList.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_files")).toInt(), 1);
+    }
+
+    // Legacy / hidden / unknown tools must fail uniformly in direct, background, eval, and interactive routes
+    for (const QString &badTool : {QStringLiteral("create_dwg_drawing"),
+                                   QStringLiteral("extract_dwg_spec_data"),
+                                   QStringLiteral("build_gost_xlsx"),
+                                   QStringLiteral("nonexistent_tool_xyz")}) {
+        const QJsonObject args{{QStringLiteral("accoreconsole_path"), mockAcadCmd},
+                               {QStringLiteral("lisp_or_script"), QStringLiteral("(princ \"x\")")}};
+        const QJsonObject rDirect = svc.executeTool(badTool, args, AiToolExecutionContext::makeInteractiveChat(2, {}, true));
+        QVERIFY(!rDirect.value(QStringLiteral("ok")).toBool());
+        QVERIFY(rDirect.value(QStringLiteral("denied")).toBool());
+
+        AiBackgroundToolTask task;
+        QString prepErr;
+        AiToolAccessDecision prepDec;
+        QVERIFY(!svc.prepareBackgroundTool(badTool, args, AiToolExecutionContext::makeEvalSandbox(), task, &prepErr, &prepDec));
+        QVERIFY(!prepDec.allowed);
+        QVERIFY(!QFileInfo::exists(scriptMarker));
+    }
+
+    // ── B. R17: LocalPilot lockdown across direct, background, and named-pipe bridge routes ──
+    AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot();
+    pilotCtx.trustedAllowedFolders = QStringList{folderA};
+    svc.setDefaultAccessContext(pilotCtx);
+
+    AiBridgeServer bridge(&svc);
+    const QString pipeName = QStringLiteral("aicore-a05-r17-%1")
+        .arg(QUuid::createUuid().toString(QUuid::Id128).left(12));
+    QVERIFY2(bridge.start(pipeName), "Failed to start isolated test AiBridgeServer");
+    auto stopBridge = qScopeGuard([&bridge]() { bridge.stop(); });
+
+    QLocalSocket client;
+    client.connectToServer(pipeName);
+    QVERIFY2(client.waitForConnected(3000), qPrintable(client.errorString()));
+
+    auto callBridge = [&client](const QString &toolName, const QJsonObject &arguments) -> QJsonObject {
+        static int sReqId = 1;
+        const QJsonObject req{
+            {QStringLiteral("id"), sReqId++},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), toolName},
+                {QStringLiteral("arguments"), arguments}
+            }}
+        };
+        QByteArray line = QJsonDocument(req).toJson(QJsonDocument::Compact);
+        line.append('\n');
+        client.write(line);
+        client.flush();
+
+        QByteArray buf;
+        QElapsedTimer et;
+        et.start();
+        while (et.elapsed() < 5000) {
+            if (client.bytesAvailable() > 0 || client.waitForReadyRead(100)) {
+                buf.append(client.readAll());
+                const int nl = buf.indexOf('\n');
+                if (nl >= 0) {
+                    return QJsonDocument::fromJson(buf.left(nl)).object();
+                }
+            }
+            QCoreApplication::processEvents();
+        }
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Bridge timeout")}};
+    };
+
+    const QString blockedDocxOut = tmp.filePath(QStringLiteral("r17_blocked_export.docx"));
+    const QString blockedPdfOut = tmp.filePath(QStringLiteral("r17_blocked_render.pdf"));
+    struct ForbiddenCase {
+        QString tool;
+        QJsonObject args;
+        QString expectedCode;
+        bool isHeavy;
+    };
+    const QList<ForbiddenCase> forbiddenCases = {
+        {QStringLiteral("web_search"),
+         QJsonObject{{QStringLiteral("query"), QStringLiteral("СП 60.13330")}},
+         QStringLiteral("network_disabled"), false},
+        {QStringLiteral("fetch_web_page"),
+         QJsonObject{{QStringLiteral("url"), QStringLiteral("http://127.0.0.1:%1/page").arg(netStub.serverPort())}},
+         QStringLiteral("network_disabled"), false},
+        {QStringLiteral("audit_normative_references"),
+         QJsonObject{{QStringLiteral("file_path"), docOld}, {QStringLiteral("verify_online"), QStringLiteral("true")}},
+         QStringLiteral("network_disabled"), true},
+        {QStringLiteral("demo_mutate_project"),
+         QJsonObject{{QStringLiteral("project_id"), 42}},
+         QStringLiteral("project_mutation_forbidden"), false},
+        {QStringLiteral("manage_schedule"),
+         QJsonObject{{QStringLiteral("action"), QStringLiteral("create")},
+                     {QStringLiteral("title"), QStringLiteral("Запрещённая задача")},
+                     {QStringLiteral("prompt"), QStringLiteral("test")},
+                     {QStringLiteral("cron"), QStringLiteral("0 9 * * *")}},
+         QStringLiteral("schedule_mutation_forbidden"), false},
+        {QStringLiteral("manage_schedule"),
+         QJsonObject{{QStringLiteral("action"), QStringLiteral("pause")},
+                     {QStringLiteral("schedule_id"), QStringLiteral("s1")}},
+         QStringLiteral("schedule_mutation_forbidden"), false},
+        {QStringLiteral("audit_project_consistency"),
+         QJsonObject{{QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), docOld}}}},
+                     {QStringLiteral("generate_report_docx"), true}},
+         QStringLiteral("local_export_forbidden"), true},
+        {QStringLiteral("build_gost_docx"),
+         QJsonObject{{QStringLiteral("title"), QStringLiteral("Blocked")},
+                     {QStringLiteral("output_path"), blockedDocxOut}},
+         QStringLiteral("local_export_forbidden"), true},
+        {QStringLiteral("render_dwg_preview"),
+         QJsonObject{{QStringLiteral("file_path"), docOld},
+                     {QStringLiteral("use_autocad_plot"), true}},
+         QStringLiteral("external_process_forbidden"), true},
+        {QStringLiteral("convert_to_pdf"),
+         QJsonObject{{QStringLiteral("file_path"), docOld},
+                     {QStringLiteral("output_path"), blockedPdfOut}},
+         QStringLiteral("external_process_forbidden"), true},
+        {QStringLiteral("create_dwg_drawing"),
+         QJsonObject{{QStringLiteral("accoreconsole_path"), mockAcadCmd},
+                     {QStringLiteral("lisp_or_script"), QStringLiteral("(command \"_line\")")}},
+         QStringLiteral("legacy_tool_forbidden"), false}
+    };
+
+    for (const ForbiddenCase &fc : forbiddenCases) {
+        const QJsonObject directRes = svc.executeTool(fc.tool, fc.args);
+        const QJsonObject bridgeRes = callBridge(fc.tool, fc.args);
+
+        QVERIFY2(!directRes.value(QStringLiteral("ok")).toBool(), qPrintable(fc.tool));
+        QVERIFY2(!bridgeRes.value(QStringLiteral("ok")).toBool(), qPrintable(fc.tool));
+        QCOMPARE(directRes.value(QStringLiteral("denial_code")).toString(), fc.expectedCode);
+        QCOMPARE(bridgeRes.value(QStringLiteral("denial_code")).toString(), fc.expectedCode);
+        QCOMPARE(bridgeRes.value(QStringLiteral("error")).toString(), directRes.value(QStringLiteral("error")).toString());
+
+        if (fc.isHeavy) {
+            AiBackgroundToolTask bgTask;
+            QString bgErr;
+            AiToolAccessDecision bgDec;
+            QVERIFY(!svc.prepareBackgroundTool(fc.tool, fc.args, pilotCtx, bgTask, &bgErr, &bgDec));
+            QCOMPARE(bgDec.denialCode, fc.expectedCode);
+            QCOMPARE(bgErr, directRes.value(QStringLiteral("error")).toString());
+        }
+    }
+
+    // All stub side-effect counters and artifacts MUST be zero
+    QCOMPARE(netHits, 0);
+    QCOMPARE(recHost.totalUploadCalls(), 0);
+    QCOMPARE(providerStub.mutateCalls, 0);
+    QCOMPARE(schedChangedSpy.count(), 0);
+    QCOMPARE(schedFiredSpy.count(), 0);
+    QCOMPARE(sched.totalTaskCount(), 0);
+    QVERIFY(!QFileInfo::exists(scriptMarker));
+    QVERIFY(!QFileInfo::exists(blockedDocxOut));
+    QVERIFY(!QFileInfo::exists(blockedPdfOut));
+
+    // Allowed reads in LocalPilot must work seamlessly across direct and bridge routes
+    const QJsonObject schedListDirect = svc.executeTool(
+        QStringLiteral("manage_schedule"), QJsonObject{{QStringLiteral("action"), QStringLiteral("list")}});
+    const QJsonObject schedListBridge = callBridge(
+        QStringLiteral("manage_schedule"), QJsonObject{{QStringLiteral("action"), QStringLiteral("list")}});
+    QVERIFY(schedListDirect.value(QStringLiteral("ok")).toBool());
+    QVERIFY(schedListBridge.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject readDocDirect = svc.executeTool(
+        QStringLiteral("read_document_content"), QJsonObject{{QStringLiteral("file_path"), docOld}});
+    const QJsonObject readDocBridge = callBridge(
+        QStringLiteral("read_document_content"), QJsonObject{{QStringLiteral("file_path"), docOld}});
+    QVERIFY(readDocDirect.value(QStringLiteral("ok")).toBool());
+    QVERIFY(readDocBridge.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject hostReadRes = svc.executeTool(QStringLiteral("demo_read_project"), QJsonObject{});
+    QVERIFY(hostReadRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(providerStub.readCalls, 1);
+
+    const QJsonObject attachedOk = svc.executeTool(QStringLiteral("list_attached_folder"), QJsonObject{});
+    QVERIFY(attachedOk.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(attachedOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_files")).toInt(), 1);
+
+    // Explicit trusted programmatic API still succeeds for supported tools
+    const QString trustedDocOut = tmp.filePath(QStringLiteral("r17_trusted_gost.docx"));
+    const QJsonObject trustedBuild = svc.executeToolTrusted(
+        QStringLiteral("build_gost_docx"),
+        QJsonObject{{QStringLiteral("title"), QStringLiteral("Доверенный вызов")},
+                    {QStringLiteral("intro_text"), QStringLiteral("Тест А05")},
+                    {QStringLiteral("output_path"), trustedDocOut}});
+    QVERIFY2(trustedBuild.value(QStringLiteral("ok")).toBool(),
+             qPrintable(trustedBuild.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo::exists(trustedDocOut));
 }
 
 #ifdef AICORE_HAS_UI

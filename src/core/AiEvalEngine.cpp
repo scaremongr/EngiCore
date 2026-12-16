@@ -6,6 +6,7 @@
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
 #include "AiPrivacyShield.h"
+#include "AiToolAccessPolicy.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
 
@@ -476,7 +477,10 @@ bool AiEvalEngine::isToolBlockedInEvalSandbox(const QString &toolName)
         QStringLiteral("update_bim_model"),
         QStringLiteral("update_bim_help"),
         QStringLiteral("open_plot_in_editor"),
-        QStringLiteral("open_ui_view")
+        QStringLiteral("open_ui_view"),
+        QStringLiteral("create_dwg_drawing"),
+        QStringLiteral("extract_dwg_spec_data"),
+        QStringLiteral("build_gost_xlsx")
     };
     return kBlockedDbWriteTools.contains(toolName);
 }
@@ -3469,13 +3473,12 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
         tr.rawArgs = tc.arguments;
 
         QStringList normNotes;
-        QJsonObject effectiveArgs = AiAgentService::normalizeToolArguments(tc.name, tc.arguments, &normNotes);
+        const QJsonObject sanitizedArgs = AiToolAccessPolicy::stripReservedServiceArgs(tc.arguments);
+        QJsonObject effectiveArgs = AiAgentService::normalizeToolArguments(tc.name, sanitizedArgs, &normNotes);
         tr.normalizationNotes = normNotes;
         if (!normNotes.isEmpty()) mCurrentReport.normalizedCallsCount++;
 
-        // Always enforce strict DB-upload sandbox flag!
-        effectiveArgs.insert(QStringLiteral("_no_db_upload"), true);
-
+        const AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox();
         const AiLoopGuardDecision loopDec = mCaseLoopGuard.checkBeforeExecute(tc.name, effectiveArgs);
         QString loopWarnHint = (loopDec.action == AiLoopGuardAction::WarnRepeat) ? loopDec.hint : QString();
 
@@ -3512,62 +3515,70 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
         } else if (isDbReadToolMockedInEvalSandbox(tc.name) || isMockedWebCase) {
             tr.blockedBySandbox = !isMockedWebCase;
             toolRes = sandboxMockForDbReadTool(tc.name, mCurrentReport.caseId, effectiveArgs);
-        } else if (tc.name == QLatin1String("ask_user_options")) {
-            toolRes = mService ? mService->executeTool(tc.name, effectiveArgs)
-                               : QJsonObject{{"ok", true}, {"result", effectiveArgs}};
-            pausedForUserChoice = true;
-            QStringList optLabels;
-            for (const QJsonValue &ov : effectiveArgs.value("options").toArray()) {
-                if (ov.isObject()) {
-                    const QString lbl = ov.toObject().value("label").toString().trimmed();
-                    if (!lbl.isEmpty()) optLabels.append(lbl);
-                } else if (ov.isString()) {
-                    optLabels.append(ov.toString().trimmed());
-                }
-            }
-            choiceSummary = effectiveArgs.value("question").toString().trimmed();
-            if (!optLabels.isEmpty()) {
-                choiceSummary += QStringLiteral(" (%1)").arg(optLabels.join(QStringLiteral(" | ")));
-            }
         } else {
-            // Redirect default output paths into our isolated case temp directory when not specified
-            if (mCaseTempDir) {
-                const int seq = mCurrentReport.toolCallsCount + 1;
-                if (!effectiveArgs.contains("output_path")) {
-                    if (tc.name == QLatin1String("edit_word_document") || tc.name == QLatin1String("review_word_document") ||
-                        tc.name == QLatin1String("build_gost_docx") || tc.name == QLatin1String("generate_iul_docx") ||
-                        tc.name == QLatin1String("build_expertise_response_docx") || tc.name == QLatin1String("merge_word_documents")) {
-                        effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.docx").arg(seq)));
-                    } else if (tc.name == QLatin1String("edit_excel_document") || tc.name == QLatin1String("build_excel_pro") ||
-                               tc.name == QLatin1String("merge_excel_specs")) {
-                        effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.xlsx").arg(seq)));
-                    } else if (tc.name == QLatin1String("build_dwg_drawing") || tc.name == QLatin1String("modify_dwg_geometry") ||
-                               tc.name == QLatin1String("edit_dwg_attributes") || tc.name == QLatin1String("replace_dwg_text") ||
-                               tc.name == QLatin1String("fix_dwg_layers") || tc.name == QLatin1String("audit_purge_dwg")) {
-                        effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.dwg").arg(seq)));
+            const AiToolAccessDecision accessDec = mService
+                ? mService->evaluateToolAccess(tc.name, tc.arguments, evalCtx)
+                : AiToolAccessPolicy::evaluate(tc.name, tc.arguments, evalCtx, AiAgentService::coreToolDefinitions());
+            if (!accessDec.allowed) {
+                tr.blockedBySandbox = true;
+                toolRes = AiToolAccessPolicy::makeDeniedResponse(accessDec);
+            } else if (tc.name == QLatin1String("ask_user_options")) {
+                toolRes = mService ? mService->executeTool(tc.name, effectiveArgs, evalCtx)
+                                   : QJsonObject{{"ok", true}, {"result", effectiveArgs}};
+                pausedForUserChoice = true;
+                QStringList optLabels;
+                for (const QJsonValue &ov : effectiveArgs.value("options").toArray()) {
+                    if (ov.isObject()) {
+                        const QString lbl = ov.toObject().value("label").toString().trimmed();
+                        if (!lbl.isEmpty()) optLabels.append(lbl);
+                    } else if (ov.isString()) {
+                        optLabels.append(ov.toString().trimmed());
                     }
                 }
-                if (tc.name == QLatin1String("publish_dwg_album") && !effectiveArgs.contains("output_pdf")) {
-                    effectiveArgs.insert("output_pdf", mCaseTempDir->filePath(QStringLiteral("eval_album_%1.pdf").arg(seq)));
-                } else if (tc.name == QLatin1String("extract_dwg_boq") && effectiveArgs.value("generate_spec_dwg").toBool() && !effectiveArgs.contains("output_spec_dwg")) {
-                    effectiveArgs.insert("output_spec_dwg", mCaseTempDir->filePath(QStringLiteral("eval_spec_%1.dwg").arg(seq)));
-                } else if (tc.name == QLatin1String("analyze_mep_network") && effectiveArgs.value("annotate_dwg").toBool() && !effectiveArgs.contains("output_annotated_dwg")) {
-                    effectiveArgs.insert("output_annotated_dwg", mCaseTempDir->filePath(QStringLiteral("eval_mep_%1.dwg").arg(seq)));
-                } else if (tc.name == QLatin1String("diff_dwg_drawings") && effectiveArgs.value("add_revision_clouds").toBool() && !effectiveArgs.contains("output_revcloud_path")) {
-                    effectiveArgs.insert("output_revcloud_path", mCaseTempDir->filePath(QStringLiteral("eval_revcloud_%1.dwg").arg(seq)));
-                } else if (tc.name == QLatin1String("extract_ifc_boq") && !effectiveArgs.contains("output_xlsx") && !effectiveArgs.contains("output_path")) {
-                    effectiveArgs.insert("output_xlsx", mCaseTempDir->filePath(QStringLiteral("eval_ifc_boq_%1.xlsx").arg(seq)));
-                } else if (tc.name == QLatin1String("convert_cad_bim") && !effectiveArgs.contains("output_path")) {
-                    effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_conv_%1.dwg").arg(seq)));
-                } else if (tc.name == QLatin1String("coordinate_project_drawings") && effectiveArgs.value("save_merged_dwg").toBool() && !effectiveArgs.contains("output_merged_dwg")) {
-                    effectiveArgs.insert("output_merged_dwg", mCaseTempDir->filePath(QStringLiteral("eval_coord_%1.dwg").arg(seq)));
-                } else if (tc.name == QLatin1String("merge_pdf_files") && !effectiveArgs.contains("output_path")) {
-                    effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_merged_%1.pdf").arg(seq)));
+                choiceSummary = effectiveArgs.value("question").toString().trimmed();
+                if (!optLabels.isEmpty()) {
+                    choiceSummary += QStringLiteral(" (%1)").arg(optLabels.join(QStringLiteral(" | ")));
                 }
+            } else {
+                // Redirect default output paths into our isolated case temp directory when not specified
+                if (mCaseTempDir) {
+                    const int seq = mCurrentReport.toolCallsCount + 1;
+                    if (!effectiveArgs.contains("output_path")) {
+                        if (tc.name == QLatin1String("edit_word_document") || tc.name == QLatin1String("review_word_document") ||
+                            tc.name == QLatin1String("build_gost_docx") || tc.name == QLatin1String("generate_iul_docx") ||
+                            tc.name == QLatin1String("build_expertise_response_docx") || tc.name == QLatin1String("merge_word_documents")) {
+                            effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.docx").arg(seq)));
+                        } else if (tc.name == QLatin1String("edit_excel_document") || tc.name == QLatin1String("build_excel_pro") ||
+                                   tc.name == QLatin1String("merge_excel_specs")) {
+                            effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.xlsx").arg(seq)));
+                        } else if (tc.name == QLatin1String("build_dwg_drawing") || tc.name == QLatin1String("modify_dwg_geometry") ||
+                                   tc.name == QLatin1String("edit_dwg_attributes") || tc.name == QLatin1String("replace_dwg_text") ||
+                                   tc.name == QLatin1String("fix_dwg_layers") || tc.name == QLatin1String("audit_purge_dwg")) {
+                            effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.dwg").arg(seq)));
+                        }
+                    }
+                    if (tc.name == QLatin1String("publish_dwg_album") && !effectiveArgs.contains("output_pdf")) {
+                        effectiveArgs.insert("output_pdf", mCaseTempDir->filePath(QStringLiteral("eval_album_%1.pdf").arg(seq)));
+                    } else if (tc.name == QLatin1String("extract_dwg_boq") && effectiveArgs.value("generate_spec_dwg").toBool() && !effectiveArgs.contains("output_spec_dwg")) {
+                        effectiveArgs.insert("output_spec_dwg", mCaseTempDir->filePath(QStringLiteral("eval_spec_%1.dwg").arg(seq)));
+                    } else if (tc.name == QLatin1String("analyze_mep_network") && effectiveArgs.value("annotate_dwg").toBool() && !effectiveArgs.contains("output_annotated_dwg")) {
+                        effectiveArgs.insert("output_annotated_dwg", mCaseTempDir->filePath(QStringLiteral("eval_mep_%1.dwg").arg(seq)));
+                    } else if (tc.name == QLatin1String("diff_dwg_drawings") && effectiveArgs.value("add_revision_clouds").toBool() && !effectiveArgs.contains("output_revcloud_path")) {
+                        effectiveArgs.insert("output_revcloud_path", mCaseTempDir->filePath(QStringLiteral("eval_revcloud_%1.dwg").arg(seq)));
+                    } else if (tc.name == QLatin1String("extract_ifc_boq") && !effectiveArgs.contains("output_xlsx") && !effectiveArgs.contains("output_path")) {
+                        effectiveArgs.insert("output_xlsx", mCaseTempDir->filePath(QStringLiteral("eval_ifc_boq_%1.xlsx").arg(seq)));
+                    } else if (tc.name == QLatin1String("convert_cad_bim") && !effectiveArgs.contains("output_path")) {
+                        effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_conv_%1.dwg").arg(seq)));
+                    } else if (tc.name == QLatin1String("coordinate_project_drawings") && effectiveArgs.value("save_merged_dwg").toBool() && !effectiveArgs.contains("output_merged_dwg")) {
+                        effectiveArgs.insert("output_merged_dwg", mCaseTempDir->filePath(QStringLiteral("eval_coord_%1.dwg").arg(seq)));
+                    } else if (tc.name == QLatin1String("merge_pdf_files") && !effectiveArgs.contains("output_path")) {
+                        effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_merged_%1.pdf").arg(seq)));
+                    }
+                }
+                emit caseStepProgress(mCurrentIndex, QStringLiteral("Выполняю инструмент %1...").arg(tc.name));
+                toolRes = mService ? mService->executeTool(tc.name, effectiveArgs, evalCtx)
+                                   : QJsonObject{{"ok", false}, {"error", QStringLiteral("AiAgentService unavailable")}};
             }
-            emit caseStepProgress(mCurrentIndex, QStringLiteral("Выполняю инструмент %1...").arg(tc.name));
-            toolRes = mService ? mService->executeTool(tc.name, effectiveArgs)
-                               : QJsonObject{{"ok", false}, {"error", QStringLiteral("AiAgentService unavailable")}};
         }
 
         tr.elapsedMs = et.elapsed();
