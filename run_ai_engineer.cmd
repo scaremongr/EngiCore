@@ -105,8 +105,8 @@ if not defined AICORE_DWG_CORE (
         "%EXE_DIR%AiDwgCore\AiDwgCore.exe"
         "%ROOT%\dwg_core\bin\x64\Release\AiDwgCore.exe"
         "%ROOT%\dwg_core\bin\x64\Debug\AiDwgCore.exe"
-        "%ROOT%\..\BUILDS\bin64\exe\AiDwgCore\AiDwgCore.exe"
-        "%ROOT%\..\BUILDSd\bin64\exe\AiDwgCore\AiDwgCore.exe"
+        "%ROOT%\dwg_core\bin\Release\AiDwgCore.exe"
+        "%ROOT%\dwg_core\bin\Debug\AiDwgCore.exe"
     ) do if not defined AICORE_DWG_CORE if exist "%%~fC" set "AICORE_DWG_CORE=%%~fC"
 )
 
@@ -114,7 +114,7 @@ set "PATH=%EXE_DIR%;%QT_BIN_DIR%;%PATH%"
 
 if "%WAIT_EXIT%"=="1" (
     "%EXE_PATH%" %APP_ARGS%
-    exit /b %ERRORLEVEL%
+    exit /b !ERRORLEVEL!
 ) else (
     start "" "%EXE_PATH%" %APP_ARGS%
     exit /b 0
