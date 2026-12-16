@@ -1,0 +1,39 @@
+# Out-of-source builds, validation artifacts
+/build/
+/build_*/
+/out/
+/cmake-build-*/
+/artifacts/
+/CMakeUserPresets.json
+/CMakeFiles/
+/CMakeCache.txt
+/CTestTestfile.cmake
+/cmake_install.cmake
+/Testing/
+
+# Qt / qmake
+.qmake.stash
+.qmake.cache
+Makefile
+Makefile.Debug
+Makefile.Release
+debug/
+release/
+target_wrapper.bat
+moc_*.cpp
+qrc_*.cpp
+ui_*.h
+*.pro.user*
+
+# IDE and local settings
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.VC.db
+*.obj
+*.pdb
+.env
+.env.*
+!.env.example

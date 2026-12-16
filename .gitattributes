@@ -1,0 +1,16 @@
+* text=auto
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.sln text eol=crlf
+*.md text eol=lf
+*.dwg binary
+*.docx binary
+*.xlsx binary
+*.pdf binary
+*.png binary
+
+# Preserve the original audit snapshots byte for byte, including legacy line endings.
+/ai_core_audit.md -text diff
+/ai_core_strategy.md -text diff
+/ai_core_review_results.json -text diff
