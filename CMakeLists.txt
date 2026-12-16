@@ -94,6 +94,8 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiSpecialistDelegator.h
     src/core/runtime/AiToolCatalog.h
+    src/core/security/AiOutboundEgressGate.h
+    src/core/security/AiUnifiedPolicyEngine.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -160,6 +162,8 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
     src/core/runtime/AiToolCatalog.cpp
+    src/core/security/AiOutboundEgressGate.cpp
+    src/core/security/AiUnifiedPolicyEngine.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp
@@ -378,4 +382,19 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
     add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests)
+
+    add_executable(AiCoreSecurityTests
+        tests/tst_AiSecurity.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreSecurityTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreSecurityTests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreSecurityTests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
+    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests)
 endif()

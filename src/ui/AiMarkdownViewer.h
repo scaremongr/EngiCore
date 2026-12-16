@@ -2,6 +2,7 @@
 #define AIMARKDOWNVIEWER_H
 
 #include "AiCoreUi_global.h"
+#include "AiPrivacyShield.h"
 
 #include <QDialog>
 #include <QList>
@@ -63,8 +64,12 @@ public:
                                         int fontPointSize,
                                         QList<AiMdTocItem> *tocOut = nullptr);
 
+    void setPolicyPrivacyConfig(const AiPrivacyConfig &cfg) { mPolicyConfig = cfg; }
+    const AiPrivacyConfig &policyPrivacyConfig() const { return mPolicyConfig; }
+
 signals:
     void linkActivated(const QUrl &url);
+    void linkBlocked(const QUrl &url, const QString &decisionCode, const QString &reason);
     void saved();
 
 protected:
@@ -122,6 +127,7 @@ private:
     bool mModified = false;
     bool mTocVisible = true;
     int mFontPointSize = 10;
+    AiPrivacyConfig mPolicyConfig = AiPrivacyShield::config();
 };
 
 /// Standalone resizable dialog wrapping AiMarkdownViewerWidget with optional version history button.

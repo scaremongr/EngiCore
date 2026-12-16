@@ -1,5 +1,6 @@
 #include "AiMarkdownViewer.h"
 #include "AiHostBridge.h"
+#include "security/AiUnifiedPolicyEngine.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -585,6 +586,17 @@ void AiMarkdownViewerWidget::onAnchorClicked(const QUrl &url)
         mPreview->scrollToAnchor(url.fragment());
         return;
     }
+
+    AiPolicyRequest req;
+    req.channel = QStringLiteral("interactive_chat");
+    req.runtimeProfile = AiPrivacyShield::runtimeProfile();
+    req.userConfig = mPolicyConfig;
+    const AiPolicyDecision dec = AiUnifiedPolicyEngine::evaluateLinkOpen(url, req);
+    if (!dec.allowed) {
+        emit linkBlocked(url, dec.decisionCode, dec.reason);
+        return;
+    }
+
     if (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https") ||
         url.scheme() == QStringLiteral("file")) {
         QDesktopServices::openUrl(url);
