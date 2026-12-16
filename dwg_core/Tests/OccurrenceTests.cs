@@ -5,6 +5,7 @@ using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
 using AiDwgCore.Builder;
+using AiDwgCore.Core;
 using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
@@ -124,6 +125,21 @@ namespace AiDwgCore.Tests
                 "Xref array lost parent or child filter");
             var hostBox = GeometryMath2D.ComputeEntityBounds(link, Xform2D.Identity);
             check(hostBox.MinX == 102 && hostBox.MaxX == 148, $"Xref extent ends at {hostBox.MaxX}");
+            using (XrefResolver.BeginScope(hostPath, new JObject()))
+            {
+                var linked = DwgHelpers.LoadDocumentFromDisk(hostPath, null);
+                var layout = new LayoutSlice { Block = linked.ModelSpace, Name = "Model" };
+                SpatialIndexer.BuildIndex(layout, true, false, out var entries);
+                var span = entries.Single(i => i.Entity is Line && i.RawLayerName == axis.Name &&
+                    i.WorldBounds.MinX == 142);
+                var center = new XY(145, 0);
+                var nearest = CurveProjection2D.Project(span, center);
+                check(nearest.Points.Count == 2 && nearest.Points[0].X == 143 && nearest.Points[1].X == 147 &&
+                    nearest.Distance == 2, $"Expected two visible feet at distance 2, got {nearest.Points.Count} at {nearest.Distance}");
+                check(CurveProjection2D.Project(span, center, true).Points.Count == 0 &&
+                    CurveProjection2D.Project(span, new XY(142.5, 2), true).Points.Single().X == 142.5,
+                    "Perpendicular foot outside the visible finite segment");
+            }
             check(originalHost.SequenceEqual(File.ReadAllBytes(hostPath)), "Host DWG modified by Xref lookup");
             check(source.SequenceEqual(File.ReadAllBytes(file)) && source.SequenceEqual(File.ReadAllBytes(second)),
                 "Indexing changed source geometry");
@@ -164,6 +180,15 @@ namespace AiDwgCore.Tests
                 "Mirrored arc seam, extrema or distance corrupted");
             var contact = arcs.Single(i => i.RootInsert == tangent).VisiblePieces.Single();
             check(contact.Length == 0 && contact.A.X == 205, "Isolated boundary point lost or duplicated");
+            var isolated = arcs.Single(i => i.RootInsert == tangent);
+            check(CurveProjection2D.Project(isolated, new XY(210, 0), true).Points.SingleOrDefault().X == 205 &&
+                CurveProjection2D.Project(isolated, new XY(210, 1), true).Points.Count == 0 &&
+                CurveProjection2D.Project(isolated, new XY(200, 0), true).Points.SingleOrDefault().X == 205,
+                "Isolated XCLIP contact lost its source tangent");
+            check(CurveProjection2D.Project(reflected, new XY(100, 0)).Continuum &&
+                CurveProjection2D.Project(reflected, new XY(105, 0), true).Points.Single().X == 95 &&
+                CurveProjection2D.Project(reflected, new XY(105, 0)).Points.Count == 2,
+                "Clipped arc center or mirrored normal is incorrect");
             var hits = EntitySnaps.Intersections(index, new XY(200, 0), 150);
             check(hits.Points.Count == 1 && hits.Points[0].Point.X == 95 && hits.Unsupported == 1 &&
                 warnings.Any(s => s.Contains("XCLIP")) && arcs.Single(i => i.RootInsert == stretched).SampledClip,

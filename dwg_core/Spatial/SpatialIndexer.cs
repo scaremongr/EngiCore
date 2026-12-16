@@ -39,6 +39,7 @@ namespace AiDwgCore.Spatial
         public List<SpatialSegment2D> Segments;
         internal CurvePiece2D[] VisiblePieces;
         internal int[] SourceSegments;
+        internal Dictionary<int, XY> ContactTangents;
         internal bool SampledClip;
 
         private CurvePiece2D[] clashPieces;

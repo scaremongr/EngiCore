@@ -199,6 +199,8 @@ namespace AiDwgCore.Spatial
                             ? new CurvePiece2D(xf.Apply(p.Center), p.Radius * scale, xf.ApplyAngle(p.Start), p.Sweep)
                             : new CurvePiece2D(xf.Apply(p.A), xf.Apply(p.B))).ToArray(),
                         SourceSegments = it.SourceSegments,
+                        ContactTangents = it.ContactTangents?.ToDictionary(pair => pair.Key, pair =>
+                            new XY(xf.M11 * pair.Value.X + xf.M12 * pair.Value.Y, xf.M21 * pair.Value.X + xf.M22 * pair.Value.Y)),
                         SampledClip = it.SampledClip,
                         Entity = it.Entity,
                         Segments = tSegs
