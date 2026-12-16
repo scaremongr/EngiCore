@@ -440,16 +440,14 @@ namespace AiDwgCore.Spatial
                     foreach (var cand in tree.Query(searchBox))
                     {
                         var b = cand.Value;
-                        if (string.Equals(a.XrefName, b.XrefName, StringComparison.OrdinalIgnoreCase) &&
-                            a.EntityHandle == b.EntityHandle)
-                            continue;
+                        if (ReferenceEquals(a, b)) continue;
                         if (string.IsNullOrEmpty(a.XrefName) && string.IsNullOrEmpty(b.XrefName) && b.RootHandle == a.RootHandle)
                             continue;
                         if (b.Segments == null || b.Segments.Count == 0) continue;
                         if (!MatchesSource(b, sourceB) || !MatchesGroup(b, patB)) continue;
 
-                        string idA = $"{a.XrefName}#{a.EntityHandle}";
-                        string idB = $"{b.XrefName}#{b.EntityHandle}";
+                        string idA = $"{a.XrefName}#{a.InsertPath}#{a.EntityHandle}";
+                        string idB = $"{b.XrefName}#{b.InsertPath}#{b.EntityHandle}";
                         string pairKey = string.CompareOrdinal(idA, idB) <= 0 ? (idA + "|" + idB) : (idB + "|" + idA);
                         if (seenPairs.Contains(pairKey)) continue;
 

@@ -108,6 +108,7 @@ namespace AiDwgCore.Spatial
         {
             int cmp = a.Item.RootHandle.CompareTo(b.Item.RootHandle);
             if (cmp == 0) cmp = a.Item.EntityHandle.CompareTo(b.Item.EntityHandle);
+            if (cmp == 0) cmp = string.CompareOrdinal(a.Item.InsertPath, b.Item.InsertPath);
             return cmp == 0 ? a.Segment.CompareTo(b.Segment) : cmp;
         }
 

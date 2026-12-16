@@ -1511,7 +1511,7 @@ namespace AiDwgCore
             {
                 var grid = new InsertGrid(ins);
                 var localBounds = Box2D.Empty;
-                if ((grid.Rows > 1 || grid.Columns > 1) && viewFilter.IsValid && ins.SpatialFilter == null &&
+                if ((grid.Rows > 1 || grid.Columns > 1) && viewFilter.IsValid &&
                     ins.Block != null && !XrefResolver.IsXrefBlock(ins.Block))
                     localBounds = GeometryMath2D.GetCachedBlockLocalBounds(ins.Block, depth + 1);
                 var range = grid.VisibleRange(xf, viewFilter, localBounds);
