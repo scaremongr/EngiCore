@@ -308,8 +308,10 @@ function Test-AiCoreConfiguration {
         'testOff04WordRangeReplacementsAndAtomicBatch',
         'testOff05WordStructuralTableAndBlockEdits',
         'testOff06WordTrackChangesAndComments',
+        'testOff07WordStructuralDiffAndRedlineDocx',
         'testOff10PdfPaginationCoordinatesAndOcrDedup',
-        'testOff13ExcelWorkbookModelAndDependencyGraph'
+        'testOff13ExcelWorkbookModelAndDependencyGraph',
+        'testOff14ExcelLocalRecalculationAndTargetedEdits'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'

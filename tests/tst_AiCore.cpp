@@ -27,6 +27,8 @@
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordDiffRedlineEngine.h"
+#include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiWordEditEngine.h"
@@ -269,8 +271,10 @@ private slots:
     void testOff04WordRangeReplacementsAndAtomicBatch();
     void testOff05WordStructuralTableAndBlockEdits();
     void testOff06WordTrackChangesAndComments();
+    void testOff07WordStructuralDiffAndRedlineDocx();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
+    void testOff14ExcelLocalRecalculationAndTargetedEdits();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -6515,6 +6519,446 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiWordReviewEngine::applyReviewOps(req, res));
+    }
+}
+
+void tst_AiCore::testOff14ExcelLocalRecalculationAndTargetedEdits()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. R08 pairs: stale cache detection (C2=A2+B2 cached as 20 -> computed 12) + targeted edit
+    {
+        QString oldNoCache, newNoCache, oldCached, newCached;
+        QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp.path(), oldNoCache, newNoCache, oldCached, newCached, &err), qPrintable(err));
+
+        AiExcelWorkbookEvalReport repOldCached, repNewCached, repOldNo, repNewNo;
+        QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(oldCached, repOldCached, &err), qPrintable(err));
+        QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(newCached, repNewCached, &err), qPrintable(err));
+        QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(oldNoCache, repOldNo, &err), qPrintable(err));
+        QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(newNoCache, repNewNo, &err), qPrintable(err));
+
+        QCOMPARE(repOldCached.cellsByAddress.value(QStringLiteral("Scope!C2")).computed.numberValue, 20.0);
+        QCOMPARE(repOldCached.cellsByAddress.value(QStringLiteral("Scope!C2")).staleCache, false);
+
+        QCOMPARE(repNewCached.cellsByAddress.value(QStringLiteral("Scope!C2")).computed.numberValue, 12.0);
+        QCOMPARE(repNewCached.cellsByAddress.value(QStringLiteral("Scope!C2")).staleCache, true);
+        QVERIFY(repNewCached.staleCacheAddresses.contains(QStringLiteral("Scope!C2")));
+
+        QCOMPARE(repOldNo.cellsByAddress.value(QStringLiteral("Scope!C2")).computed.numberValue, 20.0);
+        QCOMPARE(repNewNo.cellsByAddress.value(QStringLiteral("Scope!C2")).computed.numberValue, 12.0);
+
+        const QString r08Edited = tmp.filePath(QStringLiteral("r08_edited.xlsx"));
+        AiExcelTargetedEditRequest editReq;
+        editReq.sourcePath = oldCached;
+        editReq.outputPath = r08Edited;
+        editReq.expectedRevisionSha256 = repOldCached.revisionSha256;
+        AiExcelCellEditOp op;
+        op.sheetName = QStringLiteral("Scope");
+        op.cellRef = QStringLiteral("C2");
+        op.kind = AiExcelCellEditOp::Kind::SetFormula;
+        op.formula = QStringLiteral("A2+B2");
+        op.hasExpectedOldFormula = true;
+        op.expectedOldFormula = QStringLiteral("A2*B2");
+        editReq.edits.append(op);
+
+        AiExcelTargetedEditResult editRes;
+        QVERIFY2(AiExcelFormulaEvaluator::applyTargetedEdits(editReq, editRes), qPrintable(editRes.error));
+        QCOMPARE(editRes.cellsEdited, 1);
+        QCOMPARE(editRes.dependentCellsRecalculated, 1);
+        bool sawC2Delta = false;
+        for (const AiExcelDependentDelta &d : editRes.dependentChanges) {
+            if (d.address == QLatin1String("Scope!C2") &&
+                d.oldDisplayValue == QLatin1String("20") &&
+                d.newDisplayValue == QLatin1String("12")) {
+                sawC2Delta = true;
+            }
+        }
+        QVERIFY(sawC2Delta);
+
+        AiExcelWorkbookEvalReport afterR08;
+        QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(r08Edited, afterR08, &err), qPrintable(err));
+        QCOMPARE(afterR08.cellsByAddress.value(QStringLiteral("Scope!C2")).computed.numberValue, 12.0);
+        QCOMPARE(afterR08.cellsByAddress.value(QStringLiteral("Scope!C2")).cachedValue, QStringLiteral("12"));
+        QCOMPARE(afterR08.cellsByAddress.value(QStringLiteral("Scope!C2")).staleCache, false);
+    }
+
+    // 2. Arithmetic, empty cells, errors, rounding, hidden rows & unsupported function guard
+    const QString richXlsx = tmp.filePath(QStringLiteral("off14_rich.xlsx"));
+    {
+        const QByteArray contentTypes = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+            "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+            "<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+            "<Override PartName=\"/xl/calcChain.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml\"/>"
+            "</Types>");
+        const QByteArray rootRels = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+            "</Relationships>");
+        const QByteArray wbXml = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+            "<sheets>"
+            "<sheet name=\"Calc\" sheetId=\"1\" r:id=\"rId1\"/>"
+            "<sheet name=\"RefOnly\" sheetId=\"2\" r:id=\"rId2\"/>"
+            "</sheets></workbook>");
+        const QByteArray wbRels = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>"
+            "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain\" Target=\"calcChain.xml\"/>"
+            "</Relationships>");
+        const QByteArray calcXml = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<calcChain xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><c r=\"C2\" i=\"1\"/></calcChain>");
+        const QByteArray sheet1Xml = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+            "<sheetData>"
+            "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Val</t></is></c></row>"
+            "<row r=\"2\"><c r=\"A2\"><v>10</v></c><c r=\"C2\"><f>A2+B2</f></c><c r=\"D2\"><f>SUM(A2:A4)</f><v>30</v></c>"
+            "<c r=\"E2\"><f>SUBTOTAL(109,A2:A4)</f><v>25</v></c><c r=\"F2\"><f>INDIRECT(\"A2\")</f></c><c r=\"G2\"><f>F2*2</f></c></row>"
+            "<row r=\"3\" hidden=\"1\"><c r=\"A3\"><v>5</v></c><c r=\"C3\"><f>10/0</f></c><c r=\"D3\"><f>C3+5</f></c><c r=\"E3\"><f>IFERROR(10/0,99)</f></c></row>"
+            "<row r=\"4\"><c r=\"A4\"><v>15</v></c><c r=\"C4\"><f>AVERAGE(E4:E5)</f></c><c r=\"D4\"><f>\"txt\"+1</f></c></row>"
+            "<row r=\"5\"><c r=\"A5\" t=\"inlineStr\"><is><t>note</t></is></c><c r=\"C5\"><f>SUM(A2:A5)</f></c><c r=\"D5\"><f>AVERAGE(A2:A4)</f></c></row>"
+            "<row r=\"6\"><c r=\"A6\"><f>ROUND(2.5,0)</f></c><c r=\"B6\"><f>ROUND(-2.5,0)</f></c><c r=\"C6\"><f>ROUND(1.005,2)</f></c>"
+            "<c r=\"D6\"><f>ROUNDUP(2.11,1)</f></c><c r=\"E6\"><f>ROUNDDOWN(2.99,1)</f></c></row>"
+            "</sheetData></worksheet>");
+        const QByteArray sheet2Xml = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+            "<sheetData><row r=\"1\"><c r=\"A1\"><v>42</v></c></row></sheetData></worksheet>");
+
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(richXlsx, {
+            {QStringLiteral("[Content_Types].xml"), contentTypes},
+            {QStringLiteral("_rels/.rels"), rootRels},
+            {QStringLiteral("xl/workbook.xml"), wbXml},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), wbRels},
+            {QStringLiteral("xl/calcChain.xml"), calcXml},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), sheet1Xml},
+            {QStringLiteral("xl/worksheets/sheet2.xml"), sheet2Xml}
+        }, &err), qPrintable(err));
+    }
+
+    AiExcelWorkbookEvalReport richRep;
+    QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(richXlsx, richRep, &err), qPrintable(err));
+
+    // Empty cell B2 -> A2+B2 = 10
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!C2")).computed.numberValue, 10.0);
+    // SUM(A2:A4) includes hidden row A3=5 -> 30 and flags hidden rows
+    const auto d2Rep = richRep.cellsByAddress.value(QStringLiteral("Calc!D2"));
+    QVERIFY2(d2Rep.status == QLatin1String("evaluated"),
+             qPrintable(QStringLiteral("D2 status=%1 reason=%2 formula=%3")
+                            .arg(d2Rep.status, d2Rep.reason, d2Rep.formula)));
+    QCOMPARE(d2Rep.computed.numberValue, 30.0);
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!D2")).dependsOnHiddenRows, true);
+    // SUBTOTAL(109, A2:A4) excludes hidden row A3=5 -> 25
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!E2")).computed.numberValue, 25.0);
+    // AVERAGE all empty E4:E5 -> #DIV/0!, errors propagate, IFERROR catches, "txt"+1 -> #VALUE!
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!C3")).computed.errorCode, QStringLiteral("#DIV/0!"));
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!D3")).computed.errorCode, QStringLiteral("#DIV/0!"));
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!E3")).computed.numberValue, 99.0);
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!C4")).computed.errorCode, QStringLiteral("#DIV/0!"));
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!D4")).computed.errorCode, QStringLiteral("#VALUE!"));
+    // Text in range ignored by SUM; AVERAGE(10,5,15) = 10
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!C5")).computed.numberValue, 30.0);
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!D5")).computed.numberValue, 10.0);
+    // Rounding
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!A6")).computed.numberValue, 3.0);
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!B6")).computed.numberValue, -3.0);
+    QVERIFY(qAbs(richRep.cellsByAddress.value(QStringLiteral("Calc!C6")).computed.numberValue - 1.01) < 1e-9);
+    QVERIFY(qAbs(richRep.cellsByAddress.value(QStringLiteral("Calc!D6")).computed.numberValue - 2.2) < 1e-9);
+    QVERIFY(qAbs(richRep.cellsByAddress.value(QStringLiteral("Calc!E6")).computed.numberValue - 2.9) < 1e-9);
+    // Unsupported function & dependent MUST require external recalc, NEVER 0
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!F2")).status, QStringLiteral("requires_external_recalc"));
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!F2")).computed.kind, AiExcelEvalValue::Kind::Unknown);
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!G2")).status, QStringLiteral("requires_external_recalc"));
+    QCOMPARE(richRep.cellsByAddress.value(QStringLiteral("Calc!G2")).computed.kind, AiExcelEvalValue::Kind::Unknown);
+
+    // 3. Targeted value edit A2: 10 -> 25 cascades to D2 (45) and E2 (40), removes stale calcChain & preserves sheet2 SHA-256
+    const QString richEdited = tmp.filePath(QStringLiteral("off14_rich_edited.xlsx"));
+    {
+        AiExcelTargetedEditRequest req;
+        req.sourcePath = richXlsx;
+        req.outputPath = richEdited;
+        req.expectedRevisionSha256 = richRep.revisionSha256;
+        AiExcelCellEditOp op;
+        op.sheetName = QStringLiteral("Calc");
+        op.cellRef = QStringLiteral("A2");
+        op.kind = AiExcelCellEditOp::Kind::SetNumber;
+        op.numberValue = 25.0;
+        op.hasExpectedOldValue = true;
+        op.expectedOldValue = QStringLiteral("10");
+        req.edits.append(op);
+
+        AiExcelTargetedEditResult res;
+        QVERIFY2(AiExcelFormulaEvaluator::applyTargetedEdits(req, res), qPrintable(res.error));
+        QCOMPARE(res.cellsEdited, 1);
+        QVERIFY(res.commitReport.removedParts.contains(QStringLiteral("xl/calcChain.xml")));
+        QVERIFY(res.commitReport.preservedParts.contains(QStringLiteral("xl/worksheets/sheet2.xml")));
+        QCOMPARE(res.afterEval.cellsByAddress.value(QStringLiteral("Calc!D2")).computed.numberValue, 45.0);
+        QCOMPARE(res.afterEval.cellsByAddress.value(QStringLiteral("Calc!E2")).computed.numberValue, 40.0);
+    }
+
+    // Wrong expectedOldValue rejects without creating output
+    {
+        AiExcelTargetedEditRequest badReq;
+        badReq.sourcePath = richXlsx;
+        badReq.outputPath = tmp.filePath(QStringLiteral("off14_wrong_expected.xlsx"));
+        AiExcelCellEditOp op;
+        op.sheetName = QStringLiteral("Calc");
+        op.cellRef = QStringLiteral("A2");
+        op.kind = AiExcelCellEditOp::Kind::SetNumber;
+        op.numberValue = 99.0;
+        op.hasExpectedOldValue = true;
+        op.expectedOldValue = QStringLiteral("999");
+        badReq.edits.append(op);
+        AiExcelTargetedEditResult badRes;
+        QVERIFY(!AiExcelFormulaEvaluator::applyTargetedEdits(badReq, badRes));
+        QVERIFY(!QFileInfo::exists(badReq.outputPath));
+    }
+
+    // 4. Negative (missing sheet, bad ref, stale SHA) & cancellation
+    {
+        AiExcelTargetedEditRequest badReq;
+        badReq.sourcePath = richXlsx;
+        badReq.outputPath = tmp.filePath(QStringLiteral("off14_bad_sheet.xlsx"));
+        AiExcelCellEditOp op;
+        op.sheetName = QStringLiteral("NoSheet");
+        op.cellRef = QStringLiteral("A1");
+        op.kind = AiExcelCellEditOp::Kind::SetNumber;
+        op.numberValue = 1.0;
+        badReq.edits.append(op);
+        AiExcelTargetedEditResult badRes;
+        QVERIFY(!AiExcelFormulaEvaluator::applyTargetedEdits(badReq, badRes));
+
+        badReq.edits[0].sheetName = QStringLiteral("Calc");
+        badReq.edits[0].cellRef = QStringLiteral("ZZZ0");
+        QVERIFY(!AiExcelFormulaEvaluator::applyTargetedEdits(badReq, badRes));
+
+        badReq.edits[0].cellRef = QStringLiteral("A2");
+        badReq.expectedRevisionSha256 = QStringLiteral("000000");
+        QVERIFY(!AiExcelFormulaEvaluator::applyTargetedEdits(badReq, badRes));
+
+        badReq.expectedRevisionSha256.clear();
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiExcelFormulaEvaluator::applyTargetedEdits(badReq, badRes));
+    }
+}
+
+void tst_AiCore::testOff07WordStructuralDiffAndRedlineDocx()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    auto extractNonEmptyBlockSigs = [&](const QString &docxPath) -> QStringList {
+        AiWordDocumentModel m;
+        if (!AiWordDocumentModel::loadFromFile(docxPath, m, nullptr)) return {};
+        QStringList out;
+        for (const AiWordBlock &b : m.mainBody.blocks) {
+            const QString t = b.plainText().trimmed();
+            if (t.isEmpty()) continue;
+            const QString kindTag = (b.kind == AiWordBlock::Kind::Table) ? QStringLiteral("TBL:") : QStringLiteral("P:");
+            out.append(kindTag + t);
+        }
+        return out;
+    };
+
+    auto verifyRedlineRoundtrip = [&](const QString &oldPath, const QString &newPath, const QString &tag, bool expectMove) {
+        const QString redlinePath = tmp.filePath(tag + QStringLiteral("_redline.docx"));
+        AiWordRedlineRequest req;
+        req.oldDocxPath = oldPath;
+        req.newDocxPath = newPath;
+        req.outputRedlinePath = redlinePath;
+        req.author = QStringLiteral("RedlineTester");
+
+        AiWordRedlineResult redRes;
+        QVERIFY2(AiWordDiffRedlineEngine::generateRedlineDocx(req, redRes), qPrintable(redRes.error));
+        QVERIFY(!redRes.createdRevisionIds.isEmpty());
+
+        if (expectMove) {
+            bool sawMoved = false;
+            for (const AiWordDiffItem &c : redRes.diffReport.changes) {
+                if (c.kind == QLatin1String("block_moved")) sawMoved = true;
+            }
+            QVERIFY2(sawMoved, qPrintable(QStringLiteral("Expected block_moved in %1").arg(tag)));
+        }
+
+        // Verify <w:trackRevisions/> enabled in word/settings.xml
+        {
+            AiOoxmlPackage pkg;
+            QVERIFY2(pkg.open(redlinePath, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+            QVERIFY(pkg.hasPart(QStringLiteral("word/settings.xml")));
+            QVERIFY(QString::fromUtf8(pkg.partBytes(QStringLiteral("word/settings.xml"))).contains(QStringLiteral("trackRevisions")));
+        }
+
+        // Accept all created revisions -> must equal target newPath semantics
+        const QString acceptedPath = tmp.filePath(tag + QStringLiteral("_accepted.docx"));
+        {
+            AiWordReviewRequest rreq;
+            rreq.sourcePath = redlinePath;
+            rreq.outputPath = acceptedPath;
+            for (const QString &rid : redRes.createdRevisionIds) {
+                AiWordReviewOp op;
+                op.kind = AiWordReviewOp::Kind::AcceptRevision;
+                op.revisionId = rid;
+                rreq.ops.append(op);
+            }
+            AiWordReviewResult rres;
+            QVERIFY2(AiWordReviewEngine::applyReviewOps(rreq, rres), qPrintable(rres.error));
+        }
+        QCOMPARE(extractNonEmptyBlockSigs(acceptedPath), extractNonEmptyBlockSigs(newPath));
+
+        // Reject all created revisions -> must equal original oldPath semantics
+        const QString rejectedPath = tmp.filePath(tag + QStringLiteral("_rejected.docx"));
+        {
+            AiWordReviewRequest rreq;
+            rreq.sourcePath = redlinePath;
+            rreq.outputPath = rejectedPath;
+            for (const QString &rid : redRes.createdRevisionIds) {
+                AiWordReviewOp op;
+                op.kind = AiWordReviewOp::Kind::RejectRevision;
+                op.revisionId = rid;
+                rreq.ops.append(op);
+            }
+            AiWordReviewResult rres;
+            QVERIFY2(AiWordReviewEngine::applyReviewOps(rreq, rres), qPrintable(rres.error));
+        }
+        QCOMPARE(extractNonEmptyBlockSigs(rejectedPath), extractNonEmptyBlockSigs(oldPath));
+    };
+
+    // 1. R04, R05, R06 redline round-trips
+    {
+        QString r04Old, r04New, r04Copy;
+        QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), r04Old, r04New, r04Copy, &err), qPrintable(err));
+        verifyRedlineRoundtrip(r04Old, r04New, QStringLiteral("r04"), false);
+
+        QString r05Old, r05New;
+        QVERIFY2(AiTestFixtures::buildR05DocxPair(tmp.path(), r05Old, r05New, &err), qPrintable(err));
+        verifyRedlineRoundtrip(r05Old, r05New, QStringLiteral("r05"), false);
+
+        QString r06Old, r06New;
+        QVERIFY2(AiTestFixtures::buildR06DocxPair(tmp.path(), r06Old, r06New, &err), qPrintable(err));
+        verifyRedlineRoundtrip(r06Old, r06New, QStringLiteral("r06"), true);
+    }
+
+    // 2. Table cell modification + formatting change diff + redline round-trip
+    {
+        const QString fmtOld = tmp.filePath(QStringLiteral("off07_tbl_old.docx"));
+        const QString fmtNew = tmp.filePath(QStringLiteral("off07_tbl_new.docx"));
+        const QByteArray ctXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "</Types>");
+        const QByteArray relsXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>");
+        const QByteArray oldDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:r><w:t>Keep formatting line</w:t></w:r></w:p>"
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>15</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:sectPr/></w:body></w:document>");
+        const QByteArray newDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Keep formatting line</w:t></w:r></w:p>"
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>25</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:sectPr/></w:body></w:document>");
+
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(fmtOld, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), oldDoc}
+        }, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(fmtNew, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), newDoc}
+        }, &err), qPrintable(err));
+
+        AiWordDiffReport rep;
+        QVERIFY2(AiWordDiffRedlineEngine::compareDocuments(fmtOld, fmtNew, rep, &err), qPrintable(err));
+        bool sawFmt = false, sawTblMod = false;
+        for (const AiWordDiffItem &c : rep.changes) {
+            if (c.kind == QLatin1String("formatting_changed")) sawFmt = true;
+            if (c.kind == QLatin1String("table_cell_modified")) sawTblMod = true;
+        }
+        QVERIFY(sawFmt && sawTblMod);
+        verifyRedlineRoundtrip(fmtOld, fmtNew, QStringLiteral("tbl_fmt"), false);
+    }
+
+    // 3. Source with pre-existing unresolved tracked changes refused explicitly
+    {
+        const QString dirtyOld = tmp.filePath(QStringLiteral("off07_dirty_old.docx"));
+        const QString cleanNew = tmp.filePath(QStringLiteral("off07_clean_new.docx"));
+        const QByteArray ctXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "</Types>");
+        const QByteArray relsXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>");
+        const QByteArray dirtyDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:ins w:id=\"1\" w:author=\"Other\"><w:r><w:t>Unresolved</w:t></w:r></w:ins></w:p>"
+            "<w:sectPr/></w:body></w:document>");
+        const QByteArray cleanDoc(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+            "<w:p><w:r><w:t>Clean</w:t></w:r></w:p>"
+            "<w:sectPr/></w:body></w:document>");
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(dirtyOld, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), dirtyDoc}
+        }, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(cleanNew, {
+            {QStringLiteral("[Content_Types].xml"), ctXml},
+            {QStringLiteral("_rels/.rels"), relsXml},
+            {QStringLiteral("word/document.xml"), cleanDoc}
+        }, &err), qPrintable(err));
+
+        AiWordRedlineRequest badReq;
+        badReq.oldDocxPath = dirtyOld;
+        badReq.newDocxPath = cleanNew;
+        badReq.outputRedlinePath = tmp.filePath(QStringLiteral("off07_should_not_exist.docx"));
+        AiWordRedlineResult badRes;
+        QVERIFY(!AiWordDiffRedlineEngine::generateRedlineDocx(badReq, badRes));
+        QVERIFY(!badRes.diffReport.incomparableItems.isEmpty());
+        QCOMPARE(badRes.diffReport.incomparableItems.first().incomparableReason,
+                 QStringLiteral("source_has_unresolved_tracked_changes"));
+        QVERIFY(!QFileInfo::exists(badReq.outputRedlinePath));
+
+        // 4. Cancellation & missing file
+        badReq.oldDocxPath = tmp.filePath(QStringLiteral("missing.docx"));
+        QVERIFY(!AiWordDiffRedlineEngine::generateRedlineDocx(badReq, badRes));
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordDiffRedlineEngine::compareDocuments(cleanNew, cleanNew, badRes.diffReport, &err));
     }
 }
 
