@@ -68,6 +68,7 @@ HEADERS += \
     $$PWD/security/AiOutboundEgressGate.h \
     $$PWD/security/AiScopedDlpReleaseVault.h \
     $$PWD/security/AiUnifiedPolicyEngine.h \
+    $$PWD/security/AiVisionPrivacyGate.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -139,6 +140,7 @@ SOURCES += \
     $$PWD/security/AiOutboundEgressGate.cpp \
     $$PWD/security/AiScopedDlpReleaseVault.cpp \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
+    $$PWD/security/AiVisionPrivacyGate.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \

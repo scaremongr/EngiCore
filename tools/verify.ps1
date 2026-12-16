@@ -376,7 +376,8 @@ function Test-AiCoreConfiguration {
         'testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease',
         'testSec04ClassifiedSessionStorageResumableMigrationAndTtl',
         'testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation',
-        'testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff'
+        'testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff',
+        'testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed'
     )
     $securityLog = Join-Path $logs "${BuildDir}_security.txt"
     $securityProgram = Join-Path $build 'bin\Release\AiCoreSecurityTests.exe'

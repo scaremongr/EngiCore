@@ -12,6 +12,7 @@
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiScopedDlpReleaseVault.h"
 #include "security/AiUnifiedPolicyEngine.h"
+#include "security/AiVisionPrivacyGate.h"
 
 #ifdef AICORE_HAS_UI
 #include "AiMarkdownViewer.h"
@@ -22,6 +23,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QPainter>
+#include <QTransform>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -40,6 +43,7 @@ private slots:
     void testSec04ClassifiedSessionStorageResumableMigrationAndTtl();
     void testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation();
     void testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff();
+    void testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -770,6 +774,111 @@ void tst_AiSecurity::testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefault
     // 5. Real-host pre-integration verification checklist is non-empty
     const QJsonArray checklist = AiHostDbBoundaryGuard::realHostVerificationChecklist();
     QVERIFY(checklist.size() >= 4);
+}
+
+void tst_AiSecurity::testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed()
+{
+    const QSize baseSize(200, 120);
+    const QRect stampRect(130, 80, 50, 28);
+    const QRect sigRect(20, 85, 40, 20);
+
+    QImage baseImg(baseSize, QImage::Format_ARGB32);
+    baseImg.fill(Qt::white);
+    {
+        QPainter p(&baseImg);
+        p.fillRect(QRect(20, 15, 90, 20), QColor(40, 40, 40)); // Allowed technical diagram box
+        p.fillRect(stampRect, QColor(235, 20, 20));            // Synthetic red stamp (must never leak)
+        p.fillRect(sigRect, QColor(20, 20, 235));              // Synthetic blue signature (must never leak)
+    }
+    baseImg.setText(QStringLiteral("Author"), QStringLiteral("SYNTH_SIGNER_PRIVATE"));
+    baseImg.setText(QStringLiteral("Comment"), QStringLiteral("Secret path C:\\Secret\\dwg.dwg"));
+
+    QImage thumb(QSize(32, 20), QImage::Format_ARGB32);
+    thumb.fill(QColor(235, 20, 20));
+
+    AiScopedDlpReleaseVault vault({QStringLiteral("proj-v"), QStringLiteral("sess-v"), 1700000000000LL, 60000LL});
+    vault.registerSensitiveValue(QStringLiteral("SIGNER"), QStringLiteral("SYNTH_SIGNER_PRIVATE"), 1700000000000LL);
+
+    auto countForbiddenColorPixels = [](const QImage &img) -> int {
+        int bad = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            for (int x = 0; x < img.width(); ++x) {
+                const QColor c = img.pixelColor(x, y);
+                // Check for bright red stamp or bright blue signature remnants
+                if ((c.red() > 180 && c.green() < 80 && c.blue() < 80) ||
+                    (c.blue() > 180 && c.red() < 80 && c.green() < 80)) {
+                    ++bad;
+                }
+            }
+        }
+        return bad;
+    };
+
+    // 1. Test rotations 0, 90, 180, 270: zero stamp/signature pixels survive, metadata & thumbnail stripped, text scrubbed
+    for (int deg : {0, 90, 180, 270}) {
+        QImage oriented = (deg == 0) ? baseImg : baseImg.transformed(QTransform().rotate(deg));
+        oriented.setText(QStringLiteral("Author"), QStringLiteral("SYNTH_SIGNER_PRIVATE"));
+
+        AiVisionArtifactInput in;
+        in.artifactId = QStringLiteral("sheet-rot-%1").arg(deg);
+        in.sourceImage = oriented;
+        in.unrotatedSize = baseSize;
+        in.rotationDegrees = deg;
+        in.regions = {
+            {stampRect, QStringLiteral("stamp"), 0.98},
+            {sigRect, QStringLiteral("signature"), 0.96}
+        };
+        in.extractedTextLayer = QStringLiteral("Beam A-1 signed by SYNTH_SIGNER_PRIVATE file C:\\Confidential\\plan.pdf");
+        in.embeddedMetadata = QJsonObject{
+            {QStringLiteral("page_index"), 1},
+            {QStringLiteral("dpi"), 300},
+            {QStringLiteral("Author"), QStringLiteral("SYNTH_SIGNER_PRIVATE")},
+            {QStringLiteral("Company"), QStringLiteral("Private Corp")}
+        };
+        in.embeddedThumbnail = thumb;
+        in.layoutCertainty = 0.97;
+        in.requestedMode = AiVisionHandlingMode::RedactedCopy;
+
+        const AiVisionGateResult out = AiVisionPrivacyGate::processVisualArtifact(in, &vault);
+        QCOMPARE(out.allowExternalSend, true);
+        QCOMPARE(out.effectiveMode, AiVisionHandlingMode::RedactedCopy);
+        QCOMPARE(out.decisionCode, QStringLiteral("redacted_visual_approved"));
+        QCOMPARE(out.redactedRegionCount, 2);
+        QCOMPARE(countForbiddenColorPixels(out.sanitizedImage), 0);
+        QVERIFY(out.sanitizedImage.textKeys().isEmpty());
+        QCOMPARE(out.hasEmbeddedThumbnail, false);
+        QVERIFY(!out.sanitizedTextLayer.contains(QStringLiteral("SYNTH_SIGNER_PRIVATE")));
+        QVERIFY(!out.sanitizedTextLayer.contains(QStringLiteral("C:\\Confidential")));
+        QVERIFY(!out.sanitizedMetadata.contains(QStringLiteral("Author")));
+        QVERIFY(!out.sanitizedMetadata.contains(QStringLiteral("Company")));
+        QCOMPARE(out.sanitizedMetadata.value(QStringLiteral("page_index")).toInt(), 1);
+        QCOMPARE(out.userVisibleManifest.value(QStringLiteral("thumbnail_stripped")).toBool(), true);
+        QCOMPARE(out.userVisibleManifest.value(QStringLiteral("redacted_regions")).toArray().size(), 2);
+        QVERIFY(!out.sanitizedImageSha256.isEmpty());
+    }
+
+    // 2. Fail-closed on layout uncertainty (< 0.85): keeps image strictly local
+    AiVisionArtifactInput uncertainIn;
+    uncertainIn.artifactId = QStringLiteral("sheet-uncertain");
+    uncertainIn.sourceImage = baseImg;
+    uncertainIn.unrotatedSize = baseSize;
+    uncertainIn.rotationDegrees = 0;
+    uncertainIn.layoutCertainty = 0.55;
+    uncertainIn.requestedMode = AiVisionHandlingMode::RedactedCopy;
+    const AiVisionGateResult uncertainOut = AiVisionPrivacyGate::processVisualArtifact(uncertainIn, &vault);
+    QCOMPARE(uncertainOut.allowExternalSend, false);
+    QCOMPARE(uncertainOut.effectiveMode, AiVisionHandlingMode::LocalOnlyAnalysis);
+    QCOMPARE(uncertainOut.decisionCode, QStringLiteral("uncertain_visual_kept_local"));
+    QCOMPARE(uncertainOut.userVisibleManifest.value(QStringLiteral("visual_included")).toBool(), false);
+
+    // 3. Explicit ExcludeVisual policy
+    AiVisionArtifactInput excludeIn = uncertainIn;
+    excludeIn.layoutCertainty = 0.99;
+    excludeIn.requestedMode = AiVisionHandlingMode::ExcludeVisual;
+    const AiVisionGateResult excludeOut = AiVisionPrivacyGate::processVisualArtifact(excludeIn, &vault);
+    QCOMPARE(excludeOut.allowExternalSend, false);
+    QCOMPARE(excludeOut.effectiveMode, AiVisionHandlingMode::ExcludeVisual);
+    QCOMPARE(excludeOut.decisionCode, QStringLiteral("visual_excluded_by_policy"));
 }
 
 QTEST_MAIN(tst_AiSecurity)
