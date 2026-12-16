@@ -718,26 +718,29 @@ namespace AiDwgCore.Builder
                             }
                             else if (ent is Circle cir)
                             {
+                                // Arc derives from Circle. Preserve the actual type, angles and object plane.
                                 double nr = cir.Radius + dist;
-                                if (nr > 1e-4) created = new Circle { Center = cir.Center, Radius = nr };
-                            }
-                            else if (ent is Arc arc)
-                            {
-                                double nr = arc.Radius + dist;
-                                if (nr > 1e-4) created = new Arc { Center = arc.Center, Radius = nr, StartAngle = arc.StartAngle, EndAngle = arc.EndAngle };
+                                if (nr > 1e-4)
+                                {
+                                    var curve = (Circle)cir.Clone();
+                                    curve.Radius = nr;
+                                    created = curve;
+                                }
                             }
 
-                            if (created != null)
+                            if (created == null)
                             {
-                                CopyEntityTraits(ent, created, null);
-                                if (opObj["layer"] != null || opObj["color"] != null || opObj["linetype"] != null || opObj["lineweight"] != null)
-                                    PrimitiveBuilder.ApplyCommonTraits(doc, created, opObj, ent.Layer?.Name ?? "0");
-                                blk.Entities.Add(created);
-                                addedCount++;
-                                TrackAdded(created);
-                                if (!keepOriginal && blk.Entities.Remove(ent))
-                                    deletedCount++;
+                                builderWarnings.Add($"offset: #{DwgHelpers.FormatHandle(ent.Handle)} — неподдерживаемый тип или вырожденная эквидистанта.");
+                                continue;
                             }
+                            CopyEntityTraits(ent, created, null);
+                            if (opObj["layer"] != null || opObj["color"] != null || opObj["linetype"] != null || opObj["lineweight"] != null)
+                                PrimitiveBuilder.ApplyCommonTraits(doc, created, opObj, ent.Layer?.Name ?? "0");
+                            blk.Entities.Add(created);
+                            addedCount++;
+                            TrackAdded(created);
+                            if (!keepOriginal && blk.Entities.Remove(ent))
+                                deletedCount++;
                         }
                         break;
                     }
@@ -771,6 +774,17 @@ namespace AiDwgCore.Builder
                             {
                                 var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
                                 var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
+                                double dx = b.X - a.X, dy = b.Y - a.Y;
+                                if (GeometryMath2D.Distance(a, b) < 1e-7)
+                                {
+                                    builderWarnings.Add($"clip_to_polygon: #{DwgHelpers.FormatHandle(ln.Handle)} — вырожденная проекция XY.");
+                                    continue;
+                                }
+                                XYZ Lift(XY point)
+                                {
+                                    double t = Math.Abs(dx) >= Math.Abs(dy) ? (point.X - a.X) / dx : (point.Y - a.Y) / dy;
+                                    return new XYZ(point.X, point.Y, ln.StartPoint.Z + t * (ln.EndPoint.Z - ln.StartPoint.Z));
+                                }
                                 var clipped = PolygonBoolean2D.ClipSegmentToPolygons(a, b, clipRings, keepInside);
                                 bool unchanged = clipped.Count == 1 &&
                                     GeometryMath2D.Distance(clipped[0].Item1, a) < 1e-4 &&
@@ -781,9 +795,7 @@ namespace AiDwgCore.Builder
                                 foreach (var seg in clipped)
                                 {
                                     if (GeometryMath2D.Distance(seg.Item1, seg.Item2) < 1e-4) continue;
-                                    var nl = new Line(
-                                        new XYZ(seg.Item1.X, seg.Item1.Y, ln.StartPoint.Z),
-                                        new XYZ(seg.Item2.X, seg.Item2.Y, ln.EndPoint.Z));
+                                    var nl = new Line(Lift(seg.Item1), Lift(seg.Item2));
                                     CopyEntityTraits(ln, nl, null);
                                     blk.Entities.Add(nl);
                                     addedCount++;
