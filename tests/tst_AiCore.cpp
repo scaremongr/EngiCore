@@ -27,6 +27,7 @@
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordEditEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 
 #ifdef AICORE_HAS_UI
@@ -255,6 +256,7 @@ private slots:
     void testC03PilotGateScoringAndStopCriteria();
     void testOff02WordUnifiedDocumentModelAndCompleteness();
     void testOff03StampFieldsCellSchemaAndIdAllocator();
+    void testOff04WordRangeReplacementsAndAtomicBatch();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -5299,6 +5301,194 @@ void tst_AiCore::testOff03StampFieldsCellSchemaAndIdAllocator()
         QCOMPARE(revAlloc.hasCollisions(), false);
         QVERIFY(revAlloc.maxId(AiOoxmlIdAllocator::Scope::Comment) > 100);
         QVERIFY(revAlloc.maxId(AiOoxmlIdAllocator::Scope::Revision) > 100);
+    }
+}
+
+void tst_AiCore::testOff04WordRangeReplacementsAndAtomicBatch()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QByteArray png1x1 = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=");
+
+    const QString srcDocx = tmp.filePath(QStringLiteral("off04_src.docx"));
+    QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(srcDocx, {
+        {QStringLiteral("[Content_Types].xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Default Extension=\"png\" ContentType=\"image/png\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+            "<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>"
+            "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>"
+            "</Types>")},
+        {QStringLiteral("_rels/.rels"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>")},
+        {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>"
+            "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>"
+            "<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image1.png\"/>"
+            "<Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.invalid/keep\" TargetMode=\"External\"/>"
+            "</Relationships>")},
+        {QStringLiteral("word/styles.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>"
+            "</w:styles>")},
+        {QStringLiteral("word/media/image1.png"), png1x1},
+        {QStringLiteral("word/header1.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Cipher AB-101</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>Cipher CD-202</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "</w:hdr>")},
+        {QStringLiteral("word/footer1.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Stamp Old-Rev</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "</w:ftr>")},
+        {QStringLiteral("word/document.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+            "xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" "
+            "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+            "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+            "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<w:body>"
+            "<w:p w14:paraId=\"50000001\">"
+            "<w:bookmarkStart w:id=\"1\" w:name=\"bmKeep\"/><w:bookmarkEnd w:id=\"1\"/>"
+            "<w:r><w:t>Valve DN15 </w:t></w:r>"
+            "<w:r><w:t>Pump </w:t></w:r>"
+            "<w:proofErr w:type=\"spellStart\"/>"
+            "<w:r><w:rPr><w:b/></w:rPr><w:t>PN</w:t></w:r>"
+            "<w:proofErr w:type=\"spellEnd\"/>"
+            "<w:r><w:t>-25/40 end </w:t></w:r>"
+            "<w:hyperlink r:id=\"rId5\"><w:r><w:t>https://example.invalid/keep</w:t></w:r></w:hyperlink>"
+            "<w:r><w:drawing><wp:inline><wp:extent cx=\"9525\" cy=\"9525\"/><wp:docPr id=\"7\" name=\"Img\"/>"
+            "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"image1.png\"/><pic:cNvPicPr/></pic:nvPicPr>"
+            "<pic:blipFill><a:blip r:embed=\"rId4\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+            "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"9525\" cy=\"9525\"/></a:xfrm><a:prstGeom prst=\"rect\"/></pic:spPr>"
+            "</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+            "</w:p>"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"5000\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p>"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"2500\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>NestedTableKeep</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:p/></w:tc></w:tr></w:tbl>"
+            "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId2\"/><w:footerReference w:type=\"default\" r:id=\"rId3\"/></w:sectPr>"
+            "</w:body></w:document>")}
+    }, &err), qPrintable(err));
+
+    AiOoxmlPackage origPkg;
+    QVERIFY2(origPkg.open(srcDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+    const QString origShaHex = QString::fromLatin1(origPkg.packageSha256().toHex());
+
+    // 1. Happy path: single-run + split-run across proofErr in same paragraph + header regex(limit=1) + footer table
+    {
+        const QString outDocx = tmp.filePath(QStringLiteral("off04_ok.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = outDocx;
+        req.expectedRevisionSha256 = origShaHex;
+        req.ops = {
+            AiWordReplaceOp{QStringLiteral("single_run"), QStringLiteral("DN15"), QStringLiteral("DN25"), false, true, QStringLiteral("body")},
+            AiWordReplaceOp{QStringLiteral("split_runs"), QStringLiteral("Pump PN-25/40"), QStringLiteral("Pump PN-40/65"), false, true, QStringLiteral("body")},
+            AiWordReplaceOp{QStringLiteral("hdr_mask"), QStringLiteral("Cipher [A-Z]+-\\d+"), QStringLiteral("Cipher OK-999"), true, true, QStringLiteral("headers"), AiWordLocator{}, 1, true},
+            AiWordReplaceOp{QStringLiteral("ftr_tbl"), QStringLiteral("Old-Rev"), QStringLiteral("Rev-02"), false, true, QStringLiteral("footer_tables")}
+        };
+
+        AiWordBatchReplaceResult res;
+        QVERIFY2(AiWordEditEngine::applyBatchReplacements(req, res), qPrintable(res.error));
+        QCOMPARE(res.ok, true);
+        QCOMPARE(res.totalReplacements, 4);
+
+        bool sawMultiRun = false;
+        for (const AiWordAppliedReplacement &ar : res.applied) {
+            if (ar.opId == QLatin1String("split_runs") && ar.spannedMultipleRuns) sawMultiRun = true;
+        }
+        QVERIFY(sawMultiRun);
+
+        AiOoxmlPackage outPkg;
+        QVERIFY2(outPkg.open(outDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY2(outPkg.audit().ok, qPrintable(outPkg.audit().errors.join(QStringLiteral("; "))));
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/styles.xml")), origPkg.partSha256(QStringLiteral("word/styles.xml")));
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/media/image1.png")), origPkg.partSha256(QStringLiteral("word/media/image1.png")));
+
+        AiWordDocumentModel outModel;
+        QVERIFY2(AiWordDocumentModel::loadFromPackage(outPkg, outModel, &err), qPrintable(err));
+        const AiWordParagraph &p0 = outModel.mainBody.blocks.at(0).paragraph;
+        QVERIFY2(p0.text.contains(QStringLiteral("Valve DN25 Pump PN-40/65 end")), qPrintable(p0.text));
+        QVERIFY(p0.bookmarkNames.contains(QStringLiteral("bmKeep")));
+        QVERIFY(p0.hasDrawing);
+        QVERIFY(outModel.mainBody.plainText().contains(QStringLiteral("NestedTableKeep")));
+        QVERIFY(outModel.headers.at(0).plainText().contains(QStringLiteral("Cipher OK-999")));
+        QVERIFY(outModel.headers.at(0).plainText().contains(QStringLiteral("Cipher CD-202"))); // maxReplacements=1 left 2nd match untouched
+        QVERIFY(outModel.footers.at(0).plainText().contains(QStringLiteral("Stamp Rev-02")));
+    }
+
+    // 2. Overlapping matches must reject whole batch without writing output
+    {
+        const QString overlapOut = tmp.filePath(QStringLiteral("off04_overlap.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = overlapOut;
+        req.ops = {
+            AiWordReplaceOp{QStringLiteral("o1"), QStringLiteral("Pump PN"), QStringLiteral("X")},
+            AiWordReplaceOp{QStringLiteral("o2"), QStringLiteral("PN-25"), QStringLiteral("Y")}
+        };
+        AiWordBatchReplaceResult res;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!res.error.isEmpty());
+        QVERIFY(!QFileInfo::exists(overlapOut));
+    }
+
+    // 3. Failure of second required op cancels entire batch (including first valid op!)
+    {
+        const QString rollbackOut = tmp.filePath(QStringLiteral("off04_rollback.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = rollbackOut;
+        req.ops = {
+            AiWordReplaceOp{QStringLiteral("ok_op"), QStringLiteral("DN15"), QStringLiteral("DN25")},
+            AiWordReplaceOp{QStringLiteral("missing_op"), QStringLiteral("NOT_PRESENT_IN_DOC"), QStringLiteral("Z"), false, true, QStringLiteral("all"), AiWordLocator{}, 0, true}
+        };
+        AiWordBatchReplaceResult res;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!res.error.isEmpty());
+        QVERIFY(!QFileInfo::exists(rollbackOut));
+    }
+
+    // 4. Stale expectedRevisionSha256 and cancellation abort before write
+    {
+        const QString staleOut = tmp.filePath(QStringLiteral("off04_stale.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = staleOut;
+        req.expectedRevisionSha256 = QStringLiteral("deadbeef");
+        req.ops = {AiWordReplaceOp{QStringLiteral("o"), QStringLiteral("DN15"), QStringLiteral("DN25")}};
+        AiWordBatchReplaceResult res;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!QFileInfo::exists(staleOut));
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        req.expectedRevisionSha256 = origShaHex;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!QFileInfo::exists(staleOut));
     }
 }
 

@@ -304,7 +304,8 @@ function Test-AiCoreConfiguration {
         'testC02EvalBenchmarkReproducibilityAndHoldoutSplit',
         'testC03PilotGateScoringAndStopCriteria',
         'testOff02WordUnifiedDocumentModelAndCompleteness',
-        'testOff03StampFieldsCellSchemaAndIdAllocator'
+        'testOff03StampFieldsCellSchemaAndIdAllocator',
+        'testOff04WordRangeReplacementsAndAtomicBatch'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
