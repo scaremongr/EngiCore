@@ -27,6 +27,7 @@
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordSchemaAndIds.h"
 
 #ifdef AICORE_HAS_UI
 #include "AiChangeRegisterWidget.h"
@@ -253,6 +254,7 @@ private slots:
     void testC02EvalBenchmarkReproducibilityAndHoldoutSplit();
     void testC03PilotGateScoringAndStopCriteria();
     void testOff02WordUnifiedDocumentModelAndCompleteness();
+    void testOff03StampFieldsCellSchemaAndIdAllocator();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -5090,6 +5092,213 @@ void tst_AiCore::testOff02WordUnifiedDocumentModelAndCompleteness()
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiWordDocumentModel::loadFromFile(matrix.at(0).filePath, badModel, &err));
         QVERIFY(!err.isEmpty());
+    }
+}
+
+void tst_AiCore::testOff03StampFieldsCellSchemaAndIdAllocator()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. IUL generation populates canonical code/project_name/include_gost_frame into Form 5/Form 6 stamp footers
+    {
+        const QString srcTxt = tmp.filePath(QStringLiteral("pz.txt"));
+        {
+            QFile f(srcTxt);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write("OOXML IUL sample content");
+        }
+        const QString iulDocx = tmp.filePath(QStringLiteral("iul_out.docx"));
+        const QJsonObject res = AiDeliverableEngine::generateIulDocx(QJsonObject{
+            {"files", QJsonArray{srcTxt}},
+            {"output_path", iulDocx},
+            {"cipher", QStringLiteral("ПР-2026-ИУЛ-01")},
+            {"object_name", QStringLiteral("ЖК Северный")},
+            {"developer", QStringLiteral("Иванов А.А.")},
+            {"checker", QStringLiteral("Петров Б.Б.")},
+            {"gip", QStringLiteral("Сидоров В.В.")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(res, true, &err), qPrintable(err));
+        QVERIFY(QFileInfo::exists(iulDocx));
+
+        AiWordDocumentModel model;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(iulDocx, model, &err), qPrintable(err));
+        QCOMPARE(model.complete, true);
+        QVERIFY2(model.footers.size() >= 2, qPrintable(QString::number(model.footers.size())));
+        QString allFooterText;
+        for (const AiWordPartModel &fp : model.footers) {
+            allFooterText += fp.plainText() + QLatin1Char('\n');
+        }
+        QVERIFY2(allFooterText.contains(QStringLiteral("ПР-2026-ИУЛ-01-УЛ")), qPrintable(allFooterText));
+        QVERIFY2(allFooterText.contains(QStringLiteral("ЖК Северный")), qPrintable(allFooterText));
+    }
+
+    // 2. Incompatible stamp/frame alias detection rejects before writing output
+    {
+        const QString blockedDocx = tmp.filePath(QStringLiteral("conflict_alias.docx"));
+        const QJsonObject badCode = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", blockedDocx},
+            {"code", QStringLiteral("A-01")},
+            {"cipher", QStringLiteral("B-02")},
+            {"blocks", QJsonArray{QJsonObject{{"type", "paragraph"}, {"text", "Hello"}}}}
+        });
+        QCOMPARE(badCode.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(blockedDocx));
+
+        const QJsonObject badFrame = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", blockedDocx},
+            {"include_gost_frame", true},
+            {"with_frame", false},
+            {"blocks", QJsonArray{QJsonObject{{"type", "paragraph"}, {"text", "Hello"}}}}
+        });
+        QCOMPARE(badFrame.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(blockedDocx));
+    }
+
+    // 3. Tool schema & build_gost_docx support both plain strings and extended cell objects (colspan/rowspan/aliases)
+    {
+        AiAgentService svc;
+        const QJsonArray defs = svc.toolDefinitions();
+        QJsonObject blockRowsSchema;
+        for (const QJsonValue &dv : defs) {
+            const QJsonObject to = dv.toObject();
+            if (to.value(QStringLiteral("name")).toString() == QLatin1String("build_gost_docx")) {
+                const QJsonObject schemaObj = to.contains(QStringLiteral("inputSchema"))
+                                                  ? to.value(QStringLiteral("inputSchema")).toObject()
+                                                  : to.value(QStringLiteral("parameters")).toObject();
+                blockRowsSchema = schemaObj
+                    .value(QStringLiteral("properties")).toObject()
+                    .value(QStringLiteral("blocks")).toObject()
+                    .value(QStringLiteral("items")).toObject()
+                    .value(QStringLiteral("properties")).toObject()
+                    .value(QStringLiteral("rows")).toObject();
+                break;
+            }
+        }
+        const QJsonArray cellVariants = blockRowsSchema.value(QStringLiteral("items")).toObject()
+            .value(QStringLiteral("items")).toObject()
+            .value(QStringLiteral("anyOf")).toArray();
+        QVERIFY2(cellVariants.size() >= 3, "wordTableCellSchema must allow string, number, and extended cell object");
+
+        const QString mergedDocx = tmp.filePath(QStringLiteral("merged_cells_schema.docx"));
+        const QJsonObject okRes = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", mergedDocx},
+            {"cipher", QStringLiteral("ШИФР-ТБЛ-03")},
+            {"object_name", QStringLiteral("Цех №2")},
+            {"with_frame", false},
+            {"blocks", QJsonArray{
+                QJsonObject{
+                    {"type", "table"},
+                    {"headers", QJsonArray{QStringLiteral("Колонка 1"), QStringLiteral("Колонка 2")}},
+                    {"rows", QJsonArray{
+                        QJsonArray{QJsonObject{{"text", "Объединённая"}, {"col_span", 2}, {"bold", true}, {"shading", "F2F2F2"}}},
+                        QJsonArray{QJsonObject{{"text", "Вертикально"}, {"row_span", 2}}, QStringLiteral("Простая строка 1")},
+                        QJsonArray{QStringLiteral("Простая строка 2")}
+                    }}
+                }
+            }}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(okRes, true, &err), qPrintable(err));
+        AiWordDocumentModel tm;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(mergedDocx, tm, &err), qPrintable(err));
+        QCOMPARE(tm.footers.size(), 0); // with_frame=false actually honored!
+        QCOMPARE(tm.topLevelTables().size(), 1);
+        QCOMPARE(tm.topLevelTables().at(0)->hasMergedCells, true);
+        QCOMPARE(tm.topLevelTables().at(0)->rows.at(1).cells.at(0).gridSpan, 2);
+
+        // Invalid colspan / conflicting cell aliases must fail cleanly
+        const QString badCellOut = tmp.filePath(QStringLiteral("bad_cell.docx"));
+        const QJsonObject badCell = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", badCellOut},
+            {"blocks", QJsonArray{
+                QJsonObject{
+                    {"type", "table"},
+                    {"rows", QJsonArray{QJsonValue(QJsonArray{QJsonObject{{"text", "X"}, {"colspan", 2}, {"col_span", 3}}})}}
+                }
+            }}
+        });
+        QCOMPARE(badCell.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(badCellOut));
+    }
+
+    // 4. Unified ID allocator detects pre-existing collisions and prevents new collisions during edits
+    {
+        const QString collDocx = tmp.filePath(QStringLiteral("id_collision.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(collDocx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                "<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"comments.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/comments.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:comment w:id=\"100\" w:author=\"Old\"><w:p><w:r><w:t>Existing</w:t></w:r></w:p></w:comment>"
+                "</w:comments>")},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">"
+                "<w:body><w:p>"
+                "<w:ins w:id=\"50\" w:author=\"A\"><w:r><w:t>Ins50 </w:t></w:r></w:ins>"
+                "<w:del w:id=\"50\" w:author=\"B\"><w:r><w:delText>Del50</w:delText></w:r></w:del>"
+                "<w:ins w:id=\"100\" w:author=\"C\"><w:r><w:t>Target100</w:t></w:r></w:ins>"
+                "</w:p></w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        AiOoxmlPackage pkg;
+        QVERIFY2(pkg.open(collDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        AiOoxmlIdAllocator alloc;
+        alloc.scanPackage(pkg);
+        QVERIFY(alloc.hasCollisions());
+        QCOMPARE(alloc.maxId(AiOoxmlIdAllocator::Scope::Revision), 100);
+        QCOMPARE(alloc.maxId(AiOoxmlIdAllocator::Scope::Comment), 100);
+        QVERIFY(alloc.nextRevisionId() > 100);
+        QVERIFY(alloc.nextCommentId() > 100);
+
+        // Now verify review_word_document avoids colliding with existing revision & comment ID 100
+        const QString cleanSrc = tmp.filePath(QStringLiteral("clean_with_id100.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(cleanSrc, {
+            {QStringLiteral("[Content_Types].xml"), pkg.partBytes(QStringLiteral("[Content_Types].xml"))},
+            {QStringLiteral("_rels/.rels"), pkg.partBytes(QStringLiteral("_rels/.rels"))},
+            {QStringLiteral("word/_rels/document.xml.rels"), pkg.partBytes(QStringLiteral("word/_rels/document.xml.rels"))},
+            {QStringLiteral("word/comments.xml"), pkg.partBytes(QStringLiteral("word/comments.xml"))},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:body><w:p><w:commentRangeStart w:id=\"100\"/><w:ins w:id=\"100\" w:author=\"Init\"><w:r><w:t>Keep100 </w:t></w:r></w:ins><w:r><w:t>OldItem100</w:t></w:r><w:commentRangeEnd w:id=\"100\"/><w:r><w:commentReference w:id=\"100\"/></w:r></w:p></w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        const QString reviewedOut = tmp.filePath(QStringLiteral("reviewed_no_collision.docx"));
+        const QJsonObject revRes = AiWordProEngine::reviewWordDocument(QJsonObject{
+            {"file_path", cleanSrc},
+            {"output_path", reviewedOut},
+            {"tracked_replacements", QJsonObject{{"OldItem100", "NewItem200"}}},
+            {"comments", QJsonArray{QJsonObject{{"paragraph_match", "Keep100"}, {"text", "New review comment"}}}}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(revRes, true, &err), qPrintable(err));
+
+        AiOoxmlPackage revPkg;
+        QVERIFY2(revPkg.open(reviewedOut, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY2(revPkg.audit().ok, qPrintable(revPkg.audit().errors.join(QStringLiteral("; "))));
+        AiOoxmlIdAllocator revAlloc;
+        revAlloc.scanPackage(revPkg);
+        QCOMPARE(revAlloc.hasCollisions(), false);
+        QVERIFY(revAlloc.maxId(AiOoxmlIdAllocator::Scope::Comment) > 100);
+        QVERIFY(revAlloc.maxId(AiOoxmlIdAllocator::Scope::Revision) > 100);
     }
 }
 

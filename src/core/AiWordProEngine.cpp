@@ -4,6 +4,7 @@
 #include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordSchemaAndIds.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -1212,11 +1213,11 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
             "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>"));
     }
     QDomElement cRoot = cdom.documentElement();
-    int nextCommentId = 0;
-    const QDomNodeList existingCm = cRoot.elementsByTagName(QStringLiteral("w:comment"));
-    for (int i = 0; i < existingCm.count(); ++i) {
-        nextCommentId = qMax(nextCommentId, existingCm.at(i).toElement().attribute(QStringLiteral("w:id")).toInt() + 1);
-    }
+    AiOoxmlIdAllocator idAlloc;
+    idAlloc.scanWorkDir(workDir);
+    idAlloc.scanDom(docDom, QStringLiteral("word/document.xml"));
+    idAlloc.scanDom(cdom, QStringLiteral("word/comments.xml"));
+    int nextCommentId = static_cast<int>(idAlloc.nextCommentId());
 
     QDomElement body = docDom.documentElement().firstChildElement(QStringLiteral("w:body"));
     const QList<QDomElement> bodyElems = directBodyElements(body);
@@ -1743,7 +1744,10 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
     // 9. Tracked Changes replacements (optional tracked_replacements object)
     const QJsonObject trackedReps = args.value("tracked_replacements").toObject();
     if (!trackedReps.isEmpty()) {
-        int nextRevId = 100;
+        AiOoxmlIdAllocator idAlloc;
+        idAlloc.scanWorkDir(workDir);
+        idAlloc.scanDom(docDom, QStringLiteral("word/document.xml"));
+        int nextRevId = static_cast<int>(idAlloc.nextRevisionId());
         const QString author = args.value("author").toString(QStringLiteral("ИИ-Инженер"));
         stats.trackedChangesApplied += applyTrackedReplacementsToDom(docDom, trackedReps, author, nextRevId);
         if (stats.trackedChangesApplied > 0) enableTrackRevisionsInSettings(workDir);

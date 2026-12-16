@@ -7,6 +7,7 @@
 #include "AiFileBoundaryPolicy.h"
 #include "AiReconciliationEngine.h"
 #include "AiToolCancellation.h"
+#include "documents/AiWordSchemaAndIds.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -121,10 +122,17 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
         return makeError(QStringLiteral("Передайте массив files (пути к файлам или объекты {file_path, designation, title, version}) для формирования ИУЛ."));
     }
 
-    const QString cipher = args.value("cipher").toString(args.value("code").toString(QStringLiteral("ИУЛ"))).trimmed();
+    AiWordStampFields stampFields;
+    QString stampErr;
+    if (!AiWordStampFields::resolveFromArgs(args, stampFields, &stampErr)) {
+        return makeError(stampErr);
+    }
+    const QString cipher = stampFields.code.isEmpty() ? QStringLiteral("ИУЛ") : stampFields.code;
     const QString iulCipher = cipher.endsWith(QStringLiteral("-УЛ"), Qt::CaseInsensitive)
         ? cipher : (cipher + QStringLiteral("-УЛ"));
-    const QString objectName = args.value("object_name").toString(args.value("title").toString(QStringLiteral("Проектная документация"))).trimmed();
+    const QString objectName = !stampFields.projectName.isEmpty()
+        ? stampFields.projectName
+        : args.value("title").toString(QStringLiteral("Проектная документация")).trimmed();
     const QString organization = args.value("organization").toString().trimmed();
     const QString stage = args.value("stage").toString(QStringLiteral("П")).trimmed();
     const QString gip = args.value("gip").toString().trimmed();
@@ -252,15 +260,15 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
     QJsonObject docArgs{
         {"output_path", outputPath},
         {"title", QStringLiteral("Информационно-удостоверяющий лист")},
-        {"cipher", iulCipher},
-        {"object_name", objectName},
+        {"code", iulCipher},
+        {"project_name", objectName},
         {"organization", organization},
         {"gip", gip},
         {"developer", developer},
         {"checker", checker},
         {"norm_control", normControl},
         {"stage", stage},
-        {"with_frame", true},
+        {"include_gost_frame", true},
         {"blocks", blocks},
         {"also_export_pdf", args.value("also_export_pdf").toBool(false)}
     };
@@ -1731,10 +1739,10 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             const QJsonObject dr = AiCadOfficeEngine::buildGostDocx(QJsonObject{
                 {"output_path", outDocx},
                 {"title", QStringLiteral("Сводная ведомость замечаний нормоконтроля ГИПа")},
-                {"cipher", expectedCode.isEmpty() ? QStringLiteral("НК-ГИП") : (expectedCode + QStringLiteral("-НК"))},
-                {"object_name", expectedObject},
+                {"code", expectedCode.isEmpty() ? QStringLiteral("НК-ГИП") : (expectedCode + QStringLiteral("-НК"))},
+                {"project_name", expectedObject},
                 {"gip", expectedGip},
-                {"with_frame", true},
+                {"include_gost_frame", true},
                 {"blocks", blocks}
             });
             if (dr.value("ok").toBool()) {
