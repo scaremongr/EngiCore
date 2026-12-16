@@ -6,6 +6,7 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
+#include "security/AiClassifiedStorageManager.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiScopedDlpReleaseVault.h"
 #include "security/AiUnifiedPolicyEngine.h"
@@ -33,6 +34,7 @@ private slots:
     void testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards();
     void testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak();
     void testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease();
+    void testSec04ClassifiedSessionStorageResumableMigrationAndTtl();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -344,6 +346,121 @@ void tst_AiSecurity::testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease()
     QVERIFY(okRes.substitutedCount >= 4);
     QCOMPARE(okRes.finalReleaseSha256, QCryptographicHash::hash(rawNarrative.toUtf8(), QCryptographicHash::Sha256).toHex());
     QVERIFY(okRes.finalReleaseSha256 != okRes.workingSha256);
+}
+
+void tst_AiSecurity::testSec04ClassifiedSessionStorageResumableMigrationAndTtl()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const qint64 t0 = 1700100000000LL;
+    const QString storeRoot = tmp.filePath(QStringLiteral("classified_store"));
+
+    // 1. When protected keystore is unavailable -> fail closed with ZERO plaintext secrets written to disk!
+    AiDpapiOrMockKeyStore keyStore(/*simulatedAvailable=*/false, /*useOsDpapiOnWindows=*/false);
+    AiClassifiedStorageManager mgrOffline(storeRoot, &keyStore);
+
+    AiClassifiedSessionMetadata restrictedMeta;
+    restrictedMeta.sessionId = QStringLiteral("sec04-sess-1");
+    restrictedMeta.projectId = QStringLiteral("proj-sec04");
+    restrictedMeta.sensitivity = AiDataSensitivityClass::Restricted;
+    restrictedMeta.createdAtUtcMs = t0;
+    restrictedMeta.retentionTtlMs = 10000LL;
+    QVERIFY(mgrOffline.createOrUpdateSession(restrictedMeta));
+
+    const QByteArray secretToken = QByteArrayLiteral("SYNTHETIC_API_KEY_DO_NOT_WRITE_PLAIN");
+    const AiStorageOpResult secretBlocked = mgrOffline.storeArtifact(
+        restrictedMeta.sessionId, AiStorageArtifactClass::SecretKey, QStringLiteral("api_key"), secretToken, t0);
+    QCOMPARE(secretBlocked.ok, false);
+    QCOMPARE(secretBlocked.decisionCode, QStringLiteral("protected_keystore_unavailable"));
+    QVERIFY(!QFile::exists(mgrOffline.artifactPath(restrictedMeta.sessionId, AiStorageArtifactClass::SecretKey, QStringLiteral("api_key"))));
+
+    const QByteArray sensitiveHistory = QByteArrayLiteral("Confidential transcript body marker");
+    const AiStorageOpResult histBlocked = mgrOffline.storeArtifact(
+        restrictedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("turn_1"), sensitiveHistory, t0);
+    QCOMPARE(histBlocked.ok, false);
+    QCOMPARE(histBlocked.decisionCode, QStringLiteral("protected_keystore_unavailable"));
+    QVERIFY(!QFile::exists(mgrOffline.artifactPath(restrictedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("turn_1"))));
+
+    // 2. Enable protected keystore and store History, Attachment, Image, TempCopy, and SecretKey;
+    //    verify disk bytes are encrypted (no plaintext) and classification survives simulated restart.
+    keyStore.setSimulatedAvailable(true);
+    QVERIFY(mgrOffline.storeArtifact(restrictedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("turn_1"), sensitiveHistory, t0).ok);
+    QVERIFY(mgrOffline.storeArtifact(restrictedMeta.sessionId, AiStorageArtifactClass::Attachment, QStringLiteral("spec_txt"), QByteArrayLiteral("Attachment content"), t0).ok);
+    QVERIFY(mgrOffline.storeArtifact(restrictedMeta.sessionId, AiStorageArtifactClass::Image, QStringLiteral("crop_png"), QByteArrayLiteral("PNG_BYTES_MOCK"), t0).ok);
+    QVERIFY(mgrOffline.storeArtifact(restrictedMeta.sessionId, AiStorageArtifactClass::TempCopy, QStringLiteral("tmp_copy"), QByteArrayLiteral("TEMP_DATA"), t0).ok);
+    QVERIFY(mgrOffline.storeArtifact(restrictedMeta.sessionId, AiStorageArtifactClass::SecretKey, QStringLiteral("api_key"), secretToken, t0).ok);
+
+    QFile rawHistFile(mgrOffline.artifactPath(restrictedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("turn_1")));
+    QVERIFY(rawHistFile.open(QIODevice::ReadOnly));
+    const QByteArray onDisk = rawHistFile.readAll();
+    QVERIFY(!onDisk.contains("Confidential transcript body marker"));
+
+    // Simulate process restart with new manager instance over same directory and keystore
+    AiClassifiedStorageManager mgrRestarted(storeRoot, &keyStore);
+    AiClassifiedSessionMetadata reloadedMeta;
+    QVERIFY(mgrRestarted.loadSessionMetadata(restrictedMeta.sessionId, reloadedMeta));
+    QCOMPARE(reloadedMeta.sensitivity, AiDataSensitivityClass::Restricted);
+    QCOMPARE(reloadedMeta.allowPlainFallback, false);
+    QByteArray decHist;
+    QVERIFY(mgrRestarted.readArtifact(restrictedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("turn_1"), decHist, t0 + 100).ok);
+    QCOMPARE(decHist, sensitiveHistory);
+
+    // 3. Interrupted resumable migration preserving unfinished drafts + read verification
+    const QString legacyDir = tmp.filePath(QStringLiteral("legacy"));
+    QDir().mkpath(legacyDir + QStringLiteral("/unfinished_drafts"));
+    for (int i = 1; i <= 3; ++i) {
+        QFile f(legacyDir + QStringLiteral("/legacy_%1.json").arg(i));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QStringLiteral("{\"msg\":\"legacy_session_%1\"}").arg(i).toUtf8());
+    }
+    const QString draftPath = legacyDir + QStringLiteral("/unfinished_drafts/draft_r18.json");
+    {
+        QFile df(draftPath);
+        QVERIFY(df.open(QIODevice::WriteOnly));
+        df.write(QByteArrayLiteral("{\"draft\":\"unfinished_work_in_progress\"}"));
+    }
+
+    const AiMigrationReport part1 = mgrRestarted.runResumableMigration(
+        legacyDir, AiDataSensitivityClass::Confidential, /*failAfterItems=*/1, t0 + 200);
+    QCOMPARE(part1.completed, false);
+    QCOMPARE(part1.decisionCode, QStringLiteral("migration_interrupted_resumable"));
+    QCOMPARE(part1.migratedCount, 1);
+    QCOMPARE(part1.readVerifiedCount, 1);
+    QCOMPARE(part1.remainingCount, 2);
+    QCOMPARE(part1.preservedDraftCount, 1);
+    QVERIFY(QFile::exists(storeRoot + QStringLiteral("/drafts/draft_r18.json")));
+
+    const AiMigrationReport part2 = mgrRestarted.runResumableMigration(
+        legacyDir, AiDataSensitivityClass::Confidential, /*failAfterItems=*/-1, t0 + 300);
+    QCOMPARE(part2.completed, true);
+    QCOMPARE(part2.resumedFromCheckpoint, true);
+    QCOMPARE(part2.decisionCode, QStringLiteral("migration_resumed_and_verified"));
+    QCOMPARE(part2.skippedAlreadyMigratedCount, 1);
+    QCOMPARE(part2.migratedCount, 2);
+    QCOMPARE(part2.readVerifiedCount, 2);
+    QCOMPARE(part2.remainingCount, 0);
+    QCOMPARE(part2.preservedDraftCount, 1);
+
+    // 4. TTL expiration purge deletes expired session artifacts while preserving unfinished drafts and non-expired sessions
+    AiClassifiedSessionMetadata longLivedMeta;
+    longLivedMeta.sessionId = QStringLiteral("sec04-long-lived");
+    longLivedMeta.projectId = QStringLiteral("proj-sec04");
+    longLivedMeta.sensitivity = AiDataSensitivityClass::Confidential;
+    longLivedMeta.createdAtUtcMs = t0;
+    longLivedMeta.retentionTtlMs = 100000LL;
+    QVERIFY(mgrRestarted.createOrUpdateSession(longLivedMeta));
+    QVERIFY(mgrRestarted.storeArtifact(longLivedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("keep_me"), QByteArrayLiteral("KEEP"), t0).ok);
+
+    const AiPurgeReport purge = mgrRestarted.purgeExpired(t0 + 20000LL);
+    QVERIFY(purge.removedArtifacts >= 4);
+    QVERIFY(purge.removedSessions >= 1);
+    QVERIFY(purge.keptArtifacts >= 1);
+    QCOMPARE(purge.keptDrafts, 1);
+    QVERIFY(QFile::exists(storeRoot + QStringLiteral("/drafts/draft_r18.json")));
+
+    QByteArray keptOut;
+    QVERIFY(mgrRestarted.readArtifact(longLivedMeta.sessionId, AiStorageArtifactClass::History, QStringLiteral("keep_me"), keptOut, t0 + 20000LL).ok);
+    QCOMPARE(keptOut, QByteArrayLiteral("KEEP"));
 }
 
 QTEST_MAIN(tst_AiSecurity)
