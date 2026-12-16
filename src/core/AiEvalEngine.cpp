@@ -1,4 +1,5 @@
 #include "AiEvalEngine.h"
+#include "runtime/AiAgentRunner.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
@@ -3395,6 +3396,40 @@ void AiEvalEngine::sendCurrentTurnToLlm()
     opts.reasoningEffort = mConfig.reasoningEffort;
     opts.maxOutputTokens = mConfig.profile.maxOutputTokens;
     mLlmClient->sendChat(mConfig.profile, mCaseMessages, currentCaseTools(), opts);
+}
+
+AiReplayRunRecord AiEvalEngine::runSinglePromptWithCoreRunner(const AiEvalRunConfig &cfg,
+                                                              const QString &userPrompt,
+                                                              const QString &workDir,
+                                                              const QStringList &attachedFolders)
+{
+    AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval"));
+    evalCtx.trustedAllowedFolders = attachedFolders;
+    if (!workDir.trimmed().isEmpty()) {
+        evalCtx.fileBoundary.enforceBoundaries = true;
+        evalCtx.fileBoundary.allowedReadRoots = attachedFolders.isEmpty() ? QStringList{workDir} : attachedFolders;
+        evalCtx.fileBoundary.allowedWriteRoots = {workDir};
+        evalCtx.fileBoundary.workspaceOutputRoot = workDir;
+        evalCtx.fileBoundary.tempWorkingRoot = workDir;
+    }
+
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("eval"), evalCtx, QStringLiteral("eval_sandbox"), QStringLiteral("eval"), QStringLiteral("eval"));
+
+    AiAgentRunnerConfig rCfg;
+    rCfg.profile = cfg.profile;
+    rCfg.systemPrompt = cfg.systemPrompt;
+    rCfg.toolScope = cfg.toolScope;
+    rCfg.compactTools = cfg.compactTools;
+    rCfg.reasoningEffort = cfg.reasoningEffort;
+
+    AiAgentRunnerDeps deps;
+    deps.toolService = mService;
+    deps.transport = mCustomTransport ? mCustomTransport : std::make_shared<AiLiveLlmTransport>(mLlmClient);
+
+    AiAgentRunner runner(runCtx, rCfg, deps);
+    runner.start(0, userPrompt);
+    return runner.toReplayRecord();
 }
 
 void AiEvalEngine::onLlmFinished(const AiLlmResponse &resp)

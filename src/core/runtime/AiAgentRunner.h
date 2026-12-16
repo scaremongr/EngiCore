@@ -1,0 +1,186 @@
+#ifndef AIAGENTRUNNER_H
+#define AIAGENTRUNNER_H
+
+#include "AiAgentService.h"
+#include "AiCore_global.h"
+#include "runtime/AiModelTransport.h"
+#include "runtime/AiRunContext.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <functional>
+#include <memory>
+
+/// Explicit lifecycle states of a headless agent run (AG02).
+enum class AiAgentRunState {
+    Created = 0,
+    Planning,
+    RequestingModel,
+    ValidatingCalls,
+    Executing,
+    Checking,
+    WaitingInput,
+    WaitingApproval,
+    Publishing,
+    Completed,
+    Rejected,
+    Stale,
+    Cancelling,
+    Cancelled,
+    ReconciliationRequired,
+    Failed
+};
+
+/// Ordered telemetry event emitted by AiAgentRunner (AG02).
+struct AICORE_EXPORT AiAgentEvent {
+    qint64 seq = 0;
+    QString stepId;
+    QString runId;
+    AiAgentRunState state = AiAgentRunState::Created;
+    QString kind;
+    QJsonObject payload;
+    qint64 timestampUtcMs = 0;
+
+    QJsonObject toJson() const;
+};
+
+/// Single normalized & executed tool trace record inside a run (AG02).
+struct AICORE_EXPORT AiAgentToolExecutionRecord {
+    QString callId;
+    QString stepId;
+    QString toolName;
+    QJsonObject rawArgs;
+    QJsonObject normalizedArgs;
+    bool ok = false;
+    bool denied = false;
+    QString denialCode;
+    QString error;
+    QJsonObject result;
+    QString resultSummary;
+    qint64 durationMs = 0;
+};
+
+/// Result of issuing a state-version-checked command to AiAgentRunner.
+struct AICORE_EXPORT AiAgentCommandResult {
+    bool accepted = false;
+    QString denialCode;
+    QString error;
+    quint64 stateVersion = 0;
+    AiAgentRunState state = AiAgentRunState::Created;
+};
+
+/// Injectable dependencies keeping AiAgentRunner independent of UI, WinHTTP, and wall-clock time.
+struct AICORE_EXPORT AiAgentRunnerDeps {
+    using ClockFn = std::function<qint64()>;
+    using PolicyRefreshFn = std::function<bool(AiRunContext &runCtxInOut, QString *denialCodeOut, QString *denialReasonOut)>;
+
+    AiAgentService *toolService = nullptr;
+    std::shared_ptr<IAiModelTransport> transport;
+    ClockFn clock;
+    PolicyRefreshFn policyRefresh;
+};
+
+/// Configuration for a single AiAgentRunner execution.
+struct AICORE_EXPORT AiAgentRunnerConfig {
+    AiProviderProfile profile;
+    QString systemPrompt;
+    AiToolScope toolScope = AiToolScope::Auto;
+    bool compactTools = false;
+    AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto;
+    int maxSteps = 12;
+    bool stopOnDeniedWrite = false;
+};
+
+/// Headless unified agent loop & state machine (AG02).
+/// Zero QtWidgets dependencies. Observers attach with weak lifetime guards so closed UI tabs
+/// cannot be invoked after destruction.
+class AICORE_EXPORT AiAgentRunner
+{
+public:
+    using ObserverFn = std::function<void(const AiAgentEvent &)>;
+
+    AiAgentRunner(const AiRunContext &runCtx,
+                  const AiAgentRunnerConfig &config,
+                  const AiAgentRunnerDeps &deps);
+
+    static QString stateToString(AiAgentRunState state);
+    static bool isTerminalState(AiAgentRunState state);
+
+    QString runId() const { return mRunCtx.runId; }
+    const AiRunContext &runContext() const { return mRunCtx; }
+    AiAgentRunState state() const { return mState; }
+    quint64 stateVersion() const { return mStateVersion; }
+    int currentStep() const { return mStepCount; }
+    const QJsonArray &messages() const { return mMessages; }
+    const QList<AiAgentEvent> &events() const { return mEvents; }
+    const QList<AiAgentToolExecutionRecord> &toolTrace() const { return mToolTrace; }
+    QString finalAnswer() const { return mFinalAnswer; }
+    QString lastError() const { return mLastError; }
+    QString pendingQuestion() const { return mPendingQuestion; }
+    QStringList pendingOptions() const { return mPendingOptions; }
+
+    /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
+    int addObserver(std::weak_ptr<void> guard, ObserverFn observer);
+    void removeObserver(int observerId);
+
+    /// Commands checked against `expectedStateVersion` to prevent stale/duplicate transitions.
+    AiAgentCommandResult start(quint64 expectedStateVersion, const QString &userPrompt);
+    AiAgentCommandResult answer(quint64 expectedStateVersion, const QString &userAnswer);
+    AiAgentCommandResult approve(quint64 expectedStateVersion, const QJsonObject &approvalMeta = QJsonObject{});
+    AiAgentCommandResult reject(quint64 expectedStateVersion, const QString &reason = QString());
+    AiAgentCommandResult cancel(quint64 expectedStateVersion);
+    AiAgentCommandResult resume(quint64 expectedStateVersion, const AiRunContext *reauthorizedCtx = nullptr);
+
+    AiReplayRunRecord toReplayRecord() const;
+    QJsonObject snapshotStateJson() const;
+
+private:
+    struct ObserverEntry {
+        int id = 0;
+        std::weak_ptr<void> guard;
+        ObserverFn fn;
+    };
+
+    qint64 nowUtcMs() const;
+    void emitEvent(const QString &kind, const QString &stepId, const QJsonObject &payload = QJsonObject{});
+    void transitionTo(AiAgentRunState next, const QString &kind, const QString &stepId, const QJsonObject &payload = QJsonObject{});
+    bool refreshAndValidatePolicy(const QString &stageLabel, const QString &stepId);
+    void pumpLoop();
+    void handleModelResponse(const QString &responseId, const AiLlmResponse &resp, const QString &stepId);
+    QJsonArray resolveToolsForRequest() const;
+    AiAgentCommandResult makeConflictResult() const;
+
+    AiRunContext mRunCtx;
+    AiAgentRunnerConfig mConfig;
+    AiAgentRunnerDeps mDeps;
+
+    AiAgentRunState mState = AiAgentRunState::Created;
+    quint64 mStateVersion = 0;
+    qint64 mEventSeq = 0;
+    qint64 mStartedAtUtcMs = 0;
+    qint64 mFinishedAtUtcMs = 0;
+    int mStepCount = 0;
+    int mNextObserverId = 1;
+
+    QJsonArray mMessages;
+    QSet<QString> mActiveGroups;
+    QSet<QString> mSeenResponseIds;
+    QList<AiAgentEvent> mEvents;
+    QList<AiAgentToolExecutionRecord> mToolTrace;
+    QList<ObserverEntry> mObservers;
+
+    QString mPendingChoiceCallId;
+    QString mPendingQuestion;
+    QStringList mPendingOptions;
+    QString mFinalAnswer;
+    QString mLastError;
+    QStringList mDecisions;
+    QStringList mProducedArtifacts;
+    bool mAwaitingAsyncTransport = false;
+};
+
+#endif // AIAGENTRUNNER_H
