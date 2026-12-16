@@ -23,6 +23,7 @@ public:
     static QJsonObject generateIulDocx(const QJsonObject &args);
     static QJsonObject assembleExpertiseBooklet(const QJsonObject &args);
     static QJsonObject auditCrossDocumentConsistency(const QJsonObject &args);
+    static QJsonObject validateDwgInspectPayloadForAudit(const QJsonObject &inspectResult);
 
 private:
     static QJsonObject makeOk(const QJsonValue &result);

@@ -213,6 +213,7 @@ private slots:
     void testDwgOutputSafetyR01ToR03();
     void testDwgOutputSafetyMocksCancelAndAcadFallback();
     void testCompareDocumentVersionsR04ToR09AndR15();
+    void testCrossDocumentAuditR10ToR13AndR16();
     void testIfcBimAndDeliverablesStandalone();
     void testEngineeringCalcNormsAndSqlGuard();
     void testArchiveIndexFts5Standalone();
@@ -1542,6 +1543,272 @@ void tst_AiCore::testCompareDocumentVersionsR04ToR09AndR15()
         });
         QVERIFY(!cancelRes.value(QStringLiteral("ok")).toBool());
     }
+}
+
+void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    QString err;
+
+    // R10: broken.xlsx ("not a workbook") alone and alongside a valid DOCX with outdated GOST
+    {
+        const QString brokenPath = tmp.filePath(QStringLiteral("broken.xlsx"));
+        {
+            QFile bf(brokenPath);
+            QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            bf.write("not a workbook");
+        }
+
+        const QJsonObject directInsp = svc.executeTool(QStringLiteral("inspect_excel_structure"), QJsonObject{
+            {QStringLiteral("file_path"), brokenPath}
+        });
+        QVERIFY(!directInsp.value(QStringLiteral("ok")).toBool());
+
+        const QJsonObject r10 = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), brokenPath}}}},
+            {QStringLiteral("check_norms"), false},
+            {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r10, true, &err), qPrintable(err));
+        const QJsonObject r = r10.value(QStringLiteral("result")).toObject();
+        QVERIFY2(r.value(QStringLiteral("status")).toString() != QLatin1String("ok"),
+                 qPrintable(QStringLiteral("R10 broken.xlsx must NEVER return status='ok': ") + QJsonDocument(r).toJson(QJsonDocument::Compact)));
+        QCOMPARE(r.value(QStringLiteral("complete")).toBool(true), false);
+        QCOMPARE(r.value(QStringLiteral("incomplete")).toBool(false), true);
+        QCOMPARE(r.value(QStringLiteral("files_checked")).toObject().value(QStringLiteral("excel")).toInt(-1), 0);
+        QCOMPARE(r.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("failed")).toInt(-1), 1);
+        QVERIFY(r.value(QStringLiteral("critical_count")).toInt(0) >= 1);
+
+        // Broken Excel alongside valid DOCX with outdated norm -> both findings & incompleteness preserved
+        const QString docxNorms = tmp.filePath(QStringLiteral("r10_valid_norms.docx"));
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docxNorms, QStringLiteral("ПЗ"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                        {QStringLiteral("text"), QStringLiteral("Проектирование выполнено по СНиП 2.04.05-91*.")}}
+        }, &err), qPrintable(err));
+
+        const QJsonObject r10Mixed = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{
+                QJsonObject{{QStringLiteral("file_path"), brokenPath}},
+                QJsonObject{{QStringLiteral("file_path"), docxNorms}}
+            }},
+            {QStringLiteral("check_norms"), true},
+            {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r10Mixed, true, &err), qPrintable(err));
+        const QJsonObject rm = r10Mixed.value(QStringLiteral("result")).toObject();
+        QCOMPARE(rm.value(QStringLiteral("incomplete")).toBool(false), true);
+        QCOMPARE(rm.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("checked")).toInt(-1), 1);
+        QCOMPARE(rm.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("failed")).toInt(-1), 1);
+        const QString findingsDump = QString::fromUtf8(QJsonDocument(rm.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(findingsDump.contains(QStringLiteral("СНиП 2.04.05-91*")), qPrintable(findingsDump));
+    }
+
+    // R11 / R12: showcase_2_eom_schematic.dwg + Excel spec (4 and 9 EOM_BREAKER)
+    {
+        const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+        const QString dwgCopy = tmp.filePath(QStringLiteral("r11_eom.dwg"));
+        if (!dwgSrc.isEmpty()) {
+            QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
+        } else {
+            QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required showcase_2_eom_schematic.dwg fixture missing.");
+            QVERIFY(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgCopy, &err));
+        }
+
+        for (int qty : {4, 9}) {
+            const QString specXlsx = tmp.filePath(QStringLiteral("r11_spec_%1.xlsx").arg(qty));
+            QVERIFY2(AiTestFixtures::buildXlsxSheet(specXlsx, QStringLiteral("EOM"),
+                QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+                QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), qty}}, &err), qPrintable(err));
+
+            const QJsonObject auditRes = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+                {QStringLiteral("files"), QJsonArray{
+                    QJsonObject{{QStringLiteral("file_path"), dwgCopy}},
+                    QJsonObject{{QStringLiteral("file_path"), specXlsx}}
+                }},
+                {QStringLiteral("check_norms"), false},
+                {QStringLiteral("check_dwg_clashes"), false},
+                {QStringLiteral("generate_report_docx"), qty == 9},
+                {QStringLiteral("generate_report_xlsx"), qty == 9}
+            });
+            QVERIFY2(AiTestFixtures::validateToolEnvelope(auditRes, true, &err), qPrintable(err));
+            const QJsonObject ar = auditRes.value(QStringLiteral("result")).toObject();
+            QCOMPARE(ar.value(QStringLiteral("complete")).toBool(true), false);
+            QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
+            QVERIFY(ar.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
+            const QJsonObject cc = ar.value(QStringLiteral("cross_check")).toObject();
+            QCOMPARE(cc.value(QStringLiteral("executed")).toBool(true), false);
+            QCOMPARE(cc.value(QStringLiteral("status")).toString(), QStringLiteral("not_executed"));
+            QVERIFY(!cc.value(QStringLiteral("reason")).toString().trimmed().isEmpty());
+
+            if (qty == 9) {
+                const QString repDocx = ar.value(QStringLiteral("report_docx_path")).toString();
+                const QString repXlsx = ar.value(QStringLiteral("report_xlsx_path")).toString();
+                QVERIFY2(!repDocx.isEmpty() && QFileInfo::exists(repDocx), "R12 DOCX report not created");
+                QVERIFY2(!repXlsx.isEmpty() && QFileInfo::exists(repXlsx), "R12 XLSX report not created");
+                const QJsonObject readRepDocx = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), repDocx}});
+                QVERIFY(readRepDocx.value(QStringLiteral("ok")).toBool());
+                const QString docxStr = QString::fromUtf8(QJsonDocument(readRepDocx).toJson(QJsonDocument::Compact));
+                QVERIFY2(docxStr.contains(QStringLiteral("Пропущ")) || docxStr.contains(QStringLiteral("Не выполн")), qPrintable(docxStr));
+                const QJsonObject inspRepXlsx = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), repXlsx}});
+                QVERIFY(inspRepXlsx.value(QStringLiteral("ok")).toBool());
+                QVERIFY(inspRepXlsx.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheet_count")).toInt() >= 2);
+                QFile::remove(repDocx);
+                QFile::remove(repXlsx);
+            }
+        }
+    }
+
+    // R13: Excel with >80 rows (meaningful row at row 90) -> partially_checked & incomplete=true
+    {
+        QJsonArray rows;
+        for (int i = 1; i <= 95; ++i) {
+            if (i == 90) {
+                rows.append(QJsonArray{QStringLiteral("EOM_BREAKER"), 4});
+            } else {
+                rows.append(QJsonArray{QStringLiteral("ITEM_%1").arg(i), 1});
+            }
+        }
+        const QString bigXlsx = tmp.filePath(QStringLiteral("r13_big_spec.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(bigXlsx, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")}, rows, &err), qPrintable(err));
+
+        const QJsonObject r13 = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), bigXlsx}}}},
+            {QStringLiteral("check_norms"), false},
+            {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(r13, true, &err), qPrintable(err));
+        const QJsonObject ar = r13.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ar.value(QStringLiteral("complete")).toBool(true), false);
+        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
+        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("partially_checked")).toInt(-1), 1);
+        const QJsonArray fs = ar.value(QStringLiteral("files_status")).toArray();
+        QCOMPARE(fs.size(), 1);
+        QCOMPARE(fs.first().toObject().value(QStringLiteral("status")).toString(), QStringLiteral("partially_checked"));
+        QCOMPARE(fs.first().toObject().value(QStringLiteral("truncated")).toBool(false), true);
+    }
+
+    // R16: Synthetic inspect JSON payloads via mock AICORE_DWG_CORE in audit_project_consistency
+#ifdef Q_OS_WIN
+    {
+        const QString fxRoot = AiTestFixtures::findTestFixturesDir();
+        QVERIFY(!fxRoot.isEmpty());
+        const QString r16Dir = QDir(fxRoot).filePath(QStringLiteral("r16"));
+
+        const QString dummyDwg = tmp.filePath(QStringLiteral("r16_dummy.dwg"));
+        QVERIFY(AiTestFixtures::createSampleDwgWithAttrsAndText(dummyDwg, &err));
+        const QString specXlsx = tmp.filePath(QStringLiteral("r16_spec.xlsx"));
+        QVERIFY(AiTestFixtures::buildXlsxSheet(specXlsx, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err));
+
+        const QString r16Ps1 = tmp.filePath(QStringLiteral("r16_mock.ps1"));
+        const QString r16Cmd = tmp.filePath(QStringLiteral("r16_mock.cmd"));
+        {
+            QFile f(r16Ps1);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(
+                "$ErrorActionPreference = 'Stop'\n"
+                "$reqPath = ''; $resPath = ''\n"
+                "for ($i = 0; $i -lt $args.Count; $i++) {\n"
+                "  if ($args[$i] -eq '--req' -and $i + 1 -lt $args.Count) { $reqPath = $args[++$i] }\n"
+                "  elseif ($args[$i] -eq '--res' -and $i + 1 -lt $args.Count) { $resPath = $args[++$i] }\n"
+                "}\n"
+                "$req = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                "if ($req.op -eq 'inspect') {\n"
+                "  $payload = Get-Content -LiteralPath $env:AICORE_R16_INSPECT_JSON -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                "  $outObj = @{ ok = $true; result = $payload }\n"
+                "  [System.IO.File]::WriteAllText($resPath, ($outObj | ConvertTo-Json -Depth 12 -Compress))\n"
+                "  exit 0\n"
+                "}\n"
+                "$auditObj = @{ ok = $true; result = @{ issues = @() } }\n"
+                "[System.IO.File]::WriteAllText($resPath, ($auditObj | ConvertTo-Json -Depth 6 -Compress))\n"
+                "exit 0\n");
+        }
+        {
+            QFile f(r16Cmd);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                        .arg(QDir::toNativeSeparators(r16Ps1)).toUtf8());
+        }
+
+        const QByteArray prevCore = qgetenv("AICORE_DWG_CORE");
+        const QByteArray prevDis = qgetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+        const QByteArray prevR16 = qgetenv("AICORE_R16_INSPECT_JSON");
+        const bool hadCore = qEnvironmentVariableIsSet("AICORE_DWG_CORE");
+        const bool hadDis = qEnvironmentVariableIsSet("VPROJECT_AI_DWG_DISABLE_SERVER");
+        const bool hadR16 = qEnvironmentVariableIsSet("AICORE_R16_INSPECT_JSON");
+        AiDwgEngine::shutdownServer();
+        auto envGuard = qScopeGuard([&]() {
+            AiDwgEngine::shutdownServer();
+            if (hadCore) qputenv("AICORE_DWG_CORE", prevCore); else qunsetenv("AICORE_DWG_CORE");
+            if (hadDis) qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", prevDis); else qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+            if (hadR16) qputenv("AICORE_R16_INSPECT_JSON", prevR16); else qunsetenv("AICORE_R16_INSPECT_JSON");
+        });
+        qputenv("AICORE_DWG_CORE", QDir::toNativeSeparators(r16Cmd).toUtf8());
+        qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", "1");
+
+        // 1. Valid empty blocks list (plus direct unit check of validateDwgInspectPayloadForAudit)
+        {
+            QJsonObject emptyObj, missingObj, verObj;
+            QVERIFY(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_empty_blocks.json")), emptyObj, &err));
+            QVERIFY(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_missing_blocks.json")), missingObj, &err));
+            QVERIFY(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_unknown_version.json")), verObj, &err));
+
+            const QJsonObject vEmpty = AiDeliverableEngine::validateDwgInspectPayloadForAudit(emptyObj);
+            QCOMPARE(vEmpty.value(QStringLiteral("contract_valid")).toBool(false), true);
+            QCOMPARE(vEmpty.value(QStringLiteral("status")).toString(), QStringLiteral("empty_blocks"));
+
+            const QJsonObject vMissing = AiDeliverableEngine::validateDwgInspectPayloadForAudit(missingObj);
+            QCOMPARE(vMissing.value(QStringLiteral("contract_valid")).toBool(true), false);
+            QCOMPARE(vMissing.value(QStringLiteral("status")).toString(), QStringLiteral("missing_blocks_field"));
+
+            const QJsonObject vVer = AiDeliverableEngine::validateDwgInspectPayloadForAudit(verObj);
+            QCOMPARE(vVer.value(QStringLiteral("contract_valid")).toBool(true), false);
+            QCOMPARE(vVer.value(QStringLiteral("status")).toString(), QStringLiteral("unknown_version"));
+        }
+
+        qputenv("AICORE_R16_INSPECT_JSON", QDir::toNativeSeparators(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_empty_blocks.json"))).toUtf8());
+        const QJsonObject resEmpty = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dummyDwg}}, QJsonObject{{QStringLiteral("file_path"), specXlsx}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY(resEmpty.value(QStringLiteral("ok")).toBool());
+        const QJsonObject re = resEmpty.value(QStringLiteral("result")).toObject();
+        QCOMPARE(re.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("dwg_contract_valid")).toBool(false), true);
+        QCOMPARE(re.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("dwg_source_status")).toString(), QStringLiteral("empty_blocks"));
+        QCOMPARE(re.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("executed")).toBool(true), false);
+
+        // 2. Missing blocks field -> contract error, incomplete=true
+        qputenv("AICORE_R16_INSPECT_JSON", QDir::toNativeSeparators(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_missing_blocks.json"))).toUtf8());
+        const QJsonObject resMissing = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dummyDwg}}, QJsonObject{{QStringLiteral("file_path"), specXlsx}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY(resMissing.value(QStringLiteral("ok")).toBool());
+        const QJsonObject rm = resMissing.value(QStringLiteral("result")).toObject();
+        QCOMPARE(rm.value(QStringLiteral("incomplete")).toBool(false), true);
+        QCOMPARE(rm.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("dwg_contract_valid")).toBool(true), false);
+        QCOMPARE(rm.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("executed")).toBool(true), false);
+        QVERIFY(rm.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
+
+        // 3. Unknown schema_version -> contract error, incomplete=true
+        qputenv("AICORE_R16_INSPECT_JSON", QDir::toNativeSeparators(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_unknown_version.json"))).toUtf8());
+        const QJsonObject resVer = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dummyDwg}}, QJsonObject{{QStringLiteral("file_path"), specXlsx}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY(resVer.value(QStringLiteral("ok")).toBool());
+        const QJsonObject rv = resVer.value(QStringLiteral("result")).toObject();
+        QCOMPARE(rv.value(QStringLiteral("incomplete")).toBool(false), true);
+        QCOMPARE(rv.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("dwg_contract_valid")).toBool(true), false);
+        QCOMPARE(rv.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("dwg_source_status")).toString(), QStringLiteral("unknown_version"));
+        QVERIFY(rv.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
+    }
+#endif
 }
 
 void tst_AiCore::testIfcBimAndDeliverablesStandalone()
