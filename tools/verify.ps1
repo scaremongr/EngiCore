@@ -322,7 +322,8 @@ function Test-AiCoreConfiguration {
         'testOoxmlArchiveLimitsSecurityAndCancellation',
         'testLocalPilotProfileAndOutboundBoundary',
         'testVerifySummaryJsonContract',
-        'testB01DwgInsertContractSchema'
+        'testB01DwgInsertContractSchema',
+        'testOff01OoxmlPackageGraphAndCorpusMatrix'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'

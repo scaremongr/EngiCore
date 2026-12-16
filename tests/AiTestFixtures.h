@@ -13,10 +13,29 @@ struct AiTestFileSnapshot {
     QByteArray sha256;
 };
 
+struct AiOff01DocxCase {
+    QString id;
+    QString filePath;
+    QString category;
+    QString expectedKind;
+    bool expectMacros = false;
+    bool expectSigned = false;
+    bool expectExternalLinks = false;
+    bool expectUnsupported = false;
+};
+
 namespace AiTestFixtures {
 
 QByteArray sha256Bytes(const QByteArray &data);
 AiTestFileSnapshot snapshotFile(const QString &path);
+
+bool writeCustomOoxmlPackage(const QString &outPath,
+                             const QList<QPair<QString, QByteArray>> &parts,
+                             QString *errOut = nullptr);
+bool buildOff01DocxMatrix(const QString &dir,
+                          QList<AiOff01DocxCase> &validCasesOut,
+                          QStringList &brokenPathsOut,
+                          QString *errOut = nullptr);
 
 bool isDwgFixturesRequired();
 QString findVerifyDwgDir();
