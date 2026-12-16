@@ -4,6 +4,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
+using AiDwgCore.Builder;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
@@ -72,6 +73,59 @@ namespace AiDwgCore.Tests
             try { LinePiece(0, double.PositiveInfinity, 1, 2); }
             catch (ArgumentException) { threw = true; }
             check(threw, "Invalid line accepted");
+        }
+
+        internal static void CheckEditFeedback(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "cross_" + Guid.NewGuid().ToString("N"))).FullName;
+            var doc = new CadDocument();
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(0, -1, 0), new XYZ(0, 1, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(20, 2, 0), new XYZ(20, 8, 0)));
+            doc.ModelSpace.Entities.Add(new Circle { Center = new XYZ(40, 0, 0), Radius = 5 });
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(60, -5, 0), new XYZ(60, 5, 0)));
+            var path = Path.Combine(dir, "input.dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var original = File.ReadAllBytes(path);
+            JObject Add(string output, string layout, JArray entities) => DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = path, ["output_path"] = Path.Combine(dir, output), ["overwrite_existing"] = false,
+                ["operations"] = new JArray(new JObject { ["action"] = "add", ["layout"] = layout, ["entities"] = entities })
+            });
+            var edits = JArray.Parse(@"[
+                {'type':'polyline','points':[[-5,0,1],[5,0]]},
+                {'type':'arc','center':[20,0],'radius':5,'start_angle_deg':0,'end_angle_deg':180},
+                {'type':'line','p1':[34,4],'p2':[46,4]},
+                {'type':'line','p1':[34,5],'p2':[46,5]},
+                {'type':'line','p1':[60,0],'p2':[64,0]},
+                {'type':'line','p1':[60,-3],'p2':[60,3]}]");
+            var response = Add("edited.dwg", "Model", edits);
+            var hits = response["new_intersections"] as JArray ?? new JArray();
+            bool Has(double x, double y) => hits.Any(h => (string)h["kind"] == "crossing" &&
+                (double)h["point"][0] == x && (double)h["point"][1] == y);
+            check(hits.Count == 2 && Has(20, 5) && (Has(37, 4) || Has(43, 4)),
+                $"Expected arc and secant crossings only, got {hits}");
+            var reopened = DwgHelpers.LoadDocumentFromDisk(Path.Combine(dir, "edited.dwg"), null);
+            check(reopened.ModelSpace.Entities.OfType<Arc>().Count() == 1 &&
+                reopened.ModelSpace.Entities.OfType<LwPolyline>().Single().Vertices[0].Bulge == 1, "Lost arc data");
+            var sheet = Add("paper.dwg", doc.Layouts.First(l => l.IsPaperSpace).Name,
+                JArray.Parse("[{'type':'line','p1':[56,0],'p2':[64,0]}]"));
+            check(sheet["new_intersections"] == null, "Paper entity intersected model geometry");
+            var scattered = Add("scattered.dwg", "Model", JArray.Parse(@"[
+                {'type':'line','p1':[56,0],'p2':[64,0]},
+                {'type':'line','p1':[5000000,0],'p2':[5000010,0]}]"));
+            check((int?)scattered["new_intersections_count"] == 1,
+                "A distant unrelated object changed the local endpoint tolerance");
+            var many = new JArray();
+            for (int i = 0; i < 21; i++)
+            {
+                double y = i * .2 - 2;
+                many.Add(new JObject { ["type"] = "line", ["p1"] = new JArray(56, y), ["p2"] = new JArray(64, y) });
+            }
+            var limited = Add("limited.dwg", "Model", many);
+            check((int?)limited["new_intersections_count"] == 20 &&
+                limited["builder_warnings"].Any(w => w.ToString().Contains("new_intersections")),
+                "Crossing limit was not reported");
+            check(original.SequenceEqual(File.ReadAllBytes(path)), "Edit changed source bytes");
         }
 
         internal static void CheckClashes(string root, Action<bool, string> check)

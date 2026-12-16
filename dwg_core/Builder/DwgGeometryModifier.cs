@@ -357,6 +357,7 @@ namespace AiDwgCore.Builder
             }
             var changedHandleSet = new HashSet<ulong>();
             var addedEntitiesTrack = new List<Entity>();
+            bool trackLimitReported = false;
 
             void TrackAdded(Entity ce)
             {
@@ -366,7 +367,13 @@ namespace AiDwgCore.Builder
                     changedHandleSet.Add(ce.Handle);
                     if (addedHandles.Count < 100) addedHandles.Add(DwgHelpers.FormatHandle(ce.Handle));
                 }
+                if (ce.Owner != doc.ModelSpace) return;
                 if (addedEntitiesTrack.Count < 400) addedEntitiesTrack.Add(ce);
+                else if (!trackLimitReported)
+                {
+                    builderWarnings.Add("new_intersections: проверка ограничена первыми 400 добавленными объектами.");
+                    trackLimitReported = true;
+                }
             }
             void TrackChanged(Entity ce)
             {
@@ -1234,7 +1241,8 @@ namespace AiDwgCore.Builder
                     }
                 }
             }
-            var newIntersections = DetectNewEntityIntersections(doc.ModelSpace, addedEntitiesTrack, preEditHandles, changedHandleSet);
+            var newIntersections = DetectNewEntityIntersections(doc.ModelSpace, addedEntitiesTrack, preEditHandles,
+                changedHandleSet, builderWarnings);
 
             bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
             DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
@@ -1751,7 +1759,7 @@ namespace AiDwgCore.Builder
         }
 
         /// <summary>
-        /// Fast post-edit self-check: detects strict interior crossings between newly created linear primitives
+        /// Fast post-edit self-check: detects strict interior crossings between newly created planar curves
         /// and pre-existing drawing entities (ignoring legitimate endpoint snaps/T-corners) as well as overlaps
         /// over existing text labels. Gives the AI agent immediate spatial feedback to self-correct.
         /// </summary>
@@ -1759,53 +1767,45 @@ namespace AiDwgCore.Builder
             BlockRecord modelSpace,
             List<Entity> addedEntities,
             HashSet<ulong> preEditHandles,
-            HashSet<ulong> changedHandles)
+            HashSet<ulong> changedHandles,
+            List<string> warnings)
         {
             var outArr = new JArray();
             if (modelSpace?.Entities == null || addedEntities == null || addedEntities.Count == 0)
                 return outArr;
 
-            var newSegs = new List<(string handle, XY a, XY b, Box2D box)>();
+            var newSegs = new List<(string handle, CurvePiece2D piece, Box2D box)>();
             var newUnion = Box2D.Empty;
+            const int maxPieces = 300;
+            bool partial = false;
             foreach (var ent in addedEntities)
             {
-                if (ent == null || ent.Handle == 0) continue;
-                string hStr = DwgHelpers.FormatHandle(ent.Handle);
-                if (ent is Line ln)
+                if (ent == null || ent.Handle == 0 || ent.IsInvisible || ent.Owner != modelSpace) continue;
+                if ((ent is LwPolyline || ent is Polyline2D) && new PolylinePath2D(ent).Segments > maxPieces)
                 {
-                    var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
-                    var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
-                    if (GeometryMath2D.Distance(a, b) > 1e-4)
-                    {
-                        var sb = new Box2D(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
-                        newSegs.Add((hStr, a, b, sb));
-                        newUnion.Include(sb);
-                    }
+                    partial = true;
+                    continue;
                 }
-                else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2 && lwp.Vertices.Count <= 80)
+                var pieces = CurvePiece2D.Extract(ent, Xform2D.Identity);
+                if (pieces == null) continue;
+                string handle = DwgHelpers.FormatHandle(ent.Handle);
+                foreach (var piece in pieces)
                 {
-                    int vc = lwp.Vertices.Count;
-                    int ec = lwp.IsClosed ? vc : vc - 1;
-                    for (int i = 0; i < ec; i++)
-                    {
-                        var a = lwp.Vertices[i].Location;
-                        var b = lwp.Vertices[(i + 1) % vc].Location;
-                        if (GeometryMath2D.Distance(a, b) > 1e-4)
-                        {
-                            var sb = new Box2D(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
-                            newSegs.Add((hStr, a, b, sb));
-                            newUnion.Include(sb);
-                        }
-                    }
+                    if (newSegs.Count == maxPieces) { partial = true; break; }
+                    var box = piece.Bounds;
+                    if (!box.IsValid || piece.Length <= 1e-4) continue;
+                    newSegs.Add((handle, piece, box));
+                    newUnion.Include(box);
                 }
-                if (newSegs.Count >= 300) break;
             }
+            if (partial) warnings.Add("new_intersections: неполная проверка, лимит 300 новых сегментов.");
             if (newSegs.Count == 0 || !newUnion.IsValid) return outArr;
 
-            double span = Math.Max(newUnion.Width, newUnion.Height);
-            double endpointTol = Math.Max(1e-3, span * 0.002);
+            // Relative endpoint exclusion is local to each piece, regardless of the batch extent.
+            const double endpointTol = 1e-3;
             var queryZone = newUnion.Inflate(endpointTol * 2.0);
             var seenPairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool skippedLong = false;
 
             foreach (var ex in modelSpace.Entities)
             {
@@ -1826,7 +1826,7 @@ namespace AiDwgCore.Builder
                     foreach (var ns in newSegs)
                     {
                         if (outArr.Count >= 20) break;
-                        if (!ns.box.Intersects(exBox)) continue;
+                        if (!ns.box.Intersects(exBox) || !ns.piece.IntersectsRectangle(exBox)) continue;
                         string pairKey = ns.handle + "|" + exHandle;
                         if (!seenPairs.Add(pairKey)) continue;
                         outArr.Add(new JObject
@@ -1842,8 +1842,18 @@ namespace AiDwgCore.Builder
                     continue;
                 }
 
-                var exSegs = SpatialIndexer.ExtractEntitySegments(ex, Xform2D.Identity);
-                if (exSegs == null || exSegs.Count == 0 || exSegs.Count > 120) continue;
+                if ((ex is LwPolyline || ex is Polyline2D) && new PolylinePath2D(ex).Segments > 120)
+                {
+                    skippedLong = true;
+                    continue;
+                }
+                var existing = CurvePiece2D.Extract(ex, Xform2D.Identity);
+                if (existing == null)
+                {
+                    var sampled = SpatialIndexer.ExtractEntitySegments(ex, Xform2D.Identity);
+                    if (sampled.Count > 120) { skippedLong = true; continue; }
+                    existing = sampled.Select(s => new CurvePiece2D(s.A, s.B)).ToArray();
+                }
 
                 foreach (var ns in newSegs)
                 {
@@ -1852,33 +1862,31 @@ namespace AiDwgCore.Builder
                     string pairKey = ns.handle + "|" + exHandle;
                     if (seenPairs.Contains(pairKey)) continue;
 
-                    foreach (var es in exSegs)
+                    foreach (var piece in existing)
                     {
-                        if (PolygonBoolean2D.SegmentIntersection(ns.a, ns.b, es.A, es.B, out XY hit, out double tA, out double tB))
+                        var contacts = CurveIntersections2D.Find(ns.piece, piece);
+                        if (contacts.Tangent || contacts.Overlap) continue;
+                        bool Interior(XY p) => ns.piece.Interior(p, endpointTol) && piece.Interior(p, endpointTol);
+                        XY hit;
+                        if (contacts.Count > 0 && Interior(contacts.First)) hit = contacts.First;
+                        else if (contacts.Count > 1 && Interior(contacts.Second)) hit = contacts.Second;
+                        else continue;
+                        seenPairs.Add(pairKey);
+                        outArr.Add(new JObject
                         {
-                            // Only flag genuine interior crossings (ignore clean corner/endpoint touches)
-                            if (tA > 0.02 && tA < 0.98 && tB > 0.02 && tB < 0.98 &&
-                                GeometryMath2D.Distance(hit, ns.a) > endpointTol &&
-                                GeometryMath2D.Distance(hit, ns.b) > endpointTol &&
-                                GeometryMath2D.Distance(hit, es.A) > endpointTol &&
-                                GeometryMath2D.Distance(hit, es.B) > endpointTol)
-                            {
-                                seenPairs.Add(pairKey);
-                                outArr.Add(new JObject
-                                {
-                                    ["kind"] = "crossing",
-                                    ["new_handle"] = ns.handle,
-                                    ["existing_handle"] = exHandle,
-                                    ["existing_type"] = exType,
-                                    ["existing_layer"] = exLayer,
-                                    ["point"] = new JArray(Math.Round(hit.X, 3), Math.Round(hit.Y, 3))
-                                });
-                                break;
-                            }
-                        }
+                            ["kind"] = "crossing",
+                            ["new_handle"] = ns.handle,
+                            ["existing_handle"] = exHandle,
+                            ["existing_type"] = exType,
+                            ["existing_layer"] = exLayer,
+                            ["point"] = new JArray(Math.Round(hit.X, 3), Math.Round(hit.Y, 3))
+                        });
+                        break;
                     }
                 }
             }
+            if (skippedLong) warnings.Add("new_intersections: пропущены объекты длиннее 120 сегментов.");
+            if (outArr.Count == 20) warnings.Add("new_intersections: достигнут лимит 20 результатов.");
 
             return outArr;
         }
