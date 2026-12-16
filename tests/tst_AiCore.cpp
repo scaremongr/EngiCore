@@ -30,6 +30,7 @@
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiWordEditEngine.h"
+#include "documents/AiWordReviewEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
 
@@ -267,6 +268,7 @@ private slots:
     void testOff03StampFieldsCellSchemaAndIdAllocator();
     void testOff04WordRangeReplacementsAndAtomicBatch();
     void testOff05WordStructuralTableAndBlockEdits();
+    void testOff06WordTrackChangesAndComments();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
 #ifdef AICORE_HAS_UI
@@ -6203,6 +6205,316 @@ void tst_AiCore::testOff10PdfPaginationCoordinatesAndOcrDedup()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiPdfDocumentReader::readPdf(cancelReq, badRes));
+    }
+}
+
+void tst_AiCore::testOff06WordTrackChangesAndComments()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QString srcDocx = tmp.filePath(QStringLiteral("off06_review_src.docx"));
+    const QByteArray contentTypesXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+        "<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>"
+        "<Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>"
+        "<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>"
+        "</Types>");
+    const QByteArray rootRelsXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+        "</Relationships>");
+    const QByteArray docRelsXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/>"
+        "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"comments.xml\"/>"
+        "</Relationships>");
+    const QByteArray docXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">"
+        "<w:body>"
+        "<w:p w14:paraId=\"10000001\">"
+        "<w:commentRangeStart w:id=\"1\"/>"
+        "<w:r><w:t xml:space=\"preserve\">Раздел </w:t></w:r>"
+        "<w:commentRangeEnd w:id=\"1\"/>"
+        "<w:r><w:commentReference w:id=\"1\"/></w:r>"
+        "<w:ins w:id=\"10\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:00:00Z\"><w:r><w:t>принятый</w:t></w:r></w:ins>"
+        "<w:del w:id=\"11\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:01:00Z\"><w:r><w:delText xml:space=\"preserve\"> удалённый</w:delText></w:r></w:del>"
+        "<w:ins w:id=\"12\" w:author=\"AuthorB\" w:date=\"2026-01-10T10:02:00Z\"><w:r><w:t xml:space=\"preserve\"> чужой</w:t></w:r></w:ins>"
+        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"13\" w:author=\"AuthorB\" w:date=\"2026-01-10T10:03:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space=\"preserve\"> фрагмент</w:t></w:r>"
+        "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
+        "</w:p>"
+        "<w:tbl><w:tr><w:tc><w:p w14:paraId=\"10000002\">"
+        "<w:r><w:t>Норма </w:t></w:r><w:r><w:t>СП 484.</w:t></w:r><w:r><w:t>1311500</w:t></w:r>"
+        "<w:ins w:id=\"14\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:04:00Z\"><w:r><w:t xml:space=\"preserve\"> ред.1</w:t></w:r></w:ins>"
+        "</w:p></w:tc></w:tr></w:tbl>"
+        "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId1\"/></w:sectPr>"
+        "</w:body></w:document>");
+    const QByteArray headerXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        "<w:p><w:del w:id=\"15\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:05:00Z\"><w:r><w:delText>Устаревший шифр</w:delText></w:r></w:del></w:p>"
+        "</w:hdr>");
+    const QByteArray footnotesXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        "<w:footnote w:id=\"2\"><w:p><w:ins w:id=\"16\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:06:00Z\"><w:r><w:t>Уточнение сноски</w:t></w:r></w:ins></w:p></w:footnote>"
+        "</w:footnotes>");
+    const QByteArray commentsXml = QByteArray(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">"
+        "<w:comment w:id=\"1\" w:author=\"ForeignReviewer\" w:date=\"2026-01-09T09:00:00Z\" w:initials=\"FR\">"
+        "<w:p w14:paraId=\"20000001\"><w:r><w:t>Foreign remark</w:t></w:r></w:p>"
+        "</w:comment>"
+        "</w:comments>");
+
+    QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(srcDocx, {
+        {QStringLiteral("[Content_Types].xml"), contentTypesXml},
+        {QStringLiteral("_rels/.rels"), rootRelsXml},
+        {QStringLiteral("word/_rels/document.xml.rels"), docRelsXml},
+        {QStringLiteral("word/document.xml"), docXml},
+        {QStringLiteral("word/header1.xml"), headerXml},
+        {QStringLiteral("word/footnotes.xml"), footnotesXml},
+        {QStringLiteral("word/comments.xml"), commentsXml}
+    }, &err), qPrintable(err));
+
+    // 1. Inspect initial inventory across body, table, header1, footnotes & comments
+    AiWordReviewInventory inv0;
+    QVERIFY2(AiWordReviewEngine::inspectReviewItems(srcDocx, inv0, &err), qPrintable(err));
+    QCOMPARE(inv0.supportedRevisionsCount, 6);
+    QCOMPARE(inv0.unsupportedRevisionsCount, 1);
+    QCOMPARE(inv0.comments.size(), 1);
+    QCOMPARE(inv0.comments.first().anchoredText, QStringLiteral("Раздел "));
+
+    bool sawHeaderRev = false, sawFootnoteRev = false, sawTableRev = false, sawUnsupportedRPr = false;
+    for (const AiWordRevisionItem &r : inv0.revisions) {
+        if (r.id == QLatin1String("15") && r.partPath == QLatin1String("word/header1.xml")) sawHeaderRev = true;
+        if (r.id == QLatin1String("16") && r.partPath == QLatin1String("word/footnotes.xml")) sawFootnoteRev = true;
+        if (r.id == QLatin1String("14") && r.inTable) sawTableRev = true;
+        if (r.id == QLatin1String("13") && !r.supported && r.preservationPolicy == QLatin1String("preserved_unchanged")) {
+            sawUnsupportedRPr = true;
+        }
+    }
+    QVERIFY(sawHeaderRev && sawFootnoteRev && sawTableRev && sawUnsupportedRPr);
+
+    // 2. Reject explicit attempt to act on unsupported revision 13
+    {
+        AiWordReviewRequest badReq;
+        badReq.sourcePath = srcDocx;
+        badReq.outputPath = tmp.filePath(QStringLiteral("off06_bad_unsup.docx"));
+        AiWordReviewOp op;
+        op.kind = AiWordReviewOp::Kind::AcceptRevision;
+        op.revisionId = QStringLiteral("13");
+        badReq.ops.append(op);
+        AiWordReviewResult badRes;
+        QVERIFY(!AiWordReviewEngine::applyReviewOps(badReq, badRes));
+        QVERIFY(!badRes.error.isEmpty());
+        QVERIFY(!QFileInfo::exists(badReq.outputPath));
+    }
+
+    // 3. Selective accept/reject: accept 10, 14, 16; reject 11, 15 (leaves AuthorB 12 & unsupported 13 untouched)
+    const QString step1Docx = tmp.filePath(QStringLiteral("off06_step1.docx"));
+    {
+        AiWordReviewRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = step1Docx;
+        req.expectedRevisionSha256 = inv0.revisionSha256;
+
+        auto makeRevOp = [](AiWordReviewOp::Kind k, const QString &id) {
+            AiWordReviewOp o;
+            o.kind = k;
+            o.revisionId = id;
+            return o;
+        };
+        req.ops << makeRevOp(AiWordReviewOp::Kind::AcceptRevision, QStringLiteral("10"))
+                << makeRevOp(AiWordReviewOp::Kind::RejectRevision, QStringLiteral("11"))
+                << makeRevOp(AiWordReviewOp::Kind::AcceptRevision, QStringLiteral("14"))
+                << makeRevOp(AiWordReviewOp::Kind::RejectRevision, QStringLiteral("15"))
+                << makeRevOp(AiWordReviewOp::Kind::AcceptRevision, QStringLiteral("16"));
+
+        AiWordReviewResult res;
+        QVERIFY2(AiWordReviewEngine::applyReviewOps(req, res), qPrintable(res.error));
+        QCOMPARE(res.revisionsAccepted, 3);
+        QCOMPARE(res.revisionsRejected, 2);
+        QCOMPARE(res.unsupportedRevisionsPreserved, 1);
+    }
+
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(step1Docx, {
+        QStringLiteral("w:id=\"12\""),
+        QStringLiteral("w:rPrChange"),
+        QStringLiteral("принятый"),
+        QStringLiteral("удалённый")
+    }, &err), qPrintable(err));
+
+    AiWordDocumentModel model1;
+    QVERIFY2(AiWordDocumentModel::loadFromFile(step1Docx, model1, &err), qPrintable(err));
+    QVERIFY(!model1.headers.isEmpty());
+    QVERIFY(model1.headers.first().plainText().contains(QStringLiteral("Устаревший шифр")));
+    QVERIFY(!model1.footnotes.isEmpty());
+    QVERIFY(model1.footnotes.first().text.contains(QStringLiteral("Уточнение сноски")));
+
+    AiWordReviewInventory inv1;
+    QVERIFY2(AiWordReviewEngine::inspectReviewItems(step1Docx, inv1, &err), qPrintable(err));
+    QCOMPARE(inv1.supportedRevisionsCount, 1); // only foreign AuthorB id=12 remains
+    QCOMPARE(inv1.unsupportedRevisionsCount, 1);
+
+    // 4. Idempotent repeat accept (id="10" again -> does not duplicate "принятый")
+    const QString step1RepeatDocx = tmp.filePath(QStringLiteral("off06_step1_repeat.docx"));
+    {
+        AiWordReviewRequest req;
+        req.sourcePath = step1Docx;
+        req.outputPath = step1RepeatDocx;
+        AiWordReviewOp o;
+        o.kind = AiWordReviewOp::Kind::AcceptRevision;
+        o.revisionId = QStringLiteral("10");
+        req.ops.append(o);
+        AiWordReviewResult res;
+        QVERIFY2(AiWordReviewEngine::applyReviewOps(req, res), qPrintable(res.error));
+        QCOMPARE(res.revisionsAccepted, 0);
+        QCOMPARE(res.revisionsAlreadyResolved, 1);
+    }
+    AiWordDocumentModel modelRepeat;
+    QVERIFY2(AiWordDocumentModel::loadFromFile(step1RepeatDocx, modelRepeat, &err), qPrintable(err));
+    QCOMPARE(modelRepeat.mainBody.plainText(), model1.mainBody.plainText());
+
+    // 5. Substring comment across split runs in table, reply thread & resolve + AddTrackedReplacement
+    const QString step2Docx = tmp.filePath(QStringLiteral("off06_step2.docx"));
+    QString createdCid;
+    {
+        AiWordReviewRequest req;
+        req.sourcePath = step1Docx;
+        req.outputPath = step2Docx;
+
+        AiWordReviewOp addCm;
+        addCm.kind = AiWordReviewOp::Kind::AddComment;
+        addCm.partPath = QStringLiteral("word/document.xml");
+        addCm.targetSubstring = QStringLiteral("СП 484.1311500");
+        addCm.author = QStringLiteral("ExpertOne");
+        addCm.initials = QStringLiteral("E1");
+        addCm.commentText = QStringLiteral("Проверить редакцию стандарта");
+        req.ops.append(addCm);
+
+        AiWordReviewOp trk;
+        trk.kind = AiWordReviewOp::Kind::AddTrackedReplacement;
+        trk.partPath = QStringLiteral("word/document.xml");
+        trk.targetSubstring = QStringLiteral("фрагмент");
+        trk.replacementText = QStringLiteral("блок");
+        trk.author = QStringLiteral("ExpertOne");
+        req.ops.append(trk);
+
+        AiWordReviewResult res;
+        QVERIFY2(AiWordReviewEngine::applyReviewOps(req, res), qPrintable(res.error));
+        QCOMPARE(res.commentsAdded, 1);
+        QCOMPARE(res.createdCommentIds.size(), 1);
+        QCOMPARE(res.revisionsAdded, 1);
+        QVERIFY(!res.createdRevisionIds.isEmpty());
+        createdCid = res.createdCommentIds.first();
+    }
+
+    // Verify word/settings.xml has <w:trackRevisions/> and reopen works
+    {
+        AiOoxmlPackage pkg2;
+        QVERIFY2(pkg2.open(step2Docx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY(pkg2.hasPart(QStringLiteral("word/settings.xml")));
+        QVERIFY(QString::fromUtf8(pkg2.partBytes(QStringLiteral("word/settings.xml"))).contains(QStringLiteral("trackRevisions")));
+    }
+
+    const QString step3Docx = tmp.filePath(QStringLiteral("off06_step3.docx"));
+    {
+        AiWordReviewRequest req;
+        req.sourcePath = step2Docx;
+        req.outputPath = step3Docx;
+
+        AiWordReviewOp reply;
+        reply.kind = AiWordReviewOp::Kind::ReplyComment;
+        reply.commentId = createdCid;
+        reply.author = QStringLiteral("DesignerTwo");
+        reply.initials = QStringLiteral("D2");
+        reply.commentText = QStringLiteral("Подтверждено по изм. 1");
+
+        AiWordReviewOp resolve;
+        resolve.kind = AiWordReviewOp::Kind::SetThreadResolved;
+        resolve.commentId = createdCid;
+        resolve.resolved = true;
+
+        req.ops << reply << resolve;
+        AiWordReviewResult res;
+        QVERIFY2(AiWordReviewEngine::applyReviewOps(req, res), qPrintable(res.error));
+        QCOMPARE(res.repliesAdded, 1);
+        QCOMPARE(res.threadsUpdated, 1);
+    }
+
+    AiWordReviewInventory inv3;
+    QVERIFY2(AiWordReviewEngine::inspectReviewItems(step3Docx, inv3, &err), qPrintable(err));
+    QCOMPARE(inv3.comments.size(), 3); // foreign 1 + createdCid + reply
+    bool sawCreatedResolvedWithReply = false;
+    bool sawForeignIntact = false;
+    bool sawTrackedDel = false;
+    bool sawTrackedIns = false;
+    for (const AiWordCommentThreadItem &cm : inv3.comments) {
+        if (cm.id == QLatin1String("1") && cm.text == QLatin1String("Foreign remark")) sawForeignIntact = true;
+        if (cm.id == createdCid) {
+            QVERIFY2(cm.resolved, qPrintable(QStringLiteral("comment id=%1 resolved=false paraId=%2").arg(cm.id, cm.paraId)));
+            QVERIFY2(!cm.replyIds.isEmpty(), qPrintable(QStringLiteral("comment id=%1 replyIds empty").arg(cm.id)));
+            QVERIFY2(cm.anchoredText == QStringLiteral("СП 484.1311500"),
+                     qPrintable(QStringLiteral("comment id=%1 anchoredText='%2'").arg(cm.id, cm.anchoredText)));
+            sawCreatedResolvedWithReply = true;
+        }
+    }
+    for (const AiWordRevisionItem &rv : inv3.revisions) {
+        if (rv.kind == QLatin1String("del") && rv.text == QStringLiteral("фрагмент")) sawTrackedDel = true;
+        if (rv.kind == QLatin1String("ins") && rv.text == QStringLiteral("блок")) sawTrackedIns = true;
+    }
+    QVERIFY2(sawForeignIntact, "foreign comment 1 missing");
+    QVERIFY2(sawCreatedResolvedWithReply, "created comment resolved/reply/anchoredText mismatch");
+    QVERIFY2(sawTrackedDel, "tracked del 'фрагмент' missing");
+    QVERIFY2(sawTrackedIns, "tracked ins 'блок' missing");
+
+    // 6. Delete thread cleanly (foreign comment id="1" preserved)
+    const QString step4Docx = tmp.filePath(QStringLiteral("off06_step4.docx"));
+    {
+        AiWordReviewRequest req;
+        req.sourcePath = step3Docx;
+        req.outputPath = step4Docx;
+        AiWordReviewOp del;
+        del.kind = AiWordReviewOp::Kind::DeleteComment;
+        del.commentId = createdCid;
+        del.deleteThread = true;
+        req.ops.append(del);
+
+        AiWordReviewResult res;
+        QVERIFY2(AiWordReviewEngine::applyReviewOps(req, res), qPrintable(res.error));
+        QCOMPARE(res.commentsDeleted, 2);
+    }
+    AiWordReviewInventory inv4;
+    QVERIFY2(AiWordReviewEngine::inspectReviewItems(step4Docx, inv4, &err), qPrintable(err));
+    QCOMPARE(inv4.comments.size(), 1);
+    QCOMPARE(inv4.comments.first().id, QStringLiteral("1"));
+
+    // 7. Stale SHA-256 guard & cancellation
+    {
+        AiWordReviewRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = tmp.filePath(QStringLiteral("off06_stale.docx"));
+        req.expectedRevisionSha256 = QStringLiteral("0000000000000000");
+        AiWordReviewResult res;
+        QVERIFY(!AiWordReviewEngine::applyReviewOps(req, res));
+
+        req.expectedRevisionSha256.clear();
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordReviewEngine::applyReviewOps(req, res));
     }
 }
 
