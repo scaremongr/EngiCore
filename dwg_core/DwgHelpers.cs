@@ -141,9 +141,11 @@ namespace AiDwgCore
             }
         }
 
-        public static void SaveDocument(CadDocument doc, string outputPath, List<string> warningsOut = null)
+        public static void SaveDocument(CadDocument doc, string outputPath, List<string> warningsOut = null, bool overwriteExisting = true)
         {
             string fullOut = Path.GetFullPath(outputPath);
+            if (!overwriteExisting && File.Exists(fullOut))
+                throw new IOException($"Целевой файл уже существует и перезапись запрещена: {fullOut}");
             var dir = Path.GetDirectoryName(fullOut);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
@@ -184,7 +186,9 @@ namespace AiDwgCore
                     }
                 }
 
-                if (File.Exists(fullOut))
+                if (!overwriteExisting && File.Exists(fullOut))
+                    throw new IOException($"Целевой файл уже существует и перезапись запрещена: {fullOut}");
+                if (overwriteExisting && File.Exists(fullOut))
                     File.Delete(fullOut);
                 File.Move(tmpPath, fullOut);
             }

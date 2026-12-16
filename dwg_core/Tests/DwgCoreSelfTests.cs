@@ -3138,6 +3138,145 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("m29_stretch_offset_clip_match_and_intersections");
             }
 
+            // Test A01: EditAttributes / ReplaceText / ModifyGeometry no-op & overwrite_existing=false guard
+            {
+                string a01Sample = Path.Combine(dir, "a01_sample_src.dwg");
+                string a01Existing = Path.Combine(dir, "a01_existing_target.dwg");
+                string a01NewNoOp = Path.Combine(dir, "a01_noop_never_created.dwg");
+                string a01NewAttrOut = Path.Combine(dir, "a01_attr_out.dwg");
+                string a01NewTextOut = Path.Combine(dir, "a01_text_out.dwg");
+                if (File.Exists(a01NewNoOp)) File.Delete(a01NewNoOp);
+                if (File.Exists(a01NewAttrOut)) File.Delete(a01NewAttrOut);
+                if (File.Exists(a01NewTextOut)) File.Delete(a01NewTextOut);
+
+                DwgEditor.CreateSelfTestSample(new JObject { ["output_path"] = a01Sample });
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = a01Existing,
+                    ["cad_script"] = "cad.layer('A01_SENTINEL', 3); cad.circle(100, 100, 42);"
+                });
+                byte[] existingBytesBefore = File.ReadAllBytes(a01Existing);
+
+                // 1. 0-change no-ops must NOT save or delete existing/new output_path
+                var attrNoOp = DwgEditor.EditAttributes(new JObject
+                {
+                    ["file_path"] = a01Sample,
+                    ["output_path"] = a01NewNoOp,
+                    ["overwrite_existing"] = false,
+                    ["updates"] = new JArray(new JObject { ["tag"] = "MISSING_TAG_A01", ["new_value"] = "X" })
+                });
+                Assert(attrNoOp.Value<bool>("saved") == false, $"A01 EditAttributes no-op saved must be false: {attrNoOp}");
+                Assert(attrNoOp.Value<bool>("no_effective_changes") == true, $"A01 EditAttributes no_effective_changes must be true: {attrNoOp}");
+                Assert(string.IsNullOrEmpty(attrNoOp.Value<string>("output_path")), "A01 EditAttributes no-op output_path must be empty");
+                Assert(!File.Exists(a01NewNoOp), "A01 EditAttributes no-op must not create output file");
+
+                var textNoOp = DwgEditor.ReplaceText(new JObject
+                {
+                    ["file_path"] = a01Sample,
+                    ["output_path"] = a01NewNoOp,
+                    ["overwrite_existing"] = false,
+                    ["replacements"] = new JObject { ["MISSING_TEXT_A01"] = "Y" }
+                });
+                Assert(textNoOp.Value<bool>("saved") == false, $"A01 ReplaceText no-op saved must be false: {textNoOp}");
+                Assert(textNoOp.Value<bool>("no_effective_changes") == true, $"A01 ReplaceText no_effective_changes must be true: {textNoOp}");
+                Assert(string.IsNullOrEmpty(textNoOp.Value<string>("output_path")), "A01 ReplaceText no-op output_path must be empty");
+                Assert(!File.Exists(a01NewNoOp), "A01 ReplaceText no-op must not create output file");
+
+                var geomNoOp = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = a01Sample,
+                    ["output_path"] = a01NewNoOp,
+                    ["overwrite_existing"] = false,
+                    ["operations"] = new JArray(new JObject { ["action"] = "add", ["entities"] = new JArray() })
+                });
+                Assert(geomNoOp.Value<bool>("saved") == false, $"A01 ModifyGeometry no-op saved must be false: {geomNoOp}");
+                Assert(geomNoOp.Value<bool>("no_effective_changes") == true, $"A01 ModifyGeometry no_effective_changes must be true: {geomNoOp}");
+                Assert(string.IsNullOrEmpty(geomNoOp.Value<string>("output_path")), "A01 ModifyGeometry no-op output_path must be empty");
+                Assert(!File.Exists(a01NewNoOp), "A01 ModifyGeometry no-op must not create output file");
+
+                // 2. overwrite_existing=false must reject overwriting an existing target without modifying its bytes
+                bool attrThrew = false;
+                try
+                {
+                    DwgEditor.EditAttributes(new JObject
+                    {
+                        ["file_path"] = a01Sample,
+                        ["output_path"] = a01Existing,
+                        ["overwrite_existing"] = false,
+                        ["updates"] = new JArray(new JObject { ["tag"] = "ШИФР", ["new_value"] = "999-A01" })
+                    });
+                }
+                catch (IOException) { attrThrew = true; }
+                Assert(attrThrew, "A01 EditAttributes overwrite_existing=false should throw IOException on existing file");
+                Assert(File.ReadAllBytes(a01Existing).SequenceEqual(existingBytesBefore), "A01 EditAttributes modified existing file!");
+
+                bool textThrew = false;
+                try
+                {
+                    DwgEditor.ReplaceText(new JObject
+                    {
+                        ["file_path"] = a01Sample,
+                        ["output_path"] = a01Existing,
+                        ["overwrite_existing"] = false,
+                        ["replacements"] = new JObject { ["ГОСТ Р 21.1101-2013"] = "ГОСТ Р 21.101-2020" }
+                    });
+                }
+                catch (IOException) { textThrew = true; }
+                Assert(textThrew, "A01 ReplaceText overwrite_existing=false should throw IOException on existing file");
+                Assert(File.ReadAllBytes(a01Existing).SequenceEqual(existingBytesBefore), "A01 ReplaceText modified existing file!");
+
+                bool geomThrew = false;
+                try
+                {
+                    DwgGeometryModifier.ModifyGeometry(new JObject
+                    {
+                        ["file_path"] = a01Sample,
+                        ["output_path"] = a01Existing,
+                        ["overwrite_existing"] = false,
+                        ["operations"] = new JArray(new JObject
+                        {
+                            ["action"] = "add",
+                            ["entities"] = new JArray(new JObject { ["type"] = "circle", ["center"] = new JArray(0, 0), ["radius"] = 10 })
+                        })
+                    });
+                }
+                catch (IOException) { geomThrew = true; }
+                Assert(geomThrew, "A01 ModifyGeometry overwrite_existing=false should throw IOException on existing file");
+                Assert(File.ReadAllBytes(a01Existing).SequenceEqual(existingBytesBefore), "A01 ModifyGeometry modified existing file!");
+
+                // 3. Successful EditAttributes and ReplaceText to new paths
+                var attrOk = DwgEditor.EditAttributes(new JObject
+                {
+                    ["file_path"] = a01Sample,
+                    ["output_path"] = a01NewAttrOut,
+                    ["overwrite_existing"] = false,
+                    ["updates"] = new JArray(new JObject { ["tag"] = "ШИФР", ["new_value"] = "999-A01-CS" })
+                });
+                Assert(attrOk.Value<bool>("saved") == true && attrOk.Value<bool>("no_effective_changes") == false,
+                    $"A01 EditAttributes success flags invalid: {attrOk}");
+                var attrReload = ACadSharp.IO.DwgReader.Read(a01NewAttrOut);
+                bool hasUpdatedAttr = attrReload.Entities.OfType<Insert>()
+                    .SelectMany(i => i.Attributes)
+                    .Any(a => a.Tag == "ШИФР" && a.Value == "999-A01-CS");
+                Assert(hasUpdatedAttr, "A01 EditAttributes saved file did not contain updated ШИФР");
+
+                var textOk = DwgEditor.ReplaceText(new JObject
+                {
+                    ["file_path"] = a01Sample,
+                    ["output_path"] = a01NewTextOut,
+                    ["overwrite_existing"] = false,
+                    ["replacements"] = new JObject { ["ГОСТ Р 21.1101-2013"] = "ГОСТ Р 21.101-2020" }
+                });
+                Assert(textOk.Value<bool>("saved") == true && textOk.Value<bool>("no_effective_changes") == false,
+                    $"A01 ReplaceText success flags invalid: {textOk}");
+                var textReload = ACadSharp.IO.DwgReader.Read(a01NewTextOut);
+                bool hasUpdatedText = textReload.Entities.OfType<MText>()
+                    .Any(m => (m.Value ?? "").Contains("ГОСТ Р 21.101-2020"));
+                Assert(hasUpdatedText, "A01 ReplaceText saved file did not contain updated MText");
+
+                passed.Add("a01_edit_noop_and_overwrite_guard");
+            }
+
             swTotal.Stop();
             return new JObject
             {

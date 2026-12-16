@@ -22,6 +22,7 @@
 #include <QPdfDocument>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
@@ -68,6 +69,308 @@ QString normalizeCachePathKey(const QString &p)
 {
     return QDir::cleanPath(QFileInfo(p).absoluteFilePath()).toLower();
 }
+
+QString normalizePathForCompare(const QString &p)
+{
+    const QString cleaned = QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+#ifdef Q_OS_WIN
+    return cleaned.toLower();
+#else
+    return cleaned;
+#endif
+}
+
+QString canonicalOrParentJoinedPath(const QString &p)
+{
+    const QFileInfo fi(p);
+    const QString abs = fi.absoluteFilePath();
+    QString resolved = abs;
+    if (fi.exists() || fi.isSymLink()) {
+        const QString canon = fi.canonicalFilePath();
+        if (!canon.isEmpty()) resolved = canon;
+    } else {
+        const QString canonParent = fi.dir().canonicalPath();
+        if (!canonParent.isEmpty()) {
+            resolved = QDir(canonParent).filePath(fi.fileName());
+        }
+    }
+    const QString cleaned = QDir::cleanPath(resolved);
+#ifdef Q_OS_WIN
+    return cleaned.toLower();
+#else
+    return cleaned;
+#endif
+}
+
+bool areSameFileOrPath(const QString &a, const QString &b)
+{
+    if (a.trimmed().isEmpty() || b.trimmed().isEmpty()) return false;
+    if (normalizePathForCompare(a) == normalizePathForCompare(b)) return true;
+    if (canonicalOrParentJoinedPath(a) == canonicalOrParentJoinedPath(b)) return true;
+
+#ifdef Q_OS_WIN
+    if (QFileInfo::exists(a) && QFileInfo::exists(b)) {
+        const std::wstring wA = QDir::toNativeSeparators(QFileInfo(a).absoluteFilePath()).toStdWString();
+        const std::wstring wB = QDir::toNativeSeparators(QFileInfo(b).absoluteFilePath()).toStdWString();
+        HANDLE hA = CreateFileW(wA.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        HANDLE hB = CreateFileW(wB.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        bool sameId = false;
+        if (hA != INVALID_HANDLE_VALUE && hB != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION infoA{};
+            BY_HANDLE_FILE_INFORMATION infoB{};
+            if (GetFileInformationByHandle(hA, &infoA) && GetFileInformationByHandle(hB, &infoB)) {
+                sameId = (infoA.dwVolumeSerialNumber == infoB.dwVolumeSerialNumber &&
+                          infoA.nFileIndexHigh == infoB.nFileIndexHigh &&
+                          infoA.nFileIndexLow == infoB.nFileIndexLow);
+            }
+        }
+        if (hA != INVALID_HANDLE_VALUE) CloseHandle(hA);
+        if (hB != INVALID_HANDLE_VALUE) CloseHandle(hB);
+        if (sameId) return true;
+    }
+#endif
+    return false;
+}
+
+bool moveFileNoOverwriteAtomic(const QString &srcStaging,
+                               const QString &dstFinal,
+                               bool &outAlreadyExists,
+                               QString &errOut)
+{
+    outAlreadyExists = false;
+    const QFileInfo dstInfo(dstFinal);
+    if (dstInfo.exists() || dstInfo.isSymLink()) {
+        outAlreadyExists = true;
+        errOut = QStringLiteral("Целевой файл уже существует и перезапись запрещена: %1")
+                     .arg(QDir::toNativeSeparators(dstFinal));
+        return false;
+    }
+
+#ifdef Q_OS_WIN
+    const std::wstring srcW = QDir::toNativeSeparators(srcStaging).toStdWString();
+    const std::wstring dstW = QDir::toNativeSeparators(dstFinal).toStdWString();
+    if (MoveFileExW(srcW.c_str(), dstW.c_str(), 0)) {
+        return true;
+    }
+    const DWORD errCode = GetLastError();
+    if (errCode == ERROR_ALREADY_EXISTS || errCode == ERROR_FILE_EXISTS) {
+        outAlreadyExists = true;
+        errOut = QStringLiteral("Целевой файл появился во время операции и перезапись запрещена: %1")
+                     .arg(QDir::toNativeSeparators(dstFinal));
+        return false;
+    }
+    if (errCode == ERROR_NOT_SAME_DEVICE) {
+        const QString ext = dstInfo.suffix().isEmpty() ? QStringLiteral("dwg") : dstInfo.suffix();
+        const QString siblingTmp = dstInfo.absolutePath() +
+            QStringLiteral("/.aidwg_commit_%1.%2").arg(QUuid::createUuid().toString(QUuid::Id128).left(12), ext);
+        const std::wstring sibW = QDir::toNativeSeparators(siblingTmp).toStdWString();
+        if (!CopyFileW(srcW.c_str(), sibW.c_str(), TRUE)) {
+            errOut = QStringLiteral("Не удалось скопировать результат в целевой каталог %1 (код Win32: %2).")
+                         .arg(QDir::toNativeSeparators(dstFinal)).arg(GetLastError());
+            return false;
+        }
+        if (MoveFileExW(sibW.c_str(), dstW.c_str(), 0)) {
+            QFile::remove(srcStaging);
+            return true;
+        }
+        const DWORD moveErr = GetLastError();
+        DeleteFileW(sibW.c_str());
+        if (moveErr == ERROR_ALREADY_EXISTS || moveErr == ERROR_FILE_EXISTS) {
+            outAlreadyExists = true;
+            errOut = QStringLiteral("Целевой файл появился во время операции и перезапись запрещена: %1")
+                         .arg(QDir::toNativeSeparators(dstFinal));
+        } else {
+            errOut = QStringLiteral("Не удалось зафиксировать выходной файл %1 (код Win32: %2).")
+                         .arg(QDir::toNativeSeparators(dstFinal)).arg(moveErr);
+        }
+        return false;
+    }
+    errOut = QStringLiteral("Не удалось переместить результат в %1 (код Win32: %2).")
+                 .arg(QDir::toNativeSeparators(dstFinal)).arg(errCode);
+    return false;
+#else
+    if (QFile::rename(srcStaging, dstFinal)) {
+        return true;
+    }
+    if (QFileInfo::exists(dstFinal) || QFileInfo(dstFinal).isSymLink()) {
+        outAlreadyExists = true;
+        errOut = QStringLiteral("Целевой файл появился во время операции и перезапись запрещена: %1")
+                     .arg(QDir::toNativeSeparators(dstFinal));
+        return false;
+    }
+    const QString ext = dstInfo.suffix().isEmpty() ? QStringLiteral("dwg") : dstInfo.suffix();
+    const QString siblingTmp = dstInfo.absolutePath() +
+        QStringLiteral("/.aidwg_commit_%1.%2").arg(QUuid::createUuid().toString(QUuid::Id128).left(12), ext);
+    if (!QFile::copy(srcStaging, siblingTmp)) {
+        errOut = QStringLiteral("Не удалось скопировать результат в целевой каталог %1.").arg(dstFinal);
+        return false;
+    }
+    if (QFile::rename(siblingTmp, dstFinal)) {
+        QFile::remove(srcStaging);
+        return true;
+    }
+    QFile::remove(siblingTmp);
+    if (QFileInfo::exists(dstFinal) || QFileInfo(dstFinal).isSymLink()) {
+        outAlreadyExists = true;
+        errOut = QStringLiteral("Целевой файл появился во время операции и перезапись запрещена: %1")
+                     .arg(QDir::toNativeSeparators(dstFinal));
+    } else {
+        errOut = QStringLiteral("Не удалось перенести результат в %1.").arg(dstFinal);
+    }
+    return false;
+#endif
+}
+
+class OwnedDwgOutputTarget
+{
+public:
+    OwnedDwgOutputTarget() = default;
+    ~OwnedDwgOutputTarget() { discard(); }
+
+    OwnedDwgOutputTarget(const OwnedDwgOutputTarget &) = delete;
+    OwnedDwgOutputTarget &operator=(const OwnedDwgOutputTarget &) = delete;
+
+    bool prepare(const QString &srcPath,
+                 const QString &requestedOutPathRaw,
+                 const QString &tempDir,
+                 const QString &slug,
+                 const QString &opTag,
+                 const QString &ext,
+                 QString &errOut)
+    {
+        discard();
+        mSrcPath = srcPath;
+        const QString cleanExt = ext.trimmed().isEmpty() ? QStringLiteral("dwg") : ext.trimmed().toLower();
+        const QString reqTrimmed = requestedOutPathRaw.trimmed();
+
+        if (reqTrimmed.isEmpty()) {
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                const QString u = QUuid::createUuid().toString(QUuid::Id128).left(12);
+                const QString cand = tempDir + QStringLiteral("%1_%2_%3.%4").arg(slug, opTag, u, cleanExt);
+                const QFileInfo fi(cand);
+                if (!fi.exists() && !fi.isSymLink() && !areSameFileOrPath(cand, mSrcPath)) {
+                    mFinalPath = fi.absoluteFilePath();
+                    break;
+                }
+            }
+            if (mFinalPath.isEmpty()) {
+                errOut = QStringLiteral("Не удалось сгенерировать уникальное имя выходного файла.");
+                return false;
+            }
+        } else {
+            const QFileInfo reqInfo(reqTrimmed);
+            if (reqInfo.isDir()) {
+                errOut = QStringLiteral("Указанный output_path является каталогом, а не файлом: %1")
+                             .arg(QDir::toNativeSeparators(reqTrimmed));
+                return false;
+            }
+            if (areSameFileOrPath(mSrcPath, reqTrimmed)) {
+                errOut = QStringLiteral("Перезапись исходного файла DWG запрещена: output_path совпадает с входным файлом (%1). Укажите новый путь.")
+                             .arg(QDir::toNativeSeparators(reqTrimmed));
+                return false;
+            }
+            if (reqInfo.exists() || reqInfo.isSymLink()) {
+                errOut = QStringLiteral("Целевой файл уже существует и перезапись без явного подтверждения запрещена: %1. Укажите новый output_path.")
+                             .arg(QDir::toNativeSeparators(reqTrimmed));
+                return false;
+            }
+            mFinalPath = reqInfo.absoluteFilePath();
+        }
+
+        QString stageExt = QFileInfo(mFinalPath).suffix().toLower();
+        if (stageExt.isEmpty()) stageExt = cleanExt;
+
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const QString u = QUuid::createUuid().toString(QUuid::Id128).left(16);
+            const QString cand = tempDir + QStringLiteral(".aidwg_stage_%1_%2.%3").arg(opTag, u, stageExt);
+            const QFileInfo fi(cand);
+            if (!fi.exists() && !fi.isSymLink() &&
+                !areSameFileOrPath(cand, mSrcPath) &&
+                !areSameFileOrPath(cand, mFinalPath)) {
+                mStagingPath = fi.absoluteFilePath();
+                break;
+            }
+        }
+        if (mStagingPath.isEmpty()) {
+            mFinalPath.clear();
+            errOut = QStringLiteral("Не удалось выделить уникальный временный файл для операции.");
+            return false;
+        }
+
+        mPrepared = true;
+        mCommitted = false;
+        return true;
+    }
+
+    QString stagingPath() const { return mStagingPath; }
+    QString finalPath() const { return mFinalPath; }
+
+    void discard()
+    {
+        if (!mPrepared || mCommitted) {
+            mPrepared = false;
+            mStagingPath.clear();
+            return;
+        }
+        if (!mStagingPath.isEmpty()) {
+            const QFileInfo fi(mStagingPath);
+            if ((fi.exists() || fi.isSymLink()) &&
+                !areSameFileOrPath(mStagingPath, mSrcPath) &&
+                !areSameFileOrPath(mStagingPath, mFinalPath)) {
+                QFile::remove(mStagingPath);
+            }
+        }
+        mPrepared = false;
+        mStagingPath.clear();
+    }
+
+    bool commit(QString &committedPathOut, QString &errOut)
+    {
+        if (!mPrepared || mCommitted) {
+            errOut = QStringLiteral("Выходной буфер операции DWG не подготовлен.");
+            return false;
+        }
+        const QFileInfo stInfo(mStagingPath);
+        if (!stInfo.exists() || !stInfo.isFile() || stInfo.size() <= 0) {
+            discard();
+            errOut = QStringLiteral("Исполнитель не создал непустой выходной файл DWG.");
+            return false;
+        }
+        if (areSameFileOrPath(mSrcPath, mFinalPath)) {
+            discard();
+            errOut = QStringLiteral("Перезапись исходного файла DWG запрещена.");
+            return false;
+        }
+        const QFileInfo dstInfo(mFinalPath);
+        if (dstInfo.exists() || dstInfo.isSymLink()) {
+            discard();
+            errOut = QStringLiteral("Целевой файл появился во время операции и перезапись запрещена: %1")
+                         .arg(QDir::toNativeSeparators(mFinalPath));
+            return false;
+        }
+        QDir().mkpath(dstInfo.absolutePath());
+        bool alreadyExists = false;
+        if (!moveFileNoOverwriteAtomic(mStagingPath, mFinalPath, alreadyExists, errOut)) {
+            Q_UNUSED(alreadyExists);
+            discard();
+            return false;
+        }
+        mCommitted = true;
+        mPrepared = false;
+        mStagingPath.clear();
+        committedPathOut = QDir::toNativeSeparators(mFinalPath);
+        return true;
+    }
+
+private:
+    bool mPrepared = false;
+    bool mCommitted = false;
+    QString mSrcPath;
+    QString mFinalPath;
+    QString mStagingPath;
+};
 
 QString formatHostDocDisplayTitle(const AiHostDocumentInfo &doc)
 {
@@ -776,7 +1079,8 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
                                   const QString &saveAsPath,
                                   int timeoutMs,
                                   QString *logOut,
-                                  QString *errOut)
+                                  QString *errOut,
+                                  bool allowOverwrite)
 {
     const QString tempDir = defaultTempDir();
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
@@ -880,12 +1184,23 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
             return false;
         }
         QDir().mkpath(QFileInfo(saveAsPath).absolutePath());
-        QFile::remove(saveAsPath);
-        if (!QFile::rename(stagedOutPath, saveAsPath)) {
-            const bool copied = QFile::copy(stagedOutPath, saveAsPath);
-            QFile::remove(stagedOutPath);
-            if (!copied) {
-                if (errOut) *errOut = QStringLiteral("Не удалось перенести выходной файл AutoCAD в %1.").arg(saveAsPath);
+        if (allowOverwrite) {
+            QFile::remove(saveAsPath);
+            if (!QFile::rename(stagedOutPath, saveAsPath)) {
+                const bool copied = QFile::copy(stagedOutPath, saveAsPath);
+                QFile::remove(stagedOutPath);
+                if (!copied) {
+                    if (errOut) *errOut = QStringLiteral("Не удалось перенести выходной файл AutoCAD в %1.").arg(saveAsPath);
+                    return false;
+                }
+            }
+        } else {
+            bool alreadyExists = false;
+            QString moveErr;
+            if (!moveFileNoOverwriteAtomic(stagedOutPath, saveAsPath, alreadyExists, moveErr)) {
+                Q_UNUSED(alreadyExists);
+                QFile::remove(stagedOutPath);
+                if (errOut) *errOut = moveErr;
                 return false;
             }
         }
@@ -1587,17 +1902,27 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
     if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
         return makeError(err);
     }
+    auto srcCleanupGuard = qScopeGuard([&]() {
+        if (cleanup && !srcPath.isEmpty()) QFile::remove(srcPath);
+    });
 
-    QString outPath = args.value("output_path").toString().trimmed();
-    if (outPath.isEmpty()) {
-        outPath = tempDir + QStringLiteral("%1_attr_%2.%3").arg(slug, uid, ext);
+    OwnedDwgOutputTarget outputTarget;
+    QString outErr;
+    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), tempDir, slug,
+                              QStringLiteral("attr"), ext, outErr)) {
+        return makeError(outErr);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
     }
 
+    const QString stagePath = outputTarget.stagingPath();
     const bool allowProxySave = args.value("allow_proxy_save").toBool(false);
     const QJsonObject coreRes = runDwgCore(QJsonObject{
         {"op", QStringLiteral("edit_attributes")},
         {"file_path", QDir::toNativeSeparators(srcPath)},
-        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"output_path", QDir::toNativeSeparators(stagePath)},
+        {"overwrite_existing", false},
         {"allow_proxy_save", allowProxySave},
         {"updates", updates}
     }, 60000);
@@ -1607,7 +1932,7 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
                            coreRes.value("result").toObject().value("needs_autocad_backend").toBool(false);
 
     if (needsAcad || !coreRes.value("ok").toBool()) {
-        const QString acExe = findAcCoreConsole();
+        const QString acExe = needsAcad ? findAcCoreConsole() : QString();
         if (needsAcad && !acExe.isEmpty()) {
             // Lossless AutoCAD Core Console AutoLISP patch (works on any AutoCAD 2013..2026+, preserves 100% proxies!)
             const bool allowAll = args.value("allow_all").toBool(false);
@@ -1621,7 +1946,6 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
                 const bool hasOld = u.contains("old_value") && !u.value("old_value").isNull();
                 const QString oldVal = hasOld ? u.value("old_value").toString().toUpper() : QString();
                 if (!allowAll && bName.isEmpty() && tag.isEmpty() && handle.isEmpty() && lay.isEmpty() && !hasOld) {
-                    if (cleanup) QFile::remove(srcPath);
                     return makeError(QStringLiteral("Правило обновления атрибута должно указывать хотя бы один фильтр (handle, tag, block_name, layout или old_value)."));
                 }
                 rulesLisp += QStringLiteral("  (list \"%1\" \"%2\" \"%3\" \"%4\" \"%5\" %6 \"%7\")\n")
@@ -1668,8 +1992,7 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
                 "(princ (strcat \"\\nVP_CHANGED=\" (itoa *vp_cnt*) \"\\n\"))\n").arg(rulesLisp);
 
             QString acLog, acErr;
-            if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 90000, &acLog, &acErr)) {
-                if (cleanup) QFile::remove(srcPath);
+            if (!runAcCoreScript(acExe, srcPath, lisp, stagePath, 90000, &acLog, &acErr, false)) {
                 return makeError(acErr);
             }
             int changed = 0;
@@ -1679,13 +2002,12 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
 
             finalResult = QJsonObject{
                 {"engine", QStringLiteral("AutoCAD Core Console (lossless proxy-safe)")},
-                {"output_path", QDir::toNativeSeparators(outPath)},
                 {"changes_count", changed},
                 {"has_proxies", true},
-                {"edited", true}
+                {"saved", changed > 0},
+                {"no_effective_changes", changed == 0}
             };
         } else {
-            if (cleanup) QFile::remove(srcPath);
             if (needsAcad) {
                 return makeError(QStringLiteral(
                     "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы), а AutoCAD на этом ПК не найден. "
@@ -1695,15 +2017,16 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
         }
     } else {
         finalResult = coreRes.value("result").toObject();
-        finalResult.insert("edited", true);
     }
 
-    if (cleanup) QFile::remove(srcPath);
     finalResult.insert("plot_id", plotId);
     finalResult.insert("title", title);
     const int attrChanges = finalResult.value("changes_count").toInt(finalResult.value("updated_count").toInt(-1));
-    if (attrChanges == 0) {
-        if (!outPath.isEmpty() && QFileInfo::exists(outPath)) QFile::remove(outPath);
+    const bool noEffective = (attrChanges == 0) ||
+                             finalResult.value("no_effective_changes").toBool(false) ||
+                             !finalResult.value("saved").toBool(true);
+    if (noEffective) {
+        outputTarget.discard();
         finalResult.insert("no_effective_changes", true);
         finalResult.insert("edited", false);
         finalResult.insert("saved", false);
@@ -1716,7 +2039,22 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
         return makeOk(finalResult);
     }
 
-    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    if (AiToolCancellation::isCancelled()) {
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    QString committedPath, commitErr;
+    if (!outputTarget.commit(committedPath, commitErr)) {
+        return makeError(commitErr);
+    }
+
+    finalResult.insert("output_path", committedPath);
+    finalResult.insert("edited", true);
+    finalResult.insert("saved", true);
+    finalResult.insert("no_effective_changes", false);
+
+    const QJsonObject up = applyOptionalUpload(committedPath, plotId, args);
     for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
     return makeOk(finalResult);
 }
@@ -1736,17 +2074,27 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
     if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
         return makeError(err);
     }
+    auto srcCleanupGuard = qScopeGuard([&]() {
+        if (cleanup && !srcPath.isEmpty()) QFile::remove(srcPath);
+    });
 
-    QString outPath = args.value("output_path").toString().trimmed();
-    if (outPath.isEmpty()) {
-        outPath = tempDir + QStringLiteral("%1_text_%2.%3").arg(slug, uid, ext);
+    OwnedDwgOutputTarget outputTarget;
+    QString outErr;
+    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), tempDir, slug,
+                              QStringLiteral("text"), ext, outErr)) {
+        return makeError(outErr);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
     }
 
+    const QString stagePath = outputTarget.stagingPath();
     const bool allowProxySave = args.value("allow_proxy_save").toBool(false);
     const QJsonObject coreRes = runDwgCore(QJsonObject{
         {"op", QStringLiteral("replace_text")},
         {"file_path", QDir::toNativeSeparators(srcPath)},
-        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"output_path", QDir::toNativeSeparators(stagePath)},
+        {"overwrite_existing", false},
         {"allow_proxy_save", allowProxySave},
         {"replacements", replacements},
         {"layout", args.value("layout").toString()},
@@ -1761,7 +2109,7 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
                            coreRes.value("result").toObject().value("needs_autocad_backend").toBool(false);
 
     if (needsAcad || !coreRes.value("ok").toBool()) {
-        const QString acExe = findAcCoreConsole();
+        const QString acExe = needsAcad ? findAcCoreConsole() : QString();
         if (needsAcad && !acExe.isEmpty()) {
             QString pairsLisp;
             for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) {
@@ -1770,7 +2118,6 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
                                  .arg(lispEscape(it.key()), lispEscape(it.value().toVariant().toString()));
             }
             if (pairsLisp.isEmpty()) {
-                if (cleanup) QFile::remove(srcPath);
                 return makeError(QStringLiteral("Параметр replacements не содержит непустых ключей для замены."));
             }
             const bool incAttr = args.value("include_attributes").toBool(true);
@@ -1833,8 +2180,7 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
                      handlesLisp);
 
             QString acLog, acErr;
-            if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 90000, &acLog, &acErr)) {
-                if (cleanup) QFile::remove(srcPath);
+            if (!runAcCoreScript(acExe, srcPath, lisp, stagePath, 90000, &acLog, &acErr, false)) {
                 return makeError(acErr);
             }
             int changed = 0;
@@ -1844,14 +2190,13 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
 
             finalResult = QJsonObject{
                 {"engine", QStringLiteral("AutoCAD Core Console (lossless proxy-safe)")},
-                {"output_path", QDir::toNativeSeparators(outPath)},
                 {"modified_entities", changed},
                 {"replacements_applied", changed},
                 {"has_proxies", true},
-                {"edited", true}
+                {"saved", changed > 0},
+                {"no_effective_changes", changed == 0}
             };
         } else {
-            if (cleanup) QFile::remove(srcPath);
             if (needsAcad) {
                 return makeError(QStringLiteral(
                     "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы), а AutoCAD на этом ПК не найден. "
@@ -1861,15 +2206,16 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
         }
     } else {
         finalResult = coreRes.value("result").toObject();
-        finalResult.insert("edited", true);
     }
 
-    if (cleanup) QFile::remove(srcPath);
     finalResult.insert("plot_id", plotId);
     finalResult.insert("title", title);
     const int txtChanges = finalResult.value("replacements_applied").toInt(finalResult.value("modified_entities").toInt(-1));
-    if (txtChanges == 0) {
-        if (!outPath.isEmpty() && QFileInfo::exists(outPath)) QFile::remove(outPath);
+    const bool noEffective = (txtChanges == 0) ||
+                             finalResult.value("no_effective_changes").toBool(false) ||
+                             !finalResult.value("saved").toBool(true);
+    if (noEffective) {
+        outputTarget.discard();
         finalResult.insert("no_effective_changes", true);
         finalResult.insert("edited", false);
         finalResult.insert("saved", false);
@@ -1882,7 +2228,22 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
         return makeOk(finalResult);
     }
 
-    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    if (AiToolCancellation::isCancelled()) {
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    QString committedPath, commitErr;
+    if (!outputTarget.commit(committedPath, commitErr)) {
+        return makeError(commitErr);
+    }
+
+    finalResult.insert("output_path", committedPath);
+    finalResult.insert("edited", true);
+    finalResult.insert("saved", true);
+    finalResult.insert("no_effective_changes", false);
+
+    const QJsonObject up = applyOptionalUpload(committedPath, plotId, args);
     for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
     return makeOk(finalResult);
 }
@@ -2369,14 +2730,27 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
         return makeError(err);
     }
+    auto srcCleanupGuard = qScopeGuard([&]() {
+        if (cleanup && !srcPath.isEmpty()) QFile::remove(srcPath);
+    });
 
-    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
-    if (outPath.isEmpty()) {
-        outPath = tempDir + QStringLiteral("%1_geom_%2.%3").arg(slug, uid, ext);
+    OwnedDwgOutputTarget outputTarget;
+    QString outErr;
+    if (!outputTarget.prepare(srcPath, args.value(QStringLiteral("output_path")).toString(), tempDir, slug,
+                              QStringLiteral("geom"), ext, outErr)) {
+        return makeError(outErr);
     }
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    const QString stagePath = outputTarget.stagingPath();
 
     QString modLibPath = args.value(QStringLiteral("library_path")).toString().trimmed();
     QString downloadedModLib;
+    auto modLibCleanupGuard = qScopeGuard([&]() {
+        if (!downloadedModLib.isEmpty()) QFile::remove(downloadedModLib);
+    });
     const int modLibPlotId = args.value(QStringLiteral("library_plot_id")).toInt(0);
     if (modLibPath.isEmpty() && modLibPlotId > 0) {
         downloadedModLib = tempDir + QStringLiteral("dwg_modlib_%1_%2.dwg").arg(uid).arg(modLibPlotId);
@@ -2388,7 +2762,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     QJsonObject modReq{
         {QStringLiteral("op"), QStringLiteral("modify_geometry")},
         {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
-        {QStringLiteral("output_path"), QDir::toNativeSeparators(outPath)},
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(stagePath)},
+        {QStringLiteral("overwrite_existing"), false},
         {QStringLiteral("allow_proxy_save"), args.value(QStringLiteral("allow_proxy_save")).toBool(false)},
         {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()},
         {QStringLiteral("auto_resolve_overlaps"), args.value(QStringLiteral("auto_resolve_overlaps")).toBool(false)},
@@ -2399,8 +2774,6 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     if (args.contains(QStringLiteral("library_paths"))) modReq.insert(QStringLiteral("library_paths"), args.value(QStringLiteral("library_paths")));
     const QJsonObject coreRes = runDwgCore(modReq, 75000);
 
-    if (cleanup) QFile::remove(srcPath);
-    if (!downloadedModLib.isEmpty()) QFile::remove(downloadedModLib);
     if (!coreRes.value(QStringLiteral("ok")).toBool()) {
         return coreRes;
     }
@@ -2419,7 +2792,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     // Do NOT stage/upload/preview an unchanged DWG when 0 actual geometric changes were applied!
     if (finalResult.value(QStringLiteral("no_effective_changes")).toBool(false) ||
         !finalResult.value(QStringLiteral("saved")).toBool(true)) {
-        if (!outPath.isEmpty() && QFileInfo::exists(outPath)) QFile::remove(outPath);
+        outputTarget.discard();
         finalResult.insert(QStringLiteral("output_path"), QString());
         finalResult.insert(QStringLiteral("edited"), false);
         finalResult.insert(QStringLiteral("saved"), false);
@@ -2429,11 +2802,14 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         return makeOk(finalResult);
     }
 
-    finalResult.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
-    finalResult.insert(QStringLiteral("edited"), true);
+    if (AiToolCancellation::isCancelled()) {
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
 
+    QString visDir;
     if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
-        const QString visDir = tempDir + QStringLiteral("dwg_mod_vis_%1").arg(uid);
+        visDir = tempDir + QStringLiteral("dwg_mod_vis_%1").arg(uid);
         QDir().mkpath(visDir);
         const int renderMaxPx = qBound(1000, args.value(QStringLiteral("max_px")).toInt(3200), 3200);
         const int visionMaxPx = qMin(renderMaxPx, 1800);
@@ -2455,7 +2831,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             const QString regPng = visDir + QStringLiteral("/dwg_mod_region.png");
             QJsonObject regReq{
                 {QStringLiteral("op"), QStringLiteral("render_region")},
-                {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(stagePath)},
                 {QStringLiteral("layout"), args.value(QStringLiteral("preview_layout")).toString(QStringLiteral("Model"))},
                 {QStringLiteral("output_path"), QDir::toNativeSeparators(regPng)},
                 {QStringLiteral("show_grid"), args.value(QStringLiteral("preview_show_grid")).toBool(true)},
@@ -2491,7 +2867,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         } else {
             QJsonObject renReq{
                 {QStringLiteral("op"), QStringLiteral("render")},
-                {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(stagePath)},
                 {QStringLiteral("layout"), args.value(QStringLiteral("preview_layout")).toString()},
                 {QStringLiteral("output_dir"), QDir::toNativeSeparators(visDir)},
                 {QStringLiteral("max_px"), renderMaxPx},
@@ -2524,7 +2900,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             // Auto-render a zoomed HD crop around `changed_bbox` with grid + highlighted changes so Vision LLM
             // immediately inspects localized edits on huge masterplans without spending an extra round-trip!
             const QJsonArray cb = finalResult.value(QStringLiteral("changed_bbox")).toArray();
-            if (cb.size() >= 4) {
+            if (cb.size() >= 4 && !AiToolCancellation::isCancelled()) {
                 const double x1 = cb.at(0).toDouble(), y1 = cb.at(1).toDouble();
                 const double x2 = cb.at(2).toDouble(), y2 = cb.at(3).toDouble();
                 const double dx = std::abs(x2 - x1), dy = std::abs(y2 - y1);
@@ -2534,7 +2910,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                     const QString autoCropPng = visDir + QStringLiteral("/dwg_mod_changed_zoom.png");
                     QJsonObject zReq{
                         {QStringLiteral("op"), QStringLiteral("render_region")},
-                        {QStringLiteral("file_path"), QDir::toNativeSeparators(outPath)},
+                        {QStringLiteral("file_path"), QDir::toNativeSeparators(stagePath)},
                         {QStringLiteral("layout"), QStringLiteral("Model")},
                         {QStringLiteral("output_path"), QDir::toNativeSeparators(autoCropPng)},
                         {QStringLiteral("bbox"), QJsonArray{qMin(x1, x2) - pad, qMin(y1, y2) - pad, qMax(x1, x2) + pad, qMax(y1, y2) + pad}},
@@ -2569,7 +2945,24 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         }
     }
 
-    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    if (AiToolCancellation::isCancelled()) {
+        if (!visDir.isEmpty()) QDir(visDir).removeRecursively();
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    QString committedPath, commitErr;
+    if (!outputTarget.commit(committedPath, commitErr)) {
+        if (!visDir.isEmpty()) QDir(visDir).removeRecursively();
+        return makeError(commitErr);
+    }
+
+    finalResult.insert(QStringLiteral("output_path"), committedPath);
+    finalResult.insert(QStringLiteral("edited"), true);
+    finalResult.insert(QStringLiteral("saved"), true);
+    finalResult.insert(QStringLiteral("no_effective_changes"), false);
+
+    const QJsonObject up = applyOptionalUpload(committedPath, plotId, args);
     for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
         finalResult.insert(it.key(), it.value());
     }

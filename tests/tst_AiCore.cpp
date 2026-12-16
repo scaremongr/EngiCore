@@ -13,6 +13,7 @@
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
+#include "AiToolCancellation.h"
 #include "AiWordProEngine.h"
 
 #ifdef AICORE_HAS_UI
@@ -24,13 +25,17 @@
 #include "AiTranscriptRenderer.h"
 #endif
 
+#include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtTest>
 
 namespace {
@@ -136,6 +141,115 @@ public:
     }
 };
 
+struct FileSnapshot {
+    bool exists = false;
+    qint64 size = -1;
+    QByteArray sha256;
+};
+
+FileSnapshot snapshotFile(const QString &path)
+{
+    FileSnapshot s;
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile()) return s;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return s;
+    s.exists = true;
+    s.size = fi.size();
+    s.sha256 = QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256).toHex();
+    return s;
+}
+
+QString findM13RawPlanFixture()
+{
+    const QString envDir = qEnvironmentVariable("AICORE_VERIFY_DWG_DIR").trimmed();
+    if (!envDir.isEmpty()) {
+        const QString cand = QDir(envDir).filePath(QStringLiteral("m13_raw_plan.dwg"));
+        if (QFileInfo::exists(cand)) return cand;
+    }
+    QStringList dirs;
+    dirs << QDir::currentPath();
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        QDir d(appDir);
+        for (int i = 0; i < 6; ++i) {
+            dirs << d.absolutePath();
+            if (!d.cdUp()) break;
+        }
+    }
+    for (const QString &base : dirs) {
+        const QString cand = QDir(base).filePath(QStringLiteral("artifacts/verify/dwg/m13_raw_plan.dwg"));
+        if (QFileInfo::exists(cand)) return cand;
+    }
+    return {};
+}
+
+bool createSampleDwgWithAttrsAndText(const QString &outPath)
+{
+    const QJsonObject res = AiDwgEngine::runDwgBatch(QJsonArray{
+        QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("create_sample")},
+            {QStringLiteral("output_path"), QDir::toNativeSeparators(outPath)}
+        }
+    });
+    if (!res.value(QStringLiteral("ok")).toBool()) return false;
+    const QJsonArray steps = res.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray();
+    return !steps.isEmpty() && steps.first().toObject().value(QStringLiteral("ok")).toBool() && QFileInfo::exists(outPath);
+}
+
+class RecordingUploadHostBridge final : public IAiHostBridge
+{
+public:
+    QString doc901SourcePath;
+    mutable int updateCalls = 0;
+    mutable int uploadCalls = 0;
+    mutable int createVersionCalls = 0;
+
+    int totalUploadCalls() const { return updateCalls + uploadCalls + createVersionCalls; }
+    void resetCounts() { updateCalls = uploadCalls = createVersionCalls = 0; }
+
+    bool getDocumentInfo(int docId, AiHostDocumentInfo &out) const override
+    {
+        if (docId != 901) return false;
+        out.id = 901;
+        out.projectId = 42;
+        out.code = QStringLiteral("A01-TEST-01");
+        out.name = QStringLiteral("Тестовый чертёж A01");
+        out.extension = QStringLiteral("dwg");
+        out.isCadDrawing = true;
+        return true;
+    }
+
+    bool downloadDocumentFile(int docId, const QString &destPath, QString *errOut = nullptr) const override
+    {
+        if (docId != 901 || doc901SourcePath.isEmpty() || !QFileInfo::exists(doc901SourcePath)) {
+            if (errOut) *errOut = QStringLiteral("Test source missing");
+            return false;
+        }
+        QFile::remove(destPath);
+        return QFile::copy(doc901SourcePath, destPath);
+    }
+
+    bool updateCurrentDocumentFile(int, const QString &, QString *errOut = nullptr) const override
+    {
+        ++updateCalls;
+        if (errOut) *errOut = QStringLiteral("Stub host: update blocked");
+        return false;
+    }
+
+    QJsonObject uploadDocument(const QString &, const QJsonObject &) const override
+    {
+        ++uploadCalls;
+        return QJsonObject{{QStringLiteral("uploaded"), true}, {QStringLiteral("plot_id"), 9999}};
+    }
+
+    QJsonObject createDocumentVersion(int, const QString &, const QString &, const QString &, const QString &, int) const override
+    {
+        ++createVersionCalls;
+        return QJsonObject{{QStringLiteral("uploaded"), true}, {QStringLiteral("new_plot_id"), 9998}};
+    }
+};
+
 } // namespace
 
 class tst_AiCore : public QObject
@@ -148,6 +262,8 @@ private slots:
     void testWordProStandaloneRoundtrip();
     void testExcelProStandaloneRoundtrip();
     void testDwgCoreStandaloneRoundtrip();
+    void testDwgOutputSafetyR01ToR03();
+    void testDwgOutputSafetyMocksCancelAndAcadFallback();
     void testIfcBimAndDeliverablesStandalone();
     void testEngineeringCalcNormsAndSqlGuard();
     void testArchiveIndexFts5Standalone();
@@ -373,6 +489,796 @@ void tst_AiCore::testDwgCoreStandaloneRoundtrip()
         {"file_new", modPath}
     });
     QVERIFY2(diffRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(diffRes).toJson(QJsonDocument::Compact)));
+}
+
+void tst_AiCore::testDwgOutputSafetyR01ToR03()
+{
+    const QString dwgCoreExe = AiDwgEngine::findDwgCoreExe();
+    QVERIFY2(!dwgCoreExe.isEmpty(), "AiDwgCore.exe must be available for A01 regression tests.");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString m13Fixture = findM13RawPlanFixture();
+    const QString baseM13 = tmp.filePath(QStringLiteral("m13_copy_master.dwg"));
+    if (!m13Fixture.isEmpty()) {
+        QVERIFY(QFile::copy(m13Fixture, baseM13));
+    } else {
+        AiAgentService genSvc;
+        const QJsonObject bRes = genSvc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+            {QStringLiteral("output_path"), baseM13},
+            {QStringLiteral("cad_script"), QStringLiteral("cad.layer('WALLS', 7); cad.rect(0, 0, 5000, 3000);")}
+        });
+        QVERIFY2(bRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(bRes).toJson(QJsonDocument::Compact)));
+    }
+
+    const QString sampleMaster = tmp.filePath(QStringLiteral("sample_master.dwg"));
+    QVERIFY(createSampleDwgWithAttrsAndText(sampleMaster));
+    const FileSnapshot m13MasterSnap = snapshotFile(baseM13);
+    const FileSnapshot sampleMasterSnap = snapshotFile(sampleMaster);
+    QVERIFY(m13MasterSnap.exists);
+    QVERIFY(sampleMasterSnap.exists);
+    QVERIFY(m13MasterSnap.sha256 != sampleMasterSnap.sha256);
+
+    RecordingUploadHostBridge host;
+    AiHostRegistry::setHost(&host);
+    auto hostGuard = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+    AiAgentService svc;
+
+    auto assertNoUpload = [&]() {
+        QCOMPARE(host.totalUploadCalls(), 0);
+    };
+
+    // R01: output_path == file_path (exact and Windows case-variant)
+    {
+        const QString srcGeom = tmp.filePath(QStringLiteral("r01_geom.dwg"));
+        QVERIFY(QFile::copy(baseM13, srcGeom));
+        const FileSnapshot beforeSnap = snapshotFile(srcGeom);
+        const QString caseVariant = tmp.filePath(QStringLiteral("R01_GEOM.DWG"));
+
+        for (const QString &dst : {srcGeom, caseVariant}) {
+            host.resetCounts();
+            const QJsonObject noOpRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+                {QStringLiteral("file_path"), srcGeom},
+                {QStringLiteral("output_path"), dst},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("add")}, {QStringLiteral("entities"), QJsonArray{}}}}}
+            });
+            const FileSnapshot afterNoOp = snapshotFile(srcGeom);
+            QVERIFY2(afterNoOp.exists, "R01 CRITICAL: source DWG was deleted on modify_dwg_geometry no-op!");
+            QCOMPARE(afterNoOp.size, beforeSnap.size);
+            QCOMPARE(afterNoOp.sha256, beforeSnap.sha256);
+            QVERIFY2(!noOpRes.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QStringLiteral("R01 modify_dwg_geometry no-op must fail before writing: ") + QJsonDocument(noOpRes).toJson(QJsonDocument::Compact)));
+            assertNoUpload();
+
+            const QJsonObject realRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+                {QStringLiteral("file_path"), srcGeom},
+                {QStringLiteral("output_path"), dst},
+                {QStringLiteral("also_render_preview"), false},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                    {QStringLiteral("action"), QStringLiteral("add")},
+                    {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("layer"), QStringLiteral("A01_ADDED")}, {QStringLiteral("center"), QJsonArray{100, 100}}, {QStringLiteral("radius"), 50}}}}
+                }}}
+            });
+            QVERIFY2(!realRes.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QStringLiteral("R01 modify_dwg_geometry real edit to same path must fail: ") + QJsonDocument(realRes).toJson(QJsonDocument::Compact)));
+            const FileSnapshot afterReal = snapshotFile(srcGeom);
+            QVERIFY(afterReal.exists);
+            QCOMPARE(afterReal.size, beforeSnap.size);
+            QCOMPARE(afterReal.sha256, beforeSnap.sha256);
+            assertNoUpload();
+        }
+
+        const QString srcAttr = tmp.filePath(QStringLiteral("r01_attr.dwg"));
+        QVERIFY(QFile::copy(sampleMaster, srcAttr));
+        const FileSnapshot attrSnap = snapshotFile(srcAttr);
+        const QString attrCase = tmp.filePath(QStringLiteral("R01_ATTR.DWG"));
+        for (const QString &dst : {srcAttr, attrCase}) {
+            host.resetCounts();
+            const QJsonObject rNo = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+                {QStringLiteral("file_path"), srcAttr},
+                {QStringLiteral("output_path"), dst},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("NON_EXISTENT_TAG")}, {QStringLiteral("new_value"), QStringLiteral("X")}}}}
+            });
+            QVERIFY(!rNo.value(QStringLiteral("ok")).toBool());
+            const FileSnapshot s1 = snapshotFile(srcAttr);
+            QVERIFY2(s1.exists, "R01 CRITICAL: source DWG was deleted on edit_dwg_attributes no-op!");
+            QCOMPARE(s1.size, attrSnap.size);
+            QCOMPARE(s1.sha256, attrSnap.sha256);
+            assertNoUpload();
+
+            const QJsonObject rOk = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+                {QStringLiteral("file_path"), srcAttr},
+                {QStringLiteral("output_path"), dst},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("ШИФР")}, {QStringLiteral("new_value"), QStringLiteral("999-A01")}}}}
+            });
+            QVERIFY(!rOk.value(QStringLiteral("ok")).toBool());
+            const FileSnapshot s2 = snapshotFile(srcAttr);
+            QVERIFY(s2.exists);
+            QCOMPARE(s2.size, attrSnap.size);
+            QCOMPARE(s2.sha256, attrSnap.sha256);
+            assertNoUpload();
+        }
+
+        const QString srcTxt = tmp.filePath(QStringLiteral("r01_txt.dwg"));
+        QVERIFY(QFile::copy(sampleMaster, srcTxt));
+        const FileSnapshot txtSnap = snapshotFile(srcTxt);
+        const QString txtCase = tmp.filePath(QStringLiteral("R01_TXT.DWG"));
+        for (const QString &dst : {srcTxt, txtCase}) {
+            host.resetCounts();
+            const QJsonObject rNo = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
+                {QStringLiteral("file_path"), srcTxt},
+                {QStringLiteral("output_path"), dst},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("NEVER_MATCH_999"), QStringLiteral("Z")}}}
+            });
+            QVERIFY(!rNo.value(QStringLiteral("ok")).toBool());
+            const FileSnapshot s1 = snapshotFile(srcTxt);
+            QVERIFY2(s1.exists, "R01 CRITICAL: source DWG was deleted on replace_dwg_text no-op!");
+            QCOMPARE(s1.size, txtSnap.size);
+            QCOMPARE(s1.sha256, txtSnap.sha256);
+            assertNoUpload();
+
+            const QJsonObject rOk = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
+                {QStringLiteral("file_path"), srcTxt},
+                {QStringLiteral("output_path"), dst},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("ГОСТ Р 21.1101-2013"), QStringLiteral("ГОСТ Р 21.101-2020")}}}
+            });
+            QVERIFY(!rOk.value(QStringLiteral("ok")).toBool());
+            const FileSnapshot s2 = snapshotFile(srcTxt);
+            QVERIFY(s2.exists);
+            QCOMPARE(s2.size, txtSnap.size);
+            QCOMPARE(s2.sha256, txtSnap.sha256);
+            assertNoUpload();
+        }
+    }
+
+    // R02: output_path points to another existing distinct DWG
+    {
+        const QString srcGeom = tmp.filePath(QStringLiteral("r02_src_geom.dwg"));
+        const QString otherGeom = tmp.filePath(QStringLiteral("r02_other_geom.dwg"));
+        QVERIFY(QFile::copy(baseM13, srcGeom));
+        QVERIFY(QFile::copy(sampleMaster, otherGeom));
+        const FileSnapshot srcSnap = snapshotFile(srcGeom);
+        const FileSnapshot otherSnap = snapshotFile(otherGeom);
+        QVERIFY(srcSnap.sha256 != otherSnap.sha256);
+
+        host.resetCounts();
+        const QJsonObject geomNo = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+            {QStringLiteral("file_path"), srcGeom},
+            {QStringLiteral("output_path"), otherGeom},
+            {QStringLiteral("target_project_id"), 42},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("add")}, {QStringLiteral("entities"), QJsonArray{}}}}}
+        });
+        QVERIFY2(snapshotFile(otherGeom).exists, "R02 CRITICAL: existing other DWG was deleted on modify_dwg_geometry no-op!");
+        QCOMPARE(snapshotFile(otherGeom).sha256, otherSnap.sha256);
+        QCOMPARE(snapshotFile(srcGeom).sha256, srcSnap.sha256);
+        QVERIFY(!geomNo.value(QStringLiteral("ok")).toBool());
+        assertNoUpload();
+
+        const QJsonObject geomReal = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+            {QStringLiteral("file_path"), srcGeom},
+            {QStringLiteral("output_path"), otherGeom},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("target_project_id"), 42},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("layer"), QStringLiteral("A01_ADDED")}, {QStringLiteral("center"), QJsonArray{100, 100}}, {QStringLiteral("radius"), 50}}}}
+            }}}
+        });
+        QVERIFY(!geomReal.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(snapshotFile(otherGeom).sha256, otherSnap.sha256);
+        QCOMPARE(snapshotFile(srcGeom).sha256, srcSnap.sha256);
+        assertNoUpload();
+
+        const QString srcSamp = tmp.filePath(QStringLiteral("r02_src_samp.dwg"));
+        const QString otherSamp = tmp.filePath(QStringLiteral("r02_other_samp.dwg"));
+        QVERIFY(QFile::copy(sampleMaster, srcSamp));
+        QVERIFY(QFile::copy(baseM13, otherSamp));
+        const FileSnapshot sSnap = snapshotFile(srcSamp);
+        const FileSnapshot oSnap = snapshotFile(otherSamp);
+
+        // edit_dwg_attributes -> other existing file (no-op and real)
+        const QJsonObject attrNo = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), otherSamp},
+            {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("NO_TAG")}, {QStringLiteral("new_value"), QStringLiteral("X")}}}}
+        });
+        QVERIFY(!attrNo.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(snapshotFile(otherSamp).exists, "R02 CRITICAL: existing other DWG was deleted on edit_dwg_attributes no-op!");
+        QCOMPARE(snapshotFile(otherSamp).sha256, oSnap.sha256);
+        QCOMPARE(snapshotFile(srcSamp).sha256, sSnap.sha256);
+
+        const QJsonObject attrReal = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), otherSamp},
+            {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("ШИФР")}, {QStringLiteral("new_value"), QStringLiteral("999-A01")}}}}
+        });
+        QVERIFY(!attrReal.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(snapshotFile(otherSamp).sha256, oSnap.sha256);
+        QCOMPARE(snapshotFile(srcSamp).sha256, sSnap.sha256);
+
+        // replace_dwg_text -> other existing file (no-op and real)
+        const QJsonObject txtNo = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), otherSamp},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("NEVER_MATCH_999"), QStringLiteral("Z")}}}
+        });
+        QVERIFY(!txtNo.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(snapshotFile(otherSamp).exists, "R02 CRITICAL: existing other DWG was deleted on replace_dwg_text no-op!");
+        QCOMPARE(snapshotFile(otherSamp).sha256, oSnap.sha256);
+        QCOMPARE(snapshotFile(srcSamp).sha256, sSnap.sha256);
+
+        const QJsonObject txtReal = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), otherSamp},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("ГОСТ Р 21.1101-2013"), QStringLiteral("ГОСТ Р 21.101-2020")}}}
+        });
+        QVERIFY(!txtReal.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(snapshotFile(otherSamp).sha256, oSnap.sha256);
+        QCOMPARE(snapshotFile(srcSamp).sha256, sSnap.sha256);
+        assertNoUpload();
+    }
+
+    // R03: New non-existent output_path: no-op leaves no file, real edit creates valid file, reuse after success fails
+    {
+        const QString srcGeom = tmp.filePath(QStringLiteral("r03_src_geom.dwg"));
+        QVERIFY(QFile::copy(baseM13, srcGeom));
+        const FileSnapshot srcSnap = snapshotFile(srcGeom);
+        const QString outGeom = tmp.filePath(QStringLiteral("r03_out_geom.dwg"));
+
+        host.doc901SourcePath = srcGeom;
+        host.resetCounts();
+
+        const QJsonObject geomNo = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+            {QStringLiteral("file_path"), srcGeom},
+            {QStringLiteral("output_path"), outGeom},
+            {QStringLiteral("target_project_id"), 42},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("add")}, {QStringLiteral("entities"), QJsonArray{}}}}}
+        });
+        QVERIFY2(geomNo.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(geomNo).toJson(QJsonDocument::Compact)));
+        const QJsonObject geomNoRes = geomNo.value(QStringLiteral("result")).toObject();
+        QCOMPARE(geomNoRes.value(QStringLiteral("no_effective_changes")).toBool(false), true);
+        QCOMPARE(geomNoRes.value(QStringLiteral("saved")).toBool(true), false);
+        QCOMPARE(geomNoRes.value(QStringLiteral("edited")).toBool(true), false);
+        QCOMPARE(geomNoRes.value(QStringLiteral("output_path")).toString(), QString());
+        QCOMPARE(geomNoRes.value(QStringLiteral("staged_for_review")).toBool(true), false);
+        QCOMPARE(geomNoRes.value(QStringLiteral("db_modified")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(outGeom));
+        QCOMPARE(snapshotFile(srcGeom).sha256, srcSnap.sha256);
+        assertNoUpload();
+
+        // Reuse same output_path after no-op for a real edit (with preview enabled)
+        const QJsonObject geomOk = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+            {QStringLiteral("file_path"), srcGeom},
+            {QStringLiteral("output_path"), outGeom},
+            {QStringLiteral("also_render_preview"), true},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("layer"), QStringLiteral("A01_ADDED")}, {QStringLiteral("center"), QJsonArray{250, 250}}, {QStringLiteral("radius"), 75}}}}
+            }}}
+        });
+        QVERIFY2(geomOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(geomOk).toJson(QJsonDocument::Compact)));
+        const QJsonObject geomOkRes = geomOk.value(QStringLiteral("result")).toObject();
+        QCOMPARE(geomOkRes.value(QStringLiteral("saved")).toBool(false), true);
+        QCOMPARE(geomOkRes.value(QStringLiteral("edited")).toBool(false), true);
+        QCOMPARE(geomOkRes.value(QStringLiteral("no_effective_changes")).toBool(true), false);
+        QCOMPARE(QFileInfo(geomOkRes.value(QStringLiteral("output_path")).toString()).absoluteFilePath(),
+                 QFileInfo(outGeom).absoluteFilePath());
+        const FileSnapshot outGeomSnap = snapshotFile(outGeom);
+        QVERIFY(outGeomSnap.exists);
+        QVERIFY(outGeomSnap.size > 0);
+        QVERIFY(outGeomSnap.sha256 != srcSnap.sha256);
+        QCOMPARE(snapshotFile(srcGeom).sha256, srcSnap.sha256);
+
+        // Re-open outGeom and verify layer A01_ADDED exists with 1 entity
+        const QJsonObject inspGeom = svc.executeTool(QStringLiteral("inspect_dwg"), QJsonObject{{QStringLiteral("file_path"), outGeom}});
+        QVERIFY2(inspGeom.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(inspGeom).toJson(QJsonDocument::Compact)));
+        bool foundA01Layer = false;
+        for (const QJsonValue &lv : inspGeom.value(QStringLiteral("result")).toObject().value(QStringLiteral("layers")).toArray()) {
+            const QJsonObject lObj = lv.toObject();
+            if (lObj.value(QStringLiteral("name")).toString() == QLatin1String("A01_ADDED") &&
+                lObj.value(QStringLiteral("entity_count")).toInt() >= 1) {
+                foundA01Layer = true;
+                break;
+            }
+        }
+        QVERIFY2(foundA01Layer, "Re-opened output DWG missing A01_ADDED entity!");
+
+        // Reusing now-existing outGeom must fail and preserve it
+        const QJsonObject geomReuse = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+            {QStringLiteral("file_path"), srcGeom},
+            {QStringLiteral("output_path"), outGeom},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("layer"), QStringLiteral("A01_ADDED2")}, {QStringLiteral("center"), QJsonArray{10, 10}}, {QStringLiteral("radius"), 10}}}}
+            }}}
+        });
+        QVERIFY(!geomReuse.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(snapshotFile(outGeom).sha256, outGeomSnap.sha256);
+
+        // edit_dwg_attributes & replace_dwg_text R03
+        const QString srcSamp = tmp.filePath(QStringLiteral("r03_src_samp.dwg"));
+        QVERIFY(QFile::copy(sampleMaster, srcSamp));
+        const FileSnapshot sampSnap = snapshotFile(srcSamp);
+
+        const QString outAttr = tmp.filePath(QStringLiteral("r03_out_attr.dwg"));
+        host.resetCounts();
+        const QJsonObject attrNo = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), outAttr},
+            {QStringLiteral("target_project_id"), 42},
+            {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("NO_SUCH_TAG")}, {QStringLiteral("new_value"), QStringLiteral("X")}}}}
+        });
+        QVERIFY(attrNo.value(QStringLiteral("ok")).toBool());
+        const QJsonObject attrNoRes = attrNo.value(QStringLiteral("result")).toObject();
+        QCOMPARE(attrNoRes.value(QStringLiteral("no_effective_changes")).toBool(false), true);
+        QCOMPARE(attrNoRes.value(QStringLiteral("saved")).toBool(true), false);
+        QCOMPARE(attrNoRes.value(QStringLiteral("edited")).toBool(true), false);
+        QCOMPARE(attrNoRes.value(QStringLiteral("output_path")).toString(), QString());
+        QVERIFY(!QFileInfo::exists(outAttr));
+        QCOMPARE(snapshotFile(srcSamp).sha256, sampSnap.sha256);
+        assertNoUpload();
+
+        const QJsonObject attrOk = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), outAttr},
+            {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("ШИФР")}, {QStringLiteral("new_value"), QStringLiteral("999-A01-OK")}}}}
+        });
+        QVERIFY2(attrOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(attrOk).toJson(QJsonDocument::Compact)));
+        const QJsonObject attrOkRes = attrOk.value(QStringLiteral("result")).toObject();
+        QCOMPARE(attrOkRes.value(QStringLiteral("saved")).toBool(false), true);
+        QCOMPARE(attrOkRes.value(QStringLiteral("edited")).toBool(false), true);
+        QCOMPARE(attrOkRes.value(QStringLiteral("no_effective_changes")).toBool(true), false);
+        QCOMPARE(QFileInfo(attrOkRes.value(QStringLiteral("output_path")).toString()).absoluteFilePath(),
+                 QFileInfo(outAttr).absoluteFilePath());
+        const FileSnapshot outAttrSnap = snapshotFile(outAttr);
+        QVERIFY(outAttrSnap.exists);
+        QCOMPARE(snapshotFile(srcSamp).sha256, sampSnap.sha256);
+
+        const QJsonObject inspAttr = svc.executeTool(QStringLiteral("inspect_dwg"), QJsonObject{{QStringLiteral("file_path"), outAttr}});
+        QVERIFY(inspAttr.value(QStringLiteral("ok")).toBool());
+        bool foundAttrVal = false;
+        for (const QJsonValue &bv : inspAttr.value(QStringLiteral("result")).toObject().value(QStringLiteral("attributed_blocks")).toArray()) {
+            if (bv.toObject().value(QStringLiteral("attributes")).toObject().value(QStringLiteral("ШИФР")).toString() == QStringLiteral("999-A01-OK")) {
+                foundAttrVal = true;
+                break;
+            }
+        }
+        QVERIFY2(foundAttrVal, "Re-opened output DWG missing updated ШИФР=999-A01-OK!");
+
+        const QString outTxt = tmp.filePath(QStringLiteral("r03_out_txt.dwg"));
+        host.resetCounts();
+        const QJsonObject txtNo = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), outTxt},
+            {QStringLiteral("target_project_id"), 42},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MISSING_TEXT_A01"), QStringLiteral("Y")}}}
+        });
+        QVERIFY(txtNo.value(QStringLiteral("ok")).toBool());
+        const QJsonObject txtNoRes = txtNo.value(QStringLiteral("result")).toObject();
+        QCOMPARE(txtNoRes.value(QStringLiteral("no_effective_changes")).toBool(false), true);
+        QCOMPARE(txtNoRes.value(QStringLiteral("saved")).toBool(true), false);
+        QCOMPARE(txtNoRes.value(QStringLiteral("edited")).toBool(true), false);
+        QCOMPARE(txtNoRes.value(QStringLiteral("output_path")).toString(), QString());
+        QVERIFY(!QFileInfo::exists(outTxt));
+        QCOMPARE(snapshotFile(srcSamp).sha256, sampSnap.sha256);
+        assertNoUpload();
+
+        const QJsonObject txtOk = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("output_path"), outTxt},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("ГОСТ Р 21.1101-2013"), QStringLiteral("ГОСТ Р 21.101-2020")}}}
+        });
+        QVERIFY2(txtOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(txtOk).toJson(QJsonDocument::Compact)));
+        const QJsonObject txtOkRes = txtOk.value(QStringLiteral("result")).toObject();
+        QCOMPARE(txtOkRes.value(QStringLiteral("saved")).toBool(false), true);
+        QCOMPARE(txtOkRes.value(QStringLiteral("edited")).toBool(false), true);
+        QCOMPARE(txtOkRes.value(QStringLiteral("no_effective_changes")).toBool(true), false);
+        QCOMPARE(QFileInfo(txtOkRes.value(QStringLiteral("output_path")).toString()).absoluteFilePath(),
+                 QFileInfo(outTxt).absoluteFilePath());
+        QVERIFY(snapshotFile(outTxt).exists);
+        QCOMPARE(snapshotFile(srcSamp).sha256, sampSnap.sha256);
+
+        const QJsonObject inspTxt = svc.executeTool(QStringLiteral("inspect_dwg"), QJsonObject{{QStringLiteral("file_path"), outTxt}});
+        QVERIFY(inspTxt.value(QStringLiteral("ok")).toBool());
+        bool foundNewTxt = false;
+        for (const QJsonValue &tv : inspTxt.value(QStringLiteral("result")).toObject().value(QStringLiteral("texts")).toArray()) {
+            if (tv.toObject().value(QStringLiteral("text")).toString().contains(QStringLiteral("ГОСТ Р 21.101-2020"))) {
+                foundNewTxt = true;
+                break;
+            }
+        }
+        QVERIFY2(foundNewTxt, "Re-opened output DWG missing replaced text ГОСТ Р 21.101-2020!");
+
+        // Omitted output_path: consecutive real edits generate distinct files without clobbering
+        const QJsonObject auto1 = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("ШИФР")}, {QStringLiteral("new_value"), QStringLiteral("AUTO-1")}}}}
+        });
+        QVERIFY(auto1.value(QStringLiteral("ok")).toBool());
+        const QString autoPath1 = auto1.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString();
+        const QJsonObject auto2 = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
+            {QStringLiteral("file_path"), srcSamp},
+            {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("ШИФР")}, {QStringLiteral("new_value"), QStringLiteral("AUTO-2")}}}}
+        });
+        QVERIFY(auto2.value(QStringLiteral("ok")).toBool());
+        const QString autoPath2 = auto2.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString();
+        QVERIFY(!autoPath1.isEmpty() && !autoPath2.isEmpty());
+        QVERIFY(QFileInfo(autoPath1).absoluteFilePath().compare(QFileInfo(autoPath2).absoluteFilePath(), Qt::CaseInsensitive) != 0);
+        QVERIFY(QFileInfo::exists(autoPath1));
+        QFile::remove(autoPath1);
+        QVERIFY(QFileInfo::exists(autoPath2));
+        QFile::remove(autoPath2);
+    }
+}
+
+void tst_AiCore::testDwgOutputSafetyMocksCancelAndAcadFallback()
+{
+#ifndef Q_OS_WIN
+    QSKIP("Mock .cmd/.ps1 executor test is Windows-specific.");
+#else
+    const QString realDwgCore = AiDwgEngine::findDwgCoreExe();
+    QVERIFY2(!realDwgCore.isEmpty(), "Real AiDwgCore.exe is required to prepare sample DWG.");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString srcDwg = tmp.filePath(QStringLiteral("mock_src.dwg"));
+    QVERIFY(createSampleDwgWithAttrsAndText(srcDwg));
+    const FileSnapshot srcSnap = snapshotFile(srcDwg);
+    QVERIFY(srcSnap.exists);
+
+    const QString mockCorePs1 = tmp.filePath(QStringLiteral("mock_dwgcore.ps1"));
+    const QString mockCoreCmd = tmp.filePath(QStringLiteral("mock_dwgcore.cmd"));
+    const QString mockAcadPs1 = tmp.filePath(QStringLiteral("mock_accore.ps1"));
+    const QString mockAcadCmd = tmp.filePath(QStringLiteral("mock_accore.cmd"));
+    const QString ctrlJsonPath = tmp.filePath(QStringLiteral("mock_control.json"));
+    const QString stageLogPath = tmp.filePath(QStringLiteral("mock_stages.log"));
+    const QString callLogPath = tmp.filePath(QStringLiteral("mock_calls.log"));
+
+    {
+        QFile f(mockCorePs1);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$reqPath = ''; $resPath = ''\n"
+            "for ($i = 0; $i -lt $args.Count; $i++) {\n"
+            "  if ($args[$i] -eq '--req' -and $i + 1 -lt $args.Count) { $reqPath = $args[++$i] }\n"
+            "  elseif ($args[$i] -eq '--res' -and $i + 1 -lt $args.Count) { $resPath = $args[++$i] }\n"
+            "}\n"
+            "$ctrl = Get-Content -LiteralPath $env:AICORE_MOCK_CONTROL -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+            "$req = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+            "Add-Content -LiteralPath $ctrl.call_log -Value \"dwgcore:$($req.op)\" -Encoding UTF8\n"
+            "if ($req.output_path) {\n"
+            "  Add-Content -LiteralPath $ctrl.stage_log -Value $req.output_path -Encoding UTF8\n"
+            "}\n"
+            "$mode = $ctrl.mode\n"
+            "if ($mode -eq 'cancel_sleep') {\n"
+            "  if ($req.output_path) { [System.IO.File]::WriteAllText($req.output_path, 'PARTIAL_DWG_DATA') }\n"
+            "  Start-Sleep -Milliseconds ([int]$ctrl.sleep_ms)\n"
+            "  $outObj = @{ ok = $true; result = @{ saved = $true; no_effective_changes = $false; changes_count = 1; replacements_applied = 1; modified_entities = 1; added_count = 1 } }\n"
+            "  [System.IO.File]::WriteAllText($resPath, ($outObj | ConvertTo-Json -Compress))\n"
+            "  exit 0\n"
+            "}\n"
+            "if ($mode -eq 'fail_after_partial_write') {\n"
+            "  if ($req.output_path) { [System.IO.File]::WriteAllText($req.output_path, 'BROKEN_PARTIAL_DWG') }\n"
+            "  $errObj = @{ ok = $false; error = 'Mock backend failure' }\n"
+            "  [System.IO.File]::WriteAllText($resPath, ($errObj | ConvertTo-Json -Compress))\n"
+            "  exit 1\n"
+            "}\n"
+            "if ($mode -eq 'late_arrival') {\n"
+            "  Copy-Item -LiteralPath $req.file_path -Destination $req.output_path -Force\n"
+            "  [System.IO.File]::WriteAllText($ctrl.late_arrival_path, $ctrl.late_arrival_text)\n"
+            "  $outObj = @{ ok = $true; result = @{ saved = $true; no_effective_changes = $false; changes_count = 1; replacements_applied = 1; modified_entities = 1; added_count = 1 } }\n"
+            "  [System.IO.File]::WriteAllText($resPath, ($outObj | ConvertTo-Json -Compress))\n"
+            "  exit 0\n"
+            "}\n"
+            "if ($mode -eq 'needs_acad') {\n"
+            "  $outObj = @{ ok = $true; result = @{ needs_autocad_backend = $true; has_proxies = $true; reason = 'Mock proxy detected' } }\n"
+            "  [System.IO.File]::WriteAllText($resPath, ($outObj | ConvertTo-Json -Compress))\n"
+            "  exit 0\n"
+            "}\n"
+            "exit 2\n");
+    }
+    {
+        QFile f(mockCoreCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                    .arg(QDir::toNativeSeparators(mockCorePs1)).toUtf8());
+    }
+    {
+        QFile f(mockAcadPs1);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$inDwg = ''; $scrPath = ''\n"
+            "for ($i = 0; $i -lt $args.Count; $i++) {\n"
+            "  if ($args[$i] -eq '/i' -and $i + 1 -lt $args.Count) { $inDwg = $args[++$i] }\n"
+            "  elseif ($args[$i] -eq '/s' -and $i + 1 -lt $args.Count) { $scrPath = $args[++$i] }\n"
+            "}\n"
+            "$ctrl = Get-Content -LiteralPath $env:AICORE_MOCK_CONTROL -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+            "Add-Content -LiteralPath $ctrl.call_log -Value \"accore:$inDwg\" -Encoding UTF8\n"
+            "$scr = Get-Content -LiteralPath $scrPath -Raw -Encoding UTF8\n"
+            "$m = [regex]::Match($scr, '_SAVEAS\\s+\\S+\\s+\"([^\"]+)\"')\n"
+            "$savePath = $m.Groups[1].Value\n"
+            "if ($savePath) { Add-Content -LiteralPath $ctrl.stage_log -Value $savePath -Encoding UTF8 }\n"
+            "$mode = $ctrl.acad_mode\n"
+            "if ($mode -eq 'acad_noop') {\n"
+            "  Copy-Item -LiteralPath $inDwg -Destination $savePath -Force\n"
+            "  Write-Output 'VP_CHANGED=0'\n"
+            "  exit 0\n"
+            "}\n"
+            "if ($mode -eq 'acad_success') {\n"
+            "  Copy-Item -LiteralPath $inDwg -Destination $savePath -Force\n"
+            "  Write-Output 'VP_CHANGED=1'\n"
+            "  exit 0\n"
+            "}\n"
+            "if ($mode -eq 'acad_late_arrival') {\n"
+            "  Copy-Item -LiteralPath $inDwg -Destination $savePath -Force\n"
+            "  [System.IO.File]::WriteAllText($ctrl.late_arrival_path, $ctrl.late_arrival_text)\n"
+            "  Write-Output 'VP_CHANGED=1'\n"
+            "  exit 0\n"
+            "}\n"
+            "exit 2\n");
+    }
+    {
+        QFile f(mockAcadCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                    .arg(QDir::toNativeSeparators(mockAcadPs1)).toUtf8());
+    }
+
+    auto writeCtrl = [&](const QJsonObject &obj) {
+        QJsonObject full = obj;
+        full.insert(QStringLiteral("stage_log"), QDir::toNativeSeparators(stageLogPath));
+        full.insert(QStringLiteral("call_log"), QDir::toNativeSeparators(callLogPath));
+        QFile f(ctrlJsonPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(full).toJson(QJsonDocument::Compact));
+    };
+    auto readAndClearLines = [&](const QString &p) -> QStringList {
+        QFile f(p);
+        QStringList out;
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!f.atEnd()) {
+                const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                if (!line.isEmpty()) out << line;
+            }
+            f.close();
+        }
+        QFile::remove(p);
+        return out;
+    };
+
+    const QByteArray prevDwgCore = qgetenv("AICORE_DWG_CORE");
+    const QByteArray prevDisableSrv = qgetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+    const QByteArray prevAcad = qgetenv("AUTOCAD_CORE_CONSOLE");
+    const QByteArray prevMockCtrl = qgetenv("AICORE_MOCK_CONTROL");
+    const bool hadDwgCore = qEnvironmentVariableIsSet("AICORE_DWG_CORE");
+    const bool hadDisableSrv = qEnvironmentVariableIsSet("VPROJECT_AI_DWG_DISABLE_SERVER");
+    const bool hadAcad = qEnvironmentVariableIsSet("AUTOCAD_CORE_CONSOLE");
+    const bool hadMockCtrl = qEnvironmentVariableIsSet("AICORE_MOCK_CONTROL");
+
+    AiDwgEngine::shutdownServer();
+    RecordingUploadHostBridge host;
+    host.doc901SourcePath = srcDwg;
+    AiHostRegistry::setHost(&host);
+
+    auto envRestore = qScopeGuard([&]() {
+        AiDwgEngine::shutdownServer();
+        AiHostRegistry::setHost(nullptr);
+        if (hadDwgCore) qputenv("AICORE_DWG_CORE", prevDwgCore); else qunsetenv("AICORE_DWG_CORE");
+        if (hadDisableSrv) qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", prevDisableSrv); else qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+        if (hadAcad) qputenv("AUTOCAD_CORE_CONSOLE", prevAcad); else qunsetenv("AUTOCAD_CORE_CONSOLE");
+        if (hadMockCtrl) qputenv("AICORE_MOCK_CONTROL", prevMockCtrl); else qunsetenv("AICORE_MOCK_CONTROL");
+    });
+
+    qputenv("AICORE_DWG_CORE", QDir::toNativeSeparators(mockCoreCmd).toUtf8());
+    qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", "1");
+    qputenv("AUTOCAD_CORE_CONSOLE", QDir::toNativeSeparators(mockAcadCmd).toUtf8());
+    qputenv("AICORE_MOCK_CONTROL", QDir::toNativeSeparators(ctrlJsonPath).toUtf8());
+
+    AiAgentService svc;
+
+    auto makeToolArgs = [&](const QString &toolName, const QString &outPath) -> QJsonObject {
+        if (toolName == QLatin1String("modify_dwg_geometry")) {
+            return QJsonObject{
+                {QStringLiteral("file_path"), srcDwg},
+                {QStringLiteral("output_path"), outPath},
+                {QStringLiteral("also_render_preview"), false},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                    {QStringLiteral("action"), QStringLiteral("add")},
+                    {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("center"), QJsonArray{0, 0}}, {QStringLiteral("radius"), 10}}}}
+                }}}
+            };
+        }
+        if (toolName == QLatin1String("edit_dwg_attributes")) {
+            return QJsonObject{
+                {QStringLiteral("file_path"), srcDwg},
+                {QStringLiteral("output_path"), outPath},
+                {QStringLiteral("target_project_id"), 42},
+                {QStringLiteral("updates"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("ШИФР")}, {QStringLiteral("new_value"), QStringLiteral("MOCK-1")}}}}
+            };
+        }
+        return QJsonObject{
+            {QStringLiteral("file_path"), srcDwg},
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("target_project_id"), 42},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("ГОСТ Р 21.1101-2013"), QStringLiteral("ГОСТ Р 21.101-2020")}}}
+        };
+    };
+
+    const QStringList tools = {
+        QStringLiteral("modify_dwg_geometry"),
+        QStringLiteral("edit_dwg_attributes"),
+        QStringLiteral("replace_dwg_text")
+    };
+
+    for (const QString &tool : tools) {
+        // 1. Pre-cancelled execution must not even launch mock executor
+        readAndClearLines(callLogPath);
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString outPreCancel = tmp.filePath(QStringLiteral("%1_precancel.dwg").arg(tool));
+        {
+            std::atomic_bool cancelFlag{true};
+            AiToolCancelScope scope(&cancelFlag);
+            const QJsonObject res = svc.executeTool(tool, makeToolArgs(tool, outPreCancel));
+            QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+        }
+        QVERIFY(readAndClearLines(callLogPath).isEmpty());
+        QVERIFY(!QFileInfo::exists(outPreCancel));
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.totalUploadCalls(), 0);
+
+        // 2. Mid-execution cancellation (mock writes partial staging file & sleeps)
+        readAndClearLines(callLogPath);
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString outMidCancel = tmp.filePath(QStringLiteral("%1_midcancel.dwg").arg(tool));
+        writeCtrl(QJsonObject{{QStringLiteral("mode"), QStringLiteral("cancel_sleep")}, {QStringLiteral("sleep_ms"), 2500}});
+        {
+            std::atomic_bool cancelFlag{false};
+            AiToolCancelScope scope(&cancelFlag);
+            QThread *canceller = QThread::create([&]() {
+                QThread::msleep(250);
+                cancelFlag.store(true);
+            });
+            canceller->start();
+            const QJsonObject res = svc.executeTool(tool, makeToolArgs(tool, outMidCancel));
+            canceller->wait();
+            delete canceller;
+            QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+        }
+        QVERIFY(!QFileInfo::exists(outMidCancel));
+        const QStringList midStages = readAndClearLines(stageLogPath);
+        for (const QString &st : midStages) {
+            QVERIFY2(!QFileInfo::exists(st), qPrintable(QStringLiteral("Leaked staging file on cancel: ") + st));
+        }
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.totalUploadCalls(), 0);
+
+        // 3. Backend failure after writing partial staging file
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString outFail = tmp.filePath(QStringLiteral("%1_fail.dwg").arg(tool));
+        writeCtrl(QJsonObject{{QStringLiteral("mode"), QStringLiteral("fail_after_partial_write")}});
+        const QJsonObject failRes = svc.executeTool(tool, makeToolArgs(tool, outFail));
+        QVERIFY(!failRes.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(outFail));
+        for (const QString &st : readAndClearLines(stageLogPath)) {
+            QVERIFY2(!QFileInfo::exists(st), qPrintable(QStringLiteral("Leaked staging file on backend error: ") + st));
+        }
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.totalUploadCalls(), 0);
+
+        // 4. Late arrival of destination file during execution -> commit must refuse overwrite and keep sentinel
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString outLate = tmp.filePath(QStringLiteral("%1_late.dwg").arg(tool));
+        const QString sentinelText = QStringLiteral("SENTINEL_DO_NOT_OVERWRITE_%1").arg(tool);
+        writeCtrl(QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("late_arrival")},
+            {QStringLiteral("late_arrival_path"), QDir::toNativeSeparators(outLate)},
+            {QStringLiteral("late_arrival_text"), sentinelText}
+        });
+        const QJsonObject lateRes = svc.executeTool(tool, makeToolArgs(tool, outLate));
+        QVERIFY2(!lateRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QStringLiteral("Late arrival commit must fail: ") + QJsonDocument(lateRes).toJson(QJsonDocument::Compact)));
+        QVERIFY(QFileInfo::exists(outLate));
+        {
+            QFile sf(outLate);
+            QVERIFY(sf.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(sf.readAll()), sentinelText);
+        }
+        for (const QString &st : readAndClearLines(stageLogPath)) {
+            QVERIFY2(!QFileInfo::exists(st), qPrintable(QStringLiteral("Leaked staging file on late arrival: ") + st));
+        }
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.totalUploadCalls(), 0);
+    }
+
+    // 5. AutoCAD Core Console fallback for edit_dwg_attributes & replace_dwg_text
+    for (const QString &acadTool : {QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text")}) {
+        // 5a. Existing target rejected BEFORE invoking either mock core or mock AutoCAD
+        readAndClearLines(callLogPath);
+        host.resetCounts();
+        const QJsonObject preReject = svc.executeTool(acadTool, makeToolArgs(acadTool, srcDwg));
+        QVERIFY(!preReject.value(QStringLiteral("ok")).toBool());
+        QVERIFY(readAndClearLines(callLogPath).isEmpty());
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.totalUploadCalls(), 0);
+
+        // 5b. VP_CHANGED=0 -> no_effective_changes=true, no output file, staging cleaned, zero uploads
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString acadNoOpOut = tmp.filePath(QStringLiteral("%1_acad_noop.dwg").arg(acadTool));
+        writeCtrl(QJsonObject{{QStringLiteral("mode"), QStringLiteral("needs_acad")}, {QStringLiteral("acad_mode"), QStringLiteral("acad_noop")}});
+        const QJsonObject noopRes = svc.executeTool(acadTool, makeToolArgs(acadTool, acadNoOpOut));
+        QVERIFY2(noopRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(noopRes).toJson(QJsonDocument::Compact)));
+        const QJsonObject noopObj = noopRes.value(QStringLiteral("result")).toObject();
+        QCOMPARE(noopObj.value(QStringLiteral("no_effective_changes")).toBool(false), true);
+        QCOMPARE(noopObj.value(QStringLiteral("saved")).toBool(true), false);
+        QCOMPARE(noopObj.value(QStringLiteral("edited")).toBool(true), false);
+        QCOMPARE(noopObj.value(QStringLiteral("output_path")).toString(), QString());
+        QVERIFY(!QFileInfo::exists(acadNoOpOut));
+        for (const QString &st : readAndClearLines(stageLogPath)) {
+            QVERIFY2(!QFileInfo::exists(st), qPrintable(QStringLiteral("Leaked staging file on AutoCAD no-op: ") + st));
+        }
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.totalUploadCalls(), 0);
+
+        // 5c. VP_CHANGED=1 on new path -> committed to requested path
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString acadOkOut = tmp.filePath(QStringLiteral("%1_acad_ok.dwg").arg(acadTool));
+        writeCtrl(QJsonObject{{QStringLiteral("mode"), QStringLiteral("needs_acad")}, {QStringLiteral("acad_mode"), QStringLiteral("acad_success")}});
+        const QJsonObject okRes = svc.executeTool(acadTool, makeToolArgs(acadTool, acadOkOut));
+        QVERIFY2(okRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(okRes).toJson(QJsonDocument::Compact)));
+        const QJsonObject okObj = okRes.value(QStringLiteral("result")).toObject();
+        QCOMPARE(okObj.value(QStringLiteral("saved")).toBool(false), true);
+        QCOMPARE(okObj.value(QStringLiteral("edited")).toBool(false), true);
+        QCOMPARE(okObj.value(QStringLiteral("no_effective_changes")).toBool(true), false);
+        QCOMPARE(QFileInfo(okObj.value(QStringLiteral("output_path")).toString()).absoluteFilePath(),
+                 QFileInfo(acadOkOut).absoluteFilePath());
+        QVERIFY(QFileInfo::exists(acadOkOut));
+        QCOMPARE(snapshotFile(acadOkOut).sha256, srcSnap.sha256); // mock copied srcDwg
+        QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+        QCOMPARE(host.uploadCalls, 1);
+
+        // 5d. Late arrival during AutoCAD fallback -> fails and keeps sentinel
+        readAndClearLines(stageLogPath);
+        host.resetCounts();
+        const QString acadLateOut = tmp.filePath(QStringLiteral("%1_acad_late.dwg").arg(acadTool));
+        const QString acadSentinel = QStringLiteral("ACAD_SENTINEL_%1").arg(acadTool);
+        writeCtrl(QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("needs_acad")},
+            {QStringLiteral("acad_mode"), QStringLiteral("acad_late_arrival")},
+            {QStringLiteral("late_arrival_path"), QDir::toNativeSeparators(acadLateOut)},
+            {QStringLiteral("late_arrival_text"), acadSentinel}
+        });
+        const QJsonObject lateAcadRes = svc.executeTool(acadTool, makeToolArgs(acadTool, acadLateOut));
+        QVERIFY(!lateAcadRes.value(QStringLiteral("ok")).toBool());
+        {
+            QFile sf(acadLateOut);
+            QVERIFY(sf.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(sf.readAll()), acadSentinel);
+        }
+        for (const QString &st : readAndClearLines(stageLogPath)) {
+            QVERIFY2(!QFileInfo::exists(st), qPrintable(QStringLiteral("Leaked staging file on AutoCAD late arrival: ") + st));
+        }
+        QCOMPARE(host.totalUploadCalls(), 0);
+    }
+#endif
 }
 
 void tst_AiCore::testIfcBimAndDeliverablesStandalone()
