@@ -11,6 +11,7 @@
 #include "security/AiHostDbBoundaryGuard.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiScopedDlpReleaseVault.h"
+#include "security/AiSecurityDecisionJournal.h"
 #include "security/AiUnifiedPolicyEngine.h"
 #include "security/AiVisionPrivacyGate.h"
 
@@ -44,6 +45,7 @@ private slots:
     void testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation();
     void testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff();
     void testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed();
+    void testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -879,6 +881,122 @@ void tst_AiSecurity::testSec07VisionRedactionRotationsMetadataThumbnailsAndFailC
     QCOMPARE(excludeOut.allowExternalSend, false);
     QCOMPARE(excludeOut.effectiveMode, AiVisionHandlingMode::ExcludeVisual);
     QCOMPARE(excludeOut.decisionCode, QStringLiteral("visual_excluded_by_policy"));
+}
+
+namespace {
+
+class MockMandatorySink final : public IAiMandatoryAuditSink
+{
+public:
+    bool healthy = true;
+    bool acceptDelivery = true;
+    QList<AiDecisionJournalRecord> delivered;
+
+    bool isHealthy() const override { return healthy; }
+    bool deliverRecord(const AiDecisionJournalRecord &rec, QString *errOut) override
+    {
+        if (!healthy || !acceptDelivery) {
+            if (errOut) {
+                *errOut = QStringLiteral("Simulated SIEM sink unavailable");
+            }
+            return false;
+        }
+        delivered.append(rec);
+        return true;
+    }
+};
+
+} // namespace
+
+void tst_AiSecurity::testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const qint64 t0 = 1700200000000LL;
+    MockMandatorySink sink;
+    AiSecurityDecisionJournal journal(tmp.filePath(QStringLiteral("journal")), /*maxRecordsPerFile=*/2, &sink, true);
+
+    // 1. Record denial, release, and allowance events (including rotation across maxRecordsPerFile=2)
+    //    and ensure embedded secrets/URLs/paths in basis are scrubbed (zero confidential payload).
+    const QString secretLiteral = QStringLiteral("SYNTH_SECRET_SHOULD_NEVER_ENTER_JOURNAL");
+    QCOMPARE(journal.recordDecision({
+        QStringLiteral("evt-1"), QStringLiteral("op-send-1"),
+        QStringLiteral("local_pilot_outbound_blocked url=https://secret.local/api secret=%1").arg(secretLiteral),
+        QStringLiteral("sec-v2"), QStringLiteral("restricted"), QStringLiteral("blocked"), QStringLiteral("chat"), t0
+    }).ok, true);
+
+    QCOMPARE(journal.recordDecision({
+        QStringLiteral("evt-2"), QStringLiteral("op-rel-2"),
+        QStringLiteral("controlled_release_verified file=C:\\Secret\\doc.docx"),
+        QStringLiteral("sec-v2"), QStringLiteral("confidential"), QStringLiteral("released"), QStringLiteral("release_gate"), t0 + 10
+    }).ok, true);
+
+    QCOMPARE(journal.recordDecision({
+        QStringLiteral("evt-3"), QStringLiteral("op-read-3"),
+        QStringLiteral("authorized_local_read"),
+        QStringLiteral("sec-v2"), QStringLiteral("internal"), QStringLiteral("allowed"), QStringLiteral("bridge_ipc"), t0 + 20
+    }).ok, true);
+
+    QCOMPARE(journal.rotatedSegmentCount(), 1);
+    QCOMPARE(journal.uniqueDecisionCount(), 3);
+    QCOMPARE(journal.outcomeCount(QStringLiteral("blocked")), 1);
+    QCOMPARE(journal.outcomeCount(QStringLiteral("released")), 1);
+    QCOMPARE(sink.delivered.size(), 3);
+
+    // 2. Duplicate event_id delivery does NOT append or double-count!
+    const AiJournalAppendResult dup = journal.recordDecision({
+        QStringLiteral("evt-2"), QStringLiteral("op-rel-2"), QStringLiteral("controlled_release_verified"),
+        QStringLiteral("sec-v2"), QStringLiteral("confidential"), QStringLiteral("released"), QStringLiteral("release_gate"), t0 + 30
+    });
+    QCOMPARE(dup.ok, true);
+    QCOMPARE(dup.duplicate, true);
+    QCOMPARE(dup.decisionCode, QStringLiteral("duplicate_event_deduplicated"));
+    QCOMPARE(journal.uniqueDecisionCount(), 3);
+    QCOMPARE(journal.outcomeCount(QStringLiteral("released")), 1);
+    QCOMPARE(sink.delivered.size(), 3);
+
+    // 3. Export explains block and release cleanly and contains ZERO confidential literals
+    const QJsonArray exported = journal.exportEventsJson(1, 10);
+    QCOMPARE(exported.size(), 3);
+    const QByteArray exportedBytes = QJsonDocument(exported).toJson(QJsonDocument::Compact);
+    QVERIFY(!exportedBytes.contains(secretLiteral.toUtf8()));
+    QVERIFY(!exportedBytes.contains("C:\\Secret"));
+    QVERIFY(!exportedBytes.contains("https://secret.local"));
+    QCOMPARE(exported.at(0).toObject().value(QStringLiteral("outcome")).toString(), QStringLiteral("blocked"));
+    QCOMPARE(exported.at(1).toObject().value(QStringLiteral("outcome")).toString(), QStringLiteral("released"));
+
+    // 4. Integrity valid before tamper
+    const AiJournalIntegrityReport validRep = journal.verifyChainIntegrity();
+    QCOMPARE(validRep.valid, true);
+    QCOMPARE(validRep.tamperDetected, false);
+    QCOMPARE(validRep.verifiedRecordCount, 3);
+    QCOMPARE(validRep.rotatedSegmentCount, 1);
+
+    // 5. Unavailable mandatory sink -> fails closed!
+    sink.healthy = false;
+    const AiJournalAppendResult sinkDown = journal.recordDecision({
+        QStringLiteral("evt-4"), QStringLiteral("op-4"), QStringLiteral("allowed_test"),
+        QStringLiteral("sec-v2"), QStringLiteral("confidential"), QStringLiteral("allowed"), QStringLiteral("chat"), t0 + 40
+    });
+    QCOMPARE(sinkDown.ok, false);
+    QCOMPARE(sinkDown.decisionCode, QStringLiteral("mandatory_audit_sink_unavailable"));
+    QCOMPARE(journal.uniqueDecisionCount(), 3);
+
+    // 6. Tamper with rotated segment seq 2 on disk and verify sequence/hash chain detection
+    const QString seg1Path = tmp.filePath(QStringLiteral("journal/decision_journal.seg0001.jsonl"));
+    QFile segFile(seg1Path);
+    QVERIFY(segFile.open(QIODevice::ReadWrite));
+    QByteArray segData = segFile.readAll();
+    segData.replace("\"released\"", "\"allowed\""); // Tamper without updating hash
+    segFile.seek(0);
+    segFile.write(segData);
+    segFile.resize(segData.size());
+    segFile.close();
+
+    const AiJournalIntegrityReport tamperedRep = journal.verifyChainIntegrity();
+    QCOMPARE(tamperedRep.valid, false);
+    QCOMPARE(tamperedRep.tamperDetected, true);
+    QCOMPARE(tamperedRep.brokenAtSequence, qint64(2));
 }
 
 QTEST_MAIN(tst_AiSecurity)
