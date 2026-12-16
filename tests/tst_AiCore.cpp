@@ -244,6 +244,7 @@ private slots:
     void testB03ProvableTwoWayReconciliationR14AndDeterminism();
     void testB04PackageSnapshotRevisionPairingAndStaleness();
     void testB05ChangeRegisterRecheckAndFormulaInjectionGuard();
+    void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -4059,6 +4060,156 @@ void tst_AiCore::testB05ChangeRegisterRecheckAndFormulaInjectionGuard()
         QCOMPARE(cRes.ok, false);
         QCOMPARE(cRes.cancelled, true);
     }
+}
+
+void tst_AiCore::testB06HeadlessCliCheckExitCodesOutputsAndCancel()
+{
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
+
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("CLI EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("cli_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("cli_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("cli_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("cli_spec9.xlsx"));
+    const QString brokenSpec = tmp.filePath(QStringLiteral("cli_broken.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenSpec);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    auto runCli = [&](const QStringList &cliArgs, int &exitCodeOut, QByteArray &stdoutOut) {
+        QProcess proc;
+        proc.start(cliExe, cliArgs);
+        QVERIFY2(proc.waitForStarted(10000), qPrintable(proc.errorString()));
+        QVERIFY2(proc.waitForFinished(60000), "AiCoreCheck timed out");
+        exitCodeOut = proc.exitCode();
+        stdoutOut = proc.readAllStandardOutput();
+    };
+
+    auto writeManifest = [&](const QString &path, const QJsonObject &m) {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(m).toJson(QJsonDocument::Indented));
+    };
+
+    // 1. Complete match (4/4 -> 9/9) => exit code 0, register.json & register.xlsx written, 0 network attempts
+    const QString mMatch = tmp.filePath(QStringLiteral("manifest_match.json"));
+    const QString outMatch1 = tmp.filePath(QStringLiteral("out_match_1"));
+    const QString outMatch2 = tmp.filePath(QStringLiteral("out_match_2"));
+    writeManifest(mMatch, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("previous"), QJsonArray{QStringLiteral("cli_4.dwg"), QStringLiteral("cli_spec4.xlsx")}},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("cli_9.dwg"), QStringLiteral("cli_spec9.xlsx")}}
+    });
+    int code = -1;
+    QByteArray outBytes;
+    runCli({QStringLiteral("--input"), mMatch, QStringLiteral("--out"), outMatch1}, code, outBytes);
+    QCOMPARE(code, 0);
+    const QJsonObject sumMatch1 = QJsonDocument::fromJson(outBytes).object();
+    QCOMPARE(sumMatch1.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(sumMatch1.value(QStringLiteral("outbound_network_attempts")).toInt(-1), 0);
+    QVERIFY(QFileInfo::exists(outMatch1 + QStringLiteral("/register.json")));
+    QVERIFY(QFileInfo::exists(outMatch1 + QStringLiteral("/register.xlsx")));
+
+    // Re-run into fresh output dir produces matching register_id and summary
+    runCli({QStringLiteral("--input"), mMatch, QStringLiteral("--out"), outMatch2}, code, outBytes);
+    QCOMPARE(code, 0);
+    const QJsonObject sumMatch2 = QJsonDocument::fromJson(outBytes).object();
+    QCOMPARE(sumMatch1.value(QStringLiteral("register_id")).toString(), sumMatch2.value(QStringLiteral("register_id")).toString());
+
+    // 2. Open discrepancy (4/4 -> 9/4) => exit code 10
+    const QString mMismatch = tmp.filePath(QStringLiteral("manifest_mismatch.json"));
+    const QString outMismatch = tmp.filePath(QStringLiteral("out_mismatch"));
+    writeManifest(mMismatch, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("previous"), QJsonArray{QStringLiteral("cli_4.dwg"), QStringLiteral("cli_spec4.xlsx")}},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("cli_9.dwg"), QStringLiteral("cli_spec4.xlsx")}}
+    });
+    runCli({QStringLiteral("--input"), mMismatch, QStringLiteral("--out"), outMismatch}, code, outBytes);
+    QCOMPARE(code, 10);
+    QJsonObject regMismatch;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(outMismatch + QStringLiteral("/register.json"), regMismatch, &err), qPrintable(err));
+    QCOMPARE(regMismatch.value(QStringLiteral("complete")).toBool(false), true);
+    QCOMPARE(regMismatch.value(QStringLiteral("summary")).toObject().value(QStringLiteral("open_remarks")).toInt(), 1);
+    QCOMPARE(regMismatch.value(QStringLiteral("remarks")).toArray().first().toObject().value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+
+    // 3. Incomplete package (4/9 -> 9/broken.xlsx) => exit code 20, unchecked_items + XLSX Непроверенные populated
+    const QString mIncomp = tmp.filePath(QStringLiteral("manifest_incomp.json"));
+    const QString outIncomp = tmp.filePath(QStringLiteral("out_incomp"));
+    writeManifest(mIncomp, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("previous"), QJsonArray{QStringLiteral("cli_4.dwg"), QStringLiteral("cli_spec9.xlsx")}},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("cli_9.dwg"), QStringLiteral("cli_broken.xlsx")}}
+    });
+    runCli({QStringLiteral("--input"), mIncomp, QStringLiteral("--out"), outIncomp}, code, outBytes);
+    QCOMPARE(code, 20);
+    QJsonObject regIncomp;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(outIncomp + QStringLiteral("/register.json"), regIncomp, &err), qPrintable(err));
+    QCOMPARE(regIncomp.value(QStringLiteral("complete")).toBool(true), false);
+    QVERIFY(!regIncomp.value(QStringLiteral("unchecked_items")).toArray().isEmpty());
+    QList<AiExcelSheetSnapshot> wbIncomp;
+    QVERIFY2(AiExcelProEngine::readWorkbookForCompare(outIncomp + QStringLiteral("/register.xlsx"), wbIncomp, &err), qPrintable(err));
+    QCOMPARE(wbIncomp.size(), 4);
+    QCOMPARE(wbIncomp.at(3).name, QStringLiteral("Непроверенные"));
+    QVERIFY(wbIncomp.at(3).maxRow >= 4);
+
+    // 4. Cancel file => exit code 30 and NO accepted files written
+    const QString cancelFlagFile = tmp.filePath(QStringLiteral("stop.flag"));
+    {
+        QFile cf(cancelFlagFile);
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("cancel");
+    }
+    const QString outCancel = tmp.filePath(QStringLiteral("out_cancel"));
+    runCli({QStringLiteral("--input"), mMatch, QStringLiteral("--out"), outCancel, QStringLiteral("--cancel-file"), cancelFlagFile}, code, outBytes);
+    QCOMPARE(code, 30);
+    QVERIFY(!QFileInfo::exists(outCancel + QStringLiteral("/register.json")));
+    QVERIFY(!QFileInfo::exists(outCancel + QStringLiteral("/register.xlsx")));
+
+    // 5. Missing manifest / invalid arguments => exit code 2
+    runCli({QStringLiteral("--input"), tmp.filePath(QStringLiteral("absent.json")), QStringLiteral("--out"), tmp.filePath(QStringLiteral("out_err"))}, code, outBytes);
+    QCOMPARE(code, 2);
 }
 
 #ifdef AICORE_HAS_UI

@@ -8,6 +8,7 @@ project(AiCore
 
 option(AICORE_BUILD_UI "Build QtWidgets UI library (AiCoreUi)" ON)
 option(AICORE_BUILD_APP "Build standalone desktop application (AiEngineer)" ON)
+option(AICORE_BUILD_CLI "Build headless CLI verification tool (AiCoreCheck)" ON)
 option(AICORE_BUILD_TESTS "Build standalone AiCore QTest suite" ON)
 option(AICORE_BUILD_SHARED "Build AiCore and AiCoreUi as shared libraries (DLL/.so)" ON)
 
@@ -249,6 +250,22 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
     )
     if(MSVC)
         target_compile_options(AiEngineer PRIVATE /Zc:__cplusplus /MP /utf-8)
+    endif()
+endif()
+
+# =============================================================================
+# Target 3b: AiCoreCheck (Headless CLI Verification Tool - ZERO QtWidgets)
+# =============================================================================
+if(AICORE_BUILD_CLI)
+    add_executable(AiCoreCheck
+        cli/main.cpp
+    )
+    target_link_libraries(AiCoreCheck PRIVATE
+        AiCore::Core
+        Qt6::Core
+    )
+    if(MSVC)
+        target_compile_options(AiCoreCheck PRIVATE /Zc:__cplusplus /MP /utf-8)
     endif()
 endif()
 
