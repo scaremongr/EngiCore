@@ -321,12 +321,14 @@ function Test-AiCoreConfiguration {
         'testF02UnifiedContractsLocatorsCoverageAndB05B06',
         'testF03RunContextIsolationChannelsAndWorkerThread',
         'testF04DraftTransactionDwgXlsxAndCrashRecovery',
-        'testF05CppCSharpProtocolNegotiationAndRefClient'
+        'testF05CppCSharpProtocolNegotiationAndRefClient',
+        'testAg02CoreAgentRunnerAcrossCliEvalAndUi'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
         $coreSlots += 'testB07ChangeRegisterUiWorkflowWithoutChat'
         $coreSlots += 'testOff12PlanReviewAsyncWordVisualDiff'
+        $coreSlots += 'testAg02ChatSessionPaneSafeDetachOnClose'
     }
 
     $log = Join-Path $logs "$BuildDir.txt"
