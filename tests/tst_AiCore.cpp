@@ -24,6 +24,7 @@
 #include "AiPackageSnapshot.h"
 #include "AiTestFixtures.h"
 #include "contracts/AiCoreContracts.h"
+#include "runtime/AiRunContext.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
@@ -297,6 +298,7 @@ private slots:
     void testOff15ReproducibleVolumeAssemblyAndIntegrityGate();
     void testF01PilotBaselineOfflineR12AndR10();
     void testF02UnifiedContractsLocatorsCoverageAndB05B06();
+    void testF03RunContextIsolationChannelsAndWorkerThread();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -8233,6 +8235,204 @@ void tst_AiCore::testF02UnifiedContractsLocatorsCoverageAndB05B06()
     QCOMPARE(cliSum.value(QStringLiteral("ok")).toBool(), true);
     QCOMPARE(cliSum.value(QStringLiteral("operation_schema_version")).toString(), QStringLiteral("1.0"));
     QCOMPARE(cliSum.value(QStringLiteral("coverage_summary")).toObject().value(QStringLiteral("complete")).toBool(), true);
+}
+
+void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dirA = tmp.filePath(QStringLiteral("client_a"));
+    const QString dirB = tmp.filePath(QStringLiteral("client_b"));
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+
+    AiAgentService svc;
+
+    // 1. Unknown/empty channel is rejected cleanly with zero side effects
+    for (const QString &badChan : {QStringLiteral("rogue_channel"), QString()}) {
+        const AiRunContext badCtx = AiRunContext::create(
+            badChan, AiToolExecutionContext::makeTrustedProgrammatic(badChan));
+        const QString deniedOut = dirA + QStringLiteral("/rogue.xlsx");
+        const QJsonObject r = svc.executeTool(QStringLiteral("build_excel_pro"), QJsonObject{
+            {QStringLiteral("output_path"), deniedOut},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("S")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
+                {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}
+            }}}
+        }, badCtx);
+        QCOMPARE(r.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(r.value(QStringLiteral("denied")).toBool(), true);
+        QCOMPARE(r.value(QStringLiteral("denial_code")).toString(), QStringLiteral("unknown_channel"));
+        QVERIFY(!QFileInfo::exists(deniedOut));
+
+        AiBackgroundToolTask bgTask;
+        QString prepErr;
+        AiToolAccessDecision dec;
+        QVERIFY(!svc.prepareBackgroundTool(QStringLiteral("build_excel_pro"), QJsonObject{}, badCtx, bgTask, &prepErr, &dec));
+        QCOMPARE(dec.denialCode, QStringLiteral("unknown_channel"));
+    }
+
+    // 2. Forged run_id / _allowed_folders in raw args grants zero capabilities
+    {
+        AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly(QStringLiteral("readonly"), /*allowLocalExport=*/false);
+        const AiRunContext roRun = AiRunContext::create(QStringLiteral("readonly"), roCtx, QStringLiteral("h1"), QStringLiteral("p1"), QStringLiteral("u1"));
+        const QString forgeOut = dirA + QStringLiteral("/forged.xlsx");
+        const QJsonObject r = svc.executeTool(QStringLiteral("build_excel_pro"), QJsonObject{
+            {QStringLiteral("run_id"), roRun.runId},
+            {QStringLiteral("_allowed_folders"), QJsonArray{dirA}},
+            {QStringLiteral("output_path"), forgeOut},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("S")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
+                {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}
+            }}}
+        }, roRun);
+        QCOMPARE(r.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(r.value(QStringLiteral("denial_code")).toString(), QStringLiteral("local_export_forbidden"));
+        QVERIFY(!QFileInfo::exists(forgeOut));
+    }
+
+    // 3. Two independent concurrent runs on worker threads through the same tool (build_excel_pro)
+    //    Client A (cancelled mid-flight/pre-worker) vs Client B (completes with zero interference)
+    const QString pathA1 = dirA + QStringLiteral("/run_a_denied.xlsx");
+    const QString pathA2 = dirA + QStringLiteral("/run_a_cancelled.xlsx");
+    const QString pathB  = dirB + QStringLiteral("/run_b_ok.xlsx");
+
+    AiRunContext ctxA = AiRunContext::create(
+        QStringLiteral("interactive_chat"),
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("interactive_chat")),
+        QStringLiteral("host_A"), QStringLiteral("proj_A"), QStringLiteral("user_A"));
+    ctxA.accessContext.isTrustedCaller = false;
+    ctxA.accessContext.fileBoundary.enforceBoundaries = true;
+    ctxA.accessContext.fileBoundary.allowedReadRoots = {dirA};
+    ctxA.accessContext.fileBoundary.allowedWriteRoots = {dirA};
+
+    AiRunContext ctxB = AiRunContext::create(
+        QStringLiteral("programmatic"),
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("programmatic")),
+        QStringLiteral("host_B"), QStringLiteral("proj_B"), QStringLiteral("user_B"));
+    ctxB.accessContext.isTrustedCaller = false;
+    ctxB.accessContext.fileBoundary.enforceBoundaries = true;
+    ctxB.accessContext.fileBoundary.allowedReadRoots = {dirB};
+    ctxB.accessContext.fileBoundary.allowedWriteRoots = {dirB};
+
+    const QJsonObject argsA{
+        {QStringLiteral("output_path"), pathA2},
+        {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("A")},
+            {QStringLiteral("headers"), QJsonArray{QStringLiteral("Col"), QStringLiteral("Qty")}},
+            {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("ItemA"), 10}}}
+        }}}
+    };
+    const QJsonObject argsB{
+        {QStringLiteral("output_path"), pathB},
+        {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("B")},
+            {QStringLiteral("headers"), QJsonArray{QStringLiteral("Col"), QStringLiteral("Qty")}},
+            {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("ItemB"), 20}}}
+        }}}
+    };
+
+    AiBackgroundToolTask taskA, taskB;
+    QString errA, errB;
+    QVERIFY2(svc.prepareBackgroundTool(QStringLiteral("build_excel_pro"), argsA, ctxA, taskA, &errA), qPrintable(errA));
+    QVERIFY2(svc.prepareBackgroundTool(QStringLiteral("build_excel_pro"), argsB, ctxB, taskB, &errB), qPrintable(errB));
+    QCOMPARE(taskA.runId, ctxA.runId);
+    QCOMPARE(taskB.runId, ctxB.runId);
+
+    // Cancel A ONLY before launching concurrent worker threads; B MUST remain unaffected and succeed
+    ctxA.cancel();
+    QVERIFY(ctxA.isCancelled());
+    QVERIFY(!ctxB.isCancelled());
+
+    QJsonObject workerResA, workerResB;
+    QThread *tA = QThread::create([&]() {
+        workerResA = AiAgentService::executeBackgroundTool(taskA.toolName, taskA.workerArgs, ctxA);
+    });
+    QThread *tB = QThread::create([&]() {
+        QCOMPARE(AiScopedRunContext::current(), nullptr);
+        workerResB = AiAgentService::executeBackgroundTool(taskB.toolName, taskB.workerArgs, ctxB);
+    });
+    tA->start();
+    tB->start();
+    QVERIFY(tA->wait(30000));
+    QVERIFY(tB->wait(30000));
+    delete tA;
+    delete tB;
+
+    QCOMPARE(workerResA.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(workerResA.value(QStringLiteral("denial_code")).toString(), QStringLiteral("run_cancelled"));
+    QVERIFY(!QFileInfo::exists(pathA2));
+    QVERIFY(!QFileInfo::exists(pathA1));
+
+    const QJsonObject finalB = svc.finalizeBackgroundTool(taskB, workerResB);
+    QVERIFY2(finalB.value(QStringLiteral("ok")).toBool(), qPrintable(finalB.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo::exists(pathB));
+
+    // Also verify second client (read via worker thread) obeys B's run context and does not leak to thread A
+    AiRunContext ctxReadB = AiRunContext::create(
+        QStringLiteral("eval"), AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval")));
+    QJsonObject readWorkerRes;
+    QThread *tRead = QThread::create([&]() {
+        readWorkerRes = svc.executeTool(QStringLiteral("inspect_excel_structure"),
+                                        QJsonObject{{QStringLiteral("file_path"), pathB}}, ctxReadB);
+    });
+    tRead->start();
+    QVERIFY(tRead->wait(30000));
+    delete tRead;
+    QVERIFY2(readWorkerRes.value(QStringLiteral("ok")).toBool(), qPrintable(readWorkerRes.value(QStringLiteral("error")).toString()));
+
+    // 4. Pause & resume requires re-authorization and cannot bypass fresh policy restrictions
+    ctxReadB.markPaused(true);
+    {
+        const QJsonObject pausedRes = svc.executeTool(QStringLiteral("inspect_excel_structure"),
+                                                      QJsonObject{{QStringLiteral("file_path"), pathB}}, ctxReadB);
+        QCOMPARE(pausedRes.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(pausedRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("run_reauth_required"));
+    }
+    QVERIFY2(ctxReadB.reauthorizeForResume(
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("eval"), /*allowLocalExport=*/false),
+        QStringLiteral("pol_reauth_ro"), &errA), qPrintable(errA));
+    {
+        // Now allowed read works, while export stays blocked under re-authorized ReadOnly policy
+        const QJsonObject resumedRead = svc.executeTool(QStringLiteral("inspect_excel_structure"),
+                                                        QJsonObject{{QStringLiteral("file_path"), pathB}}, ctxReadB);
+        QVERIFY2(resumedRead.value(QStringLiteral("ok")).toBool(), qPrintable(resumedRead.value(QStringLiteral("error")).toString()));
+        const QJsonObject deniedExport = svc.executeTool(QStringLiteral("build_excel_pro"), argsB, ctxReadB);
+        QCOMPARE(deniedExport.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(deniedExport.value(QStringLiteral("denial_code")).toString(), QStringLiteral("local_export_forbidden"));
+    }
+
+    // 5. Expired deadline returns run_timeout_exceeded
+    AiRunContext expiredCtx = AiRunContext::create(
+        QStringLiteral("scheduler"), AiToolExecutionContext::makeLocalPilot(QStringLiteral("scheduler")),
+        QString(), QString(), QString(), /*timeoutMs=*/50);
+    expiredCtx.createdAtUtcMs -= 5000;
+    const QJsonObject expRes = svc.executeTool(QStringLiteral("inspect_excel_structure"),
+                                               QJsonObject{{QStringLiteral("file_path"), pathB}}, expiredCtx);
+    QCOMPARE(expRes.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(expRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("run_timeout_exceeded"));
+
+    // 6. Verify second client AiCoreCheck emits run_id and cli_headless channel cleanly
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString mPath = dirB + QStringLiteral("/f03_manifest.json");
+    const QString cliOutDir = dirB + QStringLiteral("/cli_out");
+    {
+        QFile mf(mPath);
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        mf.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("current"), QJsonArray{pathB}}
+        }).toJson(QJsonDocument::Compact));
+    }
+    QProcess proc;
+    proc.start(cliExe, {QStringLiteral("--input"), mPath, QStringLiteral("--out"), cliOutDir, QStringLiteral("--no-xlsx")});
+    QVERIFY(proc.waitForStarted(10000));
+    QVERIFY(proc.waitForFinished(60000));
+    const QJsonObject cliSum = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+    QVERIFY(cliSum.value(QStringLiteral("run_id")).toString().startsWith(QStringLiteral("run_")));
+    QCOMPARE(cliSum.value(QStringLiteral("channel")).toString(), QStringLiteral("cli_headless"));
 }
 
 QTEST_MAIN(tst_AiCore)

@@ -1,4 +1,5 @@
 #include "AiAgentService.h"
+#include "runtime/AiRunContext.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDeliverableEngine.h"
@@ -1199,6 +1200,35 @@ QJsonObject AiAgentService::executeTool(const QString &toolName,
     return executeToolInternal(toolName, rawArguments, ctx, /*bypassPolicyFloor=*/false);
 }
 
+QJsonObject AiAgentService::executeTool(const QString &toolName,
+                                         const QJsonObject &rawArguments,
+                                         const AiRunContext &runCtx)
+{
+    QString denialCode;
+    QString denialReason;
+    if (!runCtx.validate(&denialCode, &denialReason)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("denied"), true},
+            {QStringLiteral("denial_code"), denialCode},
+            {QStringLiteral("run_id"), runCtx.runId},
+            {QStringLiteral("channel"), runCtx.channel},
+            {QStringLiteral("error"), denialReason}
+        };
+    }
+
+    AiToolExecutionContext ctx = runCtx.accessContext;
+    ctx.channel = runCtx.channel;
+    ctx.enforceChannelAllowlist = true;
+
+    const AiScopedRunContext scopedRun(runCtx);
+    if (runCtx.runtimeProfile == AiRuntimeProfile::LocalPilot) {
+        const AiScopedRuntimeProfile pilotGuard(AiRuntimeProfile::LocalPilot);
+        return executeToolInternal(toolName, rawArguments, ctx, /*bypassPolicyFloor=*/false);
+    }
+    return executeToolInternal(toolName, rawArguments, ctx, /*bypassPolicyFloor=*/false);
+}
+
 QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
                                                  const QJsonObject &rawArguments,
                                                  const AiToolExecutionContext &ctx,
@@ -1385,6 +1415,11 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
     taskOut.toolName = toolName;
     taskOut.originalArgs = dec.normalizedArgs;
     taskOut.workerArgs = dec.effectiveArgs;
+    if (const AiRunContext *curRun = AiScopedRunContext::current()) {
+        taskOut.runId = curRun->runId;
+        taskOut.runChannel = curRun->channel;
+        taskOut.cancelToken = curRun->cancelToken;
+    }
 
     if (!dec.allowed) {
         if (errOut) {
@@ -1431,6 +1466,55 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
     if (!ok && errOut && silentGuard && silentGuard->hasErrors()) {
         *errOut = silentGuard->appendToError(*errOut);
     }
+    return ok;
+}
+
+bool AiAgentService::prepareBackgroundTool(const QString &toolName,
+                                           const QJsonObject &arguments,
+                                           const AiRunContext &runCtx,
+                                           AiBackgroundToolTask &taskOut,
+                                           QString *errOut,
+                                           AiToolAccessDecision *decisionOut)
+{
+    taskOut = AiBackgroundToolTask{};
+    taskOut.toolName = toolName;
+    taskOut.runId = runCtx.runId;
+    taskOut.runChannel = runCtx.channel;
+    taskOut.cancelToken = runCtx.cancelToken;
+
+    QString denialCode;
+    QString denialReason;
+    if (!runCtx.validate(&denialCode, &denialReason)) {
+        if (decisionOut) {
+            AiToolAccessDecision d;
+            d.allowed = false;
+            d.toolName = toolName;
+            d.denialCode = denialCode;
+            d.denialReason = denialReason;
+            d.accessModeName = AiToolAccessPolicy::accessModeName(runCtx.accessContext.mode);
+            *decisionOut = d;
+        }
+        if (errOut) {
+            *errOut = denialReason;
+        }
+        return false;
+    }
+
+    AiToolExecutionContext ctx = runCtx.accessContext;
+    ctx.channel = runCtx.channel;
+    ctx.enforceChannelAllowlist = true;
+
+    const AiScopedRunContext scopedRun(runCtx);
+    const bool ok = (runCtx.runtimeProfile == AiRuntimeProfile::LocalPilot)
+        ? [&]() {
+              const AiScopedRuntimeProfile pilotGuard(AiRuntimeProfile::LocalPilot);
+              return prepareBackgroundTool(toolName, arguments, ctx, taskOut, errOut, decisionOut);
+          }()
+        : prepareBackgroundTool(toolName, arguments, ctx, taskOut, errOut, decisionOut);
+
+    taskOut.runId = runCtx.runId;
+    taskOut.runChannel = runCtx.channel;
+    taskOut.cancelToken = runCtx.cancelToken;
     return ok;
 }
 
@@ -1488,6 +1572,30 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("extract_ifc_boq")) return AiBimEngine::extractIfcBoq(workerArgs);
     if (toolName == QStringLiteral("diff_ifc_models")) return AiBimEngine::diffIfcModels(workerArgs);
     return makeError(QStringLiteral("Tool '%1' is not supported in background worker.").arg(toolName));
+}
+
+QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName,
+                                                   const QJsonObject &workerArgs,
+                                                   const AiRunContext &runCtx)
+{
+    QString denialCode;
+    QString denialReason;
+    if (!runCtx.validate(&denialCode, &denialReason)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("denied"), true},
+            {QStringLiteral("denial_code"), denialCode},
+            {QStringLiteral("run_id"), runCtx.runId},
+            {QStringLiteral("channel"), runCtx.channel},
+            {QStringLiteral("error"), denialReason}
+        };
+    }
+    const AiScopedRunContext scopedRun(runCtx);
+    if (runCtx.runtimeProfile == AiRuntimeProfile::LocalPilot) {
+        const AiScopedRuntimeProfile pilotGuard(AiRuntimeProfile::LocalPilot);
+        return executeBackgroundTool(toolName, workerArgs);
+    }
+    return executeBackgroundTool(toolName, workerArgs);
 }
 
 QJsonObject AiAgentService::finalizeBackgroundTool(const AiBackgroundToolTask &task, const QJsonObject &workerResult)

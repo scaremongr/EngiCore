@@ -318,7 +318,8 @@ function Test-AiCoreConfiguration {
         'testOff14ExcelLocalRecalculationAndTargetedEdits',
         'testOff15ReproducibleVolumeAssemblyAndIntegrityGate',
         'testF01PilotBaselineOfflineR12AndR10',
-        'testF02UnifiedContractsLocatorsCoverageAndB05B06'
+        'testF02UnifiedContractsLocatorsCoverageAndB05B06',
+        'testF03RunContextIsolationChannelsAndWorkerThread'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'

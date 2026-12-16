@@ -1,5 +1,6 @@
 #include "AiChangeRegisterService.h"
 #include "contracts/AiCoreContracts.h"
+#include "runtime/AiRunContext.h"
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
 
@@ -158,7 +159,19 @@ int main(int argc, char *argv[])
         }
     });
 
-    const AiToolCancelScope cancelScope(&gCancelFlag);
+    AiRunContext cliRun = AiRunContext::create(
+        QStringLiteral("cli_headless"),
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("cli_headless"), /*allowLocalExport=*/true, /*allowScheduleRead=*/true),
+        QStringLiteral("cli_local"),
+        QString(),
+        QString());
+    cliRun.cancelToken = std::shared_ptr<std::atomic_bool>(std::shared_ptr<void>{}, &gCancelFlag);
+    QString runDenyCode, runDenyReason;
+    if (!cliRun.validate(&runDenyCode, &runDenyReason)) {
+        return failWithError(runDenyReason, runDenyCode == QLatin1String("run_cancelled") ? 30 : 2);
+    }
+
+    const AiScopedRunContext runScope(cliRun);
     const AiChangeRegisterResult res = AiChangeRegisterService::run(req);
 
     if (res.cancelled || gCancelFlag.load(std::memory_order_acquire)) {
@@ -214,6 +227,8 @@ int main(int argc, char *argv[])
         {QStringLiteral("ok"), true},
         {QStringLiteral("exit_code"), exitCode},
         {QStringLiteral("status"), statusStr},
+        {QStringLiteral("run_id"), cliRun.runId},
+        {QStringLiteral("channel"), cliRun.channel},
         {QStringLiteral("register_id"), res.registerJson.value(QStringLiteral("register_id")).toString()},
         {QStringLiteral("complete"), res.complete},
         {QStringLiteral("stale"), res.stale},
