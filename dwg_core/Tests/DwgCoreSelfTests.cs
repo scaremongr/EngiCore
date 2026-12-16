@@ -51,6 +51,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_arc_snaps_and_transforms");
             CadSceneTests.CheckPalette(dir, Assert);
             passed.Add("cad06_indexed_palette");
+            CadSceneTests.CheckLabeledRegion(dir, Assert);
+            passed.Add("cad06_labeled_region");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {

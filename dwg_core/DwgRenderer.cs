@@ -977,10 +977,9 @@ namespace AiDwgCore
                     canvas.PushClipRect(clipRect);
                     try
                     {
-                        bool usedSpatialIndex = false;
-                        IEnumerable<Entity> vpEntities = badgesOut == null
-                            ? FilterBlockEntitiesByView(doc.ModelSpace, modelToPaper, effectiveFilter, out usedSpatialIndex)
-                            : doc.ModelSpace.Entities;
+                        // Badges still need precise projected bounds, but only for the visible candidates.
+                        var vpEntities = FilterBlockEntitiesByView(doc.ModelSpace, modelToPaper, effectiveFilter,
+                            out bool usedSpatialIndex);
 
                         DrawEntitySequence(
                             vpEntities,
@@ -1018,10 +1017,8 @@ namespace AiDwgCore
             }
 
             // 2. Render entities directly in the layout (R-Tree accelerated for large ModelSpace/sheets!)
-            bool layUsedSpatialIndex = false;
-            IEnumerable<Entity> layEntities = badgesOut == null
-                ? FilterBlockEntitiesByView(lay.Block, Xform2D.Identity, viewFilter, out layUsedSpatialIndex)
-                : lay.Block.Entities;
+            var layEntities = FilterBlockEntitiesByView(lay.Block, Xform2D.Identity, viewFilter,
+                out bool layUsedSpatialIndex);
 
             DrawEntitySequence(
                 layEntities,

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using ACadSharp;
@@ -15,6 +17,44 @@ namespace AiDwgCore.Tests
 {
     internal static class CadSceneTests
     {
+        internal static void CheckLabeledRegion(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var model = new LayoutSlice { Block = doc.ModelSpace, Name = "Model" };
+            var expected = new List<string>();
+            for (int i = 0; i < 10000; i++)
+            {
+                double x = i % 100 * 20, y = i / 100 * 20;
+                var line = new Line(new XYZ(x, y, 0), new XYZ(x + 3, y + 3, 0));
+                doc.ModelSpace.Entities.Add(line);
+                if (x >= 100 && x <= 140 && y >= 100 && y <= 140)
+                    expected.Add(DwgHelpers.FormatHandle(line.Handle));
+            }
+            var view = new Box2D(95, 95, 145, 145);
+            var highlight = new HashSet<ulong> { Convert.ToUInt64(expected[4], 16) };
+            var badges = new List<RenderHandleBadge>();
+            using (var canvas = new GdiPlusCanvas(320, 320, view))
+            {
+                void Draw()
+                {
+                    int count = 0;
+                    badges.Clear();
+                    DwgRenderer.RenderLayoutToCanvas(doc, model, canvas, view, highlight, badges, ref count);
+                    check(count == 9 && badges.Select(b => b.Handle).SequenceEqual(expected) &&
+                        badges.Count(b => b.Highlighted) == 1 && badges[4].Highlighted,
+                        $"Expected 9 ordered badges, got {badges.Count}, drawn={count}");
+                }
+                var timer = Stopwatch.StartNew();
+                Draw();
+                double first = timer.Elapsed.TotalMilliseconds;
+                timer.Restart();
+                for (int i = 0; i < 30; i++) Draw();
+                double warm = timer.Elapsed.TotalMilliseconds / 30;
+                string log = Path.Combine(root, "region_" + Guid.NewGuid().ToString("N") + ".txt");
+                File.WriteAllText(log, FormattableString.Invariant($"10000 lines, 9 badges, first={first:F3} ms, mean={warm:F3} ms"));
+            }
+        }
+
         internal static void CheckPalette(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "palette_" + Guid.NewGuid().ToString("N"))).FullName;
