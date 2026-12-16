@@ -120,11 +120,13 @@ bool AiWindowsOcr::isAvailable(QString *languagesOut)
 #endif
 }
 
-bool AiWindowsOcr::recognizeImage(const QImage &image,
-                                  QString &outText,
-                                  QString *usedLanguage,
-                                  QString *errOut)
+bool AiWindowsOcr::recognizeImageDetailed(const QImage &image,
+                                          QList<AiOcrTextBox> &outBoxes,
+                                          QString &outText,
+                                          QString *usedLanguage,
+                                          QString *errOut)
 {
+    outBoxes.clear();
     outText.clear();
     if (image.isNull() || image.width() <= 0 || image.height() <= 0) {
         if (errOut) *errOut = QStringLiteral("Пустое изображение для OCR.");
@@ -146,6 +148,8 @@ bool AiWindowsOcr::recognizeImage(const QImage &image,
 
     const int width = prepared.width();
     const int height = prepared.height();
+    const double scaleX = static_cast<double>(image.width()) / static_cast<double>(qMax(1, width));
+    const double scaleY = static_cast<double>(image.height()) / static_cast<double>(qMax(1, height));
     QByteArray rgba;
     rgba.resize(width * height * 4);
     for (int y = 0; y < height; ++y) {
@@ -155,13 +159,14 @@ bool AiWindowsOcr::recognizeImage(const QImage &image,
     struct OcrState {
         QSemaphore done;
         bool ok = false;
+        QList<AiOcrTextBox> boxes;
         QString text;
         QString lang;
         QString err;
     };
     auto st = QSharedPointer<OcrState>::create();
 
-    std::thread([st, rgba, width, height]() {
+    std::thread([st, rgba, width, height, scaleX, scaleY]() {
         bool inited = false;
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -186,9 +191,29 @@ bool AiWindowsOcr::recognizeImage(const QImage &image,
                     QStringList lines;
                     for (const auto &line : result.Lines()) {
                         const QString lt = QString::fromWCharArray(line.Text().c_str()).trimmed();
-                        if (!lt.isEmpty()) {
-                            lines.append(lt);
+                        if (lt.isEmpty()) continue;
+                        lines.append(lt);
+
+                        QRectF unionRect;
+                        bool firstWord = true;
+                        for (const auto &word : line.Words()) {
+                            const auto wr = word.BoundingRect();
+                            const QRectF r(static_cast<double>(wr.X) * scaleX,
+                                           static_cast<double>(wr.Y) * scaleY,
+                                           static_cast<double>(wr.Width) * scaleX,
+                                           static_cast<double>(wr.Height) * scaleY);
+                            if (firstWord) {
+                                unionRect = r;
+                                firstWord = false;
+                            } else {
+                                unionRect = unionRect.united(r);
+                            }
                         }
+                        AiOcrTextBox box;
+                        box.text = lt;
+                        box.pixelRect = unionRect;
+                        box.confidence = -1.0;
+                        st->boxes.append(box);
                     }
                     st->text = lines.join(QChar('\n'));
                     st->lang = langTag;
@@ -219,10 +244,21 @@ bool AiWindowsOcr::recognizeImage(const QImage &image,
         if (errOut) *errOut = st->err;
         return false;
     }
+    outBoxes = st->boxes;
     outText = st->text;
     return true;
 #else
+    Q_UNUSED(usedLanguage);
     if (errOut) *errOut = QStringLiteral("Windows OCR доступен только в Windows.");
     return false;
 #endif
+}
+
+bool AiWindowsOcr::recognizeImage(const QImage &image,
+                                  QString &outText,
+                                  QString *usedLanguage,
+                                  QString *errOut)
+{
+    QList<AiOcrTextBox> boxes;
+    return recognizeImageDetailed(image, boxes, outText, usedLanguage, errOut);
 }
