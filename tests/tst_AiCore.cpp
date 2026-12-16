@@ -27,6 +27,7 @@
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiWordEditEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
@@ -260,6 +261,7 @@ private slots:
     void testOff03StampFieldsCellSchemaAndIdAllocator();
     void testOff04WordRangeReplacementsAndAtomicBatch();
     void testOff05WordStructuralTableAndBlockEdits();
+    void testOff13ExcelWorkbookModelAndDependencyGraph();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -5721,6 +5723,182 @@ void tst_AiCore::testOff05WordStructuralTableAndBlockEdits()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QCOMPARE(AiWordStructureEditor::applyStructuralEdits(req1, badRes), false);
+    }
+}
+
+void tst_AiCore::testOff13ExcelWorkbookModelAndDependencyGraph()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. R07-R09 regressions: identical cached value with changed formula is detected
+    {
+        QString r07Old, r07New, r07Copy;
+        QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp.path(), r07Old, r07New, r07Copy, &err), qPrintable(err));
+        AiExcelWorkbookModel m07;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r07New, m07, &err), qPrintable(err));
+        QCOMPARE(m07.sheets.size(), 1);
+        QVERIFY(m07.findCell(m07.sheets.first().name, QStringLiteral("A1")) != nullptr);
+
+        QString r08OldNo, r08NewNo, r08OldCa, r08NewCa;
+        QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp.path(), r08OldNo, r08NewNo, r08OldCa, r08NewCa, &err), qPrintable(err));
+        AiExcelWorkbookModel mOldCa, mNewCa;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r08OldCa, mOldCa, &err), qPrintable(err));
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r08NewCa, mNewCa, &err), qPrintable(err));
+
+        const QList<AiExcelFormulaDiffItem> diffs = mOldCa.diffFormulasAgainst(mNewCa);
+        bool sawIdenticalCacheDiff = false;
+        for (const AiExcelFormulaDiffItem &d : diffs) {
+            if (d.address.endsWith(QStringLiteral("!C2"), Qt::CaseInsensitive) &&
+                d.identicalCacheFormulaChanged &&
+                d.oldFormula == QLatin1String("A2*B2") &&
+                d.newFormula == QLatin1String("A2+B2")) {
+                sawIdenticalCacheDiff = true;
+            }
+        }
+        QVERIFY2(sawIdenticalCacheDiff, "Formula change must be detected even when cached values match (20 == 20)");
+
+        QString r09Old, r09New;
+        QVERIFY2(AiTestFixtures::buildR09XlsxPair(tmp.path(), r09Old, r09New, &err), qPrintable(err));
+        AiExcelWorkbookModel m09;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r09New, m09, &err), qPrintable(err));
+        const AiExcelCellSnapshot *e5 = m09.findCell(m09.sheets.first().name, QStringLiteral("E5"));
+        QVERIFY(e5 != nullptr);
+        QCOMPARE(e5->valueType, QStringLiteral("number"));
+        QCOMPARE(e5->numericValue, 7.0);
+        QCOMPARE(m09.sheets.first().maxCol, 5);
+    }
+
+    // 2. Shared formulas expansion + defined names + range dependency graph + topological order
+    {
+        const QString sharedXlsx = tmp.filePath(QStringLiteral("off13_shared_names.xlsx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(sharedXlsx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/workbook.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                "<sheets><sheet name=\"Spec\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+                "<definedNames><definedName name=\"Coeff\">Spec!$D$1</definedName></definedNames>"
+                "</workbook>")},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                "<sheetData>"
+                "<row r=\"1\"><c r=\"D1\"><v>2</v></c></row>"
+                "<row r=\"2\"><c r=\"A2\"><v>5</v></c><c r=\"C2\"><f t=\"shared\" ref=\"C2:C4\" si=\"0\">A2*Coeff</f><v>10</v></c></row>"
+                "<row r=\"3\"><c r=\"A3\"><v>6</v></c><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>12</v></c></row>"
+                "<row r=\"4\"><c r=\"A4\"><v>7</v></c><c r=\"C4\"><f t=\"shared\" si=\"0\"/><v>14</v></c></row>"
+                "<row r=\"5\"><c r=\"C5\"><f>SUM(C2:C4)</f><v>36</v></c></row>"
+                "</sheetData></worksheet>")}
+        }, &err), qPrintable(err));
+
+        AiExcelWorkbookModel ms;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(sharedXlsx, ms, &err), qPrintable(err));
+        QCOMPARE(ms.complete, true);
+        QCOMPARE(ms.definedNames.size(), 1);
+        QCOMPARE(ms.definedNames.first().name, QStringLiteral("Coeff"));
+
+        const AiExcelCellSnapshot *c3 = ms.findCell(QStringLiteral("Spec"), QStringLiteral("C3"));
+        const AiExcelCellSnapshot *c4 = ms.findCell(QStringLiteral("Spec"), QStringLiteral("C4"));
+        const AiExcelCellSnapshot *c5 = ms.findCell(QStringLiteral("Spec"), QStringLiteral("C5"));
+        QVERIFY(c3 && c4 && c5);
+        QCOMPARE(c3->isSharedFormula, true);
+        QCOMPARE(c3->expandedFormula, QStringLiteral("A3*Coeff"));
+        QCOMPARE(c4->expandedFormula, QStringLiteral("A4*Coeff"));
+        QVERIFY(c3->directDependencies.contains(QStringLiteral("Spec!A3")));
+        QVERIFY(c3->directDependencies.contains(QStringLiteral("Spec!D1")));
+        QVERIFY(c5->directDependencies.contains(QStringLiteral("Spec!C2")));
+        QVERIFY(c5->directDependencies.contains(QStringLiteral("Spec!C4")));
+        const int idxC3 = ms.graph.topologicalOrder.indexOf(QStringLiteral("Spec!C3"));
+        const int idxC5 = ms.graph.topologicalOrder.indexOf(QStringLiteral("Spec!C5"));
+        QVERIFY(idxC3 >= 0 && idxC5 > idxC3);
+    }
+
+    // 3. Cyclic, external, and unknown references are NEVER silently coerced to 0
+    {
+        const QString hazardXlsx = tmp.filePath(QStringLiteral("off13_hazards.xlsx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(hazardXlsx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/workbook.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                "<sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                "<row r=\"1\">"
+                "<c r=\"A1\"><f>B1+1</f><v>0</v></c>"
+                "<c r=\"B1\"><f>A1+1</f><v>0</v></c>"
+                "<c r=\"C1\"><f>[ExternalBook.xlsx]Sheet1!A1</f><v>0</v></c>"
+                "<c r=\"D1\"><f>MissingSheet!A1+UnknownName</f><v>0</v></c>"
+                "</row></sheetData></worksheet>")}
+        }, &err), qPrintable(err));
+
+        AiExcelWorkbookModel mh;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(hazardXlsx, mh, &err), qPrintable(err));
+        QVERIFY(mh.graph.cyclicCells.contains(QStringLiteral("Data!A1")));
+        QVERIFY(mh.graph.cyclicCells.contains(QStringLiteral("Data!B1")));
+        QVERIFY(mh.graph.externalDependencyCells.contains(QStringLiteral("Data!C1")));
+        QVERIFY(mh.graph.unknownDependencyCells.contains(QStringLiteral("Data!D1")));
+
+        const AiExcelCellSnapshot *a1 = mh.findCell(QStringLiteral("Data"), QStringLiteral("A1"));
+        const AiExcelCellSnapshot *c1 = mh.findCell(QStringLiteral("Data"), QStringLiteral("C1"));
+        const AiExcelCellSnapshot *d1 = mh.findCell(QStringLiteral("Data"), QStringLiteral("D1"));
+        QVERIFY(a1 && c1 && d1);
+        QCOMPARE(a1->recalcState, QStringLiteral("cyclic"));
+        QCOMPARE(a1->hasNumeric, false);
+        QCOMPARE(c1->recalcState, QStringLiteral("external_ref"));
+        QCOMPARE(c1->hasNumeric, false);
+        QCOMPARE(d1->recalcState, QStringLiteral("unknown_ref"));
+        QCOMPARE(d1->hasNumeric, false);
+    }
+
+    // 4. Negative & cancellation
+    {
+        AiExcelWorkbookModel bad;
+        QVERIFY(!AiExcelWorkbookModel::loadFromFile(tmp.filePath(QStringLiteral("missing.xlsx")), bad, &err));
+        QVERIFY(!err.isEmpty());
+
+        QString r07Old, r07New, r07Copy;
+        QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp.path(), r07Old, r07New, r07Copy, &err), qPrintable(err));
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiExcelWorkbookModel::loadFromFile(r07Old, bad, &err));
     }
 }
 
