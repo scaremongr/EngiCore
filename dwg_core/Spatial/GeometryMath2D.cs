@@ -634,6 +634,22 @@ namespace AiDwgCore.Spatial
             return pts;
         }
 
+        internal static bool TryEllipseFrame(Ellipse el, Xform2D xf, out Xform2D frame,
+            out double start, out double sweep)
+        {
+            var u = el.MajorAxisEndPoint;
+            double ratio = el.RadiusRatio * (el.Normal.Z < 0 ? -1 : 1);
+            frame = Xform2D.Multiply(xf, new Xform2D
+            {
+                M11 = u.X, M21 = u.Y, M12 = -u.Y * ratio, M22 = u.X * ratio,
+                Dx = el.Center.X, Dy = el.Center.Y
+            });
+            start = el.IsFullEllipse ? 0 : el.StartParameter;
+            sweep = el.IsFullEllipse ? 2 * Math.PI : PositiveSweep(el.EndParameter - start);
+            return el.Normal.X == 0 && el.Normal.Y == 0 && u.Z == 0 &&
+                frame.Determinant != 0 && !double.IsNaN(frame.Determinant) && !double.IsInfinity(frame.Determinant);
+        }
+
         public static List<XY> SampleEllipse(Ellipse el, int steps = 64)
         {
             var pts = new List<XY>();
@@ -973,8 +989,15 @@ namespace AiDwgCore.Spatial
             }
             else if (ent is Ellipse el)
             {
-                foreach (var pt in SampleEllipse(el, 32))
-                    Add(pt.X, pt.Y);
+                if (TryEllipseFrame(el, xf, out var frame, out double start, out double sweep))
+                {
+                    box.Include(frame.Apply(Math.Cos(start), Math.Sin(start)));
+                    box.Include(frame.Apply(Math.Cos(start + sweep), Math.Sin(start + sweep)));
+                    IncludeArcExtrema(ref box, frame, XY.Zero, 1, start, sweep);
+                }
+                else
+                    foreach (var pt in SampleEllipse(el, 32))
+                        Add(pt.X, pt.Y);
             }
             else if (ent is Spline spl)
             {
