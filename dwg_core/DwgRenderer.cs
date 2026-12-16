@@ -901,6 +901,13 @@ namespace AiDwgCore
                 return new RgbColor(c.R, c.G, c.B);
             }
 
+            // Keep the existing paper palette for 1..9 and use ACadSharp's indexed RGB table for the rest.
+            if (c.Index >= 10 && c.Index <= 255)
+            {
+                var rgb = ACadSharp.Color.GetIndexRGB((byte)c.Index);
+                return new RgbColor(rgb[0], rgb[1], rgb[2]);
+            }
+
             switch (c.Index)
             {
                 case 1: return new RgbColor(195, 28, 28);   // Red
