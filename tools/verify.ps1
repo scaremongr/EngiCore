@@ -322,7 +322,8 @@ function Test-AiCoreConfiguration {
         'testF03RunContextIsolationChannelsAndWorkerThread',
         'testF04DraftTransactionDwgXlsxAndCrashRecovery',
         'testF05CppCSharpProtocolNegotiationAndRefClient',
-        'testAg02CoreAgentRunnerAcrossCliEvalAndUi'
+        'testAg02CoreAgentRunnerAcrossCliEvalAndUi',
+        'testAg03PerRunToolCatalogValidationAndLocalProviders'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -353,6 +354,13 @@ function Test-AiCoreConfiguration {
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_contract" -Executable $contractProgram -LogPath $contractLog -RequiredSlots $contractSlots
+
+    $agentSlots = @(
+        'testAg04MeasuredSchemaBudgetAndLosslessCompaction'
+    )
+    $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
+    $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_agent" -Executable $agentProgram -LogPath $agentLog -RequiredSlots $agentSlots
 
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {

@@ -3,6 +3,7 @@
 
 #include "AiAgentService.h"
 #include "AiCore_global.h"
+#include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
@@ -97,6 +98,8 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool stopOnDeniedWrite = false;
     QStringList attachedExtensions;
     bool readOnlyAttachments = true;
+    int contextWindowTokens = 128000;
+    bool autoCompactContext = true;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -126,6 +129,9 @@ public:
     QString lastError() const { return mLastError; }
     QString pendingQuestion() const { return mPendingQuestion; }
     QStringList pendingOptions() const { return mPendingOptions; }
+    const AiWorkingContextDigest &workingDigest() const { return mWorkingDigest; }
+    void setWorkingDigest(const AiWorkingContextDigest &digest) { mWorkingDigest = digest; }
+    const AiMeasuredContextBudget &lastMeasuredBudget() const { return mLastMeasuredBudget; }
 
     /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
     int addObserver(std::weak_ptr<void> guard, ObserverFn observer);
@@ -185,6 +191,8 @@ private:
     QString mLastError;
     QStringList mDecisions;
     QStringList mProducedArtifacts;
+    AiWorkingContextDigest mWorkingDigest;
+    AiMeasuredContextBudget mLastMeasuredBudget;
     bool mAwaitingAsyncTransport = false;
 };
 
