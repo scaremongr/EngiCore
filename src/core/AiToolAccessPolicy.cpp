@@ -87,6 +87,7 @@ AiToolExecutionContext AiToolExecutionContext::makeReadOnly(const QString &chann
     ctx.isTrustedCaller = false;
     ctx.allowLegacyHiddenTools = false;
     ctx.forceNoDbUpload = true;
+    ctx.fileBoundary.blockNetworkPaths = true;
     return ctx;
 }
 
@@ -109,6 +110,7 @@ AiToolExecutionContext AiToolExecutionContext::makeLocalPilot(const QString &cha
     ctx.isTrustedCaller = false;
     ctx.allowLegacyHiddenTools = false;
     ctx.forceNoDbUpload = true;
+    ctx.fileBoundary.blockNetworkPaths = true;
     return ctx;
 }
 
@@ -208,7 +210,9 @@ AiToolExecutionContext AiToolExecutionContext::makeApprovedPlanAction(const QStr
 
 AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecutionContext &policyFloor) const
 {
-    if (policyFloor.mode == AiToolAccessMode::TrustedProgrammatic) {
+    if (policyFloor.mode == AiToolAccessMode::TrustedProgrammatic &&
+        !policyFloor.fileBoundary.enforceBoundaries &&
+        !policyFloor.fileBoundary.blockNetworkPaths) {
         return *this;
     }
     AiToolExecutionContext out = *this;
@@ -230,6 +234,37 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
     out.forceSandboxTempOnly = out.forceSandboxTempOnly || policyFloor.forceSandboxTempOnly;
     if (!out.allowProjectMutate) {
         out.allowBridgeWrites = false;
+    }
+    out.fileBoundary.blockNetworkPaths =
+        out.fileBoundary.blockNetworkPaths || policyFloor.fileBoundary.blockNetworkPaths;
+    if (policyFloor.fileBoundary.enforceBoundaries) {
+        if (!out.fileBoundary.enforceBoundaries) {
+            out.fileBoundary = policyFloor.fileBoundary;
+            out.fileBoundary.blockNetworkPaths =
+                out.fileBoundary.blockNetworkPaths || fileBoundary.blockNetworkPaths;
+        } else {
+            if (out.fileBoundary.allowedReadRoots.isEmpty()) {
+                out.fileBoundary.allowedReadRoots = policyFloor.fileBoundary.allowedReadRoots;
+            }
+            if (out.fileBoundary.allowedWriteRoots.isEmpty()) {
+                out.fileBoundary.allowedWriteRoots = policyFloor.fileBoundary.allowedWriteRoots;
+            }
+            if (out.fileBoundary.workspaceOutputRoot.isEmpty()) {
+                out.fileBoundary.workspaceOutputRoot = policyFloor.fileBoundary.workspaceOutputRoot;
+            }
+            if (out.fileBoundary.tempWorkingRoot.isEmpty()) {
+                out.fileBoundary.tempWorkingRoot = policyFloor.fileBoundary.tempWorkingRoot;
+            }
+            out.fileBoundary.allowTempReads =
+                out.fileBoundary.allowTempReads && policyFloor.fileBoundary.allowTempReads;
+            out.fileBoundary.allowTempWrites =
+                out.fileBoundary.allowTempWrites && policyFloor.fileBoundary.allowTempWrites;
+            out.fileBoundary.allowOverwriteExisting =
+                out.fileBoundary.allowOverwriteExisting && policyFloor.fileBoundary.allowOverwriteExisting;
+        }
+    }
+    if (out.trustedAllowedFolders.isEmpty() && !policyFloor.trustedAllowedFolders.isEmpty()) {
+        out.trustedAllowedFolders = policyFloor.trustedAllowedFolders;
     }
     return out;
 }
@@ -861,8 +896,20 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
         return dec;
     }
 
+    if (ctx.fileBoundary.enforceBoundaries || ctx.fileBoundary.blockNetworkPaths) {
+        const AiFileBoundaryCheckResult fb = AiFileBoundaryPolicy::validate(
+            toolName, dec.normalizedArgs, ctx.fileBoundary, ctx.trustedAllowedFolders);
+        if (!fb.allowed) {
+            dec.denialCode = fb.denialCode;
+            dec.denialReason = fb.denialReason;
+            return dec;
+        }
+    }
+
     dec.allowed = true;
     dec.effectiveArgs = buildEffectiveArgs();
+    AiFileBoundaryPolicy::injectBoundaryContextArgs(
+        dec.effectiveArgs, ctx.fileBoundary, ctx.trustedAllowedFolders);
     return dec;
 }
 

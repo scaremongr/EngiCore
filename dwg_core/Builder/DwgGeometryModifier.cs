@@ -27,6 +27,9 @@ namespace AiDwgCore.Builder
             string outPath = (req.Value<string>("output_path") ?? "").Trim();
             bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;
             string explicitScaleStr = (req["scale"]?.ToString() ?? "").Trim();
+            var boundaryGuard = FileBoundaryGuard.FromRequest(req);
+            if (!boundaryGuard.IsReadAllowed(path, "", out string srcBoundaryErr))
+                throw new UnauthorizedAccessException(srcBoundaryErr);
 
             var ops = req["operations"] as JArray;
             if (ops == null || ops.Count == 0)
@@ -71,8 +74,27 @@ namespace AiDwgCore.Builder
             int copiedCount = 0;
 
             string libPath = (req.Value<string>("library_path") ?? "").Trim();
-            if (!string.IsNullOrEmpty(libPath) && File.Exists(libPath))
-                BlockLibraryImporter.ImportBlocksFromLibrary(doc, libPath);
+            if (!string.IsNullOrEmpty(libPath))
+            {
+                if (!boundaryGuard.IsReadAllowed(libPath, "", out string libErr))
+                    throw new UnauthorizedAccessException(libErr);
+                if (File.Exists(libPath))
+                    BlockLibraryImporter.ImportBlocksFromLibrary(doc, libPath);
+            }
+            if (req["library_paths"] is JArray libPathsArr)
+            {
+                foreach (var lp in libPathsArr)
+                {
+                    string p = lp?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        if (!boundaryGuard.IsReadAllowed(p, "", out string libsErr))
+                            throw new UnauthorizedAccessException(libsErr);
+                        if (File.Exists(p))
+                            BlockLibraryImporter.ImportBlocksFromLibrary(doc, p);
+                    }
+                }
+            }
             int propsChangedCount = 0;
             int overlapsResolved = 0;
             var addedHandles = new JArray();
@@ -817,7 +839,7 @@ namespace AiDwgCore.Builder
 
                     case "attach_xref":
                     {
-                        var xrIns = XrefManager.AttachXref(doc, targetBlk, opObj, string.IsNullOrEmpty(outPath) ? path : outPath);
+                        var xrIns = XrefManager.AttachXref(doc, targetBlk, opObj, string.IsNullOrEmpty(outPath) ? path : outPath, null, boundaryGuard);
                         if (xrIns != null)
                         {
                             addedCount++;

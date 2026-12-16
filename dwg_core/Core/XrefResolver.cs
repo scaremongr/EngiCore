@@ -47,6 +47,7 @@ namespace AiDwgCore.Core
         public string HostFilePath { get; }
         public double DefaultFade { get; }
         public bool ResolveXrefs { get; }
+        public FileBoundaryGuard BoundaryGuard { get; }
         public List<ResolvedXrefRecord> AllRecords { get; } = new List<ResolvedXrefRecord>();
 
         public XrefContext(
@@ -57,6 +58,7 @@ namespace AiDwgCore.Core
             HostFilePath = string.IsNullOrWhiteSpace(hostFilePath) ? "" : Path.GetFullPath(hostFilePath);
             ResolveXrefs = resolveOverride ?? (req?.Value<bool?>("resolve_xrefs") ?? true);
             DefaultFade = Math.Max(0.0, Math.Min(0.88, req?.Value<double?>("xref_fade") ?? 0.55));
+            BoundaryGuard = FileBoundaryGuard.FromRequest(req);
 
             _explicitMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (req?["xref_map"] is JObject xm)
@@ -156,7 +158,13 @@ namespace AiDwgCore.Core
                 return rec;
             }
 
-            string resolvedPath = LocateExternalFile(bName, rawPath, currentHostDir);
+            string resolvedPath = LocateExternalFile(bName, rawPath, currentHostDir, out bool blockedByBoundary, out string blockedReason);
+            if (blockedByBoundary)
+            {
+                rec.Status = "blocked_by_boundary";
+                rec.Error = blockedReason;
+                return rec;
+            }
             if (string.IsNullOrEmpty(resolvedPath) || !File.Exists(resolvedPath))
             {
                 rec.Status = "missing";
@@ -192,30 +200,88 @@ namespace AiDwgCore.Core
 
         public string LocateExternalFile(string keyOrName, string rawPath, string currentHostDir)
         {
+            return LocateExternalFile(keyOrName, rawPath, currentHostDir, out _, out _);
+        }
+
+        public string LocateExternalFile(string keyOrName,
+                                         string rawPath,
+                                         string currentHostDir,
+                                         out bool blockedByBoundary,
+                                         out string blockedReason)
+        {
+            blockedByBoundary = false;
+            blockedReason = null;
+
+            string ValidateCandidate(string candPath, string baseDir, ref bool blk, ref string br)
+            {
+                if (string.IsNullOrWhiteSpace(candPath)) return null;
+                if (BoundaryGuard != null && !BoundaryGuard.IsReadAllowed(candPath, baseDir, out string reason))
+                {
+                    blk = true;
+                    if (string.IsNullOrEmpty(br)) br = reason;
+                    return null;
+                }
+                return File.Exists(candPath) ? candPath : null;
+            }
+
             // 1. Explicit map by block name, raw path, filename, or stem
-            if (!string.IsNullOrWhiteSpace(keyOrName) && _explicitMap.TryGetValue(keyOrName, out var p1) && File.Exists(p1))
-                return p1;
+            if (!string.IsNullOrWhiteSpace(keyOrName) && _explicitMap.TryGetValue(keyOrName, out var p1))
+            {
+                string hit = ValidateCandidate(p1, currentHostDir, ref blockedByBoundary, ref blockedReason);
+                if (!string.IsNullOrEmpty(hit)) return hit;
+                if (blockedByBoundary) return null;
+            }
             if (!string.IsNullOrWhiteSpace(rawPath))
             {
-                if (_explicitMap.TryGetValue(rawPath, out var p2) && File.Exists(p2)) return p2;
+                if (_explicitMap.TryGetValue(rawPath, out var p2))
+                {
+                    string hit = ValidateCandidate(p2, currentHostDir, ref blockedByBoundary, ref blockedReason);
+                    if (!string.IsNullOrEmpty(hit)) return hit;
+                    if (blockedByBoundary) return null;
+                }
                 string fn = Path.GetFileName(rawPath.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar));
                 if (!string.IsNullOrWhiteSpace(fn))
                 {
-                    if (_explicitMap.TryGetValue(fn, out var p3) && File.Exists(p3)) return p3;
+                    if (_explicitMap.TryGetValue(fn, out var p3))
+                    {
+                        string hit = ValidateCandidate(p3, currentHostDir, ref blockedByBoundary, ref blockedReason);
+                        if (!string.IsNullOrEmpty(hit)) return hit;
+                        if (blockedByBoundary) return null;
+                    }
                     string stem = Path.GetFileNameWithoutExtension(fn);
-                    if (!string.IsNullOrWhiteSpace(stem) && _explicitMap.TryGetValue(stem, out var p4) && File.Exists(p4))
-                        return p4;
+                    if (!string.IsNullOrWhiteSpace(stem) && _explicitMap.TryGetValue(stem, out var p4))
+                    {
+                        string hit = ValidateCandidate(p4, currentHostDir, ref blockedByBoundary, ref blockedReason);
+                        if (!string.IsNullOrEmpty(hit)) return hit;
+                        if (blockedByBoundary) return null;
+                    }
                 }
             }
 
             if (string.IsNullOrWhiteSpace(rawPath))
                 return null;
 
+            if (BoundaryGuard != null && BoundaryGuard.BlockNetworkPaths && FileBoundaryGuard.IsNetworkOrUncPath(rawPath))
+            {
+                blockedByBoundary = true;
+                blockedReason = $"Сетевой или UNC-путь XRef запрещён: {rawPath}";
+                return null;
+            }
+
             string norm = rawPath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
 
             // 2. Direct absolute local path (skip unmapped UNC network shares so dead servers never stall File.Exists for 20s+)
-            if (Path.IsPathRooted(norm) && !norm.StartsWith(@"\\") && File.Exists(norm))
-                return norm;
+            if (Path.IsPathRooted(norm) && !norm.StartsWith(@"\\"))
+            {
+                if (BoundaryGuard != null && !BoundaryGuard.IsReadAllowed(norm, currentHostDir, out string absErr))
+                {
+                    blockedByBoundary = true;
+                    blockedReason = absErr;
+                    return null;
+                }
+                if (File.Exists(norm))
+                    return norm;
+            }
 
             // 3. Relative to current host file's directory (NEVER call Path.Combine with rooted UNC paths!)
             if (!Path.IsPathRooted(norm) && !string.IsNullOrWhiteSpace(currentHostDir))
@@ -223,6 +289,12 @@ namespace AiDwgCore.Core
                 try
                 {
                     string rel = Path.GetFullPath(Path.Combine(currentHostDir, norm));
+                    if (BoundaryGuard != null && !BoundaryGuard.IsReadAllowed(rel, currentHostDir, out string relErr))
+                    {
+                        blockedByBoundary = true;
+                        blockedReason = relErr;
+                        return null;
+                    }
                     if (File.Exists(rel)) return rel;
                 }
                 catch { }
@@ -237,12 +309,18 @@ namespace AiDwgCore.Core
                     if (!Path.IsPathRooted(norm))
                     {
                         string comb = Path.GetFullPath(Path.Combine(dir, norm));
-                        if (File.Exists(comb)) return comb;
+                        if (BoundaryGuard == null || BoundaryGuard.IsReadAllowed(comb, dir, out _))
+                        {
+                            if (File.Exists(comb)) return comb;
+                        }
                     }
                     if (!string.IsNullOrWhiteSpace(fileName))
                     {
                         string byName = Path.Combine(dir, fileName);
-                        if (File.Exists(byName)) return byName;
+                        if (BoundaryGuard == null || BoundaryGuard.IsReadAllowed(byName, dir, out _))
+                        {
+                            if (File.Exists(byName)) return byName;
+                        }
                     }
                 }
                 catch { }

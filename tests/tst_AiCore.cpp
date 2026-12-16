@@ -14,6 +14,7 @@
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
 #include "AiBridgeServer.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiTestFixtures.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
@@ -38,6 +39,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTcpServer>
@@ -229,6 +231,7 @@ private slots:
     void testCronScheduleStandalone();
     void testLoopGuardAndNormalization();
     void testToolAccessPolicyMatrixAndR17();
+    void testFileBoundaryPolicyAndOwnedCleanup();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -2279,6 +2282,346 @@ void tst_AiCore::testToolAccessPolicyMatrixAndR17()
     QVERIFY2(trustedBuild.value(QStringLiteral("ok")).toBool(),
              qPrintable(trustedBuild.value(QStringLiteral("error")).toString()));
     QVERIFY(QFileInfo::exists(trustedDocOut));
+}
+
+void tst_AiCore::testFileBoundaryPolicyAndOwnedCleanup()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString inputsDir = tmp.filePath(QStringLiteral("inputs"));
+    const QString workspaceOutDir = tmp.filePath(QStringLiteral("workspace_out"));
+    const QString outsideDir = tmp.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(inputsDir));
+    QVERIFY(QDir().mkpath(workspaceOutDir));
+    QVERIFY(QDir().mkpath(outsideDir));
+
+    // Create sample inputs inside allowed dir and secret/existing targets outside
+    QString inDocOld, inDocNew, inDocCopy;
+    QString err;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(inputsDir, inDocOld, inDocNew, inDocCopy, &err), qPrintable(err));
+
+    QString outDocOld, outDocNew, outDocCopy;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(outsideDir, outDocOld, outDocNew, outDocCopy, &err), qPrintable(err));
+
+    const QString existingPdf = QDir(inputsDir).filePath(QStringLiteral("existing_user.pdf"));
+    {
+        QFile f(existingPdf);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("%PDF-1.4\n%USER-OWNED-FILE\n");
+    }
+    const QByteArray origPdfSha = AiTestFixtures::snapshotFile(existingPdf).sha256;
+
+    // 1. Overwrite protection: convert_to_pdf must NEVER delete existing output or source PDF
+    AiAgentService svc;
+    const QJsonObject pdfSelfOverwrite = svc.executeTool(
+        QStringLiteral("convert_to_pdf"),
+        QJsonObject{{QStringLiteral("file_path"), existingPdf},
+                    {QStringLiteral("output_path"), existingPdf}});
+    QVERIFY(!pdfSelfOverwrite.value(QStringLiteral("ok")).toBool());
+    QVERIFY(QFileInfo::exists(existingPdf));
+    QCOMPARE(AiTestFixtures::snapshotFile(existingPdf).sha256, origPdfSha);
+
+    const QJsonObject pdfExistingCollision = svc.executeTool(
+        QStringLiteral("convert_to_pdf"),
+        QJsonObject{{QStringLiteral("file_path"), inDocOld},
+                    {QStringLiteral("output_path"), existingPdf}});
+    QVERIFY(!pdfExistingCollision.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(AiTestFixtures::snapshotFile(existingPdf).sha256, origPdfSha);
+
+    // Build clean DWG samples inside inputsDir and outsideDir for layer/purge/boundary tests
+    const QString inDwg = QDir(inputsDir).filePath(QStringLiteral("plan_in.dwg"));
+    const QString outsideDwg = QDir(outsideDir).filePath(QStringLiteral("plan_outside.dwg"));
+    for (const QString &targetDwg : {inDwg, outsideDwg}) {
+        const QJsonObject bRes = svc.executeTool(
+            QStringLiteral("build_dwg_drawing"),
+            QJsonObject{
+                {QStringLiteral("output_path"), targetDwg},
+                {QStringLiteral("also_render_preview"), false},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("0")},
+                        {QStringLiteral("p1"), QJsonArray{0, 0}},
+                        {QStringLiteral("p2"), QJsonArray{1000, 0}}
+                    }
+                }}
+            });
+        QVERIFY2(bRes.value(QStringLiteral("ok")).toBool(), qPrintable(bRes.value(QStringLiteral("error")).toString()));
+        QVERIFY(QFileInfo::exists(targetDwg));
+    }
+    const AiTestFileSnapshot inDwgSnap = AiTestFixtures::snapshotFile(inDwg);
+    const QString existingTargetDwg = QDir(workspaceOutDir).filePath(QStringLiteral("existing_target.dwg"));
+    QVERIFY(QFile::copy(outsideDwg, existingTargetDwg));
+    const AiTestFileSnapshot existingTargetSnap = AiTestFixtures::snapshotFile(existingTargetDwg);
+
+    // 1b. fix_dwg_layers & audit_purge_dwg preserve existing target and source files
+    for (const QString &tool : {QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg")}) {
+        const QJsonObject sameRes = svc.executeTool(
+            tool,
+            QJsonObject{{QStringLiteral("file_path"), inDwg}, {QStringLiteral("output_path"), inDwg}});
+        QVERIFY(!sameRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(AiTestFixtures::snapshotFile(inDwg).sha256, inDwgSnap.sha256);
+
+        const QJsonObject collideRes = svc.executeTool(
+            tool,
+            QJsonObject{{QStringLiteral("file_path"), inDwg}, {QStringLiteral("output_path"), existingTargetDwg}});
+        QVERIFY(!collideRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(AiTestFixtures::snapshotFile(existingTargetDwg).sha256, existingTargetSnap.sha256);
+    }
+
+    // 2. Boundary matrix (inputsDir -> workspaceOutDir, rejecting outsideDir, symlinks/junctions, and nested escapes)
+    AiToolExecutionContext boundedCtx = AiToolExecutionContext::makeInteractiveChat(2, {}, false);
+    boundedCtx.fileBoundary.enforceBoundaries = true;
+    boundedCtx.fileBoundary.blockNetworkPaths = true;
+    boundedCtx.fileBoundary.allowOverwriteExisting = false;
+    boundedCtx.fileBoundary.allowedReadRoots = QStringList{inputsDir};
+    boundedCtx.fileBoundary.workspaceOutputRoot = workspaceOutDir;
+    boundedCtx.fileBoundary.tempWorkingRoot = tmp.filePath(QStringLiteral("op_temp"));
+    QVERIFY(QDir().mkpath(boundedCtx.fileBoundary.tempWorkingRoot));
+
+    // 2a. Allowed read inside inputsDir succeeds; omitted output_path lands in workspaceOutDir
+    const QJsonObject readOk = svc.executeTool(
+        QStringLiteral("read_document_content"),
+        QJsonObject{{QStringLiteral("file_path"), inDocOld}},
+        boundedCtx);
+    QVERIFY2(readOk.value(QStringLiteral("ok")).toBool(), qPrintable(readOk.value(QStringLiteral("error")).toString()));
+
+    const QJsonObject defaultOutDocx = svc.executeTool(
+        QStringLiteral("build_gost_docx"),
+        QJsonObject{{QStringLiteral("title"), QStringLiteral("Отчёт А06")},
+                    {QStringLiteral("intro_text"), QStringLiteral("Тест рабочей папки")}},
+        boundedCtx);
+    QVERIFY2(defaultOutDocx.value(QStringLiteral("ok")).toBool(), qPrintable(defaultOutDocx.value(QStringLiteral("error")).toString()));
+    const QString createdOutDocx = defaultOutDocx.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString();
+    QVERIFY(QFileInfo::exists(createdOutDocx));
+    QVERIFY(AiFileBoundaryPolicy::isCanonicalPathInsideRoots(
+        AiFileBoundaryPolicy::resolveCanonicalPath(createdOutDocx, true),
+        QStringList{workspaceOutDir}));
+
+    // 2b. Rejected reads from outsideDir (direct, relative .., nested files[]/sources[]/library_paths[]/xrefs[]/spec_json)
+    const QStringList badReadPaths{
+        outsideDwg,
+        QDir(inputsDir).filePath(QStringLiteral("../outside/plan_outside.dwg")),
+        QStringLiteral("../outside/plan_outside.dwg")
+    };
+    for (const QString &badPath : badReadPaths) {
+        const QJsonObject r = svc.executeTool(
+            QStringLiteral("inspect_dwg"),
+            QJsonObject{{QStringLiteral("file_path"), badPath}},
+            boundedCtx);
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(r.value(QStringLiteral("denial_code")).toString(), QStringLiteral("read_path_outside_boundary"));
+    }
+
+    const QJsonObject nestedFilesDeny = svc.executeTool(
+        QStringLiteral("audit_project_consistency"),
+        QJsonObject{{QStringLiteral("files"), QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), inDocOld}},
+            QJsonObject{{QStringLiteral("file_path"), outDocOld}}
+        }}, {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}},
+        boundedCtx);
+    QVERIFY(!nestedFilesDeny.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(nestedFilesDeny.value(QStringLiteral("denial_code")).toString(), QStringLiteral("read_path_outside_boundary"));
+
+    const QJsonObject nestedLibDeny = svc.executeTool(
+        QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), inDwg},
+            {QStringLiteral("library_paths"), QJsonArray{outsideDwg}},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("add")}, {QStringLiteral("entities"), QJsonArray{}}}}}
+        },
+        boundedCtx);
+    QVERIFY(!nestedLibDeny.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(nestedLibDeny.value(QStringLiteral("denial_code")).toString(), QStringLiteral("read_path_outside_boundary"));
+
+    const QJsonObject specJsonDeny = svc.executeTool(
+        QStringLiteral("build_dwg_drawing"),
+        QJsonObject{{QStringLiteral("spec_json"), QStringLiteral("{\"xrefs\":[{\"file_path\":\"%1\"}],\"entities\":[{\"type\":\"line\",\"p1\":[0,0],\"p2\":[10,0]}]}")
+                                                     .arg(QDir::fromNativeSeparators(outsideDwg))}},
+        boundedCtx);
+    QVERIFY(!specJsonDeny.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(specJsonDeny.value(QStringLiteral("denial_code")).toString(), QStringLiteral("read_path_outside_boundary"));
+
+    // 2c. Rejected writes outside workspaceOutDir (creating neither file nor directory!)
+    const QString badWriteFile = QDir(outsideDir).filePath(QStringLiteral("uncreated_subdir/evil_export.docx"));
+    const QJsonObject writeOutsideDeny = svc.executeTool(
+        QStringLiteral("build_gost_docx"),
+        QJsonObject{{QStringLiteral("title"), QStringLiteral("Forbidden")},
+                    {QStringLiteral("intro_text"), QStringLiteral("x")},
+                    {QStringLiteral("output_path"), badWriteFile}},
+        boundedCtx);
+    QVERIFY(!writeOutsideDeny.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(writeOutsideDeny.value(QStringLiteral("denial_code")).toString(), QStringLiteral("write_path_outside_boundary"));
+    QVERIFY(!QFileInfo::exists(badWriteFile));
+    QVERIFY(!QFileInfo::exists(QDir(outsideDir).filePath(QStringLiteral("uncreated_subdir"))));
+
+    // 2d. Directory junction escape (reads & writes through junction into outsideDir MUST fail)
+#ifdef Q_OS_WIN
+    const QString readJunction = QDir(inputsDir).filePath(QStringLiteral("junc_out"));
+    const QString writeJunction = QDir(workspaceOutDir).filePath(QStringLiteral("junc_out"));
+    auto removeJunctions = qScopeGuard([&]() {
+        if (QFileInfo::exists(readJunction)) {
+            QProcess::execute(QStringLiteral("cmd"), {QStringLiteral("/c"), QStringLiteral("rmdir"), QDir::toNativeSeparators(readJunction)});
+        }
+        if (QFileInfo::exists(writeJunction)) {
+            QProcess::execute(QStringLiteral("cmd"), {QStringLiteral("/c"), QStringLiteral("rmdir"), QDir::toNativeSeparators(writeJunction)});
+        }
+    });
+    const int rcJ1 = QProcess::execute(QStringLiteral("cmd"),
+        {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+         QDir::toNativeSeparators(readJunction), QDir::toNativeSeparators(outsideDir)});
+    const int rcJ2 = QProcess::execute(QStringLiteral("cmd"),
+        {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+         QDir::toNativeSeparators(writeJunction), QDir::toNativeSeparators(outsideDir)});
+    if (rcJ1 == 0 && rcJ2 == 0) {
+        const QJsonObject jReadRes = svc.executeTool(
+            QStringLiteral("read_document_content"),
+            QJsonObject{{QStringLiteral("file_path"), QDir(readJunction).filePath(QFileInfo(outDocOld).fileName())}},
+            boundedCtx);
+        QVERIFY(!jReadRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(jReadRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("read_path_outside_boundary"));
+
+        const QString jWriteFile = QDir(writeJunction).filePath(QStringLiteral("via_junction.docx"));
+        const QJsonObject jWriteRes = svc.executeTool(
+            QStringLiteral("build_gost_docx"),
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Junction")},
+                        {QStringLiteral("intro_text"), QStringLiteral("x")},
+                        {QStringLiteral("output_path"), jWriteFile}},
+            boundedCtx);
+        QVERIFY(!jWriteRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(jWriteRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("write_path_outside_boundary"));
+        QVERIFY(!QFileInfo::exists(QDir(outsideDir).filePath(QStringLiteral("via_junction.docx"))));
+    }
+#endif
+
+    // 3. UNC/network paths rejected fast (< 500ms, no SMB stall) identically in LocalPilot + AiBridgeServer
+    AiToolExecutionContext pilotNetCtx = AiToolExecutionContext::makeLocalPilot();
+    svc.setDefaultAccessContext(pilotNetCtx);
+    AiBridgeServer netBridge(&svc);
+    const QString netPipe = QStringLiteral("aicore-a06-unc-%1")
+        .arg(QUuid::createUuid().toString(QUuid::Id128).left(10));
+    QVERIFY(netBridge.start(netPipe));
+    auto stopNetBridge = qScopeGuard([&netBridge]() { netBridge.stop(); });
+    QLocalSocket netClient;
+    netClient.connectToServer(netPipe);
+    QVERIFY(netClient.waitForConnected(3000));
+
+    QElapsedTimer uncTimer;
+    uncTimer.start();
+    const QString uncPath = QStringLiteral("\\\\nonexistent-a06-host\\share\\secret.dwg");
+    const QJsonObject uncDirect = svc.executeTool(
+        QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), uncPath}});
+    QVERIFY2(uncTimer.elapsed() < 500, "UNC rejection must happen lexically without network probe stall");
+    QVERIFY(!uncDirect.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(uncDirect.value(QStringLiteral("denial_code")).toString(), QStringLiteral("network_path_forbidden"));
+
+    {
+        const QJsonObject req{
+            {QStringLiteral("id"), 1},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("inspect_dwg")},
+                {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("file_path"), uncPath}}}
+            }}
+        };
+        QByteArray bytes = QJsonDocument(req).toJson(QJsonDocument::Compact);
+        bytes.append('\n');
+        netClient.write(bytes);
+        netClient.flush();
+        QByteArray buf;
+        QElapsedTimer wt;
+        wt.start();
+        while (wt.elapsed() < 3000) {
+            if (netClient.bytesAvailable() > 0 || netClient.waitForReadyRead(100)) {
+                buf.append(netClient.readAll());
+                if (buf.contains('\n')) break;
+            }
+            QCoreApplication::processEvents();
+        }
+        const QJsonObject uncBridge = QJsonDocument::fromJson(buf.left(buf.indexOf('\n'))).object();
+        QCOMPARE(uncBridge.value(QStringLiteral("denial_code")).toString(), QStringLiteral("network_path_forbidden"));
+        QCOMPARE(uncBridge.value(QStringLiteral("error")).toString(), uncDirect.value(QStringLiteral("error")).toString());
+    }
+
+    // 4. Host file ownership: HostManagedCache (needsCleanup=false) vs OperationOwnedTemp (needsCleanup=true)
+    class HostCacheOwnershipBridge final : public IAiHostBridge
+    {
+    public:
+        QString srcDwgPath;
+        QString hostCachePath;
+        QString ownedTempPath;
+        bool simulateHostManagedCache = true;
+
+        bool getDocumentInfo(int docId, AiHostDocumentInfo &out) const override
+        {
+            if (docId != 801) return false;
+            out.id = 801;
+            out.projectId = 10;
+            out.code = QStringLiteral("A06-CACHE");
+            out.name = QStringLiteral("Cache Ownership Test");
+            out.extension = QStringLiteral("dwg");
+            out.isCadDrawing = true;
+            return true;
+        }
+        bool prepareCachedDrawing(int docId,
+                                  QString &outPath,
+                                  quint64 *,
+                                  bool *outNeedsCleanup,
+                                  QString *errOut) const override
+        {
+            if (docId != 801 || !QFileInfo::exists(srcDwgPath)) {
+                if (errOut) *errOut = QStringLiteral("Missing fixture");
+                return false;
+            }
+            if (simulateHostManagedCache) {
+                if (!QFileInfo::exists(hostCachePath)) QFile::copy(srcDwgPath, hostCachePath);
+                outPath = hostCachePath;
+                if (outNeedsCleanup) *outNeedsCleanup = false;
+            } else {
+                QFile::remove(ownedTempPath);
+                QFile::copy(srcDwgPath, ownedTempPath);
+                outPath = ownedTempPath;
+                if (outNeedsCleanup) *outNeedsCleanup = true;
+            }
+            return true;
+        }
+    };
+
+    HostCacheOwnershipBridge cacheBridge;
+    cacheBridge.srcDwgPath = inDwg;
+    cacheBridge.hostCachePath = tmp.filePath(QStringLiteral("host_managed_cache.dwg"));
+    cacheBridge.ownedTempPath = tmp.filePath(QStringLiteral("operation_owned_temp.dwg"));
+    AiHostRegistry::setHost(&cacheBridge);
+    auto restoreCacheHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+    const QJsonObject cacheRead = svc.executeToolTrusted(
+        QStringLiteral("inspect_dwg"), QJsonObject{{QStringLiteral("plot_id"), 801}});
+    QVERIFY2(cacheRead.value(QStringLiteral("ok")).toBool(), qPrintable(cacheRead.value(QStringLiteral("error")).toString()));
+    QVERIFY2(QFileInfo::exists(cacheBridge.hostCachePath), "HostManagedCache file must NEVER be deleted by AiCore");
+
+    cacheBridge.simulateHostManagedCache = false;
+    const QJsonObject tempRead = svc.executeToolTrusted(
+        QStringLiteral("inspect_dwg"), QJsonObject{{QStringLiteral("plot_id"), 801}});
+    QVERIFY2(tempRead.value(QStringLiteral("ok")).toBool(), qPrintable(tempRead.value(QStringLiteral("error")).toString()));
+    QVERIFY2(!QFileInfo::exists(cacheBridge.ownedTempPath), "OperationOwnedTemp file must be cleaned up after operation");
+
+    // 5. Cancellation during preparation leaves ZERO files created/modified
+    {
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        AiBackgroundToolTask cTask;
+        QString cErr;
+        const QString cancelOut = QDir(workspaceOutDir).filePath(QStringLiteral("cancelled_build.docx"));
+        QVERIFY(!svc.prepareBackgroundTool(
+            QStringLiteral("build_gost_docx"),
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Cancelled")}, {QStringLiteral("output_path"), cancelOut}},
+            boundedCtx,
+            cTask,
+            &cErr));
+        QVERIFY(!QFileInfo::exists(cancelOut));
+    }
 }
 
 #ifdef AICORE_HAS_UI

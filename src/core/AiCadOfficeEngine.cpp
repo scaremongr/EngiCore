@@ -1,6 +1,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
@@ -4644,7 +4645,9 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     const bool wantLegacyDocOut = convertedFromLegacy && origExt == "doc" &&
                                   (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".doc"), Qt::CaseInsensitive));
     if (outPath.isEmpty()) {
-        outPath = defaultTempDir() + baseName + (wantLegacyDocOut ? QStringLiteral(".doc") : QStringLiteral(".docx"));
+        const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+        outPath = defaultOutDir + QStringLiteral("%1_%2%3")
+                      .arg(baseName, uid, wantLegacyDocOut ? QStringLiteral(".doc") : QStringLiteral(".docx"));
     }
 
     const QString workDir = defaultTempDir() + QString("edit_docx_%1").arg(uid);
@@ -4996,9 +4999,9 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         }
 #endif
         if (!savedBackAsLegacy) {
-            // Fallback: keep edited .docx if saving back to .doc failed
-            outPath = defaultTempDir() + baseName + QStringLiteral(".docx");
-            QFile::remove(outPath);
+            // Fallback: keep edited .docx under a unique operation-owned name if saving back to .doc failed
+            const QString fallbackDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+            outPath = fallbackDir + QStringLiteral("%1_%2.docx").arg(baseName, uid);
             QFile::rename(packedDocxPath, outPath);
         }
     }
@@ -5217,7 +5220,9 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
     const bool wantLegacyXlsOut = convertedFromLegacy && origExt == "xls" &&
                                   (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".xls"), Qt::CaseInsensitive));
     if (outPath.isEmpty()) {
-        outPath = defaultTempDir() + baseName + (wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
+        const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+        outPath = defaultOutDir + QStringLiteral("%1_%2%3")
+                      .arg(baseName, uid, wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
     }
 
     const QString workDir = defaultTempDir() + QString("edit_xlsx_%1").arg(uid);
@@ -5253,8 +5258,8 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         }
 #endif
         if (!savedBackAsLegacy) {
-            outPath = defaultTempDir() + baseName + QStringLiteral(".xlsx");
-            QFile::remove(outPath);
+            const QString fallbackDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+            outPath = fallbackDir + QStringLiteral("%1_%2.xlsx").arg(baseName, uid);
             QFile::rename(packedXlsxPath, outPath);
         }
     }
@@ -5409,60 +5414,74 @@ QJsonObject AiCadOfficeEngine::convertToPdf(const QJsonObject &args)
     baseName.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
     if (baseName.isEmpty()) baseName = QStringLiteral("document");
 
-    QString outPath = args.value("output_path").toString().trimmed();
-    if (outPath.isEmpty()) {
-        if (srcPath.endsWith(QStringLiteral(".docx"), Qt::CaseInsensitive) && downloadedTmp.isEmpty()) {
-            outPath = QFileInfo(srcPath).absolutePath() + QStringLiteral("/") + QFileInfo(srcPath).completeBaseName() + QStringLiteral(".pdf");
-        } else {
-            outPath = defaultTempDir() + QStringLiteral("%1_%2.pdf").arg(baseName, uid);
-        }
-    }
-    QDir().mkpath(QFileInfo(outPath).absolutePath());
-    QFile::remove(outPath);
-
-    if (ext == QStringLiteral("pdf")) {
-        if (QFileInfo(srcPath).absoluteFilePath() != QFileInfo(outPath).absoluteFilePath()) {
-            QFile::copy(srcPath, outPath);
-        }
-        cleanup();
-        return makeOk(QJsonObject{
-            {"output_path", QDir::toNativeSeparators(outPath)},
-            {"engine", QStringLiteral("already_pdf")},
-            {"converted", true}
-        });
-    }
-
+    const bool isPdf = (ext == QStringLiteral("pdf"));
     const bool isExcel = (ext == QStringLiteral("xlsx") || ext == QStringLiteral("xls") ||
                           ext == QStringLiteral("xlsm") || ext == QStringLiteral("ods"));
     const bool isWord = (ext == QStringLiteral("docx") || ext == QStringLiteral("doc") ||
                          ext == QStringLiteral("docm") || ext == QStringLiteral("rtf") ||
                          ext == QStringLiteral("odt"));
-    if (!isExcel && !isWord) {
+    if (!isPdf && !isExcel && !isWord) {
         cleanup();
-        return makeError(QStringLiteral("convert_to_pdf поддерживает Word (.docx/.doc/.rtf) и Excel (.xlsx/.xls), получено: .%1").arg(ext));
+        return makeError(QStringLiteral("convert_to_pdf поддерживает Word (.docx/.doc/.rtf), Excel (.xlsx/.xls) и PDF, получено: .%1").arg(ext));
     }
 
+    const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+    AiOwnedOutputTarget outputTarget;
+    QString targetErr;
+    if (!outputTarget.prepare(QStringList{srcPath},
+                              args.value("output_path").toString(),
+                              defaultOutDir,
+                              defaultTempDir(),
+                              baseName,
+                              QStringLiteral("pdf"),
+                              QStringLiteral("pdf"),
+                              args.value("_allow_overwrite_existing").toBool(false),
+                              targetErr)) {
+        cleanup();
+        return makeError(targetErr);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        cleanup();
+        return makeError(QStringLiteral("Операция отменена пользователем."));
+    }
+
+    const QString stagePath = outputTarget.stagingPath();
     QString engineUsed;
     QString errCom, errLo;
     bool ok = false;
+    if (isPdf) {
+        ok = QFile::copy(srcPath, stagePath);
+        if (ok) engineUsed = QStringLiteral("already_pdf");
+    } else {
 #ifdef Q_OS_WIN
-    if (ext != QStringLiteral("odt") && ext != QStringLiteral("ods")) {
-        const int pdfFmt = isExcel ? 57 : 17;
-        ok = convertLegacyOfficeViaCom(srcPath, outPath, isExcel, &errCom, pdfFmt, true);
-        if (ok) engineUsed = isExcel ? QStringLiteral("excel_com_pdf") : QStringLiteral("word_com_pdf");
-    }
+        if (ext != QStringLiteral("odt") && ext != QStringLiteral("ods")) {
+            const int pdfFmt = isExcel ? 57 : 17;
+            ok = convertLegacyOfficeViaCom(srcPath, stagePath, isExcel, &errCom, pdfFmt, true);
+            if (ok) engineUsed = isExcel ? QStringLiteral("excel_com_pdf") : QStringLiteral("word_com_pdf");
+        }
 #endif
-    if (!ok) {
-        ok = convertOfficeToPdfViaLibreOffice(srcPath, outPath, &errLo);
-        if (ok) engineUsed = QStringLiteral("libreoffice_pdf");
+        if (!ok && !AiToolCancellation::isCancelled()) {
+            ok = convertOfficeToPdfViaLibreOffice(srcPath, stagePath, &errLo);
+            if (ok) engineUsed = QStringLiteral("libreoffice_pdf");
+        }
     }
     cleanup();
 
-    if (!ok || !QFileInfo::exists(outPath)) {
+    if (AiToolCancellation::isCancelled()) {
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция отменена пользователем."));
+    }
+    if (!ok || !QFileInfo::exists(stagePath)) {
+        outputTarget.discard();
         QString msg = QStringLiteral("Не удалось сконвертировать .%1 в PDF.").arg(ext);
         if (!errCom.isEmpty()) msg += QStringLiteral(" Office COM: %1.").arg(errCom);
         if (!errLo.isEmpty()) msg += QStringLiteral(" LibreOffice: %1.").arg(errLo);
         return makeError(msg);
+    }
+
+    QString outPath, commitErr;
+    if (!outputTarget.commit(outPath, commitErr)) {
+        return makeError(commitErr);
     }
 
     int pageCount = 0;
@@ -5946,7 +5965,8 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
         while (slug.contains(QStringLiteral("__"))) slug.replace(QStringLiteral("__"), QStringLiteral("_"));
         slug = slug.trimmed();
         if (slug.isEmpty() || slug == QStringLiteral("_")) slug = QStringLiteral("gost_doc");
-        outPath = defaultTempDir() + QStringLiteral("%1_%2.docx").arg(slug, uid);
+        outPath = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir())
+                + QStringLiteral("%1_%2.docx").arg(slug, uid);
     }
     QDir().mkpath(QFileInfo(outPath).absolutePath());
 
@@ -6735,7 +6755,8 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
         QString slug = cipher.isEmpty() ? QStringLiteral("expertise_answers") : cipher;
         slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
         while (slug.contains(QStringLiteral("__"))) slug.replace(QStringLiteral("__"), QStringLiteral("_"));
-        outPath = defaultTempDir() + QStringLiteral("%1_ответы_%2.docx").arg(slug, uid);
+        outPath = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir())
+                + QStringLiteral("%1_ответы_%2.docx").arg(slug, uid);
     }
 
     QStringList headers = {

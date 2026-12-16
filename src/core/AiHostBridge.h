@@ -84,6 +84,12 @@ struct AiHostProjectInfo {
     bool archived = false;
 };
 
+/// Ownership semantics for local files provisioned by IAiHostBridge.
+enum class AiHostFileOwnership {
+    HostManagedCache = 0,   // Owned by host cache; caller MUST NOT delete
+    OperationOwnedTemp = 1  // Fresh temporary copy owned by current operation; caller cleans up
+};
+
 /// Pure-data diff row used by Plan Review UI to display "Before -> After" changes
 /// for host-specific staged mutations.
 struct AiHostDiffRow {
@@ -139,7 +145,10 @@ public:
     virtual QList<AiHostDocumentInfo> listProjectDrawings(int projectId,
                                                           const QString &sectionFilter,
                                                           int maxCount) const;
+    /// Downloads document into caller-owned `destPath` (OperationOwnedTemp; caller cleans up).
     virtual bool downloadDocumentFile(int docId, const QString &destPath, QString *errOut = nullptr) const;
+    /// Resolves a drawing path for reading: if `outNeedsCleanup` is true, ownership is OperationOwnedTemp
+    /// and the caller must delete `outPath`; if false, it is HostManagedCache and MUST NOT be deleted.
     virtual bool prepareCachedDrawing(int docId,
                                       QString &outPath,
                                       quint64 *outDwgId = nullptr,

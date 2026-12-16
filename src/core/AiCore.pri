@@ -26,6 +26,7 @@ HEADERS += \
     $$PWD/AiEngineeringTools.h \
     $$PWD/AiEvalEngine.h \
     $$PWD/AiExcelProEngine.h \
+    $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/AiLlmClient.h \
     $$PWD/AiPrivacyShield.h \
     $$PWD/AiSchedulerManager.h \
@@ -53,6 +54,7 @@ SOURCES += \
     $$PWD/AiEngineeringTools.cpp \
     $$PWD/AiEvalEngine.cpp \
     $$PWD/AiExcelProEngine.cpp \
+    $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/AiLlmClient.cpp \
     $$PWD/AiPrivacyShield.cpp \
     $$PWD/AiSchedulerManager.cpp \

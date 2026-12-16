@@ -1,5 +1,6 @@
 #include "AiDwgEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 
@@ -223,6 +224,17 @@ bool moveFileNoOverwriteAtomic(const QString &srcStaging,
 #endif
 }
 
+void forwardBoundaryArgsToDwgCore(const QJsonObject &args, QJsonObject &req)
+{
+    for (const char *k : {"_allowed_read_roots", "_allowed_write_roots",
+                          "_workspace_output_root", "_block_network_paths"}) {
+        const QString key = QLatin1String(k);
+        if (args.contains(key)) {
+            req.insert(key, args.value(key));
+        }
+    }
+}
+
 class OwnedDwgOutputTarget
 {
 public:
@@ -234,21 +246,27 @@ public:
 
     bool prepare(const QString &srcPath,
                  const QString &requestedOutPathRaw,
+                 const QString &defaultOutDir,
                  const QString &tempDir,
                  const QString &slug,
                  const QString &opTag,
                  const QString &ext,
+                 bool allowOverwriteExisting,
                  QString &errOut)
     {
         discard();
         mSrcPath = srcPath;
         const QString cleanExt = ext.trimmed().isEmpty() ? QStringLiteral("dwg") : ext.trimmed().toLower();
         const QString reqTrimmed = requestedOutPathRaw.trimmed();
+        QString outBaseDir = defaultOutDir.trimmed().isEmpty() ? tempDir : defaultOutDir;
+        if (!outBaseDir.isEmpty() && !outBaseDir.endsWith(QLatin1Char('/')) && !outBaseDir.endsWith(QLatin1Char('\\'))) {
+            outBaseDir.append(QLatin1Char('/'));
+        }
 
         if (reqTrimmed.isEmpty()) {
             for (int attempt = 0; attempt < 16; ++attempt) {
                 const QString u = QUuid::createUuid().toString(QUuid::Id128).left(12);
-                const QString cand = tempDir + QStringLiteral("%1_%2_%3.%4").arg(slug, opTag, u, cleanExt);
+                const QString cand = outBaseDir + QStringLiteral("%1_%2_%3.%4").arg(slug, opTag, u, cleanExt);
                 const QFileInfo fi(cand);
                 if (!fi.exists() && !fi.isSymLink() && !areSameFileOrPath(cand, mSrcPath)) {
                     mFinalPath = fi.absoluteFilePath();
@@ -271,7 +289,7 @@ public:
                              .arg(QDir::toNativeSeparators(reqTrimmed));
                 return false;
             }
-            if (reqInfo.exists() || reqInfo.isSymLink()) {
+            if (!allowOverwriteExisting && (reqInfo.exists() || reqInfo.isSymLink())) {
                 errOut = QStringLiteral("Целевой файл уже существует и перезапись без явного подтверждения запрещена: %1. Укажите новый output_path.")
                              .arg(QDir::toNativeSeparators(reqTrimmed));
                 return false;
@@ -1293,6 +1311,7 @@ QJsonObject AiDwgEngine::inspectDwg(const QJsonObject &args)
         {"max_blocks", args.value("max_blocks").toInt(200)},
         {"include_quantities", args.value("include_quantities").toBool(true)}
     };
+    forwardBoundaryArgsToDwgCore(args, req);
 
     QJsonObject resp = runDwgCore(req, 60000);
     QJsonObject catalogExtra;
@@ -1378,6 +1397,7 @@ QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
     if (args.contains("min_paper_text_mm")) req.insert("min_paper_text_mm", args.value("min_paper_text_mm"));
     if (args.contains("xref_map")) req.insert("xref_map", args.value("xref_map"));
     if (args.contains("_vproject_xrefs_meta")) req.insert("_vproject_xrefs_meta", args.value("_vproject_xrefs_meta"));
+    forwardBoundaryArgsToDwgCore(args, req);
 
     QJsonObject resp = runDwgCore(req, 60000);
     if (cleanup) QFile::remove(srcPath);
@@ -1570,6 +1590,7 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
         if (args.contains("xref_fade")) req.insert("xref_fade", args.value("xref_fade"));
         if (args.contains("resolve_xrefs")) req.insert("resolve_xrefs", args.value("resolve_xrefs"));
         if (args.contains("plot_style")) req.insert("plot_style", args.value("plot_style"));
+        forwardBoundaryArgsToDwgCore(args, req);
         const QJsonObject resp = runDwgCore(req, 60000);
         if (!resp.value("ok").toBool()) {
             if (cleanup) QFile::remove(srcPath);
@@ -1649,10 +1670,10 @@ QJsonObject AiDwgEngine::renderDwgInteractiveScene(const QJsonObject &args)
     const bool keepLocalCopy = args.value(QStringLiteral("keep_local_copy")).toBool(false);
     QString resolvedPath = srcPath;
     if (cleanup && keepLocalCopy) {
-        const QString cachedPath = QDir(outDir).filePath(QStringLiteral("%1.%2").arg(slug, ext));
-        QFile::remove(cachedPath);
-        if (QFile::rename(srcPath, cachedPath) || QFile::copy(srcPath, cachedPath)) {
-            if (QFileInfo::exists(srcPath) && srcPath != cachedPath) QFile::remove(srcPath);
+        const QString cachedPath = QDir(outDir).filePath(QStringLiteral("%1_%2.%3").arg(slug, uid, ext));
+        if (!areSameFileOrPath(srcPath, cachedPath) &&
+            (QFile::rename(srcPath, cachedPath) || QFile::copy(srcPath, cachedPath))) {
+            if (QFileInfo::exists(srcPath) && !areSameFileOrPath(srcPath, cachedPath)) QFile::remove(srcPath);
             resolvedPath = cachedPath;
             cleanup = false;
         }
@@ -1673,6 +1694,7 @@ QJsonObject AiDwgEngine::renderDwgInteractiveScene(const QJsonObject &args)
     if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
     if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
+    forwardBoundaryArgsToDwgCore(args, req);
 
     const QJsonObject resp = runDwgCore(req, 60000);
     if (cleanup) QFile::remove(srcPath);
@@ -1908,8 +1930,9 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
 
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
-    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), tempDir, slug,
-                              QStringLiteral("attr"), ext, outErr)) {
+    const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
+    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
+                              QStringLiteral("attr"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -1918,14 +1941,16 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
 
     const QString stagePath = outputTarget.stagingPath();
     const bool allowProxySave = args.value("allow_proxy_save").toBool(false);
-    const QJsonObject coreRes = runDwgCore(QJsonObject{
+    QJsonObject attrReq{
         {"op", QStringLiteral("edit_attributes")},
         {"file_path", QDir::toNativeSeparators(srcPath)},
         {"output_path", QDir::toNativeSeparators(stagePath)},
         {"overwrite_existing", false},
         {"allow_proxy_save", allowProxySave},
         {"updates", updates}
-    }, 60000);
+    };
+    forwardBoundaryArgsToDwgCore(args, attrReq);
+    const QJsonObject coreRes = runDwgCore(attrReq, 60000);
 
     QJsonObject finalResult;
     const bool needsAcad = coreRes.value("ok").toBool() &&
@@ -2080,8 +2105,9 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
 
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
-    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), tempDir, slug,
-                              QStringLiteral("text"), ext, outErr)) {
+    const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
+    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
+                              QStringLiteral("text"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -2090,7 +2116,7 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
 
     const QString stagePath = outputTarget.stagingPath();
     const bool allowProxySave = args.value("allow_proxy_save").toBool(false);
-    const QJsonObject coreRes = runDwgCore(QJsonObject{
+    QJsonObject textReq{
         {"op", QStringLiteral("replace_text")},
         {"file_path", QDir::toNativeSeparators(srcPath)},
         {"output_path", QDir::toNativeSeparators(stagePath)},
@@ -2102,7 +2128,9 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
         {"handles", args.value("handles").toArray()},
         {"include_attributes", args.value("include_attributes").toBool(true)},
         {"case_sensitive", args.value("case_sensitive").toBool(true)}
-    }, 60000);
+    };
+    forwardBoundaryArgsToDwgCore(args, textReq);
+    const QJsonObject coreRes = runDwgCore(textReq, 60000);
 
     QJsonObject finalResult;
     const bool needsAcad = coreRes.value("ok").toBool() &&
@@ -2258,30 +2286,43 @@ QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
     if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
         return makeError(err);
     }
+    auto srcCleanupGuard = qScopeGuard([&]() {
+        if (cleanup && !srcPath.isEmpty()) QFile::remove(srcPath);
+    });
 
-    QString outPath = args.value("output_path").toString().trimmed();
-    if (outPath.isEmpty()) {
-        outPath = tempDir + QStringLiteral("%1_layers_%2.%3").arg(slug, uid, ext);
+    OwnedDwgOutputTarget outputTarget;
+    QString outErr;
+    const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
+    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
+                              QStringLiteral("layers"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
+        return makeError(outErr);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
     }
 
-    const QJsonObject coreRes = runDwgCore(QJsonObject{
+    const QString stagePath = outputTarget.stagingPath();
+    QJsonObject layerReq{
         {"op", QStringLiteral("fix_layers")},
         {"file_path", QDir::toNativeSeparators(srcPath)},
-        {"output_path", QDir::toNativeSeparators(outPath)},
+        {"output_path", QDir::toNativeSeparators(stagePath)},
+        {"overwrite_existing", false},
         {"allow_proxy_save", args.value("allow_proxy_save").toBool(false)},
         {"rename_layers", args.value("rename_layers").toObject()},
         {"move_from_layer", args.value("move_from_layer").toString()},
         {"move_to_layer", args.value("move_to_layer").toString()},
         {"force_bylayer", args.value("force_bylayer").toBool(false)},
         {"purge_empty_layers", args.value("purge_empty_layers").toBool(false)}
-    }, 60000);
+    };
+    forwardBoundaryArgsToDwgCore(args, layerReq);
+    const QJsonObject coreRes = runDwgCore(layerReq, 60000);
 
     QJsonObject finalResult;
     const bool needsAcad = coreRes.value("ok").toBool() &&
                            coreRes.value("result").toObject().value("needs_autocad_backend").toBool(false);
 
     if (needsAcad || !coreRes.value("ok").toBool()) {
-        const QString acExe = findAcCoreConsole();
+        const QString acExe = needsAcad ? findAcCoreConsole() : QString();
         if (!acExe.isEmpty()) {
             QString lisp = QStringLiteral("(vl-load-com)\n(setq *vp_doc* (vla-get-ActiveDocument (vlax-get-acad-object)))\n");
             const QString fromL = args.value("move_from_layer").toString().trimmed();
@@ -2309,18 +2350,15 @@ QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
             }
 
             QString acLog, acErr;
-            if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 90000, &acLog, &acErr)) {
-                if (cleanup) QFile::remove(srcPath);
+            if (!runAcCoreScript(acExe, srcPath, lisp, stagePath, 90000, &acLog, &acErr, false)) {
                 return makeError(acErr);
             }
             finalResult = QJsonObject{
                 {"engine", QStringLiteral("AutoCAD Core Console (lossless proxy-safe)")},
-                {"output_path", QDir::toNativeSeparators(outPath)},
                 {"has_proxies", true},
                 {"edited", true}
             };
         } else {
-            if (cleanup) QFile::remove(srcPath);
             if (needsAcad) {
                 return makeError(QStringLiteral(
                     "В чертеже есть прокси-объекты, а AutoCAD на этом ПК не найден. "
@@ -2333,11 +2371,21 @@ QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
         finalResult.insert("edited", true);
     }
 
-    if (cleanup) QFile::remove(srcPath);
+    if (AiToolCancellation::isCancelled()) {
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    QString committedPath, commitErr;
+    if (!outputTarget.commit(committedPath, commitErr)) {
+        return makeError(commitErr);
+    }
+    finalResult.insert("output_path", committedPath);
+    finalResult.insert("saved", true);
     finalResult.insert("plot_id", plotId);
     finalResult.insert("title", title);
 
-    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    const QJsonObject up = applyOptionalUpload(committedPath, plotId, args);
     for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
     return makeOk(finalResult);
 }
@@ -2352,12 +2400,23 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
     if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
         return makeError(err);
     }
+    auto srcCleanupGuard = qScopeGuard([&]() {
+        if (cleanup && !srcPath.isEmpty()) QFile::remove(srcPath);
+    });
+
+    OwnedDwgOutputTarget outputTarget;
+    QString outErr;
+    const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
+    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
+                              QStringLiteral("purged"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
+        return makeError(outErr);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
 
     const qint64 origSize = QFileInfo(srcPath).size();
-    QString outPath = args.value("output_path").toString().trimmed();
-    if (outPath.isEmpty()) {
-        outPath = tempDir + QStringLiteral("%1_purged_%2.%3").arg(slug, uid, ext);
-    }
+    const QString stagePath = outputTarget.stagingPath();
 
     QJsonObject finalResult;
     const bool forceAutoCad = args.value("use_autocad").toBool(false);
@@ -2365,14 +2424,17 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
 
     if (!needsAutoCad) {
         // Primary engine: standalone AiDwgCore layer purge & cleanup
-        const QJsonObject coreRes = runDwgCore(QJsonObject{
+        QJsonObject purgeReq{
             {"op", QStringLiteral("fix_layers")},
             {"file_path", QDir::toNativeSeparators(srcPath)},
-            {"output_path", QDir::toNativeSeparators(outPath)},
+            {"output_path", QDir::toNativeSeparators(stagePath)},
+            {"overwrite_existing", false},
             {"allow_proxy_save", args.value("allow_proxy_save").toBool(false)},
             {"purge_empty_layers", true},
             {"force_bylayer", false}
-        }, 60000);
+        };
+        forwardBoundaryArgsToDwgCore(args, purgeReq);
+        const QJsonObject coreRes = runDwgCore(purgeReq, 60000);
         if (coreRes.value("ok").toBool()) {
             const QJsonObject r = coreRes.value("result").toObject();
             if (r.value("needs_autocad_backend").toBool(false)) {
@@ -2380,13 +2442,11 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
             } else {
                 finalResult = r;
                 finalResult.insert("original_size_bytes", origSize);
-                finalResult.insert("cleaned_size_bytes", QFileInfo(outPath).size());
                 finalResult.insert("edited", true);
             }
         } else {
             needsAutoCad = !findAcCoreConsole().isEmpty();
             if (!needsAutoCad) {
-                if (cleanup) QFile::remove(srcPath);
                 return coreRes;
             }
         }
@@ -2395,7 +2455,6 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
     if (needsAutoCad) {
         const QString acExe = findAcCoreConsole();
         if (acExe.isEmpty()) {
-            if (cleanup) QFile::remove(srcPath);
             return makeError(QStringLiteral(
                 "Чертёж содержит прокси-объекты, а AutoCAD на ПК не установлен — полная очистка AUDIT/PURGE для прокси требует AutoCAD."));
         }
@@ -2414,24 +2473,32 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
         }
 
         QString acLog, acErr;
-        if (!runAcCoreScript(acExe, srcPath, lisp, outPath, 120000, &acLog, &acErr)) {
-            if (cleanup) QFile::remove(srcPath);
+        if (!runAcCoreScript(acExe, srcPath, lisp, stagePath, 120000, &acLog, &acErr, false)) {
             return makeError(acErr);
         }
         finalResult = QJsonObject{
             {"engine", QStringLiteral("AutoCAD Core Console (proxy fallback: AUDIT + PURGE + SCALELISTEDIT)")},
-            {"output_path", QDir::toNativeSeparators(outPath)},
             {"original_size_bytes", origSize},
-            {"cleaned_size_bytes", QFileInfo(outPath).size()},
             {"edited", true}
         };
     }
 
-    if (cleanup) QFile::remove(srcPath);
+    if (AiToolCancellation::isCancelled()) {
+        outputTarget.discard();
+        return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    QString committedPath, commitErr;
+    if (!outputTarget.commit(committedPath, commitErr)) {
+        return makeError(commitErr);
+    }
+    finalResult.insert("output_path", committedPath);
+    finalResult.insert("cleaned_size_bytes", QFileInfo(committedPath).size());
+    finalResult.insert("saved", true);
     finalResult.insert("plot_id", plotId);
     finalResult.insert("title", title);
 
-    const QJsonObject up = applyOptionalUpload(outPath, plotId, args);
+    const QJsonObject up = applyOptionalUpload(committedPath, plotId, args);
     for (auto it = up.constBegin(); it != up.constEnd(); ++it) finalResult.insert(it.key(), it.value());
     return makeOk(finalResult);
 }
@@ -2518,7 +2585,8 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         const QString slug = sanitizeDwgSlug(rawSlug, QStringLiteral("Чертеж"));
         QString ext = args.value("format").toString().trimmed().toLower();
         if (ext != QStringLiteral("dxf")) ext = QStringLiteral("dwg");
-        outPath = tempDir + QStringLiteral("%1_%2.%3").arg(slug, uid, ext);
+        outPath = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir)
+                + QStringLiteral("%1_%2.%3").arg(slug, uid, ext);
     }
 
     // Optional template_plot_id (if invoked synchronously outside prepareBackgroundTool)
@@ -2736,8 +2804,9 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
 
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
-    if (!outputTarget.prepare(srcPath, args.value(QStringLiteral("output_path")).toString(), tempDir, slug,
-                              QStringLiteral("geom"), ext, outErr)) {
+    const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
+    if (!outputTarget.prepare(srcPath, args.value(QStringLiteral("output_path")).toString(), defaultOutDir, tempDir, slug,
+                              QStringLiteral("geom"), ext, args.value(QStringLiteral("_allow_overwrite_existing")).toBool(false), outErr)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -2772,6 +2841,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     if (args.contains(QStringLiteral("xref_map"))) modReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (!modLibPath.isEmpty()) modReq.insert(QStringLiteral("library_path"), QDir::toNativeSeparators(modLibPath));
     if (args.contains(QStringLiteral("library_paths"))) modReq.insert(QStringLiteral("library_paths"), args.value(QStringLiteral("library_paths")));
+    forwardBoundaryArgsToDwgCore(args, modReq);
     const QJsonObject coreRes = runDwgCore(modReq, 75000);
 
     if (!coreRes.value(QStringLiteral("ok")).toBool()) {
@@ -3414,7 +3484,8 @@ QJsonObject AiDwgEngine::convertCadBim(const QJsonObject &args)
     if (producesDwg && outPath.isEmpty()) {
         QString baseName = QFileInfo(srcPath).completeBaseName();
         baseName = sanitizeDwgSlug(baseName, QStringLiteral("converted"));
-        outPath = tempDir + QStringLiteral("%1_%2.dwg").arg(baseName, uid);
+        outPath = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir)
+                + QStringLiteral("%1_%2.dwg").arg(baseName, uid);
     }
 
     QJsonObject req = args;

@@ -57,6 +57,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiEngineeringTools.h
     src/core/AiEvalEngine.h
     src/core/AiExcelProEngine.h
+    src/core/AiFileBoundaryPolicy.h
     src/core/AiLlmClient.h
     src/core/AiPrivacyShield.h
     src/core/AiSchedulerManager.h
@@ -85,6 +86,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiEngineeringTools.cpp
     src/core/AiEvalEngine.cpp
     src/core/AiExcelProEngine.cpp
+    src/core/AiFileBoundaryPolicy.cpp
     src/core/AiLlmClient.cpp
     src/core/AiPrivacyShield.cpp
     src/core/AiSchedulerManager.cpp

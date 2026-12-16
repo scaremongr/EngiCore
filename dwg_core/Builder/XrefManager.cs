@@ -30,13 +30,16 @@ namespace AiDwgCore.Builder
             BlockRecord targetBlock,
             JObject spec,
             string hostOutputPath,
-            Dictionary<string, string> xrefMapOut = null)
+            Dictionary<string, string> xrefMapOut = null,
+            FileBoundaryGuard boundaryGuard = null)
         {
             if (doc == null || targetBlock == null || spec == null) return null;
 
             string rawPath = (spec.Value<string>("file_path") ?? spec.Value<string>("path") ?? "").Trim();
             if (string.IsNullOrEmpty(rawPath))
                 throw new ArgumentException("Укажите file_path (или path) для прикрепления внешней ссылки XRef.");
+            if (boundaryGuard != null && !boundaryGuard.IsReadAllowed(rawPath, "", out string boundaryErr))
+                throw new UnauthorizedAccessException(boundaryErr);
 
             string xrefName = (spec.Value<string>("name") ?? spec.Value<string>("block_name") ?? "").Trim();
             if (string.IsNullOrEmpty(xrefName))
