@@ -64,6 +64,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_array_tile");
             CadSceneTests.CheckCurveBounds(dir, Assert);
             passed.Add("cad03_curve_bounds");
+            CurveProjectionTests.CheckSpatial(dir, Assert);
+            passed.Add("cad03_spatial_projection");
+            CurveProjectionTests.CheckFeet(Assert);
+            passed.Add("cad03_perpendiculars");
+            CurveProjectionTests.CheckNearestSearch(dir, Assert);
+            passed.Add("cad03_filtered_nearest");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
