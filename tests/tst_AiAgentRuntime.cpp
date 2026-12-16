@@ -13,8 +13,13 @@
 #include "documents/AiWordDocumentModel.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
+#include "runtime/AiDependencyPlan.h"
+#include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiParallelReadScheduler.h"
 #include "runtime/AiPlanStagingService.h"
+#include "runtime/AiProjectKnowledgeIndex.h"
+#include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
 
@@ -24,7 +29,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtTest>
+#include <atomic>
 
 class tst_AiAgentRuntime : public QObject
 {
@@ -32,6 +39,11 @@ class tst_AiAgentRuntime : public QObject
 private slots:
     void testAg04MeasuredSchemaBudgetAndLosslessCompaction();
     void testAg05CorePlanModePartialApproveR18AndQuickEditReapproval();
+    void testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration();
+    void testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker();
+    void testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder();
+    void testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics();
+    void testAg10EditSelfVerificationGateDocxAndDwg();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -385,6 +397,700 @@ void tst_AiAgentRuntime::testAg05CorePlanModePartialApproveR18AndQuickEditReappr
         QCOMPARE(res.denialCode, QStringLiteral("lost_receipt_reconciliation_required"));
         QCOMPARE(recRunner.state(), AiAgentRunState::ReconciliationRequired);
     }
+}
+
+void tst_AiAgentRuntime::testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+
+    const QString schedPath = tmp.filePath(QStringLiteral("schedules.json"));
+    const QString cpDir = tmp.filePath(QStringLiteral("checkpoints"));
+    AiSchedulerManager scheduler(nullptr, schedPath);
+    AiRunCheckpointStore cpStore(cpDir);
+
+    // 1. Add a scheduled task whose turn requests user input (`WaitingInput`).
+    AiScheduledTask task;
+    task.title = QStringLiteral("AG06 Scheduled Check");
+    task.prompt = QStringLiteral("Проверь перечень чертежей");
+    task.isOneShot = true;
+    task.runAt = QDateTime::currentDateTime().addSecs(60);
+    QString err;
+    QString createdId;
+    QVERIFY2(scheduler.addTask(task, &err, &createdId), qPrintable(err));
+
+    AiRecordedTurn askTurn;
+    askTurn.responseId = QStringLiteral("sched_ask_1");
+    askTurn.response.ok = true;
+    askTurn.response.reasoning = QStringLiteral("SECRET_CHAIN_OF_THOUGHT_MUST_NOT_PERSIST");
+    askTurn.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), QString()},
+        {QStringLiteral("reasoning"), QStringLiteral("HIDDEN_REASONING_TEXT")},
+        {QStringLiteral("api_key"), QStringLiteral("sk-secret-key-999")},
+        {QStringLiteral("dlp_map"), QJsonObject{{QStringLiteral("ORG_1"), QStringLiteral("Acme")}}},
+        {QStringLiteral("raw_http"), QStringLiteral("HTTP/1.1 200 OK ...")}
+    };
+    AiToolCall askCall;
+    askCall.id = QStringLiteral("call_sched_ask");
+    askCall.name = QStringLiteral("ask_user_options");
+    askCall.arguments = QJsonObject{
+        {QStringLiteral("question"), QStringLiteral("Какую стадию проверять?")},
+        {QStringLiteral("options"), QJsonArray{QStringLiteral("П"), QStringLiteral("РД")}}
+    };
+    askTurn.response.toolCalls = {askCall};
+
+    AiRecordedTurn doneTurn;
+    doneTurn.responseId = QStringLiteral("sched_done_2");
+    doneTurn.response.ok = true;
+    doneTurn.response.content = QStringLiteral("Проверено для выбранной стадии.");
+    doneTurn.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), doneTurn.response.content}
+    };
+
+    AiScheduledRunCoordinator coord(&scheduler, &cpStore);
+    coord.setToolService(&svc);
+    coord.setRunnerFactory([&](const AiScheduledTask &t, const QString &, const AiRunContext &rCtx) {
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{askTurn, doneTurn});
+        Q_UNUSED(t);
+        return std::make_shared<AiAgentRunner>(rCtx, AiAgentRunnerConfig{}, deps);
+    });
+
+    // Headless trigger -> opens zero modal dialogs, creates exactly 1 run even on duplicate trigger!
+    QVERIFY(scheduler.triggerTaskNow(createdId, &err));
+    QCOMPARE(coord.modalDialogCount(), 0);
+    QCOMPARE(coord.createdRunCount(), 1);
+
+    AiScheduledTask loadedTask;
+    QVERIFY(scheduler.findTask(createdId, loadedTask));
+    const QString trigKey = QStringLiteral("%1@%2").arg(loadedTask.id, loadedTask.lastRunAt.toUTC().toString(Qt::ISODateWithMs));
+    // Duplicate trigger with same (taskId, timestamp) creates ZERO extra runs
+    QVERIFY(coord.handleTaskTriggered(loadedTask, trigKey) == nullptr);
+    QCOMPARE(coord.createdRunCount(), 1);
+
+    // Waiting task is NOT marked completed in scheduler!
+    QCOMPARE(scheduler.isTaskCurrentlyRunning(createdId), true);
+    QCOMPARE(loadedTask.lastStatus, QStringLiteral("running"));
+    QVERIFY(loadedTask.lastStatus != QLatin1String("ok"));
+
+    // 2. Durable checkpoint exists BEFORE waiting & strips all secrets / hidden reasoning / DLP maps
+    const QList<AiRunCheckpoint> waitingList = coord.reloadWaitingRunsAfterRestart();
+    QCOMPARE(waitingList.size(), 1);
+    const AiRunCheckpoint &cp = waitingList.first();
+    QCOMPARE(cp.checkpointVersion, AiRunCheckpoint::kCurrentCheckpointVersion);
+    QCOMPARE(cp.state, AiAgentRunState::WaitingInput);
+    QCOMPARE(cp.channel, QStringLiteral("scheduler"));
+    QCOMPARE(cp.pendingQuestion, QStringLiteral("Какую стадию проверять?"));
+
+    const QString cpJsonText = QString::fromUtf8(QJsonDocument(cp.toJson()).toJson(QJsonDocument::Compact));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("HIDDEN_REASONING_TEXT")));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("sk-secret-key-999")));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("dlp_map")));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("raw_http")));
+
+    // 3. Simulated restart: rebuild fresh runner from saved checkpoint, stay WaitingInput, then answer to complete.
+    {
+        const AiRunContext resumedCtx = AiRunContext::create(
+            QStringLiteral("scheduler"), AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("scheduler")));
+        AiAgentRunnerDeps resumedDeps;
+        resumedDeps.toolService = &svc;
+        resumedDeps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{doneTurn});
+        AiAgentRunner restoredRunner(resumedCtx, AiAgentRunnerConfig{}, resumedDeps);
+        QVERIFY2(restoredRunner.restoreFromCheckpoint(cp, &err), qPrintable(err));
+        QCOMPARE(restoredRunner.state(), AiAgentRunState::WaitingInput);
+
+        const AiAgentCommandResult ansRes = restoredRunner.answer(restoredRunner.stateVersion(), QStringLiteral("РД"));
+        QCOMPARE(ansRes.accepted, true);
+        QCOMPARE(restoredRunner.state(), AiAgentRunState::Completed);
+        QCOMPARE(restoredRunner.finalAnswer(), QStringLiteral("Проверено для выбранной стадии."));
+    }
+
+    // 4. Legacy v1 session migration strips secrets and produces schema v2 checkpoint.
+    const QJsonObject legacyV1{
+        {QStringLiteral("id"), QStringLiteral("sess_legacy_42")},
+        {QStringLiteral("pending_question"), QStringLiteral("Уточнить марку бетона?")},
+        {QStringLiteral("api_key"), QStringLiteral("sk-legacy-leak")},
+        {QStringLiteral("dlp_mapping"), QJsonObject{{QStringLiteral("PERSON_1"), QStringLiteral("Иванов")}}},
+        {QStringLiteral("messages"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("user")},
+                {QStringLiteral("content"), QStringLiteral("Проверь бетон")}
+            },
+            QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("assistant")},
+                {QStringLiteral("content"), QStringLiteral("Думаю")},
+                {QStringLiteral("reasoning"), QStringLiteral("PRIVATE_COT")}
+            }
+        }}
+    };
+    const AiRunCheckpoint migrated = AiRunCheckpoint::migrateLegacySessionV1ToV2(legacyV1);
+    QCOMPARE(migrated.checkpointVersion, 2);
+    QCOMPARE(migrated.sessionId, QStringLiteral("sess_legacy_42"));
+    QCOMPARE(migrated.state, AiAgentRunState::WaitingInput);
+    const QString migratedStr = QString::fromUtf8(QJsonDocument(migrated.toJson()).toJson(QJsonDocument::Compact));
+    QVERIFY(!migratedStr.contains(QStringLiteral("sk-legacy-leak")));
+    QVERIFY(!migratedStr.contains(QStringLiteral("PRIVATE_COT")));
+    QVERIFY(!migratedStr.contains(QStringLiteral("dlp_mapping")));
+
+    // 5. Unknown future schema version v99 loads read-only and blocks destructive overwrite.
+    const QString futurePath = cpStore.checkpointFilePath(QStringLiteral("future_run_99"));
+    QDir(cpDir).mkpath(QStringLiteral("."));
+    {
+        QFile f(futurePath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("{\"checkpoint_version\":99,\"run_id\":\"future_run_99\",\"state\":\"waiting_approval\",\"future_field\":123}");
+    }
+    AiRunCheckpoint futureCp;
+    bool unknownVer = false;
+    QVERIFY2(cpStore.loadCheckpoint(QStringLiteral("future_run_99"), futureCp, &unknownVer, &err), qPrintable(err));
+    QCOMPARE(unknownVer, true);
+    QCOMPARE(futureCp.readOnlyUnknownVersion, true);
+    QCOMPARE(futureCp.checkpointVersion, 99);
+    QCOMPARE(cpStore.saveCheckpointAtomic(futureCp, &err), false);
+    QVERIFY(!err.isEmpty());
+}
+
+void tst_AiAgentRuntime::testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker()
+{
+    // 1. DAG plan supports explicit completion conditions and selective branch replanning.
+    AiDependencyPlan plan;
+    AiPlanStep s1;
+    s1.stepId = QStringLiteral("read_kzh");
+    s1.targetKey = QStringLiteral("doc_kzh");
+    s1.completionCondition = QStringLiteral("kzh_layers_extracted");
+    AiPlanStep s2;
+    s2.stepId = QStringLiteral("audit_kzh");
+    s2.dependsOn = {QStringLiteral("read_kzh")};
+    s2.targetKey = QStringLiteral("doc_kzh_audit");
+    s2.completionCondition = QStringLiteral("kzh_audit_ready");
+    AiPlanStep s3;
+    s3.stepId = QStringLiteral("read_eom");
+    s3.targetKey = QStringLiteral("doc_eom");
+    s3.completionCondition = QStringLiteral("eom_spec_extracted");
+
+    plan.addStep(s1);
+    plan.addStep(s2);
+    plan.addStep(s3);
+    QCOMPARE(plan.readySteps().size(), 2); // read_kzh & read_eom (audit_kzh blocked on read_kzh)
+
+    QVERIFY(plan.markStepDone(QStringLiteral("read_kzh"), QStringLiteral("ok")));
+    QVERIFY(plan.markStepDone(QStringLiteral("audit_kzh"), QStringLiteral("ok")));
+    QVERIFY(plan.markStepDone(QStringLiteral("read_eom"), QStringLiteral("ok")));
+    QCOMPARE(plan.completedCount(), 3);
+
+    AiDocumentRef newKzhRef;
+    newKzhRef.logicalId = QStringLiteral("doc_kzh");
+    newKzhRef.revision = QStringLiteral("rev_2");
+    const QStringList invalidated = plan.invalidateAndReplanTarget(QStringLiteral("doc_kzh"), &newKzhRef);
+    QCOMPARE(invalidated, QStringList({QStringLiteral("read_kzh"), QStringLiteral("audit_kzh")}));
+    QCOMPARE(plan.step(QStringLiteral("read_kzh")).status, AiPlanStepStatus::Invalidated);
+    QCOMPARE(plan.step(QStringLiteral("audit_kzh")).status, AiPlanStepStatus::Invalidated);
+    // Unrelated branch doc_eom MUST remain Done!
+    QCOMPARE(plan.step(QStringLiteral("read_eom")).status, AiPlanStepStatus::Done);
+    QCOMPARE(plan.completedCount(), 1);
+    QCOMPARE(plan.incompleteCount(), 2);
+
+    // 2. Alternating A-B-A-B loop is detected & blocked predictably across tools on the same target.
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+    const QString validDwg = tmp.filePath(QStringLiteral("ag07_valid.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(validDwg, &err), qPrintable(err));
+    const QString missingPath = tmp.filePath(QStringLiteral("missing_target.dwg"));
+
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    auto makeToolTurn = [](const QString &rid, const QString &cid, const QString &tool, const QJsonObject &args) {
+        AiRecordedTurn t;
+        t.responseId = rid;
+        t.response.ok = true;
+        AiToolCall tc;
+        tc.id = cid;
+        tc.name = tool;
+        tc.arguments = args;
+        t.response.toolCalls = {tc};
+        t.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+        return t;
+    };
+
+    const QJsonObject badDwgArgs{{QStringLiteral("path"), missingPath}, {QStringLiteral("view"), QStringLiteral("summary")}};
+    const QJsonObject badExcelArgs{{QStringLiteral("path"), missingPath}};
+    AiRecordedTurn tFinal;
+    tFinal.responseId = QStringLiteral("abab_end");
+    tFinal.response.ok = true;
+    tFinal.response.content = QStringLiteral("Цикл остановлен.");
+    tFinal.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), tFinal.response.content}};
+
+    const QList<AiRecordedTurn> ababTurns{
+        makeToolTurn(QStringLiteral("ab1"), QStringLiteral("c1"), QStringLiteral("inspect_dwg"), badDwgArgs),
+        makeToolTurn(QStringLiteral("ab2"), QStringLiteral("c2"), QStringLiteral("inspect_excel_structure"), badExcelArgs),
+        makeToolTurn(QStringLiteral("ab3"), QStringLiteral("c3"), QStringLiteral("inspect_dwg"), badDwgArgs),
+        makeToolTurn(QStringLiteral("ab4"), QStringLiteral("c4"), QStringLiteral("inspect_excel_structure"), badExcelArgs),
+        tFinal
+    };
+    AiAgentRunner ababRunner(runCtx, AiAgentRunnerConfig{},
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(ababTurns)});
+    ababRunner.start(0, QStringLiteral("Проверь отсутствующий файл"));
+    QCOMPARE(ababRunner.state(), AiAgentRunState::Completed);
+    QCOMPARE(ababRunner.toolTrace().size(), 4);
+    QCOMPARE(ababRunner.toolTrace().at(3).denied, true);
+    QCOMPARE(ababRunner.toolTrace().at(3).denialCode, QStringLiteral("abab_cycle_detected"));
+
+    // 3. Valid retry after fixing input arguments (changed `path` to real valid DWG) is NOT blocked.
+    const QJsonObject fixedDwgArgs{{QStringLiteral("path"), validDwg}, {QStringLiteral("view"), QStringLiteral("summary")}};
+    AiRecordedTurn fixedFinal;
+    fixedFinal.responseId = QStringLiteral("fix_end");
+    fixedFinal.response.ok = true;
+    fixedFinal.response.content = QStringLiteral("Успешно прочитано после исправления пути.");
+    fixedFinal.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), fixedFinal.response.content}};
+
+    const QList<AiRecordedTurn> fixTurns{
+        makeToolTurn(QStringLiteral("fx1"), QStringLiteral("f1"), QStringLiteral("inspect_dwg"), badDwgArgs),
+        makeToolTurn(QStringLiteral("fx2"), QStringLiteral("f2"), QStringLiteral("inspect_dwg"), fixedDwgArgs),
+        fixedFinal
+    };
+    AiAgentRunner fixRunner(runCtx, AiAgentRunnerConfig{},
+                            AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(fixTurns)});
+    fixRunner.start(0, QStringLiteral("Исправь путь и повтори"));
+    QCOMPARE(fixRunner.state(), AiAgentRunState::Completed);
+    QCOMPARE(fixRunner.toolTrace().size(), 2);
+    QCOMPARE(fixRunner.toolTrace().at(0).ok, false);
+    QCOMPARE(fixRunner.toolTrace().at(1).denied, false);
+    QCOMPARE(fixRunner.toolTrace().at(1).ok, true);
+
+    // 4. Exhausting request / cost budget stops cleanly and produces an incomplete report.
+    AiRecordedTurn costlyTurn = makeToolTurn(QStringLiteral("cost_1"), QStringLiteral("cc1"), QStringLiteral("inspect_dwg"), fixedDwgArgs);
+    costlyTurn.response.usage.promptTokens = 500;
+    costlyTurn.response.usage.completionTokens = 100;
+    costlyTurn.response.usage.costUsd = 0.08;
+
+    AiAgentRunnerConfig budgetCfg;
+    budgetCfg.executionBudget.maxCostUsd = 0.05;
+    budgetCfg.executionBudget.maxModelRequests = 5;
+
+    AiAgentRunner budgetRunner(runCtx, budgetCfg,
+                               AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{costlyTurn, fixedFinal})});
+    budgetRunner.dependencyPlan() = plan;
+    budgetRunner.start(0, QStringLiteral("Выполни план с лимитом $0.05"));
+    QCOMPARE(budgetRunner.state(), AiAgentRunState::Failed);
+    const QJsonObject inc = budgetRunner.incompleteReport();
+    QCOMPARE(inc.value(QStringLiteral("status")).toString(), QStringLiteral("incomplete_budget_exhausted"));
+    QCOMPARE(inc.value(QStringLiteral("completed_steps")).toArray().size(), 1);
+    QCOMPARE(inc.value(QStringLiteral("remaining_steps")).toArray().size(), 2);
+}
+
+void tst_AiAgentRuntime::testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder()
+{
+    AiParallelReadScheduler scheduler;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    // 1. Staggered delays where higher planIndex finishes fastest -> findings remain strictly in plan order.
+    std::atomic<int> activeGlobal{0};
+    std::atomic<int> peakGlobal{0};
+    auto updatePeak = [](std::atomic<int> &cur, std::atomic<int> &peak, int delta) {
+        const int v = cur.fetch_add(delta) + delta;
+        if (delta > 0) {
+            int p = peak.load();
+            while (v > p && !peak.compare_exchange_weak(p, v)) {}
+        }
+    };
+
+    auto makeReadTasks = [&](bool withDelays) {
+        QList<AiScheduledTaskSpec> specs;
+        const QList<int> delayMs{45, 25, 10, 2};
+        for (int i = 0; i < 4; ++i) {
+            AiScheduledTaskSpec s;
+            s.planIndex = 3 - i; // Supply in unsorted input order to prove deterministic planIndex sort!
+            const int pIdx = s.planIndex;
+            s.taskId = QStringLiteral("read_snap_%1").arg(pIdx);
+            s.targetKey = QStringLiteral("snap_%1").arg(pIdx);
+            s.isWrite = false;
+            s.lane = AiExecutionLane::GeneralRead;
+            const int d = withDelays ? delayMs.at(pIdx) : 0;
+            s.workFn = [&, pIdx, d](const AiRunContext &) {
+                updatePeak(activeGlobal, peakGlobal, +1);
+                if (d > 0) QThread::msleep(d);
+                const QJsonObject res{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("finding"), QStringLiteral("finding_%1").arg(pIdx)}
+                };
+                updatePeak(activeGlobal, peakGlobal, -1);
+                return res;
+            };
+            specs.append(s);
+        }
+        return specs;
+    };
+
+    AiParallelScheduleConfig cfgPar;
+    cfgPar.maxConcurrency = 2;
+    const QList<AiScheduledTaskResult> parRes = scheduler.executePlan(makeReadTasks(true), cfgPar, runCtx);
+    QCOMPARE(parRes.size(), 4);
+    QVERIFY(peakGlobal.load() <= 2);
+
+    // Reducing maxConcurrency to 1 produces the EXACT same plan-ordered list of findings!
+    AiParallelScheduleConfig cfgSeq;
+    cfgSeq.maxConcurrency = 1;
+    const QList<AiScheduledTaskResult> seqRes = scheduler.executePlan(makeReadTasks(false), cfgSeq, runCtx);
+    QCOMPARE(seqRes.size(), 4);
+
+    QStringList parFindings;
+    QStringList seqFindings;
+    for (int i = 0; i < 4; ++i) {
+        QCOMPARE(parRes.at(i).planIndex, i);
+        QCOMPARE(seqRes.at(i).planIndex, i);
+        parFindings << parRes.at(i).payload.value(QStringLiteral("finding")).toString();
+        seqFindings << seqRes.at(i).payload.value(QStringLiteral("finding")).toString();
+    }
+    QCOMPARE(parFindings, QStringList({QStringLiteral("finding_0"), QStringLiteral("finding_1"),
+                                       QStringLiteral("finding_2"), QStringLiteral("finding_3")}));
+    QCOMPARE(parFindings, seqFindings);
+
+    // 2. Concurrent writers targeting the same revision are strictly serialized (max overlap == 1),
+    // CAD lane respects maxCadConcurrency == 1, and HostThread lane runs on caller thread.
+    std::atomic<int> activeSameTargetWriters{0};
+    std::atomic<int> peakSameTargetWriters{0};
+    std::atomic<int> activeCad{0};
+    std::atomic<int> peakCad{0};
+    const quintptr callerTid = reinterpret_cast<quintptr>(QThread::currentThreadId());
+
+    QList<AiScheduledTaskSpec> mixedTasks;
+    for (int w = 0; w < 3; ++w) {
+        AiScheduledTaskSpec wt;
+        wt.planIndex = w;
+        wt.taskId = QStringLiteral("writer_%1").arg(w);
+        wt.targetKey = QStringLiteral("doc_shared_rev5");
+        wt.isWrite = true;
+        wt.lane = AiExecutionLane::GeneralRead;
+        wt.workFn = [&](const AiRunContext &) {
+            updatePeak(activeSameTargetWriters, peakSameTargetWriters, +1);
+            QThread::msleep(15);
+            updatePeak(activeSameTargetWriters, peakSameTargetWriters, -1);
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        };
+        mixedTasks.append(wt);
+    }
+    for (int c = 0; c < 2; ++c) {
+        AiScheduledTaskSpec cad;
+        cad.planIndex = 3 + c;
+        cad.taskId = QStringLiteral("cad_%1").arg(c);
+        cad.targetKey = QStringLiteral("cad_snap_%1").arg(c);
+        cad.isWrite = false;
+        cad.lane = AiExecutionLane::CadQueue;
+        cad.workFn = [&](const AiRunContext &) {
+            updatePeak(activeCad, peakCad, +1);
+            QThread::msleep(15);
+            updatePeak(activeCad, peakCad, -1);
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        };
+        mixedTasks.append(cad);
+    }
+    {
+        AiScheduledTaskSpec hostTask;
+        hostTask.planIndex = 5;
+        hostTask.taskId = QStringLiteral("host_ui_sync");
+        hostTask.targetKey = QStringLiteral("host_tree");
+        hostTask.isWrite = false;
+        hostTask.lane = AiExecutionLane::HostThread;
+        hostTask.workFn = [](const AiRunContext &) {
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        };
+        mixedTasks.append(hostTask);
+    }
+
+    AiParallelScheduleConfig mixedCfg;
+    mixedCfg.maxConcurrency = 4;
+    mixedCfg.maxCadConcurrency = 1;
+    mixedCfg.serializeWritesPerTarget = true;
+    const QList<AiScheduledTaskResult> mixedRes = scheduler.executePlan(mixedTasks, mixedCfg, runCtx);
+    QCOMPARE(mixedRes.size(), 6);
+    QCOMPARE(peakSameTargetWriters.load(), 1);
+    QCOMPARE(peakCad.load(), 1);
+    QCOMPARE(mixedRes.at(5).workerThreadId, callerTid);
+
+    // 3. Cancellation via AiRunContext stops remaining queued work cleanly.
+    AiRunContext cancelCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+    cancelCtx.cancel();
+    QList<AiScheduledTaskSpec> cancelTasks = makeReadTasks(false);
+    const QList<AiScheduledTaskResult> cancelRes = scheduler.executePlan(cancelTasks, mixedCfg, cancelCtx);
+    QCOMPARE(cancelRes.size(), 4);
+    for (const AiScheduledTaskResult &r : cancelRes) {
+        QCOMPARE(r.cancelled, true);
+        QCOMPARE(r.ok, false);
+    }
+}
+
+void tst_AiAgentRuntime::testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("ag09_knowledge.sqlite"));
+    AiProjectKnowledgeIndex idx(dbPath);
+    QString err;
+    QVERIFY2(idx.ensureInitialized(&err), qPrintable(err));
+
+    AiDocumentRef refKzhRev2;
+    refKzhRev2.logicalId = QStringLiteral("kzh_slab");
+    refKzhRev2.revision = QStringLiteral("rev2");
+    refKzhRev2.sha256 = QStringLiteral("2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb");
+
+    AiDocumentRef refKzhOldRev1 = refKzhRev2;
+    refKzhOldRev1.revision = QStringLiteral("rev1");
+    refKzhOldRev1.sha256 = QStringLiteral("1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa");
+
+    const qint64 nowMs = 1700000000000LL;
+
+    // 1. Versioned knowledge v1 -> update to v2 -> rollback to v1
+    AiVersionedKnowledgeEntry k1;
+    k1.entryId = QStringLiteral("slab_spec");
+    k1.projectId = QStringLiteral("proj_A");
+    k1.title = QStringLiteral("Плита перекрытия КЖ-1");
+    k1.marks = QStringLiteral("КЖ-1 В25 reinforced concrete slab");
+    k1.content = QStringLiteral("Толщина плиты КЖ-1 принята 200 мм, бетон В25.");
+    k1.sourceRef = refKzhRev2;
+    k1.confirmed = true;
+    int v1 = 0;
+    QVERIFY2(idx.upsertEntry(k1, &v1, &err), qPrintable(err));
+    QCOMPARE(v1, 1);
+
+    AiVersionedKnowledgeEntry k1v2 = k1;
+    k1v2.content = QStringLiteral("Ошибочная правка: толщина 160 мм.");
+    int v2 = 0;
+    QVERIFY2(idx.upsertEntry(k1v2, &v2, &err), qPrintable(err));
+    QCOMPARE(v2, 2);
+
+    // Before rollback, v2 is active and v1 is superseded
+    auto histBefore = idx.historyForEntry(QStringLiteral("proj_A"), QStringLiteral("slab_spec"));
+    QCOMPARE(histBefore.size(), 2);
+    QCOMPARE(histBefore.at(0).superseded, true);
+    QCOMPARE(histBefore.at(1).superseded, false);
+
+    // Rollback to v1
+    QVERIFY2(idx.revertKnowledgeVersion(QStringLiteral("proj_A"), QStringLiteral("slab_spec"), 1, &err), qPrintable(err));
+    auto hitsAfterRollback = idx.query(QStringLiteral("proj_A"), QStringLiteral("КЖ-1"), {refKzhRev2}, nowMs, 5, 25);
+    QCOMPARE(hitsAfterRollback.size(), 1);
+    QCOMPARE(hitsAfterRollback.first().entry.version, 1);
+    QVERIFY(hitsAfterRollback.first().entry.content.contains(QStringLiteral("200 мм")));
+
+    // 2. Wrong project, wrong document revision, and expired entries MUST be strictly excluded.
+    AiVersionedKnowledgeEntry otherProj = k1;
+    otherProj.entryId = QStringLiteral("other_proj_entry");
+    otherProj.projectId = QStringLiteral("proj_B");
+    QVERIFY(idx.upsertEntry(otherProj, nullptr, &err));
+
+    AiVersionedKnowledgeEntry staleDocVer = k1;
+    staleDocVer.entryId = QStringLiteral("stale_doc_entry");
+    staleDocVer.sourceRef = refKzhOldRev1;
+    staleDocVer.content = QStringLiteral("КЖ-1 данные устаревшей ревизии rev1.");
+    QVERIFY(idx.upsertEntry(staleDocVer, nullptr, &err));
+
+    AiVersionedKnowledgeEntry expiredEntry = k1;
+    expiredEntry.entryId = QStringLiteral("expired_entry");
+    expiredEntry.expiresAtUtcMs = nowMs - 1000;
+    expiredEntry.content = QStringLiteral("КЖ-1 истёкшая заметка.");
+    QVERIFY(idx.upsertEntry(expiredEntry, nullptr, &err));
+
+    AiKnowledgeQueryStats isoStats;
+    const auto isoHits = idx.query(QStringLiteral("proj_A"), QStringLiteral("КЖ-1"), {refKzhRev2}, nowMs, 5, 25, &isoStats);
+    QCOMPARE(isoHits.size(), 1);
+    QCOMPARE(isoHits.first().entry.entryId, QStringLiteral("slab_spec"));
+    QVERIFY(isoStats.excludedWrongDocVersion >= 1);
+    QVERIFY(isoStats.excludedExpired >= 1);
+
+    // 3. Multilingual engineering marks (ОВиК / ЭОМ / ВК / HVAC / Steel Beam) + Top-5 recall & latency benchmark
+    AiVersionedKnowledgeEntry hvac;
+    hvac.entryId = QStringLiteral("ovik_hvac");
+    hvac.projectId = QStringLiteral("proj_A");
+    hvac.title = QStringLiteral("Вентиляция ОВиК приточная система");
+    hvac.marks = QStringLiteral("ОВиК HVAC АВОК П1");
+    hvac.content = QStringLiteral("HVAC supply air unit П1 раздела ОВиК расход 12000 м3/ч.");
+    hvac.sourceRef = refKzhRev2;
+    QVERIFY(idx.upsertEntry(hvac, nullptr, &err));
+
+    AiVersionedKnowledgeEntry eom;
+    eom.entryId = QStringLiteral("eom_power");
+    eom.projectId = QStringLiteral("proj_A");
+    eom.title = QStringLiteral("Силовое электроснабжение ЭОМ");
+    eom.marks = QStringLiteral("ЭОМ ЩР-1 ВРУ");
+    eom.content = QStringLiteral("Щит распределительный ЩР-1, кабель ВВГнг-LS в разделе ЭОМ.");
+    eom.sourceRef = refKzhRev2;
+    QVERIFY(idx.upsertEntry(eom, nullptr, &err));
+
+    AiVersionedKnowledgeEntry steel;
+    steel.entryId = QStringLiteral("km_steel");
+    steel.projectId = QStringLiteral("proj_A");
+    steel.title = QStringLiteral("Балка стальная КМ");
+    steel.marks = QStringLiteral("КМ Steel Beam С255");
+    steel.content = QStringLiteral("Steel beam 40Б1 S255 (С255) узлы опирания.");
+    steel.sourceRef = refKzhRev2;
+    QVERIFY(idx.upsertEntry(steel, nullptr, &err));
+
+    const QList<AiKnowledgeBenchmarkCase> benchCases{
+        {QStringLiteral("КЖ-1 200 мм"), QStringLiteral("slab_spec")},
+        {QStringLiteral("ОВиК HVAC П1"), QStringLiteral("ovik_hvac")},
+        {QStringLiteral("ЭОМ ЩР-1"), QStringLiteral("eom_power")},
+        {QStringLiteral("Steel beam 40Б1"), QStringLiteral("km_steel")}
+    };
+    const AiRetrievalBenchmarkMetrics bm = idx.benchmarkRetrievalTopK(
+        QStringLiteral("proj_A"), benchCases, {refKzhRev2}, nowMs, /*topK=*/5, /*maxFallbackScan=*/10);
+    QCOMPARE(bm.totalQueries, 4);
+    QCOMPARE(bm.hitsInTopK, 4);
+    QCOMPARE(bm.recallAtK, 1.0);
+    QCOMPARE(bm.mrrAtK, 1.0);
+    QCOMPARE(bm.fts5Queries, 4);
+    QCOMPARE(bm.fallbackScansUsed, 0);
+    QVERIFY(bm.avgLatencyMs >= 0.0 && bm.p95LatencyMs < 500.0);
+
+    // 4. Fallback scan cap (`maxFallbackScan = 2`) strictly limits rows scanned when query has symbols/no FTS5 hit
+    AiKnowledgeQueryStats capStats;
+    idx.query(QStringLiteral("proj_A"), QStringLiteral("несуществующийтокен99999"), {refKzhRev2}, nowMs, 5, /*maxFallbackScan=*/2, &capStats);
+    QVERIFY(capStats.fallbackRowsScanned <= 2);
+}
+
+void tst_AiAgentRuntime::testAg10EditSelfVerificationGateDocxAndDwg()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. DOCX domain verification: valid edit vs zero-effect vs invalid missing target text vs incomplete check
+    const QString docxBefore = tmp.filePath(QStringLiteral("ag10_before.docx"));
+    const QString docxAfter = tmp.filePath(QStringLiteral("ag10_after.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docxBefore, QStringLiteral("Пояснительная записка"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Толщина перекрытия 200 мм.")}}},
+        &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docxAfter, QStringLiteral("Пояснительная записка"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Толщина перекрытия 250 мм (проверено).")}}},
+        &err), qPrintable(err));
+
+    AiEditVerificationSpec docxOkSpec;
+    docxOkSpec.domain = QStringLiteral("docx");
+    docxOkSpec.beforeFilePath = docxBefore;
+    docxOkSpec.afterFilePath = docxAfter;
+    docxOkSpec.reportedChangeCount = 1;
+    docxOkSpec.expectedTextFragments = {QStringLiteral("250 мм (проверено)")};
+    const AiEditVerificationOutcome docxOk = AiEditSelfVerificationGate::verifyEdit(docxOkSpec);
+    QCOMPARE(docxOk.passed, true);
+    QCOMPARE(docxOk.status, QStringLiteral("verified"));
+    QVERIFY(docxOk.beforeSha256 != docxOk.afterSha256);
+
+    // Zero-effect (unchanged SHA-256 or changeCount == 0) rejected cleanly
+    AiEditVerificationSpec docxZeroSpec = docxOkSpec;
+    docxZeroSpec.afterFilePath = docxBefore;
+    const AiEditVerificationOutcome docxZero = AiEditSelfVerificationGate::verifyEdit(docxZeroSpec);
+    QCOMPARE(docxZero.passed, false);
+    QCOMPARE(docxZero.status, QStringLiteral("rejected_zero_effect"));
+
+    // Invalid address / expected edited text missing in output rejected cleanly
+    AiEditVerificationSpec docxBadAddrSpec = docxOkSpec;
+    docxBadAddrSpec.expectedTextFragments = {QStringLiteral("НЕСУЩЕСТВУЮЩАЯ_МЕТКА_999")};
+    const AiEditVerificationOutcome docxBadAddr = AiEditSelfVerificationGate::verifyEdit(docxBadAddrSpec);
+    QCOMPARE(docxBadAddr.passed, false);
+    QCOMPARE(docxBadAddr.status, QStringLiteral("rejected_invalid_address"));
+
+    // Incomplete domain check yields clarification_required with verified subset
+    AiEditVerificationSpec docxIncSpec = docxOkSpec;
+    docxIncSpec.domainCheckIncomplete = true;
+    const AiEditVerificationOutcome docxInc = AiEditSelfVerificationGate::verifyEdit(docxIncSpec);
+    QCOMPARE(docxInc.passed, false);
+    QCOMPARE(docxInc.status, QStringLiteral("clarification_required"));
+    QVERIFY(!docxInc.clarificationPrompt.isEmpty());
+    QVERIFY(docxInc.verifiedChecks.contains(QStringLiteral("docx_structure_valid")));
+
+    // 2. DWG domain verification: real AiDwgEngine::inspectDwg check on synthetic DWG before/after edits
+    const QString dwgBefore = tmp.filePath(QStringLiteral("ag10_before.dwg"));
+    const QString dwgAfter = tmp.filePath(QStringLiteral("ag10_after.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgBefore, &err), qPrintable(err));
+
+    // Perform a real DWG entity/layer addition to non-existent dwgAfter so SHA-256 changes & new layer/text exist
+    const QJsonObject modRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+        {QStringLiteral("file_path"), dwgBefore},
+        {QStringLiteral("output_path"), dwgAfter},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("operations"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("text")},
+                        {QStringLiteral("layer"), QStringLiteral("AG10_CHECK_LAYER")},
+                        {QStringLiteral("text"), QStringLiteral("AG10_VERIFIED_NOTE")},
+                        {QStringLiteral("x"), 100.0},
+                        {QStringLiteral("y"), 100.0},
+                        {QStringLiteral("height"), 250.0}
+                    }
+                }}
+            }
+        }}
+    });
+    QVERIFY2(modRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(modRes).toJson(QJsonDocument::Compact))));
+
+    AiEditVerificationSpec dwgOkSpec;
+    dwgOkSpec.domain = QStringLiteral("dwg");
+    dwgOkSpec.beforeFilePath = dwgBefore;
+    dwgOkSpec.afterFilePath = dwgAfter;
+    dwgOkSpec.reportedChangeCount = 1;
+    dwgOkSpec.expectedLayersOrHandles = {QStringLiteral("AG10_CHECK_LAYER")};
+    dwgOkSpec.expectedTextFragments = {QStringLiteral("AG10_VERIFIED_NOTE")};
+    const AiEditVerificationOutcome dwgOk = AiEditSelfVerificationGate::verifyEdit(dwgOkSpec);
+    QVERIFY2(dwgOk.passed, qPrintable(QString::fromUtf8(QJsonDocument(dwgOk.toJson()).toJson(QJsonDocument::Compact))));
+    QCOMPARE(dwgOk.status, QStringLiteral("verified"));
+
+    // Invalid DWG target layer/handle rejected cleanly
+    AiEditVerificationSpec dwgBadSpec = dwgOkSpec;
+    dwgBadSpec.expectedLayersOrHandles = {QStringLiteral("NONEXISTENT_LAYER_XYZ")};
+    const AiEditVerificationOutcome dwgBad = AiEditSelfVerificationGate::verifyEdit(dwgBadSpec);
+    QCOMPARE(dwgBad.passed, false);
+    QCOMPARE(dwgBad.status, QStringLiteral("rejected_invalid_address"));
+
+    // 3. Inside AiAgentRunner: model CANNOT declare completion when edit verification failed!
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    AiRecordedTurn editTurn;
+    editTurn.responseId = QStringLiteral("ag10_edit_1");
+    editTurn.response.ok = true;
+    AiToolCall tc;
+    tc.id = QStringLiteral("c_ag10_edit");
+    tc.name = QStringLiteral("engineering_calc");
+    tc.arguments = QJsonObject{{QStringLiteral("mode"), QStringLiteral("expression")},
+                               {QStringLiteral("expression"), QStringLiteral("10 + 5")}};
+    editTurn.response.toolCalls = {tc};
+    editTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn falseSuccessTurn;
+    falseSuccessTurn.responseId = QStringLiteral("ag10_claim_ok");
+    falseSuccessTurn.response.ok = true;
+    falseSuccessTurn.response.content = QStringLiteral("Правка выполнена полностью успешно!");
+    falseSuccessTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), falseSuccessTurn.response.content}};
+
+    AiAgentRunnerDeps deps;
+    deps.toolService = &svc;
+    deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{editTurn, falseSuccessTurn});
+    deps.editVerificationGate = [&](const QString &, const QJsonObject &, const QJsonObject &) {
+        // Simulate zero-effect verification failure (same before/after DOCX)
+        return AiEditSelfVerificationGate::verifyEdit(docxZeroSpec);
+    };
+
+    AiAgentRunner gateRunner(runCtx, AiAgentRunnerConfig{}, deps);
+    gateRunner.start(0, QStringLiteral("Внеси правку в документ"));
+    QVERIFY(gateRunner.state() != AiAgentRunState::Completed);
+    QCOMPARE(gateRunner.state(), AiAgentRunState::Failed);
+    QCOMPARE(gateRunner.toolTrace().size(), 1);
+    QCOMPARE(gateRunner.toolTrace().first().denied, true);
+    QCOMPARE(gateRunner.toolTrace().first().denialCode, QStringLiteral("rejected_zero_effect"));
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

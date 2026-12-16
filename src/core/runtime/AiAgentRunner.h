@@ -4,6 +4,8 @@
 #include "AiAgentService.h"
 #include "AiCore_global.h"
 #include "runtime/AiContextBudgetManager.h"
+#include "runtime/AiDependencyPlan.h"
+#include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunContext.h"
@@ -17,6 +19,8 @@
 #include <QStringList>
 #include <functional>
 #include <memory>
+
+struct AiRunCheckpoint;
 
 /// Explicit lifecycle states of a headless agent run (AG02).
 enum class AiAgentRunState {
@@ -80,6 +84,9 @@ struct AICORE_EXPORT AiAgentCommandResult {
 struct AICORE_EXPORT AiAgentRunnerDeps {
     using ClockFn = std::function<qint64()>;
     using PolicyRefreshFn = std::function<bool(AiRunContext &runCtxInOut, QString *denialCodeOut, QString *denialReasonOut)>;
+    using EditVerifyFn = std::function<AiEditVerificationOutcome(const QString &toolName,
+                                                                 const QJsonObject &normalizedArgs,
+                                                                 const QJsonObject &toolResult)>;
 
     AiAgentService *toolService = nullptr;
     std::shared_ptr<IAiModelTransport> transport;
@@ -88,6 +95,7 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     PolicyRefreshFn policyRefresh;
     AiPlanStagingService::RevisionCheckFn planRevisionCheck;
     AiPlanStagingService::ApplyActionFn planApplyAction;
+    EditVerifyFn editVerificationGate;
 };
 
 /// Configuration for a single AiAgentRunner execution.
@@ -103,6 +111,8 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool readOnlyAttachments = true;
     int contextWindowTokens = 128000;
     bool autoCompactContext = true;
+    AiExecutionBudget executionBudget;
+    bool enableCycleGuard = true;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -146,6 +156,10 @@ public:
     bool hasStagedPlan() const { return !mStagedPlanId.isEmpty() && mPlanStaging.hasPlan(mStagedPlanId); }
     AiStagedPlanSnapshot stagedPlan() const { return mPlanStaging.snapshot(mStagedPlanId); }
     const AiPlanPublishOutcome &lastPublishOutcome() const { return mLastPublishOutcome; }
+    const AiExecutionBudget &executionBudget() const { return mExecutionBudget; }
+    AiDependencyPlan &dependencyPlan() { return mDependencyPlan; }
+    const AiDependencyPlan &dependencyPlan() const { return mDependencyPlan; }
+    const QJsonObject &incompleteReport() const { return mIncompleteReport; }
 
     /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
     int addObserver(std::weak_ptr<void> guard, ObserverFn observer);
@@ -161,6 +175,8 @@ public:
 
     AiReplayRunRecord toReplayRecord() const;
     QJsonObject snapshotStateJson() const;
+    AiRunCheckpoint exportCheckpoint(const QString &sessionId = QString()) const;
+    bool restoreFromCheckpoint(const AiRunCheckpoint &checkpoint, QString *errOut = nullptr);
 
 private:
     struct ObserverEntry {
@@ -210,6 +226,12 @@ private:
     AiPlanStagingService mPlanStaging;
     QString mStagedPlanId;
     AiPlanPublishOutcome mLastPublishOutcome;
+    AiExecutionBudget mExecutionBudget;
+    AiDependencyPlan mDependencyPlan;
+    AiCycleAndNoOpGuard mCycleGuard;
+    QJsonObject mIncompleteReport;
+    bool mHasUnverifiedEditFailure = false;
+    AiEditVerificationOutcome mLastEditVerification;
     bool mAwaitingAsyncTransport = false;
 };
 

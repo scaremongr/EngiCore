@@ -1,5 +1,6 @@
 #include "AiAgentRunner.h"
 #include "AiToolAccessPolicy.h"
+#include "runtime/AiRunCheckpointStore.h"
 
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -33,6 +34,7 @@ AiAgentRunner::AiAgentRunner(const AiRunContext &runCtx,
     : mRunCtx(runCtx)
     , mConfig(config)
     , mDeps(deps)
+    , mExecutionBudget(config.executionBudget)
 {
     mCatalog = deps.toolCatalog ? deps.toolCatalog : std::make_shared<AiToolCatalog>(deps.toolService);
     if (!mConfig.attachedExtensions.isEmpty()) {
@@ -456,8 +458,15 @@ void AiAgentRunner::pumpLoop()
         }
         if (mStepCount >= mConfig.maxSteps) {
             mLastError = QStringLiteral("Достигнут предел шагов агента (%1).").arg(mConfig.maxSteps);
-            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId,
-                         QJsonObject{{QStringLiteral("error"), mLastError}});
+            mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, mLastError);
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
+            return;
+        }
+        QString budgetReason;
+        if (mExecutionBudget.isExhausted(&budgetReason)) {
+            mLastError = budgetReason;
+            mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, budgetReason);
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
             return;
         }
 
@@ -547,6 +556,8 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         return;
     }
 
+    mExecutionBudget.recordModelUsage(resp.usage.promptTokens, resp.usage.completionTokens, resp.usage.costUsd);
+
     for (const AiToolCall &tc : resp.toolCalls) {
         if (tc.argumentsParseFailed) {
             mLastError = QStringLiteral("Разорванные аргументы вызова инструмента '%1'.").arg(tc.name);
@@ -581,6 +592,21 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     mMessages.append(assistantMsg);
 
     if (resp.toolCalls.isEmpty()) {
+        // Block claiming success if a mandatory domain post-edit check failed and was never repaired
+        if (mHasUnverifiedEditFailure) {
+            mLastError = QStringLiteral("Самопроверка правки не пройдена (%1): нельзя объявить успех.")
+                             .arg(mLastEditVerification.status);
+            mDecisions.append(QStringLiteral("edit_self_verification_blocked:%1").arg(mLastEditVerification.status));
+            if (mLastEditVerification.status == QLatin1String("clarification_required")) {
+                mPendingQuestion = mLastEditVerification.clarificationPrompt;
+                transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("clarification_required"), stepId,
+                             mLastEditVerification.toJson());
+            } else {
+                transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
+                             mLastEditVerification.toJson());
+            }
+            return;
+        }
         // Re-check policy BEFORE delivering final answer (catches policy tightening during execution!)
         if (!refreshAndValidatePolicy(QStringLiteral("before_final_delivery"), stepId)) {
             return;
@@ -626,8 +652,20 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             ? AiAgentService::normalizeToolArguments(tc.name, tc.arguments)
             : catVal.normalizedArgs;
 
+        AiCycleGuardDecision cycleDec;
+        if (mConfig.enableCycleGuard && catVal.ok) {
+            cycleDec = mCycleGuard.checkBeforeExecute(tc.name, normArgs);
+        }
+
         QJsonObject rawToolResult;
-        if (!catVal.ok) {
+        if (cycleDec.blocked) {
+            rawToolResult = QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("denied"), true},
+                {QStringLiteral("denial_code"), cycleDec.denialCode},
+                {QStringLiteral("error"), cycleDec.reason}
+            };
+        } else if (!catVal.ok) {
             rawToolResult = QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("denied"), true},
@@ -636,6 +674,24 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             };
         } else {
             rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
+            mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
+            mExecutionBudget.recordToolCall();
+            if (mDeps.editVerificationGate && rawToolResult.value(QStringLiteral("ok")).toBool(false)) {
+                const AiEditVerificationOutcome ver = mDeps.editVerificationGate(tc.name, normArgs, rawToolResult);
+                mLastEditVerification = ver;
+                if (!ver.passed) {
+                    mHasUnverifiedEditFailure = true;
+                    rawToolResult.insert(QStringLiteral("ok"), false);
+                    rawToolResult.insert(QStringLiteral("denied"), true);
+                    rawToolResult.insert(QStringLiteral("denial_code"), ver.status);
+                    rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                    rawToolResult.insert(QStringLiteral("error"),
+                                         QStringLiteral("Самопроверка правки не пройдена: %1").arg(ver.status));
+                } else {
+                    mHasUnverifiedEditFailure = false;
+                    rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                }
+            }
         }
         const qint64 elapsed = et.elapsed();
 
@@ -742,4 +798,74 @@ QJsonObject AiAgentRunner::snapshotStateJson() const
         {QStringLiteral("error"), mLastError},
         {QStringLiteral("events"), evArr}
     };
+}
+
+AiRunCheckpoint AiAgentRunner::exportCheckpoint(const QString &sessionId) const
+{
+    AiRunCheckpoint cp;
+    cp.checkpointVersion = AiRunCheckpoint::kCurrentCheckpointVersion;
+    cp.runId = mRunCtx.runId;
+    cp.sessionId = sessionId.isEmpty() ? mRunCtx.runId : sessionId;
+    cp.channel = mRunCtx.channel;
+    cp.state = mState;
+    cp.stateVersion = mStateVersion;
+    cp.stepCount = mStepCount;
+    if (!mStagedPlanId.isEmpty() && mPlanStaging.hasPlan(mStagedPlanId)) {
+        cp.planSnapshot = mPlanStaging.snapshot(mStagedPlanId);
+    }
+    QJsonArray traceArr;
+    for (const AiAgentToolExecutionRecord &t : mToolTrace) {
+        traceArr.append(QJsonObject{
+            {QStringLiteral("call_id"), t.callId},
+            {QStringLiteral("step_id"), t.stepId},
+            {QStringLiteral("tool"), t.toolName},
+            {QStringLiteral("normalized_args"), t.normalizedArgs},
+            {QStringLiteral("ok"), t.ok},
+            {QStringLiteral("denied"), t.denied},
+            {QStringLiteral("denial_code"), t.denialCode},
+            {QStringLiteral("error"), t.error},
+            {QStringLiteral("result_summary"), t.resultSummary}
+        });
+    }
+    cp.completedToolTrace = traceArr;
+    cp.pendingChoiceCallId = mPendingChoiceCallId;
+    cp.pendingQuestion = mPendingQuestion;
+    cp.pendingOptions = mPendingOptions;
+    cp.receiptsByActionId = mLastPublishOutcome.receiptsByActionId;
+    cp.sanitizedMessages = AiRunCheckpoint::stripSensitiveFields(mMessages).toArray();
+    cp.workingDigest = mWorkingDigest;
+    cp.decisions = mDecisions;
+    cp.producedArtifacts = mProducedArtifacts;
+    cp.finalAnswer = mFinalAnswer;
+    cp.lastError = mLastError;
+    cp.activeGroups = mActiveGroups;
+    cp.savedAtUtcMs = nowUtcMs();
+    return cp;
+}
+
+bool AiAgentRunner::restoreFromCheckpoint(const AiRunCheckpoint &checkpoint, QString *errOut)
+{
+    if (checkpoint.readOnlyUnknownVersion) {
+        if (errOut) {
+            *errOut = QStringLiteral("Нельзя возобновить запуск из контрольной точки неизвестной версии v%1 (только чтение).")
+                          .arg(checkpoint.checkpointVersion);
+        }
+        return false;
+    }
+    mState = checkpoint.state;
+    mStateVersion = qMax<quint64>(mStateVersion, checkpoint.stateVersion);
+    mStepCount = checkpoint.stepCount;
+    mMessages = AiRunCheckpoint::stripSensitiveFields(checkpoint.sanitizedMessages).toArray();
+    mWorkingDigest = checkpoint.workingDigest;
+    mPendingChoiceCallId = checkpoint.pendingChoiceCallId;
+    mPendingQuestion = checkpoint.pendingQuestion;
+    mPendingOptions = checkpoint.pendingOptions;
+    mDecisions = checkpoint.decisions;
+    mProducedArtifacts = checkpoint.producedArtifacts;
+    mFinalAnswer = checkpoint.finalAnswer;
+    mLastError = checkpoint.lastError;
+    if (!checkpoint.activeGroups.isEmpty()) {
+        mActiveGroups = checkpoint.activeGroups;
+    }
+    return true;
 }
