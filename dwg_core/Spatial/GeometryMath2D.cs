@@ -431,6 +431,29 @@ namespace AiDwgCore.Spatial
         }
     }
 
+    // The bulge belongs to the outgoing segment, including the closing edge.
+    internal readonly struct PolylinePath2D
+    {
+        private readonly LwPolyline lightweight;
+        private readonly Polyline2D classic;
+
+        internal PolylinePath2D(Entity entity)
+        {
+            lightweight = entity as LwPolyline;
+            classic = entity as Polyline2D;
+        }
+
+        internal int Count => lightweight?.Vertices?.Count ?? classic?.Vertices?.Count ?? 0;
+        internal int Segments => Count < 2 ? 0 : Count - ((lightweight?.IsClosed ?? classic.IsClosed) ? 0 : 1);
+        internal XY Point(int i)
+        {
+            if (lightweight != null) return lightweight.Vertices[i].Location;
+            var p = classic.Vertices[i].Location;
+            return new XY(p.X, p.Y);
+        }
+        internal double Bulge(int i) => lightweight != null ? lightweight.Vertices[i].Bulge : classic.Vertices[i].Bulge;
+    }
+
     internal static class GeometryMath2D
     {
         public static double DegToRad(double deg) => deg * Math.PI / 180.0;
@@ -598,9 +621,8 @@ namespace AiDwgCore.Spatial
         {
             var pts = new List<XY>();
             if (radius <= 1e-9) return pts;
-            double sweep = ccw ? (endRad - startRad) : (startRad - endRad);
-            while (sweep <= 1e-9) sweep += 2.0 * Math.PI;
-            while (sweep > 2.0 * Math.PI + 1e-7) sweep -= 2.0 * Math.PI;
+            double sweep = PositiveSweep(ccw ? endRad - startRad : startRad - endRad);
+            if (double.IsNaN(sweep)) return pts;
             if (!ccw) sweep = -sweep;
 
             int steps = Math.Max(6, (int)Math.Ceiling(Math.Abs(sweep) / (2.0 * Math.PI) * stepsPerCircle));
@@ -869,6 +891,30 @@ namespace AiDwgCore.Spatial
             return col == 0 ? AttachmentPointType.BottomLeft : (col == 1 ? AttachmentPointType.BottomCenter : AttachmentPointType.BottomRight);
         }
 
+        private static void IncludeArcExtrema(ref Box2D box, Xform2D xf, XY center, double radius,
+            double start, double sweep)
+        {
+            // An affine image has coordinates A cos(t) + B sin(t) + C. Each derivative
+            // vanishes at atan2(B,A) and its antipode. Keep only angles on the signed arc.
+            double xAngle = Math.Atan2(xf.M12, xf.M11), yAngle = Math.Atan2(xf.M22, xf.M21);
+            for (int i = 0; i < 4; i++)
+            {
+                double t = (i < 2 ? xAngle : yAngle) + (i % 2) * Math.PI;
+                double distance = (sweep < 0 ? start - t : t - start) % (2 * Math.PI);
+                if (distance < 0) distance += 2 * Math.PI;
+                if (distance <= Math.Abs(sweep) + 1e-12)
+                    box.Include(xf.Apply(center.X + radius * Math.Cos(t), center.Y + radius * Math.Sin(t)));
+            }
+        }
+
+        internal static double ArcSweep(Arc arc) => PositiveSweep(arc.EndAngle - arc.StartAngle);
+
+        private static double PositiveSweep(double radians)
+        {
+            double sweep = radians % (2 * Math.PI);
+            return sweep <= 0 ? sweep + 2 * Math.PI : sweep;
+        }
+
         public static Box2D ComputeEntityBounds(Entity ent, Xform2D xf, int depth = 0)
         {
             var box = Box2D.Empty;
@@ -885,15 +931,19 @@ namespace AiDwgCore.Spatial
                 Add(ln.StartPoint.X, ln.StartPoint.Y);
                 Add(ln.EndPoint.X, ln.EndPoint.Y);
             }
-            else if (ent is LwPolyline lwp)
+            else if (ent is LwPolyline || ent is Polyline2D)
             {
-                foreach (var pt in SampleLwPolyline(lwp, 12))
-                    Add(pt.X, pt.Y);
-            }
-            else if (ent is Polyline2D p2 && p2.Vertices != null)
-            {
-                foreach (var v in p2.Vertices)
-                    Add(v.Location.X, v.Location.Y);
+                var path = new PolylinePath2D(ent);
+                int count = path.Count, segments = path.Segments;
+                for (int i = 0; i < count; i++)
+                {
+                    var vertex = path.Point(i);
+                    box.Include(xf.Apply(vertex));
+                    if (i >= segments || path.Bulge(i) == 0) continue;
+                    if (TryGetBulgeArcParams(vertex, path.Point((i + 1) % count), path.Bulge(i),
+                        out var center, out double radius, out double start, out double sweep))
+                        IncludeArcExtrema(ref box, xf, center, radius, start, sweep);
+                }
             }
             else if (ent is Polyline3D p3 && p3.Vertices != null)
             {
@@ -904,16 +954,16 @@ namespace AiDwgCore.Spatial
             {
                 if (a.Radius > 0 && a.Radius < 1e7 && !double.IsNaN(a.Radius) && !double.IsInfinity(a.Radius))
                 {
-                    foreach (var pt in SampleArc(new XY(a.Center.X, a.Center.Y), a.Radius, a.StartAngle, a.EndAngle, true, 24))
-                        Add(pt.X, pt.Y);
+                    Add(a.Center.X + a.Radius * Math.Cos(a.StartAngle), a.Center.Y + a.Radius * Math.Sin(a.StartAngle));
+                    Add(a.Center.X + a.Radius * Math.Cos(a.EndAngle), a.Center.Y + a.Radius * Math.Sin(a.EndAngle));
+                    IncludeArcExtrema(ref box, xf, new XY(a.Center.X, a.Center.Y), a.Radius, a.StartAngle, ArcSweep(a));
                 }
             }
             else if (ent is Circle c)
             {
                 if (c.Radius > 0 && c.Radius < 1e7 && !double.IsNaN(c.Radius) && !double.IsInfinity(c.Radius))
                 {
-                    foreach (var pt in SampleArc(new XY(c.Center.X, c.Center.Y), c.Radius, 0, 2.0 * Math.PI, true, 24))
-                        Add(pt.X, pt.Y);
+                    IncludeArcExtrema(ref box, xf, new XY(c.Center.X, c.Center.Y), c.Radius, 0, 2 * Math.PI);
                 }
             }
             else if (ent is Ellipse el)

@@ -277,6 +277,67 @@ namespace AiDwgCore.Tests
             check(!default(Xform2D).TryInvert(out _), "Singular snap transform must fail");
         }
 
+        internal static void CheckCurveBounds(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var classic = new Polyline2D(new[] {
+                new Vertex2D(new XY(0, 0)) { Bulge = 1 },
+                new Vertex2D(new XY(20, 0)) { Bulge = 1 }
+            }, true);
+            doc.ModelSpace.Entities.Add(classic);
+            string path = Path.Combine(root, "curves_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
+            var restored = reopened.ModelSpace.Entities.OfType<Polyline2D>().Single();
+            var bounds = GeometryMath2D.ComputeEntityBounds(restored, Xform2D.Identity);
+            check(Math.Abs(bounds.MinY + 10) < 1e-8 && Math.Abs(bounds.MaxY - 10) < 1e-8,
+                $"Classic bulge bounds {bounds.MinY}..{bounds.MaxY}");
+            foreach (int y in new[] { -10, 10 })
+            {
+                var scene = InteractiveSceneExporter.RenderInteractiveTile(new JObject
+                {
+                    ["file_path"] = path, ["layout"] = "Model", ["output_dir"] = root, ["max_px"] = 400,
+                    ["world_bbox"] = new JArray(9, y - 1, 11, y + 1)
+                });
+                var snaps = (JArray)scene["snap_points"];
+                check((int)scene["entities_drawn"] == 1 && snaps.Count == 1 && (string)snaps[0][4] == "M" &&
+                    (double)snaps[0][2] == 10 && (double)snaps[0][3] == y, $"Classic arc tile {y}: {snaps}");
+            }
+            var lightweight = new LwPolyline { IsClosed = true };
+            lightweight.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)) { Bulge = -1 });
+            lightweight.Vertices.Add(new LwPolyline.Vertex(new XY(20, 0)) { Bulge = -1 });
+            var xf = new Xform2D { M11 = -.7, M12 = .9, M21 = 2, M22 = .3, Dx = 5, Dy = -4 };
+            var circle = new Circle { Center = new XYZ(10, 0, 0), Radius = 10 };
+            foreach (Entity entity in new Entity[] { restored, lightweight, circle })
+            {
+                var b = GeometryMath2D.ComputeEntityBounds(entity, xf);
+                double dx = 10 * Math.Sqrt(1.3), dy = 10 * Math.Sqrt(4.09);
+                check(Math.Abs(b.MinX + 2 + dx) < 1e-8 && Math.Abs(b.MaxX + 2 - dx) < 1e-8 &&
+                    Math.Abs(b.MinY - 16 + dy) < 1e-8 && Math.Abs(b.MaxY - 16 - dy) < 1e-8,
+                    $"Affine bounds for {entity.GetType().Name}: {b.MinX},{b.MinY}..{b.MaxX},{b.MaxY}");
+            }
+            var partial = new Arc { Center = XYZ.Zero, Radius = 10, StartAngle = 5.8, EndAngle = .3 };
+            var arc = GeometryMath2D.ComputeEntityBounds(partial, Xform2D.Identity);
+            check(Math.Abs(arc.MaxX - 10) < 1e-9 && Math.Abs(arc.MinX - 10 * Math.Cos(5.8)) < 1e-9 &&
+                Math.Abs(arc.MaxY - 10 * Math.Sin(.3)) < 1e-9, "Partial arc crossed angle zero incorrectly");
+            var major = new LwPolyline();
+            major.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)) { Bulge = -2 });
+            major.Vertices.Add(new LwPolyline.Vertex(new XY(20, 0)) { Bulge = 10 });
+            var cw = GeometryMath2D.ComputeEntityBounds(major, Xform2D.Identity);
+            check(Math.Abs(cw.MinX + 2.5) < 1e-9 && Math.Abs(cw.MaxX - 22.5) < 1e-9 &&
+                Math.Abs(cw.MinY) < 1e-9 && Math.Abs(cw.MaxY - 20) < 1e-9,
+                "Clockwise major arc or unused final open vertex");
+            var small = new Arc { Center = XYZ.Zero, Radius = 1000000, StartAngle = 0, EndAngle = 5e-10 };
+            var tiny = GeometryMath2D.ComputeEntityBounds(small, Xform2D.Identity);
+            check(tiny.Width < 1e-7 && Math.Abs(tiny.Height - .0005) < 1e-10,
+                $"Short arc mistaken for a circle: {tiny.Width} x {tiny.Height}");
+            var sample = GeometryMath2D.SampleArc(XY.Zero, small.Radius, 0, small.EndAngle);
+            check(sample.All(p => p.X > 999999.999 && p.Y >= 0 && p.Y < .00051) &&
+                Math.Abs(sample.Last().Y - .0005) < 1e-10, "Short arc rendering");
+            var full = GeometryMath2D.SampleArc(XY.Zero, 10, 0, 2 * Math.PI, false);
+            check(full.Count == 49 && Math.Abs(full[12].Y + 10) < 1e-9, "Clockwise full turn");
+        }
+
         internal static void CheckUnits(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "units_" + Guid.NewGuid().ToString("N"))).FullName;
