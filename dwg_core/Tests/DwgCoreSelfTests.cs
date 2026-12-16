@@ -3481,6 +3481,12 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("b01_structured_block_inserts");
             }
 
+            // ─── Group 32 (F05): Contract compatibility, capabilities & unknown write action guard ────
+            {
+                DwgContractCompatibilityTests.RunAll(dir, schemDwg);
+                passed.Add("f05_contract_compatibility");
+            }
+
             swTotal.Stop();
             return new JObject
             {

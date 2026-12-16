@@ -8,6 +8,7 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
+#include "contracts/AiContractValidator.h"
 #include "contracts/AiCoreContracts.h"
 #include "documents/AiOoxmlPackage.h"
 
@@ -36,6 +37,7 @@ private slots:
     void testB01DwgInsertContractSchema();
     void testOff01OoxmlPackageGraphAndCorpusMatrix();
     void testF02ContractAdapterRoundtripAndR15R16();
+    void testF05ContractCompatibilitySchemasAndLegacyFixtures();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -1240,6 +1242,124 @@ void tst_AiTestFixtures::testF02ContractAdapterRoundtripAndR15R16()
     QVERIFY(!opMissing.isCompleteForRequiredAreas());
     QVERIFY(!AiLegacyContractAdapter::fromLegacyDwgInspectResponse(r16Unknown, QStringLiteral("r16_unknown"), opUnknown, &err));
     QVERIFY(!opUnknown.isCompleteForRequiredAreas());
+}
+
+void tst_AiTestFixtures::testF05ContractCompatibilitySchemasAndLegacyFixtures()
+{
+    const QString contractsRoot = AiTestFixtures::findContractsDir();
+    QVERIFY2(!contractsRoot.isEmpty(), "contracts/ directory not found (set AICORE_CONTRACTS_DIR).");
+    const QString v1Dir = QDir(contractsRoot).filePath(QStringLiteral("v1"));
+    const QString exDir = QDir(v1Dir).filePath(QStringLiteral("examples"));
+    QString err;
+
+    // 1. Schemas present and valid JSON objects
+    for (const QString &sch : {QStringLiteral("operation_result.schema.json"),
+                               QStringLiteral("dwg_protocol.schema.json"),
+                               QStringLiteral("draft_transaction.schema.json")}) {
+        QJsonObject sObj;
+        QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(v1Dir).filePath(sch), sObj, &err), qPrintable(err));
+        QCOMPARE(sObj.value(QStringLiteral("type")).toString(), QStringLiteral("object"));
+        QVERIFY(!sObj.value(QStringLiteral("required")).toArray().isEmpty());
+    }
+
+    // 2. OperationResult examples (valid + optional unknown field, invalid contradiction, legacy v0 compare)
+    QJsonObject opValid, opContra, opLegacyV0;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("operation_result.valid.json")), opValid, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("operation_result.invalid_contradiction.json")), opContra, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("operation_result.legacy_v0_compare.json")), opLegacyV0, &err), qPrintable(err));
+
+    QVERIFY2(AiContractValidator::validateOperationResultJson(opValid, &err), qPrintable(err));
+
+    // Adding an unknown optional field on read MUST still succeed
+    QJsonObject opValidExtra = opValid;
+    opValidExtra.insert(QStringLiteral("future_optional_telemetry"), QJsonObject{{QStringLiteral("v"), 2}});
+    QVERIFY2(AiContractValidator::validateOperationResultJson(opValidExtra, &err), qPrintable(err));
+
+    // Removing a mandatory field MUST break validation
+    for (const QString &reqKey : {QStringLiteral("schema_version"), QStringLiteral("execution"), QStringLiteral("coverage")}) {
+        QJsonObject missing = opValid;
+        missing.remove(reqKey);
+        QVERIFY2(!AiContractValidator::validateOperationResultJson(missing, &err),
+                 qPrintable(QStringLiteral("Removing mandatory field '%1' must fail").arg(reqKey)));
+    }
+
+    // Contradiction (identical=true while geometry failed) MUST fail
+    QVERIFY(!AiContractValidator::validateOperationResultJson(opContra, &err));
+
+    // Legacy v0 comparison fixture translates into valid OperationResult preserving non-recalc
+    AiOperationResult legConverted;
+    QVERIFY2(AiLegacyContractAdapter::fromLegacyComparisonResponse(opLegacyV0, QStringLiteral("leg_v0"), legConverted, &err), qPrintable(err));
+    QVERIFY(AiContractValidator::validateOperationResultJson(legConverted.toJson(), &err));
+
+    // 3. DWG protocol capabilities negotiation (v1 vs legacy v0) & inspect contract
+    QJsonObject capV1, capV0, inspValid, inspMissing, badWrite;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("dwg_capabilities.v1.json")), capV1, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("dwg_capabilities.legacy_v0.json")), capV0, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("dwg_inspect.valid.json")), inspValid, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("dwg_inspect.missing_required.json")), inspMissing, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(exDir).filePath(QStringLiteral("dwg_write.unknown_action.json")), badWrite, &err), qPrintable(err));
+
+    const AiProcessProtocolNegotiation negV1 = AiProcessProtocolNegotiation::negotiateFromCapabilitiesJson(capV1);
+    QCOMPARE(negV1.isLegacyV0, false);
+    QCOMPARE(negV1.protocolVersion, QStringLiteral("1.0"));
+    QVERIFY(negV1.isOperationSupported(QStringLiteral("inspect_block_inserts"), &err));
+    QVERIFY(negV1.isOperationSupported(QStringLiteral("modify_geometry"), &err));
+    QVERIFY(!negV1.isOperationSupported(QStringLiteral("write_future_v9"), &err));
+
+    const AiProcessProtocolNegotiation negV0 = AiProcessProtocolNegotiation::negotiateFromCapabilitiesJson(capV0);
+    QCOMPARE(negV0.isLegacyV0, true);
+    QVERIFY(negV0.isOperationSupported(QStringLiteral("inspect"), &err));
+    QVERIFY(!negV0.isOperationSupported(QStringLiteral("inspect_block_inserts"), &err));
+    QVERIFY(!negV0.isOperationSupported(QStringLiteral("write_future_v9"), &err));
+
+    QVERIFY2(AiContractValidator::validateDwgInspectJson(inspValid, &err), qPrintable(err));
+    QVERIFY(!AiContractValidator::validateDwgInspectJson(inspMissing, &err));
+
+    // Incompatible write action is rejected pre-execution
+    QVERIFY(!AiContractValidator::validateWriteActionRequest(
+        QStringLiteral("modify_dwg_geometry"), badWrite.value(QStringLiteral("action")).toString(), badWrite, &err));
+    QVERIFY(AiContractValidator::validateWriteActionRequest(
+        QStringLiteral("modify_dwg_geometry"), QStringLiteral("add"),
+        QJsonObject{{QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("add")}}}}}, &err));
+
+    // 4. Anonymized metrics & exception scrubber removes host paths & usernames
+    const QJsonObject fakeRawSummary{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("mode"), QStringLiteral("All")},
+        {QStringLiteral("duration_sec"), 42.5},
+        {QStringLiteral("versions"), QJsonObject{
+            {QStringLiteral("git_short"), QStringLiteral("c83095c")},
+            {QStringLiteral("git_branch"), QStringLiteral("main")},
+            {QStringLiteral("git_dirty"), false},
+            {QStringLiteral("os"), QStringLiteral("Microsoft Windows")},
+            {QStringLiteral("msbuild"), QStringLiteral("17.14")},
+            {QStringLiteral("cmake"), QStringLiteral("3.28.1")},
+            {QStringLiteral("qt_root"), QStringLiteral("C:\\Users\\secretuser\\Qt\\6.10.1")},
+            {QStringLiteral("qt_version"), QStringLiteral("6.10.1")}
+        }},
+        {QStringLiteral("totals"), QJsonObject{{QStringLiteral("qtest_passed"), 120}, {QStringLiteral("qtest_failed"), 0}}},
+        {QStringLiteral("steps"), QJsonArray{QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("desktop_qtest_core")},
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("duration_sec"), 36.2},
+            {QStringLiteral("passed"), 49},
+            {QStringLiteral("log_path"), QStringLiteral("C:\\Users\\secretuser\\AiCore\\artifacts\\verify\\build.txt")}
+        }}},
+        {QStringLiteral("errors"), QJsonArray{}},
+        {QStringLiteral("unavailable_checks"), QJsonArray{
+            QStringLiteral("LibreOffice missing at C:\\Users\\secretuser\\LibreOffice\\soffice.exe")
+        }}
+    };
+    const QJsonObject anon = AiContractValidator::scrubAnonymizedVerifyReport(fakeRawSummary);
+    const QString anonDump = QString::fromUtf8(QJsonDocument(anon).toJson(QJsonDocument::Compact));
+    QCOMPARE(anon.value(QStringLiteral("anonymized")).toBool(), true);
+    QVERIFY(!anonDump.contains(QStringLiteral("secretuser")));
+    QVERIFY(!anonDump.contains(QStringLiteral("qt_root")));
+    QVERIFY(!anonDump.contains(QStringLiteral("log_path")));
+    QCOMPARE(anon.value(QStringLiteral("versions")).toObject().value(QStringLiteral("qt_version")).toString(),
+             QStringLiteral("6.10.1"));
+    QVERIFY(!anon.value(QStringLiteral("exceptions")).toArray().isEmpty());
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

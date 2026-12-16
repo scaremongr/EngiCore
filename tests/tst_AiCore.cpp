@@ -24,6 +24,7 @@
 #include "AiPackageSnapshot.h"
 #include "AiTestFixtures.h"
 #include "artifacts/AiDraftTransaction.h"
+#include "contracts/AiContractValidator.h"
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiRunContext.h"
 #include "AiToolCancellation.h"
@@ -301,6 +302,7 @@ private slots:
     void testF02UnifiedContractsLocatorsCoverageAndB05B06();
     void testF03RunContextIsolationChannelsAndWorkerThread();
     void testF04DraftTransactionDwgXlsxAndCrashRecovery();
+    void testF05CppCSharpProtocolNegotiationAndRefClient();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -8806,6 +8808,127 @@ void tst_AiCore::testF04DraftTransactionDwgXlsxAndCrashRecovery()
         QVERIFY(!QFileInfo::exists(st));
         QCOMPARE(host.uploadCalls, 1);
     }
+}
+
+void tst_AiCore::testF05CppCSharpProtocolNegotiationAndRefClient()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sampleDwg = tmp.filePath(QStringLiteral("f05_src.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(sampleDwg, &err), qPrintable(err));
+    const QByteArray origSha = AiTestFixtures::snapshotFile(sampleDwg).sha256;
+
+    // 1. Live C# AiDwgCore.exe capabilities handshake & read with unknown optional field
+    const QJsonObject batchRes = AiDwgEngine::runDwgBatch(QJsonArray{
+        QJsonObject{{QStringLiteral("op"), QStringLiteral("capabilities")}},
+        QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(sampleDwg)},
+            {QStringLiteral("future_optional_hint"), QStringLiteral("ref_client_v2")}
+        }
+    });
+    QVERIFY2(batchRes.value(QStringLiteral("ok")).toBool(), qPrintable(batchRes.value(QStringLiteral("error")).toString()));
+    const QJsonArray resultsArr = batchRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray();
+    QCOMPARE(resultsArr.size(), 2);
+
+    const QJsonObject capStep = resultsArr.at(0).toObject();
+    QCOMPARE(capStep.value(QStringLiteral("ok")).toBool(), true);
+    const AiProcessProtocolNegotiation neg = AiProcessProtocolNegotiation::negotiateFromCapabilitiesJson(
+        capStep.value(QStringLiteral("result")).toObject());
+    QCOMPARE(neg.isLegacyV0, false);
+    QCOMPARE(neg.protocolVersion, QStringLiteral("1.0"));
+    QVERIFY(neg.isOperationSupported(QStringLiteral("inspect_block_inserts"), &err));
+    QVERIFY(neg.isOperationSupported(QStringLiteral("modify_geometry"), &err));
+    QVERIFY(!neg.isOperationSupported(QStringLiteral("write_future_v9"), &err));
+
+    const QJsonObject inspStep = resultsArr.at(1).toObject();
+    QCOMPARE(inspStep.value(QStringLiteral("ok")).toBool(), true);
+    QVERIFY2(AiContractValidator::validateDwgInspectJson(inspStep.value(QStringLiteral("result")).toObject(), &err), qPrintable(err));
+
+    // 2. Live incompatible write action on modify_dwg_geometry MUST fail BEFORE creating output or touching source
+    AiAgentService svc;
+    const QString forbiddenOut = tmp.filePath(QStringLiteral("f05_should_not_exist.dwg"));
+    const QJsonObject badActionRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), forbiddenOut},
+        {QStringLiteral("operations"), QJsonArray{QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("unsupported_write_v9")}
+        }}}
+    });
+    QCOMPARE(badActionRes.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(badActionRes.value(QStringLiteral("denied")).toBool(), true);
+    QCOMPARE(badActionRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("incompatible_write_action"));
+    QVERIFY(!QFileInfo::exists(forbiddenOut));
+    QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, origSha);
+
+    // Also direct C# batch invocation with unknown modify_geometry action MUST fail without creating output
+    const QJsonObject csBadRes = AiDwgEngine::runDwgBatch(QJsonArray{
+        QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("modify_geometry")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(sampleDwg)},
+            {QStringLiteral("output_path"), QDir::toNativeSeparators(forbiddenOut)},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{{QStringLiteral("action"), QStringLiteral("unsupported_write_v9")}}}}
+        }
+    });
+    const QJsonArray csSteps = csBadRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray();
+    QVERIFY(!csSteps.isEmpty());
+    QCOMPARE(csSteps.first().toObject().value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(!QFileInfo::exists(forbiddenOut));
+    QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, origSha);
+
+    // 3. Reference client compatibility with custom IAiToolProvider overriding built-in tool name
+    struct RefClientProvider final : public IAiToolProvider {
+        QString providerId() const override { return QStringLiteral("f05_ref_client"); }
+        bool handlesTool(const QString &name) const override { return name == QLatin1String("get_context"); }
+        QJsonArray toolDefinitions() const override
+        {
+            return QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("get_context")},
+                {QStringLiteral("description"), QStringLiteral("Reference client override")},
+                {QStringLiteral("readOnly"), true},
+                {QStringLiteral("inputSchema"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}}}
+            }};
+        }
+        QJsonObject executeTool(const QString &name, const QJsonObject &args) override
+        {
+            Q_UNUSED(name);
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("provider"), providerId()},
+                    {QStringLiteral("echo_arg"), args.value(QStringLiteral("client_tag"))},
+                    {QStringLiteral("future_optional_field"), QStringLiteral("accepted")}
+                }}
+            };
+        }
+    } refProvider;
+
+    AiAgentService refSvc;
+    refSvc.addToolProvider(&refProvider);
+    const AiRunContext refRun = AiRunContext::create(
+        QStringLiteral("programmatic"),
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("programmatic")),
+        QStringLiteral("ref_host"), QStringLiteral("ref_proj"), QStringLiteral("ref_user"));
+    const QJsonObject refResp = refSvc.executeTool(
+        QStringLiteral("get_context"),
+        QJsonObject{{QStringLiteral("client_tag"), QStringLiteral("v1_ref")},
+                    {QStringLiteral("future_optional_param"), 42}},
+        refRun);
+    QVERIFY2(AiContractValidator::validateReferenceClientEnvelope(refResp, &err), qPrintable(err));
+    QCOMPARE(refResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("provider")).toString(),
+             QStringLiteral("f05_ref_client"));
+
+    // Standard universal read remains compatible alongside provider override
+    const QJsonObject stdInsp = refSvc.executeTool(
+        QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), sampleDwg}},
+        refRun);
+    QVERIFY2(AiContractValidator::validateReferenceClientEnvelope(stdInsp, &err), qPrintable(err));
+    QVERIFY2(AiContractValidator::validateDwgInspectJson(stdInsp.value(QStringLiteral("result")).toObject(), &err), qPrintable(err));
 }
 
 QTEST_MAIN(tst_AiCore)

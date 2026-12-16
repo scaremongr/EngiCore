@@ -1,0 +1,6 @@
+{
+  "op": "modify_geometry",
+  "action": "unsupported_write_v9",
+  "file_path": "source.dwg",
+  "output_path": "dest.dwg"
+}

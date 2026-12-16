@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "blocks": [],
+  "block_inserts": [],
+  "layers": [],
+  "completeness": {
+    "complete": true,
+    "xrefs_resolved": true
+  },
+  "future_optional_hint": "v2"
+}

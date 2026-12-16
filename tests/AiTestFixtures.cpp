@@ -205,6 +205,21 @@ QString findTestFixturesDir()
     return {};
 }
 
+QString findContractsDir()
+{
+    const QString envDir = qEnvironmentVariable("AICORE_CONTRACTS_DIR").trimmed();
+    if (!envDir.isEmpty() && QFileInfo(envDir).isDir()) {
+        return QDir::cleanPath(QFileInfo(envDir).absoluteFilePath());
+    }
+    for (const QString &base : candidateSearchRoots()) {
+        const QString cand = QDir(base).filePath(QStringLiteral("contracts"));
+        if (QFileInfo(cand).isDir()) {
+            return QDir::cleanPath(QFileInfo(cand).absoluteFilePath());
+        }
+    }
+    return {};
+}
+
 bool buildDocxFromBlocks(const QString &outPath,
                          const QString &title,
                          const QJsonArray &blocks,

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aicore.local/contracts/v1/dwg_protocol.schema.json",
+  "title": "AiCore DWG Protocol v1 Capabilities & Inspect Contract",
+  "type": "object",
+  "required": ["protocol_version", "schema_version", "read_ops", "write_ops", "capabilities"],
+  "additionalProperties": true,
+  "properties": {
+    "protocol_version": { "type": "string", "pattern": "^1\\." },
+    "schema_version": { "type": "integer", "const": 1 },
+    "read_ops": { "type": "array", "items": { "type": "string" } },
+    "write_ops": { "type": "array", "items": { "type": "string" } },
+    "modify_actions": { "type": "array", "items": { "type": "string" } },
+    "capabilities": { "type": "array", "items": { "type": "string" } }
+  }
+}

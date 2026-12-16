@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "run_id": "demo-17",
+  "execution": "completed",
+  "complete": true,
+  "required_areas": ["equipment_count"],
+  "coverage": {
+    "equipment_count": { "state": "complete", "processed": 4, "expected": 4 },
+    "recalculation": { "state": "not_applicable", "reason": "no_recalc" }
+  },
+  "document_refs": [
+    {
+      "logical_id": "drawing_1",
+      "source_kind": "local_file",
+      "revision": "d2",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "format": "dwg",
+      "display_path": "drawing.dwg"
+    }
+  ],
+  "locators": [
+    {
+      "kind": "dwg_entity",
+      "document_ref": {
+        "logical_id": "drawing_1",
+        "source_kind": "local_file",
+        "revision": "d2",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "format": "dwg"
+      },
+      "address": {
+        "space": "ModelSpace",
+        "layout": "Model",
+        "handle": "A1"
+      }
+    }
+  ],
+  "findings": [],
+  "artifacts": [],
+  "limitations": ["no_recalc"],
+  "output_truncated": false,
+  "input_truncated": false,
+  "comparison_scope": "xlsx_cells_values_and_formulas_no_recalc",
+  "engine_version": "1.0"
+}

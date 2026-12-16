@@ -45,6 +45,7 @@ bool requireDwgCoreExe(QString &exeOut, QString *errOut = nullptr);
 bool createSampleDwgWithAttrsAndText(const QString &outPath, QString *errOut = nullptr);
 
 QString findTestFixturesDir();
+QString findContractsDir();
 
 bool buildDocxFromBlocks(const QString &outPath,
                          const QString &title,

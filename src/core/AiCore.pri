@@ -32,6 +32,7 @@ HEADERS += \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/artifacts/AiDraftTransaction.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/contracts/AiContractValidator.h \
     $$PWD/contracts/AiCoreContracts.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiOfficeConversionAdapter.h \
@@ -84,6 +85,7 @@ SOURCES += \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/artifacts/AiDraftTransaction.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/contracts/AiContractValidator.cpp \
     $$PWD/contracts/AiCoreContracts.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiOfficeConversionAdapter.cpp \
