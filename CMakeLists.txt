@@ -100,6 +100,7 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiOutboundEgressGate.h
     src/core/security/AiScopedDlpReleaseVault.h
     src/core/security/AiUnifiedPolicyEngine.h
+    src/core/security/AiVisionPrivacyGate.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -172,6 +173,7 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiOutboundEgressGate.cpp
     src/core/security/AiScopedDlpReleaseVault.cpp
     src/core/security/AiUnifiedPolicyEngine.cpp
+    src/core/security/AiVisionPrivacyGate.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp
