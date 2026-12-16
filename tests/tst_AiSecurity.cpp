@@ -11,6 +11,7 @@
 #include "security/AiDataResidencyAndNerEvaluator.h"
 #include "security/AiHostDbBoundaryGuard.h"
 #include "security/AiOutboundEgressGate.h"
+#include "security/AiPortableSecretAndSiemAdapter.h"
 #include "security/AiProviderQualificationController.h"
 #include "security/AiScopedDlpReleaseVault.h"
 #include "security/AiSecurityDecisionJournal.h"
@@ -50,6 +51,7 @@ private slots:
     void testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink();
     void testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics();
     void testSec10ProviderQualificationAdminGateRiskMatrixAndMidSessionRevocation();
+    void testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegration();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -1154,6 +1156,124 @@ void tst_AiSecurity::testSec10ProviderQualificationAdminGateRiskMatrixAndMidSess
         activeSess, QStringLiteral("ext_chat_primary"), t0 + 301);
     QCOMPARE(req2AfterRevoke.allowed, false);
     QCOMPARE(req2AfterRevoke.decisionCode, QStringLiteral("provider_revoked_mid_session"));
+}
+
+namespace {
+
+class MockEnterpriseSiemSink final : public IAiEnterpriseSiemSink
+{
+public:
+    QStringList cefEvents;
+    QList<QJsonObject> ocsfEvents;
+
+    bool transmitEvent(const QString &cefLine, const QJsonObject &ocsfJson, QString *) override
+    {
+        cefEvents.append(cefLine);
+        ocsfEvents.append(ocsfJson);
+        return true;
+    }
+};
+
+} // namespace
+
+void tst_AiSecurity::testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegration()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const qint64 t0 = 1700400000000LL;
+
+    // 1. Second-OS release profile contains ONLY channels that passed qualification
+    const QStringList allChannels = {
+        QStringLiteral("local_offline_core"),
+        QStringLiteral("ext_chat_qualified"),
+        QStringLiteral("unqualified_experimental_web"),
+        QStringLiteral("raw_sql_debug_channel")
+    };
+    const QStringList qualifiedChannels = {
+        QStringLiteral("local_offline_core"),
+        QStringLiteral("ext_chat_qualified")
+    };
+
+    const AiPortableReleaseProfile linuxNoKeyring = AiPortableSecretAndSiemAdapter::buildSecondOsReleaseProfile(
+        AiTargetOsPlatform::LinuxSecretService, /*osProtectedStoreAvailable=*/false, allChannels, qualifiedChannels);
+    QCOMPARE(linuxNoKeyring.qualifiedReleaseChannels, qualifiedChannels);
+    QVERIFY(!linuxNoKeyring.qualifiedReleaseChannels.contains(QStringLiteral("unqualified_experimental_web")));
+    QVERIFY(!linuxNoKeyring.qualifiedReleaseChannels.contains(QStringLiteral("raw_sql_debug_channel")));
+    QCOMPARE(linuxNoKeyring.persistentSensitiveStorageAllowed, false);
+
+    // Unavailable protected store -> persistent storage of sensitive data DISABLED (zero bytes on disk)
+    AiDpapiOrMockKeyStore osStore(/*simulatedAvailable=*/false, false);
+    const QString blockedPath = tmp.filePath(QStringLiteral("posix_no_keyring/key_ref.json"));
+    const AiStorageOpResult noPersist = AiPortableSecretAndSiemAdapter::persistSensitiveUnderOsProfile(
+        linuxNoKeyring, blockedPath, QByteArrayLiteral("SYNTH_LINUX_SECRET"), &osStore);
+    QCOMPARE(noPersist.ok, false);
+    QCOMPARE(noPersist.decisionCode, QStringLiteral("protected_os_store_unavailable_persistence_disabled"));
+    QVERIFY(!QFile::exists(blockedPath));
+
+    // With Linux SecretService available -> qualified channels + sealed reference works
+    const AiPortableReleaseProfile linuxKeyringOk = AiPortableSecretAndSiemAdapter::buildSecondOsReleaseProfile(
+        AiTargetOsPlatform::LinuxSecretService, /*osProtectedStoreAvailable=*/true, allChannels, qualifiedChannels);
+    QCOMPARE(linuxKeyringOk.persistentSensitiveStorageAllowed, true);
+    osStore.setSimulatedAvailable(true);
+    const QString okKeyRefPath = tmp.filePath(QStringLiteral("posix_keyring/key_ref.json"));
+    QVERIFY(AiPortableSecretAndSiemAdapter::persistSensitiveUnderOsProfile(
+                linuxKeyringOk, okKeyRefPath, QByteArrayLiteral("SYNTH_LINUX_SECRET"), &osStore)
+                .ok);
+
+    // 2. Backup & Recovery drill (corrupted backup rejected; intact backup restores + SHA-256 verified)
+    const AiBackupBundle backup = AiPortableSecretAndSiemAdapter::createBackupBundle(
+        QStringLiteral("bkp-1"), QByteArrayLiteral("{\"policy_version\":\"sec-v2\",\"journal_tip\":\"abc\"}"), t0);
+    AiBackupBundle tamperedBackup = backup;
+    tamperedBackup.payloadBytes.replace("sec-v2", "sec-xx");
+    QCOMPARE(AiPortableSecretAndSiemAdapter::runBackupRecoveryDrill(
+                 tamperedBackup, tmp.filePath(QStringLiteral("restore")), QStringLiteral("state.json"))
+                 .decisionCode,
+             QStringLiteral("backup_integrity_mismatch"));
+
+    const AiDrillResult restoreOk = AiPortableSecretAndSiemAdapter::runBackupRecoveryDrill(
+        backup, tmp.filePath(QStringLiteral("restore")), QStringLiteral("state.json"));
+    QCOMPARE(restoreOk.ok, true);
+    QCOMPARE(restoreOk.decisionCode, QStringLiteral("recovery_drill_verified"));
+
+    // 3. Live role downgrade drill revokes elevated grants and logs in decision journal
+    AiChannelAuthzGuard authz;
+    authz.issueGrant({
+        QStringLiteral("admin-grant-1"), QStringLiteral("alice"), AiInvocationChannel::BridgeIpc,
+        {QStringLiteral("tools/call:*")}, {10}, /*allowWrites=*/true, t0, t0 + 60000LL, false
+    });
+    QCOMPARE(authz.authorizeOperation(AiInvocationChannel::BridgeIpc, QStringLiteral("admin-grant-1"),
+                                      QStringLiteral("tools/call:write"), 10, true, t0 + 100)
+                 .allowed,
+             true);
+
+    AiSecurityDecisionJournal journal(tmp.filePath(QStringLiteral("sec11_journal")), 50);
+    const AiDrillResult downgrade = AiPortableSecretAndSiemAdapter::applyLiveRoleChange(
+        AiOperationalRole::ReadOnlyReviewer, {QStringLiteral("admin-grant-1")}, &authz, &journal);
+    QCOMPARE(downgrade.ok, true);
+    QCOMPARE(downgrade.affectedItems, 1);
+    QCOMPARE(authz.authorizeOperation(AiInvocationChannel::BridgeIpc, QStringLiteral("admin-grant-1"),
+                                      QStringLiteral("tools/call:write"), 10, true, t0 + 200)
+                 .decisionCode,
+             QStringLiteral("grant_revoked"));
+
+    // 4. Enterprise SIEM export (CEF + OCSF JSON, payload-free)
+    MockEnterpriseSiemSink siemSink;
+    const AiSiemBatchDeliveryReport siemRep = AiPortableSecretAndSiemAdapter::deliverBatchToSiem(
+        journal.loadAllRecords(), &siemSink);
+    QCOMPARE(siemRep.ok, true);
+    QCOMPARE(siemRep.deliveredCount, 1);
+    QVERIFY(siemSink.cefEvents.first().startsWith(QStringLiteral("CEF:0|AiCore|SecurityDecisionGate|1.0|")));
+    QCOMPARE(siemSink.ocsfEvents.first().value(QStringLiteral("payload_included")).toBool(), false);
+    QCOMPARE(siemSink.ocsfEvents.first().value(QStringLiteral("outcome")).toString(), QStringLiteral("revoked"));
+
+    // 5. Full user/project data erasure removes disk tree & keystore secrets
+    const QString eraseRoot = tmp.filePath(QStringLiteral("posix_keyring"));
+    const AiDrillResult erasure = AiPortableSecretAndSiemAdapter::purgeAllUserAndProjectData(
+        eraseRoot, {okKeyRefPath}, &osStore);
+    QCOMPARE(erasure.ok, true);
+    QCOMPARE(erasure.decisionCode, QStringLiteral("erasure_verified"));
+    QVERIFY(!QDir(eraseRoot).exists());
+    QCOMPARE(osStore.containsSecret(okKeyRefPath), false);
 }
 
 QTEST_MAIN(tst_AiSecurity)
