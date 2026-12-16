@@ -7,6 +7,7 @@
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
 #include "security/AiOutboundEgressGate.h"
+#include "security/AiScopedDlpReleaseVault.h"
 #include "security/AiUnifiedPolicyEngine.h"
 
 #ifdef AICORE_HAS_UI
@@ -31,6 +32,7 @@ class tst_AiSecurity : public QObject
 private slots:
     void testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards();
     void testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak();
+    void testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -204,6 +206,144 @@ void tst_AiSecurity::testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak()
     redirectEscalated.resolvedFinalUrl = QUrl(QStringLiteral("https://api.openai.com/v1/chat"));
     QCOMPARE(AiOutboundEgressGate::evaluateAndAudit(redirectEscalated).decisionCode, QStringLiteral("redirect_destination_escalated"));
     QCOMPARE(sink.recordedCount(), 0);
+}
+
+void tst_AiSecurity::testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease()
+{
+    const qint64 t0 = 1700000000000LL;
+    AiScopedDlpReleaseVault vault({
+        QStringLiteral("proj-alpha"),
+        QStringLiteral("sess-101"),
+        t0,
+        60000LL
+    });
+
+    const QString secretProjectName = QStringLiteral("SYNTH_SECRET_PLANT_ALPHA");
+    const QString secretAuthor = QStringLiteral("Ivanov_Synthetic_Lead");
+    vault.registerSensitiveValue(QStringLiteral("PROJECT_NAME"), secretProjectName, t0);
+    vault.registerSensitiveValue(QStringLiteral("PERSON"), secretAuthor, t0);
+
+    // 1. Text with URL + userinfo + query secret, Windows & UNC paths, and registered synthetic literals
+    const QString rawNarrative = QStringLiteral(
+        "Object %1 owned by %2 stored at C:\\Confidential\\Alpha\\calc.xlsx and \\\\filesrv\\cad\\sheet.dwg; "
+        "endpoint https://user:secretPass@intranet.local/api?token=sk-AlphaSecret9988&doc=/srv/projects/alpha/spec.pdf")
+        .arg(secretProjectName, secretAuthor);
+
+    const QString workingNarrative = vault.sanitizeText(rawNarrative, t0);
+    QVERIFY(!vault.containsAnyOriginal(workingNarrative));
+    QVERIFY(!workingNarrative.contains(secretProjectName));
+    QVERIFY(!workingNarrative.contains(secretAuthor));
+    QVERIFY(!workingNarrative.contains(QStringLiteral("secretPass")));
+    QVERIFY(!workingNarrative.contains(QStringLiteral("C:\\Confidential")));
+    QVERIFY(!workingNarrative.contains(QStringLiteral("\\\\filesrv\\cad")));
+    QVERIFY(!workingNarrative.contains(QStringLiteral("sk-AlphaSecret9988")));
+    QVERIFY(workingNarrative.contains(QStringLiteral("[REF:p")));
+
+    // 2. Nested JSON, XML, and CSV sanitization without leaking originals into model/script/error/log contexts
+    const QString rawJson = QStringLiteral(
+        "{\"meta\":{\"author\":\"%1\",\"url\":\"https://intra.local/v1?key=ghp_SecretToken12345\"},\"items\":[{\"file\":\"C:\\\\Secret\\\\spec.docx\",\"owner\":\"%2\"}]}")
+        .arg(secretAuthor, secretProjectName);
+    const QString maskedJson = vault.sanitizeStructuredContent(QStringLiteral("json"), rawJson, t0);
+    QVERIFY(!vault.containsAnyOriginal(maskedJson));
+    QVERIFY(!maskedJson.contains(QStringLiteral("ghp_SecretToken12345")));
+    QVERIFY(!maskedJson.contains(QStringLiteral("C:\\Secret")));
+    QVERIFY(QJsonDocument::fromJson(maskedJson.toUtf8()).isObject());
+
+    const QString rawXml = QStringLiteral(
+        "<doc path=\"C:\\Secret\\xml_src.dwg\" endpoint=\"https://host.local/a?t=sk-XmlToken9988\"><owner>%1</owner></doc>")
+        .arg(secretAuthor);
+    const QString maskedXml = vault.sanitizeStructuredContent(QStringLiteral("xml"), rawXml, t0);
+    QVERIFY(!vault.containsAnyOriginal(maskedXml));
+    QVERIFY(!maskedXml.contains(QStringLiteral("sk-XmlToken9988")));
+    QVERIFY(!maskedXml.contains(QStringLiteral("xml_src.dwg")));
+
+    const QString rawCsv = QStringLiteral(
+        "id,client,filepath,url\n1,%1,C:\\Secret\\sheet.xlsx,https://ex.local/p?tok=sk-CsvToken8877\n")
+        .arg(secretProjectName);
+    const QString maskedCsv = vault.sanitizeStructuredContent(QStringLiteral("csv"), rawCsv, t0);
+    QVERIFY(!vault.containsAnyOriginal(maskedCsv));
+    QVERIFY(!maskedCsv.contains(QStringLiteral("sk-CsvToken8877")));
+
+    // Arbitrary model prompt, script result, error message, and diagnostic log scrubbing never leak originals
+    for (AiDlpConsumptionContext ctx : {
+             AiDlpConsumptionContext::ModelPrompt,
+             AiDlpConsumptionContext::ScriptExecution,
+             AiDlpConsumptionContext::ErrorMessage,
+             AiDlpConsumptionContext::DiagnosticLog}) {
+        const QString scrubbed = vault.redactForContext(ctx, rawNarrative, t0);
+        QVERIFY(!vault.containsAnyOriginal(scrubbed));
+        QVERIFY(!scrubbed.contains(QStringLiteral("secretPass")));
+    }
+
+    // Also route working narrative through AiOutboundEgressGate loopback mock sink and confirm zero original leakage
+    AiLoopbackMockSink sink;
+    QVERIFY(sink.start());
+    AiEgressRequest outReq;
+    outReq.purpose = AiOutboundPurpose::PrimaryChat;
+    outReq.primaryUrl = sink.endpointUrl();
+    outReq.policyContext.runtimeProfile = AiRuntimeProfile::Standard;
+    outReq.payloadPreview = workingNarrative.toUtf8();
+
+    const AiEgressDecision outDec = AiOutboundEgressGate::dispatchThroughGate(
+        outReq,
+        [&](const QUrl &url, QString *errOut) {
+            QNetworkAccessManager nam;
+            QNetworkRequest netReq(url);
+            netReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("text/plain"));
+            QNetworkReply *reply = nam.post(netReq, workingNarrative.toUtf8());
+            QEventLoop loop;
+            QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+            loop.exec();
+            const bool ok = (reply->error() == QNetworkReply::NoError);
+            if (!ok && errOut) {
+                *errOut = vault.redactForContext(AiDlpConsumptionContext::ErrorMessage, reply->errorString(), t0);
+            }
+            reply->deleteLater();
+            return ok;
+        });
+    QCOMPARE(outDec.allowed, true);
+    QCOMPARE(sink.recordedCount(), 1);
+    const QString sentText = QString::fromUtf8(sink.recordedPayloads().first());
+    QVERIFY(!vault.containsAnyOriginal(sentText));
+
+    // 3. Controlled local release checks: unconfirmed blocked; foreign project/session/expired blocked; approved succeeds with hash
+    AiScopedReleaseRequest relReq;
+    relReq.projectId = QStringLiteral("proj-alpha");
+    relReq.sessionId = QStringLiteral("sess-101");
+    relReq.draftId = QStringLiteral("draft-1");
+    relReq.workingText = workingNarrative;
+    relReq.userConfirmedRelease = false;
+    relReq.nowUtcMs = t0 + 1000;
+    QCOMPARE(vault.controlledRelease(relReq).decisionCode, QStringLiteral("release_confirmation_required"));
+
+    AiScopedReleaseRequest foreignProj = relReq;
+    foreignProj.userConfirmedRelease = true;
+    foreignProj.projectId = QStringLiteral("proj-beta");
+    const AiScopedReleaseResult foreignProjRes = vault.controlledRelease(foreignProj);
+    QCOMPARE(foreignProjRes.ok, false);
+    QCOMPARE(foreignProjRes.decisionCode, QStringLiteral("foreign_or_expired_dlp_ref"));
+    QVERIFY(!foreignProjRes.rejectedRefs.isEmpty());
+
+    AiScopedReleaseRequest foreignSess = relReq;
+    foreignSess.userConfirmedRelease = true;
+    foreignSess.sessionId = QStringLiteral("sess-999");
+    QCOMPARE(vault.controlledRelease(foreignSess).decisionCode, QStringLiteral("foreign_or_expired_dlp_ref"));
+
+    AiScopedReleaseRequest expiredReq = relReq;
+    expiredReq.userConfirmedRelease = true;
+    expiredReq.nowUtcMs = t0 + 120000LL;
+    QCOMPARE(vault.controlledRelease(expiredReq).decisionCode, QStringLiteral("foreign_or_expired_dlp_ref"));
+
+    AiScopedReleaseRequest approvedReq = relReq;
+    approvedReq.userConfirmedRelease = true;
+    approvedReq.nowUtcMs = t0 + 5000LL;
+    const AiScopedReleaseResult okRes = vault.controlledRelease(approvedReq);
+    QCOMPARE(okRes.ok, true);
+    QCOMPARE(okRes.decisionCode, QStringLiteral("controlled_release_verified"));
+    QCOMPARE(okRes.releasedContent, rawNarrative);
+    QVERIFY(okRes.substitutedCount >= 4);
+    QCOMPARE(okRes.finalReleaseSha256, QCryptographicHash::hash(rawNarrative.toUtf8(), QCryptographicHash::Sha256).toHex());
+    QVERIFY(okRes.finalReleaseSha256 != okRes.workingSha256);
 }
 
 QTEST_MAIN(tst_AiSecurity)
