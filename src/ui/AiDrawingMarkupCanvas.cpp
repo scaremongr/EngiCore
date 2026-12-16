@@ -69,6 +69,7 @@ bool AiDrawingMarkupCanvas::setScene(const AiDrawingScene &scene, bool resetView
     mHoveredPickableIdx = -1;
     mHoveredAnnotationIdx = -1;
     mActiveSnapIdx = -1;
+    mActiveSnapCandidates.clear();
     mDrawing = false;
     mHasRuler = false;
     mLastMeasureText.clear();
@@ -100,6 +101,7 @@ void AiDrawingMarkupCanvas::setTool(Tool tool)
     mTool = tool;
     mDrawing = false;
     mActiveSnapIdx = -1;
+    mActiveSnapCandidates.clear();
     mDraftPolygonImg.clear();
     updateCursorShape();
     update();
@@ -121,8 +123,23 @@ void AiDrawingMarkupCanvas::setShowEntityHover(bool enabled)
 void AiDrawingMarkupCanvas::setOsnapEnabled(bool enabled)
 {
     mOsnapEnabled = enabled;
-    if (!enabled) mActiveSnapIdx = -1;
+    if (!enabled) {
+        mActiveSnapIdx = -1;
+        mActiveSnapCandidates.clear();
+    }
     update();
+}
+
+void AiDrawingMarkupCanvas::setOsnapQuery(const AiDrawingSnapQuery &query)
+{
+    mOsnapQuery = query;
+    mActiveSnapIdx = -1;
+    mActiveSnapCandidates.clear();
+    if (mMouseInside) {
+        updateHoverState(mLastMouseWidgetPos);
+    } else {
+        update();
+    }
 }
 
 void AiDrawingMarkupCanvas::setAnnotations(const QList<AiDrawingMarkupItem> &items, int selectedIndex)
@@ -345,6 +362,11 @@ int AiDrawingMarkupCanvas::mergeTileSnapPoints(const QList<AiDrawingSnapPoint> &
     return mScene.mergeTileSnapPoints(tileSnaps);
 }
 
+int AiDrawingMarkupCanvas::mergeTileSnapPoints(const AiDrawingSceneTile &tile)
+{
+    return mScene.mergeTileSnapPoints(tile);
+}
+
 bool AiDrawingMarkupCanvas::toolUsesOsnap(Tool t) const
 {
     return t == Tool::Polygon || t == Tool::MoveVector || t == Tool::Ruler || t == Tool::CalloutArrow;
@@ -352,9 +374,11 @@ bool AiDrawingMarkupCanvas::toolUsesOsnap(Tool t) const
 
 QPointF AiDrawingMarkupCanvas::resolveSnappedImgPos(const QPointF &rawImgPos,
                                                     Qt::KeyboardModifiers mods,
-                                                    int *outSnapIdx) const
+                                                    int *outSnapIdx,
+                                                    QList<int> *outCandidates) const
 {
     if (outSnapIdx) *outSnapIdx = -1;
+    if (outCandidates) outCandidates->clear();
     const Tool activeT = mDrawing ? mDraftTool : mTool;
     if (!mOsnapEnabled || mods.testFlag(Qt::AltModifier) || !toolUsesOsnap(activeT) || mScene.snapPoints.isEmpty()) {
         return rawImgPos;
@@ -363,10 +387,11 @@ QPointF AiDrawingMarkupCanvas::resolveSnappedImgPos(const QPointF &rawImgPos,
         return rawImgPos; // Magnetic polygon-close ring has priority over OSNAP
     }
     const double radiusImg = 13.0 / qMax(0.05, mScale);
-    const int hit = mScene.findNearestSnapPoint(rawImgPos, radiusImg);
-    if (hit >= 0 && hit < mScene.snapPoints.size()) {
-        if (outSnapIdx) *outSnapIdx = hit;
-        return mScene.snapPoints.at(hit).pixelPos;
+    const AiDrawingSnapQueryResult res = mScene.queryNearestSnapPoints(rawImgPos, radiusImg, mOsnapQuery);
+    if (res.hasMatch() && res.bestIndex < mScene.snapPoints.size()) {
+        if (outSnapIdx) *outSnapIdx = res.bestIndex;
+        if (outCandidates) *outCandidates = res.candidateIndices;
+        return mScene.snapPoints.at(res.bestIndex).pixelPos;
     }
     return rawImgPos;
 }
@@ -506,16 +531,35 @@ void AiDrawingMarkupCanvas::updateHoverState(const QPointF &widgetPos)
 
     const QPointF rawImgPos = widgetToImage(widgetPos);
     int snapIdx = -1;
-    const QPointF imgPos = resolveSnappedImgPos(rawImgPos, QGuiApplication::keyboardModifiers(), &snapIdx);
+    QList<int> snapCandidates;
+    const QPointF imgPos = resolveSnappedImgPos(rawImgPos, QGuiApplication::keyboardModifiers(), &snapIdx, &snapCandidates);
     const int prevSnap = mActiveSnapIdx;
     mActiveSnapIdx = (!mPanning) ? snapIdx : -1;
+    mActiveSnapCandidates = (!mPanning && mActiveSnapIdx >= 0) ? snapCandidates : QList<int>{};
 
     // Emit live CAD coordinates for bottom status bar
     QPointF worldPt;
     QString spaceTag, vpHandle, vpScale;
     if (mScene.mapPixelPointToNativeWorld(imgPos, worldPt, spaceTag, vpHandle, vpScale)) {
         if (mActiveSnapIdx >= 0 && mActiveSnapIdx < mScene.snapPoints.size()) {
-            worldPt = mScene.snapPoints.at(mActiveSnapIdx).worldPos;
+            const auto &snap = mScene.snapPoints.at(mActiveSnapIdx);
+            worldPt = snap.worldPos;
+            if (!snap.space.isEmpty()) {
+                spaceTag = snap.space;
+            }
+            if (spaceTag == QLatin1String("P")) {
+                vpHandle.clear();
+                vpScale.clear();
+            } else if (!snap.viewportHandle.isEmpty()) {
+                vpHandle = snap.viewportHandle;
+                vpScale.clear();
+                for (const auto &vp : mScene.viewports) {
+                    if (vp.handle.compare(vpHandle, Qt::CaseInsensitive) == 0) {
+                        vpScale = vp.scaleLabel;
+                        break;
+                    }
+                }
+            }
         }
         const QString spDesc = (spaceTag == QLatin1String("P"))
             ? tr("Лист (%1)").arg(mScene.layoutName)
@@ -530,6 +574,9 @@ void AiDrawingMarkupCanvas::updateHoverState(const QPointF &widgetPos)
                                   spDesc);
         if (mActiveSnapIdx >= 0 && mActiveSnapIdx < mScene.snapPoints.size()) {
             status += tr("   |   🧲 %1 (Alt — откл.)").arg(mScene.snapPoints.at(mActiveSnapIdx).kindNameRu());
+            if (mActiveSnapCandidates.size() > 1) {
+                status += tr(" · кандидатов: %1").arg(mActiveSnapCandidates.size());
+            }
         }
         emit cursorWorldChanged(status);
     }
@@ -1177,8 +1224,10 @@ void AiDrawingMarkupCanvas::mousePressEvent(QMouseEvent *event)
 
     const QPointF rawImgPos = widgetToImage(event->position());
     int pressSnapIdx = -1;
-    const QPointF imgPos = resolveSnappedImgPos(rawImgPos, event->modifiers(), &pressSnapIdx);
+    QList<int> pressCandidates;
+    const QPointF imgPos = resolveSnappedImgPos(rawImgPos, event->modifiers(), &pressSnapIdx, &pressCandidates);
     mActiveSnapIdx = pressSnapIdx;
+    mActiveSnapCandidates = (pressSnapIdx >= 0) ? pressCandidates : QList<int>{};
 
     // SmartPick mode: click CAD entity, Ctrl+Click multi-pick into selected annotation,
     // click existing annotation, or drag marquee box on empty space!
@@ -1286,8 +1335,10 @@ void AiDrawingMarkupCanvas::mouseMoveEvent(QMouseEvent *event)
     if (mDrawing) {
         const QPointF rawImgPos = widgetToImage(event->position());
         int moveSnapIdx = -1;
-        const QPointF imgPos = resolveSnappedImgPos(rawImgPos, event->modifiers(), &moveSnapIdx);
+        QList<int> moveCandidates;
+        const QPointF imgPos = resolveSnappedImgPos(rawImgPos, event->modifiers(), &moveSnapIdx, &moveCandidates);
         mActiveSnapIdx = moveSnapIdx;
+        mActiveSnapCandidates = (moveSnapIdx >= 0) ? moveCandidates : QList<int>{};
         mDraftCurrentImg = imgPos;
         if (mDraftTool == Tool::RectBox) {
             mDraftRectEntityCount = mScene.countPickablesInPixelRect(QRectF(mDraftStartImg, mDraftCurrentImg).normalized());
@@ -1541,6 +1592,7 @@ void AiDrawingMarkupCanvas::leaveEvent(QEvent *event)
     mMouseInside = false;
     mHoveredPickableIdx = -1;
     mActiveSnapIdx = -1;
+    mActiveSnapCandidates.clear();
     update();
     QWidget::leaveEvent(event);
 }

@@ -48,7 +48,11 @@ public:
 
     void setOsnapEnabled(bool enabled);
     bool osnapEnabled() const { return mOsnapEnabled; }
+    void setOsnapQuery(const AiDrawingSnapQuery &query);
+    AiDrawingSnapQuery osnapQuery() const { return mOsnapQuery; }
     int activeSnapIndex() const { return mActiveSnapIdx; }
+    QList<int> activeSnapCandidates() const { return mActiveSnapCandidates; }
+    bool isActiveSnapAmbiguous() const { return mActiveSnapCandidates.size() > 1; }
 
     void setAnnotations(const QList<AiDrawingMarkupItem> &items, int selectedIndex = -1);
     void setSelectedAnnotation(int index);
@@ -75,6 +79,7 @@ public:
     int cachedTileCount() const { return mTileCache.size(); }
     int mergeTilePickables(const QList<AiDrawingPickable> &tilePickables);
     int mergeTileSnapPoints(const QList<AiDrawingSnapPoint> &tileSnaps);
+    int mergeTileSnapPoints(const AiDrawingSceneTile &tile);
 
     void clearRuler();
     QString lastMeasurementText() const { return mLastMeasureText; }
@@ -118,7 +123,10 @@ private:
     void commitPolygonDraft();
     bool isNearPolygonStart(const QPointF &imgPos) const;
     bool toolUsesOsnap(Tool t) const;
-    QPointF resolveSnappedImgPos(const QPointF &rawImgPos, Qt::KeyboardModifiers mods, int *outSnapIdx = nullptr) const;
+    QPointF resolveSnappedImgPos(const QPointF &rawImgPos,
+                                 Qt::KeyboardModifiers mods,
+                                 int *outSnapIdx = nullptr,
+                                 QList<int> *outCandidates = nullptr) const;
     void drawSnapMarker(class QPainter &p);
     void drawHoverHud(class QPainter &p);
     void drawHdStatusBadge(class QPainter &p);
@@ -157,7 +165,9 @@ private:
     AiDrawingMarkupItem::Category mActiveCategory = AiDrawingMarkupItem::Category::Modify;
     bool mShowEntityHover = true;
     bool mOsnapEnabled = true;
+    AiDrawingSnapQuery mOsnapQuery;
     int mActiveSnapIdx = -1;
+    QList<int> mActiveSnapCandidates;
 
     QList<AiDrawingMarkupItem> mItems;
     int mSelectedIndex = -1;

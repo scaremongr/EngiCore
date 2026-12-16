@@ -397,6 +397,15 @@ function Test-AiCoreConfiguration {
     }
 
     if ($Ui -eq 'ON') {
+        $uiSlots = @(
+            'testCad03MergeTileSnapPointsViewportAndSpaceCoincidence',
+            'testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates',
+            'testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation'
+        )
+        $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
+        $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'
+        Run-MandatoryQTest -StepName "${prefix}_qtest_ui" -Executable $uiProgram -LogPath $uiLog -RequiredSlots $uiSlots
+
         $appExe = Join-Path $build 'bin\Release\AiEngineer.exe'
         Invoke-TimedStep -StepName "${prefix}_local_pilot_smoke" -LogPath '' -Action {
             $totals.mandatory_checked += 1

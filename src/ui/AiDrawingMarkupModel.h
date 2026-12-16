@@ -18,6 +18,7 @@
 
 struct AiDrawingPickableGrid;
 struct AiDrawingSnapGrid;
+struct AiDrawingSceneTile;
 
 struct AICOREUI_EXPORT AiDrawingSnapPoint {
     enum class Kind {
@@ -32,7 +33,38 @@ struct AICOREUI_EXPORT AiDrawingSnapPoint {
     QString space;          // "M" or "P"
     QString viewportHandle; // non-empty when projected through PaperSpace Viewport
 
+    // Optional F02 source provenance for distinguishing coincident entities, occurrences,
+    // curve segments, and stale document revisions without breaking 5/7-element JSON inputs.
+    QString sourceRevision;
+    QString entityHandle;
+    QString insertPath;
+    int segmentIndex = -1;
+
+    QString kindCode() const;
     QString kindNameRu() const;
+};
+
+enum class AiDrawingSnapSpaceFilter {
+    Any = 0,
+    PaperSpace, // "P"
+    ModelSpace  // "M" (optionally narrowed by viewportHandle)
+};
+
+struct AICOREUI_EXPORT AiDrawingSnapQuery {
+    AiDrawingSnapSpaceFilter spaceFilter = AiDrawingSnapSpaceFilter::Any;
+    QString viewportHandle;           // non-empty restricts ModelSpace snaps to this viewport (case-insensitive)
+    QString requiredDocumentRevision; // non-empty skips snaps with non-empty mismatching sourceRevision
+    double tieToleranceImgPx = 0.02;  // overview-pixel score tie window (absorbs 0.01 JSON pixel rounding)
+};
+
+struct AICOREUI_EXPORT AiDrawingSnapQueryResult {
+    int bestIndex = -1;
+    double bestDistanceImgPx = 0.0;
+    double bestScore = 0.0;
+    bool ambiguous = false;
+    QList<int> candidateIndices; // all tied best-scoring indices in deterministic canonical order
+
+    bool hasMatch() const { return bestIndex >= 0; }
 };
 
 struct AICOREUI_EXPORT AiDrawingPickable {
@@ -114,6 +146,10 @@ struct AICOREUI_EXPORT AiDrawingScene {
     int pickablesTotal = 0;
     bool pickablesTruncated = false;
 
+    int snapPointsTotal = 0;
+    bool snapPointsTruncated = false;
+    QString snapIncompletenessReason;
+
     QList<AiDrawingLayoutInfo> availableLayouts;
     QList<AiDrawingLayerInfo> layers;
     QList<AiDrawingViewportInfo> viewports;
@@ -184,8 +220,23 @@ struct AICOREUI_EXPORT AiDrawingScene {
     /// Prefers Endpoint/Center over Midpoint when distances are nearly tied.
     int findNearestSnapPoint(const QPointF &imgPos, double maxRadiusImgPx) const;
 
-    /// Merges high-detail CAD OSNAP points from a zoomed HD tile into the scene (deduplicated).
+    /// Space/viewport/revision-filtered CAD OSNAP query returning the deterministic winning index
+    /// and optionally all equidistant/tied candidate indices when ambiguous.
+    int findNearestSnapPoint(const QPointF &imgPos,
+                             double maxRadiusImgPx,
+                             const AiDrawingSnapQuery &query,
+                             QList<int> *ambiguousCandidatesOut = nullptr) const;
+
+    /// Detailed CAD OSNAP query returning deterministic winner, distance/score, ambiguity flag,
+    /// and canonical list of all tied candidate indices.
+    AiDrawingSnapQueryResult queryNearestSnapPoints(const QPointF &imgPos,
+                                                    double maxRadiusImgPx,
+                                                    const AiDrawingSnapQuery &query = {}) const;
+
+    /// Merges high-detail CAD OSNAP points from a zoomed HD tile into the scene
+    /// (deduplicated by kind, space, viewport, world coordinates, and optional F02 source provenance).
     int mergeTileSnapPoints(const QList<AiDrawingSnapPoint> &tileSnaps, int maxTotalSnaps = 24000);
+    int mergeTileSnapPoints(const AiDrawingSceneTile &tile, int maxTotalSnaps = 24000);
 
     QString formatCoord(double v) const;
 };
@@ -199,6 +250,9 @@ struct AICOREUI_EXPORT AiDrawingSceneTile {
     QRectF actualWorldBounds;   // exact canvas-world bounds of [0..width, 0..height]
     QRectF overviewPixelRect;   // exact sub-rect inside overview image coordinates
     double pixelsPerOverviewPx = 1.0;
+    int snapPointsTotal = 0;
+    bool snapPointsTruncated = false;
+    QString snapIncompletenessReason;
     QList<AiDrawingPickable> pickables; // pixelBounds already mapped into overview image coordinates
     QList<AiDrawingSnapPoint> snapPoints; // pixelPos already mapped into overview image coordinates
 

@@ -1,0 +1,397 @@
+#include "AiDrawingMarkupCanvas.h"
+#include "AiDrawingMarkupModel.h"
+#include "AiDwgEngine.h"
+
+#include <QDir>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include <cmath>
+#include <limits>
+
+namespace {
+
+AiDrawingScene makeRequest4PaperScene(const QString &imgPath = QStringLiteral("overview.png"))
+{
+    AiDrawingScene s;
+    s.valid = true;
+    s.isPaperSpace = true;
+    s.layoutName = QStringLiteral("Layout1");
+    s.unitsCode = QStringLiteral("mm");
+    s.unitsLabel = QStringLiteral("мм");
+    s.worldBounds = QRectF(40.0, 30.0, 20.0, 20.0);
+    s.imageWidth = 800;
+    s.imageHeight = 800;
+    s.scale = 40.0;
+    s.offsetX = 0.0;
+    s.offsetY = 0.0;
+    s.imagePath = imgPath;
+
+    AiDrawingViewportInfo vp54;
+    vp54.handle = QStringLiteral("54");
+    vp54.scaleLabel = QStringLiteral("1:10");
+    vp54.modelToPaperScale = 0.1;
+    vp54.pixelBounds = QRectF(100, 100, 600, 600);
+    s.viewports.append(vp54);
+    return s;
+}
+
+} // namespace
+
+class tst_AiDrawingUi : public QObject
+{
+    Q_OBJECT
+private slots:
+    void testCad03MergeTileSnapPointsViewportAndSpaceCoincidence();
+    void testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates();
+    void testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation();
+};
+
+void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
+{
+    // Request #4 & #8: Layout1 PaperSpace scene 800x800, world_bbox [40,30,60,50], scale=40, offset=0.
+    // Endpoint P(48,40) and Viewport #54 projected M(96,194) both land on pixel (320, 400).
+    for (bool reverseOrder : {false, true}) {
+        AiDrawingScene scene = makeRequest4PaperScene();
+
+        QJsonArray snapsArr;
+        const QJsonArray paperEnd{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString()};
+        const QJsonArray modelEnd{320, 400, 96, 194, QStringLiteral("E"), QStringLiteral("M"), QStringLiteral("54")};
+        if (reverseOrder) {
+            snapsArr.append(modelEnd);
+            snapsArr.append(paperEnd);
+        } else {
+            snapsArr.append(paperEnd);
+            snapsArr.append(modelEnd);
+        }
+
+        const QJsonObject tileJson{
+            {QStringLiteral("image_path"), QStringLiteral("tile.png")},
+            {QStringLiteral("width"), 800},
+            {QStringLiteral("height"), 800},
+            {QStringLiteral("actual_world_bbox"), QJsonArray{40.0, 30.0, 60.0, 50.0}},
+            {QStringLiteral("snap_points"), snapsArr}
+        };
+
+        const AiDrawingSceneTile tile = AiDrawingSceneTile::fromJson(tileJson, scene);
+        QCOMPARE(tile.valid, true);
+        QCOMPARE(tile.snapPoints.size(), 2);
+
+        const int addedFirst = scene.mergeTileSnapPoints(tile);
+        QCOMPARE(addedFirst, 2);
+        QCOMPARE(scene.snapPoints.size(), 2);
+
+        // Re-merging exact same tile adds 0 duplicates
+        const int addedRepeat = scene.mergeTileSnapPoints(tile);
+        QCOMPARE(addedRepeat, 0);
+        QCOMPARE(scene.snapPoints.size(), 2);
+
+        // Merging a sub-tile covering [44, 34, 52, 46] with tiny sub-pixel rounding jitter also deduplicates cleanly
+        const QJsonObject subTileJson{
+            {QStringLiteral("image_path"), QStringLiteral("tile2.png")},
+            {QStringLiteral("width"), 800},
+            {QStringLiteral("height"), 800},
+            {QStringLiteral("actual_world_bbox"), QJsonArray{44.0, 34.0, 52.0, 46.0}},
+            {QStringLiteral("snap_points"), QJsonArray{
+                // Sub-tile pixel coords (400, 400) map back near overview (320, 400)
+                QJsonArray{400.2, 400.1, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString()},
+                QJsonArray{400.2, 400.1, 96, 194, QStringLiteral("E"), QStringLiteral("M"), QStringLiteral("54")}
+            }}
+        };
+        const AiDrawingSceneTile subTile = AiDrawingSceneTile::fromJson(subTileJson, scene);
+        QCOMPARE(subTile.valid, true);
+        QCOMPARE(scene.mergeTileSnapPoints(subTile), 0);
+        QCOMPARE(scene.snapPoints.size(), 2);
+    }
+
+    // Two different PaperSpace viewports ("54" and "55") projecting the exact same ModelSpace point (96,194)
+    AiDrawingScene twoVpScene = makeRequest4PaperScene();
+    const AiDrawingSceneTile twoVpTile = AiDrawingSceneTile::fromJson(
+        QJsonObject{
+            {QStringLiteral("image_path"), QStringLiteral("tile_2vp.png")},
+            {QStringLiteral("width"), 800},
+            {QStringLiteral("height"), 800},
+            {QStringLiteral("actual_world_bbox"), QJsonArray{40.0, 30.0, 60.0, 50.0}},
+            {QStringLiteral("snap_points"), QJsonArray{
+                QJsonArray{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString()},
+                QJsonArray{320, 400, 96, 194, QStringLiteral("E"), QStringLiteral("M"), QStringLiteral("54")},
+                QJsonArray{320, 400, 96, 194, QStringLiteral("E"), QStringLiteral("M"), QStringLiteral("55")}
+            }}
+        },
+        twoVpScene);
+    QCOMPARE(twoVpTile.snapPoints.size(), 3);
+    QCOMPARE(twoVpScene.mergeTileSnapPoints(twoVpTile), 3);
+    QCOMPARE(twoVpScene.snapPoints.size(), 3);
+}
+
+void tst_AiDrawingUi::testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates()
+{
+    // Request #8 geometry at query center (48, 40.25) -> pixel (320, 390), distance 0.25 paper units = 10 px:
+    //   1) P(48, 40)        -> pixel (320, 400), distance 10 px
+    //   2) M(96, 194, vp54) -> pixel (320, 400), distance 10 px
+    //   3) M(97, 194, vp54) -> pixel (320, 380) (projected circle center/point at sheet (48, 40.5)), distance 10 px
+    QPointF winnerAnyForward;
+    for (bool reverseOrder : {false, true}) {
+        AiDrawingScene scene = makeRequest4PaperScene();
+        QJsonArray pts;
+        const QJsonArray pEnd{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString()};
+        const QJsonArray mLine{320, 400, 96, 194, QStringLiteral("E"), QStringLiteral("M"), QStringLiteral("54")};
+        const QJsonArray mCircle{320, 380, 97, 194, QStringLiteral("C"), QStringLiteral("M"), QStringLiteral("54")};
+        if (reverseOrder) {
+            pts.append(mCircle);
+            pts.append(mLine);
+            pts.append(pEnd);
+        } else {
+            pts.append(pEnd);
+            pts.append(mLine);
+            pts.append(mCircle);
+        }
+
+        const AiDrawingSceneTile tile = AiDrawingSceneTile::fromJson(
+            QJsonObject{
+                {QStringLiteral("image_path"), QStringLiteral("tile_amb.png")},
+                {QStringLiteral("width"), 800},
+                {QStringLiteral("height"), 800},
+                {QStringLiteral("actual_world_bbox"), QJsonArray{40.0, 30.0, 60.0, 50.0}},
+                {QStringLiteral("snap_points"), pts}
+            },
+            scene);
+        QCOMPARE(scene.mergeTileSnapPoints(tile), 3);
+
+        // 1. Any space: all 3 equidistant candidates are surfaced without dropping circle or model candidate
+        const AiDrawingSnapQueryResult anyRes = scene.queryNearestSnapPoints(QPointF(320.0, 390.0), 12.0);
+        QCOMPARE(anyRes.hasMatch(), true);
+        QCOMPARE(anyRes.ambiguous, true);
+        QCOMPARE(anyRes.candidateIndices.size(), 3);
+        const QPointF chosenWorld = scene.snapPoints.at(anyRes.bestIndex).worldPos;
+        if (!reverseOrder) {
+            winnerAnyForward = chosenWorld;
+        } else {
+            // Canonical winner is order-independent (native PaperSpace beats ModelSpace regardless of insertion order)
+            QCOMPARE(chosenWorld, winnerAnyForward);
+        }
+        QCOMPARE(scene.snapPoints.at(anyRes.bestIndex).space, QStringLiteral("P"));
+        QCOMPARE(scene.snapPoints.at(anyRes.bestIndex).worldPos, QPointF(48.0, 40.0));
+
+        // Legacy single-arg overload remains compatible and delegates deterministically
+        QCOMPARE(scene.findNearestSnapPoint(QPointF(320.0, 390.0), 12.0), anyRes.bestIndex);
+
+        // 2. Explicit PaperSpace filter selects P(48,40) unambiguously
+        AiDrawingSnapQuery pQuery;
+        pQuery.spaceFilter = AiDrawingSnapSpaceFilter::PaperSpace;
+        const AiDrawingSnapQueryResult pRes = scene.queryNearestSnapPoints(QPointF(320.0, 390.0), 12.0, pQuery);
+        QCOMPARE(pRes.hasMatch(), true);
+        QCOMPARE(pRes.ambiguous, false);
+        QCOMPARE(pRes.candidateIndices.size(), 1);
+        QCOMPARE(scene.snapPoints.at(pRes.bestIndex).space, QStringLiteral("P"));
+        QCOMPARE(scene.snapPoints.at(pRes.bestIndex).worldPos, QPointF(48.0, 40.0));
+
+        // 3. Explicit ModelSpace + viewport "54" excludes P(48,40) and returns both M(96,194) and M(97,194)
+        AiDrawingSnapQuery m54Query;
+        m54Query.spaceFilter = AiDrawingSnapSpaceFilter::ModelSpace;
+        m54Query.viewportHandle = QStringLiteral("54");
+        QList<int> mCandidates;
+        const int mIdx = scene.findNearestSnapPoint(QPointF(320.0, 390.0), 12.0, m54Query, &mCandidates);
+        QVERIFY(mIdx >= 0);
+        QCOMPARE(mCandidates.size(), 2);
+        QCOMPARE(scene.snapPoints.at(mIdx).space, QStringLiteral("M"));
+        QCOMPARE(scene.snapPoints.at(mIdx).viewportHandle, QStringLiteral("54"));
+
+        // Non-matching viewport filter returns no match
+        AiDrawingSnapQuery m55Query = m54Query;
+        m55Query.viewportHandle = QStringLiteral("55");
+        QCOMPARE(scene.findNearestSnapPoint(QPointF(320.0, 390.0), 12.0, m55Query), -1);
+
+        // 4. Exercise 64x64 AiDrawingSnapGrid (>= 96 points) and verify identical ambiguity/space selection
+        for (int i = 0; i < 120; ++i) {
+            AiDrawingSnapPoint bg;
+            bg.pixelPos = QPointF(20.0 + i * 5.0, 20.0);
+            bg.worldPos = QPointF(40.5 + i * 0.1, 49.5);
+            bg.kind = AiDrawingSnapPoint::Kind::Endpoint;
+            bg.space = QStringLiteral("P");
+            scene.snapPoints.append(bg);
+        }
+        scene.snapGrid.reset();
+        const AiDrawingSnapQueryResult gridAny = scene.queryNearestSnapPoints(QPointF(320.0, 390.0), 12.0);
+        QCOMPARE(gridAny.ambiguous, true);
+        QCOMPARE(gridAny.candidateIndices.size(), 3);
+        const AiDrawingSnapQueryResult gridM = scene.queryNearestSnapPoints(QPointF(320.0, 390.0), 12.0, m54Query);
+        QCOMPARE(gridM.ambiguous, true);
+        QCOMPARE(gridM.candidateIndices.size(), 2);
+    }
+
+    // 5. Exercise AiDrawingMarkupCanvas OSNAP space filter integration offscreen
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString pngPath = tmp.filePath(QStringLiteral("canvas_test.png"));
+    QImage img(800, 800, QImage::Format_ARGB32);
+    img.fill(Qt::white);
+    QVERIFY(img.save(pngPath, "PNG"));
+
+    AiDrawingScene canvasScene = makeRequest4PaperScene(pngPath);
+    const AiDrawingSceneTile canvasTile = AiDrawingSceneTile::fromJson(
+        QJsonObject{
+            {QStringLiteral("image_path"), pngPath},
+            {QStringLiteral("width"), 800},
+            {QStringLiteral("height"), 800},
+            {QStringLiteral("actual_world_bbox"), QJsonArray{40.0, 30.0, 60.0, 50.0}},
+            {QStringLiteral("snap_points"), QJsonArray{
+                QJsonArray{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString()},
+                QJsonArray{320, 400, 96, 194, QStringLiteral("E"), QStringLiteral("M"), QStringLiteral("54")}
+            }}
+        },
+        canvasScene);
+
+    AiDrawingMarkupCanvas canvas(false);
+    canvas.setScene(canvasScene);
+    QCOMPARE(canvas.mergeTileSnapPoints(canvasTile), 2);
+    AiDrawingSnapQuery canvasModelQuery;
+    canvasModelQuery.spaceFilter = AiDrawingSnapSpaceFilter::ModelSpace;
+    canvasModelQuery.viewportHandle = QStringLiteral("54");
+    canvas.setOsnapQuery(canvasModelQuery);
+    QCOMPARE(canvas.osnapQuery().spaceFilter, AiDrawingSnapSpaceFilter::ModelSpace);
+    QCOMPARE(canvas.scene().snapPoints.size(), 2);
+}
+
+void tst_AiDrawingUi::testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Legacy 5-element and 7-element snap_points remain readable, invalid inputs are safely skipped
+    AiDrawingScene baseScene = makeRequest4PaperScene();
+    const double qNan = std::numeric_limits<double>::quiet_NaN();
+    const QJsonObject legacySceneJson{
+        {QStringLiteral("resolved_file_path"), QStringLiteral("sample.dwg")},
+        {QStringLiteral("layout"), QStringLiteral("Model")},
+        {QStringLiteral("is_paper_space"), false},
+        {QStringLiteral("image_path"), QStringLiteral("sample.png")},
+        {QStringLiteral("width"), 800},
+        {QStringLiteral("height"), 800},
+        {QStringLiteral("transform"), QJsonObject{
+            {QStringLiteral("world_bbox"), QJsonArray{0.0, 0.0, 80.0, 80.0}},
+            {QStringLiteral("scale"), 10.0},
+            {QStringLiteral("offset_x"), 0.0},
+            {QStringLiteral("offset_y"), 0.0}
+        }},
+        {QStringLiteral("snap_points"), QJsonArray{
+            QJsonArray{100, 200, 10, 60, QStringLiteral("E")},
+            QJsonArray{150, 200, 15, 60, QStringLiteral("M")},
+            QJsonArray{200, 200, 20, 60, QStringLiteral("C")},
+            QJsonArray{250, 200, 25, 60, QStringLiteral("I")},
+            QJsonArray{300, 200, 30, 60}, // malformed: missing kind (size < 5) -> skipped
+            QJsonArray{qNan, 200, 35, 60, QStringLiteral("E")} // non-finite -> skipped
+        }}
+    };
+    AiDrawingScene parsedLegacy = AiDrawingScene::fromJson(legacySceneJson);
+    QCOMPARE(parsedLegacy.valid, true);
+    QCOMPARE(parsedLegacy.snapPoints.size(), 4);
+    QCOMPARE(parsedLegacy.snapPoints.at(0).space, QStringLiteral("M"));
+    QCOMPARE(parsedLegacy.snapPoints.at(1).kind, AiDrawingSnapPoint::Kind::Midpoint);
+    QCOMPARE(parsedLegacy.snapPoints.at(2).kind, AiDrawingSnapPoint::Kind::Center);
+    QCOMPARE(parsedLegacy.snapPoints.at(3).kind, AiDrawingSnapPoint::Kind::Insert);
+    QCOMPARE(parsedLegacy.findNearestSnapPoint(QPointF(100, 200), 0.0), -1);
+    QCOMPARE(parsedLegacy.findNearestSnapPoint(QPointF(100, 200), -5.0), -1);
+
+    // 2. Optional F02 provenance metadata (rev, handle, insert_path, seg) + revision filtering
+    const AiDrawingSceneTile f02Tile = AiDrawingSceneTile::fromJson(
+        QJsonObject{
+            {QStringLiteral("image_path"), QStringLiteral("tile_f02.png")},
+            {QStringLiteral("width"), 800},
+            {QStringLiteral("height"), 800},
+            {QStringLiteral("actual_world_bbox"), QJsonArray{40.0, 30.0, 60.0, 50.0}},
+            {QStringLiteral("snap_points_total"), 1200},
+            {QStringLiteral("snap_points_truncated"), true},
+            {QStringLiteral("snap_incompleteness_reason"), QStringLiteral("osnap_limit_reached")},
+            {QStringLiteral("snap_points"), QJsonArray{
+                QJsonArray{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString(),
+                           QJsonObject{{QStringLiteral("rev"), QStringLiteral("rev-2")},
+                                       {QStringLiteral("h"), QStringLiteral("47")},
+                                       {QStringLiteral("insert_path"), QJsonArray{QJsonObject{{QStringLiteral("handle"), QStringLiteral("70")}, {QStringLiteral("row"), 0}, {QStringLiteral("col"), 0}}}},
+                                       {QStringLiteral("seg"), 0}}},
+                QJsonArray{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString(),
+                           QJsonObject{{QStringLiteral("rev"), QStringLiteral("rev-2")},
+                                       {QStringLiteral("h"), QStringLiteral("48")},
+                                       {QStringLiteral("insert_path"), QStringLiteral("70[0,1]")},
+                                       {QStringLiteral("seg"), 1}}},
+                QJsonArray{320, 400, 48, 40, QStringLiteral("E"), QStringLiteral("P"), QString(),
+                           QJsonObject{{QStringLiteral("rev"), QStringLiteral("rev-1")},
+                                       {QStringLiteral("h"), QStringLiteral("49")},
+                                       {QStringLiteral("seg"), 0}}}
+            }}
+        },
+        baseScene);
+    QCOMPARE(f02Tile.snapPoints.size(), 3);
+    QCOMPARE(f02Tile.snapPointsTruncated, true);
+    QCOMPARE(f02Tile.snapPoints.at(0).insertPath, QStringLiteral("70[0,0]"));
+    QCOMPARE(baseScene.mergeTileSnapPoints(f02Tile), 3);
+    QCOMPARE(baseScene.snapPointsTruncated, true);
+    QCOMPARE(baseScene.pickablesTruncated, false); // OSNAP truncation is distinct from pickables_truncated
+    QVERIFY(baseScene.snapIncompletenessReason.contains(QStringLiteral("osnap_limit_reached")));
+
+    AiDrawingSnapQuery revQuery;
+    revQuery.requiredDocumentRevision = QStringLiteral("rev-2");
+    const AiDrawingSnapQueryResult revRes = baseScene.queryNearestSnapPoints(QPointF(320.0, 400.0), 5.0, revQuery);
+    QCOMPARE(revRes.candidateIndices.size(), 2); // excludes stale "rev-1"
+
+    // Local maxTotalSnaps cap marks snapPointsTruncated without losing valid points up to the cap
+    AiDrawingScene cappedScene = makeRequest4PaperScene();
+    QCOMPARE(cappedScene.mergeTileSnapPoints(f02Tile.snapPoints, 2), 2);
+    QCOMPARE(cappedScene.snapPoints.size(), 2);
+    QCOMPARE(cappedScene.snapPointsTruncated, true);
+    QCOMPARE(cappedScene.snapIncompletenessReason, QStringLiteral("max_total_snaps_reached"));
+
+    // 3. Real AiDwgCore end-to-end roundtrip: build DWG -> render scene & interactive tile -> merge snaps
+    const QString dwgPath = tmp.filePath(QStringLiteral("cad03_qt_snaps.dwg"));
+    const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), dwgPath},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("p1"), QJsonArray{0, 0}},
+                        {QStringLiteral("p2"), QJsonArray{10, 0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")},
+                        {QStringLiteral("center"), QJsonArray{5, 5}},
+                        {QStringLiteral("radius"), 2}}
+        }}
+    });
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(built).toJson(QJsonDocument::Compact)));
+
+    const QString renderOutDir = tmp.filePath(QStringLiteral("render_out"));
+    QDir().mkpath(renderOutDir);
+    const QJsonObject sceneResp = AiDwgEngine::renderDwgInteractiveScene(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("output_dir"), renderOutDir},
+        {QStringLiteral("max_px"), 1000}
+    });
+    QVERIFY2(sceneResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(sceneResp).toJson(QJsonDocument::Compact)));
+    AiDrawingScene liveScene = AiDrawingScene::fromJson(sceneResp.value(QStringLiteral("result")).toObject(), dwgPath);
+    QVERIFY(liveScene.valid);
+    QVERIFY(!liveScene.snapPoints.isEmpty());
+
+    const QJsonObject tileResp = AiDwgEngine::renderDwgInteractiveTile(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("output_dir"), renderOutDir},
+        {QStringLiteral("world_bbox"), QJsonArray{liveScene.worldBounds.left(), liveScene.worldBounds.top(),
+                                                   liveScene.worldBounds.right(), liveScene.worldBounds.bottom()}},
+        {QStringLiteral("max_px"), 800},
+        {QStringLiteral("include_snap_points"), true}
+    });
+    QVERIFY2(tileResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(tileResp).toJson(QJsonDocument::Compact)));
+    const AiDrawingSceneTile liveTile = AiDrawingSceneTile::fromJson(tileResp.value(QStringLiteral("result")).toObject(), liveScene);
+    QVERIFY(liveTile.valid);
+    QVERIFY(!liveTile.snapPoints.isEmpty());
+
+    const int beforeCount = liveScene.snapPoints.size();
+    const int liveAdded = liveScene.mergeTileSnapPoints(liveTile);
+    QVERIFY(liveAdded >= 0);
+    QCOMPARE(liveScene.snapPoints.size(), beforeCount + liveAdded);
+    // Repeated merge of the exact same live tile produces 0 duplicates
+    QCOMPARE(liveScene.mergeTileSnapPoints(liveTile), 0);
+}
+
+QTEST_MAIN(tst_AiDrawingUi)
+#include "tst_AiDrawingUi.moc"
