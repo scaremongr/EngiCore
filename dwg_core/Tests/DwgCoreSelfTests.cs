@@ -62,6 +62,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_nested_block_snaps");
             CadSceneTests.CheckArrayTile(dir, Assert);
             passed.Add("cad03_array_tile");
+            CadSceneTests.CheckCurveBounds(dir, Assert);
+            passed.Add("cad03_curve_bounds");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
