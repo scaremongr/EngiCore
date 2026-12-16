@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "scenario_id": "ag01_waiting_input",
+  "kind": "waiting_input",
+  "user_prompt": "Подготовь обновление количества автомата до 9 в спецификации.",
+  "expected_tool_sequence": ["ask_user_options"],
+  "expected_final_state": "waiting_input",
+  "expected_artifacts": [],
+  "turns": [
+    {
+      "response_id": "resp_wait_1",
+      "ok": true,
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_ask",
+          "name": "ask_user_options",
+          "arguments": {
+            "question": "Какую величину принять как эталон для EOM_BREAKER?",
+            "options": ["4 (схема DWG)", "9 (спецификация XLSX)"]
+          }
+        }
+      ]
+    }
+  ]
+}

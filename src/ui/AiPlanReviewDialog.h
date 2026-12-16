@@ -4,11 +4,14 @@
 #include "AiCoreUi_global.h"
 #include "AiImageViewerDialog.h"
 #include "AiTranscriptRenderer.h"
+#include "documents/AiWordVisualPreviewEngine.h"
 
 #include <QDialog>
 #include <QJsonObject>
 #include <QList>
 #include <QUrl>
+#include <atomic>
+#include <memory>
 
 class AiAgentService;
 class QComboBox;
@@ -69,8 +72,18 @@ public:
                                         const QJsonObject &patch,
                                         const QString &branchDisplayPath = QString());
 
+    void loadAsyncWordVisualCompare(const AiWordVisualPreviewRequest &req,
+                                    const QList<AiWordVisualRemarkAnchor> &remarks = {});
+    bool jumpToVisualRemark(const QString &remarkId);
+    quint64 activeVisualGeneration() const { return mAsyncPreviewGen; }
+    int displayedVisualPageCount() const { return mCurrentVisuals.afterPages.size(); }
+    int currentDisplayedSheetIndex() const { return mCurrentSheetIdx; }
+    QString displayedVisualDiagnostics() const;
+    bool isAsyncPreviewBusy() const { return mAsyncPreviewBusy; }
+
 signals:
     void linkActivated(const QUrl &url);
+    void asyncWordVisualPreviewReady(quint64 generation, bool ok);
 
 private:
     struct CachedActionVisuals {
@@ -148,6 +161,14 @@ private:
     QLineEdit *mFeedbackEdit = nullptr;
     QPushButton *mApproveBtn = nullptr;
     QList<QPair<QString, QString>> mPreviewGalleryImages;
+
+    QLabel *mVisualDiagLabel = nullptr;
+    quint64 mAsyncPreviewGen = 0;
+    bool mAsyncPreviewBusy = false;
+    std::shared_ptr<std::atomic_bool> mAsyncCancelFlag;
+    QList<AiWordVisualRemarkAnchor> mVisualRemarks;
+    QList<int> mVisualPageNumbers;
+    std::shared_ptr<std::atomic_int> mAsyncActiveWorkers;
 };
 
 #endif // AIPLANREVIEWDIALOG_H

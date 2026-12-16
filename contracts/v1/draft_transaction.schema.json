@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aicore.local/contracts/v1/draft_transaction.schema.json",
+  "title": "AiCore DraftTransaction Receipt v1",
+  "type": "object",
+  "required": ["schema_version", "transaction_id", "state"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "transaction_id": { "type": "string", "minLength": 1 },
+    "state": {
+      "type": "string",
+      "enum": ["preparing", "staged", "reviewed", "approved", "submitted_to_host", "published", "aborted", "unknown_outcome"]
+    },
+    "idempotency_key": { "type": "string" },
+    "released_path": { "type": "string" },
+    "released_sha256": { "type": "string" },
+    "no_effective_changes": { "type": "boolean" },
+    "rejected_stale": { "type": "boolean" },
+    "deduplicated_replay": { "type": "boolean" },
+    "outcome_unknown": { "type": "boolean" },
+    "blocked_by_policy": { "type": "boolean" }
+  }
+}

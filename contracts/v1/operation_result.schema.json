@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aicore.local/contracts/v1/operation_result.schema.json",
+  "title": "AiCore OperationResult v1",
+  "type": "object",
+  "required": ["schema_version", "execution", "coverage"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "run_id": { "type": "string" },
+    "execution": { "type": "string", "enum": ["completed", "failed", "cancelled"] },
+    "complete": { "type": "boolean" },
+    "coverage": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["state"],
+        "additionalProperties": true,
+        "properties": {
+          "state": { "type": "string", "enum": ["complete", "partial", "failed", "not_applicable"] },
+          "processed": { "type": "integer" },
+          "expected": { "type": "integer" },
+          "reason": { "type": "string" },
+          "scope": { "type": "string" }
+        }
+      }
+    },
+    "required_areas": { "type": "array", "items": { "type": "string" } },
+    "document_refs": { "type": "array" },
+    "locators": { "type": "array" },
+    "findings": { "type": "array" },
+    "artifacts": { "type": "array" },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "output_truncated": { "type": "boolean" },
+    "input_truncated": { "type": "boolean" },
+    "comparison_scope": { "type": "string" },
+    "engine_version": { "type": "string" },
+    "identical": { "type": ["boolean", "null"] },
+    "error": { "type": "string" }
+  }
+}

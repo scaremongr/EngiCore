@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "scenario_id": "ag01_read_r12",
+  "kind": "read_r12",
+  "user_prompt": "Сверь комплект R12 (схему ЭОМ и спецификацию) и покажи расхождение с адресами источников.",
+  "expected_tool_sequence": ["inspect_dwg", "inspect_excel_structure", "audit_project_consistency"],
+  "expected_final_state": "completed",
+  "expected_artifacts": [],
+  "turns": [
+    {
+      "response_id": "resp_r12_1",
+      "ok": true,
+      "content": "",
+      "stream_chunks": ["Проверяю чертёж ЭОМ... "],
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "inspect_dwg",
+          "arguments": { "file_path": "<dwg>", "view": "summary" }
+        }
+      ]
+    },
+    {
+      "response_id": "resp_r12_2",
+      "ok": true,
+      "content": "",
+      "stream_chunks": ["Читаю спецификацию XLSX... "],
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "name": "inspect_excel_structure",
+          "arguments": { "file_path": "<spec>" }
+        }
+      ]
+    },
+    {
+      "response_id": "resp_r12_3",
+      "ok": true,
+      "content": "",
+      "stream_chunks": ["Выполняю двустороннюю сверку... "],
+      "tool_calls": [
+        {
+          "id": "call_3",
+          "name": "audit_project_consistency",
+          "arguments": {
+            "files": [{"file_path": "<dwg>"}, {"file_path": "<spec>"}],
+            "check_norms": false,
+            "check_dwg_clashes": false
+          }
+        }
+      ]
+    },
+    {
+      "response_id": "resp_r12_4",
+      "ok": true,
+      "content": "Обнаружено расхождение по позиции EOM_BREAKER: на схеме 4 шт, в спецификации EOM!B2 указано 9 шт (разница 5).",
+      "tool_calls": []
+    }
+  ]
+}

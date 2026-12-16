@@ -5,6 +5,7 @@
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "runtime/AiModelTransport.h"
 #include "AiSessionsSidebar.h"
 #include "AiSettingsDialog.h"
 #include "AiTranscriptRenderer.h"
@@ -37,6 +38,7 @@ class QPushButton;
 class QTextBrowser;
 class QTimer;
 class QVBoxLayout;
+class AiAgentRunner;
 class AiAgentService;
 class AiBridgeServer;
 class AiElidedStripLabel;
@@ -127,6 +129,12 @@ public:
                                const QString &cronHuman,
                                const QString &prompt,
                                int projectId = 0);
+
+    /// AG02 toggle: route turn execution through headless Core AiAgentRunner with weak lifetime guard.
+    void setUseCoreAgentRunner(bool enabled) { mUseCoreAgentRunner = enabled; }
+    bool useCoreAgentRunner() const { return mUseCoreAgentRunner; }
+    void setCoreRunnerTransport(std::shared_ptr<IAiModelTransport> transport) { mCustomCoreTransport = std::move(transport); }
+    std::shared_ptr<AiAgentRunner> coreAgentRunner() const { return mActiveCoreRunner; }
 
 signals:
     void statusChanged(const QString &sessionId);
@@ -546,6 +554,12 @@ private:
     int mPlanApplyFail = 0;
     QSet<int> mPlanApplySucceededSet;
     QList<AiExecutedPlanOutcome> mPlanApplyOutcomes;
+
+    // AG02 Core AiAgentRunner integration + lifetime token for safe observer detachment on close
+    std::shared_ptr<int> mRunnerObserverLifetime = std::make_shared<int>(1);
+    bool mUseCoreAgentRunner = false;
+    std::shared_ptr<IAiModelTransport> mCustomCoreTransport;
+    std::shared_ptr<AiAgentRunner> mActiveCoreRunner;
 };
 
 #endif // AICHATSESSIONPANE_H

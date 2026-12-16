@@ -154,7 +154,10 @@ namespace AiDwgCore
                 case "build_drawing":
                     return DwgBuilder.BuildDrawing(req);
                 case "modify_geometry":
+                    DwgProtocolInfo.ValidateModifyGeometryActions(req);
                     return DwgGeometryModifier.ModifyGeometry(req);
+                case "capabilities":
+                    return DwgProtocolInfo.BuildCapabilitiesPayload();
 
                 // Milestone 3: Spatial-topological engine
                 case "query_spatial":

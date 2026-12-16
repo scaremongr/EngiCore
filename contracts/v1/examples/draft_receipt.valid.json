@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "transaction_id": "tx_0123456789abcdef",
+  "state": "published",
+  "idempotency_key": "idem_ref_1",
+  "released_path": "out.dwg",
+  "released_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "no_effective_changes": false,
+  "rejected_stale": false,
+  "deduplicated_replay": false,
+  "outcome_unknown": false,
+  "blocked_by_policy": false
+}
