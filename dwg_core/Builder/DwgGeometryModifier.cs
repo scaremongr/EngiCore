@@ -176,6 +176,21 @@ namespace AiDwgCore.Builder
                 };
             }
 
+            // Resolve explicit layouts against the starting document, before any mutation or script.
+            // DwgBuilder's creation-time fallback to Model is unsafe for an existing drawing.
+            var layouts = DwgHelpers.GetLayouts(doc);
+            var targetBlocks = new BlockRecord[operations.Count];
+            for (int i = 0; i < operations.Count; i++)
+            {
+                var op = operations[i];
+                string layout = op.spec.Value<string>("layout")?.Trim();
+                targetBlocks[i] = string.IsNullOrEmpty(layout) || layout.Equals("Model", StringComparison.OrdinalIgnoreCase)
+                    ? doc.ModelSpace
+                    : layouts.FirstOrDefault(l => string.Equals(l.Name, layout, StringComparison.OrdinalIgnoreCase))?.Block;
+                if (targetBlocks[i] == null)
+                    throw new ArgumentException($"operations[{i}] {op.action}: не найден лист '{layout}'.");
+            }
+
             // Snapshot pre-edit ModelSpace bounds BEFORE mutations so RefitSingleMainViewportsIfClipped
             // only refits sheets where the ENTIRE model previously fit inside the viewport (never destroying
             // an engineer's intentional cropped detail/fragment viewport on a real production masterplan!).
@@ -218,7 +233,7 @@ namespace AiDwgCore.Builder
             var scriptLogs = new JArray();
 
             var preEditHandles = new HashSet<ulong>();
-            foreach (var lay in DwgHelpers.GetLayouts(doc))
+            foreach (var lay in layouts)
             {
                 if (lay?.Block?.Entities == null) continue;
                 foreach (var e in lay.Block.Entities)
@@ -242,9 +257,10 @@ namespace AiDwgCore.Builder
                 if (ce != null && ce.Handle != 0) changedHandleSet.Add(ce.Handle);
             }
 
-            foreach (var (action, opObj, handles) in operations)
+            for (int i = 0; i < operations.Count; i++)
             {
-                var targetBlk = DwgBuilder.ResolveTargetBlock(doc, opObj.Value<string>("layout"));
+                var (action, opObj, handles) = operations[i];
+                var targetBlk = targetBlocks[i];
 
                 switch (action)
                 {

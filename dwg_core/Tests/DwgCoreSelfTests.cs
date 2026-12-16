@@ -54,6 +54,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad02_model_paper_and_origin");
             CadSceneTests.CheckSnaps(dir, Assert);
             passed.Add("cad03_arc_snaps_and_transforms");
+            GeometryEditTests.CheckTitleBlock(dir, Assert);
+            passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
             passed.Add("cad06_indexed_palette");
             CadSceneTests.CheckLabeledRegion(dir, Assert);
