@@ -28,6 +28,7 @@
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordDiffRedlineEngine.h"
+#include "documents/AiOfficeConversionAdapter.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiPdfDocumentReader.h"
@@ -273,6 +274,7 @@ private slots:
     void testOff06WordTrackChangesAndComments();
     void testOff07WordStructuralDiffAndRedlineDocx();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
+    void testOff11OfficeConversionAdapterIsolationAndCancel();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
     void testOff14ExcelLocalRecalculationAndTargetedEdits();
 #ifdef AICORE_HAS_UI
@@ -6959,6 +6961,211 @@ void tst_AiCore::testOff07WordStructuralDiffAndRedlineDocx()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiWordDiffRedlineEngine::compareDocuments(cleanNew, cleanNew, badRes.diffReport, &err));
+    }
+}
+
+void tst_AiCore::testOff11OfficeConversionAdapterIsolationAndCancel()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Import policy matrix & unsupported format refusal
+    {
+        const QJsonArray matrix = AiOfficeConversionAdapter::importPolicyMatrixJson();
+        QVERIFY(matrix.size() >= 9);
+        for (const QString &ext : {QStringLiteral("doc"), QStringLiteral("rtf"), QStringLiteral("odt"), QStringLiteral("docx")}) {
+            const AiOfficeImportCapability cap = AiOfficeConversionAdapter::inspectImportSupport(ext);
+            QVERIFY(cap.supported);
+            QVERIFY(!cap.encodingNotes.isEmpty());
+            QVERIFY(!cap.degradationBehavior.isEmpty());
+        }
+        const AiOfficeImportCapability unsupportedCap = AiOfficeConversionAdapter::inspectImportSupport(QStringLiteral("specimen.pages"));
+        QVERIFY(!unsupportedCap.supported);
+        QVERIFY(!unsupportedCap.unsupportedReason.isEmpty());
+
+        const QString dummyPages = tmp.filePath(QStringLiteral("bad.pages"));
+        QFile f(dummyPages);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("pages");
+        f.close();
+
+        AiOfficeConversionRequest req;
+        req.sourcePath = dummyPages;
+        req.outputPath = tmp.filePath(QStringLiteral("bad.pdf"));
+        AiOfficeConversionResult res;
+        QVERIFY(!AiOfficeConversionAdapter::convertDocument(req, res));
+        QCOMPARE(res.reasonCode, QStringLiteral("unsupported_format"));
+        QVERIFY(!res.error.isEmpty());
+    }
+
+    // 2. Editor unavailable degradation mode
+    const QString srcOdt = tmp.filePath(QStringLiteral("note.odt"));
+    {
+        QFile f(srcOdt);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("odt placeholder");
+        f.close();
+
+        AiOfficeConversionRequest req;
+        req.sourcePath = srcOdt;
+        req.outputPath = tmp.filePath(QStringLiteral("note_unavail.pdf"));
+        req.simulateEditorsUnavailable = true;
+        AiOfficeConversionResult res;
+        QVERIFY(!AiOfficeConversionAdapter::convertDocument(req, res));
+        QCOMPARE(res.reasonCode, QStringLiteral("editor_unavailable"));
+        QVERIFY(res.degradationNote.contains(QStringLiteral("редактор недоступен")));
+        QVERIFY(!QFileInfo::exists(req.outputPath));
+    }
+
+    // 3. Two concurrent conversion calls get isolated profiles and clean up afterward
+    {
+        const QString src1 = tmp.filePath(QStringLiteral("c1.docx"));
+        const QString src2 = tmp.filePath(QStringLiteral("c2.rtf"));
+        QVERIFY(AiTestFixtures::buildDocxFromBlocks(src1, QStringLiteral("Doc1"),
+                QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                       {QStringLiteral("text"), QStringLiteral("Concurrent 1")}}}));
+        {
+            QFile f(src2);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\\rtf1\\ansi Concurrent 2}");
+        }
+
+        AiOfficeConversionResult res1, res2;
+        auto runner = [](const QString &profileDir,
+                         const QString &,
+                         const QString &dstPath,
+                         int,
+                         qint64 &,
+                         bool &,
+                         bool &,
+                         QString &) -> bool {
+            // Prove isolated profile is writable and independent
+            QFile pf(profileDir + QStringLiteral("/marker.lock"));
+            if (!pf.open(QIODevice::WriteOnly)) return false;
+            pf.write(profileDir.toUtf8());
+            pf.close();
+            QThread::msleep(60);
+            QFile out(dstPath);
+            if (!out.open(QIODevice::WriteOnly)) return false;
+            out.write("%PDF-1.4\n%stub\n");
+            out.close();
+            return true;
+        };
+
+        QThread *t1 = QThread::create([&]() {
+            AiOfficeConversionRequest r;
+            r.sourcePath = src1;
+            r.outputPath = tmp.filePath(QStringLiteral("out1.pdf"));
+            r.customBackendRunner = runner;
+            AiOfficeConversionAdapter::convertDocument(r, res1);
+        });
+        QThread *t2 = QThread::create([&]() {
+            AiOfficeConversionRequest r;
+            r.sourcePath = src2;
+            r.outputPath = tmp.filePath(QStringLiteral("out2.pdf"));
+            r.customBackendRunner = runner;
+            AiOfficeConversionAdapter::convertDocument(r, res2);
+        });
+        t1->start();
+        t2->start();
+        QVERIFY(t1->wait(10000));
+        QVERIFY(t2->wait(10000));
+        delete t1;
+        delete t2;
+
+        QVERIFY2(res1.ok, qPrintable(res1.error));
+        QVERIFY2(res2.ok, qPrintable(res2.error));
+        QVERIFY(!res1.isolatedProfileDir.isEmpty() && !res2.isolatedProfileDir.isEmpty());
+        QVERIFY(res1.isolatedProfileDir != res2.isolatedProfileDir);
+        QVERIFY(res1.profileCleanedUp && res2.profileCleanedUp);
+        QVERIFY(!QDir(QFileInfo(res1.isolatedProfileDir).absolutePath()).exists());
+        QVERIFY(!QDir(QFileInfo(res2.isolatedProfileDir).absolutePath()).exists());
+    }
+
+    // 4. Cancel & timeout terminate ONLY own child process, NEVER a foreign user editor process
+    {
+        QProcess foreignProc;
+#ifdef Q_OS_WIN
+        foreignProc.start(QStringLiteral("ping"), QStringList{QStringLiteral("-n"), QStringLiteral("15"), QStringLiteral("127.0.0.1")});
+#else
+        foreignProc.start(QStringLiteral("sleep"), QStringList{QStringLiteral("15")});
+#endif
+        QVERIFY(foreignProc.waitForStarted(3000));
+        auto killForeign = qScopeGuard([&]() {
+            if (foreignProc.state() != QProcess::NotRunning) {
+                foreignProc.kill();
+                foreignProc.waitForFinished(2000);
+            }
+        });
+
+        auto spawningRunner = [](const QString &,
+                                 const QString &,
+                                 const QString &,
+                                 int timeoutMs,
+                                 qint64 &pidOut,
+                                 bool &timedOutOut,
+                                 bool &cancelledOut,
+                                 QString &errOut) -> bool {
+            QProcess child;
+#ifdef Q_OS_WIN
+            child.start(QStringLiteral("ping"), QStringList{QStringLiteral("-n"), QStringLiteral("15"), QStringLiteral("127.0.0.1")});
+#else
+            child.start(QStringLiteral("sleep"), QStringList{QStringLiteral("15")});
+#endif
+            if (!child.waitForStarted(3000)) {
+                errOut = QStringLiteral("Failed to spawn own child process.");
+                return false;
+            }
+            pidOut = child.processId();
+            const auto w = AiToolCancellation::waitForProcess(child, timeoutMs);
+            if (w == AiProcWaitResult::Cancelled) {
+                cancelledOut = true;
+                return false;
+            }
+            if (w == AiProcWaitResult::TimedOut) {
+                timedOutOut = true;
+                return false;
+            }
+            return true;
+        };
+
+        // 4a. Timeout
+        AiOfficeConversionRequest timeoutReq;
+        timeoutReq.sourcePath = srcOdt;
+        timeoutReq.outputPath = tmp.filePath(QStringLiteral("timeout_out.pdf"));
+        timeoutReq.timeoutMs = 200;
+        timeoutReq.customBackendRunner = spawningRunner;
+        AiOfficeConversionResult timeoutRes;
+        QVERIFY(!AiOfficeConversionAdapter::convertDocument(timeoutReq, timeoutRes));
+        QCOMPARE(timeoutRes.reasonCode, QStringLiteral("timeout"));
+        QVERIFY(timeoutRes.ownProcessTerminated);
+        QVERIFY(timeoutRes.profileCleanedUp);
+        QCOMPARE(foreignProc.state(), QProcess::Running);
+
+        // 4b. Cancellation from another thread
+        std::atomic_bool cancelFlag{false};
+        AiOfficeConversionRequest cancelReq;
+        cancelReq.sourcePath = srcOdt;
+        cancelReq.outputPath = tmp.filePath(QStringLiteral("cancel_out.pdf"));
+        cancelReq.timeoutMs = 10000;
+        cancelReq.customBackendRunner = spawningRunner;
+        AiOfficeConversionResult cancelRes;
+        QThread *canceller = QThread::create([&]() {
+            QThread::msleep(150);
+            cancelFlag.store(true, std::memory_order_relaxed);
+        });
+        canceller->start();
+        {
+            AiToolCancelScope scope(&cancelFlag);
+            QVERIFY(!AiOfficeConversionAdapter::convertDocument(cancelReq, cancelRes));
+        }
+        QVERIFY(canceller->wait(3000));
+        delete canceller;
+
+        QCOMPARE(cancelRes.reasonCode, QStringLiteral("cancelled"));
+        QVERIFY(cancelRes.ownProcessTerminated);
+        QVERIFY(cancelRes.profileCleanedUp);
+        QCOMPARE(foreignProc.state(), QProcess::Running);
     }
 }
 
