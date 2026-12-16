@@ -94,8 +94,15 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiSpecialistDelegator.h
     src/core/runtime/AiToolCatalog.h
+    src/core/security/AiChannelAuthzGuard.h
+    src/core/security/AiClassifiedStorageManager.h
+    src/core/security/AiDataResidencyAndNerEvaluator.h
+    src/core/security/AiHostDbBoundaryGuard.h
     src/core/security/AiOutboundEgressGate.h
+    src/core/security/AiScopedDlpReleaseVault.h
+    src/core/security/AiSecurityDecisionJournal.h
     src/core/security/AiUnifiedPolicyEngine.h
+    src/core/security/AiVisionPrivacyGate.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -162,8 +169,15 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
     src/core/runtime/AiToolCatalog.cpp
+    src/core/security/AiChannelAuthzGuard.cpp
+    src/core/security/AiClassifiedStorageManager.cpp
+    src/core/security/AiDataResidencyAndNerEvaluator.cpp
+    src/core/security/AiHostDbBoundaryGuard.cpp
     src/core/security/AiOutboundEgressGate.cpp
+    src/core/security/AiScopedDlpReleaseVault.cpp
+    src/core/security/AiSecurityDecisionJournal.cpp
     src/core/security/AiUnifiedPolicyEngine.cpp
+    src/core/security/AiVisionPrivacyGate.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp

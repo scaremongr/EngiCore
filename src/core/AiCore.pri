@@ -62,8 +62,15 @@ HEADERS += \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
     $$PWD/runtime/AiToolCatalog.h \
+    $$PWD/security/AiChannelAuthzGuard.h \
+    $$PWD/security/AiClassifiedStorageManager.h \
+    $$PWD/security/AiDataResidencyAndNerEvaluator.h \
+    $$PWD/security/AiHostDbBoundaryGuard.h \
     $$PWD/security/AiOutboundEgressGate.h \
+    $$PWD/security/AiScopedDlpReleaseVault.h \
+    $$PWD/security/AiSecurityDecisionJournal.h \
     $$PWD/security/AiUnifiedPolicyEngine.h \
+    $$PWD/security/AiVisionPrivacyGate.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -129,8 +136,15 @@ SOURCES += \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
+    $$PWD/security/AiChannelAuthzGuard.cpp \
+    $$PWD/security/AiClassifiedStorageManager.cpp \
+    $$PWD/security/AiDataResidencyAndNerEvaluator.cpp \
+    $$PWD/security/AiHostDbBoundaryGuard.cpp \
     $$PWD/security/AiOutboundEgressGate.cpp \
+    $$PWD/security/AiScopedDlpReleaseVault.cpp \
+    $$PWD/security/AiSecurityDecisionJournal.cpp \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
+    $$PWD/security/AiVisionPrivacyGate.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \

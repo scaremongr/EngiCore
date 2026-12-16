@@ -2,6 +2,7 @@
 #include "AiAgentService.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
+#include "security/AiChannelAuthzGuard.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -67,6 +68,10 @@ bool AiBridgeServer::isRunning() const
 
 bool AiBridgeServer::start(const QString &customServerName)
 {
+    if (!mChannelEnabled || (mAuthzGuard && !mAuthzGuard->isChannelEnabled(AiInvocationChannel::BridgeIpc))) {
+        AiPrivacyShield::recordPolicyBlock(QStringLiteral("bridge"));
+        return false;
+    }
     if (AiPrivacyShield::isLocalPilotProfile()) {
         AiPrivacyShield::recordPolicyBlock(QStringLiteral("bridge"));
         return false;
@@ -110,6 +115,19 @@ void AiBridgeServer::clearAccessContextOverride()
 {
     mHasAccessContextOverride = false;
     mAccessContextOverride = AiToolExecutionContext{};
+}
+
+void AiBridgeServer::setChannelAuthzGuard(AiChannelAuthzGuard *guard)
+{
+    mAuthzGuard = guard;
+}
+
+void AiBridgeServer::setChannelEnabled(bool enabled)
+{
+    mChannelEnabled = enabled;
+    if (!enabled && isRunning()) {
+        stop();
+    }
 }
 
 void AiBridgeServer::stop()
@@ -228,7 +246,9 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
     const QJsonObject req = doc.object();
     const QJsonValue id = req.value("id");
     const QString method = req.value("method").toString();
-    const QJsonObject params = req.value("params").toObject();
+    const QJsonObject params = AiChannelAuthzGuard::stripUntrustedClientEscalationFields(req.value("params").toObject());
+    const QString grantId = req.value(QStringLiteral("auth_grant_id")).toString(
+        params.value(QStringLiteral("auth_grant_id")).toString());
 
     if (method == "ping") {
         sendJson(socket, QJsonObject{
@@ -249,6 +269,19 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
     }
 
     if (method == "tools/list") {
+        if (mAuthzGuard) {
+            const AiChannelAuthzDecision authDec = mAuthzGuard->authorizeOperation(
+                AiInvocationChannel::BridgeIpc, grantId, QStringLiteral("tools/list"), 0, false);
+            if (!authDec.allowed) {
+                sendJson(socket, QJsonObject{
+                    {"id", id},
+                    {"ok", false},
+                    {"error_code", authDec.decisionCode},
+                    {"error", authDec.reason}
+                });
+                return;
+            }
+        }
         sendJson(socket, QJsonObject{
             {"id", id},
             {"ok", true},
@@ -259,7 +292,31 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
 
     if (method == "tools/call") {
         const QString toolName = params.value("name").toString();
-        QJsonObject toolArgs = params.value("arguments").toObject();
+        QJsonObject toolArgs = AiChannelAuthzGuard::stripUntrustedClientEscalationFields(params.value("arguments").toObject());
+
+        if (mAuthzGuard) {
+            const QList<int> directPids = AiPrivacyShield::extractProjectIdsFromJson(toolArgs);
+            const AiToolDescriptor desc = AiToolAccessPolicy::descriptorForTool(toolName, mService->toolDefinitions());
+            const bool mightWrite = !desc.readOnlyByDefault;
+            const QList<int> initialCheckPids = directPids.isEmpty() ? QList<int>{0} : directPids;
+            for (int pid : initialCheckPids) {
+                const AiChannelAuthzDecision capDec = mAuthzGuard->authorizeOperation(
+                    AiInvocationChannel::BridgeIpc,
+                    grantId,
+                    QStringLiteral("tools/call:%1").arg(toolName),
+                    pid,
+                    mightWrite);
+                if (!capDec.allowed) {
+                    sendJson(socket, QJsonObject{
+                        {"id", id},
+                        {"ok", false},
+                        {"error_code", capDec.decisionCode},
+                        {"error", capDec.reason}
+                    });
+                    return;
+                }
+            }
+        }
 
         const AiHostAppIdentity idCfg = AiHostRegistry::host()->appIdentity();
         const bool allowWrites =
@@ -294,6 +351,27 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
         QList<int> argPids = AiPrivacyShield::extractProjectIdsFromJson(toolArgs);
         for (int pid : host->resolveProjectIdsFromDocuments(AiPrivacyShield::extractPlotIdsFromJson(toolArgs))) {
             if (pid > 0 && !argPids.contains(pid)) argPids.append(pid);
+        }
+        if (mAuthzGuard) {
+            const bool requiresWrite = !accessDec.isEffectivelyReadOnly();
+            const QList<int> checkPids = argPids.isEmpty() ? QList<int>{0} : argPids;
+            for (int pid : checkPids) {
+                const AiChannelAuthzDecision capDec = mAuthzGuard->authorizeOperation(
+                    AiInvocationChannel::BridgeIpc,
+                    grantId,
+                    QStringLiteral("tools/call:%1").arg(toolName),
+                    pid,
+                    requiresWrite);
+                if (!capDec.allowed) {
+                    sendJson(socket, QJsonObject{
+                        {"id", id},
+                        {"ok", false},
+                        {"error_code", capDec.decisionCode},
+                        {"error", capDec.reason}
+                    });
+                    return;
+                }
+            }
         }
         const AiOutboundCheckResult preCheck = AiPrivacyShield::checkMcpBridgeToolAllowed(
             toolName, toolArgs, argPids, privCfg, false);
