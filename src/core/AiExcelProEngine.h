@@ -3,9 +3,35 @@
 
 #include "AiCore_global.h"
 
+#include <QHash>
 #include <QJsonObject>
+#include <QList>
+#include <QSet>
 #include <QString>
 #include <QStringList>
+
+struct AICORE_EXPORT AiExcelCellSnapshot {
+    int row = 0;
+    int col = 0;
+    QString ref;
+    QString type;
+    QString formula;
+    bool hasCachedValue = false;
+    QString cachedValue;
+    bool hasNumeric = false;
+    double numericValue = 0.0;
+    bool isError = false;
+};
+
+struct AICORE_EXPORT AiExcelSheetSnapshot {
+    QString name;
+    bool hidden = false;
+    int maxRow = 0;
+    int maxCol = 0;
+    QStringList merges;
+    QSet<int> hiddenRows;
+    QHash<qint64, AiExcelCellSnapshot> cells; // key = (qint64(row) << 20) | col
+};
 
 /// Advanced OOXML Excel engineering engine for AiLib (pure C++/Qt, zero Python):
 ///  - inspectExcelStructure: full structural map (sheets, hidden state, merged cells,
@@ -36,6 +62,11 @@ public:
     static QJsonObject auditExcelFormulas(const QJsonObject &args);
     static QJsonObject buildExcelPro(const QJsonObject &args);
     static QJsonObject mergeExcelSpecs(const QJsonObject &args);
+
+    /// Read full workbook structure (all rows/columns, formulas, and cached-value presence) for comparison.
+    static bool readWorkbookForCompare(const QString &filePath,
+                                       QList<AiExcelSheetSnapshot> &sheetsOut,
+                                       QString *errOut = nullptr);
 
     /// Targeted OOXML Excel editing on an unpacked .xlsx work directory (used by editExcelDocument).
     static void applyAdvancedEditsToWorkDir(const QString &workDir,

@@ -1365,12 +1365,15 @@ bool AiCadOfficeEngine::packDirToStoreZip(const QString &srcDir, const QString &
 
 QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 {
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Чтение документа остановлено пользователем."));
+    }
     const int origPlotId = args.value("_orig_plot_id").toInt(0);
     const int plotId = args.value("plot_id").toInt(0);
     const int reportedPlotId = (plotId > 0) ? plotId : origPlotId;
     QString filePath = args.value("file_path").toString().trimmed();
     const int offsetChars = qMax(0, args.value("offset_chars").toInt(0));
-    const int maxChars = qBound(1000, args.value("max_chars").toInt(24000), 50000);
+    const int maxChars = qBound(100, args.value("max_chars").toInt(24000), 50000);
 
     bool cleanupFile = false;
     QString ext;
@@ -1578,12 +1581,19 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 
         QJsonArray paragraphs;
         QJsonArray tables;
+        QJsonArray orderedBlocks;
         int seenChars = 0;
         int returnedChars = 0;
+        int nextOffsetChars = offsetChars;
         bool truncated = false;
 
         const QDomElement body = dom.documentElement().firstChildElement("w:body");
         for (QDomElement child = body.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
+            if (AiToolCancellation::isCancelled()) {
+                QDir(workDir).removeRecursively();
+                cleanup();
+                return makeError(QStringLiteral("Чтение документа остановлено пользователем."));
+            }
             if (child.tagName() == "w:p") {
                 const QString txt = extractParagraphText(child).trimmed();
                 if (txt.isEmpty()) continue;
@@ -1593,7 +1603,9 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                         const int skip = qMax(0, offsetChars - seenChars);
                         const QString part = txt.mid(skip, maxChars - returnedChars);
                         paragraphs.append(part);
+                        orderedBlocks.append(QJsonObject{{"type", QStringLiteral("paragraph")}, {"text", part}});
                         returnedChars += part.size();
+                        nextOffsetChars = seenChars + skip + part.size();
                         if (skip + part.size() < itemLen) truncated = true;
                     } else {
                         truncated = true;
@@ -1615,44 +1627,59 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                         rowCells.append(joined);
                         rowLen += joined.size();
                     }
-                    if (seenChars + rowLen > offsetChars) {
+                    const int effRowLen = qMax(1, rowLen);
+                    if (seenChars + effRowLen > offsetChars) {
                         if (returnedChars < maxChars) {
                             tblRows.append(rowCells);
-                            returnedChars += qMax(1, rowLen);
+                            returnedChars += effRowLen;
+                            nextOffsetChars = seenChars + effRowLen;
                         } else {
                             truncated = true;
                         }
                     }
-                    seenChars += qMax(1, rowLen);
+                    seenChars += effRowLen;
                 }
                 if (!tblRows.isEmpty()) {
                     tables.append(tblRows);
+                    orderedBlocks.append(QJsonObject{{"type", QStringLiteral("table")}, {"rows", tblRows}});
                 }
             }
         }
 
-        // Headers / footers (included on first chunk)
+        // Headers / footers (included on first chunk) and unsupported parts detection
         QJsonArray headersFooters;
-        if (offsetChars == 0) {
+        QJsonArray unsupportedParts;
+        {
             QDir wordDir(workDir + "/word");
-            for (const QString &hfName : wordDir.entryList(QStringList{"header*.xml", "footer*.xml"}, QDir::Files)) {
-                QFile hf(wordDir.filePath(hfName));
-                if (hf.open(QIODevice::ReadOnly)) {
-                    QDomDocument hdom;
-                    if (hdom.setContent(&hf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-                        QStringList lines;
-                        const QDomNodeList pList = hdom.elementsByTagName("w:p");
-                        for (int i = 0; i < pList.count(); ++i) {
-                            const QString t = extractParagraphText(pList.at(i).toElement()).trimmed();
-                            if (!t.isEmpty()) lines.append(t);
+            if (offsetChars == 0) {
+                for (const QString &hfName : wordDir.entryList(QStringList{"header*.xml", "footer*.xml"}, QDir::Files)) {
+                    QFile hf(wordDir.filePath(hfName));
+                    if (hf.open(QIODevice::ReadOnly)) {
+                        QDomDocument hdom;
+                        if (hdom.setContent(&hf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                            QStringList lines;
+                            const QDomNodeList pList = hdom.elementsByTagName("w:p");
+                            for (int i = 0; i < pList.count(); ++i) {
+                                const QString t = extractParagraphText(pList.at(i).toElement()).trimmed();
+                                if (!t.isEmpty()) lines.append(t);
+                            }
+                            if (!lines.isEmpty()) {
+                                headersFooters.append(QJsonObject{{"part", hfName}, {"text", lines.join(" | ")}});
+                            }
                         }
-                        if (!lines.isEmpty()) {
-                            headersFooters.append(QJsonObject{{"part", hfName}, {"text", lines.join(" | ")}});
-                        }
+                        hf.close();
                     }
-                    hf.close();
                 }
             }
+            for (const QString &partName : {QStringLiteral("footnotes.xml"), QStringLiteral("endnotes.xml"), QStringLiteral("comments.xml")}) {
+                if (wordDir.exists(partName)) unsupportedParts.append(QStringLiteral("word/") + partName);
+            }
+            if (QDir(workDir + "/word/charts").exists()) unsupportedParts.append(QStringLiteral("word/charts"));
+            if (QDir(workDir + "/word/diagrams").exists()) unsupportedParts.append(QStringLiteral("word/diagrams"));
+        }
+
+        if (truncated && nextOffsetChars <= offsetChars) {
+            nextOffsetChars = offsetChars + qMax(1, returnedChars);
         }
 
         QDir(workDir).removeRecursively();
@@ -1665,6 +1692,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"source_extension", origExt},
             {"engine", parseEngine.isEmpty() ? QStringLiteral("cpp_docx_xml") : parseEngine},
             {"offset_chars", offsetChars},
+            {"max_chars_applied", maxChars},
             {"returned_chars", returnedChars},
             {"total_chars", seenChars},
             {"paragraph_count", paragraphs.size()},
@@ -1672,9 +1700,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"truncated", truncated},
             {"paragraphs", paragraphs},
             {"tables", tables},
+            {"ordered_blocks", orderedBlocks},
             {"headers_footers", headersFooters}
         };
-        if (truncated) out.insert("next_offset", offsetChars + returnedChars);
+        if (!unsupportedParts.isEmpty()) out.insert("unsupported_parts", unsupportedParts);
+        if (truncated) out.insert("next_offset", nextOffsetChars);
         return makeOk(out);
     }
 
@@ -1764,9 +1794,15 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         QJsonArray sheetsOut;
         int seenChars = 0;
         int returnedChars = 0;
+        int nextOffsetChars = offsetChars;
         bool truncated = false;
 
         for (int sIdx = 0; sIdx < orderedSheets.size(); ++sIdx) {
+            if (AiToolCancellation::isCancelled()) {
+                QDir(workDir).removeRecursively();
+                cleanup();
+                return makeError(QStringLiteral("Чтение Excel остановлено пользователем."));
+            }
             QFile wsFile(orderedSheets[sIdx].second);
             if (!wsFile.open(QIODevice::ReadOnly)) continue;
             QDomDocument wsDom;
@@ -1797,15 +1833,17 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     cellsArr.append(val);
                     rowLen += val.size();
                 }
-                if (seenChars + rowLen > offsetChars) {
+                const int effRowLen = qMax(1, rowLen);
+                if (seenChars + effRowLen > offsetChars) {
                     if (returnedChars < maxChars) {
                         rowsArr.append(cellsArr);
-                        returnedChars += qMax(1, rowLen);
+                        returnedChars += effRowLen;
+                        nextOffsetChars = seenChars + effRowLen;
                     } else {
                         truncated = true;
                     }
                 }
-                seenChars += qMax(1, rowLen);
+                seenChars += effRowLen;
             }
             if (!rowsArr.isEmpty()) {
                 sheetsOut.append(QJsonObject{
@@ -1814,6 +1852,10 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     {"rows", rowsArr}
                 });
             }
+        }
+
+        if (truncated && nextOffsetChars <= offsetChars) {
+            nextOffsetChars = offsetChars + qMax(1, returnedChars);
         }
 
         QDir(workDir).removeRecursively();
@@ -1826,13 +1868,14 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"source_extension", origExt},
             {"engine", parseEngine.isEmpty() ? QStringLiteral("cpp_xlsx_xml") : parseEngine},
             {"offset_chars", offsetChars},
+            {"max_chars_applied", maxChars},
             {"returned_chars", returnedChars},
             {"total_chars", seenChars},
             {"sheet_count", sheetsOut.size()},
             {"truncated", truncated},
             {"sheets", sheetsOut}
         };
-        if (truncated) out.insert("next_offset", offsetChars + returnedChars);
+        if (truncated) out.insert("next_offset", nextOffsetChars);
         return makeOk(out);
     }
 
