@@ -18,6 +18,7 @@
 #include "AiBridgeServer.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiOoxmlArchive.h"
+#include "AiPackageSnapshot.h"
 #include "AiTestFixtures.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
@@ -240,6 +241,7 @@ private slots:
     void testB01DwgStructuredBlockInsertsContractAndPagination();
     void testB02ExcelFullSpecReaderFormulasAndTemplates();
     void testB03ProvableTwoWayReconciliationR14AndDeterminism();
+    void testB04PackageSnapshotRevisionPairingAndStaleness();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -3715,6 +3717,173 @@ void tst_AiCore::testB03ProvableTwoWayReconciliationR14AndDeterminism()
         QVERIFY(rec1.value(QStringLiteral("summary")).toObject().value(QStringLiteral("only_in_spec")).toInt(0) >= 1);
         QVERIFY(rec1.value(QStringLiteral("summary")).toObject().value(QStringLiteral("only_in_dwg")).toInt(0) >= 1);
     }
+}
+
+void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString rev1Dir = tmp.filePath(QStringLiteral("rev1"));
+    const QString rev2Dir = tmp.filePath(QStringLiteral("rev2"));
+    QVERIFY(QDir().mkpath(rev1Dir + QStringLiteral("/sec1")));
+    QVERIFY(QDir().mkpath(rev1Dir + QStringLiteral("/sec2")));
+    QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/sec1")));
+    QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/sec2")));
+
+    // Prepare rev1 & rev2 files:
+    // - modified: same relative path "main_spec.xlsx", changed content
+    // - unchanged: same relative path "note.docx", identical content
+    // - renamed: "old_plan.dwg" in rev1 -> "new_plan_renamed.dwg" in rev2 (same SHA-256)
+    // - removed: "obsolete.xlsx" only in rev1
+    // - added: "new_section.xlsx" only in rev2
+    const QString r1MainSpec = rev1Dir + QStringLiteral("/main_spec.xlsx");
+    const QString r2MainSpec = rev2Dir + QStringLiteral("/main_spec.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r1MainSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r2MainSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+
+    const QString r1Note = rev1Dir + QStringLiteral("/note.docx");
+    const QString r2Note = rev2Dir + QStringLiteral("/note.docx");
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(r1Note, QStringLiteral("Note"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Revision invariant text")}}}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(r1Note, r2Note));
+
+    const QString r1OldPlan = rev1Dir + QStringLiteral("/old_plan.dwg");
+    const QString r2RenamedPlan = rev2Dir + QStringLiteral("/new_plan_renamed.dwg");
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(r1OldPlan, &err), qPrintable(err));
+    QVERIFY(QFile::copy(r1OldPlan, r2RenamedPlan));
+
+    const QString r1Obsolete = rev1Dir + QStringLiteral("/obsolete.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r1Obsolete, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("OLD_ITEM"), 1}}, &err), qPrintable(err));
+
+    const QString r2Added = rev2Dir + QStringLiteral("/new_section.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r2Added, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("NEW_ITEM"), 2}}, &err), qPrintable(err));
+
+    const AiPackageSnapshot snap1 = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Rev 1"),
+        {r1MainSpec, r1Note, r1OldPlan, r1Obsolete},
+        rev1Dir);
+    const AiPackageSnapshot snap2 = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Rev 2"),
+        {r2MainSpec, r2Note, r2RenamedPlan, r2Added},
+        rev2Dir);
+    QCOMPARE(snap1.complete, true);
+    QCOMPARE(snap2.complete, true);
+    QCOMPARE(snap1.documents.size(), 4);
+
+    // Repeat with reversed input order -> identical snapshotId and paired output
+    const AiPackageSnapshot snap1Rev = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Rev 1"),
+        {r1Obsolete, r1OldPlan, r1Note, r1MainSpec},
+        rev1Dir);
+    QCOMPARE(snap1.snapshotId, snap1Rev.snapshotId);
+
+    const AiRevisionPairingResult paired = AiPackageSnapshot::pairRevisions(snap1, snap2);
+    const AiRevisionPairingResult pairedRev = AiPackageSnapshot::pairRevisions(snap1Rev, snap2);
+    QCOMPARE(paired.pairs.size(), 3);
+    QCOMPARE(paired.added.size(), 1);
+    QCOMPARE(paired.removed.size(), 1);
+    QCOMPARE(paired.added.first().fileName, QStringLiteral("new_section.xlsx"));
+    QCOMPARE(paired.removed.first().fileName, QStringLiteral("obsolete.xlsx"));
+
+    QHash<QString, QString> pairStatusByCur;
+    for (const AiRevisionPair &p : paired.pairs) {
+        pairStatusByCur.insert(p.current.fileName, p.status);
+    }
+    QCOMPARE(pairStatusByCur.value(QStringLiteral("main_spec.xlsx")), QStringLiteral("modified"));
+    QCOMPARE(pairStatusByCur.value(QStringLiteral("note.docx")), QStringLiteral("unchanged"));
+    QCOMPARE(pairStatusByCur.value(QStringLiteral("new_plan_renamed.dwg")), QStringLiteral("renamed"));
+    QCOMPARE(QJsonDocument(paired.toJson()).toJson(QJsonDocument::Compact),
+             QJsonDocument(pairedRev.toJson()).toJson(QJsonDocument::Compact));
+
+    // Same basename in different subfolders + different content vs flat basename -> ambiguous & duplicates reported!
+    const QString dupA1 = rev1Dir + QStringLiteral("/sec1/spec.xlsx");
+    const QString dupA2 = rev1Dir + QStringLiteral("/sec2/spec.xlsx");
+    const QString flatB = rev2Dir + QStringLiteral("/flat/spec.xlsx");
+    QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/flat")));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(dupA1, QStringLiteral("S1"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("A1"), 1}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(dupA2, QStringLiteral("S2"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("A2"), 2}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(flatB, QStringLiteral("S3"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("B"), 3}}, &err), qPrintable(err));
+
+    const AiPackageSnapshot dupSnapPrev = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("PrevDup"), {dupA1, dupA2}, rev1Dir);
+    const AiPackageSnapshot dupSnapCurr = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("CurrFlat"), {flatB}, rev2Dir);
+    QCOMPARE(dupSnapPrev.duplicates.size(), 1);
+
+    const AiRevisionPairingResult dupPaired = AiPackageSnapshot::pairRevisions(dupSnapPrev, dupSnapCurr);
+    QCOMPARE(dupPaired.pairs.size(), 0);
+    QCOMPARE(dupPaired.ambiguous.size(), 1);
+    QCOMPARE(dupPaired.ambiguous.first().key, QStringLiteral("spec.xlsx"));
+    QCOMPARE(dupPaired.ambiguous.first().previousCandidates.size(), 2);
+
+    // Manual binding disambiguates sec2/spec.xlsx <-> flat/spec.xlsx deterministically and stays stable on repeat
+    const QList<AiManualRevisionBinding> manual{
+        AiManualRevisionBinding{QStringLiteral("sec2/spec.xlsx"), QStringLiteral("flat/spec.xlsx"), QStringLiteral("Подтверждено инженером")}
+    };
+    const AiRevisionPairingResult boundRun1 = AiPackageSnapshot::pairRevisions(dupSnapPrev, dupSnapCurr, manual);
+    const AiRevisionPairingResult boundRun2 = AiPackageSnapshot::pairRevisions(dupSnapPrev, dupSnapCurr, manual);
+    QCOMPARE(boundRun1.pairs.size(), 1);
+    QCOMPARE(boundRun1.pairs.first().status, QStringLiteral("manual_bound"));
+    QCOMPARE(boundRun1.pairs.first().previous.relativePath, QStringLiteral("sec2/spec.xlsx"));
+    QCOMPARE(boundRun1.removed.size(), 1);
+    QCOMPARE(boundRun1.removed.first().relativePath, QStringLiteral("sec1/spec.xlsx"));
+    QCOMPARE(QJsonDocument(boundRun1.toJson()).toJson(QJsonDocument::Compact),
+             QJsonDocument(boundRun2.toJson()).toJson(QJsonDocument::Compact));
+
+    // Mid-run staleness detection: fresh right after capture, stale after mutating or deleting a file
+    const AiFreshnessCheckResult fresh1 = AiPackageSnapshot::verifyFreshness(snap2);
+    QCOMPARE(fresh1.fresh, true);
+    QCOMPARE(fresh1.stale, false);
+
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r2MainSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 99}}, &err), qPrintable(err));
+    const AiFreshnessCheckResult stale1 = AiPackageSnapshot::verifyFreshness(snap2);
+    QCOMPARE(stale1.fresh, false);
+    QCOMPARE(stale1.stale, true);
+    QCOMPARE(stale1.changedDocuments.size(), 1);
+
+    // Missing file flagged cleanly, host document entry preserves metadata, cancellation aborts capture
+    const AiPackageSnapshot missingSnap = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Missing"), {tmp.filePath(QStringLiteral("absent_file.dwg"))}, tmp.path());
+    QCOMPARE(missingSnap.complete, false);
+    QCOMPARE(missingSnap.documents.first().readStatus, QStringLiteral("missing"));
+
+    AiHostDocumentInfo hostDoc;
+    hostDoc.id = 505;
+    hostDoc.extension = QStringLiteral("xlsx");
+    hostDoc.versionExt = QStringLiteral("Изм.2");
+    hostDoc.treePath = QStringLiteral("Раздел ЭОМ/spec.xlsx");
+    const AiPackageDocumentEntry hostEntry = AiPackageSnapshot::fromHostDocument(hostDoc, r1MainSpec);
+    QCOMPARE(hostEntry.sourceKind, QStringLiteral("host_document"));
+    QCOMPARE(hostEntry.plotId, 505);
+    QCOMPARE(hostEntry.revision, QStringLiteral("Изм.2"));
+    QCOMPARE(hostEntry.role, QStringLiteral("specification"));
+    QCOMPARE(hostEntry.readStatus, QStringLiteral("ok"));
+
+    std::atomic_bool cancelled{true};
+    AiToolCancelScope scope(&cancelled);
+    QString cancelErr;
+    const AiPackageSnapshot cancelledSnap = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Cancelled"), {r1Note}, rev1Dir, {}, &cancelErr);
+    QCOMPARE(cancelledSnap.complete, false);
+    QVERIFY(!cancelErr.isEmpty());
 }
 
 #ifdef AICORE_HAS_UI
