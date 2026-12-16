@@ -36,6 +36,7 @@ HEADERS += \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordEditEngine.h \
+    $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
     $$PWD/documents/AiWordStructureEditor.h \
     $$PWD/AiOoxmlArchive.h \
@@ -77,6 +78,7 @@ SOURCES += \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
+    $$PWD/documents/AiWordReviewEngine.cpp \
     $$PWD/documents/AiWordSchemaAndIds.cpp \
     $$PWD/documents/AiWordStructureEditor.cpp \
     $$PWD/AiOoxmlArchive.cpp \
