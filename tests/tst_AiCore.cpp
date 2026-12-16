@@ -36,6 +36,7 @@
 #include "documents/AiWordReviewEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
+#include "documents/AiWordTemplateGenerator.h"
 
 #ifdef AICORE_HAS_UI
 #include "AiChangeRegisterWidget.h"
@@ -47,6 +48,7 @@
 #include "AiTranscriptRenderer.h"
 #endif
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -273,6 +275,7 @@ private slots:
     void testOff05WordStructuralTableAndBlockEdits();
     void testOff06WordTrackChangesAndComments();
     void testOff07WordStructuralDiffAndRedlineDocx();
+    void testOff08WordTemplateGeneratorAndComplexCoverage();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff11OfficeConversionAdapterIsolationAndCancel();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
@@ -7166,6 +7169,191 @@ void tst_AiCore::testOff11OfficeConversionAdapterIsolationAndCancel()
         QVERIFY(cancelRes.ownProcessTerminated);
         QVERIFY(cancelRes.profileCleanedUp);
         QCOMPARE(foreignProc.state(), QProcess::Running);
+    }
+}
+
+void tst_AiCore::testOff08WordTemplateGeneratorAndComplexCoverage()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Complex objects coverage matrix (OMML, Chart, OLE)
+    {
+        const QJsonArray cov = AiWordTemplateGenerator::complexObjectCoverageMatrixJson();
+        QCOMPARE(cov.size(), 3);
+        QSet<QString> kinds;
+        for (const QJsonValue &v : cov) kinds.insert(v.toObject().value(QStringLiteral("kind")).toString());
+        QVERIFY(kinds.contains(QStringLiteral("OMML")));
+        QVERIFY(kinds.contains(QStringLiteral("Chart")));
+        QVERIFY(kinds.contains(QStringLiteral("OLE")));
+    }
+
+    // Minimal valid 1x1 PNG bytes
+    QByteArray pngBytes1, pngBytes2;
+    {
+        QImage img1(4, 4, QImage::Format_RGB32);
+        img1.fill(Qt::blue);
+        QBuffer b1(&pngBytes1);
+        b1.open(QIODevice::WriteOnly);
+        img1.save(&b1, "PNG");
+
+        QImage img2(4, 4, QImage::Format_RGB32);
+        img2.fill(Qt::red);
+        QBuffer b2(&pngBytes2);
+        b2.open(QIODevice::WriteOnly);
+        img2.save(&b2, "PNG");
+    }
+
+    // 2. Bilingual (RU + EN) multi-section (A4 portrait + A3 landscape) generation
+    const QString genDocx = tmp.filePath(QStringLiteral("off08_bilingual.docx"));
+    {
+        AiWordTemplateRequest req;
+        req.outputPath = genDocx;
+        req.title = QStringLiteral("Пояснительная записка / Technical Note: {{doc_title}}");
+        req.stampCode = QStringLiteral("{{cipher}}");
+        req.projectName = QStringLiteral("{{project_name}}");
+        req.requiredFields = {QStringLiteral("doc_title"), QStringLiteral("cipher"), QStringLiteral("project_name")};
+        req.fieldValues.insert(QStringLiteral("doc_title"), QStringLiteral("Пожарная автоматика / Fire Automation"));
+        req.fieldValues.insert(QStringLiteral("cipher"), QStringLiteral("045-ПБ-01"));
+        req.fieldValues.insert(QStringLiteral("project_name"), QStringLiteral("Объект Север / North Facility"));
+
+        AiWordTemplateSectionSpec sec1;
+        sec1.sectionName = QStringLiteral("Overview A4");
+        sec1.paperSize = QStringLiteral("A4");
+        sec1.landscape = false;
+        sec1.headerText = QStringLiteral("{{cipher}} — Section 1 RU/EN");
+        sec1.footerText = QStringLiteral("Стр. / Page");
+
+        AiWordTemplateBlock toc;
+        toc.kind = AiWordTemplateBlock::Kind::TocField;
+        toc.text = QStringLiteral("Оглавление / Table of Contents");
+        sec1.blocks.append(toc);
+
+        AiWordTemplateBlock h1;
+        h1.kind = AiWordTemplateBlock::Kind::Heading;
+        h1.headingLevel = 1;
+        h1.bookmarkName = QStringLiteral("sec_scope");
+        h1.text = QStringLiteral("1. Область применения / Scope");
+        sec1.blocks.append(h1);
+
+        for (int lvl = 0; lvl <= 2; ++lvl) {
+            AiWordTemplateBlock li;
+            li.kind = AiWordTemplateBlock::Kind::ListItem;
+            li.listLevel = lvl;
+            li.text = QStringLiteral("Уровень / Level %1 пункт").arg(lvl);
+            sec1.blocks.append(li);
+        }
+
+        AiWordTemplateBlock imgBlk;
+        imgBlk.kind = AiWordTemplateBlock::Kind::Image;
+        imgBlk.imageBytes = pngBytes1;
+        imgBlk.imageExt = QStringLiteral("png");
+        sec1.blocks.append(imgBlk);
+
+        AiWordTemplateBlock capBlk;
+        capBlk.kind = AiWordTemplateBlock::Kind::Caption;
+        capBlk.captionLabel = QStringLiteral("Рисунок");
+        capBlk.bookmarkName = QStringLiteral("fig_scheme");
+        capBlk.text = QStringLiteral("Структурная схема / System Diagram");
+        sec1.blocks.append(capBlk);
+
+        AiWordTemplateBlock refBlk;
+        refBlk.kind = AiWordTemplateBlock::Kind::CrossRef;
+        refBlk.text = QStringLiteral("См. также / See");
+        refBlk.targetBookmark = QStringLiteral("fig_scheme");
+        sec1.blocks.append(refBlk);
+
+        AiWordTemplateBlock urlBlk;
+        urlBlk.kind = AiWordTemplateBlock::Kind::Hyperlink;
+        urlBlk.text = QStringLiteral("Портал документации / Portal");
+        urlBlk.url = QStringLiteral("https://example.invalid/specs/045");
+        sec1.blocks.append(urlBlk);
+
+        AiWordTemplateSectionSpec sec2;
+        sec2.sectionName = QStringLiteral("Appendix A3 Landscape");
+        sec2.paperSize = QStringLiteral("A3");
+        sec2.landscape = true;
+        sec2.headerText = QStringLiteral("Приложение А3 / Appendix A3 ({{cipher}})");
+        sec2.footerText = QStringLiteral("North Facility A3");
+        AiWordTemplateBlock p2;
+        p2.kind = AiWordTemplateBlock::Kind::Paragraph;
+        p2.text = QStringLiteral("Широкоформатная ведомость / Wide schedule in {{project_name}}");
+        sec2.blocks.append(p2);
+
+        req.sections << sec1 << sec2;
+
+        AiWordTemplateResult res;
+        QVERIFY2(AiWordTemplateGenerator::generateFromTemplate(req, res), qPrintable(res.error));
+        QCOMPARE(res.sectionsCount, 2);
+        QCOMPARE(res.numberingLevelsUsed, 3);
+        QCOMPARE(res.bookmarksCreated, 2);
+        QCOMPARE(res.crossRefsCreated, 1);
+        QCOMPARE(res.externalLinksCreated, 1);
+        QCOMPARE(res.imagesEmbedded, 1);
+        QCOMPARE(res.fieldsRequireRecalc, true);
+        QVERIFY(!res.fieldRecalcNotice.isEmpty());
+        QVERIFY(res.packageAudit.ok);
+    }
+
+    // Independent XML + model verification
+    {
+        AiOoxmlPackage pkg;
+        QVERIFY2(pkg.open(genDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY(pkg.hasPart(QStringLiteral("word/numbering.xml")));
+        QVERIFY(pkg.hasPart(QStringLiteral("word/styles.xml")));
+        QVERIFY(pkg.hasPart(QStringLiteral("word/media/image1.png")));
+        QVERIFY(pkg.hasPart(QStringLiteral("docProps/custom.xml")));
+        const QString docXml = QString::fromUtf8(pkg.partBytes(QStringLiteral("word/document.xml")));
+        QVERIFY(!docXml.contains(QStringLiteral("{{")));
+        QVERIFY(docXml.contains(QStringLiteral("TOC \\o")));
+        QVERIFY(docXml.contains(QStringLiteral("w:dirty=\"true\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:numId w:val=\"1\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:w=\"11906\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:w=\"23811\"")));
+
+        AiWordDocumentModel wm;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(genDocx, wm, &err), qPrintable(err));
+        QCOMPARE(wm.sectionsCount, 2);
+        QCOMPARE(wm.headers.size(), 2);
+        QCOMPARE(wm.footers.size(), 2);
+        QCOMPARE(wm.customProperties.value(QStringLiteral("code")), QStringLiteral("045-ПБ-01"));
+    }
+
+    // 3. Embedded image replacement preserves word/document.xml SHA-256
+    {
+        const QString replacedDocx = tmp.filePath(QStringLiteral("off08_img_replaced.docx"));
+        AiOoxmlDraftCommitReport crep;
+        QVERIFY2(AiWordTemplateGenerator::replaceEmbeddedImage(
+                     genDocx, replacedDocx, QStringLiteral("word/media/image1.png"), pngBytes2, false, crep, &err),
+                 qPrintable(err));
+        QVERIFY(crep.modifiedParts.contains(QStringLiteral("word/media/image1.png")));
+        QVERIFY(crep.preservedParts.contains(QStringLiteral("word/document.xml")));
+
+        AiOoxmlPackage pkg2;
+        QVERIFY2(pkg2.open(replacedDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QCOMPARE(pkg2.partBytes(QStringLiteral("word/media/image1.png")), pngBytes2);
+    }
+
+    // 4. Missing required field fails cleanly before writing file + cancellation
+    {
+        AiWordTemplateRequest badReq;
+        badReq.outputPath = tmp.filePath(QStringLiteral("off08_missing.docx"));
+        badReq.requiredFields = {QStringLiteral("cipher"), QStringLiteral("mandatory_blank")};
+        badReq.fieldValues.insert(QStringLiteral("cipher"), QStringLiteral("045"));
+        AiWordTemplateSectionSpec s;
+        s.blocks.append(AiWordTemplateBlock{AiWordTemplateBlock::Kind::Paragraph, 1, 0, QStringLiteral("Text")});
+        badReq.sections.append(s);
+
+        AiWordTemplateResult badRes;
+        QVERIFY(!AiWordTemplateGenerator::generateFromTemplate(badReq, badRes));
+        QVERIFY(badRes.missingRequiredFields.contains(QStringLiteral("mandatory_blank")));
+        QVERIFY(!QFileInfo::exists(badReq.outputPath));
+
+        badReq.requiredFields.clear();
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordTemplateGenerator::generateFromTemplate(badReq, badRes));
     }
 }
 

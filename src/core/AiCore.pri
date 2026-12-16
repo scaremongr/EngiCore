@@ -42,6 +42,7 @@ HEADERS += \
     $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
     $$PWD/documents/AiWordStructureEditor.h \
+    $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -87,6 +88,7 @@ SOURCES += \
     $$PWD/documents/AiWordReviewEngine.cpp \
     $$PWD/documents/AiWordSchemaAndIds.cpp \
     $$PWD/documents/AiWordStructureEditor.cpp \
+    $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \
