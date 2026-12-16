@@ -89,6 +89,13 @@ namespace AiDwgCore.Tests
             });
 
             var offset = JObject.Parse(@"{'action':'offset','filter_type':'ARC','distance':2,'keep_original':false}");
+            var arcHandle = DwgHelpers.FormatHandle(DwgHelpers.LoadDocumentFromDisk(source, null)
+                .ModelSpace.Entities.OfType<Arc>().Single().Handle);
+            var repeat = Apply(JObject.Parse(@"{'action':'set_properties','filter_type':'ARC','color':3}"),
+                new JObject { ["action"] = "clone_style", ["from_handle"] = arcHandle,
+                    ["filter_type"] = "LINE", ["properties"] = new JArray("layer") });
+            check(repeat.Value<bool>("no_effective_changes") && !File.Exists(output),
+                "Reapplying the same color and layer wrote a new DWG");
             var impossible = (JObject)offset.DeepClone();
             impossible["distance"] = -8;
             var skipped = Apply(impossible);
@@ -114,6 +121,14 @@ namespace AiDwgCore.Tests
             check(arcOk && zOk, $"Offset arc preserved={arcOk}, clipped line Z interpolated={zOk}");
             check(result.Value<int>("added_count") == 3 && result.Value<int>("deleted_count") == 2 &&
                 entities.Count == 3 && original.SequenceEqual(File.ReadAllBytes(source)), "Unexpected offset/clip effects");
+
+            output = Path.Combine(dir, "style.dwg");
+            var changed = Apply(new JObject { ["action"] = "match_properties", ["source_handle"] = arcHandle,
+                    ["filter_type"] = "LINE", ["properties"] = new JArray("color") },
+                JObject.Parse(@"{'action':'change_properties','filter_type':'ARC','color':5}"));
+            var styled = DwgHelpers.LoadDocumentFromDisk(output, null).ModelSpace.Entities;
+            check(changed.Value<int>("properties_changed_count") == 2 && styled.OfType<Arc>().Single().Color.Index == 5 &&
+                styled.OfType<Line>().Single().Color.Index == 3, "Property changes did not round-trip");
         }
     }
 }

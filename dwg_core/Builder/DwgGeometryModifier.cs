@@ -510,6 +510,8 @@ namespace AiDwgCore.Builder
                     {
                         foreach (var (_, ent) in SelectTargetEntities(doc, opObj, handles))
                         {
+                            var before = EditableTraits(ent);
+                            bool attributesChanged = false;
                             PrimitiveBuilder.ApplyCommonTraits(doc, ent, opObj, ent.Layer?.Name ?? "0");
                             if (opObj["text"] != null)
                             {
@@ -525,10 +527,18 @@ namespace AiDwgCore.Builder
                                 {
                                     var att = insProp.Attributes.FirstOrDefault(a =>
                                         a != null && string.Equals(a.Tag ?? "", prop.Name, StringComparison.OrdinalIgnoreCase));
-                                    if (att != null)
-                                        att.Value = prop.Value?.ToString() ?? "";
+                                    if (att == null)
+                                    {
+                                        builderWarnings.Add($"set_properties: атрибут {prop.Name} не найден у #{DwgHelpers.FormatHandle(ent.Handle)}.");
+                                        continue;
+                                    }
+                                    string value = prop.Value?.ToString() ?? "";
+                                    if (att.Value == value) continue;
+                                    att.Value = value;
+                                    attributesChanged = true;
                                 }
                             }
+                            if (!attributesChanged && before.Equals(EditableTraits(ent))) continue;
                             propsChangedCount++;
                             TrackChanged(ent);
                         }
@@ -944,7 +954,9 @@ namespace AiDwgCore.Builder
                         foreach (var (_, ent) in targets)
                         {
                             if (ent == srcEnt) continue;
+                            var before = EditableTraits(ent);
                             CopyEntityTraits(srcEnt, ent, propFilter);
+                            if (before.Equals(EditableTraits(ent))) continue;
                             propsChangedCount++;
                             TrackChanged(ent);
                         }
@@ -1425,6 +1437,30 @@ namespace AiDwgCore.Builder
             if (pts.Count >= 3 && GeometryMath2D.Distance(pts[0], pts[pts.Count - 1]) < 1e-6)
                 pts.RemoveAt(pts.Count - 1);
             return pts;
+        }
+
+        // Snapshot the scalar values that set_properties and match_properties can actually change.
+        private static (string layer, Color color, string lineType, double scale, int weight,
+            string text, double height, string style) EditableTraits(Entity ent)
+        {
+            string text = null, style = null;
+            double height = 0;
+            if (ent is TextEntity te)
+            {
+                text = te.Value;
+                height = te.Height;
+                style = te.Style?.Name;
+            }
+            else if (ent is MText mt)
+            {
+                text = mt.Value;
+                height = mt.Height;
+                style = mt.Style?.Name;
+            }
+            else if (ent is MultiLeader ml) text = ml.ContextData?.TextLabel;
+            else if (ent is Dimension dim) text = dim.Text;
+            return (ent.Layer?.Name, ent.Color, ent.LineType?.Name, ent.LineTypeScale, (int)ent.LineWeight,
+                text, height, style);
         }
 
         private static void CopyEntityTraits(Entity src, Entity dst, HashSet<string> propFilter)
