@@ -8,6 +8,7 @@
 #include "runtime/AiRunContext.h"
 #include "security/AiChannelAuthzGuard.h"
 #include "security/AiClassifiedStorageManager.h"
+#include "security/AiHostDbBoundaryGuard.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiScopedDlpReleaseVault.h"
 #include "security/AiUnifiedPolicyEngine.h"
@@ -38,6 +39,7 @@ private slots:
     void testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease();
     void testSec04ClassifiedSessionStorageResumableMigrationAndTtl();
     void testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation();
+    void testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -654,6 +656,120 @@ void tst_AiSecurity::testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIs
         QStringLiteral("wait-task-2"), QStringLiteral("lead-engineer"), false, t0 + 1000LL);
     QCOMPARE(okResume.allowed, true);
     QCOMPARE(okResume.decisionCode, QStringLiteral("authorized"));
+}
+
+namespace {
+
+class MockBoundedHostExecutor final : public IAiBoundedHostDbExecutor
+{
+public:
+    int callCount = 0;
+    int lastMaxRows = 0;
+    int lastTimeoutMs = 0;
+    int returnForeignProjectId = 0;
+    int fakeElapsedMs = 15;
+    int generateRows = 5;
+
+    bool executeBoundedOp(AiBoundedHostQueryOp,
+                          int projectId,
+                          const QJsonObject &,
+                          int effectiveMaxRows,
+                          int effectiveTimeoutMs,
+                          QJsonArray &rowsOut,
+                          int &elapsedMsOut,
+                          QString *) override
+    {
+        ++callCount;
+        lastMaxRows = effectiveMaxRows;
+        lastTimeoutMs = effectiveTimeoutMs;
+        elapsedMsOut = fakeElapsedMs;
+        for (int i = 0; i < generateRows; ++i) {
+            rowsOut.append(QJsonObject{
+                {QStringLiteral("row_id"), i + 1},
+                {QStringLiteral("project_id"), returnForeignProjectId > 0 ? returnForeignProjectId : projectId}
+            });
+        }
+        return true;
+    }
+};
+
+} // namespace
+
+void tst_AiSecurity::testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff()
+{
+    AiHostDbBoundaryConfig cfg = AiHostDbBoundaryConfig::makeDefaultForProject(42);
+    cfg.maxRows = 10;
+    cfg.maxTimeoutMs = 1000;
+    QCOMPARE(cfg.allowArbitrarySqlTool, false);
+    QCOMPARE(cfg.readOnlyRole, true);
+
+    MockBoundedHostExecutor mockHost;
+    mockHost.generateRows = 15;
+
+    // 1. Bounded parameterized request within project succeeds & enforces row cap / timeout cap
+    AiBoundedHostQueryRequest validReq;
+    validReq.operation = AiBoundedHostQueryOp::ListProjectDocuments;
+    validReq.projectId = 42;
+    validReq.requestedLimit = 9999;    // Must be clamped to cfg.maxRows (10)
+    validReq.requestedTimeoutMs = 60000; // Must be clamped to cfg.maxTimeoutMs (1000)
+
+    const AiBoundedHostQueryResult okRes = AiHostDbBoundaryGuard::executeBoundedQuery(validReq, cfg, &mockHost);
+    QCOMPARE(okRes.ok, true);
+    QCOMPARE(okRes.decisionCode, QStringLiteral("bounded_query_succeeded"));
+    QCOMPARE(okRes.effectiveMaxRows, 10);
+    QCOMPARE(okRes.effectiveTimeoutMs, 1000);
+    QCOMPARE(okRes.rows.size(), 10);
+    QCOMPARE(okRes.truncatedToRowCap, true);
+    QCOMPARE(mockHost.callCount, 1);
+
+    // 2. Arbitrary SQL blocked by default (mock host never called)
+    AiBoundedHostQueryRequest rawSqlReq = validReq;
+    rawSqlReq.rawSqlAttempt = QStringLiteral("SELECT * FROM v_project WHERE id = 42");
+    const AiBoundedHostQueryResult sqlDefaultBlocked = AiHostDbBoundaryGuard::executeBoundedQuery(rawSqlReq, cfg, &mockHost);
+    QCOMPARE(sqlDefaultBlocked.ok, false);
+    QCOMPARE(sqlDefaultBlocked.decisionCode, QStringLiteral("arbitrary_sql_disabled_by_default"));
+    QCOMPARE(mockHost.callCount, 1);
+
+    // Even if SQL inspection were explicitly enabled, DML/DDL/multi-statements stay forbidden
+    AiHostDbBoundaryConfig sqlEnabledCfg = cfg;
+    sqlEnabledCfg.allowArbitrarySqlTool = true;
+    QCOMPARE(AiHostDbBoundaryGuard::inspectRawSqlAttempt(QStringLiteral("DELETE FROM v_project;"), sqlEnabledCfg).decisionCode,
+             QStringLiteral("forbidden_sql_statement"));
+    QCOMPARE(AiHostDbBoundaryGuard::inspectRawSqlAttempt(QStringLiteral("SELECT * FROM a; DROP TABLE b"), sqlEnabledCfg).decisionCode,
+             QStringLiteral("forbidden_sql_statement"));
+
+    // 3. Cross-project & out-of-contract operation blocked before reaching host
+    AiBoundedHostQueryRequest crossProj = validReq;
+    crossProj.projectId = 999;
+    QCOMPARE(AiHostDbBoundaryGuard::executeBoundedQuery(crossProj, cfg, &mockHost).decisionCode,
+             QStringLiteral("cross_project_query_blocked"));
+
+    AiHostDbBoundaryConfig narrowCfg = cfg;
+    narrowCfg.allowedOperations.remove(static_cast<int>(AiBoundedHostQueryOp::FetchDocumentRevision));
+    AiBoundedHostQueryRequest unlistedOp = validReq;
+    unlistedOp.operation = AiBoundedHostQueryOp::FetchDocumentRevision;
+    QCOMPARE(AiHostDbBoundaryGuard::executeBoundedQuery(unlistedOp, narrowCfg, &mockHost).decisionCode,
+             QStringLiteral("operation_outside_host_contract"));
+    QCOMPARE(mockHost.callCount, 1);
+
+    // 4. Non-read-only role rejected, host timeout rejected, and foreign-project row leak rejected
+    AiHostDbBoundaryConfig writableCfg = cfg;
+    writableCfg.readOnlyRole = false;
+    QCOMPARE(AiHostDbBoundaryGuard::executeBoundedQuery(validReq, writableCfg, &mockHost).decisionCode,
+             QStringLiteral("least_privilege_read_only_required"));
+
+    mockHost.fakeElapsedMs = 2500;
+    QCOMPARE(AiHostDbBoundaryGuard::executeBoundedQuery(validReq, cfg, &mockHost).decisionCode,
+             QStringLiteral("query_timeout_exceeded"));
+
+    mockHost.fakeElapsedMs = 10;
+    mockHost.returnForeignProjectId = 777;
+    QCOMPARE(AiHostDbBoundaryGuard::executeBoundedQuery(validReq, cfg, &mockHost).decisionCode,
+             QStringLiteral("cross_project_result_rejected"));
+
+    // 5. Real-host pre-integration verification checklist is non-empty
+    const QJsonArray checklist = AiHostDbBoundaryGuard::realHostVerificationChecklist();
+    QVERIFY(checklist.size() >= 4);
 }
 
 QTEST_MAIN(tst_AiSecurity)
