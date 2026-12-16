@@ -63,6 +63,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiExcelProEngine.h
     src/core/AiFileBoundaryPolicy.h
     src/core/AiLlmClient.h
+    src/core/contracts/AiCoreContracts.h
     src/core/documents/AiOoxmlPackage.h
     src/core/documents/AiOfficeConversionAdapter.h
     src/core/documents/AiVolumeReleaseAssembler.h
@@ -113,6 +114,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiExcelProEngine.cpp
     src/core/AiFileBoundaryPolicy.cpp
     src/core/AiLlmClient.cpp
+    src/core/contracts/AiCoreContracts.cpp
     src/core/documents/AiOoxmlPackage.cpp
     src/core/documents/AiOfficeConversionAdapter.cpp
     src/core/documents/AiVolumeReleaseAssembler.cpp

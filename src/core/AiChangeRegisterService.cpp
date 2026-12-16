@@ -1,4 +1,5 @@
 #include "AiChangeRegisterService.h"
+#include "contracts/AiCoreContracts.h"
 #include "AiDeliverableEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
@@ -368,6 +369,7 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
 
     // 3. Document-level revision diffs for modified paired files
     QJsonArray docChangesArr;
+    QStringList incompleteDocDiffReasons;
     for (const AiRevisionPair &pair : pairing.pairs) {
         if (checkCancelled()) return res;
         if (pair.status == QLatin1String("unchanged")) continue;
@@ -388,6 +390,17 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
                 {QStringLiteral("label_old"), pair.previous.relativePath},
                 {QStringLiteral("label_new"), pair.current.relativePath}
             });
+            AiOperationResult cmpOp;
+            QString adapterErr;
+            if (AiLegacyContractAdapter::fromLegacyComparisonResponse(cmp, pair.pairId, cmpOp, &adapterErr)) {
+                dc.insert(QStringLiteral("operation_coverage"), cmpOp.coverageSummaryJson());
+                QStringList cmpReasons;
+                if (!cmpOp.isCompleteForRequiredAreas(&cmpReasons) && !cmpReasons.isEmpty()) {
+                    incompleteDocDiffReasons << QStringLiteral("%1: %2").arg(pair.current.relativePath, cmpReasons.join(QStringLiteral("; ")));
+                }
+            } else if (!adapterErr.isEmpty()) {
+                incompleteDocDiffReasons << QStringLiteral("%1: %2").arg(pair.current.relativePath, adapterErr);
+            }
             if (cmp.value(QStringLiteral("ok")).toBool()) {
                 dc.insert(QStringLiteral("diff_summary"), cmp.value(QStringLiteral("result")).toObject());
             } else {
@@ -513,6 +526,9 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
     }
     for (const AiAmbiguousRevisionGroup &ag : pairing.ambiguous) {
         addUnchecked(QStringLiteral("ambiguous_pairing"), ag.key, QStringLiteral("ambiguous"), ag.reason);
+    }
+    for (const QString &dr : incompleteDocDiffReasons) {
+        addUnchecked(QStringLiteral("document_comparison"), QStringLiteral("Попарное сравнение ревизий"), QStringLiteral("incomplete"), dr);
     }
 
     QJsonArray remarksArr;
@@ -668,6 +684,9 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
     };
 
     res.ok = true;
+    res.registerJson = regObj;
+    const AiOperationResult opResult = AiLegacyContractAdapter::fromChangeRegisterResult(res, registerId);
+    regObj.insert(QStringLiteral("operation_result"), opResult.toJson());
     res.registerJson = regObj;
     return res;
 }

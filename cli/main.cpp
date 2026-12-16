@@ -1,4 +1,5 @@
 #include "AiChangeRegisterService.h"
+#include "contracts/AiCoreContracts.h"
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
 
@@ -204,7 +205,12 @@ int main(int argc, char *argv[])
         statusStr = QStringLiteral("remarks_open");
     }
 
-    printJsonStdout(QJsonObject{
+    AiOperationResult opRes;
+    QString opErr;
+    const QJsonObject opJson = res.registerJson.value(QStringLiteral("operation_result")).toObject();
+    const bool hasValidOp = !opJson.isEmpty() && AiOperationResult::fromJson(opJson, opRes, &opErr);
+
+    QJsonObject cliOut{
         {QStringLiteral("ok"), true},
         {QStringLiteral("exit_code"), exitCode},
         {QStringLiteral("status"), statusStr},
@@ -220,6 +226,11 @@ int main(int argc, char *argv[])
         {QStringLiteral("json_path"), jsonPath},
         {QStringLiteral("xlsx_path"), xlsxPath},
         {QStringLiteral("outbound_network_attempts"), static_cast<qint64>(outboundAttempts)}
-    });
+    };
+    if (hasValidOp) {
+        cliOut.insert(QStringLiteral("operation_schema_version"), opRes.schemaVersion);
+        cliOut.insert(QStringLiteral("coverage_summary"), opRes.coverageSummaryJson());
+    }
+    printJsonStdout(cliOut);
     return exitCode;
 }

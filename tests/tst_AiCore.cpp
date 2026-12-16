@@ -23,6 +23,7 @@
 #include "AiOoxmlArchive.h"
 #include "AiPackageSnapshot.h"
 #include "AiTestFixtures.h"
+#include "contracts/AiCoreContracts.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
@@ -295,6 +296,7 @@ private slots:
     void testOff14ExcelLocalRecalculationAndTargetedEdits();
     void testOff15ReproducibleVolumeAssemblyAndIntegrityGate();
     void testF01PilotBaselineOfflineR12AndR10();
+    void testF02UnifiedContractsLocatorsCoverageAndB05B06();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -8120,6 +8122,117 @@ void tst_AiCore::testF01PilotBaselineOfflineR12AndR10()
             << "r12_ms=" << r12ElapsedMs
             << "r10_ms=" << r10ElapsedMs
             << "peak_working_set_kb=" << peakKb;
+}
+
+void tst_AiCore::testF02UnifiedContractsLocatorsCoverageAndB05B06()
+{
+    const AiScopedRuntimeProfile localPilotGuard(AiRuntimeProfile::LocalPilot);
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    QVERIFY2(!dwgSrc.isEmpty(), "Missing showcase_2_eom_schematic.dwg");
+    const QString dwgPrev = tmp.filePath(QStringLiteral("f02_prev.dwg"));
+    const QString dwgCurr = tmp.filePath(QStringLiteral("f02_curr.dwg"));
+    QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgPrev, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCurr, &err), qPrintable(err));
+
+    const QString specPrev = tmp.filePath(QStringLiteral("f02_spec.xlsx"));
+    const QString specCurr = tmp.filePath(QStringLiteral("f02_spec_curr.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(specPrev, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(specCurr, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+
+    // 1. B05 service emits unified operation_result with per-area coverage & versioned locators
+    AiChangeRegisterRequest req;
+    req.previousEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwgPrev}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), specPrev}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    req.currentEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwgCurr}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), specCurr}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    const AiChangeRegisterResult regRes = AiChangeRegisterService::run(req);
+    QVERIFY2(regRes.ok, qPrintable(regRes.error));
+    QCOMPARE(regRes.complete, true);
+    QVERIFY(regRes.openRemarksCount >= 1);
+
+    const QJsonObject opJson = regRes.registerJson.value(QStringLiteral("operation_result")).toObject();
+    QVERIFY(!opJson.isEmpty());
+    AiOperationResult op;
+    QVERIFY2(AiOperationResult::fromJson(opJson, op, &err), qPrintable(err));
+    QCOMPARE(op.schemaVersion, QStringLiteral("1.0"));
+    QCOMPARE(op.execution, QStringLiteral("completed"));
+    QVERIFY(op.isCompleteForRequiredAreas());
+    QCOMPARE(op.coverage.value(QStringLiteral("package_snapshot")).state, AiCoverageState::Complete);
+    QCOMPARE(op.coverage.value(QStringLiteral("revision_pairing")).state, AiCoverageState::Complete);
+    QCOMPARE(op.coverage.value(QStringLiteral("reconciliation")).state, AiCoverageState::Complete);
+    QCOMPARE(op.coverage.value(QStringLiteral("freshness")).state, AiCoverageState::Complete);
+    QCOMPARE(op.coverage.value(QStringLiteral("document_comparison")).state, AiCoverageState::Complete);
+
+    // Modified spec pair carries xlsx non-recalc operation_coverage in document_changes
+    const QJsonArray docChanges = regRes.registerJson.value(QStringLiteral("document_changes")).toArray();
+    QCOMPARE(docChanges.size(), 1);
+    const QJsonObject opCov = docChanges.first().toObject().value(QStringLiteral("operation_coverage")).toObject();
+    QCOMPARE(opCov.value(QStringLiteral("complete")).toBool(), true);
+    QCOMPARE(opCov.value(QStringLiteral("areas")).toObject().value(QStringLiteral("recalculation")).toString(),
+             QStringLiteral("not_applicable"));
+
+    // Verify locators are bound to current version and invalidated if the spec changes
+    QVERIFY(!op.locators.isEmpty());
+    const AiPackageSnapshot currSnap = AiPackageSnapshot::fromJson(regRes.registerJson.value(QStringLiteral("current_snapshot")).toObject());
+    AiDocumentRef currentSpecRef;
+    for (const AiPackageDocumentEntry &e : currSnap.documents) {
+        if (e.logicalId == QLatin1String("eom_spec")) {
+            currentSpecRef = AiDocumentRef::fromPackageEntry(e);
+        }
+    }
+    QVERIFY(!currentSpecRef.sha256.isEmpty());
+
+    bool foundExcelLoc = false;
+    bool foundDwgLoc = false;
+    for (const AiDocumentLocator &loc : op.locators) {
+        if (loc.kind == AiDocumentLocator::Kind::ExcelCell) {
+            foundExcelLoc = true;
+            QVERIFY2(loc.validateAgainst(currentSpecRef, &err), qPrintable(err));
+            AiDocumentRef mutatedRef = currentSpecRef;
+            mutatedRef.sha256 = QString(64, QLatin1Char('0'));
+            QVERIFY(!loc.validateAgainst(mutatedRef, &err));
+        } else if (loc.kind == AiDocumentLocator::Kind::DwgEntity) {
+            foundDwgLoc = true;
+        }
+    }
+    QVERIFY(foundExcelLoc && foundDwgLoc);
+
+    // 2. B06 CLI consumer exposes operation_schema_version & coverage_summary while keeping exit code 10
+    const QString mPath = tmp.filePath(QStringLiteral("f02_manifest.json"));
+    const QString outDir = tmp.filePath(QStringLiteral("f02_cli_out"));
+    {
+        QFile mf(mPath);
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        mf.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("previous"), QJsonArray{QStringLiteral("f02_prev.dwg"), QStringLiteral("f02_spec.xlsx")}},
+            {QStringLiteral("current"), QJsonArray{QStringLiteral("f02_curr.dwg"), QStringLiteral("f02_spec_curr.xlsx")}}
+        }).toJson(QJsonDocument::Indented));
+    }
+    QProcess proc;
+    proc.start(cliExe, {QStringLiteral("--input"), mPath, QStringLiteral("--out"), outDir});
+    QVERIFY2(proc.waitForStarted(10000), qPrintable(proc.errorString()));
+    QVERIFY2(proc.waitForFinished(60000), "AiCoreCheck timed out in F02 test");
+    QCOMPARE(proc.exitCode(), 10);
+    const QJsonObject cliSum = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+    QCOMPARE(cliSum.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(cliSum.value(QStringLiteral("operation_schema_version")).toString(), QStringLiteral("1.0"));
+    QCOMPARE(cliSum.value(QStringLiteral("coverage_summary")).toObject().value(QStringLiteral("complete")).toBool(), true);
 }
 
 QTEST_MAIN(tst_AiCore)

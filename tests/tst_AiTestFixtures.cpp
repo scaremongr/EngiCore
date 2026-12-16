@@ -8,6 +8,7 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
+#include "contracts/AiCoreContracts.h"
 #include "documents/AiOoxmlPackage.h"
 
 #include <QDir>
@@ -34,6 +35,7 @@ private slots:
     void testVerifySummaryJsonContract();
     void testB01DwgInsertContractSchema();
     void testOff01OoxmlPackageGraphAndCorpusMatrix();
+    void testF02ContractAdapterRoundtripAndR15R16();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -1039,6 +1041,205 @@ void tst_AiTestFixtures::testOff01OoxmlPackageGraphAndCorpusMatrix()
         false,
         cancelRep));
     QVERIFY(!QFileInfo::exists(cancelOut));
+}
+
+void tst_AiTestFixtures::testF02ContractAdapterRoundtripAndR15R16()
+{
+    QString err;
+
+    // 1. DocumentRef + all 5 Locator kinds JSON round-trip, unknown optional field tolerance, version invalidation
+    AiDocumentRef refDwg;
+    refDwg.logicalId = QStringLiteral("plan_01");
+    refDwg.sourceKind = QStringLiteral("local_file");
+    refDwg.revision = QStringLiteral("rev_2");
+    refDwg.sha256 = QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    refDwg.format = QStringLiteral("dwg");
+    refDwg.displayPath = QStringLiteral("plan.dwg");
+
+    QList<AiDocumentLocator> locs;
+    {
+        AiDocumentLocator l;
+        l.kind = AiDocumentLocator::Kind::DwgEntity;
+        l.documentRef = refDwg;
+        l.space = QStringLiteral("ModelSpace");
+        l.layout = QStringLiteral("Model");
+        l.insertPath = QStringLiteral("XREF_ARCH>A1");
+        l.handle = QStringLiteral("A1");
+        locs.append(l);
+    }
+    {
+        AiDocumentLocator l;
+        l.kind = AiDocumentLocator::Kind::WordRange;
+        l.documentRef = refDwg;
+        l.documentRef.format = QStringLiteral("docx");
+        l.partPath = QStringLiteral("word/document.xml");
+        l.blockId = QStringLiteral("1A2B3C4D");
+        l.rangeSpec = QStringLiteral("r[0..12]");
+        locs.append(l);
+    }
+    {
+        AiDocumentLocator l;
+        l.kind = AiDocumentLocator::Kind::ExcelCell;
+        l.documentRef = refDwg;
+        l.documentRef.format = QStringLiteral("xlsx");
+        l.sheetId = QStringLiteral("1");
+        l.sheetName = QStringLiteral("EOM");
+        l.cellAddress = QStringLiteral("B2");
+        locs.append(l);
+    }
+    {
+        AiDocumentLocator l;
+        l.kind = AiDocumentLocator::Kind::IfcEntity;
+        l.documentRef = refDwg;
+        l.documentRef.format = QStringLiteral("ifc");
+        l.ifcGlobalId = QStringLiteral("2O2Fr$t4X7Zf8NOew3FLOH");
+        l.ifcModelId = QStringLiteral("MEP");
+        locs.append(l);
+    }
+    {
+        AiDocumentLocator l;
+        l.kind = AiDocumentLocator::Kind::PdfRegion;
+        l.documentRef = refDwg;
+        l.documentRef.format = QStringLiteral("pdf");
+        l.pageNumber = 2;
+        l.normalizedRect = QRectF(0.1, 0.2, 0.3, 0.15);
+        l.coordSystem = QStringLiteral("normalized_top_left");
+        locs.append(l);
+    }
+
+    for (const AiDocumentLocator &orig : locs) {
+        QJsonObject json = orig.toJson();
+        json.insert(QStringLiteral("unknown_optional_hint"), QStringLiteral("future_v2"));
+        AiDocumentLocator round;
+        QVERIFY2(AiDocumentLocator::fromJson(json, round, &err), qPrintable(err));
+        QCOMPARE(round.kind, orig.kind);
+        QVERIFY(round.validateAgainst(orig.documentRef, &err));
+
+        // Version/SHA-256 change MUST invalidate the locator
+        AiDocumentRef newerDoc = orig.documentRef;
+        newerDoc.revision = QStringLiteral("rev_3");
+        newerDoc.sha256 = QStringLiteral("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+        QVERIFY(!round.validateAgainst(newerDoc, &err));
+        QVERIFY(!err.isEmpty());
+    }
+
+    // 2. OperationResult round-trip & completeness invariants
+    AiOperationResult opOrig;
+    opOrig.runId = QStringLiteral("demo-17");
+    opOrig.execution = QStringLiteral("completed");
+    opOrig.requiredAreas = {QStringLiteral("equipment_count")};
+    opOrig.coverage.insert(QStringLiteral("equipment_count"), AiCoverageEntry{
+        QStringLiteral("equipment_count"), AiCoverageState::Complete, 4, 4, QString(), QString()
+    });
+    opOrig.coverage.insert(QStringLiteral("recalculation"), AiCoverageEntry{
+        QStringLiteral("recalculation"), AiCoverageState::NotApplicable, -1, -1, QStringLiteral("not_requested"), QString()
+    });
+    opOrig.documentRefs = {refDwg};
+    opOrig.locators = locs;
+    opOrig.outputTruncated = true; // Truncating display list does NOT break completeness of equipment_count
+
+    QVERIFY(opOrig.isCompleteForRequiredAreas());
+    QJsonObject opJson = opOrig.toJson();
+    opJson.insert(QStringLiteral("future_optional_meta"), QJsonObject{{QStringLiteral("trace"), 1}});
+    AiOperationResult opRound;
+    QVERIFY2(AiOperationResult::fromJson(opJson, opRound, &err), qPrintable(err));
+    QCOMPARE(opRound.runId, opOrig.runId);
+    QCOMPARE(opRound.locators.size(), 5);
+    QVERIFY(opRound.isCompleteForRequiredAreas());
+
+    // Partial adjacent area blocks overall completeness
+    opRound.coverage.insert(QStringLiteral("geometry"), AiCoverageEntry{
+        QStringLiteral("geometry"), AiCoverageState::Partial, 2, 4, QStringLiteral("unsupported_proxy")
+    });
+    QVERIFY(!opRound.isCompleteForRequiredAreas());
+
+    // NotApplicable without reason fails invariant check
+    AiOperationResult badNa = opOrig;
+    badNa.coverage[QStringLiteral("recalculation")].reason.clear();
+    QVERIFY(!badNa.validateInvariants(&err));
+
+    // 3. Legacy comparison adapter: XLSX no_recalc boundary preservation
+    const QJsonObject legacyXlsx{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("comparison_type"), QStringLiteral("excel")},
+            {QStringLiteral("complete"), true},
+            {QStringLiteral("incomplete"), false},
+            {QStringLiteral("input_truncated"), false},
+            {QStringLiteral("changes_truncated"), true},
+            {QStringLiteral("recalculated"), false},
+            {QStringLiteral("comparison_scope"), QStringLiteral("xlsx_cells_values_and_formulas_no_recalc")},
+            {QStringLiteral("identical"), true}
+        }}
+    };
+    AiOperationResult xlsxOp;
+    QVERIFY2(AiLegacyContractAdapter::fromLegacyComparisonResponse(legacyXlsx, QStringLiteral("run_xlsx"), xlsxOp, &err), qPrintable(err));
+    QVERIFY(xlsxOp.isCompleteForRequiredAreas());
+    QCOMPARE(xlsxOp.coverage.value(QStringLiteral("recalculation")).state, AiCoverageState::NotApplicable);
+    QCOMPARE(xlsxOp.coverage.value(QStringLiteral("recalculation")).reason, QStringLiteral("no_recalc"));
+    const QJsonObject backXlsx = AiLegacyContractAdapter::toLegacyToolEnvelope(xlsxOp, &err);
+    QCOMPARE(backXlsx.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(backXlsx.value(QStringLiteral("result")).toObject().value(QStringLiteral("comparison_scope")).toString(),
+             QStringLiteral("xlsx_cells_values_and_formulas_no_recalc"));
+    QCOMPARE(backXlsx.value(QStringLiteral("result")).toObject().value(QStringLiteral("recalculated")).toBool(true), false);
+    QCOMPARE(backXlsx.value(QStringLiteral("result")).toObject().value(QStringLiteral("complete")).toBool(), true);
+
+    // Contradictory legacy flags MUST return a contract error
+    const QJsonObject contradictoryLegacy{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("complete"), true},
+            {QStringLiteral("incomplete"), true},
+            {QStringLiteral("comparison_scope"), QStringLiteral("dwg_metadata_and_geometry")},
+            {QStringLiteral("identical"), true}
+        }}
+    };
+    AiOperationResult badCmp;
+    QVERIFY(!AiLegacyContractAdapter::fromLegacyComparisonResponse(contradictoryLegacy, QStringLiteral("run_bad"), badCmp, &err));
+    QVERIFY(!err.isEmpty());
+
+    // 4. R15 simulation: DWG metadata complete, geometry failed -> never identical=true
+    const QJsonObject r15Legacy{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("error"), QStringLiteral("Геометрическое сравнение DWG не выполнено: timeout")},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("comparison_type"), QStringLiteral("dwg")},
+            {QStringLiteral("complete"), false},
+            {QStringLiteral("incomplete"), true},
+            {QStringLiteral("input_truncated"), false},
+            {QStringLiteral("changes_truncated"), false},
+            {QStringLiteral("comparison_scope"), QStringLiteral("dwg_metadata_only")},
+            {QStringLiteral("geometric_diff_error"), QStringLiteral("timeout")},
+            {QStringLiteral("incomplete_reasons"), QJsonArray{QStringLiteral("geometry timeout")}},
+            {QStringLiteral("identical"), QJsonValue::Null}
+        }}
+    };
+    AiOperationResult r15Op;
+    QVERIFY2(AiLegacyContractAdapter::fromLegacyComparisonResponse(r15Legacy, QStringLiteral("run_r15"), r15Op, &err), qPrintable(err));
+    QVERIFY(!r15Op.isCompleteForRequiredAreas());
+    QCOMPARE(r15Op.coverage.value(QStringLiteral("dwg_metadata")).state, AiCoverageState::Complete);
+    QCOMPARE(r15Op.coverage.value(QStringLiteral("dwg_geometry")).state, AiCoverageState::Failed);
+    QVERIFY(!r15Op.identical.has_value());
+    const QJsonObject r15Back = AiLegacyContractAdapter::toLegacyToolEnvelope(r15Op, &err);
+    QCOMPARE(r15Back.value(QStringLiteral("ok")).toBool(true), false);
+    QVERIFY(!r15Back.value(QStringLiteral("result")).toObject().value(QStringLiteral("identical")).toBool(false));
+
+    // 5. R16 fixtures via legacy DWG inspect adapter
+    const QString fxRoot = AiTestFixtures::findTestFixturesDir();
+    QVERIFY2(!fxRoot.isEmpty(), "tests/fixtures directory missing");
+    const QString r16Dir = QDir(fxRoot).filePath(QStringLiteral("r16"));
+    QJsonObject r16Empty, r16Missing, r16Unknown;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_empty_blocks.json")), r16Empty, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_missing_blocks.json")), r16Missing, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_unknown_version.json")), r16Unknown, &err), qPrintable(err));
+
+    AiOperationResult opEmpty, opMissing, opUnknown;
+    QVERIFY2(AiLegacyContractAdapter::fromLegacyDwgInspectResponse(r16Empty, QStringLiteral("r16_empty"), opEmpty, &err), qPrintable(err));
+    QVERIFY(opEmpty.isCompleteForRequiredAreas());
+    QVERIFY(!AiLegacyContractAdapter::fromLegacyDwgInspectResponse(r16Missing, QStringLiteral("r16_missing"), opMissing, &err));
+    QVERIFY(!opMissing.isCompleteForRequiredAreas());
+    QVERIFY(!AiLegacyContractAdapter::fromLegacyDwgInspectResponse(r16Unknown, QStringLiteral("r16_unknown"), opUnknown, &err));
+    QVERIFY(!opUnknown.isCompleteForRequiredAreas());
 }
 
 QTEST_MAIN(tst_AiTestFixtures)
