@@ -528,6 +528,12 @@ void AiWorkspaceExplorer::onTreeContextMenu(const QPoint &pos)
         menu.addAction(tr("📎 Прикрепить файл(ы) к чату"), this, [this, files]() {
             emit attachFilesRequested(files);
         });
+        menu.addAction(tr("📋 Добавить в «Предыдущую ревизию» (ведомость)"), this, [this, files]() {
+            emit addToPreviousRevisionRequested(files);
+        });
+        menu.addAction(tr("📋 Добавить в «Текущую ревизию» (ведомость)"), this, [this, files]() {
+            emit addToCurrentRevisionRequested(files);
+        });
     }
     if (!dirs.isEmpty()) {
         menu.addAction(tr("📌 Прикрепить папку(и) к чату (read-only)"), this, [this, dirs]() {

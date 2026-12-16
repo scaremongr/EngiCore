@@ -26,6 +26,7 @@
 #include "AiWordProEngine.h"
 
 #ifdef AICORE_HAS_UI
+#include "AiChangeRegisterWidget.h"
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiPlanReviewDialog.h"
@@ -247,6 +248,7 @@ private slots:
     void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
+    void testB07ChangeRegisterUiWorkflowWithoutChat();
 #endif
 };
 
@@ -4239,6 +4241,189 @@ void tst_AiCore::testAiCoreUiWidgetsStandalone()
     AiSessionsSidebar sidebar;
     sidebar.setVisible(false);
     QVERIFY(!sidebar.isVisible());
+}
+
+void tst_AiCore::testB07ChangeRegisterUiWorkflowWithoutChat()
+{
+    const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    QVERIFY(QFileInfo::exists(cliExe));
+
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("UI EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("ui_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("ui_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("ui_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("ui_spec9.xlsx"));
+    const QString brokenSpec = tmp.filePath(QStringLiteral("ui_broken.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenSpec);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    AiChangeRegisterWidget widget;
+    auto runAndAwait = [&](AiChangeRegisterWidget &w, bool usePrior, QList<QVariant> &argsOut) {
+        argsOut.clear();
+        QSignalSpy spy(&w, &AiChangeRegisterWidget::checkFinished);
+        w.runCheckAsync(usePrior);
+        QVERIFY(w.isRunning() || !spy.isEmpty());
+        QVERIFY2(spy.wait(60000), "AiChangeRegisterWidget background check timed out");
+        QCOMPARE(spy.count(), 1);
+        argsOut = spy.takeFirst();
+    };
+
+    // Scenario 1 (4/4 -> 9/4): open remark, source HTML shows EOM!B2 + HTML Excel preview + DWG handle, matches CLI!
+    widget.setPreviousFiles({dwg4, spec4});
+    widget.setCurrentFiles({dwg9, spec4});
+    QList<QVariant> args1;
+    runAndAwait(widget, false, args1);
+    QCOMPARE(args1.size(), 2);
+    QCOMPARE(args1.at(0).toBool(), true);
+    QCOMPARE(args1.at(1).toBool(), false);
+    QVERIFY(widget.hasAcceptedResult());
+    QCOMPARE(widget.visibleRemarkRows(), 1);
+    QVERIFY(widget.selectRemarkRow(0));
+    const QString previewHtml = widget.selectedSourcePreviewHtml();
+    QVERIFY2(previewHtml.contains(QStringLiteral("EOM!B2")), qPrintable(previewHtml));
+    QVERIFY2(previewHtml.contains(QStringLiteral("EOM_BREAKER")), qPrintable(previewHtml));
+    QVERIFY2(previewHtml.contains(QStringLiteral("<table")), qPrintable(previewHtml));
+
+    // Verify UI remarks match B06 CLI output for the exact same scenario
+    {
+        const QString mfPath = tmp.filePath(QStringLiteral("ui_cli_parity.json"));
+        const QString cliOutDir = tmp.filePath(QStringLiteral("ui_cli_out"));
+        QFile mf(mfPath);
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        mf.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("previous"), QJsonArray{dwg4, spec4}},
+            {QStringLiteral("current"), QJsonArray{dwg9, spec4}}
+        }).toJson());
+        mf.close();
+
+        QProcess proc;
+        proc.start(cliExe, {QStringLiteral("--input"), mfPath, QStringLiteral("--out"), cliOutDir});
+        QVERIFY(proc.waitForFinished(60000));
+        QCOMPARE(proc.exitCode(), 10);
+        QJsonObject cliReg;
+        QVERIFY2(AiTestFixtures::readJsonObjectFile(cliOutDir + QStringLiteral("/register.json"), cliReg, &err), qPrintable(err));
+        QCOMPARE(widget.registerJson().value(QStringLiteral("remarks")).toArray(),
+                 cliReg.value(QStringLiteral("remarks")).toArray());
+    }
+
+    // Filters: OpenOnly=1, ClosedOnly=0
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::OpenOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 1);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::ClosedOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 0);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::All);
+
+    // Scenario 2 (4/4 -> 9/9)
+    widget.setPreviousFiles({dwg4, spec4});
+    widget.setCurrentFiles({dwg9, spec9});
+    QList<QVariant> argsTmp;
+    runAndAwait(widget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(widget.registerJson().value(QStringLiteral("summary")).toObject().value(QStringLiteral("open_remarks")).toInt(), 0);
+
+    // Scenario 3 (4/9 -> 9/9) => closed remark visible under ClosedOnly filter
+    widget.setPreviousFiles({dwg4, spec9});
+    widget.setCurrentFiles({dwg9, spec9});
+    runAndAwait(widget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::ClosedOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 1);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::OpenOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 0);
+
+    // Scenario 4 (4/9 -> 9/broken.xlsx) => unknown_unconfirmed + unchecked rows populated
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::All);
+    widget.setPreviousFiles({dwg4, spec9});
+    widget.setCurrentFiles({dwg9, brokenSpec});
+    runAndAwait(widget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(widget.registerJson().value(QStringLiteral("complete")).toBool(true), false);
+    QVERIFY(widget.visibleUncheckedRows() >= 2);
+
+    // Ambiguous subfolder pair confirmation in UI widget
+    QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("amb_p/sec1"))));
+    QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("amb_p/sec2"))));
+    QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("amb_c"))));
+    const QString a1 = tmp.filePath(QStringLiteral("amb_p/sec1/spec.xlsx"));
+    const QString a2 = tmp.filePath(QStringLiteral("amb_p/sec2/spec.xlsx"));
+    const QString b1 = tmp.filePath(QStringLiteral("amb_c/spec.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(a1, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("X1"), 1}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(a2, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("X2"), 2}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(b1, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("X2"), 3}}, &err), qPrintable(err));
+
+    AiChangeRegisterWidget ambWidget;
+    ambWidget.setPreviousFiles({a1, a2}, tmp.filePath(QStringLiteral("amb_p")));
+    ambWidget.setCurrentFiles({b1}, tmp.filePath(QStringLiteral("amb_c")));
+    runAndAwait(ambWidget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(ambWidget.visibleAmbiguousRows(), 2);
+    ambWidget.confirmManualBinding(QStringLiteral("sec2/spec.xlsx"), QStringLiteral("spec.xlsx"), QStringLiteral("Подтверждено"));
+    runAndAwait(ambWidget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(ambWidget.visibleAmbiguousRows(), 0);
+
+    // Cancellation leaves zero accepted result on fresh widget
+    AiChangeRegisterWidget cancelWidget;
+    cancelWidget.setPreviousFiles({dwg4, spec4});
+    cancelWidget.setCurrentFiles({dwg9, spec9});
+    QObject::connect(&cancelWidget, &AiChangeRegisterWidget::checkStarted,
+                     &cancelWidget, &AiChangeRegisterWidget::cancelCheck);
+    QList<QVariant> cancelArgs;
+    runAndAwait(cancelWidget, false, cancelArgs);
+    QCOMPARE(cancelArgs.size(), 2);
+    QCOMPARE(cancelArgs.at(0).toBool(), false);
+    QCOMPARE(cancelArgs.at(1).toBool(), true);
+    QCOMPARE(cancelWidget.hasAcceptedResult(), false);
 }
 #endif
 

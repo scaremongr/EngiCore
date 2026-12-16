@@ -303,6 +303,7 @@ function Test-AiCoreConfiguration {
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
+        $coreSlots += 'testB07ChangeRegisterUiWorkflowWithoutChat'
     }
 
     $log = Join-Path $logs "$BuildDir.txt"
