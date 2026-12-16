@@ -798,6 +798,12 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     QHash<QString, QPair<QString, double>> dwgItems;  // normKey -> (displayName, count)
     QHash<QString, QJsonArray> dwgInsertsByKey;      // normKey -> addressable inserts[]
     QHash<QString, QPair<QString, double>> specItems; // normKey -> (displayName, count)
+    QHash<QString, QJsonArray> specSourcesByKey;     // normKey -> addressable spec cell sources[]
+    int excelRowsScanned = 0;
+    int excelHiddenSkipped = 0;
+    int excelTotalsSkipped = 0;
+    int excelUncertainCount = 0;
+    bool excelHasUncertainQty = false;
     QJsonArray dwgCoordList;
     const bool checkDwgClashes = args.value("check_dwg_clashes").toBool(true);
     int dwgFilesChecked = 0;
@@ -1072,67 +1078,68 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             }
 
             bool inspectOk = false;
-            const QJsonObject ei = AiExcelProEngine::inspectExcelStructure(QJsonObject{{"file_path", path}, {"preview_rows", 80}});
-            if (ei.value("ok").toBool()) {
+            bool fileUncertainQty = false;
+            AiExcelSpecExtractResult specRes;
+            QString specErr;
+            if (AiExcelProEngine::extractSpecificationItems(path, QJsonObject{}, specRes, &specErr)) {
                 inspectOk = true;
-                checksPerformed << QStringLiteral("inspect_excel_structure");
-                QString allExcelText;
-                for (const QJsonValue &sv : ei.value("result").toObject().value("sheets").toArray()) {
-                    const QJsonObject sObj = sv.toObject();
-                    const int totalRows = sObj.value("rows").toInt(0);
-                    const int totalCols = sObj.value("cols").toInt(0);
-                    if (totalRows > 80 || totalCols > 20) {
-                        fileTruncated = true;
-                        excelTruncated = true;
-                        if (!checksSkipped.contains(QStringLiteral("full_sheet_rows"))) {
-                            checksSkipped << QStringLiteral("full_sheet_rows");
-                        }
-                        addIncompleteReason(QStringLiteral("Книга '%1' (лист '%2'): %3 строк × %4 столбцов — извлечено только превью до 80×20.")
-                                                .arg(docLabel, sObj.value("name").toString())
-                                                .arg(totalRows).arg(totalCols));
-                    }
-                    const QJsonArray prev = sObj.value("preview_rows").toArray();
-                    int nameCol = -1, qtyCol = -1;
-                    for (const QJsonValue &rv : prev) {
-                        const QJsonArray cells = rv.toObject().value("cells").toArray();
-                        QStringList rowTxts;
-                        for (const QJsonValue &cv : cells) rowTxts << cv.toString();
-                        const QString joined = rowTxts.join(QStringLiteral(" "));
-                        allExcelText += QStringLiteral("\n") + joined;
+                checksPerformed << QStringLiteral("extract_specification_items");
+                excelRowsScanned += specRes.totalRowsScanned;
+                excelHiddenSkipped += specRes.totalHiddenRowsSkipped;
+                excelTotalsSkipped += specRes.totalTotalsRowsSkipped;
 
-                        if (nameCol < 0) {
-                            for (int c = 0; c < rowTxts.size(); ++c) {
-                                const QString h = rowTxts[c].toLower();
-                                if (h.contains(QStringLiteral("наименован")) || h.contains(QStringLiteral("марка")) || h.contains(QStringLiteral("оборудован"))) nameCol = c;
-                                if (h.contains(QStringLiteral("кол"))) qtyCol = c;
-                            }
-                            continue;
-                        }
-                        if (nameCol >= 0 && qtyCol >= 0 && nameCol < rowTxts.size() && qtyCol < rowTxts.size()) {
-                            const QString nm = rowTxts[nameCol].trimmed();
-                            bool okQ = false;
-                            const double q = rowTxts[qtyCol].trimmed().replace(',', '.').toDouble(&okQ);
-                            if (!nm.isEmpty() && okQ && q > 0 && !nm.toLower().contains(QStringLiteral("итого"))) {
-                                const QString nk = normalizeItemKey(nm);
-                                if (!nk.isEmpty()) {
-                                    auto &entry = specItems[nk];
-                                    if (entry.first.isEmpty()) entry.first = nm;
-                                    entry.second += q;
-                                }
-                            }
-                        }
+                for (const AiExcelSpecItem &it : specRes.items) {
+                    const QString keySource = !it.mark.isEmpty() ? it.mark : it.name;
+                    const QString nk = normalizeItemKey(keySource);
+                    if (!nk.isEmpty()) {
+                        auto &entry = specItems[nk];
+                        if (entry.first.isEmpty()) entry.first = keySource;
+                        entry.second += it.qty;
+                        QJsonArray srcs = specSourcesByKey.value(nk);
+                        srcs.append(QJsonObject{
+                            {QStringLiteral("file"), docLabel},
+                            {QStringLiteral("file_path"), path},
+                            {QStringLiteral("sheet"), it.sheet},
+                            {QStringLiteral("row"), it.row},
+                            {QStringLiteral("name"), it.name},
+                            {QStringLiteral("mark"), it.mark},
+                            {QStringLiteral("code"), it.code},
+                            {QStringLiteral("name_ref"), it.nameRef},
+                            {QStringLiteral("qty_ref"), it.qtyRef},
+                            {QStringLiteral("address"), it.qtyAddress},
+                            {QStringLiteral("unit"), it.unit},
+                            {QStringLiteral("qty"), it.qty},
+                            {QStringLiteral("formula"), it.qtyFormula},
+                            {QStringLiteral("has_cache"), it.qtyHasCachedValue},
+                            {QStringLiteral("value_type"), it.qtyValueType},
+                            {QStringLiteral("template_kind"), it.templateKind}
+                        });
+                        specSourcesByKey.insert(nk, srcs);
                     }
                 }
-                if (!expectedCode.isEmpty() && !allExcelText.contains(expectedCode, Qt::CaseInsensitive)) {
+
+                for (const AiExcelSpecItem &u : specRes.uncertainItems) {
+                    fileUncertainQty = true;
+                    excelHasUncertainQty = true;
+                    excelTruncated = true;
+                    ++excelUncertainCount;
+                    checksSkipped << QStringLiteral("uncertain_quantity_%1").arg(u.qtyAddress);
+                    addFinding(QStringLiteral("warning"), QStringLiteral("Excel / неполные или формульные количества"), docLabel, plotId,
+                               QStringLiteral("[%1] %2 — %3").arg(u.qtyAddress, u.name, u.uncertaintyReason),
+                               QStringLiteral("Пересчитайте и сохраните кэшированное значение в Excel или укажите число явно; неизвестные формулы не исполняются."));
+                    addIncompleteReason(QStringLiteral("%1 (%2): %3").arg(docLabel, u.qtyAddress, u.uncertaintyReason));
+                }
+
+                if (!expectedCode.isEmpty() && !specRes.allText.contains(expectedCode, Qt::CaseInsensitive)) {
                     addFinding(QStringLiteral("warning"), QStringLiteral("Реквизиты комплекта"), docLabel, plotId,
                                QStringLiteral("В таблице Excel не найден ожидаемый шифр проекта «%1».").arg(expectedCode),
                                QStringLiteral("Проверьте и актуализируйте шифр в шапке спецификации/ВОР."));
                 }
             } else {
                 excelReadFailed = true;
-                const QString eiErr = ei.value("error").toString(QStringLiteral("Ошибка чтения структуры Excel."));
+                const QString eiErr = specErr.isEmpty() ? QStringLiteral("Ошибка чтения спецификации Excel.") : specErr;
                 fileErrors << eiErr;
-                checksSkipped << QStringLiteral("inspect_excel_structure");
+                checksSkipped << QStringLiteral("extract_specification_items");
                 addFinding(QStringLiteral("critical"), QStringLiteral("Чтение структуры Excel"), docLabel, plotId,
                            QStringLiteral("Не удалось прочитать структуру книги Excel: %1").arg(eiErr),
                            QStringLiteral("Проверьте целостность файла .xlsx; позиции из этой книги не участвовали в сверке."));
@@ -1143,7 +1150,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             if (!inspectOk && !formulaAuditOk) {
                 fileStatus = QStringLiteral("failed");
                 ++failedCount;
-            } else if (!inspectOk || !formulaAuditOk || fileTruncated) {
+            } else if (!inspectOk || !formulaAuditOk || fileTruncated || fileUncertainQty) {
                 fileStatus = QStringLiteral("partially_checked");
                 ++partiallyCheckedCount;
                 ++excelFilesChecked;
@@ -1355,20 +1362,38 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                     const double sQty = specItems.value(matchedSpecKey).second;
                     const QString sName = specItems.value(matchedSpecKey).first;
                     const QJsonArray itemInserts = dwgInsertsByKey.value(dKey);
+                    const QJsonArray specSrcs = specSourcesByKey.value(matchedSpecKey);
+                    const QJsonObject firstSpecSrc = specSrcs.isEmpty() ? QJsonObject{} : specSrcs.first().toObject();
+                    const QString specAddress = firstSpecSrc.value(QStringLiteral("address")).toString();
+                    const QString specQtyRef = firstSpecSrc.value(QStringLiteral("qty_ref")).toString();
+                    const QString specUnit = firstSpecSrc.value(QStringLiteral("unit")).toString();
+                    const double delta = sQty - dQty;
+                    const double absDiff = qAbs(delta);
+
                     crossMatches.append(QJsonObject{
                         {"dwg_item", dName},
                         {"spec_item", sName},
                         {"dwg_qty", dQty},
                         {"spec_qty", sQty},
-                        {"match", qAbs(dQty - sQty) < 0.001},
+                        {"delta", delta},
+                        {"abs_diff", absDiff},
+                        {"unit", specUnit},
+                        {"spec_qty_ref", specQtyRef},
+                        {"spec_address", specAddress},
+                        {"spec_sources", specSrcs},
+                        {"match", absDiff < 0.001},
                         {"dwg_inserts", itemInserts}
                     });
-                    if (qAbs(dQty - sQty) >= 0.001) {
+                    if (absDiff >= 0.001) {
+                        const QString addrHint = specAddress.isEmpty() ? QStringLiteral("адрес не определён") : specAddress;
                         addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),
                                    QStringLiteral("%1 ↔ %2").arg(dName, sName), 0,
-                                   QStringLiteral("Расхождение количества: на чертежах DWG — %1, в спецификации Excel — %2!")
-                                       .arg(dQty, 0, 'g', 6).arg(sQty, 0, 'g', 6),
-                                   QStringLiteral("Актуализируйте количество в спецификации или проверьте расстановку блоков на чертеже."));
+                                   QStringLiteral("Расхождение количества на %1: на чертежах DWG — %2, в спецификации Excel (%3) — %4!")
+                                       .arg(absDiff, 0, 'g', 6)
+                                       .arg(dQty, 0, 'g', 6)
+                                       .arg(addrHint)
+                                       .arg(sQty, 0, 'g', 6),
+                                   QStringLiteral("Актуализируйте количество в ячейке %1 или проверьте расстановку блоков на чертеже.").arg(addrHint));
                     }
                 }
             }
@@ -1494,6 +1519,14 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             {"unsupported", unsupportedCount}
         }},
         {"files_status", filesStatusArr},
+        {"excel_reader", QJsonObject{
+            {"full_range", true},
+            {"rows_scanned", excelRowsScanned},
+            {"hidden_rows_skipped", excelHiddenSkipped},
+            {"totals_rows_skipped", excelTotalsSkipped},
+            {"uncertain_quantities_count", excelUncertainCount},
+            {"has_uncertain_quantities", excelHasUncertainQty}
+        }},
         {"rules_summary", rulesSummary},
         {"cross_check", crossCheckObj},
         {"complete", !incomplete},
