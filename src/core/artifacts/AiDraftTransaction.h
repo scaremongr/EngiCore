@@ -1,0 +1,176 @@
+#ifndef AIDRAFTTRANSACTION_H
+#define AIDRAFTTRANSACTION_H
+
+#include "AiCore_global.h"
+#include "AiFileBoundaryPolicy.h"
+#include "AiHostRevisionCoordinator.h"
+#include "contracts/AiCoreContracts.h"
+#include "runtime/AiRunContext.h"
+
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <functional>
+
+class IAiHostBridge;
+
+enum class AiTransactionState {
+    Preparing = 0,
+    Staged,
+    Reviewed,
+    Approved,
+    SubmittedToHost,
+    Published,
+    Aborted,
+    UnknownOutcome
+};
+
+/// Immutable reference to a staged output artifact bound to inputs and rules (F04).
+struct AICORE_EXPORT AiArtifactRef {
+    QString artifactId;
+    QString sha256;
+    qint64 sizeBytes = 0;
+    QString format;
+    QString stagingPath;
+    QString targetDestination;
+    QString ownerRunId;
+    QList<AiDocumentRef> sourceRefs;
+    QString rulesVersion;
+    QString createdAtUtc;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiArtifactRef &out, QString *errOut = nullptr);
+};
+
+/// Cryptographically/content-bound release approval record (F04).
+struct AICORE_EXPORT AiApprovalRecord {
+    QString approvalId;
+    QString artifactId;
+    QString approvedSha256;
+    QString intendedDestination;
+    QList<AiDocumentRef> sourceRefs;
+    QString rulesVersion;
+    QString approver;
+    QString purpose;
+    QString idempotencyKey;
+    qint64 approvedAtUtcMs = 0;
+    qint64 expiresAtUtcMs = 0; // <= 0 means non-expiring
+
+    bool validateForRelease(const AiArtifactRef &liveArtifact,
+                            const QString &destination,
+                            const QString &rulesVersionExpected,
+                            qint64 nowUtcMs = 0,
+                            QString *reasonOut = nullptr) const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiApprovalRecord &out, QString *errOut = nullptr);
+};
+
+/// Final or recovered receipt of a draft transaction (F04).
+struct AICORE_EXPORT AiPublishReceipt {
+    QString transactionId;
+    AiTransactionState state = AiTransactionState::Preparing;
+    QString idempotencyKey;
+    AiArtifactRef artifact;
+    AiApprovalRecord approval;
+    QString releasedPath;
+    QString releasedSha256;
+    QJsonObject hostResponse;
+    QString error;
+    bool noEffectiveChanges = false;
+    bool rejectedStale = false;
+    bool deduplicatedReplay = false;
+    bool outcomeUnknown = false;
+    bool blockedByPolicy = false;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiPublishReceipt &out, QString *errOut = nullptr);
+    static QString stateToString(AiTransactionState s);
+    static bool stateFromString(const QString &str, AiTransactionState &out);
+};
+
+/// Shared isolated draft transaction and persistent approval/publish journal
+/// supporting local files (DWG, XLSX, etc.) and host DMS publication with crash recovery (F04).
+class AICORE_EXPORT AiDraftTransaction
+{
+public:
+    using HostStatusQueryFn = std::function<bool(const QString &idempotencyKey,
+                                                 QJsonObject &receiptOut,
+                                                 bool &foundOut,
+                                                 QString &errOut)>;
+
+    AiDraftTransaction() = default;
+    ~AiDraftTransaction();
+
+    AiDraftTransaction(const AiDraftTransaction &) = delete;
+    AiDraftTransaction &operator=(const AiDraftTransaction &) = delete;
+
+    bool begin(const AiRunContext &runCtx,
+               const QString &format,
+               const QStringList &protectedInputPaths,
+               const QString &requestedOutputPath,
+               const QString &defaultOutDir,
+               const QString &tempDir,
+               const QString &journalDir,
+               bool allowOverwriteExisting = false,
+               QString *errOut = nullptr);
+
+    void setIntendedHostTarget(int targetProjectId, int targetDocId = 0);
+
+    QString stagingPath() const { return mTarget.stagingPath(); }
+    QString finalPath() const { return mTarget.finalPath(); }
+    QString journalFilePath() const { return mJournalFilePath; }
+    AiTransactionState state() const { return mReceipt.state; }
+    const AiPublishReceipt &receipt() const { return mReceipt; }
+
+    bool stageProducedArtifact(const QList<AiDocumentRef> &sourceRefs,
+                               const QString &rulesVersion,
+                               bool hasEffectiveChanges = true,
+                               QString *errOut = nullptr);
+
+    bool markReviewed(const QString &reviewerNote = QString(), QString *errOut = nullptr);
+
+    bool approve(const QString &approver,
+                 const QString &purpose,
+                 const QString &idempotencyKey,
+                 qint64 ttlMs = 0,
+                 qint64 nowUtcMs = 0,
+                 QString *errOut = nullptr);
+
+    void abort(const QString &reason = QStringLiteral("aborted_by_caller"));
+
+    bool commitLocal(qint64 nowUtcMs, AiPublishReceipt &receiptOut);
+
+    bool commitToHost(const IAiHostBridge &host,
+                      int targetProjectId,
+                      int targetDocId,
+                      const QList<AiHostSourceGuard> &sourceGuards,
+                      QHash<QString, QJsonObject> &idempotencyRegistry,
+                      const HostStatusQueryFn &statusQuery,
+                      qint64 nowUtcMs,
+                      AiPublishReceipt &receiptOut,
+                      bool simulateLostResponse = false);
+
+    static AiPublishReceipt recoverFromJournal(const QString &journalFilePath,
+                                                 const HostStatusQueryFn &statusQuery = HostStatusQueryFn(),
+                                                 qint64 nowUtcMs = 0);
+
+    static QString hostTargetDestination(int targetProjectId, int targetDocId);
+
+private:
+    bool persistJournal(QString *errOut = nullptr);
+    bool verifyLocalSourcesFresh(QString *errOut = nullptr) const;
+    static QString computeSha256Hex(const QString &filePath, qint64 *sizeOut = nullptr, QString *errOut = nullptr);
+
+    AiRunContext mRunCtx;
+    AiOwnedOutputTarget mTarget;
+    QStringList mProtectedPaths;
+    QString mJournalFilePath;
+    QString mIntendedDestination;
+    QString mReviewerNote;
+    AiPublishReceipt mReceipt;
+    bool mBegan = false;
+};
+
+#endif // AIDRAFTTRANSACTION_H

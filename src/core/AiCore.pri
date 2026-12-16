@@ -30,6 +30,7 @@ HEADERS += \
     $$PWD/AiEvalEngine.h \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
+    $$PWD/artifacts/AiDraftTransaction.h \
     $$PWD/AiLlmClient.h \
     $$PWD/contracts/AiCoreContracts.h \
     $$PWD/documents/AiOoxmlPackage.h \
@@ -81,6 +82,7 @@ SOURCES += \
     $$PWD/AiEvalEngine.cpp \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
+    $$PWD/artifacts/AiDraftTransaction.cpp \
     $$PWD/AiLlmClient.cpp \
     $$PWD/contracts/AiCoreContracts.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
