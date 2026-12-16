@@ -70,6 +70,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_perpendiculars");
             CurveProjectionTests.CheckNearestSearch(dir, Assert);
             passed.Add("cad03_filtered_nearest");
+            CurveProjectionTests.CheckAffine(dir, Assert);
+            passed.Add("cad03_affine_normals");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);

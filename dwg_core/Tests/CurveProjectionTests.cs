@@ -45,6 +45,77 @@ namespace AiDwgCore.Tests
             try { CurveProjection2D.Project(line, id, new XY(double.NaN, 0)); }
             catch (ArgumentException) { invalid = true; }
             check(invalid, "Invalid projection query accepted");
+            // Each next foot is within tolerance of the previous one, but not of the first one.
+            var zigzag = new LwPolyline();
+            foreach (var p in new[] { new XY(-20, 10), new XY(9.94, 10), new XY(9.94, -9.88), new XY(-20, -9.88) })
+                zigzag.Vertices.Add(new LwPolyline.Vertex(p));
+            var close = CurveProjection2D.Project(zigzag, id, XY.Zero, tolerance: .1);
+            check(close.Points.Count == 2 && Has(close, 9.94, 0) && Has(close, 0, -9.88),
+                "Near ties drifted beyond tolerance of final minimum");
+        }
+
+        internal static void CheckAffine(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var block = new ACadSharp.Tables.BlockRecord("OVAL");
+            doc.BlockRecords.Add(block);
+            var circle = new Circle { Center = XYZ.Zero, Radius = 1 };
+            block.Entities.Add(circle);
+            var insert = new Insert(block) { XScale = -5, YScale = 2, Rotation = Math.PI / 2 };
+            doc.ModelSpace.Entities.Add(insert);
+            string path = Path.Combine(root, "ellipse_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var request = new JObject { ["file_path"] = path, ["center"] = new JArray(0, 0),
+                ["radius"] = 1.9, ["type"] = "CIRCLE" };
+            check((int)SpatialIndexer.QuerySpatial(request)["matched_count"] == 0,
+                "Interior of nonuniformly scaled circle treated as boundary");
+            request["radius"] = 2;
+            var hit = SpatialIndexer.QuerySpatial(request);
+            check((int)hit["matched_count"] == 1 && Math.Abs((double)hit["items"][0]["distance"] - 2) < 1e-8,
+                "Minor-axis contact lost");
+            var xf = Xform2D.FromInsert(insert);
+            var tied = CurveProjection2D.Project(circle, xf, XY.Zero);
+            var normals = CurveProjection2D.Project(circle, xf, XY.Zero, true);
+            check(!tied.Continuum && tied.Points.Count == 2 && normals.Points.Count == 4 &&
+                tied.Points.All(p => Math.Abs(Math.Abs(p.X) - 2) < 1e-9), "Ellipse center normal count");
+            var native = new Ellipse { Center = XYZ.Zero, MajorAxisEndPoint = new XYZ(5, 0, 0),
+                RadiusRatio = .4, StartParameter = 0, EndParameter = Math.PI * 2 };
+            var cusp = CurveProjection2D.Project(native, Xform2D.Identity, new XY(4.2, 0), true);
+            check(cusp.Points.Count == 2 && cusp.Points.All(p => Math.Abs(Math.Abs(p.X) - 5) < 1e-8),
+                "Multiple normal at the evolute cusp");
+            var oblique = new Ellipse { Center = new XYZ(100, -50, 0), MajorAxisEndPoint = new XYZ(3, 4, 0),
+                RadiusRatio = .4, StartParameter = 0, EndParameter = Math.PI * 2 };
+            var box = GeometryMath2D.ComputeEntityBounds(oblique, Xform2D.Identity);
+            check(Math.Abs(box.MinX - 96.6) < 1e-9 && Math.Abs(box.MaxY + 50 - Math.Sqrt(17.44)) < 1e-9,
+                "Exact extents of a rotated ellipse");
+            var tangent = CurveProjection2D.Project(oblique, Xform2D.Identity, new XY(103, -46));
+            check(tangent.Distance < 1e-9, "Point on major axis lost");
+            var partial = new Arc { Center = XYZ.Zero, Radius = 1, StartAngle = 0, EndAngle = Math.PI / 2 };
+            var rng = new Random(362);
+            for (int i = 0; i < 64; i++)
+            {
+                xf = new Xform2D { M11 = -5, M12 = rng.NextDouble() * 3, M21 = rng.NextDouble(), M22 = 2,
+                    Dx = 1e5, Dy = -1e5 };
+                var q = new XY(xf.Dx + rng.NextDouble() * 16 - 8, xf.Dy + rng.NextDouble() * 16 - 8);
+                var nearest = CurveProjection2D.Project(partial, xf, q);
+                double sampled = double.PositiveInfinity;
+                for (int j = 0; j <= 2048; j++)
+                {
+                    double a = Math.PI * .5 * j / 2048;
+                    sampled = Math.Min(sampled, GeometryMath2D.Distance(q, xf.Apply(Math.Cos(a), Math.Sin(a))));
+                }
+                check(nearest.Distance <= sampled + 1e-8 && sampled - nearest.Distance < .003 &&
+                    nearest.Points.Count != 0, $"Affine arc {i}: {nearest.Distance} vs {sampled}");
+                foreach (var p in CurveProjection2D.Project(partial, xf, q, true).Points)
+                {
+                    check(xf.TryInvert(out var inv), "Unexpected singular test matrix");
+                    var unit = inv.Apply(p);
+                    double tx = -xf.M11 * unit.Y + xf.M12 * unit.X;
+                    double ty = -xf.M21 * unit.Y + xf.M22 * unit.X;
+                    check(unit.X >= -1e-8 && unit.Y >= -1e-8 &&
+                        Math.Abs((q.X - p.X) * tx + (q.Y - p.Y) * ty) < 1e-7, "Non-normal affine foot");
+                }
+            }
         }
 
         internal static void CheckNearestSearch(string root, Action<bool, string> check)
