@@ -880,7 +880,28 @@ namespace AiDwgCore
             return true;
         }
 
-        internal static RgbColor ResolveEntityColor(Entity ent, Layer parentLayer, RgbColor? colorOverride = null)
+        // Resolve ByBlock per insertion, before display overrides such as selection or XRef fade.
+        internal readonly struct BlockStroke
+        {
+            public readonly RgbColor Color;
+            public readonly double WeightMm;
+            public readonly LineType LineType;
+
+            public BlockStroke(Entity entity, Layer layer, BlockStroke? parent, RgbColor? forced)
+            {
+                Color = ResolveEntityColor(entity, layer, forced, parent?.Color);
+                WeightMm = GostStandards.ResolveLineWeightMm(entity, layer, parent?.WeightMm);
+                var lt = entity.LineType;
+                if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
+                    lt = layer?.LineType;
+                if (lt != null && lt.Name.Equals("ByBlock", StringComparison.OrdinalIgnoreCase))
+                    lt = parent?.LineType ?? layer?.LineType;
+                LineType = lt;
+            }
+        }
+
+        internal static RgbColor ResolveEntityColor(Entity ent, Layer effectiveLayer, RgbColor? colorOverride = null,
+            RgbColor? blockColor = null)
         {
             if (colorOverride.HasValue)
                 return colorOverride.Value;
@@ -889,10 +910,10 @@ namespace AiDwgCore
                 return new RgbColor(18, 20, 24);
 
             ACadSharp.Color c = ent.Color;
-            if (c.IsByLayer)
-                c = ent.Layer?.Color ?? parentLayer?.Color ?? new ACadSharp.Color(7);
-            else if (c.IsByBlock && parentLayer != null)
-                c = parentLayer.Color;
+            if (c.IsByBlock && blockColor.HasValue)
+                return blockColor.Value;
+            if (c.IsByLayer || c.IsByBlock)
+                c = effectiveLayer?.Color ?? ent.Layer?.Color ?? new ACadSharp.Color(7);
 
             if (c.IsTrueColor)
             {
@@ -1080,7 +1101,8 @@ namespace AiDwgCore
             CadDocument hostDocForXref = null,
             string currentXrefName = null,
             string currentHostDir = null,
-            bool skipTopLevelFrustumBounds = false)
+            bool skipTopLevelFrustumBounds = false,
+            BlockStroke? parentStroke = null)
         {
             if (entities == null || depth > 7 || drawn > 250000)
                 return;
@@ -1129,19 +1151,18 @@ namespace AiDwgCore
                 }
 
                 bool isHighlighted = highlightHandles != null && highlightHandles.Contains(ent.Handle);
-                RgbColor col = isHighlighted
-                    ? new RgbColor(225, 0, 120)
-                    : ResolveEntityColor(ent, effLayer, forcedColor);
+                var stroke = new BlockStroke(ent, effLayer, parentStroke, forcedColor);
+                RgbColor col = isHighlighted ? new RgbColor(225, 0, 120) : stroke.Color;
 
                 if (!isHighlighted && colorFade > 0.01)
                 {
                     col = ApplyWhiteFade(col, colorFade);
                 }
 
-                double lwMm = GostStandards.ResolveLineWeightMm(ent, effLayer) * (isHighlighted ? 2.2 : 1.0);
+                double lwMm = stroke.WeightMm * (isHighlighted ? 2.2 : 1.0);
                 if (colorFade > 0.01) lwMm = Math.Max(0.13, lwMm * 0.78);
 
-                double[] dashWorld = GostStandards.ResolveDashPatternUnits(ent, effLayer, globalLtScale);
+                double[] dashWorld = GostStandards.ResolveDashPatternUnits(ent, stroke.LineType, globalLtScale);
                 if (dashWorld != null && Math.Abs(scaleApprox - 1.0) > 1e-4)
                 {
                     dashWorld = dashWorld.Select(d => d * scaleApprox).ToArray();
@@ -1160,7 +1181,7 @@ namespace AiDwgCore
 
                 DrawSingleEntity(
                     ent, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale,
-                    highlightHandles, badgesOut, col, lwMm, dashWorld, depth, ref drawn, forcedColor,
+                    highlightHandles, badgesOut, col, lwMm, dashWorld, depth, ref drawn, forcedColor, stroke,
                     colorFade, hostDocForXref, currentXrefName, currentHostDir);
             }
 
@@ -1193,6 +1214,7 @@ namespace AiDwgCore
             int depth,
             ref int drawn,
             RgbColor? forcedColor,
+            BlockStroke stroke,
             double colorFade = 0.0,
             CadDocument hostDocForXref = null,
             string currentXrefName = null,
@@ -1538,7 +1560,7 @@ namespace AiDwgCore
                                                 Math.Max(1e-6, rec.Document.Header.LineTypeScale),
                                                 null, null, depth + 1, ref drawn, forcedColor,
                                                 xFade, hostDocForXref ?? ins.Document, rec.BlockName, nextDir,
-                                                skipTopLevelFrustumBounds: xUsedIdx);
+                                                skipTopLevelFrustumBounds: xUsedIdx, parentStroke: stroke);
                                         }
                                     }
                                     finally
@@ -1569,7 +1591,7 @@ namespace AiDwgCore
                                         childFilter, globalLtScale, highlightHandles, null,
                                         depth + 1, ref drawn, forcedColor,
                                         colorFade, hostDocForXref, currentXrefName, currentHostDir,
-                                        skipTopLevelFrustumBounds: blkUsedIdx);
+                                        skipTopLevelFrustumBounds: blkUsedIdx, parentStroke: stroke);
                                 }
                             }
                         }
@@ -1593,7 +1615,10 @@ namespace AiDwgCore
                         if (att == null || att.IsInvisible || string.IsNullOrWhiteSpace(att.Value))
                             continue;
                         bool attHighlighted = highlightHandles != null && highlightHandles.Contains(att.Handle);
-                        var attCol = attHighlighted ? new RgbColor(225, 0, 120) : ResolveEntityColor(att, effLayer, forcedColor);
+                        var attLayer = att.Layer == null || att.Layer.Name == "0" ? effLayer : att.Layer;
+                        if (!IsLayerVisible(attLayer, vpFrozenLayers)) continue;
+                        var attCol = attHighlighted ? new RgbColor(225, 0, 120)
+                            : ResolveEntityColor(att, attLayer, forcedColor, stroke.Color);
                         if (!attHighlighted && colorFade > 0.01)
                             attCol = ApplyWhiteFade(attCol, colorFade);
 

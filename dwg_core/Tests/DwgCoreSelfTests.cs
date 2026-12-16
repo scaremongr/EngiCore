@@ -60,6 +60,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
             passed.Add("cad06_indexed_palette");
+            BlockRenderingTests.Run(dir, Assert);
+            passed.Add("cad06_nested_block_styles");
             CadSceneTests.CheckLabeledRegion(dir, Assert);
             passed.Add("cad06_labeled_region");
 
