@@ -357,7 +357,12 @@ function Test-AiCoreConfiguration {
 
     $agentSlots = @(
         'testAg04MeasuredSchemaBudgetAndLosslessCompaction',
-        'testAg05CorePlanModePartialApproveR18AndQuickEditReapproval'
+        'testAg05CorePlanModePartialApproveR18AndQuickEditReapproval',
+        'testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration',
+        'testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker',
+        'testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder',
+        'testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics',
+        'testAg10EditSelfVerificationGateDocxAndDwg'
     )
     $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
     $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'

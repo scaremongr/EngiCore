@@ -51,8 +51,13 @@ HEADERS += \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
     $$PWD/runtime/AiAgentRunner.h \
     $$PWD/runtime/AiContextBudgetManager.h \
+    $$PWD/runtime/AiDependencyPlan.h \
+    $$PWD/runtime/AiEditSelfVerificationGate.h \
     $$PWD/runtime/AiModelTransport.h \
+    $$PWD/runtime/AiParallelReadScheduler.h \
     $$PWD/runtime/AiPlanStagingService.h \
+    $$PWD/runtime/AiProjectKnowledgeIndex.h \
+    $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiToolCatalog.h \
     $$PWD/AiOoxmlArchive.h \
@@ -109,8 +114,13 @@ SOURCES += \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
     $$PWD/runtime/AiAgentRunner.cpp \
     $$PWD/runtime/AiContextBudgetManager.cpp \
+    $$PWD/runtime/AiDependencyPlan.cpp \
+    $$PWD/runtime/AiEditSelfVerificationGate.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
+    $$PWD/runtime/AiParallelReadScheduler.cpp \
     $$PWD/runtime/AiPlanStagingService.cpp \
+    $$PWD/runtime/AiProjectKnowledgeIndex.cpp \
+    $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
     $$PWD/AiOoxmlArchive.cpp \
