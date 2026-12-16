@@ -5,6 +5,7 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
+#include "AiOoxmlArchive.h"
 #include "AiPrivacyShield.h"
 #include "AiToolAccessPolicy.h"
 #include "AiWindowsOcr.h"
@@ -29,19 +30,16 @@ namespace {
 
 QByteArray unpackZipBytesForCheck(const QString &zipPath)
 {
-    QTemporaryDir tmp;
-    if (!tmp.isValid()) return {};
-    QString err;
-    if (!AiCadOfficeEngine::extractZipToDir(zipPath, tmp.path(), &err)) return {};
+    AiOoxmlArchive archive;
+    if (!archive.open(zipPath)) return {};
     QByteArray combined;
-    QDirIterator it(tmp.path(), QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        QFile f(it.next());
-        if (f.open(QIODevice::ReadOnly)) {
+    for (const QString &part : archive.partNames()) {
+        QByteArray data;
+        if (archive.readPart(part, data)) {
             combined.append("\n<!-- ");
-            combined.append(f.fileName().toUtf8());
+            combined.append(part.toUtf8());
             combined.append(" -->\n");
-            combined.append(f.readAll());
+            combined.append(data);
         }
     }
     return combined;

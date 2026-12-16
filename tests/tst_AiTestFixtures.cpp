@@ -2,15 +2,19 @@
 #include "AiCadOfficeEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiFileBoundaryPolicy.h"
+#include "AiOoxmlArchive.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
+#include "AiToolCancellation.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtTest>
+#include <atomic>
 
 class tst_AiTestFixtures : public QObject
 {
@@ -22,6 +26,7 @@ private slots:
     void testJsonContractAndR16Fixtures();
     void testToolAccessDescriptorTableCompleteness();
     void testFileBoundaryPathExtractionAndCanonicalChecks();
+    void testOoxmlArchiveLimitsSecurityAndCancellation();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -294,6 +299,278 @@ void tst_AiTestFixtures::testFileBoundaryPathExtractionAndCanonicalChecks()
     QVERIFY(hasPath(reads, QStringLiteral("C:/tpl/base.dwg")));
     QVERIFY(hasPath(writes, QStringLiteral("C:/out/result.dwg")));
     QVERIFY(hasPath(writes, QStringLiteral("C:/out/spec.pdf")));
+}
+
+void tst_AiTestFixtures::testOoxmlArchiveLimitsSecurityAndCancellation()
+{
+    auto appendLe16 = [](QByteArray &buf, quint16 v) {
+        buf.append(static_cast<char>(v & 0xFF));
+        buf.append(static_cast<char>((v >> 8) & 0xFF));
+    };
+    auto appendLe32 = [](QByteArray &buf, quint32 v) {
+        buf.append(static_cast<char>(v & 0xFF));
+        buf.append(static_cast<char>((v >> 8) & 0xFF));
+        buf.append(static_cast<char>((v >> 16) & 0xFF));
+        buf.append(static_cast<char>((v >> 24) & 0xFF));
+    };
+    auto crc32Of = [](const QByteArray &data) -> quint32 {
+        quint32 crc = 0xFFFFFFFFu;
+        for (const char ch : data) {
+            crc ^= static_cast<unsigned char>(ch);
+            for (int i = 0; i < 8; ++i) {
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+            }
+        }
+        return crc ^ 0xFFFFFFFFu;
+    };
+    struct RawZipItem {
+        QByteArray name;
+        QByteArray payload; // raw bytes placed after LFH (already deflated if method==8)
+        quint32 uncompSize = 0;
+        quint32 crc = 0;
+        quint16 method = 0;
+        quint16 gpbf = 0x0800;
+        quint16 versionMadeBy = 20;
+        quint32 externalAttr = 0;
+    };
+    auto writeRawZip = [&](const QString &path, const QList<RawZipItem> &items) {
+        QByteArray out;
+        QByteArray cd;
+        quint16 count = 0;
+        for (const RawZipItem &it : items) {
+            const quint32 off = static_cast<quint32>(out.size());
+            appendLe32(out, 0x04034B50u);
+            appendLe16(out, 20);
+            appendLe16(out, it.gpbf);
+            appendLe16(out, it.method);
+            appendLe16(out, 0);
+            appendLe16(out, 0);
+            appendLe32(out, it.crc);
+            appendLe32(out, static_cast<quint32>(it.payload.size()));
+            appendLe32(out, it.uncompSize);
+            appendLe16(out, static_cast<quint16>(it.name.size()));
+            appendLe16(out, 0);
+            out.append(it.name);
+            out.append(it.payload);
+
+            appendLe32(cd, 0x02014B50u);
+            appendLe16(cd, it.versionMadeBy);
+            appendLe16(cd, 20);
+            appendLe16(cd, it.gpbf);
+            appendLe16(cd, it.method);
+            appendLe16(cd, 0);
+            appendLe16(cd, 0);
+            appendLe32(cd, it.crc);
+            appendLe32(cd, static_cast<quint32>(it.payload.size()));
+            appendLe32(cd, it.uncompSize);
+            appendLe16(cd, static_cast<quint16>(it.name.size()));
+            appendLe16(cd, 0);
+            appendLe16(cd, 0);
+            appendLe16(cd, 0);
+            appendLe16(cd, 0);
+            appendLe32(cd, it.externalAttr);
+            appendLe32(cd, off);
+            cd.append(it.name);
+            ++count;
+        }
+        const quint32 cdOff = static_cast<quint32>(out.size());
+        out.append(cd);
+        appendLe32(out, 0x06054B50u);
+        appendLe16(out, 0);
+        appendLe16(out, 0);
+        appendLe16(out, count);
+        appendLe16(out, count);
+        appendLe32(out, static_cast<quint32>(cd.size()));
+        appendLe32(out, cdOff);
+        appendLe16(out, 0);
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(f.write(out), out.size());
+    };
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Normal DOCX & XLSX + Unicode + shell metacharacters in filename
+    QString r04Old, r04New, r04Copy;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), r04Old, r04New, r04Copy, &err), qPrintable(err));
+    const QString weirdDocx = tmp.filePath(QStringLiteral("Отчёт '№1' & (копия) $test; calc.docx"));
+    QVERIFY(QFile::copy(r04New, weirdDocx));
+
+    AiOoxmlArchive archive;
+    AiOoxmlErrorCode code = AiOoxmlErrorCode::None;
+    QVERIFY2(archive.open(weirdDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code), qPrintable(err));
+    QCOMPARE(code, AiOoxmlErrorCode::None);
+    QVERIFY(archive.hasPart(QStringLiteral("word/document.xml")));
+    QByteArray xmlBytes;
+    QVERIFY2(archive.readPart(QStringLiteral("word/document.xml"), xmlBytes, &err, &code), qPrintable(err));
+    QVERIFY(xmlBytes.contains("Size 25"));
+
+    const QString weirdUnpack = tmp.filePath(QStringLiteral("unpack_'&$_папка"));
+    QVERIFY2(AiOoxmlArchive::extractZipToDir(weirdDocx, weirdUnpack, &err, AiOoxmlArchive::effectiveDefaultLimits(), &code), qPrintable(err));
+    QVERIFY(QFileInfo::exists(weirdUnpack + QStringLiteral("/word/document.xml")));
+
+    // 2. Corrupt ZIP / truncated / bad CRC / bad DEFLATE / OLE2 non-ZIP
+    {
+        const QString olePath = tmp.filePath(QStringLiteral("legacy.doc"));
+        QFile f(olePath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        const unsigned char ole[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+        f.write(reinterpret_cast<const char *>(ole), 8);
+        f.write(QByteArray(32, '\0'));
+        f.close();
+        QVERIFY(!archive.open(olePath, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::NotZipArchive);
+        QVERIFY(err.contains(QStringLiteral("OLE2")));
+    }
+    {
+        const QString truncZip = tmp.filePath(QStringLiteral("truncated.docx"));
+        QFile f(truncZip);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArrayLiteral("PK\x03\x04\x14\x00\x00\x00\x00\x00broken_data_truncated"));
+        f.close();
+        QVERIFY(!archive.open(truncZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::CorruptArchive);
+    }
+    {
+        const QString badCrcZip = tmp.filePath(QStringLiteral("bad_crc.zip"));
+        const QByteArray body("hello-crc-check");
+        writeRawZip(badCrcZip, {{QByteArray("word/document.xml"), body, static_cast<quint32>(body.size()),
+                                 crc32Of(body) ^ 0x12345678u, 0, 0x0800, 20, 0}});
+        QVERIFY(archive.open(badCrcZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QByteArray dummy;
+        QVERIFY(!archive.readPart(QStringLiteral("word/document.xml"), dummy, &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::CorruptArchive);
+    }
+    {
+        const QString badDeflateZip = tmp.filePath(QStringLiteral("bad_deflate.zip"));
+        const QByteArray bogusDeflate("\xFF\xFF\xFF\xFF\xFF", 5);
+        writeRawZip(badDeflateZip, {{QByteArray("word/document.xml"), bogusDeflate, 10, crc32Of(QByteArray(10, 'A')),
+                                     8, 0x0800, 20, 0}});
+        QVERIFY(archive.open(badDeflateZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QByteArray dummy;
+        QVERIFY(!archive.readPart(QStringLiteral("word/document.xml"), dummy, &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::CorruptArchive);
+    }
+
+    // 3. Zip-Slip and POSIX symlink entries
+    for (const QString &badEntry : {QStringLiteral("../escape.txt"), QStringLiteral("word/../../escape.txt"),
+                                    QStringLiteral("/abs.txt"), QStringLiteral("C:/abs.txt")}) {
+        const QString slipZip = tmp.filePath(QStringLiteral("slip.zip"));
+        const QByteArray b("evil");
+        writeRawZip(slipZip, {{badEntry.toUtf8(), b, static_cast<quint32>(b.size()), crc32Of(b), 0, 0x0800, 20, 0}});
+        QVERIFY2(!archive.open(slipZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code), qPrintable(badEntry));
+        QCOMPARE(code, AiOoxmlErrorCode::PathTraversal);
+    }
+    QVERIFY(!QFileInfo::exists(tmp.filePath(QStringLiteral("escape.txt"))));
+    {
+        const QString symZip = tmp.filePath(QStringLiteral("symlink.zip"));
+        const QByteArray b("/etc/passwd");
+        writeRawZip(symZip, {{QByteArray("word/link.txt"), b, static_cast<quint32>(b.size()), crc32Of(b),
+                              0, 0x0800, static_cast<quint16>((3u << 8) | 20u), (0xA1FFu << 16)}});
+        QVERIFY(!archive.open(symZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::SymlinkEntry);
+    }
+
+    // 4. Encrypted entry and unsupported compression method
+    {
+        const QString encZip = tmp.filePath(QStringLiteral("enc.zip"));
+        const QByteArray b("secret");
+        writeRawZip(encZip, {{QByteArray("word/document.xml"), b, static_cast<quint32>(b.size()), crc32Of(b), 0, 0x0801, 20, 0}});
+        QVERIFY(archive.open(encZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QByteArray dummy;
+        QVERIFY(!archive.readPart(QStringLiteral("word/document.xml"), dummy, &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::EncryptedEntry);
+    }
+    {
+        const QString unsupportedZip = tmp.filePath(QStringLiteral("bzip2.zip"));
+        const QByteArray b("data");
+        writeRawZip(unsupportedZip, {{QByteArray("word/document.xml"), b, static_cast<quint32>(b.size()), crc32Of(b), 12, 0x0800, 20, 0}});
+        QVERIFY(archive.open(unsupportedZip, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QByteArray dummy;
+        QVERIFY(!archive.readPart(QStringLiteral("word/document.xml"), dummy, &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::UnsupportedCompression);
+        QVERIFY(err.contains(QStringLiteral("12")));
+    }
+
+    // 5. Limits: part count, entry size, total size + rollback, compression ratio, timeout
+    {
+        AiOoxmlLimits tightParts;
+        tightParts.maxParts = 2;
+        QVERIFY(!archive.open(r04New, tightParts, &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::PartCountLimitExceeded);
+    }
+    {
+        AiOoxmlLimits tightEntry;
+        tightEntry.maxEntryBytes = 32;
+        const QString rollbackDir = tmp.filePath(QStringLiteral("rollback_dir"));
+        QVERIFY(!AiOoxmlArchive::extractZipToDir(r04New, rollbackDir, &err, tightEntry, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::SizeLimitExceeded);
+        QVERIFY2(!QFileInfo::exists(rollbackDir + QStringLiteral("/[Content_Types].xml")),
+                 "Failed extraction must roll back partial extracted files");
+    }
+    {
+        const QString multiZip = tmp.filePath(QStringLiteral("multi.zip"));
+        const QByteArray p1(60, 'A');
+        const QByteArray p2(60, 'B');
+        writeRawZip(multiZip, {
+            {QByteArray("part1.txt"), p1, static_cast<quint32>(p1.size()), crc32Of(p1), 0, 0x0800, 20, 0},
+            {QByteArray("part2.txt"), p2, static_cast<quint32>(p2.size()), crc32Of(p2), 0, 0x0800, 20, 0}
+        });
+        AiOoxmlLimits tightTotal;
+        tightTotal.maxTotalBytes = 100;
+        const QString rollbackMulti = tmp.filePath(QStringLiteral("rollback_multi"));
+        QVERIFY(!AiOoxmlArchive::extractZipToDir(multiZip, rollbackMulti, &err, tightTotal, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::SizeLimitExceeded);
+        QVERIFY(!QFileInfo::exists(rollbackMulti + QStringLiteral("/part1.txt")));
+    }
+    {
+        // High-ratio DEFLATE bomb test
+        const QString ratioZip = tmp.filePath(QStringLiteral("ratio.zip"));
+        const QByteArray plain(4096, 'Z');
+        const QByteArray z = qCompress(plain, 9);
+        const QByteArray rawDeflate = z.mid(6, z.size() - 10);
+        writeRawZip(ratioZip, {{QByteArray("bomb.xml"), rawDeflate, static_cast<quint32>(plain.size()), crc32Of(plain), 8, 0x0800, 20, 0}});
+        AiOoxmlLimits tightRatio;
+        tightRatio.maxCompressionRatio = 5;
+        tightRatio.ratioCheckMinBytes = 256;
+        QVERIFY(archive.open(ratioZip, tightRatio, &err, &code));
+        QByteArray dummy;
+        QVERIFY(!archive.readPart(QStringLiteral("bomb.xml"), dummy, &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::CompressionRatioExceeded);
+    }
+    {
+        AiOoxmlLimits zeroTimeout;
+        zeroTimeout.maxDurationMs = 0;
+        QVERIFY(archive.open(r04New, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        // Reopen under 0ms timeout limit and sleep slightly before read
+        QVERIFY(archive.open(r04New, zeroTimeout, &err, &code) || code == AiOoxmlErrorCode::TimeoutExceeded);
+        if (archive.isOpen()) {
+            QThread::msleep(5);
+            QByteArray dummy;
+            QVERIFY(!archive.readPart(QStringLiteral("word/document.xml"), dummy, &err, &code));
+            QCOMPARE(code, AiOoxmlErrorCode::TimeoutExceeded);
+        }
+    }
+
+    // 6. Cancellation via AiToolCancelScope
+    {
+        std::atomic_bool cancel{true};
+        AiToolCancelScope scope(&cancel);
+        QVERIFY(!archive.open(r04New, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code));
+        QCOMPARE(code, AiOoxmlErrorCode::Cancelled);
+    }
+
+    // 7. AiOoxmlWorkDir RAII auto-cleanup
+    QString createdWorkPath;
+    {
+        AiOoxmlWorkDir wd(QStringLiteral("a07_unit"), tmp.path());
+        QVERIFY(wd.isValid());
+        createdWorkPath = wd.path();
+        QVERIFY(QFileInfo::exists(createdWorkPath));
+    }
+    QVERIFY2(!QFileInfo::exists(createdWorkPath), "AiOoxmlWorkDir must clean up temp directory on scope exit");
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

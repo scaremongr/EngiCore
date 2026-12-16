@@ -1,5 +1,6 @@
 #include "AiExcelProEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
 
 #include <QDir>
@@ -153,63 +154,71 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         workXlsx = converted;
     }
 
-    QTemporaryDir unzipDir;
-    if (!unzipDir.isValid()) {
-        if (errOut) *errOut = QStringLiteral("Не удалось создать каталог распаковки .xlsx.");
-        return false;
-    }
+    AiOoxmlArchive archive;
     QString zipErr;
-    if (!AiCadOfficeEngine::extractZipToDir(workXlsx, unzipDir.path(), &zipErr)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось распаковать .xlsx: %1").arg(zipErr);
+    if (!archive.open(workXlsx, AiOoxmlArchive::effectiveDefaultLimits(), &zipErr)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось открыть .xlsx: %1").arg(zipErr);
         return false;
     }
 
     // 1. Load sharedStrings.xml (optional)
     QStringList sharedStrings;
-    {
-        QFile sf(unzipDir.filePath(QStringLiteral("xl/sharedStrings.xml")));
-        if (sf.open(QIODevice::ReadOnly)) {
-            QDomDocument dom;
-            if (dom.setContent(sf.readAll(), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-                const QDomNodeList sis = dom.elementsByTagName(QStringLiteral("si"));
-                sharedStrings.reserve(sis.size());
-                for (int i = 0; i < sis.size(); ++i) {
-                    const QDomElement si = sis.at(i).toElement();
-                    QString txt;
-                    const QDomNodeList ts = si.elementsByTagName(QStringLiteral("t"));
-                    for (int j = 0; j < ts.size(); ++j) {
-                        txt += ts.at(j).toElement().text();
-                    }
-                    sharedStrings.append(txt);
+    if (archive.hasPart(QStringLiteral("xl/sharedStrings.xml"))) {
+        QByteArray ssBytes;
+        if (!archive.readPart(QStringLiteral("xl/sharedStrings.xml"), ssBytes, &zipErr)) {
+            if (errOut) *errOut = zipErr;
+            return false;
+        }
+        QDomDocument dom;
+        if (dom.setContent(ssBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            const QDomNodeList sis = dom.elementsByTagName(QStringLiteral("si"));
+            sharedStrings.reserve(sis.size());
+            for (int i = 0; i < sis.size(); ++i) {
+                const QDomElement si = sis.at(i).toElement();
+                QString txt;
+                const QDomNodeList ts = si.elementsByTagName(QStringLiteral("t"));
+                for (int j = 0; j < ts.size(); ++j) {
+                    txt += ts.at(j).toElement().text();
                 }
+                sharedStrings.append(txt);
             }
         }
     }
 
     // 2. Load xl/_rels/workbook.xml.rels
     QHash<QString, QString> ridToTarget;
-    {
-        QFile rf(unzipDir.filePath(QStringLiteral("xl/_rels/workbook.xml.rels")));
-        if (rf.open(QIODevice::ReadOnly)) {
-            QDomDocument dom;
-            if (dom.setContent(rf.readAll())) {
-                const QDomNodeList rels = dom.elementsByTagName(QStringLiteral("Relationship"));
-                for (int i = 0; i < rels.size(); ++i) {
-                    const QDomElement el = rels.at(i).toElement();
-                    ridToTarget.insert(el.attribute(QStringLiteral("Id")), el.attribute(QStringLiteral("Target")));
+    if (archive.hasPart(QStringLiteral("xl/_rels/workbook.xml.rels"))) {
+        QByteArray relsBytes;
+        if (!archive.readPart(QStringLiteral("xl/_rels/workbook.xml.rels"), relsBytes, &zipErr)) {
+            if (errOut) *errOut = zipErr;
+            return false;
+        }
+        QDomDocument dom;
+        if (dom.setContent(relsBytes)) {
+            const QDomNodeList rels = dom.elementsByTagName(QStringLiteral("Relationship"));
+            for (int i = 0; i < rels.size(); ++i) {
+                const QDomElement el = rels.at(i).toElement();
+                const QString resolved = AiOoxmlArchive::resolveRelativePartPath(
+                    QStringLiteral("xl"), el.attribute(QStringLiteral("Target")));
+                if (!resolved.isEmpty()) {
+                    ridToTarget.insert(el.attribute(QStringLiteral("Id")), resolved);
                 }
             }
         }
     }
 
     // 3. Load xl/workbook.xml (sheets + definedNames for Print_Area / Print_Titles)
-    QFile wf(unzipDir.filePath(QStringLiteral("xl/workbook.xml")));
-    if (!wf.open(QIODevice::ReadOnly)) {
-        if (errOut) *errOut = QStringLiteral("В архиве отсутствует xl/workbook.xml — файл не является корректным .xlsx.");
+    QByteArray wbBytes;
+    if (!archive.readPart(QStringLiteral("xl/workbook.xml"), wbBytes, &zipErr)) {
+        if (archive.hasPart(QStringLiteral("xl/workbook.xml"))) {
+            if (errOut) *errOut = zipErr;
+        } else {
+            if (errOut) *errOut = QStringLiteral("В архиве отсутствует xl/workbook.xml — файл не является корректным .xlsx.");
+        }
         return false;
     }
     QDomDocument wbDom;
-    if (!wbDom.setContent(wf.readAll())) {
+    if (!wbDom.setContent(wbBytes)) {
         if (errOut) *errOut = QStringLiteral("Ошибка разбора xl/workbook.xml.");
         return false;
     }
@@ -224,9 +233,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         QString rid = el.attribute(QStringLiteral("r:id"));
         if (rid.isEmpty()) rid = el.attribute(QStringLiteral("id"));
         QString target = ridToTarget.value(rid);
-        if (target.isEmpty()) target = QStringLiteral("worksheets/sheet%1.xml").arg(i + 1);
-        if (target.startsWith('/')) target.remove(0, 1);
-        if (!target.startsWith(QStringLiteral("xl/"))) target = QStringLiteral("xl/") + target;
+        if (target.isEmpty()) target = QStringLiteral("xl/worksheets/sheet%1.xml").arg(i + 1);
         ps.relTarget = target;
         sheetsOut.append(ps);
     }
@@ -252,10 +259,21 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
     };
 
     for (ParsedSheet &ps : sheetsOut) {
-        QFile shf(unzipDir.filePath(ps.relTarget));
-        if (!shf.open(QIODevice::ReadOnly)) continue;
+        if (AiToolCancellation::isCancelled()) {
+            if (errOut) *errOut = QStringLiteral("Чтение Excel остановлено пользователем.");
+            return false;
+        }
+        if (!archive.hasPart(ps.relTarget)) continue;
+        QByteArray wsBytes;
+        if (!archive.readPart(ps.relTarget, wsBytes, &zipErr)) {
+            if (errOut) *errOut = zipErr;
+            return false;
+        }
         QDomDocument sDom;
-        if (!sDom.setContent(shf.readAll(), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) continue;
+        if (!sDom.setContent(wsBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            if (errOut) *errOut = QStringLiteral("Ошибка разбора XML листа %1.").arg(ps.relTarget);
+            return false;
+        }
 
         // Page setup
         const QDomNodeList psNodes = sDom.elementsByTagName(QStringLiteral("pageSetup"));

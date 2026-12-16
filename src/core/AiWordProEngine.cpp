@@ -1,6 +1,8 @@
 #include "AiWordProEngine.h"
 #include "AiCadOfficeEngine.h"
 #include "AiHostBridge.h"
+#include "AiOoxmlArchive.h"
+#include "AiToolCancellation.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -576,18 +578,26 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         return makeError(convErr);
     }
 
-    const QString workDir = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("wp_struct_%1").arg(uid);
+    AiOoxmlWorkDir workTempDir(QStringLiteral("wp_struct"));
+    if (!workTempDir.isValid()) {
+        cleanup();
+        return makeError(QStringLiteral("Не удалось создать временный каталог для анализа структуры .docx."));
+    }
+    const QString workDir = workTempDir.path();
     QString unzipErr;
     if (!AiCadOfficeEngine::extractZipToDir(docxPath, workDir, &unzipErr)) {
         cleanup();
         return makeError(unzipErr);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        cleanup();
+        return makeError(QStringLiteral("Анализ структуры Word остановлен пользователем."));
     }
 
     QDomDocument dom;
     {
         QFile f(workDir + QStringLiteral("/word/document.xml"));
         if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-            QDir(workDir).removeRecursively();
             cleanup();
             return makeError(QStringLiteral("Некорректный .docx: не удалось прочитать word/document.xml."));
         }
@@ -783,7 +793,6 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         headersFootersFiles.append(hf);
     }
 
-    QDir(workDir).removeRecursively();
     cleanup();
 
     QJsonObject res{
@@ -1860,18 +1869,26 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
         resolved.append({docxPath, pageBreak});
     }
 
-    const QString baseWorkDir = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("mrg_wbase_%1").arg(uid);
+    AiOoxmlWorkDir baseWorkTempDir(QStringLiteral("mrg_wbase"));
+    if (!baseWorkTempDir.isValid()) {
+        cleanup();
+        return makeError(QStringLiteral("Не удалось создать временный каталог для склейки Word."));
+    }
+    const QString baseWorkDir = baseWorkTempDir.path();
     QString err;
     if (!AiCadOfficeEngine::extractZipToDir(resolved[0].docxPath, baseWorkDir, &err)) {
         cleanup();
         return makeError(err);
+    }
+    if (AiToolCancellation::isCancelled()) {
+        cleanup();
+        return makeError(QStringLiteral("Склейка Word остановлена пользователем."));
     }
 
     QDomDocument baseDom;
     {
         QFile f(baseWorkDir + QStringLiteral("/word/document.xml"));
         if (!f.open(QIODevice::ReadOnly) || !baseDom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-            QDir(baseWorkDir).removeRecursively();
             cleanup();
             return makeError(QStringLiteral("Повреждённый базовый .docx (word/document.xml)."));
         }
@@ -1895,9 +1912,17 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
     int mediaRemapped = 0;
 
     for (int s = 1; s < resolved.size(); ++s) {
-        const QString srcWorkDir = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("mrg_wsrc_%1_%2").arg(uid).arg(s);
+        if (AiToolCancellation::isCancelled()) {
+            cleanup();
+            return makeError(QStringLiteral("Склейка Word остановлена пользователем."));
+        }
+        AiOoxmlWorkDir srcWorkTempDir(QStringLiteral("mrg_wsrc"));
+        if (!srcWorkTempDir.isValid()) {
+            cleanup();
+            return makeError(QStringLiteral("Не удалось создать временный каталог для исходного .docx."));
+        }
+        const QString srcWorkDir = srcWorkTempDir.path();
         if (!AiCadOfficeEngine::extractZipToDir(resolved[s].docxPath, srcWorkDir, &err)) {
-            QDir(baseWorkDir).removeRecursively();
             cleanup();
             return makeError(QStringLiteral("Не удалось распаковать источник #%1: %2").arg(s + 1).arg(err));
         }
@@ -2027,8 +2052,6 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
             }
             docsMerged++;
         }
-
-        QDir(srcWorkDir).removeRecursively();
     }
 
     {
@@ -2047,8 +2070,12 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
     }
     QDir().mkpath(QFileInfo(outPath).absolutePath());
 
+    if (AiToolCancellation::isCancelled()) {
+        cleanup();
+        return makeError(QStringLiteral("Склейка Word остановлена пользователем."));
+    }
+
     const bool packed = AiCadOfficeEngine::packDirToStoreZip(baseWorkDir, outPath);
-    QDir(baseWorkDir).removeRecursively();
     cleanup();
     if (!packed) {
         return makeError(QStringLiteral("Не удалось сохранить объединённый .docx: %1").arg(outPath));
