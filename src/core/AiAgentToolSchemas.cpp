@@ -1125,7 +1125,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "audit_project_consistency",
-        "GIP cross-document norm-control across a project package (DWG <-> Excel specs <-> Word notes <-> Project Card & Consist & TU): detects cipher/stage/GIP mismatches, equipment count discrepancies between DWG blocks and Excel specs, Excel formula errors, outdated GOST/SP, DWG audit issues, empty consist volumes, and expired TU. Optionally builds a consolidated GIP remarks sheet (.docx / .xlsx).",
+        "GIP cross-document norm-control across a project package (DWG <-> Excel specs <-> Word notes <-> Project Card & Consist & TU): detects cipher/stage/GIP mismatches, equipment count discrepancies between DWG blocks and Excel specs, Excel formula errors, outdated GOST/SP, DWG audit issues, empty consist volumes, and expired TU. Returns explicit `files_summary`, `files_status`, `rules_summary`, `cross_check`, and `complete`/`incomplete` flags (when `incomplete=true`, the package MUST NOT be reported as fully verified). Optionally builds a consolidated GIP remarks sheet (.docx / .xlsx) including skipped checks.",
         true, "deliverables",
         QJsonObject{
             {"project_id", propInt("VProject project ID to audit (loads project card, consist, TU, and downloads active files).")},

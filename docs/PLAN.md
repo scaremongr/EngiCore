@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — A04** (завершены A01–A03). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — A05** (завершены A01–A04). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -26,7 +26,7 @@
 | A01 | Сохранность DWG | 4–6 | — | Готово · [AiDwgEngine.cpp](../src/core/AiDwgEngine.cpp), [DwgEditor.cs](../dwg_core/DwgEditor.cs), [DwgGeometryModifier.cs](../dwg_core/Builder/DwgGeometryModifier.cs), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R01–R03) |
 | A02 | Общие тестовые данные и проверка JSON | 3–5 | — | Готово · [AiTestFixtures.h](../tests/AiTestFixtures.h), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp), [verify.ps1](../tools/verify.ps1) |
 | A03 | Честный итог сравнения документов | 3–5 | — | Готово · [AiEngineeringTools.cpp](../src/core/AiEngineeringTools.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R04–R09, R15) |
-| A04 | Честная сводка проверки комплекта | 3–5 | A02 | Ожидает |
+| A04 | Честная сводка проверки комплекта | 3–5 | A02 | Готово · [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R10–R13, R16) |
 | A05 | Режимы доступа инструментов | 4–6 | — | Можно начать |
 | A06 | Допустимые источники, рабочая папка и выходы | 5–8 | A01, A05 | Ожидает |
 | A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Можно начать |

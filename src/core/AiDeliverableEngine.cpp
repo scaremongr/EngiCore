@@ -4,6 +4,7 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
+#include "AiToolCancellation.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -519,8 +520,137 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
     return makeOk(out);
 }
 
+QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonObject &inspectResult)
+{
+    int schemaVer = 1;
+    if (inspectResult.contains(QStringLiteral("schema_version"))) {
+        const QJsonValue v = inspectResult.value(QStringLiteral("schema_version"));
+        if (!v.isDouble() || v.toInt(-1) != 1) {
+            return QJsonObject{
+                {QStringLiteral("contract_valid"), false},
+                {QStringLiteral("schema_version"), v.toInt(-1)},
+                {QStringLiteral("status"), QStringLiteral("unknown_version")},
+                {QStringLiteral("truncated"), false},
+                {QStringLiteral("items_count"), 0},
+                {QStringLiteral("reason"), QStringLiteral("Неподдерживаемая версия ответа инспектора DWG (schema_version=%1).")
+                                               .arg(v.toVariant().toString())}
+            };
+        }
+        schemaVer = v.toInt(1);
+    }
+    if (inspectResult.contains(QStringLiteral("contract_version"))) {
+        const QJsonValue v = inspectResult.value(QStringLiteral("contract_version"));
+        if (!v.isDouble() || v.toInt(-1) != 1) {
+            return QJsonObject{
+                {QStringLiteral("contract_valid"), false},
+                {QStringLiteral("schema_version"), v.toInt(-1)},
+                {QStringLiteral("status"), QStringLiteral("unknown_version")},
+                {QStringLiteral("truncated"), false},
+                {QStringLiteral("items_count"), 0},
+                {QStringLiteral("reason"), QStringLiteral("Неподдерживаемая версия контракта инспектора DWG (contract_version=%1).")
+                                               .arg(v.toVariant().toString())}
+            };
+        }
+        schemaVer = v.toInt(1);
+    }
+
+    const bool truncated = inspectResult.value(QStringLiteral("blocks_truncated")).toBool(false) ||
+                           inspectResult.value(QStringLiteral("texts_truncated")).toBool(false) ||
+                           inspectResult.value(QStringLiteral("blocks_summary")).toArray().size() >= 200;
+
+    if (inspectResult.contains(QStringLiteral("blocks"))) {
+        const QJsonValue bv = inspectResult.value(QStringLiteral("blocks"));
+        if (!bv.isArray()) {
+            return QJsonObject{
+                {QStringLiteral("contract_valid"), false},
+                {QStringLiteral("schema_version"), schemaVer},
+                {QStringLiteral("status"), QStringLiteral("malformed")},
+                {QStringLiteral("truncated"), truncated},
+                {QStringLiteral("items_count"), 0},
+                {QStringLiteral("reason"), QStringLiteral("Некорректный формат поля 'blocks' в ответе инспектора DWG (ожидался массив).")}
+            };
+        }
+        const QJsonArray arr = bv.toArray();
+        for (const QJsonValue &item : arr) {
+            if (!item.isObject()) {
+                return QJsonObject{
+                    {QStringLiteral("contract_valid"), false},
+                    {QStringLiteral("schema_version"), schemaVer},
+                    {QStringLiteral("status"), QStringLiteral("malformed")},
+                    {QStringLiteral("truncated"), truncated},
+                    {QStringLiteral("items_count"), 0},
+                    {QStringLiteral("reason"), QStringLiteral("Элемент массива 'blocks' в ответе инспектора DWG не является объектом.")}
+                };
+            }
+            const QJsonObject obj = item.toObject();
+            const QString bName = obj.value(QStringLiteral("name")).toString(obj.value(QStringLiteral("block_name")).toString()).trimmed();
+            if (bName.isEmpty() || !obj.value(QStringLiteral("count")).isDouble()) {
+                return QJsonObject{
+                    {QStringLiteral("contract_valid"), false},
+                    {QStringLiteral("schema_version"), schemaVer},
+                    {QStringLiteral("status"), QStringLiteral("malformed")},
+                    {QStringLiteral("truncated"), truncated},
+                    {QStringLiteral("items_count"), 0},
+                    {QStringLiteral("reason"), QStringLiteral("Элемент массива 'blocks' должен содержать непустое имя и числовое поле 'count'.")}
+                };
+            }
+        }
+        if (arr.isEmpty()) {
+            return QJsonObject{
+                {QStringLiteral("contract_valid"), true},
+                {QStringLiteral("schema_version"), schemaVer},
+                {QStringLiteral("status"), QStringLiteral("empty_blocks")},
+                {QStringLiteral("truncated"), truncated},
+                {QStringLiteral("items_count"), 0},
+                {QStringLiteral("reason"), QStringLiteral("Чертёж DWG не содержит вставок блоков (blocks=[]).")}
+            };
+        }
+        return QJsonObject{
+            {QStringLiteral("contract_valid"), true},
+            {QStringLiteral("schema_version"), schemaVer},
+            {QStringLiteral("status"), QStringLiteral("ok")},
+            {QStringLiteral("truncated"), truncated},
+            {QStringLiteral("items_count"), arr.size()},
+            {QStringLiteral("reason"), QString()}
+        };
+    }
+
+    if (inspectResult.contains(QStringLiteral("blocks_summary"))) {
+        if (!inspectResult.value(QStringLiteral("blocks_summary")).isArray()) {
+            return QJsonObject{
+                {QStringLiteral("contract_valid"), false},
+                {QStringLiteral("schema_version"), schemaVer},
+                {QStringLiteral("status"), QStringLiteral("malformed")},
+                {QStringLiteral("truncated"), truncated},
+                {QStringLiteral("items_count"), 0},
+                {QStringLiteral("reason"), QStringLiteral("Некорректный формат поля 'blocks_summary' в ответе инспектора DWG.")}
+            };
+        }
+        return QJsonObject{
+            {QStringLiteral("contract_valid"), false},
+            {QStringLiteral("schema_version"), schemaVer},
+            {QStringLiteral("status"), QStringLiteral("missing_structured_blocks")},
+            {QStringLiteral("truncated"), truncated},
+            {QStringLiteral("items_count"), 0},
+            {QStringLiteral("reason"), QStringLiteral("Инспектор DWG вернул только сводку blocks_summary без структурированного массива blocks[]; сверка DWG ↔ Excel не выполнена (требуется B01).")}
+        };
+    }
+
+    return QJsonObject{
+        {QStringLiteral("contract_valid"), false},
+        {QStringLiteral("schema_version"), schemaVer},
+        {QStringLiteral("status"), QStringLiteral("missing_blocks_field")},
+        {QStringLiteral("truncated"), truncated},
+        {QStringLiteral("items_count"), 0},
+        {QStringLiteral("reason"), QStringLiteral("В ответе инспектора DWG отсутствует список блоков ('blocks' / 'blocks_summary').")}
+    };
+}
+
 QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject &args)
 {
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Сводный аудит комплекта остановлен пользователем."));
+    }
     const QJsonArray filesArr = args.value("files").toArray();
     if (filesArr.isEmpty()) {
         return makeError(QStringLiteral("Передайте массив files (или project_id через инструмент VProject) для сквозной сверки комплекта."));
@@ -570,24 +700,71 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     int wordFilesChecked = 0;
     int pdfFilesChecked = 0;
 
+    int checkedCount = 0;
+    int partiallyCheckedCount = 0;
+    int failedCount = 0;
+    int missingCount = 0;
+    int unsupportedCount = 0;
+
+    bool dwgRequested = false;
+    bool excelRequested = false;
+    bool dwgInspectFailed = false;
+    bool excelReadFailed = false;
+    bool dwgContractValid = true;
+    QString dwgSourceStatus = QStringLiteral("not_requested");
+    QString dwgContractReason;
+    bool dwgTruncated = false;
+    bool excelTruncated = false;
+
+    QJsonArray filesStatusArr;
+    QStringList incompleteReasons;
+    auto addIncompleteReason = [&](const QString &reason) {
+        const QString r = reason.trimmed();
+        if (!r.isEmpty() && !incompleteReasons.contains(r)) {
+            incompleteReasons.append(r);
+        }
+    };
+
     for (const QJsonValue &fv : filesArr) {
+        if (AiToolCancellation::isCancelled()) {
+            return makeError(QStringLiteral("Сводный аудит комплекта остановлен пользователем."));
+        }
         const QString path = fv.isString() ? fv.toString().trimmed() : fv.toObject().value("file_path").toString().trimmed();
         const int plotId = fv.isObject() ? fv.toObject().value("plot_id").toInt(0) : 0;
         const QString docLabel = fv.isObject() && !fv.toObject().value("label").toString().trimmed().isEmpty()
             ? fv.toObject().value("label").toString().trimmed()
             : QFileInfo(path).fileName();
         const QFileInfo fi(path);
+        const QString ext = fi.suffix().toLower();
+
+        QStringList checksPerformed;
+        QStringList checksSkipped;
+        QStringList fileErrors;
+        bool fileTruncated = false;
+
         if (!fi.exists() || !fi.isFile()) {
+            ++missingCount;
+            const QString msg = QStringLiteral("Файл отсутствует на диске/в выгрузке: %1").arg(docLabel);
             addFinding(QStringLiteral("critical"), QStringLiteral("Полнота комплекта"), docLabel, plotId,
                        QStringLiteral("Файл отсутствует на диске/в выгрузке."),
                        QStringLiteral("Загрузите актуальную версию документа в Базу проектов."));
+            addIncompleteReason(msg);
+            filesStatusArr.append(QJsonObject{
+                {"document", docLabel},
+                {"file_path", path},
+                {"format", ext},
+                {"status", QStringLiteral("missing")},
+                {"truncated", false},
+                {"checks_performed", QJsonArray{}},
+                {"checks_skipped", QJsonArray{QStringLiteral("all")}},
+                {"errors", QJsonArray{msg}}
+            });
             continue;
         }
-        const QString ext = fi.suffix().toLower();
 
-        // A. DWG drawings: audit title blocks, overridden dims, norms + extract block quantities
+        // A. DWG drawings: audit title blocks, overridden dims, norms + inspect structured blocks
         if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
-            ++dwgFilesChecked;
+            dwgRequested = true;
             dwgCoordList.append(QJsonObject{
                 {"file_path", path},
                 {"discipline", docLabel.left(24)}
@@ -595,8 +772,12 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             QJsonObject auditArgs{{"file_path", path}};
             if (!expectedCode.isEmpty()) auditArgs.insert("expected_code", expectedCode);
             if (!expectedStage.isEmpty()) auditArgs.insert("expected_stage", expectedStage);
+
+            bool auditOk = false;
             const QJsonObject ar = AiDwgEngine::auditDwg(auditArgs);
             if (ar.value("ok").toBool()) {
+                auditOk = true;
+                checksPerformed << QStringLiteral("audit_dwg");
                 const QJsonObject r = ar.value("result").toObject();
                 for (const QJsonValue &iv : r.value("issues").toArray()) {
                     const QJsonObject io = iv.toObject();
@@ -606,36 +787,119 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                io.value("message").toString(),
                                io.value("suggestion").toString(QStringLiteral("Исправьте замечание в чертеже DWG.")));
                 }
+            } else {
+                const QString aErr = ar.value("error").toString(QStringLiteral("Ошибка аудита DWG."));
+                fileErrors << aErr;
+                checksSkipped << QStringLiteral("audit_dwg");
+                addFinding(QStringLiteral("critical"), QStringLiteral("Чтение и аудит DWG"), docLabel, plotId,
+                           QStringLiteral("Ошибка аудита чертежа DWG: %1").arg(aErr),
+                           QStringLiteral("Проверьте целостность файла DWG и доступность AiDwgCore."));
+                addIncompleteReason(QStringLiteral("%1: не выполнен аудит DWG (%2)").arg(docLabel, aErr));
             }
+
+            bool inspectOk = false;
             const QJsonObject ir = AiDwgEngine::inspectDwg(QJsonObject{{"file_path", path}});
             if (ir.value("ok").toBool()) {
+                inspectOk = true;
+                checksPerformed << QStringLiteral("inspect_dwg");
                 const QJsonObject r = ir.value("result").toObject();
-                // Collect non-stamp block counts (blocks with quantity >= 1)
-                for (const QJsonValue &bv : r.value("blocks").toArray()) {
-                    const QJsonObject bo = bv.toObject();
-                    const QString bName = bo.value("name").toString().trimmed();
-                    const double cnt = bo.value("count").toDouble(0.0);
-                    if (bName.isEmpty() || cnt <= 0 || bName.startsWith('*') ||
-                        bName.contains(QStringLiteral("STAMP"), Qt::CaseInsensitive) ||
-                        bName.contains(QStringLiteral("ШТАМП"), Qt::CaseInsensitive) ||
-                        bName.contains(QStringLiteral("FORMAT"), Qt::CaseInsensitive) ||
-                        bName.contains(QStringLiteral("РАМКА"), Qt::CaseInsensitive)) {
-                        continue;
+                const QJsonObject contract = validateDwgInspectPayloadForAudit(r);
+                const bool cValid = contract.value(QStringLiteral("contract_valid")).toBool(false);
+                const QString cStatus = contract.value(QStringLiteral("status")).toString();
+                const QString cReason = contract.value(QStringLiteral("reason")).toString();
+                if (contract.value(QStringLiteral("truncated")).toBool(false)) {
+                    fileTruncated = true;
+                    dwgTruncated = true;
+                    checksSkipped << QStringLiteral("full_dwg_items");
+                    addIncompleteReason(QStringLiteral("%1: список блоков или текстов DWG усечён лимитом чтения.").arg(docLabel));
+                }
+
+                if (!cValid) {
+                    dwgContractValid = false;
+                    dwgSourceStatus = cStatus;
+                    dwgContractReason = cReason;
+                    checksSkipped << QStringLiteral("cross_check_blocks");
+                    addIncompleteReason(cReason);
+                    if (cStatus == QLatin1String("missing_structured_blocks")) {
+                        addFinding(QStringLiteral("info"), QStringLiteral("Полнота сверки DWG"), docLabel, plotId,
+                                   cReason,
+                                   QStringLiteral("Сверка позиций DWG ↔ Excel будет доступна после реализации B01."));
+                    } else {
+                        addFinding(QStringLiteral("critical"), QStringLiteral("Контракт инспектора DWG"), docLabel, plotId,
+                                   cReason,
+                                   QStringLiteral("Проверьте совместимость версии AiDwgCore и схемы ответа inspect_dwg."));
                     }
-                    const QString nk = normalizeItemKey(bName);
-                    if (!nk.isEmpty()) {
-                        auto &entry = dwgItems[nk];
-                        if (entry.first.isEmpty()) entry.first = bName;
-                        entry.second += cnt;
+                } else {
+                    if (cStatus == QLatin1String("empty_blocks")) {
+                        if (dwgSourceStatus == QLatin1String("not_requested")) {
+                            dwgSourceStatus = QStringLiteral("empty_blocks");
+                        }
+                    } else {
+                        dwgSourceStatus = QStringLiteral("ok");
+                    }
+                    // Collect non-stamp block counts (blocks with quantity >= 1)
+                    for (const QJsonValue &bv : r.value("blocks").toArray()) {
+                        const QJsonObject bo = bv.toObject();
+                        const QString bName = bo.value("name").toString(bo.value("block_name").toString()).trimmed();
+                        const double cnt = bo.value("count").toDouble(0.0);
+                        if (bName.isEmpty() || cnt <= 0 || bName.startsWith('*') ||
+                            bName.contains(QStringLiteral("STAMP"), Qt::CaseInsensitive) ||
+                            bName.contains(QStringLiteral("ШТАМП"), Qt::CaseInsensitive) ||
+                            bName.contains(QStringLiteral("FORMAT"), Qt::CaseInsensitive) ||
+                            bName.contains(QStringLiteral("РАМКА"), Qt::CaseInsensitive)) {
+                            continue;
+                        }
+                        const QString nk = normalizeItemKey(bName);
+                        if (!nk.isEmpty()) {
+                            auto &entry = dwgItems[nk];
+                            if (entry.first.isEmpty()) entry.first = bName;
+                            entry.second += cnt;
+                        }
                     }
                 }
+            } else {
+                dwgInspectFailed = true;
+                dwgSourceStatus = QStringLiteral("read_error");
+                const QString iErr = ir.value("error").toString(QStringLiteral("Ошибка инспекции DWG."));
+                fileErrors << iErr;
+                checksSkipped << QStringLiteral("inspect_dwg");
+                addFinding(QStringLiteral("critical"), QStringLiteral("Чтение и инспекция DWG"), docLabel, plotId,
+                           QStringLiteral("Ошибка чтения состава чертежа DWG: %1").arg(iErr),
+                           QStringLiteral("Проверьте целостность файла DWG."));
+                addIncompleteReason(QStringLiteral("%1: не выполнена инспекция DWG (%2)").arg(docLabel, iErr));
             }
+
+            QString fileStatus = QStringLiteral("checked");
+            if (!auditOk && !inspectOk) {
+                fileStatus = QStringLiteral("failed");
+                ++failedCount;
+            } else if (!auditOk || !inspectOk || fileTruncated || !dwgContractValid) {
+                fileStatus = QStringLiteral("partially_checked");
+                ++partiallyCheckedCount;
+                ++dwgFilesChecked;
+            } else {
+                ++checkedCount;
+                ++dwgFilesChecked;
+            }
+            filesStatusArr.append(QJsonObject{
+                {"document", docLabel},
+                {"file_path", path},
+                {"format", ext},
+                {"status", fileStatus},
+                {"truncated", fileTruncated},
+                {"checks_performed", QJsonArray::fromStringList(checksPerformed)},
+                {"checks_skipped", QJsonArray::fromStringList(checksSkipped)},
+                {"errors", QJsonArray::fromStringList(fileErrors)}
+            });
         }
         // B. Excel specifications / ВОР: formula audit + extract equipment counts + check metadata
         else if (ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) {
-            ++excelFilesChecked;
+            excelRequested = true;
+            bool formulaAuditOk = false;
             const QJsonObject ea = AiExcelProEngine::auditExcelFormulas(QJsonObject{{"file_path", path}});
             if (ea.value("ok").toBool()) {
+                formulaAuditOk = true;
+                checksPerformed << QStringLiteral("audit_excel_formulas");
                 for (const QJsonValue &iv : ea.value("result").toObject().value("issues").toArray()) {
                     const QJsonObject io = iv.toObject();
                     const QString sev = io.value("severity").toString() == QLatin1String("error")
@@ -644,12 +908,37 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                QStringLiteral("[%1 %2] %3").arg(io.value("sheet").toString(), io.value("cell").toString(), io.value("message").toString()),
                                QStringLiteral("Исправьте формулу или замените вбитое вручную значение на =SUM(...)."));
                 }
+            } else {
+                const QString eaErr = ea.value("error").toString(QStringLiteral("Ошибка проверки формул Excel."));
+                fileErrors << eaErr;
+                checksSkipped << QStringLiteral("audit_excel_formulas");
+                addFinding(QStringLiteral("critical"), QStringLiteral("Чтение и аудит Excel"), docLabel, plotId,
+                           QStringLiteral("Не удалось проверить формулы книги Excel: %1").arg(eaErr),
+                           QStringLiteral("Проверьте, что файл является корректной книгой .xlsx и не повреждён."));
+                addIncompleteReason(QStringLiteral("%1: ошибка проверки формул (%2)").arg(docLabel, eaErr));
             }
+
+            bool inspectOk = false;
             const QJsonObject ei = AiExcelProEngine::inspectExcelStructure(QJsonObject{{"file_path", path}, {"preview_rows", 80}});
             if (ei.value("ok").toBool()) {
+                inspectOk = true;
+                checksPerformed << QStringLiteral("inspect_excel_structure");
                 QString allExcelText;
                 for (const QJsonValue &sv : ei.value("result").toObject().value("sheets").toArray()) {
-                    const QJsonArray prev = sv.toObject().value("preview_rows").toArray();
+                    const QJsonObject sObj = sv.toObject();
+                    const int totalRows = sObj.value("rows").toInt(0);
+                    const int totalCols = sObj.value("cols").toInt(0);
+                    if (totalRows > 80 || totalCols > 20) {
+                        fileTruncated = true;
+                        excelTruncated = true;
+                        if (!checksSkipped.contains(QStringLiteral("full_sheet_rows"))) {
+                            checksSkipped << QStringLiteral("full_sheet_rows");
+                        }
+                        addIncompleteReason(QStringLiteral("Книга '%1' (лист '%2'): %3 строк × %4 столбцов — извлечено только превью до 80×20.")
+                                                .arg(docLabel, sObj.value("name").toString())
+                                                .arg(totalRows).arg(totalCols));
+                    }
+                    const QJsonArray prev = sObj.value("preview_rows").toArray();
                     int nameCol = -1, qtyCol = -1;
                     for (const QJsonValue &rv : prev) {
                         const QJsonArray cells = rv.toObject().value("cells").toArray();
@@ -686,13 +975,71 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                QStringLiteral("В таблице Excel не найден ожидаемый шифр проекта «%1».").arg(expectedCode),
                                QStringLiteral("Проверьте и актуализируйте шифр в шапке спецификации/ВОР."));
                 }
+            } else {
+                excelReadFailed = true;
+                const QString eiErr = ei.value("error").toString(QStringLiteral("Ошибка чтения структуры Excel."));
+                fileErrors << eiErr;
+                checksSkipped << QStringLiteral("inspect_excel_structure");
+                addFinding(QStringLiteral("critical"), QStringLiteral("Чтение структуры Excel"), docLabel, plotId,
+                           QStringLiteral("Не удалось прочитать структуру книги Excel: %1").arg(eiErr),
+                           QStringLiteral("Проверьте целостность файла .xlsx; позиции из этой книги не участвовали в сверке."));
+                addIncompleteReason(QStringLiteral("%1: не прочитана структура Excel (%2)").arg(docLabel, eiErr));
             }
+
+            QString fileStatus = QStringLiteral("checked");
+            if (!inspectOk && !formulaAuditOk) {
+                fileStatus = QStringLiteral("failed");
+                ++failedCount;
+            } else if (!inspectOk || !formulaAuditOk || fileTruncated) {
+                fileStatus = QStringLiteral("partially_checked");
+                ++partiallyCheckedCount;
+                ++excelFilesChecked;
+            } else {
+                ++checkedCount;
+                ++excelFilesChecked;
+            }
+            filesStatusArr.append(QJsonObject{
+                {"document", docLabel},
+                {"file_path", path},
+                {"format", ext},
+                {"status", fileStatus},
+                {"truncated", fileTruncated},
+                {"checks_performed", QJsonArray::fromStringList(checksPerformed)},
+                {"checks_skipped", QJsonArray::fromStringList(checksSkipped)},
+                {"errors", QJsonArray::fromStringList(fileErrors)}
+            });
         }
         // C. Word documents (ПЗ, спецификации, титулы): metadata consistency + outdated GOST/SP check
         else if (ext == QLatin1String("docx") || ext == QLatin1String("doc") || ext == QLatin1String("rtf")) {
-            ++wordFilesChecked;
-            const QString txt = AiArchiveIndex::flattenReadResultToText(
-                AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", path}, {"max_chars", 40000}}));
+            const QJsonObject rc = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", path}, {"max_chars", 40000}});
+            if (!rc.value("ok").toBool()) {
+                const QString wErr = rc.value("error").toString(QStringLiteral("Ошибка чтения Word/RTF."));
+                fileErrors << wErr;
+                checksSkipped << QStringLiteral("read_document_content");
+                addFinding(QStringLiteral("critical"), QStringLiteral("Чтение документа Word"), docLabel, plotId,
+                           QStringLiteral("Не удалось прочитать документ Word: %1").arg(wErr),
+                           QStringLiteral("Проверьте целостность файла."));
+                addIncompleteReason(QStringLiteral("%1: ошибка чтения документа (%2)").arg(docLabel, wErr));
+                ++failedCount;
+                filesStatusArr.append(QJsonObject{
+                    {"document", docLabel},
+                    {"file_path", path},
+                    {"format", ext},
+                    {"status", QStringLiteral("failed")},
+                    {"truncated", false},
+                    {"checks_performed", QJsonArray{}},
+                    {"checks_skipped", QJsonArray::fromStringList(checksSkipped)},
+                    {"errors", QJsonArray::fromStringList(fileErrors)}
+                });
+                continue;
+            }
+            checksPerformed << QStringLiteral("read_document_content");
+            if (rc.value("result").toObject().value("truncated").toBool(false)) {
+                fileTruncated = true;
+                checksSkipped << QStringLiteral("full_document_text");
+                addIncompleteReason(QStringLiteral("%1: текст документа Word усечён лимитом 40000 символов.").arg(docLabel));
+            }
+            const QString txt = AiArchiveIndex::flattenReadResultToText(rc);
             if (!expectedCode.isEmpty() && !txt.contains(expectedCode, Qt::CaseInsensitive)) {
                 addFinding(QStringLiteral("warning"), QStringLiteral("Реквизиты комплекта"), docLabel, plotId,
                            QStringLiteral("В тексте/штампе Word не найден ожидаемый шифр проекта «%1».").arg(expectedCode),
@@ -715,81 +1062,190 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                     {"verify_online", false}
                 });
                 if (nr.value("ok").toBool()) {
+                    checksPerformed << QStringLiteral("audit_normative_references");
                     for (const QJsonValue &ov : nr.value("result").toObject().value("outdated").toArray()) {
                         const QJsonObject oo = ov.toObject();
                         addFinding(QStringLiteral("critical"), QStringLiteral("Устаревшие ГОСТ / СП"), docLabel, plotId,
                                    QStringLiteral("Устаревшая ссылка: %1").arg(oo.value("cipher").toString()),
                                    QStringLiteral("Замените на действующий норматив: %1").arg(oo.value("replacement").toString()));
                     }
+                } else {
+                    const QString nErr = nr.value("error").toString(QStringLiteral("Ошибка проверки нормативов."));
+                    fileErrors << nErr;
+                    checksSkipped << QStringLiteral("audit_normative_references");
+                    addIncompleteReason(QStringLiteral("%1: не выполнена проверка нормативов (%2)").arg(docLabel, nErr));
                 }
             }
+            ++wordFilesChecked;
+            const QString wStatus = (fileTruncated || !checksSkipped.isEmpty()) ? QStringLiteral("partially_checked") : QStringLiteral("checked");
+            if (wStatus == QLatin1String("partially_checked")) ++partiallyCheckedCount;
+            else ++checkedCount;
+            filesStatusArr.append(QJsonObject{
+                {"document", docLabel},
+                {"file_path", path},
+                {"format", ext},
+                {"status", wStatus},
+                {"truncated", fileTruncated},
+                {"checks_performed", QJsonArray::fromStringList(checksPerformed)},
+                {"checks_skipped", QJsonArray::fromStringList(checksSkipped)},
+                {"errors", QJsonArray::fromStringList(fileErrors)}
+            });
         }
         // D. PDF volumes: inspect GOST formats & blank pages
         else if (ext == QLatin1String("pdf")) {
-            ++pdfFilesChecked;
             const QJsonObject pr = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{"file_path", path}});
             if (pr.value("ok").toBool()) {
+                checksPerformed << QStringLiteral("inspect_pdf_booklet");
                 const QJsonObject r = pr.value("result").toObject();
                 if (r.value("blank_pages_count").toInt(0) > 0) {
                     addFinding(QStringLiteral("warning"), QStringLiteral("PDF-том"), docLabel, plotId,
                                QStringLiteral("Обнаружено пустых страниц в PDF: %1.").arg(r.value("blank_pages_count").toInt()),
                                QStringLiteral("Удалите пустые листы перед загрузкой в экспертизу."));
                 }
+                ++pdfFilesChecked;
+                ++checkedCount;
+                filesStatusArr.append(QJsonObject{
+                    {"document", docLabel},
+                    {"file_path", path},
+                    {"format", ext},
+                    {"status", QStringLiteral("checked")},
+                    {"truncated", false},
+                    {"checks_performed", QJsonArray::fromStringList(checksPerformed)},
+                    {"checks_skipped", QJsonArray{}},
+                    {"errors", QJsonArray{}}
+                });
+            } else {
+                const QString pErr = pr.value("error").toString(QStringLiteral("Ошибка инспекции PDF."));
+                fileErrors << pErr;
+                checksSkipped << QStringLiteral("inspect_pdf_booklet");
+                addFinding(QStringLiteral("critical"), QStringLiteral("Чтение PDF-тома"), docLabel, plotId,
+                           QStringLiteral("Не удалось проверить PDF-том: %1").arg(pErr),
+                           QStringLiteral("Проверьте целостность PDF-файла."));
+                addIncompleteReason(QStringLiteral("%1: ошибка проверки PDF (%2)").arg(docLabel, pErr));
+                ++failedCount;
+                filesStatusArr.append(QJsonObject{
+                    {"document", docLabel},
+                    {"file_path", path},
+                    {"format", ext},
+                    {"status", QStringLiteral("failed")},
+                    {"truncated", false},
+                    {"checks_performed", QJsonArray{}},
+                    {"checks_skipped", QJsonArray::fromStringList(checksSkipped)},
+                    {"errors", QJsonArray::fromStringList(fileErrors)}
+                });
             }
+        }
+        else {
+            ++unsupportedCount;
+            const QString uMsg = QStringLiteral("Формат файла '%1' (.%2) не поддерживается сводным аудитом.").arg(docLabel, ext);
+            addFinding(QStringLiteral("warning"), QStringLiteral("Неподдерживаемый формат"), docLabel, plotId,
+                       uMsg,
+                       QStringLiteral("Поддерживаются форматы .dwg, .dxf, .xlsx, .xls, .docx, .doc, .rtf, .pdf."));
+            addIncompleteReason(uMsg);
+            filesStatusArr.append(QJsonObject{
+                {"document", docLabel},
+                {"file_path", path},
+                {"format", ext},
+                {"status", QStringLiteral("unsupported")},
+                {"truncated", false},
+                {"checks_performed", QJsonArray{}},
+                {"checks_skipped", QJsonArray{QStringLiteral("all")}},
+                {"errors", QJsonArray{uMsg}}
+            });
         }
     }
 
     // E. Cross-check equipment/block quantities between DWG drawings and Excel specifications!
     QJsonArray crossMatches;
-    if (!dwgItems.isEmpty() && !specItems.isEmpty()) {
-        for (auto dit = dwgItems.constBegin(); dit != dwgItems.constEnd(); ++dit) {
-            const QString &dKey = dit.key();
-            const QString &dName = dit.value().first;
-            const double dQty = dit.value().second;
+    bool crossCheckExecuted = false;
+    QString crossCheckStatus = QStringLiteral("not_executed");
+    QString crossCheckReason;
 
-            // Exact or substring match against spec items
-            QString matchedSpecKey;
-            if (specItems.contains(dKey)) {
-                matchedSpecKey = dKey;
-            } else {
-                for (auto sit = specItems.constBegin(); sit != specItems.constEnd(); ++sit) {
-                    if (sit.key().contains(dKey) || dKey.contains(sit.key())) {
-                        matchedSpecKey = sit.key();
-                        break;
+    if (dwgRequested && excelRequested) {
+        if (!dwgContractValid) {
+            crossCheckReason = dwgContractReason;
+        } else if (dwgInspectFailed || excelReadFailed) {
+            crossCheckReason = QStringLiteral("Сверка DWG ↔ Excel не выполнена из-за ошибки чтения DWG или Excel.");
+        } else if (dwgItems.isEmpty() || specItems.isEmpty()) {
+            crossCheckReason = dwgItems.isEmpty()
+                ? QStringLiteral("Сверка DWG ↔ Excel не выполнена: в чертежах DWG не найдено учитываемых блоков.")
+                : QStringLiteral("Сверка DWG ↔ Excel не выполнена: в спецификациях Excel не найдено подходящих строк с количеством.");
+        } else {
+            crossCheckExecuted = true;
+            crossCheckStatus = (dwgTruncated || excelTruncated) ? QStringLiteral("partial") : QStringLiteral("executed");
+            crossCheckReason = (dwgTruncated || excelTruncated)
+                ? QStringLiteral("Сверка выполнена частично: входные данные были усечены лимитами чтения.")
+                : QStringLiteral("Сверка позиций DWG ↔ Excel выполнена.");
+            for (auto dit = dwgItems.constBegin(); dit != dwgItems.constEnd(); ++dit) {
+                const QString &dKey = dit.key();
+                const QString &dName = dit.value().first;
+                const double dQty = dit.value().second;
+
+                QString matchedSpecKey;
+                if (specItems.contains(dKey)) {
+                    matchedSpecKey = dKey;
+                } else {
+                    for (auto sit = specItems.constBegin(); sit != specItems.constEnd(); ++sit) {
+                        if (sit.key().contains(dKey) || dKey.contains(sit.key())) {
+                            matchedSpecKey = sit.key();
+                            break;
+                        }
+                    }
+                }
+
+                if (matchedSpecKey.isEmpty()) {
+                    addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация"), dName, 0,
+                               QStringLiteral("Блок/элемент «%1» (на чертежах: %2 шт.) не найден в спецификации Excel.")
+                                   .arg(dName).arg(dQty, 0, 'g', 6),
+                               QStringLiteral("Проверьте, включена ли позиция в спецификацию оборудования/материалов."));
+                } else {
+                    const double sQty = specItems.value(matchedSpecKey).second;
+                    const QString sName = specItems.value(matchedSpecKey).first;
+                    crossMatches.append(QJsonObject{
+                        {"dwg_item", dName},
+                        {"spec_item", sName},
+                        {"dwg_qty", dQty},
+                        {"spec_qty", sQty},
+                        {"match", qAbs(dQty - sQty) < 0.001}
+                    });
+                    if (qAbs(dQty - sQty) >= 0.001) {
+                        addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),
+                                   QStringLiteral("%1 ↔ %2").arg(dName, sName), 0,
+                                   QStringLiteral("Расхождение количества: на чертежах DWG — %1, в спецификации Excel — %2!")
+                                       .arg(dQty, 0, 'g', 6).arg(sQty, 0, 'g', 6),
+                                   QStringLiteral("Актуализируйте количество в спецификации или проверьте расстановку блоков на чертеже."));
                     }
                 }
             }
-
-            if (matchedSpecKey.isEmpty()) {
-                addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация"), dName, 0,
-                           QStringLiteral("Блок/элемент «%1» (на чертежах: %2 шт.) не найден в спецификации Excel.")
-                               .arg(dName).arg(dQty, 0, 'g', 6),
-                           QStringLiteral("Проверьте, включена ли позиция в спецификацию оборудования/материалов."));
-            } else {
-                const double sQty = specItems.value(matchedSpecKey).second;
-                const QString sName = specItems.value(matchedSpecKey).first;
-                crossMatches.append(QJsonObject{
-                    {"dwg_item", dName},
-                    {"spec_item", sName},
-                    {"dwg_qty", dQty},
-                    {"spec_qty", sQty},
-                    {"match", qAbs(dQty - sQty) < 0.001}
-                });
-                if (qAbs(dQty - sQty) >= 0.001) {
-                    addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),
-                               QStringLiteral("%1 ↔ %2").arg(dName, sName), 0,
-                               QStringLiteral("Расхождение количества: на чертежах DWG — %1, в спецификации Excel — %2!")
-                                   .arg(dQty, 0, 'g', 6).arg(sQty, 0, 'g', 6),
-                               QStringLiteral("Актуализируйте количество в спецификации или проверьте расстановку блоков на чертеже."));
-                }
-            }
         }
+        if (!crossCheckExecuted) {
+            addIncompleteReason(crossCheckReason);
+        }
+    } else if (dwgRequested) {
+        crossCheckReason = QStringLiteral("В комплекте нет таблиц Excel для двусторонней сверки с DWG.");
+    } else if (excelRequested) {
+        crossCheckReason = QStringLiteral("В комплекте нет чертежей DWG/DXF для двусторонней сверки со спецификациями Excel.");
+    } else {
+        crossCheckReason = QStringLiteral("В комплекте нет пары DWG + Excel для двусторонней сверки.");
     }
+
+    const QJsonObject crossCheckObj{
+        {"status", crossCheckStatus},
+        {"executed", crossCheckExecuted},
+        {"reason", crossCheckReason},
+        {"dwg_contract_valid", dwgContractValid},
+        {"dwg_source_status", dwgSourceStatus},
+        {"dwg_items_count", dwgItems.size()},
+        {"spec_items_count", specItems.size()},
+        {"matched_pairs", crossMatches.size()}
+    };
 
     // E2. Inter-discipline DWG clash coordination (AiDwgCore Milestone 8) when 2+ DWG drawings audited
     QString coordCompositePng;
     QJsonArray coordClashZooms;
     int coordClashesCount = 0;
+    bool coordExecuted = false;
+    QString coordReason;
     if (checkDwgClashes && dwgCoordList.size() >= 2) {
         const QJsonObject coordRes = AiDwgEngine::coordinateDwgDrawings(QJsonObject{
             {"drawings", dwgCoordList},
@@ -797,6 +1253,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             {"max_clash_zooms", 3}
         });
         if (coordRes.value("ok").toBool()) {
+            coordExecuted = true;
             const QJsonObject cr = coordRes.value("result").toObject();
             coordClashesCount = cr.value("total_clashes").toInt(0);
             coordCompositePng = cr.value("composite_image_path").toString(cr.value("composite_png").toString());
@@ -824,6 +1281,12 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                .arg(cy, 0, 'f', 0),
                            QStringLiteral("Устраните пересечение трасс/конструкций по сводному плану координации."));
             }
+        } else {
+            coordReason = coordRes.value("error").toString(QStringLiteral("Ошибка координации DWG."));
+            addFinding(QStringLiteral("warning"), QStringLiteral("Междисциплинарная координация DWG"), QStringLiteral("Комплект DWG"), 0,
+                       QStringLiteral("Не удалось выполнить координацию коллизий DWG: %1").arg(coordReason),
+                       QStringLiteral("Проверьте корректность файлов DWG."));
+            addIncompleteReason(QStringLiteral("Координация коллизий DWG не выполнена: %1").arg(coordReason));
         }
     }
 
@@ -838,6 +1301,27 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                    fo.value("recommendation").toString());
     }
 
+    const bool incomplete = (failedCount > 0) || (missingCount > 0) || (partiallyCheckedCount > 0) ||
+                            (unsupportedCount > 0) || !dwgContractValid ||
+                            (dwgRequested && excelRequested && !crossCheckExecuted) ||
+                            (checkDwgClashes && dwgCoordList.size() >= 2 && !coordExecuted);
+
+    QJsonArray rulesSummary{
+        QJsonObject{{"rule", QStringLiteral("dwg_audit_and_inspect")},
+                    {"status", !dwgRequested ? QStringLiteral("not_applicable") : (dwgInspectFailed ? QStringLiteral("failed") : (dwgTruncated ? QStringLiteral("partial") : QStringLiteral("executed")))}},
+        QJsonObject{{"rule", QStringLiteral("excel_formulas_and_structure")},
+                    {"status", !excelRequested ? QStringLiteral("not_applicable") : (excelReadFailed ? QStringLiteral("failed") : (excelTruncated ? QStringLiteral("partial") : QStringLiteral("executed")))}},
+        QJsonObject{{"rule", QStringLiteral("cross_check_dwg_spec")},
+                    {"status", crossCheckStatus},
+                    {"reason", crossCheckReason}},
+        QJsonObject{{"rule", QStringLiteral("dwg_clash_coordination")},
+                    {"status", (!checkDwgClashes || dwgCoordList.size() < 2) ? QStringLiteral("not_applicable") : (coordExecuted ? QStringLiteral("executed") : QStringLiteral("failed"))}}
+    };
+
+    const QString statusStr = criticalCount > 0
+        ? QStringLiteral("errors")
+        : (incomplete ? QStringLiteral("incomplete") : (warningCount > 0 ? QStringLiteral("warnings") : QStringLiteral("ok")));
+
     QJsonObject res{
         {"files_checked", QJsonObject{
             {"dwg", dwgFilesChecked},
@@ -846,13 +1330,27 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             {"pdf", pdfFilesChecked},
             {"total", filesArr.size()}
         }},
+        {"files_summary", QJsonObject{
+            {"requested", filesArr.size()},
+            {"checked", checkedCount},
+            {"partially_checked", partiallyCheckedCount},
+            {"failed", failedCount},
+            {"missing", missingCount},
+            {"unsupported", unsupportedCount}
+        }},
+        {"files_status", filesStatusArr},
+        {"rules_summary", rulesSummary},
+        {"cross_check", crossCheckObj},
+        {"complete", !incomplete},
+        {"incomplete", incomplete},
+        {"incomplete_reasons", QJsonArray::fromStringList(incompleteReasons)},
         {"critical_count", criticalCount},
         {"warning_count", warningCount},
         {"info_count", infoCount},
         {"total_findings", findings.size()},
         {"cross_matches", crossMatches},
         {"findings", findings},
-        {"status", criticalCount > 0 ? QStringLiteral("errors") : (warningCount > 0 ? QStringLiteral("warnings") : QStringLiteral("ok"))}
+        {"status", statusStr}
     };
     if (dwgCoordList.size() >= 2 && checkDwgClashes) {
         res.insert("coordination_clashes_count", coordClashesCount);
@@ -865,7 +1363,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     }
 
     // Optional GIP consolidated remarks sheet in Word (.docx) and/or Excel (.xlsx)
-    if ((buildReportDocx || buildReportXlsx) && !findings.isEmpty()) {
+    if ((buildReportDocx || buildReportXlsx) && (!findings.isEmpty() || incomplete)) {
         QJsonArray repRows;
         int n = 1;
         for (const QJsonValue &fv : findings) {
@@ -887,9 +1385,49 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             QStringLiteral("Документ"), QStringLiteral("Выявленное замечание"), QStringLiteral("Рекомендация")
         };
 
+        QJsonArray skipRows;
+        if (!crossCheckExecuted && (dwgRequested || excelRequested)) {
+            skipRows.append(QJsonArray{QStringLiteral("Правило"), QStringLiteral("Сверка DWG ↔ Excel"), crossCheckStatus, crossCheckReason});
+        }
+        for (const QJsonValue &fsv : filesStatusArr) {
+            const QJsonObject fso = fsv.toObject();
+            const QString fst = fso.value("status").toString();
+            if (fst != QLatin1String("checked")) {
+                QStringList sk;
+                for (const QJsonValue &sv : fso.value("checks_skipped").toArray()) sk << sv.toString();
+                for (const QJsonValue &ev : fso.value("errors").toArray()) sk << ev.toString();
+                skipRows.append(QJsonArray{
+                    QStringLiteral("Файл"),
+                    fso.value("document").toString(),
+                    fst,
+                    sk.join(QStringLiteral("; "))
+                });
+            }
+        }
+        for (const QString &ir : incompleteReasons) {
+            skipRows.append(QJsonArray{QStringLiteral("Ограничение"), QStringLiteral("Полнота аудита"), QStringLiteral("incomplete"), ir});
+        }
+        const QJsonArray skipHeaders{
+            QStringLiteral("Объект"), QStringLiteral("Наименование"), QStringLiteral("Состояние"), QStringLiteral("Причина / пропуски")
+        };
+
         if (buildReportDocx) {
             const QString outDocx = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(
                 QStringLiteral("Ведомость_ГИПа_%1.docx").arg(QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            QJsonArray blocks{
+                QJsonObject{{"type", "heading"}, {"level", 1}, {"align", "center"}, {"text", QStringLiteral("СВОДНАЯ ВЕДОМОСТЬ ЗАМЕЧАНИЙ ГИПа")}},
+                QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Запрошено файлов: %1 (полностью проверено: %2, частично: %3, с ошибками: %4, отсутствует: %5). Критичных: **%6**, замечаний: **%7**, инфо: **%8**. Полнота: %9.")
+                                                               .arg(filesArr.size()).arg(checkedCount).arg(partiallyCheckedCount).arg(failedCount).arg(missingCount)
+                                                               .arg(criticalCount).arg(warningCount).arg(infoCount)
+                                                               .arg(incomplete ? QStringLiteral("НЕПОЛНАЯ") : QStringLiteral("ПОЛНАЯ"))}}
+            };
+            if (!repRows.isEmpty()) {
+                blocks.append(QJsonObject{{"type", "table"}, {"headers", repHeaders}, {"rows", repRows}});
+            }
+            if (!skipRows.isEmpty()) {
+                blocks.append(QJsonObject{{"type", "heading"}, {"level", 2}, {"text", QStringLiteral("Пропущенные проверки и ограничения полноты")}});
+                blocks.append(QJsonObject{{"type", "table"}, {"headers", skipHeaders}, {"rows", skipRows}});
+            }
             const QJsonObject dr = AiCadOfficeEngine::buildGostDocx(QJsonObject{
                 {"output_path", outDocx},
                 {"title", QStringLiteral("Сводная ведомость замечаний нормоконтроля ГИПа")},
@@ -897,13 +1435,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 {"object_name", expectedObject},
                 {"gip", expectedGip},
                 {"with_frame", true},
-                {"blocks", QJsonArray{
-                    QJsonObject{{"type", "heading"}, {"level", 1}, {"align", "center"}, {"text", QStringLiteral("СВОДНАЯ ВЕДОМОСТЬ ЗАМЕЧАНИЙ ГИПа")}},
-                    QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Проверено файлов: %1 (DWG: %2, Excel: %3, Word: %4, PDF: %5). Критичных: **%6**, замечаний: **%7**, инфо: **%8**.")
-                                                                   .arg(filesArr.size()).arg(dwgFilesChecked).arg(excelFilesChecked).arg(wordFilesChecked).arg(pdfFilesChecked)
-                                                                   .arg(criticalCount).arg(warningCount).arg(infoCount)}},
-                    QJsonObject{{"type", "table"}, {"headers", repHeaders}, {"rows", repRows}}
-                }}
+                {"blocks", blocks}
             });
             if (dr.value("ok").toBool()) {
                 const QJsonObject dro = dr.value("result").toObject();
@@ -913,14 +1445,28 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         if (buildReportXlsx) {
             const QString outXlsx = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(
                 QStringLiteral("Ведомость_ГИПа_%1.xlsx").arg(QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            QJsonArray sheets{
+                QJsonObject{
+                    {"name", QStringLiteral("Замечания ГИПа")},
+                    {"title", QStringLiteral("Сводная ведомость замечаний нормоконтроля ГИПа")},
+                    {"headers", repHeaders},
+                    {"rows", repRows}
+                },
+                QJsonObject{
+                    {"name", QStringLiteral("Полнота и пропуски")},
+                    {"title", QStringLiteral("Пропущенные проверки и ограничения полноты")},
+                    {"headers", skipHeaders},
+                    {"rows", skipRows}
+                }
+            };
             const QJsonObject xr = AiExcelProEngine::buildExcelPro(QJsonObject{
                 {"output_path", outXlsx},
-                {"sheet_name", QStringLiteral("Замечания ГИПа")},
-                {"title", QStringLiteral("Сводная ведомость замечаний нормоконтроля ГИПа")},
-                {"headers", repHeaders},
-                {"rows", repRows}
+                {"sheets", sheets}
             });
-            if (xr.value("ok").toBool()) res.insert("report_xlsx_path", xr.value("result").toObject().value("file_path").toString());
+            if (xr.value("ok").toBool()) {
+                const QJsonObject xro = xr.value("result").toObject();
+                res.insert("report_xlsx_path", xro.value("output_path").toString(xro.value("file_path").toString(outXlsx)));
+            }
         }
     }
 
