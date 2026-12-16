@@ -566,7 +566,7 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
     static const QRegularExpression kRefOrRangeRe(
         QStringLiteral("(?<![A-Za-z0-9_\\.])(?:(?:'([^']+)'|([A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]+))!)?(\\$?[A-Za-z]{1,3}\\$?\\d{1,7})(?::(\\$?[A-Za-z]{1,3}\\$?\\d{1,7}))?(?![A-Za-z0-9_\\(])"));
     static const QRegularExpression kBareIdentRe(
-        QStringLiteral("(?<![A-Za-z0-9_\\.\\$!:])([A-Za-z_\\x{0400}-\\x{04FF}][A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]*)(?!\\s*\\()"));
+        QStringLiteral("(?<![A-Za-z0-9_\\.\\$!:])((?>[A-Za-z_\\x{0400}-\\x{04FF}][A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]*))(?!\\s*\\()"));
 
     QHash<QString, QPair<int, int>> cellLocByAddr;
     for (int sIdx = 0; sIdx < outModel.sheets.size(); ++sIdx) {
@@ -728,7 +728,19 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
     {
         QHash<QString, int> color; // 0=white, 1=gray, 2=black
         QStringList stack;
-        QStringList allFormulaAddrs = outModel.graph.dependenciesByCell.keys();
+        QSet<QString> formulaCellSet;
+        QStringList allFormulaAddrs;
+        for (const AiExcelSheetSnapshot &sh : outModel.sheets) {
+            for (auto it = sh.cells.constBegin(); it != sh.cells.constEnd(); ++it) {
+                if (!it.value().formula.isEmpty()) {
+                    const QString fa = makeFullAddr(sh.name, it.value().ref);
+                    if (!formulaCellSet.contains(fa)) {
+                        formulaCellSet.insert(fa);
+                        allFormulaAddrs.append(fa);
+                    }
+                }
+            }
+        }
         std::sort(allFormulaAddrs.begin(), allFormulaAddrs.end());
 
         std::function<void(const QString &)> dfs = [&](const QString &u) {
@@ -752,7 +764,7 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
             stack.removeLast();
             color.insert(u, 2);
             if (!outModel.graph.cyclicCells.contains(u) &&
-                outModel.graph.dependenciesByCell.contains(u)) {
+                formulaCellSet.contains(u)) {
                 outModel.graph.topologicalOrder.append(u);
             }
         };
