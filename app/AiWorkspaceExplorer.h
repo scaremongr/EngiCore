@@ -37,6 +37,8 @@ signals:
     void runPromptWithFilesRequested(const QStringList &filePaths, const QString &prompt);
     void openDrawingMarkupRequested(const QString &dwgPath);
     void openMarkdownRequested(const QString &mdPath);
+    void addToPreviousRevisionRequested(const QStringList &filePaths);
+    void addToCurrentRevisionRequested(const QStringList &filePaths);
 
 private slots:
     void onChooseFolderClicked();

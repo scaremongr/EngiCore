@@ -156,6 +156,7 @@ endif()
 if(AICORE_BUILD_UI)
     set(AICORE_UI_HEADERS
         src/ui/AiCoreUi_global.h
+        src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
         src/ui/AiChatSessionPane.h
         src/ui/AiDrawingMarkupCanvas.h
@@ -172,6 +173,7 @@ if(AICORE_BUILD_UI)
     )
 
     set(AICORE_UI_SOURCES
+        src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp
         src/ui/AiChatSessionPane.cpp
         src/ui/AiDrawingMarkupCanvas.cpp

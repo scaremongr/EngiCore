@@ -11,9 +11,11 @@ class QDragEnterEvent;
 class QDropEvent;
 class QPushButton;
 class QSplitter;
+class QTabWidget;
 class QTimer;
 class AiAgentService;
 class AiBridgeServer;
+class AiChangeRegisterWidget;
 class AiChatDockWidget;
 class AiSchedulerManager;
 class AiWorkspaceExplorer;
@@ -59,7 +61,9 @@ private:
 
     QSplitter *mSplitter = nullptr;
     AiWorkspaceExplorer *mExplorer = nullptr;
+    QTabWidget *mCenterTabs = nullptr;
     AiChatDockWidget *mChatDock = nullptr;
+    AiChangeRegisterWidget *mChangeRegisterWidget = nullptr;
 
     QAction *mToggleExplorerAct = nullptr;
     QActionGroup *mThemeGroup = nullptr;
