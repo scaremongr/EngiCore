@@ -310,6 +310,7 @@ function Test-AiCoreConfiguration {
         'testOff06WordTrackChangesAndComments',
         'testOff07WordStructuralDiffAndRedlineDocx',
         'testOff10PdfPaginationCoordinatesAndOcrDedup',
+        'testOff11OfficeConversionAdapterIsolationAndCancel',
         'testOff13ExcelWorkbookModelAndDependencyGraph',
         'testOff14ExcelLocalRecalculationAndTargetedEdits'
     )
