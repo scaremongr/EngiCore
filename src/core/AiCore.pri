@@ -30,19 +30,29 @@ HEADERS += \
     $$PWD/AiEvalEngine.h \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
+    $$PWD/artifacts/AiDraftTransaction.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/contracts/AiContractValidator.h \
+    $$PWD/contracts/AiCoreContracts.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiOfficeConversionAdapter.h \
+    $$PWD/documents/AiVolumeReleaseAssembler.h \
     $$PWD/documents/AiExcelFormulaEvaluator.h \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordDiffRedlineEngine.h \
     $$PWD/documents/AiWordEditEngine.h \
+    $$PWD/documents/AiWordPackageMerger.h \
     $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
     $$PWD/documents/AiWordStructureEditor.h \
     $$PWD/documents/AiWordTemplateGenerator.h \
+    $$PWD/documents/AiWordVisualPreviewEngine.h \
+    $$PWD/runtime/AiAgentRunner.h \
+    $$PWD/runtime/AiModelTransport.h \
+    $$PWD/runtime/AiRunContext.h \
+    $$PWD/runtime/AiToolCatalog.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -76,19 +86,29 @@ SOURCES += \
     $$PWD/AiEvalEngine.cpp \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
+    $$PWD/artifacts/AiDraftTransaction.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/contracts/AiContractValidator.cpp \
+    $$PWD/contracts/AiCoreContracts.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiOfficeConversionAdapter.cpp \
+    $$PWD/documents/AiVolumeReleaseAssembler.cpp \
     $$PWD/documents/AiExcelFormulaEvaluator.cpp \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordDiffRedlineEngine.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
+    $$PWD/documents/AiWordPackageMerger.cpp \
     $$PWD/documents/AiWordReviewEngine.cpp \
     $$PWD/documents/AiWordSchemaAndIds.cpp \
     $$PWD/documents/AiWordStructureEditor.cpp \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
+    $$PWD/documents/AiWordVisualPreviewEngine.cpp \
+    $$PWD/runtime/AiAgentRunner.cpp \
+    $$PWD/runtime/AiModelTransport.cpp \
+    $$PWD/runtime/AiRunContext.cpp \
+    $$PWD/runtime/AiToolCatalog.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \

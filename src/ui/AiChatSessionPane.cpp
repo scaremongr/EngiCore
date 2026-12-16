@@ -1,4 +1,5 @@
 #include "AiChatSessionPane.h"
+#include "runtime/AiAgentRunner.h"
 #include "AiAgentService.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
@@ -693,6 +694,7 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
 
 AiChatSessionPane::~AiChatSessionPane()
 {
+    mRunnerObserverLifetime.reset();
     if (!mActiveScheduleRunId.isEmpty()) {
         const QString schedId = mActiveScheduleRunId;
         mActiveScheduleRunId.clear();
@@ -8878,6 +8880,60 @@ void AiChatSessionPane::sendChatCompletionRequest()
         ? tr("Ожидание ответа ИИ...")
         : tr("Анализ собранных данных… (цикл %1)").arg(mAgentStepCount + 1));
     const QJsonArray tools = activeToolsForCurrentTurn();
+    if (mUseCoreAgentRunner) {
+        QString lastUserPrompt;
+        for (int i = mMessages.size() - 1; i >= 0; --i) {
+            const QJsonObject mo = mMessages.at(i).toObject();
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("user")) {
+                lastUserPrompt = mo.value(QStringLiteral("content")).toString();
+                break;
+            }
+        }
+        AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
+            static_cast<int>(mExecutionMode), mAttachedLocalFolders,
+            !AiPrivacyShield::isLocalPilotProfile());
+        if (!mAttachedLocalFolders.isEmpty()) {
+            chatCtx.fileBoundary.enforceBoundaries = true;
+            chatCtx.fileBoundary.allowedReadRoots = mAttachedLocalFolders;
+            chatCtx.fileBoundary.allowedWriteRoots = mAttachedLocalFolders;
+        }
+        const AiRunContext runCtx = AiRunContext::create(
+            QStringLiteral("interactive_chat"), chatCtx,
+            AiHostRegistry::host()->appIdentity().settingsOrg,
+            mCurrentSessionProjectId > 0 ? QString::number(mCurrentSessionProjectId) : QString(),
+            QString());
+
+        AiAgentRunnerConfig rCfg;
+        rCfg.profile = profile;
+        rCfg.systemPrompt = mSystemPrompt;
+        rCfg.toolScope = mToolScope;
+        rCfg.compactTools = mEconomyMode;
+        rCfg.reasoningEffort = mReasoningEffort;
+
+        AiAgentRunnerDeps rDeps;
+        rDeps.toolService = mService;
+        rDeps.transport = mCustomCoreTransport ? mCustomCoreTransport : std::make_shared<AiLiveLlmTransport>(mLlmClient);
+
+        mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
+        std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
+        QPointer<AiChatSessionPane> selfGuard(this);
+        mActiveCoreRunner->addObserver(weakLife, [selfGuard](const AiAgentEvent &ev) {
+            if (!selfGuard) return;
+            if (ev.kind == QLatin1String("completed")) {
+                const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
+                if (!answerText.isEmpty()) {
+                    selfGuard->appendUserOrAssistantMessage(tr("AI-Инженер"), false, answerText);
+                }
+                selfGuard->setBusy(false);
+            } else if (ev.kind == QLatin1String("failed") || ev.kind == QLatin1String("cancelled")) {
+                selfGuard->appendSystemNote(ev.payload.value(QStringLiteral("error")).toString().toHtmlEscaped(), true);
+                selfGuard->setBusy(false);
+            }
+        });
+        mActiveCoreRunner->start(0, lastUserPrompt);
+        return;
+    }
+
     AiChatOptions opts;
     opts.enableStreaming = mEnableStreaming;
     opts.enablePromptCaching = mEnablePromptCaching;

@@ -62,19 +62,29 @@ set(AICORE_CORE_HEADERS
     src/core/AiEvalEngine.h
     src/core/AiExcelProEngine.h
     src/core/AiFileBoundaryPolicy.h
+    src/core/artifacts/AiDraftTransaction.h
     src/core/AiLlmClient.h
+    src/core/contracts/AiContractValidator.h
+    src/core/contracts/AiCoreContracts.h
     src/core/documents/AiOoxmlPackage.h
     src/core/documents/AiOfficeConversionAdapter.h
+    src/core/documents/AiVolumeReleaseAssembler.h
     src/core/documents/AiExcelFormulaEvaluator.h
     src/core/documents/AiExcelWorkbookModel.h
     src/core/documents/AiPdfDocumentReader.h
     src/core/documents/AiWordDocumentModel.h
     src/core/documents/AiWordDiffRedlineEngine.h
     src/core/documents/AiWordEditEngine.h
+    src/core/documents/AiWordPackageMerger.h
     src/core/documents/AiWordReviewEngine.h
     src/core/documents/AiWordSchemaAndIds.h
     src/core/documents/AiWordStructureEditor.h
     src/core/documents/AiWordTemplateGenerator.h
+    src/core/documents/AiWordVisualPreviewEngine.h
+    src/core/runtime/AiAgentRunner.h
+    src/core/runtime/AiModelTransport.h
+    src/core/runtime/AiRunContext.h
+    src/core/runtime/AiToolCatalog.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -109,19 +119,29 @@ set(AICORE_CORE_SOURCES
     src/core/AiEvalEngine.cpp
     src/core/AiExcelProEngine.cpp
     src/core/AiFileBoundaryPolicy.cpp
+    src/core/artifacts/AiDraftTransaction.cpp
     src/core/AiLlmClient.cpp
+    src/core/contracts/AiContractValidator.cpp
+    src/core/contracts/AiCoreContracts.cpp
     src/core/documents/AiOoxmlPackage.cpp
     src/core/documents/AiOfficeConversionAdapter.cpp
+    src/core/documents/AiVolumeReleaseAssembler.cpp
     src/core/documents/AiExcelFormulaEvaluator.cpp
     src/core/documents/AiExcelWorkbookModel.cpp
     src/core/documents/AiPdfDocumentReader.cpp
     src/core/documents/AiWordDocumentModel.cpp
     src/core/documents/AiWordDiffRedlineEngine.cpp
     src/core/documents/AiWordEditEngine.cpp
+    src/core/documents/AiWordPackageMerger.cpp
     src/core/documents/AiWordReviewEngine.cpp
     src/core/documents/AiWordSchemaAndIds.cpp
     src/core/documents/AiWordStructureEditor.cpp
     src/core/documents/AiWordTemplateGenerator.cpp
+    src/core/documents/AiWordVisualPreviewEngine.cpp
+    src/core/runtime/AiAgentRunner.cpp
+    src/core/runtime/AiModelTransport.cpp
+    src/core/runtime/AiRunContext.cpp
+    src/core/runtime/AiToolCatalog.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp

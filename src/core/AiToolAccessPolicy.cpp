@@ -1,5 +1,6 @@
 #include "AiToolAccessPolicy.h"
 #include "AiAgentService.h"
+#include "contracts/AiContractValidator.h"
 
 #include <QHash>
 
@@ -230,6 +231,7 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
     out.allowTempFiles = out.allowTempFiles && policyFloor.allowTempFiles;
     out.allowLegacyHiddenTools = out.allowLegacyHiddenTools && policyFloor.allowLegacyHiddenTools;
     out.isTrustedCaller = out.isTrustedCaller && policyFloor.isTrustedCaller;
+    out.enforceChannelAllowlist = out.enforceChannelAllowlist || policyFloor.enforceChannelAllowlist;
     out.forceNoDbUpload = out.forceNoDbUpload || policyFloor.forceNoDbUpload;
     out.forceSandboxTempOnly = out.forceSandboxTempOnly || policyFloor.forceSandboxTempOnly;
     if (!out.allowProjectMutate) {
@@ -483,12 +485,43 @@ QString AiToolAccessPolicy::normalizeScheduleAction(const QString &rawAction,
     return action;
 }
 
+const QStringList &AiToolAccessPolicy::knownChannels()
+{
+    static const QStringList kChannels = {
+        QStringLiteral("programmatic"),
+        QStringLiteral("trusted_api"),
+        QStringLiteral("interactive_chat"),
+        QStringLiteral("chat"),
+        QStringLiteral("cli_headless"),
+        QStringLiteral("eval"),
+        QStringLiteral("bridge"),
+        QStringLiteral("scheduler"),
+        QStringLiteral("plan_review"),
+        QStringLiteral("plan_apply"),
+        QStringLiteral("local_pilot"),
+        QStringLiteral("local_pilot_trusted"),
+        QStringLiteral("forced_local_pilot"),
+        QStringLiteral("readonly"),
+        QStringLiteral("test_harness")
+    };
+    return kChannels;
+}
+
+bool AiToolAccessPolicy::isKnownChannel(const QString &channel)
+{
+    const QString clean = channel.trimmed().toLower();
+    if (clean.isEmpty()) {
+        return false;
+    }
+    return knownChannels().contains(clean);
+}
+
 QJsonObject AiToolAccessPolicy::stripReservedServiceArgs(const QJsonObject &rawArgs,
                                                          QStringList *strippedKeysOut)
 {
     QJsonObject clean;
     for (auto it = rawArgs.constBegin(); it != rawArgs.constEnd(); ++it) {
-        if (it.key().startsWith(QLatin1Char('_'))) {
+        if (it.key().startsWith(QLatin1Char('_')) || it.key() == QLatin1String("run_id")) {
             if (strippedKeysOut) {
                 strippedKeysOut->append(it.key());
             }
@@ -748,6 +781,12 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
     dec.toolName = toolName;
     dec.accessModeName = accessModeName(ctx.mode);
 
+    if (ctx.enforceChannelAllowlist && !isKnownChannel(ctx.channel)) {
+        dec.denialCode = QStringLiteral("unknown_channel");
+        dec.denialReason = QStringLiteral("Неизвестный или неразрешённый канал запуска инструмента: '%1'.").arg(ctx.channel);
+        return dec;
+    }
+
     QJsonObject sanitized = rawArgs;
     if (!ctx.isTrustedCaller) {
         sanitized = stripReservedServiceArgs(rawArgs, &dec.strippedReservedKeys);
@@ -822,6 +861,13 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
             dec.denialReason = QStringLiteral(
                 "Неизвестное действие расписания «%1». Допустимые действия: create, list, update, delete, run_now.")
                 .arg(rawAction);
+            return dec;
+        }
+    } else if (toolName == QLatin1String("modify_dwg_geometry")) {
+        QString writeErr;
+        if (!AiContractValidator::validateWriteActionRequest(toolName, QString(), dec.normalizedArgs, &writeErr)) {
+            dec.denialCode = QStringLiteral("incompatible_write_action");
+            dec.denialReason = writeErr;
             return dec;
         }
     }

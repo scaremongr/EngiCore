@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "scenario_id": "ag01_cancel_mid_run",
+  "kind": "cancel_mid_run",
+  "user_prompt": "Выполни длительный анализ комплекта (прервать посередине).",
+  "expected_tool_sequence": ["inspect_dwg"],
+  "expected_final_state": "cancelled",
+  "expected_artifacts": [],
+  "turns": [
+    {
+      "response_id": "resp_cancel_1",
+      "ok": true,
+      "content": "",
+      "stream_chunks": ["Читаю... "],
+      "tool_calls": [
+        {
+          "id": "call_c1",
+          "name": "inspect_dwg",
+          "arguments": { "file_path": "<dwg>" }
+        }
+      ]
+    },
+    {
+      "response_id": "resp_cancel_2_interrupted",
+      "ok": true,
+      "content": "",
+      "stream_chunks": ["{\"file_path\":"],
+      "interrupted_mid_argument": true,
+      "tool_calls": [
+        {
+          "id": "call_partial",
+          "name": "modify_dwg_geometry",
+          "arguments": { "file_path": "partial" }
+        }
+      ]
+    }
+  ]
+}

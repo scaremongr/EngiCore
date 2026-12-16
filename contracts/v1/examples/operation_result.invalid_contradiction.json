@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "run_id": "bad-01",
+  "execution": "completed",
+  "complete": false,
+  "required_areas": ["dwg_metadata", "dwg_geometry"],
+  "coverage": {
+    "dwg_metadata": { "state": "complete" },
+    "dwg_geometry": { "state": "failed", "reason": "timeout" }
+  },
+  "identical": true
+}

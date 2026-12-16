@@ -4,6 +4,7 @@
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiCore_global.h"
+#include "runtime/AiModelTransport.h"
 
 #include <QDateTime>
 #include <QJsonArray>
@@ -145,6 +146,15 @@ public:
     void stopSuite();
     bool isRunning() const { return mRunning; }
 
+    /// AG02 toggle: route execution through headless Core AiAgentRunner & IAiModelTransport.
+    void setUseCoreAgentRunner(bool enabled) { mUseCoreAgentRunner = enabled; }
+    bool useCoreAgentRunner() const { return mUseCoreAgentRunner; }
+    void setCustomModelTransport(std::shared_ptr<IAiModelTransport> transport) { mCustomTransport = std::move(transport); }
+    AiReplayRunRecord runSinglePromptWithCoreRunner(const AiEvalRunConfig &cfg,
+                                                    const QString &userPrompt,
+                                                    const QString &workDir,
+                                                    const QStringList &attachedFolders = QStringList());
+
 signals:
     void caseStarted(int index, int total, const QString &caseId, const QString &title);
     void caseStepProgress(int index, const QString &statusLine);
@@ -189,6 +199,8 @@ private:
     QString mPendingChoiceSummary;
     AiEvalCaseReport mCurrentReport;
     QDateTime mCaseStartTime;
+    bool mUseCoreAgentRunner = false;
+    std::shared_ptr<IAiModelTransport> mCustomTransport;
 };
 
 #endif // AIEVALENGINE_H
