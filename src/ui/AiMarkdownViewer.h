@@ -1,6 +1,8 @@
 #ifndef AIMARKDOWNVIEWER_H
 #define AIMARKDOWNVIEWER_H
 
+#include "AiCoreUi_global.h"
+
 #include <QDialog>
 #include <QList>
 #include <QString>
@@ -26,7 +28,7 @@ struct AiMdTocItem {
 
 /// Universal theme-aware Markdown viewer & split-editor widget inside AiLib.
 /// Can display and edit project knowledge bases, local .md files, AI guides, or reports.
-class AiMarkdownViewerWidget : public QWidget
+class AICOREUI_EXPORT AiMarkdownViewerWidget : public QWidget
 {
     Q_OBJECT
 public:
@@ -123,7 +125,7 @@ private:
 };
 
 /// Standalone resizable dialog wrapping AiMarkdownViewerWidget with optional version history button.
-class AiMarkdownViewerDialog : public QDialog
+class AICOREUI_EXPORT AiMarkdownViewerDialog : public QDialog
 {
     Q_OBJECT
 public:

@@ -1,6 +1,7 @@
 #ifndef AICHATSESSIONPANE_H
 #define AICHATSESSIONPANE_H
 
+#include "AiCoreUi_global.h"
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
@@ -51,7 +52,7 @@ struct AiQuickChoice {
     QString fullText;
 };
 
-class AiChatSessionPane : public QWidget
+class AICOREUI_EXPORT AiChatSessionPane : public QWidget
 {
     Q_OBJECT
 public:
@@ -104,6 +105,9 @@ public:
     void triggerOpenMarkdownFile() { onOpenMarkdownFileClicked(); }
     void triggerOpenUserHelp() { onOpenUserHelpClicked(); }
     void triggerOpenDomainGuide() { onOpenDomainGuideClicked(); }
+    void triggerOpenEvalDialog();
+    void submitPromptText(const QString &prompt, bool sendNow = true);
+    void openDrawingMarkupForLocalFile(const QString &filePath);
 
     /// Attach one or more VProject documents (plotId, display label) to the chat context.
     /// If startReview is true, immediately launches a comprehensive Document Review prompt.

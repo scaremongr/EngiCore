@@ -1,4 +1,5 @@
 #include "AiLlmClient.h"
+#include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
 
 #include <QCryptographicHash>
@@ -294,10 +295,11 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         proxyCfg = globalProxyConfig();
     }
 
+    const std::wstring wUa = AiHostRegistry::host()->appIdentity().httpUserAgent.toStdWString();
     HINTERNET hSession = nullptr;
     if (proxyCfg.mode == AiProxyConfig::DirectNoProxy) {
         hSession = WinHttpOpen(
-            L"VProject-AI-Engineer/1.0",
+            wUa.c_str(),
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
@@ -312,21 +314,21 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         const std::wstring wProxy = proxySpec.toStdWString();
         const std::wstring wBypass = bypass.toStdWString();
         hSession = WinHttpOpen(
-            L"VProject-AI-Engineer/1.0",
+            wUa.c_str(),
             WINHTTP_ACCESS_TYPE_NAMED_PROXY,
             wProxy.c_str(),
             wBypass.c_str(),
             0);
     } else {
         hSession = WinHttpOpen(
-            L"VProject-AI-Engineer/1.0",
+            wUa.c_str(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
             0);
         if (!hSession) {
             hSession = WinHttpOpen(
-                L"VProject-AI-Engineer/1.0",
+                wUa.c_str(),
                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 WINHTTP_NO_PROXY_NAME,
                 WINHTTP_NO_PROXY_BYPASS,
@@ -635,7 +637,8 @@ void AiLlmClient::setProxyConfig(const AiProxyConfig &cfg)
 
 AiProxyConfig AiLlmClient::loadProxyFromSettings()
 {
-    QSettings s("VProject", "AiAssistant");
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     s.beginGroup("proxy");
     AiProxyConfig cfg;
     cfg.mode = qBound(static_cast<int>(AiProxyConfig::SystemAuto),
@@ -653,7 +656,8 @@ AiProxyConfig AiLlmClient::loadProxyFromSettings()
 void AiLlmClient::saveProxyToSettings(const AiProxyConfig &cfg)
 {
     setProxyConfig(cfg);
-    QSettings s("VProject", "AiAssistant");
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     s.beginGroup("proxy");
     s.setValue("mode", cfg.mode);
     s.setValue("hostPort", cfg.hostPort.trimmed());
@@ -1677,8 +1681,9 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         headers.emplaceBack(QStringLiteral("x-folder-id"), profile.extraParam.trimmed());
     }
     if (profile.provider == AiProviderType::OpenRouter) {
-        headers.emplaceBack(QStringLiteral("HTTP-Referer"), QStringLiteral("https://vproject.local"));
-        headers.emplaceBack(QStringLiteral("X-Title"), QStringLiteral("VProject AI Engineer"));
+        const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+        headers.emplaceBack(QStringLiteral("HTTP-Referer"), id.httpReferer);
+        headers.emplaceBack(QStringLiteral("X-Title"), id.httpTitle);
     }
 
     BodyBuilder bodyBuilder = [profile, messages, tools, isTest, options]() -> QByteArray {

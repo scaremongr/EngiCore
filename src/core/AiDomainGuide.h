@@ -1,7 +1,7 @@
 #ifndef AIDOMAINGUIDE_H
 #define AIDOMAINGUIDE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QString>
 
@@ -9,7 +9,7 @@
 /// Checks external editable `ai_domain_guide.md` files first (so administrators/GIPs
 /// can customize company regulations without recompiling), and falls back to the
 /// built-in guide compiled into AiLib.
-class AILIB_EXPIMP AiDomainGuide
+class AICORE_EXPORT AiDomainGuide
 {
 public:
     /// Returns the full domain guide (system prompt knowledge base).

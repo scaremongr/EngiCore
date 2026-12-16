@@ -1,7 +1,7 @@
 #ifndef AISESSIONSSIDEBAR_H
 #define AISESSIONSSIDEBAR_H
 
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 
 #include <QDateTime>
 #include <QHash>
@@ -38,7 +38,7 @@ struct AiSessionListItemData {
 /// Collapsible Sessions list sidebar for AiChatDockWidget.
 /// Displays live parallel sessions (running / waiting approval / waiting choice / unread)
 /// alongside saved history, with inline rename (✎), stop (■), and delete (×) actions right on each row.
-class AILIB_EXPIMP AiSessionsSidebar : public QWidget
+class AICOREUI_EXPORT AiSessionsSidebar : public QWidget
 {
     Q_OBJECT
 public:

@@ -1,0 +1,74 @@
+# =============================================================================
+# AiCore Core Library Source & Dependency Definition (embeddable .pri)
+# Zero dependency on QtWidgets or any host application database/types.
+# =============================================================================
+
+QT += core gui network sql xml pdf
+QT -= widgets
+
+DEFINES += AICORE_LIBRARY
+
+INCLUDEPATH += $$PWD
+
+HEADERS += \
+    $$PWD/AiCore_global.h \
+    $$PWD/AiHostBridge.h \
+    $$PWD/AiAgentService.h \
+    $$PWD/AiArchiveIndex.h \
+    $$PWD/AiBimEngine.h \
+    $$PWD/AiBridgeServer.h \
+    $$PWD/AiCadOfficeEngine.h \
+    $$PWD/AiContextCompactor.h \
+    $$PWD/AiCronSchedule.h \
+    $$PWD/AiDeliverableEngine.h \
+    $$PWD/AiDomainGuide.h \
+    $$PWD/AiDwgEngine.h \
+    $$PWD/AiEngineeringTools.h \
+    $$PWD/AiEvalEngine.h \
+    $$PWD/AiExcelProEngine.h \
+    $$PWD/AiLlmClient.h \
+    $$PWD/AiPrivacyShield.h \
+    $$PWD/AiSchedulerManager.h \
+    $$PWD/AiSessionStore.h \
+    $$PWD/AiToolCancellation.h \
+    $$PWD/AiWebTools.h \
+    $$PWD/AiWindowsOcr.h \
+    $$PWD/AiWordProEngine.h
+
+SOURCES += \
+    $$PWD/AiHostBridge.cpp \
+    $$PWD/AiAgentService.cpp \
+    $$PWD/AiAgentToolSchemas.cpp \
+    $$PWD/AiArchiveIndex.cpp \
+    $$PWD/AiBimEngine.cpp \
+    $$PWD/AiBridgeServer.cpp \
+    $$PWD/AiCadOfficeEngine.cpp \
+    $$PWD/AiCadOfficePdfBooklet.cpp \
+    $$PWD/AiContextCompactor.cpp \
+    $$PWD/AiCronSchedule.cpp \
+    $$PWD/AiDeliverableEngine.cpp \
+    $$PWD/AiDomainGuide.cpp \
+    $$PWD/AiDwgEngine.cpp \
+    $$PWD/AiEngineeringTools.cpp \
+    $$PWD/AiEvalEngine.cpp \
+    $$PWD/AiExcelProEngine.cpp \
+    $$PWD/AiLlmClient.cpp \
+    $$PWD/AiPrivacyShield.cpp \
+    $$PWD/AiSchedulerManager.cpp \
+    $$PWD/AiSessionStore.cpp \
+    $$PWD/AiToolCancellation.cpp \
+    $$PWD/AiWebTools.cpp \
+    $$PWD/AiWindowsOcr.cpp \
+    $$PWD/AiWordProEngine.cpp
+
+win32 {
+    LIBS += -luser32 -lwinhttp -lcrypt32 -lole32 -loleaut32 -lruntimeobject
+    msvc {
+        LIBS += -ldelayimp
+        CONFIG(debug, debug|release) {
+            QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdfd.dll
+        } else {
+            QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdf.dll
+        }
+    }
+}

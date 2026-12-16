@@ -1,7 +1,7 @@
 #ifndef AIIMAGEVIEWERDIALOG_H
 #define AIIMAGEVIEWERDIALOG_H
 
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 
 #include <QDialog>
 #include <QList>
@@ -12,7 +12,7 @@ class QPushButton;
 class QHBoxLayout;
 class QScrollArea;
 
-struct AILIB_EXPIMP AiGalleryImage {
+struct AICOREUI_EXPORT AiGalleryImage {
     QString filePath;
     QString caption;
     QString sourceTool;
@@ -27,7 +27,7 @@ class AiZoomableImageCanvas;
 /// Coordination Clash plans, PDF/Word page previews, and pasted screenshots.
 /// Supports wheel zoom at cursor, left-click drag panning, Fit/100%, gallery navigation,
 /// copy to clipboard, save as, and external viewer launch.
-class AILIB_EXPIMP AiImageViewerDialog : public QDialog
+class AICOREUI_EXPORT AiImageViewerDialog : public QDialog
 {
     Q_OBJECT
 public:

@@ -1,7 +1,7 @@
 #ifndef AIDELIVERABLEENGINE_H
 #define AIDELIVERABLEENGINE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -16,7 +16,7 @@
 ///  - auditCrossDocumentConsistency: cross-checks DWG drawings <-> Excel/Word specifications <->
 ///    explanatory notes <-> expected project metadata (cipher, stage, object, equipment counts,
 ///    outdated GOST/SP, Excel formula errors, DWG errors) and optionally exports a GIP remarks report.
-class AILIB_EXPIMP AiDeliverableEngine
+class AICORE_EXPORT AiDeliverableEngine
 {
 public:
     static QJsonObject computeFileChecksums(const QString &filePath);

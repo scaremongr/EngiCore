@@ -1,7 +1,7 @@
 #ifndef AIBIMENGINE_H
 #define AIBIMENGINE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -14,7 +14,7 @@
 ///   and auto-drafted Russian MGE BIM Help text);
 /// - Element BOQ & per-storey Room Explication extraction (+ GOST Excel Pro export);
 /// - GlobalId-based Revision Diff between two IFC versions (added / deleted / modified).
-class AILIB_EXPIMP AiBimEngine
+class AICORE_EXPORT AiBimEngine
 {
 public:
     /// Decodes ISO 10303-21 STEP string escapes (\X2\...\X0\ UTF-16BE Cyrillic, \X4\...\X0\, \X\HH, '').

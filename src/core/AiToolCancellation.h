@@ -1,7 +1,7 @@
 #ifndef AITOOLCANCELLATION_H
 #define AITOOLCANCELLATION_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <atomic>
 
@@ -14,7 +14,7 @@ enum class AiProcWaitResult {
     Cancelled
 };
 
-class AILIB_EXPIMP AiToolCancelScope
+class AICORE_EXPORT AiToolCancelScope
 {
 public:
     explicit AiToolCancelScope(std::atomic_bool *flag);
@@ -29,9 +29,9 @@ private:
 
 namespace AiToolCancellation
 {
-    AILIB_EXPIMP bool isCancelled();
-    AILIB_EXPIMP AiProcWaitResult waitForProcess(QProcess &proc, int timeoutMs);
-    AILIB_EXPIMP AiProcWaitResult waitForSemaphore(QSemaphore &sem, int timeoutMs);
+    AICORE_EXPORT bool isCancelled();
+    AICORE_EXPORT AiProcWaitResult waitForProcess(QProcess &proc, int timeoutMs);
+    AICORE_EXPORT AiProcWaitResult waitForSemaphore(QSemaphore &sem, int timeoutMs);
 }
 
 #endif // AITOOLCANCELLATION_H

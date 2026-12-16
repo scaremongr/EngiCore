@@ -1,6 +1,7 @@
 #ifndef AIDRAWINGMARKUPDIALOG_H
 #define AIDRAWINGMARKUPDIALOG_H
 
+#include "AiCoreUi_global.h"
 #include "AiDrawingMarkupModel.h"
 
 #include <QDialog>
@@ -26,7 +27,7 @@ class QToolButton;
 /// pick objects, draw boxes / freehand clouds / callout arrows / move vectors with exact ΔX/ΔY,
 /// attach comments, and compile a CAD-precision multimodal prompt (annotated PNG + HD zoom crops
 /// + exact handles, layers, blocks & world coordinates) for the AI agent.
-class AILIB_EXPIMP AiDrawingMarkupDialog : public QDialog
+class AICOREUI_EXPORT AiDrawingMarkupDialog : public QDialog
 {
     Q_OBJECT
 public:

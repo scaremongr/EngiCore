@@ -2,7 +2,7 @@
 #define AILLMCLIENT_H
 
 #include <QDateTime>
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -109,7 +109,7 @@ struct AiLlmResponse {
 /// Unified async LLM client supporting OpenAI-compatible APIs, OpenRouter, native GigaChat OAuth2,
 /// YandexGPT (Yandex AI Studio), and native Anthropic Claude Messages API.
 /// Uses Windows native WinHTTP on Windows so HTTPS/TLS works out-of-the-box without deploying Qt TLS/OpenSSL plugins.
-class AILIB_EXPIMP AiLlmClient : public QObject
+class AICORE_EXPORT AiLlmClient : public QObject
 {
     Q_OBJECT
 public:

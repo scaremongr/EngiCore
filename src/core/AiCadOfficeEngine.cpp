@@ -1,24 +1,10 @@
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
-#include "AiSilentLogger.h"
+#include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
-
-#include "../VProject/GlobalSettings.h"
-#include "../VProject/MainWindow.h"
-#include "../VProject/common.h"
-#include "../ProjectLib/ProjectData.h"
-#include "../ProjectLib/ProjectTypeData.h"
-#include "../PlotLib/PlotData.h"
-#include "../PlotLib/DwgData.h"
-#include "../TreeLib/TreeData.h"
-#include "../UsersLib/UserData.h"
-#include "../UsersLib/UserRight.h"
-#include "../UtilsLib/OracleHelper.h"
-#include "../Logger/logger.h"
-#include "../GenWordDocLib/GenWordDoc.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -45,8 +31,6 @@
 #include <QSemaphore>
 #include <QSet>
 #include <QSharedPointer>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QStandardPaths>
 #include <QThread>
 #include <QUuid>
@@ -1119,9 +1103,11 @@ QJsonObject AiCadOfficeEngine::makeError(const QString &message)
 
 QString AiCadOfficeEngine::defaultTempDir()
 {
-    QString base = (MainWindow::IsInitialized() && gSettings && !gSettings->Pathes.TempData.isEmpty())
-        ? gSettings->Pathes.TempData
-        : (QDir::tempPath() + "/vproject_ai/");
+    auto *host = AiHostRegistry::host();
+    QString base = host->tempDataDir();
+    if (base.isEmpty()) {
+        base = QDir::tempPath() + QLatin1Char('/') + host->appIdentity().tempSubdir + QLatin1Char('/');
+    }
     if (!base.endsWith('/') && !base.endsWith('\\')) {
         base += '/';
     }
@@ -1392,26 +1378,31 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
 
     if (plotId > 0) {
-        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
-        if (!plot) {
+        auto *host = AiHostRegistry::host();
+        AiHostDocumentInfo docInfo;
+        if (!host->getDocumentInfo(plotId, docInfo)) {
             return makeError(QString("Документ #%1 не найден.").arg(plotId));
         }
-        ext = plot->ExtensionConst().trimmed().toLower();
+        ext = docInfo.extension.trimmed().toLower();
         while (ext.startsWith('.')) ext.remove(0, 1);
         if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
             return AiDwgEngine::inspectDwg(args);
         }
-        const QString nTop = plot->NameTopConst().trimmed();
-        const QString nBot = plot->NameConst().trimmed();
-        if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
-            docTitle = nTop + QStringLiteral(" / ") + nBot;
-        } else {
-            docTitle = !nBot.isEmpty() ? nBot : (!nTop.isEmpty() ? nTop : plot->BlockNameConst().trimmed());
+        docTitle = docInfo.displayTitle.trimmed();
+        if (docTitle.isEmpty()) {
+            const QString nTop = docInfo.nameTop.trimmed();
+            const QString nBot = docInfo.name.trimmed();
+            if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
+                docTitle = nTop + QStringLiteral(" / ") + nBot;
+            } else {
+                docTitle = !nBot.isEmpty() ? nBot : nTop;
+            }
         }
         if (ext.isEmpty()) ext = "bin";
         filePath = defaultTempDir() + QString("read_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
-        if (!GenWordDoc::DownloadFile(plotId, filePath)) {
-            return makeError(QString("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, filePath, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QString("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId) : dlErr);
         }
         cleanupFile = true;
     } else {
@@ -2169,26 +2160,31 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
 
     if (plotId > 0) {
-        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
-        if (!plot) {
+        auto *host = AiHostRegistry::host();
+        AiHostDocumentInfo docInfo;
+        if (!host->getDocumentInfo(plotId, docInfo)) {
             return makeError(QString("Документ #%1 не найден.").arg(plotId));
         }
-        ext = plot->ExtensionConst().trimmed().toLower();
+        ext = docInfo.extension.trimmed().toLower();
         while (ext.startsWith('.')) ext.remove(0, 1);
         if (ext == QStringLiteral("dwg") || ext == QStringLiteral("dxf")) {
             return AiDwgEngine::renderDwgPreview(args);
         }
-        const QString nTop = plot->NameTopConst().trimmed();
-        const QString nBot = plot->NameConst().trimmed();
-        if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
-            docTitle = nTop + QStringLiteral(" / ") + nBot;
-        } else {
-            docTitle = !nBot.isEmpty() ? nBot : (!nTop.isEmpty() ? nTop : plot->BlockNameConst().trimmed());
+        docTitle = docInfo.displayTitle.trimmed();
+        if (docTitle.isEmpty()) {
+            const QString nTop = docInfo.nameTop.trimmed();
+            const QString nBot = docInfo.name.trimmed();
+            if (!nTop.isEmpty() && !nBot.isEmpty() && nTop.compare(nBot, Qt::CaseInsensitive) != 0) {
+                docTitle = nTop + QStringLiteral(" / ") + nBot;
+            } else {
+                docTitle = !nBot.isEmpty() ? nBot : nTop;
+            }
         }
         if (ext.isEmpty()) ext = "bin";
         filePath = defaultTempDir() + QString("vis_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
-        if (!GenWordDoc::DownloadFile(plotId, filePath)) {
-            return makeError(QString("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, filePath, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QString("Не удалось скачать файл документа #%1 из хранилища.").arg(plotId) : dlErr);
         }
         cleanupFile = true;
     } else {
@@ -4525,19 +4521,22 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     QString origExt = QStringLiteral("docx");
     QString baseName = QString("word_edited_%1").arg(uid);
     if (plotId > 0) {
-        if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
-            QString slug = plot->CodeConst().trimmed();
+        auto *host = AiHostRegistry::host();
+        AiHostDocumentInfo docInfo;
+        if (host->getDocumentInfo(plotId, docInfo)) {
+            QString slug = docInfo.code.trimmed();
             if (slug.isEmpty()) slug = QString("doc_%1").arg(plotId);
             slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
             while (slug.contains(QStringLiteral("__"))) slug.replace(QStringLiteral("__"), QStringLiteral("_"));
             baseName = slug + "_edited_" + uid;
-            QString e = plot->ExtensionConst().trimmed().toLower();
+            QString e = docInfo.extension.trimmed().toLower();
             while (e.startsWith('.')) e.remove(0, 1);
             if (!e.isEmpty()) origExt = e;
         }
         downloadedSrc = defaultTempDir() + QString("src_%1_%2.%3").arg(uid).arg(plotId).arg(origExt);
-        if (!GenWordDoc::DownloadFile(plotId, downloadedSrc)) {
-            return makeError(QString("Не удалось скачать Word-документ #%1.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, downloadedSrc, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QString("Не удалось скачать Word-документ #%1.").arg(plotId) : dlErr);
         }
         srcPath = downloadedSrc;
     } else if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
@@ -5073,14 +5072,13 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                     args.value("version_ext").toString().trimmed(),
                     comment);
                 for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
-            } else if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
-                if (plot->LoadNA() != 0) {
-                    res.insert("uploaded", false);
-                    res.insert("upload_error", "Нет прав на загрузку новой версии документа.");
-                } else {
-                    const bool ok = PlotData::LOADFROMFILESIMPLE(plot->Id(), plot->DwgVersionMax(), outPath);
-                    if (ok) plot->RefreshData(true);
-                    res.insert("uploaded", ok);
+            } else {
+                QString updErr;
+                const bool ok = AiHostRegistry::host()->updateCurrentDocumentFile(plotId, outPath, &updErr);
+                res.insert("uploaded", ok);
+                if (!ok && !updErr.isEmpty()) {
+                    res.insert("upload_error", updErr);
+                } else if (ok) {
                     res.insert("mode", QStringLiteral("update_current_version_file"));
                     res.insert("updated_plot_id", plotId);
                 }
@@ -5109,14 +5107,17 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
     QString origExt = QStringLiteral("xlsx");
     QString baseName = QString("excel_edited_%1").arg(uid);
     if (plotId > 0) {
-        if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
-            QString e = plot->ExtensionConst().trimmed().toLower();
+        auto *host = AiHostRegistry::host();
+        AiHostDocumentInfo docInfo;
+        if (host->getDocumentInfo(plotId, docInfo)) {
+            QString e = docInfo.extension.trimmed().toLower();
             while (e.startsWith('.')) e.remove(0, 1);
             if (!e.isEmpty()) origExt = e;
         }
         downloadedSrc = defaultTempDir() + QString("src_%1_%2.%3").arg(uid).arg(plotId).arg(origExt);
-        if (!GenWordDoc::DownloadFile(plotId, downloadedSrc)) {
-            return makeError(QString("Не удалось скачать Excel-документ #%1.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, downloadedSrc, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QString("Не удалось скачать Excel-документ #%1.").arg(plotId) : dlErr);
         }
         srcPath = downloadedSrc;
         baseName = QString("excel_%1_edited_%2").arg(plotId).arg(uid);
@@ -5279,14 +5280,13 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
                     args.value("version_ext").toString().trimmed(),
                     comment);
                 for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
-            } else if (auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
-                if (plot->LoadNA() != 0) {
-                    res.insert("uploaded", false);
-                    res.insert("upload_error", "Нет прав на загрузку новой версии документа.");
-                } else {
-                    const bool ok = PlotData::LOADFROMFILESIMPLE(plot->Id(), plot->DwgVersionMax(), outPath);
-                    if (ok) plot->RefreshData(true);
-                    res.insert("uploaded", ok);
+            } else {
+                QString updErr;
+                const bool ok = AiHostRegistry::host()->updateCurrentDocumentFile(plotId, outPath, &updErr);
+                res.insert("uploaded", ok);
+                if (!ok && !updErr.isEmpty()) {
+                    res.insert("upload_error", updErr);
+                } else if (ok) {
                     res.insert("mode", QStringLiteral("update_current_version_file"));
                     res.insert("updated_plot_id", plotId);
                 }
@@ -5336,16 +5336,19 @@ QJsonObject AiCadOfficeEngine::convertToPdf(const QJsonObject &args)
 
     QString baseName;
     if (srcPath.isEmpty() && plotId > 0) {
+        auto *host = AiHostRegistry::host();
         QString ext = QStringLiteral("docx");
-        if (auto pl = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
-            QString e = pl->ExtensionConst().trimmed().toLower();
+        AiHostDocumentInfo docInfo;
+        if (host->getDocumentInfo(plotId, docInfo)) {
+            QString e = docInfo.extension.trimmed().toLower();
             while (e.startsWith('.')) e.remove(0, 1);
             if (!e.isEmpty()) ext = e;
-            baseName = pl->CodeConst().trimmed();
+            baseName = docInfo.code.trimmed();
         }
         downloadedTmp = defaultTempDir() + QStringLiteral("pdf_src_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
-        if (!GenWordDoc::DownloadFile(plotId, downloadedTmp)) {
-            return makeError(QStringLiteral("Не удалось скачать документ #%1 для конвертации в PDF.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, downloadedTmp, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QStringLiteral("Не удалось скачать документ #%1 для конвертации в PDF.").arg(plotId) : dlErr);
         }
         srcPath = downloadedTmp;
     }
@@ -5510,8 +5513,9 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
     QString downloadedTpl;
     if (tplPlotId > 0) {
         downloadedTpl = tempDir + QString("tpl_%1.dwg").arg(uid);
-        if (!GenWordDoc::DownloadFile(tplPlotId, downloadedTpl)) {
-            return makeError(QString("Failed to download template plot %1.").arg(tplPlotId));
+        QString dlErr;
+        if (!AiHostRegistry::host()->downloadDocumentFile(tplPlotId, downloadedTpl, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QString("Failed to download template plot %1.").arg(tplPlotId) : dlErr);
         }
         inputFile = downloadedTpl;
     }
@@ -5642,25 +5646,22 @@ QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
         }
         targets.append({0, QFileInfo(localPath).baseName(), "", localPath, false});
     } else if (plotId > 0) {
-        auto plot = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
-        if (!plot) return makeError(QString("Plot %1 not found.").arg(plotId));
+        auto *host = AiHostRegistry::host();
+        AiHostDocumentInfo docInfo;
+        if (!host->getDocumentInfo(plotId, docInfo)) return makeError(QString("Plot %1 not found.").arg(plotId));
         const QString dlPath = tempDir + QString("spec_%1_%2.dwg").arg(uid).arg(plotId);
-        if (!GenWordDoc::DownloadFile(plotId, dlPath)) {
-            return makeError(QString("Failed to download DWG for plot %1.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, dlPath, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QString("Failed to download DWG for plot %1.").arg(plotId) : dlErr);
         }
-        targets.append({plotId, plot->CodeConst(), plot->SheetConst(), dlPath, true});
+        targets.append({plotId, docInfo.code, docInfo.sheet, dlPath, true});
     } else if (projectId > 0) {
-        auto proj = gProjects ? gProjects->FindByIdProject(projectId) : nullptr;
-        if (!proj) return makeError(QString("Project %1 not found.").arg(projectId));
-        for (const auto &plot : proj->PlotListConst()) {
-            if (targets.size() >= maxDrawings) break;
-            if (!plot || plot->Deleted() != 0 || plot->Cancelled() != 0 || plot->IsEmpty()) continue;
-            if (!plot->IsAcadDrawing()) continue;
-            if (!section.isEmpty() && !plot->SectionConst().contains(section, Qt::CaseInsensitive)) continue;
-
-            const QString dlPath = tempDir + QString("spec_%1_%2.dwg").arg(uid).arg(plot->Id());
-            if (GenWordDoc::DownloadFile(plot->Id(), dlPath)) {
-                targets.append({plot->Id(), plot->CodeConst(), plot->SheetConst(), dlPath, true});
+        auto *host = AiHostRegistry::host();
+        const QList<AiHostDocumentInfo> docs = host->listProjectDrawings(projectId, section, maxDrawings);
+        for (const AiHostDocumentInfo &docInfo : docs) {
+            const QString dlPath = tempDir + QString("spec_%1_%2.dwg").arg(uid).arg(docInfo.id);
+            if (host->downloadDocumentFile(docInfo.id, dlPath)) {
+                targets.append({docInfo.id, docInfo.code, docInfo.sheet, dlPath, true});
             }
         }
         if (targets.isEmpty()) {
@@ -6924,5 +6925,200 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
         res.insert("uploaded", false);
     }
     return makeOk(res);
+}
+
+// ── Pure document-tree & versioning helpers + Host Bridge forwarders ─────────
+
+namespace {
+
+QString nextVersionTokenPure(const QString &ver, const QDate &today)
+{
+    const QString trimmed = ver.trimmed();
+    if (trimmed.isEmpty()) {
+        return QStringLiteral("1");
+    }
+    static const QRegularExpression digitsRe(QStringLiteral("^\\d+$"));
+    if (digitsRe.match(trimmed).hasMatch()) {
+        return QString::number(trimmed.toInt() + 1);
+    }
+    if (trimmed.length() == 1) {
+        static const QRegularExpression letterRe(QStringLiteral("^[A-Za-zА-Яа-я]$"));
+        if (letterRe.match(trimmed).hasMatch()) {
+            return QString(QChar(trimmed[0].unicode() + 1));
+        }
+    }
+    static const QStringList kDateFormats = {
+        QStringLiteral("dd.MM.yy"), QStringLiteral("dd.MM.yyyy"), QStringLiteral("yyyy-MM-dd")
+    };
+    for (const QString &fmt : kDateFormats) {
+        if (QDate::fromString(trimmed, fmt).isValid()) {
+            return today.toString(QStringLiteral("dd.MM.yy"));
+        }
+    }
+    return QStringLiteral("0");
+}
+
+} // namespace
+
+bool AiCadOfficeEngine::isExtensionCompatibleWithFileMasks(const QString &extLower,
+                                                           const QString &fileMasksQt,
+                                                           const QString &defaultExt)
+{
+    QString ext = extLower.trimmed().toLower();
+    while (ext.startsWith(QLatin1Char('.'))) ext.remove(0, 1);
+    if (ext.isEmpty()) return true;
+
+    const QString masks = fileMasksQt.trimmed().toLower();
+    if (masks.isEmpty() || masks.contains(QStringLiteral("*.*")) || masks == QStringLiteral("*")) {
+        return true;
+    }
+
+    QSet<QString> allowed;
+    static const QRegularExpression maskTokenRe(QStringLiteral("\\*\\.([a-z0-9_+-]+)"));
+    auto it = maskTokenRe.globalMatch(masks);
+    while (it.hasNext()) {
+        allowed.insert(it.next().captured(1).toLower());
+    }
+    QString def = defaultExt.trimmed().toLower();
+    while (def.startsWith(QLatin1Char('.'))) def.remove(0, 1);
+    if (!def.isEmpty() && def != QStringLiteral("*")) {
+        allowed.insert(def);
+    }
+    if (allowed.isEmpty()) {
+        return true;
+    }
+
+    if (allowed.contains(ext)) return true;
+    if (ext == QLatin1String("docx") && allowed.contains(QStringLiteral("doc"))) return true;
+    if (ext == QLatin1String("xlsx") && allowed.contains(QStringLiteral("xls"))) return true;
+    if (ext == QLatin1String("dxf") && allowed.contains(QStringLiteral("dwg"))) return true;
+    return false;
+}
+
+bool AiCadOfficeEngine::isTreeBranchAllowedForProject(int rootTreeNameId,
+                                                      int projectTreeNameId,
+                                                      int actualUserGroupId,
+                                                      const QList<int> &projectUserGroups,
+                                                      bool anyHidden,
+                                                      bool canExists,
+                                                      int actualRights,
+                                                      int loadNA,
+                                                      int actualFileTypeId,
+                                                      QString *reasonOut)
+{
+    if (rootTreeNameId != projectTreeNameId) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("относится к другому дереву документов (#%1 != #%2)")
+                             .arg(rootTreeNameId)
+                             .arg(projectTreeNameId);
+        }
+        return false;
+    }
+    if (anyHidden) {
+        if (reasonOut) *reasonOut = QStringLiteral("ветка скрыта в дереве документов");
+        return false;
+    }
+    if (actualUserGroupId != 0 && !projectUserGroups.contains(actualUserGroupId)) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("раздел (группа #%1) отключён в настройках дерева этого проекта")
+                             .arg(actualUserGroupId);
+        }
+        return false;
+    }
+    if (!canExists) {
+        if (reasonOut) *reasonOut = QStringLiteral("является группой/контейнером, в неё нельзя помещать документы — выберите дочерний подраздел");
+        return false;
+    }
+    if (actualRights < 2) {
+        if (reasonOut) *reasonOut = QStringLiteral("у текущего пользователя нет прав на запись в эту ветку дерева");
+        return false;
+    }
+    if (loadNA > 0) {
+        if (reasonOut) *reasonOut = QStringLiteral("загрузка файлов в эту ветку запрещена настройками дерева");
+        return false;
+    }
+    if (actualFileTypeId == -1) {
+        if (reasonOut) *reasonOut = QStringLiteral("для этой ветки не задан тип файлов");
+        return false;
+    }
+    return true;
+}
+
+AiNextVersionInfo AiCadOfficeEngine::computeNextDocumentVersion(const QString &latestVersionInt,
+                                                                const QString &latestVersionExt,
+                                                                bool latestWasSent,
+                                                                bool isXrefGroup,
+                                                                int minExtVerLen,
+                                                                const QDate &today)
+{
+    AiNextVersionInfo info;
+    const QDate effDate = today.isValid() ? today : QDate::currentDate();
+    if (isXrefGroup) {
+        const QString d = effDate.toString(QStringLiteral("dd.MM.yy"));
+        info.versionInt = d;
+        info.versionExt = d;
+        return info;
+    }
+
+    info.versionInt = nextVersionTokenPure(latestVersionInt, effDate);
+    if (latestWasSent) {
+        info.versionExt = nextVersionTokenPure(latestVersionExt, effDate);
+    } else {
+        info.versionExt = latestVersionExt.trimmed();
+        if (info.versionExt.isEmpty()) {
+            info.versionExt = QStringLiteral("0");
+        }
+    }
+    if (minExtVerLen > 0) {
+        while (info.versionExt.length() < minExtVerLen) {
+            info.versionExt.prepend(QLatin1Char('0'));
+        }
+    }
+    return info;
+}
+
+bool AiCadOfficeEngine::isLeafInProjectTree(int projectId, int typeId, int *leafRootTreeNameIdOut)
+{
+    return AiHostRegistry::host()->isLeafInProjectTree(projectId, typeId, leafRootTreeNameIdOut);
+}
+
+bool AiCadOfficeEngine::validateTreeLeafForProject(int projectId,
+                                                   int typeId,
+                                                   QString *treePathOut,
+                                                   QString *errorOut)
+{
+    return AiHostRegistry::host()->validateTreeLeafForProject(projectId, typeId, treePathOut, errorOut);
+}
+
+bool AiCadOfficeEngine::resolveTreeLeafByNameForProject(int projectId,
+                                                        const QString &leafHint,
+                                                        const QString &extLower,
+                                                        int *typeIdOut,
+                                                        QString *treePathOut,
+                                                        QString *errorOut)
+{
+    return AiHostRegistry::host()->resolveTreeLeafByNameForProject(
+        projectId, leafHint, extLower, typeIdOut, treePathOut, errorOut);
+}
+
+QString AiCadOfficeEngine::resolveTreeLeafPath(int typeId)
+{
+    return AiHostRegistry::host()->resolveTreeLeafPath(typeId);
+}
+
+QJsonObject AiCadOfficeEngine::uploadAndApplyMetadata(const QString &filePath, const QJsonObject &args)
+{
+    return AiHostRegistry::host()->uploadDocument(filePath, args);
+}
+
+QJsonObject AiCadOfficeEngine::createDocumentNewVersion(int plotId,
+                                                        const QString &filePath,
+                                                        const QString &versionIntOverride,
+                                                        const QString &versionExtOverride,
+                                                        const QString &comment,
+                                                        int reason)
+{
+    return AiHostRegistry::host()->createDocumentVersion(
+        plotId, filePath, versionIntOverride, versionExtOverride, comment, reason);
 }
 

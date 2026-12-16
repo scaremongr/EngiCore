@@ -1,7 +1,7 @@
 #ifndef AIWORDPROENGINE_H
 #define AIWORDPROENGINE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -21,7 +21,7 @@ class QDomElement;
 ///  - reviewWordDocument: dedicated norm-control & GIP review mode (Comments + Track Changes).
 ///  - mergeWordDocuments: merges multiple .docx/.doc/.rtf files into a single volume with
 ///    collision-free media/relationship remapping and section/page breaks.
-class AILIB_EXPIMP AiWordProEngine
+class AICORE_EXPORT AiWordProEngine
 {
 public:
     using RenderBlocksCallback = std::function<QString(const QJsonArray &blocks, bool isLandscape)>;

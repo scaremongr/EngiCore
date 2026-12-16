@@ -1,0 +1,258 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(AiCore
+    VERSION 1.0.0
+    DESCRIPTION "Reusable C++/Qt6 & .NET CAD/Office/BIM/AI Engineering Toolkit"
+    LANGUAGES CXX
+)
+
+option(AICORE_BUILD_UI "Build QtWidgets UI library (AiCoreUi)" ON)
+option(AICORE_BUILD_APP "Build standalone desktop application (AiEngineer)" ON)
+option(AICORE_BUILD_TESTS "Build standalone AiCore QTest suite" ON)
+option(AICORE_BUILD_SHARED "Build AiCore and AiCoreUi as shared libraries (DLL/.so)" ON)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Xml Pdf)
+if(AICORE_BUILD_UI)
+    find_package(Qt6 REQUIRED COMPONENTS Widgets)
+endif()
+if(AICORE_BUILD_TESTS)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    if(NOT AICORE_BUILD_UI)
+        find_package(Qt6 QUIET COMPONENTS Widgets)
+    endif()
+endif()
+
+set(_AICORE_LIB_TYPE SHARED)
+if(NOT AICORE_BUILD_SHARED)
+    set(_AICORE_LIB_TYPE STATIC)
+endif()
+
+# =============================================================================
+# Target 1: AiCore (Headless Engineering, Office, CAD, BIM, PDF, LLM, DLP Core)
+# =============================================================================
+set(AICORE_CORE_HEADERS
+    src/core/AiCore_global.h
+    src/core/AiHostBridge.h
+    src/core/AiAgentService.h
+    src/core/AiArchiveIndex.h
+    src/core/AiBimEngine.h
+    src/core/AiBridgeServer.h
+    src/core/AiCadOfficeEngine.h
+    src/core/AiContextCompactor.h
+    src/core/AiCronSchedule.h
+    src/core/AiDeliverableEngine.h
+    src/core/AiDomainGuide.h
+    src/core/AiDwgEngine.h
+    src/core/AiEngineeringTools.h
+    src/core/AiEvalEngine.h
+    src/core/AiExcelProEngine.h
+    src/core/AiLlmClient.h
+    src/core/AiPrivacyShield.h
+    src/core/AiSchedulerManager.h
+    src/core/AiSessionStore.h
+    src/core/AiToolCancellation.h
+    src/core/AiWebTools.h
+    src/core/AiWindowsOcr.h
+    src/core/AiWordProEngine.h
+)
+
+set(AICORE_CORE_SOURCES
+    src/core/AiHostBridge.cpp
+    src/core/AiAgentService.cpp
+    src/core/AiAgentToolSchemas.cpp
+    src/core/AiArchiveIndex.cpp
+    src/core/AiBimEngine.cpp
+    src/core/AiBridgeServer.cpp
+    src/core/AiCadOfficeEngine.cpp
+    src/core/AiCadOfficePdfBooklet.cpp
+    src/core/AiContextCompactor.cpp
+    src/core/AiCronSchedule.cpp
+    src/core/AiDeliverableEngine.cpp
+    src/core/AiDomainGuide.cpp
+    src/core/AiDwgEngine.cpp
+    src/core/AiEngineeringTools.cpp
+    src/core/AiEvalEngine.cpp
+    src/core/AiExcelProEngine.cpp
+    src/core/AiLlmClient.cpp
+    src/core/AiPrivacyShield.cpp
+    src/core/AiSchedulerManager.cpp
+    src/core/AiSessionStore.cpp
+    src/core/AiToolCancellation.cpp
+    src/core/AiWebTools.cpp
+    src/core/AiWindowsOcr.cpp
+    src/core/AiWordProEngine.cpp
+)
+
+add_library(AiCore ${_AICORE_LIB_TYPE}
+    ${AICORE_CORE_HEADERS}
+    ${AICORE_CORE_SOURCES}
+)
+add_library(AiCore::Core ALIAS AiCore)
+
+target_include_directories(AiCore
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/core>
+        $<INSTALL_INTERFACE:include/AiCore>
+)
+
+target_link_libraries(AiCore
+    PUBLIC
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Sql
+        Qt6::Xml
+        Qt6::Pdf
+)
+
+if(AICORE_BUILD_SHARED)
+    target_compile_definitions(AiCore PRIVATE AICORE_LIBRARY)
+else()
+    target_compile_definitions(AiCore PUBLIC AICORE_STATIC)
+endif()
+
+if(MSVC)
+    target_compile_options(AiCore PRIVATE /Zc:__cplusplus /MP /utf-8)
+endif()
+
+if(WIN32)
+    target_link_libraries(AiCore PRIVATE user32 winhttp crypt32 ole32 oleaut32 runtimeobject)
+    if(MSVC AND AICORE_BUILD_SHARED)
+        target_link_libraries(AiCore PRIVATE delayimp)
+        target_link_options(AiCore PRIVATE
+            $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+            $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+        )
+    endif()
+endif()
+
+# =============================================================================
+# Target 2: AiCoreUi (Reusable QtWidgets Chat, Markup Studio, Plan Review UI)
+# =============================================================================
+if(AICORE_BUILD_UI)
+    set(AICORE_UI_HEADERS
+        src/ui/AiCoreUi_global.h
+        src/ui/AiChatDockWidget.h
+        src/ui/AiChatSessionPane.h
+        src/ui/AiDrawingMarkupCanvas.h
+        src/ui/AiDrawingMarkupDialog.h
+        src/ui/AiDrawingMarkupModel.h
+        src/ui/AiEvalDialog.h
+        src/ui/AiImageViewerDialog.h
+        src/ui/AiMarkdownViewer.h
+        src/ui/AiPlanReviewDialog.h
+        src/ui/AiSchedulesUi.h
+        src/ui/AiSessionsSidebar.h
+        src/ui/AiSettingsDialog.h
+        src/ui/AiTranscriptRenderer.h
+    )
+
+    set(AICORE_UI_SOURCES
+        src/ui/AiChatDockWidget.cpp
+        src/ui/AiChatSessionPane.cpp
+        src/ui/AiDrawingMarkupCanvas.cpp
+        src/ui/AiDrawingMarkupDialog.cpp
+        src/ui/AiDrawingMarkupModel.cpp
+        src/ui/AiEvalDialog.cpp
+        src/ui/AiImageViewerDialog.cpp
+        src/ui/AiMarkdownViewer.cpp
+        src/ui/AiPlanReviewDialog.cpp
+        src/ui/AiSchedulesUi.cpp
+        src/ui/AiSessionsSidebar.cpp
+        src/ui/AiSettingsDialog.cpp
+        src/ui/AiTranscriptRenderer.cpp
+    )
+
+    add_library(AiCoreUi ${_AICORE_LIB_TYPE}
+        ${AICORE_UI_HEADERS}
+        ${AICORE_UI_SOURCES}
+    )
+    add_library(AiCore::Ui ALIAS AiCoreUi)
+
+    target_include_directories(AiCoreUi
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/ui>
+            $<INSTALL_INTERFACE:include/AiCoreUi>
+    )
+
+    target_link_libraries(AiCoreUi
+        PUBLIC
+            AiCore::Core
+            Qt6::Core
+            Qt6::Gui
+            Qt6::Widgets
+            Qt6::Pdf
+    )
+
+    if(AICORE_BUILD_SHARED)
+        target_compile_definitions(AiCoreUi PRIVATE AICOREUI_LIBRARY)
+    else()
+        target_compile_definitions(AiCoreUi PUBLIC AICOREUI_STATIC)
+    endif()
+
+    if(MSVC)
+        target_compile_options(AiCoreUi PRIVATE /Zc:__cplusplus /MP /utf-8)
+    endif()
+
+    if(WIN32)
+        target_link_libraries(AiCoreUi PRIVATE user32 ole32)
+        if(MSVC AND AICORE_BUILD_SHARED)
+            target_link_libraries(AiCoreUi PRIVATE delayimp)
+            target_link_options(AiCoreUi PRIVATE
+                $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+                $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+            )
+        endif()
+    endif()
+endif()
+
+# =============================================================================
+# Target 3: AiEngineer (Standalone Desktop Engineering AI Frontend)
+# =============================================================================
+if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
+    add_executable(AiEngineer WIN32
+        app/AiStandaloneHostBridge.h
+        app/AiStandaloneHostBridge.cpp
+        app/AiWorkspaceExplorer.h
+        app/AiWorkspaceExplorer.cpp
+        app/AiStandaloneMainWindow.h
+        app/AiStandaloneMainWindow.cpp
+        app/main.cpp
+    )
+    target_link_libraries(AiEngineer PRIVATE
+        AiCore::Core
+        AiCore::Ui
+        Qt6::Widgets
+    )
+    if(MSVC)
+        target_compile_options(AiEngineer PRIVATE /Zc:__cplusplus /MP /utf-8)
+    endif()
+endif()
+
+# =============================================================================
+# Target 4: Standalone QTest Suite (ZERO host/VProject dependencies)
+# =============================================================================
+if(AICORE_BUILD_TESTS)
+    enable_testing()
+    add_executable(AiCoreTests tests/tst_AiCore.cpp)
+    target_link_libraries(AiCoreTests PRIVATE AiCore::Core Qt6::Test)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreTests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreTests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
+    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests)
+endif()

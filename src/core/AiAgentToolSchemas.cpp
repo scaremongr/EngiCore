@@ -1,0 +1,1208 @@
+#include "AiAgentService.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QString>
+#include <QStringList>
+
+namespace {
+
+QJsonObject makeToolDef(const QString &name,
+                        const QString &description,
+                        bool readOnly,
+                        const QString &category,
+                        const QJsonObject &properties,
+                        const QStringList &required = {})
+{
+    QJsonObject schema;
+    schema.insert("type", "object");
+    schema.insert("properties", properties);
+    if (!required.isEmpty()) {
+        QJsonArray reqArr;
+        for (const QString &r : required) {
+            reqArr.append(r);
+        }
+        schema.insert("required", reqArr);
+    }
+
+    QJsonObject def;
+    def.insert("name", name);
+    def.insert("description", description);
+    def.insert("readOnly", readOnly);
+    def.insert("category", category);
+    def.insert("inputSchema", schema);
+    return def;
+}
+
+QJsonObject propString(const QString &desc)
+{
+    return QJsonObject{{"type", "string"}, {"description", desc}};
+}
+
+QJsonObject propInt(const QString &desc)
+{
+    return QJsonObject{{"type", "integer"}, {"description", desc}};
+}
+
+QJsonObject propNumber(const QString &desc)
+{
+    return QJsonObject{{"type", "number"}, {"description", desc}};
+}
+
+QJsonObject propBool(const QString &desc)
+{
+    return QJsonObject{{"type", "boolean"}, {"description", desc}};
+}
+
+QJsonObject propObject(const QString &desc)
+{
+    return QJsonObject{{"type", "object"}, {"additionalProperties", true}, {"description", desc}};
+}
+
+QJsonObject itemStr() { return QJsonObject{{"type", "string"}}; }
+QJsonObject itemInt() { return QJsonObject{{"type", "integer"}}; }
+QJsonObject itemNum() { return QJsonObject{{"type", "number"}}; }
+QJsonObject itemBool() { return QJsonObject{{"type", "boolean"}}; }
+QJsonObject itemObj() { return QJsonObject{{"type", "object"}, {"additionalProperties", true}}; }
+QJsonObject itemArrStr() { return QJsonObject{{"type", "array"}, {"items", itemStr()}}; }
+QJsonObject itemArrInt() { return QJsonObject{{"type", "array"}, {"items", itemInt()}}; }
+QJsonObject itemArrNum() { return QJsonObject{{"type", "array"}, {"items", itemNum()}}; }
+QJsonObject itemArrObj() { return QJsonObject{{"type", "array"}, {"items", itemObj()}}; }
+QJsonObject itemArr2DStr() { return QJsonObject{{"type", "array"}, {"items", itemArrStr()}}; }
+QJsonObject itemArr2DNum() { return QJsonObject{{"type", "array"}, {"items", itemArrNum()}}; }
+
+// Object item schema for array-of-objects parameters: declares explicit properties AND keeps
+// additionalProperties:true so strict JSON-schema gateways (OpenRouter/DeepSeek/OpenAI/Gemini)
+// never strip array-of-objects arguments while still allowing optional extension keys.
+QJsonObject propObjectItems(const QJsonObject &properties)
+{
+    return QJsonObject{
+        {"type", "object"},
+        {"properties", properties},
+        {"additionalProperties", true}
+    };
+}
+
+QJsonObject wordCommentItemSchema()
+{
+    return propObjectItems(QJsonObject{
+        {"element_index", itemInt()}, {"paragraph_match", itemStr()},
+        {"table_index", itemInt()}, {"row", itemInt()}, {"col", itemInt()},
+        {"text", itemStr()}
+    });
+}
+
+QJsonObject wordBlockItemSchema()
+{
+    return propObjectItems(QJsonObject{
+        {"type", itemStr()}, {"text", itemStr()}, {"level", itemInt()},
+        {"items", itemArrStr()}, {"caption", itemStr()}, {"headers", itemArrStr()},
+        {"rows", itemArr2DStr()}, {"file_path", itemStr()}, {"image_plot_id", itemInt()}
+    });
+}
+
+QJsonObject wordPageItemSchema()
+{
+    return propObjectItems(QJsonObject{
+        {"orientation", itemStr()}, {"paper_size", itemStr()},
+        {"heading", itemStr()}, {"blocks", itemArrObj()},
+        {"paragraphs", itemArrStr()}, {"table", itemObj()}, {"images", itemArrObj()}
+    });
+}
+
+QJsonObject propArray(const QString &desc,
+                      const QJsonObject &itemsSchema = QJsonObject{{"type", "string"}})
+{
+    QJsonObject obj{{"type", "array"}, {"description", desc}};
+    if (!itemsSchema.isEmpty()) {
+        QJsonObject items = itemsSchema;
+        if (items.value("type").toString() == QLatin1String("object") &&
+            !items.contains("properties") &&
+            !items.contains("additionalProperties")) {
+            items.insert("additionalProperties", true);
+        }
+        obj.insert("items", items);
+    }
+    return obj;
+}
+
+QJsonObject propStringArray(const QString &desc)
+{
+    return propArray(desc, QJsonObject{{"type", "string"}});
+}
+
+QJsonObject propEnum(const QString &desc, const QStringList &values)
+{
+    QJsonArray arr;
+    for (const QString &v : values) {
+        arr.append(v);
+    }
+    return QJsonObject{{"type", "string"}, {"description", desc}, {"enum", arr}};
+}
+
+} // namespace
+
+QJsonArray AiAgentService::coreToolDefinitions()
+{
+    static const QJsonArray s_coreTools = []() {
+        QJsonArray tools;
+
+    tools.append(makeToolDef(
+        "get_context",
+        "Get current AI session context: application identity, temp directory, CAD/Office engine capabilities, and active host metadata.",
+        true, "context", QJsonObject{}));
+
+    tools.append(makeToolDef(
+        "get_domain_guide",
+        "Get the detailed VProject Russian domain guide & terminology glossary explaining all UI terms (окружение проекта, табель, блокировки, выдача, геоподосновы), C++ models, DB views, status codes, and step-by-step playbooks (glossary, consist, techspecs, approvals, plots, tasks, word, dwg, pdf, bim, upload, or all).",
+        true, "context",
+        QJsonObject{
+            {"topic", propString("Optional topic: all (default), glossary (словарь терминов/сленга VProject), consist, techspecs, approvals, plots, tasks, correspondence, word, dwg, pdf, bim, upload.")}
+        }));
+
+    tools.append(makeToolDef(
+        "read_document_content",
+        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (both text PDFs and scanned PDFs via built-in offline Windows OCR + Vision page rendering), raster image scans (.png, .jpg, .tif), DWG, or text document. Supports pagination via offset_chars or start_page/max_pages when truncated=true.",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID to download and read.")},
+            {"file_path", propString("Optional local file path (if not using plot_id).")},
+            {"offset_chars", propInt("Optional character offset for reading subsequent chunks when a large text/Word document was truncated (default 0).")},
+            {"max_chars", propInt("Maximum characters to extract in one call (default 24000, max 50000).")},
+            {"start_page", propInt("Optional 1-based starting page for multi-page PDF/TIFF documents (default 1).")},
+            {"max_pages", propInt("Optional maximum pages to process in one call for PDF/TIFF documents (default 10 for scans).")},
+            {"include_vision_for_scans", propBool("For scanned PDFs, also attach rendered JPEG images of up to 3 pages for direct visual inspection (default true).")}
+        }));
+
+    tools.append(makeToolDef(
+        "inspect_document_images",
+        "Render pages of a PDF (scanned or vector/drawing PDFs with stamps, seals, signatures, tables, schemas) or open a raster image document (.png, .jpg, .tif, .bmp) as JPEG images for direct visual inspection (Vision) along with offline Windows OCR text.",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID to inspect visually.")},
+            {"file_path", propString("Optional local PDF/image file path (if not using plot_id).")},
+            {"start_page", propInt("1-based starting page number (default 1).")},
+            {"max_pages", propInt("Number of pages to render in this call (default 4, max 6).")},
+            {"max_px", propInt("Maximum image dimension in pixels for Vision JPEG (default 1536, range 800..2048).")},
+            {"run_ocr", propBool("Also run local Windows OCR on rendered pages (default true).")}
+        }));
+
+    tools.append(makeToolDef(
+        "inspect_word_structure",
+        "Inspect the complete structural outline of an existing Word (.docx, .doc, .rtf) document before making targeted edits: returns indexed top-level body elements (headings, paragraphs, tables, images), heading outline with section element ranges (start..end), table summaries (rows/cols/headers), Custom Document Properties (DOCPROPERTY / docProps/custom.xml), Content Controls (<w:sdt>), existing Word comments, and track-changes status.",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject Word document ID (.docx / .doc / .rtf).")},
+            {"file_path", propString("Optional local Word file path.")},
+            {"max_elements", propInt("Max body elements to list (default 250, max 800).")}
+        }));
+
+    tools.append(makeToolDef(
+        "edit_word_document",
+        "In-place OOXML editor for existing Word (.docx, .doc, .rtf) documents preserving GOST frame, headers/footers, section breaks, and styles. Prefer inspect_word_structure first to get exact table_index/element_index. Choose ONE primary editing mode per call (combinable with replacements/comments): (A) Text replacements in body/tables/headers/footers/footnotes (`replacements`, or with `track_changes=true` for Word Track Changes); (B) Table edits (`edit_table_cells` merge-aware, `insert_table_rows`, `delete_table_rows`, `replace_table`); (C) Structural section/block edits (`replace_section`, `insert_blocks_at`, `delete_elements`); (D) Document properties (`doc_properties`); (E) Append at end (`append_blocks`/`append_paragraphs`) OR full body rewrite keeping GOST frame (`replace_body_keep_frame=true` + `pages`/`blocks`). Optionally exports PDF (`also_export_pdf=true`) with visual self-check (`preview_pages`) and uploads back.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document ID (.docx / .doc / .rtf) to edit.")},
+            {"file_path", propString("Optional local .docx / .doc / .rtf file path (if not using plot_id).")},
+            {"replacements", propObject("Key-value map of exact old_text -> new_text replacements (works in body, tables, headers, footers/GOST stamps, footnotes/endnotes; preserves formatting and textboxes).")},
+            {"track_changes", propBool("If true, applies `replacements` as real Word Track Changes (<w:del>/<w:ins>) instead of silent overwrite (default false).")},
+            {"tracked_replacements", propObject("Optional separate map of old_text -> new_text to record strictly as Word Track Changes (<w:del>/<w:ins>).")},
+            {"author", propString("Author name for Track Changes and Word Comments (default 'ИИ-Инженер').")},
+            {"comments", propArray("Optional array of real Word margin comments (word/comments.xml): [{element_index?|paragraph_match?|(table_index,row,col), text, author?}].",
+                                   wordCommentItemSchema())},
+            {"edit_table_cells", propArray("Targeted cell edits preserving cell formatting and respecting gridSpan/vMerge: [{table_index, row, col, text}] (0-based indices matching inspect_word_structure).",
+                                           propObjectItems(QJsonObject{{"table_index", itemInt()}, {"row", itemInt()}, {"col", itemInt()}, {"text", itemStr()}}))},
+            {"insert_table_rows", propArray("PREFERRED for adding rows at any position (or end with before_row=-1): [{table_index, before_row, rows: [[...], ...]}].",
+                                            propObjectItems(QJsonObject{{"table_index", itemInt()}, {"before_row", itemInt()}, {"rows", itemArr2DStr()}}))},
+            {"delete_table_rows", propArray("Delete rows by 0-based indices: [{table_index, rows: [2, 4]}].",
+                                            propObjectItems(QJsonObject{{"table_index", itemInt()}, {"rows", itemArrInt()}}))},
+            {"replace_table", propArray("Replace an existing table in-place: [{table_index, caption?, headers?, header_rows?, rows, col_widths_pct?}].",
+                                        propObjectItems(QJsonObject{{"table_index", itemInt()}, {"headers", itemArrStr()}, {"rows", itemArr2DStr()}}))},
+            {"replace_section", propArray("Replace content under a heading up to the next heading of same/higher level (preserves mid-doc landscape section breaks and host heading styles): [{heading_match, keep_heading?:true, new_heading?, blocks:[...]}].",
+                                          propObjectItems(QJsonObject{{"heading_match", itemStr()}, {"blocks", itemArrObj()}}))},
+            {"insert_blocks_at", propArray("Insert structured blocks anywhere in the document: [{position:'after_heading'|'before_heading'|'after_index'|'before_index', heading_match?, element_index?, blocks:[...]}].",
+                                           propObjectItems(QJsonObject{{"position", itemStr()}, {"heading_match", itemStr()}, {"element_index", itemInt()}, {"blocks", itemArrObj()}}))},
+            {"delete_elements", propObject("Delete body elements (preserving section breaks): {indices?:[3,4], heading_section?:'3.2', matching_text?:['...']}.")},
+            {"doc_properties", propObject("Update Custom Document Properties (docProps/custom.xml DOCPROPERTY fields) and matching <w:sdt> Content Controls.")},
+            {"replace_body_keep_frame", propBool("If true, clears the old body before <w:sectPr> and replaces it with `pages` / `blocks` while 100% preserving the document's GOST frame, headers, footers, and styles (default false).")},
+            {"pages", propArray("For replace_body_keep_frame=true or appending full pages: array of page objects (auto-separated by page breaks). Supports inline **bold**, *italic*, ^{sup}, _{sub}.",
+                                wordPageItemSchema())},
+            {"blocks", propArray("For replace_body_keep_frame=true (or appending blocks): array of structured blocks (heading, paragraph, bullet_list, numbered_list, table, image, toc, page_break).",
+                                 wordBlockItemSchema())},
+            {"append_blocks", propArray("Append structured blocks at the end of the document before <w:sectPr> (do NOT duplicate content in both `blocks` and `append_blocks`).",
+                                        wordBlockItemSchema())},
+            {"append_paragraphs", propArray("Optional array of plain paragraph strings to append at the end of the document.")},
+            {"append_table_rows", propArray("Legacy shorthand to append rows to table `table_index`; prefer `insert_table_rows` for multi-table or positional edits.",
+                                            QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}})},
+            {"table_index", propInt("Zero-based table index for append_table_rows only (default 0; matches inspect_word_structure).")},
+            {"also_export_pdf", propBool("Also export a companion PDF via Word COM/LibreOffice with updated TOC & page fields (default false).")},
+            {"preview_pages", propInt("When also_export_pdf=true, render first N PDF pages (0..4) as Vision images for visual self-check.")},
+            {"output_path", propString("Optional local output .docx path.")},
+            {"spec_json", propString("Optional fallback: JSON string with edit params (e.g. '{\"comments\":[...],\"edit_table_cells\":[...],\"replacements\":{...}}') if provider strips nested arrays.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, save edited file back to that document (staged for review in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native VProject NEW DOCUMENT VERSION (v1->v2 in place without duplicate); false updates the file inside current version.")},
+            {"version_comment", propString("Optional version comment when save_as_new_version=true.")},
+            {"target_project_id", propInt("Alternative to save_as_new_version: upload edited file as a brand-new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (id_type from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path in project tree when uploading as a new document.")},
+            {"code", propString("Cipher/code when uploading as a new document.")},
+            {"sheet", propString("Sheet number when uploading as a new document.")},
+            {"stage", propString("Stage when uploading as a new document.")},
+            {"section", propString("Section/complect when uploading as a new document.")},
+            {"name_top", propString("Top title when uploading as a new document.")},
+            {"name", propString("Main title when uploading as a new document.")}
+        }));
+
+    tools.append(makeToolDef(
+        "review_word_document",
+        "Norm-control & GIP review mode for Word (.docx, .doc, .rtf): attaches real Word margin comments (word/comments.xml) to specific paragraphs/headings/table cells AND/OR records proposed text edits as real Word Track Changes (<w:del>/<w:ins>) so the engineer can Accept/Reject every change in Word. Respects Plan Mode.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject Word document ID.")},
+            {"file_path", propString("Optional local Word file path.")},
+            {"author", propString("Reviewer author name (default 'ИИ-Инженер').")},
+            {"comments", propArray("Array of review comments: [{element_index?|paragraph_match?|(table_index,row,col), text, author?}].",
+                                   wordCommentItemSchema())},
+            {"replacements", propObject("Optional map of old_text -> new_text recorded strictly as Word Track Changes (<w:del>/<w:ins>).")},
+            {"also_export_pdf", propBool("Also export reviewed document with comments/markup to PDF (default false).")},
+            {"preview_pages", propInt("When also_export_pdf=true, render first N pages (0..4) as Vision images.")},
+            {"output_path", propString("Optional local output .docx path.")},
+            {"spec_json", propString("Optional fallback: JSON string with review params (e.g. '{\"comments\":[{\"paragraph_match\":\"...\",\"text\":\"...\"}],\"replacements\":{...}}') if provider strips nested arrays.")},
+            {"save_as_new_version", propBool("Upload reviewed file as new version (staged in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment when save_as_new_version=true.")},
+            {"target_project_id", propInt("Alternative: upload reviewed file as new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as new document.")},
+            {"code", propString("Cipher/code when uploading as new document.")},
+            {"name_top", propString("Top title.")},
+            {"name", propString("Main title.")}
+        }));
+
+    tools.append(makeToolDef(
+        "convert_to_pdf",
+        "Convert a Word (.docx, .doc, .rtf, .odt) or Excel (.xlsx, .xls, .ods) document (by plot_id or local file_path) to PDF via Microsoft Word/Excel COM (automatically updating Table of Contents, PAGE/NUMPAGES, and DOCPROPERTY fields!) with LibreOffice fallback. Optionally renders first pages as Vision previews (preview_pages=1..4) for visual layout verification and/or uploads the PDF into a VProject project (staged in Plan Mode).",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Optional VProject document ID to download and convert to PDF.")},
+            {"file_path", propString("Optional local Office file path (.docx/.doc/.rtf/.xlsx/.xls).")},
+            {"output_path", propString("Optional local output .pdf path.")},
+            {"preview_pages", propInt("Optional count (0..4) of rendered PDF pages to attach as Vision images for visual self-check.")},
+            {"project_id", propInt("Optional Project ID to upload the generated PDF into VProject (staged in Plan Mode).")},
+            {"code", propString("Cipher/code when uploading PDF.")},
+            {"sheet", propString("Sheet number when uploading PDF.")},
+            {"stage", propString("Stage when uploading PDF.")},
+            {"section", propString("Section/complect when uploading PDF.")},
+            {"name_top", propString("Top title when uploading PDF.")},
+            {"name", propString("Main title when uploading PDF.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading PDF.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading PDF.")}
+        }));
+
+    tools.append(makeToolDef(
+        "merge_word_documents",
+        "Merge two or more Word (.docx, .doc, .rtf) documents (by plot_id or file_path) into a single .docx volume, preserving the first document's GOST frame/styles and cleanly remapping all embedded images and relationships without collisions. Optionally exports to PDF (also_export_pdf=true) and uploads into a project (staged in Plan Mode).",
+        false, "cad_office",
+        QJsonObject{
+            {"sources", propArray("Ordered array of >=2 source Word docs: [{plot_id? | file_path?, page_break_before?: true}].",
+                                  propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"page_break_before", itemBool()}}))},
+            {"also_export_pdf", propBool("Also export the merged Word document to PDF (default false).")},
+            {"preview_pages", propInt("When also_export_pdf=true, render first N pages (0..4) as Vision images.")},
+            {"output_path", propString("Optional output .docx path.")},
+            {"project_id", propInt("Optional Project ID to upload the merged .docx into VProject.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading.")},
+            {"code", propString("Document cipher/code.")},
+            {"stage", propString("Stage.")},
+            {"section", propString("Section.")},
+            {"name_top", propString("Top title.")},
+            {"name", propString("Main document title.")}
+        },
+        {"sources"}));
+
+    tools.append(makeToolDef(
+        "edit_excel_document",
+        "In-place OOXML editor for existing Excel (.xlsx, .xls) workbooks preserving all styles, formatting, merges, and formulas (auto-converting legacy .xls via Excel COM): supports targeted cell value/formula edits (`edit_cells`, e.g. 'Лист2!C14' or {sheet, cell, value/formula}), row insertion (`insert_rows`, auto-shifting subsequent rows/merges/formulas), row deletion (`delete_rows`), and single-pass text `replacements` (optionally scoped to a single `sheet`). Automatically invalidates calcChain & cached formula values with fullCalcOnLoad=1 so Excel recalculates cleanly on open.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document ID (.xlsx / .xls) to edit.")},
+            {"file_path", propString("Optional local .xlsx / .xls file path.")},
+            {"sheet", propString("Optional default target sheet name or 0-based index (scopes `replacements` to this sheet only and serves as default for edit_cells/insert_rows/delete_rows).")},
+            {"edit_cells", propArray("Targeted cell edits preserving cell styles: [{sheet?, cell:'B5'|'Лист2!C14' (or 1-based row/col), value?, formula?}]. Values starting with '=' or explicit `formula` are written as live Excel formulas.",
+                                     propObjectItems(QJsonObject{{"sheet", itemStr()}, {"cell", itemStr()}, {"row", itemInt()}, {"col", itemInt()}, {"value", itemStr()}, {"formula", itemStr()}}))},
+            {"insert_rows", propArray("Insert rows preserving template row styles and auto-shifting formulas/merges: [{sheet?, before_row (1-based; 0/omitted = append), rows: [[v1, v2, '=SUM(...)'], ...]}].",
+                                      propObjectItems(QJsonObject{{"sheet", itemStr()}, {"before_row", itemInt()}, {"rows", itemArr2DStr()}}))},
+            {"delete_rows", propArray("Delete rows and shift formulas/merges up: [{sheet?, start_row (1-based), count?: 1}] or [{sheet?, rows: [5, 7]}].",
+                                      propObjectItems(QJsonObject{{"sheet", itemStr()}, {"start_row", itemInt()}, {"count", itemInt()}, {"rows", itemArrInt()}}))},
+            {"replacements", propObject("Optional single-pass key-value map of old_text -> new_text replacements (workbook-wide unless `sheet` is specified).")},
+            {"output_path", propString("Optional local output .xlsx path.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, upload edited file as a new version of that document.")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment when save_as_new_version=true.")},
+            {"target_project_id", propInt("Alternative: upload edited file as a new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")},
+            {"code", propString("Cipher/code when uploading as a new document.")},
+            {"sheet_num", propString("Optional sheet number metadata for VProject card.")},
+            {"stage", propString("Stage.")},
+            {"section", propString("Section/complect.")},
+            {"name_top", propString("Top title.")},
+            {"name", propString("Main title.")}
+        }));
+
+    tools.append(makeToolDef(
+        "inspect_dwg",
+        "Deeply inspect a DWG/DXF drawing (R12–R2025) standalone via AiDwgCore (no AutoCAD required): returns layouts, layers with total line/polyline lengths and closed areas, XRefs, title blocks & block attributes with handles, TEXT/MTEXT/MLEADER/TABLE texts, overridden manual dimensions, and proxy object presence.",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path (if not using plot_id).")},
+            {"layout", propString("Optional layout name filter (e.g. 'Model', 'Layout1').")},
+            {"layer", propString("Optional layer name substring filter.")},
+            {"query", propString("Optional substring filter for texts and block attributes.")},
+            {"max_texts", propInt("Max text items returned (default 250, max 1000).")},
+            {"max_blocks", propInt("Max attributed blocks returned (default 200, max 500).")},
+            {"include_quantities", propBool("Compute per-layer total lengths and closed areas in Model space (default true).")},
+            {"include_block_catalog", propBool("Also return corporate block/symbol catalog (block names, bounding boxes, attribute tags) from this .dwg/.dwt template (default false).")},
+            {"mode", propString("Optional mode: '' (standard inspect) or 'block_catalog' (fast corporate symbol library catalog extraction).")}
+        }));
+
+    tools.append(makeToolDef(
+        "audit_dwg",
+        "Run comprehensive engineering revision/audit of a DWG/DXF drawing standalone (no AutoCAD required): detects manually overridden dimensions (geometry vs typed value mismatch!), title-block discrepancies against VProject card, empty/placeholder stamp attributes, absolute/unloaded XRefs, objects on layer '0' or non-printing 'Defpoints', non-ByLayer properties, tiny text heights, outdated GOST/SNiP references, and proxy objects.",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf). Automatically cross-checks against VProject card code/sheet/stage.")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"deep", propBool("If true, run geometric Deep Audit (text OBB overlaps, viewport-scaled paper text heights, duplicate overlapping lines, zero-length/non-zero-Z entities, micro-gaps, spatial outliers). Default false.")},
+            {"expected_code", propString("Optional expected cipher/code override for title-block check.")},
+            {"expected_sheet", propString("Optional expected sheet number override.")},
+            {"expected_stage", propString("Optional expected stage override.")}
+        }));
+
+    tools.append(makeToolDef(
+        "render_dwg_preview",
+        "Render layout(s) of a DWG/DXF drawing into JPEG images for direct visual inspection (Vision) using our primary standalone AiDwgCore 2D renderer (fast, no AutoCAD needed; optional use_autocad_plot=true fallback when installed).",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"layout", propString("Optional layout name to render (if omitted, renders non-empty Paper Space layouts and/or Model).")},
+            {"max_px", propInt("Max image dimension in pixels (default 3200, range 800..3200; Vision preview auto-fits to 1800 px).")},
+            {"max_layouts", propInt("Max layouts to render (default 3, max 5).")},
+            {"plot_style", propString("Plot style: 'color' (default) or 'monochrome' (GOST black-ink CTB).")},
+            {"use_autocad_plot", propBool("If true and AutoCAD is installed, plot reference PDF/PNG via accoreconsole.exe (default false).")}
+        }));
+
+    tools.append(makeToolDef(
+        "edit_dwg_attributes",
+        "Safely edit block/title-block attributes in an existing DWG/DXF drawing (uses standalone AiDwgCore for clean drawings and automatically switches to proxy-safe AutoCAD Core Console when SPDS/Civil3D proxies are detected). Respects Plan Mode (creates local draft and stages upload for review).",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"updates", propArray("Array of update rule objects: {tag, new_value, block_name?, layout?, handle?, old_value?}.",
+                                  propObjectItems(QJsonObject{{"tag", itemStr()}, {"new_value", itemStr()}, {"block_name", itemStr()}, {"handle", itemStr()}}))},
+            {"allow_proxy_save", propBool("Force standalone save even if proxy objects exist and AutoCAD is absent (default false).")},
+            {"output_path", propString("Optional local output .dwg path.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, upload edited DWG as a new version (staged for review in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment when save_as_new_version=true.")},
+            {"target_project_id", propInt("Alternative: upload edited DWG as a new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")}
+        },
+        {"updates"}));
+
+    tools.append(makeToolDef(
+        "replace_dwg_text",
+        "Find and replace text across TEXT, MTEXT, MLEADER, and block attributes in an existing DWG/DXF drawing (fixing typos, updating outdated GOST/SP norms, ciphers, marks). Auto-selects proxy-safe AutoCAD Core Console if proxy objects exist. Respects Plan Mode.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"replacements", propObject("Key-value map of old_text -> new_text replacements.")},
+            {"layout", propString("Optional layout name filter.")},
+            {"layer", propString("Optional layer substring filter.")},
+            {"handles", propArray("Optional array of hex entity handles to restrict replacements to.")},
+            {"include_attributes", propBool("Also replace inside block attributes (default true).")},
+            {"case_sensitive", propBool("Case-sensitive match (default true).")},
+            {"allow_proxy_save", propBool("Force standalone save if proxies exist and AutoCAD is absent (default false).")},
+            {"output_path", propString("Optional local output .dwg path.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, upload as a new version (staged in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment when save_as_new_version=true.")},
+            {"target_project_id", propInt("Alternative: upload as a new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")}
+        },
+        {"replacements"}));
+
+    tools.append(makeToolDef(
+        "fix_dwg_layers",
+        "Standardize layers and entity properties in a DWG/DXF drawing: rename layers, move entities off layer '0'/'Defpoints', force Color/LineWeight to ByLayer, purge empty unused layers. Proxy-safe auto-backend. Respects Plan Mode.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"rename_layers", propObject("Optional map of old_layer_name -> new_layer_name.")},
+            {"move_from_layer", propString("Optional source layer to move entities from (e.g. '0' or 'Defpoints').")},
+            {"move_to_layer", propString("Target layer name for move_from_layer.")},
+            {"force_bylayer", propBool("Set entity colors and lineweights to ByLayer (default false).")},
+            {"purge_empty_layers", propBool("Remove unused empty layers (default false).")},
+            {"allow_proxy_save", propBool("Force standalone save if proxies exist and AutoCAD is absent (default false).")},
+            {"output_path", propString("Optional local output .dwg path.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, upload as a new version (staged in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment.")},
+            {"target_project_id", propInt("Alternative: upload as a new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")}
+        }));
+
+    tools.append(makeToolDef(
+        "audit_purge_dwg",
+        "Clean and heal a DWG drawing before issue using our primary standalone AiDwgCore engine (empty-layer purge & cleanup; automatically falls back to AutoCAD Core Console AUDIT/PURGE only for drawings with legacy SPDS/Civil3D proxy entities or when use_autocad=true). Respects Plan Mode.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document/plot ID (.dwg).")},
+            {"file_path", propString("Optional local .dwg path.")},
+            {"audit", propBool("Run AUDIT _Y (default true).")},
+            {"purge_regapps", propBool("Purge unused RegApps (default true).")},
+            {"purge_all", propBool("Purge all unused blocks/layers/styles (default true).")},
+            {"reset_scales", propBool("Reset bloated annotation scale list (default true).")},
+            {"allow_proxy_save", propBool("Allow standalone clean if AutoCAD is absent (default false).")},
+            {"output_path", propString("Optional local output .dwg path.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, upload cleaned DWG as a new version (staged in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment.")},
+            {"target_project_id", propInt("Alternative: upload as a new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")}
+        }));
+
+    tools.append(makeToolDef(
+        "build_dwg_drawing",
+        "Autonomously build a complete engineering DWG/DXF drawing (100% standalone via AiDwgCore, zero AutoCAD needed!) using: (A) Embedded Sandboxed Procedural CAD Script Engine (`cad_script`: JS loops/functions/math/curves/symmetry/arrays/trusses/custom blocks/dims/tables — USE THIS for ANY complex, curved, symmetric, lattice, mechanical, elevation, or non-standard drawing instead of crude 5-line schematics!); (B) High-level GOST/SPDS macros (`spds_grid`, `plan_elements`, `equipment_view`, `schematic`, `profile`, `axonometric`, `detail_assembly`, `reinforcement`, `road_corridor`, `steel_truss`, `general_data`, `tables`); (C) Declarative CAD & procedural `entities` (`line`, `polyline`, `rect`, `circle`, `arc`, `ellipse`, `spline`, `hatch`, `dimension`, `mleader`, `insert`, `offset_polyline`, `fillet_polyline`, `chamfer_polyline`, `bezier`, `parabola`, `truss_lattice`, `slope_hachures`, `station_ticks`, `linear_array`, `grid_array`, `polar_array`, `mirror_group`); and Paper Space GOST R 21.101-2020 sheets (`gost_sheet` / `auto_sheet`). Auto-resolves overlapping labels, returns Vision preview PNG(s), optionally exports Vector PDF/SVG, and uploads into VProject.",
+        false, "cad_office",
+        QJsonObject{
+            {"scale", propString("ModelSpace GOST scale: '1:10'/'1:20' for equipment/cabinets/details, '1:50' for trusses, '1:100' for plans/elevations, '1:500' for roads/GP, '1:1' for schematics. Default '1:100'.")},
+            {"units", propString("Optional drawing InsUnits: 'Millimeters' (default) or 'Meters' (for topobases/GP).")},
+            {"cad_script", propString("Sandboxed JS procedural CAD engine (300k ops/25k ents) — use for complex/curved/symmetric/parametric drawings (target 60-350+ ents). Globals: PI,TAU,sin,cos,tan,atan2,sqrt,abs,pow,hypot,min,max,floor,ceil,round,rad,deg,lerp,clamp,dist,polar(x,y,r,deg),midpoint,range,linspace,scale,params. Exact `cad.*`: layer(name,col,lw,lt), setLayer/Color/Linetype/Lineweight, line(x1,y1,x2,y2,o?), centerline(x1,y1,x2,y2), rect(x,y,w,h,{fillet?,hatch?}), circle(cx,cy,r,o?), arc(cx,cy,r,a0,a1,o?), ellipse(cx,cy,rx,ry,rot?,o?), polyline(pts,{closed?}), polygon(pts), regularPolygon(cx,cy,r,n,rot?), spline(pts), bezier(p0,p1,p2,p3,segs?), parabola/catenary(p1,p2,sag,segs?), hatch(pts,pat,sc?), hatchWithHoles(out,holes,pat,sc?); CSG: union/subtract/intersect/xor, polyUnion/Subtract/Intersect/Area/Centroid, pointInPoly, intersectLines, clipLines, rectPoly/circlePoly/ellipsePoly/slotPoly/steelProfilePoly/steelProfile, doubleLine(pts,th,cl?,{hatch?}), windowRow(x,y,W,H,n,gap?,arched?); Ops/Arrays/Blocks: offset/fillet/chamfer(pts,d,cl?), offsetPoints/bezierPoints/parabolaPoints/curveLength/curvePoint/divideCurve, truss(top,bot,n,type), slopeTicks, stationTicks, withMirrorX/Y, group, mirrorX/Y/move/copy/rotate/scaleEnt, arrayLinear/Grid/Polar, blockDef(name,fn), insert/symbol(name,x,y,sc?,rot?,attrs?,o?), listBlocks/blockEntities/editBlock/cloneBlock/explode; GOST/Scene: text(x,y,str,h?,o?), mtext(x,y,str,w?,h?,o?), dim/dimAligned(x1,y1,x2,y2,off?,o?), dimChain, dimRadius(cx,cy,r,ang?), dimDiameter(cx,cy,d,ang?), leader(tx,ty,lx,ly,str), levelMark(x,y,s), axisBubble(x,y,lbl), addPaperTable(title,hdrs,rows,colW?,dock?), bounds(), query({layer?,type?,block?,bbox?,text?,handle?}), entityInfo/Bounds, remove/setProps/clearLayer/listLayers/autoDimensions/log.")},
+            {"spds_grid", propObject("Optional SPDS coordination grid: {origin:[x,y], x_spacings:[6000,6000], y_spacings:[6000,4500], both_sides?, include_dimensions?}.")},
+            {"equipment_view", propObject("ESKD cabinet/equipment view (front/side/top, plinth, DIN, dims, spec): {name, width, depth, height, plinth_height?, ip_rating?, include_side_view?, include_top_view?, compartments?:[{label,type,qty}], build_spec_table?}.")},
+            {"plan_elements", propObject("Floor plan: {walls:[{from,to,thickness,material}], openings:[{type,wall,offset,width,swing?,mark?}], columns:[{pos,size}], stairs:[{origin,width,treads,flights,mark?}], rooms:[{num,name,rect,category?}], build_explication?:true}.")},
+            {"schematic", propObject("GOST 2.702/21.613 schematic: {title?, nodes:[{id,symbol,label,params?,pos?}], buses:[{id,start,end,label?}], connections:[{from,to,label?}], groups?:[{node_id,group,cable,length_m,power_kw,cos_phi?,consumer}], build_cable_journal?}.")},
+            {"profile", propObject("Longitudinal profile: {network_name, pipe_diameter_mm, h_scale, v_scale, groundwater_elev?, stations:[{well,chainage_m,ground_elev,pipe_elev,soil}], crossings?:[{chainage_m,elev,label,casing_diameter_mm?}]}.")},
+            {"road_corridor", propObject("GOST 21.508 road plan: {name?, centerline:[[x,y],...], curve_radius?:15000, lanes?:2, lane_width?:3500, shoulder_width?:1500, sidewalk_width?:1500, slope_width?:2500, build_boq_table?:true}.")},
+            {"steel_truss", propObject("GOST 21.502 steel truss: {mark?, span_mm, height_mm?, height_edge_mm?, height_ridge_mm?, arch_rise_mm?, panels?:12, bracing?:'warren_v'|'pratt'|'howe'|'x_brace', steel_grade?:'С255', build_spec_table?:true}.")},
+            {"axonometric", propObject("Optional 3D->2D GOST 2.317 axonometric (OV/VK): {projection?:'iso30'|'dim45', system:'В1'|'Т1'|'К1', risers:[{id,x,y,z_start,z_end,diameter,floors:[0,3300]}], nodes:[{id,x,y,z,symbol?,label?}], pipes:[{from,to,diameter,slope?}], build_spec_table?:true}.")},
+            {"detail_assembly", propObject("Optional AR construction pie (with GOST comb-leader) or facade: {kind?:'assembly'|'facade', orientation?:'horizontal'|'vertical', layers:[{name,thickness_mm,hatch?}], floors?:[0,3300,6600], width_mm?, title?}.")},
+            {"reinforcement", propObject("Optional KJ rebar (with GOST 21.501 VRS) or KM steel joint: {mode:'beam'|'slab'|'column'|'steel_joint', width_mm, height_mm, length_mm, cover_mm?, top_bars:{count,diameter,class}, bottom_bars:{count,diameter,class}, stirrups:{diameter,step_mm}, bolts?:{rows,cols,diameter_mm}}.")},
+            {"general_data", propObject("Optional GOST R 21.101 General Data sheet (Form 1 + Form 2 + Notes): {format?:'A2'|'A3', code, project_name, sheets_list:[{sheet,name,note?}], reference_docs:[{designation,name,note?}], general_notes:[...]}.")},
+            {"tables", propArray("Optional GOST tables: [{title, headers:[...], col_widths?:[paper_mm], rows:[[...]], preset?:'gost_21_110', paginate?:true, layout?, dock?:'top_right'|'above_stamp'|'top_left', pos?:[x,y]}]. Set paginate=true to auto-split across Form 5 -> Form 6 sheets!",
+                                 propObjectItems(QJsonObject{{"title", itemStr()}, {"headers", itemArrStr()}, {"rows", itemArr2DStr()}, {"layout", itemStr()}, {"dock", itemStr()}}))},
+            {"entities", propArray("Optional CAD & procedural primitives: [{type:'line'|'polyline'|'rect'|'circle'|'arc'|'ellipse'|'spline'|'hatch'|'text'|'mtext'|'dimension'|'dim_chain'|'mleader'|'insert'(65+ GOST UGOs)|'elevation_mark'|'section_mark'|'node_callout'|'centerline'|'break_line'|'revision_cloud'|'wipeout'|'offset_polyline'|'fillet_polyline'|'chamfer_polyline'|'double_line'|'boolean_union'|'boolean_subtract'|'boolean_intersect'|'bezier'|'parabola'|'truss_lattice'|'slope_hachures'|'station_ticks'|'linear_array'|'grid_array'|'polar_array'|'mirror_group', layer?, ...}].",
+                                   propObjectItems(QJsonObject{{"type", itemStr()}, {"layer", itemStr()}, {"points", itemArr2DNum()}, {"pos", itemArrNum()}, {"text", itemStr()}, {"name", itemStr()}}))},
+            {"spec_json", propString("Optional fallback: complete drawing JSON spec serialized as a string (e.g. '{\"entities\":[...],\"gost_sheet\":{...},\"layers\":[...]}'). Use this if your provider strips nested object arrays from tool arguments.")},
+            {"layers", propArray("Optional custom layers: [{name, color, lineweight_mm, linetype, plottable}].",
+                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"color", itemInt()}}))},
+            {"blocks", propArray("Optional custom block definitions: [{name, base_point, entities:[...], attributes:[{tag,default,pos,height}]}].",
+                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"entities", itemArrObj()}}))},
+            {"xrefs", propArray("Optional external reference underlays (geodetic topobases / AR/KR plans): [{plot_id?|file_path?, name?, mode?:'overlay'|'attach', pos?:[x,y], scale?:1|'auto', rotation_deg?:0, layer?:'СПДС_Подоснова', xclip?:[minX,minY,maxX,maxY]|[[x,y],...], display_clip_boundary?:true}].",
+                                propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"name", itemStr()}, {"mode", itemStr()}}))},
+            {"xref_fade", propNumber("Optional XRef underlay fading factor 0.0..0.85 for preview/PDF (default 0.55).")},
+            {"gost_sheet", propObject("Optional Paper Space GOST R 21.101-2020 sheet: {name:'Лист 1', format:'A3'|'A4'|'A2'|'A1', landscape:true, form:3|4|5|6, scale?:'1:100', viewports?:[{model_bbox:[x1,y1,x2,y2], scale:'1:50', title:'Узел А (М 1:20)', show_border?:true}], code, project_name, building_name, drawing_title, stage, sheet, total_sheets, organization, developer, checker, gip, norm_control, notes:[...]}.")},
+            {"sheets", propArray("Optional multiple Paper Space GOST sheets.",
+                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"format", itemStr()}, {"form", itemInt()}, {"scale", itemStr()}, {"code", itemStr()}}))},
+            {"template_plot_id", propInt("Optional VProject plot_id of a .dwg template to draw upon.")},
+            {"template_path", propString("Optional local .dwg/.dxf template path.")},
+            {"library_plot_id", propInt("Optional VProject plot_id of a corporate .dwg/.dwt symbol/block library (e.g. from project -1): clones its BlockRecords & layers so you can place corporate blocks via entities[].type='insert'.")},
+            {"library_path", propString("Optional local path to corporate .dwg/.dwt block library.")},
+            {"library_paths", propArray("Optional array of local corporate .dwg/.dwt block library paths.", QJsonObject{{"type", "string"}})},
+            {"output_path", propString("Optional local output .dwg/.dxf path.")},
+            {"plot_style", propString("Preview/PDF plot style: 'color' (default) or 'monochrome' (GOST black-ink CTB).")},
+            {"also_export_pdf", propBool("Also export standalone Vector PDF 1.4 with GOST page dimensions and Cyrillic text (default false).")},
+            {"also_export_svg", propBool("Also export Vector SVG 1.1 (default false).")},
+            {"also_render_preview", propBool("Attach rendered sheet image(s) for immediate Vision self-check (default true).")},
+            {"auto_dimension", propBool("Automatically add 2-tier SPDS exterior dimension chains around ModelSpace geometry (default false).")},
+            {"auto_sheet", propBool("If gost_sheet/sheets omitted, automatically pick optimal GOST paper format & scale and create a Paper Space sheet (default false).")},
+            {"project_id", propInt("Optional VProject Project ID to upload the created DWG (staged in Plan Mode).")},
+            {"type_id", propInt("Document tree branch ID (id_type from list_document_tree_types(project_id)) belonging to this project's tree! ALWAYS check list_document_tree_types before uploading.")},
+            {"tree_leaf_name", propString("Optional branch/subsection name or path from list_document_tree_types(project_id).")},
+            {"code", propString("Document cipher/code for VProject card & title block.")},
+            {"sheet", propString("Sheet number.")},
+            {"stage", propString("Stage (П, Р).")},
+            {"section", propString("Section/complect (АР, КР, ОВ, ВК, ЭОМ).")},
+            {"name_top", propString("Top title / building name.")},
+            {"name", propString("Main drawing title.")}
+        }));
+
+    tools.append(makeToolDef(
+        "modify_dwg_geometry",
+        "Surgically add, delete, move, rotate, scale, mirror, copy/array, update properties, or resolve overlapping annotations on an existing DWG/DXF drawing by hex entity handles or layer/type/bbox/text filter. Preserves proxy safety, returns post-edit Vision preview, and respects Plan Mode.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Source VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"operations", propArray("Array of geometric, script & XRef operations: [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths', code?, handles?:['1A4'], filter_layer?, filter_type?, filter_text?, filter_bbox?:[x1,y1,x2,y2], entities?:[...], delta?:[dx,dy], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?}].",
+                                     propObjectItems(QJsonObject{{"action", itemStr()}, {"code", itemStr()}, {"handles", itemArrStr()}, {"filter_layer", itemStr()}, {"filter_type", itemStr()}, {"entities", itemArrObj()}, {"delta", itemArrNum()}, {"layout", itemStr()}}))},
+            {"cad_script", propString("JS CAD script on this existing DWG with live-scene & block API: cad.query({layer?,type?,block?,bbox?,text?,handle?}), entityInfo/Bounds, remove/setProps/clearLayer/listLayers, explode(id,{keep_source?,recursive?}), cloneBlock(id,newName), editBlock(name,fn), blockEntities/listBlocks, plus all geometry/CSG/dims (line(x1,y1,x2,y2), circle(cx,cy,r), polyline(pts,{closed?}), text(x,y,str,h?), dim(x1,y1,x2,y2,off?)).")},
+            {"scale", propString("Default GOST scale for newly added annotations/symbols (default '1:100').")},
+            {"library_plot_id", propInt("Optional VProject plot_id of a corporate .dwg/.dwt block library to clone symbols from before inserting.")},
+            {"library_path", propString("Optional local path to corporate .dwg/.dwt block library.")},
+            {"auto_resolve_overlaps", propBool("Run annotation anti-collision after edits (default false).")},
+            {"also_render_preview", propBool("Attach post-edit Vision preview image (default true).")},
+            {"preview_bbox", propArray("Optional post-edit zoom [minX,minY,maxX,maxY] in ModelSpace: returns a zoomed Vision PNG with grid & #HANDLEs of ONLY the edited area.", QJsonObject{{"type", "number"}})},
+            {"plot_style", propString("Preview plot style after edit: 'color' (default) or 'monochrome'.")},
+            {"allow_proxy_save", propBool("Allow standalone save if proxy objects exist (default false).")},
+            {"output_path", propString("Optional local output .dwg path.")},
+            {"save_as_new_version", propBool("If true and plot_id is given, upload edited DWG as a new version (staged in Plan Mode).")},
+            {"create_new_version", propBool("When save_as_new_version=true: true (default) creates a native new document version (v1->v2); false updates file in current version.")},
+            {"version_comment", propString("Optional version comment when save_as_new_version=true.")},
+            {"target_project_id", propInt("Alternative: upload edited DWG as a new document in this project.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")},
+            {"action", propString("Optional shortcut action instead of operations: 'cleanup_geometry', 'add_revision_clouds', 'auto_dimension' (SPDS 2-tier exterior dimension chains + optional auto_sheet=true), or 'auto_sheet' (frame raw ModelSpace onto optimal GOST sheet & scale).")},
+            {"auto_sheet", propBool("When action='auto_dimension', also frame onto optimal GOST Paper Space sheet.")},
+            {"cleanup_operations", propArray("When action='cleanup_geometry', subset of ['flatten_2d','remove_zero_length','overkill_duplicates','snap_gaps','resolve_text_overlaps'] (default all).", QJsonObject{{"type", "string"}})},
+            {"snap_tolerance", propNumber("Optional gap snap tolerance in mm for cleanup_geometry (default 15.0).")}
+        }));
+
+    tools.append(makeToolDef(
+        "render_dwg_region",
+        "Zoom-render a specific region/detail of a DWG/DXF drawing for high-precision Vision inspection (by bbox, around entity handle(s), by SPDS axes intersection, or text search) with calibrated coordinate grid and #HANDLE badges, AND/OR export layouts directly to standalone Vector PDF 1.4 or SVG 1.1 (no AutoCAD needed).",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"layout", propString("Optional layout name ('Model' or Paper Space sheet name).")},
+            {"bbox", propArray("Optional zoom bounding box [minX, minY, maxX, maxY] in layout units (supports both meters and fine mm details without min-size clamp!).", QJsonObject{{"type", "number"}})},
+            {"around_handle", propString("Optional hex handle to zoom around (highlights the entity).")},
+            {"handles", propArray("Optional array of hex handles to frame and highlight.", QJsonObject{{"type", "string"}})},
+            {"axes", propArray("Optional SPDS axis labels to zoom onto, e.g. ['А', 'Б', '1', '2'].", QJsonObject{{"type", "string"}})},
+            {"query_text", propString("Optional text/tag substring to locate and zoom onto.")},
+            {"padding", propNumber("Optional padding around target in layout units.")},
+            {"show_grid", propBool("Overlay calibrated X/Y coordinate grid & rulers (default true).")},
+            {"show_handles", propBool("Overlay [#HANDLE] badges on visible entities for surgical editing (default false).")},
+            {"export_format", propString("Optional vector export format: 'pdf', 'svg', or 'both'.")},
+            {"plot_style", propString("Plot style: 'color' (default) or 'monochrome' (GOST black-ink CTB).")},
+            {"paper_format", propString("Optional GOST paper format override for vector export (e.g. 'A3', 'A2', 'A1').")},
+            {"scale", propString("Optional scale override for ModelSpace vector export (e.g. '1:100').")},
+            {"output_path", propString("Optional local output path for PNG/PDF/SVG.")},
+            {"max_px", propInt("Max image resolution in pixels (default 1600, max 2800).")}
+        }));
+
+    tools.append(makeToolDef(
+        "query_dwg_spatial",
+        "Spatial-topological CAD analysis (R-tree 2D index) on a DWG/DXF drawing without AutoCAD: (1) mode='spatial' — find entities by bbox, radius around point, nearest around handle, or SPDS axes window; (2) mode='topology' — automatically extract closed room polygons (exact net area & perimeter), classify equipment/blocks inside each room for automated BOQ, and trace connected MEP pipe/cable networks (branch lengths, T-junctions, dangling ends); (3) mode='clashes' — detect geometric intersections/clearance violations between layer groups (e.g. HVAC ducts vs structural columns) and auto-render zoomed clash PNG.",
+        true, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf).")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"mode", propString("Analysis mode: 'spatial' (default), 'topology', or 'clashes'.")},
+            {"layout", propString("Optional layout name (default 'Model').")},
+            {"bbox", propArray("For mode='spatial': [minX, minY, maxX, maxY].", QJsonObject{{"type", "number"}})},
+            {"center", propArray("For mode='spatial': [x, y] center for radius query.", QJsonObject{{"type", "number"}})},
+            {"radius", propNumber("For mode='spatial': search radius around center or handle.")},
+            {"around_handle", propString("For mode='spatial': find neighbors around this hex handle.")},
+            {"axes", propArray("For mode='spatial': SPDS axis labels e.g. ['А','Б','1','2'].", QJsonObject{{"type", "string"}})},
+            {"layers", propArray("Optional layer name filter.", QJsonObject{{"type", "string"}})},
+            {"wall_layers", propArray("For mode='topology': explicit wall layer names (auto-detected if omitted).", QJsonObject{{"type", "string"}})},
+            {"network_layers", propArray("For mode='topology': MEP network layer names to trace.", QJsonObject{{"type", "string"}})},
+            {"trace_networks", propBool("For mode='topology': trace connected cable/pipe networks (default true).")},
+            {"layers_a", propArray("For mode='clashes': first discipline layer names (e.g. ['ОВ_Воздуховоды']).", QJsonObject{{"type", "string"}})},
+            {"layers_b", propArray("For mode='clashes': second discipline layer names (e.g. ['КЖ_Колонны','КР_Колонны']).", QJsonObject{{"type", "string"}})},
+            {"source_a", propString("For mode='clashes': optional source filter for group A: '' (all), 'host' (main drawing only), 'xref' (any XRef underlay), or specific XRef block name.")},
+            {"source_b", propString("For mode='clashes': optional source filter for group B: '' (all), 'host', 'xref', or specific XRef block name (enables host-vs-geobase/AR clashes!).")},
+            {"clearance", propNumber("For mode='clashes': minimum clearance threshold in mm (default 0 = hard intersection).")},
+            {"render_first_clash", propBool("For mode='clashes': render zoomed PNG around clash #1 for Vision (default true).")}
+        }));
+
+    tools.append(makeToolDef(
+        "diff_dwg_drawings",
+        "Geometric & semantic CAD comparison of two DWG/DXF revisions (works by historical plot_id versions, two plot_ids, or local paths): matches entities by geometry & handle, clusters changed zones (#1..#N), renders a color-coded Visual Diff PNG (Gray=unchanged, Green=added, Red=deleted, Orange=moved/modified), AND optionally draws GOST revision clouds + SPDS Izм. triangles directly into the new DWG (add_revision_clouds=true).",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Optional single VProject plot_id to diff two historical versions of the same DWG.")},
+            {"version_old", propInt("Optional older version number when using single plot_id.")},
+            {"version_new", propInt("Optional newer version number when using single plot_id.")},
+            {"plot_id_old", propInt("Optional older VProject plot_id.")},
+            {"plot_id_new", propInt("Optional newer VProject plot_id.")},
+            {"file_old", propString("Optional local path to older .dwg / .dxf.")},
+            {"file_new", propString("Optional local path to newer .dwg / .dxf.")},
+            {"layout", propString("Optional layout name (default 'Model').")},
+            {"tolerance", propNumber("Geometric matching tolerance in mm (default 2.0).")},
+            {"render_diff_png", propBool("Render color-coded Visual Diff PNG for Vision inspection (default true).")},
+            {"add_revision_clouds", propBool("If true, automatically draw GOST revision clouds + SPDS revision triangles around every changed cluster into a new DWG.")},
+            {"rev_number", propString("Revision number for triangles & stamp (default '1').")},
+            {"update_stamp", propBool("When add_revision_clouds=true, also populate revision row in GOST title block.")},
+            {"scale_denominator", propNumber("Drawing scale denominator for revision cloud arc sizing (default 100).")},
+            {"output_revcloud_path", propString("Optional local output path for DWG with revision clouds.")},
+            {"save_as_new_version", propBool("When add_revision_clouds=true, upload cloud-marked DWG as a new version (staged in Plan Mode).")},
+            {"target_project_id", propInt("Alternative: upload cloud-marked DWG as a new document in this project.")}
+        }));
+
+    tools.append(makeToolDef(
+        "convert_cad_bim",
+        "Autonomous multi-format CAD / OpenBIM / GIS pipeline (zero AutoCAD/Revit/Python needed): (1) mode='pdf_to_dwg' — convert Vector PDF drawing (lines, polylines, Bezier arcs/circles, fills, Cyrillic text) into editable DWG; (2) mode='ifc_inspect' — parse OpenBIM IFC2x3/IFC4 STEP model (storeys, rooms/IfcSpace, walls/columns/MEP BOQ & BaseQuantities); (3) mode='ifc_to_dwg' — slice an IFC storey horizontally (default +1200 mm) into a GOST-layered 2D DWG floor plan with room explication & GOST sheet; (4) mode='gis_to_dwg' — convert GeoJSON (WGS84 or projected) or Geodetic Survey CSV/TXT (N,X,Y,H,Code with geodetic X=North/Y=East swap) into DWG topobase with coordinate grid.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Optional VProject plot_id of source .pdf / .ifc / .geojson / .csv file.")},
+            {"file_path", propString("Optional local path to source .pdf / .ifc / .geojson / .csv file.")},
+            {"mode", propString("Pipeline mode: 'auto' (by extension), 'pdf_to_dwg', 'ifc_inspect', 'ifc_to_dwg', or 'gis_to_dwg'.")},
+            {"page", propInt("For pdf_to_dwg: 1-based PDF page number (default 1).")},
+            {"scale_denominator", propNumber("Drawing scale denominator (pdf_to_dwg: 1.0=paper mm or 100.0=1:100 model mm; ifc_to_dwg: 100; gis_to_dwg: 500).")},
+            {"storey", propString("For ifc_to_dwg: optional storey name substring to slice (defaults to lowest storey).")},
+            {"cut_offset_mm", propNumber("For ifc_to_dwg: horizontal section height above storey elevation in mm (default 1200).")},
+            {"add_gost_sheet", propBool("For ifc_to_dwg: generate GOST Paper Space sheet A3/A2 with Viewport (default true).")},
+            {"geodetic_xy_swap", propBool("For gis_to_dwg (CSV): swap geodetic X=North/Y=East to CAD X/Y (default true).")},
+            {"grid_step_m", propNumber("For gis_to_dwg: coordinate cross grid step in meters (default 50).")},
+            {"also_render_preview", propBool("Render converted DWG preview PNG for Vision self-check (default true).")},
+            {"output_path", propString("Optional local output .dwg path.")},
+            {"project_id", propInt("Optional Project ID to upload resulting DWG into VProject (staged in Plan Mode).")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading.")},
+            {"code", propString("Optional VProject document cipher when uploading.")},
+            {"name", propString("Optional VProject document title when uploading.")}
+        }));
+
+    tools.append(makeToolDef(
+        "coordinate_project_drawings",
+        "Multi-discipline BIM/CAD Project Coordinator (standalone, no Navisworks/AutoCAD needed): overlays 2+ discipline DWG drawings (e.g. AR, KR, OV, VK, EOM, SS, GP) in unified coordinates, runs a full cross-discipline clash matrix with clearance tolerance, renders a color-coded Composite Coordination Plan PNG with legend & clash callout circles (#1..#N) + top zoomed clash PNGs for Vision, and optionally saves a merged Coordination DWG with discipline-prefixed layers.",
+        false, "cad_office",
+        QJsonObject{
+            {"drawings", propArray("Array of discipline drawings: [{discipline:'АР'|'КР'|'ОВ'|'ВК'|'ЭОМ'|'СС'|'ГП', plot_id?, file_path?, color?:'#RRGGBB', offset_x?, offset_y?, scale?, include_layers?:[...], exclude_layers?:[...], is_reference?:false}].",
+                                   propObjectItems(QJsonObject{{"discipline", itemStr()}, {"plot_id", itemInt()}, {"file_path", itemStr()}}))},
+            {"project_id", propInt("Alternative to drawings[]: VProject Project ID to auto-collect the latest DWG per section/discipline.")},
+            {"max_drawings", propInt("Max drawings to auto-collect when using project_id (default 8, max 16).")},
+            {"clearance_mm", propNumber("Minimum required clearance between disciplines in mm (default 0 = hard geometric intersection).")},
+            {"ignore_reference_to_reference", propBool("Skip clashes between two reference/background disciplines (default true).")},
+            {"max_clashes", propInt("Maximum clashes returned (default 80).")},
+            {"max_zoom_clashes", propInt("Number of top clashes to zoom-render for Vision (default 3).")},
+            {"save_merged_dwg", propBool("Save merged multi-discipline Coordination DWG with discipline-prefixed layers (default false).")},
+            {"output_dwg", propString("Optional local output path for merged Coordination DWG.")},
+            {"upload_to_project", propBool("When save_merged_dwg=true and project_id/target_project_id is set, upload merged DWG to VProject (staged in Plan Mode).")},
+            {"target_project_id", propInt("Optional Project ID to upload merged Coordination DWG.")},
+            {"code", propString("Optional cipher when uploading merged DWG.")},
+            {"name", propString("Optional title when uploading merged DWG.")}
+        }));
+
+    tools.append(makeToolDef(
+        "analyze_mep_network",
+        "Geometry-linked MEP Engineering Calculator directly on real DWG networks (including XRef underlays): traces connected cable/duct/pipe graphs from the drawing, computes normative RF sizing — (1) Electrical (PUE-7 / GOST 32144): branch lengths, load current I, breaker QF, copper/aluminum cable cross-section, voltage drop ΔU%; (2) HVAC (SP 60.13330): duct diameter Ø, air velocity v, Altshul friction + local bend/tee ΔP Pa; (3) Plumbing (SP 30/32.13330): pipe DN, velocity, head loss ΔH, gravity sewer slope i — and optionally writes GOST callout leaders + calculation schedule table directly back into DWG (with Vision preview & Plan Mode upload).",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf). Automatically loads VProject XRef underlays.")},
+            {"file_path", propString("Optional local .dwg / .dxf path.")},
+            {"discipline", propString("Calculation mode: 'electrical'/'eom' (default), 'hvac'/'ov', or 'plumbing'/'vk'.")},
+            {"layers", propArray("Layer names containing the MEP traces (e.g. ['ЭОМ_Кабели'] or ['ОВ_Воздуховоды']). Auto-detected by discipline if omitted.", QJsonObject{{"type", "string"}})},
+            {"units", propString("Drawing coordinate units: 'mm' (default) or 'm'.")},
+            {"reserve_factor", propNumber("Routing/vertical drop reserve multiplier (default 1.15).")},
+            {"phases", propInt("Electrical: 1 (230V, default) or 3 (400V).")},
+            {"voltage_v", propNumber("Electrical: nominal voltage in V (default 230 or 400).")},
+            {"cos_phi", propNumber("Electrical: power factor cos φ (default 0.85).")},
+            {"max_voltage_drop_pct", propNumber("Electrical: maximum allowable ΔU% (default 5.0).")},
+            {"conductor", propString("Electrical: 'Cu' (default) or 'Al'.")},
+            {"power_kw", propNumber("Electrical: explicit power per branch in kW (0 = estimate from connected luminaire/load blocks).")},
+            {"flow_m3h", propNumber("HVAC: air flow per branch in m³/h (default 450).")},
+            {"max_velocity_ms", propNumber("HVAC/Plumbing: max velocity in m/s (HVAC default 5.0, Plumbing default 1.5).")},
+            {"flow_ls", propNumber("Plumbing: water/sewer flow per branch in l/s (default 1.5).")},
+            {"is_gravity_sewer", propBool("Plumbing: true for gravity sewage slope sizing (default false).")},
+            {"annotate_dwg", propBool("If true, writes GOST callout leaders + calculation schedule table back into DWG and returns Vision preview (default false).")},
+            {"output_annotated_dwg", propString("Optional local output path for annotated DWG.")},
+            {"scale_denominator", propNumber("Scale denominator for GOST callout/table sizing (default 100).")},
+            {"save_as_new_version", propBool("When annotate_dwg=true and plot_id is given, upload annotated DWG as new version (staged in Plan Mode).")},
+            {"target_project_id", propInt("Alternative: upload annotated DWG as a new document in this project.")}
+        }));
+
+    tools.append(makeToolDef(
+        "publish_dwg_album",
+        "Publish multiple DWG/DXF drawings (or an entire VProject section via project_id+section) into ONE multi-page heterogeneous-format Vector PDF 1.4 album (A4/A3/A2/A1/A0, OCG layers, clickable Cyrillic PDF bookmarks), with optional auto-generated GOST R 21.101-2020 Form 1 Sheet List page, blue/red production stamp ('В ПРОИЗВОДСТВО РАБОТ'), and visual Contact Sheet PNG for Vision.",
+        false, "cad_office",
+        QJsonObject{
+            {"drawings", propArray("Array of sheets: [{plot_id?, file_path?, sheet?, code?, name?, layout?, paper_format?, scale?}].",
+                                   propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"sheet", itemStr()}, {"name", itemStr()}}))},
+            {"project_id", propInt("Alternative: VProject Project ID to auto-collect DWG sheets (optionally filtered by section).")},
+            {"section", propString("Optional section/complect filter when using project_id (e.g. 'АР', 'ОВ', 'ЭОМ').")},
+            {"album_title", propString("Album title for PDF metadata and Form 1 sheet list.")},
+            {"code", propString("Album cipher/code.")},
+            {"stage", propString("Stage (П, Р).")},
+            {"include_sheet_list", propBool("Prepend Page 1 as GOST Form 1 'Ведомость рабочих чертежей' (default true).")},
+            {"watermark_text", propString("Optional production stamp text e.g. 'В ПРОИЗВОДСТВО РАБОТ' or 'ЧЕРНОВИК'.")},
+            {"watermark_subtext", propString("Optional stamp subtext (date / signature).")},
+            {"watermark_red", propBool("Use red stamp instead of blue (default false).")},
+            {"plot_style", propString("Plot style for all album pages: 'color' (default) or 'monochrome' (GOST black-ink CTB).")},
+            {"output_pdf", propString("Optional local output .pdf path.")},
+            {"upload_to_project", propBool("Upload resulting album PDF into project_id (staged in Plan Mode).")},
+            {"target_project_id", propInt("Optional Project ID to upload album PDF.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading.")}
+        }));
+
+    tools.append(makeToolDef(
+        "extract_dwg_boq",
+        "Automated GOST 21.110-2013 Quantity Takeoff (ВОР / Спецификация) & Room Finishing breakdown directly from 1 or many DWG drawings (including cross-XRef room classification of MEP equipment): outputs standardized 9-column GOST 21.110 rows (equipment шт., linear cables/ducts/pipes with reserve м, hatched/room areas м²), room finishing areas, AND optionally builds a printable GOST 21.110 Form 1 Specification Sheet DWG.",
+        false, "cad_office",
+        QJsonObject{
+            {"plot_id", propInt("Single VProject DWG plot_id (auto-loads v_xref2dwg underlays).")},
+            {"plot_ids", propArray("Multiple VProject DWG plot_ids for aggregated takeoff.", QJsonObject{{"type", "integer"}})},
+            {"project_id", propInt("Alternative: VProject Project ID to aggregate across DWGs (filtered by section).")},
+            {"section", propString("Optional section filter when using project_id.")},
+            {"file_path", propString("Optional local .dwg/.dxf path.")},
+            {"files", propArray("Optional local .dwg/.dxf paths.", QJsonObject{{"type", "string"}})},
+            {"units", propString("Drawing units: 'mm' (default) or 'm'.")},
+            {"ceiling_height_m", propNumber("Ceiling height in m for wall finishing area calculation (default 3.0).")},
+            {"generate_spec_dwg", propBool("Also generate native GOST 21.110-2013 Form 1 Specification Sheet DWG + Vision preview (default false).")},
+            {"output_spec_dwg", propString("Optional local output path for Spec Sheet DWG.")},
+            {"code", propString("Optional cipher for Spec Sheet DWG title block.")},
+            {"upload_to_project", propBool("Upload Spec Sheet DWG into project_id (staged in Plan Mode).")},
+            {"target_project_id", propInt("Optional Project ID to upload Spec Sheet DWG.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading.")}
+        }));
+
+    tools.append(makeToolDef(
+        "build_gost_docx",
+        "Generate a complete GOST R 21.101-2020 Word (.docx) document directly in one call — with native 20/5/5/5 mm GOST frame on every page, SPDS Form 5 title block on page 1 (40 mm, optional org logo, live PAGE/NUMPAGES) and Form 6 on pages 2+ (15 mm), word/styles.xml for real Heading1-3/TOC, mixed A4/A3 portrait/landscape pages in one doc, inline typography (**bold**, *italic*, ~~strike~~, ^{sup}, _{sub}), complex tables with header_rows & colspan/rowspan, embedded PNG/JPEG images, OR based on a corporate .docx template (template_plot_id). Optionally also exports PDF (also_export_pdf=true) with Vision preview_pages and uploads into VProject (staged in Plan Mode).",
+        false, "cad_office",
+        QJsonObject{
+            {"doc_type", propString("gost_text_doc (arbitrary multi-page GOST doc, default), gost_21_110_spec, or gost_drawing_list.")},
+            {"include_gost_frame", propBool("Draw native GOST R 21.101-2020 frame (20/5/5/5 mm) + Form 5 (page 1) and Form 6 (pages 2+) title blocks in footers (default true).")},
+            {"orientation", propString("Default orientation: 'portrait' (A4 книжная), 'landscape' (A4 альбомная), or 'auto'. Individual pages in `pages[]` can override `orientation` and `paper_size` ('A4'|'A3')!")},
+            {"paper_size", propString("Default paper size: 'A4' (default) or 'A3'.")},
+            {"template_plot_id", propInt("Optional VProject plot_id of a corporate .docx template (e.g. from project -1): preserves its GOST frame, headers/footers/emblem/styles and fills its body with `pages`/`blocks`.")},
+            {"template_path", propString("Optional local path to a corporate .docx template.")},
+            {"replacements", propObject("Optional text replacements in template headers/footers when using template_plot_id/template_path.")},
+            {"doc_properties", propObject("Optional Custom Document Properties (docProps/custom.xml DOCPROPERTY fields) to store in the generated .docx.")},
+            {"title", propString("Document title (shown in Form 5 stamp and VProject card).")},
+            {"project_name", propString("Project / object name for Form 5 stamp.")},
+            {"organization", propString("Design organization name for Form 5 stamp (bottom-right box).")},
+            {"organization_logo_path", propString("Optional local PNG/JPEG path of the organization emblem/logo to embed into Form 5's bottom-right organization box.")},
+            {"organization_logo_plot_id", propInt("Optional VProject plot_id of a PNG/JPEG organization emblem/logo to embed into Form 5's bottom-right box.")},
+            {"developer", propString("Developer surname (Разраб.) for Form 5 stamp.")},
+            {"checker", propString("Checker surname (Пров.) for Form 5 stamp.")},
+            {"gip", propString("Chief project engineer surname (ГИП) for Form 5 stamp.")},
+            {"norm_control", propString("Norm-control surname (Н.контр.) for Form 5 stamp.")},
+            {"approver", propString("Approver surname (Утв.) for Form 5 stamp.")},
+            {"pages", propArray("Arbitrary multi-page layout (auto-separated by page breaks or section breaks when orientation/paper_size changes!). Each page object supports: orientation? ('portrait'|'landscape'), paper_size? ('A4'|'A3'), heading, heading_level (1..3), blocks[], paragraphs[], bullets[], numbered_list[], table ({caption?, headers?, header_rows?, header_fill? (empty/white by default per GOST 2.105), rows (strings or {text,colspan?,rowspan?,bold?,align?,fill?}), col_widths_pct?}), images ([{file_path?|image_plot_id?, width_mm?, caption?}]).",
+                                wordPageItemSchema())},
+            {"blocks", propArray("Arbitrary ordered array of typed blocks: {type:'heading', text, level?:1..3, align?}, {type:'paragraph', text (supports **bold**, *italic*, ^{sup}, _{sub}), align?, bold?, italic?, font_size_pt?, indent_first_line?}, {type:'bullet_list'|'numbered_list', items:[]}, {type:'table', caption?, headers?, header_rows?, header_fill? (white by default per GOST 2.105), rows, col_widths_pct?, font_size_pt?}, {type:'image', file_path?|image_plot_id?, width_mm?, caption?}, {type:'toc', title?:'СОДЕРЖАНИЕ', max_level?:3}, {type:'page_break'}.",
+                                 wordBlockItemSchema())},
+            {"header_fill", propString("Optional default hex fill color for table header rows (e.g. 'EAEAEA'); omitted/empty = white GOST 2.105 / GOST R 21.101 table header (default).")},
+            {"content_json", propString("Optional fallback: JSON string with {\"pages\":[...],\"blocks\":[...]} if a provider strips nested arrays.")},
+            {"intro_text", propString("Optional intro paragraphs (legacy mode when `pages`/`blocks` are omitted).")},
+            {"headers", propArray("Optional table column headers (legacy mode when `pages`/`blocks` are omitted).")},
+            {"rows", propArray("Optional array of table rows (legacy mode when `pages`/`blocks` are omitted).",
+                               QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}})},
+            {"also_export_pdf", propBool("Also convert the generated .docx to PDF via Word COM/LibreOffice with updated TOC & page fields (default false).")},
+            {"preview_pages", propInt("When also_export_pdf=true, render first N PDF pages (0..4) as Vision images for visual self-check.")},
+            {"output_path", propString("Optional output .docx path.")},
+            {"project_id", propInt("Optional Project ID to upload the generated .docx into VProject (staged in Plan Mode).")},
+            {"code", propString("Document cipher/code (shown in Form 5 & Form 6 stamps and VProject card).")},
+            {"sheet", propString("Sheet number.")},
+            {"stage", propString("Stage (П, Р, ПД, РД — shown in Form 5 stamp and VProject card).")},
+            {"section", propString("Section/complect.")},
+            {"name_top", propString("Top title for VProject card.")},
+            {"name", propString("Main document title for VProject card.")},
+            {"type_id", propInt("Document tree branch ID (id_type from list_document_tree_types(project_id)) belonging to this project's tree when uploading.")},
+            {"tree_leaf_name", propString("Optional branch/subsection name or path from list_document_tree_types(project_id).")},
+            {"version_int", propString("Optional internal version string when uploading (defaults to '1').")}
+        }));
+
+    tools.append(makeToolDef(
+        "parse_expertise_remarks",
+        "Parse an Expertise / MGE / GGE / Customer remarks document (PDF including scans, DOCX, DOC, XLSX, XLS, RTF, TXT) into structured numbered remark items with detected norm references (СП/ГОСТ/ПП РФ) and section hints, plus automatically loads the project's volumes (v_proj_consist), sections, and active engineers so you can map every remark to its volume and executor.",
+        true, "expertise",
+        QJsonObject{
+            {"plot_id", propInt("VProject document ID of the remarks file (or pass file_path).")},
+            {"file_path", propString("Local path to the remarks file (e.g. dragged into chat).")},
+            {"project_id", propInt("Project ID (auto-detected from plot_id if omitted) for loading volumes & engineers.")},
+            {"max_remarks", propInt("Maximum remarks to extract (default 150, max 300).")}
+        }));
+
+    tools.append(makeToolDef(
+        "build_expertise_response_docx",
+        "Generate an official Landscape A4 Word (.docx) MGE/GGE/Customer expertise response table (Сводная таблица ответов на замечания экспертизы) with repeating GOST header rows (white by default; optional header_fill), object/cipher header, GIP signature block, optional companion .xlsx, and optional upload into VProject (staged in Plan Mode).",
+        false, "expertise",
+        QJsonObject{
+            {"title", propString("Document title (default 'Сводная таблица ответов на замечания экспертизы').")},
+            {"header_fill", propString("Optional hex fill color for header row (empty/white by default per GOST).")},
+            {"expertise_name", propString("Expertise body name (e.g. 'ГАУ г. Москвы «Мосгосэкспертиза»').")},
+            {"object_name", propString("Full capital construction object name.")},
+            {"cipher", propString("Project/document cipher.")},
+            {"letter_ref", propString("Reference to remarks letter/conclusion.")},
+            {"gip_name", propString("GIP full name for signature block.")},
+            {"remarks", propArray("Array of remark/response rows: [{remark_num, section, remark_text, norm_ref?, response_text, changed_sheets?, executor?, status?}].",
+                                  QJsonObject{
+                                      {"type", "object"},
+                                      {"properties", QJsonObject{
+                                          {"remark_num", propString("Remark number.")},
+                                          {"section", propString("Section/volume (e.g. 'Том 3 (АР)').")},
+                                          {"remark_text", propString("Original remark text.")},
+                                          {"norm_ref", propString("Optional normative reference.")},
+                                          {"response_text", propString("Engineer's response / corrective action taken.")},
+                                          {"changed_sheets", propString("Modified drawing sheets / document cipher.")},
+                                          {"executor", propString("Responsible engineer.")},
+                                          {"status", propString("Optional status (e.g. 'Устранено', 'В работе').")}
+                                      }},
+                                      {"required", QJsonArray{"remark_text", "response_text"}}
+                                  })},
+            {"also_build_xlsx", propBool("Also generate a matching Excel (.xlsx) companion file (default false).")},
+            {"output_path", propString("Optional output .docx path.")},
+            {"project_id", propInt("Optional Project ID to upload the generated .docx into VProject.")},
+            {"code", propString("Document cipher for VProject card.")},
+            {"sheet", propString("Sheet number.")},
+            {"stage", propString("Stage.")},
+            {"section", propString("Section.")},
+            {"name_top", propString("Top title for VProject card.")},
+            {"name", propString("Main document title for VProject card.")}
+        },
+        {"remarks"}));
+
+    tools.append(makeToolDef(
+        "web_search",
+        "OPTIONAL on-demand tool: call ONLY when the user asks to verify current RF building norms (ГОСТ, СП, СНиП, ПП РФ, ФЗ) online, check equipment datasheets/catalogs, look up public technical facts, or search public web resources. Set search_type='images' (or use search_web_images directly) to find reference photos/diagrams/silhouettes! STRICT PRIVACY RULE: NEVER include confidential project names, addresses, customer names, contract numbers, or personal data in queries.",
+        true, "web",
+        QJsonObject{
+            {"query", propString("Generic public search query, e.g. '\"СП 60.13330.2020\" действующий изменения' or 'Wilo CronoLine IL 50/160 характеристики'.")},
+            {"search_type", propEnum("Optional search mode: 'web' (default text/normative search) or 'images' (reference images/diagrams).", {"web", "images"})},
+            {"site", propString("Optional domain restriction, e.g. 'docs.cntd.ru' or 'minstroyrf.gov.ru'.")},
+            {"max_results", propInt("Max search results (default 6, max 15).")}
+        },
+        {"query"}));
+
+    tools.append(makeToolDef(
+        "search_web_images",
+        "OPTIONAL on-demand public image search (Wikimedia Commons + Openverse CC/PD library + configured Tavily/Brave/SearXNG): finds reference photos, silhouettes, technical diagrams, equipment pictures, or human figures, automatically downloads top N images locally and attaches them for immediate Vision inspection (e.g. as visual reference before drafting in build_dwg_drawing). STRICT PRIVACY RULE: use only generic non-confidential keywords (Russian or English; short English phrases like 'human figure silhouette' or 'person standing front view' give the richest results).",
+        true, "web",
+        QJsonObject{
+            {"query", propString("Public image search query in Russian or English, e.g. 'human standing silhouette', 'person front view proportions', 'человек силуэт'.")},
+            {"max_results", propInt("Max image results to return (default 6, max 15).")},
+            {"download_top", propInt("Number of top found images to download locally and send to Vision (default 2, range 0..4).")}
+        },
+        {"query"}));
+
+    tools.append(makeToolDef(
+        "fetch_web_page",
+        "Download and extract clean readable text and links from a public HTTP/HTTPS web page (strips nav/sidebar/footer boilerplate, preserves Markdown links + returns `links` array), OR download & extract full text from public PDF/DOCX/XLSX/DOC/XLS/RTF documents (e.g. ГОСТ/СП PDFs, equipment datasheets up to 15 MB), OR download a public image URL (PNG/JPEG/WEBP) locally and attach it for Vision inspection. Supports pagination via offset_chars/max_chars. Private/local IPs are strictly blocked (SSRF protection).",
+        true, "web",
+        QJsonObject{
+            {"url", propString("Full public http:// or https:// URL to read (web page, direct PDF/DOCX/XLSX document URL, or direct image URL).")},
+            {"offset_chars", propInt("Character offset for reading subsequent chunks of long pages/documents (default 0).")},
+            {"max_chars", propInt("Max extracted text characters to return (default 18000, max 40000).")},
+            {"allow_documents", propBool("Allow downloading and parsing PDF/DOCX/XLSX/DOC/XLS/RTF documents by URL (default true).")},
+            {"allow_image", propBool("Allow downloading image URLs locally for Vision inspection (default true).")},
+            {"strip_boilerplate", propBool("Strip navigation/sidebar/footer/form chrome on HTML pages with automatic fallback (default true).")}
+        },
+        {"url"}));
+
+    tools.append(makeToolDef(
+        "engineering_calc",
+        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, or engineering formula calculation (do NOT call on general search/overview questions!). Supports 4 modes: 'expression', 'convert' (Гкал/ч↔МВт↔кВт, МПа↔бар↔атм↔м вод.ст., м3/ч↔л/с, мм/м/га/т/кг/C/K), 'table_sum' (verify specification/BOQ totals, weights, VAT), and 'formula' (three_phase_current, single_phase_current, voltage_drop, pipe_flow, pipe_volume, heat_power, steel_pipe_weight, concrete_volume).",
+        true, "engineering",
+        QJsonObject{
+            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' (auto-detected if omitted).")},
+            {"expression", propString("Math expression for mode='expression', e.g. 'sqrt(3) * 380 * 42.5 * 0.85 / 1000'.")},
+            {"expressions", propArray("Batch array of math expressions to evaluate at once.")},
+            {"value", propNumber("Numeric value for mode='convert'.")},
+            {"from_unit", propString("Source unit for mode='convert', e.g. 'Гкал/ч', 'МПа', 'м3/ч', 'л/с', 'мм2', 'C'.")},
+            {"to_unit", propString("Target unit for mode='convert', e.g. 'кВт', 'бар', 'м вод.ст.', 'л/с', 'м2', 'K'.")},
+            {"items", propArray("Row objects for mode='table_sum': [{name, qty, unit_price?, unit_weight?, total?}].",
+                                propObjectItems(QJsonObject{{"name", itemStr()}, {"qty", itemNum()}, {"unit_price", itemNum()}, {"unit_weight", itemNum()}, {"total", itemNum()}}))},
+            {"vat_rate", propNumber("VAT percentage for mode='table_sum' (e.g. 20; default 0).")},
+            {"vat_included", propBool("True if prices in items already include VAT (default false).")},
+            {"expected_total", propNumber("Claimed grand total to verify against computed total.")},
+            {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
+            {"formula", propString("Formula name for mode='formula': three_phase_current | single_phase_current | voltage_drop | pipe_flow | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
+            {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
+            {"precision", propInt("Rounding decimals (default 6).")}
+        }));
+
+    tools.append(makeToolDef(
+        "audit_normative_references",
+        "OPTIONAL on-demand tool: call ONLY when the user asks to check normative compliance / GOST / SP / SNiP actuality or during a dedicated document/drawing review (do NOT run automatically on unrelated queries!). Scans Word, Excel, PDF, DWG/DXF, or plain text for all RF normative references (ГОСТ, ГОСТ Р, СП, СНиП, СанПиН, ПУЭ, НПБ, ПП РФ, ФЗ), flags superseded editions against a curated 60+ RF norm registry with exact replacements, warns on legacy СНиП/НПБ, and optionally verifies unknown norms online on docs.cntd.ru (verify_online=true).",
+        true, "engineering",
+        QJsonObject{
+            {"plot_id", propInt("VProject document/drawing ID to scan.")},
+            {"file_path", propString("Local file path to scan (alternative to plot_id).")},
+            {"text", propString("Direct plain text to scan (alternative to plot_id/file_path).")},
+            {"verify_online", propBool("If true and web search is enabled, verifies unknown norms online on docs.cntd.ru (default false).")},
+            {"max_online_checks", propInt("Max unknown norms to check online (default 5, max 10).")}
+        }));
+
+    tools.append(makeToolDef(
+        "compare_document_versions",
+        "Compare two historical versions of a single VProject document/drawing (plot_id + optional version_old/version_new; defaults to comparing the two most recent versions!), OR two different documents (plot_id_old + plot_id_new), OR two local files (file_path_old + file_path_new). Produces structured diffs for Word/PDF/text (added/removed/modified paragraphs), Excel (sheet & cell-level A1 diffs), and DWG/DXF (title-block attribute changes, layer entity/length/area deltas, block count deltas, added/removed texts, XRefs).",
+        true, "engineering",
+        QJsonObject{
+            {"plot_id", propInt("Single VProject document ID to compare two of its versions from history (v_dwg).")},
+            {"version_old", propInt("Older version number of plot_id (optional; omit to auto-pick previous version).")},
+            {"version_new", propInt("Newer version number of plot_id (optional; omit to auto-pick latest version).")},
+            {"plot_id_old", propInt("First VProject document ID when comparing two different documents.")},
+            {"plot_id_new", propInt("Second VProject document ID when comparing two different documents.")},
+            {"file_path_old", propString("Local path of older file (alternative to plot_id).")},
+            {"file_path_new", propString("Local path of newer file (alternative to plot_id).")},
+            {"max_diffs", propInt("Max change entries to return (default 120, max 500).")}
+        }));
+
+    tools.append(makeToolDef(
+        "inspect_pdf_booklet",
+        "Inspect a PDF booklet/volume for MGE/GGE submission readiness: classifies every page against GOST 2.301 paper formats (A4/A3/A2/A1/A0 + extended formats), detects portrait/landscape orientation anomalies, identifies truly blank pages, distinguishes vector text pages from image-only scans, and returns a structured audit report.",
+        true, "documents",
+        QJsonObject{
+            {"plot_id", propInt("VProject PDF document ID to inspect.")},
+            {"file_path", propString("Local PDF file path to inspect (alternative to plot_id).")},
+            {"max_pages_detail", propInt("Max per-page records to include in output (default 200).")}
+        }));
+
+    tools.append(makeToolDef(
+        "merge_pdf_files",
+        "Merge multiple PDF documents and/or raster scans (PNG/JPG/TIF/BMP) from VProject (plot_id) or local files (file_path) into a single multi-format PDF booklet while preserving exact per-page GOST dimensions (A4/A3/A2/A1) and orientations. Supports page_range per source (e.g. '1-5,8'). Saves locally for review and can upload into VProject (staged in Plan Mode).",
+        false, "documents",
+        QJsonObject{
+            {"sources", propArray("Ordered list of sources to merge: [{plot_id? or file_path?, page_range?, label?}].",
+                                  propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"page_range", itemStr()}, {"label", itemStr()}}))},
+            {"title", propString("PDF document title metadata, e.g. 'Том 5.1 Электроснабжение'.")},
+            {"output_path", propString("Optional local output .pdf path (auto-generated in temp dir if omitted).")},
+            {"dpi", propInt("Render DPI for PDF pages (default 180, range 96..300).")},
+            {"upload_project_id", propInt("Optional Project ID to upload the merged PDF as a new VProject document.")},
+            {"upload_plot_id", propInt("Optional existing plot_id to upload as a new version.")},
+            {"create_new_version", propBool("When upload_plot_id is given: true (default) creates a native new document version; false updates file in current version.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading as a new document.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")},
+            {"code", propString("Optional cipher/code when creating a new VProject document.")},
+            {"name_top", propString("Optional upper document name.")},
+            {"name_bottom", propString("Optional lower document name.")},
+            {"stage", propString("Optional stage (ПД/РД).")},
+            {"section", propString("Optional section/mark (ЭОМ, ОВ, ВК...).")}
+        },
+        {"sources"}));
+
+    tools.append(makeToolDef(
+        "audit_ifc_model",
+        "Pure-C++ MGE / SP 333 entrance-control audit of an OpenBIM .ifc file (IFC2x3/IFC4/IFC4X3, local file_path or VProject plot_id, works without Revit/Navisworks): checks schema, spatial hierarchy (IfcProject→IfcSite→IfcBuilding→IfcBuildingStorey), SI units, GlobalId validity & duplicates, orphan elements without storey, coordinate outliers (>5 km), IfcSpace completeness, PropertySets & KSI/MGE classification coverage, computes readiness score (0..100) + green/yellow/red traffic light, auto-drafts Russian MGE BIM Help text (suggested_bim_help), and optionally exports a 2-sheet Excel remarks report.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to .ifc file (optional if plot_id provided).")},
+            {"plot_id", propInt("VProject document ID of an .ifc file (optional if file_path provided).")},
+            {"expected_code", propString("Optional expected project/volume cipher to verify against IFC filename/project/building.")},
+            {"export_report_xlsx", propString("Optional local .xlsx path to save a 2-sheet MGE entrance-control audit report.")},
+            {"max_issues", propInt("Max issue groups to return (default 50, max 300).")}
+        }));
+
+    tools.append(makeToolDef(
+        "extract_ifc_boq",
+        "Extract per-storey Room Explication (IfcSpace numbers, Russian names, areas m², volumes m³) and building/MEP element BOQ (ВОР: counts, lengths, areas, volumes grouped by Russian category, type, and storey) directly from an OpenBIM .ifc file (file_path or plot_id). Optionally exports a formatted GOST Excel Pro (.xlsx) workbook with live =SUM formulas.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to .ifc file (optional if plot_id provided).")},
+            {"plot_id", propInt("VProject document ID of an .ifc file (optional if file_path provided).")},
+            {"group_by_storey", propBool("Group element BOQ rows per storey (default true).")},
+            {"output_xlsx", propString("Optional local .xlsx path to export Room Explication + Element BOQ with live =SUM formulas.")}
+        }));
+
+    tools.append(makeToolDef(
+        "diff_ifc_models",
+        "Compare two versions of an OpenBIM .ifc model by element GlobalId (added, deleted, and modified elements with exact storey/name/type/area/volume/length/PropertySet deltas). Accepts two local files (file_path_old + file_path_new), two VProject documents (plot_id_old + plot_id_new), or two historical versions of a single VProject document (plot_id + optional version_old/version_new).",
+        true, "bim",
+        QJsonObject{
+            {"file_path_old", propString("Local path to older .ifc file.")},
+            {"file_path_new", propString("Local path to newer .ifc file.")},
+            {"plot_id_old", propInt("VProject document ID of older .ifc model.")},
+            {"plot_id_new", propInt("VProject document ID of newer .ifc model.")},
+            {"plot_id", propInt("Single VProject .ifc document ID to compare two historical versions from v_dwg.")},
+            {"version_old", propInt("Optional older version number when using single plot_id.")},
+            {"version_new", propInt("Optional newer version number when using single plot_id.")},
+            {"max_changes", propInt("Max entries per added/deleted/modified list (default 80, max 500).")}
+        }));
+
+    tools.append(makeToolDef(
+        "inspect_excel_structure",
+        "Inspect full OOXML structure of an Excel (.xlsx/.xls) workbook: all sheets (including hidden), merged cells, print setup (A4/A3, orientation, fitToWidth, repeating Print_Titles), formulas vs cached values, formula errors, and row previews.",
+        true, "office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document ID of Excel file (optional if file_path provided).")},
+            {"file_path", propString("Local .xlsx/.xls file path (optional if plot_id provided).")},
+            {"preview_rows", propInt("Rows to preview per sheet (default 15, max 80).")}
+        }));
+
+    tools.append(makeToolDef(
+        "audit_excel_formulas",
+        "Audit an Excel (.xlsx/.xls) specification, BOQ (ВОР), estimate, or calculation workbook: catches #REF!/#DIV/0!/#VALUE!/#NAME? errors, hardcoded numbers in ИТОГО/ВСЕГО/НДС rows instead of =SUM(...), SUM range off-by-one/stale-cache bugs, inconsistent column formulas, and hidden sheets/rows with data.",
+        true, "office",
+        QJsonObject{
+            {"plot_id", propInt("VProject document ID of Excel file (optional if file_path provided).")},
+            {"file_path", propString("Local .xlsx/.xls file path (optional if plot_id provided).")}
+        }));
+
+    tools.append(makeToolDef(
+        "build_excel_pro",
+        "Generate a professional multi-sheet GOST Excel (.xlsx) workbook with live Excel formulas (=SUM, =E5*F5, VAT), merged cells, number formats (#,##0.00 / 0 / 0.0%), auto column widths & wrapped row heights, freeze panes, A4/A3 print setup, fit-to-width, and repeating Print_Titles headers on every printed page. Optionally exports PDF and uploads to VProject.",
+        false, "office",
+        QJsonObject{
+            {"sheet_name", propString("Sheet name for single-sheet mode (default 'Спецификация').")},
+            {"title", propString("Table title placed in merged row 1.")},
+            {"subtitle", propString("Optional subtitle / cipher row.")},
+            {"headers", propStringArray("Column header labels.")},
+            {"rows", propArray("2D array of rows: [[col1, col2, ...], ...]. Cells can be strings, numbers (or numeric strings), or '=FORMULA' strings.",
+                               QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}})},
+            {"totals_row", propArray("Optional bold totals row: array of strings, numbers, or '=SUM(E4:E20)' formulas.",
+                                     QJsonObject{{"type", "string"}})},
+            {"sheets", propArray("Multi-sheet array: [{name, title?, subtitle?, headers:[...], rows:[[...]], totals_row?:[...], merges?:[...], col_widths?:[...], orientation?, paper_size?, fit_to_width?, freeze_rows?, repeat_header_rows?}].",
+                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"title", itemStr()}, {"headers", itemArrStr()}, {"rows", itemArr2DStr()}, {"totals_row", itemArrStr()}, {"merges", itemArrStr()}, {"col_widths", itemArrNum()}}))},
+            {"merges", propStringArray("Additional merged cell ranges, e.g. ['A1:G1'].")},
+            {"orientation", propEnum("Page orientation for printing.", {"landscape", "portrait"})},
+            {"paper_size", propEnum("GOST paper format.", {"A4", "A3"})},
+            {"also_export_pdf", propBool("Also convert resulting workbook to PDF via Excel COM / LibreOffice.")},
+            {"output_path", propString("Optional local output .xlsx path.")},
+            {"project_id", propInt("Optional VProject project ID to upload resulting file into.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading.")},
+            {"code", propString("Document cipher when uploading.")},
+            {"name", propString("Document title when uploading.")}
+        }));
+
+    tools.append(makeToolDef(
+        "merge_excel_specs",
+        "Consolidate multiple Excel (.xlsx) specifications or BOQ (ВОР) across project sections into one multi-sheet workbook with a live 'Сводная' summary sheet (aggregated quantities by name/unit + live =SUM totals) or single unified table.",
+        false, "office",
+        QJsonObject{
+            {"sources", propArray("Array of sources: [{plot_id or file_path, label}]. Minimum 2 sources.",
+                                  propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"label", itemStr()}}))},
+            {"mode", propEnum("summary_and_sheets (Сводная + each section sheet) or single_table.", {"summary_and_sheets", "single_table"})},
+            {"title", propString("Consolidated workbook title.")},
+            {"output_path", propString("Optional local output .xlsx path.")},
+            {"also_export_pdf", propBool("Also export merged workbook to PDF.")},
+            {"project_id", propInt("Optional VProject project ID to upload merged workbook into.")},
+            {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
+            {"tree_leaf_name", propString("Optional branch name/path when uploading.")}
+        },
+        {"sources"}));
+
+    tools.append(makeToolDef(
+        "generate_iul_docx",
+        "Generate an official GOST 2.051 / Ministry of Construction Order 783/pr Information Certification Sheet (ИУЛ) in Word (.docx) + optional PDF with real computed MD5 & CRC32 checksums, exact byte sizes, timestamps, and sign-off table.",
+        false, "deliverables",
+        QJsonObject{
+            {"files", propArray("Array of file objects: [{file_path or plot_id, designation?, title?, version?}].",
+                                propObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"designation", itemStr()}, {"title", itemStr()}, {"version", itemStr()}}))},
+            {"cipher", propString("Base document/volume cipher (e.g. '2026-01-ПЗ'; '-УЛ' appended automatically).")},
+            {"object_name", propString("Project / object name.")},
+            {"organization", propString("Design organization name.")},
+            {"stage", propString("Design stage (П, Р, etc.).")},
+            {"gip", propString("Chief Project Engineer (ГИП) name.")},
+            {"developer", propString("Developer (Разработал) name.")},
+            {"checker", propString("Checker (Проверил) name.")},
+            {"norm_control", propString("Norm-control (Н.контр.) name.")},
+            {"hash_algorithm", propEnum("Primary hash column emphasis.", {"MD5", "CRC32", "SHA256"})},
+            {"also_export_pdf", propBool("Also convert ИУЛ to PDF.")},
+            {"output_path", propString("Optional local .docx output path.")},
+            {"project_id", propInt("Optional VProject project ID to upload ИУЛ into.")}
+        },
+        {"files"}));
+
+    tools.append(makeToolDef(
+        "assemble_expertise_booklet",
+        "Turnkey MGE/GGE expertise volume assembly (Order 783/pr): takes a project_id + section/plot_ids or local sources, converts all Word/Excel/DWG/scans to PDF, checks 80 MB limit & GOST formats/blank pages/text layer, merges PDF booklet, generates ИУЛ with real MD5/CRC32, and outputs a Green/Yellow/Red readiness traffic light.",
+        false, "deliverables",
+        QJsonObject{
+            {"project_id", propInt("VProject project ID (auto-collects project metadata and documents if sources omitted).")},
+            {"section", propString("Optional section/volume filter when collecting from project_id (e.g. 'АР', 'КР', 'ПЗ').")},
+            {"plot_ids", propArray("Specific VProject plot IDs in exact desired booklet order.", QJsonObject{{"type", "integer"}})},
+            {"sources", propArray("Explicit array of {plot_id or file_path, label?, designation?}.",
+                                  propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"label", itemStr()}, {"designation", itemStr()}}))},
+            {"title", propString("Volume title.")},
+            {"cipher", propString("Volume cipher.")},
+            {"object_name", propString("Object name (auto-filled from project if omitted).")},
+            {"gip", propString("GIP name.")},
+            {"merge_pdf", propBool("Merge all converted PDFs into a single booklet PDF (default true).")},
+            {"generate_iul", propBool("Automatically generate GOST ИУЛ (.docx) with MD5 & CRC32 (default true).")},
+            {"iul_to_pdf", propBool("Also convert generated ИУЛ to PDF (default false).")},
+            {"upload_project_id", propInt("Optional project ID to upload resulting PDF booklet into.")}
+        }));
+
+    tools.append(makeToolDef(
+        "audit_project_consistency",
+        "GIP cross-document norm-control across a project package (DWG <-> Excel specs <-> Word notes <-> Project Card & Consist & TU): detects cipher/stage/GIP mismatches, equipment count discrepancies between DWG blocks and Excel specs, Excel formula errors, outdated GOST/SP, DWG audit issues, empty consist volumes, and expired TU. Optionally builds a consolidated GIP remarks sheet (.docx / .xlsx).",
+        true, "deliverables",
+        QJsonObject{
+            {"project_id", propInt("VProject project ID to audit (loads project card, consist, TU, and downloads active files).")},
+            {"section", propString("Optional section filter (e.g. 'ОВ', 'ЭОМ', 'АР').")},
+            {"plot_ids", propArray("Specific plot IDs to cross-check (optional).", QJsonObject{{"type", "integer"}})},
+            {"files", propArray("Explicit local files [{file_path, label?}] for standalone audit.",
+                                propObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"label", itemStr()}}))},
+            {"expected_meta", propObject("Expected {code, stage, object_name, gip} (auto-populated from project_id when given).")},
+            {"max_files", propInt("Maximum project files to inspect in one run (default 15, max 40).")},
+            {"check_norms", propBool("Also run outdated GOST/SP check on Word docs (default true).")},
+            {"check_dwg_clashes", propBool("When 2+ DWG drawings are audited, also run inter-discipline clash coordination (coordinate_project_drawings) and include clashes + composite PNG (default true).")},
+            {"generate_report_docx", propBool("Generate consolidated GIP remarks Word report (default false).")},
+            {"generate_report_xlsx", propBool("Generate consolidated GIP remarks Excel report (default false).")}
+        }));
+
+    tools.append(makeToolDef(
+        "ask_user_options",
+        "Display a structured interactive choice widget with clickable buttons or multi-select checkboxes in the AI chat UI when asking the engineer to pick from 2 to 8 options or confirm next steps. Calling this tool pauses execution until the engineer confirms. Set allow_multiple=true whenever offering independent follow-up tasks, fixes, or checks where executing several items together makes sense. Call it AT MOST ONCE per turn.",
+        true, "ui",
+        QJsonObject{
+            {"question", propString("Short clear question shown above the option buttons (in Russian), e.g. \"Какие дальнейшие шаги выполнить?\"")},
+            {"options", QJsonObject{
+                {"type", "array"},
+                {"items", QJsonObject{{"type", "string"}}},
+                {"minItems", 2},
+                {"maxItems", 8},
+                {"description", "Array of 2 to 8 concise option strings in Russian for clickable buttons/checkboxes. Example: [\"1. Исправить реквизиты в ПЗ\", \"2. Проверить остальные разделы\"]"}
+            }},
+            {"allow_multiple", propBool("If true, renders checkboxes + 'Выбрать все' so the engineer can pick several options at once (default false). Set true whenever listing independent follow-up actions, fixes, or checks where several or all items can be executed together.")}
+        },
+        {"question", "options"}));
+
+    tools.append(makeToolDef(
+        "enable_tool_group",
+        "Load specialized tool groups on demand (never removes loaded tools): 'word' (edit/review/build/merge Word & PDF), 'excel' (formulas/edit/build/merge Excel), 'dwg_analysis' (audit/clashes/MEP/BOQ/diff/render), 'dwg_edit' (build/modify DWG, attrs/text/layers, album, IFC/PDF), 'bim' (OpenBIM IFC MGE audit/BOQ/diff, BIM registry/help), 'expertise_pdf' (PDF booklet, IUL, remarks, norms, GIP audit), 'correspondence' (letters/replies/customers/emails), 'project_mgmt' (card/consist/TU/approvals/tasks/vacations/contracts), 'archive_sql' (FTS5 search, readonly SQL), 'scheduler' (cron/timed schedules), 'local_folders' (list_attached_folder).",
+        true, "context",
+        QJsonObject{
+            {"groups", propArray("Group IDs to activate.",
+                                 propEnum("Tool group ID", {"word", "excel", "dwg_analysis", "dwg_edit", "bim", "expertise_pdf", "correspondence", "project_mgmt", "archive_sql", "scheduler", "local_folders"}))}
+        },
+        {"groups"}));
+
+    tools.append(makeToolDef(
+        "list_attached_folder",
+        "Read-only listing of files and subfolders inside local folder(s) explicitly attached by the engineer to this chat (sandboxed: cannot access paths outside attached folders). Use this to discover every file_path before inspecting, converting, editing, or uploading documents into VProject.",
+        true, "context",
+        QJsonObject{
+            {"folder_path", propString("Optional path to an attached folder or its subfolder (omit to list all attached folders).")},
+            {"recursive", propBool("Scan subfolders recursively (default true).")},
+            {"max_depth", propInt("Maximum subfolder depth when recursive=true (default 5, max 10).")},
+            {"extensions", propStringArray("Optional extension filter, e.g. ['dwg','pdf','docx','xlsx'].")},
+            {"name_filter", propString("Optional case-insensitive filename/path substring filter.")},
+            {"max_files", propInt("Maximum number of files to return (default 200, max 500).")}
+        }));
+
+    tools.append(makeToolDef(
+        "manage_schedule",
+        "Create, list, update, pause/resume, run, or delete local cron / one-shot scheduled AI tasks while VProject is running. "
+        "Active schedules appear in the AI window UI (and VProject status bar) where the engineer can inspect or delete them. "
+        "When a schedule triggers, the AI chat dock opens automatically (even if it was closed) and executes `prompt` in its own session. "
+        "Always write a clear, self-contained Russian `prompt` including the exact project_id/object when scheduling a project report.",
+        true, "scheduler",
+        QJsonObject{
+            {"action", propEnum("Operation to perform.", {"create", "list", "update", "delete", "run_now"})},
+            {"schedule_id", propString("Schedule ID (required for update/delete/run_now unless unambiguous title is supplied).")},
+            {"title", propString("Short Russian title shown in the UI schedule list (e.g. 'Ежедневный отчёт по проекту #1450').")},
+            {"cron", propString("Standard 5-field cron expression 'minute hour dom month dow' (e.g. '0 12 * * *' daily at 12:00, '0 9 * * 1-5' weekdays at 09:00, '0 10 * * 1' Mondays at 10:00, '*/30 9-18 * * 1-5') or macro (@hourly, @daily, @weekly, @weekdays, @monthly).")},
+            {"run_at", propString("Exact local datetime 'YYYY-MM-DD HH:MM' for a one-shot schedule (disables automatically after running once).")},
+            {"delay_minutes", propInt("Convenience for one-shot schedule: trigger once after N minutes from now (>= 1).")},
+            {"prompt", propString("Self-contained task instruction in Russian that the AI agent will execute automatically when the schedule fires.")},
+            {"project_id", propInt("Optional VProject project ID to bind as session context when triggered (0 for cross-project tasks).")},
+            {"enabled", propBool("Enable (true, default) or pause (false) the schedule.")},
+            {"session_mode", propEnum("Session behavior on trigger: 'new_session' (fresh dated session each run, default) or 'reuse_session' (append to the schedule's previous session).", {"new_session", "reuse_session"})},
+            {"reveal_mode", propEnum("How to notify/reveal the dialog on trigger: 'open_and_focus' (default: open chat dock even if closed + alert/toast if in background), 'open_quiet' (open dock quietly), 'background_badge' (run silently with badge).", {"open_and_focus", "open_quiet", "background_badge"})}
+        },
+        {"action"}));
+
+        return tools;
+    }();
+    return s_coreTools;
+}

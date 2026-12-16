@@ -1,7 +1,7 @@
 #ifndef AIPRIVACYSHIELD_H
 #define AIPRIVACYSHIELD_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 #include "AiLlmClient.h"
 
 #include <QHash>
@@ -185,7 +185,7 @@ struct AiTempCleanupStats {
 /// Uses a non-overlapping span-based detector engine (preventing nested or corrupted placeholders)
 /// and key-aware JSON masking for VProject database records, while transparently restoring
 /// original values on inbound answers and local tool-call arguments.
-class AILIB_EXPIMP AiDlpVault
+class AICORE_EXPORT AiDlpVault
 {
 public:
     void clear();
@@ -263,7 +263,7 @@ private:
 
 /// Security, DPAPI secret storage, endpoint trust classification, privacy policy,
 /// metadata audit logging, and stale temp-file cleanup for AiLib.
-class AILIB_EXPIMP AiPrivacyShield
+class AICORE_EXPORT AiPrivacyShield
 {
 public:
     // ── Windows DPAPI secret storage (transparent migration from legacy plaintext) ──

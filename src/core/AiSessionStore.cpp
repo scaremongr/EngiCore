@@ -1,10 +1,5 @@
 #include "AiSessionStore.h"
-#include "AiDbWorker.h"
-
-#include "../VProject/MainWindow.h"
-#include "../VProject/oracle.h"
-#include "../UsersLib/UserRight.h"
-#include "../UsersLib/UserData.h"
+#include "AiHostBridge.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -18,8 +13,6 @@
 #include <QMutexLocker>
 #include <QSet>
 #include <QSettings>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QStandardPaths>
 #include <QUuid>
 #include <algorithm>
@@ -34,7 +27,6 @@ bool gSessionCacheValid = false;
 bool gSessionCacheFromDb = false;
 QElapsedTimer gSessionCacheAge;
 QList<AiSessionSummary> gSessionCacheList;
-QSet<QString> gKnownDbSessionIds;
 QHash<QString, quint64> gLatestSaveGen;
 QHash<QString, QJsonObject> gPendingAsyncPayloads;
 
@@ -155,63 +147,15 @@ void removeLocalIndexEntry(const QString &sessionId)
 bool persistSessionImpl(const QString &sessionId,
                         const QJsonObject &payload,
                         int projectId,
-                        bool allowDb,
+                        bool allowRemote,
                         const QString &localDir)
 {
-    const QByteArray compactJson = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-
-    if (allowDb && dbCon.isOpen()) {
-        const QString title = payload.value("title").toString();
-        const int msgCount = payload.value("user_message_count").toInt(0);
-        const QVariant projVar = projectId > 0 ? QVariant(projectId) : QVariant();
-        const QString jsonStr = QString::fromUtf8(compactJson);
-
-        bool knownExisting = false;
-        {
-            QMutexLocker lk(&gSessionCacheMutex);
-            knownExisting = gKnownDbSessionIds.contains(sessionId);
-        }
-
-        auto tryUpdate = [&]() -> bool {
-            QSqlQuery upd(dbCon);
-            upd.prepare(QStringLiteral(
-                "UPDATE v_ai_chat_sessions "
-                "SET id_project = :pid, title = :title, user_message_count = :cnt, payload_json = :json "
-                "WHERE id = :id"));
-            upd.bindValue(":pid", projVar);
-            upd.bindValue(":title", title);
-            upd.bindValue(":cnt", msgCount);
-            upd.bindValue(":json", jsonStr);
-            upd.bindValue(":id", sessionId);
-            return upd.exec() && upd.numRowsAffected() > 0;
-        };
-
-        auto tryInsert = [&]() -> bool {
-            QSqlQuery ins(dbCon);
-            ins.prepare(QStringLiteral(
-                "INSERT INTO v_ai_chat_sessions (id, id_project, title, user_message_count, payload_json) "
-                "VALUES (:id, :pid, :title, :cnt, :json)"));
-            ins.bindValue(":id", sessionId);
-            ins.bindValue(":pid", projVar);
-            ins.bindValue(":title", title);
-            ins.bindValue(":cnt", msgCount);
-            ins.bindValue(":json", jsonStr);
-            return ins.exec();
-        };
-
-        // Avoid double network SQL round-trip on first save of a brand-new session (INSERT first -> 1 query!)
-        const bool saved = knownExisting
-            ? (tryUpdate() || tryInsert())
-            : (tryInsert() || tryUpdate());
-        if (saved) {
-            {
-                QMutexLocker lk(&gSessionCacheMutex);
-                gKnownDbSessionIds.insert(sessionId);
-            }
-            AiSessionStore::invalidateSessionsCache();
-            return true;
-        }
+    if (allowRemote && AiHostRegistry::host()->saveRemoteSession(sessionId, payload, projectId)) {
+        AiSessionStore::invalidateSessionsCache();
+        return true;
     }
+
+    const QByteArray compactJson = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
     // Local fallback
     QMutexLocker idxLk(&gLocalIndexMutex);
@@ -231,13 +175,7 @@ bool persistSessionImpl(const QString &sessionId,
 
 QString localKnowledgeFilePath(int projectId)
 {
-    return AiSessionStore::knowledgeDir() + QString("/project_%1.md").arg(projectId);
-}
-
-bool dbViewExistsAndAccessible(const QString &viewName)
-{
-    if (!MainWindow::IsInitialized() || !dbCon.isOpen() || !gUserRight) return false;
-    return gUserRight->CanSelect(viewName) && gUserRight->CanInsert(viewName);
+    return AiSessionStore::knowledgeDir() + QStringLiteral("/project_%1.md").arg(projectId);
 }
 
 } // namespace
@@ -250,9 +188,9 @@ QString AiSessionStore::sessionsDir()
 {
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (base.isEmpty()) {
-        base = QDir::homePath() + "/.vproject_ai";
+        base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
     }
-    const QString dirPath = base + "/AiSessions";
+    const QString dirPath = base + QStringLiteral("/AiSessions");
     QDir().mkpath(dirPath);
     return dirPath;
 }
@@ -265,14 +203,17 @@ QString AiSessionStore::generateSessionId()
 
 bool AiSessionStore::isDbSessionStorageAvailable()
 {
-    return dbViewExistsAndAccessible(QStringLiteral("v_ai_chat_sessions"));
+    return AiHostRegistry::host()->isRemoteSessionStorageAvailable();
 }
 
 QString AiSessionStore::sessionStorageLabel()
 {
-    return isDbSessionStorageAvailable()
-        ? QStringLiteral("База проектов (PostgreSQL · доступно с любого ПК)")
-        : QStringLiteral("Локально на этом ПК (таблица v_ai_chat_sessions ещё не создана в БД)");
+    auto *host = AiHostRegistry::host();
+    const QString custom = host->remoteSessionStorageLabel();
+    if (!custom.isEmpty()) {
+        return custom;
+    }
+    return QStringLiteral("Локально на этом ПК (JSON)");
 }
 
 void AiSessionStore::invalidateSessionsCache()
@@ -287,7 +228,6 @@ QList<AiSessionSummary> AiSessionStore::listSessions(bool forceRefresh)
     const bool useDb = isDbSessionStorageAvailable();
     {
         QMutexLocker lk(&gSessionCacheMutex);
-        // Reuse in-memory cache for 30s (invalidated immediately on every save/rename/delete!)
         if (!forceRefresh && gSessionCacheValid && gSessionCacheFromDb == useDb &&
             gSessionCacheAge.isValid() && gSessionCacheAge.elapsed() < 30000) {
             return gSessionCacheList;
@@ -296,100 +236,78 @@ QList<AiSessionSummary> AiSessionStore::listSessions(bool forceRefresh)
 
     QList<AiSessionSummary> out;
 
-    if (useDb) {
-        QSqlQuery q(dbCon);
-        if (q.exec(QStringLiteral(
-                "SELECT id, COALESCE(id_project, 0), title, user_message_count, created_at, updated_at "
-                "FROM v_ai_chat_sessions ORDER BY updated_at DESC LIMIT 150"))) {
-            while (q.next()) {
-                AiSessionSummary s;
-                s.id = q.value(0).toString();
-                s.projectId = q.value(1).toInt();
-                s.title = q.value(2).toString().trimmed();
-                if (s.title.isEmpty()) s.title = QStringLiteral("Сессия без названия");
-                s.messageCount = q.value(3).toInt();
-                s.createdAt = q.value(4).toDateTime();
-                s.updatedAt = q.value(5).toDateTime();
-                s.fromDatabase = true;
-                out.append(s);
-            }
-            QMutexLocker lk(&gSessionCacheMutex);
-            gSessionCacheList = out;
-            gSessionCacheFromDb = true;
-            gSessionCacheValid = true;
-            gSessionCacheAge.restart();
-            gKnownDbSessionIds.clear();
-            for (const auto &s : out) {
-                gKnownDbSessionIds.insert(s.id);
-            }
-            return out;
-        }
+    if (useDb && AiHostRegistry::host()->listRemoteSessions(out)) {
+        QMutexLocker lk(&gSessionCacheMutex);
+        gSessionCacheList = out;
+        gSessionCacheFromDb = true;
+        gSessionCacheValid = true;
+        gSessionCacheAge.restart();
+        return out;
     }
 
     // Fast indexed local JSON fallback: reads lightweight _sessions_index.json instead of parsing full multi-MB sessions!
     {
-    QMutexLocker idxLk(&gLocalIndexMutex);
-    QDir dir(sessionsDir());
-    const QFileInfoList files = dir.entryInfoList(QStringList{QStringLiteral("*.json")}, QDir::Files);
-    QHash<QString, QJsonObject> indexMap = readLocalIndex();
-    QHash<QString, QJsonObject> nextIndexMap;
-    bool indexDirty = false;
+        QMutexLocker idxLk(&gLocalIndexMutex);
+        QDir dir(sessionsDir());
+        const QFileInfoList files = dir.entryInfoList(QStringList{QStringLiteral("*.json")}, QDir::Files);
+        QHash<QString, QJsonObject> indexMap = readLocalIndex();
+        QHash<QString, QJsonObject> nextIndexMap;
+        bool indexDirty = false;
 
-    for (const QFileInfo &fi : files) {
-        const QString fname = fi.fileName();
-        if (fname == QLatin1String(kLocalIndexFileName)) continue;
+        for (const QFileInfo &fi : files) {
+            const QString fname = fi.fileName();
+            if (fname == QLatin1String(kLocalIndexFileName)) continue;
 
-        const qint64 mtimeSecs = fi.lastModified().toSecsSinceEpoch();
-        const qint64 fileSize = fi.size();
-        const auto cachedIt = indexMap.constFind(fname);
-        if (cachedIt != indexMap.constEnd()) {
-            const QJsonObject &co = cachedIt.value();
-            if (co.value("mtime").toVariant().toLongLong() == mtimeSecs &&
-                co.value("size").toVariant().toLongLong() == fileSize) {
-                AiSessionSummary s;
-                s.id = co.value("id").toString(fi.completeBaseName());
-                s.projectId = co.value("project_id").toInt(0);
-                s.title = co.value("title").toString().trimmed();
-                if (s.title.isEmpty()) s.title = QStringLiteral("Сессия без названия");
-                s.createdAt = QDateTime::fromString(co.value("created_at").toString(), Qt::ISODate);
-                s.updatedAt = QDateTime::fromString(co.value("updated_at").toString(), Qt::ISODate);
-                if (!s.updatedAt.isValid()) s.updatedAt = fi.lastModified();
-                if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
-                s.messageCount = co.value("user_message_count").toInt(0);
-                s.fromDatabase = false;
-                out.append(s);
-                nextIndexMap.insert(fname, co);
-                continue;
+            const qint64 mtimeSecs = fi.lastModified().toSecsSinceEpoch();
+            const qint64 fileSize = fi.size();
+            const auto cachedIt = indexMap.constFind(fname);
+            if (cachedIt != indexMap.constEnd()) {
+                const QJsonObject &co = cachedIt.value();
+                if (co.value("mtime").toVariant().toLongLong() == mtimeSecs &&
+                    co.value("size").toVariant().toLongLong() == fileSize) {
+                    AiSessionSummary s;
+                    s.id = co.value("id").toString(fi.completeBaseName());
+                    s.projectId = co.value("project_id").toInt(0);
+                    s.title = co.value("title").toString().trimmed();
+                    if (s.title.isEmpty()) s.title = QStringLiteral("Сессия без названия");
+                    s.createdAt = QDateTime::fromString(co.value("created_at").toString(), Qt::ISODate);
+                    s.updatedAt = QDateTime::fromString(co.value("updated_at").toString(), Qt::ISODate);
+                    if (!s.updatedAt.isValid()) s.updatedAt = fi.lastModified();
+                    if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
+                    s.messageCount = co.value("user_message_count").toInt(0);
+                    s.fromDatabase = false;
+                    out.append(s);
+                    nextIndexMap.insert(fname, co);
+                    continue;
+                }
             }
+
+            indexDirty = true;
+            QFile f(fi.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly)) continue;
+            const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            f.close();
+            if (!doc.isObject()) continue;
+
+            const QJsonObject obj = doc.object();
+            AiSessionSummary s;
+            s.id = obj.value("id").toString(fi.completeBaseName());
+            s.projectId = obj.value("project_id").toInt(0);
+            s.title = obj.value("title").toString().trimmed();
+            if (s.title.isEmpty()) s.title = QStringLiteral("Сессия без названия");
+            s.createdAt = QDateTime::fromString(obj.value("created_at").toString(), Qt::ISODate);
+            s.updatedAt = QDateTime::fromString(obj.value("updated_at").toString(), Qt::ISODate);
+            if (!s.updatedAt.isValid()) s.updatedAt = fi.lastModified();
+            if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
+            s.messageCount = obj.value("user_message_count").toInt(0);
+            s.fromDatabase = false;
+            out.append(s);
+            nextIndexMap.insert(fname, summaryToIndexObj(s, mtimeSecs, fileSize));
         }
 
-        // Index miss or modified file -> parse once and record into lightweight metadata index
-        indexDirty = true;
-        QFile f(fi.absoluteFilePath());
-        if (!f.open(QIODevice::ReadOnly)) continue;
-        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-        f.close();
-        if (!doc.isObject()) continue;
-
-        const QJsonObject obj = doc.object();
-        AiSessionSummary s;
-        s.id = obj.value("id").toString(fi.completeBaseName());
-        s.projectId = obj.value("project_id").toInt(0);
-        s.title = obj.value("title").toString().trimmed();
-        if (s.title.isEmpty()) s.title = QStringLiteral("Сессия без названия");
-        s.createdAt = QDateTime::fromString(obj.value("created_at").toString(), Qt::ISODate);
-        s.updatedAt = QDateTime::fromString(obj.value("updated_at").toString(), Qt::ISODate);
-        if (!s.updatedAt.isValid()) s.updatedAt = fi.lastModified();
-        if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
-        s.messageCount = obj.value("user_message_count").toInt(0);
-        s.fromDatabase = false;
-        out.append(s);
-        nextIndexMap.insert(fname, summaryToIndexObj(s, mtimeSecs, fileSize));
-    }
-
-    if (indexDirty || nextIndexMap.size() != indexMap.size()) {
-        writeLocalIndex(nextIndexMap);
-    }
+        if (indexDirty || nextIndexMap.size() != indexMap.size()) {
+            writeLocalIndex(nextIndexMap);
+        }
     }
 
     std::sort(out.begin(), out.end(), [](const AiSessionSummary &a, const AiSessionSummary &b) {
@@ -418,8 +336,7 @@ bool AiSessionStore::saveSession(const QString &sessionId, const QJsonObject &pa
         gPendingAsyncPayloads.remove(sessionId);
     }
     if (hadPendingAsync) {
-        // Ensure any already-running async DB write for this session finishes before we overwrite synchronously
-        AiDbWorker::instance().waitForIdle(2000);
+        AiHostRegistry::host()->waitBackgroundIoIdle(2000);
     }
     return persistSessionImpl(sessionId, payload, projectId, isDbSessionStorageAvailable(), sessionsDir());
 }
@@ -438,7 +355,8 @@ void AiSessionStore::saveSessionAsync(const QString &sessionId,
         return;
     }
 
-    const bool useDb = MainWindow::IsInitialized() && isDbSessionStorageAvailable();
+    auto *host = AiHostRegistry::host();
+    const bool useDb = host->isHostReady() && host->isRemoteSessionStorageAvailable();
     const QString localDir = sessionsDir();
     quint64 gen = 0;
     {
@@ -447,29 +365,28 @@ void AiSessionStore::saveSessionAsync(const QString &sessionId,
         gPendingAsyncPayloads.insert(sessionId, payload);
     }
 
-    AiDbWorker::instance().enqueue(useDb, nullptr,
-        [sessionId, payload, projectId, useDb, localDir, gen, onFinishedGui](bool dbReady) {
-            {
-                QMutexLocker lk(&gSessionCacheMutex);
-                if (gLatestSaveGen.value(sessionId, 0) != gen) {
-                    return; // Superseded by a newer save for the same session
-                }
+    host->enqueueBackgroundIo(useDb, [sessionId, payload, projectId, useDb, localDir, gen, onFinishedGui]() {
+        {
+            QMutexLocker lk(&gSessionCacheMutex);
+            if (gLatestSaveGen.value(sessionId, 0) != gen) {
+                return;
             }
-            const bool ok = persistSessionImpl(sessionId, payload, projectId, useDb && dbReady, localDir);
-            {
-                QMutexLocker lk(&gSessionCacheMutex);
-                if (gLatestSaveGen.value(sessionId, 0) == gen) {
-                    gPendingAsyncPayloads.remove(sessionId);
-                }
+        }
+        const bool ok = persistSessionImpl(sessionId, payload, projectId, useDb, localDir);
+        {
+            QMutexLocker lk(&gSessionCacheMutex);
+            if (gLatestSaveGen.value(sessionId, 0) == gen) {
+                gPendingAsyncPayloads.remove(sessionId);
             }
-            if (onFinishedGui) {
-                if (QCoreApplication *app = QCoreApplication::instance()) {
-                    QMetaObject::invokeMethod(app, [onFinishedGui, ok]() {
-                        onFinishedGui(ok);
-                    }, Qt::QueuedConnection);
-                }
+        }
+        if (onFinishedGui) {
+            if (QCoreApplication *app = QCoreApplication::instance()) {
+                QMetaObject::invokeMethod(app, [onFinishedGui, ok]() {
+                    onFinishedGui(ok);
+                }, Qt::QueuedConnection);
             }
-        });
+        }
+    });
 }
 
 bool AiSessionStore::loadSession(const QString &sessionId, QJsonObject &payloadOut)
@@ -485,23 +402,8 @@ bool AiSessionStore::loadSession(const QString &sessionId, QJsonObject &payloadO
         }
     }
 
-    if (isDbSessionStorageAvailable()) {
-        QSqlQuery q(dbCon);
-        q.prepare(QStringLiteral("SELECT payload_json, title FROM v_ai_chat_sessions WHERE id = :id"));
-        q.bindValue(":id", sessionId);
-        if (q.exec() && q.next()) {
-            const QJsonDocument doc = QJsonDocument::fromJson(q.value(0).toString().toUtf8());
-            if (doc.isObject()) {
-                {
-                    QMutexLocker lk(&gSessionCacheMutex);
-                    gKnownDbSessionIds.insert(sessionId);
-                }
-                payloadOut = doc.object();
-                const QString dbTitle = q.value(1).toString().trimmed();
-                if (!dbTitle.isEmpty()) payloadOut.insert("title", dbTitle);
-                return true;
-            }
-        }
+    if (isDbSessionStorageAvailable() && AiHostRegistry::host()->loadRemoteSession(sessionId, payloadOut)) {
+        return true;
     }
 
     QFile f(safeSessionFilePath(sessionId));
@@ -520,15 +422,9 @@ bool AiSessionStore::loadSession(const QString &sessionId, QJsonObject &payloadO
 bool AiSessionStore::renameSession(const QString &sessionId, const QString &newTitle)
 {
     if (sessionId.trimmed().isEmpty() || newTitle.trimmed().isEmpty()) return false;
-    if (isDbSessionStorageAvailable()) {
-        QSqlQuery q(dbCon);
-        q.prepare(QStringLiteral("UPDATE v_ai_chat_sessions SET title = :title WHERE id = :id"));
-        q.bindValue(":title", newTitle.trimmed());
-        q.bindValue(":id", sessionId);
-        if (q.exec() && q.numRowsAffected() > 0) {
-            invalidateSessionsCache();
-            return true;
-        }
+    if (isDbSessionStorageAvailable() && AiHostRegistry::host()->renameRemoteSession(sessionId, newTitle.trimmed())) {
+        invalidateSessionsCache();
+        return true;
     }
 
     QJsonObject obj;
@@ -548,18 +444,11 @@ bool AiSessionStore::deleteSession(const QString &sessionId)
         gPendingAsyncPayloads.remove(sessionId);
     }
     if (hadPendingAsync) {
-        AiDbWorker::instance().waitForIdle(1500);
+        AiHostRegistry::host()->waitBackgroundIoIdle(1500);
     }
     bool removedDb = false;
     if (isDbSessionStorageAvailable()) {
-        QSqlQuery q(dbCon);
-        q.prepare(QStringLiteral("DELETE FROM v_ai_chat_sessions WHERE id = :id"));
-        q.bindValue(":id", sessionId);
-        if (q.exec() && q.numRowsAffected() > 0) {
-            removedDb = true;
-            QMutexLocker lk(&gSessionCacheMutex);
-            gKnownDbSessionIds.remove(sessionId);
-        }
+        removedDb = AiHostRegistry::host()->deleteRemoteSession(sessionId);
     }
     const bool removedLocal = QFile::remove(safeSessionFilePath(sessionId));
     if (removedLocal) {
@@ -590,7 +479,8 @@ void AiSessionStore::recordWorkflowUsage(const QString &workflowId)
 {
     const QString id = workflowId.trimmed();
     if (id.isEmpty()) return;
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
     s.beginGroup(QStringLiteral("workflowUsage"));
     const int prev = s.value(id + QStringLiteral("/count"), 0).toInt();
     s.setValue(id + QStringLiteral("/count"), prev + 1);
@@ -602,7 +492,8 @@ void AiSessionStore::loadWorkflowUsage(QHash<QString, int> &countsOut, QHash<QSt
 {
     countsOut.clear();
     lastUsedOut.clear();
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
     s.beginGroup(QStringLiteral("workflowUsage"));
     for (const QString &id : s.childGroups()) {
         const int c = s.value(id + QStringLiteral("/count"), 0).toInt();
@@ -647,23 +538,25 @@ QString AiSessionStore::knowledgeDir()
 {
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (base.isEmpty()) {
-        base = QDir::homePath() + "/.vproject_ai";
+        base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
     }
-    const QString dirPath = base + "/AiProjectKnowledge";
+    const QString dirPath = base + QStringLiteral("/AiProjectKnowledge");
     QDir().mkpath(dirPath);
     return dirPath;
 }
 
 bool AiSessionStore::isDbKnowledgeAvailable()
 {
-    return dbViewExistsAndAccessible(QStringLiteral("v_ai_project_knowledge"));
+    return AiHostRegistry::host()->isRemoteKnowledgeAvailable();
 }
 
 QString AiSessionStore::knowledgeStorageLabel()
 {
-    return isDbKnowledgeAvailable()
-        ? QStringLiteral("База проектов (общая для всех сотрудников)")
-        : QStringLiteral("Локальный черновик на ПК (таблица v_ai_project_knowledge ещё не создана в БД)");
+    const QString custom = AiHostRegistry::host()->remoteKnowledgeStorageLabel();
+    if (!custom.isEmpty()) {
+        return custom;
+    }
+    return QStringLiteral("Локальная база знаний (Markdown)");
 }
 
 bool AiSessionStore::tryGetCachedProjectKnowledge(int projectId, AiProjectKnowledgeRecord &out)
@@ -704,59 +597,46 @@ void AiSessionStore::loadProjectKnowledgeAsync(int projectId,
         return;
     }
 
-    const bool useDb = MainWindow::IsInitialized() && dbCon.isOpen();
-    const auto snap = useDb ? AiDbWorker::captureLookupSnapshot() : std::make_shared<AiDbThreadSnapshot>();
+    auto *host = AiHostRegistry::host();
+    const bool useDb = host->isHostReady() && host->isRemoteKnowledgeAvailable();
     const QString localKbDir = knowledgeDir();
 
-    AiDbWorker::instance().enqueue(useDb, snap,
-        [projectId, useDb, localKbDir, onLoadedGui](bool dbReady) {
-            AiProjectKnowledgeRecord rec;
-            rec.projectId = projectId;
+    host->enqueueBackgroundIo(useDb, [projectId, useDb, localKbDir, onLoadedGui]() {
+        AiProjectKnowledgeRecord rec;
+        rec.projectId = projectId;
 
-            if (useDb && dbReady && AiDbLookup::canSelectView(QStringLiteral("v_ai_project_knowledge"))) {
-                QSqlQuery q(dbCon);
-                q.prepare(QStringLiteral(
-                    "SELECT content_md, version_num, updated_by, updated_at "
-                    "FROM v_ai_project_knowledge WHERE id_project = :pid"));
-                q.bindValue(":pid", projectId);
-                if (q.exec() && q.next()) {
-                    rec.contentMd = q.value(0).toString();
-                    rec.versionNum = q.value(1).toInt();
-                    rec.updatedBy = AiDbLookup::userDisplayName(q.value(2).toString());
-                    rec.updatedAt = q.value(3).toDateTime();
-                    rec.fromDatabase = true;
-                    rec.exists = true;
-                }
+        if (useDb) {
+            AiHostRegistry::host()->loadRemoteKnowledge(projectId, rec);
+        }
+        if (!rec.exists) {
+            const QString path = localKbDir + QStringLiteral("/project_%1.md").arg(projectId);
+            QFile f(path);
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                rec.contentMd = QString::fromUtf8(f.readAll());
+                rec.versionNum = 1;
+                rec.updatedAt = QFileInfo(path).lastModified();
+                rec.fromDatabase = false;
+                rec.exists = true;
+                f.close();
             }
-            if (!rec.exists) {
-                const QString path = localKbDir + QStringLiteral("/project_%1.md").arg(projectId);
-                QFile f(path);
-                if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-                    rec.contentMd = QString::fromUtf8(f.readAll());
-                    rec.versionNum = 1;
-                    rec.updatedAt = QFileInfo(path).lastModified();
-                    rec.fromDatabase = false;
-                    rec.exists = true;
-                    f.close();
-                }
-            }
+        }
 
-            {
-                QMutexLocker lk(&gSessionCacheMutex);
-                CachedProjectKnowledgeEntry entry;
-                entry.rec = rec;
-                entry.age.start();
-                gKbCache.insert(projectId, entry);
-            }
+        {
+            QMutexLocker lk(&gSessionCacheMutex);
+            CachedProjectKnowledgeEntry entry;
+            entry.rec = rec;
+            entry.age.start();
+            gKbCache.insert(projectId, entry);
+        }
 
-            if (onLoadedGui) {
-                if (QCoreApplication *app = QCoreApplication::instance()) {
-                    QMetaObject::invokeMethod(app, [onLoadedGui, rec]() {
-                        onLoadedGui(rec);
-                    }, Qt::QueuedConnection);
-                }
+        if (onLoadedGui) {
+            if (QCoreApplication *app = QCoreApplication::instance()) {
+                QMetaObject::invokeMethod(app, [onLoadedGui, rec]() {
+                    onLoadedGui(rec);
+                }, Qt::QueuedConnection);
             }
-        });
+        }
+    });
 }
 
 AiProjectKnowledgeRecord AiSessionStore::loadProjectKnowledge(int projectId)
@@ -769,29 +649,14 @@ AiProjectKnowledgeRecord AiSessionStore::loadProjectKnowledge(int projectId)
         return rec;
     }
 
-    const bool canQueryDb = AiDbLookup::hasSnapshot()
-        ? (dbCon.isOpen() && AiDbLookup::canSelectView(QStringLiteral("v_ai_project_knowledge")))
-        : isDbKnowledgeAvailable();
-    if (canQueryDb) {
-        QSqlQuery q(dbCon);
-        q.prepare(QStringLiteral(
-            "SELECT content_md, version_num, updated_by, updated_at "
-            "FROM v_ai_project_knowledge WHERE id_project = :pid"));
-        q.bindValue(":pid", projectId);
-        if (q.exec() && q.next()) {
-            rec.contentMd = q.value(0).toString();
-            rec.versionNum = q.value(1).toInt();
-            rec.updatedBy = AiDbLookup::userDisplayName(q.value(2).toString());
-            rec.updatedAt = q.value(3).toDateTime();
-            rec.fromDatabase = true;
-            rec.exists = true;
-            QMutexLocker lk(&gSessionCacheMutex);
-            CachedProjectKnowledgeEntry entry;
-            entry.rec = rec;
-            entry.age.start();
-            gKbCache.insert(projectId, entry);
-            return rec;
-        }
+    auto *host = AiHostRegistry::host();
+    if (host->loadRemoteKnowledge(projectId, rec) && rec.exists) {
+        QMutexLocker lk(&gSessionCacheMutex);
+        CachedProjectKnowledgeEntry entry;
+        entry.rec = rec;
+        entry.age.start();
+        gKbCache.insert(projectId, entry);
+        return rec;
     }
 
     // Local fallback
@@ -801,9 +666,7 @@ AiProjectKnowledgeRecord AiSessionStore::loadProjectKnowledge(int projectId)
         rec.contentMd = QString::fromUtf8(f.readAll());
         rec.versionNum = 1;
         rec.updatedAt = QFileInfo(path).lastModified();
-        if (!AiDbLookup::hasSnapshot() && MainWindow::IsInitialized() && gUsers && gUsers->CurrentUser()) {
-            rec.updatedBy = gUsers->CurrentUser()->NameConst();
-        }
+        rec.updatedBy = host->currentUserDisplayName();
         rec.fromDatabase = false;
         rec.exists = true;
         f.close();
@@ -829,28 +692,9 @@ bool AiSessionStore::saveProjectKnowledge(int projectId, const QString &contentM
         gKbCache.remove(projectId);
     }
 
-    if (isDbKnowledgeAvailable()) {
-        QSqlQuery upd(dbCon);
-        upd.prepare(QStringLiteral(
-            "UPDATE v_ai_project_knowledge SET content_md = :md WHERE id_project = :pid"));
-        upd.bindValue(":md", contentMd);
-        upd.bindValue(":pid", projectId);
-        if (upd.exec() && upd.numRowsAffected() > 0) {
-            return true;
-        }
-
-        QSqlQuery ins(dbCon);
-        ins.prepare(QStringLiteral(
-            "INSERT INTO v_ai_project_knowledge (id_project, content_md) VALUES (:pid, :md)"));
-        ins.bindValue(":pid", projectId);
-        ins.bindValue(":md", contentMd);
-        if (ins.exec()) {
-            return true;
-        }
-        if (errOut) {
-            *errOut = QStringLiteral("Ошибка сохранения базы знаний в БД: %1").arg(ins.lastError().text());
-        }
-        return false;
+    auto *host = AiHostRegistry::host();
+    if (host->isRemoteKnowledgeAvailable()) {
+        return host->saveRemoteKnowledge(projectId, contentMd, errOut);
     }
 
     // Local fallback
@@ -866,36 +710,6 @@ bool AiSessionStore::saveProjectKnowledge(int projectId, const QString &contentM
 
 QList<AiKnowledgeHistoryItem> AiSessionStore::listProjectKnowledgeHistory(int projectId)
 {
-    QList<AiKnowledgeHistoryItem> out;
-    if (projectId <= 0 || !MainWindow::IsInitialized() || !dbCon.isOpen() || !gUserRight ||
-        !gUserRight->CanSelect(QStringLiteral("v_ai_project_knowledge_history"))) {
-        return out;
-    }
-
-    QSqlQuery q(dbCon);
-    q.prepare(QStringLiteral(
-        "SELECT version_num, content_md, updated_by, updated_at "
-        "FROM v_ai_project_knowledge_history WHERE id_project = :pid "
-        "ORDER BY version_num DESC LIMIT 30"));
-    q.bindValue(":pid", projectId);
-    if (q.exec()) {
-        while (q.next()) {
-            AiKnowledgeHistoryItem item;
-            item.versionNum = q.value(0).toInt();
-            item.contentMd = q.value(1).toString();
-            const QString login = q.value(2).toString();
-            if (gUsers) {
-                if (UserData *u = gUsers->FindByLogin(login)) {
-                    item.updatedBy = u->NameConst().isEmpty() ? login : u->NameConst();
-                } else {
-                    item.updatedBy = login;
-                }
-            } else {
-                item.updatedBy = login;
-            }
-            item.updatedAt = q.value(3).toDateTime();
-            out.append(item);
-        }
-    }
-    return out;
+    if (projectId <= 0) return {};
+    return AiHostRegistry::host()->listRemoteKnowledgeHistory(projectId);
 }

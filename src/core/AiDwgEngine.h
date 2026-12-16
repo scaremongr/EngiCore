@@ -1,7 +1,7 @@
 #ifndef AIDWGENGINE_H
 #define AIDWGENGINE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -15,7 +15,7 @@
 ///  - Layer 2 (auto-detected via registry for any AutoCAD 2013-2026+): pure accoreconsole.exe
 ///    + version-agnostic AutoLISP for lossless editing of drawings containing proxy entities
 ///    (SPDS GraphiCS / Civil 3D / MagiCAD), reference PDF plotting, and full AUDIT/PURGE.
-class AILIB_EXPIMP AiDwgEngine
+class AICORE_EXPORT AiDwgEngine
 {
 public:
     static QString findDwgCoreExe();

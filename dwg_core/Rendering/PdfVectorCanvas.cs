@@ -562,7 +562,7 @@ namespace AiDwgCore.Rendering
                 // Document Info dictionary
                 BeginObj(infoObjId);
                 string docTitle = string.IsNullOrWhiteSpace(DocumentTitle) ? "Альбом чертежей ГОСТ (AiDwgCore)" : DocumentTitle;
-                WriteAscii($"<< /Title {EncodePdfUtf16Hex(docTitle)} /Creator {EncodePdfUtf16Hex("VProject AiDwgCore Vector PDF Engine")} /Producer {EncodePdfUtf16Hex("AiDwgCore 2.0 (.NET 4.8)")} >>");
+                WriteAscii($"<< /Title {EncodePdfUtf16Hex(docTitle)} /Creator {EncodePdfUtf16Hex("AiDwgCore Vector PDF Engine")} /Producer {EncodePdfUtf16Hex("AiDwgCore 2.0 (.NET 4.8)")} >>");
                 EndObj();
 
                 // XRef table

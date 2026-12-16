@@ -1,7 +1,7 @@
 #ifndef AITRANSCRIPTRENDERER_H
 #define AITRANSCRIPTRENDERER_H
 
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -75,7 +75,7 @@ struct AiTranscriptEntry {
     QList<AiChatFileCard> files;
 };
 
-struct AILIB_EXPIMP AiCapturedTable {
+struct AICOREUI_EXPORT AiCapturedTable {
     QStringList headers;
     QList<QStringList> rows;
 
@@ -97,7 +97,7 @@ struct AiExecutedPlanOutcome {
     QString error;
 };
 
-class AILIB_EXPIMP AiTranscriptRenderer
+class AICOREUI_EXPORT AiTranscriptRenderer
 {
 public:
     static QString friendlyToolName(const QString &toolName);

@@ -1,6 +1,7 @@
 #include "AiSettingsDialog.h"
 #include "AiDomainGuide.h"
 #include "AiEvalDialog.h"
+#include "AiHostBridge.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -278,7 +279,7 @@ void AiSettingsDialog::saveProfilesToSettings(QSettings &s,
 QJsonObject AiSettingsDialog::exportConfigToJson(const AiSettingsData &data, bool includeSecrets)
 {
     QJsonObject root;
-    root.insert("schema", QStringLiteral("vproject_ai_config_v1"));
+    root.insert("schema", AiHostRegistry::host()->appIdentity().configExportSchema);
     root.insert("includes_secrets", includeSecrets);
     root.insert("active_profile_id",
                 (data.activeProfileIndex >= 0 && data.activeProfileIndex < data.profiles.size())
@@ -832,7 +833,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     privLayout->addWidget(privInfo, 0);
 
     if (mData.privacy.policyLockedByAdmin) {
-        auto *gpoWarn = new QLabel(tr("⚙️ Действует корпоративная политика администратора (HKLM\\SOFTWARE\\Policies\\VProject\\AiAssistant). Ограничения безопасности не могут быть ослаблены."), privTab);
+        auto *gpoWarn = new QLabel(tr("⚙️ Действует корпоративная политика администратора (%1). Ограничения безопасности не могут быть ослаблены.")
+                                   .arg(AiHostRegistry::host()->appIdentity().gpoDisplayPath), privTab);
         gpoWarn->setWordWrap(true);
         gpoWarn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
         gpoWarn->setStyleSheet("color: #92400e; font-weight: bold;");
@@ -1980,7 +1982,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         const QString file = QFileDialog::getSaveFileName(
             this,
             tr("Экспорт корпоративного шаблона настроек ИИ (без API-ключей)"),
-            QStringLiteral("vproject_ai_corporate_config.json"),
+            AiHostRegistry::host()->appIdentity().configExportDefaultFile,
             tr("JSON конфигурация (*.json)"));
         if (file.isEmpty()) return;
         QFile f(file);

@@ -1,8 +1,7 @@
 #include "AiBridgeServer.h"
 #include "AiAgentService.h"
-#include "AiDlpVProjectCatalog.h"
+#include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
-#include "../VProject/GlobalSettings.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -73,13 +72,14 @@ bool AiBridgeServer::start()
     }
 
     const QString user = sanitizePipeToken(qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER", "user")));
-    mServerName = QString("vproject-ai-%1").arg(user);
+    const QString prefix = AiHostRegistry::host()->appIdentity().pipePrefix;
+    mServerName = QStringLiteral("%1-%2").arg(prefix, user);
 
     // Clean up stale server if previous instance crashed
     QLocalServer::removeServer(mServerName);
     if (!mServer->listen(mServerName)) {
         // Fallback with PID suffix if another instance is already running for this user
-        mServerName = QString("vproject-ai-%1-%2").arg(user).arg(QCoreApplication::applicationPid());
+        mServerName = QStringLiteral("%1-%2-%3").arg(prefix, user).arg(QCoreApplication::applicationPid());
         QLocalServer::removeServer(mServerName);
         if (!mServer->listen(mServerName)) {
             return false;
@@ -120,8 +120,9 @@ void AiBridgeServer::writeDiscoveryFile()
     info.insert("server_name", mServerName);
     info.insert("pid", static_cast<qint64>(QCoreApplication::applicationPid()));
     info.insert("started_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
-    if (gSettings) {
-        info.insert("base_name", gSettings->BaseName);
+    const QString dbName = AiHostRegistry::host()->databaseName();
+    if (!dbName.isEmpty()) {
+        info.insert("base_name", dbName);
     }
 
     QFile f(mDiscoveryFilePath);
@@ -247,8 +248,9 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
         bridgeProf.model = toolName;
 
         // 1. Pre-execution privacy & confidential-project guardrail
+        auto *host = AiHostRegistry::host();
         QList<int> argPids = AiPrivacyShield::extractProjectIdsFromJson(toolArgs);
-        for (int pid : AiDlpVProjectCatalog::resolveProjectIdsFromPlots(AiPrivacyShield::extractPlotIdsFromJson(toolArgs))) {
+        for (int pid : host->resolveProjectIdsFromDocuments(AiPrivacyShield::extractPlotIdsFromJson(toolArgs))) {
             if (pid > 0 && !argPids.contains(pid)) argPids.append(pid);
         }
         const AiOutboundCheckResult preCheck = AiPrivacyShield::checkMcpBridgeToolAllowed(
@@ -277,7 +279,7 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
             for (int pid : AiPrivacyShield::extractProjectIdsFromJson(resObj)) {
                 if (pid > 0 && !allPids.contains(pid)) allPids.append(pid);
             }
-            for (int pid : AiDlpVProjectCatalog::resolveProjectIdsFromPlots(AiPrivacyShield::extractPlotIdsFromJson(resObj))) {
+            for (int pid : AiHostRegistry::host()->resolveProjectIdsFromDocuments(AiPrivacyShield::extractPlotIdsFromJson(resObj))) {
                 if (pid > 0 && !allPids.contains(pid)) allPids.append(pid);
             }
             const bool hasConf = AiPrivacyShield::containsConfidentialFlag(resObj);
@@ -295,7 +297,7 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
             if (privCfg.dlpMaskMcpBridge) {
                 AiDlpVault &vault = mSocketVaults[sock];
                 vault.setMaskOptions(AiDlpMaskOptions::fromConfig(privCfg));
-                vault.setEntityCatalog(AiDlpVProjectCatalog::buildLiveCatalog(allPids, privCfg));
+                vault.setEntityCatalog(AiHostRegistry::host()->buildDlpEntityCatalog(allPids, privCfg));
                 int maskedHits = 0;
                 resObj = vault.maskJsonValue(resObj, privCfg.customProtectedTerms, &maskedHits).toObject();
                 stats.maskingApplied = true;
@@ -313,9 +315,11 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
         // Security: block mutating tools over external named pipe unless explicitly opted-in
         // so external MCP/local processes cannot silently bypass VProject Plan Mode.
         if (!mService->isReadOnlyTool(toolName)) {
+            const AiHostAppIdentity idCfg = AiHostRegistry::host()->appIdentity();
             const bool allowWrites =
+                (qEnvironmentVariableIntValue(idCfg.bridgeWritesEnvVar.toUtf8().constData()) != 0) ||
                 (qEnvironmentVariableIntValue("VPROJECT_AI_BRIDGE_ALLOW_WRITES") != 0) ||
-                QSettings(QStringLiteral("VProject"), QStringLiteral("AiAssistant"))
+                QSettings(idCfg.settingsOrg, idCfg.settingsApp)
                     .value(QStringLiteral("bridge/allowWrites"), false).toBool();
             if (!allowWrites) {
                 sendJson(socket, QJsonObject{

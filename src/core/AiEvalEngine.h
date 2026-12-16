@@ -3,7 +3,7 @@
 
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QDateTime>
 #include <QJsonArray>
@@ -108,7 +108,7 @@ struct AiEvalSuiteReport {
 /// Sandboxed live-LLM diagnostic & evaluation engine embedded directly in AiLib.
 /// Uses the real AiLlmClient + real AiAgentService + real Office/DWG/PDF/Calc engines
 /// against fresh temporary files while strictly blocking any mutation of the production DB.
-class AILIB_EXPIMP AiEvalEngine : public QObject
+class AICORE_EXPORT AiEvalEngine : public QObject
 {
     Q_OBJECT
 public:

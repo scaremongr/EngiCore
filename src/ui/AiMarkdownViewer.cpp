@@ -1,5 +1,5 @@
 #include "AiMarkdownViewer.h"
-#include "../VProject/GlobalSettings.h"
+#include "AiHostBridge.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -186,9 +186,7 @@ AiMarkdownViewerWidget::AiMarkdownViewerWidget(QWidget *parent)
     auto *scSave = new QShortcut(QKeySequence::Save, this);
     connect(scSave, &QShortcut::activated, this, &AiMarkdownViewerWidget::onSaveClicked);
 
-    if (gSettings) {
-        connect(gSettings, &GlobalSettings::StyleSheetChanged, this, &AiMarkdownViewerWidget::applyThemeAndFont);
-    }
+    AiHostRegistry::host()->connectThemeChanged(this, [this]() { applyThemeAndFont(); });
 
     updateModeUi();
     applyThemeAndFont();
@@ -204,10 +202,9 @@ void AiMarkdownViewerWidget::changeEvent(QEvent *event)
 
 bool AiMarkdownViewerWidget::isDarkTheme() const
 {
-    if (gSettings) {
-        if (gSettings->Common.LightDark == 2) return true;
-        if (gSettings->Common.LightDark == 1) return false;
-    }
+    const int themeOv = AiHostRegistry::host()->themeOverride();
+    if (themeOv == 2) return true;
+    if (themeOv == 1) return false;
     if (QGuiApplication::styleHints() &&
         QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
         return true;

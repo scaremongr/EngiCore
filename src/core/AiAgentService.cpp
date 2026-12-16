@@ -1,0 +1,1932 @@
+#include "AiAgentService.h"
+#include "AiBimEngine.h"
+#include "AiCadOfficeEngine.h"
+#include "AiDeliverableEngine.h"
+#include "AiDomainGuide.h"
+#include "AiDwgEngine.h"
+#include "AiEngineeringTools.h"
+#include "AiExcelProEngine.h"
+#include "AiHostBridge.h"
+#include "AiSchedulerManager.h"
+#include "AiWebTools.h"
+#include "AiWordProEngine.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QRegularExpression>
+#include <QSet>
+#include <QVector>
+#include <algorithm>
+
+AiAgentService::AiAgentService(QObject *parent)
+    : QObject(parent)
+{
+}
+
+void AiAgentService::addToolProvider(IAiToolProvider *provider)
+{
+    if (!provider || mExtraProviders.contains(provider)) return;
+    mExtraProviders.append(provider);
+    ++mInstanceProviderGen;
+}
+
+void AiAgentService::removeToolProvider(IAiToolProvider *provider)
+{
+    if (mExtraProviders.removeAll(provider) > 0) {
+        ++mInstanceProviderGen;
+    }
+}
+
+QList<IAiToolProvider *> AiAgentService::activeToolProviders() const
+{
+    QList<IAiToolProvider *> out = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : mExtraProviders) {
+        if (p && !out.contains(p)) {
+            out.append(p);
+        }
+    }
+    return out;
+}
+
+QJsonArray AiAgentService::toolDefinitions() const
+{
+    QJsonArray merged = coreToolDefinitions();
+    QHash<QString, int> nameToIndex;
+    for (int i = 0; i < merged.size(); ++i) {
+        const QString n = merged.at(i).toObject().value(QStringLiteral("name")).toString();
+        if (!n.isEmpty()) nameToIndex.insert(n, i);
+    }
+
+    const QList<IAiToolProvider *> providers = activeToolProviders();
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        const QJsonArray pDefs = p->toolDefinitions();
+        for (const QJsonValue &v : pDefs) {
+            const QJsonObject def = v.toObject();
+            const QString n = def.value(QStringLiteral("name")).toString();
+            if (n.isEmpty()) continue;
+            auto it = nameToIndex.constFind(n);
+            if (it != nameToIndex.constEnd()) {
+                merged[it.value()] = def; // allow host provider to override e.g. get_context
+            } else {
+                nameToIndex.insert(n, merged.size());
+                merged.append(def);
+            }
+        }
+    }
+    return merged;
+}
+
+AiToolScope AiAgentService::toolScopeFromInt(int value)
+{
+    return (value == static_cast<int>(AiToolScope::All)) ? AiToolScope::All : AiToolScope::Auto;
+}
+
+QString AiAgentService::toolScopeLabel(AiToolScope scope)
+{
+    switch (scope) {
+    case AiToolScope::All:  return QStringLiteral("Все");
+    case AiToolScope::Auto: return QStringLiteral("Авто (умный подбор)");
+    }
+    return QStringLiteral("Авто (умный подбор)");
+}
+
+namespace {
+
+QString shortenCompactDesc(const QString &src, int maxChars)
+{
+    QString s = src.simplified();
+    const int exIdx = s.indexOf(QStringLiteral("Example"), 0, Qt::CaseInsensitive);
+    if (exIdx > 24) s = s.left(exIdx).trimmed();
+    if (s.size() <= maxChars) return s;
+    const int dotPos = s.indexOf(QStringLiteral(". "), 20);
+    if (dotPos > 0 && dotPos <= maxChars) return s.left(dotPos + 1);
+    const int sp = s.lastIndexOf(QChar(' '), maxChars - 1);
+    return (sp > 16 ? s.left(sp) : s.left(maxChars - 1)) + QStringLiteral("…");
+}
+
+QString extractCompactStructuralHint(const QString &rawDesc, int maxChars = 84)
+{
+    const QString raw = rawDesc.simplified();
+    const int ob = raw.indexOf(QLatin1Char('{'));
+    if (ob >= 0) {
+        int depth = 0;
+        int cb = -1;
+        for (int i = ob; i < raw.size(); ++i) {
+            if (raw[i] == QLatin1Char('{')) ++depth;
+            else if (raw[i] == QLatin1Char('}')) {
+                if (--depth == 0) { cb = i; break; }
+            }
+        }
+        if (cb > ob && (cb - ob + 1) <= maxChars) {
+            return raw.mid(ob, cb - ob + 1);
+        }
+        return raw.mid(ob, qMin(maxChars - 2, raw.size() - ob)).trimmed() + QStringLiteral("…}");
+    }
+    return shortenCompactDesc(raw, qMin(48, maxChars));
+}
+
+QJsonObject compactToolSchema(const QJsonObject &schema, int depth, const QString &propName = QString())
+{
+    QJsonObject out;
+    const QString schemaType = schema.value(QStringLiteral("type")).toString();
+    const QJsonObject itemsObj = schema.value(QStringLiteral("items")).toObject();
+    const bool isUntypedObject = (schemaType == QLatin1String("object")) && !schema.contains(QStringLiteral("properties"));
+    const bool isUntypedArray = (schemaType == QLatin1String("array")) &&
+        (!schema.contains(QStringLiteral("items")) ||
+         (itemsObj.value(QStringLiteral("type")).toString() == QLatin1String("object") &&
+          !itemsObj.contains(QStringLiteral("properties"))));
+    const bool isKeyStringSpec = (depth == 1) && (schemaType == QLatin1String("string")) &&
+        (propName == QLatin1String("cad_script") || propName == QLatin1String("spec_json"));
+    const bool keepCompactDesc = (depth == 1) && (isUntypedObject || isUntypedArray || isKeyStringSpec);
+
+    for (auto it = schema.constBegin(); it != schema.constEnd(); ++it) {
+        const QString k = it.key();
+        const QJsonValue v = it.value();
+        if (k == QLatin1String("additionalProperties")) {
+            if ((isUntypedObject || depth >= 2) && v.toBool(false)) {
+                out.insert(k, v);
+            }
+            continue;
+        }
+        if (k == QLatin1String("description")) {
+            if (keepCompactDesc && v.isString()) {
+                if (propName == QLatin1String("cad_script")) {
+                    out.insert(k, QStringLiteral(
+                        "JS CAD: cad.layer, line, union/subtract, dim/dimRadius/dimDiameter, addPaperTable. API: get_domain_guide(topic='cad_script')."));
+                } else if (propName == QLatin1String("spec_json")) {
+                    out.insert(k, QStringLiteral("Fallback: full JSON args string."));
+                } else {
+                    out.insert(k, extractCompactStructuralHint(v.toString(), 68));
+                }
+            }
+            continue;
+        }
+        if (k == QLatin1String("properties") && v.isObject()) {
+            if (depth > 2) continue;
+            QJsonObject propsOut;
+            const QJsonObject propsIn = v.toObject();
+            for (auto pit = propsIn.constBegin(); pit != propsIn.constEnd(); ++pit) {
+                propsOut.insert(pit.key(), pit.value().isObject()
+                    ? QJsonValue(compactToolSchema(pit.value().toObject(), depth + 1, pit.key()))
+                    : pit.value());
+            }
+            out.insert(k, propsOut);
+        } else if (k == QLatin1String("items") && v.isObject()) {
+            out.insert(k, compactToolSchema(v.toObject(), depth + 1));
+        } else {
+            out.insert(k, v);
+        }
+    }
+    return out;
+}
+
+QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *> &providers)
+{
+    QHash<QString, QSet<QString>> map = {
+        {QStringLiteral("word"), {
+            QStringLiteral("edit_word_document"), QStringLiteral("review_word_document"),
+            QStringLiteral("build_gost_docx"),
+            QStringLiteral("merge_word_documents"), QStringLiteral("convert_to_pdf"),
+            QStringLiteral("compare_document_versions"), QStringLiteral("audit_normative_references")
+        }},
+        {QStringLiteral("excel"), {
+            QStringLiteral("audit_excel_formulas"), QStringLiteral("build_excel_pro"),
+            QStringLiteral("edit_excel_document"),
+            QStringLiteral("merge_excel_specs"), QStringLiteral("convert_to_pdf"),
+            QStringLiteral("compare_document_versions")
+        }},
+        {QStringLiteral("dwg_analysis"), {
+            QStringLiteral("audit_dwg"), QStringLiteral("render_dwg_preview"),
+            QStringLiteral("render_dwg_region"), QStringLiteral("query_dwg_spatial"),
+            QStringLiteral("diff_dwg_drawings"), QStringLiteral("coordinate_project_drawings"),
+            QStringLiteral("analyze_mep_network"), QStringLiteral("extract_dwg_boq"),
+            QStringLiteral("compare_document_versions")
+        }},
+        {QStringLiteral("bim"), {
+            QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"),
+            QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim")
+        }},
+        {QStringLiteral("dwg_edit"), {
+            QStringLiteral("build_dwg_drawing"), QStringLiteral("modify_dwg_geometry"),
+            QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
+            QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
+            QStringLiteral("publish_dwg_album"), QStringLiteral("convert_cad_bim"),
+            QStringLiteral("render_dwg_preview"), QStringLiteral("render_dwg_region")
+        }},
+        {QStringLiteral("expertise_pdf"), {
+            QStringLiteral("inspect_pdf_booklet"), QStringLiteral("merge_pdf_files"),
+            QStringLiteral("convert_to_pdf"), QStringLiteral("generate_iul_docx"),
+            QStringLiteral("assemble_expertise_booklet"), QStringLiteral("audit_project_consistency"),
+            QStringLiteral("parse_expertise_remarks"), QStringLiteral("build_expertise_response_docx"),
+            QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions")
+        }},
+        {QStringLiteral("scheduler"), {
+            QStringLiteral("manage_schedule")
+        }},
+        {QStringLiteral("local_folders"), {
+            QStringLiteral("list_attached_folder")
+        }}
+    };
+
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        const QHash<QString, QSet<QString>> pg = p->toolGroups();
+        for (auto it = pg.constBegin(); it != pg.constEnd(); ++it) {
+            QSet<QString> &dst = map[it.key()];
+            for (const QString &t : it.value()) {
+                dst.insert(t);
+            }
+        }
+    }
+    return map;
+}
+
+QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &providers)
+{
+    QSet<QString> core = {
+        QStringLiteral("enable_tool_group"),
+        QStringLiteral("get_context"),
+        QStringLiteral("get_domain_guide"),
+        QStringLiteral("read_document_content"),
+        QStringLiteral("inspect_document_images"),
+        QStringLiteral("inspect_word_structure"),
+        QStringLiteral("inspect_excel_structure"),
+        QStringLiteral("inspect_dwg"),
+        QStringLiteral("engineering_calc"),
+        QStringLiteral("ask_user_options"),
+        QStringLiteral("web_search"),
+        QStringLiteral("search_web_images"),
+        QStringLiteral("fetch_web_page")
+    };
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        for (const QString &t : p->coreToolNames()) {
+            core.insert(t);
+        }
+    }
+    return core;
+}
+
+int levenshteinDistance(const QString &a, const QString &b)
+{
+    const int n = static_cast<int>(a.size());
+    const int m = static_cast<int>(b.size());
+    if (n == 0) return m;
+    if (m == 0) return n;
+    QVector<int> prev(m + 1), cur(m + 1);
+    for (int j = 0; j <= m; ++j) prev[j] = j;
+    for (int i = 1; i <= n; ++i) {
+        cur[0] = i;
+        for (int j = 1; j <= m; ++j) {
+            const int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            cur[j] = qMin(qMin(prev[j] + 1, cur[j - 1] + 1), prev[j - 1] + cost);
+        }
+        prev.swap(cur);
+    }
+    return prev[m];
+}
+
+const QSet<QString> &universalHeavyBackgroundTools()
+{
+    static const QSet<QString> kHeavyTools = {
+        QStringLiteral("read_document_content"),
+        QStringLiteral("inspect_document_images"),
+        QStringLiteral("inspect_dwg"),
+        QStringLiteral("audit_dwg"),
+        QStringLiteral("render_dwg_preview"),
+        QStringLiteral("render_dwg_region"),
+        QStringLiteral("query_dwg_spatial"),
+        QStringLiteral("diff_dwg_drawings"),
+        QStringLiteral("convert_cad_bim"),
+        QStringLiteral("coordinate_project_drawings"),
+        QStringLiteral("analyze_mep_network"),
+        QStringLiteral("publish_dwg_album"),
+        QStringLiteral("extract_dwg_boq"),
+        QStringLiteral("extract_dwg_spec_data"),
+        QStringLiteral("edit_word_document"),
+        QStringLiteral("edit_excel_document"),
+        QStringLiteral("edit_dwg_attributes"),
+        QStringLiteral("replace_dwg_text"),
+        QStringLiteral("fix_dwg_layers"),
+        QStringLiteral("audit_purge_dwg"),
+        QStringLiteral("modify_dwg_geometry"),
+        QStringLiteral("build_dwg_drawing"),
+        QStringLiteral("build_gost_docx"),
+        QStringLiteral("build_gost_xlsx"),
+        QStringLiteral("parse_expertise_remarks"),
+        QStringLiteral("build_expertise_response_docx"),
+        QStringLiteral("create_dwg_drawing"),
+        QStringLiteral("web_search"),
+        QStringLiteral("search_web_images"),
+        QStringLiteral("fetch_web_page"),
+        QStringLiteral("audit_normative_references"),
+        QStringLiteral("compare_document_versions"),
+        QStringLiteral("inspect_pdf_booklet"),
+        QStringLiteral("merge_pdf_files"),
+        QStringLiteral("inspect_word_structure"),
+        QStringLiteral("review_word_document"),
+        QStringLiteral("convert_to_pdf"),
+        QStringLiteral("merge_word_documents"),
+        QStringLiteral("inspect_excel_structure"),
+        QStringLiteral("audit_excel_formulas"),
+        QStringLiteral("build_excel_pro"),
+        QStringLiteral("merge_excel_specs"),
+        QStringLiteral("generate_iul_docx"),
+        QStringLiteral("assemble_expertise_booklet"),
+        QStringLiteral("audit_project_consistency"),
+        QStringLiteral("audit_ifc_model"),
+        QStringLiteral("extract_ifc_boq"),
+        QStringLiteral("diff_ifc_models")
+    };
+    return kHeavyTools;
+}
+
+} // namespace
+
+QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope) const
+{
+    Q_UNUSED(scope);
+    const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
+    const bool useGlobalCache = mExtraProviders.isEmpty();
+
+    static QMutex sAllDefsMutex;
+    static quint64 sAllDefsGen = 0;
+    static QHash<bool, QJsonArray> sAllDefsCache;
+    if (useGlobalCache) {
+        QMutexLocker lk(&sAllDefsMutex);
+        if (sAllDefsGen == globalGen) {
+            auto it = sAllDefsCache.constFind(compact);
+            if (it != sAllDefsCache.constEnd()) {
+                return it.value();
+            }
+        }
+    }
+
+    QJsonArray out;
+    const QJsonArray defs = toolDefinitions();
+    for (const QJsonValue &val : defs) {
+        const QJsonObject def = val.toObject();
+        const QString name = def.value("name").toString();
+        if (name == QLatin1String("enable_tool_group")) continue;
+
+        QJsonObject fn;
+        fn.insert("name", name);
+        const QString desc = def.value("description").toString();
+        fn.insert("description", compact ? shortenCompactDesc(desc, 62) : desc);
+        const QJsonObject schema = def.value("inputSchema").toObject();
+        fn.insert("parameters", compact ? compactToolSchema(schema, 0) : schema);
+
+        QJsonObject wrapper;
+        wrapper.insert("type", "function");
+        wrapper.insert("function", fn);
+        out.append(wrapper);
+    }
+
+    if (useGlobalCache) {
+        QMutexLocker lk(&sAllDefsMutex);
+        if (sAllDefsGen != globalGen) {
+            sAllDefsCache.clear();
+            sAllDefsGen = globalGen;
+        }
+        sAllDefsCache.insert(compact, out);
+    }
+    return out;
+}
+
+QStringList AiAgentService::allToolGroupIds()
+{
+    QStringList ids = {
+        QStringLiteral("word"), QStringLiteral("excel"),
+        QStringLiteral("dwg_analysis"), QStringLiteral("dwg_edit"), QStringLiteral("bim"),
+        QStringLiteral("expertise_pdf")
+    };
+    const QList<IAiToolProvider *> providers = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        for (const QString &gid : p->extraToolGroupOrder()) {
+            if (!gid.isEmpty() && !ids.contains(gid)) {
+                ids.append(gid);
+            }
+        }
+        const QHash<QString, QSet<QString>> pg = p->toolGroups();
+        for (auto it = pg.constBegin(); it != pg.constEnd(); ++it) {
+            if (!it.key().isEmpty() && !ids.contains(it.key())) {
+                ids.append(it.key());
+            }
+        }
+    }
+    for (const QString &tail : {QStringLiteral("scheduler"), QStringLiteral("local_folders")}) {
+        if (!ids.contains(tail)) ids.append(tail);
+    }
+    return ids;
+}
+
+QString AiAgentService::toolGroupDescription(const QString &groupId)
+{
+    const QList<IAiToolProvider *> providers = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        const QHash<QString, QString> descs = p->toolGroupDescriptions();
+        auto it = descs.constFind(groupId);
+        if (it != descs.constEnd() && !it.value().isEmpty()) {
+            return it.value();
+        }
+    }
+    if (groupId == QLatin1String("word")) return QStringLiteral("Word: правка, ревью/примечания/Track Changes, сборка ГОСТ DOCX, склейка, PDF");
+    if (groupId == QLatin1String("excel")) return QStringLiteral("Excel: аудит формул, правка ячеек/строк, генерация/сводка ВОР и спецификаций");
+    if (groupId == QLatin1String("dwg_analysis")) return QStringLiteral("DWG-анализ: нормоконтроль, коллизии, MEP-расчёт, ВОР/спецификация, diff, рендер");
+    if (groupId == QLatin1String("dwg_edit")) return QStringLiteral("DWG-правка/черчение: построение и правка геометрии, атрибуты, текст, слои, альбом PDF, IFC/PDF→DWG");
+    if (groupId == QLatin1String("bim")) return QStringLiteral("ТИМ / BIM / OpenBIM IFC: входной контроль МГЭ/СП 333, ВОР и экспликация помещений, GlobalId diff");
+    if (groupId == QLatin1String("expertise_pdf")) return QStringLiteral("Экспертиза/PDF: инспекция/склейка PDF, ИУЛ (MD5/CRC32), сборка тома 783/пр, замечания, сквозной аудит, аудит ГОСТ/СП");
+    if (groupId == QLatin1String("scheduler")) return QStringLiteral("Расписание (cron): создание, просмотр, изменение и удаление автоматических задач по времени");
+    if (groupId == QLatin1String("local_folders")) return QStringLiteral("Прикреплённые папки: безопасный read-only просмотр файлов и подпапок внутри папок, переданных инженером в чат");
+    return groupId;
+}
+
+QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMessage,
+                                                         const QStringList &attachedExtensions)
+{
+    QSet<QString> groups;
+    for (const QString &rawExt : attachedExtensions) {
+        const QString e = rawExt.trimmed().toLower().remove(QChar('.'));
+        if (e == QLatin1String("docx") || e == QLatin1String("doc") || e == QLatin1String("rtf")) {
+            groups.insert(QStringLiteral("word"));
+        } else if (e == QLatin1String("xlsx") || e == QLatin1String("xls") || e == QLatin1String("csv")) {
+            groups.insert(QStringLiteral("excel"));
+        } else if (e == QLatin1String("dwg") || e == QLatin1String("dxf")) {
+            groups.insert(QStringLiteral("dwg_analysis"));
+            groups.insert(QStringLiteral("dwg_edit"));
+        } else if (e == QLatin1String("ifc") || e == QLatin1String("rvt") || e == QLatin1String("nwd") || e == QLatin1String("nwc")) {
+            groups.insert(QStringLiteral("bim"));
+        } else if (e == QLatin1String("geojson")) {
+            groups.insert(QStringLiteral("dwg_edit"));
+            groups.insert(QStringLiteral("dwg_analysis"));
+        } else if (e == QLatin1String("pdf")) {
+            groups.insert(QStringLiteral("expertise_pdf"));
+        }
+    }
+
+    const QString t = userMessage.toLower();
+    auto hasAny = [&](std::initializer_list<const char *> kws) -> bool {
+        for (const char *kw : kws) {
+            if (t.contains(QString::fromUtf8(kw))) return true;
+        }
+        return false;
+    };
+
+    if (hasAny({"word", "docx", "пояснительн", " пз", "реценз", "примечан", "исправлен", "track changes", "раздел", "титул", "шаблон"})) {
+        groups.insert(QStringLiteral("word"));
+    }
+    if (hasAny({"excel", "xlsx", "таблиц", "смет", "формул", "вор", "ведомост", "спецификац", "ячейк", "итого", "сводн"})) {
+        groups.insert(QStringLiteral("excel"));
+    }
+    if (hasAny({"dwg", "dxf", "чертеж", "чертёж", "autocad", "xref", "подложк", "коллиз", "штамп", "блок", "уго", "кабел", "воздуховод", "труб", "вентилятор", "светильник", "помещен", "пуэ", "аксонометр", "однолинейн", "армирован", "врс", "профил", "экспликац"})) {
+        groups.insert(QStringLiteral("dwg_analysis"));
+    }
+    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим"})) {
+        groups.insert(QStringLiteral("bim"));
+    }
+    if (hasAny({"начерт", "нарису", "постро", "спроектир", "сделай черт", "выпусти черт", "поправь черт", "измени черт", "исправь черт", "атрибут", "слои", "слой", "альбом", "конверт", "ifc", "geojson", "размер", "оси спдс", "аксонометр", "однолинейн", "шкаф", "щит", "профил", "пирог", "гребёнк", "гребенк", "армирован", "врс", "общие данные", "лестниц", "сварн", "план этажа", "облак", "очист", "overkill"})) {
+        groups.insert(QStringLiteral("dwg_edit"));
+    }
+    if (hasAny({"pdf", "иул", "md5", "crc32", "783", "экспертиз", "мгэ", "ггэ", "замечан", "буклет", "том ", "гост", "снип", "нормоконтрол", "сверь", "сравни", "расхожден", "актуальн"})) {
+        groups.insert(QStringLiteral("expertise_pdf"));
+    }
+    if (hasAny({"расписан", "cron", "крон", "каждый день", "ежедневн", "еженедельн", "ежечасн",
+                "по будням", "по понедельн", "по вторник", "по сред", "по четверг", "по пятниц",
+                "напомин", "автозапуск", "запускался", "запускай", "периодич", "регулярн",
+                "по времени", "таймер", "будильник", "schedule", "every day", "daily", "weekly"})) {
+        groups.insert(QStringLiteral("scheduler"));
+    }
+    if (hasAny({"папк", "каталог", "директори", "folder"})) {
+        groups.insert(QStringLiteral("local_folders"));
+    }
+
+    const QList<IAiToolProvider *> providers = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        const QSet<QString> extra = p->detectToolGroups(t, attachedExtensions);
+        for (const QString &g : extra) {
+            groups.insert(g);
+        }
+    }
+    return groups;
+}
+
+QSet<QString> AiAgentService::groupsContainingTool(const QString &toolName)
+{
+    QSet<QString> out;
+    const QHash<QString, QSet<QString>> gmap = mergedToolGroupsMap(AiHostRegistry::globalToolProviders());
+    for (auto it = gmap.constBegin(); it != gmap.constEnd(); ++it) {
+        if (it.value().contains(toolName)) out.insert(it.key());
+    }
+    if (toolName == QLatin1String("inspect_word_structure")) out.insert(QStringLiteral("word"));
+    else if (toolName == QLatin1String("inspect_excel_structure")) out.insert(QStringLiteral("excel"));
+    else if (toolName == QLatin1String("inspect_dwg")) out.insert(QStringLiteral("dwg_analysis"));
+    return out;
+}
+
+QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QSet<QString> &activeGroups) const
+{
+    const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
+    const bool useGlobalCache = mExtraProviders.isEmpty();
+
+    QStringList sortedGroups = activeGroups.values();
+    std::sort(sortedGroups.begin(), sortedGroups.end());
+    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|")) + sortedGroups.join(QLatin1Char(','));
+
+    static QMutex sGroupDefsMutex;
+    static quint64 sGroupDefsGen = 0;
+    static QHash<QString, QJsonArray> sGroupDefsCache;
+    if (useGlobalCache) {
+        QMutexLocker lk(&sGroupDefsMutex);
+        if (sGroupDefsGen == globalGen) {
+            auto it = sGroupDefsCache.constFind(cacheKey);
+            if (it != sGroupDefsCache.constEnd()) {
+                return it.value();
+            }
+        }
+    }
+
+    const QList<IAiToolProvider *> providers = activeToolProviders();
+    QSet<QString> allowed = mergedProgressiveCoreTools(providers);
+    const QHash<QString, QSet<QString>> gmap = mergedToolGroupsMap(providers);
+    for (const QString &gid : activeGroups) {
+        const auto it = gmap.constFind(gid);
+        if (it != gmap.constEnd()) {
+            for (const QString &t : it.value()) allowed.insert(t);
+        }
+    }
+
+    QJsonArray out;
+    const QJsonArray defs = toolDefinitions();
+    for (const QJsonValue &val : defs) {
+        const QJsonObject def = val.toObject();
+        const QString name = def.value("name").toString();
+        if (!allowed.contains(name)) continue;
+
+        QJsonObject fn;
+        fn.insert("name", name);
+        const QString desc = def.value("description").toString();
+        const bool keepFull = (name == QLatin1String("enable_tool_group"));
+        fn.insert("description", (compact && !keepFull) ? shortenCompactDesc(desc, 96) : desc);
+        const QJsonObject schema = def.value("inputSchema").toObject();
+        fn.insert("parameters", (compact && !keepFull) ? compactToolSchema(schema, 0) : schema);
+
+        out.append(QJsonObject{{"type", "function"}, {"function", fn}});
+    }
+
+    if (useGlobalCache) {
+        QMutexLocker lk(&sGroupDefsMutex);
+        if (sGroupDefsGen != globalGen) {
+            sGroupDefsCache.clear();
+            sGroupDefsGen = globalGen;
+        }
+        if (sGroupDefsCache.size() > 128) sGroupDefsCache.clear();
+        sGroupDefsCache.insert(cacheKey, out);
+    }
+    return out;
+}
+
+QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
+                                                   const QJsonObject &rawArgs,
+                                                   QStringList *notesOut)
+{
+    static QMutex sPropsMutex;
+    static quint64 sPropsGen = 0;
+    static QHash<QString, QJsonObject> sSchemaPropsByTool;
+    const quint64 curGen = AiHostRegistry::toolProvidersGeneration();
+
+    QJsonObject schemaProps;
+    {
+        QMutexLocker lk(&sPropsMutex);
+        if (sPropsGen != curGen || sSchemaPropsByTool.isEmpty()) {
+            sSchemaPropsByTool.clear();
+            AiAgentService tmp;
+            for (const QJsonValue &v : tmp.toolDefinitions()) {
+                const QJsonObject d = v.toObject();
+                sSchemaPropsByTool.insert(
+                    d.value("name").toString(),
+                    d.value("inputSchema").toObject().value("properties").toObject());
+            }
+            sPropsGen = curGen;
+        }
+        schemaProps = sSchemaPropsByTool.value(toolName);
+    }
+
+    QJsonObject args = rawArgs;
+
+    // 1. Safe parameter name aliasing
+    if (!schemaProps.isEmpty()) {
+        struct AliasRule { const char *alias; const char *canonical; };
+        static const AliasRule kAliases[] = {
+            {"path", "file_path"}, {"filepath", "file_path"}, {"filename", "file_path"},
+            {"file", "file_path"}, {"doc_path", "file_path"}, {"docx_path", "file_path"},
+            {"xlsx_path", "file_path"}, {"pdf_path", "file_path"}, {"dwg_path", "file_path"},
+            {"file_path", "dwg_path"}, {"path", "dwg_path"},
+            {"id", "plot_id"}, {"doc_id", "plot_id"}, {"document_id", "plot_id"},
+            {"proj_id", "project_id"},
+            {"sheet_name", "sheet"}, {"worksheet", "sheet"}, {"sheet_index", "sheet"}, {"target_sheet", "sheet"},
+            {"table_idx", "table_index"}, {"tbl_index", "table_index"},
+            {"find_replace", "replacements"}, {"replace", "replacements"}, {"text_replacements", "replacements"},
+            {"cells", "edit_cells"}, {"cells", "edit_table_cells"},
+            {"file_old", "file_path_old"}, {"old_file", "file_path_old"}, {"old_path", "file_path_old"}, {"path_old", "file_path_old"}, {"dwg_old", "file_path_old"},
+            {"file_new", "file_path_new"}, {"new_file", "file_path_new"}, {"new_path", "file_path_new"}, {"path_new", "file_path_new"}, {"dwg_new", "file_path_new"},
+            {"file_path_old", "file_old"}, {"old_file", "file_old"}, {"old_path", "file_old"}, {"path_old", "file_old"}, {"dwg_old", "file_old"},
+            {"file_path_new", "file_new"}, {"new_file", "file_new"}, {"new_path", "file_new"}, {"path_new", "file_new"}, {"dwg_new", "file_new"},
+            {"group", "groups"}, {"tool_groups", "groups"},
+            {"path", "folder_path"}, {"dir", "folder_path"}, {"directory", "folder_path"}, {"folder", "folder_path"},
+            {"q", "query"}, {"search", "query"}
+        };
+        for (const auto &rule : kAliases) {
+            const QString aKey = QString::fromLatin1(rule.alias);
+            const QString cKey = QString::fromLatin1(rule.canonical);
+            if (args.contains(aKey) && !args.contains(cKey) &&
+                !schemaProps.contains(aKey) && schemaProps.contains(cKey)) {
+                args.insert(cKey, args.take(aKey));
+                if (notesOut) notesOut->append(QStringLiteral("%1→%2").arg(aKey, cKey));
+            }
+        }
+    }
+
+    // 2b. Tool-specific semantic auto-recovery
+    if (toolName == QLatin1String("engineering_calc")) {
+        static const QSet<QString> kCalcFormulas = {
+            QStringLiteral("three_phase_current"), QStringLiteral("3phase_current"),
+            QStringLiteral("single_phase_current"), QStringLiteral("1phase_current"),
+            QStringLiteral("voltage_drop"), QStringLiteral("pipe_flow"),
+            QStringLiteral("pipe_volume"), QStringLiteral("heat_power"),
+            QStringLiteral("steel_pipe_weight"), QStringLiteral("concrete_volume")
+        };
+        const QString mLow = args.value("mode").toString().trimmed().toLower();
+        if (kCalcFormulas.contains(mLow)) {
+            if (!args.contains("formula") || args.value("formula").toString().trimmed().isEmpty()) {
+                args.insert("formula", mLow);
+            }
+            args.insert("mode", QStringLiteral("formula"));
+            if (notesOut) notesOut->append(QStringLiteral("mode:%1→formula").arg(mLow));
+        }
+    } else if (toolName == QLatin1String("render_dwg_region")) {
+        const QString ef = args.value("export_format").toString().trimmed().toLower();
+        if (ef == QLatin1String("png") || ef == QLatin1String("jpg") ||
+            ef == QLatin1String("jpeg") || ef == QLatin1String("image") || ef == QLatin1String("raster")) {
+            args.remove("export_format");
+            if (notesOut) notesOut->append(QStringLiteral("export_format:%1→png_default").arg(ef));
+        }
+    }
+
+    // 2. Type coercion for common mid-tier LLM serialization mistakes
+    for (auto it = schemaProps.constBegin(); it != schemaProps.constEnd(); ++it) {
+        const QString key = it.key();
+        if (!args.contains(key)) continue;
+        const QJsonObject pSchema = it.value().toObject();
+        const QString expectedType = pSchema.value("type").toString();
+        const QJsonValue cur = args.value(key);
+
+        if (expectedType == QLatin1String("object") && cur.isString()) {
+            const QByteArray raw = cur.toString().trimmed().toUtf8();
+            if (raw.startsWith('{')) {
+                const QJsonDocument parsed = QJsonDocument::fromJson(raw);
+                if (parsed.isObject()) {
+                    args.insert(key, parsed.object());
+                    if (notesOut) notesOut->append(QStringLiteral("%1:str→obj").arg(key));
+                }
+            }
+        } else if (expectedType == QLatin1String("array") && cur.isString()) {
+            const QString s = cur.toString().trimmed();
+            if (s.startsWith('[')) {
+                const QJsonDocument parsed = QJsonDocument::fromJson(s.toUtf8());
+                if (parsed.isArray()) {
+                    args.insert(key, parsed.array());
+                    if (notesOut) notesOut->append(QStringLiteral("%1:str→arr").arg(key));
+                }
+            } else if (!s.isEmpty() && pSchema.value("items").toObject().value("type").toString() == QLatin1String("string")) {
+                args.insert(key, QJsonArray{s});
+                if (notesOut) notesOut->append(QStringLiteral("%1:str→[str]").arg(key));
+            }
+        } else if (expectedType == QLatin1String("integer") && cur.isString()) {
+            bool ok = false;
+            const int iv = cur.toString().trimmed().toInt(&ok);
+            if (ok) {
+                args.insert(key, iv);
+                if (notesOut) notesOut->append(QStringLiteral("%1:str→int").arg(key));
+            }
+        } else if (expectedType == QLatin1String("number") && cur.isString()) {
+            QString s = cur.toString().trimmed();
+            s.replace(QLatin1Char(','), QLatin1Char('.'));
+            bool ok = false;
+            const double dv = s.toDouble(&ok);
+            if (ok) {
+                args.insert(key, dv);
+                if (notesOut) notesOut->append(QStringLiteral("%1:str→num").arg(key));
+            }
+        } else if (expectedType == QLatin1String("boolean") && cur.isString()) {
+            const QString s = cur.toString().trimmed().toLower();
+            if (s == QLatin1String("true") || s == QLatin1String("1") || s == QLatin1String("yes") || s == QLatin1String("да")) {
+                args.insert(key, true);
+                if (notesOut) notesOut->append(QStringLiteral("%1:str→bool").arg(key));
+            } else if (s == QLatin1String("false") || s == QLatin1String("0") || s == QLatin1String("no") || s == QLatin1String("нет")) {
+                args.insert(key, false);
+                if (notesOut) notesOut->append(QStringLiteral("%1:str→bool").arg(key));
+            }
+        }
+    }
+
+    // 3. Domain-specific nested normalization
+    if (toolName == QLatin1String("edit_dwg_attributes") && args.value("updates").isArray()) {
+        QJsonArray upd = args.value("updates").toArray();
+        bool changed = false;
+        for (int i = 0; i < upd.size(); ++i) {
+            if (!upd.at(i).isObject()) continue;
+            QJsonObject u = upd.at(i).toObject();
+            if (!u.contains("new_value")) {
+                if (u.contains("value")) {
+                    u.insert("new_value", u.take("value"));
+                    changed = true;
+                    if (notesOut) notesOut->append(QStringLiteral("updates[%1].value→new_value").arg(i));
+                } else if (u.contains("text")) {
+                    u.insert("new_value", u.take("text"));
+                    changed = true;
+                    if (notesOut) notesOut->append(QStringLiteral("updates[%1].text→new_value").arg(i));
+                }
+            }
+            upd[i] = u;
+        }
+        if (changed) args.insert("updates", upd);
+    } else if ((toolName == QLatin1String("edit_word_document") || toolName == QLatin1String("review_word_document"))) {
+        if (args.value("edit_table_cells").isArray()) {
+            QJsonArray cells = args.value("edit_table_cells").toArray();
+            bool changed = false;
+            for (int i = 0; i < cells.size(); ++i) {
+                if (!cells.at(i).isObject()) continue;
+                QJsonObject c = cells.at(i).toObject();
+                if (!c.contains("text")) {
+                    for (const char *alt : {"value", "new_text", "content"}) {
+                        if (c.contains(QLatin1String(alt))) {
+                            c.insert("text", c.take(QLatin1String(alt)));
+                            changed = true;
+                            if (notesOut) notesOut->append(QStringLiteral("edit_table_cells[%1].%2→text").arg(i).arg(QLatin1String(alt)));
+                            break;
+                        }
+                    }
+                }
+                cells[i] = c;
+            }
+            if (changed) args.insert("edit_table_cells", cells);
+        }
+        if (args.value("comments").isArray()) {
+            QJsonArray cmts = args.value("comments").toArray();
+            bool changed = false;
+            static const QRegularExpression tblTargetRe(QStringLiteral("^(?:table_index|table|tbl)\\s*[:#]?\\s*(\\d+)$"), QRegularExpression::CaseInsensitiveOption);
+            for (int i = 0; i < cmts.size(); ++i) {
+                if (!cmts.at(i).isObject()) continue;
+                QJsonObject c = cmts.at(i).toObject();
+                if (!c.contains("anchor_text") && !c.contains("element_index") && !c.contains("table_index")) {
+                    for (const char *alt : {"anchor", "target_text", "quote", "match", "target"}) {
+                        const QString ak = QLatin1String(alt);
+                        if (!c.contains(ak)) continue;
+                        const QString av = c.value(ak).toVariant().toString().trimmed();
+                        if (av.isEmpty()) continue;
+                        const auto tm = tblTargetRe.match(av);
+                        bool numOk = false;
+                        const int numIdx = av.toInt(&numOk);
+                        if (tm.hasMatch()) {
+                            c.insert("table_index", tm.captured(1).toInt());
+                            c.remove(ak);
+                            changed = true;
+                            if (notesOut) notesOut->append(QStringLiteral("comments[%1].%2→table_index").arg(i).arg(ak));
+                        } else if (numOk && numIdx >= 0 && (ak == QLatin1String("anchor") || ak == QLatin1String("target"))) {
+                            c.insert("element_index", numIdx);
+                            c.remove(ak);
+                            changed = true;
+                            if (notesOut) notesOut->append(QStringLiteral("comments[%1].%2→element_index").arg(i).arg(ak));
+                        } else {
+                            c.insert("anchor_text", c.take(ak));
+                            changed = true;
+                            if (notesOut) notesOut->append(QStringLiteral("comments[%1].%2→anchor_text").arg(i).arg(ak));
+                        }
+                        break;
+                    }
+                }
+                cmts[i] = c;
+            }
+            if (changed) args.insert("comments", cmts);
+        }
+    } else if (toolName == QLatin1String("edit_excel_document")) {
+        if (!args.contains("sheet") && args.contains("sheet_num")) {
+            const QString sn = args.value("sheet_num").toString().trimmed();
+            bool pureInt = false;
+            sn.toInt(&pureInt);
+            if (!sn.isEmpty() && !pureInt) {
+                args.insert("sheet", sn);
+                if (notesOut) notesOut->append(QStringLiteral("sheet_num→sheet"));
+            }
+        }
+    } else if (toolName == QLatin1String("generate_iul_docx")) {
+        if ((!args.contains("files") || args.value("files").toArray().isEmpty())) {
+            const QString fp = !args.value("file_path").toString().trimmed().isEmpty()
+                ? args.value("file_path").toString().trimmed()
+                : args.value("pdf_path").toString().trimmed();
+            if (!fp.isEmpty()) {
+                args.insert("files", QJsonArray{fp});
+                if (notesOut) notesOut->append(QStringLiteral("file_path→files[]"));
+            }
+        }
+    } else if (toolName == QLatin1String("engineering_calc")) {
+        if (args.value("mode").toString().trimmed().compare(QStringLiteral("expressions"), Qt::CaseInsensitive) == 0) {
+            args.insert("mode", QStringLiteral("expression"));
+            if (notesOut) notesOut->append(QStringLiteral("mode:expressions→expression"));
+        }
+    }
+    return args;
+}
+
+QStringList AiAgentService::suggestSimilarToolNames(const QString &unknownName, int maxSuggestions)
+{
+    static QMutex sNamesMutex;
+    static quint64 sNamesGen = 0;
+    static QStringList sAllNames;
+    const quint64 curGen = AiHostRegistry::toolProvidersGeneration();
+
+    QStringList allNames;
+    {
+        QMutexLocker lk(&sNamesMutex);
+        if (sNamesGen != curGen || sAllNames.isEmpty()) {
+            sAllNames.clear();
+            AiAgentService tmp;
+            for (const QJsonValue &v : tmp.toolDefinitions()) {
+                const QString n = v.toObject().value("name").toString();
+                if (!n.isEmpty()) sAllNames.append(n);
+            }
+            sNamesGen = curGen;
+        }
+        allNames = sAllNames;
+    }
+
+    const QString low = unknownName.trimmed().toLower();
+    if (low.isEmpty()) return {};
+
+    QList<QPair<int, QString>> scored;
+    const QStringList tokens = low.split(QRegularExpression(QStringLiteral("[^a-z0-9]+")), Qt::SkipEmptyParts);
+    for (const QString &cand : allNames) {
+        const QString cLow = cand.toLower();
+        int score = levenshteinDistance(low, cLow) * 10;
+        if (cLow.contains(low) || low.contains(cLow)) score -= 40;
+        for (const QString &tok : tokens) {
+            if (tok.size() >= 3 && cLow.contains(tok)) score -= 18;
+        }
+        scored.append({score, cand});
+    }
+    std::sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) {
+        return a.first < b.first;
+    });
+    QStringList out;
+    for (int i = 0; i < scored.size() && out.size() < qMax(1, maxSuggestions); ++i) {
+        out.append(scored[i].second);
+    }
+    return out;
+}
+
+bool AiAgentService::isReadOnlyTool(const QString &toolName) const
+{
+    const QJsonArray defs = toolDefinitions();
+    for (const QJsonValue &val : defs) {
+        const QJsonObject def = val.toObject();
+        if (def.value("name").toString() == toolName) {
+            return def.value("readOnly").toBool(false);
+        }
+    }
+    return false;
+}
+
+// =========================================================================
+// AiToolLoopGuard
+// =========================================================================
+
+void AiToolLoopGuard::reset()
+{
+    mExactCallCounts.clear();
+    mLastToolName.clear();
+    mConsecutiveErrorsOnTool = 0;
+    mConsecutiveNoOpsOnTool = 0;
+    mHighScoreBuiltDwgs.clear();
+}
+
+AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName, const QJsonObject &normalizedArgs)
+{
+    AiLoopGuardDecision dec;
+    if (toolName.trimmed().isEmpty() || toolName == QLatin1String("ask_user_options")) {
+        return dec;
+    }
+
+    const QString sig = toolName + QLatin1Char('|') +
+                        QString::fromUtf8(QJsonDocument(normalizedArgs).toJson(QJsonDocument::Compact));
+    const int count = mExactCallCounts.value(sig, 0) + 1;
+    mExactCallCounts.insert(sig, count);
+    dec.repeatCount = count;
+
+    if (count >= 3) {
+        dec.action = AiLoopGuardAction::BlockLoop;
+        dec.hint = QStringLiteral(
+            "⛔ LOOP BREAKER: инструмент «%1» вызван %2 раза с одинаковыми параметрами. "
+            "Повторный вызов заблокирован — смени подход/параметры или немедленно дай итоговый ответ пользователю.")
+            .arg(toolName).arg(count);
+        return dec;
+    }
+
+    if (toolName == mLastToolName && mConsecutiveErrorsOnTool >= 3) {
+        dec.action = AiLoopGuardAction::BlockLoop;
+        dec.hint = QStringLiteral(
+            "⛔ LOOP BREAKER: инструмент «%1» вернул ошибку %2 раза подряд. "
+            "Повторный вызов заблокирован — проверь схему/имена параметров, выбери другой инструмент или сообщи пользователю о проблеме.")
+            .arg(toolName).arg(mConsecutiveErrorsOnTool);
+        return dec;
+    }
+
+    if (toolName == mLastToolName && mConsecutiveNoOpsOnTool >= 3) {
+        dec.action = AiLoopGuardAction::BlockLoop;
+        dec.hint = QStringLiteral(
+            "⛔ LOOP BREAKER: инструмент «%1» выполнил 0 фактических изменений %2 раза подряд. "
+            "Повторный вызов заблокирован — проверь параметры правки или дай итоговый ответ пользователю.")
+            .arg(toolName).arg(mConsecutiveNoOpsOnTool);
+        return dec;
+    }
+
+    if (count == 2) {
+        dec.action = AiLoopGuardAction::WarnRepeat;
+        dec.hint = QStringLiteral(
+            "⚠️ LOOP BREAKER: инструмент «%1» уже вызывался в этом ходе с точно такими же параметрами. "
+            "НЕ повторяй тот же вызов в 3-й раз — используй уже полученный результат, измени параметры или переходи к итоговому ответу!")
+            .arg(toolName);
+        return dec;
+    }
+
+    if (toolName == QLatin1String("build_dwg_drawing")) {
+        const QString outPath = QDir::cleanPath(normalizedArgs.value("output_path").toString().trimmed()).toLower();
+        if (!outPath.isEmpty() && mHighScoreBuiltDwgs.contains(outPath)) {
+            dec.action = AiLoopGuardAction::WarnRepeat;
+            dec.hint = QStringLiteral(
+                "⚠️ Чертёж «%1» уже успешно построен с высокой оценкой (≥90/100, 0 коллизий на листе). "
+                "Избегай лишних пересборок — переходи к следующему требованию или итоговому ответу.")
+                .arg(normalizedArgs.value("output_path").toString().trimmed());
+            return dec;
+        }
+    }
+
+    return dec;
+}
+
+QString AiToolLoopGuard::recordResult(const QString &toolName, const QJsonObject &normalizedArgs, const QJsonObject &toolResult)
+{
+    if (toolName.trimmed().isEmpty() || toolName == QLatin1String("ask_user_options")) {
+        return {};
+    }
+
+    const bool ok = toolResult.value("ok").toBool();
+    const QJsonObject resObj = toolResult.value("result").toObject();
+    const bool hasScriptLog = !resObj.value("script_log").toArray().isEmpty();
+    const bool isDiagnosticScript = (toolName == QLatin1String("modify_dwg_geometry") && hasScriptLog);
+    const bool noOp = ok && resObj.value("no_effective_changes").toBool(false) && !isDiagnosticScript;
+
+    if (toolName != mLastToolName) {
+        mLastToolName = toolName;
+        mConsecutiveErrorsOnTool = 0;
+        mConsecutiveNoOpsOnTool = 0;
+    }
+
+    if (!ok) {
+        ++mConsecutiveErrorsOnTool;
+        mConsecutiveNoOpsOnTool = 0;
+        if (mConsecutiveErrorsOnTool == 2) {
+            return QStringLiteral(
+                "⚠️ LOOP BREAKER: инструмент «%1» вернул ошибку 2 раза подряд. "
+                "Внимательно прочитай текст ошибки и исправь имена/формат параметров перед следующей попыткой, иначе 3-й повтор будет заблокирован!")
+                .arg(toolName);
+        }
+        return {};
+    }
+
+    mConsecutiveErrorsOnTool = 0;
+    if (noOp) {
+        ++mConsecutiveNoOpsOnTool;
+        if (mConsecutiveNoOpsOnTool == 2) {
+            return QStringLiteral(
+                "⚠️ LOOP BREAKER: инструмент «%1» 2 раза подряд выполнил 0 фактических изменений (no_effective_changes). "
+                "Обязательно проверь и исправь параметры правки (edit_cells / replacements / handles) или сообщи пользователю, что искомое не найдено!")
+                .arg(toolName);
+        }
+        return {};
+    }
+
+    mConsecutiveNoOpsOnTool = 0;
+
+    if (toolName == QLatin1String("build_dwg_drawing")) {
+        const QJsonObject qr = resObj.value("quality_report").toObject();
+        const int score = qr.value("score").toInt(-1);
+        const int paperCol = qr.value("paper_space_collisions").toInt(-1);
+        const bool noFixes = qr.value("actionable_fixes").toArray().isEmpty();
+        const QString scriptRefine = resObj.value("script_refinement_hint").toString().trimmed();
+        const bool isScript = resObj.contains("script_stats");
+        const int scriptEnts = resObj.value("script_stats").toObject().value("entities_created").toInt(0);
+
+        if (!scriptRefine.isEmpty()) {
+            return scriptRefine;
+        }
+        if (score >= 90 && paperCol == 0) {
+            if (isScript && scriptEnts > 0 && scriptEnts < 40) {
+                return QStringLiteral(
+                    "Чертёж построен скриптом (оценка %1/100, %2 примитивов). "
+                    "Внимательно осмотри Vision PNG: если объект выглядит слишком схематично или не хватает деталей, "
+                    "доработай его за 1 проход через modify_dwg_geometry(cad_script=...) с cad.query/cad.clearLayer; "
+                    "если детализация достаточная — переходи к итоговому ответу.")
+                    .arg(score).arg(scriptEnts);
+            }
+            const QString outPath = QDir::cleanPath(resObj.value("output_path").toString(
+                normalizedArgs.value("output_path").toString()).trimmed()).toLower();
+            if (!outPath.isEmpty()) mHighScoreBuiltDwgs.insert(outPath);
+            if (noFixes) {
+                return QStringLiteral(
+                    "Чертёж успешно построен (оценка %1/100, 0 коллизий на листе, 0 замечаний скорера). "
+                    "Оцени прикреплённый Vision PNG: если визуальных дефектов нет — не пересобирай чертёж заново и переходи к следующему требованию или итоговому ответу; "
+                    "если на рендере заметна неточность, исправь её точечно через modify_dwg_geometry.")
+                    .arg(score);
+            }
+        }
+    }
+
+    return {};
+}
+
+QJsonObject AiAgentService::makeOk(const QJsonValue &result)
+{
+    return QJsonObject{{"ok", true}, {"result", result}};
+}
+
+QJsonObject AiAgentService::makeError(const QString &message)
+{
+    return QJsonObject{{"ok", false}, {"error", message}};
+}
+
+// =========================================================================
+// Tool Execution & Provider Orchestration
+// =========================================================================
+
+QJsonObject AiAgentService::executeTool(const QString &toolName, const QJsonObject &rawArguments)
+{
+    auto silentGuard = AiHostRegistry::host()->createSilentLogGuard();
+    const QJsonObject arguments = normalizeToolArguments(toolName, rawArguments);
+
+    auto dispatch = [&]() -> QJsonObject {
+        if (toolName == QLatin1String("enable_tool_group")) {
+            const QJsonArray reqGroups = arguments.value("groups").toArray();
+            const QStringList validAll = allToolGroupIds();
+            QJsonArray activated;
+            QJsonArray unknown;
+            QJsonObject groupTools;
+            const QHash<QString, QSet<QString>> gmap = mergedToolGroupsMap(activeToolProviders());
+            for (const QJsonValue &gv : reqGroups) {
+                const QString g = gv.toString().trimmed().toLower();
+                if (gmap.contains(g)) {
+                    activated.append(g);
+                    QStringList tlist = gmap.value(g).values();
+                    tlist.sort();
+                    groupTools.insert(g, QJsonArray::fromStringList(tlist));
+                } else if (!g.isEmpty()) {
+                    unknown.append(g);
+                }
+            }
+            if (activated.isEmpty()) {
+                return makeError(QStringLiteral("Не указана ни одна валидная группа инструментов. Доступные группы: %1.")
+                                     .arg(validAll.join(QStringLiteral(", "))));
+            }
+            QJsonObject out{
+                {"activated_groups", activated},
+                {"loaded_tools", groupTools},
+                {"note", QStringLiteral("Инструменты указанных групп активированы и доступны на следующем шаге.")}
+            };
+            if (!unknown.isEmpty()) out.insert("unknown_groups", unknown);
+            return makeOk(out);
+        }
+
+        // Check registered host / plugin tool providers first (allows host overrides like get_context / parse_expertise_remarks)
+        const QList<IAiToolProvider *> providers = activeToolProviders();
+        for (IAiToolProvider *p : providers) {
+            if (p && p->handlesTool(toolName)) {
+                return p->executeTool(toolName, arguments);
+            }
+        }
+
+        // Built-in universal AiCore tools
+        if (toolName == QLatin1String("get_context")) return toolGetContext(arguments);
+        if (toolName == QLatin1String("get_domain_guide")) return toolGetDomainGuide(arguments);
+        if (toolName == QLatin1String("parse_expertise_remarks")) return AiCadOfficeEngine::parseExpertiseRemarks(arguments);
+        if (toolName == QLatin1String("build_expertise_response_docx")) return AiCadOfficeEngine::buildExpertiseResponseDocx(arguments);
+        if (toolName == QLatin1String("web_search")) return AiWebTools::webSearch(arguments);
+        if (toolName == QLatin1String("search_web_images")) return AiWebTools::searchImages(arguments);
+        if (toolName == QLatin1String("fetch_web_page")) return AiWebTools::fetchWebPage(arguments);
+        if (toolName == QLatin1String("engineering_calc")) return AiEngineeringTools::engineeringCalc(arguments);
+        if (toolName == QLatin1String("audit_normative_references") ||
+            toolName == QLatin1String("compare_document_versions") ||
+            toolName == QLatin1String("merge_pdf_files") ||
+            toolName == QLatin1String("audit_ifc_model") ||
+            toolName == QLatin1String("extract_ifc_boq") ||
+            toolName == QLatin1String("diff_ifc_models") ||
+            toolName == QLatin1String("edit_word_document") ||
+            toolName == QLatin1String("review_word_document") ||
+            toolName == QLatin1String("convert_to_pdf") ||
+            toolName == QLatin1String("merge_word_documents") ||
+            toolName == QLatin1String("inspect_excel_structure") ||
+            toolName == QLatin1String("audit_excel_formulas") ||
+            toolName == QLatin1String("build_excel_pro") ||
+            toolName == QLatin1String("merge_excel_specs") ||
+            toolName == QLatin1String("generate_iul_docx") ||
+            toolName == QLatin1String("assemble_expertise_booklet") ||
+            toolName == QLatin1String("audit_project_consistency") ||
+            toolName == QLatin1String("build_dwg_drawing") ||
+            toolName == QLatin1String("modify_dwg_geometry") ||
+            toolName == QLatin1String("diff_dwg_drawings") ||
+            toolName == QLatin1String("convert_cad_bim") ||
+            toolName == QLatin1String("coordinate_project_drawings") ||
+            toolName == QLatin1String("analyze_mep_network") ||
+            toolName == QLatin1String("publish_dwg_album") ||
+            toolName == QLatin1String("extract_dwg_boq") ||
+            toolName == QLatin1String("build_gost_docx")) {
+            AiBackgroundToolTask task;
+            QString err;
+            if (!prepareBackgroundTool(toolName, arguments, task, &err)) return makeError(err);
+            return finalizeBackgroundTool(task, executeBackgroundTool(toolName, task.workerArgs));
+        }
+        if (toolName == QLatin1String("inspect_pdf_booklet")) return AiCadOfficeEngine::inspectPdfBooklet(arguments);
+        if (toolName == QLatin1String("read_document_content")) return AiCadOfficeEngine::readDocumentContent(arguments);
+        if (toolName == QLatin1String("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(arguments);
+        if (toolName == QLatin1String("inspect_word_structure")) return AiWordProEngine::inspectWordStructure(arguments);
+        if (toolName == QLatin1String("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(arguments);
+        if (toolName == QLatin1String("create_dwg_drawing")) return AiCadOfficeEngine::createDwgDrawing(arguments);
+        if (toolName == QLatin1String("extract_dwg_spec_data")) return AiDwgEngine::extractSpecBatch(arguments);
+        if (toolName == QLatin1String("inspect_dwg")) return AiDwgEngine::inspectDwg(arguments);
+        if (toolName == QLatin1String("audit_dwg")) return AiDwgEngine::auditDwg(arguments);
+        if (toolName == QLatin1String("render_dwg_preview")) return AiDwgEngine::renderDwgPreview(arguments);
+        if (toolName == QLatin1String("render_dwg_region")) return AiDwgEngine::renderDwgRegion(arguments);
+        if (toolName == QLatin1String("query_dwg_spatial")) return AiDwgEngine::queryDwgSpatial(arguments);
+        if (toolName == QLatin1String("edit_dwg_attributes")) return AiDwgEngine::editDwgAttributes(arguments);
+        if (toolName == QLatin1String("replace_dwg_text")) return AiDwgEngine::replaceDwgText(arguments);
+        if (toolName == QLatin1String("fix_dwg_layers")) return AiDwgEngine::fixDwgLayers(arguments);
+        if (toolName == QLatin1String("audit_purge_dwg")) return AiDwgEngine::auditPurgeDwg(arguments);
+        if (toolName == QLatin1String("build_gost_xlsx")) return AiCadOfficeEngine::buildGostXlsx(arguments);
+        if (toolName == QLatin1String("ask_user_options")) return toolAskUserOptions(arguments);
+        if (toolName == QLatin1String("manage_schedule")) return toolManageSchedule(arguments);
+        if (toolName == QLatin1String("list_attached_folder")) return toolListAttachedFolder(arguments);
+
+        const QStringList hints = suggestSimilarToolNames(toolName, 3);
+        const QString hintStr = hints.isEmpty()
+            ? QString()
+            : QStringLiteral(" Ближайшие доступные инструменты: %1. Если нужная группа ещё не подключена, вызовите enable_tool_group.")
+                  .arg(hints.join(QStringLiteral(", ")));
+        return makeError(QStringLiteral("Unknown tool: %1.%2").arg(toolName, hintStr));
+    };
+
+    QJsonObject res = dispatch();
+    if (!res.value("ok").toBool() && silentGuard && silentGuard->hasErrors()) {
+        res.insert("error", silentGuard->appendToError(res.value("error").toString()));
+    }
+    return res;
+}
+
+bool AiAgentService::isHeavyBackgroundTool(const QString &toolName)
+{
+    if (universalHeavyBackgroundTools().contains(toolName)) {
+        return true;
+    }
+    for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
+        if (p && p->isHeavyBackgroundTool(toolName)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AiAgentService::prepareBackgroundTool(const QString &toolName,
+                                           const QJsonObject &rawArguments,
+                                           AiBackgroundToolTask &taskOut,
+                                           QString *errOut)
+{
+    auto silentGuard = AiHostRegistry::host()->createSilentLogGuard();
+    const QJsonObject arguments = normalizeToolArguments(toolName, rawArguments);
+
+    taskOut = AiBackgroundToolTask{};
+    taskOut.toolName = toolName;
+    taskOut.originalArgs = arguments;
+    taskOut.workerArgs = arguments;
+
+    const QList<IAiToolProvider *> providers = activeToolProviders();
+
+    // 1. Provider-owned heavy background tool (e.g. index_project_archive / search_archive_content)
+    for (IAiToolProvider *p : providers) {
+        if (p && p->isHeavyBackgroundTool(toolName)) {
+            taskOut.ownerProviderId = p->providerId();
+            const bool ok = p->prepareBackgroundTool(toolName, arguments, taskOut, errOut);
+            if (!ok && errOut && silentGuard && silentGuard->hasErrors()) {
+                *errOut = silentGuard->appendToError(*errOut);
+            }
+            return ok;
+        }
+    }
+
+    // 2. Universal heavy background tool: allow providers to pre-process host document IDs / XRefs on caller thread
+    bool ok = true;
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        if (!p->preprocessUniversalBackgroundTool(toolName, arguments, taskOut, errOut)) {
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok && arguments.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+        taskOut.needsPostUpload = false;
+        taskOut.workerArgs.insert(QStringLiteral("_no_db_upload"), true);
+    }
+    if (!ok && errOut && silentGuard && silentGuard->hasErrors()) {
+        *errOut = silentGuard->appendToError(*errOut);
+    }
+    return ok;
+}
+
+QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs)
+{
+    for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
+        if (p && p->isHeavyBackgroundTool(toolName)) {
+            return p->executeBackgroundTool(toolName, workerArgs);
+        }
+    }
+
+    if (toolName == QStringLiteral("read_document_content")) return AiCadOfficeEngine::readDocumentContent(workerArgs);
+    if (toolName == QStringLiteral("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(workerArgs);
+    if (toolName == QStringLiteral("edit_word_document")) return AiCadOfficeEngine::editWordDocument(workerArgs);
+    if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);
+    if (toolName == QStringLiteral("create_dwg_drawing")) return AiCadOfficeEngine::createDwgDrawing(workerArgs);
+    if (toolName == QStringLiteral("build_dwg_drawing")) return AiDwgEngine::buildDwgDrawing(workerArgs);
+    if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
+    if (toolName == QStringLiteral("extract_dwg_spec_data")) return AiDwgEngine::extractSpecBatch(workerArgs);
+    if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
+    if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);
+    if (toolName == QStringLiteral("render_dwg_preview")) return AiDwgEngine::renderDwgPreview(workerArgs);
+    if (toolName == QStringLiteral("render_dwg_region")) return AiDwgEngine::renderDwgRegion(workerArgs);
+    if (toolName == QStringLiteral("query_dwg_spatial")) return AiDwgEngine::queryDwgSpatial(workerArgs);
+    if (toolName == QStringLiteral("diff_dwg_drawings")) return AiDwgEngine::diffDwgDrawings(workerArgs);
+    if (toolName == QStringLiteral("convert_cad_bim")) return AiDwgEngine::convertCadBim(workerArgs);
+    if (toolName == QStringLiteral("coordinate_project_drawings")) return AiDwgEngine::coordinateDwgDrawings(workerArgs);
+    if (toolName == QStringLiteral("analyze_mep_network")) return AiDwgEngine::analyzeMepNetwork(workerArgs);
+    if (toolName == QStringLiteral("publish_dwg_album")) return AiDwgEngine::publishDwgAlbum(workerArgs);
+    if (toolName == QStringLiteral("extract_dwg_boq")) return AiDwgEngine::extractDwgBoq(workerArgs);
+    if (toolName == QStringLiteral("edit_dwg_attributes")) return AiDwgEngine::editDwgAttributes(workerArgs);
+    if (toolName == QStringLiteral("replace_dwg_text")) return AiDwgEngine::replaceDwgText(workerArgs);
+    if (toolName == QStringLiteral("fix_dwg_layers")) return AiDwgEngine::fixDwgLayers(workerArgs);
+    if (toolName == QStringLiteral("audit_purge_dwg")) return AiDwgEngine::auditPurgeDwg(workerArgs);
+    if (toolName == QStringLiteral("build_gost_docx")) return AiCadOfficeEngine::buildGostDocx(workerArgs);
+    if (toolName == QStringLiteral("build_gost_xlsx")) return AiCadOfficeEngine::buildGostXlsx(workerArgs);
+    if (toolName == QStringLiteral("parse_expertise_remarks")) return AiCadOfficeEngine::parseExpertiseRemarks(workerArgs);
+    if (toolName == QStringLiteral("build_expertise_response_docx")) return AiCadOfficeEngine::buildExpertiseResponseDocx(workerArgs);
+    if (toolName == QStringLiteral("web_search")) return AiWebTools::webSearch(workerArgs);
+    if (toolName == QStringLiteral("search_web_images")) return AiWebTools::searchImages(workerArgs);
+    if (toolName == QStringLiteral("fetch_web_page")) return AiWebTools::fetchWebPage(workerArgs);
+    if (toolName == QStringLiteral("audit_normative_references")) return AiEngineeringTools::auditNormativeReferences(workerArgs);
+    if (toolName == QStringLiteral("compare_document_versions")) return AiEngineeringTools::compareDocumentVersions(workerArgs);
+    if (toolName == QStringLiteral("inspect_pdf_booklet")) return AiCadOfficeEngine::inspectPdfBooklet(workerArgs);
+    if (toolName == QStringLiteral("merge_pdf_files")) return AiCadOfficeEngine::mergePdfFiles(workerArgs);
+    if (toolName == QStringLiteral("inspect_word_structure")) return AiWordProEngine::inspectWordStructure(workerArgs);
+    if (toolName == QStringLiteral("review_word_document")) return AiWordProEngine::reviewWordDocument(workerArgs);
+    if (toolName == QStringLiteral("convert_to_pdf")) return AiCadOfficeEngine::convertToPdf(workerArgs);
+    if (toolName == QStringLiteral("merge_word_documents")) return AiWordProEngine::mergeWordDocuments(workerArgs);
+    if (toolName == QStringLiteral("inspect_excel_structure")) return AiExcelProEngine::inspectExcelStructure(workerArgs);
+    if (toolName == QStringLiteral("audit_excel_formulas")) return AiExcelProEngine::auditExcelFormulas(workerArgs);
+    if (toolName == QStringLiteral("build_excel_pro")) return AiExcelProEngine::buildExcelPro(workerArgs);
+    if (toolName == QStringLiteral("merge_excel_specs")) return AiExcelProEngine::mergeExcelSpecs(workerArgs);
+    if (toolName == QStringLiteral("generate_iul_docx")) return AiDeliverableEngine::generateIulDocx(workerArgs);
+    if (toolName == QStringLiteral("assemble_expertise_booklet")) return AiDeliverableEngine::assembleExpertiseBooklet(workerArgs);
+    if (toolName == QStringLiteral("audit_project_consistency")) return AiDeliverableEngine::auditCrossDocumentConsistency(workerArgs);
+    if (toolName == QStringLiteral("audit_ifc_model")) return AiBimEngine::auditIfcModel(workerArgs);
+    if (toolName == QStringLiteral("extract_ifc_boq")) return AiBimEngine::extractIfcBoq(workerArgs);
+    if (toolName == QStringLiteral("diff_ifc_models")) return AiBimEngine::diffIfcModels(workerArgs);
+    return makeError(QStringLiteral("Tool '%1' is not supported in background worker.").arg(toolName));
+}
+
+QJsonObject AiAgentService::finalizeBackgroundTool(const AiBackgroundToolTask &task, const QJsonObject &workerResult)
+{
+    auto silentGuard = AiHostRegistry::host()->createSilentLogGuard();
+    for (const QString &tmp : task.tempFilesToCleanup) {
+        if (!tmp.isEmpty() && QFileInfo::exists(tmp)) {
+            QFile::remove(tmp);
+        }
+    }
+
+    QJsonObject finalRes = workerResult;
+    if (!finalRes.value("ok").toBool()) {
+        if (silentGuard && silentGuard->hasErrors()) {
+            finalRes.insert("error", silentGuard->appendToError(finalRes.value("error").toString()));
+        }
+        return finalRes;
+    }
+
+    if (!task.postMergeFields.isEmpty()) {
+        QJsonObject rObj = finalRes.value("result").toObject();
+        for (auto it = task.postMergeFields.constBegin(); it != task.postMergeFields.constEnd(); ++it) {
+            if (!rObj.contains(it.key())) {
+                rObj.insert(it.key(), it.value());
+            }
+        }
+        finalRes.insert("result", rObj);
+    }
+
+    const QList<IAiToolProvider *> providers = activeToolProviders();
+    if (!task.ownerProviderId.isEmpty()) {
+        for (IAiToolProvider *p : providers) {
+            if (p && p->providerId() == task.ownerProviderId) {
+                finalRes = p->finalizeBackgroundTool(task, finalRes);
+                break;
+            }
+        }
+        return finalRes;
+    }
+
+    for (IAiToolProvider *p : providers) {
+        if (p) {
+            finalRes = p->postprocessUniversalBackgroundTool(task, finalRes);
+        }
+    }
+    return finalRes;
+}
+
+bool AiAgentService::isAsyncDbReadTool(const QString &toolName)
+{
+    for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
+        if (p && p->isAsyncDbReadTool(toolName)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QJsonObject AiAgentService::prepareAsyncDbToolArgs(const QString &toolName, const QJsonObject &rawArguments) const
+{
+    const QJsonObject arguments = normalizeToolArguments(toolName, rawArguments);
+    for (IAiToolProvider *p : activeToolProviders()) {
+        if (p && p->isAsyncDbReadTool(toolName)) {
+            return p->prepareAsyncDbToolArgs(toolName, arguments);
+        }
+    }
+    return arguments;
+}
+
+QJsonObject AiAgentService::executeAsyncDbReadTool(const QString &toolName, const QJsonObject &preparedArgs)
+{
+    for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
+        if (p && p->isAsyncDbReadTool(toolName)) {
+            return p->executeAsyncDbReadTool(toolName, preparedArgs);
+        }
+    }
+    return makeError(QStringLiteral("Async DB read tool '%1' is not registered.").arg(toolName));
+}
+
+// =========================================================================
+// Pure SQL Read-Only Safety Guard
+// =========================================================================
+
+bool AiAgentService::isSafeReadOnlySql(const QString &sql, QString *reasonOut)
+{
+    QString trimmed = sql.trimmed();
+    if (trimmed.isEmpty()) {
+        if (reasonOut) *reasonOut = "SQL query is empty.";
+        return false;
+    }
+    if (trimmed.endsWith(';')) {
+        trimmed.chop(1);
+        trimmed = trimmed.trimmed();
+    }
+
+    QString stripped;
+    stripped.reserve(trimmed.size());
+    const int n = trimmed.size();
+    bool inSingleQuote = false;
+    bool inLineComment = false;
+    int blockCommentDepth = 0;
+    for (int i = 0; i < n; ++i) {
+        const QChar c = trimmed.at(i);
+        const QChar next = (i + 1 < n) ? trimmed.at(i + 1) : QChar();
+        if (inLineComment) {
+            if (c == '\n') {
+                inLineComment = false;
+                stripped.append(' ');
+            }
+            continue;
+        }
+        if (blockCommentDepth > 0) {
+            if (c == '/' && next == '*') {
+                ++blockCommentDepth;
+                ++i;
+            } else if (c == '*' && next == '/') {
+                --blockCommentDepth;
+                ++i;
+                if (blockCommentDepth == 0) stripped.append(' ');
+            }
+            continue;
+        }
+        if (inSingleQuote) {
+            if (c == '\'') {
+                if (next == '\'') {
+                    ++i;
+                } else {
+                    inSingleQuote = false;
+                    stripped.append(' ');
+                }
+            }
+            continue;
+        }
+        if (c == '-' && next == '-') {
+            inLineComment = true;
+            ++i;
+            continue;
+        }
+        if (c == '/' && next == '*') {
+            blockCommentDepth = 1;
+            ++i;
+            continue;
+        }
+        if (c == '\'') {
+            inSingleQuote = true;
+            stripped.append(' ');
+            continue;
+        }
+        if (c == '$') {
+            if (reasonOut) *reasonOut = "Dollar-quoted SQL strings are not allowed in read-only queries.";
+            return false;
+        }
+        stripped.append(c);
+    }
+    if (inSingleQuote || blockCommentDepth > 0) {
+        if (reasonOut) *reasonOut = "Unterminated SQL string literal or comment.";
+        return false;
+    }
+
+    stripped = stripped.trimmed();
+    if (stripped.contains(';')) {
+        if (reasonOut) *reasonOut = "Multiple SQL statements are not allowed.";
+        return false;
+    }
+
+    const QRegularExpression startsRe(R"(^\s*(SELECT|WITH)\b)", QRegularExpression::CaseInsensitiveOption);
+    if (!startsRe.match(stripped).hasMatch()) {
+        if (reasonOut) *reasonOut = "Only SELECT / WITH ... SELECT statements are permitted.";
+        return false;
+    }
+
+    const QRegularExpression forbiddenRe(
+        R"(\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|MERGE|EXECUTE|EXEC|CALL|COPY|DO|INTO|LOCK|VACUUM|REINDEX|CLUSTER|DISCARD|PREPARE|DEALLOCATE|LISTEN|NOTIFY|UNLISTEN|SET|RESET)\b)",
+        QRegularExpression::CaseInsensitiveOption);
+    const auto match = forbiddenRe.match(stripped);
+    if (match.hasMatch()) {
+        if (reasonOut) *reasonOut = QString("Forbidden SQL keyword: %1").arg(match.captured(1));
+        return false;
+    }
+
+    const QRegularExpression lockingRe(
+        R"(\bFOR\s+(UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b)",
+        QRegularExpression::CaseInsensitiveOption);
+    if (lockingRe.match(stripped).hasMatch()) {
+        if (reasonOut) *reasonOut = "Row-locking SELECT ... FOR UPDATE/SHARE clauses are not allowed.";
+        return false;
+    }
+
+    const QRegularExpression dangerousFnRe(
+        R"(\b(pg_sleep|pg_terminate_backend|pg_cancel_backend|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|pg_reload_conf|pg_rotate_logfile|setval|nextval|lo_import|lo_export|lo_unlink|lo_create|lo_from_bytea|lo_put|dblink|dblink_exec|dblink_connect)\s*\()",
+        QRegularExpression::CaseInsensitiveOption);
+    const auto fnMatch = dangerousFnRe.match(stripped);
+    if (fnMatch.hasMatch()) {
+        if (reasonOut) *reasonOut = QString("Forbidden SQL function in read-only query: %1").arg(fnMatch.captured(1));
+        return false;
+    }
+
+    return true;
+}
+
+// =========================================================================
+// Built-in Universal Tools (Context, Guide, User Options, Scheduler, Folders)
+// =========================================================================
+
+QJsonObject AiAgentService::toolGetContext(const QJsonObject &)
+{
+    auto *host = AiHostRegistry::host();
+    const AiHostAppIdentity id = host->appIdentity();
+    QJsonObject ctx{
+        {"mode", AiHostRegistry::hasCustomHost() ? QStringLiteral("integrated") : QStringLiteral("standalone")},
+        {"app_name", id.displayName},
+        {"temp_dir", QDir::toNativeSeparators(AiCadOfficeEngine::defaultTempDir())},
+        {"dwg_capabilities", AiDwgEngine::capabilities()},
+        {"registered_tools_count", toolDefinitions().size()}
+    };
+    const QString dbName = host->databaseName();
+    if (!dbName.isEmpty()) ctx.insert("database_name", dbName);
+    const QString userName = host->currentUserDisplayName();
+    if (!userName.isEmpty()) ctx.insert("current_user", userName);
+    return makeOk(ctx);
+}
+
+QJsonObject AiAgentService::toolGetDomainGuide(const QJsonObject &args)
+{
+    const QString topic = args.value("topic").toString().trimmed();
+    QString src;
+    const QString full = AiDomainGuide::loadFullGuide(&src);
+    const QString text = topic.isEmpty() || topic.compare("all", Qt::CaseInsensitive) == 0
+        ? full
+        : AiDomainGuide::guideByTopic(topic);
+    return makeOk(QJsonObject{
+        {"source", src},
+        {"topic", topic.isEmpty() ? QStringLiteral("all") : topic},
+        {"guide", text}
+    });
+}
+
+QJsonObject AiAgentService::toolAskUserOptions(const QJsonObject &args)
+{
+    QString question = args.value("question").toString().trimmed();
+    if (question.isEmpty()) question = args.value("prompt").toString().trimmed();
+    if (question.isEmpty()) question = args.value("title").toString().trimmed();
+    const bool allowMultiple = args.value("allow_multiple").toBool(false);
+
+    QJsonValue rawOpts;
+    for (const char *key : {"options", "choices", "items", "variants", "buttons", "answers"}) {
+        if (args.contains(QLatin1String(key)) && !args.value(QLatin1String(key)).isNull()) {
+            rawOpts = args.value(QLatin1String(key));
+            break;
+        }
+    }
+
+    QStringList parsed;
+    auto pushOption = [&parsed](QString s) {
+        s = s.simplified();
+        if (!s.isEmpty() && !parsed.contains(s, Qt::CaseInsensitive)) {
+            parsed.append(s);
+        }
+    };
+
+    auto parseFromArray = [&](const QJsonArray &arr) {
+        for (const QJsonValue &v : arr) {
+            if (v.isString()) {
+                pushOption(v.toString());
+            } else if (v.isObject()) {
+                const QJsonObject o = v.toObject();
+                QString mainTxt;
+                for (const char *k : {"label", "title", "text", "name", "option", "value"}) {
+                    const QString val = o.value(QLatin1String(k)).toString().trimmed();
+                    if (!val.isEmpty()) {
+                        mainTxt = val;
+                        break;
+                    }
+                }
+                const QString desc = o.value("description").toString().trimmed();
+                if (!mainTxt.isEmpty() && !desc.isEmpty() && !mainTxt.contains(desc)) {
+                    pushOption(mainTxt + QStringLiteral(" — ") + desc);
+                } else if (!mainTxt.isEmpty()) {
+                    pushOption(mainTxt);
+                } else if (!desc.isEmpty()) {
+                    pushOption(desc);
+                }
+            } else if (v.isDouble()) {
+                pushOption(QString::number(v.toDouble()));
+            }
+        }
+    };
+
+    if (rawOpts.isArray()) {
+        parseFromArray(rawOpts.toArray());
+    } else if (rawOpts.isString()) {
+        const QString s = rawOpts.toString().trimmed();
+        const QJsonDocument d = QJsonDocument::fromJson(s.toUtf8());
+        if (d.isArray()) {
+            parseFromArray(d.array());
+        } else {
+            QStringList lines = s.split('\n', Qt::SkipEmptyParts);
+            if (lines.size() < 2 && s.contains(';')) {
+                lines = s.split(';', Qt::SkipEmptyParts);
+            }
+            static const QRegularExpression bulletStripRe(R"(^\s*(?:[-*•]+|\d+[\.\)])\s*)");
+            for (QString line : lines) {
+                line.remove(bulletStripRe);
+                pushOption(line);
+            }
+        }
+    } else if (rawOpts.isObject()) {
+        const QJsonObject o = rawOpts.toObject();
+        for (auto it = o.constBegin(); it != o.constEnd(); ++it) {
+            if (it.value().isString()) pushOption(it.value().toString());
+        }
+    }
+
+    if (parsed.isEmpty()) {
+        return makeError(QStringLiteral(
+            "Не переданы варианты в массиве options. Пример корректного вызова: "
+            "{\"question\": \"С чего начать?\", \"options\": [\"Вариант 1\", \"Вариант 2\"]}. "
+            "Если не удаётся передать массив, просто напишите нумерованный список вариантов в тексте ответа."));
+    }
+
+    QJsonArray normalizedOpts;
+    for (int i = 0; i < qMin(parsed.size(), 8); ++i) {
+        normalizedOpts.append(parsed.at(i));
+    }
+
+    return makeOk(QJsonObject{
+        {"awaiting_user_choice", true},
+        {"question", question.isEmpty() ? QStringLiteral("Выберите вариант:") : question},
+        {"options", normalizedOpts},
+        {"allow_multiple", allowMultiple}
+    });
+}
+
+void AiAgentService::setSchedulerManager(AiSchedulerManager *scheduler)
+{
+    mScheduler = scheduler;
+}
+
+AiSchedulerManager *AiAgentService::schedulerManager()
+{
+    if (!mScheduler) {
+        mScheduler = new AiSchedulerManager(this);
+    }
+    return mScheduler;
+}
+
+QJsonObject AiAgentService::toolManageSchedule(const QJsonObject &args)
+{
+    AiSchedulerManager *mgr = schedulerManager();
+    if (!mgr) {
+        return makeError(QStringLiteral("Планировщик расписаний недоступен."));
+    }
+    return mgr->executeTool(args);
+}
+
+namespace {
+
+bool isSkippedAttachedDirName(const QString &name)
+{
+    const QString low = name.trimmed().toLower();
+    return low == QLatin1String(".git") ||
+           low == QLatin1String(".svn") ||
+           low == QLatin1String(".hg") ||
+           low == QLatin1String(".vs") ||
+           low == QLatin1String("node_modules") ||
+           low == QLatin1String("__pycache__") ||
+           low == QLatin1String("$recycle.bin") ||
+           low == QLatin1String("system volume information");
+}
+
+bool isSkippedAttachedFileName(const QString &name)
+{
+    const QString trimmed = name.trimmed();
+    const QString low = trimmed.toLower();
+    return trimmed.startsWith(QStringLiteral("~$")) ||
+           low == QLatin1String("thumbs.db") ||
+           low == QLatin1String("desktop.ini") ||
+           low == QLatin1String(".ds_store");
+}
+
+QString canonicalDirPath(const QString &path)
+{
+    const QFileInfo fi(path.trimmed());
+    if (!fi.exists() || !fi.isDir()) return {};
+    QString c = fi.canonicalFilePath();
+    if (c.isEmpty()) c = QDir::cleanPath(fi.absoluteFilePath());
+    while (c.size() > 3 && (c.endsWith('/') || c.endsWith('\\'))) c.chop(1);
+    return QDir::cleanPath(c);
+}
+
+} // namespace
+
+bool AiAgentService::isPathInsideAllowedFolders(const QString &candidatePath, const QStringList &allowedFolderRoots)
+{
+    const QFileInfo candFi(candidatePath.trimmed());
+    if (!candFi.exists()) return false;
+    QString cand = candFi.canonicalFilePath();
+    if (cand.isEmpty()) return false;
+    cand = QDir::cleanPath(cand);
+    while (cand.size() > 3 && cand.endsWith('/')) cand.chop(1);
+
+    for (const QString &rawRoot : allowedFolderRoots) {
+        const QString root = canonicalDirPath(rawRoot);
+        if (root.isEmpty()) continue;
+        if (cand.compare(root, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+        const QString prefix = root.endsWith('/') ? root : (root + QLatin1Char('/'));
+        if (cand.startsWith(prefix, Qt::CaseInsensitive)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QJsonObject AiAgentService::inspectAttachedFolderSummary(const QString &folderPath, int maxSampleFiles)
+{
+    const QString rootCanon = canonicalDirPath(folderPath);
+    if (rootCanon.isEmpty()) {
+        return QJsonObject{{"exists", false}, {"total_files", 0}};
+    }
+    const QStringList roots{rootCanon};
+    const QDir rootDir(rootCanon);
+    int totalFiles = 0;
+    int subfolderCount = 0;
+    bool scanCapped = false;
+    QMap<QString, int> extCounts;
+    QStringList sampleRelPaths;
+    constexpr int kScanCap = 2000;
+    constexpr int kMaxDepth = 5;
+
+    struct DirItem { QString path; int depth; };
+    QList<DirItem> queue;
+    queue.append({rootCanon, 0});
+    int qIdx = 0;
+    while (qIdx < queue.size() && totalFiles < kScanCap) {
+        const DirItem cur = queue[qIdx++];
+        const QDir d(cur.path);
+        const QFileInfoList entries = d.entryInfoList(
+            QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+            QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
+        for (const QFileInfo &fi : entries) {
+            if (fi.isSymLink()) continue;
+            if (fi.isDir()) {
+                if (isSkippedAttachedDirName(fi.fileName())) continue;
+                ++subfolderCount;
+                if (cur.depth < kMaxDepth) {
+                    const QString subCanon = canonicalDirPath(fi.absoluteFilePath());
+                    if (!subCanon.isEmpty() && isPathInsideAllowedFolders(subCanon, roots)) {
+                        queue.append({subCanon, cur.depth + 1});
+                    }
+                }
+            } else if (fi.isFile()) {
+                if (isSkippedAttachedFileName(fi.fileName())) continue;
+                ++totalFiles;
+                const QString ext = fi.suffix().toLower();
+                extCounts[ext.isEmpty() ? QStringLiteral("(без расш.)") : ext]++;
+                if (sampleRelPaths.size() < maxSampleFiles) {
+                    sampleRelPaths.append(rootDir.relativeFilePath(fi.absoluteFilePath()));
+                }
+                if (totalFiles >= kScanCap) {
+                    scanCapped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    QJsonObject extObj;
+    for (auto it = extCounts.cbegin(); it != extCounts.cend(); ++it) {
+        extObj.insert(it.key(), it.value());
+    }
+    QJsonArray sampleArr;
+    for (const QString &s : sampleRelPaths) sampleArr.append(s);
+
+    return QJsonObject{
+        {"exists", true},
+        {"folder_path", QDir::toNativeSeparators(rootCanon)},
+        {"folder_name", QFileInfo(rootCanon).fileName()},
+        {"total_files", totalFiles},
+        {"subfolder_count", subfolderCount},
+        {"scan_capped", scanCapped},
+        {"extension_counts", extObj},
+        {"sample_files", sampleArr}
+    };
+}
+
+QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)
+{
+    QStringList allowedRoots;
+    for (const QJsonValue &rv : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+        const QString c = canonicalDirPath(rv.toString());
+        if (!c.isEmpty() && !allowedRoots.contains(c, Qt::CaseInsensitive)) {
+            allowedRoots.append(c);
+        }
+    }
+    if (allowedRoots.isEmpty()) {
+        return makeError(QStringLiteral(
+            "К этому диалогу не прикреплена ни одна локальная папка. "
+            "Попросите инженера перетащить папку в чат или нажать 📎 → «Прикрепить папку…»."));
+    }
+
+    QStringList targetRoots;
+    const QString reqFolder = args.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (reqFolder.isEmpty()) {
+        targetRoots = allowedRoots;
+    } else {
+        QString candidate = reqFolder;
+        if (!QFileInfo(candidate).isAbsolute() && allowedRoots.size() == 1) {
+            candidate = QDir(allowedRoots.first()).filePath(reqFolder);
+        }
+        const QFileInfo cfi(candidate);
+        if (!cfi.exists() || !cfi.isDir()) {
+            return makeError(QStringLiteral("Указанная папка не найдена: %1").arg(reqFolder));
+        }
+        if (!isPathInsideAllowedFolders(candidate, allowedRoots)) {
+            return makeError(QStringLiteral(
+                "Доступ запрещён: путь «%1» выходит за пределы папок, прикреплённых пользователем к текущему диалогу.")
+                .arg(reqFolder));
+        }
+        targetRoots.append(canonicalDirPath(candidate));
+    }
+
+    const bool recursive = args.value(QStringLiteral("recursive")).toBool(true);
+    const int maxDepth = recursive ? qBound(0, args.value(QStringLiteral("max_depth")).toInt(5), 10) : 0;
+    const int maxFiles = qBound(1, args.value(QStringLiteral("max_files")).toInt(200), 500);
+    const QString nameFilter = args.value(QStringLiteral("name_filter")).toString().trimmed().toLower();
+
+    QSet<QString> extFilter;
+    for (const QJsonValue &ev : args.value(QStringLiteral("extensions")).toArray()) {
+        QString e = ev.toString().trimmed().toLower();
+        while (e.startsWith('.')) e.remove(0, 1);
+        if (!e.isEmpty()) extFilter.insert(e);
+    }
+
+    QJsonArray filesArr;
+    QJsonArray subfoldersArr;
+    QMap<QString, int> extCounts;
+    int totalMatched = 0;
+    bool truncated = false;
+
+    for (const QString &scanRoot : targetRoots) {
+        const QDir baseDir(scanRoot);
+        struct DirItem { QString path; int depth; };
+        QList<DirItem> queue;
+        queue.append({scanRoot, 0});
+        int qIdx = 0;
+        while (qIdx < queue.size()) {
+            const DirItem cur = queue[qIdx++];
+            const QDir d(cur.path);
+            const QFileInfoList entries = d.entryInfoList(
+                QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+                QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
+            for (const QFileInfo &fi : entries) {
+                if (fi.isSymLink()) continue;
+                if (fi.isDir()) {
+                    if (isSkippedAttachedDirName(fi.fileName())) continue;
+                    const QString subCanon = canonicalDirPath(fi.absoluteFilePath());
+                    if (subCanon.isEmpty() || !isPathInsideAllowedFolders(subCanon, allowedRoots)) continue;
+                    if (subfoldersArr.size() < 200) {
+                        subfoldersArr.append(baseDir.relativeFilePath(subCanon));
+                    }
+                    if (cur.depth < maxDepth) {
+                        queue.append({subCanon, cur.depth + 1});
+                    }
+                } else if (fi.isFile()) {
+                    if (isSkippedAttachedFileName(fi.fileName())) continue;
+                    const QString absCanon = QDir::cleanPath(fi.canonicalFilePath());
+                    if (absCanon.isEmpty() || !isPathInsideAllowedFolders(absCanon, allowedRoots)) continue;
+
+                    const QString ext = fi.suffix().toLower();
+                    if (!extFilter.isEmpty() && !extFilter.contains(ext)) continue;
+
+                    const QString rel = baseDir.relativeFilePath(absCanon);
+                    if (!nameFilter.isEmpty() && !rel.toLower().contains(nameFilter)) continue;
+
+                    ++totalMatched;
+                    extCounts[ext.isEmpty() ? QStringLiteral("(без расш.)") : ext]++;
+
+                    if (filesArr.size() < maxFiles) {
+                        filesArr.append(QJsonObject{
+                            {"file_path", QDir::toNativeSeparators(absCanon)},
+                            {"relative_path", rel},
+                            {"name", fi.fileName()},
+                            {"ext", ext},
+                            {"size_kb", qMax<qint64>(1, (fi.size() + 512) / 1024)},
+                            {"modified", fi.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm"))}
+                        });
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    QJsonArray rootsNative;
+    for (const QString &r : allowedRoots) rootsNative.append(QDir::toNativeSeparators(r));
+    QJsonObject extObj;
+    for (auto it = extCounts.cbegin(); it != extCounts.cend(); ++it) {
+        extObj.insert(it.key(), it.value());
+    }
+
+    return makeOk(QJsonObject{
+        {"attached_roots", rootsNative},
+        {"scanned_folder", targetRoots.size() == 1 ? QDir::toNativeSeparators(targetRoots.first()) : QStringLiteral("(все прикреплённые папки)")},
+        {"total_files", totalMatched},
+        {"returned_files", filesArr.size()},
+        {"truncated", truncated},
+        {"extension_counts", extObj},
+        {"subfolders", subfoldersArr},
+        {"files", filesArr}
+    });
+}

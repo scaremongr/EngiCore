@@ -3,12 +3,11 @@
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
 #include "AiContextCompactor.h"
-#include "AiDbWorker.h"
-#include "AiDlpVProjectCatalog.h"
 #include "AiDomainGuide.h"
 #include "AiDrawingMarkupDialog.h"
 #include "AiDwgEngine.h"
 #include "AiEvalDialog.h"
+#include "AiHostBridge.h"
 #include "AiImageViewerDialog.h"
 #include "AiMarkdownViewer.h"
 #include "AiPlanReviewDialog.h"
@@ -17,14 +16,6 @@
 #include "AiToolCancellation.h"
 #include "AiTranscriptRenderer.h"
 #include "AiWebTools.h"
-#include "../VProject/GlobalSettings.h"
-#include "../VProject/MainWindow.h"
-#include "../Login/Login.h"
-#include "../ProjectLib/ProjectData.h"
-#include "../ProjectLib/ProjectTypeData.h"
-#include "../PlotLib/PlotData.h"
-#include "../TreeLib/TreeData.h"
-#include "../GenWordDocLib/GenWordDoc.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -900,10 +891,9 @@ void AiChatSessionPane::dropEvent(QDropEvent *event)
 
 bool AiChatSessionPane::isDarkTheme() const
 {
-    if (gSettings) {
-        if (gSettings->Common.LightDark == 2) return true;
-        if (gSettings->Common.LightDark == 1) return false;
-    }
+    const int themeOv = AiHostRegistry::host()->themeOverride();
+    if (themeOv == 2) return true;
+    if (themeOv == 1) return false;
     if (QGuiApplication::styleHints() &&
         QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
         return true;
@@ -1993,10 +1983,12 @@ void AiChatSessionPane::updateAttachmentsBar()
         for (const QString &fp : mAttachedLocalFiles) {
             if (isVisualExt(QFileInfo(fp).suffix())) { hasRasterOrPdf = true; break; }
         }
-        if (!hasRasterOrPdf && gProjects) {
+        if (!hasRasterOrPdf) {
+            auto *host = AiHostRegistry::host();
             for (const auto &d : mAttachedDocs) {
-                if (auto pl = gProjects->FindByIdPlot(d.plotId)) {
-                    if (isVisualExt(pl->ExtensionConst())) { hasRasterOrPdf = true; break; }
+                AiHostDocumentInfo docInfo;
+                if (host->getDocumentInfo(d.plotId, docInfo)) {
+                    if (isVisualExt(docInfo.extension)) { hasRasterOrPdf = true; break; }
                 }
             }
         }
@@ -2111,9 +2103,11 @@ void AiChatSessionPane::rebuildAttachActionsMenu()
         else if (e == QLatin1String("pdf") || e == QLatin1String("png") || e == QLatin1String("jpg") || e == QLatin1String("jpeg")) ++pdfOrImgCount;
     };
     for (const QString &fp : mAttachedLocalFiles) tallyExt(QFileInfo(fp).suffix());
-    if (gProjects) {
+    {
+        auto *host = AiHostRegistry::host();
         for (const auto &d : mAttachedDocs) {
-            if (auto pl = gProjects->FindByIdPlot(d.plotId)) tallyExt(pl->ExtensionConst());
+            AiHostDocumentInfo docInfo;
+            if (host->getDocumentInfo(d.plotId, docInfo)) tallyExt(docInfo.extension);
         }
     }
 
@@ -2164,10 +2158,12 @@ void AiChatSessionPane::rebuildAttachActionsMenu()
                 attachedDwgs.append(qMakePair(QFileInfo(fp).fileName(), qMakePair(fp, 0)));
             }
         }
-        if (gProjects) {
+        {
+            auto *host = AiHostRegistry::host();
             for (const auto &d : mAttachedDocs) {
-                if (auto pl = gProjects->FindByIdPlot(d.plotId)) {
-                    const QString e = pl->ExtensionConst().trimmed().toLower().remove(QChar('.'));
+                AiHostDocumentInfo docInfo;
+                if (host->getDocumentInfo(d.plotId, docInfo)) {
+                    const QString e = docInfo.extension.trimmed().toLower().remove(QChar('.'));
                     if (e == QLatin1String("dwg") || e == QLatin1String("dxf")) {
                         attachedDwgs.append(qMakePair(QStringLiteral("#%1 %2").arg(d.plotId).arg(d.label),
                                                       qMakePair(QString(), d.plotId)));
@@ -2655,10 +2651,12 @@ void AiChatSessionPane::expandToolGroupsForTurn(const QString &userText)
             if (!e.isEmpty() && !e.startsWith('(')) exts.append(e);
         }
     }
-    if (gProjects) {
+    {
+        auto *host = AiHostRegistry::host();
         for (const auto &d : mAttachedDocs) {
-            if (auto pl = gProjects->FindByIdPlot(d.plotId)) {
-                const QString e = pl->ExtensionConst().trimmed().toLower();
+            AiHostDocumentInfo docInfo;
+            if (host->getDocumentInfo(d.plotId, docInfo)) {
+                const QString e = docInfo.extension.trimmed().toLower();
                 if (!e.isEmpty()) exts.append(e);
             }
         }
@@ -2742,6 +2740,77 @@ struct BuiltInWorkflowDef {
 
 QList<BuiltInWorkflowDef> builtInWorkflowCatalog()
 {
+    const bool hasHostDms = AiHostRegistry::hasCustomHost() && AiHostRegistry::host()->hasHostDomainGuide();
+    if (!hasHostDms) {
+        return {
+            {QStringLiteral("wf_sa_1"),
+             QObject::tr("1. Ревью документа Word / спецификации (ГОСТ/СП)"),
+             QObject::tr("📝 Проверить документ Word (ПЗ / спецификация)"),
+             QObject::tr("Полнота разделов, нормы ГОСТ/СП, замечания и правки"),
+             QObject::tr("Проведи подробное инженерное ревью прикреплённых документов (или уточни, какой файл проверить). "
+                         "Проверь структуру, полноту разделов, числовые и логические противоречия, актуальность ГОСТ/СП и опечатки. "
+                         "Выдай таблицу замечаний и предложи правки."),
+             5, false},
+            {QStringLiteral("wf_sa_2"),
+             QObject::tr("2. Ревизия чертежа DWG / DXF (нормоконтроль, слои, коллизии)"),
+             QObject::tr("📐 Нормоконтроль чертежа DWG"),
+             QObject::tr("Штамп, перебитые размеры, слои, коллизии, Xref и качество"),
+             QObject::tr("Проведи полную техническую ревизию прикреплённого DWG/DXF-чертежа через audit_dwg и query_dwg_spatial: "
+                         "перебитые размеры, заполнение штампа, устаревшие ГОСТ/СП, коллизии, дубликаты и объекты на слое 0. "
+                         "Выдай таблицу замечаний и предложи исправления."),
+             4, false},
+            {QStringLiteral("wf_sa_3"),
+             QObject::tr("3. Аудит формул и ВОР в Excel"),
+             QObject::tr("📊 Аудит формул и ведомостей Excel"),
+             QObject::tr("Ошибки #REF!/#DIV/0!, ручные итоги вместо SUM и сверка сумм"),
+             QObject::tr("Проверь прикреплённую таблицу Excel через inspect_excel_structure и audit_excel_formulas: "
+                         "найди ошибки формул, вбитые вручную итоги, сдвиги диапазонов и арифметические расхождения."),
+             3, false},
+            {QStringLiteral("wf_sa_4"),
+             QObject::tr("4. Извлечь ВОР / спецификацию ГОСТ 21.110 из DWG"),
+             QObject::tr("📑 Спецификация ГОСТ 21.110 из DWG"),
+             QObject::tr("Извлечь блоки и количества из чертежа в Excel с формулами"),
+             QObject::tr("Извлеки из прикреплённого DWG-чертежа блоки, атрибуты, длины и количества (extract_dwg_boq), "
+                         "сгруппируй позиции по ГОСТ 21.110 и сформируй спецификацию в Excel (build_excel_pro с живыми формулами)."),
+             2, false},
+            {QStringLiteral("wf_sa_5"),
+             QObject::tr("5. Начертить чертёж DWG с нуля (ГОСТ / СПДС)"),
+             QObject::tr("✏️ Начертить чертёж DWG с нуля"),
+             QObject::tr("Построение плана, схемы или профиля в DWG + проверка рендером"),
+             QObject::tr("Уточни исходные данные и формат листа, построй чертёж DWG по ГОСТ/СПДС (build_dwg_drawing) и покажи превью для визуальной проверки."),
+             0, false},
+            {QStringLiteral("wf_sa_6"),
+             QObject::tr("6. Входной контроль OpenBIM IFC (МГЭ / СП 333) и ВОР"),
+             QObject::tr("🏗 Аудит IFC-модели (МГЭ / СП 333)"),
+             QObject::tr("Проверка структуры, свойств, классификатора и экспликация"),
+             QObject::tr("Выполни входной контроль прикреплённой IFC-модели через audit_ifc_model и извлеки ведомость объёмов / экспликацию помещений через extract_ifc_boq."),
+             0, true},
+            {QStringLiteral("wf_sa_7"),
+             QObject::tr("7. Проверка PDF-тома (783/пр) и формирование ИУЛ"),
+             QObject::tr("📕 Проверка PDF-тома и ИУЛ (MD5/CRC32)"),
+             QObject::tr("Форматы ГОСТ, пустые страницы, текстовый слой и ИУЛ ГОСТ 2.051"),
+             QObject::tr("Проверь прикреплённый PDF-том через inspect_pdf_booklet (форматы, текстовый слой, пустые страницы) и при необходимости сформируй ИУЛ (generate_iul_docx) с контрольными суммами."),
+             0, false},
+            {QStringLiteral("wf_sa_8"),
+             QObject::tr("8. Разбор замечаний экспертизы и подготовка ответов (.docx)"),
+             QObject::tr("⚖️ Ответы на замечания экспертизы"),
+             QObject::tr("Структурирование перечня замечаний и таблица ответов в Word"),
+             QObject::tr("Разбери прикреплённый перечень замечаний экспертизы (parse_expertise_remarks), сгруппируй по разделам и подготовь заготовку таблицы ответов в Word (build_expertise_response_docx)."),
+             0, false},
+            {QStringLiteral("wf_sa_9"),
+             QObject::tr("9. Проверка актуальности ссылок на ГОСТ / СП / СНиП"),
+             QObject::tr("📜 Проверка актуальности ГОСТ / СП"),
+             QObject::tr("Поиск устаревших нормативов и актуальных замен"),
+             QObject::tr("Проверь все ссылки на ГОСТ, СП, СНиП и СанПиН в прикреплённом документе через audit_normative_references и выдай таблицу устаревших норм с актуальными заменами."),
+             0, true},
+            {QStringLiteral("wf_sa_10"),
+             QObject::tr("10. Сравнить две версии локальных файлов (Word / Excel / DWG / IFC)"),
+             QObject::tr("🔀 Сравнить две версии файла"),
+             QObject::tr("Наглядный Diff изменений между старой и новой версиями"),
+             QObject::tr("Сравни два прикреплённых файла (compare_document_versions, diff_dwg_drawings для DWG или diff_ifc_models для IFC) и подготовь понятный отчёт об изменениях."),
+             0, false}
+        };
+    }
     return {
         {QStringLiteral("wf_1"),
          QObject::tr("1. Ревью документа (ПЗ / спецификация / чертёж)"),
@@ -2998,16 +3067,45 @@ void AiChatSessionPane::populateWorkflowsMenu(QMenu *targetMenu)
     targetMenu->addAction(tr("⚙ Мои сценарии (добавить / изменить)..."),
                           this, &AiChatSessionPane::onManageCustomWorkflowsClicked);
     targetMenu->addAction(tr("🧪 Диагностика и автотест модели (Eval)..."),
-                          this, [this]() {
-        AiEvalRunConfig cfg;
-        cfg.profile = currentProfile();
-        cfg.toolScope = mToolScope;
-        cfg.compactTools = mEconomyMode;
-        cfg.reasoningEffort = mReasoningEffort;
-        cfg.systemPrompt = effectiveSystemPrompt();
-        AiEvalDialog dlg(mService, cfg, this, mProfiles, mActiveProfileIndex);
-        dlg.exec();
-    });
+                          this, &AiChatSessionPane::triggerOpenEvalDialog);
+}
+
+void AiChatSessionPane::triggerOpenEvalDialog()
+{
+    AiEvalRunConfig cfg;
+    cfg.profile = currentProfile();
+    cfg.toolScope = mToolScope;
+    cfg.compactTools = mEconomyMode;
+    cfg.reasoningEffort = mReasoningEffort;
+    cfg.systemPrompt = effectiveSystemPrompt();
+    AiEvalDialog dlg(mService, cfg, this, mProfiles, mActiveProfileIndex);
+    dlg.exec();
+}
+
+void AiChatSessionPane::submitPromptText(const QString &prompt, bool sendNow)
+{
+    if (!mInputEdit) return;
+    mInputEdit->setPlainText(prompt);
+    if (sendNow && !isBusy()) {
+        onSendClicked();
+    } else {
+        mInputEdit->setFocus();
+    }
+}
+
+void AiChatSessionPane::openDrawingMarkupForLocalFile(const QString &filePath)
+{
+    if (filePath.trimmed().isEmpty()) return;
+    AiDrawingMarkupSubmission sub;
+    QString err;
+    if (!AiDrawingMarkupDialog::openForDrawing(filePath, 0, QFileInfo(filePath).fileName(), QString(),
+                                               sessionMediaDir(), isDarkTheme(), this, sub, &err)) {
+        if (!err.isEmpty()) {
+            appendSystemNote(tr("Не удалось открыть интерактивный редактор чертежа: %1").arg(err.toHtmlEscaped()), true);
+        }
+        return;
+    }
+    submitDrawingMarkupSubmission(sub);
 }
 
 void AiChatSessionPane::onManageCustomWorkflowsClicked()
@@ -3155,25 +3253,28 @@ QString AiChatSessionPane::formatPlotLabel(int plotId, const QJsonObject &fallba
     int projId = 0;
     QString projName;
 
+    auto *host = AiHostRegistry::host();
     if (plotId > 0) {
-        // Pure in-memory lookup ONLY! Never trigger FindByIdPlot() SQL on GUI thread during label formatting.
-        if (auto plot = AiDbLookup::findLoadedPlotInMemory(plotId)) {
-            code = plot->CodeConst().trimmed();
-            sheet = plot->SheetConst().trimmed();
-            nameTop = plot->NameTopConst().trimmed();
-            nameBot = plot->NameConst().trimmed();
-            blockName = plot->BlockNameConst().trimmed();
-            ext = plot->ExtensionConst().trimmed().toLower();
+        // Pure in-memory lookup ONLY! Never trigger SQL on GUI thread during label formatting.
+        AiHostDocumentInfo docInfo;
+        if (host->getLoadedDocumentInfoInMemory(plotId, docInfo)) {
+            code = docInfo.code.trimmed();
+            sheet = docInfo.sheet.trimmed();
+            nameTop = docInfo.nameTop.trimmed();
+            nameBot = docInfo.name.trimmed();
+            blockName = docInfo.blockName.trimmed();
+            ext = docInfo.extension.trimmed().toLower();
             while (ext.startsWith('.')) ext.remove(0, 1);
-            projId = plot->IdProject();
+            projId = docInfo.projectId;
         }
     }
 
     if (projId == 0) projId = fallbackObj.value("project_id").toInt(0);
-    if (projId > 0 && gProjects) {
-        if (auto proj = gProjects->FindByIdProject(projId)) {
-            projName = proj->ShortNameConst().trimmed();
-            if (projName.isEmpty()) projName = proj->NameConst().trimmed();
+    if (projId > 0) {
+        AiHostProjectInfo projInfo;
+        if (host->getProjectInfo(projId, projInfo)) {
+            projName = projInfo.shortName.trimmed();
+            if (projName.isEmpty()) projName = projInfo.name.trimmed();
         }
     }
     if (projName.isEmpty()) projName = fallbackObj.value("project_name").toString().trimmed();
@@ -3244,10 +3345,11 @@ QString AiChatSessionPane::formatProjectLabel(int projectId, const QJsonObject &
         return tr("«База шаблонов» (#-1)");
     }
     QString name;
-    if (projectId > 0 && gProjects) {
-        if (auto proj = gProjects->FindByIdProject(projectId)) {
-            name = proj->ShortNameConst().trimmed();
-            if (name.isEmpty()) name = proj->NameConst().trimmed();
+    if (projectId > 0) {
+        AiHostProjectInfo projInfo;
+        if (AiHostRegistry::host()->getProjectInfo(projectId, projInfo)) {
+            name = projInfo.shortName.trimmed();
+            if (name.isEmpty()) name = projInfo.name.trimmed();
         }
     }
     if (name.isEmpty()) name = fallbackObj.value("project_name").toString().trimmed();
@@ -4188,18 +4290,14 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
 QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonObject &args)
 {
     auto formatVersionPreview = [](int plotId, const QJsonObject &a) -> QString {
-        auto pl = (plotId > 0 && gProjects) ? gProjects->FindByIdPlot(plotId) : nullptr;
-        if (!pl) return QString();
-        auto proj = gProjects ? gProjects->FindByIdProject(pl->IdProject()) : nullptr;
-        auto leaf = gTreeData ? gTreeData->FindById(pl->IdType()) : nullptr;
-        const bool isXref = (leaf && leaf->ActualIdGroup() == 2);
-        const int verLen = (proj && proj->ProjectType()) ? proj->ProjectType()->VerLen() : 0;
+        AiHostDocumentInfo docInfo;
+        if (plotId <= 0 || !AiHostRegistry::host()->getDocumentInfo(plotId, docInfo)) return QString();
         const AiNextVersionInfo nv = AiCadOfficeEngine::computeNextDocumentVersion(
-            pl->VersionIntConst(), pl->VersionExtConst(), !pl->SentDateConst().isNull(), isXref, verLen);
+            docInfo.versionInt, docInfo.versionExt, docInfo.isSent, docInfo.isXrefGroup, docInfo.projectVerLen);
         const QString vIntNew = a.value("version_int").toString().trimmed().isEmpty()
             ? nv.versionInt : a.value("version_int").toString().trimmed();
-        const QString oldV = pl->VersionIntConst().isEmpty() ? QStringLiteral("?") : pl->VersionIntConst();
-        const QString branch = leaf ? QStringLiteral(", ветка «%1»").arg(leaf->FullName()) : QString();
+        const QString oldV = docInfo.versionInt.isEmpty() ? QStringLiteral("?") : docInfo.versionInt;
+        const QString branch = !docInfo.treePath.isEmpty() ? QStringLiteral(", ветка «%1»").arg(docInfo.treePath) : QString();
         return QStringLiteral("версия %1 → %2%3").arg(oldV, vIntNew, branch);
     };
 
@@ -4477,8 +4575,9 @@ bool isPathInsideTempSandbox(const QString &path)
         clean.compare(sysTemp, Qt::CaseInsensitive) == 0) {
         return true;
     }
-    if (gSettings && !gSettings->Pathes.TempData.isEmpty()) {
-        const QString vpTemp = QDir::cleanPath(QFileInfo(gSettings->Pathes.TempData).absoluteFilePath());
+    const QString hostTemp = AiHostRegistry::host()->tempDataDir();
+    if (!hostTemp.isEmpty()) {
+        const QString vpTemp = QDir::cleanPath(QFileInfo(hostTemp).absoluteFilePath());
         if (clean.startsWith(vpTemp + QLatin1Char('/'), Qt::CaseInsensitive) ||
             clean.compare(vpTemp, Qt::CaseInsensitive) == 0) {
             return true;
@@ -4698,9 +4797,7 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
                 previewMd = existing.contentMd.trimmed() + "\n\n---\n\n### Новое дополнение (черновик)\n\n" + newMd;
             }
         }
-        const QString baseDir = (gSettings && !gSettings->Pathes.TempData.isEmpty())
-            ? gSettings->Pathes.TempData
-            : (QDir::tempPath() + "/vproject_ai/");
+        const QString baseDir = AiCadOfficeEngine::defaultTempDir();
         QDir().mkpath(baseDir);
         const QString previewPath = baseDir + QString("kb_preview_%1_%2.md").arg(pid).arg(QUuid::createUuid().toString(QUuid::Id128).left(6));
         QFile pf(previewPath);
@@ -4757,21 +4854,21 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
     }
     if (tc.name == QLatin1String("update_plot_metadata")) {
         const int plotId = tc.arguments.value("plot_id").toInt(0);
-        auto pl = (plotId > 0 && gProjects) ? gProjects->FindByIdPlot(plotId) : nullptr;
-        if (pl) {
+        AiHostDocumentInfo docInfo;
+        if (plotId > 0 && AiHostRegistry::host()->getDocumentInfo(plotId, docInfo)) {
             const int tid = tc.arguments.value("type_id").toInt(tc.arguments.value("id_type").toInt(0));
             const QString leafHint = !tc.arguments.value("tree_leaf_name").toString().trimmed().isEmpty()
                 ? tc.arguments.value("tree_leaf_name").toString().trimmed()
                 : tc.arguments.value("tree_path").toString().trimmed();
             if (tid > 0) {
                 QString tp, err;
-                if (!AiCadOfficeEngine::validateTreeLeafForProject(pl->IdProject(), tid, &tp, &err)) {
+                if (!AiCadOfficeEngine::validateTreeLeafForProject(docInfo.projectId, tid, &tp, &err)) {
                     return QJsonObject{{"ok", false}, {"error", err}};
                 }
             } else if (!leafHint.isEmpty()) {
                 int resolvedTid = 0;
                 QString tp, err;
-                if (!AiCadOfficeEngine::resolveTreeLeafByNameForProject(pl->IdProject(), leafHint, pl->ExtensionConst().toLower(), &resolvedTid, &tp, &err)) {
+                if (!AiCadOfficeEngine::resolveTreeLeafByNameForProject(docInfo.projectId, leafHint, docInfo.extension.toLower(), &resolvedTid, &tp, &err)) {
                     return QJsonObject{{"ok", false}, {"error", err}};
                 }
             }
@@ -6119,9 +6216,10 @@ void AiChatSessionPane::rebuildQuickChoicesUi()
 
 int AiChatSessionPane::detectActiveProjectId() const
 {
-    if (!mAttachedDocs.isEmpty() && gProjects) {
-        if (auto plot = gProjects->FindByIdPlot(mAttachedDocs.first().plotId)) {
-            if (plot->IdProject() > 0) return plot->IdProject();
+    if (!mAttachedDocs.isEmpty()) {
+        AiHostDocumentInfo docInfo;
+        if (AiHostRegistry::host()->getDocumentInfo(mAttachedDocs.first().plotId, docInfo)) {
+            if (docInfo.projectId > 0) return docInfo.projectId;
         }
     }
     if (mCurrentSessionProjectId > 0) {
@@ -6146,20 +6244,31 @@ void AiChatSessionPane::onOpenProjectKnowledgeClicked()
         lay->addWidget(listW, 1);
 
         QList<QPair<int, QString>> allProjects;
-        if (gProjects) {
-            std::function<void(const QList<std::shared_ptr<ProjectData>> &)> collectProjs =
-                [&](const QList<std::shared_ptr<ProjectData>> &list) {
-                    for (const auto &p : list) {
-                        if (!p) continue;
-                        if (p->Id() > 0 && !p->Archived()) {
-                            allProjects.append({p->Id(), QString("#%1 — %2").arg(p->Id()).arg(p->ShortNameConst())});
-                        }
-                        if (!p->ProjectListConst().isEmpty()) {
-                            collectProjs(p->ProjectListConst());
-                        }
-                    }
-                };
-            collectProjs(gProjects->ProjectListRef());
+        for (const AiHostProjectInfo &p : AiHostRegistry::host()->listProjectsSummary()) {
+            if (p.id > 0 && !p.archived) {
+                allProjects.append({p.id, QString("#%1 — %2").arg(p.id).arg(p.shortName.isEmpty() ? p.name : p.shortName)});
+            }
+        }
+        if (allProjects.isEmpty()) {
+            const QString baseDir = AiHostRegistry::host()->baseDataDir();
+            QDir().mkpath(baseDir);
+            const QString notesPath = QDir(baseDir).filePath(QStringLiteral("engineering_notes.md"));
+            if (!QFileInfo::exists(notesPath)) {
+                QFile nf(notesPath);
+                if (nf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                    nf.write(QStringLiteral(
+                        "# База знаний и инженерные заметки\n\n"
+                        "> Локальный Markdown-блокнот. Вы можете фиксировать здесь требования объектов, "
+                        "типовые узлы, ссылки на ГОСТ/СП и заметки.\n\n"
+                        "## 1. Объекты и реквизиты\n- \n\n"
+                        "## 2. Нормативы и принятые решения\n- \n").toUtf8());
+                }
+            }
+            AiMarkdownViewerDialog dlg(tr("Инженерная база знаний (локальная)"), this);
+            dlg.viewer()->setEditable(true);
+            dlg.viewer()->openLocalFile(notesPath);
+            dlg.exec();
+            return;
         }
         auto refill = [&]() {
             const QString q = searchEdit->text().trimmed();
@@ -6197,9 +6306,10 @@ void AiChatSessionPane::openProjectKnowledgeViewer(int projectId)
     if (projectId <= 0) return;
     const AiProjectKnowledgeRecord rec = AiSessionStore::loadProjectKnowledge(projectId);
     QString projTitle = tr("Проект #%1").arg(projectId);
-    if (gProjects) {
-        if (auto p = gProjects->FindByIdProject(projectId)) {
-            projTitle = QString("#%1 — %2").arg(projectId).arg(p->ShortNameConst());
+    {
+        AiHostProjectInfo p;
+        if (AiHostRegistry::host()->getProjectInfo(projectId, p)) {
+            projTitle = QString("#%1 — %2").arg(projectId).arg(p.shortName.isEmpty() ? p.name : p.shortName);
         }
     }
 
@@ -6330,10 +6440,7 @@ void AiChatSessionPane::onOpenUserHelpClicked()
         candidates << (appDir + "/../../DOCUMENTATION/AI_ASSISTANT_GUIDE.md");
         candidates << (appDir + "/../../../DOCUMENTATION/AI_ASSISTANT_GUIDE.md");
     }
-    if (gSettings && !gSettings->Pathes.Base.isEmpty()) {
-        candidates << (gSettings->Pathes.Base + "documentation/AI_ASSISTANT_GUIDE.md");
-        candidates << (gSettings->Pathes.Base + "AI_ASSISTANT_GUIDE.md");
-    }
+    candidates << AiHostRegistry::host()->additionalGuideSearchPaths();
 
     QString contentMd;
     QString sourceLabel;
@@ -6888,7 +6995,7 @@ void AiChatSessionPane::onAttachFileClicked()
         this,
         tr("Выберите файл(ы) для передачи ИИ-инженеру"),
         QString(),
-        tr("Инженерные файлы (*.pdf *.docx *.doc *.rtf *.xlsx *.xls *.dwg *.dxf *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.txt *.csv *.json *.md *.lsp *.scr);;Все файлы (*.*)"));
+        tr("Инженерные файлы (*.pdf *.docx *.doc *.rtf *.xlsx *.xls *.dwg *.dxf *.ifc *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.txt *.csv *.json *.md *.lsp *.scr);;Все файлы (*.*)"));
     if (filePaths.isEmpty()) return;
 
     attachLocalFiles(filePaths);
@@ -6931,7 +7038,9 @@ void AiChatSessionPane::onExportReportClicked()
 
     auto buildCleanDialogMarkdown = [&]() -> QString {
         QStringList parts;
-        const QString hdrTitle = mCurrentSessionTitle.isEmpty() ? tr("Диалог с ИИ-инженером VProject") : mCurrentSessionTitle;
+        const QString hdrTitle = mCurrentSessionTitle.isEmpty()
+            ? tr("Диалог · %1").arg(AiHostRegistry::host()->appIdentity().displayName)
+            : mCurrentSessionTitle;
         parts << QStringLiteral("# %1").arg(hdrTitle);
         parts << QStringLiteral("_Экспортировано: %1_").arg(QDateTime::currentDateTime().toString(QStringLiteral("dd.MM.yyyy HH:mm")));
         for (const auto &e : mTranscript) {
@@ -7388,9 +7497,10 @@ void AiChatSessionPane::previewAttachedPlot(int plotId, const QString &label)
 {
     if (plotId <= 0) return;
     QString ext;
-    if (gProjects) {
-        if (auto pl = gProjects->FindByIdPlot(plotId)) {
-            ext = pl->ExtensionConst().trimmed().toLower();
+    {
+        AiHostDocumentInfo docInfo;
+        if (AiHostRegistry::host()->getDocumentInfo(plotId, docInfo)) {
+            ext = docInfo.extension.trimmed().toLower();
         }
     }
     const bool canLightbox = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ||
@@ -7452,7 +7562,7 @@ void AiChatSessionPane::previewAttachedPlot(int plotId, const QString &label)
             bool ready = QFileInfo::exists(tmpPath) && QFileInfo(tmpPath).size() > 0;
             if (!ready) {
                 QApplication::setOverrideCursor(Qt::WaitCursor);
-                ready = GenWordDoc::DownloadFile(plotId, tmpPath) && QFileInfo::exists(tmpPath) && QFileInfo(tmpPath).size() > 0;
+                ready = AiHostRegistry::host()->downloadDocumentFile(plotId, tmpPath) && QFileInfo::exists(tmpPath) && QFileInfo(tmpPath).size() > 0;
                 QApplication::restoreOverrideCursor();
             }
             if (ready) {
@@ -8160,8 +8270,9 @@ void AiChatSessionPane::onSendClicked()
         QStringList displayLinks;
         for (const auto &d : mAttachedDocs) {
             QString extHint;
-            if (auto pl = AiDbLookup::findLoadedPlotInMemory(d.plotId)) {
-                const QString e = pl->ExtensionConst().trimmed().toLower().remove(QChar('.'));
+            AiHostDocumentInfo docInfo;
+            if (AiHostRegistry::host()->getLoadedDocumentInfoInMemory(d.plotId, docInfo)) {
+                const QString e = docInfo.extension.trimmed().toLower().remove(QChar('.'));
                 if (e == QLatin1String("docx") || e == QLatin1String("doc") || e == QLatin1String("rtf"))
                     extHint = QStringLiteral(" [.docx → inspect_word_structure / edit_word_document]");
                 else if (e == QLatin1String("xlsx") || e == QLatin1String("xls"))
@@ -8170,8 +8281,8 @@ void AiChatSessionPane::onSendClicked()
                     extHint = QStringLiteral(" [.dwg → inspect_dwg / audit_dwg / query_dwg_spatial]");
                 else if (e == QLatin1String("pdf"))
                     extHint = QStringLiteral(" [.pdf → read_document_content / inspect_pdf_booklet]");
-                if (detectedProjId <= 0 && pl->IdProject() > 0) {
-                    detectedProjId = pl->IdProject();
+                if (detectedProjId <= 0 && docInfo.projectId > 0) {
+                    detectedProjId = docInfo.projectId;
                 }
             }
             const QString entry = QString("- plot_id=%1 (%2)%3").arg(d.plotId).arg(d.label, extHint);
@@ -8305,17 +8416,18 @@ void AiChatSessionPane::onSendClicked()
         if (firstForProject) {
             mInjectedKnowledgeProjects.insert(detectedProjId);
             QString zeroHopHeader;
-            if (gProjects) {
-                if (auto proj = gProjects->FindByIdProject(detectedProjId)) {
+            {
+                AiHostProjectInfo proj;
+                if (AiHostRegistry::host()->getProjectInfo(detectedProjId, proj)) {
                     zeroHopHeader = QStringLiteral(
-                        "[Активный проект VProject (Zero-hop контекст): project_id=%1, шифр=«%2», название=«%3», стадия=«%4», ГИП=«%5», документов=%6. "
+                        "[Активный проект (Zero-hop контекст): project_id=%1, шифр=«%2», название=«%3», стадия=«%4», ГИП=«%5», документов=%6. "
                         "Используй этот project_id напрямую без лишнего вызова get_context/list_projects.]\n\n")
                         .arg(detectedProjId)
-                        .arg(proj->ShortNumConst().trimmed(),
-                             proj->ShortNameConst().trimmed(),
-                             proj->StageConst().trimmed(),
-                             proj->GipConst().trimmed())
-                        .arg(proj->DocCount());
+                        .arg(proj.shortNum.trimmed(),
+                             proj.shortName.trimmed(),
+                             proj.stage.trimmed(),
+                             proj.gip.trimmed())
+                        .arg(proj.docCount);
                 }
             }
             AiProjectKnowledgeRecord kb;
@@ -8480,8 +8592,9 @@ QList<int> AiChatSessionPane::collectInvolvedProjectIds(int extraProjectId) cons
     }
     for (const auto &ad : mAttachedDocs) {
         if (ad.plotId > 0) {
-            if (auto plot = AiDbLookup::findLoadedPlotInMemory(ad.plotId)) {
-                push(plot->IdProject());
+            AiHostDocumentInfo docInfo;
+            if (AiHostRegistry::host()->getLoadedDocumentInfoInMemory(ad.plotId, docInfo)) {
+                push(docInfo.projectId);
             }
         }
     }
@@ -8525,7 +8638,7 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
 
     if (applyMasking) {
         mDlpVault.setMaskOptions(AiDlpMaskOptions::fromConfig(mPrivacyConfig));
-        mDlpVault.setEntityCatalog(AiDlpVProjectCatalog::buildLiveCatalog(projectIds, mPrivacyConfig));
+        mDlpVault.setEntityCatalog(AiHostRegistry::host()->buildDlpEntityCatalog(projectIds, mPrivacyConfig));
     }
 
     AiOutboundTransformStats stats;
@@ -8627,14 +8740,13 @@ void AiChatSessionPane::scheduleTempFilesCleanup()
 {
     QTimer::singleShot(4500, this, [this]() {
         QStringList dirs;
-        dirs << (QDir::tempPath() + QStringLiteral("/vproject_ai"))
+        const QString tempSub = AiHostRegistry::host()->appIdentity().tempSubdir;
+        dirs << (QDir::tempPath() + QLatin1Char('/') + tempSub)
              << (QDir::tempPath() + QStringLiteral("/vproject_ai_webimg"))
              << (QDir::tempPath() + QStringLiteral("/vproject_ai_webdoc"))
              << (QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
                      .filePath(QStringLiteral("VProject_AI/clipboard")));
-        if (gSettings && !gSettings->Pathes.TempData.isEmpty()) {
-            dirs << QDir(gSettings->Pathes.TempData).filePath(QStringLiteral("vproject_ai"));
-        }
+        dirs << AiHostRegistry::host()->additionalTempCleanupDirs();
         QSet<QString> protectedPaths;
         for (const auto &sa : mStagedActions) {
             if (!sa.previewFilePath.isEmpty()) protectedPaths.insert(sa.previewFilePath);
@@ -9206,7 +9318,7 @@ void AiChatSessionPane::runNextPendingToolCall()
             webCfg.provider == QLatin1String("searxng") &&
             !webCfg.customEndpoint.trimmed().isEmpty() &&
             (AiPrivacyShield::classifyEndpointUrl(webCfg.customEndpoint.trimmed()) == AiProviderTrustTier::Local);
-        const AiDlpEntityCatalog liveCat = AiDlpVProjectCatalog::buildLiveCatalog(projIds, mPrivacyConfig);
+        const AiDlpEntityCatalog liveCat = AiHostRegistry::host()->buildDlpEntityCatalog(projIds, mPrivacyConfig);
         const AiOutboundCheckResult webCheck = AiPrivacyShield::checkWebToolAllowed(
             tc.name, tc.arguments, projIds, mPrivacyConfig, &liveCat, isLocalSearx);
         if (!webCheck.allowed) {
@@ -9227,7 +9339,7 @@ void AiChatSessionPane::runNextPendingToolCall()
     // Pre-execution confidential-project guard: stop early if an external LLM targets a confidential project
     {
         QList<int> targetPids = AiPrivacyShield::extractProjectIdsFromJson(tc.arguments);
-        for (int pid : AiDlpVProjectCatalog::resolveProjectIdsFromPlots(AiPrivacyShield::extractPlotIdsFromJson(tc.arguments))) {
+        for (int pid : AiHostRegistry::host()->resolveProjectIdsFromDocuments(AiPrivacyShield::extractPlotIdsFromJson(tc.arguments))) {
             if (pid > 0 && !targetPids.contains(pid)) targetPids.append(pid);
         }
         if (!targetPids.isEmpty()) {
@@ -9332,7 +9444,7 @@ void AiChatSessionPane::runNextPendingToolCall()
             dispatchHeavyToolAsync(tc, effectiveArgs, false, false, isAutoBgKb);
             return;
         }
-        if (AiAgentService::isAsyncDbReadTool(tc.name) && MainWindow::IsInitialized() && dbCon.isOpen()) {
+        if (AiAgentService::isAsyncDbReadTool(tc.name) && AiHostRegistry::host()->isHostReady()) {
             dispatchAsyncDbTool(tc, effectiveArgs, isAutoBgKb);
             return;
         }
@@ -9448,7 +9560,6 @@ void AiChatSessionPane::dispatchAsyncDbTool(const AiToolCall &tc,
                                             const QJsonObject &effectiveArgs,
                                             bool isAutoBgKb)
 {
-    const auto snapshot = AiDbWorker::captureLookupSnapshot();
     const QJsonObject preparedArgs = mService->prepareAsyncDbToolArgs(tc.name, effectiveArgs);
 
     auto cancelFlag = std::make_shared<std::atomic_bool>(false);
@@ -9456,34 +9567,22 @@ void AiChatSessionPane::dispatchAsyncDbTool(const AiToolCall &tc,
     const quint64 token = ++mActiveToolRunToken;
     QPointer<AiChatSessionPane> guard(this);
 
-    AiDbWorker::instance().enqueue(true, snapshot,
-        [guard, tc, preparedArgs, cancelFlag, token, isAutoBgKb](bool dbReady) {
-            if (cancelFlag->load(std::memory_order_relaxed)) {
+    const bool dispatched = AiHostRegistry::host()->executeAsyncHostReadTool(
+        tc.name,
+        preparedArgs,
+        cancelFlag,
+        [guard, tc, token, isAutoBgKb](QJsonObject res) {
+            if (!guard || !guard->mBusy || token != guard->mActiveToolRunToken || !guard->mService) {
                 return;
             }
-            QJsonObject res;
-            if (!dbReady) {
-                res = QJsonObject{
-                    {"ok", false},
-                    {"error", QStringLiteral("Не удалось открыть фоновое соединение с БД VProject для инструмента %1.").arg(tc.name)}
-                };
-            } else {
-                AiToolCancelScope cancelScope(cancelFlag.get());
-                res = AiAgentService::executeAsyncDbReadTool(tc.name, preparedArgs);
-            }
-            if (cancelFlag->load(std::memory_order_relaxed)) {
-                return;
-            }
-            if (QCoreApplication *app = QCoreApplication::instance()) {
-                QMetaObject::invokeMethod(app, [guard, tc, res, token, isAutoBgKb]() {
-                    if (!guard || !guard->mBusy || token != guard->mActiveToolRunToken || !guard->mService) {
-                        return;
-                    }
-                    guard->mActiveToolCancelFlag.reset();
-                    guard->finishSingleToolCall(tc, res, false, isAutoBgKb);
-                }, Qt::QueuedConnection);
-            }
+            guard->mActiveToolCancelFlag.reset();
+            guard->finishSingleToolCall(tc, res, false, isAutoBgKb);
         });
+    if (!dispatched) {
+        mActiveToolCancelFlag.reset();
+        const QJsonObject toolResult = mService->executeTool(tc.name, effectiveArgs);
+        finishSingleToolCall(tc, toolResult, false, isAutoBgKb);
+    }
 }
 
 void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
@@ -9853,7 +9952,7 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         for (int plid : AiPrivacyShield::extractPlotIdsFromJson(toolResult)) {
             if (plid > 0 && !foundPlots.contains(plid)) foundPlots.append(plid);
         }
-        for (int pid : AiDlpVProjectCatalog::resolveProjectIdsFromPlots(foundPlots)) {
+        for (int pid : AiHostRegistry::host()->resolveProjectIdsFromDocuments(foundPlots)) {
             if (pid > 0 && !foundPids.contains(pid)) foundPids.append(pid);
         }
         // Catch run_readonly_sql queries directly targeting v_project rows of confidential projects

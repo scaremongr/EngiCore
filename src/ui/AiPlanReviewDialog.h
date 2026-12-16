@@ -1,7 +1,7 @@
 #ifndef AIPLANREVIEWDIALOG_H
 #define AIPLANREVIEWDIALOG_H
 
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 #include "AiImageViewerDialog.h"
 #include "AiTranscriptRenderer.h"
 
@@ -35,7 +35,7 @@ struct AiDiffRow {
     Kind kind = Kind::Changed;
 };
 
-class AILIB_EXPIMP AiPlanReviewDialog : public QDialog
+class AICOREUI_EXPORT AiPlanReviewDialog : public QDialog
 {
     Q_OBJECT
 public:

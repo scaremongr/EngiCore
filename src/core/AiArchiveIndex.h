@@ -1,7 +1,7 @@
 #ifndef AIARCHIVEINDEX_H
 #define AIARCHIVEINDEX_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QHash>
 #include <QJsonArray>
@@ -52,7 +52,7 @@ struct AiArchiveStats {
 /// Local incremental SQLite FTS5 (with automatic pure-SQL fallback) full-text archive search index.
 /// Thread-safe: opens an isolated named QSQLITE connection per operation in WAL mode.
 /// Zero dependency on VProject GUI or PostgreSQL, so it runs freely on background worker threads and unit tests.
-class AILIB_EXPIMP AiArchiveIndex
+class AICORE_EXPORT AiArchiveIndex
 {
 public:
     static QString defaultDbPath();

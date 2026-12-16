@@ -35,7 +35,7 @@ namespace AiDwgCore.Rendering
 
             var builder = new UglyToad.PdfPig.Writer.PdfDocumentBuilder();
             builder.DocumentInformation.Title = title;
-            builder.DocumentInformation.Creator = "VProject AI Engineer (Lossless PDF Merger)";
+            builder.DocumentInformation.Creator = "AiCore / AiDwgCore (Lossless PDF Merger)";
 
             int totalPagesWritten = 0;
             var mergedSources = new JArray();

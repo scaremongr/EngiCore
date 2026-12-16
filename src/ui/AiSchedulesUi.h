@@ -2,7 +2,7 @@
 #define AISCHEDULESUI_H
 
 #include "AiCronSchedule.h"
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 
 #include <QDialog>
 #include <QFrame>
@@ -26,7 +26,7 @@ class AiSchedulerManager;
 
 /// Pure presentation/reveal decision computed when a scheduled task triggers or completes.
 /// Decouples window-reveal and focus-preservation policy from VProject singletons so it is 100% unit-testable.
-struct AILIB_EXPIMP AiScheduleRevealDecision {
+struct AICOREUI_EXPORT AiScheduleRevealDecision {
     bool openDock = false;
     bool switchToSession = false;
     bool showBannerAlert = false;
@@ -46,7 +46,7 @@ struct AILIB_EXPIMP AiScheduleRevealDecision {
 
 /// Modal dialog for creating or editing an AI scheduled task (cron or one-shot)
 /// with quick Russian presets and live validation + next-3-runs preview.
-class AILIB_EXPIMP AiScheduleEditDialog : public QDialog
+class AICOREUI_EXPORT AiScheduleEditDialog : public QDialog
 {
     Q_OBJECT
 public:
@@ -90,7 +90,7 @@ private:
 
 /// Embeddable schedules list panel used both inside AiChatDockWidget's floating popover
 /// and inside the standalone AiSchedulesDialog.
-class AILIB_EXPIMP AiSchedulesPanel : public QWidget
+class AICOREUI_EXPORT AiSchedulesPanel : public QWidget
 {
     Q_OBJECT
 public:
@@ -127,7 +127,7 @@ private:
 
 /// Standalone dialog wrapper around AiSchedulesPanel (opened e.g. from MainWindow status bar
 /// even when AiChatDockWidget is hidden).
-class AILIB_EXPIMP AiSchedulesDialog : public QDialog
+class AICOREUI_EXPORT AiSchedulesDialog : public QDialog
 {
     Q_OBJECT
 public:
@@ -157,7 +157,7 @@ private:
 /// Ultra-compact top strip inside AiChatDockWidget:
 /// - Displays live alert when a scheduled task fires or completes in background,
 /// - Or displays a sleek 1-line active schedule summary with quick manage / delete controls.
-class AILIB_EXPIMP AiScheduleBannerWidget : public QFrame
+class AICOREUI_EXPORT AiScheduleBannerWidget : public QFrame
 {
     Q_OBJECT
 public:
@@ -211,7 +211,7 @@ private:
 
 /// Non-focus-stealing desktop notification card shown in the corner of the screen
 /// when a scheduled task fires or finishes while VProject or the AI chat is in the background.
-class AILIB_EXPIMP AiScheduleToast : public QFrame
+class AICOREUI_EXPORT AiScheduleToast : public QFrame
 {
     Q_OBJECT
 public:

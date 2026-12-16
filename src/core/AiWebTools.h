@@ -1,7 +1,7 @@
 #ifndef AIWEBTOOLS_H
 #define AIWEBTOOLS_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -20,7 +20,7 @@ struct AiWebSearchConfig {
 
 /// Native C++/WinHTTP web search & web page reader for AiLib (zero Python dependency).
 /// Enforces SSRF protection (blocks localhost/RFC1918/link-local/metadata IPs) and optional domain whitelisting.
-class AILIB_EXPIMP AiWebTools
+class AICORE_EXPORT AiWebTools
 {
 public:
     static AiWebSearchConfig config();

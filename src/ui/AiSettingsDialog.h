@@ -1,6 +1,7 @@
 #ifndef AISETTINGSDIALOG_H
 #define AISETTINGSDIALOG_H
 
+#include "AiCoreUi_global.h"
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
@@ -29,7 +30,7 @@ struct AiSettingsData {
     QString mcpPipePath;
 };
 
-class AILIB_EXPIMP AiSettingsDialog : public QDialog
+class AICOREUI_EXPORT AiSettingsDialog : public QDialog
 {
     Q_OBJECT
 public:

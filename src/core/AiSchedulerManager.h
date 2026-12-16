@@ -2,7 +2,7 @@
 #define AISCHEDULERMANAGER_H
 
 #include "AiCronSchedule.h"
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QDateTime>
 #include <QJsonObject>
@@ -17,7 +17,7 @@ class QTimer;
 /// Lives in AiModule for the entire lifetime of VProject (even while AiChatDockWidget is closed),
 /// evaluates schedules on a lightweight QTimer, persists state atomically to JSON, and emits
 /// taskTriggered() when a schedule fires so the UI presentation layer can open the chat and execute it.
-class AILIB_EXPIMP AiSchedulerManager : public QObject
+class AICORE_EXPORT AiSchedulerManager : public QObject
 {
     Q_OBJECT
 public:

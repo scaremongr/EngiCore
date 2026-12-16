@@ -1,5 +1,6 @@
 #include "AiWebTools.h"
 #include "AiCadOfficeEngine.h"
+#include "AiHostBridge.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
@@ -163,7 +164,7 @@ WebHttpReply httpRequestSync(const QString &method,
     WebHttpReply rep;
 #ifdef Q_OS_WIN
     const std::wstring wUa = userAgent.trimmed().isEmpty()
-        ? std::wstring(L"VProjectAI/2.1 (Engineering CAD Assistant; Windows WinHTTP)")
+        ? (AiHostRegistry::host()->appIdentity().httpUserAgent + QStringLiteral(" (Engineering CAD Assistant; Windows WinHTTP)")).toStdWString()
         : userAgent.trimmed().toStdWString();
 
     const AiProxyConfig proxyCfg = AiLlmClient::proxyConfig();
@@ -492,7 +493,8 @@ void AiWebTools::setConfig(const AiWebSearchConfig &cfg)
 
 AiWebSearchConfig AiWebTools::loadFromSettings()
 {
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     AiWebSearchConfig c;
     c.enabled = s.value(QStringLiteral("webSearch/enabled"), true).toBool();
     c.provider = s.value(QStringLiteral("webSearch/provider"), QStringLiteral("duckduckgo")).toString().trimmed().toLower();
@@ -507,7 +509,8 @@ AiWebSearchConfig AiWebTools::loadFromSettings()
 void AiWebTools::saveToSettings(const AiWebSearchConfig &cfg)
 {
     setConfig(cfg);
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     s.setValue(QStringLiteral("webSearch/enabled"), cfg.enabled);
     s.setValue(QStringLiteral("webSearch/provider"), cfg.provider);
     s.setValue(QStringLiteral("webSearch/apiKey"), AiPrivacyShield::protectSecret(cfg.apiKey));

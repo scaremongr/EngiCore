@@ -1,7 +1,7 @@
 #ifndef AIENGINEERINGTOOLS_H
 #define AIENGINEERINGTOOLS_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -14,7 +14,7 @@
 ///     and optionally verifies unknown norms online via AiWebTools.
 ///  3. compareDocumentVersions: structured diff between two versions of Word, Excel, PDF/TXT,
 ///     or DWG/DXF drawings (layers, block counts, title-block attributes, texts, XRefs).
-class AILIB_EXPIMP AiEngineeringTools
+class AICORE_EXPORT AiEngineeringTools
 {
 public:
     static bool evaluateExpression(const QString &expr, double *outVal, QString *errOut = nullptr);

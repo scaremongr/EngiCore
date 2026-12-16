@@ -1,7 +1,7 @@
 #ifndef AICONTEXTCOMPACTOR_H
 #define AICONTEXTCOMPACTOR_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonArray>
 #include <QString>
@@ -35,7 +35,7 @@ struct AiPruneStats {
 ///  - Tier 2 (>82%, manual compact, or context_length_exceeded recovery): builds a structured Russian
 ///    engineering handoff prompt for the LLM itself to summarize older history while preserving every
 ///    ID, cipher, number, finding, and list of already-read docs; includes structured deterministic fallback.
-class AILIB_EXPIMP AiContextCompactor
+class AICORE_EXPORT AiContextCompactor
 {
 public:
     static constexpr int kTier1ThresholdPercent = 70;

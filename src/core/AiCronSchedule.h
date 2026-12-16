@@ -1,7 +1,7 @@
 #ifndef AICRONSCHEDULE_H
 #define AICRONSCHEDULE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QDateTime>
 #include <QJsonObject>
@@ -24,7 +24,7 @@ enum class AiScheduleRevealMode {
 /// and Russian human-readable formatter.
 /// Format: "minute hour day_of_month month day_of_week"
 /// Also supports macros: @hourly, @daily, @midnight, @weekly, @weekdays, @monthly.
-class AILIB_EXPIMP AiCronExpression
+class AICORE_EXPORT AiCronExpression
 {
 public:
     AiCronExpression() = default;
@@ -68,7 +68,7 @@ private:
     bool mDowWildcard = true;
 };
 
-struct AILIB_EXPIMP AiScheduledTask {
+struct AICORE_EXPORT AiScheduledTask {
     QString id;
     QString title;
     QString prompt;

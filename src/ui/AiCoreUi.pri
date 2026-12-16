@@ -1,0 +1,53 @@
+# =============================================================================
+# AiCoreUi Widget Library Source & Dependency Definition (embeddable .pri)
+# Universal QtWidgets UI components built on top of AiCore (zero QtSql).
+# =============================================================================
+
+QT += core gui widgets pdf
+
+DEFINES += AICOREUI_LIBRARY
+
+INCLUDEPATH += $$PWD $$PWD/../core
+
+HEADERS += \
+    $$PWD/AiCoreUi_global.h \
+    $$PWD/AiChatDockWidget.h \
+    $$PWD/AiChatSessionPane.h \
+    $$PWD/AiDrawingMarkupCanvas.h \
+    $$PWD/AiDrawingMarkupDialog.h \
+    $$PWD/AiDrawingMarkupModel.h \
+    $$PWD/AiEvalDialog.h \
+    $$PWD/AiImageViewerDialog.h \
+    $$PWD/AiMarkdownViewer.h \
+    $$PWD/AiPlanReviewDialog.h \
+    $$PWD/AiSchedulesUi.h \
+    $$PWD/AiSessionsSidebar.h \
+    $$PWD/AiSettingsDialog.h \
+    $$PWD/AiTranscriptRenderer.h
+
+SOURCES += \
+    $$PWD/AiChatDockWidget.cpp \
+    $$PWD/AiChatSessionPane.cpp \
+    $$PWD/AiDrawingMarkupCanvas.cpp \
+    $$PWD/AiDrawingMarkupDialog.cpp \
+    $$PWD/AiDrawingMarkupModel.cpp \
+    $$PWD/AiEvalDialog.cpp \
+    $$PWD/AiImageViewerDialog.cpp \
+    $$PWD/AiMarkdownViewer.cpp \
+    $$PWD/AiPlanReviewDialog.cpp \
+    $$PWD/AiSchedulesUi.cpp \
+    $$PWD/AiSessionsSidebar.cpp \
+    $$PWD/AiSettingsDialog.cpp \
+    $$PWD/AiTranscriptRenderer.cpp
+
+win32 {
+    LIBS += -luser32 -lole32
+    msvc {
+        LIBS += -ldelayimp
+        CONFIG(debug, debug|release) {
+            QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdfd.dll
+        } else {
+            QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdf.dll
+        }
+    }
+}

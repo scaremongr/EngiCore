@@ -1,11 +1,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
+#include "AiHostBridge.h"
 #include "AiToolCancellation.h"
-
-#include "../VProject/MainWindow.h"
-#include "../ProjectLib/ProjectData.h"
-#include "../PlotLib/PlotData.h"
-#include "../GenWordDocLib/GenWordDoc.h"
 
 #include <QDir>
 #include <QFile>
@@ -14,6 +10,7 @@
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QLibrary>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
@@ -154,18 +151,24 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
     bool cleanupFile = false;
 
     if (filePath.isEmpty() && plotId > 0) {
-        if (!MainWindow::IsInitialized() || !gProjects) {
-            return makeError(QStringLiteral("Недоступен кэш проектов для загрузки plot_id %1.").arg(plotId));
+        auto *host = AiHostRegistry::host();
+        if (!host->isHostReady()) {
+            return makeError(QStringLiteral("Недоступно хранилище проектов для загрузки plot_id %1. Укажите локальный file_path.").arg(plotId));
         }
-        auto plot = gProjects->FindByIdPlot(plotId);
-        if (!plot) return makeError(QStringLiteral("Документ plot_id=%1 не найден.").arg(plotId));
-        docTitle = plot->NameTopConst() + (plot->NameConst().isEmpty() ? QString() : (QStringLiteral(" / ") + plot->NameConst()));
-        QString ext = plot->ExtensionConst().trimmed().toLower();
+        AiHostDocumentInfo docInfo;
+        if (!host->getDocumentInfo(plotId, docInfo)) {
+            return makeError(QStringLiteral("Документ plot_id=%1 не найден.").arg(plotId));
+        }
+        docTitle = docInfo.displayTitle.isEmpty()
+            ? (docInfo.nameTop + (docInfo.name.isEmpty() ? QString() : (QStringLiteral(" / ") + docInfo.name)))
+            : docInfo.displayTitle;
+        QString ext = docInfo.extension.trimmed().toLower();
         if (ext.isEmpty()) ext = QStringLiteral("pdf");
         const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
         filePath = defaultTempDir() + QStringLiteral("pdf_inspect_%1_%2.%3").arg(plotId).arg(uid, ext);
-        if (!GenWordDoc::DownloadFile(plotId, filePath) || !QFileInfo::exists(filePath)) {
-            return makeError(QStringLiteral("Не удалось скачать PDF #%1 из хранилища.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, filePath, &dlErr) || !QFileInfo::exists(filePath)) {
+            return makeError(dlErr.isEmpty() ? QStringLiteral("Не удалось скачать PDF #%1 из хранилища.").arg(plotId) : dlErr);
         }
         cleanupFile = true;
     }

@@ -1,6 +1,7 @@
 #ifndef AICHATDOCKWIDGET_H
 #define AICHATDOCKWIDGET_H
 
+#include "AiCoreUi_global.h"
 #include "AiAgentService.h"
 #include "AiCronSchedule.h"
 #include "AiLlmClient.h"
@@ -40,7 +41,7 @@ class AiSessionHeaderButton;
 /// Multi-session AI Engineer Dock Widget.
 /// Uses an instant floating Session Selector Popover (Qt::Popup) so opening/closing
 /// the sessions list never resizes or reflows the heavy chat view (zero layout jump!).
-class AILIB_EXPIMP AiChatDockWidget : public QDockWidget
+class AICOREUI_EXPORT AiChatDockWidget : public QDockWidget
 {
     Q_OBJECT
 public:
@@ -65,6 +66,19 @@ public:
 
     /// Open standalone Schedules (Cron) management dialog (callable even while dock is hidden).
     void openSchedulesManagerDialog();
+
+    /// Configure dock widget for seamless embedding as a standalone main window central pane
+    /// (hides dock title bar and disables floating/closing chrome).
+    void setEmbeddedMode(bool embedded);
+
+    /// Convenience triggers for standalone host windows / menus / file explorers.
+    void openSettings(int initialTab = 0);
+    void startNewSession();
+    void openEvalDialog();
+    void openDomainGuide();
+    void openMarkdownFile();
+    void sendPromptWithAttachments(const QStringList &filePaths, const QString &prompt, bool sendNow = true);
+    void openDrawingMarkupForFile(const QString &filePath);
 
     /// Reveal the chat dock (even if closed) and focus the specified session.
     void revealSession(const QString &sessionId, bool activateMainWindow = false);

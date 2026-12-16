@@ -1,6 +1,7 @@
 #ifndef AIBRIDGESERVER_H
 #define AIBRIDGESERVER_H
 
+#include "AiCore_global.h"
 #include "AiPrivacyShield.h"
 
 #include <QHash>
@@ -13,7 +14,7 @@ class AiAgentService;
 
 /// Local IPC server (Windows Named Pipe via QLocalServer) that exposes AiAgentService
 /// to external MCP servers and autonomous agents using newline-delimited JSON-RPC.
-class AiBridgeServer : public QObject
+class AICORE_EXPORT AiBridgeServer : public QObject
 {
     Q_OBJECT
 public:

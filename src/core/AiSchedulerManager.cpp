@@ -1,4 +1,5 @@
 #include "AiSchedulerManager.h"
+#include "AiHostBridge.h"
 
 #include <QDir>
 #include <QFile>
@@ -76,7 +77,7 @@ QString AiSchedulerManager::defaultStoragePath()
 {
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (base.isEmpty()) {
-        base = QDir::homePath() + QStringLiteral("/.vproject_ai");
+        base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
     }
     const QString dirPath = base + QStringLiteral("/AiSchedules");
     QDir().mkpath(dirPath);

@@ -2,7 +2,7 @@
 #define AIEVALDIALOG_H
 
 #include "AiEvalEngine.h"
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 
 #include <QDialog>
 
@@ -18,7 +18,7 @@ class QTableWidget;
 /// Runs built-in engineering cases against the currently active LLM profile in a
 /// strict local file sandbox (never modifies the production VProject database) and
 /// writes a complete Markdown + JSON report ready for review.
-class AILIB_EXPIMP AiEvalDialog : public QDialog
+class AICOREUI_EXPORT AiEvalDialog : public QDialog
 {
     Q_OBJECT
 public:

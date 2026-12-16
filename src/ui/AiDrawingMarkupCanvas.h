@@ -1,6 +1,7 @@
 #ifndef AIDRAWINGMARKUPCANVAS_H
 #define AIDRAWINGMARKUPCANVAS_H
 
+#include "AiCoreUi_global.h"
 #include "AiDrawingMarkupModel.h"
 
 #include <QImage>
@@ -13,7 +14,7 @@
 
 /// AutoCAD-style interactive pan/zoom drawing canvas with live CAD entity hover highlighting,
 /// smart picking, box/lasso/callout/move-vector markup tools, and a real-world CAD ruler.
-class AILIB_EXPIMP AiDrawingMarkupCanvas : public QWidget
+class AICOREUI_EXPORT AiDrawingMarkupCanvas : public QWidget
 {
     Q_OBJECT
 public:

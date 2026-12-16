@@ -1,7 +1,7 @@
 #ifndef AIEXCELPROENGINE_H
 #define AIEXCELPROENGINE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -20,7 +20,7 @@
 ///    multi-sheet workbook with a live Сводная sheet or unified GOST table.
 ///  - applyAdvancedEditsToWorkDir: targeted cell/formula edits, row insertion/deletion,
 ///    sheet-scoped text replacements, calcChain invalidation, and fullCalcOnLoad.
-class AILIB_EXPIMP AiExcelProEngine
+class AICORE_EXPORT AiExcelProEngine
 {
 public:
     struct ExcelEditStats {

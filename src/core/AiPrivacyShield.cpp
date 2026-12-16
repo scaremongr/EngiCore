@@ -1,4 +1,5 @@
 #include "AiPrivacyShield.h"
+#include "AiHostBridge.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -27,7 +28,12 @@
 namespace {
 
 const QString kDpapiPrefix = QStringLiteral("dpapi:v1:");
-const QByteArray kDpapiEntropy = QByteArrayLiteral("VProject.AiLib.Secrets.v1");
+
+QByteArray activeDpapiEntropy()
+{
+    const QByteArray ent = AiHostRegistry::host()->appIdentity().dpapiEntropy;
+    return ent.isEmpty() ? QByteArrayLiteral("AiCore.Secrets.v1") : ent;
+}
 
 QMutex gPrivacyCfgMutex;
 AiPrivacyConfig gPrivacyCfg;
@@ -503,9 +509,9 @@ bool isPathJsonKey(const QString &keyLower)
 void applyEnterprisePolicyOverrides(AiPrivacyConfig &cfg)
 {
 #ifdef Q_OS_WIN
-    // Optional IT / InfoSec enterprise override via HKLM GPO (same pattern as ProjectBase.admx)
-    QSettings hklm(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\VProject\\AiAssistant"),
-                   QSettings::NativeFormat);
+    // Optional IT / InfoSec enterprise override via HKLM GPO
+    const QString gpoPath = AiHostRegistry::host()->appIdentity().gpoRegistryPath;
+    QSettings hklm(gpoPath, QSettings::NativeFormat);
     AiPrivacyGpoLocks locks;
 
     if (hklm.contains(QStringLiteral("AllowedCloudPolicy"))) {
@@ -1964,13 +1970,15 @@ QString AiPrivacyShield::protectSecret(const QString &plainSecret)
     inBlob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(utf8.data()));
     inBlob.cbData = static_cast<DWORD>(utf8.size());
 
+    const QByteArray entropy = activeDpapiEntropy();
+    const std::wstring desc = AiHostRegistry::host()->appIdentity().dpapiDescription.toStdWString();
     DATA_BLOB entBlob{};
-    entBlob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(kDpapiEntropy.data()));
-    entBlob.cbData = static_cast<DWORD>(kDpapiEntropy.size());
+    entBlob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(entropy.data()));
+    entBlob.cbData = static_cast<DWORD>(entropy.size());
 
     DATA_BLOB outBlob{};
     if (CryptProtectData(&inBlob,
-                         L"VProject AiLib Secret",
+                         desc.c_str(),
                          &entBlob,
                          nullptr,
                          nullptr,
@@ -2004,9 +2012,10 @@ QString AiPrivacyShield::unprotectSecret(const QString &storedValue)
     inBlob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(cipher.data()));
     inBlob.cbData = static_cast<DWORD>(cipher.size());
 
+    const QByteArray entropy = activeDpapiEntropy();
     DATA_BLOB entBlob{};
-    entBlob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(kDpapiEntropy.data()));
-    entBlob.cbData = static_cast<DWORD>(kDpapiEntropy.size());
+    entBlob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(entropy.data()));
+    entBlob.cbData = static_cast<DWORD>(entropy.size());
 
     DATA_BLOB outBlob{};
     if (CryptUnprotectData(&inBlob,
@@ -2333,7 +2342,8 @@ void AiPrivacyShield::setConfig(const AiPrivacyConfig &cfg)
 
 AiPrivacyConfig AiPrivacyShield::loadFromSettings()
 {
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     s.beginGroup(QStringLiteral("privacy"));
     AiPrivacyConfig cfg;
     cfg.allowedPolicy = static_cast<AiAllowedCloudPolicy>(
@@ -2377,7 +2387,8 @@ void AiPrivacyShield::saveToSettings(const AiPrivacyConfig &cfg)
         gPrivacyCfgLoaded = true;
     }
 
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     s.beginGroup(QStringLiteral("privacy"));
     s.setValue(QStringLiteral("allowedPolicy"), static_cast<int>(effective.allowedPolicy));
     s.setValue(QStringLiteral("openRouterDenyDataCollection"), effective.openRouterDenyDataCollection);
@@ -2734,7 +2745,7 @@ QString AiPrivacyShield::auditLogPath()
     }
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (base.isEmpty()) {
-        base = QDir::tempPath() + QStringLiteral("/vproject_ai");
+        base = QDir::tempPath() + QLatin1Char('/') + AiHostRegistry::host()->appIdentity().tempSubdir;
     }
     const QString dirPath = base + QStringLiteral("/AiAudit");
     QDir().mkpath(dirPath);

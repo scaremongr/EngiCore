@@ -1,7 +1,7 @@
 #ifndef AIDRAWINGMARKUPMODEL_H
 #define AIDRAWINGMARKUPMODEL_H
 
-#include "AiLib_global.h"
+#include "AiCoreUi_global.h"
 
 #include <QColor>
 #include <QImage>
@@ -19,7 +19,7 @@
 struct AiDrawingPickableGrid;
 struct AiDrawingSnapGrid;
 
-struct AILIB_EXPIMP AiDrawingSnapPoint {
+struct AICOREUI_EXPORT AiDrawingSnapPoint {
     enum class Kind {
         Endpoint = 0, // "E": line end, polyline corner, arc end
         Midpoint,     // "M": segment midpoint
@@ -35,7 +35,7 @@ struct AILIB_EXPIMP AiDrawingSnapPoint {
     QString kindNameRu() const;
 };
 
-struct AILIB_EXPIMP AiDrawingPickable {
+struct AICOREUI_EXPORT AiDrawingPickable {
     QString handle;
     QString type;
     QString layer;
@@ -52,7 +52,7 @@ struct AILIB_EXPIMP AiDrawingPickable {
     QString detailTooltip(const QString &unitsLabel = QStringLiteral("мм")) const;
 };
 
-struct AILIB_EXPIMP AiDrawingViewportInfo {
+struct AICOREUI_EXPORT AiDrawingViewportInfo {
     QString handle;
     QString scaleLabel;
     double modelToPaperScale = 1.0;
@@ -66,13 +66,13 @@ struct AILIB_EXPIMP AiDrawingViewportInfo {
     QRectF mapPaperRectToModel(const QRectF &paperRect) const;
 };
 
-struct AILIB_EXPIMP AiDrawingLayoutInfo {
+struct AICOREUI_EXPORT AiDrawingLayoutInfo {
     QString name;
     bool isPaperSpace = false;
     int entityCount = 0;
 };
 
-struct AILIB_EXPIMP AiDrawingLayerInfo {
+struct AICOREUI_EXPORT AiDrawingLayerInfo {
     QString name;
     QString colorHex;
     int entityCount = 0;
@@ -81,7 +81,7 @@ struct AILIB_EXPIMP AiDrawingLayerInfo {
 /// Parsed CAD interactive scene emitted by `AiDwgCore` (`op: "render_interactive_scene"`).
 /// Provides exact pixel<->world coordinate conversion, PaperSpace Viewport reverse projection
 /// to native ModelSpace coordinates, and CAD-aware spatial entity picking.
-struct AILIB_EXPIMP AiDrawingScene {
+struct AICOREUI_EXPORT AiDrawingScene {
     bool valid = false;
     QString sourceFilePath;
     int sourcePlotId = 0;
@@ -191,7 +191,7 @@ struct AILIB_EXPIMP AiDrawingScene {
 };
 
 /// Crisp vector-rendered zoomed tile for seamless deep-zoom viewing on huge A0 / multi-sheet drawings.
-struct AILIB_EXPIMP AiDrawingSceneTile {
+struct AICOREUI_EXPORT AiDrawingSceneTile {
     bool valid = false;
     QString imagePath;
     int width = 0;
@@ -205,14 +205,14 @@ struct AILIB_EXPIMP AiDrawingSceneTile {
     static AiDrawingSceneTile fromJson(const QJsonObject &resultObj, const AiDrawingScene &scene);
 };
 
-struct AILIB_EXPIMP AiDrawingMatchedEntity {
+struct AICOREUI_EXPORT AiDrawingMatchedEntity {
     AiDrawingPickable entity;
     bool included = true;
 };
 
 /// Single user markup annotation on a drawing, combining visual shape geometry,
 /// natural-language instruction, and resolved CAD world/handle context.
-struct AILIB_EXPIMP AiDrawingMarkupItem {
+struct AICOREUI_EXPORT AiDrawingMarkupItem {
     enum class ShapeKind {
         EntityPick = 0,
         RectBox,
@@ -265,7 +265,7 @@ struct AILIB_EXPIMP AiDrawingMarkupItem {
     QRectF visualPixelBounds() const;
 };
 
-struct AILIB_EXPIMP AiDrawingMarkupSubmission {
+struct AICOREUI_EXPORT AiDrawingMarkupSubmission {
     bool ok = false;
     QString error;
     QString displayMarkdown;
@@ -276,7 +276,7 @@ struct AILIB_EXPIMP AiDrawingMarkupSubmission {
     bool includeVisionImages = true;
 };
 
-class AILIB_EXPIMP AiDrawingMarkupExporter
+class AICOREUI_EXPORT AiDrawingMarkupExporter
 {
 public:
     /// Populates `worldBounds`, `worldAnchor`, `worldTarget`, `worldDelta`, `space`,

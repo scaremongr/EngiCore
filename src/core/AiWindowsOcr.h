@@ -1,12 +1,14 @@
 #ifndef AIWINDOWSOCR_H
 #define AIWINDOWSOCR_H
 
+#include "AiCore_global.h"
+
 #include <QImage>
 #include <QString>
 
 /// Native offline OCR via Windows 10/11 WinRT (Windows.Media.Ocr).
 /// Zero external executables, zero Python, 100% local / NDA-safe.
-class AiWindowsOcr
+class AICORE_EXPORT AiWindowsOcr
 {
 public:
     /// Recognize text from a QImage. Prefers Russian ("ru") when installed,

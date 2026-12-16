@@ -4,17 +4,9 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
+#include "AiHostBridge.h"
 #include "AiImageViewerDialog.h"
 #include "AiMarkdownViewer.h"
-
-#include "../VProject/common.h"
-#include "../ProjectLib/ProjectData.h"
-#include "../ProjectLib/ProjectTypeData.h"
-#include "../PlotLib/PlotData.h"
-#include "../TreeLib/TreeData.h"
-#include "../UsersLib/UserData.h"
-#include "../UsersLib/CustomerData.h"
-#include "../GenWordDocLib/GenWordDoc.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -54,7 +46,6 @@
 #include <QShowEvent>
 #include <QSpinBox>
 #include <QSplitter>
-#include <QSqlQuery>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStyleOptionComboBox>
@@ -106,25 +97,6 @@ QString techSpecStatusText(int s)
     return (s >= 0 && s < kSt.size()) ? kSt.at(s) : QString::number(s);
 }
 
-QString customerNameById(int id)
-{
-    if (id <= 0 || !gCustomers) return QString();
-    if (CustomerData *c = gCustomers->GetCustomerById(id)) {
-        return c->ShortNameConst().isEmpty() ? c->NameConst() : c->ShortNameConst();
-    }
-    return QStringLiteral("#%1").arg(id);
-}
-
-QString userNameByLogin(const QString &login)
-{
-    if (login.trimmed().isEmpty()) return QString();
-    if (gUsers) {
-        const QString n = gUsers->GetName(login);
-        if (!n.isEmpty()) return n;
-    }
-    return login;
-}
-
 } // namespace
 
 QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
@@ -133,56 +105,39 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
     const QString tool = action.toolName;
     const QJsonObject &a = action.arguments;
 
+    // 0. Allow active host bridge (e.g. VProject DB) to supply live Before -> After rows
+    QList<AiHostDiffRow> hostRows;
+    if (AiHostRegistry::host()->buildHostPlanDiffRows(tool, a, hostRows)) {
+        for (const AiHostDiffRow &hr : hostRows) {
+            AiDiffRow r;
+            r.field = hr.field;
+            r.oldValue = hr.oldValue;
+            r.newValue = hr.newValue;
+            r.kind = static_cast<AiDiffRow::Kind>(static_cast<int>(hr.kind));
+            rows.append(r);
+        }
+        return rows;
+    }
+
     auto addRow = [&](const QString &field, const QString &oldV, const QString &newV, AiDiffRow::Kind k) {
         rows.append(AiDiffRow{field, oldV, newV, k});
     };
 
-    // 1. Project Card (v_proj_prop)
+    // 1. Project Card (standalone fallback without DB)
     if (tool == "update_project_card") {
-        const int pid = a.value("project_id").toInt(0);
-        QHash<int, QPair<QString, QString>> byId;
-        QHash<QString, QString> byName;
-        QHash<QString, QString> byLabel;
-        if (pid > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            if (q.prepare("SELECT id, prop_name, prop_value, doc_label FROM v_proj_prop WHERE id_project = :pid")) {
-                q.bindValue(":pid", pid);
-                if (q.exec()) {
-                    while (q.next()) {
-                        const int id = q.value(0).toInt();
-                        const QString pn = q.value(1).toString();
-                        const QString pv = q.value(2).toString();
-                        const QString dl = q.value(3).toString();
-                        byId.insert(id, qMakePair(pn, pv));
-                        byName.insert(pn.toLower(), pv);
-                        if (!dl.isEmpty()) byLabel.insert(dl.toLower(), pv);
-                    }
-                }
-            }
-        }
-        if (byName.isEmpty() && a.value("create_from_template_if_missing").toBool(true)) {
+        if (a.value("create_from_template_if_missing").toBool(true)) {
             addRow(QStringLiteral("Карточка проекта"), QStringLiteral("(не создана)"),
                    QStringLiteral("Будет создана из шаблона организации"), AiDiffRow::Kind::Added);
         }
         for (const QJsonValue &fv : a.value("fields").toArray()) {
             const QJsonObject fo = fv.toObject();
-            const int id = fo.value("id").toInt(0);
-            QString name = fo.value("prop_name").toString().trimmed();
+            const QString name = fo.value("prop_name").toString().trimmed();
             const QString lbl = fo.value("doc_label").toString().trimmed();
             const QString newVal = prettyVal(fo.value("prop_value"));
-            QString oldVal;
-            if (id > 0 && byId.contains(id)) {
-                if (name.isEmpty()) name = byId.value(id).first;
-                oldVal = byId.value(id).second;
-            } else if (!lbl.isEmpty() && byLabel.contains(lbl.toLower())) {
-                oldVal = byLabel.value(lbl.toLower());
-            } else if (!name.isEmpty() && byName.contains(name.toLower())) {
-                oldVal = byName.value(name.toLower());
-            }
             addRow(name.isEmpty() ? lbl : name,
-                   oldVal.isEmpty() ? QStringLiteral("—") : oldVal,
+                   QStringLiteral("—"),
                    newVal.isEmpty() ? QStringLiteral("(очистить)") : newVal,
-                   oldVal.isEmpty() ? AiDiffRow::Kind::Added : AiDiffRow::Kind::Changed);
+                   AiDiffRow::Kind::Added);
         }
         return rows;
     }
@@ -204,24 +159,26 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
             {"name", QStringLiteral("Название (низ)")},
             {"notes", QStringLiteral("Примечание")}
         };
+        auto *host = AiHostRegistry::host();
         for (const QJsonValue &iv : items) {
             const QJsonObject u = iv.toObject();
             const int plotId = u.value("plot_id").toInt(0);
-            auto pl = (plotId > 0 && gProjects) ? gProjects->FindByIdPlot(plotId) : nullptr;
+            AiHostDocumentInfo docInfo;
+            const bool hasDoc = (plotId > 0) && host->getDocumentInfo(plotId, docInfo);
             const QString prefix = items.size() > 1 ? QStringLiteral("Док. #%1 · ").arg(plotId) : QString();
             const int newTypeId = u.value("type_id").toInt(u.value("id_type").toInt(0));
             const QString leafHint = !u.value("tree_leaf_name").toString().trimmed().isEmpty()
                 ? u.value("tree_leaf_name").toString().trimmed()
                 : u.value("tree_path").toString().trimmed();
             if (newTypeId > 0 || !leafHint.isEmpty()) {
-                const QString oldBranch = pl ? AiCadOfficeEngine::resolveTreeLeafPath(pl->IdType()) : QString();
+                const QString oldBranch = hasDoc ? AiCadOfficeEngine::resolveTreeLeafPath(docInfo.typeId) : QString();
                 const QString oldDisp = oldBranch.isEmpty()
-                    ? (pl ? QStringLiteral("#%1").arg(pl->IdType()) : QStringLiteral("—"))
-                    : QStringLiteral("%1 (#%2)").arg(oldBranch).arg(pl->IdType());
+                    ? (hasDoc ? QStringLiteral("#%1").arg(docInfo.typeId) : QStringLiteral("—"))
+                    : QStringLiteral("%1 (#%2)").arg(oldBranch).arg(docInfo.typeId);
                 if (newTypeId > 0) {
                     QString newTp, err;
-                    const bool valid = pl
-                        ? AiCadOfficeEngine::validateTreeLeafForProject(pl->IdProject(), newTypeId, &newTp, &err)
+                    const bool valid = hasDoc
+                        ? AiCadOfficeEngine::validateTreeLeafForProject(docInfo.projectId, newTypeId, &newTp, &err)
                         : true;
                     if (valid) {
                         const QString tp = newTp.isEmpty() ? AiCadOfficeEngine::resolveTreeLeafPath(newTypeId) : newTp;
@@ -242,14 +199,14 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
             for (const auto &fm : fieldMap) {
                 if (!u.contains(fm.first)) continue;
                 QString oldV;
-                if (pl) {
-                    if (fm.first == "code") oldV = pl->CodeConst();
-                    else if (fm.first == "sheet") oldV = pl->SheetConst();
-                    else if (fm.first == "stage") oldV = pl->StageConst();
-                    else if (fm.first == "section") oldV = pl->SectionConst();
-                    else if (fm.first == "name_top") oldV = pl->NameTopConst();
-                    else if (fm.first == "name") oldV = pl->NameConst();
-                    else if (fm.first == "notes") oldV = pl->NotesConst();
+                if (hasDoc) {
+                    if (fm.first == "code") oldV = docInfo.code;
+                    else if (fm.first == "sheet") oldV = docInfo.sheet;
+                    else if (fm.first == "stage") oldV = docInfo.stage;
+                    else if (fm.first == "section") oldV = docInfo.section;
+                    else if (fm.first == "name_top") oldV = docInfo.nameTop;
+                    else if (fm.first == "name") oldV = docInfo.name;
+                    else if (fm.first == "notes") oldV = docInfo.notes;
                 }
                 const QString newV = u.value(fm.first).toString();
                 addRow(prefix + fm.second,
@@ -272,9 +229,10 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
             : QStringLiteral("(копия текущего файла)");
         const int plotId = a.value("plot_id").toInt(0);
         if (plotId > 0) {
-            auto pl = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr;
+            AiHostDocumentInfo docInfo;
+            const bool hasDoc = AiHostRegistry::host()->getDocumentInfo(plotId, docInfo);
             const bool createNewVer = (tool == "create_document_version") || a.value("create_new_version").toBool(true);
-            const QString branchPath = pl ? AiCadOfficeEngine::resolveTreeLeafPath(pl->IdType()) : QString();
+            const QString branchPath = hasDoc ? AiCadOfficeEngine::resolveTreeLeafPath(docInfo.typeId) : QString();
 
             if (createNewVer) {
                 addRow(QStringLiteral("Режим сохранения"),
@@ -287,20 +245,16 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
                            QStringLiteral("%1 (сохраняется)").arg(branchPath),
                            AiDiffRow::Kind::Info);
                 }
-                if (pl) {
-                    auto proj = gProjects ? gProjects->FindByIdProject(pl->IdProject()) : nullptr;
-                    auto leaf = gTreeData ? gTreeData->FindById(pl->IdType()) : nullptr;
-                    const bool isXref = (leaf && leaf->ActualIdGroup() == 2);
-                    const int verLen = (proj && proj->ProjectType()) ? proj->ProjectType()->VerLen() : 0;
+                if (hasDoc) {
                     const AiNextVersionInfo nv = AiCadOfficeEngine::computeNextDocumentVersion(
-                        pl->VersionIntConst(), pl->VersionExtConst(), !pl->SentDateConst().isNull(), isXref, verLen);
+                        docInfo.versionInt, docInfo.versionExt, docInfo.isSent, docInfo.isXrefGroup, docInfo.projectVerLen);
                     const QString newVInt = a.value("version_int").toString().trimmed().isEmpty()
                         ? nv.versionInt : a.value("version_int").toString().trimmed();
                     const QString newVExt = a.value("version_ext").toString().trimmed().isEmpty()
                         ? nv.versionExt : a.value("version_ext").toString().trimmed();
-                    addRow(QStringLiteral("Внутренняя версия"), pl->VersionIntConst(), newVInt, AiDiffRow::Kind::Changed);
-                    addRow(QStringLiteral("Внешняя версия"), pl->VersionExtConst(), newVExt,
-                           pl->VersionExtConst() == newVExt ? AiDiffRow::Kind::Info : AiDiffRow::Kind::Changed);
+                    addRow(QStringLiteral("Внутренняя версия"), docInfo.versionInt, newVInt, AiDiffRow::Kind::Changed);
+                    addRow(QStringLiteral("Внешняя версия"), docInfo.versionExt, newVExt,
+                           docInfo.versionExt == newVExt ? AiDiffRow::Kind::Info : AiDiffRow::Kind::Changed);
                 }
                 const QString cmt = !a.value("version_comment").toString().trimmed().isEmpty()
                     ? a.value("version_comment").toString().trimmed()
@@ -311,14 +265,14 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
             } else {
                 addRow(QStringLiteral("Режим сохранения"),
                        QStringLiteral("Текущая версия #%1").arg(plotId),
-                       QStringLiteral("Обновление файла внутри текущей версии (история v_dwg)"),
+                       QStringLiteral("Обновление файла внутри текущей версии"),
                        AiDiffRow::Kind::Changed);
                 if (!branchPath.isEmpty()) {
                     addRow(QStringLiteral("Ветка дерева проекта"), branchPath, branchPath, AiDiffRow::Kind::Info);
                 }
             }
-            const QString oldFile = pl
-                ? QStringLiteral("v%1 (%2.%3)").arg(pl->DwgVersionMax()).arg(pl->CodeConst(), pl->ExtensionConst())
+            const QString oldFile = hasDoc
+                ? QStringLiteral("v%1 (%2.%3)").arg(docInfo.fileVersionMax).arg(docInfo.code, docInfo.extension)
                 : QStringLiteral("Текущая версия #%1").arg(plotId);
             addRow(QStringLiteral("Файл"), oldFile, sizeInfo, AiDiffRow::Kind::Changed);
         } else {
@@ -359,156 +313,11 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
         return rows;
     }
 
-    // 4. Technical Specs (create / update / history / delete)
-    if (tool == "update_technical_spec") {
-        const int id = a.value("techspec_id").toInt(0);
-        QVariantMap cur;
-        if (id > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            if (q.prepare("SELECT num, cipher, id_tu_body, tu_name, tu_app_date, tu_app_note, tu_receipt, "
-                          "tu_valid_date, id_approving_body, status, plan_appr_date, executor, note "
-                          "FROM v_technical_specs WHERE id = :id")) {
-                q.bindValue(":id", id);
-                if (q.exec() && q.next()) {
-                    cur["num"] = q.value(0);
-                    cur["cipher"] = q.value(1);
-                    cur["tu_body"] = customerNameById(q.value(2).toInt());
-                    cur["tu_name"] = q.value(3);
-                    cur["tu_app_date"] = q.value(4).toDate().isValid() ? q.value(4).toDate().toString("dd.MM.yyyy") : QString();
-                    cur["tu_app_note"] = q.value(5);
-                    cur["tu_receipt"] = q.value(6);
-                    cur["tu_valid_date"] = q.value(7).toDate().isValid() ? q.value(7).toDate().toString("dd.MM.yyyy") : QString();
-                    cur["approving_body"] = customerNameById(q.value(8).toInt());
-                    cur["status"] = techSpecStatusText(q.value(9).toInt());
-                    cur["plan_appr_date"] = q.value(10).toDate().isValid() ? q.value(10).toDate().toString("dd.MM.yyyy") : QString();
-                    cur["executor"] = userNameByLogin(q.value(11).toString());
-                    cur["note"] = q.value(12);
-                }
-            }
-        }
-        auto chk = [&](const QString &argKey, const QString &curKey, const QString &label, const QString &overrideNew = QString()) {
-            if (!a.contains(argKey)) return;
-            const QString oldV = cur.value(curKey).toString();
-            const QString newV = overrideNew.isNull() ? prettyVal(a.value(argKey)) : overrideNew;
-            addRow(label, oldV.isEmpty() ? QStringLiteral("—") : oldV, newV, AiDiffRow::Kind::Changed);
-        };
-        chk("num", "num", QStringLiteral("№"));
-        chk("cipher", "cipher", QStringLiteral("Шифр"));
-        chk("tu_body_name", "tu_body", QStringLiteral("Орган, выдавший ТУ"));
-        chk("tu_name", "tu_name", QStringLiteral("Наименование ТУ"));
-        chk("tu_app_date", "tu_app_date", QStringLiteral("Дата подачи заявки"));
-        chk("tu_app_note", "tu_app_note", QStringLiteral("Примечание к заявке"));
-        chk("tu_receipt", "tu_receipt", QStringLiteral("Дата и номер получения ТУ"));
-        chk("tu_valid_date", "tu_valid_date", QStringLiteral("Срок действия ТУ"));
-        chk("approving_body_name", "approving_body", QStringLiteral("Согласующий орган"));
-        if (a.contains("status")) chk("status", "status", QStringLiteral("Статус"), techSpecStatusText(a.value("status").toInt()));
-        chk("plan_appr_date", "plan_appr_date", QStringLiteral("Плановая дата согласования"));
-        chk("executor", "executor", QStringLiteral("Исполнитель"));
-        chk("note", "note", QStringLiteral("Примечание"));
-        if (a.contains("tu_app_file_path")) addRow(QStringLiteral("Файл заявки ТУ"), QStringLiteral("—"), QFileInfo(a.value("tu_app_file_path").toString()).fileName(), AiDiffRow::Kind::Added);
-        if (a.contains("tu_file_path")) addRow(QStringLiteral("Файл ТУ"), QStringLiteral("—"), QFileInfo(a.value("tu_file_path").toString()).fileName(), AiDiffRow::Kind::Added);
-        return rows;
-    }
-
     if (tool == "delete_technical_spec" || tool == "delete_consist_volume" || tool == "delete_approval") {
-        addRow(QStringLiteral("Удаление записи"), action.summary, QStringLiteral("Будет удалена из Базы проектов"), AiDiffRow::Kind::Removed);
+        addRow(QStringLiteral("Удаление записи"), action.summary, QStringLiteral("Будет удалена"), AiDiffRow::Kind::Removed);
         return rows;
     }
 
-    // 5. Tasks update (live Before -> After)
-    if (tool == "update_task") {
-        const int id = a.value("task_id").toInt(0);
-        QVariantMap cur;
-        if (id > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            if (q.prepare("SELECT title, description, single_executor, work_beginning, deadline_date, percentage, priority, close_st "
-                          "FROM v_task WHERE id = :id")) {
-                q.bindValue(":id", id);
-                if (q.exec() && q.next()) {
-                    cur["title"] = q.value(0);
-                    cur["description"] = q.value(1);
-                    cur["executor"] = userNameByLogin(q.value(2).toString());
-                    cur["work_beginning"] = q.value(3).toDateTime().isValid() ? q.value(3).toDateTime().toString("dd.MM.yyyy") : QString();
-                    cur["deadline_date"] = q.value(4).toDateTime().isValid() ? q.value(4).toDateTime().toString("dd.MM.yyyy") : QString();
-                    cur["percentage"] = QString::number(q.value(5).toInt()) + "%";
-                    cur["priority"] = q.value(6);
-                    cur["close_st"] = q.value(7).toInt() == 0 ? QStringLiteral("Открыто") : QStringLiteral("Закрыто (%1)").arg(q.value(7).toInt());
-                }
-            }
-        }
-        auto chk = [&](const QString &k, const QString &lbl, const QString &overrideNew = QString()) {
-            if (!a.contains(k)) return;
-            const QString oldV = cur.value(k).toString();
-            const QString newV = overrideNew.isNull() ? prettyVal(a.value(k)) : overrideNew;
-            addRow(lbl, oldV.isEmpty() ? QStringLiteral("—") : oldV, newV, AiDiffRow::Kind::Changed);
-        };
-        chk("title", QStringLiteral("Заголовок"));
-        chk("description", QStringLiteral("Описание"));
-        chk("executor", QStringLiteral("Исполнитель"));
-        chk("work_beginning", QStringLiteral("Начало работ"));
-        chk("deadline_date", QStringLiteral("Срок выполнения"));
-        if (a.contains("percentage")) chk("percentage", QStringLiteral("Процент выполнения"), QString::number(a.value("percentage").toInt()) + "%");
-        chk("priority", QStringLiteral("Приоритет"));
-        if (a.contains("close_st")) {
-            const int cs = a.value("close_st").toInt(0);
-            chk("close_st", QStringLiteral("Статус закрытия"), cs == 0 ? QStringLiteral("Открыть") : QStringLiteral("Закрыть (%1)").arg(cs));
-        }
-        if (!a.value("add_comment").toString().trimmed().isEmpty()) {
-            addRow(a.value("is_observation").toBool() ? QStringLiteral("Новое замечание") : QStringLiteral("Новый комментарий"),
-                   QStringLiteral("—"), a.value("add_comment").toString(), AiDiffRow::Kind::Added);
-        }
-        return rows;
-    }
-
-    // 6. Correspondence update (live Before -> After)
-    if (tool == "update_correspondence") {
-        const int id = a.value("letter_id").toInt(0);
-        QVariantMap cur;
-        if (id > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            bool found = false;
-            if (q.prepare("SELECT num, admit_date, cust_shortname, cust_num, cust_date, comments, appendix FROM v_letter_in WHERE id = :id")) {
-                q.bindValue(":id", id);
-                if (q.exec() && q.next()) {
-                    found = true;
-                    cur["num"] = q.value(0);
-                    cur["admit_date"] = q.value(1).toDate().toString("dd.MM.yyyy");
-                    cur["customer_name"] = q.value(2);
-                    cur["cust_num"] = q.value(3);
-                    cur["cust_date"] = q.value(4).toDate().isValid() ? q.value(4).toDate().toString("dd.MM.yyyy") : QString();
-                    cur["comments"] = q.value(5);
-                    cur["appendix"] = q.value(6);
-                }
-            }
-            if (!found && q.prepare("SELECT num, admit_date, comments, appendix, id_status FROM v_letter_out WHERE id = :id")) {
-                q.bindValue(":id", id);
-                if (q.exec() && q.next()) {
-                    cur["num"] = q.value(0);
-                    cur["admit_date"] = q.value(1).toDate().toString("dd.MM.yyyy");
-                    cur["comments"] = q.value(2);
-                    cur["appendix"] = q.value(3);
-                    cur["status_id"] = q.value(4);
-                }
-            }
-        }
-        for (const auto &p : QList<QPair<QString, QString>>{
-                 {"num", QStringLiteral("Рег. номер")}, {"admit_date", QStringLiteral("Дата регистрации")},
-                 {"customer_name", QStringLiteral("Организация")}, {"cust_shortname", QStringLiteral("Организация (кратко)")},
-                 {"cust_person", QStringLiteral("Контакт / подписант")}, {"cust_num", QStringLiteral("Исх. № организации")},
-                 {"cust_date", QStringLiteral("Дата письма организации")}, {"comments", QStringLiteral("Краткое содержание")},
-                 {"content", QStringLiteral("Текст письма")}, {"appendix", QStringLiteral("Приложения")},
-                 {"status_id", QStringLiteral("Статус")}, {"res_text", QStringLiteral("Резолюция")}}) {
-            if (!a.contains(p.first)) continue;
-            const QString oldV = cur.value(p.first).toString();
-            addRow(p.second, oldV.isEmpty() ? QStringLiteral("—") : oldV, prettyVal(a.value(p.first)), AiDiffRow::Kind::Changed);
-        }
-        if (a.contains("file_path")) {
-            addRow(QStringLiteral("Прикрепляемый файл"), QStringLiteral("—"), QFileInfo(a.value("file_path").toString()).fileName(), AiDiffRow::Kind::Added);
-        }
-        return rows;
-    }
-
-    // 7. Batch expertise remark tasks
     if (tool == "batch_create_remark_tasks") {
         const QJsonArray tasksArr = a.value("tasks").toArray();
         for (int i = 0; i < tasksArr.size(); ++i) {
@@ -518,169 +327,6 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
                    QStringLiteral("Исп.: %1 · Срок: %2")
                        .arg(t.value("executor").toString("-"), t.value("deadline_date").toString("-")),
                    AiDiffRow::Kind::Added);
-        }
-        return rows;
-    }
-
-    // 7a. Project Consist generation from template / copy from another project
-    if (tool == "create_project_consist") {
-        const QString mode = a.value("mode").toString().trimmed().toLower();
-        const bool isCopy = (mode == QLatin1String("copy_from_project")) ||
-                            (mode.isEmpty() && a.value("template_id").toInt(0) <= 0 && a.value("source_project_id").toInt(0) > 0);
-        addRow(QStringLiteral("Способ создания"), QStringLiteral("—"),
-               isCopy ? QStringLiteral("Копирование состава из другого проекта")
-                      : QStringLiteral("Генерация из корпоративного шаблона состава"),
-               AiDiffRow::Kind::Added);
-        if (!a.value("instance_name").toString().trimmed().isEmpty()) {
-            addRow(QStringLiteral("Название состава"), QStringLiteral("—"),
-                   a.value("instance_name").toString().trimmed(), AiDiffRow::Kind::Added);
-        }
-        if (!a.value("base_code").toString().trimmed().isEmpty()) {
-            addRow(QStringLiteral("Базовый шифр"), QStringLiteral("—"),
-                   a.value("base_code").toString().trimmed(), AiDiffRow::Kind::Added);
-        }
-        if (!isCopy) {
-            const int tid = a.value("template_id").toInt(0);
-            QString tName = a.value("template_name").toString().trimmed();
-            int itemCount = 0;
-            if (dbCon.isOpen() && tid > 0) {
-                QSqlQuery tq(dbCon);
-                if (tq.prepare("SELECT name FROM v_project_consist_templates WHERE id = :tid")) {
-                    tq.bindValue(":tid", tid);
-                    if (tq.exec() && tq.next() && tName.isEmpty()) tName = tq.value(0).toString().trimmed();
-                }
-                QSqlQuery cq(dbCon);
-                if (cq.prepare("SELECT COUNT(*) FROM v_proj_consist_t WHERE id_template = :tid")) {
-                    cq.bindValue(":tid", tid);
-                    if (cq.exec() && cq.next()) itemCount = cq.value(0).toInt();
-                }
-            }
-            addRow(QStringLiteral("Шаблон"), QStringLiteral("—"),
-                   tName.isEmpty() ? QStringLiteral("#%1").arg(tid) : QStringLiteral("«%1» (#%2)").arg(tName).arg(tid),
-                   AiDiffRow::Kind::Added);
-            if (itemCount > 0) {
-                addRow(QStringLiteral("Будет создано разделов/томов"), QStringLiteral("0"),
-                       QString::number(itemCount), AiDiffRow::Kind::Added);
-            }
-        } else {
-            const int spid = a.value("source_project_id").toInt(0);
-            addRow(QStringLiteral("Проект-источник"), QStringLiteral("—"),
-                   spid > 0 ? QStringLiteral("#%1").arg(spid) : QStringLiteral("по ID экземпляра"),
-                   AiDiffRow::Kind::Added);
-            const int subsetCount = a.value("volume_ids").toArray().size();
-            addRow(QStringLiteral("Объём копирования"), QStringLiteral("—"),
-                   subsetCount > 0 ? QStringLiteral("Выборочно (%1 томов + родительские разделы)").arg(subsetCount)
-                                   : QStringLiteral("Полное дерево состава проекта"),
-                   AiDiffRow::Kind::Added);
-        }
-        return rows;
-    }
-
-    // 7b. Project Consist update (live Before -> After)
-    if (tool == "update_consist_volume") {
-        const int vid = a.value("volume_id").toInt(0);
-        QVariantMap cur;
-        if (vid > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            if (q.prepare("SELECT part_num, part_prefix, part_name, part_code, part_code_suffix, gip, part_person, part_note "
-                          "FROM v_proj_consist WHERE id = :id")) {
-                q.bindValue(":id", vid);
-                if (q.exec() && q.next()) {
-                    cur["part_num"] = q.value(0);
-                    cur["part_prefix"] = q.value(1);
-                    cur["part_name"] = q.value(2);
-                    cur["part_code"] = q.value(3);
-                    cur["part_code_suffix"] = q.value(4);
-                    cur["gip"] = q.value(5);
-                    cur["part_person"] = q.value(6);
-                    cur["part_note"] = q.value(7);
-                }
-            }
-        }
-        for (const auto &p : QList<QPair<QString, QString>>{
-                 {"part_num", QStringLiteral("Номер тома")}, {"part_prefix", QStringLiteral("Префикс")},
-                 {"part_name", QStringLiteral("Наименование")}, {"part_code", QStringLiteral("Шифр")},
-                 {"part_code_suffix", QStringLiteral("Суффикс шифра")}, {"gip", QStringLiteral("ГИП / руководитель")},
-                 {"part_person", QStringLiteral("Ответственный")}, {"status", QStringLiteral("Статус")},
-                 {"part_date", QStringLiteral("Дата")}, {"part_note", QStringLiteral("Примечание")}}) {
-            if (!a.contains(p.first)) continue;
-            const QString oldV = cur.value(p.first).toString();
-            addRow(p.second, oldV.isEmpty() ? QStringLiteral("—") : oldV, prettyVal(a.value(p.first)), AiDiffRow::Kind::Changed);
-        }
-        return rows;
-    }
-
-    // 7c. Approvals registry update (live Before -> After)
-    if (tool == "update_approval") {
-        const int aid = a.value("approval_id").toInt(0);
-        QVariantMap cur;
-        if (aid > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            if (q.prepare("SELECT id_customer, objects_name, stage, agreement_subject, contract_number, is_agreed, num_approval, remarks, notes "
-                          "FROM v_approvals_registry WHERE id = :id")) {
-                q.bindValue(":id", aid);
-                if (q.exec() && q.next()) {
-                    cur["customer_name"] = customerNameById(q.value(0).toInt());
-                    cur["objects_name"] = q.value(1);
-                    cur["stage"] = q.value(2);
-                    cur["agreement_subject"] = q.value(3);
-                    cur["contract_number"] = q.value(4);
-                    const int ag = q.value(5).toInt();
-                    cur["is_agreed"] = (ag == 1) ? QStringLiteral("Согласовано") : (ag == 2 ? QStringLiteral("На рассмотрении") : QStringLiteral("Не согласовано"));
-                    cur["num_approval"] = q.value(6);
-                    cur["remarks"] = q.value(7);
-                    cur["notes"] = q.value(8);
-                }
-            }
-        }
-        for (const auto &p : QList<QPair<QString, QString>>{
-                 {"customer_name", QStringLiteral("Организация")}, {"objects_name", QStringLiteral("Объект")},
-                 {"stage", QStringLiteral("Стадия")}, {"agreement_subject", QStringLiteral("Предмет согласования")},
-                 {"contract_number", QStringLiteral("№ договора")}, {"num_approval", QStringLiteral("№ согласования")},
-                 {"sign_date", QStringLiteral("Дата подписания")}, {"payment_date", QStringLiteral("Дата оплаты")},
-                 {"remarks", QStringLiteral("Замечания")}, {"notes", QStringLiteral("Примечания")}}) {
-            if (!a.contains(p.first)) continue;
-            const QString oldV = cur.value(p.first).toString();
-            addRow(p.second, oldV.isEmpty() ? QStringLiteral("—") : oldV, prettyVal(a.value(p.first)), AiDiffRow::Kind::Changed);
-        }
-        if (a.contains("is_agreed")) {
-            const int ag = a.value("is_agreed").toInt();
-            const QString newSt = (ag == 1) ? QStringLiteral("Согласовано") : (ag == 2 ? QStringLiteral("На рассмотрении") : QStringLiteral("Не согласовано"));
-            addRow(QStringLiteral("Статус согласования"), cur.value("is_agreed").toString(), newSt, AiDiffRow::Kind::Changed);
-        }
-        return rows;
-    }
-
-    // 7d. Contract update (live Before -> After)
-    if (tool == "update_contract") {
-        const int cid = a.value("contract_id").toInt(0);
-        QVariantMap cur;
-        if (cid > 0 && dbCon.isOpen()) {
-            QSqlQuery q(dbCon);
-            if (q.prepare("SELECT numb, name, sum_sign, sum_pay, date_sign, date_end_plan, finished, comments "
-                          "FROM v_contracts WHERE id = :id")) {
-                q.bindValue(":id", cid);
-                if (q.exec() && q.next()) {
-                    cur["numb"] = q.value(0);
-                    cur["name"] = q.value(1);
-                    cur["sum_sign"] = q.value(2);
-                    cur["sum_pay"] = q.value(3);
-                    cur["date_sign"] = q.value(4).toDate().isValid() ? q.value(4).toDate().toString("dd.MM.yyyy") : QString();
-                    cur["date_end_plan"] = q.value(5).toDate().isValid() ? q.value(5).toDate().toString("dd.MM.yyyy") : QString();
-                    cur["finished"] = q.value(6).toInt() ? QStringLiteral("Завершён") : QStringLiteral("Активен");
-                    cur["comments"] = q.value(7);
-                }
-            }
-        }
-        for (const auto &p : QList<QPair<QString, QString>>{
-                 {"numb", QStringLiteral("Номер договора")}, {"name", QStringLiteral("Наименование")},
-                 {"sum_sign", QStringLiteral("Сумма договора")}, {"sum_pay", QStringLiteral("Оплачено")},
-                 {"nds", QStringLiteral("НДС")}, {"date_sign", QStringLiteral("Дата подписания")},
-                 {"date_end_plan", QStringLiteral("Плановый срок")}, {"date_end_real", QStringLiteral("Фактический срок")},
-                 {"comments", QStringLiteral("Комментарий")}}) {
-            if (!a.contains(p.first)) continue;
-            const QString oldV = cur.value(p.first).toString();
-            addRow(p.second, oldV.isEmpty() ? QStringLiteral("—") : oldV, prettyVal(a.value(p.first)), AiDiffRow::Kind::Changed);
         }
         return rows;
     }
@@ -2655,9 +2301,10 @@ void AiPlanReviewDialog::onEditActionAtRow(int row)
         t == QLatin1String("create_document_version")) {
         int projId = a.value("project_id").toInt(0);
         const int plotId = a.value("plot_id").toInt(0);
-        if (projId <= 0 && plotId > 0 && gProjects) {
-            if (auto plot = gProjects->FindByIdPlot(plotId)) {
-                projId = plot->IdProject();
+        if (projId <= 0 && plotId > 0) {
+            AiHostDocumentInfo docInfo;
+            if (AiHostRegistry::host()->getDocumentInfo(plotId, docInfo)) {
+                projId = docInfo.projectId;
             }
         }
         const QString ext = QFileInfo(a.value("file_path").toString()).suffix().toLower();
@@ -2917,15 +2564,15 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
 
     auto downloadDbOriginalFile = [this](int plotId, const QString &fallbackExt) -> QString {
         if (plotId <= 0 || !mTempDir || !mTempDir->isValid()) return QString();
+        auto *host = AiHostRegistry::host();
         QString dbExt = fallbackExt;
-        if (gProjects) {
-            if (auto pl = gProjects->FindByIdPlot(plotId)) {
-                if (!pl->ExtensionConst().trimmed().isEmpty()) dbExt = pl->ExtensionConst().trimmed().toLower();
-            }
+        AiHostDocumentInfo docInfo;
+        if (host->getDocumentInfo(plotId, docInfo)) {
+            if (!docInfo.extension.trimmed().isEmpty()) dbExt = docInfo.extension.trimmed().toLower();
         }
         const QString dst = mTempDir->filePath(QStringLiteral("orig_plot_%1.%2").arg(plotId).arg(dbExt.isEmpty() ? QStringLiteral("bin") : dbExt));
         if (QFileInfo::exists(dst) && QFileInfo(dst).size() > 0) return dst;
-        if (GenWordDoc::DownloadFile(plotId, dst) && QFileInfo::exists(dst) && QFileInfo(dst).size() > 0) {
+        if (host->downloadDocumentFile(plotId, dst) && QFileInfo::exists(dst) && QFileInfo(dst).size() > 0) {
             return dst;
         }
         return QString();

@@ -1,7 +1,7 @@
 #ifndef AISESSIONSTORE_H
 #define AISESSIONSTORE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QDateTime>
 #include <QHash>
@@ -42,7 +42,7 @@ struct AiKnowledgeHistoryItem {
 /// Hybrid PostgreSQL + local JSON fallback storage for:
 ///   1. Per-user AI chat sessions (v_ai_chat_sessions, synced across workstations)
 ///   2. Shared per-project Markdown knowledge base (v_ai_project_knowledge + history)
-class AILIB_EXPIMP AiSessionStore
+class AICORE_EXPORT AiSessionStore
 {
 public:
     // --- Chat sessions ---

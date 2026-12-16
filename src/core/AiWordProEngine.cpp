@@ -1,9 +1,6 @@
 #include "AiWordProEngine.h"
 #include "AiCadOfficeEngine.h"
-
-#include "../ProjectLib/ProjectData.h"
-#include "../PlotLib/PlotData.h"
-#include "../GenWordDocLib/GenWordDoc.h"
+#include "AiHostBridge.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -553,15 +550,18 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
     };
 
     if (srcPath.isEmpty() && plotId > 0) {
+        auto *host = AiHostRegistry::host();
         QString ext = QStringLiteral("docx");
-        if (auto pl = gProjects ? gProjects->FindByIdPlot(plotId) : nullptr) {
-            QString e = pl->ExtensionConst().trimmed().toLower();
+        AiHostDocumentInfo docInfo;
+        if (host->getDocumentInfo(plotId, docInfo)) {
+            QString e = docInfo.extension.trimmed().toLower();
             while (e.startsWith('.')) e.remove(0, 1);
             if (!e.isEmpty()) ext = e;
         }
         downloadedTmp = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("wp_insp_%1_%2.%3").arg(uid).arg(plotId).arg(ext);
-        if (!GenWordDoc::DownloadFile(plotId, downloadedTmp)) {
-            return makeError(QStringLiteral("Не удалось скачать Word-документ #%1.").arg(plotId));
+        QString dlErr;
+        if (!host->downloadDocumentFile(plotId, downloadedTmp, &dlErr)) {
+            return makeError(dlErr.isEmpty() ? QStringLiteral("Не удалось скачать Word-документ #%1.").arg(plotId) : dlErr);
         }
         srcPath = downloadedTmp;
     }
@@ -1829,16 +1829,19 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
             pageBreak = so.value("page_break_before").toBool(true);
             const int pid = so.value("plot_id").toInt(0);
             if (fp.isEmpty() && pid > 0) {
+                auto *host = AiHostRegistry::host();
                 QString ext = QStringLiteral("docx");
-                if (auto pl = gProjects ? gProjects->FindByIdPlot(pid) : nullptr) {
-                    QString e = pl->ExtensionConst().trimmed().toLower();
+                AiHostDocumentInfo docInfo;
+                if (host->getDocumentInfo(pid, docInfo)) {
+                    QString e = docInfo.extension.trimmed().toLower();
                     while (e.startsWith('.')) e.remove(0, 1);
                     if (!e.isEmpty()) ext = e;
                 }
                 const QString dl = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("mrg_w_%1_%2_%3.%4").arg(uid).arg(i).arg(pid).arg(ext);
-                if (!GenWordDoc::DownloadFile(pid, dl)) {
+                QString dlErr;
+                if (!host->downloadDocumentFile(pid, dl, &dlErr)) {
                     cleanup();
-                    return makeError(QStringLiteral("Не удалось скачать документ #%1 для склейки Word.").arg(pid));
+                    return makeError(dlErr.isEmpty() ? QStringLiteral("Не удалось скачать документ #%1 для склейки Word.").arg(pid) : dlErr);
                 }
                 tempsToRemove.append(dl);
                 fp = dl;

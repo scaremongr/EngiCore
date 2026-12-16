@@ -97,8 +97,9 @@ namespace AiDwgCore
                 }
             }
 
-            // 2b. Check VProject v_xref2dwg outdated underlay metadata (if supplied by AiLib)
-            if (req["_vproject_xrefs_meta"] is JArray vpXrefs)
+            // 2b. Check host-supplied outdated XRef underlay metadata (supports generic xrefs_meta and legacy _vproject_xrefs_meta)
+            var vpXrefs = req["xrefs_meta"] as JArray ?? req["_vproject_xrefs_meta"] as JArray;
+            if (vpXrefs != null)
             {
                 foreach (var xObj in vpXrefs.OfType<JObject>())
                 {

@@ -1,14 +1,12 @@
 #include "AiChatDockWidget.h"
 #include "AiBridgeServer.h"
 #include "AiChatSessionPane.h"
-#include "AiDbWorker.h"
 #include "AiDomainGuide.h"
+#include "AiHostBridge.h"
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
 #include "AiSessionStore.h"
 #include "AiWebTools.h"
-
-#include "../VProject/GlobalSettings.h"
 
 #include <QApplication>
 #include <QDir>
@@ -261,7 +259,7 @@ AiChatDockWidget::AiChatDockWidget(AiAgentService *service,
                                    AiBridgeServer *bridge,
                                    QWidget *parent,
                                    AiSchedulerManager *scheduler)
-    : QDockWidget(tr("ИИ-Инженер (VProject AI)"), parent)
+    : QDockWidget(AiHostRegistry::host()->appIdentity().displayName, parent)
     , mService(service)
     , mBridge(bridge)
     , mScheduler(scheduler ? scheduler : (service ? service->schedulerManager() : nullptr))
@@ -276,9 +274,7 @@ AiChatDockWidget::AiChatDockWidget(AiAgentService *service,
     loadSharedSettings();
     setupUi();
 
-    if (gSettings) {
-        connect(gSettings, &GlobalSettings::StyleSheetChanged, this, &AiChatDockWidget::applyTheme);
-    }
+    AiHostRegistry::host()->connectThemeChanged(this, [this]() { applyTheme(); });
 
     if (mScheduler) {
         connect(mScheduler, &AiSchedulerManager::schedulesChanged, this, &AiChatDockWidget::refreshSchedulesUi);
@@ -380,8 +376,84 @@ void AiChatDockWidget::attachLocalFolders(const QStringList &folderPaths)
     show();
 }
 
+void AiChatDockWidget::setEmbeddedMode(bool embedded)
+{
+    if (embedded) {
+        setFeatures(QDockWidget::NoDockWidgetFeatures);
+        auto *emptyTitle = new QWidget(this);
+        emptyTitle->setFixedHeight(0);
+        setTitleBarWidget(emptyTitle);
+    } else {
+        setTitleBarWidget(nullptr);
+        setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+    }
+}
+
+void AiChatDockWidget::openSettings(int initialTab)
+{
+    onOpenSettingsAtTab(initialTab);
+}
+
+void AiChatDockWidget::startNewSession()
+{
+    onNewSessionRequested();
+}
+
+void AiChatDockWidget::openEvalDialog()
+{
+    if (auto *p = activePane()) {
+        p->triggerOpenEvalDialog();
+    }
+}
+
+void AiChatDockWidget::openDomainGuide()
+{
+    if (auto *p = activePane()) {
+        p->triggerOpenDomainGuide();
+    }
+}
+
+void AiChatDockWidget::openMarkdownFile()
+{
+    if (auto *p = activePane()) {
+        p->triggerOpenMarkdownFile();
+    }
+}
+
+void AiChatDockWidget::sendPromptWithAttachments(const QStringList &filePaths, const QString &prompt, bool sendNow)
+{
+    if (mSessionsPopup && mSessionsPopup->isVisible()) mSessionsPopup->hide();
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        pane = createSessionPane();
+        switchToPane(pane);
+    }
+    if (!filePaths.isEmpty()) {
+        pane->attachLocalFiles(filePaths);
+    }
+    if (!prompt.trimmed().isEmpty()) {
+        pane->submitPromptText(prompt, sendNow);
+    }
+    raise();
+    show();
+}
+
+void AiChatDockWidget::openDrawingMarkupForFile(const QString &filePath)
+{
+    if (filePath.trimmed().isEmpty()) return;
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        pane = createSessionPane();
+        switchToPane(pane);
+    }
+    pane->openDrawingMarkupForLocalFile(filePath);
+}
+
 bool AiChatDockWidget::isDarkTheme() const
 {
+    const int themeOv = AiHostRegistry::host()->themeOverride();
+    if (themeOv == 2) return true;
+    if (themeOv == 1) return false;
     if (QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
         return true;
     }
@@ -405,7 +477,7 @@ void AiChatDockWidget::showEvent(QShowEvent *event)
     if (!mDbWarmedUp) {
         mDbWarmedUp = true;
         QTimer::singleShot(150, this, []() {
-            AiDbWorker::warmupAsync();
+            AiHostRegistry::host()->warmupAsync();
         });
     }
 }
@@ -443,7 +515,8 @@ bool AiChatDockWidget::eventFilter(QObject *watched, QEvent *event)
 
 void AiChatDockWidget::loadSharedSettings()
 {
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
     mSettings.profiles = AiSettingsDialog::loadProfilesFromSettings(s, mSettings.activeProfileIndex, mSettings.helperProfileIndex);
     mSettings.chatFontPointSize = qBound(7, s.value("chatFontPointSize", 9).toInt(), 18);
     mSettings.maxAgentSteps = qBound(5, s.value("maxAgentSteps", 30).toInt(), 100);
@@ -483,7 +556,8 @@ void AiChatDockWidget::loadSharedSettings()
 
 void AiChatDockWidget::saveSharedSettings()
 {
-    QSettings s(QStringLiteral("VProject"), QStringLiteral("AiAssistant"));
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
     AiSettingsDialog::saveProfilesToSettings(s, mSettings.profiles, mSettings.activeProfileIndex, mSettings.helperProfileIndex);
     s.setValue("systemPrompt", mSettings.systemPrompt);
     s.setValue("hasCustomSystemPrompt", mHasCustomSystemPrompt);

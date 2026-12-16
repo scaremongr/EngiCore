@@ -1,7 +1,7 @@
 #ifndef AICADOFFICEENGINE_H
 #define AICADOFFICEENGINE_H
 
-#include "AiLib_global.h"
+#include "AiCore_global.h"
 
 #include <QDate>
 #include <QJsonObject>
@@ -25,7 +25,7 @@ struct AiNextVersionInfo {
 ///    and extracting blocks/attributes/layers/texts via built-in AutoLISP.
 /// 4. Generating formatted GOST 21.110 / GOST R 21.101 Word (.docx) and Excel (.xlsx)
 ///    specifications, multi-page engineering documents, and Office->PDF conversions.
-class AILIB_EXPIMP AiCadOfficeEngine
+class AICORE_EXPORT AiCadOfficeEngine
 {
 public:
     static QString findAcCoreConsole(const QString &overridePath = QString());
