@@ -43,6 +43,8 @@ namespace AiDwgCore.Tests
 
             GeometryBatchTests.Run(dir, Assert);
             passed.Add("cad01_geometry_batch_preflight");
+            GeometryEditTests.Run(dir, Assert);
+            passed.Add("cad01_offset_clip_roundtrip");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
