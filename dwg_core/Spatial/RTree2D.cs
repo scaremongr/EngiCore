@@ -286,6 +286,34 @@ namespace AiDwgCore.Spatial
             return res;
         }
 
+        // Lower bounds only. The caller can stop once the next box is farther than
+        // its last accepted curve, even when an attribute filter rejects many hits.
+        internal IEnumerable<RTreeEntry<T>> InDistanceOrder(double x, double y)
+        {
+            if (!_root.Bounds.IsValid) yield break;
+            var queue = new SortedSet<(double d2, int order, Node node, RTreeEntry<T> entry)>(
+                Comparer<(double d2, int order, Node node, RTreeEntry<T> entry)>.Create((a, b) =>
+                {
+                    int cmp = a.d2.CompareTo(b.d2);
+                    return cmp != 0 ? cmp : a.order.CompareTo(b.order);
+                }));
+            int order = 0;
+            queue.Add((0, order++, _root, null));
+            while (queue.Count != 0)
+            {
+                var next = queue.Min;
+                queue.Remove(next);
+                if (next.entry != null)
+                    yield return next.entry;
+                else if (next.node.IsLeaf)
+                    foreach (var item in next.node.Items)
+                        queue.Add((item.Bounds.DistanceSquaredTo(x, y), order++, null, item));
+                else
+                    foreach (var child in next.node.Children)
+                        queue.Add((child.Bounds.DistanceSquaredTo(x, y), order++, child, null));
+            }
+        }
+
         public List<RTreeEntry<T>> Nearest(double x, double y, int maxCount = 10, double maxDist = double.PositiveInfinity)
         {
             var all = new List<(double dist2, RTreeEntry<T> item)>();

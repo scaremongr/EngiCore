@@ -900,11 +900,16 @@ namespace AiDwgCore.Spatial
             for (int i = 0; i < 4; i++)
             {
                 double t = (i < 2 ? xAngle : yAngle) + (i % 2) * Math.PI;
-                double distance = (sweep < 0 ? start - t : t - start) % (2 * Math.PI);
-                if (distance < 0) distance += 2 * Math.PI;
-                if (distance <= Math.Abs(sweep) + 1e-12)
+                if (OnSweep(t, start, sweep))
                     box.Include(xf.Apply(center.X + radius * Math.Cos(t), center.Y + radius * Math.Sin(t)));
             }
+        }
+
+        internal static bool OnSweep(double angle, double start, double sweep)
+        {
+            double distance = (sweep < 0 ? start - angle : angle - start) % (2 * Math.PI);
+            if (distance < 0) distance += 2 * Math.PI;
+            return distance <= Math.Abs(sweep) + 1e-12 || distance >= 2 * Math.PI - 1e-12;
         }
 
         internal static double ArcSweep(Arc arc) => PositiveSweep(arc.EndAngle - arc.StartAngle);
@@ -1282,19 +1287,19 @@ namespace AiDwgCore.Spatial
             return false;
         }
 
-        public static double DistancePointToSegment(XY p, XY a, XY b, out XY closest)
+        internal static double SegmentParameter(XY p, XY a, XY b)
         {
             double dx = b.X - a.X;
             double dy = b.Y - a.Y;
             double len2 = dx * dx + dy * dy;
-            if (len2 < 1e-12)
-            {
-                closest = a;
-                return Distance(p, a);
-            }
-            double t = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
-            t = Math.Max(0.0, Math.Min(1.0, t));
-            closest = new XY(a.X + t * dx, a.Y + t * dy);
+            return len2 == 0 ? double.NaN : ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
+        }
+
+        public static double DistancePointToSegment(XY p, XY a, XY b, out XY closest)
+        {
+            double t = SegmentParameter(p, a, b);
+            closest = double.IsNaN(t) || t <= 0 ? a : t >= 1 ? b :
+                new XY(a.X + t * (b.X - a.X), a.Y + t * (b.Y - a.Y));
             return Distance(p, closest);
         }
 

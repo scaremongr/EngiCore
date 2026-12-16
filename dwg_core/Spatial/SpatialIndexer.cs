@@ -350,9 +350,18 @@ namespace AiDwgCore.Spatial
             var lay = ResolveLayout(doc, layoutName);
             var tree = BuildIndex(lay, expandBlocks, extractSegments: false, out var allItems);
 
-            List<RTreeEntry<SpatialItem>> rawHits;
+            IEnumerable<RTreeEntry<SpatialItem>> rawHits;
             string queryMode;
             XY? refCenter = null;
+            double searchRadius = double.PositiveInfinity;
+            int nearestWindow = 0;
+            double Radius()
+            {
+                double r = PrimitiveBuilder.ToDouble(req["radius"], double.NaN);
+                if (!(r >= 0) || double.IsInfinity(r))
+                    throw new ArgumentException("radius должен быть конечным неотрицательным числом.");
+                return r;
+            }
 
             if (req["bbox"] is JArray bb && bb.Count >= 4)
             {
@@ -365,8 +374,9 @@ namespace AiDwgCore.Spatial
             else if (req["center"] != null && req["radius"] != null)
             {
                 var c = PrimitiveBuilder.ParseXY(req["center"]);
-                double r = Math.Max(1e-3, PrimitiveBuilder.ToDouble(req["radius"]));
+                double r = Radius();
                 refCenter = c;
+                searchRadius = r;
                 rawHits = tree.QueryRadius(c.X, c.Y, r);
                 queryMode = "radius";
             }
@@ -383,13 +393,16 @@ namespace AiDwgCore.Spatial
                 refCenter = anchorItem.WorldBounds.Center;
                 if (req["radius"] != null)
                 {
-                    double r = Math.Max(1.0, PrimitiveBuilder.ToDouble(req["radius"]));
-                    rawHits = tree.Query(anchorItem.WorldBounds.Inflate(r));
+                    double r = Radius();
+                    searchRadius = r;
+                    rawHits = tree.QueryRadius(refCenter.Value.X, refCenter.Value.Y, r);
                     queryMode = "around_handle_radius";
                 }
                 else
                 {
-                    rawHits = tree.Nearest(refCenter.Value.X, refCenter.Value.Y, maxResults + 10);
+                    // A nearer bounding box may belong to a more distant curve or the wrong layer.
+                    nearestWindow = maxResults + 10;
+                    rawHits = tree.InDistanceOrder(refCenter.Value.X, refCenter.Value.Y);
                     queryMode = "around_handle_nearest";
                 }
             }
@@ -419,8 +432,17 @@ namespace AiDwgCore.Spatial
 
             // Apply attribute filters
             var filtered = new List<(SpatialItem item, double dist)>();
+            var order = Comparer<(SpatialItem item, double dist)>.Create((a, b) =>
+            {
+                int cmp = a.dist.CompareTo(b.dist);
+                if (cmp == 0) cmp = a.item.RootHandle.CompareTo(b.item.RootHandle);
+                return cmp == 0 ? a.item.EntityHandle.CompareTo(b.item.EntityHandle) : cmp;
+            });
             foreach (var h in rawHits)
             {
+                if (nearestWindow > 0 && filtered.Count == nearestWindow &&
+                    Math.Sqrt(h.Bounds.DistanceSquaredTo(refCenter.Value.X, refCenter.Value.Y)) > filtered[nearestWindow - 1].dist)
+                    break;
                 var it = h.Value;
                 if (layerFilters.Count > 0 && !layerFilters.Any(lf => it.LayerName.IndexOf(lf, StringComparison.OrdinalIgnoreCase) >= 0))
                     continue;
@@ -431,14 +453,28 @@ namespace AiDwgCore.Spatial
                 if (!string.IsNullOrEmpty(textFilter) && it.TextValue.IndexOf(textFilter, StringComparison.OrdinalIgnoreCase) < 0)
                     continue;
 
-                double dist = refCenter.HasValue
-                    ? Math.Sqrt(it.WorldBounds.DistanceSquaredTo(refCenter.Value.X, refCenter.Value.Y))
-                    : 0.0;
-                filtered.Add((it, dist));
+                double dist = 0;
+                if (refCenter.HasValue)
+                {
+                    var point = refCenter.Value;
+                    if (!CurveProjection2D.TryDistance(it, point, out dist))
+                        dist = Math.Sqrt(it.WorldBounds.DistanceSquaredTo(point.X, point.Y));
+                    if (dist > searchRadius) continue;
+                }
+                if (nearestWindow == 0)
+                    filtered.Add((it, dist));
+                else
+                {
+                    int at = filtered.BinarySearch((it, dist), order);
+                    if (at < 0) at = ~at;
+                    if (at >= nearestWindow) continue;
+                    filtered.Insert(at, (it, dist));
+                    if (filtered.Count > nearestWindow) filtered.RemoveAt(nearestWindow);
+                }
             }
 
-            if (refCenter.HasValue)
-                filtered.Sort((a, b) => a.dist.CompareTo(b.dist));
+            if (refCenter.HasValue && nearestWindow == 0)
+                filtered.Sort(order);
 
             var byLayer = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var byType = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
