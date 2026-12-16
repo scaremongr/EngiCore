@@ -48,6 +48,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad01_geometry_batch_preflight");
             GeometryEditTests.Run(dir, Assert);
             passed.Add("cad01_offset_clip_roundtrip");
+            GeometryEditTests.CheckXrefs(dir, Assert);
+            passed.Add("cad01_xref_block_ownership");
             CadSceneTests.CheckUnits(dir, Assert);
             passed.Add("cad02_model_paper_and_origin");
             CadSceneTests.CheckSnaps(dir, Assert);
