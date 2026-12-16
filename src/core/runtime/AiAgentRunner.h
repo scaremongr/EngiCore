@@ -18,6 +18,8 @@
 #include <functional>
 #include <memory>
 
+struct AiRunCheckpoint;
+
 /// Explicit lifecycle states of a headless agent run (AG02).
 enum class AiAgentRunState {
     Created = 0,
@@ -161,6 +163,8 @@ public:
 
     AiReplayRunRecord toReplayRecord() const;
     QJsonObject snapshotStateJson() const;
+    AiRunCheckpoint exportCheckpoint(const QString &sessionId = QString()) const;
+    bool restoreFromCheckpoint(const AiRunCheckpoint &checkpoint, QString *errOut = nullptr);
 
 private:
     struct ObserverEntry {

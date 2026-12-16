@@ -53,6 +53,7 @@ HEADERS += \
     $$PWD/runtime/AiContextBudgetManager.h \
     $$PWD/runtime/AiModelTransport.h \
     $$PWD/runtime/AiPlanStagingService.h \
+    $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiToolCatalog.h \
     $$PWD/AiOoxmlArchive.h \
@@ -111,6 +112,7 @@ SOURCES += \
     $$PWD/runtime/AiContextBudgetManager.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
     $$PWD/runtime/AiPlanStagingService.cpp \
+    $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
     $$PWD/AiOoxmlArchive.cpp \
