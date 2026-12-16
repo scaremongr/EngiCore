@@ -28,6 +28,7 @@
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiPdfDocumentReader.h"
 #include "documents/AiWordEditEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
@@ -49,10 +50,15 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QPageSize>
+#include <QPainter>
+#include <QPdfWriter>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -261,6 +267,7 @@ private slots:
     void testOff03StampFieldsCellSchemaAndIdAllocator();
     void testOff04WordRangeReplacementsAndAtomicBatch();
     void testOff05WordStructuralTableAndBlockEdits();
+    void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
@@ -5899,6 +5906,303 @@ void tst_AiCore::testOff13ExcelWorkbookModelAndDependencyGraph()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiExcelWorkbookModel::loadFromFile(r07Old, bad, &err));
+    }
+}
+
+void tst_AiCore::testOff10PdfPaginationCoordinatesAndOcrDedup()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Verify mathematical coordinate & rotation round-trip across 0/90/180/270 and zoom DPIs
+    {
+        const QSizeF ptSize(595.0, 842.0);
+        const QRectF sampleNorm(0.12, 0.38, 0.45, 0.08);
+        for (int dpi : {96, 150, 300}) {
+            for (int rot : {0, 90, 180, 270}) {
+                const QSize renderSz = AiPdfDocumentReader::computeRenderPixelSize(ptSize, dpi, rot);
+                const QRectF pxRect = AiPdfDocumentReader::normalizedToRenderedPixel(sampleNorm, renderSz, rot);
+                const QRectF backNorm = AiPdfDocumentReader::renderedPixelToNormalized(pxRect, renderSz, rot);
+                QVERIFY(qAbs(backNorm.x() - sampleNorm.x()) < 1e-4);
+                QVERIFY(qAbs(backNorm.y() - sampleNorm.y()) < 1e-4);
+                QVERIFY(qAbs(backNorm.width() - sampleNorm.width()) < 1e-4);
+                QVERIFY(qAbs(backNorm.height() - sampleNorm.height()) < 1e-4);
+            }
+        }
+    }
+
+    // Build synthetic 4-page ISO-32000 PDF (zero dependency on QPA fonts):
+    // Page 1: Real PDF text stream (/Helvetica)
+    // Page 2: Pure raster XObject scan (zero vector text)
+    // Page 3: Mixed (top /Helvetica vector text + bottom raster XObject scan)
+    // Page 4: Completely blank page
+    const QString pdfPath = tmp.filePath(QStringLiteral("off10_sample.pdf"));
+    {
+        auto buildPdf = [&](const QString &outFile) -> bool {
+            // 160x60 RGB raster image with black horizontal scan stripes (76800 bytes? no, 160*60*3 = 28800 bytes)
+            const int imgW = 160;
+            const int imgH = 60;
+            QByteArray rgbPixels(imgW * imgH * 3, '\xff');
+            for (int y = 0; y < imgH; ++y) {
+                const bool blackRow = ((y / 8) % 2 == 0) && (y >= 8 && y <= 52);
+                if (!blackRow) continue;
+                for (int x = 10; x < imgW - 10; ++x) {
+                    const int off = (y * imgW + x) * 3;
+                    rgbPixels[off] = '\x00';
+                    rgbPixels[off + 1] = '\x00';
+                    rgbPixels[off + 2] = '\x00';
+                }
+            }
+
+            const QByteArray s1 =
+                "BT /F1 18 Tf 72 740 Td (Page 1 Header Text) Tj ET\n"
+                "BT /F1 18 Tf 72 440 Td (Section 1.2 Target Paragraph) Tj ET\n";
+            const QByteArray s2 =
+                "q 380 0 0 180 100 320 cm /Im1 Do Q\n";
+            const QByteArray s3 =
+                "BT /F1 18 Tf 72 740 Td (Vector Header Block) Tj ET\n"
+                "q 380 0 0 180 100 120 cm /Im1 Do Q\n";
+            const QByteArray s4 = "";
+
+            QList<QByteArray> objects;
+            // 1: Catalog
+            objects << "<< /Type /Catalog /Pages 2 0 R >>";
+            // 2: Pages
+            objects << "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>";
+            // 3: Page 1 (text)
+            objects << "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 7 0 R >> >> /Contents 9 0 R >>";
+            // 4: Page 2 (scan)
+            objects << "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 8 0 R >> >> /Contents 10 0 R >>";
+            // 5: Page 3 (mixed)
+            objects << "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 7 0 R >> /XObject << /Im1 8 0 R >> >> /Contents 11 0 R >>";
+            // 6: Page 4 (blank)
+            objects << "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 12 0 R >>";
+            // 7: Font
+            objects << "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+            // 8: Image XObject
+            objects << (QByteArray("<< /Type /XObject /Subtype /Image /Width 160 /Height 60 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ")
+                        + QByteArray::number(rgbPixels.size()) + " >>\nstream\n" + rgbPixels + "\nendstream");
+            // 9..12: Streams
+            for (const QByteArray &st : {s1, s2, s3, s4}) {
+                objects << (QByteArray("<< /Length ") + QByteArray::number(st.size()) + " >>\nstream\n" + st + "\nendstream");
+            }
+
+            QByteArray pdf;
+            pdf.append("%PDF-1.4\n");
+            QList<qint64> offsets;
+            offsets << 0;
+            for (int i = 0; i < objects.size(); ++i) {
+                offsets << pdf.size();
+                pdf.append(QByteArray::number(i + 1) + " 0 obj\n");
+                pdf.append(objects.at(i));
+                pdf.append("\nendobj\n");
+            }
+            const qint64 xrefPos = pdf.size();
+            pdf.append("xref\n");
+            pdf.append("0 " + QByteArray::number(objects.size() + 1) + "\n");
+            pdf.append("0000000000 65535 f \n");
+            for (int i = 1; i < offsets.size(); ++i) {
+                const QString line = QStringLiteral("%1 00000 n \n").arg(offsets.at(i), 10, 10, QLatin1Char('0'));
+                pdf.append(line.toLatin1());
+            }
+            pdf.append("trailer\n<< /Size " + QByteArray::number(objects.size() + 1) + " /Root 1 0 R >>\n");
+            pdf.append("startxref\n" + QByteArray::number(xrefPos) + "\n%%EOF\n");
+
+            QFile f(outFile);
+            if (!f.open(QIODevice::WriteOnly)) return false;
+            f.write(pdf);
+            f.close();
+            return true;
+        };
+        QVERIFY(buildPdf(pdfPath));
+    }
+    QVERIFY(QFileInfo::exists(pdfPath));
+
+    auto mockOcr = [](const QImage &img, QList<AiOcrTextBox> &boxesOut, QString &langOut, QString &) {
+        langOut = QStringLiteral("ru");
+        boxesOut.clear();
+        const double w = static_cast<double>(img.width());
+        const double h = static_cast<double>(img.height());
+        // Full portrait A4 has h/w ~ 1.415; bottom-half crop has h/w ~ 0.707
+        if (h > w * 1.1) {
+            boxesOut.append(AiOcrTextBox{
+                QStringLiteral("Vector Header Block"),
+                QRectF(w * 0.05, h * 0.04, w * 0.65, h * 0.09),
+                -1.0
+            });
+            boxesOut.append(AiOcrTextBox{
+                QStringLiteral("Scanned Stamp Note"),
+                QRectF(w * 0.12, h * 0.62, w * 0.65, h * 0.14),
+                -1.0
+            });
+        } else {
+            // Cropped fragment case
+            boxesOut.append(AiOcrTextBox{
+                QStringLiteral("Cropped Stamp Note"),
+                QRectF(w * 0.10, h * 0.15, w * 0.70, h * 0.50),
+                -1.0
+            });
+        }
+        return true;
+    };
+
+    // 2. Full 4-page read + scale invariance (96 vs 200 DPI) & rotation invariance (0 vs 90 deg)
+    AiPdfReadResult res96;
+    {
+        AiPdfReadRequest req;
+        req.filePath = pdfPath;
+        req.renderDpi = 96;
+        req.rotationDegrees = 0;
+        req.customOcrCallback = mockOcr;
+        QVERIFY2(AiPdfDocumentReader::readPdf(req, res96), qPrintable(res96.error));
+        QCOMPARE(res96.totalPages, 4);
+        QCOMPARE(res96.pages.size(), 4);
+        QVERIFY(res96.complete);
+        QVERIFY(!res96.documentSha256.isEmpty());
+
+        QCOMPARE(res96.pages.at(0).contentKind, QStringLiteral("text"));
+        QVERIFY(!res96.pages.at(0).ocrAttempted);
+        QVERIFY(res96.pages.at(0).combinedText.contains(QStringLiteral("Section 1.2 Target Paragraph")));
+        for (const AiPdfTextFragment &f : res96.pages.at(0).fragments) {
+            QCOMPARE(f.source, QStringLiteral("text_layer"));
+            QCOMPARE(f.uncertain, false);
+        }
+
+        QCOMPARE(res96.pages.at(1).contentKind, QStringLiteral("scan"));
+        QVERIFY(res96.pages.at(1).ocrAttempted);
+        QVERIFY(res96.pages.at(1).ocrSucceeded);
+        QCOMPARE(res96.pages.at(1).ocrLanguage, QStringLiteral("ru"));
+        QVERIFY(res96.pages.at(1).combinedText.contains(QStringLiteral("Scanned Stamp Note")));
+        for (const AiPdfTextFragment &f : res96.pages.at(1).fragments) {
+            QCOMPARE(f.source, QStringLiteral("ocr"));
+            QCOMPARE(f.uncertain, true);
+            QVERIFY(!f.uncertaintyReason.isEmpty());
+        }
+
+        // Mixed page must deduplicate "Vector Header Block" from OCR and keep "Scanned Stamp Note"
+        QCOMPARE(res96.pages.at(2).contentKind, QStringLiteral("mixed"));
+        QVERIFY(res96.pages.at(2).ocrAttempted);
+        QVERIFY(res96.pages.at(2).duplicateOcrFragmentsDropped >= 1);
+        int headerCount = 0;
+        int scanNoteCount = 0;
+        for (const AiPdfTextFragment &f : res96.pages.at(2).fragments) {
+            if (f.text.contains(QStringLiteral("Vector Header Block"))) {
+                ++headerCount;
+                QCOMPARE(f.source, QStringLiteral("text_layer"));
+                QCOMPARE(f.uncertain, false);
+            }
+            if (f.text.contains(QStringLiteral("Scanned Stamp Note"))) {
+                ++scanNoteCount;
+                QCOMPARE(f.source, QStringLiteral("ocr"));
+                QCOMPARE(f.uncertain, true);
+            }
+        }
+        QCOMPARE(headerCount, 1);
+        QCOMPARE(scanNoteCount, 1);
+
+        // Blank page must not invoke OCR
+        QCOMPARE(res96.pages.at(3).contentKind, QStringLiteral("blank"));
+        QVERIFY(!res96.pages.at(3).ocrAttempted);
+        QCOMPARE(res96.pages.at(3).fragments.size(), 0);
+    }
+
+    // Scale & rotation invariance check on Page 1 & Page 3 mixed OCR box
+    {
+        AiPdfReadRequest req200;
+        req200.filePath = pdfPath;
+        req200.pageRange = QStringLiteral("1,3");
+        req200.renderDpi = 200;
+        req200.rotationDegrees = 90;
+        // On 90-deg rotated full image, test normalized-to-pixel inverse via mockOcr respecting rotated layout:
+        req200.customOcrCallback = [](const QImage &rotImg, QList<AiOcrTextBox> &boxesOut, QString &langOut, QString &) {
+            langOut = QStringLiteral("ru");
+            const QRectF origScanNorm(0.12, 0.62, 0.65, 0.14);
+            const QRectF rotPx = AiPdfDocumentReader::normalizedToRenderedPixel(origScanNorm, rotImg.size(), 90);
+            boxesOut.append(AiOcrTextBox{QStringLiteral("Scanned Stamp Note"), rotPx, -1.0});
+            const QRectF origDupNorm(0.05, 0.04, 0.65, 0.09);
+            const QRectF rotDupPx = AiPdfDocumentReader::normalizedToRenderedPixel(origDupNorm, rotImg.size(), 90);
+            boxesOut.append(AiOcrTextBox{QStringLiteral("Vector Header Block"), rotDupPx, -1.0});
+            return true;
+        };
+
+        AiPdfReadResult res200;
+        QVERIFY2(AiPdfDocumentReader::readPdf(req200, res200), qPrintable(res200.error));
+        QCOMPARE(res200.selectedPages, (QList<int>{1, 3}));
+        QCOMPARE(res200.pages.size(), 2);
+
+        auto findFragRect = [](const AiPdfPageContent &pc, const QString &substr) -> QRectF {
+            for (const AiPdfTextFragment &f : pc.fragments) {
+                if (f.text.contains(substr)) return f.region.normalizedRect;
+            }
+            return {};
+        };
+
+        const QRectF r1Low = findFragRect(res96.pages.at(0), QStringLiteral("Section 1.2 Target Paragraph"));
+        const QRectF r1High = findFragRect(res200.pages.at(0), QStringLiteral("Section 1.2 Target Paragraph"));
+        QVERIFY(!r1Low.isEmpty() && !r1High.isEmpty());
+        QVERIFY(r1Low.width() < 0.8 && r1Low.height() < 0.2);
+        QVERIFY(qAbs(r1Low.x() - r1High.x()) < 1e-3);
+        QVERIFY(qAbs(r1Low.y() - r1High.y()) < 1e-3);
+        QVERIFY(qAbs(r1Low.width() - r1High.width()) < 1e-3);
+        QVERIFY(qAbs(r1Low.height() - r1High.height()) < 1e-3);
+
+        // Even rotated 90 degrees, canonical normalizedRect of OCR box matches unrotated coordinate!
+        const QRectF r3Scan = findFragRect(res200.pages.at(1), QStringLiteral("Scanned Stamp Note"));
+        QVERIFY(!r3Scan.isEmpty());
+        QVERIFY(qAbs(r3Scan.x() - 0.12) < 1e-2);
+        QVERIFY(qAbs(r3Scan.y() - 0.62) < 1e-2);
+        QVERIFY(res200.pages.at(1).duplicateOcrFragmentsDropped >= 1);
+    }
+
+    // 3. Crop region selection on mixed page 3 (bottom half only -> excludes Vector Header Block)
+    {
+        AiPdfReadRequest reqCrop;
+        reqCrop.filePath = pdfPath;
+        reqCrop.pageRange = QStringLiteral("3");
+        reqCrop.cropNormalizedRect = QRectF(0.0, 0.50, 1.0, 0.50);
+        reqCrop.customOcrCallback = mockOcr;
+        AiPdfReadResult resCrop;
+        QVERIFY2(AiPdfDocumentReader::readPdf(reqCrop, resCrop), qPrintable(resCrop.error));
+        QCOMPARE(resCrop.pages.size(), 1);
+        QVERIFY(!resCrop.pages.at(0).combinedText.contains(QStringLiteral("Vector Header Block")));
+        QVERIFY(resCrop.pages.at(0).combinedText.contains(QStringLiteral("Cropped Stamp Note")));
+        QCOMPARE(resCrop.pages.at(0).fragments.first().source, QStringLiteral("ocr"));
+        QCOMPARE(resCrop.pages.at(0).fragments.first().uncertain, true);
+    }
+
+    // 4. OCR unavailable reporting
+    {
+        AiPdfReadRequest reqUnavail;
+        reqUnavail.filePath = pdfPath;
+        reqUnavail.pageRange = QStringLiteral("2");
+        reqUnavail.simulateOcrUnavailable = true;
+        AiPdfReadResult resUnavail;
+        QVERIFY2(AiPdfDocumentReader::readPdf(reqUnavail, resUnavail), qPrintable(resUnavail.error));
+        QCOMPARE(resUnavail.complete, false);
+        QCOMPARE(resUnavail.pages.at(0).ocrUnavailable, true);
+        QVERIFY(!resUnavail.pages.at(0).ocrError.isEmpty());
+        QVERIFY(!resUnavail.limitations.isEmpty());
+    }
+
+    // 5. Invalid range, missing file & cancellation
+    {
+        AiPdfReadRequest badReq;
+        badReq.filePath = pdfPath;
+        badReq.pageRange = QStringLiteral("99-100");
+        AiPdfReadResult badRes;
+        QVERIFY(!AiPdfDocumentReader::readPdf(badReq, badRes));
+        QVERIFY(!badRes.error.isEmpty());
+
+        badReq.filePath = tmp.filePath(QStringLiteral("missing.pdf"));
+        badReq.pageRange.clear();
+        QVERIFY(!AiPdfDocumentReader::readPdf(badReq, badRes));
+        QVERIFY(!badRes.error.isEmpty());
+
+        AiPdfReadRequest cancelReq;
+        cancelReq.filePath = pdfPath;
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiPdfDocumentReader::readPdf(cancelReq, badRes));
     }
 }
 
