@@ -1,5 +1,6 @@
 #include "AiSessionStore.h"
 #include "AiHostBridge.h"
+#include "AiPrivacyShield.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -393,17 +394,25 @@ bool AiSessionStore::loadSession(const QString &sessionId, QJsonObject &payloadO
 {
     if (sessionId.trimmed().isEmpty()) return false;
 
+    const bool localPilot = AiPrivacyShield::isLocalPilotProfile();
+    auto finishLoaded = [localPilot, &payloadOut]() -> bool {
+        if (localPilot) {
+            payloadOut = AiPrivacyShield::sanitizeSessionPayloadForProfile(payloadOut, AiRuntimeProfile::LocalPilot);
+        }
+        return true;
+    };
+
     {
         QMutexLocker lk(&gSessionCacheMutex);
         const auto pendingIt = gPendingAsyncPayloads.constFind(sessionId);
         if (pendingIt != gPendingAsyncPayloads.cend()) {
             payloadOut = pendingIt.value();
-            return true;
+            return finishLoaded();
         }
     }
 
-    if (isDbSessionStorageAvailable() && AiHostRegistry::host()->loadRemoteSession(sessionId, payloadOut)) {
-        return true;
+    if (!localPilot && isDbSessionStorageAvailable() && AiHostRegistry::host()->loadRemoteSession(sessionId, payloadOut)) {
+        return finishLoaded();
     }
 
     QFile f(safeSessionFilePath(sessionId));
@@ -416,7 +425,7 @@ bool AiSessionStore::loadSession(const QString &sessionId, QJsonObject &payloadO
         return false;
     }
     payloadOut = doc.object();
-    return true;
+    return finishLoaded();
 }
 
 bool AiSessionStore::renameSession(const QString &sessionId, const QString &newTitle)

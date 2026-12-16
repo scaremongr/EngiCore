@@ -94,6 +94,9 @@ struct AiChatOptions {
     int maxOutputTokens = 0; // 0 = use profile.maxOutputTokens / provider default
     bool openRouterDenyDataCollection = false; // OpenRouter provider.data_collection = "deny" (opt-in)
     bool openRouterStrictZdr = false;          // OpenRouter provider.zdr = true (Zero Data Retention endpoints only)
+    QString requestPurpose = QStringLiteral("chat");
+    QList<int> involvedProjectIds;
+    bool hasConfidentialRecord = false;
 };
 
 struct AiLlmResponse {

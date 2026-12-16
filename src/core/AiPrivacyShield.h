@@ -35,6 +35,50 @@ enum class AiAllowedCloudPolicy {
     LocalOnly = 2
 };
 
+/// Forced runtime execution profile for the application/session.
+enum class AiRuntimeProfile {
+    Standard = 0,
+    LocalPilot = 1
+};
+
+/// Outbound network attempt and policy-block counters (used by tests and security audits, e.g. R17/A08).
+struct AICORE_EXPORT AiOutboundCounters {
+    quint64 llmNetworkAttempts = 0;
+    quint64 webNetworkAttempts = 0;
+    quint64 blockedLlmRequests = 0;
+    quint64 blockedWebRequests = 0;
+    quint64 blockedImagePayloads = 0;
+    quint64 blockedHelperModelRequests = 0;
+    quint64 blockedBridgeStarts = 0;
+    quint64 blockedSchedulerStarts = 0;
+
+    quint64 totalNetworkAttempts() const { return llmNetworkAttempts + webNetworkAttempts; }
+};
+
+/// Result of validating an outbound LLM payload right at the transport boundary.
+struct AICORE_EXPORT AiOutboundSendValidation {
+    bool allowed = true;
+    AiProviderTrustTier tier = AiProviderTrustTier::Local;
+    bool containsImages = false;
+    bool isHelperModel = false;
+    QString blockReason;
+};
+
+/// RAII helper to set AiPrivacyShield runtime profile for a test or command scope.
+class AICORE_EXPORT AiScopedRuntimeProfile
+{
+public:
+    explicit AiScopedRuntimeProfile(AiRuntimeProfile profile);
+    ~AiScopedRuntimeProfile();
+
+    AiScopedRuntimeProfile(const AiScopedRuntimeProfile &) = delete;
+    AiScopedRuntimeProfile &operator=(const AiScopedRuntimeProfile &) = delete;
+
+private:
+    bool m_hadExplicitPrevious = false;
+    AiRuntimeProfile m_previousProfile = AiRuntimeProfile::Standard;
+};
+
 /// Fine-grained lock flags set when HKLM\SOFTWARE\Policies\VProject\AiAssistant enforces individual controls.
 struct AiPrivacyGpoLocks {
     bool allowedPolicy = false;
@@ -289,6 +333,17 @@ public:
     static bool containsConfidentialFlag(const QJsonValue &val);
 
     // ── Policy persistence & enterprise HKLM override ──
+    static AiRuntimeProfile runtimeProfile();
+    static bool isLocalPilotProfile();
+    static void setRuntimeProfile(AiRuntimeProfile profile);
+    static QString runtimeProfileName(AiRuntimeProfile profile);
+
+    static AiOutboundCounters outboundCounters();
+    static void resetOutboundCounters();
+    static void recordNetworkAttempt(bool isWeb);
+    static void recordPolicyBlock(const QString &category);
+
+    static AiPrivacyConfig effectiveConfig(const AiPrivacyConfig &baseCfg);
     static AiPrivacyConfig config();
     static void setConfig(const AiPrivacyConfig &cfg);
     static AiPrivacyConfig loadFromSettings();
@@ -300,7 +355,19 @@ public:
     static QString formatProjectIdList(const QList<int> &ids);
     static QStringList parseProtectedTerms(const QString &raw);
 
-    // ── Outbound policy checks (LLM, Web tools, MCP bridge) ──
+    // ── Outbound policy checks (LLM, Web tools, MCP bridge, session restore) ──
+    static bool messagesContainVisionImages(const QJsonArray &messages);
+    static AiOutboundSendValidation validateOutboundLlmSend(const AiProviderProfile &profile,
+                                                            const QJsonArray &messages,
+                                                            const QString &purpose = QStringLiteral("chat"),
+                                                            const QList<int> &involvedProjectIds = QList<int>(),
+                                                            const AiPrivacyConfig &cfg = config(),
+                                                            bool hasConfidentialRecord = false);
+    static AiOutboundCheckResult validateOutboundWebRequest(const QString &url,
+                                                            const QString &toolName = QStringLiteral("web"));
+    static QJsonObject sanitizeSessionPayloadForProfile(const QJsonObject &payload,
+                                                        AiRuntimeProfile profile = runtimeProfile());
+
     static AiOutboundCheckResult checkOutboundAllowed(const AiProviderProfile &profile,
                                                       const QList<int> &involvedProjectIds,
                                                       const AiPrivacyConfig &cfg,

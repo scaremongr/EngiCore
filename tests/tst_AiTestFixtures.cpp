@@ -2,7 +2,9 @@
 #include "AiCadOfficeEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiFileBoundaryPolicy.h"
+#include "AiLlmClient.h"
 #include "AiOoxmlArchive.h"
+#include "AiPrivacyShield.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
@@ -27,6 +29,7 @@ private slots:
     void testToolAccessDescriptorTableCompleteness();
     void testFileBoundaryPathExtractionAndCanonicalChecks();
     void testOoxmlArchiveLimitsSecurityAndCancellation();
+    void testLocalPilotProfileAndOutboundBoundary();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -571,6 +574,145 @@ void tst_AiTestFixtures::testOoxmlArchiveLimitsSecurityAndCancellation()
         QVERIFY(QFileInfo::exists(createdWorkPath));
     }
     QVERIFY2(!QFileInfo::exists(createdWorkPath), "AiOoxmlWorkDir must clean up temp directory on scope exit");
+}
+
+void tst_AiTestFixtures::testLocalPilotProfileAndOutboundBoundary()
+{
+    // Save & restore global privacy config cleanly
+    const AiPrivacyConfig origCfg = AiPrivacyShield::config();
+    auto restoreCfg = qScopeGuard([&]() { AiPrivacyShield::setConfig(origCfg); });
+
+    // Intentionally permissive external configuration
+    AiPrivacyConfig permissiveCfg;
+    permissiveCfg.allowedPolicy = AiAllowedCloudPolicy::All;
+    permissiveCfg.blockVisionScope = AiPrivacyScope::Off;
+    permissiveCfg.dlpProtectWebTools = false;
+    AiPrivacyShield::setConfig(permissiveCfg);
+
+    // Test Vision detection and send-boundary enforcement under Standard profile first
+    const QJsonArray openAiImgMsgs{
+        QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), QStringLiteral("Inspect")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                            {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), QStringLiteral("data:image/png;base64,AAAA")}}}}
+            }}
+        }
+    };
+    const QJsonArray anthropicImgMsgs{
+        QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("image")},
+                            {QStringLiteral("source"), QJsonObject{{QStringLiteral("type"), QStringLiteral("base64")}, {QStringLiteral("data"), QStringLiteral("AAAA")}}}}
+            }}
+        }
+    };
+    QVERIFY(AiPrivacyShield::messagesContainVisionImages(openAiImgMsgs));
+    QVERIFY(AiPrivacyShield::messagesContainVisionImages(anthropicImgMsgs));
+
+    AiProviderProfile extProfile;
+    extProfile.id = QStringLiteral("ext_openrouter");
+    extProfile.displayName = QStringLiteral("OpenRouter");
+    extProfile.provider = AiProviderType::OpenRouter;
+    extProfile.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+    extProfile.apiKey = QStringLiteral("sk-test-fake");
+    extProfile.model = QStringLiteral("deepseek/deepseek-chat");
+
+    {
+        AiPrivacyConfig visCfg = permissiveCfg;
+        visCfg.blockVisionScope = AiPrivacyScope::AllExternal;
+        const AiOutboundSendValidation vImg = AiPrivacyShield::validateOutboundLlmSend(
+            extProfile, openAiImgMsgs, QStringLiteral("chat"), {}, visCfg, false);
+        QVERIFY(!vImg.allowed);
+        QVERIFY(vImg.containsImages);
+    }
+
+    // Switch to Forced Local Pilot profile
+    {
+        AiScopedRuntimeProfile pilotScope(AiRuntimeProfile::LocalPilot);
+        QVERIFY(AiPrivacyShield::isLocalPilotProfile());
+
+        const AiPrivacyConfig forcedCfg = AiPrivacyShield::config();
+        QCOMPARE(forcedCfg.allowedPolicy, AiAllowedCloudPolicy::LocalOnly);
+        QCOMPARE(forcedCfg.blockVisionScope, AiPrivacyScope::AllExternal);
+        QVERIFY(forcedCfg.dlpProtectWebTools);
+        QVERIFY(forcedCfg.policyLockedByAdmin);
+        QVERIFY(forcedCfg.gpoLocks.allowedPolicy);
+        QVERIFY(forcedCfg.gpoLocks.webToolsBlocked);
+        QVERIFY(forcedCfg.gpoLocks.blockVisionScope);
+
+        AiProviderProfile ruProfile;
+        ruProfile.id = QStringLiteral("ru_gigachat");
+        ruProfile.displayName = QStringLiteral("GigaChat");
+        ruProfile.provider = AiProviderType::GigaChat;
+        ruProfile.baseUrl = QStringLiteral("https://gigachat.devices.sberbank.ru/api/v1");
+
+        AiProviderProfile localOllama;
+        localOllama.id = QStringLiteral("local_ollama");
+        localOllama.displayName = QStringLiteral("Ollama");
+        localOllama.provider = AiProviderType::Ollama;
+        localOllama.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        localOllama.model = QStringLiteral("qwen2.5:14b");
+
+        const QJsonArray plainMsgs{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Hi")}}};
+        QVERIFY(!AiPrivacyShield::validateOutboundLlmSend(extProfile, plainMsgs, QStringLiteral("chat"), {}, permissiveCfg).allowed);
+        QVERIFY(!AiPrivacyShield::validateOutboundLlmSend(ruProfile, plainMsgs, QStringLiteral("chat"), {}, permissiveCfg).allowed);
+        QVERIFY(!AiPrivacyShield::validateOutboundLlmSend(localOllama, plainMsgs, QStringLiteral("chat"), {}, permissiveCfg).allowed);
+        QVERIFY(!AiPrivacyShield::validateOutboundLlmSend(localOllama, plainMsgs, QStringLiteral("compaction"), {}, permissiveCfg).allowed);
+        QVERIFY(!AiPrivacyShield::validateOutboundLlmSend(localOllama, plainMsgs, QStringLiteral("bg_kb"), {}, permissiveCfg).allowed);
+        QVERIFY(!AiPrivacyShield::validateOutboundLlmSend(extProfile, openAiImgMsgs, QStringLiteral("chat"), {}, permissiveCfg).allowed);
+
+        QVERIFY(!AiPrivacyShield::validateOutboundWebRequest(QStringLiteral("https://docs.cntd.ru/"), QStringLiteral("fetch_web_page")).allowed);
+        QVERIFY(!AiPrivacyShield::validateOutboundWebRequest(QStringLiteral("http://127.0.0.1:8888/search"), QStringLiteral("web_search")).allowed);
+        QVERIFY(!AiPrivacyShield::checkWebToolAllowed(
+            QStringLiteral("web_search"),
+            QJsonObject{{QStringLiteral("query"), QStringLiteral("GOST R 21.101")}},
+            {},
+            permissiveCfg,
+            nullptr,
+            true).allowed);
+
+        // Session restore sanitization under LocalPilot
+        const QJsonObject dirtySession{
+            {QStringLiteral("id"), QStringLiteral("sess_dirty")},
+            {QStringLiteral("profile_id"), QStringLiteral("ext_openrouter")},
+            {QStringLiteral("execution_mode"), 2},
+            {QStringLiteral("attached_local_files"), QJsonArray{
+                QStringLiteral("\\\\fileserver\\share\\secret.dwg"),
+                QStringLiteral("C:/local/plan.dwg")
+            }},
+            {QStringLiteral("attached_local_folders"), QJsonArray{
+                QStringLiteral("//nas/projects/p1"),
+                QStringLiteral("C:/local/folder")
+            }},
+            {QStringLiteral("staged_actions"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("a1")}, {QStringLiteral("tool_name"), QStringLiteral("upload_document")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("file_path"), QStringLiteral("C:/local/a.pdf")}, {QStringLiteral("project_id"), 1}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("a2")}, {QStringLiteral("tool_name"), QStringLiteral("web_search")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("test")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("a3")}, {QStringLiteral("tool_name"), QStringLiteral("create_dwg_drawing")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("lisp_code"), QStringLiteral("(princ 1)")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("a4")}, {QStringLiteral("tool_name"), QStringLiteral("manage_schedule")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("action"), QStringLiteral("create")}, {QStringLiteral("title"), QStringLiteral("x")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("a5")}, {QStringLiteral("tool_name"), QStringLiteral("build_excel_pro")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("output_path"), QStringLiteral("C:/local/out.xlsx")}, {QStringLiteral("project_id"), 42}, {QStringLiteral("upload_to_db"), true}}}}
+            }}
+        };
+        const QJsonObject cleanSession = AiPrivacyShield::sanitizeSessionPayloadForProfile(dirtySession);
+        QVERIFY(cleanSession.value(QStringLiteral("sanitized_for_local_pilot")).toBool());
+        QVERIFY(cleanSession.value(QStringLiteral("profile_id")).toString().isEmpty());
+        QCOMPARE(cleanSession.value(QStringLiteral("execution_mode")).toInt(), 0);
+        QCOMPARE(cleanSession.value(QStringLiteral("attached_local_files")).toArray().size(), 1);
+        QCOMPARE(cleanSession.value(QStringLiteral("attached_local_folders")).toArray().size(), 1);
+        const QJsonArray cleanStaged = cleanSession.value(QStringLiteral("staged_actions")).toArray();
+        QCOMPARE(cleanStaged.size(), 1);
+        QCOMPARE(cleanStaged.at(0).toObject().value(QStringLiteral("tool_name")).toString(), QStringLiteral("build_excel_pro"));
+        QVERIFY(!cleanStaged.at(0).toObject().value(QStringLiteral("arguments")).toObject().contains(QStringLiteral("project_id")));
+        QVERIFY(!cleanStaged.at(0).toObject().value(QStringLiteral("arguments")).toObject().contains(QStringLiteral("upload_to_db")));
+        QCOMPARE(cleanSession.value(QStringLiteral("dropped_staged_actions_count")).toInt(), 4);
+        QCOMPARE(cleanSession.value(QStringLiteral("dropped_network_attachments_count")).toInt(), 2);
+    }
+
+    // Outside scope, Standard profile is restored cleanly
+    QVERIFY(!AiPrivacyShield::isLocalPilotProfile());
+    QCOMPARE(AiPrivacyShield::config().allowedPolicy, AiAllowedCloudPolicy::All);
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

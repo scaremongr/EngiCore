@@ -7,6 +7,7 @@
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
+#include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
@@ -974,16 +975,27 @@ AiToolAccessDecision AiAgentService::evaluateToolAccess(const QString &toolName,
         mDefaultAccessContext.forceNoDbUpload ||
         mDefaultAccessContext.fileBoundary.enforceBoundaries ||
         mDefaultAccessContext.fileBoundary.blockNetworkPaths;
-    const AiToolExecutionContext effectiveCtx = hasPolicyFloor
+    AiToolExecutionContext effectiveCtx = hasPolicyFloor
         ? ctx.intersectWith(mDefaultAccessContext)
         : ctx;
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        const AiToolExecutionContext localFloor = AiToolExecutionContext::makeLocalPilot(
+            QStringLiteral("forced_local_pilot"), /*allowLocalExport=*/true, /*allowScheduleRead=*/true);
+        effectiveCtx = effectiveCtx.intersectWith(localFloor);
+    }
     return AiToolAccessPolicy::evaluate(toolName, rawArguments, effectiveCtx, toolDefinitions());
 }
 
 AiToolAccessDecision AiAgentService::evaluateToolAccess(const QString &toolName,
                                                           const QJsonObject &rawArguments) const
 {
-    return AiToolAccessPolicy::evaluate(toolName, rawArguments, mDefaultAccessContext, toolDefinitions());
+    AiToolExecutionContext effectiveCtx = mDefaultAccessContext;
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        const AiToolExecutionContext localFloor = AiToolExecutionContext::makeLocalPilot(
+            QStringLiteral("forced_local_pilot"), /*allowLocalExport=*/true, /*allowScheduleRead=*/true);
+        effectiveCtx = effectiveCtx.intersectWith(localFloor);
+    }
+    return AiToolAccessPolicy::evaluate(toolName, rawArguments, effectiveCtx, toolDefinitions());
 }
 
 // =========================================================================
@@ -1165,6 +1177,14 @@ QJsonObject AiAgentService::executeTool(const QString &toolName, const QJsonObje
 
 QJsonObject AiAgentService::executeToolTrusted(const QString &toolName, const QJsonObject &rawArguments)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        return executeToolInternal(
+            toolName,
+            rawArguments,
+            AiToolExecutionContext::makeLocalPilot(
+                QStringLiteral("local_pilot_trusted"), /*allowLocalExport=*/true, /*allowScheduleRead=*/true),
+            /*bypassPolicyFloor=*/false);
+    }
     return executeToolInternal(
         toolName,
         rawArguments,

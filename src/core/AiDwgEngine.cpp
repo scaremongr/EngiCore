@@ -2,6 +2,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
+#include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
 
 #include <QBuffer>
@@ -1244,7 +1245,7 @@ QString AiDwgEngine::encodeFileToJpegDataUrl(const QString &imagePath, int maxDi
 QJsonObject AiDwgEngine::applyOptionalUpload(const QString &outPath, int srcPlotId, const QJsonObject &args)
 {
     QJsonObject extra;
-    if (args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+    if (AiPrivacyShield::isLocalPilotProfile() || args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
         return extra;
     }
     if (args.value("save_as_new_version").toBool(false) && srcPlotId > 0) {
