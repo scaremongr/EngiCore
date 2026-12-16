@@ -190,6 +190,7 @@ namespace AiDwgCore.Spatial
                         XrefName = discName,
                         EntityType = it.EntityType,
                         BlockPath = it.BlockPath,
+                        InsertPath = it.InsertPath,
                         BlockName = it.BlockName,
                         TextValue = it.TextValue,
                         WorldBounds = tb,

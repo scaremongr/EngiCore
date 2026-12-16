@@ -227,19 +227,21 @@ namespace AiDwgCore.Spatial
         }
 
         internal (int firstRow, int endRow, int firstColumn, int endColumn) VisibleRange(
-            Xform2D parent, Box2D view, Box2D localBounds)
+            Xform2D parent, Box2D view, Box2D localBounds, int axisLimit = 200)
         {
-            int rows = Math.Min(Rows, 200), columns = Math.Min(Columns, 200);
-            if ((rows == 1 && columns == 1) || !view.IsValid || !localBounds.IsValid ||
+            var fallback = (0, Math.Min(Rows, axisLimit), 0, Math.Min(Columns, axisLimit));
+            if ((Rows == 1 && Columns == 1) || !view.IsValid || !localBounds.IsValid ||
                 !Xform2D.Multiply(parent, First).TryInvert(out var inverse))
-                return (0, rows, 0, columns);
+                return fallback;
 
             // In the first cell's coordinates each array axis is independent, even in a twisted viewport.
             var query = inverse.TransformBox(view);
-            if (!query.IsValid) return (0, rows, 0, columns);
-            var r = AxisRange(rows, localRowStep, query.MinY - localBounds.MaxY, query.MaxY - localBounds.MinY);
-            var c = AxisRange(columns, localColumnStep, query.MinX - localBounds.MaxX, query.MaxX - localBounds.MinX);
-            return (r.first, r.end, c.first, c.end);
+            if (!query.IsValid) return fallback;
+            // Apply the rendering budget to the visible interval, never to the cell address.
+            var r = AxisRange(Rows, localRowStep, query.MinY - localBounds.MaxY, query.MaxY - localBounds.MinY);
+            var c = AxisRange(Columns, localColumnStep, query.MinX - localBounds.MaxX, query.MaxX - localBounds.MinX);
+            return (r.first, r.first + Math.Min(r.end - r.first, axisLimit),
+                c.first, c.first + Math.Min(c.end - c.first, axisLimit));
         }
 
         private static (int first, int end) AxisRange(int count, double step, double low, double high)
