@@ -4645,7 +4645,10 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
             return editRes;
         }
 
-        const QString outPath = editRes.value("result").toObject().value("output_path").toString();
+        const QJsonObject editObj = editRes.value("result").toObject();
+        const bool noEffective = editObj.value("no_effective_changes").toBool(false) ||
+                                 !editObj.value("saved").toBool(true);
+        const QString outPath = noEffective ? QString() : editObj.value("output_path").toString();
         const QString srcDraftPath = tc.arguments.value("file_path").toString().trimmed();
         const int existingChainIdx = !srcDraftPath.isEmpty()
             ? AiTranscriptRenderer::stagedUploadSupersedeIndex(
@@ -4653,7 +4656,7 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
                   AiStagedAction{QString(), QStringLiteral("load_document_file"), QJsonObject(), QString(), outPath, {}, true},
                   srcDraftPath, mCurrentTurnStagedActionIds)
             : -1;
-        if (!outPath.isEmpty() && ((wantNewVersion && srcPlotId > 0) || targetProjectId > 0 || existingChainIdx >= 0)) {
+        if (!noEffective && !outPath.isEmpty() && ((wantNewVersion && srcPlotId > 0) || targetProjectId > 0 || existingChainIdx >= 0)) {
             QJsonObject uploadArgs = (existingChainIdx >= 0) ? mStagedActions.at(existingChainIdx).arguments : QJsonObject();
             if (wantNewVersion && srcPlotId > 0) {
                 uploadArgs.insert("plot_id", srcPlotId);
@@ -9707,9 +9710,11 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                     const int targetProjectId = tc.arguments.value("target_project_id").toInt(
                         tc.arguments.value("upload_to_project").toBool(false) ? tc.arguments.value("project_id").toInt(0) : 0);
                     const QJsonObject genObj = finalRes.value("result").toObject();
-                    QString outPath = genObj.value("output_path").toString();
-                    if (outPath.isEmpty()) outPath = genObj.value("booklet_pdf_path").toString();
-                    if (outPath.isEmpty()) outPath = genObj.value("file_path").toString();
+                    const bool noEffective = genObj.value("no_effective_changes").toBool(false) ||
+                                             !genObj.value("saved").toBool(true);
+                    QString outPath = noEffective ? QString() : genObj.value("output_path").toString();
+                    if (!noEffective && outPath.isEmpty()) outPath = genObj.value("booklet_pdf_path").toString();
+                    if (!noEffective && outPath.isEmpty()) outPath = genObj.value("file_path").toString();
                     QString srcDraftPath = tc.arguments.value("file_path").toString().trimmed();
                     if (srcDraftPath.isEmpty()) {
                         srcDraftPath = task.workerArgs.value(QStringLiteral("_continued_from_draft")).toString().trimmed();
@@ -9720,7 +9725,7 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                               AiStagedAction{QString(), QStringLiteral("load_document_file"), QJsonObject(), QString(), outPath, {}, true},
                               srcDraftPath, guard->mCurrentTurnStagedActionIds)
                         : -1;
-                    if (!outPath.isEmpty() && ((wantNewVersion && srcPlotId > 0) || targetProjectId > 0 || existingChainIdx >= 0)) {
+                    if (!noEffective && !outPath.isEmpty() && ((wantNewVersion && srcPlotId > 0) || targetProjectId > 0 || existingChainIdx >= 0)) {
                         QJsonObject uploadArgs = (existingChainIdx >= 0) ? guard->mStagedActions.at(existingChainIdx).arguments : QJsonObject();
                         if (wantNewVersion && srcPlotId > 0) {
                             uploadArgs.insert("plot_id", srcPlotId);

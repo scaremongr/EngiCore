@@ -81,7 +81,8 @@ private:
                                 const QString &saveAsPath,
                                 int timeoutMs,
                                 QString *logOut,
-                                QString *errOut);
+                                QString *errOut,
+                                bool allowOverwrite = true);
     static QString lispEscape(const QString &s);
     static QString encodeFileToJpegDataUrl(const QString &imagePath, int maxDimPx = 1536, int quality = 82);
 };

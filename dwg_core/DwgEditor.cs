@@ -120,13 +120,31 @@ namespace AiDwgCore
                 }
             }
 
+            if (changes.Count == 0)
+            {
+                return new JObject
+                {
+                    ["saved"] = false,
+                    ["no_effective_changes"] = true,
+                    ["engine"] = "AiDwgCore (ACadSharp)",
+                    ["output_path"] = "",
+                    ["has_proxies"] = proxies.HasProxies,
+                    ["changes_count"] = 0,
+                    ["changes"] = changes,
+                    ["parser_warnings"] = new JArray(warnings)
+                };
+            }
+
             if (string.IsNullOrWhiteSpace(outPath))
                 outPath = Path.Combine(Path.GetTempPath(), $"dwg_attr_{Guid.NewGuid():N}.dwg");
 
-            DwgHelpers.SaveDocument(doc, outPath, warnings);
+            bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
+            DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
 
             return new JObject
             {
+                ["saved"] = true,
+                ["no_effective_changes"] = false,
                 ["engine"] = "AiDwgCore (ACadSharp)",
                 ["output_path"] = outPath,
                 ["has_proxies"] = proxies.HasProxies,
@@ -321,13 +339,32 @@ namespace AiDwgCore
                 }
             }
 
+            if (totalReplacements == 0 || changes.Count == 0)
+            {
+                return new JObject
+                {
+                    ["saved"] = false,
+                    ["no_effective_changes"] = true,
+                    ["engine"] = "AiDwgCore (ACadSharp)",
+                    ["output_path"] = "",
+                    ["has_proxies"] = proxies.HasProxies,
+                    ["replacements_applied"] = 0,
+                    ["modified_entities"] = 0,
+                    ["changes"] = changes,
+                    ["parser_warnings"] = new JArray(warnings)
+                };
+            }
+
             if (string.IsNullOrWhiteSpace(outPath))
                 outPath = Path.Combine(Path.GetTempPath(), $"dwg_text_{Guid.NewGuid():N}.dwg");
 
-            DwgHelpers.SaveDocument(doc, outPath, warnings);
+            bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
+            DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
 
             return new JObject
             {
+                ["saved"] = true,
+                ["no_effective_changes"] = false,
                 ["engine"] = "AiDwgCore (ACadSharp)",
                 ["output_path"] = outPath,
                 ["has_proxies"] = proxies.HasProxies,

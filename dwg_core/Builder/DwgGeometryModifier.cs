@@ -944,11 +944,13 @@ namespace AiDwgCore.Builder
             }
             var newIntersections = DetectNewEntityIntersections(doc.ModelSpace, addedEntitiesTrack, preEditHandles, changedHandleSet);
 
-            DwgHelpers.SaveDocument(doc, outPath, warnings);
+            bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
+            DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
 
             var resObj = new JObject
             {
                 ["saved"] = true,
+                ["no_effective_changes"] = false,
                 ["engine"] = "AiDwgCore Geometry Modifier v2 (ACadSharp)",
                 ["output_path"] = outPath,
                 ["has_proxies"] = proxies.HasProxies,
