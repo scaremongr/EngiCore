@@ -28,6 +28,7 @@
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiRunContext.h"
+#include "runtime/AiToolCatalog.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
@@ -306,6 +307,7 @@ private slots:
     void testF04DraftTransactionDwgXlsxAndCrashRecovery();
     void testF05CppCSharpProtocolNegotiationAndRefClient();
     void testAg02CoreAgentRunnerAcrossCliEvalAndUi();
+    void testAg03PerRunToolCatalogValidationAndLocalProviders();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -9194,6 +9196,235 @@ void tst_AiCore::testAg02ChatSessionPaneSafeDetachOnClose()
     QCOMPARE(survivingRunner->state(), AiAgentRunState::Completed);
 }
 #endif
+
+void tst_AiCore::testAg03PerRunToolCatalogValidationAndLocalProviders()
+{
+    class LocalTestProvider final : public IAiToolProvider {
+    public:
+        QString providerId() const override { return QStringLiteral("ag03_local_provider"); }
+        QJsonArray toolDefinitions() const override
+        {
+            return QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("ag03_heavy_analyze")},
+                    {QStringLiteral("description"), QStringLiteral("Runs heavy local provider analysis off the GUI thread.")},
+                    {QStringLiteral("readOnly"), true},
+                    {QStringLiteral("category"), QStringLiteral("analysis")},
+                    {QStringLiteral("inputSchema"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("object")},
+                        {QStringLiteral("properties"), QJsonObject{
+                            {QStringLiteral("mode"), QJsonObject{
+                                {QStringLiteral("type"), QStringLiteral("string")},
+                                {QStringLiteral("enum"), QJsonArray{QStringLiteral("fast"), QStringLiteral("full")}}
+                            }},
+                            {QStringLiteral("limit"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+                            {QStringLiteral("file_path"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                            {QStringLiteral("plot_id"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}}
+                        }},
+                        {QStringLiteral("required"), QJsonArray{QStringLiteral("mode")}},
+                        {QStringLiteral("x_mutually_exclusive"), QJsonArray{
+                            QJsonArray{QStringLiteral("file_path"), QStringLiteral("plot_id")}
+                        }}
+                    }}
+                }
+            };
+        }
+        QHash<QString, QSet<QString>> toolGroups() const override
+        {
+            return {{QStringLiteral("ag03_local_group"), QSet<QString>{QStringLiteral("ag03_heavy_analyze")}}};
+        }
+        QSet<QString> detectToolGroups(const QString &userMessageLower, const QStringList &) const override
+        {
+            if (userMessageLower.contains(QLatin1String("custom_local"))) {
+                return {QStringLiteral("ag03_local_group")};
+            }
+            return {};
+        }
+        bool handlesTool(const QString &toolName) const override
+        {
+            return toolName == QLatin1String("ag03_heavy_analyze");
+        }
+        QJsonObject executeTool(const QString &toolName, const QJsonObject &arguments) override
+        {
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("tool"), toolName},
+                    {QStringLiteral("mode"), arguments.value(QStringLiteral("mode")).toString()},
+                    {QStringLiteral("thread_type"), QStringLiteral("sync")}
+                }}
+            };
+        }
+        bool isHeavyBackgroundTool(const QString &toolName) const override
+        {
+            return toolName == QLatin1String("ag03_heavy_analyze");
+        }
+        bool prepareBackgroundTool(const QString &toolName,
+                                   const QJsonObject &arguments,
+                                   AiBackgroundToolTask &taskOut,
+                                   QString *) override
+        {
+            if (!handlesTool(toolName)) return false;
+            taskOut.toolName = toolName;
+            taskOut.originalArgs = arguments;
+            taskOut.workerArgs = arguments;
+            taskOut.ownerProviderId = providerId();
+            return true;
+        }
+        QJsonObject executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs) override
+        {
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("tool"), toolName},
+                    {QStringLiteral("mode"), workerArgs.value(QStringLiteral("mode")).toString()},
+                    {QStringLiteral("worker_thread_id"), QString::number(reinterpret_cast<quintptr>(QThread::currentThreadId()))}
+                }}
+            };
+        }
+    };
+
+    AiAgentService svc;
+    LocalTestProvider localProvider;
+    svc.addToolProvider(&localProvider);
+
+    // 1. Per-run catalog includes local provider & routes heavy background tool off main thread.
+    const AiToolCatalog catalog(&svc);
+    QVERIFY(catalog.hasTool(QStringLiteral("ag03_heavy_analyze")));
+    QVERIFY(catalog.isHeavyBackgroundTool(QStringLiteral("ag03_heavy_analyze")));
+
+    const QSet<QString> customGroups = catalog.detectGroups(
+        QStringLiteral("Run custom_local check on plan.dwg"),
+        QStringList{QStringLiteral("dwg")},
+        true);
+    QVERIFY(customGroups.contains(QStringLiteral("ag03_local_group")));
+    QVERIFY(customGroups.contains(QStringLiteral("dwg_analysis")));
+    // Read-only DWG attachment must never open DWG editing tools.
+    QVERIFY(!customGroups.contains(QStringLiteral("dwg_edit")));
+    QVERIFY(catalog.isToolActive(QStringLiteral("inspect_dwg"), AiToolScope::Auto, customGroups));
+    QVERIFY(!catalog.isToolActive(QStringLiteral("modify_dwg_geometry"), AiToolScope::Auto, customGroups));
+
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"),
+        AiToolExecutionContext::makeTrustedProgrammatic());
+
+    AiBackgroundToolTask bgTask;
+    QString prepErr;
+    QVERIFY2(svc.prepareBackgroundTool(QStringLiteral("ag03_heavy_analyze"),
+                                       QJsonObject{{QStringLiteral("mode"), QStringLiteral("full")},
+                                                   {QStringLiteral("file_path"), QStringLiteral("a.dwg")}},
+                                       runCtx,
+                                       bgTask,
+                                       &prepErr),
+             qPrintable(prepErr));
+    QCOMPARE(bgTask.ownerProviderId, QStringLiteral("ag03_local_provider"));
+
+    QJsonObject bgRes;
+    QThread worker;
+    QObject *ctxObj = new QObject();
+    ctxObj->moveToThread(&worker);
+    worker.start();
+    QMetaObject::invokeMethod(ctxObj, [&]() {
+        bgRes = catalog.executeBackgroundTask(bgTask, runCtx);
+    }, Qt::BlockingQueuedConnection);
+    ctxObj->deleteLater();
+    worker.quit();
+    worker.wait();
+    const QJsonObject finalBg = svc.finalizeBackgroundTool(bgTask, bgRes);
+    QCOMPARE(finalBg.value(QStringLiteral("ok")).toBool(), true);
+    QVERIFY(finalBg.value(QStringLiteral("result")).toObject().value(QStringLiteral("worker_thread_id")).toString()
+            != QString::number(reinterpret_cast<quintptr>(QThread::currentThreadId())));
+
+    // 2. Schema & mutual-exclusion validation on local provider tool.
+    const auto missingReq = catalog.validateInvocation(
+        QStringLiteral("ag03_heavy_analyze"), QJsonObject{}, AiToolScope::Auto, customGroups);
+    QCOMPARE(missingReq.ok, false);
+    QCOMPARE(missingReq.denialCode, QStringLiteral("schema_validation_failed"));
+
+    const auto badEnum = catalog.validateInvocation(
+        QStringLiteral("ag03_heavy_analyze"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("ultra")}},
+        AiToolScope::Auto,
+        customGroups);
+    QCOMPARE(badEnum.ok, false);
+    QCOMPARE(badEnum.denialCode, QStringLiteral("schema_validation_failed"));
+
+    const auto badType = catalog.validateInvocation(
+        QStringLiteral("ag03_heavy_analyze"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("fast")},
+                    {QStringLiteral("limit"), QStringLiteral("not_int")}},
+        AiToolScope::Auto,
+        customGroups);
+    QCOMPARE(badType.ok, false);
+    QCOMPARE(badType.denialCode, QStringLiteral("schema_validation_failed"));
+
+    const auto mutexFail = catalog.validateInvocation(
+        QStringLiteral("ag03_heavy_analyze"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("fast")},
+                    {QStringLiteral("file_path"), QStringLiteral("a.dwg")},
+                    {QStringLiteral("plot_id"), 42}},
+        AiToolScope::Auto,
+        customGroups);
+    QCOMPARE(mutexFail.ok, false);
+    QCOMPARE(mutexFail.denialCode, QStringLiteral("schema_validation_failed"));
+
+    // 3. AiAgentRunner rejects direct LLM call to inactive tool (`modify_dwg_geometry`) even if forced.
+    AiReplayScenario scenario;
+    scenario.scenarioId = QStringLiteral("ag03-inactive-tool-block");
+    AiRecordedTurn t1;
+    t1.responseId = QStringLiteral("ag03-resp-1");
+    t1.response.ok = true;
+    t1.response.content = QStringLiteral("Trying modify_dwg_geometry");
+    AiToolCall tc;
+    tc.id = QStringLiteral("tc-inactive-1");
+    tc.name = QStringLiteral("modify_dwg_geometry");
+    tc.arguments = QJsonObject{{QStringLiteral("file_path"), QStringLiteral("read_only.dwg")},
+                               {QStringLiteral("operations"), QJsonArray{}}};
+    t1.response.toolCalls.append(tc);
+    t1.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+    AiRecordedTurn t2;
+    t2.responseId = QStringLiteral("ag03-resp-2");
+    t2.response.ok = true;
+    t2.response.content = QStringLiteral("Blocked inactive DWG edit as expected.");
+    t2.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), t2.response.content}};
+    scenario.turns = {t1, t2};
+
+    auto transport = std::make_shared<AiRecordedLlmTransport>(scenario);
+    AiAgentRunnerConfig runnerCfg;
+    runnerCfg.toolScope = AiToolScope::Auto;
+    runnerCfg.readOnlyAttachments = true;
+    runnerCfg.attachedExtensions = {QStringLiteral("dwg")};
+
+    AiAgentRunnerDeps deps;
+    deps.transport = transport;
+    deps.toolService = &svc;
+
+    AiAgentRunner runner(runCtx, runnerCfg, deps);
+    runner.start(runner.stateVersion(), QStringLiteral("Проверь DWG чертёж только на чтение."));
+    QCOMPARE(runner.state(), AiAgentRunState::Completed);
+    QCOMPARE(runner.toolTrace().size(), 1);
+    QCOMPARE(runner.toolTrace().first().toolName, QStringLiteral("modify_dwg_geometry"));
+    QCOMPARE(runner.toolTrace().first().denied, true);
+    QCOMPARE(runner.toolTrace().first().denialCode, QStringLiteral("tool_not_active_in_run"));
+
+    // 4. Separate provider schema linter catches broken schemas and passes valid local provider schemas.
+    QVERIFY(AiToolCatalog::lintProviderSchemas(localProvider.toolDefinitions()).isEmpty());
+    const QJsonArray brokenSchemas{
+        QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("bad_provider_tool")},
+            {QStringLiteral("description"), QStringLiteral("")},
+            {QStringLiteral("inputSchema"), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("string")},
+                {QStringLiteral("properties"), QJsonObject{
+                    {QStringLiteral("arr"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}}},
+                    {QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("enum"), QJsonArray{}}}}
+                }}
+            }}
+        }
+    };
+    const QList<AiProviderSchemaIssue> issues = AiToolCatalog::lintProviderSchemas(brokenSchemas);
+    QVERIFY(issues.size() >= 4);
+}
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"

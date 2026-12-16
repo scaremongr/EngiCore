@@ -84,6 +84,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiAgentRunner.h
     src/core/runtime/AiModelTransport.h
     src/core/runtime/AiRunContext.h
+    src/core/runtime/AiToolCatalog.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -140,6 +141,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiAgentRunner.cpp
     src/core/runtime/AiModelTransport.cpp
     src/core/runtime/AiRunContext.cpp
+    src/core/runtime/AiToolCatalog.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp

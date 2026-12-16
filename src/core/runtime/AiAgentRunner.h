@@ -5,6 +5,7 @@
 #include "AiCore_global.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiRunContext.h"
+#include "runtime/AiToolCatalog.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -80,6 +81,7 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
 
     AiAgentService *toolService = nullptr;
     std::shared_ptr<IAiModelTransport> transport;
+    std::shared_ptr<AiToolCatalog> toolCatalog;
     ClockFn clock;
     PolicyRefreshFn policyRefresh;
 };
@@ -93,6 +95,8 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto;
     int maxSteps = 12;
     bool stopOnDeniedWrite = false;
+    QStringList attachedExtensions;
+    bool readOnlyAttachments = true;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -157,6 +161,7 @@ private:
     AiRunContext mRunCtx;
     AiAgentRunnerConfig mConfig;
     AiAgentRunnerDeps mDeps;
+    std::shared_ptr<AiToolCatalog> mCatalog;
 
     AiAgentRunState mState = AiAgentRunState::Created;
     quint64 mStateVersion = 0;

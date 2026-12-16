@@ -52,6 +52,7 @@ HEADERS += \
     $$PWD/runtime/AiAgentRunner.h \
     $$PWD/runtime/AiModelTransport.h \
     $$PWD/runtime/AiRunContext.h \
+    $$PWD/runtime/AiToolCatalog.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -107,6 +108,7 @@ SOURCES += \
     $$PWD/runtime/AiAgentRunner.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
     $$PWD/runtime/AiRunContext.cpp \
+    $$PWD/runtime/AiToolCatalog.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \
