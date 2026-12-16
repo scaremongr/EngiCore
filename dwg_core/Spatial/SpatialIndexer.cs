@@ -35,6 +35,16 @@ namespace AiDwgCore.Spatial
         public Entity Entity;
         public Insert RootInsert;
         public List<SpatialSegment2D> Segments;
+
+        private CurvePiece2D[] clashPieces;
+        internal CurvePiece2D[] ClashPieces()
+        {
+            if (clashPieces != null) return clashPieces;
+            // Keep the existing sampled representation for splines and elliptic arcs.
+            clashPieces = CurvePiece2D.Extract(Entity, WorldTransform) ??
+                Segments.Select(s => new CurvePiece2D(s.A, s.B)).ToArray();
+            return clashPieces;
+        }
     }
 
     /// <summary>

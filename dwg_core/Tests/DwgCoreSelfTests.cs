@@ -72,6 +72,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_filtered_nearest");
             CurveProjectionTests.CheckAffine(dir, Assert);
             passed.Add("cad03_affine_normals");
+            CurveIntersectionTests.CheckClashes(dir, Assert);
+            passed.Add("cad03_true_curve_clashes");
+            CurveIntersectionTests.CheckAnalytic(Assert);
+            passed.Add("cad03_analytic_intersections");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
