@@ -68,6 +68,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_spatial_projection");
             CurveProjectionTests.CheckFeet(Assert);
             passed.Add("cad03_perpendiculars");
+            CurveProjectionTests.CheckRegion(Assert);
+            passed.Add("cad03_projection_region");
             CurveProjectionTests.CheckNearestSearch(dir, Assert);
             passed.Add("cad03_filtered_nearest");
             CurveProjectionTests.CheckAffine(dir, Assert);

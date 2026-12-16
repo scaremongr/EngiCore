@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using ACadSharp;
 using ACadSharp.Entities;
 using AiDwgCore.Spatial;
@@ -37,6 +38,8 @@ namespace AiDwgCore.Tests
             var circle = new Circle { Radius = 5, Center = XYZ.Zero };
             var both = CurveProjection2D.Project(circle, id, new XY(9, 12), true);
             check(both.Points.Count == 2 && Has(both, 3, 4) && Has(both, -3, -4), "Both circle normals");
+            check(CurveProjection2D.Project(circle, id, new XY(-5, 0)).Distance == 0,
+                "Exact contact on negative X lost at zero radius");
             var small = new Circle { Radius = .01 };
             check(CurveProjection2D.Project(small, id, new XY(0, 1), true, .1).Points.Count == 2,
                 "Distance tie tolerance merged distinct normals on a small circle");
@@ -123,6 +126,102 @@ namespace AiDwgCore.Tests
             }
         }
 
+        internal static void CheckRegion(Action<bool, string> check)
+        {
+            const EntitySnaps.ProjectionKind both = EntitySnaps.ProjectionKind.Nearest | EntitySnaps.ProjectionKind.Perpendicular;
+            var index = new RTree2D<SpatialItem>();
+            void Add(Entity entity, string path, Xform2D transform)
+            {
+                var box = GeometryMath2D.ComputeEntityBounds(entity, transform);
+                index.Insert(box, new SpatialItem { Entity = entity, WorldTransform = transform, WorldBounds = box,
+                    EntityHandle = 12, RootHandle = 10, InsertPath = path });
+            }
+            var line = new Line(XYZ.Zero, new XYZ(3, 4, 0));
+            Add(line, "/A/B[0,1]", Xform2D.Identity);
+            Add(line, "/A/B[0,0]", Xform2D.Identity);
+            var diagonal = EntitySnaps.Projections(index, new XY(0, 5), 3, both);
+            check(diagonal.Complete && diagonal.TestedPieces == 2 && diagonal.ClosestCount == 4 &&
+                diagonal.Candidates.Count == 4 && diagonal.Candidates.All(c =>
+                GeometryMath2D.Distance(c.Foot.Point.Value, new XY(2.4, 3.2)) < 1e-10) &&
+                diagonal.Candidates[0].Item.InsertPath == "/A/B[0,0]" &&
+                diagonal.Candidates[0].Kind == EntitySnaps.ProjectionKind.Nearest &&
+                diagonal.Candidates[1].Kind == EntitySnaps.ProjectionKind.Perpendicular,
+                "Coincident occurrences or kinds merged");
+            var endpoint = EntitySnaps.Projections(index, new XY(6, 8), 5, both);
+            check(endpoint.Candidates.Count == 2 && endpoint.Candidates.All(c => c.Kind == EntitySnaps.ProjectionKind.Nearest),
+                "Projection onto infinite extension");
+
+            index = new RTree2D<SpatialItem>();
+            Add(new Circle { Radius = 5 }, "/disk", Xform2D.Identity);
+            Add(new Circle { Radius = 1 }, "/oval", new Xform2D { M11 = -5, M22 = 2 });
+            var centered = EntitySnaps.Projections(index, XY.Zero, 5, both);
+            check(centered.Candidates.Count == 8 && centered.ClosestCount == 4 &&
+                centered.Candidates.Count(c => !c.Foot.Point.HasValue && c.Item.InsertPath == "/disk" &&
+                c.Foot.Distance == 5) == 2, "Continuum, affine normals or distance tiers lost");
+            foreach (var point in new[] { new XY(-5, 0), new XY(5, 0), new XY(0, 2), new XY(0, -2) })
+            {
+                var contact = EntitySnaps.Projections(index, point, 0, both);
+                check(contact.Candidates.Count(c => c.Item.InsertPath == "/oval") == 2 &&
+                    contact.Candidates.Count == (point.Y == 0 ? 4 : 2),
+                    $"Zero radius contact lost at ({point.X},{point.Y}): {contact.Candidates.Count}");
+            }
+
+            index = new RTree2D<SpatialItem>();
+            var path = new LwPolyline();
+            foreach (var p in new[] { new XY(-1, 0), XY.Zero, new XY(0, 1) }) path.Vertices.Add(new LwPolyline.Vertex(p));
+            Add(path, "/corner", Xform2D.Identity);
+            var corner = EntitySnaps.Projections(index, XY.Zero, 0, both);
+            check(corner.ClosestCount == 4 && corner.Candidates.Select(c => c.Foot.Segment)
+                .SequenceEqual(new[] { 0, 0, 1, 1 }), "Common vertex lost a parent segment");
+            var limited = EntitySnaps.Projections(index, XY.Zero, 1, both, maxPieces: 1);
+            check(limited.Truncated && !limited.Complete && limited.TestedPieces == 0 && limited.Candidates.Count == 0,
+                "Partial path presented as a nearest solution");
+            bool cancelled = false;
+            try { EntitySnaps.Projections(index, XY.Zero, 1, cancellation: new CancellationToken(true)); }
+            catch (OperationCanceledException) { cancelled = true; }
+            check(cancelled, "Projection cancellation ignored");
+            void Invalid(Action action)
+            {
+                bool rejected = false;
+                try { action(); }
+                catch (ArgumentException) { rejected = true; }
+                check(rejected, "Invalid projection request accepted");
+            }
+            Invalid(() => EntitySnaps.Projections(index, XY.Zero, -1));
+            Invalid(() => EntitySnaps.Projections(index, XY.Zero, 1, tolerance: double.NaN));
+            Invalid(() => EntitySnaps.Projections(index, new XY(double.PositiveInfinity, 0), 1));
+            Invalid(() => EntitySnaps.Projections(index, XY.Zero, 1, (EntitySnaps.ProjectionKind)4));
+            Invalid(() => EntitySnaps.Projections(index, XY.Zero, 1, maxPieces: 0));
+
+            // Independent reference: feet on a grid of vertical finite segments.
+            index = new RTree2D<SpatialItem>();
+            for (int x = -50; x < 50; x++)
+            for (int y = -50; y < 50; y++)
+                Add(new Line(new XYZ(x * 10, y * 10, 0), new XYZ(x * 10, y * 10 + 4, 0)),
+                    FormattableString.Invariant($"/{x}/{y}"), Xform2D.Identity);
+            var random = new Random(1731);
+            for (int i = 0; i < 32; i++)
+            {
+                var q = new XY(random.Next(-480, 481), random.Next(-480, 481));
+                double r = random.Next(1, 32);
+                var hits = EntitySnaps.Projections(index, q, r, both);
+                var expected = new System.Collections.Generic.List<(double distance, double x, double y, int kind)>();
+                for (int x = -500; x < 500; x += 10)
+                for (int y = -500; y < 500; y += 10)
+                {
+                    double fy = Math.Min(y + 4, Math.Max(q.Y, y));
+                    double d = Math.Sqrt((x - q.X) * (x - q.X) + (fy - q.Y) * (fy - q.Y));
+                    if (d > r) continue;
+                    expected.Add((d, x, fy, 1));
+                    if (fy == q.Y) expected.Add((d, x, fy, 2));
+                }
+                expected.Sort();
+                check(hits.Complete && hits.TestedPieces <= 50 && expected.SequenceEqual(hits.Candidates.Select(c =>
+                    (c.Foot.Distance, c.Foot.Point.Value.X, c.Foot.Point.Value.Y, (int)c.Kind))),
+                    $"Projection grid mismatch in region {i}");
+            }
+        }
+
         internal static void CheckNearestSearch(string root, Action<bool, string> check)
         {
             var doc = new CadDocument();
@@ -182,6 +281,11 @@ namespace AiDwgCore.Tests
             check(distances.SequenceEqual(new[] { .71, 2.24, 3, 7, 10 }), "Distances: " + string.Join(",", distances));
             request["bbox"] = new JArray(-.1, -.1, .1, .1);
             check((int)SpatialIndexer.QuerySpatial(request)["matched_count"] == 4, "Bounding box query changed");
+            request.Remove("bbox");
+            request["type"] = "CIRCLE";
+            request["center"] = new JArray(-10, 0);
+            request["radius"] = 0;
+            check((int)SpatialIndexer.QuerySpatial(request)["matched_count"] == 1, "Exact circle point absent on disk");
             check(original.SequenceEqual(File.ReadAllBytes(path)), "Spatial query modified source");
             var distance = GeometryMath2D.DistancePointToSegment(new XY(2e-8, 1e-8), XY.Zero, new XY(4e-8, 0), out var foot);
             check(Math.Abs(distance - 1e-8) < 1e-18 && Math.Abs(foot.X - 2e-8) < 1e-18, "Short segment collapsed");

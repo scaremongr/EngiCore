@@ -129,7 +129,7 @@ namespace AiDwgCore.Tests
             {
                 var linked = DwgHelpers.LoadDocumentFromDisk(hostPath, null);
                 var layout = new LayoutSlice { Block = linked.ModelSpace, Name = "Model" };
-                SpatialIndexer.BuildIndex(layout, true, false, out var entries);
+                var spatial = SpatialIndexer.BuildIndex(layout, true, false, out var entries);
                 var span = entries.Single(i => i.Entity is Line && i.RawLayerName == axis.Name &&
                     i.WorldBounds.MinX == 142);
                 var center = new XY(145, 0);
@@ -139,6 +139,15 @@ namespace AiDwgCore.Tests
                 check(CurveProjection2D.Project(span, center, true).Points.Count == 0 &&
                     CurveProjection2D.Project(span, new XY(142.5, 2), true).Points.Single().X == 142.5,
                     "Perpendicular foot outside the visible finite segment");
+                var hits = EntitySnaps.Projections(spatial, center, 2,
+                    EntitySnaps.ProjectionKind.Nearest | EntitySnaps.ProjectionKind.Perpendicular);
+                var feet = hits.Candidates.Where(c => c.Item == span).ToArray();
+                check(hits.Complete && feet.Length == 2 && feet[0].Foot.Point.Value.X == 143 &&
+                    feet[1].Foot.Point.Value.X == 147 && feet.All(c => c.Kind == EntitySnaps.ProjectionKind.Nearest &&
+                    c.Foot.Distance == 2 && c.Foot.Segment == 0 && c.Item.InsertPath.Contains("[0,1]/")) &&
+                    feet[0].Foot.Piece != feet[1].Foot.Piece, "Ambiguous Xref feet lost their source");
+                check(!EntitySnaps.Projections(spatial, center, 1, tolerance: 3).Candidates.Any(c => c.Item == span),
+                    "Tie tolerance enlarged radius through hidden interval");
             }
             check(originalHost.SequenceEqual(File.ReadAllBytes(hostPath)), "Host DWG modified by Xref lookup");
             check(source.SequenceEqual(File.ReadAllBytes(file)) && source.SequenceEqual(File.ReadAllBytes(second)),
@@ -193,6 +202,9 @@ namespace AiDwgCore.Tests
             check(hits.Points.Count == 1 && hits.Points[0].Point.X == 95 && hits.Unsupported == 1 &&
                 warnings.Any(s => s.Contains("XCLIP")) && arcs.Single(i => i.RootInsert == stretched).SampledClip,
                 "Chord promoted to a snap or seam duplicated");
+            var approximated = EntitySnaps.Projections(index, new XY(310, 0), 1);
+            check(!approximated.Complete && approximated.Unsupported == 1 &&
+                approximated.Candidates.All(c => !c.Item.SampledClip), "Approximate projection returned as exact");
 
             var path = new LwPolyline();
             path.Vertices.Add(new LwPolyline.Vertex(new XY(-10, 0)));
@@ -205,6 +217,11 @@ namespace AiDwgCore.Tests
             var curve = new SpatialItem { Entity = path, WorldTransform = Xform2D.Identity };
             check(inner.Apply(curve) && curve.SourceSegments.Single() == 1 && curve.VisiblePieces.Single().Sweep < 0 &&
                 Math.Abs(curve.WorldBounds.MinY - 4) < 1e-9, "Signed bulge or original ordinal lost");
+            var one = new RTree2D<SpatialItem>();
+            one.Insert(curve.WorldBounds, curve);
+            var normal = EntitySnaps.Projections(one, new XY(0, 8), 4, EntitySnaps.ProjectionKind.Perpendicular);
+            check(normal.Candidates.Single().Foot.Segment == 1 &&
+                Math.Abs(normal.Candidates[0].Foot.Point.Value.Y - 5) < 1e-9, "Clipped bulge lost segment identity");
             var edge = new SpatialItem { Entity = new Line(new XYZ(-9, 0, 0), new XYZ(12, 0, 0)),
                 WorldTransform = Xform2D.Identity };
             check(inner.Apply(edge) && Math.Abs(edge.VisiblePieces.Single().Length - 6) < 1e-10,
@@ -272,6 +289,12 @@ namespace AiDwgCore.Tests
             var radius = SpatialIndexer.QuerySpatial(request);
             check((int)radius["matched_count"] == 1 && (double)radius["items"][0]["distance"] == 0,
                 "Nested grid radius query missed the other insert");
+            var largeDoc = DwgHelpers.LoadDocumentFromDisk(large, null);
+            var region = SpatialIndexer.BuildIndex(new LayoutSlice { Name = "Model", Block = largeDoc.ModelSpace },
+                true, false, out _, arrayWindow: new Box2D(5206, 5305, 5208, 5307));
+            var target = EntitySnaps.Projections(region, new XY(5207.5, 5306), 1, EntitySnaps.ProjectionKind.Perpendicular);
+            check(target.Complete && target.Candidates.Single().Item.InsertPath.Contains("[511,511]/") &&
+                Math.Abs(target.Candidates[0].Foot.Distance - .5) < 1e-9, "Wrong far-cell projection address");
             var tile = InteractiveSceneExporter.RenderInteractiveTile(new JObject
             {
                 ["layout"] = "Model", ["file_path"] = large, ["output_dir"] = root, ["max_px"] = 400,

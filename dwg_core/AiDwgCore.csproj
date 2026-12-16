@@ -63,6 +63,7 @@
     <Compile Include="Core\XrefResolver.cs" />
     <Compile Include="Spatial\GeometryMath2D.cs" />
     <Compile Include="Spatial\EntitySnaps.cs" />
+    <Compile Include="Spatial\EntitySnaps.Projections.cs" />
     <Compile Include="Spatial\CurveProjection2D.cs" />
     <Compile Include="Spatial\CurveIntersections2D.cs" />
     <Compile Include="Spatial\RTree2D.cs" />
