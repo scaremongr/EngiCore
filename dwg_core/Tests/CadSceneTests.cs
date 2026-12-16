@@ -15,6 +15,35 @@ namespace AiDwgCore.Tests
 {
     internal static class CadSceneTests
     {
+        internal static void CheckPalette(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "palette_" + Guid.NewGuid().ToString("N"))).FullName;
+            var doc = new CadDocument();
+            var layer = new ACadSharp.Tables.Layer("ORANGE") { Color = new Color(30) };
+            doc.Layers.Add(layer);
+            for (short i = 10; i <= 255; i++)
+            {
+                var line = new Line(new XYZ(0, i, 0), new XYZ(50, i, 0)) { Color = new Color(i) };
+                doc.ModelSpace.Entities.Add(line);
+                var expected = Color.GetIndexRGB((byte)i);
+                var actual = DwgRenderer.ResolveEntityColor(line, null);
+                check(actual.R == expected[0] && actual.G == expected[1] && actual.B == expected[2],
+                    $"ACI {i} expected {expected[0]},{expected[1]},{expected[2]} got {actual.R},{actual.G},{actual.B}");
+            }
+            var byLayer = new Line(XYZ.Zero, new XYZ(50, 0, 0)) { Layer = layer, Color = Color.ByLayer };
+            doc.ModelSpace.Entities.Add(byLayer);
+            var orange = DwgRenderer.ResolveEntityColor(byLayer, null);
+            check(orange.R == 255 && orange.G >= 127 && orange.G <= 128 && orange.B == 0, "ByLayer ACI 30");
+            var trueColor = new Line(new XYZ(0, 1, 0), new XYZ(50, 1, 0)) { Color = new Color(12, 34, 56) };
+            doc.ModelSpace.Entities.Add(trueColor);
+            string path = Path.Combine(dir, "palette.dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var export = DwgRenderer.ExportVector(new JObject
+                { ["file_path"] = path, ["format"] = "svg", ["layout"] = "Model", ["output_dir"] = dir });
+            string svg = File.ReadAllText((string)export["svg_paths"][0]).ToUpperInvariant();
+            check(svg.Contains($"#FF{orange.G:X2}00") && svg.Contains("#0C2238"), "Missing indexed or TrueColor SVG stroke");
+        }
+
         internal static void CheckSnaps(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "snap_" + Guid.NewGuid().ToString("N"))).FullName;
