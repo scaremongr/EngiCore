@@ -84,6 +84,14 @@ namespace AiDwgCore.Tests
             delete["filter_bbox"] = new JArray(0, 0, double.PositiveInfinity, 20);
             Reject(output, "filter_bbox", delete);
 
+            var clip = JObject.Parse(@"{'action':'trim_to_polygon','select_all':true,'polygon':[[1,0],[2,0],[3,0]]}");
+            Reject(output, "polygon", Move(), clip);
+            clip["polygon"] = JArray.Parse("[[0,0],[10,0],[null,2]]");
+            Reject(output, "polygon", Move(), clip);
+            clip["polygon"] = JArray.Parse("[[0,0],[10,0],[10,2]]");
+            clip["mode"] = "outsdie";
+            Reject(output, "mode", Move(), clip);
+
             var empty = Apply(output, new JObject { ["action"] = "add", ["entities"] = new JArray() });
             check(empty.Value<bool>("no_effective_changes") && !empty.Value<bool>("saved") && !File.Exists(output),
                 "Empty add should not create output");
