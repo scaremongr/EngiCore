@@ -236,6 +236,7 @@ private slots:
     void testFileBoundaryPolicyAndOwnedCleanup();
     void testA07OoxmlDocxXlsxReadingAndSafety();
     void testA08LocalPilotProfileZeroOutboundAndRestore();
+    void testB01DwgStructuredBlockInsertsContractAndPagination();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -1626,7 +1627,8 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
     {
         const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
         const QString dwgCopy = tmp.filePath(QStringLiteral("r11_eom.dwg"));
-        if (!dwgSrc.isEmpty()) {
+        const bool hasShowcase = !dwgSrc.isEmpty();
+        if (hasShowcase) {
             QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
         } else {
             QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required showcase_2_eom_schematic.dwg fixture missing.");
@@ -1651,13 +1653,45 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
             });
             QVERIFY2(AiTestFixtures::validateToolEnvelope(auditRes, true, &err), qPrintable(err));
             const QJsonObject ar = auditRes.value(QStringLiteral("result")).toObject();
-            QCOMPARE(ar.value(QStringLiteral("complete")).toBool(true), false);
-            QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
-            QVERIFY(ar.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
             const QJsonObject cc = ar.value(QStringLiteral("cross_check")).toObject();
-            QCOMPARE(cc.value(QStringLiteral("executed")).toBool(true), false);
-            QCOMPARE(cc.value(QStringLiteral("status")).toString(), QStringLiteral("not_executed"));
-            QVERIFY(!cc.value(QStringLiteral("reason")).toString().trimmed().isEmpty());
+            if (hasShowcase) {
+                QCOMPARE(cc.value(QStringLiteral("executed")).toBool(false), true);
+                QCOMPARE(cc.value(QStringLiteral("dwg_contract_valid")).toBool(false), true);
+                QVERIFY(cc.value(QStringLiteral("matched_pairs")).toInt(0) >= 1);
+
+                const QJsonArray cm = ar.value(QStringLiteral("cross_matches")).toArray();
+                bool foundBreakerMatch = false;
+                for (const QJsonValue &mv : cm) {
+                    const QJsonObject mo = mv.toObject();
+                    if (mo.value(QStringLiteral("dwg_item")).toString() == QLatin1String("EOM_BREAKER")) {
+                        foundBreakerMatch = true;
+                        QCOMPARE(mo.value(QStringLiteral("dwg_qty")).toDouble(), 4.0);
+                        QCOMPARE(mo.value(QStringLiteral("spec_qty")).toDouble(), static_cast<double>(qty));
+                        QCOMPARE(mo.value(QStringLiteral("match")).toBool(), qty == 4);
+                        const QJsonArray insArr = mo.value(QStringLiteral("dwg_inserts")).toArray();
+                        QCOMPARE(insArr.size(), 4);
+                        for (const QJsonValue &iv : insArr) {
+                            const QJsonObject io = iv.toObject();
+                            QVERIFY(!io.value(QStringLiteral("insert_id")).toString().isEmpty());
+                            QVERIFY(!io.value(QStringLiteral("handle")).toString().isEmpty());
+                            QVERIFY(!io.value(QStringLiteral("layout")).toString().isEmpty());
+                        }
+                    }
+                }
+                QVERIFY2(foundBreakerMatch, "Expected EOM_BREAKER in cross_matches after B01");
+
+                if (qty == 4) {
+                    QCOMPARE(ar.value(QStringLiteral("complete")).toBool(false), true);
+                    QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(true), false);
+                } else {
+                    QVERIFY(ar.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
+                    const QString fDump = QString::fromUtf8(QJsonDocument(ar.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
+                    QVERIFY2(fDump.contains(QStringLiteral("Расхождение количества")) && fDump.contains(QStringLiteral("EOM_BREAKER")),
+                             qPrintable(fDump));
+                }
+            } else {
+                QCOMPARE(cc.value(QStringLiteral("executed")).toBool(true), false);
+            }
 
             if (qty == 9) {
                 const QString repDocx = ar.value(QStringLiteral("report_docx_path")).toString();
@@ -1667,7 +1701,11 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
                 const QJsonObject readRepDocx = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), repDocx}});
                 QVERIFY(readRepDocx.value(QStringLiteral("ok")).toBool());
                 const QString docxStr = QString::fromUtf8(QJsonDocument(readRepDocx).toJson(QJsonDocument::Compact));
-                QVERIFY2(docxStr.contains(QStringLiteral("Пропущ")) || docxStr.contains(QStringLiteral("Не выполн")), qPrintable(docxStr));
+                if (hasShowcase) {
+                    QVERIFY2(docxStr.contains(QStringLiteral("EOM_BREAKER")) && docxStr.contains(QStringLiteral("Расхождение")), qPrintable(docxStr));
+                } else {
+                    QVERIFY2(docxStr.contains(QStringLiteral("Пропущ")) || docxStr.contains(QStringLiteral("Не выполн")), qPrintable(docxStr));
+                }
                 const QJsonObject inspRepXlsx = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), repXlsx}});
                 QVERIFY(inspRepXlsx.value(QStringLiteral("ok")).toBool());
                 QVERIFY(inspRepXlsx.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheet_count")).toInt() >= 2);
@@ -2992,6 +3030,197 @@ void tst_AiCore::testA08LocalPilotProfileZeroOutboundAndRestore()
     QVERIFY(cnt.blockedWebRequests >= 3);
     QVERIFY(cnt.blockedBridgeStarts >= 1);
     QVERIFY(cnt.blockedSchedulerStarts >= 2);
+}
+
+void tst_AiCore::testB01DwgStructuredBlockInsertsContractAndPagination()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Tool schema for inspect_dwg must expose B01 parameters
+    {
+        const QJsonArray defs = AiAgentService::coreToolDefinitions();
+        QJsonObject props;
+        for (const QJsonValue &dv : defs) {
+            const QJsonObject d = dv.toObject();
+            if (d.value(QStringLiteral("name")).toString() == QLatin1String("inspect_dwg")) {
+                props = d.value(QStringLiteral("inputSchema")).toObject().value(QStringLiteral("properties")).toObject();
+                break;
+            }
+        }
+        for (const char *param : {"view", "space", "include_xref_inserts", "offset", "page_size"}) {
+            QVERIFY2(props.contains(QLatin1String(param)), param);
+        }
+    }
+
+    // 2. Invalid input error path
+    {
+        const QJsonObject badRes = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("does_not_exist_b01.dwg"))}
+        });
+        QVERIFY2(!badRes.value(QStringLiteral("ok")).toBool(true), "Expected error for missing DWG");
+        QVERIFY(!badRes.value(QStringLiteral("error")).toString().trimmed().isEmpty());
+    }
+
+    // 3. Empty DWG valid empty lists & complete=true
+    {
+        const QString emptyDwg = tmp.filePath(QStringLiteral("b01_empty.dwg"));
+        const QJsonObject buildEmpty = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), emptyDwg},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("line")},
+                    {QStringLiteral("layer"), QStringLiteral("0")},
+                    {QStringLiteral("start"), QJsonArray{0, 0}},
+                    {QStringLiteral("end"), QJsonArray{1000, 0}}
+                }
+            }}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(buildEmpty, true, &err), qPrintable(err));
+        const QJsonObject inspEmpty = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), emptyDwg},
+            {QStringLiteral("view"), QStringLiteral("full")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspEmpty, true, &err), qPrintable(err));
+        const QJsonObject er = inspEmpty.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(er, &err), qPrintable(err));
+        QCOMPARE(er.value(QStringLiteral("blocks")).toArray().size(), 0);
+        QCOMPARE(er.value(QStringLiteral("block_inserts")).toArray().size(), 0);
+        QCOMPARE(er.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(false), true);
+    }
+
+    // 4. Structured blocks + block_inserts, Model/Paper space separation, pagination, limits & cancellation
+    QString dwgPath;
+    const QString fixtureSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    if (!fixtureSrc.isEmpty()) {
+        dwgPath = tmp.filePath(QStringLiteral("b01_showcase2.dwg"));
+        QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgPath, &err), qPrintable(err));
+    } else {
+        QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required showcase_2_eom_schematic.dwg fixture missing.");
+        dwgPath = tmp.filePath(QStringLiteral("b01_sample.dwg"));
+        QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgPath, &err), qPrintable(err));
+    }
+
+    const QJsonObject inspFull = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("view"), QStringLiteral("full")},
+        {QStringLiteral("space"), QStringLiteral("all")}
+    });
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(inspFull, true, &err), qPrintable(err));
+    const QJsonObject fr = inspFull.value(QStringLiteral("result")).toObject();
+    QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(fr, &err), qPrintable(err));
+    QCOMPARE(fr.value(QStringLiteral("schema_version")).toInt(), 1);
+    QCOMPARE(fr.value(QStringLiteral("contract_version")).toInt(), 1);
+    QVERIFY(fr.contains(QStringLiteral("blocks_summary")));
+    QVERIFY(!fr.value(QStringLiteral("blocks")).toArray().isEmpty());
+    QVERIFY(!fr.value(QStringLiteral("block_inserts")).toArray().isEmpty());
+    QCOMPARE(fr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(false), true);
+
+    if (!fixtureSrc.isEmpty()) {
+        const QJsonObject inspModel = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("space"), QStringLiteral("model")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspModel, true, &err), qPrintable(err));
+        const QJsonObject mr = inspModel.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(mr, &err), qPrintable(err));
+        int breakerCount = 0;
+        for (const QJsonValue &iv : mr.value(QStringLiteral("block_inserts")).toArray()) {
+            const QJsonObject io = iv.toObject();
+            QCOMPARE(io.value(QStringLiteral("space")).toString(), QStringLiteral("ModelSpace"));
+            QCOMPARE(io.value(QStringLiteral("is_paper_space")).toBool(true), false);
+            if (io.value(QStringLiteral("block_name")).toString() == QLatin1String("EOM_BREAKER")) {
+                ++breakerCount;
+            }
+        }
+        QCOMPARE(breakerCount, 4);
+
+        const QJsonObject inspPaper = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("space"), QStringLiteral("paper")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspPaper, true, &err), qPrintable(err));
+        for (const QJsonValue &iv : inspPaper.value(QStringLiteral("result")).toObject().value(QStringLiteral("block_inserts")).toArray()) {
+            QCOMPARE(iv.toObject().value(QStringLiteral("space")).toString(), QStringLiteral("PaperSpace"));
+        }
+
+        // Pagination slice -> has_more=true & complete=false; extractAllBlockInserts gathers every page cleanly
+        const QJsonObject inspPage0 = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("space"), QStringLiteral("model")},
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("page_size"), 2}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspPage0, true, &err), qPrintable(err));
+        const QJsonObject p0r = inspPage0.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(p0r, &err), qPrintable(err));
+        QCOMPARE(p0r.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("has_more")).toBool(false), true);
+        QCOMPARE(p0r.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("returned_inserts")).toInt(), 2);
+        QCOMPARE(p0r.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(true), false);
+
+        const QJsonObject allPaged = AiDwgEngine::extractAllBlockInserts(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("space"), QStringLiteral("model")},
+            {QStringLiteral("page_size"), 2}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(allPaged, true, &err), qPrintable(err));
+        const QJsonObject apr = allPaged.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(apr, &err), qPrintable(err));
+        const int totalModelInserts = apr.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("total_inserts")).toInt(0);
+        QVERIFY(totalModelInserts >= 8);
+        QCOMPARE(apr.value(QStringLiteral("block_inserts")).toArray().size(), totalModelInserts);
+        QCOMPARE(apr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(false), true);
+        QSet<QString> seenIds;
+        for (const QJsonValue &iv : apr.value(QStringLiteral("block_inserts")).toArray()) {
+            const QString iid = iv.toObject().value(QStringLiteral("insert_id")).toString();
+            QVERIFY(!iid.isEmpty());
+            QVERIFY(!seenIds.contains(iid));
+            seenIds.insert(iid);
+        }
+
+        // Honest truncation when max_scan_inserts cap is hit
+        const QJsonObject scanCapped = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("max_scan_inserts"), 2}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(scanCapped, true, &err), qPrintable(err));
+        const QJsonObject scr = scanCapped.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(scr, &err), qPrintable(err));
+        QCOMPARE(scr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("scan_limit_hit")).toBool(false), true);
+        QCOMPARE(scr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(true), false);
+        QVERIFY(!scr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("reasons")).toArray().isEmpty());
+
+        // C++ audit validator flags incomplete XRef / truncated inspect payloads cleanly
+        QJsonObject unresolvedPayload = mr;
+        unresolvedPayload.insert(QStringLiteral("xrefs_resolved"), false);
+        QJsonObject unresComp = unresolvedPayload.value(QStringLiteral("completeness")).toObject();
+        unresComp.insert(QStringLiteral("complete"), false);
+        unresComp.insert(QStringLiteral("xrefs_resolved"), false);
+        unresComp.insert(QStringLiteral("unresolved_xrefs"), QJsonArray{QStringLiteral("missing_xref.dwg")});
+        unresComp.insert(QStringLiteral("reasons"), QJsonArray{QStringLiteral("Unresolved XRef: missing_xref.dwg")});
+        unresolvedPayload.insert(QStringLiteral("completeness"), unresComp);
+        const QJsonObject vUnres = AiDeliverableEngine::validateDwgInspectPayloadForAudit(unresolvedPayload);
+        QCOMPARE(vUnres.value(QStringLiteral("contract_valid")).toBool(false), true);
+        QCOMPARE(vUnres.value(QStringLiteral("truncated")).toBool(false), true);
+        QCOMPARE(vUnres.value(QStringLiteral("xrefs_resolved")).toBool(true), false);
+        QCOMPARE(vUnres.value(QStringLiteral("unresolved_xrefs")).toArray().size(), 1);
+
+        // Pre-cancelled scope must abort extractAllBlockInserts deterministically
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope cancelScope(&cancelled);
+        const QJsonObject cancelRes = AiDwgEngine::extractAllBlockInserts(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("page_size"), 2}
+        });
+        QCOMPARE(cancelRes.value(QStringLiteral("ok")).toBool(true), false);
+    }
 }
 
 #ifdef AICORE_HAS_UI

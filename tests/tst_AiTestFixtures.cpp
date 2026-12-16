@@ -31,6 +31,7 @@ private slots:
     void testOoxmlArchiveLimitsSecurityAndCancellation();
     void testLocalPilotProfileAndOutboundBoundary();
     void testVerifySummaryJsonContract();
+    void testB01DwgInsertContractSchema();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -768,6 +769,89 @@ void tst_AiTestFixtures::testVerifySummaryJsonContract()
     QJsonObject missingUnavail = validOk;
     missingUnavail.insert(QStringLiteral("unavailable_checks"), QJsonArray{});
     QVERIFY(!AiTestFixtures::validateVerifySummaryJson(missingUnavail, &err));
+}
+
+void tst_AiTestFixtures::testB01DwgInsertContractSchema()
+{
+    QString err;
+    const QJsonObject validB01{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("contract_version"), 1},
+        {QStringLiteral("source"), QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("C:/demo/test.dwg")},
+            {QStringLiteral("file_name"), QStringLiteral("test.dwg")},
+            {QStringLiteral("sha256"), QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")}
+        }},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("block_name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("layer"), QStringLiteral("E-SYM")},
+                {QStringLiteral("layout"), QStringLiteral("Model")},
+                {QStringLiteral("space"), QStringLiteral("ModelSpace")},
+                {QStringLiteral("is_paper_space"), false},
+                {QStringLiteral("is_xref"), false},
+                {QStringLiteral("count"), 2},
+                {QStringLiteral("insert_handles"), QJsonArray{QStringLiteral("1A"), QStringLiteral("1B")}}
+            }
+        }},
+        {QStringLiteral("block_inserts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("insert_id"), QStringLiteral("Model:1A")},
+                {QStringLiteral("handle"), QStringLiteral("1A")},
+                {QStringLiteral("name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("block_name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("layer"), QStringLiteral("E-SYM")},
+                {QStringLiteral("layout"), QStringLiteral("Model")},
+                {QStringLiteral("space"), QStringLiteral("ModelSpace")},
+                {QStringLiteral("is_paper_space"), false},
+                {QStringLiteral("attributes"), QJsonObject{{QStringLiteral("TAG"), QStringLiteral("QF1")}}},
+                {QStringLiteral("source_kind"), QStringLiteral("host")},
+                {QStringLiteral("source_file"), QStringLiteral("C:/demo/test.dwg")}
+            }
+        }},
+        {QStringLiteral("blocks_truncated"), false},
+        {QStringLiteral("inserts_truncated"), false},
+        {QStringLiteral("pagination"), QJsonObject{
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("page_size"), 1000},
+            {QStringLiteral("total_inserts"), 1},
+            {QStringLiteral("returned_inserts"), 1},
+            {QStringLiteral("has_more"), false},
+            {QStringLiteral("next_offset"), 1}
+        }},
+        {QStringLiteral("completeness"), QJsonObject{
+            {QStringLiteral("complete"), true},
+            {QStringLiteral("blocks_complete"), true},
+            {QStringLiteral("inserts_complete"), true},
+            {QStringLiteral("xrefs_resolved"), true},
+            {QStringLiteral("scan_limit_hit"), false},
+            {QStringLiteral("unresolved_xrefs"), QJsonArray{}},
+            {QStringLiteral("reasons"), QJsonArray{}}
+        }}
+    };
+    QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(validB01, &err), qPrintable(err));
+
+    // Dishonest complete=true when has_more=true must fail
+    QJsonObject dishonestMore = validB01;
+    QJsonObject pagMore = dishonestMore.value(QStringLiteral("pagination")).toObject();
+    pagMore.insert(QStringLiteral("has_more"), true);
+    dishonestMore.insert(QStringLiteral("pagination"), pagMore);
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(dishonestMore, &err));
+
+    // Malformed insert missing space / invalid space must fail
+    QJsonObject badInsert = validB01;
+    QJsonArray insArr = badInsert.value(QStringLiteral("block_inserts")).toArray();
+    QJsonObject ins0 = insArr.at(0).toObject();
+    ins0.insert(QStringLiteral("space"), QStringLiteral("UnknownSpace"));
+    insArr[0] = ins0;
+    badInsert.insert(QStringLiteral("block_inserts"), insArr);
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(badInsert, &err));
+
+    // Unknown contract_version must fail
+    QJsonObject badVer = validB01;
+    badVer.insert(QStringLiteral("contract_version"), 99);
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(badVer, &err));
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

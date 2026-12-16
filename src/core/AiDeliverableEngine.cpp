@@ -557,11 +557,81 @@ QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonOb
         schemaVer = v.toInt(1);
     }
 
-    const bool truncated = inspectResult.value(QStringLiteral("blocks_truncated")).toBool(false) ||
-                           inspectResult.value(QStringLiteral("texts_truncated")).toBool(false) ||
-                           inspectResult.value(QStringLiteral("blocks_summary")).toArray().size() >= 200;
+    const QJsonObject comp = inspectResult.value(QStringLiteral("completeness")).toObject();
+    const QJsonObject pag = inspectResult.value(QStringLiteral("pagination")).toObject();
+    const bool hasStructuredBlocks = inspectResult.contains(QStringLiteral("blocks"));
+    const bool xrefsResolved = inspectResult.contains(QStringLiteral("xrefs_resolved"))
+        ? inspectResult.value(QStringLiteral("xrefs_resolved")).toBool(true)
+        : (comp.contains(QStringLiteral("xrefs_resolved")) ? comp.value(QStringLiteral("xrefs_resolved")).toBool(true) : true);
+    const QJsonArray unresolvedXrefs = comp.value(QStringLiteral("unresolved_xrefs")).toArray();
 
-    if (inspectResult.contains(QStringLiteral("blocks"))) {
+    const bool truncated = inspectResult.value(QStringLiteral("blocks_truncated")).toBool(false) ||
+                           inspectResult.value(QStringLiteral("inserts_truncated")).toBool(false) ||
+                           inspectResult.value(QStringLiteral("scan_limit_hit")).toBool(false) ||
+                           inspectResult.value(QStringLiteral("texts_truncated")).toBool(false) ||
+                           pag.value(QStringLiteral("has_more")).toBool(false) ||
+                           (comp.contains(QStringLiteral("complete")) && !comp.value(QStringLiteral("complete")).toBool(true)) ||
+                           (!hasStructuredBlocks && inspectResult.value(QStringLiteral("blocks_summary")).toArray().size() >= 200);
+
+    // Validate block_inserts[] when provided (B01 contract)
+    int insertsCount = 0;
+    if (inspectResult.contains(QStringLiteral("block_inserts"))) {
+        const QJsonValue iv = inspectResult.value(QStringLiteral("block_inserts"));
+        if (!iv.isArray()) {
+            return QJsonObject{
+                {QStringLiteral("contract_valid"), false},
+                {QStringLiteral("schema_version"), schemaVer},
+                {QStringLiteral("status"), QStringLiteral("malformed")},
+                {QStringLiteral("truncated"), truncated},
+                {QStringLiteral("items_count"), 0},
+                {QStringLiteral("inserts_count"), 0},
+                {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
+                {QStringLiteral("reason"), QStringLiteral("Некорректный формат поля 'block_inserts' (ожидался массив).")}
+            };
+        }
+        const QJsonArray iArr = iv.toArray();
+        insertsCount = iArr.size();
+        for (const QJsonValue &it : iArr) {
+            if (!it.isObject()) {
+                return QJsonObject{
+                    {QStringLiteral("contract_valid"), false},
+                    {QStringLiteral("schema_version"), schemaVer},
+                    {QStringLiteral("status"), QStringLiteral("malformed")},
+                    {QStringLiteral("truncated"), truncated},
+                    {QStringLiteral("items_count"), 0},
+                    {QStringLiteral("inserts_count"), 0},
+                    {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                    {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
+                    {QStringLiteral("reason"), QStringLiteral("Элемент 'block_inserts' не является объектом.")}
+                };
+            }
+            const QJsonObject io = it.toObject();
+            const QString id = io.value(QStringLiteral("insert_id")).toString().trimmed();
+            const QString handle = io.value(QStringLiteral("handle")).toString().trimmed();
+            const QString nm = io.value(QStringLiteral("name")).toString(io.value(QStringLiteral("block_name")).toString()).trimmed();
+            const QString space = io.value(QStringLiteral("space")).toString();
+            const QString srcKind = io.value(QStringLiteral("source_kind")).toString();
+            if (id.isEmpty() || handle.isEmpty() || nm.isEmpty() ||
+                !io.contains(QStringLiteral("layer")) || !io.contains(QStringLiteral("layout")) ||
+                (space != QLatin1String("ModelSpace") && space != QLatin1String("PaperSpace")) ||
+                (srcKind != QLatin1String("host") && srcKind != QLatin1String("xref"))) {
+                return QJsonObject{
+                    {QStringLiteral("contract_valid"), false},
+                    {QStringLiteral("schema_version"), schemaVer},
+                    {QStringLiteral("status"), QStringLiteral("malformed")},
+                    {QStringLiteral("truncated"), truncated},
+                    {QStringLiteral("items_count"), 0},
+                    {QStringLiteral("inserts_count"), 0},
+                    {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                    {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
+                    {QStringLiteral("reason"), QStringLiteral("Элемент 'block_inserts' нарушает схему B01 (отсутствует insert_id/handle/name/space/source_kind).")}
+                };
+            }
+        }
+    }
+
+    if (hasStructuredBlocks) {
         const QJsonValue bv = inspectResult.value(QStringLiteral("blocks"));
         if (!bv.isArray()) {
             return QJsonObject{
@@ -570,6 +640,9 @@ QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonOb
                 {QStringLiteral("status"), QStringLiteral("malformed")},
                 {QStringLiteral("truncated"), truncated},
                 {QStringLiteral("items_count"), 0},
+                {QStringLiteral("inserts_count"), insertsCount},
+                {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
                 {QStringLiteral("reason"), QStringLiteral("Некорректный формат поля 'blocks' в ответе инспектора DWG (ожидался массив).")}
             };
         }
@@ -582,6 +655,9 @@ QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonOb
                     {QStringLiteral("status"), QStringLiteral("malformed")},
                     {QStringLiteral("truncated"), truncated},
                     {QStringLiteral("items_count"), 0},
+                    {QStringLiteral("inserts_count"), insertsCount},
+                    {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                    {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
                     {QStringLiteral("reason"), QStringLiteral("Элемент массива 'blocks' в ответе инспектора DWG не является объектом.")}
                 };
             }
@@ -594,8 +670,27 @@ QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonOb
                     {QStringLiteral("status"), QStringLiteral("malformed")},
                     {QStringLiteral("truncated"), truncated},
                     {QStringLiteral("items_count"), 0},
+                    {QStringLiteral("inserts_count"), insertsCount},
+                    {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                    {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
                     {QStringLiteral("reason"), QStringLiteral("Элемент массива 'blocks' должен содержать непустое имя и числовое поле 'count'.")}
                 };
+            }
+            if (obj.contains(QStringLiteral("space"))) {
+                const QString bSpace = obj.value(QStringLiteral("space")).toString();
+                if (bSpace != QLatin1String("ModelSpace") && bSpace != QLatin1String("PaperSpace")) {
+                    return QJsonObject{
+                        {QStringLiteral("contract_valid"), false},
+                        {QStringLiteral("schema_version"), schemaVer},
+                        {QStringLiteral("status"), QStringLiteral("malformed")},
+                        {QStringLiteral("truncated"), truncated},
+                        {QStringLiteral("items_count"), 0},
+                        {QStringLiteral("inserts_count"), insertsCount},
+                        {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                        {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
+                        {QStringLiteral("reason"), QStringLiteral("Некорректное значение 'space' в элементе blocks[].")}
+                    };
+                }
             }
         }
         if (arr.isEmpty()) {
@@ -605,6 +700,9 @@ QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonOb
                 {QStringLiteral("status"), QStringLiteral("empty_blocks")},
                 {QStringLiteral("truncated"), truncated},
                 {QStringLiteral("items_count"), 0},
+                {QStringLiteral("inserts_count"), insertsCount},
+                {QStringLiteral("xrefs_resolved"), xrefsResolved},
+                {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
                 {QStringLiteral("reason"), QStringLiteral("Чертёж DWG не содержит вставок блоков (blocks=[]).")}
             };
         }
@@ -614,6 +712,9 @@ QJsonObject AiDeliverableEngine::validateDwgInspectPayloadForAudit(const QJsonOb
             {QStringLiteral("status"), QStringLiteral("ok")},
             {QStringLiteral("truncated"), truncated},
             {QStringLiteral("items_count"), arr.size()},
+            {QStringLiteral("inserts_count"), insertsCount},
+            {QStringLiteral("xrefs_resolved"), xrefsResolved},
+            {QStringLiteral("unresolved_xrefs"), unresolvedXrefs},
             {QStringLiteral("reason"), QString()}
         };
     }
@@ -695,6 +796,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
 
     // Aggregated equipment/item counts from DWG blocks vs Excel/Word specifications
     QHash<QString, QPair<QString, double>> dwgItems;  // normKey -> (displayName, count)
+    QHash<QString, QJsonArray> dwgInsertsByKey;      // normKey -> addressable inserts[]
     QHash<QString, QPair<QString, double>> specItems; // normKey -> (displayName, count)
     QJsonArray dwgCoordList;
     const bool checkDwgClashes = args.value("check_dwg_clashes").toBool(true);
@@ -801,15 +903,44 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             }
 
             bool inspectOk = false;
-            const QJsonObject ir = AiDwgEngine::inspectDwg(QJsonObject{{"file_path", path}});
+            QJsonObject inspReq{
+                {QStringLiteral("file_path"), path},
+                {QStringLiteral("view"), QStringLiteral("full")},
+                {QStringLiteral("include_xref_inserts"), true}
+            };
+            if (args.contains(QStringLiteral("space"))) {
+                inspReq.insert(QStringLiteral("space"), args.value(QStringLiteral("space")));
+            }
+            if (args.contains(QStringLiteral("xref_map"))) {
+                inspReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+            }
+            const QJsonObject ir = AiDwgEngine::inspectDwg(inspReq);
             if (ir.value("ok").toBool()) {
                 inspectOk = true;
                 checksPerformed << QStringLiteral("inspect_dwg");
-                const QJsonObject r = ir.value("result").toObject();
+                QJsonObject r = ir.value("result").toObject();
+                if (r.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("has_more")).toBool(false)) {
+                    const QJsonObject allRes = AiDwgEngine::extractAllBlockInserts(inspReq);
+                    if (allRes.value(QStringLiteral("ok")).toBool()) {
+                        const QJsonObject mr = allRes.value(QStringLiteral("result")).toObject();
+                        r.insert(QStringLiteral("block_inserts"), mr.value(QStringLiteral("block_inserts")));
+                        r.insert(QStringLiteral("blocks"), mr.value(QStringLiteral("blocks")));
+                        r.insert(QStringLiteral("blocks_truncated"), mr.value(QStringLiteral("blocks_truncated")));
+                        r.insert(QStringLiteral("inserts_truncated"), mr.value(QStringLiteral("inserts_truncated")));
+                        r.insert(QStringLiteral("pagination"), mr.value(QStringLiteral("pagination")));
+                        r.insert(QStringLiteral("completeness"), mr.value(QStringLiteral("completeness")));
+                    }
+                }
                 const QJsonObject contract = validateDwgInspectPayloadForAudit(r);
                 const bool cValid = contract.value(QStringLiteral("contract_valid")).toBool(false);
                 const QString cStatus = contract.value(QStringLiteral("status")).toString();
                 const QString cReason = contract.value(QStringLiteral("reason")).toString();
+                if (!contract.value(QStringLiteral("xrefs_resolved")).toBool(true)) {
+                    fileTruncated = true;
+                    dwgTruncated = true;
+                    checksSkipped << QStringLiteral("unresolved_xrefs");
+                    addIncompleteReason(QStringLiteral("%1: не все внешние ссылки (XRef) DWG разрешены.").arg(docLabel));
+                }
                 if (contract.value(QStringLiteral("truncated")).toBool(false)) {
                     fileTruncated = true;
                     dwgTruncated = true;
@@ -840,7 +971,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                     } else {
                         dwgSourceStatus = QStringLiteral("ok");
                     }
-                    // Collect non-stamp block counts (blocks with quantity >= 1)
+                    // Collect non-stamp block counts from structured blocks[] (never split display strings)
                     for (const QJsonValue &bv : r.value("blocks").toArray()) {
                         const QJsonObject bo = bv.toObject();
                         const QString bName = bo.value("name").toString(bo.value("block_name").toString()).trimmed();
@@ -858,6 +989,25 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                             if (entry.first.isEmpty()) entry.first = bName;
                             entry.second += cnt;
                         }
+                    }
+                    // Attach addressable individual block inserts for source traceability
+                    for (const QJsonValue &iv : r.value(QStringLiteral("block_inserts")).toArray()) {
+                        const QJsonObject io = iv.toObject();
+                        const QString bName = io.value(QStringLiteral("name")).toString(io.value(QStringLiteral("block_name")).toString()).trimmed();
+                        const QString nk = normalizeItemKey(bName);
+                        if (nk.isEmpty() || !dwgItems.contains(nk)) continue;
+                        QJsonArray list = dwgInsertsByKey.value(nk);
+                        list.append(QJsonObject{
+                            {QStringLiteral("insert_id"), io.value(QStringLiteral("insert_id"))},
+                            {QStringLiteral("handle"), io.value(QStringLiteral("handle"))},
+                            {QStringLiteral("layer"), io.value(QStringLiteral("layer"))},
+                            {QStringLiteral("layout"), io.value(QStringLiteral("layout"))},
+                            {QStringLiteral("space"), io.value(QStringLiteral("space"))},
+                            {QStringLiteral("source_kind"), io.value(QStringLiteral("source_kind"))},
+                            {QStringLiteral("xref_name"), io.value(QStringLiteral("xref_name"))},
+                            {QStringLiteral("source_file"), io.value(QStringLiteral("source_file"))}
+                        });
+                        dwgInsertsByKey.insert(nk, list);
                     }
                 }
             } else {
@@ -1204,12 +1354,14 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 } else {
                     const double sQty = specItems.value(matchedSpecKey).second;
                     const QString sName = specItems.value(matchedSpecKey).first;
+                    const QJsonArray itemInserts = dwgInsertsByKey.value(dKey);
                     crossMatches.append(QJsonObject{
                         {"dwg_item", dName},
                         {"spec_item", sName},
                         {"dwg_qty", dQty},
                         {"spec_qty", sQty},
-                        {"match", qAbs(dQty - sQty) < 0.001}
+                        {"match", qAbs(dQty - sQty) < 0.001},
+                        {"dwg_inserts", itemInserts}
                     });
                     if (qAbs(dQty - sQty) >= 0.001) {
                         addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),

@@ -588,6 +588,109 @@ bool validateDwgInspectJsonContract(const QJsonObject &obj, QString *errOut)
         if (errOut) *errOut = QStringLiteral("Field 'blocks_summary' must be an array.");
         return false;
     }
+
+    const bool hasB01Envelope =
+        obj.contains(QStringLiteral("block_inserts")) ||
+        obj.contains(QStringLiteral("pagination")) ||
+        obj.contains(QStringLiteral("completeness"));
+    if (hasB01Envelope) {
+        const QJsonValue sv = obj.value(QStringLiteral("schema_version"));
+        const QJsonValue cv = obj.value(QStringLiteral("contract_version"));
+        if (!sv.isDouble() || sv.toInt(-1) != 1 || !cv.isDouble() || cv.toInt(-1) != 1) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect envelope requires schema_version=1 and contract_version=1.");
+            return false;
+        }
+        const QJsonObject src = obj.value(QStringLiteral("source")).toObject();
+        if (src.isEmpty() || !src.contains(QStringLiteral("file_path")) ||
+            src.value(QStringLiteral("file_name")).toString().trimmed().isEmpty() ||
+            src.value(QStringLiteral("sha256")).toString().trimmed().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("Missing or incomplete 'source' metadata in B01 DWG inspect JSON.");
+            return false;
+        }
+        if (!hasBlocks) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'blocks' array.");
+            return false;
+        }
+        for (const QJsonValue &bv : obj.value(QStringLiteral("blocks")).toArray()) {
+            if (!bv.isObject()) {
+                if (errOut) *errOut = QStringLiteral("Element in 'blocks' must be an object.");
+                return false;
+            }
+            const QJsonObject bo = bv.toObject();
+            const QString sp = bo.value(QStringLiteral("space")).toString();
+            if (bo.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+                bo.value(QStringLiteral("block_name")).toString().trimmed().isEmpty() ||
+                !bo.contains(QStringLiteral("layer")) || !bo.contains(QStringLiteral("layout")) ||
+                (sp != QLatin1String("ModelSpace") && sp != QLatin1String("PaperSpace")) ||
+                !bo.contains(QStringLiteral("is_paper_space")) || !bo.contains(QStringLiteral("is_xref")) ||
+                bo.value(QStringLiteral("count")).toInt(0) < 1 || !bo.value(QStringLiteral("insert_handles")).isArray()) {
+                if (errOut) *errOut = QStringLiteral("Malformed group entry in B01 'blocks' array.");
+                return false;
+            }
+        }
+        if (!obj.value(QStringLiteral("block_inserts")).isArray()) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'block_inserts' array.");
+            return false;
+        }
+        for (const QJsonValue &iv : obj.value(QStringLiteral("block_inserts")).toArray()) {
+            if (!iv.isObject()) {
+                if (errOut) *errOut = QStringLiteral("Element in 'block_inserts' must be an object.");
+                return false;
+            }
+            const QJsonObject io = iv.toObject();
+            const QString sp = io.value(QStringLiteral("space")).toString();
+            const QString sk = io.value(QStringLiteral("source_kind")).toString();
+            if (io.value(QStringLiteral("insert_id")).toString().trimmed().isEmpty() ||
+                io.value(QStringLiteral("handle")).toString().trimmed().isEmpty() ||
+                io.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+                io.value(QStringLiteral("block_name")).toString().trimmed().isEmpty() ||
+                !io.contains(QStringLiteral("layer")) || !io.contains(QStringLiteral("layout")) ||
+                (sp != QLatin1String("ModelSpace") && sp != QLatin1String("PaperSpace")) ||
+                !io.contains(QStringLiteral("is_paper_space")) ||
+                !io.value(QStringLiteral("attributes")).isObject() ||
+                (sk != QLatin1String("host") && sk != QLatin1String("xref")) ||
+                !io.contains(QStringLiteral("source_file"))) {
+                if (errOut) *errOut = QStringLiteral("Malformed insert entry in B01 'block_inserts' array.");
+                return false;
+            }
+        }
+        if (!obj.value(QStringLiteral("pagination")).isObject()) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'pagination' object.");
+            return false;
+        }
+        const QJsonObject pag = obj.value(QStringLiteral("pagination")).toObject();
+        for (const char *key : {"offset", "page_size", "total_inserts", "returned_inserts", "has_more", "next_offset"}) {
+            if (!pag.contains(QLatin1String(key))) {
+                if (errOut) *errOut = QStringLiteral("Missing 'pagination.%1' in B01 DWG inspect JSON.").arg(QLatin1String(key));
+                return false;
+            }
+        }
+        if (!obj.value(QStringLiteral("completeness")).isObject()) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'completeness' object.");
+            return false;
+        }
+        const QJsonObject comp = obj.value(QStringLiteral("completeness")).toObject();
+        for (const char *key : {"complete", "blocks_complete", "inserts_complete", "xrefs_resolved", "scan_limit_hit"}) {
+            if (!comp.contains(QLatin1String(key)) || !comp.value(QLatin1String(key)).isBool()) {
+                if (errOut) *errOut = QStringLiteral("Missing boolean 'completeness.%1' in B01 DWG inspect JSON.").arg(QLatin1String(key));
+                return false;
+            }
+        }
+        if (!comp.value(QStringLiteral("unresolved_xrefs")).isArray() || !comp.value(QStringLiteral("reasons")).isArray()) {
+            if (errOut) *errOut = QStringLiteral("Missing 'unresolved_xrefs' or 'reasons' arrays in 'completeness'.");
+            return false;
+        }
+        const bool complete = comp.value(QStringLiteral("complete")).toBool(false);
+        const bool hasMore = pag.value(QStringLiteral("has_more")).toBool(false);
+        const bool blocksTrunc = obj.value(QStringLiteral("blocks_truncated")).toBool(false);
+        const bool insertsTrunc = obj.value(QStringLiteral("inserts_truncated")).toBool(false);
+        const bool scanHit = comp.value(QStringLiteral("scan_limit_hit")).toBool(false);
+        const bool xrefsOk = comp.value(QStringLiteral("xrefs_resolved")).toBool(true);
+        if (complete && (hasMore || blocksTrunc || insertsTrunc || scanHit || !xrefsOk)) {
+            if (errOut) *errOut = QStringLiteral("Dishonest completeness=true despite truncation, has_more, scan_limit_hit, or unresolved xrefs.");
+            return false;
+        }
+    }
     return true;
 }
 
