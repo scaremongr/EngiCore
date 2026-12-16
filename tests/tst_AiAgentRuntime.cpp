@@ -15,6 +15,7 @@
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiPlanStagingService.h"
+#include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
 
@@ -32,6 +33,7 @@ class tst_AiAgentRuntime : public QObject
 private slots:
     void testAg04MeasuredSchemaBudgetAndLosslessCompaction();
     void testAg05CorePlanModePartialApproveR18AndQuickEditReapproval();
+    void testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -385,6 +387,161 @@ void tst_AiAgentRuntime::testAg05CorePlanModePartialApproveR18AndQuickEditReappr
         QCOMPARE(res.denialCode, QStringLiteral("lost_receipt_reconciliation_required"));
         QCOMPARE(recRunner.state(), AiAgentRunState::ReconciliationRequired);
     }
+}
+
+void tst_AiAgentRuntime::testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+
+    const QString schedPath = tmp.filePath(QStringLiteral("schedules.json"));
+    const QString cpDir = tmp.filePath(QStringLiteral("checkpoints"));
+    AiSchedulerManager scheduler(nullptr, schedPath);
+    AiRunCheckpointStore cpStore(cpDir);
+
+    // 1. Add a scheduled task whose turn requests user input (`WaitingInput`).
+    AiScheduledTask task;
+    task.title = QStringLiteral("AG06 Scheduled Check");
+    task.prompt = QStringLiteral("Проверь перечень чертежей");
+    task.isOneShot = true;
+    task.runAt = QDateTime::currentDateTime().addSecs(60);
+    QString err;
+    QString createdId;
+    QVERIFY2(scheduler.addTask(task, &err, &createdId), qPrintable(err));
+
+    AiRecordedTurn askTurn;
+    askTurn.responseId = QStringLiteral("sched_ask_1");
+    askTurn.response.ok = true;
+    askTurn.response.reasoning = QStringLiteral("SECRET_CHAIN_OF_THOUGHT_MUST_NOT_PERSIST");
+    askTurn.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), QString()},
+        {QStringLiteral("reasoning"), QStringLiteral("HIDDEN_REASONING_TEXT")},
+        {QStringLiteral("api_key"), QStringLiteral("sk-secret-key-999")},
+        {QStringLiteral("dlp_map"), QJsonObject{{QStringLiteral("ORG_1"), QStringLiteral("Acme")}}},
+        {QStringLiteral("raw_http"), QStringLiteral("HTTP/1.1 200 OK ...")}
+    };
+    AiToolCall askCall;
+    askCall.id = QStringLiteral("call_sched_ask");
+    askCall.name = QStringLiteral("ask_user_options");
+    askCall.arguments = QJsonObject{
+        {QStringLiteral("question"), QStringLiteral("Какую стадию проверять?")},
+        {QStringLiteral("options"), QJsonArray{QStringLiteral("П"), QStringLiteral("РД")}}
+    };
+    askTurn.response.toolCalls = {askCall};
+
+    AiRecordedTurn doneTurn;
+    doneTurn.responseId = QStringLiteral("sched_done_2");
+    doneTurn.response.ok = true;
+    doneTurn.response.content = QStringLiteral("Проверено для выбранной стадии.");
+    doneTurn.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), doneTurn.response.content}
+    };
+
+    AiScheduledRunCoordinator coord(&scheduler, &cpStore);
+    coord.setToolService(&svc);
+    coord.setRunnerFactory([&](const AiScheduledTask &t, const QString &, const AiRunContext &rCtx) {
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{askTurn, doneTurn});
+        Q_UNUSED(t);
+        return std::make_shared<AiAgentRunner>(rCtx, AiAgentRunnerConfig{}, deps);
+    });
+
+    // Headless trigger -> opens zero modal dialogs, creates exactly 1 run even on duplicate trigger!
+    QVERIFY(scheduler.triggerTaskNow(createdId, &err));
+    QCOMPARE(coord.modalDialogCount(), 0);
+    QCOMPARE(coord.createdRunCount(), 1);
+
+    AiScheduledTask loadedTask;
+    QVERIFY(scheduler.findTask(createdId, loadedTask));
+    const QString trigKey = QStringLiteral("%1@%2").arg(loadedTask.id, loadedTask.lastRunAt.toUTC().toString(Qt::ISODateWithMs));
+    // Duplicate trigger with same (taskId, timestamp) creates ZERO extra runs
+    QVERIFY(coord.handleTaskTriggered(loadedTask, trigKey) == nullptr);
+    QCOMPARE(coord.createdRunCount(), 1);
+
+    // Waiting task is NOT marked completed in scheduler!
+    QCOMPARE(scheduler.isTaskCurrentlyRunning(createdId), true);
+    QCOMPARE(loadedTask.lastStatus, QStringLiteral("running"));
+    QVERIFY(loadedTask.lastStatus != QLatin1String("ok"));
+
+    // 2. Durable checkpoint exists BEFORE waiting & strips all secrets / hidden reasoning / DLP maps
+    const QList<AiRunCheckpoint> waitingList = coord.reloadWaitingRunsAfterRestart();
+    QCOMPARE(waitingList.size(), 1);
+    const AiRunCheckpoint &cp = waitingList.first();
+    QCOMPARE(cp.checkpointVersion, AiRunCheckpoint::kCurrentCheckpointVersion);
+    QCOMPARE(cp.state, AiAgentRunState::WaitingInput);
+    QCOMPARE(cp.channel, QStringLiteral("scheduler"));
+    QCOMPARE(cp.pendingQuestion, QStringLiteral("Какую стадию проверять?"));
+
+    const QString cpJsonText = QString::fromUtf8(QJsonDocument(cp.toJson()).toJson(QJsonDocument::Compact));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("HIDDEN_REASONING_TEXT")));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("sk-secret-key-999")));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("dlp_map")));
+    QVERIFY(!cpJsonText.contains(QStringLiteral("raw_http")));
+
+    // 3. Simulated restart: rebuild fresh runner from saved checkpoint, stay WaitingInput, then answer to complete.
+    {
+        const AiRunContext resumedCtx = AiRunContext::create(
+            QStringLiteral("scheduler"), AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("scheduler")));
+        AiAgentRunnerDeps resumedDeps;
+        resumedDeps.toolService = &svc;
+        resumedDeps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{doneTurn});
+        AiAgentRunner restoredRunner(resumedCtx, AiAgentRunnerConfig{}, resumedDeps);
+        QVERIFY2(restoredRunner.restoreFromCheckpoint(cp, &err), qPrintable(err));
+        QCOMPARE(restoredRunner.state(), AiAgentRunState::WaitingInput);
+
+        const AiAgentCommandResult ansRes = restoredRunner.answer(restoredRunner.stateVersion(), QStringLiteral("РД"));
+        QCOMPARE(ansRes.accepted, true);
+        QCOMPARE(restoredRunner.state(), AiAgentRunState::Completed);
+        QCOMPARE(restoredRunner.finalAnswer(), QStringLiteral("Проверено для выбранной стадии."));
+    }
+
+    // 4. Legacy v1 session migration strips secrets and produces schema v2 checkpoint.
+    const QJsonObject legacyV1{
+        {QStringLiteral("id"), QStringLiteral("sess_legacy_42")},
+        {QStringLiteral("pending_question"), QStringLiteral("Уточнить марку бетона?")},
+        {QStringLiteral("api_key"), QStringLiteral("sk-legacy-leak")},
+        {QStringLiteral("dlp_mapping"), QJsonObject{{QStringLiteral("PERSON_1"), QStringLiteral("Иванов")}}},
+        {QStringLiteral("messages"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("user")},
+                {QStringLiteral("content"), QStringLiteral("Проверь бетон")}
+            },
+            QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("assistant")},
+                {QStringLiteral("content"), QStringLiteral("Думаю")},
+                {QStringLiteral("reasoning"), QStringLiteral("PRIVATE_COT")}
+            }
+        }}
+    };
+    const AiRunCheckpoint migrated = AiRunCheckpoint::migrateLegacySessionV1ToV2(legacyV1);
+    QCOMPARE(migrated.checkpointVersion, 2);
+    QCOMPARE(migrated.sessionId, QStringLiteral("sess_legacy_42"));
+    QCOMPARE(migrated.state, AiAgentRunState::WaitingInput);
+    const QString migratedStr = QString::fromUtf8(QJsonDocument(migrated.toJson()).toJson(QJsonDocument::Compact));
+    QVERIFY(!migratedStr.contains(QStringLiteral("sk-legacy-leak")));
+    QVERIFY(!migratedStr.contains(QStringLiteral("PRIVATE_COT")));
+    QVERIFY(!migratedStr.contains(QStringLiteral("dlp_mapping")));
+
+    // 5. Unknown future schema version v99 loads read-only and blocks destructive overwrite.
+    const QString futurePath = cpStore.checkpointFilePath(QStringLiteral("future_run_99"));
+    QDir(cpDir).mkpath(QStringLiteral("."));
+    {
+        QFile f(futurePath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("{\"checkpoint_version\":99,\"run_id\":\"future_run_99\",\"state\":\"waiting_approval\",\"future_field\":123}");
+    }
+    AiRunCheckpoint futureCp;
+    bool unknownVer = false;
+    QVERIFY2(cpStore.loadCheckpoint(QStringLiteral("future_run_99"), futureCp, &unknownVer, &err), qPrintable(err));
+    QCOMPARE(unknownVer, true);
+    QCOMPARE(futureCp.readOnlyUnknownVersion, true);
+    QCOMPARE(futureCp.checkpointVersion, 99);
+    QCOMPARE(cpStore.saveCheckpointAtomic(futureCp, &err), false);
+    QVERIFY(!err.isEmpty());
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

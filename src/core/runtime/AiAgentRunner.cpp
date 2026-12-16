@@ -1,5 +1,6 @@
 #include "AiAgentRunner.h"
 #include "AiToolAccessPolicy.h"
+#include "runtime/AiRunCheckpointStore.h"
 
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -742,4 +743,74 @@ QJsonObject AiAgentRunner::snapshotStateJson() const
         {QStringLiteral("error"), mLastError},
         {QStringLiteral("events"), evArr}
     };
+}
+
+AiRunCheckpoint AiAgentRunner::exportCheckpoint(const QString &sessionId) const
+{
+    AiRunCheckpoint cp;
+    cp.checkpointVersion = AiRunCheckpoint::kCurrentCheckpointVersion;
+    cp.runId = mRunCtx.runId;
+    cp.sessionId = sessionId.isEmpty() ? mRunCtx.runId : sessionId;
+    cp.channel = mRunCtx.channel;
+    cp.state = mState;
+    cp.stateVersion = mStateVersion;
+    cp.stepCount = mStepCount;
+    if (!mStagedPlanId.isEmpty() && mPlanStaging.hasPlan(mStagedPlanId)) {
+        cp.planSnapshot = mPlanStaging.snapshot(mStagedPlanId);
+    }
+    QJsonArray traceArr;
+    for (const AiAgentToolExecutionRecord &t : mToolTrace) {
+        traceArr.append(QJsonObject{
+            {QStringLiteral("call_id"), t.callId},
+            {QStringLiteral("step_id"), t.stepId},
+            {QStringLiteral("tool"), t.toolName},
+            {QStringLiteral("normalized_args"), t.normalizedArgs},
+            {QStringLiteral("ok"), t.ok},
+            {QStringLiteral("denied"), t.denied},
+            {QStringLiteral("denial_code"), t.denialCode},
+            {QStringLiteral("error"), t.error},
+            {QStringLiteral("result_summary"), t.resultSummary}
+        });
+    }
+    cp.completedToolTrace = traceArr;
+    cp.pendingChoiceCallId = mPendingChoiceCallId;
+    cp.pendingQuestion = mPendingQuestion;
+    cp.pendingOptions = mPendingOptions;
+    cp.receiptsByActionId = mLastPublishOutcome.receiptsByActionId;
+    cp.sanitizedMessages = AiRunCheckpoint::stripSensitiveFields(mMessages).toArray();
+    cp.workingDigest = mWorkingDigest;
+    cp.decisions = mDecisions;
+    cp.producedArtifacts = mProducedArtifacts;
+    cp.finalAnswer = mFinalAnswer;
+    cp.lastError = mLastError;
+    cp.activeGroups = mActiveGroups;
+    cp.savedAtUtcMs = nowUtcMs();
+    return cp;
+}
+
+bool AiAgentRunner::restoreFromCheckpoint(const AiRunCheckpoint &checkpoint, QString *errOut)
+{
+    if (checkpoint.readOnlyUnknownVersion) {
+        if (errOut) {
+            *errOut = QStringLiteral("Нельзя возобновить запуск из контрольной точки неизвестной версии v%1 (только чтение).")
+                          .arg(checkpoint.checkpointVersion);
+        }
+        return false;
+    }
+    mState = checkpoint.state;
+    mStateVersion = qMax<quint64>(mStateVersion, checkpoint.stateVersion);
+    mStepCount = checkpoint.stepCount;
+    mMessages = AiRunCheckpoint::stripSensitiveFields(checkpoint.sanitizedMessages).toArray();
+    mWorkingDigest = checkpoint.workingDigest;
+    mPendingChoiceCallId = checkpoint.pendingChoiceCallId;
+    mPendingQuestion = checkpoint.pendingQuestion;
+    mPendingOptions = checkpoint.pendingOptions;
+    mDecisions = checkpoint.decisions;
+    mProducedArtifacts = checkpoint.producedArtifacts;
+    mFinalAnswer = checkpoint.finalAnswer;
+    mLastError = checkpoint.lastError;
+    if (!checkpoint.activeGroups.isEmpty()) {
+        mActiveGroups = checkpoint.activeGroups;
+    }
+    return true;
 }
