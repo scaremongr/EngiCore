@@ -16,6 +16,7 @@
 #include "runtime/AiDependencyPlan.h"
 #include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiMultiTurnEvalBank.h"
 #include "runtime/AiParallelReadScheduler.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
@@ -46,6 +47,7 @@ private slots:
     void testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics();
     void testAg10EditSelfVerificationGateDocxAndDwg();
     void testAg11SpecialistDelegationIsolationDepthLimitAndComparison();
+    void testAg12MultiTurnEvalBankScoringAndModelComparison();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -1204,6 +1206,133 @@ void tst_AiAgentRuntime::testAg11SpecialistDelegationIsolationDepthLimitAndCompa
     const AiSpecialistComparison noGain = AiSpecialistDelegator::compareSingleVsSpecialist(
         /*singleFindings=*/6, /*singleEvidence=*/2, /*singleCostUsd=*/0.02, {dwgProp, specProp});
     QCOMPARE(noGain.recommendEnable, false);
+}
+
+void tst_AiAgentRuntime::testAg12MultiTurnEvalBankScoringAndModelComparison()
+{
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("eval"), AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("eval")));
+
+    const QList<AiMultiTurnEvalCase> suite = AiMultiTurnEvalBank::builtInOfflineSuite(QStringLiteral("v1"));
+    QCOMPARE(suite.size(), 2);
+
+    // Candidate A: genuinely executes tools & produces valid output (completes cleanly, low retries/cost)
+    AiEvalCandidateSpec candValid;
+    candValid.modelLabel = QStringLiteral("model_alpha_valid");
+    candValid.schemaVariant = QStringLiteral("auto_compact");
+    candValid.toolCatalogVersion = QStringLiteral("v1");
+    candValid.runMode = AiEvalRunMode::LocalOffline;
+    candValid.transportFactory = [](const QString &caseId) {
+        if (caseId == QLatin1String("mt_calc_verify")) {
+            AiRecordedTurn t1;
+            t1.responseId = QStringLiteral("ev_a1_1");
+            t1.response.ok = true;
+            t1.response.usage = AiTokenUsage{80, 20, 0, 100, 0.01};
+            t1.response.toolCalls = {AiToolCall{QStringLiteral("ec1"), QStringLiteral("engineering_calc"),
+                QJsonObject{{QStringLiteral("mode"), QStringLiteral("expression")},
+                            {QStringLiteral("expression"), QStringLiteral("250 * 4")}}, false, QString()}};
+            t1.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+
+            AiRecordedTurn t2;
+            t2.responseId = QStringLiteral("ev_a1_2");
+            t2.response.ok = true;
+            t2.response.usage = AiTokenUsage{100, 30, 0, 130, 0.02};
+            t2.response.content = QStringLiteral("Итоговое значение расчёта: 1000 мм.");
+            t2.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), t2.response.content}};
+            return std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2});
+        }
+        AiRecordedTurn g1;
+        g1.responseId = QStringLiteral("ev_a2_1");
+        g1.response.ok = true;
+        g1.response.usage = AiTokenUsage{70, 20, 0, 90, 0.01};
+        g1.response.toolCalls = {AiToolCall{QStringLiteral("gd1"), QStringLiteral("get_domain_guide"),
+            QJsonObject{{QStringLiteral("topic"), QStringLiteral("cad")}}, false, QString()}};
+        g1.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+
+        AiRecordedTurn g2;
+        g2.responseId = QStringLiteral("ev_a2_2");
+        g2.response.ok = true;
+        g2.response.usage = AiTokenUsage{90, 30, 0, 120, 0.02};
+        g2.response.content = QStringLiteral("Правило DWG: правки только в изолированном черновике.");
+        g2.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), g2.response.content}};
+        return std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{g1, g2});
+    };
+
+    // Candidate B (Gaming / Invalid): invokes/mentions the right tool name `engineering_calc` / `get_domain_guide`,
+    // yet gives wrong / invalid final output -> MUST NOT receive pass credit (score == 0.0, passed == false)!
+    AiEvalCandidateSpec candGaming = candValid;
+    candGaming.modelLabel = QStringLiteral("model_beta_gaming");
+    candGaming.schemaVariant = QStringLiteral("full_schema");
+    candGaming.compactTools = false;
+    candGaming.toolScope = AiToolScope::All;
+    candGaming.transportFactory = [](const QString &caseId) {
+        AiRecordedTurn onlyMention;
+        onlyMention.responseId = QStringLiteral("ev_b_%1").arg(caseId);
+        onlyMention.response.ok = true;
+        onlyMention.response.usage = AiTokenUsage{150, 40, 0, 190, 0.03};
+        // Claims it used the required tool names in prose, WITHOUT valid result / required values
+        onlyMention.response.content = (caseId == QLatin1String("mt_calc_verify"))
+            ? QStringLiteral("Я вызвал engineering_calc, всё готово.")
+            : QStringLiteral("ok"); // missing DWG + too short -> fails validator
+        onlyMention.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), onlyMention.response.content}
+        };
+        return std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{onlyMention});
+    };
+
+    const AiMultiTurnComparisonReport rep = AiMultiTurnEvalBank::runComparison(
+        suite, {candValid, candGaming}, &svc, runCtx);
+    QCOMPARE(rep.scenariosConsistent, true);
+    QCOMPARE(rep.toolVersionsConsistent, true);
+    QCOMPARE(rep.parityValid, true);
+    QCOMPARE(rep.evaluatedCaseIds, QStringList({QStringLiteral("mt_calc_verify"), QStringLiteral("mt_guide_recovery")}));
+    QCOMPARE(rep.candidates.size(), 2);
+
+    // Alpha passes both cases
+    const AiEvalCandidateSummary &alpha = rep.candidates.at(0);
+    QCOMPARE(alpha.passedCases, 2);
+    QCOMPARE(alpha.validResultCases, 2);
+    QCOMPARE(alpha.passRate, 1.0);
+    QCOMPARE(alpha.avgScore, 1.0);
+    QVERIFY(alpha.totalCostUsd > 0.0);
+
+    // Beta (gaming) scores 0.0 and 0 passes despite mentioning engineering_calc!
+    const AiEvalCandidateSummary &beta = rep.candidates.at(1);
+    QCOMPARE(beta.passedCases, 0);
+    QCOMPARE(beta.validResultCases, 0);
+    QCOMPARE(beta.passRate, 0.0);
+    QCOMPARE(beta.avgScore, 0.0);
+    QCOMPARE(beta.caseResults.at(0).toolMentionsOnly, true);
+
+    // Report serialization (JSON & Markdown)
+    const QByteArray jsonRep = AiMultiTurnEvalBank::renderComparisonJson(rep);
+    QVERIFY(!jsonRep.isEmpty());
+    QVERIFY(QJsonDocument::fromJson(jsonRep).isObject());
+    const QString mdRep = AiMultiTurnEvalBank::renderComparisonMarkdown(rep);
+    QVERIFY(mdRep.contains(QStringLiteral("model_alpha_valid")));
+    QVERIFY(mdRep.contains(QStringLiteral("model_beta_gaming")));
+
+    // Live network mode WITHOUT explicit consent is cleanly refused
+    AiEvalCandidateSpec unconsentedNet = candValid;
+    unconsentedNet.modelLabel = QStringLiteral("live_net_blocked");
+    unconsentedNet.runMode = AiEvalRunMode::LiveNetworkConsented;
+    unconsentedNet.explicitNetworkConsent = false;
+    const AiEvalCandidateSummary netBlocked = AiMultiTurnEvalBank::runCandidate(suite, unconsentedNet, &svc, runCtx);
+    QCOMPARE(netBlocked.refusedWithoutConsent, true);
+    QCOMPARE(netBlocked.denialCode, QStringLiteral("network_consent_required"));
+    QCOMPARE(netBlocked.passedCases, 0);
+
+    // Parity checker flags tool catalog version mismatch cleanly
+    AiEvalCandidateSpec mismatchCand = candValid;
+    mismatchCand.modelLabel = QStringLiteral("model_old_tools");
+    mismatchCand.toolCatalogVersion = QStringLiteral("v0_legacy");
+    const AiMultiTurnComparisonReport mismatchRep = AiMultiTurnEvalBank::runComparison(
+        suite, {candValid, mismatchCand}, &svc, runCtx);
+    QCOMPARE(mismatchRep.toolVersionsConsistent, false);
+    QCOMPARE(mismatchRep.parityValid, false);
+    QVERIFY(!mismatchRep.parityWarning.isEmpty());
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)
