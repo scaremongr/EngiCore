@@ -493,6 +493,22 @@ QJsonObject AiExcelProEngine::makeOk(const QJsonValue &result)
     return QJsonObject{{"ok", true}, {"result", result}};
 }
 
+QString AiExcelProEngine::sanitizeLiteralCellText(const QString &text)
+{
+    if (text.isEmpty()) return text;
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return text;
+    const QChar firstTrim = trimmed.at(0);
+    const QChar firstRaw = text.at(0);
+    if (firstTrim == QLatin1Char('=') || firstTrim == QLatin1Char('+') ||
+        firstTrim == QLatin1Char('-') || firstTrim == QLatin1Char('@') ||
+        firstRaw == QLatin1Char('\t') || firstRaw == QLatin1Char('\r')) {
+        if (text.startsWith(QLatin1Char('\''))) return text;
+        return QStringLiteral("'") + text;
+    }
+    return text;
+}
+
 QJsonObject AiExcelProEngine::makeError(const QString &message)
 {
     return QJsonObject{{"ok", false}, {"error", message}};
@@ -1400,6 +1416,9 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
         const QJsonArray totalsRow = sh.value("totals_row").toArray();
         const QJsonArray userMerges = sh.value("merges").toArray();
         const QJsonArray userColWidths = sh.value("col_widths").toArray();
+        const bool preventFormulaInjection = sh.contains("prevent_formula_injection")
+            ? sh.value("prevent_formula_injection").toBool(false)
+            : args.value("prevent_formula_injection").toBool(false);
         const QString orientation = sh.value("orientation").toString(QStringLiteral("landscape")).toLower() == QLatin1String("portrait")
             ? QStringLiteral("portrait") : QStringLiteral("landscape");
         const int pSizeCode = paperSizeCode(sh.value("paper_size").toString(QStringLiteral("A4")));
@@ -1501,7 +1520,11 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
 
                 if (cv.isObject()) {
                     const QJsonObject co = cv.toObject();
-                    formula = co.value("formula").toString().trimmed();
+                    const bool literalCell = co.value("literal").toBool(false) ||
+                                             (preventFormulaInjection && !co.value("allow_formula").toBool(false));
+                    if (!literalCell) {
+                        formula = co.value("formula").toString().trimmed();
+                    }
                     if (co.value("bold").toBool(false)) bold = true;
                     align = co.value("align").toString().trimmed().toLower();
                     numFmt = co.value("num_format").toString().trimmed();
@@ -1510,29 +1533,32 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
                         isNum = true;
                         numVal = vv.toDouble();
                     } else if (vv.isString()) {
-                        textVal = vv.toString();
+                        textVal = literalCell ? sanitizeLiteralCellText(vv.toString()) : vv.toString();
+                    } else if (literalCell && !co.value("formula").toString().isEmpty()) {
+                        textVal = sanitizeLiteralCellText(co.value("formula").toString());
                     }
                 } else if (cv.isDouble()) {
                     isNum = true;
                     numVal = cv.toDouble();
                 } else if (cv.isString()) {
                     const QString sv = cv.toString();
-                    if (sv.trimmed().startsWith('=')) {
+                    if (!preventFormulaInjection && sv.trimmed().startsWith('=')) {
                         formula = sv.trimmed();
                     } else {
                         // Parse pure numeric strings only if not leading-zero codes (like "01" or "1.2.3")
                         bool okD = false;
                         const QString st = sv.trimmed();
-                        if (!st.isEmpty() && !(st.size() > 1 && st.startsWith('0') && !st.startsWith("0."))) {
+                        if (!st.isEmpty() && !st.startsWith('+') &&
+                            !(st.size() > 1 && st.startsWith('0') && !st.startsWith("0."))) {
                             const double d = st.toDouble(&okD);
                             if (okD) {
                                 isNum = true;
                                 numVal = d;
                             } else {
-                                textVal = sv;
+                                textVal = preventFormulaInjection ? sanitizeLiteralCellText(sv) : sv;
                             }
                         } else {
-                            textVal = sv;
+                            textVal = preventFormulaInjection ? sanitizeLiteralCellText(sv) : sv;
                         }
                     }
                 }

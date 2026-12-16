@@ -1635,6 +1635,16 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         {"total_findings", findings.size()},
         {"cross_matches", crossMatches},
         {"reconciliation", reconcileResult.toJson()},
+        {"extracted_quantities", [&]() {
+            QJsonObject dwgQ, specQ;
+            for (auto it = dwgItems.constBegin(); it != dwgItems.constEnd(); ++it) {
+                dwgQ.insert(it.key(), QJsonObject{{QStringLiteral("name"), it.value().first}, {QStringLiteral("qty"), it.value().second}});
+            }
+            for (auto it = specItems.constBegin(); it != specItems.constEnd(); ++it) {
+                specQ.insert(it.key(), QJsonObject{{QStringLiteral("name"), it.value().first}, {QStringLiteral("qty"), it.value().second}});
+            }
+            return QJsonObject{{QStringLiteral("dwg"), dwgQ}, {QStringLiteral("spec"), specQ}};
+        }()},
         {"findings", findings},
         {"status", statusStr}
     };
@@ -1754,6 +1764,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             };
             const QJsonObject xr = AiExcelProEngine::buildExcelPro(QJsonObject{
                 {"output_path", outXlsx},
+                {"prevent_formula_injection", true},
                 {"sheets", sheets}
             });
             if (xr.value("ok").toBool()) {
