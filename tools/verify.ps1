@@ -372,7 +372,14 @@ function Test-AiCoreConfiguration {
 
     $securitySlots = @(
         'testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards',
-        'testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak'
+        'testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak',
+        'testSec03ScopedDlpThreeStageUrlNestedAndControlledRelease',
+        'testSec04ClassifiedSessionStorageResumableMigrationAndTtl',
+        'testSec05BridgeSchedulerBackgroundAuthzAndUntrustedClientIsolation',
+        'testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff',
+        'testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed',
+        'testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink',
+        'testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics'
     )
     $securityLog = Join-Path $logs "${BuildDir}_security.txt"
     $securityProgram = Join-Path $build 'bin\Release\AiCoreSecurityTests.exe'
