@@ -887,9 +887,9 @@ namespace AiDwgCore
             public readonly double WeightMm;
             public readonly LineType LineType;
 
-            public BlockStroke(Entity entity, Layer layer, BlockStroke? parent, RgbColor? forced)
+            public BlockStroke(Entity entity, Layer layer, BlockStroke? parent, RgbColor? forced, ICanvas2D canvas)
             {
-                Color = ResolveEntityColor(entity, layer, forced, parent?.Color);
+                Color = ResolveEntityColor(entity, layer, forced, parent?.Color, canvas);
                 WeightMm = GostStandards.ResolveLineWeightMm(entity, layer, parent?.WeightMm);
                 var lt = entity.LineType;
                 if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
@@ -901,13 +901,14 @@ namespace AiDwgCore
         }
 
         internal static RgbColor ResolveEntityColor(Entity ent, Layer effectiveLayer, RgbColor? colorOverride = null,
-            RgbColor? blockColor = null)
+            RgbColor? blockColor = null, ICanvas2D canvas = null)
         {
             if (colorOverride.HasValue)
                 return colorOverride.Value;
 
+            bool dark = canvas is GdiPlusCanvas raster && raster.HasDarkBackground;
             if (_monochromePlotActive)
-                return new RgbColor(18, 20, 24);
+                return dark ? RgbColor.White : new RgbColor(18, 20, 24);
 
             ACadSharp.Color c = ent.Color;
             if (c.IsByBlock && blockColor.HasValue)
@@ -917,15 +918,22 @@ namespace AiDwgCore
 
             if (c.IsTrueColor)
             {
-                if (c.R > 225 && c.G > 225 && c.B > 225)
+                if (dark && c.R < 30 && c.G < 30 && c.B < 30)
+                    return RgbColor.White;
+                if (!dark && c.R > 225 && c.G > 225 && c.B > 225)
                     return new RgbColor(28, 30, 36);
                 return new RgbColor(c.R, c.G, c.B);
             }
+
+            if (dark && c.Index == 7) return RgbColor.White;
 
             // Keep the existing paper palette for 1..9 and use ACadSharp's indexed RGB table for the rest.
             if (c.Index >= 10 && c.Index <= 255)
             {
                 var rgb = ACadSharp.Color.GetIndexRGB((byte)c.Index);
+                // Keep palette lookups exact outside rendering. Avoid invisible white strokes on paper.
+                if (canvas != null && !dark && rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+                    return new RgbColor(28, 30, 36);
                 return new RgbColor(rgb[0], rgb[1], rgb[2]);
             }
 
@@ -1151,7 +1159,7 @@ namespace AiDwgCore
                 }
 
                 bool isHighlighted = highlightHandles != null && highlightHandles.Contains(ent.Handle);
-                var stroke = new BlockStroke(ent, effLayer, parentStroke, forcedColor);
+                var stroke = new BlockStroke(ent, effLayer, parentStroke, forcedColor, canvas);
                 RgbColor col = isHighlighted ? new RgbColor(225, 0, 120) : stroke.Color;
 
                 if (!isHighlighted && colorFade > 0.01)
@@ -1618,7 +1626,7 @@ namespace AiDwgCore
                         var attLayer = att.Layer == null || att.Layer.Name == "0" ? effLayer : att.Layer;
                         if (!IsLayerVisible(attLayer, vpFrozenLayers)) continue;
                         var attCol = attHighlighted ? new RgbColor(225, 0, 120)
-                            : ResolveEntityColor(att, attLayer, forcedColor, stroke.Color);
+                            : ResolveEntityColor(att, attLayer, forcedColor, stroke.Color, canvas);
                         if (!attHighlighted && colorFade > 0.01)
                             attCol = ApplyWhiteFade(attCol, colorFade);
 

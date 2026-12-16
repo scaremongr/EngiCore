@@ -671,7 +671,7 @@ namespace AiDwgCore.Rendering
                     continue;
 
                 string layerName = effLayer?.Name ?? "0";
-                var col = DwgRenderer.ResolveEntityColor(ent, effLayer, null);
+                var col = DwgRenderer.ResolveEntityColor(ent, effLayer, canvas: canvas);
 
                 // Handle XRef Insert specially: optionally collect top-level underlay objects marked with xr=<xrefName>
                 if (ent is Insert ins && !(ent is TableEntity) && XrefResolver.IsXrefBlock(ins.Block))

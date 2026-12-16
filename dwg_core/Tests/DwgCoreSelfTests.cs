@@ -62,6 +62,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad06_indexed_palette");
             BlockRenderingTests.Run(dir, Assert);
             passed.Add("cad06_nested_block_styles");
+            BlockRenderingTests.CheckContrast(Assert);
+            passed.Add("cad06_background_contrast");
             CadSceneTests.CheckLabeledRegion(dir, Assert);
             passed.Add("cad06_labeled_region");
 
