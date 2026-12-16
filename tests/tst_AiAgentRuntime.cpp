@@ -14,6 +14,7 @@
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
 
@@ -30,6 +31,7 @@ class tst_AiAgentRuntime : public QObject
     Q_OBJECT
 private slots:
     void testAg04MeasuredSchemaBudgetAndLosslessCompaction();
+    void testAg05CorePlanModePartialApproveR18AndQuickEditReapproval();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -199,6 +201,190 @@ void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
     }
     QCOMPARE(sawCompactEvent, true);
     QVERIFY(AiContextBudgetManager::areToolPairsBalanced(runner.messages()));
+}
+
+void tst_AiAgentRuntime::testAg05CorePlanModePartialApproveR18AndQuickEditReapproval()
+{
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("interactive_chat"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    AiDocumentRef baseDwg;
+    baseDwg.logicalId = QStringLiteral("eom_sheet_1");
+    baseDwg.sourceKind = QStringLiteral("host_document");
+    baseDwg.revision = QStringLiteral("rev_10");
+    baseDwg.sha256 = QStringLiteral("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111");
+    baseDwg.format = QStringLiteral("dwg");
+    baseDwg.displayPath = QStringLiteral("C:/projects/eom_sheet.dwg");
+
+    auto makeActions = [&](bool includeBlocked) {
+        AiStagedPlanAction a1;
+        a1.actionId = QStringLiteral("act_1");
+        a1.toolName = QStringLiteral("modify_dwg_geometry");
+        a1.arguments = QJsonObject{{QStringLiteral("layer"), QStringLiteral("EL_POWER")}};
+        a1.baseRef = baseDwg;
+        a1.draftTxId = QStringLiteral("draft_tx_1");
+        a1.verifiedDraftSha256 = QStringLiteral("bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222");
+        a1.effects = AiToolEffect::ManagedLocalCad | AiToolEffect::ExportFile;
+
+        AiStagedPlanAction a2;
+        a2.actionId = QStringLiteral("act_2");
+        a2.toolName = QStringLiteral("build_excel_pro");
+        a2.arguments = QJsonObject{{QStringLiteral("sheet"), QStringLiteral("Spec")}};
+        a2.baseRef = baseDwg;
+        a2.draftTxId = QStringLiteral("draft_tx_2");
+        a2.verifiedDraftSha256 = QStringLiteral("cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333");
+        a2.effects = AiToolEffect::ExportFile | AiToolEffect::MutateProject;
+        if (includeBlocked) {
+            a2.blockReasons = {QStringLiteral("missing_spec_lock")};
+        }
+        return QList<AiStagedPlanAction>{a1, a2};
+    };
+
+    // 1. Snapshot exposes aggregate effects, base refs, verified drafts & block reasons; closing UI never publishes.
+    int applyCalls = 0;
+    AiAgentRunnerDeps depsRej;
+    depsRej.toolService = &svc;
+    depsRej.planApplyAction = [&](const AiStagedPlanAction &, QString *rcptOut, bool *, QString *) {
+        ++applyCalls;
+        if (rcptOut) *rcptOut = QStringLiteral("rcpt_%1").arg(applyCalls);
+        return true;
+    };
+    {
+        AiAgentRunner rejRunner(runCtx, AiAgentRunnerConfig{}, depsRej);
+        auto uiGuard = std::make_shared<int>(1);
+        rejRunner.addObserver(uiGuard, [](const AiAgentEvent &) {});
+        const AiStagedPlanSnapshot snap = rejRunner.stagePlanForApproval(makeActions(true), QStringLiteral("Apply CAD + Excel?"));
+        QCOMPARE(rejRunner.state(), AiAgentRunState::WaitingApproval);
+        QVERIFY(snap.totalEffects.testFlag(AiToolEffect::ManagedLocalCad));
+        QVERIFY(snap.totalEffects.testFlag(AiToolEffect::MutateProject));
+        QCOMPARE(snap.baseRefs.size(), 1);
+        QCOMPARE(snap.verifiedDraftSha256s.size(), 2);
+        QCOMPARE(snap.blockReasons, QStringList{QStringLiteral("missing_spec_lock")});
+
+        // Simulate UI tab closing -> observer detached, NO automatic publish!
+        uiGuard.reset();
+        QCOMPARE(rejRunner.state(), AiAgentRunState::WaitingApproval);
+        QCOMPARE(applyCalls, 0);
+
+        const AiAgentCommandResult rejRes = rejRunner.reject(rejRunner.stateVersion(), QStringLiteral("Не сейчас"));
+        QCOMPARE(rejRes.accepted, true);
+        QCOMPARE(rejRunner.state(), AiAgentRunState::Rejected);
+        QCOMPARE(applyCalls, 0);
+    }
+
+    // 2. Quick edit invalidates old approval token and requires fresh approval; partial accept applies only act_1.
+    applyCalls = 0;
+    QStringList appliedIds;
+    AiAgentRunnerDeps depsPart;
+    depsPart.toolService = &svc;
+    depsPart.planRevisionCheck = [&](const AiStagedPlanAction &, QString *) { return true; };
+    depsPart.planApplyAction = [&](const AiStagedPlanAction &act, QString *rcptOut, bool *unknownOut, QString *) {
+        ++applyCalls;
+        appliedIds << act.actionId;
+        if (rcptOut) *rcptOut = QStringLiteral("rcpt_%1").arg(act.actionId);
+        if (unknownOut) *unknownOut = false;
+        return true;
+    };
+    {
+        AiAgentRunner partRunner(runCtx, AiAgentRunnerConfig{}, depsPart);
+        partRunner.stagePlanForApproval(makeActions(false));
+        const quint64 preEditVer = partRunner.stateVersion();
+
+        QString editErr;
+        QVERIFY2(partRunner.applyPlanQuickEdit(QStringLiteral("act_1"),
+                                               QJsonObject{{QStringLiteral("layer"), QStringLiteral("EL_LIGHTING")}},
+                                               QStringLiteral("dddd4444"),
+                                               &editErr),
+                 qPrintable(editErr));
+        QVERIFY(partRunner.stateVersion() > preEditVer);
+        QCOMPARE(partRunner.stagedPlan().requiresReapproval, true);
+
+        // Old version token before quick edit MUST be rejected without applying anything
+        const AiAgentCommandResult staleApprove = partRunner.approve(preEditVer);
+        QCOMPARE(staleApprove.accepted, false);
+        QCOMPARE(staleApprove.denialCode, QStringLiteral("state_version_conflict"));
+        QCOMPARE(applyCalls, 0);
+
+        // Fresh version + partial approval (`act_1` only) applies only `act_1`
+        const AiAgentCommandResult partialOk = partRunner.approve(
+            partRunner.stateVersion(),
+            QJsonObject{{QStringLiteral("approved_action_ids"), QJsonArray{QStringLiteral("act_1")}},
+                        {QStringLiteral("idempotency_key"), QStringLiteral("idem_partial_1")}});
+        QCOMPARE(partialOk.accepted, true);
+        QCOMPARE(partRunner.state(), AiAgentRunState::Completed);
+        QCOMPARE(applyCalls, 1);
+        QCOMPARE(appliedIds, QStringList{QStringLiteral("act_1")});
+
+        // Repeat click using stale WaitingApproval stateVersion is cleanly rejected with 0 re-apply
+        const AiAgentCommandResult repeatClick = partRunner.approve(preEditVer + 1);
+        QCOMPARE(repeatClick.accepted, false);
+        QCOMPARE(applyCalls, 1);
+    }
+
+    // 3. Direct AiPlanStagingService idempotent repeat-click with same idempotencyKey deduplicates replay.
+    {
+        AiPlanStagingService svcStaging;
+        int directApplies = 0;
+        const AiStagedPlanSnapshot st = svcStaging.stageActions(QStringLiteral("r_idem"), makeActions(false));
+        QVERIFY(svcStaging.decideActions(st.planId, st.approvalVersion, QStringList{QStringLiteral("act_1")}, QStringList{QStringLiteral("act_2")}));
+        const quint64 postVer = svcStaging.snapshot(st.planId).approvalVersion;
+        const auto firstOut = svcStaging.publishApproved(
+            st.planId, postVer, QStringLiteral("same_click_key"),
+            [](const AiStagedPlanAction &, QString *) { return true; },
+            [&](const AiStagedPlanAction &a, QString *rcpt, bool *unk, QString *) {
+                ++directApplies;
+                if (rcpt) *rcpt = QStringLiteral("r_%1").arg(a.actionId);
+                if (unk) *unk = false;
+                return true;
+            });
+        QCOMPARE(firstOut.ok, true);
+        QCOMPARE(firstOut.deduplicatedReplay, false);
+        const auto secondOut = svcStaging.publishApproved(
+            st.planId, postVer, QStringLiteral("same_click_key"),
+            [](const AiStagedPlanAction &, QString *) { return true; },
+            [&](const AiStagedPlanAction &, QString *, bool *, QString *) {
+                ++directApplies;
+                return true;
+            });
+        QCOMPARE(secondOut.ok, true);
+        QCOMPARE(secondOut.deduplicatedReplay, true);
+        QCOMPARE(directApplies, 1);
+    }
+
+    // 4. R18 revision conflict blocks publish and moves run to Stale.
+    applyCalls = 0;
+    AiAgentRunnerDeps depsStale = depsPart;
+    depsStale.planRevisionCheck = [&](const AiStagedPlanAction &, QString *conflictReason) {
+        if (conflictReason) *conflictReason = QStringLiteral("Базовая ревизия rev_10 изменилась на rev_11.");
+        return false;
+    };
+    {
+        AiAgentRunner staleRunner(runCtx, AiAgentRunnerConfig{}, depsStale);
+        staleRunner.stagePlanForApproval(makeActions(false));
+        const AiAgentCommandResult res = staleRunner.approve(staleRunner.stateVersion());
+        QCOMPARE(res.accepted, false);
+        QCOMPARE(res.denialCode, QStringLiteral("r18_revision_conflict"));
+        QCOMPARE(staleRunner.state(), AiAgentRunState::Stale);
+        QCOMPARE(applyCalls, 0);
+    }
+
+    // 5. Lost receipt / unknown publish outcome transitions cleanly to ReconciliationRequired.
+    AiAgentRunnerDeps depsLost = depsPart;
+    depsLost.planApplyAction = [&](const AiStagedPlanAction &, QString *rcptOut, bool *unknownOut, QString *errOut) {
+        if (rcptOut) rcptOut->clear();
+        if (unknownOut) *unknownOut = true;
+        if (errOut) *errOut = QStringLiteral("Таймаут ответа от хоста; квитанция потеряна.");
+        return false;
+    };
+    {
+        AiAgentRunner recRunner(runCtx, AiAgentRunnerConfig{}, depsLost);
+        recRunner.stagePlanForApproval(makeActions(false));
+        const AiAgentCommandResult res = recRunner.approve(recRunner.stateVersion());
+        QCOMPARE(res.accepted, false);
+        QCOMPARE(res.denialCode, QStringLiteral("lost_receipt_reconciliation_required"));
+        QCOMPARE(recRunner.state(), AiAgentRunState::ReconciliationRequired);
+    }
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)
