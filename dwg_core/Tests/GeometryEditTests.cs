@@ -12,6 +12,58 @@ namespace AiDwgCore.Tests
 {
     internal static class GeometryEditTests
     {
+        internal static void CheckTitleBlock(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "sheet_" + Guid.NewGuid().ToString("N"))).FullName;
+            string source = Path.Combine(dir, "source.dwg"), output = Path.Combine(dir, "revision.dwg");
+            var doc = new CadDocument();
+            PrimitiveBuilder.BuildCustomBlockDefinition(doc, JObject.Parse(@"{
+                'name':'STAMP','attributes':[{'tag':'REV','default':'A'},{'tag':'CODE','default':'123','pos':[12,0]}]
+            }"), 1);
+            foreach (var block in new[] { doc.ModelSpace, doc.PaperSpace })
+                block.Entities.Add(PrimitiveBuilder.BuildInsert(doc, JObject.Parse(@"{
+                    'block':'STAMP','pos':[5,10],'attributes':{'REV':'A','CODE':'123'}}"), 1));
+            DwgHelpers.SaveDocument(doc, source, overwriteExisting: false);
+            var original = File.ReadAllBytes(source);
+            JObject Inspect(string file, string revision)
+            {
+                var inspect = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = file });
+                var rows = (JArray)inspect["block_inserts"];
+                check(inspect["completeness"].Value<bool>("complete") && rows.Count == 2 &&
+                    rows.All(i => i.Value<string>("name") == "STAMP" && i.Value<double>("x") == 5 &&
+                        i.Value<double>("y") == 10 && (string)i["attributes"]["CODE"] == "123" &&
+                        (string)i["attributes"]["REV"] == (i.Value<bool>("is_paper_space") ? revision : "A")),
+                    $"Unexpected title block change: {rows}");
+                return (JObject)rows.Single(i => i.Value<bool>("is_paper_space"));
+            }
+            JObject Apply(string file, string destination, params JObject[] operations) =>
+                DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = file, ["output_path"] = destination, ["overwrite_existing"] = false,
+                    ["operations"] = new JArray(operations)
+                });
+            JObject Update(JObject stamp) => new JObject
+            {
+                ["action"] = "set_properties", ["handle"] = stamp["handle"], ["layout"] = stamp["layout"],
+                ["attributes"] = new JObject { ["REV"] = "B" }
+            };
+            var edit = Update(Inspect(source, "A"));
+            string bad = Path.Combine(dir, "wrong.dwg");
+            bool rejected = false;
+            try
+            {
+                Apply(source, bad, edit, JObject.Parse(@"{
+                    'action':'add','layout':'NO_SUCH_SHEET','type':'circle','center':[1,1],'radius':5}"));
+            }
+            catch (ArgumentException ex) { rejected = ex.Message.Contains("operations[1]") && ex.Message.Contains("NO_SUCH_SHEET"); }
+            check(rejected && !File.Exists(bad), "Unknown sheet fell back to Model and published a partial edit");
+            var changed = Apply(source, output, edit);
+            var updated = Inspect(output, "B");
+            var repeated = Apply(output, bad, Update(updated));
+            check(changed.Value<int>("properties_changed_count") == 1 && repeated.Value<bool>("no_effective_changes") &&
+                !File.Exists(bad) && original.SequenceEqual(File.ReadAllBytes(source)), "Title block repeat or source safety failed");
+        }
+
         internal static void CheckXrefs(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "xref_" + Guid.NewGuid().ToString("N"))).FullName;
