@@ -32,6 +32,16 @@ namespace AiDwgCore.Tests
             });
 
             var offset = JObject.Parse(@"{'action':'offset','filter_type':'ARC','distance':2,'keep_original':false}");
+            var impossible = (JObject)offset.DeepClone();
+            impossible["distance"] = -8;
+            var skipped = Apply(impossible);
+            check(skipped.Value<bool>("no_effective_changes") && skipped["builder_warnings"]?.HasValues == true &&
+                !File.Exists(output), "A collapsed arc offset must preserve its source and explain why");
+            var unchanged = Apply(
+                JObject.Parse(@"{'action':'rotate','filter_type':'ARC','angle_deg':360}"),
+                JObject.Parse(@"{'action':'scale','filter_type':'LINE','factor':1}"));
+            check(!unchanged.Value<bool>("saved") && unchanged.Value<bool>("no_effective_changes") &&
+                !File.Exists(output), "Identity transforms wrote a new DWG");
             var clip = JObject.Parse(@"{'action':'clip','filter_type':'LINE','mode':'outside',
                 'boundary':[[2,-1],[8,-1],[8,1],[2,1]]}");
             var result = Apply(offset, clip);

@@ -67,6 +67,8 @@ namespace AiDwgCore.Builder
                     _ => throw new ArgumentException($"operations[{i}]: неизвестное действие action '{value}'.")
                 };
                 HashSet<ulong> handles = null;
+                if (action == GeometryAction.ClipToPolygon)
+                    ValidateClip(spec, $"operations[{i}] {value}");
                 if (action is GeometryAction.Delete or GeometryAction.Move or GeometryAction.Rotate
                     or GeometryAction.Scale or GeometryAction.Mirror or GeometryAction.Copy
                     or GeometryAction.SetProperties or GeometryAction.Stretch or GeometryAction.Offset
@@ -77,6 +79,23 @@ namespace AiDwgCore.Builder
                 result.Add((action, spec, handles));
             }
             return result;
+        }
+
+        private static void ValidateClip(JObject spec, string context)
+        {
+            var mode = spec["mode"];
+            if (mode != null && mode.ToString().Trim().ToLowerInvariant() is not
+                ("inside" or "outside" or "cut_inside" or "erase_inside"))
+                throw new ArgumentException($"{context}: неизвестный режим mode.");
+
+            bool ValidPoint(JToken p) =>
+                p is JArray pair && pair.Count >= 2 && IsFiniteNumber(pair[0]) && IsFiniteNumber(pair[1]) ||
+                p is JObject obj && IsFiniteNumber(obj["x"] ?? obj["X"]) && IsFiniteNumber(obj["y"] ?? obj["Y"]);
+
+            var boundary = spec["polygon"] ?? spec["vertices"] ?? spec["boundary"];
+            if (!(boundary is JArray array) || array.Count < 3 || !array.All(ValidPoint) ||
+                !PolygonBoolean2D.IsUsableRing(ProceduralGeometry.CleanPolylinePoints(ParsePolygonXY(array), true, 1e-5)))
+                throw new ArgumentException($"{context}: требуется невырожденный polygon с конечными координатами.");
         }
 
         // Dropping a malformed handle or window would widen the selection to the remaining filters.
@@ -367,6 +386,7 @@ namespace AiDwgCore.Builder
                         bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
                         var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
                         double angleDeg = PrimitiveBuilder.ToDouble(opObj["angle_deg"] ?? opObj["angle"]);
+                        if (Math.Abs(angleDeg % 360.0) < 1e-12) break;
 
                         var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)
@@ -392,6 +412,7 @@ namespace AiDwgCore.Builder
                         bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
                         var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
                         double factor = Math.Max(1e-4, PrimitiveBuilder.ToDouble(opObj["factor"] ?? opObj["scale"], 1.0));
+                        if (Math.Abs(factor - 1.0) < 1e-12) break;
 
                         var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)

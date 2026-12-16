@@ -670,6 +670,12 @@ namespace AiDwgCore.Builder
 
         // ===================== INTERNAL HELPERS =====================
 
+        internal static bool IsUsableRing(IList<XY> ring)
+        {
+            double area = Math.Abs(SignedArea(ring));
+            return area > AreaEps && !double.IsInfinity(area);
+        }
+
         private static List<List<XY>> NormalizePolySet(IList<List<XY>> raw)
         {
             var res = new List<List<XY>>();
@@ -677,7 +683,7 @@ namespace AiDwgCore.Builder
             foreach (var r in raw)
             {
                 var clean = ProceduralGeometry.CleanPolylinePoints(r, true, 1e-5);
-                if (clean.Count >= 3 && Math.Abs(SignedArea(clean)) > AreaEps)
+                if (IsUsableRing(clean))
                     res.Add(clean);
             }
             return res;
