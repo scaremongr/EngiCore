@@ -345,7 +345,8 @@ function Test-AiCoreConfiguration {
         'testB01DwgInsertContractSchema',
         'testOff01OoxmlPackageGraphAndCorpusMatrix',
         'testF02ContractAdapterRoundtripAndR15R16',
-        'testF05ContractCompatibilitySchemasAndLegacyFixtures'
+        'testF05ContractCompatibilitySchemasAndLegacyFixtures',
+        'testAg01RecordedTransportAndReplayScenarios'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'

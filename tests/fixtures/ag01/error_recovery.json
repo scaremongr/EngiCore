@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "scenario_id": "ag01_error_recovery",
+  "kind": "error_recovery",
+  "user_prompt": "Проверь лист EOM книги спецификации и исправь ошибочный запрос при отсутствии файла.",
+  "expected_tool_sequence": ["inspect_excel_structure", "inspect_excel_structure"],
+  "expected_final_state": "completed",
+  "expected_artifacts": [],
+  "turns": [
+    {
+      "response_id": "resp_err_1",
+      "ok": true,
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_bad",
+          "name": "inspect_excel_structure",
+          "arguments": { "file_path": "<missing.xlsx>" }
+        }
+      ]
+    },
+    {
+      "response_id": "resp_err_2",
+      "ok": true,
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_fixed",
+          "name": "inspect_excel_structure",
+          "arguments": { "file_path": "<spec>" }
+        }
+      ]
+    },
+    {
+      "response_id": "resp_err_3",
+      "ok": true,
+      "content": "После уточнения пути спецификация успешно прочитана.",
+      "tool_calls": []
+    }
+  ]
+}
