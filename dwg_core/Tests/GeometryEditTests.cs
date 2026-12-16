@@ -12,6 +12,56 @@ namespace AiDwgCore.Tests
 {
     internal static class GeometryEditTests
     {
+        internal static void CheckContourSafety(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "contours_" + Guid.NewGuid().ToString("N"))).FullName;
+            string source = Path.Combine(dir, "source.dwg");
+            var doc = new CadDocument();
+            var square = new LwPolyline { IsClosed = true };
+            foreach (var point in PolygonBoolean2D.RectPoly(0, 0, 10, 10))
+                square.Vertices.Add(new LwPolyline.Vertex(point));
+            doc.ModelSpace.Entities.Add(square);
+            var arc = new LwPolyline();
+            arc.Vertices.Add(new LwPolyline.Vertex(new XY(0, 20)) { Bulge = 0.25 });
+            arc.Vertices.Add(new LwPolyline.Vertex(new XY(10, 20)));
+            doc.ModelSpace.Entities.Add(arc);
+            DwgHelpers.SaveDocument(doc, source, overwriteExisting: false);
+            var before = File.ReadAllBytes(source);
+            var failures = new System.Collections.Generic.List<string>();
+            void Reject(string reason, string json)
+            {
+                string output = Path.Combine(dir, reason + ".dwg");
+                try
+                {
+                    DwgGeometryModifier.ModifyGeometry(new JObject
+                    {
+                        ["file_path"] = source, ["output_path"] = output, ["overwrite_existing"] = false,
+                        ["operations"] = new JArray(JObject.Parse(json))
+                    });
+                    failures.Add(reason);
+                }
+                catch (ArgumentException ex)
+                {
+                    check(ex.Message.Contains("operations[0]") && !File.Exists(output), "Unsafe rejection: " + ex.Message);
+                }
+            }
+            Reject("hole", @"{'action':'clip','mode':'outside','filter_bbox':[0,0,10,10],
+                'polygon':[[2,2],[8,2],[8,8],[2,8]]}");
+            Reject("clip_arc", @"{'action':'clip','filter_bbox':[0,15,10,21],
+                'polygon':[[2,16],[8,16],[8,21],[2,21]]}");
+            Reject("offset_arc", @"{'action':'offset','distance':1,'filter_bbox':[0,15,10,21],'keep_original':false}");
+            check(failures.Count == 0 && before.SequenceEqual(File.ReadAllBytes(source)),
+                "Lossy contour edits accepted: " + string.Join(", ", failures));
+            foreach (bool reverse in new[] { false, true })
+            {
+                var points = PolygonBoolean2D.RectPoly(0, 0, 10, 10);
+                if (reverse) points.Reverse();
+                check(DwgGeometryModifier.OffsetPolyline2D(points, true, -6) == null &&
+                    DwgGeometryModifier.OffsetPolyline2D(points, true, 6, new XY(5, 5)) == null,
+                    "Collapsed inner square reappeared with reversed edges");
+            }
+        }
+
         internal static void CheckTitleBlock(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "sheet_" + Guid.NewGuid().ToString("N"))).FullName;

@@ -46,6 +46,8 @@ namespace AiDwgCore.Tests
 
             GeometryBatchTests.Run(dir, Assert);
             passed.Add("cad01_geometry_batch_preflight");
+            GeometryEditTests.CheckContourSafety(dir, Assert);
+            passed.Add("cad01_contour_safety");
             GeometryEditTests.Run(dir, Assert);
             passed.Add("cad01_offset_clip_roundtrip");
             GeometryEditTests.CheckXrefs(dir, Assert);
