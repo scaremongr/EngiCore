@@ -67,6 +67,7 @@
     <Compile Include="Spatial\CurveIntersections2D.cs" />
     <Compile Include="Spatial\RTree2D.cs" />
     <Compile Include="Spatial\SpatialIndexer.cs" />
+    <Compile Include="Spatial\SpatialClip.cs" />
     <Compile Include="Spatial\TopologyEngine.cs" />
     <Compile Include="Spatial\ProjectCoordinator.cs" />
     <Compile Include="Spatial\MepNetworkAnalyzer.cs" />

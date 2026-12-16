@@ -82,6 +82,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_intersection_region");
             OccurrenceTests.CheckArray(dir, Assert);
             passed.Add("cad03_array_occurrences");
+            OccurrenceTests.CheckClips(dir, Assert);
+            passed.Add("cad03_nested_xclip");
+            OccurrenceTests.CheckClipCurves(Assert);
+            passed.Add("cad03_clipped_curves");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);

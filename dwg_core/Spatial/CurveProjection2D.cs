@@ -40,6 +40,13 @@ namespace AiDwgCore.Spatial
 
         internal static bool TryDistance(SpatialItem item, XY query, out double distance)
         {
+            if (item.VisiblePieces != null)
+            {
+                distance = double.PositiveInfinity;
+                foreach (var piece in item.VisiblePieces)
+                    distance = Math.Min(distance, GeometryMath2D.Distance(query, piece.Closest(query)));
+                return Finite(distance);
+            }
             // The spatial search needs only the minimum, without a list allocation per entity.
             var projection = new CurveProjection2D();
             bool supported = projection.Evaluate(item.Entity, item.WorldTransform, query, 0);

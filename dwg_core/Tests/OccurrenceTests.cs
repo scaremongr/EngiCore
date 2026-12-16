@@ -4,6 +4,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
+using AiDwgCore.Builder;
 using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
@@ -30,6 +31,164 @@ namespace AiDwgCore.Tests
                 RowCount = (ushort)count, ColumnCount = (ushort)count, RowSpacing = -10, ColumnSpacing = 10
             });
             return doc;
+        }
+
+        private static ACadSharp.Objects.SpatialFilter Filter(params XY[] points)
+        {
+            var filter = new ACadSharp.Objects.SpatialFilter { Origin = XYZ.Zero, Normal = XYZ.AxisZ };
+            foreach (var point in points) filter.BoundaryPoints.Add(point);
+            return filter;
+        }
+
+        internal static void CheckClips(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var leaf = new BlockRecord("SPAN");
+            var wrapper = new BlockRecord("FRAME");
+            doc.BlockRecords.Add(leaf);
+            doc.BlockRecords.Add(wrapper);
+            var axis = new Layer("SPAN_LINE");
+            var probes = new Layer("PROBE");
+            doc.Layers.Add(axis);
+            doc.Layers.Add(probes);
+            leaf.Entities.Add(new Line(new XYZ(-2, 0, 0), new XYZ(12, 0, 0)) { Layer = axis });
+            doc.ModelSpace.Entities.Add(new Insert(wrapper)
+            {
+                SpatialFilter = Filter(new XY(0, -2), new XY(10, -2), new XY(10, 2), new XY(7, 2),
+                    new XY(7, -1), new XY(3, -1), new XY(3, 2), new XY(0, 2)),
+                ColumnCount = 2, ColumnSpacing = 20
+            });
+            wrapper.Entities.Add(new Insert(leaf) { SpatialFilter = Filter(new XY(1, -2), new XY(9, 2)) });
+            foreach (double x in new[] { 2, 5, 22, 25 })
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(x, -1, 0), new XYZ(x, 1, 0)) { Layer = probes });
+            string file = Path.Combine(root, "xclip_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, file, overwriteExisting: false);
+            var source = File.ReadAllBytes(file);
+            JObject Search(double x, double radius) => SpatialIndexer.QuerySpatial(new JObject
+            {
+                ["file_path"] = file, ["types"] = new JArray("LINE"), ["layers"] = new JArray(axis.Name),
+                ["center"] = new JArray(x, 0), ["radius"] = radius
+            });
+            check((int)Search(5, 1)["matched_count"] == 0, "Hidden span matched in concave XCLIP gap");
+            check((int)Search(.5, .1)["matched_count"] == 0 && (int)Search(25, 1)["matched_count"] == 0,
+                "Inner filter or repeated cell clip lost");
+            var visible = Search(25, 2.1);
+            check((int)visible["matched_count"] == 1 && (double)visible["items"][0]["distance"] == 2 &&
+                (double)visible["items"][0]["bbox"][0] == 21 && (double)visible["items"][0]["bbox"][2] == 29,
+                "Expected distance to visible interval and clipped extents");
+            check((double)visible["items"][0]["p1"][0] == 18 && (double)visible["items"][0]["p2"][0] == 32 &&
+                visible["parser_warnings"].Any(w => w.ToString().Contains("XCLIP")), "Original endpoints or clip notice missing");
+            var gap = SpatialIndexer.QuerySpatial(new JObject { ["file_path"] = file, ["types"] = new JArray("LINE"),
+                ["layers"] = new JArray(axis.Name), ["bbox"] = new JArray(4, -1, 6, 1) });
+            check((int)gap["matched_count"] == 0, "Bounding box found only a hidden portion");
+            var reopened = DwgHelpers.LoadDocumentFromDisk(file, null);
+            var model = new LayoutSlice { Block = reopened.ModelSpace, Name = "Model" };
+            var index = SpatialIndexer.BuildIndex(model, true, false, out _);
+            var snaps = EntitySnaps.Intersections(index, new XY(15, 0), 20);
+            check(snaps.Points.Count == 2 && snaps.Points.All(p => p.A.Segment == 0 && p.B.Segment == 0) &&
+                snaps.Points.Any(p => p.Point.X == 2) && snaps.Points.Any(p => p.Point.X == 22),
+                "Snap included hidden intersection or changed segment identity");
+            var contacts = TopologyEngine.DetectClashes(new JObject { ["file_path"] = file,
+                ["layers_a"] = new JArray(axis.Name), ["layers_b"] = new JArray(probes.Name) });
+            check((int)contacts["hard_clashes_count"] == 2, "Hidden clashes returned");
+            string second = Path.ChangeExtension(file, "copy.dwg");
+            File.Copy(file, second);
+            JObject Part(string path, string layer) => new JObject
+            {
+                ["file_path"] = path, ["discipline"] = layer, ["include_layers"] = new JArray(layer),
+                // Even the nearest two probes must be farther apart than the default 250 mm cluster.
+                ["rotation_deg"] = 37, ["scale"] = 100, ["offset"] = new JArray(1200, -500)
+            };
+            var coordination = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray(Part(file, axis.Name), Part(second, probes.Name)),
+                ["clearance_mm"] = .1, ["render_composite_png"] = false, ["render_top_clashes"] = 0, ["output_dir"] = root
+            });
+            check((int)coordination["hard_clashes"] == 2, $"Coordinated hits: {coordination["hard_clashes"]}");
+            var host = new CadDocument();
+            string hostPath = Path.ChangeExtension(file, "host.dwg");
+            var link = XrefManager.AttachXref(host, host.ModelSpace, new JObject
+            {
+                ["file_path"] = file, ["name"] = "NESTED", ["pos"] = new JArray(100, 0),
+                ["xclip"] = new JArray(102, -1, 108, 1)
+            }, hostPath);
+            link.ColumnCount = 2;
+            link.ColumnSpacing = 40;
+            DwgHelpers.SaveDocument(host, hostPath, overwriteExisting: false);
+            var originalHost = File.ReadAllBytes(hostPath);
+            var external = SpatialIndexer.QuerySpatial(new JObject { ["file_path"] = hostPath,
+                ["types"] = new JArray("LINE"), ["layers"] = new JArray(axis.Name),
+                ["center"] = new JArray(145, 0), ["radius"] = 2.1 });
+            check((int)external["matched_count"] == 1 && (double)external["items"][0]["distance"] == 2 &&
+                (double)external["items"][0]["bbox"][0] == 142 && (double)external["items"][0]["bbox"][2] == 148,
+                "Xref array lost parent or child filter");
+            var hostBox = GeometryMath2D.ComputeEntityBounds(link, Xform2D.Identity);
+            check(hostBox.MinX == 102 && hostBox.MaxX == 148, $"Xref extent ends at {hostBox.MaxX}");
+            check(originalHost.SequenceEqual(File.ReadAllBytes(hostPath)), "Host DWG modified by Xref lookup");
+            check(source.SequenceEqual(File.ReadAllBytes(file)) && source.SequenceEqual(File.ReadAllBytes(second)),
+                "Indexing changed source geometry");
+        }
+
+        internal static void CheckClipCurves(Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var disk = new BlockRecord("DISK");
+            doc.BlockRecords.Add(disk);
+            disk.Entities.Add(new Circle { Radius = 5 });
+            Insert Place(double x, double scale, double cut)
+            {
+                var ins = new Insert(disk)
+                {
+                    XScale = scale, InsertPoint = new XYZ(x, 0, 0),
+                    SpatialFilter = Filter(new XY(cut, -6), new XY(6, 6))
+                };
+                doc.ModelSpace.Entities.Add(ins);
+                return ins;
+            }
+            var mirror = Place(100, -1, 3);
+            var tangent = Place(200, 1, 5);
+            var stretched = Place(300, 2, 3);
+            Place(400, 1, 5.1);
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(90, 0, 0), new XYZ(110, 0, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(300, 0, 0), new XYZ(315, 0, 0)));
+            var model = new LayoutSlice { Block = doc.ModelSpace, Name = "Model" };
+            var warnings = new System.Collections.Generic.List<string>();
+            var index = SpatialIndexer.BuildIndex(model, true, true, out var items, warnings: warnings);
+            var arcs = items.Where(i => i.Entity is Circle).ToArray();
+            check(arcs.Length == 3, "Fully hidden circle retained");
+            var reflected = arcs.Single(i => i.RootInsert == mirror);
+            var piece = reflected.VisiblePieces.Single();
+            check(piece.IsArc && piece.Sweep < 0 && Math.Abs(piece.Length - 10 * Math.Acos(.6)) < 1e-10 &&
+                Math.Abs(reflected.WorldBounds.MinX - 95) < 1e-10 && Math.Abs(reflected.WorldBounds.MaxY - 4) < 1e-10 &&
+                CurveProjection2D.TryDistance(reflected, new XY(105, 0), out var d) && Math.Abs(d - Math.Sqrt(80)) < 1e-10,
+                "Mirrored arc seam, extrema or distance corrupted");
+            var contact = arcs.Single(i => i.RootInsert == tangent).VisiblePieces.Single();
+            check(contact.Length == 0 && contact.A.X == 205, "Isolated boundary point lost or duplicated");
+            var hits = EntitySnaps.Intersections(index, new XY(200, 0), 150);
+            check(hits.Points.Count == 1 && hits.Points[0].Point.X == 95 && hits.Unsupported == 1 &&
+                warnings.Any(s => s.Contains("XCLIP")) && arcs.Single(i => i.RootInsert == stretched).SampledClip,
+                "Chord promoted to a snap or seam duplicated");
+
+            var path = new LwPolyline();
+            path.Vertices.Add(new LwPolyline.Vertex(new XY(-10, 0)));
+            path.Vertices.Add(new LwPolyline.Vertex(new XY(-5, 0)) { Bulge = -1 });
+            path.Vertices.Add(new LwPolyline.Vertex(new XY(5, 0)));
+            var inner = new SpatialClip(null, new Insert(disk)
+            {
+                SpatialFilter = Filter(new XY(-3, 0), new XY(3, 6))
+            }, Xform2D.Identity);
+            var curve = new SpatialItem { Entity = path, WorldTransform = Xform2D.Identity };
+            check(inner.Apply(curve) && curve.SourceSegments.Single() == 1 && curve.VisiblePieces.Single().Sweep < 0 &&
+                Math.Abs(curve.WorldBounds.MinY - 4) < 1e-9, "Signed bulge or original ordinal lost");
+            var edge = new SpatialItem { Entity = new Line(new XYZ(-9, 0, 0), new XYZ(12, 0, 0)),
+                WorldTransform = Xform2D.Identity };
+            check(inner.Apply(edge) && Math.Abs(edge.VisiblePieces.Single().Length - 6) < 1e-10,
+                "Collinear boundary incorrectly excluded");
+            Place(500, 1, 6);
+            bool rejected = false;
+            try { SpatialIndexer.BuildIndex(model, true, false, out _); }
+            catch (InvalidOperationException ex) { rejected = ex.Message.Contains("XCLIP"); }
+            check(rejected, "Degenerate filter ignored");
         }
 
         internal static void CheckArray(string root, Action<bool, string> check)

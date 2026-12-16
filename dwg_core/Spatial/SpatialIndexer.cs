@@ -37,10 +37,14 @@ namespace AiDwgCore.Spatial
         public Entity Entity;
         public Insert RootInsert;
         public List<SpatialSegment2D> Segments;
+        internal CurvePiece2D[] VisiblePieces;
+        internal int[] SourceSegments;
+        internal bool SampledClip;
 
         private CurvePiece2D[] clashPieces;
         internal CurvePiece2D[] ClashPieces()
         {
+            if (VisiblePieces != null) return VisiblePieces;
             if (clashPieces != null) return clashPieces;
             // Keep the existing sampled representation for splines and elliptic arcs.
             clashPieces = CurvePiece2D.Extract(Entity, WorldTransform) ??
@@ -60,6 +64,7 @@ namespace AiDwgCore.Spatial
             internal Box2D Window;
             internal int Cells;
             internal bool Windowed;
+            internal bool Sampled;
         }
 
         public static RTree2D<SpatialItem> BuildIndex(
@@ -93,11 +98,12 @@ namespace AiDwgCore.Spatial
                 "",
                 hostDir,
                 null,
-                Box2D.Empty,
                 traversal, "",
                 allItems,
                 entries);
 
+            if (traversal.Sampled)
+                warnings?.Add("XCLIP: для части кривых использована аппроксимация отрезками.");
             if (traversal.Windowed)
                 warnings?.Add("MINSERT: индекс развёрнут в пределах области поиска. indexed_total учитывает только проиндексированные объекты.");
             return RTree2D<SpatialItem>.BuildFrom(entries);
@@ -118,8 +124,7 @@ namespace AiDwgCore.Spatial
             CadDocument hostDocForXref,
             string currentXrefName,
             string currentHostDir,
-            List<XY> activeClipPoly,
-            Box2D activeClipBox,
+            SpatialClip activeClip,
             Traversal traversal,
             string insertPath,
             List<SpatialItem> allItems,
@@ -183,18 +188,11 @@ namespace AiDwgCore.Spatial
                                 traversal.Windowed = true;
                                 continue;
                             }
-                            bool hasClip = isXref && ins.SpatialFilter != null;
-                            var clipPoly = activeClipPoly;
-                            var clipBox = activeClipBox;
-                            if (hasClip && XrefResolver.TryGetXClipWorldPolygon(ins, parent, out var polygon, out var box))
-                            {
-                                clipPoly = polygon;
-                                clipBox = box;
-                            }
+                            var clip = ins.SpatialFilter == null ? activeClip : new SpatialClip(activeClip, ins, parent);
                             string occurrence = array ? FormattableString.Invariant($"{prefix}[{row},{column}]") : prefix;
                             CollectRecursive(block.Entities, layoutName, child, effLayer, curRoot, childPath,
                                 depth == 0 ? ins : rootInsert, expandBlocks, expandXrefs, extractSegments, depth + 1,
-                                hostDocForXref ?? ins.Document, xrefName, directory, clipPoly, clipBox,
+                                hostDocForXref ?? ins.Document, xrefName, directory, clip,
                                 traversal, occurrence, allItems, entries);
                         }
                     }
@@ -220,11 +218,7 @@ namespace AiDwgCore.Spatial
                     }
 
                     var insBounds = GeometryMath2D.ComputeEntityBounds(ins, xf, 0);
-                    if (activeClipPoly != null && insBounds.IsValid)
-                    {
-                        if (!insBounds.Intersects(activeClipBox) || !IsBoundsInsideClip(insBounds, activeClipPoly))
-                            continue;
-                    }
+                    if (activeClip != null && insBounds.IsValid && !activeClip.Intersects(insBounds)) continue;
 
                     string attrSummary = (ins.Attributes != null && ins.Attributes.Count > 0)
                         ? string.Join("; ", ins.Attributes
@@ -265,8 +259,6 @@ namespace AiDwgCore.Spatial
 
                 var bounds = GeometryMath2D.ComputeEntityBounds(ent, xf, 0);
                 if (!bounds.IsValid) continue;
-                if (activeClipPoly != null && (!bounds.Intersects(activeClipBox) || !IsBoundsInsideClip(bounds, activeClipPoly)))
-                    continue;
 
                 var item = new SpatialItem
                 {
@@ -287,24 +279,19 @@ namespace AiDwgCore.Spatial
                     RootInsert = rootInsert
                 };
 
+                if (activeClip != null)
+                {
+                    bool visible = activeClip.Apply(item);
+                    traversal.Sampled |= item.SampledClip;
+                    if (!visible) continue;
+                }
                 if (extractSegments)
-                    item.Segments = ExtractEntitySegments(ent, xf);
+                    item.Segments = item.VisiblePieces == null ? ExtractEntitySegments(ent, xf) :
+                        SpatialClip.ToSegments(item.VisiblePieces);
 
                 allItems.Add(item);
-                entries.Add(new RTreeEntry<SpatialItem>(bounds, item));
+                entries.Add(new RTreeEntry<SpatialItem>(item.WorldBounds, item));
             }
-        }
-
-        private static bool IsBoundsInsideClip(Box2D b, List<XY> clipPoly)
-        {
-            if (GeometryMath2D.PointInPolygon(b.Center, clipPoly)) return true;
-            if (GeometryMath2D.PointInPolygon(new XY(b.MinX, b.MinY), clipPoly)) return true;
-            if (GeometryMath2D.PointInPolygon(new XY(b.MaxX, b.MinY), clipPoly)) return true;
-            if (GeometryMath2D.PointInPolygon(new XY(b.MaxX, b.MaxY), clipPoly)) return true;
-            if (GeometryMath2D.PointInPolygon(new XY(b.MinX, b.MaxY), clipPoly)) return true;
-            foreach (var p in clipPoly)
-                if (b.Contains(p.X, p.Y)) return true;
-            return false;
         }
 
         public static List<SpatialSegment2D> ExtractEntitySegments(Entity ent, Xform2D xf)
@@ -498,6 +485,8 @@ namespace AiDwgCore.Spatial
                     Math.Sqrt(h.Bounds.DistanceSquaredTo(refCenter.Value.X, refCenter.Value.Y)) > filtered[nearestWindow - 1].dist)
                     break;
                 var it = h.Value;
+                if (queryMode == "bbox" && it.VisiblePieces != null &&
+                    !it.VisiblePieces.Any(piece => piece.IntersectsRectangle(window))) continue;
                 if (layerFilters.Count > 0 && !layerFilters.Any(lf => it.LayerName.IndexOf(lf, StringComparison.OrdinalIgnoreCase) >= 0))
                     continue;
                 if (typeFilters.Count > 0 && !typeFilters.Any(tf => it.EntityType.Equals(tf, StringComparison.OrdinalIgnoreCase)))
@@ -539,6 +528,8 @@ namespace AiDwgCore.Spatial
             }
 
             var outItems = new JArray();
+            if (filtered.Any(hit => hit.item.VisiblePieces != null))
+                warnings.Add("XCLIP: bbox и расстояние учитывают видимые участки. Геометрические параметры относятся к исходным объектам в мировых координатах.");
             foreach (var (it, dist) in filtered.Take(maxResults))
             {
                 var jo = new JObject
@@ -796,6 +787,15 @@ namespace AiDwgCore.Spatial
                 if (!string.IsNullOrEmpty(it.XrefName)) continue;
                 if (it.Entity is Line ln)
                 {
+                    if (it.VisiblePieces != null)
+                    {
+                        foreach (var piece in it.VisiblePieces)
+                        {
+                            if (segs.Count >= 500) break;
+                            AddRawSeg(piece.A, piece.B, DwgHelpers.FormatHandle(it.EntityHandle), it.LayerName ?? "0");
+                        }
+                        continue;
+                    }
                     AddRawSeg(
                         it.WorldTransform.Apply(ln.StartPoint.X, ln.StartPoint.Y),
                         it.WorldTransform.Apply(ln.EndPoint.X, ln.EndPoint.Y),
@@ -1209,7 +1209,15 @@ namespace AiDwgCore.Spatial
                         segs.Add(new ZoneSegInfo { A = wa, B = wb, Len = len, AngleDeg = ang, Layer = layKey, Handle = hStr });
                     }
 
-                    if (it.Entity is Line ln)
+                    if (it.VisiblePieces != null)
+                    {
+                        foreach (var piece in it.VisiblePieces)
+                        {
+                            if (segs.Count >= 1600) break;
+                            if (!it.SampledClip && !piece.IsArc) AddSeg(piece.A, piece.B);
+                        }
+                    }
+                    else if (it.Entity is Line ln)
                     {
                         AddSeg(it.WorldTransform.Apply(ln.StartPoint.X, ln.StartPoint.Y),
                                it.WorldTransform.Apply(ln.EndPoint.X, ln.EndPoint.Y));

@@ -48,7 +48,8 @@ namespace AiDwgCore.Spatial
             {
                 cancellation.ThrowIfCancellationRequested();
                 var item = hit.Value;
-                if (item.Entity is LwPolyline || item.Entity is Polyline2D)
+                if (item.SampledClip) { result.Unsupported++; continue; }
+                if (item.VisiblePieces == null && (item.Entity is LwPolyline || item.Entity is Polyline2D))
                 {
                     if (new PolylinePath2D(item.Entity).Segments > remaining)
                     {
@@ -56,7 +57,7 @@ namespace AiDwgCore.Spatial
                         break;
                     }
                 }
-                var pieces = CurvePiece2D.Extract(item.Entity, item.WorldTransform);
+                var pieces = item.VisiblePieces ?? CurvePiece2D.Extract(item.Entity, item.WorldTransform);
                 if (pieces == null)
                 {
                     if (item.Entity is Circle || item.Entity is LwPolyline || item.Entity is Polyline2D ||
@@ -70,7 +71,7 @@ namespace AiDwgCore.Spatial
                     var piece = pieces[i];
                     var bounds = piece.Bounds;
                     if (bounds.DistanceSquaredTo(center.X, center.Y) > radius * radius) continue;
-                    var current = new CurveSource(item, i, piece);
+                    var current = new CurveSource(item, item.SourceSegments?[i] ?? i, piece);
                     foreach (var prior in previous.Query(bounds, 1e-9))
                     {
                         cancellation.ThrowIfCancellationRequested();

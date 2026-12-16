@@ -68,7 +68,7 @@ namespace AiDwgCore.Spatial
             double snapTol = Math.Max(minSnap, req.Value<double?>("snap_tolerance") ?? defSnap);
             var lay = SpatialIndexer.ResolveLayout(doc, layoutName);
 
-            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: false, extractSegments: true, out var topItems, expandXrefs: true);
+            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: false, extractSegments: true, out var topItems, expandXrefs: true, warnings: warnings);
 
             // 1. Collect architectural boundary segments (walls + door/window opening bridges)
             var wallSegments = new List<(XY a, XY b)>();
@@ -377,7 +377,7 @@ namespace AiDwgCore.Spatial
             var doc = DwgHelpers.LoadDocument(path, warnings);
             var lay = SpatialIndexer.ResolveLayout(doc, layoutName);
 
-            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out var allItems, expandXrefs: true);
+            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out var allItems, expandXrefs: true, warnings: warnings);
 
             // Build discipline pairs to check
             var pairs = new List<(HashSet<string> a, HashSet<string> b, string label)>();
