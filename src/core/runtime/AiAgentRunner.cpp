@@ -364,11 +364,32 @@ void AiAgentRunner::pumpLoop()
         transitionTo(AiAgentRunState::RequestingModel, QStringLiteral("state_changed"), stepId,
                      QJsonObject{{QStringLiteral("turn"), mStepCount}});
 
+        const QJsonArray toolsForReq = resolveToolsForRequest();
+        AiContextBudgetManager::updateDigestFromMessages(mMessages, mWorkingDigest);
+        mLastMeasuredBudget = AiContextBudgetManager::measureBudget(
+            mConfig.systemPrompt, toolsForReq, mMessages, mConfig.contextWindowTokens);
+        if (mConfig.autoCompactContext && mLastMeasuredBudget.exceedsPercent(82)) {
+            const AiContextCompactionResult comp = AiContextBudgetManager::compactPreservingWorkingState(
+                mMessages, mWorkingDigest, mConfig.contextWindowTokens, mLastMeasuredBudget.toolSchemasTokens, 6, false);
+            if (comp.compacted) {
+                mMessages = comp.messages;
+                mWorkingDigest = comp.digest;
+                mLastMeasuredBudget = AiContextBudgetManager::measureBudget(
+                    mConfig.systemPrompt, toolsForReq, mMessages, mConfig.contextWindowTokens);
+                emitEvent(QStringLiteral("context_compacted"), stepId, QJsonObject{
+                    {QStringLiteral("tokens_before"), comp.tokensBefore},
+                    {QStringLiteral("tokens_after"), comp.tokensAfter},
+                    {QStringLiteral("removed_messages"), comp.removedMessages},
+                    {QStringLiteral("balanced_pairs"), comp.balancedToolPairsVerified}
+                });
+            }
+        }
+
         AiModelRequest req;
         req.requestId = QStringLiteral("%1_s%2").arg(mRunCtx.runId).arg(mStepCount);
         req.profile = mConfig.profile;
         req.messages = mMessages;
-        req.tools = resolveToolsForRequest();
+        req.tools = toolsForReq;
         req.options.reasoningEffort = mConfig.reasoningEffort;
         req.turnIndex = mStepCount;
 
@@ -436,7 +457,28 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         }
     }
 
-    mMessages.append(resp.rawAssistantMessage);
+    QJsonObject assistantMsg = resp.rawAssistantMessage;
+    if (assistantMsg.value(QStringLiteral("role")).toString().isEmpty()) {
+        assistantMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+        if (!assistantMsg.contains(QStringLiteral("content"))) {
+            assistantMsg.insert(QStringLiteral("content"), resp.content);
+        }
+    }
+    if (!resp.toolCalls.isEmpty() && assistantMsg.value(QStringLiteral("tool_calls")).toArray().isEmpty()) {
+        QJsonArray tcArr;
+        for (const AiToolCall &tc : resp.toolCalls) {
+            tcArr.append(QJsonObject{
+                {QStringLiteral("id"), tc.id},
+                {QStringLiteral("type"), QStringLiteral("function")},
+                {QStringLiteral("function"), QJsonObject{
+                    {QStringLiteral("name"), tc.name},
+                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
+                }}
+            });
+        }
+        assistantMsg.insert(QStringLiteral("tool_calls"), tcArr);
+    }
+    mMessages.append(assistantMsg);
 
     if (resp.toolCalls.isEmpty()) {
         // Re-check policy BEFORE delivering final answer (catches policy tightening during execution!)
