@@ -295,6 +295,14 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         proxyCfg = globalProxyConfig();
     }
 
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        res.error = QStringLiteral(
+            "Сетевой вызов WinHTTP заблокирован принудительным локальным профилем пилота (LocalPilot).");
+        AiPrivacyShield::recordPolicyBlock(QStringLiteral("llm"));
+        return res;
+    }
+    AiPrivacyShield::recordNetworkAttempt(false);
+
     const std::wstring wUa = AiHostRegistry::host()->appIdentity().httpUserAgent.toStdWString();
     HINTERNET hSession = nullptr;
     if (proxyCfg.mode == AiProxyConfig::DirectNoProxy) {
@@ -1114,6 +1122,18 @@ void AiLlmClient::sendChat(const AiProviderProfile &profile,
                            const AiChatOptions &options)
 {
     abort();
+    const AiOutboundSendValidation boundary = AiPrivacyShield::validateOutboundLlmSend(
+        profile,
+        openAiMessages,
+        options.requestPurpose,
+        options.involvedProjectIds,
+        AiPrivacyShield::config(),
+        options.hasConfidentialRecord);
+    if (!boundary.allowed) {
+        emit chatFinished(AiLlmResponse{false, boundary.blockReason, {}, {}, {}, {}});
+        return;
+    }
+
     if (profile.provider == AiProviderType::GigaChat) {
         ensureGigaChatTokenThenRun(
             profile,
@@ -1135,6 +1155,15 @@ void AiLlmClient::sendChat(const AiProviderProfile &profile,
 void AiLlmClient::testConnection(const AiProviderProfile &profile)
 {
     abort();
+    const AiOutboundSendValidation boundary = AiPrivacyShield::validateOutboundLlmSend(
+        profile,
+        QJsonArray(),
+        QStringLiteral("test_connection"));
+    if (!boundary.allowed) {
+        emit testFinished(false, boundary.blockReason);
+        return;
+    }
+
     const QJsonArray pingMsgs{
         QJsonObject{{"role", "user"}, {"content", "Ответь одним словом: OK"}}
     };
@@ -1160,6 +1189,14 @@ void AiLlmClient::testConnection(const AiProviderProfile &profile)
 void AiLlmClient::fetchModels(const AiProviderProfile &profile)
 {
     abort();
+    const AiOutboundSendValidation boundary = AiPrivacyShield::validateOutboundLlmSend(
+        profile,
+        QJsonArray(),
+        QStringLiteral("fetch_models"));
+    if (!boundary.allowed) {
+        emit modelsFetched(false, {}, boundary.blockReason);
+        return;
+    }
 
     auto doFetch = [this, profile](const QString &overrideBearer) {
         QString endpoint = profile.baseUrl.trimmed();

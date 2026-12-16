@@ -3253,13 +3253,10 @@ void AiEvalEngine::startSuite(const AiEvalRunConfig &cfg)
     mAdaptiveStepDelayMs = mIsFreeTierModel ? 1500 : 0;
     mConsecutiveRateLimitCases = 0;
 
-    // Enforce global/GPO cloud policy (e.g. LocalOnly / LocalAndRussianOnly) before sending eval requests
-    const AiOutboundCheckResult privCheck = AiPrivacyShield::checkOutboundAllowed(
-        cfg.profile, {}, AiPrivacyShield::config());
+    // Enforce global/GPO/LocalPilot policy before sending eval requests
+    const AiOutboundSendValidation privCheck = AiPrivacyShield::validateOutboundLlmSend(
+        cfg.profile, QJsonArray(), QStringLiteral("eval"));
     if (!privCheck.allowed) {
-        AiPrivacyShield::appendOutboundAuditEntry(
-            QStringLiteral("eval"), cfg.profile, {}, 0, 0,
-            AiOutboundTransformStats{}, false, true, privCheck.blockReason);
         for (const auto &spec : mQueue) {
             AiEvalCaseReport rep;
             rep.caseId = spec.id;

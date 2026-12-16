@@ -186,6 +186,14 @@ WebHttpReply httpRequestSync(const QString &method,
         if (pathAndQuery.isEmpty()) pathAndQuery = QStringLiteral("/");
         if (url.hasQuery()) pathAndQuery += QStringLiteral("?") + url.query(QUrl::FullyEncoded);
 
+        const AiOutboundCheckResult netChk = AiPrivacyShield::validateOutboundWebRequest(
+            currentUrl, QStringLiteral("web_http"));
+        if (!netChk.allowed) {
+            rep.error = netChk.blockReason;
+            return rep;
+        }
+        AiPrivacyShield::recordNetworkAttempt(true);
+
         HINTERNET hSession = nullptr;
         if (proxyCfg.mode == AiProxyConfig::DirectNoProxy) {
             hSession = WinHttpOpen(wUa.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -1239,6 +1247,15 @@ QJsonObject enforceWebToolDlpGuard(const QString &toolName,
 QJsonObject AiWebTools::searchImages(const QJsonObject &args)
 {
     const AiWebSearchConfig cfg = config();
+    const QString probeUrl = (cfg.provider.compare(QLatin1String("searxng"), Qt::CaseInsensitive) == 0 &&
+                              !cfg.customEndpoint.trimmed().isEmpty())
+        ? cfg.customEndpoint.trimmed()
+        : QStringLiteral("https://duckduckgo.com");
+    const AiOutboundCheckResult profChk = AiPrivacyShield::validateOutboundWebRequest(
+        probeUrl, QStringLiteral("search_web_images"));
+    if (!profChk.allowed) {
+        return makeError(profChk.blockReason);
+    }
     if (!cfg.enabled) {
         return makeError(QStringLiteral(
             "Веб-поиск отключён в Настройках ИИ (режим закрытого контура). "
@@ -1519,6 +1536,15 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
     }
 
     const AiWebSearchConfig cfg = config();
+    const QString probeUrl = (cfg.provider.compare(QLatin1String("searxng"), Qt::CaseInsensitive) == 0 &&
+                              !cfg.customEndpoint.trimmed().isEmpty())
+        ? cfg.customEndpoint.trimmed()
+        : QStringLiteral("https://duckduckgo.com");
+    const AiOutboundCheckResult profChk = AiPrivacyShield::validateOutboundWebRequest(
+        probeUrl, QStringLiteral("web_search"));
+    if (!profChk.allowed) {
+        return makeError(profChk.blockReason);
+    }
     if (!cfg.enabled) {
         return makeError(QStringLiteral(
             "Веб-поиск отключён в Настройках ИИ (режим закрытого контура). "
@@ -1824,6 +1850,13 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
 
 QJsonObject AiWebTools::fetchWebPage(const QJsonObject &args)
 {
+    const QString rawUrl = args.value("url").toString().trimmed();
+    const AiOutboundCheckResult profChk = AiPrivacyShield::validateOutboundWebRequest(
+        rawUrl, QStringLiteral("fetch_web_page"));
+    if (!profChk.allowed) {
+        return makeError(profChk.blockReason);
+    }
+
     const AiWebSearchConfig cfg = config();
     if (!cfg.enabled) {
         return makeError(QStringLiteral(
@@ -1835,7 +1868,6 @@ QJsonObject AiWebTools::fetchWebPage(const QJsonObject &args)
         return dlpBlock;
     }
 
-    const QString rawUrl = args.value("url").toString().trimmed();
     QString valErr;
     if (!validatePublicUrl(rawUrl, cfg, &valErr, true)) {
         return makeError(valErr);
