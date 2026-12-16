@@ -61,6 +61,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiPrivacyShield.h
     src/core/AiSchedulerManager.h
     src/core/AiSessionStore.h
+    src/core/AiToolAccessPolicy.h
     src/core/AiToolCancellation.h
     src/core/AiWebTools.h
     src/core/AiWindowsOcr.h
@@ -88,6 +89,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiPrivacyShield.cpp
     src/core/AiSchedulerManager.cpp
     src/core/AiSessionStore.cpp
+    src/core/AiToolAccessPolicy.cpp
     src/core/AiToolCancellation.cpp
     src/core/AiWebTools.cpp
     src/core/AiWindowsOcr.cpp

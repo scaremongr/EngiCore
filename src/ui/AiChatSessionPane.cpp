@@ -4557,8 +4557,8 @@ const QStringList &planModeFileEditorTools()
 const QStringList &planModeHeavyFileGeneratorTools()
 {
     static const QStringList kList = {
-        QStringLiteral("create_dwg_drawing"), QStringLiteral("build_dwg_drawing"), QStringLiteral("convert_cad_bim"),
-        QStringLiteral("build_gost_docx"), QStringLiteral("build_gost_xlsx"), QStringLiteral("build_excel_pro"),
+        QStringLiteral("build_dwg_drawing"), QStringLiteral("convert_cad_bim"),
+        QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
         QStringLiteral("merge_word_documents"), QStringLiteral("convert_to_pdf")
@@ -4623,11 +4623,11 @@ void stripAllDbUploadArgs(QJsonObject &args, bool keepInputProjectId)
 
 } // namespace
 
-QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
+QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const AiToolExecutionContext &accessCtx)
 {
     if (tc.name == "open_ui_view" ||
         (tc.name == "open_plot_in_editor" && tc.arguments.value("mode").toString("view").toLower() != "edit")) {
-        return mService->executeTool(tc.name, tc.arguments);
+        return mService->executeTool(tc.name, tc.arguments, accessCtx);
     }
 
     if (planModeFileEditorTools().contains(tc.name)) {
@@ -4640,7 +4640,10 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
         stripAllDbUploadArgs(localArgs, /*keepInputProjectId=*/true);
         sanitizeDraftOutputPathsForSandbox(localArgs);
 
-        QJsonObject editRes = mService->executeTool(tc.name, localArgs);
+        AiToolExecutionContext draftCtx = accessCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
+        QJsonObject editRes = mService->executeTool(tc.name, localArgs, draftCtx);
         if (!editRes.value("ok").toBool()) {
             return editRes;
         }
@@ -4729,7 +4732,10 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc)
         stripAllDbUploadArgs(localArgs, keepInputPid);
         sanitizeDraftOutputPathsForSandbox(localArgs);
 
-        QJsonObject genRes = mService->executeTool(tc.name, localArgs);
+        AiToolExecutionContext draftCtx = accessCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
+        QJsonObject genRes = mService->executeTool(tc.name, localArgs, draftCtx);
         if (!genRes.value("ok").toBool()) {
             return genRes;
         }
@@ -5108,12 +5114,19 @@ void AiChatSessionPane::processNextStagedAction()
                                    .arg(act.summary.left(90)));
     }
 
+    const AiToolExecutionContext approvedCtx = AiToolExecutionContext::makeApprovedPlanAction(
+        mAttachedLocalFolders,
+        mPrivacyConfig.allowedPolicy != AiAllowedCloudPolicy::LocalOnly);
+
     // Run heavy background-safe tools off the GUI thread so the application stays responsive!
     if (AiAgentService::isHeavyBackgroundTool(act.toolName)) {
         AiBackgroundToolTask task;
         QString prepErr;
-        if (!mService->prepareBackgroundTool(act.toolName, act.arguments, task, &prepErr)) {
-            finishStagedActionStep(idx, act, QJsonObject{{"ok", false}, {"error", prepErr}});
+        AiToolAccessDecision prepDec;
+        if (!mService->prepareBackgroundTool(act.toolName, act.arguments, approvedCtx, task, &prepErr, &prepDec)) {
+            finishStagedActionStep(idx, act, !prepDec.allowed && !prepDec.denialCode.isEmpty()
+                                                 ? AiToolAccessPolicy::makeDeniedResponse(prepDec)
+                                                 : QJsonObject{{"ok", false}, {"error", prepErr}});
             return;
         }
         QPointer<AiChatSessionPane> guard(this);
@@ -5142,7 +5155,7 @@ void AiChatSessionPane::processNextStagedAction()
     }
 
     // GUI/DB-thread tools execute one per event-loop turn so Qt paints progress smoothly between steps
-    const QJsonObject res = mService->executeTool(act.toolName, act.arguments);
+    const QJsonObject res = mService->executeTool(act.toolName, act.arguments, approvedCtx);
     finishStagedActionStep(idx, act, res);
 }
 
@@ -9308,7 +9321,17 @@ void AiChatSessionPane::runNextPendingToolCall()
                      ? tr("Выполняется%1: %2").arg(batchProg, friendlyToolName(tc.name))
                      : tr("Выполняется%1: %2 — %3").arg(batchProg, friendlyToolName(tc.name), preTarget));
 
-    const bool readOnly = mService->isReadOnlyTool(tc.name);
+    const AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
+        static_cast<int>(mExecutionMode),
+        mAttachedLocalFolders,
+        mPrivacyConfig.allowedPolicy != AiAllowedCloudPolicy::LocalOnly);
+    const AiToolAccessDecision accessDec = mService->evaluateToolAccess(tc.name, tc.arguments, chatCtx);
+    if (!accessDec.allowed) {
+        finishSingleToolCall(tc, AiToolAccessPolicy::makeDeniedResponse(accessDec), false, false);
+        return;
+    }
+
+    const bool readOnly = accessDec.isEffectivelyReadOnly();
     const bool isAutoBgKb = (tc.name == "update_project_knowledge" && mAutoUpdateProjectKnowledge);
     const bool heavy = AiAgentService::isHeavyBackgroundTool(tc.name);
 
@@ -9434,58 +9457,60 @@ void AiChatSessionPane::runNextPendingToolCall()
     }
 
     if (readOnly || isAutoBgKb) {
-        QJsonObject effectiveArgs = tc.arguments;
-        if (tc.name == QLatin1String("list_attached_folder")) {
-            effectiveArgs.insert(QStringLiteral("_allowed_folders"), QJsonArray::fromStringList(mAttachedLocalFolders));
-        }
+        QJsonObject effectiveArgs = accessDec.normalizedArgs;
         if (tc.name == QStringLiteral("export_plot_file") ||
             tc.name == QStringLiteral("render_dwg_region") ||
             tc.name == QStringLiteral("render_dwg_preview")) {
             sanitizeDraftOutputPathsForSandbox(effectiveArgs);
         }
         if (heavy) {
-            dispatchHeavyToolAsync(tc, effectiveArgs, false, false, isAutoBgKb);
+            dispatchHeavyToolAsync(tc, effectiveArgs, chatCtx, false, false, isAutoBgKb);
             return;
         }
         if (AiAgentService::isAsyncDbReadTool(tc.name) && AiHostRegistry::host()->isHostReady()) {
-            dispatchAsyncDbTool(tc, effectiveArgs, isAutoBgKb);
+            dispatchAsyncDbTool(tc, effectiveArgs, chatCtx, isAutoBgKb);
             return;
         }
         // Yield 1 event-loop turn so the updated busy phase & spinner paint before short GUI-thread tools run
         const quint64 token = ++mActiveToolRunToken;
         QPointer<AiChatSessionPane> guard(this);
-        QTimer::singleShot(0, this, [guard, token, tc, effectiveArgs, isAutoBgKb]() {
+        QTimer::singleShot(0, this, [guard, token, tc, effectiveArgs, chatCtx, isAutoBgKb]() {
             if (!guard || !guard->mBusy || token != guard->mActiveToolRunToken || !guard->mService) return;
-            const QJsonObject toolResult = guard->mService->executeTool(tc.name, effectiveArgs);
+            const QJsonObject toolResult = guard->mService->executeTool(tc.name, effectiveArgs, chatCtx);
             guard->finishSingleToolCall(tc, toolResult, false, isAutoBgKb);
         });
         return;
     }
 
     if (mExecutionMode == AiExecutionMode::PlanStaging) {
+        AiToolExecutionContext draftCtx = chatCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
         if (planModeFileEditorTools().contains(tc.name)) {
-            QJsonObject localArgs = tc.arguments;
+            QJsonObject localArgs = accessDec.normalizedArgs;
             stripAllDbUploadArgs(localArgs, /*keepInputProjectId=*/true);
             sanitizeDraftOutputPathsForSandbox(localArgs);
-            dispatchHeavyToolAsync(tc, localArgs, true, false, false);
+            dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
             return;
         }
         if (planModeHeavyFileGeneratorTools().contains(tc.name)) {
-            QJsonObject localArgs = tc.arguments;
+            QJsonObject localArgs = accessDec.normalizedArgs;
             const bool keepInputPid = (tc.name == QStringLiteral("assemble_expertise_booklet"));
             stripAllDbUploadArgs(localArgs, keepInputPid);
             sanitizeDraftOutputPathsForSandbox(localArgs);
-            dispatchHeavyToolAsync(tc, localArgs, false, true, false);
+            dispatchHeavyToolAsync(tc, localArgs, draftCtx, false, true, false);
             return;
         }
-        const QJsonObject toolResult = handleToolInPlanMode(tc);
+        AiToolCall sanitizedTc = tc;
+        sanitizedTc.arguments = accessDec.normalizedArgs;
+        const QJsonObject toolResult = handleToolInPlanMode(sanitizedTc, draftCtx);
         const bool wasStaged = toolResult.value("result").toObject().value("staged_for_review").toBool(false);
         finishSingleToolCall(tc, toolResult, wasStaged, false);
         return;
     }
 
     if (mExecutionMode == AiExecutionMode::AskBeforeWrite) {
-        const QString prettyArgs = QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Indented));
+        const QString prettyArgs = QString::fromUtf8(QJsonDocument(accessDec.normalizedArgs).toJson(QJsonDocument::Indented));
         const auto ans = QMessageBox::question(
             this,
             tr("Подтверждение действия ИИ"),
@@ -9498,19 +9523,19 @@ void AiChatSessionPane::runNextPendingToolCall()
             return;
         }
         if (heavy) {
-            dispatchHeavyToolAsync(tc, tc.arguments, false, false, false);
+            dispatchHeavyToolAsync(tc, accessDec.normalizedArgs, chatCtx, false, false, false);
             return;
         }
-        finishSingleToolCall(tc, mService->executeTool(tc.name, tc.arguments), false, false);
+        finishSingleToolCall(tc, mService->executeTool(tc.name, accessDec.normalizedArgs, chatCtx), false, false);
         return;
     }
 
     // Autonomous mode
     if (heavy) {
-        dispatchHeavyToolAsync(tc, tc.arguments, false, false, false);
+        dispatchHeavyToolAsync(tc, accessDec.normalizedArgs, chatCtx, false, false, false);
         return;
     }
-    finishSingleToolCall(tc, mService->executeTool(tc.name, tc.arguments), false, false);
+    finishSingleToolCall(tc, mService->executeTool(tc.name, accessDec.normalizedArgs, chatCtx), false, false);
 }
 
 QString AiChatSessionPane::activeDwgDraftPathForPlot(int plotId) const
@@ -9561,6 +9586,7 @@ int AiChatSessionPane::findTrackedDraftPlotIdByPath(const QString &filePath) con
 
 void AiChatSessionPane::dispatchAsyncDbTool(const AiToolCall &tc,
                                             const QJsonObject &effectiveArgs,
+                                            const AiToolExecutionContext &accessCtx,
                                             bool isAutoBgKb)
 {
     const QJsonObject preparedArgs = mService->prepareAsyncDbToolArgs(tc.name, effectiveArgs);
@@ -9583,18 +9609,20 @@ void AiChatSessionPane::dispatchAsyncDbTool(const AiToolCall &tc,
         });
     if (!dispatched) {
         mActiveToolCancelFlag.reset();
-        const QJsonObject toolResult = mService->executeTool(tc.name, effectiveArgs);
+        const QJsonObject toolResult = mService->executeTool(tc.name, effectiveArgs, accessCtx);
         finishSingleToolCall(tc, toolResult, false, isAutoBgKb);
     }
 }
 
 void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                                               const QJsonObject &effectiveArgs,
+                                              const AiToolExecutionContext &accessCtx,
                                               bool planFileEditor,
                                               bool planFileGenerator,
                                               bool isAutoBgKb)
 {
     QJsonObject adjustedArgs = effectiveArgs;
+    AiToolExecutionContext workerCtx = accessCtx;
 
     // Iterative DWG draft continuation chain:
     // Keep accumulating edits on the latest local draft for the same plot_id instead of silently
@@ -9629,7 +9657,7 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
             const QString draftPath = activeDwgDraftPathForPlot(reqPlotId);
             if (!draftPath.isEmpty()) {
                 adjustedArgs.insert(QStringLiteral("file_path"), draftPath);
-                adjustedArgs.insert(QStringLiteral("_continued_from_draft"), draftPath);
+                workerCtx.continuedFromDraft = draftPath;
             }
         } else if (reqPlotId <= 0 && !reqFile.isEmpty() && !fromOriginal && QFileInfo::exists(reqFile)) {
             const int trackedPid = findTrackedDraftPlotIdByPath(reqFile);
@@ -9637,8 +9665,7 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                 // Re-attach original plot_id so prepareBackgroundTool resolves VProject XRefs & metadata
                 // while preserving the local draft file_path!
                 adjustedArgs.insert(QStringLiteral("plot_id"), trackedPid);
-                adjustedArgs.insert(QStringLiteral("_continued_from_draft"),
-                                    QDir::toNativeSeparators(QFileInfo(reqFile).absoluteFilePath()));
+                workerCtx.continuedFromDraft = QDir::toNativeSeparators(QFileInfo(reqFile).absoluteFilePath());
             }
         }
     }
@@ -9659,8 +9686,12 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
 
     AiBackgroundToolTask task;
     QString prepErr;
-    if (!mService->prepareBackgroundTool(tc.name, adjustedArgs, task, &prepErr)) {
-        finishSingleToolCall(tc, QJsonObject{{"ok", false}, {"error", prepErr}}, false, isAutoBgKb);
+    AiToolAccessDecision prepDec;
+    if (!mService->prepareBackgroundTool(tc.name, adjustedArgs, workerCtx, task, &prepErr, &prepDec)) {
+        finishSingleToolCall(tc, !prepDec.allowed && !prepDec.denialCode.isEmpty()
+                                     ? AiToolAccessPolicy::makeDeniedResponse(prepDec)
+                                     : QJsonObject{{"ok", false}, {"error", prepErr}},
+                             false, isAutoBgKb);
         return;
     }
 
@@ -10102,7 +10133,7 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
                                      QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact));
             if (mReadToolCache.size() > 60) mReadToolCache.clear();
             mReadToolCache.insert(cacheKey, toolResult);
-        } else if (!mService || !mService->isReadOnlyTool(tc.name)) {
+        } else if (!mService || !mService->isReadOnlyToolCall(tc.name, tc.arguments)) {
             // Any document edit / upload invalidates read cache so subsequent reads see fresh data
             mReadToolCache.clear();
         }

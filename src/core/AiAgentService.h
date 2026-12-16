@@ -2,6 +2,7 @@
 #define AIAGENTSERVICE_H
 
 #include "AiCore_global.h"
+#include "AiToolAccessPolicy.h"
 
 #include <QHash>
 #include <QJsonArray>
@@ -111,12 +112,30 @@ public:
     static QString toolScopeLabel(AiToolScope scope);
     static AiToolScope toolScopeFromInt(int value);
 
+    /// Default caller/environment access policy applied by single-context executeTool/prepareBackgroundTool.
+    void setDefaultAccessContext(const AiToolExecutionContext &ctx);
+    AiToolExecutionContext defaultAccessContext() const;
+
+    /// Evaluates tool registration, argument normalization, reserved-arg stripping,
+    /// side-effect classification, and capability permissions before execution.
+    AiToolAccessDecision evaluateToolAccess(const QString &toolName,
+                                              const QJsonObject &rawArguments,
+                                              const AiToolExecutionContext &ctx) const;
+    AiToolAccessDecision evaluateToolAccess(const QString &toolName,
+                                              const QJsonObject &rawArguments) const;
+
     /// True if the tool only reads data and does not mutate host DMS / files / external apps.
     bool isReadOnlyTool(const QString &toolName) const;
+    /// Argument-aware read-only classification (distinguishes schedule reads vs writes, export flags, etc.).
+    bool isReadOnlyToolCall(const QString &toolName, const QJsonObject &rawArguments) const;
 
-    /// Executes a tool by name with JSON arguments.
+    /// Executes a tool under default access context, explicit access context, or explicit trusted C++ context.
     /// Returns { "ok": true, "result": ... } or { "ok": false, "error": "..." }.
     QJsonObject executeTool(const QString &toolName, const QJsonObject &arguments);
+    QJsonObject executeTool(const QString &toolName,
+                            const QJsonObject &arguments,
+                            const AiToolExecutionContext &ctx);
+    QJsonObject executeToolTrusted(const QString &toolName, const QJsonObject &arguments);
 
     /// True if tool performs heavy local work (OCR, PDF render, DWG core/AutoCAD, Office COM/OOXML)
     /// and should run off the GUI thread using prepareBackgroundTool -> executeBackgroundTool -> finalizeBackgroundTool.
@@ -125,6 +144,12 @@ public:
                                const QJsonObject &arguments,
                                AiBackgroundToolTask &taskOut,
                                QString *errOut = nullptr);
+    bool prepareBackgroundTool(const QString &toolName,
+                               const QJsonObject &arguments,
+                               const AiToolExecutionContext &ctx,
+                               AiBackgroundToolTask &taskOut,
+                               QString *errOut = nullptr,
+                               AiToolAccessDecision *decisionOut = nullptr);
     static QJsonObject executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs);
     QJsonObject finalizeBackgroundTool(const AiBackgroundToolTask &task, const QJsonObject &workerResult);
 
@@ -150,6 +175,10 @@ public:
     static QJsonObject makeError(const QString &message);
 
 private:
+    QJsonObject executeToolInternal(const QString &toolName,
+                                    const QJsonObject &arguments,
+                                    const AiToolExecutionContext &ctx,
+                                    bool bypassPolicyFloor);
     QJsonObject toolGetContext(const QJsonObject &args);
     QJsonObject toolGetDomainGuide(const QJsonObject &args);
     QJsonObject toolAskUserOptions(const QJsonObject &args);
@@ -159,6 +188,7 @@ private:
     QPointer<AiSchedulerManager> mScheduler;
     QList<IAiToolProvider *> mExtraProviders;
     quint64 mInstanceProviderGen = 0;
+    AiToolExecutionContext mDefaultAccessContext = AiToolExecutionContext::makeTrustedProgrammatic();
 };
 
 #endif // AIAGENTSERVICE_H

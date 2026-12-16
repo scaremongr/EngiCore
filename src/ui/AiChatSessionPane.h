@@ -233,7 +233,7 @@ private:
     void processNextStagedAction();
     void finishStagedActionStep(int idx, const AiStagedAction &act, const QJsonObject &res);
     void finalizePlanApply();
-    QJsonObject handleToolInPlanMode(const AiToolCall &tc);
+    QJsonObject handleToolInPlanMode(const AiToolCall &tc, const AiToolExecutionContext &accessCtx);
     static QString describeAction(const QString &toolName, const QJsonObject &args);
     static QString formatPlotLabel(int plotId, const QJsonObject &fallbackObj = QJsonObject());
     static QString formatProjectLabel(int projectId, const QJsonObject &fallbackObj = QJsonObject());
@@ -308,11 +308,13 @@ private:
     void runNextPendingToolCall();
     void dispatchHeavyToolAsync(const AiToolCall &tc,
                                 const QJsonObject &effectiveArgs,
+                                const AiToolExecutionContext &accessCtx,
                                 bool planFileEditor,
                                 bool planFileGenerator,
                                 bool isAutoBgKb);
     void dispatchAsyncDbTool(const AiToolCall &tc,
                              const QJsonObject &effectiveArgs,
+                             const AiToolExecutionContext &accessCtx,
                              bool isAutoBgKb);
     void finishSingleToolCall(const AiToolCall &tc,
                               QJsonObject toolResult,

@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — A05** (завершены A01–A04). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — A06** (завершены A01–A05). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -27,7 +27,7 @@
 | A02 | Общие тестовые данные и проверка JSON | 3–5 | — | Готово · [AiTestFixtures.h](../tests/AiTestFixtures.h), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp), [verify.ps1](../tools/verify.ps1) |
 | A03 | Честный итог сравнения документов | 3–5 | — | Готово · [AiEngineeringTools.cpp](../src/core/AiEngineeringTools.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R04–R09, R15) |
 | A04 | Честная сводка проверки комплекта | 3–5 | A02 | Готово · [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R10–R13, R16) |
-| A05 | Режимы доступа инструментов | 4–6 | — | Можно начать |
+| A05 | Режимы доступа инструментов | 4–6 | — | Готово · [AiToolAccessPolicy.cpp](../src/core/AiToolAccessPolicy.cpp), [AiAgentService.cpp](../src/core/AiAgentService.cpp), [AiBridgeServer.cpp](../src/core/AiBridgeServer.cpp), [AiEvalEngine.cpp](../src/core/AiEvalEngine.cpp), [AiChatSessionPane.cpp](../src/ui/AiChatSessionPane.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R17) |
 | A06 | Допустимые источники, рабочая папка и выходы | 5–8 | A01, A05 | Ожидает |
 | A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Можно начать |
 | A08 | Принудительный локальный профиль | 4–8 | A05, A06 | Ожидает |

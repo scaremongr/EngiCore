@@ -30,6 +30,7 @@ HEADERS += \
     $$PWD/AiPrivacyShield.h \
     $$PWD/AiSchedulerManager.h \
     $$PWD/AiSessionStore.h \
+    $$PWD/AiToolAccessPolicy.h \
     $$PWD/AiToolCancellation.h \
     $$PWD/AiWebTools.h \
     $$PWD/AiWindowsOcr.h \
@@ -56,6 +57,7 @@ SOURCES += \
     $$PWD/AiPrivacyShield.cpp \
     $$PWD/AiSchedulerManager.cpp \
     $$PWD/AiSessionStore.cpp \
+    $$PWD/AiToolAccessPolicy.cpp \
     $$PWD/AiToolCancellation.cpp \
     $$PWD/AiWebTools.cpp \
     $$PWD/AiWindowsOcr.cpp \

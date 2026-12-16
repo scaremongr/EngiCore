@@ -65,10 +65,16 @@ bool AiBridgeServer::isRunning() const
     return mServer && mServer->isListening();
 }
 
-bool AiBridgeServer::start()
+bool AiBridgeServer::start(const QString &customServerName)
 {
     if (isRunning()) {
         return true;
+    }
+
+    if (!customServerName.trimmed().isEmpty()) {
+        mServerName = customServerName.trimmed();
+        QLocalServer::removeServer(mServerName);
+        return mServer->listen(mServerName);
     }
 
     const QString user = sanitizePipeToken(qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER", "user")));
@@ -88,6 +94,18 @@ bool AiBridgeServer::start()
 
     writeDiscoveryFile();
     return true;
+}
+
+void AiBridgeServer::setAccessContextOverride(const AiToolExecutionContext &ctx)
+{
+    mHasAccessContextOverride = true;
+    mAccessContextOverride = ctx;
+}
+
+void AiBridgeServer::clearAccessContextOverride()
+{
+    mHasAccessContextOverride = false;
+    mAccessContextOverride = AiToolExecutionContext{};
 }
 
 void AiBridgeServer::stop()
@@ -239,6 +257,26 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
         const QString toolName = params.value("name").toString();
         QJsonObject toolArgs = params.value("arguments").toObject();
 
+        const AiHostAppIdentity idCfg = AiHostRegistry::host()->appIdentity();
+        const bool allowWrites =
+            (qEnvironmentVariableIntValue(idCfg.bridgeWritesEnvVar.toUtf8().constData()) != 0) ||
+            (qEnvironmentVariableIntValue("VPROJECT_AI_BRIDGE_ALLOW_WRITES") != 0) ||
+            QSettings(idCfg.settingsOrg, idCfg.settingsApp)
+                .value(QStringLiteral("bridge/allowWrites"), false).toBool();
+
+        const AiToolExecutionContext bridgeCtx = mHasAccessContextOverride
+            ? mAccessContextOverride
+            : AiToolExecutionContext::makeExternalBridge(allowWrites);
+
+        const AiToolAccessDecision accessDec = mService->evaluateToolAccess(toolName, toolArgs, bridgeCtx);
+        if (!accessDec.allowed) {
+            QJsonObject denied = AiToolAccessPolicy::makeDeniedResponse(accessDec);
+            denied.insert("id", id);
+            sendJson(socket, denied);
+            return;
+        }
+        toolArgs = accessDec.normalizedArgs;
+
         const AiPrivacyConfig privCfg = AiPrivacyShield::config();
         AiProviderProfile bridgeProf;
         bridgeProf.id = QStringLiteral("mcp_bridge");
@@ -312,34 +350,18 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
             sendJson(sock, resObj);
         };
 
-        // Security: block mutating tools over external named pipe unless explicitly opted-in
-        // so external MCP/local processes cannot silently bypass VProject Plan Mode.
-        if (!mService->isReadOnlyTool(toolName)) {
-            const AiHostAppIdentity idCfg = AiHostRegistry::host()->appIdentity();
-            const bool allowWrites =
-                (qEnvironmentVariableIntValue(idCfg.bridgeWritesEnvVar.toUtf8().constData()) != 0) ||
-                (qEnvironmentVariableIntValue("VPROJECT_AI_BRIDGE_ALLOW_WRITES") != 0) ||
-                QSettings(idCfg.settingsOrg, idCfg.settingsApp)
-                    .value(QStringLiteral("bridge/allowWrites"), false).toBool();
-            if (!allowWrites) {
-                sendJson(socket, QJsonObject{
-                    {"id", id},
-                    {"ok", false},
-                    {"error", QStringLiteral(
-                        "Изменяющий инструмент «%1» заблокирован на локальном MCP-мосте в целях безопасности "
-                        "(защита от обхода Режима плана). Для разрешения записи задайте "
-                        "VPROJECT_AI_BRIDGE_ALLOW_WRITES=1 или настройку bridge/allowWrites=true.")
-                        .arg(toolName)}
-                });
-                return;
-            }
-        }
-
         // Run heavy tools (DWG/Office/PDF/OCR) off the GUI thread so VProject stays responsive
         if (AiAgentService::isHeavyBackgroundTool(toolName)) {
             AiBackgroundToolTask task;
             QString prepErr;
-            if (!mService->prepareBackgroundTool(toolName, toolArgs, task, &prepErr)) {
+            AiToolAccessDecision prepDec;
+            if (!mService->prepareBackgroundTool(toolName, toolArgs, bridgeCtx, task, &prepErr, &prepDec)) {
+                if (!prepDec.allowed && !prepDec.denialCode.isEmpty()) {
+                    QJsonObject denied = AiToolAccessPolicy::makeDeniedResponse(prepDec);
+                    denied.insert("id", id);
+                    sendJson(socket, denied);
+                    return;
+                }
                 sendJson(socket, QJsonObject{
                     {"id", id},
                     {"ok", false},
@@ -370,7 +392,7 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
             return;
         }
 
-        QJsonObject res = mService->executeTool(toolName, toolArgs);
+        QJsonObject res = mService->executeTool(toolName, toolArgs, bridgeCtx);
         sendProtectedBridgeResponse(socket, id, res);
         return;
     }
