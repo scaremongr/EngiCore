@@ -31,6 +31,7 @@ HEADERS += \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/contracts/AiCoreContracts.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiOfficeConversionAdapter.h \
     $$PWD/documents/AiVolumeReleaseAssembler.h \
@@ -80,6 +81,7 @@ SOURCES += \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/contracts/AiCoreContracts.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiOfficeConversionAdapter.cpp \
     $$PWD/documents/AiVolumeReleaseAssembler.cpp \

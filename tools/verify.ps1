@@ -317,7 +317,8 @@ function Test-AiCoreConfiguration {
         'testOff13ExcelWorkbookModelAndDependencyGraph',
         'testOff14ExcelLocalRecalculationAndTargetedEdits',
         'testOff15ReproducibleVolumeAssemblyAndIntegrityGate',
-        'testF01PilotBaselineOfflineR12AndR10'
+        'testF01PilotBaselineOfflineR12AndR10',
+        'testF02UnifiedContractsLocatorsCoverageAndB05B06'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -339,7 +340,8 @@ function Test-AiCoreConfiguration {
         'testLocalPilotProfileAndOutboundBoundary',
         'testVerifySummaryJsonContract',
         'testB01DwgInsertContractSchema',
-        'testOff01OoxmlPackageGraphAndCorpusMatrix'
+        'testOff01OoxmlPackageGraphAndCorpusMatrix',
+        'testF02ContractAdapterRoundtripAndR15R16'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
