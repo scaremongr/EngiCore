@@ -189,6 +189,45 @@ namespace AiDwgCore.Tests
                 !Has(visible, "E", 30, 0), $"MINSERT XCLIP: {visible}");
         }
 
+        internal static void CheckArrayTile(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var block = new ACadSharp.Tables.BlockRecord("TILE");
+            doc.BlockRecords.Add(block);
+            block.Entities.Add(new Line(XYZ.Zero, new XYZ(4, 2, 0)));
+            doc.ModelSpace.Entities.Add(new Insert(block)
+            {
+                RowCount = 100, ColumnCount = 100, RowSpacing = -10, ColumnSpacing = 10,
+                Rotation = Math.PI / 2, XScale = -1
+            });
+            string path = Path.Combine(root, "tile_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var request = new JObject { ["file_path"] = path, ["layout"] = "Model", ["output_dir"] = root,
+                ["max_px"] = 400, ["max_snap_points"] = 500, ["world_bbox"] = new JArray(986, 985, 992, 991) };
+            var timer = Stopwatch.StartNew();
+            var scene = InteractiveSceneExporter.RenderInteractiveTile(request);
+            var snaps = (JArray)scene["snap_points"];
+            check(snaps.Count == 4 && snaps.Any(s => (string)s[4] == "M" && (double)s[2] == 989 && (double)s[3] == 988),
+                $"Last cell of 100x100 array: {snaps}, {timer.ElapsedMilliseconds} ms");
+            File.WriteAllText(Path.ChangeExtension(path, "txt"), $"100x100 array, last cell: {timer.ElapsedMilliseconds} ms");
+            var parent = new Xform2D { M11 = 1.7, M12 = .3, M21 = -.4, M22 = -.6, Dx = 120, Dy = -8 };
+            var grid = new InsertGrid(new Insert(block) { XScale = -3, YScale = 1.5, Rotation = .41,
+                RowCount = 100, ColumnCount = 100, RowSpacing = -20, ColumnSpacing = 22 });
+            var local = new Box2D(0, 0, 4, 2);
+            foreach (int r in new[] { 0, 31, 99 })
+            foreach (int c in new[] { 0, 52, 99 })
+            {
+                var p = Xform2D.Multiply(grid.CellParent(parent, r, c), grid.First).Apply(4, 2);
+                var view = new Box2D(p.X - .01, p.Y - .01, p.X + .01, p.Y + .01);
+                var range = grid.VisibleRange(parent, view, local);
+                check(range.firstRow <= r && r < range.endRow && range.firstColumn <= c && c < range.endColumn &&
+                    (range.endColumn - range.firstColumn) * (range.endRow - range.firstRow) <= 9,
+                    $"Array range {range} lost cell ({r},{c}) or visited too many candidates");
+            }
+            var fallback = grid.VisibleRange(default, local, local);
+            check(fallback.endRow == 100 && fallback.endColumn == 100, "Singular matrix caused false culling");
+        }
+
         internal static void CheckSnaps(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "snap_" + Guid.NewGuid().ToString("N"))).FullName;
