@@ -99,6 +99,7 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiDataResidencyAndNerEvaluator.h
     src/core/security/AiHostDbBoundaryGuard.h
     src/core/security/AiOutboundEgressGate.h
+    src/core/security/AiPortableSecretAndSiemAdapter.h
     src/core/security/AiProviderQualificationController.h
     src/core/security/AiScopedDlpReleaseVault.h
     src/core/security/AiSecurityDecisionJournal.h
@@ -175,6 +176,7 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiDataResidencyAndNerEvaluator.cpp
     src/core/security/AiHostDbBoundaryGuard.cpp
     src/core/security/AiOutboundEgressGate.cpp
+    src/core/security/AiPortableSecretAndSiemAdapter.cpp
     src/core/security/AiProviderQualificationController.cpp
     src/core/security/AiScopedDlpReleaseVault.cpp
     src/core/security/AiSecurityDecisionJournal.cpp
