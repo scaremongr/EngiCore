@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $logs = Join-Path $root 'artifacts\verify'
 $oldEnv = @{}
-foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE') {
+foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR') {
     $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -31,7 +31,7 @@ function Test-AiCoreConfiguration {
     )
     Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
     Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
-    # ctest aggregates QTest cases. Request a per-case log and catch missing DWG coverage.
+    # ctest aggregates QTest cases. Request per-case logs and catch missing DWG or skipped coverage.
     $log = Join-Path $logs "$BuildDir.txt"
     $program = Join-Path $build 'bin\Release\AiCoreTests.exe'
     try { Invoke-AiCoreCheck $program @('-o', "$log,txt") }
@@ -43,6 +43,16 @@ function Test-AiCoreConfiguration {
     }
     if (Select-String -LiteralPath $log -Pattern '^SKIP\s+:' -Quiet) {
         throw "Skipped QTest cases in $BuildDir"
+    }
+
+    $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
+    $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
+    try { Invoke-AiCoreCheck $contractProgram @('-o', "$contractLog,txt") }
+    finally {
+        if (Test-Path -LiteralPath $contractLog) { Get-Content -LiteralPath $contractLog -Encoding UTF8 }
+    }
+    if (Select-String -LiteralPath $contractLog -Pattern '^SKIP\s+:' -Quiet) {
+        throw "Skipped QTest cases in $BuildDir (AiCoreContractTests)"
     }
 }
 
@@ -62,6 +72,9 @@ try {
     $env:AICORE_DWG_CORE = Join-Path $root 'dwg_core\bin\Release\AiDwgCore.exe'
     $cadLog = Join-Path $logs 'dwg.json'
     $samples = Join-Path $logs 'dwg'
+    $env:AICORE_VERIFY_DWG_DIR = $samples
+    $env:AICORE_REQUIRE_DWG_FIXTURES = '1'
+    $env:AICORE_TEST_FIXTURES_DIR = Join-Path $root 'tests\fixtures'
     & $env:AICORE_DWG_CORE --self-test --out-dir $samples | Set-Content -LiteralPath $cadLog -Encoding UTF8
     if ($LASTEXITCODE -ne 0) {
         Get-Content -LiteralPath $cadLog -Encoding UTF8

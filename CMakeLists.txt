@@ -245,8 +245,12 @@ endif()
 # =============================================================================
 if(AICORE_BUILD_TESTS)
     enable_testing()
-    add_executable(AiCoreTests tests/tst_AiCore.cpp)
-    target_link_libraries(AiCoreTests PRIVATE AiCore::Core Qt6::Test)
+    add_executable(AiCoreTests
+        tests/tst_AiCore.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml)
     if(AICORE_BUILD_UI)
         target_link_libraries(AiCoreTests PRIVATE AiCore::Ui Qt6::Widgets)
         target_compile_definitions(AiCoreTests PRIVATE AICORE_HAS_UI=1)
@@ -255,4 +259,15 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
     add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests)
+
+    add_executable(AiCoreContractTests
+        tests/tst_AiTestFixtures.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreContractTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml)
+    if(MSVC)
+        target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
+    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests)
 endif()

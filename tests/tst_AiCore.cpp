@@ -13,6 +13,7 @@
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
+#include "AiTestFixtures.h"
 #include "AiToolCancellation.h"
 #include "AiWordProEngine.h"
 
@@ -141,61 +142,8 @@ public:
     }
 };
 
-struct FileSnapshot {
-    bool exists = false;
-    qint64 size = -1;
-    QByteArray sha256;
-};
-
-FileSnapshot snapshotFile(const QString &path)
-{
-    FileSnapshot s;
-    const QFileInfo fi(path);
-    if (!fi.exists() || !fi.isFile()) return s;
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return s;
-    s.exists = true;
-    s.size = fi.size();
-    s.sha256 = QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256).toHex();
-    return s;
-}
-
-QString findM13RawPlanFixture()
-{
-    const QString envDir = qEnvironmentVariable("AICORE_VERIFY_DWG_DIR").trimmed();
-    if (!envDir.isEmpty()) {
-        const QString cand = QDir(envDir).filePath(QStringLiteral("m13_raw_plan.dwg"));
-        if (QFileInfo::exists(cand)) return cand;
-    }
-    QStringList dirs;
-    dirs << QDir::currentPath();
-    const QString appDir = QCoreApplication::applicationDirPath();
-    if (!appDir.isEmpty()) {
-        QDir d(appDir);
-        for (int i = 0; i < 6; ++i) {
-            dirs << d.absolutePath();
-            if (!d.cdUp()) break;
-        }
-    }
-    for (const QString &base : dirs) {
-        const QString cand = QDir(base).filePath(QStringLiteral("artifacts/verify/dwg/m13_raw_plan.dwg"));
-        if (QFileInfo::exists(cand)) return cand;
-    }
-    return {};
-}
-
-bool createSampleDwgWithAttrsAndText(const QString &outPath)
-{
-    const QJsonObject res = AiDwgEngine::runDwgBatch(QJsonArray{
-        QJsonObject{
-            {QStringLiteral("op"), QStringLiteral("create_sample")},
-            {QStringLiteral("output_path"), QDir::toNativeSeparators(outPath)}
-        }
-    });
-    if (!res.value(QStringLiteral("ok")).toBool()) return false;
-    const QJsonArray steps = res.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray();
-    return !steps.isEmpty() && steps.first().toObject().value(QStringLiteral("ok")).toBool() && QFileInfo::exists(outPath);
-}
+using AiTestFixtures::snapshotFile;
+using FileSnapshot = AiTestFileSnapshot;
 
 class RecordingUploadHostBridge final : public IAiHostBridge
 {
@@ -499,11 +447,12 @@ void tst_AiCore::testDwgOutputSafetyR01ToR03()
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
 
-    const QString m13Fixture = findM13RawPlanFixture();
+    const QString m13Fixture = AiTestFixtures::findDwgFixture(QStringLiteral("m13_raw_plan.dwg"));
     const QString baseM13 = tmp.filePath(QStringLiteral("m13_copy_master.dwg"));
     if (!m13Fixture.isEmpty()) {
         QVERIFY(QFile::copy(m13Fixture, baseM13));
     } else {
+        QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required m13_raw_plan.dwg fixture missing.");
         AiAgentService genSvc;
         const QJsonObject bRes = genSvc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
             {QStringLiteral("output_path"), baseM13},
@@ -513,7 +462,7 @@ void tst_AiCore::testDwgOutputSafetyR01ToR03()
     }
 
     const QString sampleMaster = tmp.filePath(QStringLiteral("sample_master.dwg"));
-    QVERIFY(createSampleDwgWithAttrsAndText(sampleMaster));
+    QVERIFY(AiTestFixtures::createSampleDwgWithAttrsAndText(sampleMaster));
     const FileSnapshot m13MasterSnap = snapshotFile(baseM13);
     const FileSnapshot sampleMasterSnap = snapshotFile(sampleMaster);
     QVERIFY(m13MasterSnap.exists);
@@ -932,7 +881,7 @@ void tst_AiCore::testDwgOutputSafetyMocksCancelAndAcadFallback()
     QVERIFY(tmp.isValid());
 
     const QString srcDwg = tmp.filePath(QStringLiteral("mock_src.dwg"));
-    QVERIFY(createSampleDwgWithAttrsAndText(srcDwg));
+    QVERIFY(AiTestFixtures::createSampleDwgWithAttrsAndText(srcDwg));
     const FileSnapshot srcSnap = snapshotFile(srcDwg);
     QVERIFY(srcSnap.exists);
 

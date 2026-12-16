@@ -10,6 +10,7 @@ CONFIG += console testcase
 CONFIG -= app_bundle
 
 include(../ai_core_common.pri)
+include(AiTestFixtures.pri)
 
 DEFINES += AICORE_HAS_UI=1
 
