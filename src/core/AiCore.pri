@@ -55,6 +55,7 @@ HEADERS += \
     $$PWD/runtime/AiModelTransport.h \
     $$PWD/runtime/AiParallelReadScheduler.h \
     $$PWD/runtime/AiPlanStagingService.h \
+    $$PWD/runtime/AiProjectKnowledgeIndex.h \
     $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiToolCatalog.h \
@@ -116,6 +117,7 @@ SOURCES += \
     $$PWD/runtime/AiModelTransport.cpp \
     $$PWD/runtime/AiParallelReadScheduler.cpp \
     $$PWD/runtime/AiPlanStagingService.cpp \
+    $$PWD/runtime/AiProjectKnowledgeIndex.cpp \
     $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \

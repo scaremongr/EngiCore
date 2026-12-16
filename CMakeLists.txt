@@ -87,6 +87,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiModelTransport.h
     src/core/runtime/AiParallelReadScheduler.h
     src/core/runtime/AiPlanStagingService.h
+    src/core/runtime/AiProjectKnowledgeIndex.h
     src/core/runtime/AiRunCheckpointStore.h
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiToolCatalog.h
@@ -149,6 +150,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiModelTransport.cpp
     src/core/runtime/AiParallelReadScheduler.cpp
     src/core/runtime/AiPlanStagingService.cpp
+    src/core/runtime/AiProjectKnowledgeIndex.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiToolCatalog.cpp

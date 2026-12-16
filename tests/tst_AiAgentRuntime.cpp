@@ -17,6 +17,7 @@
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiParallelReadScheduler.h"
 #include "runtime/AiPlanStagingService.h"
+#include "runtime/AiProjectKnowledgeIndex.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
@@ -40,6 +41,7 @@ private slots:
     void testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration();
     void testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker();
     void testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder();
+    void testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -822,6 +824,133 @@ void tst_AiAgentRuntime::testAg08BoundedParallelReadsWriterSerializationAndDeter
         QCOMPARE(r.cancelled, true);
         QCOMPARE(r.ok, false);
     }
+}
+
+void tst_AiAgentRuntime::testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("ag09_knowledge.sqlite"));
+    AiProjectKnowledgeIndex idx(dbPath);
+    QString err;
+    QVERIFY2(idx.ensureInitialized(&err), qPrintable(err));
+
+    AiDocumentRef refKzhRev2;
+    refKzhRev2.logicalId = QStringLiteral("kzh_slab");
+    refKzhRev2.revision = QStringLiteral("rev2");
+    refKzhRev2.sha256 = QStringLiteral("2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb");
+
+    AiDocumentRef refKzhOldRev1 = refKzhRev2;
+    refKzhOldRev1.revision = QStringLiteral("rev1");
+    refKzhOldRev1.sha256 = QStringLiteral("1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa");
+
+    const qint64 nowMs = 1700000000000LL;
+
+    // 1. Versioned knowledge v1 -> update to v2 -> rollback to v1
+    AiVersionedKnowledgeEntry k1;
+    k1.entryId = QStringLiteral("slab_spec");
+    k1.projectId = QStringLiteral("proj_A");
+    k1.title = QStringLiteral("Плита перекрытия КЖ-1");
+    k1.marks = QStringLiteral("КЖ-1 В25 reinforced concrete slab");
+    k1.content = QStringLiteral("Толщина плиты КЖ-1 принята 200 мм, бетон В25.");
+    k1.sourceRef = refKzhRev2;
+    k1.confirmed = true;
+    int v1 = 0;
+    QVERIFY2(idx.upsertEntry(k1, &v1, &err), qPrintable(err));
+    QCOMPARE(v1, 1);
+
+    AiVersionedKnowledgeEntry k1v2 = k1;
+    k1v2.content = QStringLiteral("Ошибочная правка: толщина 160 мм.");
+    int v2 = 0;
+    QVERIFY2(idx.upsertEntry(k1v2, &v2, &err), qPrintable(err));
+    QCOMPARE(v2, 2);
+
+    // Before rollback, v2 is active and v1 is superseded
+    auto histBefore = idx.historyForEntry(QStringLiteral("proj_A"), QStringLiteral("slab_spec"));
+    QCOMPARE(histBefore.size(), 2);
+    QCOMPARE(histBefore.at(0).superseded, true);
+    QCOMPARE(histBefore.at(1).superseded, false);
+
+    // Rollback to v1
+    QVERIFY2(idx.revertKnowledgeVersion(QStringLiteral("proj_A"), QStringLiteral("slab_spec"), 1, &err), qPrintable(err));
+    auto hitsAfterRollback = idx.query(QStringLiteral("proj_A"), QStringLiteral("КЖ-1"), {refKzhRev2}, nowMs, 5, 25);
+    QCOMPARE(hitsAfterRollback.size(), 1);
+    QCOMPARE(hitsAfterRollback.first().entry.version, 1);
+    QVERIFY(hitsAfterRollback.first().entry.content.contains(QStringLiteral("200 мм")));
+
+    // 2. Wrong project, wrong document revision, and expired entries MUST be strictly excluded.
+    AiVersionedKnowledgeEntry otherProj = k1;
+    otherProj.entryId = QStringLiteral("other_proj_entry");
+    otherProj.projectId = QStringLiteral("proj_B");
+    QVERIFY(idx.upsertEntry(otherProj, nullptr, &err));
+
+    AiVersionedKnowledgeEntry staleDocVer = k1;
+    staleDocVer.entryId = QStringLiteral("stale_doc_entry");
+    staleDocVer.sourceRef = refKzhOldRev1;
+    staleDocVer.content = QStringLiteral("КЖ-1 данные устаревшей ревизии rev1.");
+    QVERIFY(idx.upsertEntry(staleDocVer, nullptr, &err));
+
+    AiVersionedKnowledgeEntry expiredEntry = k1;
+    expiredEntry.entryId = QStringLiteral("expired_entry");
+    expiredEntry.expiresAtUtcMs = nowMs - 1000;
+    expiredEntry.content = QStringLiteral("КЖ-1 истёкшая заметка.");
+    QVERIFY(idx.upsertEntry(expiredEntry, nullptr, &err));
+
+    AiKnowledgeQueryStats isoStats;
+    const auto isoHits = idx.query(QStringLiteral("proj_A"), QStringLiteral("КЖ-1"), {refKzhRev2}, nowMs, 5, 25, &isoStats);
+    QCOMPARE(isoHits.size(), 1);
+    QCOMPARE(isoHits.first().entry.entryId, QStringLiteral("slab_spec"));
+    QVERIFY(isoStats.excludedWrongDocVersion >= 1);
+    QVERIFY(isoStats.excludedExpired >= 1);
+
+    // 3. Multilingual engineering marks (ОВиК / ЭОМ / ВК / HVAC / Steel Beam) + Top-5 recall & latency benchmark
+    AiVersionedKnowledgeEntry hvac;
+    hvac.entryId = QStringLiteral("ovik_hvac");
+    hvac.projectId = QStringLiteral("proj_A");
+    hvac.title = QStringLiteral("Вентиляция ОВиК приточная система");
+    hvac.marks = QStringLiteral("ОВиК HVAC АВОК П1");
+    hvac.content = QStringLiteral("HVAC supply air unit П1 раздела ОВиК расход 12000 м3/ч.");
+    hvac.sourceRef = refKzhRev2;
+    QVERIFY(idx.upsertEntry(hvac, nullptr, &err));
+
+    AiVersionedKnowledgeEntry eom;
+    eom.entryId = QStringLiteral("eom_power");
+    eom.projectId = QStringLiteral("proj_A");
+    eom.title = QStringLiteral("Силовое электроснабжение ЭОМ");
+    eom.marks = QStringLiteral("ЭОМ ЩР-1 ВРУ");
+    eom.content = QStringLiteral("Щит распределительный ЩР-1, кабель ВВГнг-LS в разделе ЭОМ.");
+    eom.sourceRef = refKzhRev2;
+    QVERIFY(idx.upsertEntry(eom, nullptr, &err));
+
+    AiVersionedKnowledgeEntry steel;
+    steel.entryId = QStringLiteral("km_steel");
+    steel.projectId = QStringLiteral("proj_A");
+    steel.title = QStringLiteral("Балка стальная КМ");
+    steel.marks = QStringLiteral("КМ Steel Beam С255");
+    steel.content = QStringLiteral("Steel beam 40Б1 S255 (С255) узлы опирания.");
+    steel.sourceRef = refKzhRev2;
+    QVERIFY(idx.upsertEntry(steel, nullptr, &err));
+
+    const QList<AiKnowledgeBenchmarkCase> benchCases{
+        {QStringLiteral("КЖ-1 200 мм"), QStringLiteral("slab_spec")},
+        {QStringLiteral("ОВиК HVAC П1"), QStringLiteral("ovik_hvac")},
+        {QStringLiteral("ЭОМ ЩР-1"), QStringLiteral("eom_power")},
+        {QStringLiteral("Steel beam 40Б1"), QStringLiteral("km_steel")}
+    };
+    const AiRetrievalBenchmarkMetrics bm = idx.benchmarkRetrievalTopK(
+        QStringLiteral("proj_A"), benchCases, {refKzhRev2}, nowMs, /*topK=*/5, /*maxFallbackScan=*/10);
+    QCOMPARE(bm.totalQueries, 4);
+    QCOMPARE(bm.hitsInTopK, 4);
+    QCOMPARE(bm.recallAtK, 1.0);
+    QCOMPARE(bm.mrrAtK, 1.0);
+    QCOMPARE(bm.fts5Queries, 4);
+    QCOMPARE(bm.fallbackScansUsed, 0);
+    QVERIFY(bm.avgLatencyMs >= 0.0 && bm.p95LatencyMs < 500.0);
+
+    // 4. Fallback scan cap (`maxFallbackScan = 2`) strictly limits rows scanned when query has symbols/no FTS5 hit
+    AiKnowledgeQueryStats capStats;
+    idx.query(QStringLiteral("proj_A"), QStringLiteral("несуществующийтокен99999"), {refKzhRev2}, nowMs, 5, /*maxFallbackScan=*/2, &capStats);
+    QVERIFY(capStats.fallbackRowsScanned <= 2);
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

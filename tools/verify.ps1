@@ -360,7 +360,8 @@ function Test-AiCoreConfiguration {
         'testAg05CorePlanModePartialApproveR18AndQuickEditReapproval',
         'testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration',
         'testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker',
-        'testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder'
+        'testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder',
+        'testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics'
     )
     $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
     $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'
