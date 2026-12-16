@@ -33,6 +33,7 @@ HEADERS += \
     $$PWD/AiLlmClient.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiExcelWorkbookModel.h \
+    $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordEditEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
@@ -73,6 +74,7 @@ SOURCES += \
     $$PWD/AiLlmClient.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
+    $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
     $$PWD/documents/AiWordSchemaAndIds.cpp \
