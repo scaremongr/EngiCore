@@ -16,6 +16,35 @@ namespace AiDwgCore.Tests
 {
     internal static class BlockRenderingTests
     {
+        internal static void CheckContrast(Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var model = new LayoutSlice { Name = "Model", Block = doc.ModelSpace };
+            var view = new Box2D(0, 0, 40, 40);
+            var inks = new[] { new Color(7), new Color(255), new Color(248, 249, 250), new Color(0, 0, 0) };
+            for (int i = 0; i < inks.Length; i++)
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(5, 5 + 10 * i, 0), new XYZ(35, 5 + 10 * i, 0))
+                    { Color = inks[i], LineWeight = (LineWeightType)70 });
+            var failures = new System.Collections.Generic.List<string>();
+            foreach (bool dark in new[] { false, true })
+            foreach (string style in new[] { "color", "monochrome" })
+            using (new DwgRenderer.PlotStyleScope(new JObject { ["plot_style"] = style }))
+            using (var canvas = new GdiPlusCanvas(400, 400, view, 0,
+                bgColor: dark ? System.Drawing.Color.Black : System.Drawing.Color.White))
+            {
+                int drawn = 0;
+                DwgRenderer.RenderLayoutToCanvas(doc, model, canvas, view, null, null, ref drawn);
+                for (int i = 0; i < inks.Length; i++)
+                {
+                    var p = canvas.WorldToScreen(20, 5 + i * 10);
+                    var color = canvas.RawBitmap.GetPixel((int)p.X, (int)p.Y);
+                    if (dark ? color.GetBrightness() < .75 : color.GetBrightness() > .25)
+                        failures.Add($"dark={dark} {style} line={i}");
+                }
+            }
+            check(failures.Count == 0, "Low contrast: " + string.Join(", ", failures));
+        }
+
         internal static void Run(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "styles_" + Guid.NewGuid().ToString("N"))).FullName;

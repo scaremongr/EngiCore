@@ -33,6 +33,7 @@ namespace AiDwgCore.Rendering
         public int ImageHeight => _bitmap.Height;
         public Bitmap RawBitmap => _bitmap;
         public Graphics RawGraphics => _g;
+        internal bool HasDarkBackground { get; }
 
         public GdiPlusCanvas(int imgW, int imgH, Box2D viewBounds, int marginPx = 28, double unitsPerMm = 1.0, SysColor? bgColor = null)
         {
@@ -52,7 +53,9 @@ namespace AiDwgCore.Rendering
             _g.SmoothingMode = SmoothingMode.HighQuality;
             _g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             _g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            _g.Clear(bgColor ?? SysColor.White);
+            var background = bgColor ?? SysColor.White;
+            HasDarkBackground = background.GetBrightness() < 0.5f;
+            _g.Clear(background);
         }
 
         public PointF WorldToScreen(double wx, double wy)
