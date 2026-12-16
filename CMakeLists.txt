@@ -91,6 +91,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiProjectKnowledgeIndex.h
     src/core/runtime/AiRunCheckpointStore.h
     src/core/runtime/AiRunContext.h
+    src/core/runtime/AiSpecialistDelegator.h
     src/core/runtime/AiToolCatalog.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
@@ -155,6 +156,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiProjectKnowledgeIndex.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
     src/core/runtime/AiRunContext.cpp
+    src/core/runtime/AiSpecialistDelegator.cpp
     src/core/runtime/AiToolCatalog.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
