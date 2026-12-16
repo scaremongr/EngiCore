@@ -21,6 +21,8 @@ struct AICORE_EXPORT AiExcelCellSnapshot {
     bool hasNumeric = false;
     double numericValue = 0.0;
     bool isError = false;
+    QString mergedRange;
+    bool isHiddenRow = false;
 };
 
 struct AICORE_EXPORT AiExcelSheetSnapshot {
@@ -31,6 +33,57 @@ struct AICORE_EXPORT AiExcelSheetSnapshot {
     QStringList merges;
     QSet<int> hiddenRows;
     QHash<qint64, AiExcelCellSnapshot> cells; // key = (qint64(row) << 20) | col
+};
+
+struct AICORE_EXPORT AiExcelSpecItem {
+    QString sheet;
+    bool sheetHidden = false;
+    int row = 0;
+    QString name;
+    QString mark;
+    QString code;
+    QString unit;
+    QString nameRef;
+    QString qtyRef;
+    QString unitRef;
+    QString qtyAddress;     // e.g. "EOM!B2"
+    QString qtyFormula;
+    bool qtyHasCachedValue = false;
+    QString qtyCachedValue;
+    QString qtyValueType;   // "number" | "formula_cached" | "formula_uncertain" | "error" | "text" | "empty"
+    bool hasReliableQty = false;
+    double qty = 0.0;
+    QString uncertaintyReason;
+    bool isHiddenRow = false;
+    QString templateKind;   // "simple_spec" | "gost_21_110"
+};
+
+struct AICORE_EXPORT AiExcelSpecSheetSummary {
+    QString name;
+    bool hidden = false;
+    int totalRows = 0;
+    int totalCols = 0;
+    QString templateKind;
+    int headerRowStart = 0;
+    int headerRowEnd = 0;
+    int itemsCount = 0;
+    int uncertainCount = 0;
+    int skippedHiddenRows = 0;
+    int skippedTotalsRows = 0;
+    int skippedSectionRows = 0;
+};
+
+struct AICORE_EXPORT AiExcelSpecExtractResult {
+    QString filePath;
+    QList<AiExcelSpecSheetSummary> sheets;
+    QList<AiExcelSpecItem> items;
+    QList<AiExcelSpecItem> uncertainItems;
+    QString allText;
+    bool complete = false;
+    bool hasUncertainQuantities = false;
+    int totalRowsScanned = 0;
+    int totalHiddenRowsSkipped = 0;
+    int totalTotalsRowsSkipped = 0;
 };
 
 /// Advanced OOXML Excel engineering engine for AiLib (pure C++/Qt, zero Python):
@@ -67,6 +120,13 @@ public:
     static bool readWorkbookForCompare(const QString &filePath,
                                        QList<AiExcelSheetSnapshot> &sheetsOut,
                                        QString *errOut = nullptr);
+
+    /// Read full-range engineering specification/BOQ items across all rows/sheets without truncation,
+    /// preserving exact cell coordinates, units, formulas vs cached values, and template rules (B02).
+    static bool extractSpecificationItems(const QString &filePath,
+                                          const QJsonObject &options,
+                                          AiExcelSpecExtractResult &out,
+                                          QString *errOut = nullptr);
 
     /// Targeted OOXML Excel editing on an unpacked .xlsx work directory (used by editExcelDocument).
     static void applyAdvancedEditsToWorkDir(const QString &workDir,

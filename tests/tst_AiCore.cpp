@@ -237,6 +237,7 @@ private slots:
     void testA07OoxmlDocxXlsxReadingAndSafety();
     void testA08LocalPilotProfileZeroOutboundAndRestore();
     void testB01DwgStructuredBlockInsertsContractAndPagination();
+    void testB02ExcelFullSpecReaderFormulasAndTemplates();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -1668,6 +1669,9 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
                         QCOMPARE(mo.value(QStringLiteral("dwg_qty")).toDouble(), 4.0);
                         QCOMPARE(mo.value(QStringLiteral("spec_qty")).toDouble(), static_cast<double>(qty));
                         QCOMPARE(mo.value(QStringLiteral("match")).toBool(), qty == 4);
+                        QCOMPARE(mo.value(QStringLiteral("spec_qty_ref")).toString(), QStringLiteral("B2"));
+                        QCOMPARE(mo.value(QStringLiteral("spec_address")).toString(), QStringLiteral("EOM!B2"));
+                        QCOMPARE(mo.value(QStringLiteral("abs_diff")).toDouble(), qty == 4 ? 0.0 : 5.0);
                         const QJsonArray insArr = mo.value(QStringLiteral("dwg_inserts")).toArray();
                         QCOMPARE(insArr.size(), 4);
                         for (const QJsonValue &iv : insArr) {
@@ -1686,7 +1690,8 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
                 } else {
                     QVERIFY(ar.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
                     const QString fDump = QString::fromUtf8(QJsonDocument(ar.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
-                    QVERIFY2(fDump.contains(QStringLiteral("Расхождение количества")) && fDump.contains(QStringLiteral("EOM_BREAKER")),
+                    QVERIFY2(fDump.contains(QStringLiteral("Расхождение количества")) && fDump.contains(QStringLiteral("EOM_BREAKER")) &&
+                             fDump.contains(QStringLiteral("B2")) && fDump.contains(QStringLiteral("5")),
                              qPrintable(fDump));
                 }
             } else {
@@ -1715,7 +1720,7 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
         }
     }
 
-    // R13: Excel with >80 rows (meaningful row at row 90) -> partially_checked & incomplete=true
+    // R13: Excel with >80 rows (meaningful row at row 91 = item 90) -> full-range read finds row 91 without truncation
     {
         QJsonArray rows;
         for (int i = 1; i <= 95; ++i) {
@@ -1736,13 +1741,45 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
         });
         QVERIFY2(AiTestFixtures::validateToolEnvelope(r13, true, &err), qPrintable(err));
         const QJsonObject ar = r13.value(QStringLiteral("result")).toObject();
-        QCOMPARE(ar.value(QStringLiteral("complete")).toBool(true), false);
-        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
-        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("partially_checked")).toInt(-1), 1);
+        QCOMPARE(ar.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(true), false);
+        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("checked")).toInt(-1), 1);
+        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("partially_checked")).toInt(-1), 0);
         const QJsonArray fs = ar.value(QStringLiteral("files_status")).toArray();
         QCOMPARE(fs.size(), 1);
-        QCOMPARE(fs.first().toObject().value(QStringLiteral("status")).toString(), QStringLiteral("partially_checked"));
-        QCOMPARE(fs.first().toObject().value(QStringLiteral("truncated")).toBool(false), true);
+        QCOMPARE(fs.first().toObject().value(QStringLiteral("status")).toString(), QStringLiteral("checked"));
+        QCOMPARE(fs.first().toObject().value(QStringLiteral("truncated")).toBool(true), false);
+        QVERIFY(ar.value(QStringLiteral("excel_reader")).toObject().value(QStringLiteral("rows_scanned")).toInt(0) >= 95);
+
+        const QString dwgSrcR13 = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+        if (!dwgSrcR13.isEmpty()) {
+            const QString dwgCopyR13 = tmp.filePath(QStringLiteral("r13_eom.dwg"));
+            QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopyR13, &err), qPrintable(err));
+            const QJsonObject r13Pair = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+                {QStringLiteral("files"), QJsonArray{
+                    QJsonObject{{QStringLiteral("file_path"), dwgCopyR13}},
+                    QJsonObject{{QStringLiteral("file_path"), bigXlsx}}
+                }},
+                {QStringLiteral("check_norms"), false},
+                {QStringLiteral("check_dwg_clashes"), false}
+            });
+            QVERIFY2(AiTestFixtures::validateToolEnvelope(r13Pair, true, &err), qPrintable(err));
+            const QJsonObject pr = r13Pair.value(QStringLiteral("result")).toObject();
+            QCOMPARE(pr.value(QStringLiteral("complete")).toBool(false), true);
+            QCOMPARE(pr.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("executed")).toBool(false), true);
+            bool matchedLate = false;
+            for (const QJsonValue &mv : pr.value(QStringLiteral("cross_matches")).toArray()) {
+                const QJsonObject mo = mv.toObject();
+                if (mo.value(QStringLiteral("dwg_item")).toString() == QLatin1String("EOM_BREAKER")) {
+                    matchedLate = true;
+                    QCOMPARE(mo.value(QStringLiteral("dwg_qty")).toDouble(), 4.0);
+                    QCOMPARE(mo.value(QStringLiteral("spec_qty")).toDouble(), 4.0);
+                    QCOMPARE(mo.value(QStringLiteral("match")).toBool(false), true);
+                    QCOMPARE(mo.value(QStringLiteral("spec_qty_ref")).toString(), QStringLiteral("B91"));
+                }
+            }
+            QVERIFY2(matchedLate, "R13 EOM_BREAKER at row 91 must match DWG 4 inserts");
+        }
     }
 
     // R16: Synthetic inspect JSON payloads via mock AICORE_DWG_CORE in audit_project_consistency
@@ -3220,6 +3257,240 @@ void tst_AiCore::testB01DwgStructuredBlockInsertsContractAndPagination()
             {QStringLiteral("page_size"), 2}
         });
         QCOMPARE(cancelRes.value(QStringLiteral("ok")).toBool(true), false);
+    }
+}
+
+void tst_AiCore::testB02ExcelFullSpecReaderFormulasAndTemplates()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+
+    // 1. Invalid inputs: missing file & malformed non-zip workbook
+    {
+        AiExcelSpecExtractResult specRes;
+        QVERIFY(!AiExcelProEngine::extractSpecificationItems(tmp.filePath(QStringLiteral("missing_b02.xlsx")), QJsonObject{}, specRes, &err));
+        QVERIFY(!err.trimmed().isEmpty());
+
+        const QString brokenXlsx = tmp.filePath(QStringLiteral("broken_b02.xlsx"));
+        {
+            QFile f(brokenXlsx);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("not a workbook");
+        }
+        err.clear();
+        QVERIFY(!AiExcelProEngine::extractSpecificationItems(brokenXlsx, QJsonObject{}, specRes, &err));
+        QVERIFY(!err.trimmed().isEmpty());
+    }
+
+    // 2. Template 1 (simple_spec) >100 rows + hidden row excluded + totals row excluded + unit preserved
+    {
+        QString sheetXml;
+        sheetXml += QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Наименование</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Ед. изм.</t></is></c>"
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>");
+        sheetXml += QStringLiteral(
+            "<row r=\"2\" hidden=\"1\">"
+            "<c r=\"A2\" t=\"inlineStr\"><is><t>HIDDEN_BREAKER</t></is></c>"
+            "<c r=\"B2\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"C2\"><v>99</v></c>"
+            "</row>");
+        for (int r = 3; r <= 104; ++r) {
+            sheetXml += QStringLiteral(
+                "<row r=\"%1\">"
+                "<c r=\"A%1\" t=\"inlineStr\"><is><t>ITEM_%1</t></is></c>"
+                "<c r=\"B%1\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+                "<c r=\"C%1\"><v>1</v></c>"
+                "</row>").arg(r);
+        }
+        sheetXml += QStringLiteral(
+            "<row r=\"105\">"
+            "<c r=\"A105\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"B105\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"C105\"><v>4</v></c>"
+            "</row>");
+        sheetXml += QStringLiteral(
+            "<row r=\"106\">"
+            "<c r=\"A106\" t=\"inlineStr\"><is><t>Итого</t></is></c>"
+            "<c r=\"C106\"><f>SUM(C3:C105)</f><v>106</v></c>"
+            "</row>");
+
+        const QString tmpl1Xlsx = tmp.filePath(QStringLiteral("b02_tmpl1.xlsx"));
+        QVERIFY2(AiTestFixtures::writeMinimalXlsx(tmpl1Xlsx, QStringLiteral("EOM"), sheetXml, &err), qPrintable(err));
+
+        AiExcelSpecExtractResult specRes;
+        QVERIFY2(AiExcelProEngine::extractSpecificationItems(tmpl1Xlsx, QJsonObject{}, specRes, &err), qPrintable(err));
+        QCOMPARE(specRes.complete, true);
+        QCOMPARE(specRes.totalHiddenRowsSkipped, 1);
+        QCOMPARE(specRes.totalTotalsRowsSkipped, 1);
+        QCOMPARE(specRes.items.size(), 103); // rows 3..105 inclusive (hidden row 2 and totals row 106 excluded)
+
+        bool foundLate = false;
+        for (const AiExcelSpecItem &it : specRes.items) {
+            QVERIFY(it.name != QLatin1String("HIDDEN_BREAKER"));
+            QVERIFY(it.name != QLatin1String("Итого"));
+            if (it.name == QLatin1String("EOM_BREAKER")) {
+                foundLate = true;
+                QCOMPARE(it.row, 105);
+                QCOMPARE(it.qtyRef, QStringLiteral("C105"));
+                QCOMPARE(it.qtyAddress, QStringLiteral("EOM!C105"));
+                QCOMPARE(it.unit, QStringLiteral("шт"));
+                QCOMPARE(it.qty, 4.0);
+                QCOMPARE(it.templateKind, QStringLiteral("simple_spec"));
+            }
+        }
+        QVERIFY(foundLate);
+
+        // Chat preview compatibility check
+        const QJsonObject chatPrev = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), tmpl1Xlsx}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(chatPrev, true, &err), qPrintable(err));
+        const QJsonArray sheets = chatPrev.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray();
+        QCOMPARE(sheets.size(), 1);
+        QVERIFY(!sheets.first().toObject().value(QStringLiteral("preview_rows")).toArray().isEmpty());
+    }
+
+    // 3. Template 2 (GOST 21.110-2013) with multi-row merged header + merged section banner
+    {
+        const QString gostXlsx = tmp.filePath(QStringLiteral("b02_gost21110.xlsx"));
+        const QString gostXml = QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Поз.</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Наименование и техническая характеристика</t></is></c>"
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>Тип, марка, обозначение документа</t></is></c>"
+            "<c r=\"D1\" t=\"inlineStr\"><is><t>Код продукции</t></is></c>"
+            "<c r=\"E1\" t=\"inlineStr\"><is><t>Единица измерения</t></is></c>"
+            "<c r=\"F1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>"
+            "<row r=\"2\">"
+            "<c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>2</v></c><c r=\"C2\"><v>3</v></c>"
+            "<c r=\"D2\"><v>4</v></c><c r=\"E2\"><v>5</v></c><c r=\"F2\"><v>6</v></c>"
+            "</row>"
+            "<row r=\"3\">"
+            "<c r=\"B3\" t=\"inlineStr\"><is><t>Щит ЩР-1</t></is></c>"
+            "</row>"
+            "<row r=\"4\">"
+            "<c r=\"A4\" t=\"inlineStr\"><is><t>1</t></is></c>"
+            "<c r=\"B4\" t=\"inlineStr\"><is><t>Автоматический выключатель</t></is></c>"
+            "<c r=\"C4\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"D4\" t=\"inlineStr\"><is><t>QF1</t></is></c>"
+            "<c r=\"E4\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"F4\"><f>2+2</f><v>4</v></c>"
+            "</row>"
+            "<mergeCells count=\"1\"><mergeCell ref=\"B3:F3\"/></mergeCells>");
+        // Note: writeMinimalXlsx wraps inner xml into <sheetData>...</sheetData>, so keep mergeCells separate or pass plain row XML
+        Q_UNUSED(gostXml);
+        const QString gostRowsXml = QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Поз.</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Наименование и техническая характеристика</t></is></c>"
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>Тип, марка, обозначение документа</t></is></c>"
+            "<c r=\"D1\" t=\"inlineStr\"><is><t>Код продукции</t></is></c>"
+            "<c r=\"E1\" t=\"inlineStr\"><is><t>Единица измерения</t></is></c>"
+            "<c r=\"F1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>"
+            "<row r=\"2\">"
+            "<c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>2</v></c><c r=\"C2\"><v>3</v></c>"
+            "<c r=\"D2\"><v>4</v></c><c r=\"E2\"><v>5</v></c><c r=\"F2\"><v>6</v></c>"
+            "</row>"
+            "<row r=\"3\">"
+            "<c r=\"B3\" t=\"inlineStr\"><is><t>Раздел 1. Щитовое оборудование</t></is></c>"
+            "</row>"
+            "<row r=\"4\">"
+            "<c r=\"A4\" t=\"inlineStr\"><is><t>1</t></is></c>"
+            "<c r=\"B4\" t=\"inlineStr\"><is><t>Автоматический выключатель</t></is></c>"
+            "<c r=\"C4\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"D4\" t=\"inlineStr\"><is><t>QF1</t></is></c>"
+            "<c r=\"E4\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"F4\"><f>2+2</f><v>4</v></c>"
+            "</row>");
+        QVERIFY2(AiTestFixtures::writeMinimalXlsx(gostXlsx, QStringLiteral("GOST"), gostRowsXml, &err), qPrintable(err));
+
+        AiExcelSpecExtractResult gostRes;
+        QVERIFY2(AiExcelProEngine::extractSpecificationItems(gostXlsx, QJsonObject{}, gostRes, &err), qPrintable(err));
+        QCOMPARE(gostRes.items.size(), 1);
+        const AiExcelSpecItem &gi = gostRes.items.first();
+        QCOMPARE(gi.templateKind, QStringLiteral("gost_21_110"));
+        QCOMPARE(gi.mark, QStringLiteral("EOM_BREAKER"));
+        QCOMPARE(gi.code, QStringLiteral("QF1"));
+        QCOMPARE(gi.unit, QStringLiteral("шт"));
+        QCOMPARE(gi.qty, 4.0);
+        QCOMPARE(gi.qtyValueType, QStringLiteral("formula_cached"));
+        QCOMPARE(gi.qtyFormula, QStringLiteral("=2+2"));
+        QCOMPARE(gi.qtyRef, QStringLiteral("F4"));
+        QCOMPARE(gostRes.sheets.first().skippedSectionRows, 1);
+    }
+
+    // 4. Uncertain formula (no cached <v>) and error cell: never executed, flagged as uncertain/incomplete
+    {
+        const QString uncertXlsx = tmp.filePath(QStringLiteral("b02_uncertain.xlsx"));
+        const QString rowsXml = QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Наименование</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>"
+            "<row r=\"2\">"
+            "<c r=\"A2\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"B2\"><f>2*3</f></c>"
+            "</row>"
+            "<row r=\"3\">"
+            "<c r=\"A3\" t=\"inlineStr\"><is><t>EOM_MOTOR</t></is></c>"
+            "<c r=\"B3\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>"
+            "</row>");
+        QVERIFY2(AiTestFixtures::writeMinimalXlsx(uncertXlsx, QStringLiteral("EOM"), rowsXml, &err), qPrintable(err));
+
+        AiExcelSpecExtractResult uRes;
+        QVERIFY2(AiExcelProEngine::extractSpecificationItems(uncertXlsx, QJsonObject{}, uRes, &err), qPrintable(err));
+        QCOMPARE(uRes.items.size(), 0);
+        QCOMPARE(uRes.uncertainItems.size(), 2);
+        QCOMPARE(uRes.hasUncertainQuantities, true);
+        QCOMPARE(uRes.uncertainItems.at(0).qtyAddress, QStringLiteral("EOM!B2"));
+        QCOMPARE(uRes.uncertainItems.at(0).qtyValueType, QStringLiteral("formula_uncertain"));
+        QCOMPARE(uRes.uncertainItems.at(0).hasReliableQty, false);
+        QCOMPARE(uRes.uncertainItems.at(1).qtyAddress, QStringLiteral("EOM!B3"));
+        QCOMPARE(uRes.uncertainItems.at(1).qtyValueType, QStringLiteral("error"));
+
+        const QJsonObject auditUnc = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), uncertXlsx}}}},
+            {QStringLiteral("check_norms"), false},
+            {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(auditUnc, true, &err), qPrintable(err));
+        const QJsonObject ar = auditUnc.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
+        const QString fDump = QString::fromUtf8(QJsonDocument(ar.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(fDump.contains(QStringLiteral("EOM!B2")), qPrintable(fDump));
+    }
+
+    // 5. Enriched XLSX version comparison exposes Sheet!Cell address, value type, and formula uncertainty
+    {
+        QString oldNo, newNo, oldCa, newCa;
+        QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp.path(), oldNo, newNo, oldCa, newCa, &err), qPrintable(err));
+        const QJsonObject cmp = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldNo},
+            {QStringLiteral("file_path_new"), newNo}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(cmp, true, &err), qPrintable(err));
+        const QJsonObject cr = cmp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(cr.value(QStringLiteral("recalculated")).toBool(true), false);
+        const QString dump = QString::fromUtf8(QJsonDocument(cr.value(QStringLiteral("sheet_diffs")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(dump.contains(QStringLiteral("Scope!C2")) && dump.contains(QStringLiteral("\"new_formula_uncertain\":true")), qPrintable(dump));
+    }
+
+    // 6. Cancellation stops extractSpecificationItems cleanly
+    {
+        const QString someXlsx = tmp.filePath(QStringLiteral("b02_cancel.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(someXlsx, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope scope(&cancelled);
+        AiExcelSpecExtractResult cancelOut;
+        QVERIFY(!AiExcelProEngine::extractSpecificationItems(someXlsx, QJsonObject{}, cancelOut, &err));
+        QVERIFY(!err.trimmed().isEmpty());
     }
 }
 
