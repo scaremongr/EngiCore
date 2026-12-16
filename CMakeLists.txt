@@ -65,6 +65,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiLlmClient.h
     src/core/documents/AiOoxmlPackage.h
     src/core/documents/AiWordDocumentModel.h
+    src/core/documents/AiWordEditEngine.h
     src/core/documents/AiWordSchemaAndIds.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
@@ -103,6 +104,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiLlmClient.cpp
     src/core/documents/AiOoxmlPackage.cpp
     src/core/documents/AiWordDocumentModel.cpp
+    src/core/documents/AiWordEditEngine.cpp
     src/core/documents/AiWordSchemaAndIds.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
