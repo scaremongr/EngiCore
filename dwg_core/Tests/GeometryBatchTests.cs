@@ -62,6 +62,14 @@ namespace AiDwgCore.Tests
             Reject(output, "action", Move(), new JObject { ["action"] = new JArray() });
             Reject(output, "action", Move(), JValue.CreateNull());
             Reject(output, "action", Move(), new JValue(42));
+            Reject(output, "unknown_edit", Move(), new JObject { ["op:"] = "unknown_edit" });
+            Reject(output, "action", Move(), new JObject { ["action"] = "move", ["action:"] = "erase" });
+            Reject(output, "handles", Move(), new JObject { ["action"] = "erase",
+                ["handles"] = new JArray(handle), ["handles ["] = new JArray("bad") });
+            var caps = Program.DispatchWithCache(new JObject { ["op"] = "capabilities" }, cache);
+            var actions = caps["modify_actions"].Values<string>().ToArray();
+            check(actions.Length == 28 && actions.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 28 &&
+                actions.Contains("translate") && actions.Contains("script"), "F05 CAD action compatibility");
 
             // A broken restriction must not turn a targeted delete into a whole-layer delete.
             var delete = new JObject { ["action"] = "erase", ["filter_layer"] = "0" };
