@@ -5,7 +5,10 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using ACadSharp;
+using ACadSharp.Blocks;
 using ACadSharp.Entities;
+using ACadSharp.IO;
+using ACadSharp.Tables;
 using AiDwgCore.Audit;
 using AiDwgCore.Builder;
 using AiDwgCore.Converters;
@@ -3348,6 +3351,134 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 Assert(threwLib, "Expected DwgBuilder to reject outside library_path with UnauthorizedAccessException");
 
                 passed.Add("a06_file_boundaries");
+            }
+
+            // ─── Group 31 (B01): Versioned structured block inserts contract, pagination, Model/PaperSpace & XRef ────
+            {
+                // 31a. Verify showcase_2_eom_schematic.dwg against DwgInsertContract
+                var schemInspect = DwgInspector.Inspect(new JObject { ["file_path"] = schemDwg });
+                Assert(DwgInsertContract.ValidateInspectResult(schemInspect, out string cErr),
+                    $"showcase inspect failed contract: {cErr}");
+                Assert(schemInspect["blocks_summary"] is JArray && ((JArray)schemInspect["blocks_summary"]).Count > 0,
+                    "Legacy blocks_summary must be preserved for backward compatibility");
+
+                var breakerGrp = ((JArray)schemInspect["blocks"]).OfType<JObject>()
+                    .FirstOrDefault(b => string.Equals(b.Value<string>("name"), "EOM_BREAKER", StringComparison.OrdinalIgnoreCase));
+                Assert(breakerGrp != null && breakerGrp.Value<int>("count") == 4,
+                    "Expected 4 EOM_BREAKER inserts in structured blocks[]");
+                Assert(breakerGrp.Value<string>("layer") == "ЭОМ_Оборудование",
+                    $"Unexpected separate layer field: {breakerGrp.Value<string>("layer")}");
+
+                var schemInserts = ((JArray)schemInspect["block_inserts"]).OfType<JObject>()
+                    .Where(i => string.Equals(i.Value<string>("name"), "EOM_BREAKER", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                Assert(schemInserts.Count == 4, $"Expected 4 addressable EOM_BREAKER inserts, got {schemInserts.Count}");
+                Assert(schemInserts.All(i => !string.IsNullOrWhiteSpace(i.Value<string>("insert_id")) &&
+                                             !string.IsNullOrWhiteSpace(i.Value<string>("handle")) &&
+                                             i.Value<string>("space") == "ModelSpace" &&
+                                             i.Value<string>("source_kind") == "host"),
+                    "All 4 EOM_BREAKER inserts must carry addressable IDs, handles, space, and host source_kind");
+
+                // 31b. Pagination & scan limit truncation
+                var page1 = DwgInspector.InspectBlockInserts(new JObject
+                {
+                    ["file_path"] = schemDwg,
+                    ["page_size"] = 2,
+                    ["offset"] = 0
+                });
+                Assert(DwgInsertContract.ValidateInspectResult(page1, out cErr), $"page1 contract error: {cErr}");
+                Assert(page1["pagination"].Value<bool>("has_more") == true, "Expected has_more=true on page 1");
+                Assert(page1["pagination"].Value<int>("next_offset") == 2, "Expected next_offset=2");
+                Assert(page1["completeness"].Value<bool>("complete") == false, "Paginated slice must mark complete=false");
+
+                var scanCut = DwgInspector.InspectBlockInserts(new JObject
+                {
+                    ["file_path"] = schemDwg,
+                    ["max_scan_inserts"] = 2
+                });
+                Assert(DwgInsertContract.ValidateInspectResult(scanCut, out cErr), $"scanCut contract error: {cErr}");
+                Assert(scanCut["completeness"].Value<bool>("scan_limit_hit") == true, "Expected scan_limit_hit=true");
+                Assert(scanCut["completeness"].Value<bool>("complete") == false, "Scan limit hit must set complete=false");
+
+                // 31c. Synthetic DWG with ModelSpace + PaperSpace inserts & Empty DWG
+                string b01Dir = Path.Combine(dir, "b01_tests");
+                Directory.CreateDirectory(b01Dir);
+                string emptyDwg = Path.Combine(b01Dir, "empty_blocks.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = emptyDwg,
+                    ["entities"] = new JArray(new JObject { ["type"] = "line", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(100, 0) })
+                });
+                var emptyRes = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = emptyDwg });
+                Assert(DwgInsertContract.ValidateInspectResult(emptyRes, out cErr), $"empty contract error: {cErr}");
+                Assert(((JArray)emptyRes["blocks"]).Count == 0 && ((JArray)emptyRes["block_inserts"]).Count == 0 &&
+                       emptyRes["completeness"].Value<bool>("complete") == true,
+                    "Empty DWG must produce complete=true with empty blocks[] and block_inserts[]");
+
+                string mpDwg = Path.Combine(b01Dir, "model_and_paper.dwg");
+                {
+                    var doc = new CadDocument();
+                    var blkModel = new BlockRecord("VALVE_MODEL");
+                    blkModel.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)));
+                    var blkPaper = new BlockRecord("STAMP_PAPER");
+                    blkPaper.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(20, 0, 0)));
+                    doc.BlockRecords.Add(blkModel);
+                    doc.BlockRecords.Add(blkPaper);
+                    doc.Entities.Add(new Insert(blkModel) { InsertPoint = new XYZ(10, 20, 0) });
+
+                    var paperLayout = doc.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.AssociatedBlock != null);
+                    if (paperLayout != null)
+                        paperLayout.AssociatedBlock.Entities.Add(new Insert(blkPaper) { InsertPoint = new XYZ(5, 5, 0) });
+
+                    DwgWriter.Write(mpDwg, doc);
+                }
+
+                var modelOnly = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = mpDwg, ["space"] = "model" });
+                Assert(DwgInsertContract.ValidateInspectResult(modelOnly, out cErr), cErr);
+                Assert(((JArray)modelOnly["block_inserts"]).Any(i => i.Value<string>("name") == "VALVE_MODEL") &&
+                       !((JArray)modelOnly["block_inserts"]).Any(i => i.Value<string>("name") == "STAMP_PAPER"),
+                    "space=model must return only ModelSpace inserts");
+
+                var paperOnly = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = mpDwg, ["space"] = "paper" });
+                Assert(DwgInsertContract.ValidateInspectResult(paperOnly, out cErr), cErr);
+                Assert(((JArray)paperOnly["block_inserts"]).Any(i => i.Value<string>("name") == "STAMP_PAPER") &&
+                       !((JArray)paperOnly["block_inserts"]).Any(i => i.Value<string>("name") == "VALVE_MODEL"),
+                    "space=paper must return only PaperSpace inserts");
+
+                // 31d. XRef insert enumeration & missing XRef handling
+                string childXrefDwg = Path.Combine(b01Dir, "child_xref.dwg");
+                {
+                    var xdoc = new CadDocument();
+                    var blkX = new BlockRecord("XREF_SENSOR");
+                    blkX.Entities.Add(new Circle(new XYZ(0, 0, 0), 5));
+                    xdoc.BlockRecords.Add(blkX);
+                    xdoc.Entities.Add(new Insert(blkX) { InsertPoint = new XYZ(50, 60, 0) });
+                    DwgWriter.Write(childXrefDwg, xdoc);
+                }
+                string hostWithXrefDwg = Path.Combine(b01Dir, "host_with_xref.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = hostWithXrefDwg,
+                    ["xrefs"] = new JArray(new JObject { ["name"] = "ChildXref", ["file_path"] = childXrefDwg, ["relative_path"] = true }),
+                    ["entities"] = new JArray(new JObject { ["type"] = "line", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(100, 0) })
+                });
+                var xrefOk = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = hostWithXrefDwg, ["include_xref_inserts"] = true });
+                Assert(DwgInsertContract.ValidateInspectResult(xrefOk, out cErr), $"xrefOk contract error: {cErr}");
+                Assert(((JArray)xrefOk["block_inserts"]).Any(i =>
+                    i.Value<string>("name") == "XREF_SENSOR" &&
+                    i.Value<string>("source_kind") == "xref" &&
+                    i.Value<string>("xref_name") == "ChildXref"),
+                    "Expected child XRef insert to appear with source_kind='xref' and xref_name='ChildXref'");
+                Assert(xrefOk["completeness"].Value<bool>("xrefs_resolved") == true, "Expected xrefs_resolved=true");
+
+                File.Delete(childXrefDwg);
+                var xrefMissing = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = hostWithXrefDwg, ["include_xref_inserts"] = true });
+                Assert(DwgInsertContract.ValidateInspectResult(xrefMissing, out cErr), $"xrefMissing contract error: {cErr}");
+                Assert(xrefMissing["completeness"].Value<bool>("xrefs_resolved") == false &&
+                       xrefMissing["completeness"].Value<bool>("complete") == false,
+                    "Missing XRef must force xrefs_resolved=false and completeness.complete=false");
+
+                passed.Add("b01_structured_block_inserts");
             }
 
             swTotal.Stop();

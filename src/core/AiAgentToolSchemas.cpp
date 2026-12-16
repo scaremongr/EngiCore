@@ -352,7 +352,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "inspect_dwg",
-        "Deeply inspect a DWG/DXF drawing (R12–R2025) standalone via AiDwgCore (no AutoCAD required): returns layouts, layers with total line/polyline lengths and closed areas, XRefs, title blocks & block attributes with handles, TEXT/MTEXT/MLEADER/TABLE texts, overridden manual dimensions, and proxy object presence.",
+        "Deeply inspect a DWG/DXF drawing (R12–R2025) standalone via AiDwgCore (no AutoCAD required): returns versioned structured block groups & addressable block_inserts[] (with Model/PaperSpace, layer, layout, attributes, handles, and XRef source), completeness & pagination metadata, layers with total line/polyline lengths and closed areas, XRefs, TEXT/MTEXT/MLEADER/TABLE texts, overridden manual dimensions, and proxy object presence.",
         true, "cad_office",
         QJsonObject{
             {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf).")},
@@ -360,8 +360,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"layout", propString("Optional layout name filter (e.g. 'Model', 'Layout1').")},
             {"layer", propString("Optional layer name substring filter.")},
             {"query", propString("Optional substring filter for texts and block attributes.")},
+            {"view", propString("Output detail level: 'chat' (default compact view) or 'full' (full calculation view with larger block/insert pages).")},
+            {"space", propString("Optional space filter for blocks/inserts: 'all' (default), 'model', or 'paper'.")},
+            {"include_xref_inserts", propBool("Include resolved external XRef inserts in structured blocks[]/block_inserts[] (default true).")},
+            {"offset", propInt("Zero-based insert pagination offset for block_inserts[] (default 0).")},
+            {"page_size", propInt("Max addressable inserts per page in block_inserts[] (default 200 in chat, 1000 in full, max 5000).")},
             {"max_texts", propInt("Max text items returned (default 250, max 1000).")},
-            {"max_blocks", propInt("Max attributed blocks returned (default 200, max 500).")},
+            {"max_blocks", propInt("Max block groups/attributed blocks returned (default 200 in chat, max 5000).")},
             {"include_quantities", propBool("Compute per-layer total lengths and closed areas in Model space (default true).")},
             {"include_block_catalog", propBool("Also return corporate block/symbol catalog (block names, bounding boxes, attribute tags) from this .dwg/.dwt template (default false).")},
             {"mode", propString("Optional mode: '' (standard inspect) or 'block_catalog' (fast corporate symbol library catalog extraction).")}

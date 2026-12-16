@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — B01** (завершён весь этап A: A01–A09). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — B02** (завершены этап A: A01–A09 и карточка B01). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -32,7 +32,7 @@
 | A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Готово · [AiOoxmlArchive.cpp](../src/core/AiOoxmlArchive.cpp), [OOXML_ZIP_DECISION.md](OOXML_ZIP_DECISION.md), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiWordProEngine.cpp](../src/core/AiWordProEngine.cpp), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | A08 | Принудительный локальный профиль | 4–8 | A05, A06 | Готово · [AiPrivacyShield.cpp](../src/core/AiPrivacyShield.cpp), [AiLlmClient.cpp](../src/core/AiLlmClient.cpp), [AiWebTools.cpp](../src/core/AiWebTools.cpp), [AiAgentService.cpp](../src/core/AiAgentService.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiChatSessionPane.cpp](../src/ui/AiChatSessionPane.cpp), [AiStandaloneMainWindow.cpp](../app/AiStandaloneMainWindow.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R17) |
 | A09 | Проверка границ и повторяемый контроль сборки | 4–8 | A01–A08 | Готово · [verify.ps1](../tools/verify.ps1), [VERIFICATION_AND_CI.md](VERIFICATION_AND_CI.md), [AiTestFixtures.cpp](../tests/AiTestFixtures.cpp), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp) |
-| B01 | Структурированные данные о блоках | 7–12 | A02, A04 | Можно начать |
+| B01 | Структурированные данные о блоках | 7–12 | A02, A04 | Готово · [DWG_INSERTS_CONTRACT.md](DWG_INSERTS_CONTRACT.md), [DwgInsertContract.cs](../dwg_core/Core/DwgInsertContract.cs), [DwgInspector.cs](../dwg_core/DwgInspector.cs), [AiDwgEngine.cpp](../src/core/AiDwgEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [AiAgentToolSchemas.cpp](../src/core/AiAgentToolSchemas.cpp), [AiTestFixtures.cpp](../tests/AiTestFixtures.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R11, R12, R16) |
 | B02 | Полное чтение спецификаций и формул | 8–13 | A03, A07 | Можно начать |
 | B03 | Двусторонняя сверка | 10–15 | B01, B02 | Ожидает |
 | B04 | Снимок комплекта и пары ревизий | 5–8 | A04, A06 | Можно начать |

@@ -293,7 +293,8 @@ function Test-AiCoreConfiguration {
         'testToolAccessPolicyMatrixAndR17',
         'testFileBoundaryPolicyAndOwnedCleanup',
         'testA07OoxmlDocxXlsxReadingAndSafety',
-        'testA08LocalPilotProfileZeroOutboundAndRestore'
+        'testA08LocalPilotProfileZeroOutboundAndRestore',
+        'testB01DwgStructuredBlockInsertsContractAndPagination'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -311,7 +312,8 @@ function Test-AiCoreConfiguration {
         'testFileBoundaryPathExtractionAndCanonicalChecks',
         'testOoxmlArchiveLimitsSecurityAndCancellation',
         'testLocalPilotProfileAndOutboundBoundary',
-        'testVerifySummaryJsonContract'
+        'testVerifySummaryJsonContract',
+        'testB01DwgInsertContractSchema'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
@@ -372,12 +374,14 @@ try {
             throw 'CAD self-test failed'
         }
         $report = Get-Content -LiteralPath $cadLog -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 30) {
-            throw "Invalid CAD self-test result (expected >=30 groups). See $cadLog"
+        if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 31) {
+            throw "Invalid CAD self-test result (expected >=31 groups). See $cadLog"
         }
-        if (@($report.result.tests) -notcontains 'a06_file_boundaries') {
-            $totals.mandatory_missing += 1
-            throw "Missing mandatory CAD test group 'a06_file_boundaries' in $cadLog"
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts')) {
+            if (@($report.result.tests) -notcontains $reqCad) {
+                $totals.mandatory_missing += 1
+                throw "Missing mandatory CAD test group '$reqCad' in $cadLog"
+            }
         }
         $totals.cad_groups_passed = [int]$report.result.tests_passed_count
         Write-Host "CAD groups passed: $($report.result.tests_passed_count)"
