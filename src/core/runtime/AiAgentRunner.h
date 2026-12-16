@@ -5,6 +5,7 @@
 #include "AiCore_global.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiDependencyPlan.h"
+#include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunContext.h"
@@ -83,6 +84,9 @@ struct AICORE_EXPORT AiAgentCommandResult {
 struct AICORE_EXPORT AiAgentRunnerDeps {
     using ClockFn = std::function<qint64()>;
     using PolicyRefreshFn = std::function<bool(AiRunContext &runCtxInOut, QString *denialCodeOut, QString *denialReasonOut)>;
+    using EditVerifyFn = std::function<AiEditVerificationOutcome(const QString &toolName,
+                                                                 const QJsonObject &normalizedArgs,
+                                                                 const QJsonObject &toolResult)>;
 
     AiAgentService *toolService = nullptr;
     std::shared_ptr<IAiModelTransport> transport;
@@ -91,6 +95,7 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     PolicyRefreshFn policyRefresh;
     AiPlanStagingService::RevisionCheckFn planRevisionCheck;
     AiPlanStagingService::ApplyActionFn planApplyAction;
+    EditVerifyFn editVerificationGate;
 };
 
 /// Configuration for a single AiAgentRunner execution.
@@ -225,6 +230,8 @@ private:
     AiDependencyPlan mDependencyPlan;
     AiCycleAndNoOpGuard mCycleGuard;
     QJsonObject mIncompleteReport;
+    bool mHasUnverifiedEditFailure = false;
+    AiEditVerificationOutcome mLastEditVerification;
     bool mAwaitingAsyncTransport = false;
 };
 
