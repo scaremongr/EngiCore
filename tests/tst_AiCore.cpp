@@ -29,6 +29,7 @@
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordEditEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
+#include "documents/AiWordStructureEditor.h"
 
 #ifdef AICORE_HAS_UI
 #include "AiChangeRegisterWidget.h"
@@ -43,6 +44,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDomDocument>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -257,6 +259,7 @@ private slots:
     void testOff02WordUnifiedDocumentModelAndCompleteness();
     void testOff03StampFieldsCellSchemaAndIdAllocator();
     void testOff04WordRangeReplacementsAndAtomicBatch();
+    void testOff05WordStructuralTableAndBlockEdits();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -5489,6 +5492,235 @@ void tst_AiCore::testOff04WordRangeReplacementsAndAtomicBatch()
         req.expectedRevisionSha256 = origShaHex;
         QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
         QVERIFY(!QFileInfo::exists(staleOut));
+    }
+}
+
+void tst_AiCore::testOff05WordStructuralTableAndBlockEdits()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Delete first block & move second block by original snapshot ref while keeping GOST stamps intact
+    {
+        const QString gostSrc = tmp.filePath(QStringLiteral("off05_gost.docx"));
+        const QJsonObject built = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", gostSrc},
+            {"code", QStringLiteral("ШИФР-ОФФ05")},
+            {"project_name", QStringLiteral("Стенд П-5")},
+            {"include_gost_frame", true},
+            {"blocks", QJsonArray{
+                QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Block Zero RemoveMe")}},
+                QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Block One MoveAfterTable")}},
+                QJsonObject{{"type", "table"}, {"headers", QJsonArray{QStringLiteral("Tag"), QStringLiteral("Qty")}},
+                            {"rows", QJsonArray{QJsonArray{QStringLiteral("QF1"), QStringLiteral("2")},
+                                                QJsonArray{QStringLiteral("QF2"), QStringLiteral("4")}}}}
+            }}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(built, true, &err), qPrintable(err));
+
+        AiOoxmlPackage srcPkg;
+        QVERIFY2(srcPkg.open(gostSrc, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        const QByteArray ftr1Sha = srcPkg.partSha256(QStringLiteral("word/footer1.xml"));
+        const QByteArray ftr2Sha = srcPkg.partSha256(QStringLiteral("word/footer2.xml"));
+
+        const QString structOut = tmp.filePath(QStringLiteral("off05_gost_moved.docx"));
+        AiWordStructureEditRequest req;
+        req.sourcePath = gostSrc;
+        req.outputPath = structOut;
+        req.ops = {
+            // body/p[0] is Block Zero RemoveMe, body/p[1] is Block One MoveAfterTable, body/tbl[0] is table
+            AiWordStructureOp{QStringLiteral("del_p0"), AiWordStructureOp::Kind::DeleteBlock,
+                              QStringLiteral("word/document.xml"), QStringLiteral("body/p[0]")},
+            AiWordStructureOp{QStringLiteral("mv_p1"), AiWordStructureOp::Kind::MoveBlock,
+                              QStringLiteral("word/document.xml"), QStringLiteral("body/p[1]"), QString(),
+                              QStringLiteral("body/tbl[0]"), false /* after table */}
+        };
+        AiWordStructureEditResult res;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req, res), qPrintable(res.error));
+        QCOMPARE(res.opsApplied, 2);
+
+        AiOoxmlPackage outPkg;
+        QVERIFY2(outPkg.open(structOut, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY2(outPkg.audit().ok, qPrintable(outPkg.audit().errors.join(QStringLiteral("; "))));
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/footer1.xml")), ftr1Sha);
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/footer2.xml")), ftr2Sha);
+
+        AiWordDocumentModel om;
+        QVERIFY2(AiWordDocumentModel::loadFromPackage(outPkg, om, &err), qPrintable(err));
+        QVERIFY(!om.mainBody.plainText().contains(QStringLiteral("RemoveMe")));
+        QCOMPARE(om.mainBody.blocks.at(0).kind, AiWordBlock::Kind::Table);
+        QCOMPARE(om.mainBody.blocks.at(1).paragraph.text, QStringLiteral("Block One MoveAfterTable"));
+    }
+
+    // 2. Edit cell text on 05_nested_table_bookmark_hyperlink preserving nested table, bookmark & hyperlink
+    {
+        QList<AiOff01DocxCase> matrix;
+        QStringList broken;
+        QVERIFY2(AiTestFixtures::buildOff01DocxMatrix(tmp.filePath(QStringLiteral("mtx05")), matrix, broken, &err), qPrintable(err));
+        const QString nestedSrc = matrix.at(4).filePath;
+        const QString nestedOut = tmp.filePath(QStringLiteral("off05_nested_edited.docx"));
+
+        AiWordStructureEditRequest req;
+        req.sourcePath = nestedSrc;
+        req.outputPath = nestedOut;
+        AiWordStructureOp editOp;
+        editOp.opId = QStringLiteral("edit_c00");
+        editOp.kind = AiWordStructureOp::Kind::EditCellTextPreservingChildren;
+        editOp.targetBlockPath = QStringLiteral("body/tbl[0]");
+        editOp.rowIndex = 0;
+        editOp.colIndex = 0;
+        editOp.cellText = QStringLiteral("Updated Anchor Text");
+        req.ops.append(editOp);
+
+        AiWordStructureEditResult res;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req, res), qPrintable(res.error));
+
+        AiWordDocumentModel om;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(nestedOut, om, &err), qPrintable(err));
+        const AiWordTableCell &cell00 = om.topLevelTables().at(0)->rows.at(0).cells.at(0);
+        const QString cTxt = cell00.plainText();
+        QVERIFY2(cTxt.contains(QStringLiteral("Updated Anchor Text")), qPrintable(cTxt));
+        QVERIFY2(cTxt.contains(QStringLiteral("NestedKeep")), qPrintable(cTxt));
+        QVERIFY(cell00.blocks.at(0).paragraph.bookmarkNames.contains(QStringLiteral("bmEquip")));
+    }
+
+    // 3. Table rows/cols insert/delete, SetColumnWidths, MergeCells & SplitCell
+    {
+        const QString tblSrc = tmp.filePath(QStringLiteral("off05_tbl.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(tblSrc, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>")},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:body><w:tbl>"
+                "<w:tblPr/><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>"
+                "<w:tr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc></w:tr>"
+                "<w:tr><w:tc><w:p><w:r><w:t>R1C1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R1C2</w:t></w:r></w:p></w:tc></w:tr>"
+                "</w:tbl><w:sectPr/></w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        const QString mergedOut = tmp.filePath(QStringLiteral("off05_tbl_merged.docx"));
+        AiWordStructureEditRequest req1;
+        req1.sourcePath = tblSrc;
+        req1.outputPath = mergedOut;
+
+        AiWordStructureOp insRow;
+        insRow.opId = QStringLiteral("ins_r");
+        insRow.kind = AiWordStructureOp::Kind::InsertTableRow;
+        insRow.targetBlockPath = QStringLiteral("body/tbl[0]");
+        insRow.rowTexts = QStringList{QStringLiteral("R2C1"), QStringLiteral("R2C2")};
+
+        AiWordStructureOp insCol;
+        insCol.opId = QStringLiteral("ins_c");
+        insCol.kind = AiWordStructureOp::Kind::InsertTableColumn;
+        insCol.targetBlockPath = QStringLiteral("body/tbl[0]");
+        insCol.colIndex = 2;
+        insCol.newColWidthDxa = 2400;
+        insCol.rowTexts = QStringList{QStringLiteral("H3"), QStringLiteral("R1C3"), QStringLiteral("R2C3")};
+
+        AiWordStructureOp setW;
+        setW.opId = QStringLiteral("set_w");
+        setW.kind = AiWordStructureOp::Kind::SetColumnWidths;
+        setW.targetBlockPath = QStringLiteral("body/tbl[0]");
+        setW.colWidthsDxa = {2000, 3500, 2500};
+
+        AiWordStructureOp mergeOp;
+        mergeOp.opId = QStringLiteral("merge_2x2");
+        mergeOp.kind = AiWordStructureOp::Kind::MergeCells;
+        mergeOp.targetBlockPath = QStringLiteral("body/tbl[0]");
+        mergeOp.rowIndex = 1;
+        mergeOp.endRowIndex = 2;
+        mergeOp.colIndex = 0;
+        mergeOp.endColIndex = 1;
+
+        req1.ops = {insRow, insCol, setW, mergeOp};
+        AiWordStructureEditResult res1;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req1, res1), qPrintable(res1.error));
+
+        AiWordDocumentModel m1;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(mergedOut, m1, &err), qPrintable(err));
+        const AiWordTable *t1 = m1.topLevelTables().at(0);
+        QCOMPARE(t1->rows.size(), 3);
+        QCOMPARE(t1->totalCols, 3);
+        QCOMPARE(t1->gridColWidthsDxa, QList<int>({2000, 3500, 2500}));
+        QCOMPARE(t1->hasMergedCells, true);
+        QCOMPARE(t1->rows.at(1).cells.at(0).gridSpan, 2);
+        QCOMPARE(t1->rows.at(1).cells.at(0).vMerge, QStringLiteral("restart"));
+
+        // Now SplitCell, DeleteTableRow(2), DeleteTableColumn(2)
+        const QString splitOut = tmp.filePath(QStringLiteral("off05_tbl_split.docx"));
+        AiWordStructureEditRequest req2;
+        req2.sourcePath = mergedOut;
+        req2.outputPath = splitOut;
+
+        AiWordStructureOp splitOp;
+        splitOp.opId = QStringLiteral("split_m");
+        splitOp.kind = AiWordStructureOp::Kind::SplitCell;
+        splitOp.targetBlockPath = QStringLiteral("body/tbl[0]");
+        splitOp.rowIndex = 1;
+        splitOp.colIndex = 0;
+
+        AiWordStructureOp delRow;
+        delRow.opId = QStringLiteral("del_r2");
+        delRow.kind = AiWordStructureOp::Kind::DeleteTableRow;
+        delRow.targetBlockPath = QStringLiteral("body/tbl[0]");
+        delRow.rowIndex = 2;
+
+        AiWordStructureOp delCol;
+        delCol.opId = QStringLiteral("del_c2");
+        delCol.kind = AiWordStructureOp::Kind::DeleteTableColumn;
+        delCol.targetBlockPath = QStringLiteral("body/tbl[0]");
+        delCol.colIndex = 2;
+
+        req2.ops = {splitOp, delRow, delCol};
+        AiWordStructureEditResult res2;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req2, res2), qPrintable(res2.error));
+
+        AiWordDocumentModel m2;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(splitOut, m2, &err), qPrintable(err));
+        const AiWordTable *t2 = m2.topLevelTables().at(0);
+        QCOMPARE(t2->rows.size(), 2);
+        QCOMPARE(t2->totalCols, 2);
+        QCOMPARE(t2->hasMergedCells, false);
+
+        // 4. Ragged table rejection + invalid widths + conflict + cancel checks
+        QDomDocument raggedDom;
+        QVERIFY(raggedDom.setContent(QByteArray(
+            "<w:tbl xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>")));
+        QString gridErr;
+        QCOMPARE(AiWordStructureEditor::validateTableGrid(raggedDom.documentElement(), &gridErr), false);
+        QVERIFY(!gridErr.isEmpty());
+
+        const QString badOut = tmp.filePath(QStringLiteral("off05_bad.docx"));
+        AiWordStructureEditRequest badReq;
+        badReq.sourcePath = tblSrc;
+        badReq.outputPath = badOut;
+        setW.colWidthsDxa = {1000}; // wrong col count (1 != 2)
+        badReq.ops = {setW};
+        AiWordStructureEditResult badRes;
+        QCOMPARE(AiWordStructureEditor::applyStructuralEdits(badReq, badRes), false);
+        QVERIFY(!QFileInfo::exists(badOut));
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QCOMPARE(AiWordStructureEditor::applyStructuralEdits(req1, badRes), false);
     }
 }
 
