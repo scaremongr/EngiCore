@@ -78,6 +78,14 @@
 #include <QUuid>
 #include <QtTest>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 namespace {
 
 class DemoHostBridge final : public IAiHostBridge
@@ -286,6 +294,7 @@ private slots:
     void testOff13ExcelWorkbookModelAndDependencyGraph();
     void testOff14ExcelLocalRecalculationAndTargetedEdits();
     void testOff15ReproducibleVolumeAssemblyAndIntegrityGate();
+    void testF01PilotBaselineOfflineR12AndR10();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -7943,6 +7952,174 @@ void tst_AiCore::testOff15ReproducibleVolumeAssemblyAndIntegrityGate()
         QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(cancelReq, cancelRes));
         QVERIFY(!QFileInfo::exists(cancelRes.volumePdfPath));
     }
+}
+
+void tst_AiCore::testF01PilotBaselineOfflineR12AndR10()
+{
+    const AiScopedRuntimeProfile localPilotGuard(AiRuntimeProfile::LocalPilot);
+    AiPrivacyShield::resetOutboundCounters();
+
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Offline R12 reproducible baseline: showcase_2_eom_schematic.dwg (4 EOM_BREAKER) vs spec (9)
+    const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    QVERIFY2(!dwgSrc.isEmpty(), "Missing required showcase_2_eom_schematic.dwg fixture for F01 R12 baseline.");
+
+    const QString dwgCopy = tmp.filePath(QStringLiteral("f01_r12_eom.dwg"));
+    QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
+    const QString origDwgSha = AiTestFixtures::snapshotFile(dwgCopy).sha256;
+
+    const QString specR12 = tmp.filePath(QStringLiteral("f01_r12_spec.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(specR12, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    const QString origSpecSha = AiTestFixtures::snapshotFile(specR12).sha256;
+
+    const QString brokenXlsx = tmp.filePath(QStringLiteral("f01_r10_broken.xlsx"));
+    {
+        QFile bf(brokenXlsx);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    auto queryProcessPeakWorkingSetKb = []() -> quint64 {
+#ifdef Q_OS_WIN
+        PROCESS_MEMORY_COUNTERS pmc{};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            return static_cast<quint64>(pmc.PeakWorkingSetSize / 1024);
+        }
+#endif
+        return 0;
+    };
+
+    QElapsedTimer r12Timer;
+    r12Timer.start();
+
+    AiChangeRegisterRequest r12SvcReq;
+    r12SvcReq.currentEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwgCopy}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), specR12}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    const AiChangeRegisterResult r12SvcRes = AiChangeRegisterService::run(r12SvcReq);
+    QVERIFY2(r12SvcRes.ok, qPrintable(r12SvcRes.error));
+    QCOMPARE(r12SvcRes.complete, true);
+    QVERIFY(r12SvcRes.openRemarksCount >= 1);
+
+    auto runCli = [&](const QStringList &cliArgs, int &exitCodeOut, QByteArray &stdoutOut) {
+        QProcess proc;
+        proc.start(cliExe, cliArgs);
+        QVERIFY2(proc.waitForStarted(10000), qPrintable(proc.errorString()));
+        QVERIFY2(proc.waitForFinished(60000), "AiCoreCheck timed out in F01 baseline");
+        exitCodeOut = proc.exitCode();
+        stdoutOut = proc.readAllStandardOutput();
+    };
+
+    auto writeManifest = [&](const QString &path, const QJsonObject &m) {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(m).toJson(QJsonDocument::Indented));
+    };
+
+    const QString mR12 = tmp.filePath(QStringLiteral("manifest_f01_r12.json"));
+    const QString outR12 = tmp.filePath(QStringLiteral("out_f01_r12"));
+    writeManifest(mR12, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("f01_r12_eom.dwg"), QStringLiteral("f01_r12_spec.xlsx")}}
+    });
+    int code = -1;
+    QByteArray outBytes;
+    runCli({QStringLiteral("--input"), mR12, QStringLiteral("--out"), outR12}, code, outBytes);
+    const qint64 r12ElapsedMs = r12Timer.elapsed();
+    const quint64 peakKb = queryProcessPeakWorkingSetKb();
+
+    QCOMPARE(code, 10);
+    const QJsonObject cliR12 = QJsonDocument::fromJson(outBytes).object();
+    QCOMPARE(cliR12.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(cliR12.value(QStringLiteral("complete")).toBool(), true);
+    QCOMPARE(cliR12.value(QStringLiteral("outbound_network_attempts")).toInt(-1), 0);
+
+    QJsonObject regR12;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(outR12 + QStringLiteral("/register.json"), regR12, &err), qPrintable(err));
+    QCOMPARE(regR12.value(QStringLiteral("complete")).toBool(false), true);
+    QCOMPARE(regR12.value(QStringLiteral("verification_status")).toString(), QStringLiteral("verified"));
+    QVERIFY(QFileInfo::exists(outR12 + QStringLiteral("/register.xlsx")));
+
+    bool foundEomBreaker = false;
+    for (const QJsonValue &rv : regR12.value(QStringLiteral("remarks")).toArray()) {
+        const QJsonObject ro = rv.toObject();
+        if (ro.value(QStringLiteral("item_key")).toString().compare(QStringLiteral("EOMBREAKER"), Qt::CaseInsensitive) == 0 ||
+            ro.value(QStringLiteral("item_label")).toString().compare(QStringLiteral("EOM_BREAKER"), Qt::CaseInsensitive) == 0) {
+            foundEomBreaker = true;
+            QCOMPARE(ro.value(QStringLiteral("current_dwg_qty")).toDouble(), 4.0);
+            QCOMPARE(ro.value(QStringLiteral("current_spec_qty")).toDouble(), 9.0);
+            QCOMPARE(ro.value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+            const QString srcSummary = ro.value(QStringLiteral("sources")).toObject().value(QStringLiteral("summary")).toString();
+            QVERIFY2(srcSummary.contains(QStringLiteral("B2")), qPrintable(srcSummary));
+        }
+    }
+    QVERIFY2(foundEomBreaker, "Expected EOM_BREAKER finding with dwg=4, spec=9, diff=5, addr=B2 in F01 R12");
+
+    // 2. Offline R10 incomplete/broken workbook baseline: broken.xlsx ("not a workbook") -> partial/failed, never clean
+    QElapsedTimer r10Timer;
+    r10Timer.start();
+
+    AiChangeRegisterRequest r10SvcReq;
+    r10SvcReq.currentEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), brokenXlsx}, {QStringLiteral("logical_id"), QStringLiteral("broken_spec")}}
+    };
+    const AiChangeRegisterResult r10SvcRes = AiChangeRegisterService::run(r10SvcReq);
+    QVERIFY2(r10SvcRes.ok, qPrintable(r10SvcRes.error));
+    QCOMPARE(r10SvcRes.complete, false);
+    QCOMPARE(r10SvcRes.verificationStatus, QStringLiteral("partial"));
+    QVERIFY(!r10SvcRes.registerJson.value(QStringLiteral("unchecked_items")).toArray().isEmpty());
+
+    const QString mR10 = tmp.filePath(QStringLiteral("manifest_f01_r10.json"));
+    const QString outR10 = tmp.filePath(QStringLiteral("out_f01_r10"));
+    writeManifest(mR10, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("f01_r10_broken.xlsx")}}
+    });
+    runCli({QStringLiteral("--input"), mR10, QStringLiteral("--out"), outR10}, code, outBytes);
+    const qint64 r10ElapsedMs = r10Timer.elapsed();
+
+    QCOMPARE(code, 20);
+    const QJsonObject cliR10 = QJsonDocument::fromJson(outBytes).object();
+    QCOMPARE(cliR10.value(QStringLiteral("complete")).toBool(true), false);
+    QCOMPARE(cliR10.value(QStringLiteral("outbound_network_attempts")).toInt(-1), 0);
+
+    QJsonObject regR10;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(outR10 + QStringLiteral("/register.json"), regR10, &err), qPrintable(err));
+    QCOMPARE(regR10.value(QStringLiteral("complete")).toBool(true), false);
+    QCOMPARE(regR10.value(QStringLiteral("verification_status")).toString(), QStringLiteral("partial"));
+    QVERIFY(!regR10.value(QStringLiteral("unchecked_items")).toArray().isEmpty());
+
+    // 3. Cancellation flag test
+    const QString cancelFlag = tmp.filePath(QStringLiteral("f01_cancel.flag"));
+    {
+        QFile cf(cancelFlag);
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("stop");
+    }
+    const QString outCancel = tmp.filePath(QStringLiteral("out_f01_cancel"));
+    runCli({QStringLiteral("--input"), mR12, QStringLiteral("--out"), outCancel, QStringLiteral("--cancel-file"), cancelFlag}, code, outBytes);
+    QCOMPARE(code, 30);
+    QVERIFY(!QFileInfo::exists(outCancel + QStringLiteral("/register.json")));
+
+    // Source files untouched & zero outbound attempts in LocalPilot
+    QCOMPARE(AiTestFixtures::snapshotFile(dwgCopy).sha256, origDwgSha);
+    QCOMPARE(AiTestFixtures::snapshotFile(specR12).sha256, origSpecSha);
+    QCOMPARE(AiPrivacyShield::outboundCounters().totalNetworkAttempts(), quint64(0));
+    QVERIFY(r12ElapsedMs >= 0 && r10ElapsedMs >= 0);
+    qInfo() << "F01 baseline metrics:"
+            << "r12_ms=" << r12ElapsedMs
+            << "r10_ms=" << r10ElapsedMs
+            << "peak_working_set_kb=" << peakKb;
 }
 
 QTEST_MAIN(tst_AiCore)

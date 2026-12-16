@@ -316,7 +316,8 @@ function Test-AiCoreConfiguration {
         'testOff12WordVisualPreviewEngineAndShift',
         'testOff13ExcelWorkbookModelAndDependencyGraph',
         'testOff14ExcelLocalRecalculationAndTargetedEdits',
-        'testOff15ReproducibleVolumeAssemblyAndIntegrityGate'
+        'testOff15ReproducibleVolumeAssemblyAndIntegrityGate',
+        'testF01PilotBaselineOfflineR12AndR10'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -446,10 +447,11 @@ try {
     $runTimer.Stop()
     $finishedAtUtc = [DateTime]::UtcNow.ToString('o')
     $unavailableChecks = @(
-        'R14: ambiguous / partial cross-doc item matching & scope selection (planned in B03)',
-        'R18: stale version conflict on re-applying confirmed revision & idempotent publish (planned in C01/D02)',
-        'Live VProject database host integration test (planned in C01)',
-        'External cloud LLM, cloud processing, and source-file overwrite publishing (excluded from Stage A pilot)'
+        'Live VProject database host integration test (requires host VProject-side adaptation beyond AiCore)',
+        'C03 two-engineer live field timing study (offline pilot protocol and scorer verified; field run performed externally)',
+        'C04 clean second-machine deployment validation by independent reviewer',
+        'LibreOffice headless soffice.exe conversion (not installed on verification host; graceful editor_unavailable degradation verified)',
+        'External cloud LLM, cloud processing, and source-file overwrite publishing (excluded in LocalPilot profile)'
     )
     $summaryObj = [ordered]@{
         schema_version = 1
