@@ -33,6 +33,7 @@
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiWordEditEngine.h"
+#include "documents/AiWordPackageMerger.h"
 #include "documents/AiWordReviewEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
@@ -276,6 +277,7 @@ private slots:
     void testOff06WordTrackChangesAndComments();
     void testOff07WordStructuralDiffAndRedlineDocx();
     void testOff08WordTemplateGeneratorAndComplexCoverage();
+    void testOff09WordPartGraphMergeAndPackageTypes();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff11OfficeConversionAdapterIsolationAndCancel();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
@@ -7354,6 +7356,224 @@ void tst_AiCore::testOff08WordTemplateGeneratorAndComplexCoverage()
         std::atomic_bool cancelFlag{true};
         AiToolCancelScope cancelScope(&cancelFlag);
         QVERIFY(!AiWordTemplateGenerator::generateFromTemplate(badReq, badRes));
+    }
+}
+
+void tst_AiCore::testOff09WordPartGraphMergeAndPackageTypes()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    QByteArray imgBytesA, imgBytesB;
+    {
+        QImage ia(4, 4, QImage::Format_RGB32);
+        ia.fill(Qt::green);
+        QBuffer ba(&imgBytesA);
+        ba.open(QIODevice::WriteOnly);
+        ia.save(&ba, "PNG");
+
+        QImage ib(4, 4, QImage::Format_RGB32);
+        ib.fill(Qt::magenta);
+        QBuffer bb(&imgBytesB);
+        bb.open(QIODevice::WriteOnly);
+        ib.save(&bb, "PNG");
+    }
+
+    auto makeCollidingDocx = [&](const QString &outPath,
+                                 const QString &markerText,
+                                 const QByteArray &imgBytes,
+                                 const QString &mainContentType,
+                                 const QByteArray &vbaBytes = QByteArray(),
+                                 const QByteArray &extraChart = QByteArray()) -> bool {
+        QString extraCt;
+        QString extraRel;
+        QList<QPair<QString, QByteArray>> parts;
+        if (!vbaBytes.isEmpty()) {
+            extraCt += QStringLiteral("<Default Extension=\"bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/>");
+            extraRel += QStringLiteral("<Relationship Id=\"rId9\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/>");
+            parts << qMakePair(QStringLiteral("word/vbaProject.bin"), vbaBytes);
+        }
+        if (!extraChart.isEmpty()) {
+            extraCt += QStringLiteral("<Override PartName=\"/word/charts/chart1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>");
+            parts << qMakePair(QStringLiteral("word/charts/chart1.xml"), extraChart);
+        }
+
+        const QByteArray ctXml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Default Extension=\"png\" ContentType=\"image/png\"/>"
+            "%1"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"%2\"/>"
+            "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+            "<Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/>"
+            "<Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>"
+            "<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>"
+            "</Types>").arg(extraCt, mainContentType).toUtf8();
+
+        const QByteArray rootRels = QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>");
+        const QByteArray docRels = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image1.png\"/>"
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+            "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>"
+            "<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/>"
+            "<Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"comments.xml\"/>"
+            "%1</Relationships>").arg(extraRel).toUtf8();
+        const QByteArray docXml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+            "<w:body>"
+            "<w:p><w:pPr><w:pStyle w:val=\"CustomHeading\"/><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>"
+            "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>%1</w:t></w:r><w:commentRangeEnd w:id=\"1\"/>"
+            "<w:r><w:commentReference w:id=\"1\"/></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r></w:p>"
+            "<w:p><w:r><w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">"
+            "<wp:extent cx=\"914400\" cy=\"914400\"/><wp:docPr id=\"1\" name=\"Pic1\"/>"
+            "<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<pic:nvPicPr><pic:cNvPr id=\"2\" name=\"Pic1\"/><pic:cNvPicPr/></pic:nvPicPr>"
+            "<pic:blipFill><a:blip r:embed=\"rId1\"/></pic:blipFill>"
+            "<pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+            "<w:sectPr/></w:body></w:document>").arg(markerText).toUtf8();
+        const QByteArray stylesXml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:style w:type=\"paragraph\" w:styleId=\"CustomHeading\"><w:name w:val=\"Custom_%1\"/></w:style>"
+            "</w:styles>").arg(markerText).toUtf8();
+        const QByteArray numXml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:abstractNum w:abstractNumId=\"1\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/></w:lvl></w:abstractNum>"
+            "<w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num></w:numbering>");
+        const QByteArray footXml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:footnote w:id=\"1\"><w:p><w:r><w:t>Footnote_%1</w:t></w:r></w:p></w:footnote>"
+            "</w:footnotes>").arg(markerText).toUtf8();
+        const QByteArray commXml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:comment w:id=\"1\" w:author=\"Author_%1\"><w:p><w:r><w:t>Comment_%1</w:t></w:r></w:p></w:comment>"
+            "</w:comments>").arg(markerText).toUtf8();
+
+        parts << qMakePair(QStringLiteral("[Content_Types].xml"), ctXml)
+              << qMakePair(QStringLiteral("_rels/.rels"), rootRels)
+              << qMakePair(QStringLiteral("word/_rels/document.xml.rels"), docRels)
+              << qMakePair(QStringLiteral("word/document.xml"), docXml)
+              << qMakePair(QStringLiteral("word/styles.xml"), stylesXml)
+              << qMakePair(QStringLiteral("word/numbering.xml"), numXml)
+              << qMakePair(QStringLiteral("word/footnotes.xml"), footXml)
+              << qMakePair(QStringLiteral("word/comments.xml"), commXml)
+              << qMakePair(QStringLiteral("word/media/image1.png"), imgBytes);
+        return AiTestFixtures::writeCustomOoxmlPackage(outPath, parts, &err);
+    };
+
+    const QString docxCt = QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+    const QString docmCt = QStringLiteral("application/vnd.ms-word.document.macroEnabled.main+xml");
+    const QString dotxCt = QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml");
+    const QString dotmCt = QStringLiteral("application/vnd.ms-word.template.macroEnabled.main+xml");
+
+    const QString docA = tmp.filePath(QStringLiteral("merge_a.docx"));
+    const QString docB = tmp.filePath(QStringLiteral("merge_b.docx"));
+    QVERIFY2(makeCollidingDocx(docA, QStringLiteral("AlphaPart"), imgBytesA, docxCt), qPrintable(err));
+    QVERIFY2(makeCollidingDocx(docB, QStringLiteral("BetaPart"), imgBytesB, docxCt), qPrintable(err));
+
+    // 1. Merge two DOCX packages with colliding IDs -> zero lost media/footnotes/comments/styles/numbering/drawings
+    const QString mergedDocx = tmp.filePath(QStringLiteral("merged.docx"));
+    {
+        AiWordMergeRequest mreq;
+        mreq.inputPaths << docA << docB;
+        mreq.outputPath = mergedDocx;
+        AiWordMergeResult mres;
+        QVERIFY2(AiWordPackageMerger::mergePackages(mreq, mres), qPrintable(mres.error));
+        QCOMPARE(mres.detectedOutputKind, QStringLiteral("docx"));
+        QCOMPARE(mres.remappedMediaCount, 1);
+        QCOMPARE(mres.remappedStylesCount, 1);
+        QCOMPARE(mres.remappedNumberingCount, 1);
+        QCOMPARE(mres.remappedFootnotesCount, 1);
+        QCOMPARE(mres.remappedCommentsCount, 1);
+        QVERIFY(mres.remappedDrawingsCount >= 1);
+        QVERIFY(mres.packageAudit.ok);
+    }
+
+    {
+        AiOoxmlPackage outPkg;
+        QVERIFY2(outPkg.open(mergedDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QCOMPARE(AiWordPackageMerger::classifyWordPackageKind(outPkg), QStringLiteral("docx"));
+        QVERIFY(outPkg.partBytes(QStringLiteral("word/media/image1.png")) == imgBytesA);
+        QVERIFY(outPkg.partBytes(QStringLiteral("word/media/m1_image1.png")) == imgBytesB);
+
+        AiWordDocumentModel wm;
+        QVERIFY2(AiWordDocumentModel::loadFromPackage(outPkg, wm, &err), qPrintable(err));
+        QCOMPARE(wm.footnotes.size(), 2);
+        QCOMPARE(wm.comments.size(), 2);
+        QVERIFY(wm.mainBody.plainText().contains(QStringLiteral("AlphaPart")));
+        QVERIFY(wm.mainBody.plainText().contains(QStringLiteral("BetaPart")));
+    }
+
+    // 2. Discriminate DOCX / DOCM / DOTX / DOTM by content & refuse extension mismatch or complex unsupported merge before write
+    {
+        const QString pDocm = tmp.filePath(QStringLiteral("kind.docm"));
+        const QString pDotx = tmp.filePath(QStringLiteral("kind.dotx"));
+        const QString pDotm = tmp.filePath(QStringLiteral("kind.dotm"));
+        QVERIFY2(makeCollidingDocx(pDocm, QStringLiteral("Macro"), imgBytesA, docmCt, QByteArray("vba1")), qPrintable(err));
+        QVERIFY2(makeCollidingDocx(pDotx, QStringLiteral("Tpl"), imgBytesA, dotxCt), qPrintable(err));
+        QVERIFY2(makeCollidingDocx(pDotm, QStringLiteral("MacroTpl"), imgBytesA, dotmCt, QByteArray("vba2")), qPrintable(err));
+
+        for (const auto &pair : QList<QPair<QString, QString>>{
+                 {pDocm, QStringLiteral("docm")},
+                 {pDotx, QStringLiteral("dotx")},
+                 {pDotm, QStringLiteral("dotm")}}) {
+            AiOoxmlPackage p;
+            QVERIFY2(p.open(pair.first, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+            QCOMPARE(AiWordPackageMerger::classifyWordPackageKind(p), pair.second);
+        }
+
+        // Merging DOCM + DOCX into ".docx" must fail BEFORE creating output
+        AiWordMergeRequest mismatchReq;
+        mismatchReq.inputPaths << pDocm << docB;
+        mismatchReq.outputPath = tmp.filePath(QStringLiteral("bad_macro_as_docx.docx"));
+        AiWordMergeResult mismatchRes;
+        QVERIFY(!AiWordPackageMerger::mergePackages(mismatchReq, mismatchRes));
+        QVERIFY(!QFileInfo::exists(mismatchReq.outputPath));
+
+        // Merging two VBA projects must fail BEFORE creating output
+        AiWordMergeRequest dualVbaReq;
+        dualVbaReq.inputPaths << pDocm << pDotm;
+        dualVbaReq.outputPath = tmp.filePath(QStringLiteral("bad_dual_vba.docm"));
+        AiWordMergeResult dualVbaRes;
+        QVERIFY(!AiWordPackageMerger::mergePackages(dualVbaReq, dualVbaRes));
+        QVERIFY(!QFileInfo::exists(dualVbaReq.outputPath));
+
+        // Secondary with chart fails cleanly BEFORE creating output
+        const QString pChart = tmp.filePath(QStringLiteral("chart_sec.docx"));
+        QVERIFY2(makeCollidingDocx(pChart, QStringLiteral("Chart"), imgBytesB, docxCt, QByteArray(),
+                                   QByteArray("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>")),
+                 qPrintable(err));
+        AiWordMergeRequest chartReq;
+        chartReq.inputPaths << docA << pChart;
+        chartReq.outputPath = tmp.filePath(QStringLiteral("bad_chart_merge.docx"));
+        AiWordMergeResult chartRes;
+        QVERIFY(!AiWordPackageMerger::mergePackages(chartReq, chartRes));
+        QVERIFY(!QFileInfo::exists(chartReq.outputPath));
+
+        // Cancellation
+        AiWordMergeRequest cancelReq;
+        cancelReq.inputPaths << docA << docB;
+        cancelReq.outputPath = tmp.filePath(QStringLiteral("cancel_merge.docx"));
+        AiWordMergeResult cancelRes;
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordPackageMerger::mergePackages(cancelReq, cancelRes));
+        QVERIFY(!QFileInfo::exists(cancelReq.outputPath));
     }
 }
 

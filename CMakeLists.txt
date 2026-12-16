@@ -71,6 +71,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordDocumentModel.h
     src/core/documents/AiWordDiffRedlineEngine.h
     src/core/documents/AiWordEditEngine.h
+    src/core/documents/AiWordPackageMerger.h
     src/core/documents/AiWordReviewEngine.h
     src/core/documents/AiWordSchemaAndIds.h
     src/core/documents/AiWordStructureEditor.h
@@ -118,6 +119,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordDocumentModel.cpp
     src/core/documents/AiWordDiffRedlineEngine.cpp
     src/core/documents/AiWordEditEngine.cpp
+    src/core/documents/AiWordPackageMerger.cpp
     src/core/documents/AiWordReviewEngine.cpp
     src/core/documents/AiWordSchemaAndIds.cpp
     src/core/documents/AiWordStructureEditor.cpp
