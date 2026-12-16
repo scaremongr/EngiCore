@@ -11,6 +11,7 @@
 #include "contracts/AiContractValidator.h"
 #include "contracts/AiCoreContracts.h"
 #include "documents/AiOoxmlPackage.h"
+#include "runtime/AiModelTransport.h"
 
 #include <QDir>
 #include <QFile>
@@ -38,6 +39,7 @@ private slots:
     void testOff01OoxmlPackageGraphAndCorpusMatrix();
     void testF02ContractAdapterRoundtripAndR15R16();
     void testF05ContractCompatibilitySchemasAndLegacyFixtures();
+    void testAg01RecordedTransportAndReplayScenarios();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -1360,6 +1362,117 @@ void tst_AiTestFixtures::testF05ContractCompatibilitySchemasAndLegacyFixtures()
     QCOMPARE(anon.value(QStringLiteral("versions")).toObject().value(QStringLiteral("qt_version")).toString(),
              QStringLiteral("6.10.1"));
     QVERIFY(!anon.value(QStringLiteral("exceptions")).toArray().isEmpty());
+}
+
+void tst_AiTestFixtures::testAg01RecordedTransportAndReplayScenarios()
+{
+    const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
+    AiPrivacyShield::resetOutboundCounters();
+
+    const QString fxRoot = AiTestFixtures::findTestFixturesDir();
+    QVERIFY2(!fxRoot.isEmpty(), "tests/fixtures directory missing");
+    const QString ag01Dir = QDir(fxRoot).filePath(QStringLiteral("ag01"));
+    QString err;
+
+    QStringList scenarios = {
+        QStringLiteral("read_r12.json"),
+        QStringLiteral("error_recovery.json"),
+        QStringLiteral("policy_refusal.json"),
+        QStringLiteral("waiting_input.json"),
+        QStringLiteral("cancel_mid_run.json")
+    };
+
+    for (const QString &fname : scenarios) {
+        AiReplayScenario sc;
+        QVERIFY2(AiReplayScenario::loadFromFile(QDir(ag01Dir).filePath(fname), sc, &err), qPrintable(err));
+        QVERIFY(!sc.turns.isEmpty());
+
+        AiRecordedLlmTransport transport(sc);
+        QCOMPARE(transport.isOffline(), true);
+
+        QStringList observedTools;
+        QStringList observedChunks;
+        bool sawInterrupted = false;
+        for (int i = 0; i < sc.turns.size(); ++i) {
+            AiModelRequest req;
+            req.requestId = QStringLiteral("req_%1").arg(i);
+            req.turnIndex = i;
+            bool finished = false;
+            transport.sendRequest(
+                req,
+                [&](const QString &c) { observedChunks << c; },
+                [&](const QString &, const AiLlmResponse &resp) {
+                    finished = true;
+                    if (!resp.ok) {
+                        sawInterrupted = true;
+                    }
+                    for (const AiToolCall &tc : resp.toolCalls) {
+                        observedTools << tc.name;
+                    }
+                });
+            QVERIFY(finished);
+        }
+
+        if (fname == QLatin1String("cancel_mid_run.json")) {
+            QVERIFY(sawInterrupted);
+            QVERIFY(!observedTools.contains(QStringLiteral("modify_dwg_geometry")));
+            QCOMPARE(observedTools, sc.expectedToolSequence);
+        } else {
+            QCOMPARE(observedTools, sc.expectedToolSequence);
+        }
+    }
+
+    // Replacing one scripted response deterministically changes the emitted next step
+    AiReplayScenario r12;
+    QVERIFY2(AiReplayScenario::loadFromFile(QDir(ag01Dir).filePath(QStringLiteral("read_r12.json")), r12, &err), qPrintable(err));
+    AiRecordedLlmTransport mutTransport(r12);
+    AiRecordedTurn altTurn;
+    altTurn.responseId = QStringLiteral("resp_replaced");
+    altTurn.response.ok = true;
+    altTurn.response.content = QStringLiteral("Альтернативный шаг без инструмента");
+    mutTransport.replaceTurn(1, altTurn);
+
+    QStringList altTools;
+    for (int i = 0; i < r12.turns.size(); ++i) {
+        AiModelRequest req;
+        req.turnIndex = i;
+        mutTransport.sendRequest(req, nullptr, [&](const QString &, const AiLlmResponse &resp) {
+            for (const AiToolCall &tc : resp.toolCalls) altTools << tc.name;
+        });
+    }
+    QVERIFY(!altTools.contains(QStringLiteral("inspect_excel_structure")));
+
+    // Cancel stops subsequent recorded requests cleanly
+    mutTransport.reset();
+    mutTransport.cancel();
+    bool gotCancelled = false;
+    mutTransport.sendRequest(AiModelRequest{}, nullptr, [&](const QString &, const AiLlmResponse &resp) {
+        gotCancelled = !resp.ok;
+    });
+    QVERIFY(gotCancelled);
+
+    // Semantic replay comparator ignores timestamps and run IDs, catches decision/tool/artifact changes
+    AiReplayRunRecord runA;
+    runA.runId = QStringLiteral("run_001");
+    runA.startedAtUtcMs = 1000;
+    runA.finishedAtUtcMs = 2000;
+    runA.finalState = QStringLiteral("completed");
+    runA.executedTools = {QStringLiteral("inspect_dwg"), QStringLiteral("inspect_excel_structure")};
+    runA.normalizedToolArgs = {QJsonObject{{QStringLiteral("view"), QStringLiteral("summary")}}, QJsonObject{}};
+    runA.decisions = {QStringLiteral("found_diff_5")};
+    runA.artifacts = {QStringLiteral("out_sha_abc")};
+
+    AiReplayRunRecord runB = runA;
+    runB.runId = QStringLiteral("run_999");
+    runB.startedAtUtcMs = 900000;
+    runB.finishedAtUtcMs = 905000;
+    QVERIFY2(AiReplayComparator::compareRuns(runA, runB, &err), qPrintable(err));
+
+    AiReplayRunRecord runDiff = runB;
+    runDiff.decisions = {QStringLiteral("no_diff")};
+    QVERIFY(!AiReplayComparator::compareRuns(runA, runDiff, &err));
+
+    QCOMPARE(AiPrivacyShield::outboundCounters().totalNetworkAttempts(), quint64(0));
 }
 
 QTEST_MAIN(tst_AiTestFixtures)
