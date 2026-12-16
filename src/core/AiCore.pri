@@ -18,6 +18,7 @@ HEADERS += \
     $$PWD/AiBimEngine.h \
     $$PWD/AiBridgeServer.h \
     $$PWD/AiCadOfficeEngine.h \
+    $$PWD/AiChangeRegisterService.h \
     $$PWD/AiContextCompactor.h \
     $$PWD/AiCronSchedule.h \
     $$PWD/AiDeliverableEngine.h \
@@ -49,6 +50,7 @@ SOURCES += \
     $$PWD/AiBridgeServer.cpp \
     $$PWD/AiCadOfficeEngine.cpp \
     $$PWD/AiCadOfficePdfBooklet.cpp \
+    $$PWD/AiChangeRegisterService.cpp \
     $$PWD/AiContextCompactor.cpp \
     $$PWD/AiCronSchedule.cpp \
     $$PWD/AiDeliverableEngine.cpp \

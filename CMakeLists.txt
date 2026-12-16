@@ -49,6 +49,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiBimEngine.h
     src/core/AiBridgeServer.h
     src/core/AiCadOfficeEngine.h
+    src/core/AiChangeRegisterService.h
     src/core/AiContextCompactor.h
     src/core/AiCronSchedule.h
     src/core/AiDeliverableEngine.h
@@ -81,6 +82,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiBridgeServer.cpp
     src/core/AiCadOfficeEngine.cpp
     src/core/AiCadOfficePdfBooklet.cpp
+    src/core/AiChangeRegisterService.cpp
     src/core/AiContextCompactor.cpp
     src/core/AiCronSchedule.cpp
     src/core/AiDeliverableEngine.cpp

@@ -116,6 +116,9 @@ public:
     static QJsonObject buildExcelPro(const QJsonObject &args);
     static QJsonObject mergeExcelSpecs(const QJsonObject &args);
 
+    /// Neutralize Excel formula-injection prefixes ('=', '+', '-', '@', '\\t', '\\r') on literal string cells.
+    static QString sanitizeLiteralCellText(const QString &text);
+
     /// Read full workbook structure (all rows/columns, formulas, and cached-value presence) for comparison.
     static bool readWorkbookForCompare(const QString &filePath,
                                        QList<AiExcelSheetSnapshot> &sheetsOut,

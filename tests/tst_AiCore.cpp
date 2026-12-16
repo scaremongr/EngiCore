@@ -2,6 +2,7 @@
 #include "AiArchiveIndex.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiChangeRegisterService.h"
 #include "AiCronSchedule.h"
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
@@ -242,6 +243,7 @@ private slots:
     void testB02ExcelFullSpecReaderFormulasAndTemplates();
     void testB03ProvableTwoWayReconciliationR14AndDeterminism();
     void testB04PackageSnapshotRevisionPairingAndStaleness();
+    void testB05ChangeRegisterRecheckAndFormulaInjectionGuard();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -3884,6 +3886,179 @@ void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
         QStringLiteral("Cancelled"), {r1Note}, rev1Dir, {}, &cancelErr);
     QCOMPARE(cancelledSnap.complete, false);
     QVERIFY(!cancelErr.isEmpty());
+}
+
+void tst_AiCore::testB05ChangeRegisterRecheckAndFormulaInjectionGuard()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        const QJsonObject res = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("EOM Test")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        });
+        return res.value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("dwg_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("dwg_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("spec_4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("spec_9.xlsx"));
+    const QString brokenXlsx = tmp.filePath(QStringLiteral("broken_spec.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenXlsx);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    auto makeReq = [&](const QString &prevDwg, const QString &prevSpec,
+                       const QString &currDwg, const QString &currSpec) {
+        AiChangeRegisterRequest r;
+        r.previousEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), prevDwg}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), prevSpec}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+        };
+        r.currentEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), currDwg}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), currSpec}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+        };
+        return r;
+    };
+
+    // Case 1: 4/4 -> 9/4 => DWG changed 4->9, new discrepancy of 5
+    const AiChangeRegisterResult r1 = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg9, spec4));
+    QVERIFY2(r1.ok, qPrintable(r1.error));
+    QCOMPARE(r1.complete, true);
+    QCOMPARE(r1.newRemarksCount, 1);
+    QCOMPARE(r1.openRemarksCount, 1);
+    {
+        const QJsonArray pc = r1.registerJson.value(QStringLiteral("period_changes")).toArray();
+        QCOMPARE(pc.size(), 1);
+        QCOMPARE(pc.first().toObject().value(QStringLiteral("change_kind")).toString(), QStringLiteral("dwg_only_change"));
+        QCOMPARE(pc.first().toObject().value(QStringLiteral("previous_dwg_qty")).toDouble(), 4.0);
+        QCOMPARE(pc.first().toObject().value(QStringLiteral("current_dwg_qty")).toDouble(), 9.0);
+        const QJsonObject rem = r1.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject();
+        QCOMPARE(rem.value(QStringLiteral("lifecycle_state")).toString(), QStringLiteral("new"));
+        QCOMPARE(rem.value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+    }
+
+    // Case 2: 4/4 -> 9/9 => coordinated change, 0 open remarks
+    const AiChangeRegisterResult r2 = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg9, spec9));
+    QVERIFY2(r2.ok, qPrintable(r2.error));
+    QCOMPARE(r2.complete, true);
+    QCOMPARE(r2.openRemarksCount, 0);
+    QCOMPARE(r2.registerJson.value(QStringLiteral("period_changes")).toArray().first().toObject().value(QStringLiteral("change_kind")).toString(),
+             QStringLiteral("coordinated_change"));
+
+    // Case 3: 4/9 -> 9/9 => prior remark closed & confirmed
+    const AiChangeRegisterResult r3 = AiChangeRegisterService::run(makeReq(dwg4, spec9, dwg9, spec9));
+    QVERIFY2(r3.ok, qPrintable(r3.error));
+    QCOMPARE(r3.complete, true);
+    QCOMPARE(r3.openRemarksCount, 0);
+    QCOMPARE(r3.closedRemarksCount, 1);
+    {
+        const QJsonObject rem = r3.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject();
+        QCOMPARE(rem.value(QStringLiteral("lifecycle_state")).toString(), QStringLiteral("closed"));
+        QCOMPARE(rem.value(QStringLiteral("verification_status")).toString(), QStringLiteral("verified"));
+        QCOMPARE(rem.value(QStringLiteral("closed_confirmed")).toBool(false), true);
+    }
+
+    // Case 4: 4/9 -> 9/read_error => unknown_unconfirmed, NOT falsely closed, broken file in unchecked_items & XLSX
+    const AiChangeRegisterResult r4 = AiChangeRegisterService::run(makeReq(dwg4, spec9, dwg9, brokenXlsx));
+    QVERIFY2(r4.ok, qPrintable(r4.error));
+    QCOMPARE(r4.complete, false);
+    QCOMPARE(r4.unknownRemarksCount, 1);
+    QCOMPARE(r4.closedRemarksCount, 0);
+    QVERIFY(r4.uncheckedCount >= 2);
+    {
+        const QJsonObject rem = r4.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject();
+        QCOMPARE(rem.value(QStringLiteral("lifecycle_state")).toString(), QStringLiteral("unknown_unconfirmed"));
+        QCOMPARE(rem.value(QStringLiteral("verification_status")).toString(), QStringLiteral("unverified"));
+        QCOMPARE(rem.value(QStringLiteral("closed_confirmed")).toBool(true), false);
+    }
+
+    // Repeat run determinism + XLSX export verification (all 4 sheets match JSON)
+    const AiChangeRegisterResult r4Repeat = AiChangeRegisterService::run(makeReq(dwg4, spec9, dwg9, brokenXlsx));
+    QVERIFY(r4Repeat.ok);
+    QCOMPARE(r4.registerJson.value(QStringLiteral("register_id")).toString(),
+             r4Repeat.registerJson.value(QStringLiteral("register_id")).toString());
+    QCOMPARE(r4.registerJson.value(QStringLiteral("summary")).toObject(),
+             r4Repeat.registerJson.value(QStringLiteral("summary")).toObject());
+
+    const QString outXlsx = tmp.filePath(QStringLiteral("b05_register_case4.xlsx"));
+    QVERIFY2(AiChangeRegisterService::exportXlsx(r4.registerJson, outXlsx, &err), qPrintable(err));
+    QList<AiExcelSheetSnapshot> wbSheets;
+    QVERIFY2(AiExcelProEngine::readWorkbookForCompare(outXlsx, wbSheets, &err), qPrintable(err));
+    QCOMPARE(wbSheets.size(), 4);
+    QCOMPARE(wbSheets.at(0).name, QStringLiteral("Сводка"));
+    QCOMPARE(wbSheets.at(1).name, QStringLiteral("Изменения_ревизий"));
+    QCOMPARE(wbSheets.at(2).name, QStringLiteral("Замечания"));
+    QCOMPARE(wbSheets.at(3).name, QStringLiteral("Непроверенные"));
+    QVERIFY(wbSheets.at(2).maxRow >= 3);
+    QVERIFY(wbSheets.at(3).maxRow >= 4);
+
+    // Formula-injection neutralization check: malicious '=HYPERLINK(...)' / '+1+1' never become <f> formulas in report XLSX!
+    {
+        const QString injSpec = tmp.filePath(QStringLiteral("inj_spec.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(injSpec, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{
+                QJsonArray{QStringLiteral("=HYPERLINK(\"http://evil.example\",\"CLICK\")"), 2},
+                QJsonArray{QStringLiteral("+1+1"), 3}
+            }, &err), qPrintable(err));
+        const AiChangeRegisterResult injRes = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg4, injSpec));
+        QVERIFY(injRes.ok);
+        const QString injReportXlsx = tmp.filePath(QStringLiteral("b05_inj_report.xlsx"));
+        QVERIFY2(AiChangeRegisterService::exportXlsx(injRes.registerJson, injReportXlsx, &err), qPrintable(err));
+        QList<AiExcelSheetSnapshot> injWb;
+        QVERIFY2(AiExcelProEngine::readWorkbookForCompare(injReportXlsx, injWb, &err), qPrintable(err));
+        for (const AiExcelSheetSnapshot &sh : injWb) {
+            for (const AiExcelCellSnapshot &cs : sh.cells) {
+                QVERIFY2(cs.formula.isEmpty(),
+                         qPrintable(QStringLiteral("Unexpected executable formula '%1' at %2!%3").arg(cs.formula, sh.name, cs.ref)));
+            }
+        }
+    }
+
+    // Cancellation aborts cleanly
+    {
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope scope(&cancelled);
+        const AiChangeRegisterResult cRes = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg9, spec9));
+        QCOMPARE(cRes.ok, false);
+        QCOMPARE(cRes.cancelled, true);
+    }
 }
 
 #ifdef AICORE_HAS_UI
