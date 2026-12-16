@@ -493,6 +493,7 @@ namespace AiDwgCore.Spatial
 
             double signedDoubleArea = 0.0;
             double bulgeSegmentsArea = 0.0;
+            XY origin = pl.Vertices[0].Location;
 
             for (int i = 0; i < n; i++)
             {
@@ -500,7 +501,7 @@ namespace AiDwgCore.Spatial
                 var v2 = pl.Vertices[(i + 1) % n];
                 var a = v1.Location;
                 var b = v2.Location;
-                signedDoubleArea += (a.X * b.Y - b.X * a.Y);
+                signedDoubleArea += LocalCross(origin, a, b);
 
                 if (Math.Abs(v1.Bulge) > 1e-7)
                 {
@@ -1189,39 +1190,39 @@ namespace AiDwgCore.Spatial
             return inside;
         }
 
+        // Work relative to a vertex so large survey coordinates do not cancel small areas.
+        private static double LocalCross(XY origin, XY a, XY b) =>
+            (a.X - origin.X) * (b.Y - origin.Y) - (b.X - origin.X) * (a.Y - origin.Y);
+
         public static double ComputePolygonSignedArea(IList<XY> poly)
         {
             if (poly == null || poly.Count < 3) return 0.0;
             double sum = 0.0;
-            int n = poly.Count;
-            for (int i = 0; i < n; i++)
-            {
-                var a = poly[i];
-                var b = poly[(i + 1) % n];
-                sum += a.X * b.Y - b.X * a.Y;
-            }
+            var origin = poly[0];
+            for (int i = 1; i < poly.Count - 1; i++)
+                sum += LocalCross(origin, poly[i], poly[i + 1]);
             return 0.5 * sum;
         }
 
         public static XY ComputePolygonCentroid(IList<XY> poly)
         {
             if (poly == null || poly.Count == 0) return XY.Zero;
-            double a6 = 0.0, cx = 0.0, cy = 0.0;
-            int n = poly.Count;
-            for (int i = 0; i < n; i++)
+            var origin = poly[0];
+            double area2 = 0.0, cx = 0.0, cy = 0.0;
+            for (int i = 1; i < poly.Count - 1; i++)
             {
                 var p0 = poly[i];
-                var p1 = poly[(i + 1) % n];
-                double cross = p0.X * p1.Y - p1.X * p0.Y;
-                a6 += cross;
-                cx += (p0.X + p1.X) * cross;
-                cy += (p0.Y + p1.Y) * cross;
+                var p1 = poly[i + 1];
+                double cross = LocalCross(origin, p0, p1);
+                area2 += cross;
+                cx += ((p0.X - origin.X) + (p1.X - origin.X)) * cross;
+                cy += ((p0.Y - origin.Y) + (p1.Y - origin.Y)) * cross;
             }
-            if (Math.Abs(a6) < 1e-9)
+            if (Math.Abs(area2) < 1e-9)
             {
                 return new XY(poly.Average(p => p.X), poly.Average(p => p.Y));
             }
-            return new XY(cx / (3.0 * a6), cy / (3.0 * a6));
+            return new XY(origin.X + cx / (3.0 * area2), origin.Y + cy / (3.0 * area2));
         }
 
         // -----------------------------------------------------------------------
