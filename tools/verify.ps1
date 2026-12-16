@@ -356,7 +356,8 @@ function Test-AiCoreConfiguration {
     Run-MandatoryQTest -StepName "${prefix}_qtest_contract" -Executable $contractProgram -LogPath $contractLog -RequiredSlots $contractSlots
 
     $agentSlots = @(
-        'testAg04MeasuredSchemaBudgetAndLosslessCompaction'
+        'testAg04MeasuredSchemaBudgetAndLosslessCompaction',
+        'testAg05CorePlanModePartialApproveR18AndQuickEditReapproval'
     )
     $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
     $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'

@@ -275,6 +275,40 @@ AiAgentCommandResult AiAgentRunner::answer(quint64 expectedStateVersion, const Q
     return accepted;
 }
 
+AiStagedPlanSnapshot AiAgentRunner::stagePlanForApproval(const QList<AiStagedPlanAction> &actions,
+                                                               const QString &summaryText)
+{
+    const AiStagedPlanSnapshot snap = mPlanStaging.stageActions(mRunCtx.runId, actions);
+    mStagedPlanId = snap.planId;
+    if (!summaryText.isEmpty()) {
+        mPendingQuestion = summaryText;
+    }
+    const QString stepId = QStringLiteral("step_%1_stage").arg(mStepCount);
+    mDecisions.append(QStringLiteral("plan_staged:%1").arg(snap.planId));
+    transitionTo(AiAgentRunState::WaitingApproval, QStringLiteral("plan_staged"), stepId, snap.toJson());
+    return snap;
+}
+
+bool AiAgentRunner::applyPlanQuickEdit(const QString &actionId,
+                                         const QJsonObject &editedArgs,
+                                         const QString &editedVerifiedDraftSha256,
+                                         QString *errOut)
+{
+    if (mStagedPlanId.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("В текущем запуске нет подготовленного плана.");
+        return false;
+    }
+    if (!mPlanStaging.applyQuickEdit(mStagedPlanId, actionId, editedArgs, editedVerifiedDraftSha256, errOut)) {
+        return false;
+    }
+    const AiStagedPlanSnapshot snap = mPlanStaging.snapshot(mStagedPlanId);
+    const QString stepId = QStringLiteral("step_%1_quick_edit").arg(mStepCount);
+    mDecisions.append(QStringLiteral("plan_quick_edited:%1").arg(actionId));
+    // Bump state version & return to WaitingApproval so any earlier approval token is invalidated
+    transitionTo(AiAgentRunState::WaitingApproval, QStringLiteral("plan_quick_edited"), stepId, snap.toJson());
+    return true;
+}
+
 AiAgentCommandResult AiAgentRunner::approve(quint64 expectedStateVersion, const QJsonObject &approvalMeta)
 {
     if (expectedStateVersion != mStateVersion || mState != AiAgentRunState::WaitingApproval) {
@@ -284,9 +318,75 @@ AiAgentCommandResult AiAgentRunner::approve(quint64 expectedStateVersion, const 
     if (!refreshAndValidatePolicy(QStringLiteral("approve"), stepId)) {
         return AiAgentCommandResult{false, QStringLiteral("policy_denied"), mLastError, mStateVersion, mState};
     }
+
+    if (mStagedPlanId.isEmpty()) {
+        transitionTo(AiAgentRunState::Publishing, QStringLiteral("state_changed"), stepId, approvalMeta);
+        mDecisions.append(QStringLiteral("approved"));
+        transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId, approvalMeta);
+        return AiAgentCommandResult{true, QString(), QString(), mStateVersion, mState};
+    }
+
+    const AiStagedPlanSnapshot currentSnap = mPlanStaging.snapshot(mStagedPlanId);
+    QStringList approvedIds;
+    for (const QJsonValue &v : approvalMeta.value(QStringLiteral("approved_action_ids")).toArray()) {
+        approvedIds << v.toString();
+    }
+    QStringList rejectedIds;
+    for (const QJsonValue &v : approvalMeta.value(QStringLiteral("rejected_action_ids")).toArray()) {
+        rejectedIds << v.toString();
+    }
+    if (approvedIds.isEmpty() && rejectedIds.isEmpty()) {
+        for (const AiStagedPlanAction &a : currentSnap.actions) {
+            if (a.blockReasons.isEmpty()) {
+                approvedIds << a.actionId;
+            }
+        }
+    }
+
+    QString decideErr;
+    if (!mPlanStaging.decideActions(mStagedPlanId, currentSnap.approvalVersion, approvedIds, rejectedIds, &decideErr)) {
+        mLastError = decideErr;
+        return AiAgentCommandResult{false, QStringLiteral("plan_decide_failed"), decideErr, mStateVersion, mState};
+    }
+
+    const quint64 postDecideVer = mPlanStaging.snapshot(mStagedPlanId).approvalVersion;
+    const QString idempotencyKey = approvalMeta.value(QStringLiteral("idempotency_key")).toString().trimmed().isEmpty()
+        ? QStringLiteral("%1_%2_v%3").arg(mRunCtx.runId, mStagedPlanId).arg(expectedStateVersion)
+        : approvalMeta.value(QStringLiteral("idempotency_key")).toString().trimmed();
+
     transitionTo(AiAgentRunState::Publishing, QStringLiteral("state_changed"), stepId, approvalMeta);
+    mLastPublishOutcome = mPlanStaging.publishApproved(
+        mStagedPlanId,
+        postDecideVer,
+        idempotencyKey,
+        mDeps.planRevisionCheck,
+        mDeps.planApplyAction);
+
+    if (mLastPublishOutcome.conflictStale) {
+        mLastError = mLastPublishOutcome.error;
+        mDecisions.append(QStringLiteral("plan_stale_r18"));
+        transitionTo(AiAgentRunState::Stale, QStringLiteral("conflict_stale"), stepId, mLastPublishOutcome.toJson());
+        return AiAgentCommandResult{false, mLastPublishOutcome.denialCode, mLastError, mStateVersion, mState};
+    }
+    if (mLastPublishOutcome.reconciliationRequired) {
+        mLastError = mLastPublishOutcome.error;
+        mDecisions.append(QStringLiteral("plan_reconciliation_required"));
+        transitionTo(AiAgentRunState::ReconciliationRequired, QStringLiteral("reconciliation_required"), stepId, mLastPublishOutcome.toJson());
+        return AiAgentCommandResult{false, mLastPublishOutcome.denialCode, mLastError, mStateVersion, mState};
+    }
+    if (mLastPublishOutcome.finalStateLabel == QLatin1String("rejected")) {
+        mDecisions.append(QStringLiteral("plan_rejected"));
+        transitionTo(AiAgentRunState::Rejected, QStringLiteral("rejected"), stepId, mLastPublishOutcome.toJson());
+        return AiAgentCommandResult{true, QString(), QString(), mStateVersion, mState};
+    }
+    if (!mLastPublishOutcome.ok) {
+        mLastError = mLastPublishOutcome.error;
+        transitionTo(AiAgentRunState::Failed, QStringLiteral("failed"), stepId, mLastPublishOutcome.toJson());
+        return AiAgentCommandResult{false, mLastPublishOutcome.denialCode, mLastError, mStateVersion, mState};
+    }
+
     mDecisions.append(QStringLiteral("approved"));
-    transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId, approvalMeta);
+    transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId, mLastPublishOutcome.toJson());
     return AiAgentCommandResult{true, QString(), QString(), mStateVersion, mState};
 }
 
