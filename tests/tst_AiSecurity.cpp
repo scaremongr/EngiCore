@@ -11,6 +11,7 @@
 #include "security/AiDataResidencyAndNerEvaluator.h"
 #include "security/AiHostDbBoundaryGuard.h"
 #include "security/AiOutboundEgressGate.h"
+#include "security/AiProviderQualificationController.h"
 #include "security/AiScopedDlpReleaseVault.h"
 #include "security/AiSecurityDecisionJournal.h"
 #include "security/AiUnifiedPolicyEngine.h"
@@ -48,6 +49,7 @@ private slots:
     void testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed();
     void testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink();
     void testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics();
+    void testSec10ProviderQualificationAdminGateRiskMatrixAndMidSessionRevocation();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -1088,6 +1090,70 @@ void tst_AiSecurity::testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMe
     }
     QVERIFY(checkedProjectMarkMetrics);
     QVERIFY(report.macroRecall > 0.90);
+}
+
+void tst_AiSecurity::testSec10ProviderQualificationAdminGateRiskMatrixAndMidSessionRevocation()
+{
+    const qint64 t0 = 1700300000000LL;
+    const QString providerId = QStringLiteral("corp-llm-v1");
+
+    AiProviderQualificationController qual;
+    qual.registerProfile(providerId, {
+        {QStringLiteral("ext_chat_primary"), false, QStringLiteral("SecurityLead"), QStringLiteral("AiPrivacyShield::setRuntimeProfile(LocalPilot)"),
+         {QStringLiteral("metadata_size_leakage"), QStringLiteral("operator_endpoint_availability")}},
+        {QStringLiteral("ext_vision_redacted"), false, QStringLiteral("CadTeamLead"), QStringLiteral("AiVisionPrivacyGate::setMode(LocalOnly)"),
+         {QStringLiteral("unmarked_handwritten_margin_notes")}}
+    });
+
+    // 1. Before anonymized dataset evaluation & admin attestation, profile is disabled
+    QCOMPARE(qual.isProfileEnabled(providerId, t0), false);
+    const AiActiveProviderSession unqualSess = qual.openSession(providerId, QStringLiteral("sess-pre"), t0);
+    QCOMPARE(qual.evaluateNextSessionRequest(unqualSess, QStringLiteral("ext_chat_primary"), t0).decisionCode,
+             QStringLiteral("profile_not_qualified"));
+
+    // Anonymized dataset passes, but still cannot enable without admin attestation!
+    const QByteArray datasetSha = QCryptographicHash::hash(QByteArrayLiteral("ANONYMIZED_EVAL_CORPUS_V1"), QCryptographicHash::Sha256).toHex();
+    QCOMPARE(qual.recordAnonymizedDatasetCheck(providerId, true, datasetSha), true);
+    QCOMPARE(qual.isProfileEnabled(providerId, t0), false);
+
+    // Partial admin attestation (missing zero-training confirmation) is rejected
+    AiAdminHostingAttestation partialAtt;
+    partialAtt.adminId = QStringLiteral("sec-admin-1");
+    partialAtt.hostingJurisdictionConfirmed = true;
+    partialAtt.zeroTrainingRetentionConfirmed = false;
+    partialAtt.attestedAtUtcMs = t0;
+    partialAtt.expiresAtUtcMs = t0 + 86400000LL;
+    partialAtt.ticketRef = QStringLiteral("CHG-1042");
+    QCOMPARE(qual.recordAdminAttestation(providerId, partialAtt, t0), false);
+    QCOMPARE(qual.isProfileEnabled(providerId, t0), false);
+
+    // 2. Complete valid admin attestation -> profile becomes AdminApproved, active session opens & request #1 succeeds
+    AiAdminHostingAttestation fullAtt = partialAtt;
+    fullAtt.zeroTrainingRetentionConfirmed = true;
+    QCOMPARE(qual.recordAdminAttestation(providerId, fullAtt, t0), true);
+    QCOMPARE(qual.isProfileEnabled(providerId, t0 + 100), true);
+
+    const AiActiveProviderSession activeSess = qual.openSession(providerId, QStringLiteral("sess-live-1"), t0 + 100);
+    const AiProviderRequestGateDecision req1 = qual.evaluateNextSessionRequest(activeSess, QStringLiteral("ext_chat_primary"), t0 + 200);
+    QCOMPARE(req1.allowed, true);
+    QCOMPARE(req1.decisionCode, QStringLiteral("qualified_channel_allowed"));
+
+    // Reproducible channel & restriction matrix (note external_review_status is tracked separately)
+    const QJsonObject matrix1 = qual.buildChannelAndRestrictionMatrixJson(providerId, t0 + 200);
+    const QJsonObject matrix2 = qual.buildChannelAndRestrictionMatrixJson(providerId, t0 + 200);
+    QCOMPARE(QJsonDocument(matrix1).toJson(QJsonDocument::Compact),
+             QJsonDocument(matrix2).toJson(QJsonDocument::Compact));
+    QCOMPARE(matrix1.value(QStringLiteral("external_review_status")).toString(), QStringLiteral("evaluated_separately"));
+    QCOMPARE(matrix1.value(QStringLiteral("channels")).toArray().size(), 2);
+    QVERIFY(!matrix1.value(QStringLiteral("channels")).toArray().first().toObject().value(QStringLiteral("kill_switch")).toString().isEmpty());
+
+    // 3. Revoke profile mid-session -> SAME active session is blocked on its very next request!
+    QVERIFY(qual.revokeProfile(providerId, QStringLiteral("security_incident_drill"), t0 + 300));
+    QCOMPARE(qual.isProfileEnabled(providerId, t0 + 301), false);
+    const AiProviderRequestGateDecision req2AfterRevoke = qual.evaluateNextSessionRequest(
+        activeSess, QStringLiteral("ext_chat_primary"), t0 + 301);
+    QCOMPARE(req2AfterRevoke.allowed, false);
+    QCOMPARE(req2AfterRevoke.decisionCode, QStringLiteral("provider_revoked_mid_session"));
 }
 
 QTEST_MAIN(tst_AiSecurity)

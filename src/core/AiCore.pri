@@ -67,6 +67,7 @@ HEADERS += \
     $$PWD/security/AiDataResidencyAndNerEvaluator.h \
     $$PWD/security/AiHostDbBoundaryGuard.h \
     $$PWD/security/AiOutboundEgressGate.h \
+    $$PWD/security/AiProviderQualificationController.h \
     $$PWD/security/AiScopedDlpReleaseVault.h \
     $$PWD/security/AiSecurityDecisionJournal.h \
     $$PWD/security/AiUnifiedPolicyEngine.h \
@@ -141,6 +142,7 @@ SOURCES += \
     $$PWD/security/AiDataResidencyAndNerEvaluator.cpp \
     $$PWD/security/AiHostDbBoundaryGuard.cpp \
     $$PWD/security/AiOutboundEgressGate.cpp \
+    $$PWD/security/AiProviderQualificationController.cpp \
     $$PWD/security/AiScopedDlpReleaseVault.cpp \
     $$PWD/security/AiSecurityDecisionJournal.cpp \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
