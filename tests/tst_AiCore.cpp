@@ -7,6 +7,7 @@
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "AiEvalEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiLlmClient.h"
@@ -234,6 +235,7 @@ private slots:
     void testToolAccessPolicyMatrixAndR17();
     void testFileBoundaryPolicyAndOwnedCleanup();
     void testA07OoxmlDocxXlsxReadingAndSafety();
+    void testA08LocalPilotProfileZeroOutboundAndRestore();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
 #endif
@@ -2750,6 +2752,246 @@ void tst_AiCore::testA07OoxmlDocxXlsxReadingAndSafety()
         QVERIFY2(AiTestFixtures::validateToolEnvelope(cEdit, false, &err), qPrintable(err));
         QVERIFY2(!QFileInfo::exists(neverCancelDocx), "Cancelled DOCX edit must publish nothing");
     }
+}
+
+void tst_AiCore::testA08LocalPilotProfileZeroOutboundAndRestore()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const AiPrivacyConfig origPrivacy = AiPrivacyShield::config();
+    const AiWebSearchConfig origWeb = AiWebTools::config();
+    auto restoreAll = qScopeGuard([&]() {
+        AiPrivacyShield::setConfig(origPrivacy);
+        AiWebTools::setConfig(origWeb);
+    });
+
+    // Deliberately external / permissive settings + fake keys
+    AiPrivacyConfig extPrivacy;
+    extPrivacy.allowedPolicy = AiAllowedCloudPolicy::All;
+    extPrivacy.blockVisionScope = AiPrivacyScope::Off;
+    extPrivacy.dlpProtectWebTools = false;
+    AiPrivacyShield::setConfig(extPrivacy);
+
+    AiWebSearchConfig extWeb;
+    extWeb.enabled = true;
+    extWeb.provider = QStringLiteral("duckduckgo");
+    AiWebTools::setConfig(extWeb);
+
+    AiScopedRuntimeProfile pilotScope(AiRuntimeProfile::LocalPilot);
+    AiPrivacyShield::resetOutboundCounters();
+    QVERIFY(AiPrivacyShield::isLocalPilotProfile());
+
+    // 1. Empty settings AND deliberately external LLM profiles + helper + Vision blocked with ZERO WinHTTP calls
+    AiProviderProfile emptyProfile;
+    AiProviderProfile openRouterProfile;
+    openRouterProfile.id = QStringLiteral("openrouter");
+    openRouterProfile.displayName = QStringLiteral("OpenRouter");
+    openRouterProfile.provider = AiProviderType::OpenRouter;
+    openRouterProfile.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+    openRouterProfile.apiKey = QStringLiteral("sk-or-v1-fake");
+    openRouterProfile.model = QStringLiteral("openai/gpt-4o");
+
+    AiLlmClient client;
+    QSignalSpy chatSpy(&client, &AiLlmClient::chatFinished);
+    QSignalSpy testSpy(&client, &AiLlmClient::testFinished);
+    QSignalSpy modelsSpy(&client, &AiLlmClient::modelsFetched);
+
+    const QJsonArray textMsgs{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("hello")}}};
+    const QJsonArray imgMsgs{
+        QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                            {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), QStringLiteral("data:image/png;base64,AAAA")}}}}
+            }}
+        }
+    };
+
+    client.sendChat(emptyProfile, textMsgs, QJsonArray());
+    client.sendChat(openRouterProfile, textMsgs, QJsonArray());
+
+    AiChatOptions helperOpts;
+    helperOpts.requestPurpose = QStringLiteral("compaction");
+    client.sendChat(openRouterProfile, textMsgs, QJsonArray(), helperOpts);
+
+    AiChatOptions visionOpts;
+    visionOpts.requestPurpose = QStringLiteral("chat");
+    client.sendChat(openRouterProfile, imgMsgs, QJsonArray(), visionOpts);
+
+    client.testConnection(openRouterProfile);
+    client.fetchModels(openRouterProfile);
+
+    QCOMPARE(chatSpy.size(), 4);
+    for (int i = 0; i < chatSpy.size(); ++i) {
+        QVERIFY(!chatSpy.at(i).at(0).value<AiLlmResponse>().ok);
+    }
+    QCOMPARE(testSpy.size(), 1);
+    QVERIFY(!testSpy.at(0).at(0).toBool());
+    QCOMPARE(modelsSpy.size(), 1);
+    QVERIFY(!modelsSpy.at(0).at(0).toBool());
+
+    // 2. Web search / image search / web fetch blocked with ZERO WinHTTP calls
+    const QJsonObject wsRes = AiWebTools::webSearch(QJsonObject{{QStringLiteral("query"), QStringLiteral("GOST R 21.101")}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(wsRes, false, &err), qPrintable(err));
+    const QJsonObject wiRes = AiWebTools::searchImages(QJsonObject{{QStringLiteral("query"), QStringLiteral("transformer")}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(wiRes, false, &err), qPrintable(err));
+    const QJsonObject wfRes = AiWebTools::fetchWebPage(QJsonObject{{QStringLiteral("url"), QStringLiteral("https://example.com/")}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(wfRes, false, &err), qPrintable(err));
+
+    // 3. Eval engine skips without network requests
+    {
+        AiAgentService evalSvc;
+        AiEvalEngine eval(&evalSvc);
+        QSignalSpy evalDoneSpy(&eval, &AiEvalEngine::suiteFinished);
+        AiEvalRunConfig eCfg;
+        eCfg.profile = openRouterProfile;
+        eCfg.selectedCaseIds = QStringList{QStringLiteral("c1")};
+        eval.startSuite(eCfg);
+        if (evalDoneSpy.isEmpty()) {
+            QVERIFY(evalDoneSpy.wait(2000));
+        }
+        const AiEvalSuiteReport rep = evalDoneSpy.at(0).at(0).value<AiEvalSuiteReport>();
+        QCOMPARE(rep.passedCases, 0);
+        QCOMPARE(rep.skippedCases, rep.totalCases);
+    }
+
+    // 4. MCP Bridge and Scheduler blocked in LocalPilot
+    {
+        AiAgentService bridgeSvc;
+        AiBridgeServer bridge(&bridgeSvc);
+        const QString pipeName = QStringLiteral("aicore-a08-%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+        QVERIFY(!bridge.start(pipeName));
+        QVERIFY(!bridge.isRunning());
+    }
+    {
+        AiSchedulerManager sched(nullptr, tmp.filePath(QStringLiteral("schedules.json")));
+        QString schedErr;
+        AiScheduledTask t;
+        t.id = QStringLiteral("sch_a08");
+        t.title = QStringLiteral("Auto check");
+        t.prompt = QStringLiteral("Check project");
+        t.cronExpr = QStringLiteral("0 9 * * *");
+        QVERIFY(sched.addTask(t, &schedErr));
+        sched.start(1000);
+        QVERIFY(!sched.isRunning());
+        QVERIFY(!sched.triggerTaskNow(t.id, &schedErr));
+    }
+
+    // 5. R17 + Host Bridge stubbing: forbidden actions blocked & trusted calls also obey LocalPilot floor
+    RecordingUploadHostBridge recBridge;
+    AiHostRegistry::setHost(&recBridge);
+    auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+    AiAgentService svc;
+    svc.setDefaultAccessContext(AiToolExecutionContext::makeTrustedProgrammatic());
+    for (const QPair<QString, QJsonObject> &forbidden : QList<QPair<QString, QJsonObject>>{
+             {QStringLiteral("upload_document"), QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("x.pdf"))}, {QStringLiteral("project_id"), 42}}},
+             {QStringLiteral("web_search"), QJsonObject{{QStringLiteral("query"), QStringLiteral("cable")}}},
+             {QStringLiteral("manage_schedule"), QJsonObject{{QStringLiteral("action"), QStringLiteral("create")}, {QStringLiteral("title"), QStringLiteral("nightly")}}},
+             {QStringLiteral("create_dwg_drawing"), QJsonObject{{QStringLiteral("lisp_code"), QStringLiteral("(princ 1)")}}}
+         }) {
+        const QJsonObject resDirect = svc.executeTool(forbidden.first, forbidden.second);
+        QVERIFY2(!resDirect.value(QStringLiteral("ok")).toBool(), qPrintable(forbidden.first));
+        const QJsonObject resTrusted = svc.executeToolTrusted(forbidden.first, forbidden.second);
+        QVERIFY2(!resTrusted.value(QStringLiteral("ok")).toBool(), qPrintable(forbidden.first));
+    }
+    QCOMPARE(recBridge.totalUploadCalls(), 0);
+
+    // 6. Session persistence & restore under LocalPilot strips external profile, UNC paths, auto-publish & net actions
+    {
+        const QString sessId = QStringLiteral("sess_a08_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+        const QJsonObject dirty{
+            {QStringLiteral("id"), sessId},
+            {QStringLiteral("title"), QStringLiteral("A08 Restore Test")},
+            {QStringLiteral("profile_id"), QStringLiteral("openrouter")},
+            {QStringLiteral("execution_mode"), 2},
+            {QStringLiteral("attached_local_files"), QJsonArray{
+                QStringLiteral("\\\\remote-nas\\share\\leak.dwg"),
+                tmp.filePath(QStringLiteral("local_spec.xlsx"))
+            }},
+            {QStringLiteral("staged_actions"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("s1")}, {QStringLiteral("tool_name"), QStringLiteral("upload_document")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("x.pdf"))}, {QStringLiteral("project_id"), 42}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("s2")}, {QStringLiteral("tool_name"), QStringLiteral("audit_project_consistency")}, {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("files"), QJsonArray{tmp.filePath(QStringLiteral("r12.xlsx"))}}, {QStringLiteral("project_id"), 42}}}}
+            }}
+        };
+        QVERIFY(AiSessionStore::saveSession(sessId, dirty, 42));
+        auto cleanupSess = qScopeGuard([&]() { AiSessionStore::deleteSession(sessId); });
+
+        QJsonObject restored;
+        QVERIFY(AiSessionStore::loadSession(sessId, restored));
+        QVERIFY(restored.value(QStringLiteral("profile_id")).toString().isEmpty());
+        QCOMPARE(restored.value(QStringLiteral("execution_mode")).toInt(), 0);
+        QCOMPARE(restored.value(QStringLiteral("attached_local_files")).toArray().size(), 1);
+        const QJsonArray staged = restored.value(QStringLiteral("staged_actions")).toArray();
+        QCOMPARE(staged.size(), 1);
+        QCOMPARE(staged.at(0).toObject().value(QStringLiteral("tool_name")).toString(), QStringLiteral("audit_project_consistency"));
+        QVERIFY(!staged.at(0).toObject().value(QStringLiteral("arguments")).toObject().contains(QStringLiteral("project_id")));
+        QCOMPARE(recBridge.totalUploadCalls(), 0);
+    }
+
+    // 7. Working offline pilot operations WITHOUT keys or model: read DOCX pair, inspect DWG, export XLSX report
+    QString r04Old, r04New, r04Copy;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), r04Old, r04New, r04Copy, &err), qPrintable(err));
+    const QJsonObject cmpRes = svc.executeTool(
+        QStringLiteral("compare_document_versions"),
+        QJsonObject{{QStringLiteral("file_path_old"), r04Old}, {QStringLiteral("file_path_new"), r04New}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(cmpRes, true, &err), qPrintable(err));
+    QCOMPARE(recBridge.totalUploadCalls(), 0);
+
+    const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    if (AiTestFixtures::isDwgFixturesRequired()) {
+        QVERIFY(!dwgSrc.isEmpty());
+    }
+    if (!dwgSrc.isEmpty()) {
+        const QString dwgCopy = tmp.filePath(QStringLiteral("pilot_schematic.dwg"));
+        QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
+        const QJsonObject dwgRead = svc.executeTool(
+            QStringLiteral("inspect_dwg"),
+            QJsonObject{{QStringLiteral("file_path"), dwgCopy}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(dwgRead, true, &err), qPrintable(err));
+        QCOMPARE(recBridge.totalUploadCalls(), 0);
+
+        const QString xlsxOut = tmp.filePath(QStringLiteral("pilot_r12.xlsx"));
+        const QJsonObject buildXlsx = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), xlsxOut},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("EOM")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")}},
+                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}}
+            }}}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(buildXlsx, true, &err), qPrintable(err));
+        QCOMPARE(recBridge.totalUploadCalls(), 0);
+
+        const QString reportXlsx = tmp.filePath(QStringLiteral("pilot_report.xlsx"));
+        const QJsonObject auditRes = svc.executeTool(
+            QStringLiteral("audit_project_consistency"),
+            QJsonObject{
+                {QStringLiteral("files"), QJsonArray{
+                    QJsonObject{{QStringLiteral("file_path"), dwgCopy}},
+                    QJsonObject{{QStringLiteral("file_path"), xlsxOut}}
+                }},
+                {QStringLiteral("check_norms"), false},
+                {QStringLiteral("check_dwg_clashes"), false},
+                {QStringLiteral("generate_report_xlsx"), true},
+                {QStringLiteral("report_xlsx_path"), reportXlsx}
+            });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(auditRes, true, &err), qPrintable(err));
+        QVERIFY(QFileInfo::exists(reportXlsx));
+    }
+
+    // 8. Final zero-outbound counter assertion across the ENTIRE LocalPilot test suite
+    const AiOutboundCounters cnt = AiPrivacyShield::outboundCounters();
+    QCOMPARE(cnt.totalNetworkAttempts(), quint64(0));
+    QVERIFY2(recBridge.totalUploadCalls() == 0, qPrintable(QStringLiteral("upd=%1 upl=%2 ver=%3").arg(recBridge.updateCalls).arg(recBridge.uploadCalls).arg(recBridge.createVersionCalls)));
+    QVERIFY(cnt.blockedLlmRequests >= 4);
+    QVERIFY(cnt.blockedHelperModelRequests >= 1);
+    QVERIFY(cnt.blockedImagePayloads >= 1);
+    QVERIFY(cnt.blockedWebRequests >= 3);
+    QVERIFY(cnt.blockedBridgeStarts >= 1);
+    QVERIFY(cnt.blockedSchedulerStarts >= 2);
 }
 
 #ifdef AICORE_HAS_UI

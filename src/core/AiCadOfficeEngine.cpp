@@ -4,6 +4,7 @@
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiOoxmlArchive.h"
+#include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
@@ -5072,7 +5073,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     }
 
     // Optional immediate upload (in Plan Mode _no_db_upload=true blocks any direct DB mutation!)
-    if (!args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+    if (!AiPrivacyShield::isLocalPilotProfile() && !args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
         if (args.value("save_as_new_version").toBool(false) && plotId > 0) {
             const bool createNewDocVer = args.value("create_new_version").toBool(true);
             if (createNewDocVer) {
@@ -5295,7 +5296,7 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         res.insert("saved_in_legacy_format", savedBackAsLegacy);
     }
 
-    if (!args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+    if (!AiPrivacyShield::isLocalPilotProfile() && !args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
         if (args.value("save_as_new_version").toBool(false) && plotId > 0) {
             const bool createNewDocVer = args.value("create_new_version").toBool(true);
             if (createNewDocVer) {
@@ -7158,6 +7159,12 @@ QString AiCadOfficeEngine::resolveTreeLeafPath(int typeId)
 
 QJsonObject AiCadOfficeEngine::uploadAndApplyMetadata(const QString &filePath, const QJsonObject &args)
 {
+    if (AiPrivacyShield::isLocalPilotProfile() || args.value(QStringLiteral("_no_db_upload")).toBool(false)) {
+        return QJsonObject{
+            {QStringLiteral("uploaded"), false},
+            {QStringLiteral("upload_blocked_by_policy"), AiPrivacyShield::isLocalPilotProfile()}
+        };
+    }
     return AiHostRegistry::host()->uploadDocument(filePath, args);
 }
 
@@ -7168,6 +7175,12 @@ QJsonObject AiCadOfficeEngine::createDocumentNewVersion(int plotId,
                                                         const QString &comment,
                                                         int reason)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        return QJsonObject{
+            {QStringLiteral("uploaded"), false},
+            {QStringLiteral("upload_blocked_by_policy"), true}
+        };
+    }
     return AiHostRegistry::host()->createDocumentVersion(
         plotId, filePath, versionIntOverride, versionExtOverride, comment, reason);
 }

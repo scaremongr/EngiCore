@@ -67,6 +67,10 @@ bool AiBridgeServer::isRunning() const
 
 bool AiBridgeServer::start(const QString &customServerName)
 {
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        AiPrivacyShield::recordPolicyBlock(QStringLiteral("bridge"));
+        return false;
+    }
     if (isRunning()) {
         return true;
     }
