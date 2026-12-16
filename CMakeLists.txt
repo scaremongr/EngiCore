@@ -86,6 +86,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiDependencyPlan.h
     src/core/runtime/AiEditSelfVerificationGate.h
     src/core/runtime/AiModelTransport.h
+    src/core/runtime/AiMultiTurnEvalBank.h
     src/core/runtime/AiParallelReadScheduler.h
     src/core/runtime/AiPlanStagingService.h
     src/core/runtime/AiProjectKnowledgeIndex.h
@@ -151,6 +152,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiDependencyPlan.cpp
     src/core/runtime/AiEditSelfVerificationGate.cpp
     src/core/runtime/AiModelTransport.cpp
+    src/core/runtime/AiMultiTurnEvalBank.cpp
     src/core/runtime/AiParallelReadScheduler.cpp
     src/core/runtime/AiPlanStagingService.cpp
     src/core/runtime/AiProjectKnowledgeIndex.cpp
