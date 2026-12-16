@@ -1312,6 +1312,15 @@ QJsonObject AiDwgEngine::inspectDwg(const QJsonObject &args)
         {"max_blocks", args.value("max_blocks").toInt(200)},
         {"include_quantities", args.value("include_quantities").toBool(true)}
     };
+    if (args.contains(QStringLiteral("view"))) req.insert(QStringLiteral("view"), args.value(QStringLiteral("view")));
+    if (args.contains(QStringLiteral("space"))) req.insert(QStringLiteral("space"), args.value(QStringLiteral("space")));
+    if (args.contains(QStringLiteral("include_xref_inserts"))) req.insert(QStringLiteral("include_xref_inserts"), args.value(QStringLiteral("include_xref_inserts")));
+    if (args.contains(QStringLiteral("offset"))) req.insert(QStringLiteral("offset"), args.value(QStringLiteral("offset")));
+    if (args.contains(QStringLiteral("page_size"))) req.insert(QStringLiteral("page_size"), args.value(QStringLiteral("page_size")));
+    if (args.contains(QStringLiteral("max_inserts"))) req.insert(QStringLiteral("max_inserts"), args.value(QStringLiteral("max_inserts")));
+    if (args.contains(QStringLiteral("max_scan_inserts"))) req.insert(QStringLiteral("max_scan_inserts"), args.value(QStringLiteral("max_scan_inserts")));
+    if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+    if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
     forwardBoundaryArgsToDwgCore(args, req);
 
     QJsonObject resp = runDwgCore(req, 60000);
@@ -1356,6 +1365,134 @@ QJsonObject AiDwgEngine::inspectDwg(const QJsonObject &args)
         }
     }
     return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::extractAllBlockInserts(const QJsonObject &args)
+{
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Извлечение вставок блоков DWG остановлено пользователем."));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+
+    const int pageSize = qBound(1, args.value(QStringLiteral("page_size")).toInt(1000), 5000);
+    const int maxTotalInserts = qBound(1, args.value(QStringLiteral("max_total_inserts")).toInt(50000), 200000);
+    int offset = 0;
+    int pagesFetched = 0;
+    bool hasMore = false;
+    bool memoryCapHit = false;
+    QJsonObject firstPage;
+    QJsonArray allInserts;
+
+    for (;;) {
+        if (AiToolCancellation::isCancelled()) {
+            if (cleanup) QFile::remove(srcPath);
+            return makeError(QStringLiteral("Извлечение вставок блоков DWG остановлено пользователем."));
+        }
+
+        QJsonObject req{
+            {QStringLiteral("op"), QStringLiteral("inspect_block_inserts")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()},
+            {QStringLiteral("layer"), args.value(QStringLiteral("layer")).toString()},
+            {QStringLiteral("query"), args.value(QStringLiteral("query")).toString()},
+            {QStringLiteral("space"), args.value(QStringLiteral("space")).toString(QStringLiteral("all"))},
+            {QStringLiteral("include_xref_inserts"), args.value(QStringLiteral("include_xref_inserts")).toBool(true)},
+            {QStringLiteral("offset"), offset},
+            {QStringLiteral("page_size"), pageSize},
+            {QStringLiteral("max_blocks"), args.value(QStringLiteral("max_blocks")).toInt(2000)}
+        };
+        if (args.contains(QStringLiteral("max_scan_inserts"))) {
+            req.insert(QStringLiteral("max_scan_inserts"), args.value(QStringLiteral("max_scan_inserts")));
+        }
+        if (args.contains(QStringLiteral("xref_map"))) {
+            req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+        }
+        if (args.contains(QStringLiteral("resolve_xrefs"))) {
+            req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
+        }
+        forwardBoundaryArgsToDwgCore(args, req);
+
+        const QJsonObject resp = runDwgCore(req, 60000);
+        if (!resp.value(QStringLiteral("ok")).toBool()) {
+            if (cleanup) QFile::remove(srcPath);
+            return resp;
+        }
+
+        const QJsonObject page = resp.value(QStringLiteral("result")).toObject();
+        if (pagesFetched == 0) {
+            firstPage = page;
+        }
+        ++pagesFetched;
+
+        const QJsonArray pageInserts = page.value(QStringLiteral("block_inserts")).toArray();
+        for (const QJsonValue &v : pageInserts) {
+            if (allInserts.size() >= maxTotalInserts) {
+                memoryCapHit = true;
+                break;
+            }
+            allInserts.append(v);
+        }
+
+        const QJsonObject pag = page.value(QStringLiteral("pagination")).toObject();
+        hasMore = pag.value(QStringLiteral("has_more")).toBool(false);
+        const int nextOffset = pag.value(QStringLiteral("next_offset")).toInt(offset + pageInserts.size());
+        if (memoryCapHit || !hasMore || pageInserts.isEmpty() || nextOffset <= offset) {
+            break;
+        }
+        offset = nextOffset;
+    }
+
+    if (cleanup) QFile::remove(srcPath);
+
+    QJsonObject merged = firstPage;
+    merged.insert(QStringLiteral("plot_id"), plotId);
+    merged.insert(QStringLiteral("title"), title);
+    merged.insert(QStringLiteral("format"), ext);
+    merged.insert(QStringLiteral("block_inserts"), allInserts);
+    merged.insert(QStringLiteral("pages_fetched"), pagesFetched);
+
+    const bool blocksTrunc = merged.value(QStringLiteral("blocks_truncated")).toBool(false);
+    const bool scanHit = merged.value(QStringLiteral("scan_limit_hit")).toBool(false);
+    const bool xrefsRes = merged.value(QStringLiteral("xrefs_resolved")).toBool(true);
+    const bool insertsTrunc = memoryCapHit || scanHit || (hasMore && memoryCapHit);
+    merged.insert(QStringLiteral("inserts_truncated"), insertsTrunc);
+
+    QJsonObject pag = merged.value(QStringLiteral("pagination")).toObject();
+    pag.insert(QStringLiteral("offset"), 0);
+    pag.insert(QStringLiteral("page_size"), pageSize);
+    pag.insert(QStringLiteral("returned_inserts"), allInserts.size());
+    pag.insert(QStringLiteral("has_more"), memoryCapHit);
+    pag.insert(QStringLiteral("next_offset"), allInserts.size());
+    merged.insert(QStringLiteral("pagination"), pag);
+
+    QJsonObject comp = merged.value(QStringLiteral("completeness")).toObject();
+    comp.insert(QStringLiteral("blocks_complete"), !blocksTrunc && !scanHit);
+    comp.insert(QStringLiteral("inserts_complete"), !insertsTrunc && !scanHit);
+    comp.insert(QStringLiteral("complete"), !blocksTrunc && !insertsTrunc && xrefsRes && !scanHit);
+    QJsonArray reasons = comp.value(QStringLiteral("reasons")).toArray();
+    QJsonArray cleanReasons;
+    for (const QJsonValue &rv : reasons) {
+        const QString s = rv.toString();
+        if (!insertsTrunc && s.contains(QStringLiteral("block_inserts[] paginated"))) {
+            continue;
+        }
+        cleanReasons.append(rv);
+    }
+    if (memoryCapHit) {
+        cleanReasons.append(QStringLiteral("Merged block_inserts[] reached max_total_inserts=%1.").arg(maxTotalInserts));
+    }
+    comp.insert(QStringLiteral("reasons"), cleanReasons);
+    merged.insert(QStringLiteral("completeness"), comp);
+    return makeOk(merged);
 }
 
 QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)

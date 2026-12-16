@@ -24,6 +24,7 @@ public:
     static void shutdownServer();
 
     static QJsonObject inspectDwg(const QJsonObject &args);
+    static QJsonObject extractAllBlockInserts(const QJsonObject &args);
     static QJsonObject auditDwg(const QJsonObject &args);
     static QJsonObject renderDwgPreview(const QJsonObject &args);
     static QJsonObject renderDwgRegion(const QJsonObject &args);

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using ACadSharp;
 using ACadSharp.Blocks;
 using ACadSharp.Entities;
@@ -13,6 +14,450 @@ namespace AiDwgCore
 {
     internal static class DwgInspector
     {
+        private sealed class BlockInsertRecord
+        {
+            public string InsertId;
+            public string Handle;
+            public string Name;
+            public string Layer;
+            public string Layout;
+            public string Space;
+            public bool IsPaperSpace;
+            public double X;
+            public double Y;
+            public double Z;
+            public JObject Attributes;
+            public JObject AttributeHandles;
+            public string SourceKind;
+            public string SourceFile;
+            public string XrefName;
+            public string[] XrefChain;
+        }
+
+        private sealed class BlockGroupAccum
+        {
+            public string Name;
+            public string Layer;
+            public string Layout;
+            public string Space;
+            public bool IsPaperSpace;
+            public bool IsXref;
+            public string XrefName;
+            public string SourceFile;
+            public int Count;
+            public readonly List<string> Handles = new List<string>();
+        }
+
+        private static string ComputeSha256Hex(string filePath)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                    return "";
+                using (var sha = SHA256.Create())
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    var hash = sha.ComputeHash(fs);
+                    return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static JObject BuildSourceObject(string path, CadDocument doc)
+        {
+            string fullPath = string.IsNullOrWhiteSpace(path) ? "" : Path.GetFullPath(path);
+            long sizeBytes = 0;
+            try
+            {
+                if (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath))
+                    sizeBytes = new FileInfo(fullPath).Length;
+            }
+            catch { }
+
+            return new JObject
+            {
+                ["file_path"] = fullPath,
+                ["file_name"] = string.IsNullOrEmpty(fullPath) ? "" : Path.GetFileName(fullPath),
+                ["size_bytes"] = sizeBytes,
+                ["sha256"] = ComputeSha256Hex(fullPath),
+                ["dwg_version"] = doc.Header.Version.ToString()
+            };
+        }
+
+        private static string NormalizeSpaceFilter(string raw)
+        {
+            string s = (raw ?? "").Trim().ToLowerInvariant();
+            if (s == "model" || s == "modelspace" || s == "model_space")
+                return "model";
+            if (s == "paper" || s == "paperspace" || s == "paper_space")
+                return "paper";
+            return "all";
+        }
+
+        private static JObject CollectStructuredBlockData(
+            CadDocument hostDoc,
+            string hostPath,
+            JObject req,
+            bool isFullViewDefault)
+        {
+            string filterLayout = (req.Value<string>("layout") ?? "").Trim();
+            string filterLayer = (req.Value<string>("layer") ?? "").Trim();
+            string filterQuery = (req.Value<string>("query") ?? "").Trim();
+            string view = (req.Value<string>("view") ?? (isFullViewDefault ? "full" : "chat")).Trim().ToLowerInvariant();
+            if (view != "full" && view != "chat")
+                view = isFullViewDefault ? "full" : "chat";
+
+            string spaceFilter = NormalizeSpaceFilter(req.Value<string>("space"));
+            bool includeXrefInserts = req.Value<bool?>("include_xref_inserts") ?? true;
+
+            int defaultBlocks = (view == "full") ? DwgInsertContract.DefaultFullMaxBlocks : DwgInsertContract.DefaultChatMaxBlocks;
+            int defaultPageSize = (view == "full") ? DwgInsertContract.DefaultFullPageSize : DwgInsertContract.DefaultChatMaxInserts;
+            int maxBlocks = Math.Max(1, Math.Min(DwgInsertContract.MaxPageSize, req.Value<int?>("max_blocks") ?? defaultBlocks));
+            int pageSize = Math.Max(1, Math.Min(DwgInsertContract.MaxPageSize,
+                req.Value<int?>("page_size") ?? (req.Value<int?>("max_inserts") ?? defaultPageSize)));
+            int offset = Math.Max(0, req.Value<int?>("offset") ?? 0);
+            int maxScanInserts = Math.Max(1, Math.Min(DwgInsertContract.MaxScanInsertsCap,
+                req.Value<int?>("max_scan_inserts") ?? DwgInsertContract.DefaultMaxScanInserts));
+
+            bool MatchesQuery(string s) =>
+                string.IsNullOrEmpty(filterQuery) ||
+                (!string.IsNullOrEmpty(s) && s.IndexOf(filterQuery, StringComparison.OrdinalIgnoreCase) >= 0);
+
+            var allRecords = new List<BlockInsertRecord>();
+            var unresolvedXrefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var completenessReasons = new List<string>();
+            bool xrefsResolved = true;
+            bool scanLimitHit = false;
+            string hostFullPath = string.IsNullOrWhiteSpace(hostPath) ? "" : Path.GetFullPath(hostPath);
+
+            var visitedXrefKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void ScanDocument(
+                CadDocument curDoc,
+                string curFilePath,
+                bool isXrefDoc,
+                string[] xrefChain,
+                string curXrefName,
+                XrefContext xctx,
+                int depth)
+            {
+                if (curDoc == null || scanLimitHit)
+                    return;
+
+                var curLayouts = DwgHelpers.GetLayouts(curDoc);
+                var insertedXrefBlocks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string curDir = string.IsNullOrWhiteSpace(curFilePath) ? "" : Path.GetDirectoryName(Path.GetFullPath(curFilePath));
+
+                foreach (var lay in curLayouts)
+                {
+                    if (scanLimitHit) break;
+                    if (!isXrefDoc && !string.IsNullOrEmpty(filterLayout) &&
+                        !lay.Name.Equals(filterLayout, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    // Inside XRefs, only ModelSpace geometry participates in XRef content unless PaperSpace explicitly requested inside child
+                    if (isXrefDoc && lay.IsPaperSpace)
+                        continue;
+
+                    if (!isXrefDoc)
+                    {
+                        if (spaceFilter == "model" && lay.IsPaperSpace) continue;
+                        if (spaceFilter == "paper" && !lay.IsPaperSpace) continue;
+                    }
+
+                    string laySpace = lay.IsPaperSpace ? "PaperSpace" : "ModelSpace";
+                    foreach (var ent in lay.Block.Entities)
+                    {
+                        if (scanLimitHit) break;
+                        if (!(ent is Insert ins)) continue;
+
+                        if (ins.Block != null && XrefResolver.IsXrefBlock(ins.Block))
+                        {
+                            if (includeXrefInserts)
+                                insertedXrefBlocks.Add(ins.Block.Name ?? "");
+                            continue;
+                        }
+
+                        string bName = ins.Block?.Name ?? "";
+                        if (string.IsNullOrWhiteSpace(bName) || bName.StartsWith("*"))
+                            continue;
+
+                        string layerName = ins.Layer?.Name ?? "0";
+                        if (!string.IsNullOrEmpty(filterLayer) &&
+                            layerName.IndexOf(filterLayer, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+
+                        var attrMap = new JObject();
+                        var attrHandles = new JObject();
+                        bool queryHit = MatchesQuery(bName) || MatchesQuery(layerName);
+
+                        if (ins.Attributes != null)
+                        {
+                            foreach (var att in ins.Attributes)
+                            {
+                                if (att == null) continue;
+                                var tag = att.Tag ?? "";
+                                var val = (att.Value ?? "").Trim();
+                                attrMap[tag] = val;
+                                attrHandles[tag] = DwgHelpers.FormatHandle(att.Handle);
+                                if (!queryHit && (MatchesQuery(tag) || MatchesQuery(val)))
+                                    queryHit = true;
+                            }
+                        }
+                        if (!queryHit) continue;
+
+                        if (allRecords.Count >= maxScanInserts)
+                        {
+                            scanLimitHit = true;
+                            break;
+                        }
+
+                        string hHex = DwgHelpers.FormatHandle(ins.Handle);
+                        string prefix = isXrefDoc ? string.Join("/", xrefChain) : "host";
+                        allRecords.Add(new BlockInsertRecord
+                        {
+                            InsertId = $"{prefix}:{lay.Name}:{hHex}",
+                            Handle = hHex,
+                            Name = bName,
+                            Layer = layerName,
+                            Layout = lay.Name,
+                            Space = laySpace,
+                            IsPaperSpace = lay.IsPaperSpace,
+                            X = Math.Round(ins.InsertPoint.X, 3),
+                            Y = Math.Round(ins.InsertPoint.Y, 3),
+                            Z = Math.Round(ins.InsertPoint.Z, 3),
+                            Attributes = attrMap,
+                            AttributeHandles = attrHandles,
+                            SourceKind = isXrefDoc ? "xref" : "host",
+                            SourceFile = curFilePath ?? "",
+                            XrefName = curXrefName ?? "",
+                            XrefChain = xrefChain ?? Array.Empty<string>()
+                        });
+                    }
+                }
+
+                if (!includeXrefInserts || scanLimitHit || xctx == null || depth >= 4)
+                    return;
+
+                // Resolve all XRef block records (whether inserted cleanly or attached without an explicit ModelSpace Insert)
+                foreach (var br in curDoc.BlockRecords.Where(XrefResolver.IsXrefBlock))
+                {
+                    if (scanLimitHit) break;
+                    string xbName = br.Name ?? "";
+                    if (!isXrefDoc && !string.IsNullOrEmpty(filterLayout) && insertedXrefBlocks.Count > 0 &&
+                        !insertedXrefBlocks.Contains(xbName))
+                        continue;
+
+                    var rec = xctx.Resolve(br, curDoc, curDir, depth);
+                    if (rec == null) continue;
+
+                    if (rec.Status == "resolved" && rec.Document != null)
+                    {
+                        string nextKey = $"{curFilePath}|{rec.ResolvedPath}|{xbName}";
+                        if (!visitedXrefKeys.Add(nextKey)) continue;
+
+                        var nextChain = (xrefChain ?? Array.Empty<string>()).Concat(new[] { xbName }).ToArray();
+                        ScanDocument(rec.Document, rec.ResolvedPath, true, nextChain, xbName, xctx, depth + 1);
+                    }
+                    else if (rec.Status != "unloaded")
+                    {
+                        xrefsResolved = false;
+                        if (!string.IsNullOrEmpty(xbName))
+                            unresolvedXrefs.Add(xbName);
+                        string detail = string.IsNullOrWhiteSpace(rec.Error) ? rec.Status : $"{rec.Status}: {rec.Error}";
+                        string reason = $"XRef '{xbName}' not resolved ({detail}).";
+                        if (!completenessReasons.Contains(reason))
+                            completenessReasons.Add(reason);
+                    }
+                }
+            }
+
+            if (includeXrefInserts)
+            {
+                using (var xctx = XrefResolver.BeginScope(hostFullPath, req, resolveOverride: true))
+                {
+                    ScanDocument(hostDoc, hostFullPath, false, Array.Empty<string>(), "", xctx, 0);
+                }
+            }
+            else
+            {
+                ScanDocument(hostDoc, hostFullPath, false, Array.Empty<string>(), "", null, 0);
+            }
+
+            // Deterministic group aggregation directly from structured insert fields (never split strings!)
+            var groupsMap = new Dictionary<string, BlockGroupAccum>(StringComparer.Ordinal);
+            foreach (var r in allRecords)
+            {
+                bool isXref = r.SourceKind == "xref";
+                string groupKey = string.Join("\u001F", new[]
+                {
+                    r.Name ?? "",
+                    r.Layer ?? "",
+                    r.Layout ?? "",
+                    r.Space ?? "",
+                    isXref ? "1" : "0",
+                    r.XrefName ?? "",
+                    r.SourceFile ?? ""
+                });
+
+                if (!groupsMap.TryGetValue(groupKey, out var acc))
+                {
+                    acc = new BlockGroupAccum
+                    {
+                        Name = r.Name,
+                        Layer = r.Layer,
+                        Layout = r.Layout,
+                        Space = r.Space,
+                        IsPaperSpace = r.IsPaperSpace,
+                        IsXref = isXref,
+                        XrefName = r.XrefName ?? "",
+                        SourceFile = r.SourceFile ?? ""
+                    };
+                    groupsMap[groupKey] = acc;
+                }
+                acc.Count += 1;
+                if (!string.IsNullOrEmpty(r.Handle))
+                    acc.Handles.Add(r.Handle);
+            }
+
+            var sortedGroups = groupsMap.Values
+                .OrderByDescending(g => g.Count)
+                .ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(g => g.Layer, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(g => g.Layout, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(g => g.XrefName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var blocksArr = new JArray();
+            foreach (var g in sortedGroups.Take(maxBlocks))
+            {
+                blocksArr.Add(new JObject
+                {
+                    ["name"] = g.Name,
+                    ["block_name"] = g.Name,
+                    ["layer"] = g.Layer,
+                    ["layout"] = g.Layout,
+                    ["space"] = g.Space,
+                    ["is_paper_space"] = g.IsPaperSpace,
+                    ["is_xref"] = g.IsXref,
+                    ["xref_name"] = g.XrefName,
+                    ["source_file"] = g.SourceFile,
+                    ["count"] = g.Count,
+                    ["insert_handles"] = new JArray(g.Handles)
+                });
+            }
+
+            var sortedInserts = allRecords
+                .OrderBy(r => r.SourceKind, StringComparer.Ordinal)
+                .ThenBy(r => r.XrefName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Layout, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Layer, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Handle, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            int totalInsertsMatched = sortedInserts.Count;
+            var pageSlice = sortedInserts.Skip(offset).Take(pageSize).ToList();
+            var insertsArr = new JArray();
+            foreach (var r in pageSlice)
+            {
+                insertsArr.Add(new JObject
+                {
+                    ["insert_id"] = r.InsertId,
+                    ["handle"] = r.Handle,
+                    ["name"] = r.Name,
+                    ["block_name"] = r.Name,
+                    ["layer"] = r.Layer,
+                    ["layout"] = r.Layout,
+                    ["space"] = r.Space,
+                    ["is_paper_space"] = r.IsPaperSpace,
+                    ["x"] = r.X,
+                    ["y"] = r.Y,
+                    ["z"] = r.Z,
+                    ["attributes"] = r.Attributes,
+                    ["attribute_handles"] = r.AttributeHandles,
+                    ["source_kind"] = r.SourceKind,
+                    ["source_file"] = r.SourceFile,
+                    ["xref_name"] = r.XrefName,
+                    ["xref_chain"] = new JArray(r.XrefChain)
+                });
+            }
+
+            bool hasMore = (offset + pageSlice.Count) < totalInsertsMatched;
+            int nextOffset = hasMore ? (offset + pageSlice.Count) : totalInsertsMatched;
+            bool blocksTruncated = (blocksArr.Count < sortedGroups.Count) || scanLimitHit;
+            bool insertsTruncated = (offset > 0) || hasMore || scanLimitHit;
+
+            if (blocksArr.Count < sortedGroups.Count)
+                completenessReasons.Add($"blocks[] truncated at max_blocks={maxBlocks} (returned {blocksArr.Count} of {sortedGroups.Count}).");
+            if (hasMore || offset > 0)
+                completenessReasons.Add($"block_inserts[] paginated (offset={offset}, returned={pageSlice.Count}, total={totalInsertsMatched}).");
+            if (scanLimitHit)
+                completenessReasons.Add($"Scan stopped at max_scan_inserts={maxScanInserts}.");
+
+            bool allComplete = !blocksTruncated && !insertsTruncated && xrefsResolved && !scanLimitHit;
+
+            return new JObject
+            {
+                ["schema_version"] = DwgInsertContract.SchemaVersion,
+                ["contract_version"] = DwgInsertContract.ContractVersion,
+                ["view"] = view,
+                ["space_filter"] = spaceFilter,
+                ["include_xref_inserts"] = includeXrefInserts,
+                ["source"] = BuildSourceObject(hostFullPath, hostDoc),
+                ["blocks"] = blocksArr,
+                ["blocks_total_groups"] = sortedGroups.Count,
+                ["blocks_truncated"] = blocksTruncated,
+                ["block_inserts"] = insertsArr,
+                ["inserts_truncated"] = insertsTruncated,
+                ["scan_limit_hit"] = scanLimitHit,
+                ["xrefs_resolved"] = xrefsResolved,
+                ["pagination"] = new JObject
+                {
+                    ["offset"] = offset,
+                    ["page_size"] = pageSize,
+                    ["total_inserts"] = totalInsertsMatched,
+                    ["returned_inserts"] = insertsArr.Count,
+                    ["has_more"] = hasMore,
+                    ["next_offset"] = nextOffset
+                },
+                ["limits"] = new JObject
+                {
+                    ["max_blocks"] = maxBlocks,
+                    ["max_inserts"] = pageSize,
+                    ["page_size"] = pageSize,
+                    ["max_scan_inserts"] = maxScanInserts
+                },
+                ["completeness"] = new JObject
+                {
+                    ["complete"] = allComplete,
+                    ["blocks_complete"] = !blocksTruncated && !scanLimitHit,
+                    ["inserts_complete"] = !insertsTruncated && !scanLimitHit,
+                    ["xrefs_resolved"] = xrefsResolved,
+                    ["unresolved_xrefs"] = new JArray(unresolvedXrefs.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
+                    ["scan_limit_hit"] = scanLimitHit,
+                    ["reasons"] = new JArray(completenessReasons)
+                }
+            };
+        }
+
+        public static JObject InspectBlockInserts(JObject req)
+        {
+            var path = req.Value<string>("file_path") ?? "";
+            var warnings = new List<string>();
+            CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
+            JObject payload = CollectStructuredBlockData(doc, path, req, isFullViewDefault: true);
+            payload["engine"] = "AiDwgCore (ACadSharp)";
+            payload["dwg_version"] = doc.Header.Version.ToString();
+            payload["units"] = doc.Header.InsUnits.ToString();
+            payload["parser_warnings"] = new JArray(warnings);
+            return payload;
+        }
+
         public static JObject Inspect(JObject req)
         {
             var path = req.Value<string>("file_path") ?? "";
@@ -20,13 +465,17 @@ namespace AiDwgCore
             var filterLayer = (req.Value<string>("layer") ?? "").Trim();
             var filterQuery = (req.Value<string>("query") ?? "").Trim();
             int maxTexts = Math.Max(20, Math.Min(1000, req.Value<int?>("max_texts") ?? 250));
-            int maxBlocks = Math.Max(20, Math.Min(500, req.Value<int?>("max_blocks") ?? 200));
+            int maxBlocks = Math.Max(1, Math.Min(DwgInsertContract.MaxPageSize,
+                req.Value<int?>("max_blocks") ?? DwgInsertContract.DefaultChatMaxBlocks));
             bool includeQuantities = req.Value<bool?>("include_quantities") ?? true;
 
             var warnings = new List<string>();
             CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
             var proxies = DwgHelpers.DetectProxies(doc);
             var layouts = DwgHelpers.GetLayouts(doc);
+
+            // Collect versioned structured B01 block inserts & XRef/space metadata
+            JObject structured = CollectStructuredBlockData(doc, path, req, isFullViewDefault: false);
 
             // Entity count & length/area metrics per layer
             var layerEntityCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -326,7 +775,7 @@ namespace AiDwgCore
                 });
             }
 
-            // Block counts summary
+            // Block counts summary (legacy display field preserved for backward compatibility)
             var blocksSummary = new JArray();
             foreach (var kv in blockCounts.OrderByDescending(k => k.Value).Take(maxBlocks))
             {
@@ -340,8 +789,14 @@ namespace AiDwgCore
                 blocksSummary.Add(bo);
             }
 
-            return new JObject
+            var res = new JObject
             {
+                ["schema_version"] = structured["schema_version"],
+                ["contract_version"] = structured["contract_version"],
+                ["view"] = structured["view"],
+                ["space_filter"] = structured["space_filter"],
+                ["include_xref_inserts"] = structured["include_xref_inserts"],
+                ["source"] = structured["source"],
                 ["engine"] = "AiDwgCore (ACadSharp)",
                 ["dwg_version"] = doc.Header.Version.ToString(),
                 ["units"] = doc.Header.InsUnits.ToString(),
@@ -361,6 +816,16 @@ namespace AiDwgCore
                 ["layers_count"] = layersArr.Count,
                 ["layers"] = layersArr,
                 ["xrefs"] = xrefsArr,
+                ["blocks"] = structured["blocks"],
+                ["blocks_total_groups"] = structured["blocks_total_groups"],
+                ["blocks_truncated"] = structured["blocks_truncated"],
+                ["block_inserts"] = structured["block_inserts"],
+                ["inserts_truncated"] = structured["inserts_truncated"],
+                ["scan_limit_hit"] = structured["scan_limit_hit"],
+                ["xrefs_resolved"] = structured["xrefs_resolved"],
+                ["pagination"] = structured["pagination"],
+                ["limits"] = structured["limits"],
+                ["completeness"] = structured["completeness"],
                 ["blocks_summary"] = blocksSummary,
                 ["attributed_blocks"] = attributedBlocks,
                 ["texts"] = textsArr,
@@ -370,6 +835,7 @@ namespace AiDwgCore
                 ["overridden_dimensions"] = overriddenDimsArr,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            return res;
         }
     }
 }

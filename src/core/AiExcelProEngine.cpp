@@ -400,11 +400,113 @@ bool isTotalsRowLabel(const QString &rowTextLow)
     return false;
 }
 
+struct MergeBox {
+    int r1 = 0;
+    int c1 = 0;
+    int r2 = 0;
+    int c2 = 0;
+    QString ref;
+};
+
+bool parseMergeRange(const QString &rangeRef, MergeBox &boxOut)
+{
+    const QString trimmed = rangeRef.trimmed();
+    const int colon = trimmed.indexOf(QLatin1Char(':'));
+    if (colon < 0) {
+        int r = 0, c = 0;
+        if (!parseCellRef(trimmed, r, c)) return false;
+        boxOut = MergeBox{r, c, r, c, trimmed};
+        return true;
+    }
+    int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+    if (!parseCellRef(trimmed.left(colon), r1, c1) ||
+        !parseCellRef(trimmed.mid(colon + 1), r2, c2)) {
+        return false;
+    }
+    boxOut = MergeBox{qMin(r1, r2), qMin(c1, c2), qMax(r1, r2), qMax(c1, c2), trimmed};
+    return true;
+}
+
+QList<MergeBox> buildMergeBoxes(const QStringList &merges)
+{
+    QList<MergeBox> out;
+    out.reserve(merges.size());
+    for (const QString &m : merges) {
+        MergeBox b;
+        if (parseMergeRange(m, b)) {
+            out.append(b);
+        }
+    }
+    return out;
+}
+
+const MergeBox *findMergeAt(const QList<MergeBox> &boxes, int row, int col)
+{
+    for (const MergeBox &b : boxes) {
+        if (row >= b.r1 && row <= b.r2 && col >= b.c1 && col <= b.c2) {
+            return &b;
+        }
+    }
+    return nullptr;
+}
+
+QString resolvedCellText(const ParsedSheet &ps, const QList<MergeBox> &boxes, int row, int col)
+{
+    auto it = ps.cells.constFind(cellKey(row, col));
+    if (it != ps.cells.constEnd()) {
+        const QString t = it.value().displayText.trimmed();
+        if (!t.isEmpty()) return t;
+        if (!it.value().formula.isEmpty()) return QStringLiteral("=") + it.value().formula;
+    }
+    if (const MergeBox *mb = findMergeAt(boxes, row, col)) {
+        auto mit = ps.cells.constFind(cellKey(mb->r1, mb->c1));
+        if (mit != ps.cells.constEnd()) {
+            const QString mt = mit.value().displayText.trimmed();
+            if (!mt.isEmpty()) return mt;
+            if (!mit.value().formula.isEmpty()) return QStringLiteral("=") + mit.value().formula;
+        }
+    }
+    return QString();
+}
+
+bool isColumnIndexBannerRow(const ParsedSheet &ps, int row, int maxCol)
+{
+    int digitsCount = 0;
+    int nonEmpty = 0;
+    for (int c = 1; c <= maxCol; ++c) {
+        auto it = ps.cells.constFind(cellKey(row, c));
+        if (it == ps.cells.constEnd()) continue;
+        const QString t = it.value().displayText.trimmed();
+        if (t.isEmpty()) continue;
+        ++nonEmpty;
+        bool okInt = false;
+        const int v = t.toInt(&okInt);
+        if (okInt && v >= 1 && v <= 20) ++digitsCount;
+    }
+    return nonEmpty >= 3 && digitsCount == nonEmpty;
+}
+
 } // namespace
 
 QJsonObject AiExcelProEngine::makeOk(const QJsonValue &result)
 {
     return QJsonObject{{"ok", true}, {"result", result}};
+}
+
+QString AiExcelProEngine::sanitizeLiteralCellText(const QString &text)
+{
+    if (text.isEmpty()) return text;
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return text;
+    const QChar firstTrim = trimmed.at(0);
+    const QChar firstRaw = text.at(0);
+    if (firstTrim == QLatin1Char('=') || firstTrim == QLatin1Char('+') ||
+        firstTrim == QLatin1Char('-') || firstTrim == QLatin1Char('@') ||
+        firstRaw == QLatin1Char('\t') || firstRaw == QLatin1Char('\r')) {
+        if (text.startsWith(QLatin1Char('\''))) return text;
+        return QStringLiteral("'") + text;
+    }
+    return text;
 }
 
 QJsonObject AiExcelProEngine::makeError(const QString &message)
@@ -553,6 +655,7 @@ bool AiExcelProEngine::readWorkbookForCompare(const QString &filePath,
         snap.maxCol = ps.maxCol;
         snap.merges = ps.merges;
         snap.hiddenRows = ps.hiddenRows;
+        const QList<MergeBox> mergeBoxes = buildMergeBoxes(ps.merges);
         for (auto it = ps.cells.cbegin(); it != ps.cells.cend(); ++it) {
             const ParsedCell &pc = it.value();
             AiExcelCellSnapshot cs;
@@ -566,10 +669,354 @@ bool AiExcelProEngine::readWorkbookForCompare(const QString &filePath,
             cs.hasNumeric = pc.hasNumeric;
             cs.numericValue = pc.numericValue;
             cs.isError = pc.isError;
+            cs.isHiddenRow = ps.hiddenRows.contains(pc.row);
+            if (const MergeBox *mb = findMergeAt(mergeBoxes, pc.row, pc.col)) {
+                cs.mergedRange = mb->ref;
+            }
             snap.cells.insert(it.key(), cs);
         }
         sheetsOut.append(snap);
     }
+    return true;
+}
+
+bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
+                                                 const QJsonObject &options,
+                                                 AiExcelSpecExtractResult &out,
+                                                 QString *errOut)
+{
+    out = AiExcelSpecExtractResult{};
+    out.filePath = filePath;
+    if (AiToolCancellation::isCancelled()) {
+        if (errOut) *errOut = QStringLiteral("Чтение спецификации Excel остановлено пользователем.");
+        return false;
+    }
+
+    QList<ParsedSheet> parsed;
+    if (!parseXlsxWorkbook(filePath, parsed, errOut)) {
+        return false;
+    }
+
+    const bool includeHidden = options.value(QStringLiteral("include_hidden")).toBool(false);
+    QStringList allTextChunks;
+
+    for (const ParsedSheet &ps : parsed) {
+        if (AiToolCancellation::isCancelled()) {
+            out = AiExcelSpecExtractResult{};
+            if (errOut) *errOut = QStringLiteral("Чтение спецификации Excel остановлено пользователем.");
+            return false;
+        }
+
+        const bool sheetHidden = !ps.state.isEmpty();
+        AiExcelSpecSheetSummary shSum;
+        shSum.name = ps.name;
+        shSum.hidden = sheetHidden;
+        shSum.totalRows = ps.maxRow;
+        shSum.totalCols = ps.maxCol;
+
+        if (sheetHidden && !includeHidden) {
+            shSum.skippedHiddenRows = ps.maxRow;
+            out.totalHiddenRowsSkipped += ps.maxRow;
+            out.sheets.append(shSum);
+            continue;
+        }
+
+        const QList<MergeBox> mergeBoxes = buildMergeBoxes(ps.merges);
+        const int scanHeaderLimit = qMin(ps.maxRow, 40);
+        const int colLimit = qMax(ps.maxCol, 1);
+
+        int nameCol = -1;
+        int markCol = -1;
+        int codeCol = -1;
+        int unitCol = -1;
+        int qtyCol = -1;
+        int posCol = -1;
+
+        auto classifyHeaderCell = [](const QString &hLow) -> QString {
+            if (hLow.isEmpty()) return {};
+            if (hLow.contains(QStringLiteral("тип, марка")) ||
+                hLow.contains(QStringLiteral("обозначение документа"))) {
+                return QStringLiteral("mark");
+            }
+            if (hLow.contains(QStringLiteral("наименован")) ||
+                hLow.contains(QStringLiteral("оборудован")) ||
+                hLow == QLatin1String("item") ||
+                hLow.contains(QStringLiteral("description")) ||
+                hLow == QLatin1String("name")) {
+                return QStringLiteral("name");
+            }
+            if (hLow.contains(QStringLiteral("марка")) || hLow == QLatin1String("тип")) {
+                return QStringLiteral("mark");
+            }
+            if (hLow.contains(QStringLiteral("кол-во")) ||
+                hLow.contains(QStringLiteral("количеств")) ||
+                hLow == QLatin1String("кол") ||
+                hLow.startsWith(QStringLiteral("кол.")) ||
+                hLow == QLatin1String("qty") ||
+                hLow.contains(QStringLiteral("quantity"))) {
+                return QStringLiteral("qty");
+            }
+            if (hLow.contains(QStringLiteral("ед. изм")) ||
+                hLow.contains(QStringLiteral("единиц")) ||
+                hLow == QLatin1String("ед") ||
+                hLow == QLatin1String("ед.") ||
+                hLow == QLatin1String("unit")) {
+                return QStringLiteral("unit");
+            }
+            if (hLow.contains(QStringLiteral("код продук")) ||
+                hLow == QLatin1String("код") ||
+                hLow.contains(QStringLiteral("артикул")) ||
+                hLow == QLatin1String("code")) {
+                return QStringLiteral("code");
+            }
+            if (hLow.startsWith(QStringLiteral("поз")) || hLow == QLatin1String("№") ||
+                hLow == QLatin1String("pos")) {
+                return QStringLiteral("pos");
+            }
+            return {};
+        };
+
+        // Locate header band (single row or multi-row merged GOST 21.110 header)
+        for (int r = 1; r <= scanHeaderLimit; ++r) {
+            if (!includeHidden && ps.hiddenRows.contains(r)) continue;
+            QSet<QString> rolesHit;
+            for (int c = 1; c <= colLimit; ++c) {
+                const QString role = classifyHeaderCell(resolvedCellText(ps, mergeBoxes, r, c).toLower());
+                if (!role.isEmpty()) rolesHit.insert(role);
+            }
+            if (rolesHit.size() >= 2 && (rolesHit.contains(QStringLiteral("name")) || rolesHit.contains(QStringLiteral("mark")) || rolesHit.contains(QStringLiteral("qty")))) {
+                shSum.headerRowStart = r;
+                shSum.headerRowEnd = r;
+
+                // Extend vertically across merged header spans or immediate sub-header keywords
+                bool extended = false;
+                for (const MergeBox &mb : mergeBoxes) {
+                    if (mb.r1 <= r && mb.r2 > shSum.headerRowEnd && mb.r2 <= r + 3) {
+                        shSum.headerRowEnd = mb.r2;
+                        extended = true;
+                    }
+                }
+                if (!extended && r + 1 <= ps.maxRow) {
+                    int subHits = 0;
+                    for (int c = 1; c <= colLimit; ++c) {
+                        if (!classifyHeaderCell(resolvedCellText(ps, mergeBoxes, r + 1, c).toLower()).isEmpty()) {
+                            ++subHits;
+                        }
+                    }
+                    if (subHits >= 2) shSum.headerRowEnd = r + 1;
+                }
+                if (shSum.headerRowEnd + 1 <= ps.maxRow && isColumnIndexBannerRow(ps, shSum.headerRowEnd + 1, colLimit)) {
+                    shSum.headerRowEnd += 1;
+                }
+
+                // Resolve combined column headers over headerRowStart..headerRowEnd
+                for (int c = 1; c <= colLimit; ++c) {
+                    QStringList parts;
+                    for (int hr = shSum.headerRowStart; hr <= shSum.headerRowEnd; ++hr) {
+                        if (isColumnIndexBannerRow(ps, hr, colLimit)) continue;
+                        const QString cellTxt = resolvedCellText(ps, mergeBoxes, hr, c);
+                        if (!cellTxt.isEmpty() && !parts.contains(cellTxt)) {
+                            parts << cellTxt;
+                        }
+                    }
+                    const QString joinedLow = parts.join(QStringLiteral(" ")).toLower();
+                    const QString role = classifyHeaderCell(joinedLow);
+                    if (role == QLatin1String("name") && nameCol < 0) nameCol = c;
+                    else if (role == QLatin1String("mark") && markCol < 0) markCol = c;
+                    else if (role == QLatin1String("qty") && qtyCol < 0) qtyCol = c;
+                    else if (role == QLatin1String("unit") && unitCol < 0) unitCol = c;
+                    else if (role == QLatin1String("code") && codeCol < 0) codeCol = c;
+                    else if (role == QLatin1String("pos") && posCol < 0) posCol = c;
+                }
+                if (nameCol < 0 && markCol >= 0) {
+                    nameCol = markCol;
+                    markCol = -1;
+                }
+                break;
+            }
+        }
+
+        shSum.templateKind = (posCol >= 0 && (markCol >= 0 || codeCol >= 0))
+            ? QStringLiteral("gost_21_110")
+            : QStringLiteral("simple_spec");
+
+        // Capture visible text across header / pre-header rows too (for project code checks)
+        const int dataStart = (shSum.headerRowEnd > 0) ? (shSum.headerRowEnd + 1) : 1;
+        for (int r = 1; r < dataStart; ++r) {
+            if (!includeHidden && ps.hiddenRows.contains(r)) continue;
+            QStringList rTxts;
+            for (int c = 1; c <= colLimit; ++c) {
+                const QString t = ps.cells.value(cellKey(r, c)).displayText.trimmed();
+                if (!t.isEmpty()) rTxts << t;
+            }
+            if (!rTxts.isEmpty()) allTextChunks << rTxts.join(QStringLiteral(" "));
+        }
+
+        for (int r = dataStart; r <= ps.maxRow; ++r) {
+            if ((r % 128) == 0 && AiToolCancellation::isCancelled()) {
+                out = AiExcelSpecExtractResult{};
+                if (errOut) *errOut = QStringLiteral("Чтение спецификации Excel остановлено пользователем.");
+                return false;
+            }
+            ++out.totalRowsScanned;
+
+            const bool rowHidden = ps.hiddenRows.contains(r);
+            if (rowHidden && !includeHidden) {
+                ++shSum.skippedHiddenRows;
+                ++out.totalHiddenRowsSkipped;
+                continue;
+            }
+
+            QStringList visibleRowTxts;
+            for (int c = 1; c <= colLimit; ++c) {
+                auto it = ps.cells.constFind(cellKey(r, c));
+                if (it != ps.cells.constEnd()) {
+                    const QString t = it.value().displayText.trimmed();
+                    if (!t.isEmpty()) visibleRowTxts << t;
+                }
+            }
+            if (!visibleRowTxts.isEmpty()) {
+                allTextChunks << visibleRowTxts.join(QStringLiteral(" "));
+            }
+            if (visibleRowTxts.isEmpty()) continue;
+
+            if (nameCol < 0 || qtyCol < 0) continue;
+
+            // Check totals row exclusion
+            const QString rowLow = visibleRowTxts.join(QStringLiteral(" ")).toLower();
+            if (isTotalsRowLabel(rowLow)) {
+                ++shSum.skippedTotalsRows;
+                ++out.totalTotalsRowsSkipped;
+                continue;
+            }
+
+            // Skip pure GOST column-index banner if repeated on continuation page
+            if (isColumnIndexBannerRow(ps, r, colLimit)) continue;
+
+            // Check full-width merged section banner (spanning >=3 columns across nameCol with no qty value)
+            if (const MergeBox *nameMerge = findMergeAt(mergeBoxes, r, nameCol)) {
+                const bool hasQtyCell = ps.cells.contains(cellKey(r, qtyCol));
+                if ((nameMerge->c2 - nameMerge->c1 + 1) >= 3 && !hasQtyCell) {
+                    ++shSum.skippedSectionRows;
+                    continue;
+                }
+            }
+
+            const ParsedCell nameCell = ps.cells.value(cellKey(r, nameCol));
+            const ParsedCell markCell = (markCol > 0) ? ps.cells.value(cellKey(r, markCol)) : ParsedCell{};
+            const ParsedCell codeCell = (codeCol > 0) ? ps.cells.value(cellKey(r, codeCol)) : ParsedCell{};
+            const ParsedCell unitCell = (unitCol > 0) ? ps.cells.value(cellKey(r, unitCol)) : ParsedCell{};
+            const ParsedCell qtyCell = ps.cells.value(cellKey(r, qtyCol));
+
+            QString itemName = nameCell.displayText.trimmed();
+            const QString itemMark = markCell.displayText.trimmed();
+            if (itemName.isEmpty()) itemName = itemMark;
+
+            const bool qtyHasAnyContent = !qtyCell.formula.isEmpty() || !qtyCell.displayText.trimmed().isEmpty() || qtyCell.isError;
+            if (itemName.isEmpty() && !qtyHasAnyContent) continue;
+
+            const QString itemUnit = unitCell.displayText.trimmed();
+            const QString itemCode = codeCell.displayText.trimmed();
+            const QString nameRef = nameCell.ref.isEmpty() ? (colToLetters(nameCol) + QString::number(r)) : nameCell.ref;
+            const QString qtyRef = qtyCell.ref.isEmpty() ? (colToLetters(qtyCol) + QString::number(r)) : qtyCell.ref;
+            const QString unitRef = (unitCol > 0) ? (unitCell.ref.isEmpty() ? (colToLetters(unitCol) + QString::number(r)) : unitCell.ref) : QString();
+            const QString qtyAddress = QStringLiteral("%1!%2").arg(ps.name, qtyRef);
+
+            AiExcelSpecItem item;
+            item.sheet = ps.name;
+            item.sheetHidden = sheetHidden;
+            item.row = r;
+            item.name = itemName;
+            item.mark = itemMark;
+            item.code = itemCode;
+            item.unit = itemUnit;
+            item.nameRef = nameRef;
+            item.qtyRef = qtyRef;
+            item.unitRef = unitRef;
+            item.qtyAddress = qtyAddress;
+            item.qtyHasCachedValue = qtyCell.hasCachedValue;
+            item.qtyCachedValue = qtyCell.displayText;
+            item.isHiddenRow = rowHidden;
+            item.templateKind = shSum.templateKind;
+
+            if (qtyCell.isError) {
+                item.qtyValueType = QStringLiteral("error");
+                item.qtyFormula = qtyCell.formula.isEmpty() ? QString() : (qtyCell.formula.startsWith(QLatin1Char('=')) ? qtyCell.formula : (QStringLiteral("=") + qtyCell.formula));
+                item.hasReliableQty = false;
+                item.uncertaintyReason = QStringLiteral("Ошибка Excel (%1) в ячейке %2.")
+                                             .arg(qtyCell.displayText, qtyAddress);
+            } else if (!qtyCell.formula.isEmpty()) {
+                item.qtyFormula = qtyCell.formula.startsWith(QLatin1Char('='))
+                    ? qtyCell.formula
+                    : (QStringLiteral("=") + qtyCell.formula);
+                if (qtyCell.hasCachedValue && qtyCell.hasNumeric) {
+                    item.qtyValueType = QStringLiteral("formula_cached");
+                    item.hasReliableQty = true;
+                    item.qty = qtyCell.numericValue;
+                } else if (qtyCell.hasCachedValue && !qtyCell.displayText.trimmed().isEmpty()) {
+                    bool okD = false;
+                    const double parsedVal = qtyCell.displayText.trimmed().remove(QLatin1Char(' ')).replace(QLatin1Char(','), QLatin1Char('.')).toDouble(&okD);
+                    if (okD) {
+                        item.qtyValueType = QStringLiteral("formula_cached");
+                        item.hasReliableQty = true;
+                        item.qty = parsedVal;
+                    } else {
+                        item.qtyValueType = QStringLiteral("formula_uncertain");
+                        item.hasReliableQty = false;
+                        item.uncertaintyReason = QStringLiteral("Формула %1 в %2 не содержит числового кэша (неизвестные формулы не исполняются).")
+                                                     .arg(item.qtyFormula, qtyAddress);
+                    }
+                } else {
+                    item.qtyValueType = QStringLiteral("formula_uncertain");
+                    item.hasReliableQty = false;
+                    item.uncertaintyReason = QStringLiteral("Формула %1 в %2 не имеет кэшированного значения <v> (пересчёт не выполнялся).")
+                                                 .arg(item.qtyFormula, qtyAddress);
+                }
+            } else if (qtyCell.hasNumeric) {
+                item.qtyValueType = QStringLiteral("number");
+                item.hasReliableQty = true;
+                item.qty = qtyCell.numericValue;
+            } else if (!qtyCell.displayText.trimmed().isEmpty()) {
+                bool okD = false;
+                const double parsedVal = qtyCell.displayText.trimmed().remove(QLatin1Char(' ')).replace(QLatin1Char(','), QLatin1Char('.')).toDouble(&okD);
+                if (okD) {
+                    item.qtyValueType = QStringLiteral("number");
+                    item.hasReliableQty = true;
+                    item.qty = parsedVal;
+                } else {
+                    item.qtyValueType = QStringLiteral("text");
+                    item.hasReliableQty = false;
+                    item.uncertaintyReason = QStringLiteral("Нечисловое количество '%1' в %2.")
+                                                 .arg(qtyCell.displayText.trimmed(), qtyAddress);
+                }
+            } else {
+                // Only treat empty qty as uncertain item if structural fields (unit/mark/code) indicate an equipment line;
+                // otherwise an isolated single-column label without unit/mark/code is treated as a section header.
+                if (itemUnit.isEmpty() && itemMark.isEmpty() && itemCode.isEmpty()) {
+                    ++shSum.skippedSectionRows;
+                    continue;
+                }
+                item.qtyValueType = QStringLiteral("empty");
+                item.hasReliableQty = false;
+                item.uncertaintyReason = QStringLiteral("Пустое значение количества в %1 для позиции «%2».")
+                                             .arg(qtyAddress, itemName);
+            }
+
+            if (item.hasReliableQty && !itemName.isEmpty()) {
+                ++shSum.itemsCount;
+                out.items.append(item);
+            } else if (!itemName.isEmpty() && !item.uncertaintyReason.isEmpty()) {
+                ++shSum.uncertainCount;
+                out.uncertainItems.append(item);
+                out.hasUncertainQuantities = true;
+            }
+        }
+
+        out.sheets.append(shSum);
+    }
+
+    out.allText = allTextChunks.join(QStringLiteral("\n"));
+    out.complete = true;
     return true;
 }
 
@@ -969,6 +1416,9 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
         const QJsonArray totalsRow = sh.value("totals_row").toArray();
         const QJsonArray userMerges = sh.value("merges").toArray();
         const QJsonArray userColWidths = sh.value("col_widths").toArray();
+        const bool preventFormulaInjection = sh.contains("prevent_formula_injection")
+            ? sh.value("prevent_formula_injection").toBool(false)
+            : args.value("prevent_formula_injection").toBool(false);
         const QString orientation = sh.value("orientation").toString(QStringLiteral("landscape")).toLower() == QLatin1String("portrait")
             ? QStringLiteral("portrait") : QStringLiteral("landscape");
         const int pSizeCode = paperSizeCode(sh.value("paper_size").toString(QStringLiteral("A4")));
@@ -1070,7 +1520,11 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
 
                 if (cv.isObject()) {
                     const QJsonObject co = cv.toObject();
-                    formula = co.value("formula").toString().trimmed();
+                    const bool literalCell = co.value("literal").toBool(false) ||
+                                             (preventFormulaInjection && !co.value("allow_formula").toBool(false));
+                    if (!literalCell) {
+                        formula = co.value("formula").toString().trimmed();
+                    }
                     if (co.value("bold").toBool(false)) bold = true;
                     align = co.value("align").toString().trimmed().toLower();
                     numFmt = co.value("num_format").toString().trimmed();
@@ -1079,29 +1533,32 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
                         isNum = true;
                         numVal = vv.toDouble();
                     } else if (vv.isString()) {
-                        textVal = vv.toString();
+                        textVal = literalCell ? sanitizeLiteralCellText(vv.toString()) : vv.toString();
+                    } else if (literalCell && !co.value("formula").toString().isEmpty()) {
+                        textVal = sanitizeLiteralCellText(co.value("formula").toString());
                     }
                 } else if (cv.isDouble()) {
                     isNum = true;
                     numVal = cv.toDouble();
                 } else if (cv.isString()) {
                     const QString sv = cv.toString();
-                    if (sv.trimmed().startsWith('=')) {
+                    if (!preventFormulaInjection && sv.trimmed().startsWith('=')) {
                         formula = sv.trimmed();
                     } else {
                         // Parse pure numeric strings only if not leading-zero codes (like "01" or "1.2.3")
                         bool okD = false;
                         const QString st = sv.trimmed();
-                        if (!st.isEmpty() && !(st.size() > 1 && st.startsWith('0') && !st.startsWith("0."))) {
+                        if (!st.isEmpty() && !st.startsWith('+') &&
+                            !(st.size() > 1 && st.startsWith('0') && !st.startsWith("0."))) {
                             const double d = st.toDouble(&okD);
                             if (okD) {
                                 isNum = true;
                                 numVal = d;
                             } else {
-                                textVal = sv;
+                                textVal = preventFormulaInjection ? sanitizeLiteralCellText(sv) : sv;
                             }
                         } else {
-                            textVal = sv;
+                            textVal = preventFormulaInjection ? sanitizeLiteralCellText(sv) : sv;
                         }
                     }
                 }

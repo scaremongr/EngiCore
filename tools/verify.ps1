@@ -5,14 +5,137 @@ param(
     [string]$Mode = 'All',
     [string]$QtRoot = 'C:\Qt\6.10.1\msvc2022_64',
     [string]$PackageSource,
-    [string]$MSBuildPath
+    [string]$MSBuildPath,
+    [string]$SummaryPath,
+    [switch]$CleanBuild
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $logs = Join-Path $root 'artifacts\verify'
+if (-not $SummaryPath) {
+    $SummaryPath = Join-Path $logs 'summary.json'
+}
 $oldEnv = @{}
 foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR') {
     $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+}
+
+$runTimer = [System.Diagnostics.Stopwatch]::StartNew()
+$startedAtUtc = [DateTime]::UtcNow.ToString('o')
+$stepsList = New-Object 'System.Collections.Generic.List[object]'
+$errorsList = New-Object 'System.Collections.Generic.List[string]'
+$runOk = $false
+
+$totals = [ordered]@{
+    cad_groups_passed = 0
+    qtest_passed = 0
+    qtest_failed = 0
+    qtest_skipped = 0
+    qtest_blacklisted = 0
+    mandatory_checked = 0
+    mandatory_missing = 0
+}
+
+$versions = [ordered]@{
+    git_commit = ''
+    git_short = ''
+    git_branch = ''
+    git_dirty = $false
+    os = [Environment]::OSVersion.VersionString
+    powershell = $PSVersionTable.PSVersion.ToString()
+    msbuild = ''
+    cmake = ''
+    qt_root = $QtRoot
+    qt_version = ''
+}
+
+function Get-SafeCommandLine {
+    param([string]$Program, [string[]]$Arguments)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Program @Arguments 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            return (($out | Out-String).Trim())
+        }
+    } catch {
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return ''
+}
+
+function Collect-ToolchainVersions {
+    $versions.git_commit = Get-SafeCommandLine 'git' @('rev-parse', 'HEAD')
+    $versions.git_short = Get-SafeCommandLine 'git' @('rev-parse', '--short', 'HEAD')
+    $versions.git_branch = Get-SafeCommandLine 'git' @('rev-parse', '--abbrev-ref', 'HEAD')
+    $st = Get-SafeCommandLine 'git' @('status', '--short')
+    $versions.git_dirty = (-not [string]::IsNullOrWhiteSpace($st))
+
+    $cmVerRaw = Get-SafeCommandLine 'cmake' @('--version')
+    if ($cmVerRaw) {
+        $firstLine = ($cmVerRaw -split "`r?`n")[0].Trim()
+        $versions.cmake = $firstLine
+    }
+    if ($MSBuildPath -and (Test-Path -LiteralPath $MSBuildPath)) {
+        $msvRaw = Get-SafeCommandLine $MSBuildPath @('-version', '-nologo')
+        if ($msvRaw) {
+            $versions.msbuild = (($msvRaw -split "`r?`n")[0]).Trim()
+        }
+    }
+    $qmakePath = Join-Path $QtRoot 'bin\qmake.exe'
+    if (Test-Path -LiteralPath $qmakePath) {
+        $qtVer = Get-SafeCommandLine $qmakePath @('-query', 'QT_VERSION')
+        if ($qtVer) {
+            $versions.qt_version = $qtVer
+        }
+    }
+}
+
+function Add-VerifyStep {
+    param(
+        [string]$Name,
+        [bool]$Ok,
+        [double]$DurationSec,
+        [int]$Passed = 0,
+        [int]$Failed = 0,
+        [int]$Skipped = 0,
+        [int]$Blacklisted = 0,
+        [string]$LogPath = '',
+        [string]$ErrorMessage = ''
+    )
+    $stepObj = [ordered]@{
+        name = $Name
+        ok = $Ok
+        duration_sec = [Math]::Round($DurationSec, 3)
+        passed = $Passed
+        failed = $Failed
+        skipped = $Skipped
+        blacklisted = $Blacklisted
+        log_path = $LogPath
+        error = $ErrorMessage
+    }
+    $stepsList.Add($stepObj) | Out-Null
+}
+
+function Invoke-TimedStep {
+    param(
+        [string]$StepName,
+        [string]$LogPath,
+        [scriptblock]$Action
+    )
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        & $Action
+        $sw.Stop()
+        Add-VerifyStep -Name $StepName -Ok $true -DurationSec $sw.Elapsed.TotalSeconds -LogPath $LogPath
+    } catch {
+        $sw.Stop()
+        $msg = $_.Exception.Message
+        Add-VerifyStep -Name $StepName -Ok $false -DurationSec $sw.Elapsed.TotalSeconds -LogPath $LogPath -ErrorMessage $msg
+        $errorsList.Add("${StepName}: $msg") | Out-Null
+        throw
+    }
 }
 
 function Invoke-AiCoreCheck {
@@ -21,72 +144,276 @@ function Invoke-AiCoreCheck {
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
 
+function Parse-QTestLog {
+    param([string]$LogPath)
+    $res = [ordered]@{
+        passed = 0
+        failed = 0
+        skipped = 0
+        blacklisted = 0
+        duration_ms = 0
+        passed_slots = New-Object 'System.Collections.Generic.HashSet[string]'
+        has_totals = $false
+        has_fail_lines = $false
+        has_skip_lines = $false
+    }
+    if (!(Test-Path -LiteralPath $LogPath)) {
+        return $res
+    }
+    $lines = Get-Content -LiteralPath $LogPath -Encoding UTF8
+    foreach ($line in $lines) {
+        if ($line -match '^PASS\s+:\s+[^:]+::([A-Za-z0-9_]+)\(') {
+            [void]$res.passed_slots.Add($Matches[1])
+        }
+        if ($line -match '^(FAIL!|BFAIL|XFAIL)\s*:') {
+            $res.has_fail_lines = $true
+        }
+        if ($line -match '^SKIP\s*:') {
+            $res.has_skip_lines = $true
+        }
+        if ($line -match '^Totals:\s+(\d+)\s+passed,\s+(\d+)\s+failed,\s+(\d+)\s+skipped,\s+(\d+)\s+blacklisted,\s+(\d+)ms') {
+            $res.has_totals = $true
+            $res.passed = [int]$Matches[1]
+            $res.failed = [int]$Matches[2]
+            $res.skipped = [int]$Matches[3]
+            $res.blacklisted = [int]$Matches[4]
+            $res.duration_ms = [int]$Matches[5]
+        }
+    }
+    return $res
+}
+
+function Run-MandatoryQTest {
+    param(
+        [string]$StepName,
+        [string]$Executable,
+        [string]$LogPath,
+        [string[]]$RequiredSlots
+    )
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $execErr = ''
+    try {
+        try {
+            Invoke-AiCoreCheck $Executable @('-o', "$LogPath,txt")
+        } finally {
+            if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Encoding UTF8 }
+        }
+
+        $parsed = Parse-QTestLog -LogPath $LogPath
+        $totals.qtest_passed += $parsed.passed
+        $totals.qtest_failed += $parsed.failed
+        $totals.qtest_skipped += $parsed.skipped
+        $totals.qtest_blacklisted += $parsed.blacklisted
+
+        if (-not $parsed.has_totals) {
+            throw "Missing QTest Totals summary in $LogPath"
+        }
+        if ($parsed.failed -gt 0 -or $parsed.has_fail_lines) {
+            throw "QTest failures detected in $LogPath ($($parsed.failed) failed)"
+        }
+        if ($parsed.skipped -gt 0 -or $parsed.has_skip_lines) {
+            throw "Skipped QTest cases detected in $LogPath ($($parsed.skipped) skipped)"
+        }
+
+        $missing = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($slot in $RequiredSlots) {
+            $totals.mandatory_checked += 1
+            if (-not $parsed.passed_slots.Contains($slot)) {
+                $missing.Add($slot) | Out-Null
+                $totals.mandatory_missing += 1
+            }
+        }
+        if ($missing.Count -gt 0) {
+            throw "Missing mandatory QTest case(s) in ${StepName}: $($missing -join ', ')"
+        }
+
+        $sw.Stop()
+        Add-VerifyStep -Name $StepName -Ok $true -DurationSec $sw.Elapsed.TotalSeconds `
+            -Passed $parsed.passed -Failed $parsed.failed -Skipped $parsed.skipped `
+            -Blacklisted $parsed.blacklisted -LogPath $LogPath
+    } catch {
+        $sw.Stop()
+        $execErr = $_.Exception.Message
+        $parsedFail = Parse-QTestLog -LogPath $LogPath
+        if ($parsedFail.has_totals -and $execErr -notmatch 'QTest failures detected|Skipped QTest cases|Missing mandatory') {
+            $totals.qtest_passed += $parsedFail.passed
+            $totals.qtest_failed += $parsedFail.failed
+            $totals.qtest_skipped += $parsedFail.skipped
+            $totals.qtest_blacklisted += $parsedFail.blacklisted
+        }
+        Add-VerifyStep -Name $StepName -Ok $false -DurationSec $sw.Elapsed.TotalSeconds `
+            -Passed $parsedFail.passed -Failed $parsedFail.failed -Skipped $parsedFail.skipped `
+            -Blacklisted $parsedFail.blacklisted -LogPath $LogPath -ErrorMessage $execErr
+        $errorsList.Add("${StepName}: $execErr") | Out-Null
+        throw
+    }
+}
+
 function Test-AiCoreConfiguration {
     param([string]$BuildDir, [string]$Ui)
     $build = Join-Path $root $BuildDir
-    Invoke-AiCoreCheck 'cmake' @(
-        '-S', $root, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
-        "-DCMAKE_PREFIX_PATH=$QtRoot", "-DAICORE_BUILD_UI=$Ui", "-DAICORE_BUILD_APP=$Ui",
-        '-DAICORE_BUILD_TESTS=ON', '-DAICORE_BUILD_SHARED=ON'
-    )
-    Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
-    Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
-    # ctest aggregates QTest cases. Request per-case logs and catch missing DWG or skipped coverage.
-    $log = Join-Path $logs "$BuildDir.txt"
-    $program = Join-Path $build 'bin\Release\AiCoreTests.exe'
-    try { Invoke-AiCoreCheck $program @('-o', "$log,txt") }
-    finally {
-        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Encoding UTF8 }
-    }
-    if (!(Select-String -LiteralPath $log -Pattern '^PASS\s+:\s+.*::testDwgCoreStandaloneRoundtrip\(' -Quiet)) {
-        throw "DWG test missing or skipped in $BuildDir"
-    }
-    if (Select-String -LiteralPath $log -Pattern '^SKIP\s+:' -Quiet) {
-        throw "Skipped QTest cases in $BuildDir"
+    $prefix = if ($Ui -eq 'ON') { 'desktop' } else { 'headless' }
+
+    if ($CleanBuild -and (Test-Path -LiteralPath $build)) {
+        Remove-Item -LiteralPath $build -Recurse -Force
     }
 
+    Invoke-TimedStep -StepName "${prefix}_configure" -LogPath '' -Action {
+        Invoke-AiCoreCheck 'cmake' @(
+            '-S', $root, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            "-DCMAKE_PREFIX_PATH=$QtRoot", "-DAICORE_BUILD_UI=$Ui", "-DAICORE_BUILD_APP=$Ui",
+            '-DAICORE_BUILD_TESTS=ON', '-DAICORE_BUILD_SHARED=ON'
+        )
+    }
+
+    Invoke-TimedStep -StepName "${prefix}_build" -LogPath '' -Action {
+        Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
+    }
+
+    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath '' -Action {
+        Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
+    }
+
+    $coreSlots = @(
+        'testStandaloneIdentityAndUniversalTools',
+        'testCustomHostBridgeAndToolProviderPlugin',
+        'testWordProStandaloneRoundtrip',
+        'testExcelProStandaloneRoundtrip',
+        'testDwgCoreStandaloneRoundtrip',
+        'testDwgOutputSafetyR01ToR03',
+        'testDwgOutputSafetyMocksCancelAndAcadFallback',
+        'testCompareDocumentVersionsR04ToR09AndR15',
+        'testCrossDocumentAuditR10ToR13AndR16',
+        'testIfcBimAndDeliverablesStandalone',
+        'testEngineeringCalcNormsAndSqlGuard',
+        'testArchiveIndexFts5Standalone',
+        'testDlpPrivacyShieldStandalone',
+        'testCronScheduleStandalone',
+        'testLoopGuardAndNormalization',
+        'testToolAccessPolicyMatrixAndR17',
+        'testFileBoundaryPolicyAndOwnedCleanup',
+        'testA07OoxmlDocxXlsxReadingAndSafety',
+        'testA08LocalPilotProfileZeroOutboundAndRestore',
+        'testB01DwgStructuredBlockInsertsContractAndPagination',
+        'testB02ExcelFullSpecReaderFormulasAndTemplates',
+        'testB03ProvableTwoWayReconciliationR14AndDeterminism',
+        'testB04PackageSnapshotRevisionPairingAndStaleness',
+        'testB05ChangeRegisterRecheckAndFormulaInjectionGuard',
+        'testB06HeadlessCliCheckExitCodesOutputsAndCancel',
+        'testC01HostBoundaryVersionConflictAndR18',
+        'testC02EvalBenchmarkReproducibilityAndHoldoutSplit',
+        'testC03PilotGateScoringAndStopCriteria',
+        'testOff02WordUnifiedDocumentModelAndCompleteness',
+        'testOff03StampFieldsCellSchemaAndIdAllocator',
+        'testOff04WordRangeReplacementsAndAtomicBatch',
+        'testOff05WordStructuralTableAndBlockEdits',
+        'testOff13ExcelWorkbookModelAndDependencyGraph'
+    )
+    if ($Ui -eq 'ON') {
+        $coreSlots += 'testAiCoreUiWidgetsStandalone'
+        $coreSlots += 'testB07ChangeRegisterUiWorkflowWithoutChat'
+    }
+
+    $log = Join-Path $logs "$BuildDir.txt"
+    $program = Join-Path $build 'bin\Release\AiCoreTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_core" -Executable $program -LogPath $log -RequiredSlots $coreSlots
+
+    $contractSlots = @(
+        'testDocxAndXlsxGeneratorsAndDeterminism',
+        'testSha256AndCadFixtureCopy',
+        'testJsonContractAndR16Fixtures',
+        'testToolAccessDescriptorTableCompleteness',
+        'testFileBoundaryPathExtractionAndCanonicalChecks',
+        'testOoxmlArchiveLimitsSecurityAndCancellation',
+        'testLocalPilotProfileAndOutboundBoundary',
+        'testVerifySummaryJsonContract',
+        'testB01DwgInsertContractSchema',
+        'testOff01OoxmlPackageGraphAndCorpusMatrix'
+    )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
-    try { Invoke-AiCoreCheck $contractProgram @('-o', "$contractLog,txt") }
-    finally {
-        if (Test-Path -LiteralPath $contractLog) { Get-Content -LiteralPath $contractLog -Encoding UTF8 }
+    Run-MandatoryQTest -StepName "${prefix}_qtest_contract" -Executable $contractProgram -LogPath $contractLog -RequiredSlots $contractSlots
+
+    $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
+    Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
+        $totals.mandatory_checked += 1
+        if (!(Test-Path -LiteralPath $cliExe)) {
+            $totals.mandatory_missing += 1
+            throw "AiCoreCheck.exe missing at $cliExe"
+        }
     }
-    if (Select-String -LiteralPath $contractLog -Pattern '^SKIP\s+:' -Quiet) {
-        throw "Skipped QTest cases in $BuildDir (AiCoreContractTests)"
+
+    if ($Ui -eq 'ON') {
+        $appExe = Join-Path $build 'bin\Release\AiEngineer.exe'
+        Invoke-TimedStep -StepName "${prefix}_local_pilot_smoke" -LogPath '' -Action {
+            $totals.mandatory_checked += 1
+            if (!(Test-Path -LiteralPath $appExe)) {
+                $totals.mandatory_missing += 1
+                throw "AiEngineer.exe missing at $appExe"
+            }
+            $proc = Start-Process -FilePath $appExe -ArgumentList @('--local-pilot', '--smoke-test') -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+                throw "AiEngineer --local-pilot --smoke-test failed with exit code $($proc.ExitCode)"
+            }
+        }
     }
 }
 
 Push-Location -LiteralPath $root
 try {
     New-Item -Path $logs -ItemType Directory -Force | Out-Null
+    $summaryDir = Split-Path -Parent $SummaryPath
+    if ($summaryDir) {
+        New-Item -Path $summaryDir -ItemType Directory -Force | Out-Null
+    }
+
     if (!$MSBuildPath) {
         $finder = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
         if (!(Test-Path -LiteralPath $finder)) { throw 'VS 2022 not found. Specify -MSBuildPath.' }
         $MSBuildPath = & $finder -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
     }
     if (!$MSBuildPath -or !(Test-Path -LiteralPath $MSBuildPath)) { throw 'MSBuild.exe not found.' }
-    $options = @('dwg_core\AiDwgCore.csproj', '/restore', '/t:Build', '/p:Configuration=Release',
-                 '/p:Platform=x64', '/p:AiDwgCoreDeployDir=', '/verbosity:minimal')
-    if ($PackageSource) { $options += "/p:RestoreSources=$PackageSource" }
-    Invoke-AiCoreCheck $MSBuildPath $options
+
+    Collect-ToolchainVersions
+
+    Invoke-TimedStep -StepName 'cad_build' -LogPath '' -Action {
+        $options = @('dwg_core\AiDwgCore.csproj', '/restore', '/t:Build', '/p:Configuration=Release',
+                     '/p:Platform=x64', '/p:AiDwgCoreDeployDir=', '/verbosity:minimal')
+        if ($PackageSource) { $options += "/p:RestoreSources=$PackageSource" }
+        Invoke-AiCoreCheck $MSBuildPath $options
+    }
+
     $env:AICORE_DWG_CORE = Join-Path $root 'dwg_core\bin\Release\AiDwgCore.exe'
     $cadLog = Join-Path $logs 'dwg.json'
     $samples = Join-Path $logs 'dwg'
     $env:AICORE_VERIFY_DWG_DIR = $samples
     $env:AICORE_REQUIRE_DWG_FIXTURES = '1'
     $env:AICORE_TEST_FIXTURES_DIR = Join-Path $root 'tests\fixtures'
-    & $env:AICORE_DWG_CORE --self-test --out-dir $samples | Set-Content -LiteralPath $cadLog -Encoding UTF8
-    if ($LASTEXITCODE -ne 0) {
-        Get-Content -LiteralPath $cadLog -Encoding UTF8
-        throw 'CAD self-test failed'
+
+    Invoke-TimedStep -StepName 'cad_self_test' -LogPath $cadLog -Action {
+        $totals.mandatory_checked += 1
+        & $env:AICORE_DWG_CORE --self-test --out-dir $samples | Set-Content -LiteralPath $cadLog -Encoding UTF8
+        if ($LASTEXITCODE -ne 0) {
+            Get-Content -LiteralPath $cadLog -Encoding UTF8
+            throw 'CAD self-test failed'
+        }
+        $report = Get-Content -LiteralPath $cadLog -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 31) {
+            throw "Invalid CAD self-test result (expected >=31 groups). See $cadLog"
+        }
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts')) {
+            if (@($report.result.tests) -notcontains $reqCad) {
+                $totals.mandatory_missing += 1
+                throw "Missing mandatory CAD test group '$reqCad' in $cadLog"
+            }
+        }
+        $totals.cad_groups_passed = [int]$report.result.tests_passed_count
+        Write-Host "CAD groups passed: $($report.result.tests_passed_count)"
     }
-    $report = Get-Content -LiteralPath $cadLog -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 1) {
-        throw "Invalid CAD self-test result. See $cadLog"
-    }
-    Write-Host "CAD groups passed: $($report.result.tests_passed_count)"
+
     if ($Mode -ne 'Cad') {
         $QtRoot = (Resolve-Path -LiteralPath $QtRoot).Path
+        $versions.qt_root = $QtRoot
         if (!(Test-Path -LiteralPath "$QtRoot\bin\Qt6Pdf.dll")) { throw "Qt6 Pdf missing from $QtRoot" }
         $env:PATH = "$QtRoot\bin;$env:PATH"
         $env:QT_PLUGIN_PATH = Join-Path $QtRoot 'plugins'
@@ -94,8 +421,43 @@ try {
         if ($Mode -in 'Desktop','All') { Test-AiCoreConfiguration 'build_cmake' 'ON' }
         if ($Mode -in 'Headless','All') { Test-AiCoreConfiguration 'build_headless' 'OFF' }
     }
-    Write-Host "AiCore $Mode checks passed. Logs: $logs"
+
+    $runOk = ($errorsList.Count -eq 0 -and $totals.qtest_failed -eq 0 -and $totals.qtest_skipped -eq 0 -and $totals.mandatory_missing -eq 0)
+    if (-not $runOk) {
+        throw "Verification invariants violated (failed=$($totals.qtest_failed), skipped=$($totals.qtest_skipped), missing=$($totals.mandatory_missing))."
+    }
+    Write-Host "AiCore $Mode checks passed. Logs: $logs Summary: $SummaryPath"
+} catch {
+    if ($errorsList.Count -eq 0) {
+        $errorsList.Add($_.Exception.Message) | Out-Null
+    }
+    throw
 } finally {
+    $runTimer.Stop()
+    $finishedAtUtc = [DateTime]::UtcNow.ToString('o')
+    $unavailableChecks = @(
+        'R14: ambiguous / partial cross-doc item matching & scope selection (planned in B03)',
+        'R18: stale version conflict on re-applying confirmed revision & idempotent publish (planned in C01/D02)',
+        'Live VProject database host integration test (planned in C01)',
+        'External cloud LLM, cloud processing, and source-file overwrite publishing (excluded from Stage A pilot)'
+    )
+    $summaryObj = [ordered]@{
+        schema_version = 1
+        ok = [bool]$runOk
+        mode = $Mode
+        clean_build = [bool]$CleanBuild
+        started_at_utc = $startedAtUtc
+        finished_at_utc = $finishedAtUtc
+        duration_sec = [Math]::Round($runTimer.Elapsed.TotalSeconds, 3)
+        versions = $versions
+        totals = $totals
+        steps = @($stepsList.ToArray())
+        errors = @($errorsList.ToArray())
+        unavailable_checks = $unavailableChecks
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($SummaryPath, ($summaryObj | ConvertTo-Json -Depth 8), $utf8NoBom)
+
     foreach ($key in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $oldEnv[$key], 'Process') }
     Pop-Location
 }

@@ -13,23 +13,34 @@ INCLUDEPATH += $$PWD
 HEADERS += \
     $$PWD/AiCore_global.h \
     $$PWD/AiHostBridge.h \
+    $$PWD/AiHostRevisionCoordinator.h \
     $$PWD/AiAgentService.h \
     $$PWD/AiArchiveIndex.h \
     $$PWD/AiBimEngine.h \
     $$PWD/AiBridgeServer.h \
     $$PWD/AiCadOfficeEngine.h \
+    $$PWD/AiChangeRegisterService.h \
     $$PWD/AiContextCompactor.h \
     $$PWD/AiCronSchedule.h \
     $$PWD/AiDeliverableEngine.h \
     $$PWD/AiDomainGuide.h \
     $$PWD/AiDwgEngine.h \
     $$PWD/AiEngineeringTools.h \
+    $$PWD/AiEvalBenchmark.h \
     $$PWD/AiEvalEngine.h \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/documents/AiOoxmlPackage.h \
+    $$PWD/documents/AiExcelWorkbookModel.h \
+    $$PWD/documents/AiWordDocumentModel.h \
+    $$PWD/documents/AiWordEditEngine.h \
+    $$PWD/documents/AiWordSchemaAndIds.h \
+    $$PWD/documents/AiWordStructureEditor.h \
     $$PWD/AiOoxmlArchive.h \
+    $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
+    $$PWD/AiReconciliationEngine.h \
     $$PWD/AiSchedulerManager.h \
     $$PWD/AiSessionStore.h \
     $$PWD/AiToolAccessPolicy.h \
@@ -40,6 +51,7 @@ HEADERS += \
 
 SOURCES += \
     $$PWD/AiHostBridge.cpp \
+    $$PWD/AiHostRevisionCoordinator.cpp \
     $$PWD/AiAgentService.cpp \
     $$PWD/AiAgentToolSchemas.cpp \
     $$PWD/AiArchiveIndex.cpp \
@@ -47,18 +59,28 @@ SOURCES += \
     $$PWD/AiBridgeServer.cpp \
     $$PWD/AiCadOfficeEngine.cpp \
     $$PWD/AiCadOfficePdfBooklet.cpp \
+    $$PWD/AiChangeRegisterService.cpp \
     $$PWD/AiContextCompactor.cpp \
     $$PWD/AiCronSchedule.cpp \
     $$PWD/AiDeliverableEngine.cpp \
     $$PWD/AiDomainGuide.cpp \
     $$PWD/AiDwgEngine.cpp \
     $$PWD/AiEngineeringTools.cpp \
+    $$PWD/AiEvalBenchmark.cpp \
     $$PWD/AiEvalEngine.cpp \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/documents/AiOoxmlPackage.cpp \
+    $$PWD/documents/AiExcelWorkbookModel.cpp \
+    $$PWD/documents/AiWordDocumentModel.cpp \
+    $$PWD/documents/AiWordEditEngine.cpp \
+    $$PWD/documents/AiWordSchemaAndIds.cpp \
+    $$PWD/documents/AiWordStructureEditor.cpp \
     $$PWD/AiOoxmlArchive.cpp \
+    $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \
+    $$PWD/AiReconciliationEngine.cpp \
     $$PWD/AiSchedulerManager.cpp \
     $$PWD/AiSessionStore.cpp \
     $$PWD/AiToolAccessPolicy.cpp \

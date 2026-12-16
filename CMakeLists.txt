@@ -8,6 +8,7 @@ project(AiCore
 
 option(AICORE_BUILD_UI "Build QtWidgets UI library (AiCoreUi)" ON)
 option(AICORE_BUILD_APP "Build standalone desktop application (AiEngineer)" ON)
+option(AICORE_BUILD_CLI "Build headless CLI verification tool (AiCoreCheck)" ON)
 option(AICORE_BUILD_TESTS "Build standalone AiCore QTest suite" ON)
 option(AICORE_BUILD_SHARED "Build AiCore and AiCoreUi as shared libraries (DLL/.so)" ON)
 
@@ -44,23 +45,34 @@ endif()
 set(AICORE_CORE_HEADERS
     src/core/AiCore_global.h
     src/core/AiHostBridge.h
+    src/core/AiHostRevisionCoordinator.h
     src/core/AiAgentService.h
     src/core/AiArchiveIndex.h
     src/core/AiBimEngine.h
     src/core/AiBridgeServer.h
     src/core/AiCadOfficeEngine.h
+    src/core/AiChangeRegisterService.h
     src/core/AiContextCompactor.h
     src/core/AiCronSchedule.h
     src/core/AiDeliverableEngine.h
     src/core/AiDomainGuide.h
     src/core/AiDwgEngine.h
     src/core/AiEngineeringTools.h
+    src/core/AiEvalBenchmark.h
     src/core/AiEvalEngine.h
     src/core/AiExcelProEngine.h
     src/core/AiFileBoundaryPolicy.h
     src/core/AiLlmClient.h
+    src/core/documents/AiOoxmlPackage.h
+    src/core/documents/AiExcelWorkbookModel.h
+    src/core/documents/AiWordDocumentModel.h
+    src/core/documents/AiWordEditEngine.h
+    src/core/documents/AiWordSchemaAndIds.h
+    src/core/documents/AiWordStructureEditor.h
     src/core/AiOoxmlArchive.h
+    src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
+    src/core/AiReconciliationEngine.h
     src/core/AiSchedulerManager.h
     src/core/AiSessionStore.h
     src/core/AiToolAccessPolicy.h
@@ -72,6 +84,7 @@ set(AICORE_CORE_HEADERS
 
 set(AICORE_CORE_SOURCES
     src/core/AiHostBridge.cpp
+    src/core/AiHostRevisionCoordinator.cpp
     src/core/AiAgentService.cpp
     src/core/AiAgentToolSchemas.cpp
     src/core/AiArchiveIndex.cpp
@@ -79,18 +92,28 @@ set(AICORE_CORE_SOURCES
     src/core/AiBridgeServer.cpp
     src/core/AiCadOfficeEngine.cpp
     src/core/AiCadOfficePdfBooklet.cpp
+    src/core/AiChangeRegisterService.cpp
     src/core/AiContextCompactor.cpp
     src/core/AiCronSchedule.cpp
     src/core/AiDeliverableEngine.cpp
     src/core/AiDomainGuide.cpp
     src/core/AiDwgEngine.cpp
     src/core/AiEngineeringTools.cpp
+    src/core/AiEvalBenchmark.cpp
     src/core/AiEvalEngine.cpp
     src/core/AiExcelProEngine.cpp
     src/core/AiFileBoundaryPolicy.cpp
     src/core/AiLlmClient.cpp
+    src/core/documents/AiOoxmlPackage.cpp
+    src/core/documents/AiExcelWorkbookModel.cpp
+    src/core/documents/AiWordDocumentModel.cpp
+    src/core/documents/AiWordEditEngine.cpp
+    src/core/documents/AiWordSchemaAndIds.cpp
+    src/core/documents/AiWordStructureEditor.cpp
     src/core/AiOoxmlArchive.cpp
+    src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp
+    src/core/AiReconciliationEngine.cpp
     src/core/AiSchedulerManager.cpp
     src/core/AiSessionStore.cpp
     src/core/AiToolAccessPolicy.cpp
@@ -149,6 +172,7 @@ endif()
 if(AICORE_BUILD_UI)
     set(AICORE_UI_HEADERS
         src/ui/AiCoreUi_global.h
+        src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
         src/ui/AiChatSessionPane.h
         src/ui/AiDrawingMarkupCanvas.h
@@ -165,6 +189,7 @@ if(AICORE_BUILD_UI)
     )
 
     set(AICORE_UI_SOURCES
+        src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp
         src/ui/AiChatSessionPane.cpp
         src/ui/AiDrawingMarkupCanvas.cpp
@@ -243,6 +268,22 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
     )
     if(MSVC)
         target_compile_options(AiEngineer PRIVATE /Zc:__cplusplus /MP /utf-8)
+    endif()
+endif()
+
+# =============================================================================
+# Target 3b: AiCoreCheck (Headless CLI Verification Tool - ZERO QtWidgets)
+# =============================================================================
+if(AICORE_BUILD_CLI)
+    add_executable(AiCoreCheck
+        cli/main.cpp
+    )
+    target_link_libraries(AiCoreCheck PRIVATE
+        AiCore::Core
+        Qt6::Core
+    )
+    if(MSVC)
+        target_compile_options(AiCoreCheck PRIVATE /Zc:__cplusplus /MP /utf-8)
     endif()
 endif()
 
