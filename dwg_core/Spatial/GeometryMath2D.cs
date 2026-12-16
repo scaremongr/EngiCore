@@ -212,6 +212,7 @@ namespace AiDwgCore.Spatial
         internal readonly int Rows, Columns;
         internal readonly Xform2D First;
         private readonly XY rowStep, columnStep;
+        private readonly double localRowStep, localColumnStep;
 
         internal InsertGrid(Insert insert)
         {
@@ -221,6 +222,33 @@ namespace AiDwgCore.Spatial
             double cos = Math.Cos(insert.Rotation), sin = Math.Sin(insert.Rotation);
             rowStep = new XY(-insert.RowSpacing * sin, insert.RowSpacing * cos);
             columnStep = new XY(insert.ColumnSpacing * cos, insert.ColumnSpacing * sin);
+            localRowStep = insert.RowSpacing / Xform2D.InsertScale(insert.YScale);
+            localColumnStep = insert.ColumnSpacing / Xform2D.InsertScale(insert.XScale);
+        }
+
+        internal (int firstRow, int endRow, int firstColumn, int endColumn) VisibleRange(
+            Xform2D parent, Box2D view, Box2D localBounds)
+        {
+            int rows = Math.Min(Rows, 200), columns = Math.Min(Columns, 200);
+            if ((rows == 1 && columns == 1) || !view.IsValid || !localBounds.IsValid ||
+                !Xform2D.Multiply(parent, First).TryInvert(out var inverse))
+                return (0, rows, 0, columns);
+
+            // In the first cell's coordinates each array axis is independent, even in a twisted viewport.
+            var query = inverse.TransformBox(view);
+            if (!query.IsValid) return (0, rows, 0, columns);
+            var r = AxisRange(rows, localRowStep, query.MinY - localBounds.MaxY, query.MaxY - localBounds.MinY);
+            var c = AxisRange(columns, localColumnStep, query.MinX - localBounds.MaxX, query.MaxX - localBounds.MinX);
+            return (r.first, r.end, c.first, c.end);
+        }
+
+        private static (int first, int end) AxisRange(int count, double step, double low, double high)
+        {
+            if (count == 1 || step == 0 || double.IsNaN(step)) return (0, count);
+            double start = (step > 0 ? low : high) / step, last = (step > 0 ? high : low) / step;
+            // Round outwards to tolerate small projection errors at the edge of a cell.
+            return ((int)Math.Max(0, Math.Min(count, Math.Floor(start))),
+                (int)Math.Max(0, Math.Min(count, Math.Ceiling(last) + 1)));
         }
 
         internal Xform2D CellParent(Xform2D parent, int row, int column)
@@ -293,12 +321,14 @@ namespace AiDwgCore.Spatial
         public static Xform2D Translation(double dx, double dy) =>
             new Xform2D { M11 = 1.0, M22 = 1.0, Dx = dx, Dy = dy };
 
+        internal static double InsertScale(double scale) => Math.Abs(scale) < 1e-8 ? 1 : scale;
+
         public static Xform2D FromInsert(Insert ins)
         {
             double cos = Math.Cos(ins.Rotation);
             double sin = Math.Sin(ins.Rotation);
-            double sx = Math.Abs(ins.XScale) < 1e-8 ? 1.0 : ins.XScale;
-            double sy = Math.Abs(ins.YScale) < 1e-8 ? 1.0 : ins.YScale;
+            double sx = InsertScale(ins.XScale);
+            double sy = InsertScale(ins.YScale);
             double bx = ins.Block?.BlockEntity?.BasePoint.X ?? 0.0;
             double by = ins.Block?.BlockEntity?.BasePoint.Y ?? 0.0;
 

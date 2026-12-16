@@ -962,8 +962,9 @@ namespace AiDwgCore.Rendering
                 var grid = new InsertGrid(insert);
                 var filter = clip.IsValid ? clip : canvas.ViewBounds;
                 var bounds = GeometryMath2D.GetCachedBlockLocalBounds(insert.Block, depth);
-                for (int row = 0; row < grid.Rows && row < 200; row++)
-                for (int col = 0; col < grid.Columns && col < 200; col++)
+                var range = grid.VisibleRange(projection, filter, bounds);
+                for (int row = range.firstRow; row < range.endRow; row++)
+                for (int col = range.firstColumn; col < range.endColumn; col++)
                 {
                     if (--remainingVisits < 0 || points.Count >= limit * 2) return;
                     var parent = grid.CellParent(projection, row, col);

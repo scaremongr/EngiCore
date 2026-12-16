@@ -1510,10 +1510,14 @@ namespace AiDwgCore
             else if (ent is Insert ins)
             {
                 var grid = new InsertGrid(ins);
-
-                for (int r = 0; r < grid.Rows && r < 200; r++)
+                var localBounds = Box2D.Empty;
+                if ((grid.Rows > 1 || grid.Columns > 1) && viewFilter.IsValid && ins.SpatialFilter == null &&
+                    ins.Block != null && !XrefResolver.IsXrefBlock(ins.Block))
+                    localBounds = GeometryMath2D.GetCachedBlockLocalBounds(ins.Block, depth + 1);
+                var range = grid.VisibleRange(xf, viewFilter, localBounds);
+                for (int r = range.firstRow; r < range.endRow; r++)
                 {
-                    for (int c = 0; c < grid.Columns && c < 200; c++)
+                    for (int c = range.firstColumn; c < range.endColumn; c++)
                     {
                         var cellParent = grid.CellParent(xf, r, c);
                         var combinedXf = Xform2D.Multiply(cellParent, grid.First);
