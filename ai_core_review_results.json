@@ -1,0 +1,267 @@
+{
+  "commit": "54ed7c32",
+  "environment": "Windows x64, MSVC 2022, Release, Qt 6.10.1, local standalone AiAgentService, synthetic files only",
+  "schema_measurements": [
+    {
+      "bytes": 118531,
+      "count": 51,
+      "set": "full"
+    },
+    {
+      "bytes": 41871,
+      "count": 51,
+      "set": "compact"
+    },
+    {
+      "bytes": 41871,
+      "count": 51,
+      "set": "compact_auto"
+    },
+    {
+      "bytes": 5982,
+      "count": 13,
+      "set": "base"
+    },
+    {
+      "bytes": 23298,
+      "count": 30,
+      "set": "dwg"
+    },
+    {
+      "bytes": 66308,
+      "count": 30,
+      "set": "dwgfull"
+    },
+    {
+      "bytes": 15381,
+      "count": 13,
+      "set": "basefull"
+    },
+    {
+      "bytes": 120051,
+      "count": 52,
+      "set": "registry"
+    }
+  ],
+  "docx_read": {
+    "total_chars": 60007,
+    "returned_chars": 50000,
+    "truncated": true,
+    "next_offset": 50000
+  },
+  "compare_document_versions": [
+    {
+      "change": "Size 15 -> Size 25",
+      "observed": {
+        "added_lines": 1,
+        "changes": [
+          {
+            "line_new": 3,
+            "line_old": 3,
+            "new": "Size 25",
+            "old": "Size 15",
+            "type": "modified"
+          }
+        ],
+        "changes_truncated": false,
+        "comparison_type": "docx",
+        "identical": false,
+        "label_new": "short25.docx",
+        "label_old": "short15.docx",
+        "lines_new": 3,
+        "lines_old": 3,
+        "removed_lines": 1,
+        "unchanged_lines": 2
+      }
+    },
+    {
+      "change": "60 x 1000 Q + Size 15 -> Size 25",
+      "observed": {
+        "added_lines": 0,
+        "changes": [],
+        "changes_truncated": false,
+        "comparison_type": "docx",
+        "identical": true,
+        "label_new": "long25.docx",
+        "label_old": "long15.docx",
+        "lines_new": 52,
+        "lines_old": 52,
+        "removed_lines": 0,
+        "unchanged_lines": 52
+      }
+    },
+    {
+      "change": "A, table, B -> A, B, table",
+      "observed": {
+        "added_lines": 0,
+        "changes": [],
+        "changes_truncated": false,
+        "comparison_type": "docx",
+        "identical": true,
+        "label_new": "tblB.docx",
+        "label_old": "tblA.docx",
+        "lines_new": 6,
+        "lines_old": 6,
+        "removed_lines": 0,
+        "unchanged_lines": 6
+      }
+    },
+    {
+      "change": "C2 = A2*B2 -> A2+B2, A2=2, B2=10, no cached values",
+      "observed": {
+        "comparison_type": "excel",
+        "identical": true,
+        "label_new": "add.xlsx",
+        "label_old": "mul.xlsx",
+        "sheet_diffs": [],
+        "total_cell_changes": 0
+      }
+    },
+    {
+      "change": "C2=15 -> E2=15, sparse row, same other cells",
+      "observed": {
+        "comparison_type": "excel",
+        "identical": true,
+        "label_new": "move.xlsx",
+        "label_old": "pos.xlsx",
+        "sheet_diffs": [],
+        "total_cell_changes": 0
+      }
+    },
+    {
+      "change": "B2=10 -> B2=12",
+      "observed": {
+        "comparison_type": "excel",
+        "identical": false,
+        "label_new": "sparse2.xlsx",
+        "label_old": "mul.xlsx",
+        "sheet_diffs": [
+          {
+            "change": "modified",
+            "changed_cells": [
+              {
+                "cell": "B2",
+                "new": "12",
+                "old": "10"
+              }
+            ],
+            "rows_new": 2,
+            "rows_old": 2,
+            "sheet": "Scope"
+          }
+        ],
+        "total_cell_changes": 1
+      }
+    }
+  ],
+  "audit_project_consistency": {
+    "fixture": "showcase_2_eom_schematic.dwg (AiDwgCore --self-test), EOM_BREAKER",
+    "inspect_dwg": {
+      "block_and_layer": "EOM_BREAKER | ЭОМ_Оборудование",
+      "count": 4,
+      "sample_attrs": "TAG=QF0"
+    },
+    "inspect_excel_structure": [
+      {
+        "cells": [
+          "Наименование",
+          "Количество"
+        ],
+        "row": 1
+      },
+      {
+        "cells": [
+          "EOM_BREAKER",
+          "9"
+        ],
+        "row": 2
+      }
+    ],
+    "runs": [
+      {
+        "input": "DWG 4 + XLSX 4",
+        "ok": true,
+        "result": {
+          "critical_count": 0,
+          "cross_matches": [],
+          "files_checked": {
+            "dwg": 1,
+            "excel": 1,
+            "pdf": 0,
+            "total": 2,
+            "word": 0
+          },
+          "info_count": 0,
+          "status": "warnings",
+          "total_findings": 10,
+          "warning_count": 10
+        }
+      },
+      {
+        "input": "DWG 4 + XLSX 9",
+        "ok": true,
+        "result": {
+          "critical_count": 0,
+          "cross_matches": [],
+          "files_checked": {
+            "dwg": 1,
+            "excel": 1,
+            "pdf": 0,
+            "total": 2,
+            "word": 0
+          },
+          "info_count": 0,
+          "status": "warnings",
+          "total_findings": 10,
+          "warning_count": 10
+        }
+      },
+      {
+        "input": "invalid XLSX only (plain text)",
+        "ok": true,
+        "result": {
+          "critical_count": 0,
+          "cross_matches": [],
+          "files_checked": {
+            "dwg": 0,
+            "excel": 1,
+            "pdf": 0,
+            "total": 1,
+            "word": 0
+          },
+          "info_count": 0,
+          "status": "ok",
+          "total_findings": 0,
+          "warning_count": 0
+        }
+      }
+    ],
+    "standalone_inspection_of_invalid_xlsx_ok": false
+  },
+  "modify_dwg_geometry": [
+    {
+      "fixture": "m13_raw_plan.dwg, temporary copies",
+      "input": "add, empty entities",
+      "same_path": true,
+      "source_existed_before": true,
+      "destination_existed_before": true,
+      "ok": true,
+      "saved": false,
+      "no_effective_changes": true,
+      "source_exists_after": false,
+      "destination_exists_after": false
+    },
+    {
+      "fixture": "m13_raw_plan.dwg, temporary copies",
+      "input": "add, empty entities",
+      "same_path": false,
+      "source_existed_before": true,
+      "destination_existed_before": true,
+      "ok": true,
+      "saved": false,
+      "no_effective_changes": true,
+      "source_exists_after": true,
+      "destination_exists_after": false
+    }
+  ]
+}
