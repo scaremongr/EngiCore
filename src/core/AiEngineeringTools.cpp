@@ -2367,6 +2367,13 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
             std::sort(sortedKeys.begin(), sortedKeys.end());
 
             QJsonArray cellChanges;
+            auto cellKind = [](const AiExcelCellSnapshot &c) -> QString {
+                if (c.isError) return QStringLiteral("error");
+                if (!c.formula.isEmpty()) return QStringLiteral("formula");
+                if (c.hasNumeric) return QStringLiteral("number");
+                if (!c.cachedValue.trimmed().isEmpty()) return QStringLiteral("string");
+                return QStringLiteral("empty");
+            };
             for (qint64 k : sortedKeys) {
                 const bool inOld = sOld.cells.contains(k);
                 const bool inNew = sNew.cells.contains(k);
@@ -2379,11 +2386,16 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
                         const QString disp = cOld.formula.isEmpty() ? cOld.cachedValue : (QStringLiteral("=") + cOld.formula);
                         cellChanges.append(QJsonObject{
                             {"cell", cOld.ref},
+                            {"address", QStringLiteral("%1!%2").arg(sh, cOld.ref)},
                             {"change", QStringLiteral("removed")},
                             {"old", disp},
                             {"new", QString()},
+                            {"old_type", cellKind(cOld)},
                             {"old_formula", cOld.formula.isEmpty() ? QString() : (QStringLiteral("=") + cOld.formula)},
-                            {"old_cached_value", cOld.cachedValue}
+                            {"old_cached_value", cOld.cachedValue},
+                            {"old_has_cache", cOld.hasCachedValue},
+                            {"old_formula_uncertain", !cOld.formula.isEmpty() && !cOld.hasCachedValue},
+                            {"hidden_row", cOld.isHiddenRow}
                         });
                     }
                     continue;
@@ -2397,11 +2409,16 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
                         const QString disp = cNew.formula.isEmpty() ? cNew.cachedValue : (QStringLiteral("=") + cNew.formula);
                         cellChanges.append(QJsonObject{
                             {"cell", cNew.ref},
+                            {"address", QStringLiteral("%1!%2").arg(sh, cNew.ref)},
                             {"change", QStringLiteral("added")},
                             {"old", QString()},
                             {"new", disp},
+                            {"new_type", cellKind(cNew)},
                             {"new_formula", cNew.formula.isEmpty() ? QString() : (QStringLiteral("=") + cNew.formula)},
-                            {"new_cached_value", cNew.cachedValue}
+                            {"new_cached_value", cNew.cachedValue},
+                            {"new_has_cache", cNew.hasCachedValue},
+                            {"new_formula_uncertain", !cNew.formula.isEmpty() && !cNew.hasCachedValue},
+                            {"hidden_row", cNew.isHiddenRow}
                         });
                     }
                     continue;
@@ -2432,28 +2449,42 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
                         const QString newDisp = !fNew.isEmpty()
                             ? (vNew.isEmpty() ? (QStringLiteral("=") + fNew) : QStringLiteral("=%1 [%2]").arg(fNew, vNew))
                             : vNew;
+                        const QString cellRef = cNew.ref.isEmpty() ? cOld.ref : cNew.ref;
                         cellChanges.append(QJsonObject{
-                            {"cell", cNew.ref.isEmpty() ? cOld.ref : cNew.ref},
+                            {"cell", cellRef},
+                            {"address", QStringLiteral("%1!%2").arg(sh, cellRef)},
                             {"change", changeKind},
                             {"old", oldDisp},
                             {"new", newDisp},
+                            {"old_type", cellKind(cOld)},
+                            {"new_type", cellKind(cNew)},
                             {"old_formula", fOld.isEmpty() ? QString() : (QStringLiteral("=") + fOld)},
                             {"new_formula", fNew.isEmpty() ? QString() : (QStringLiteral("=") + fNew)},
                             {"old_cached_value", vOld},
                             {"new_cached_value", vNew},
                             {"old_has_cache", cOld.hasCachedValue},
-                            {"new_has_cache", cNew.hasCachedValue}
+                            {"new_has_cache", cNew.hasCachedValue},
+                            {"old_formula_uncertain", !fOld.isEmpty() && !cOld.hasCachedValue},
+                            {"new_formula_uncertain", !fNew.isEmpty() && !cNew.hasCachedValue},
+                            {"hidden_row", cOld.isHiddenRow || cNew.isHiddenRow}
                         });
                     }
                 }
             }
 
-            if (!cellChanges.isEmpty()) {
+            const bool hiddenChanged = (sOld.hiddenRows != sNew.hiddenRows);
+            const bool mergesChanged = (sOld.merges != sNew.merges);
+            if (hiddenChanged || mergesChanged) {
+                ++sheetStructureChanges;
+            }
+            if (!cellChanges.isEmpty() || hiddenChanged || mergesChanged) {
                 sheetDiffs.append(QJsonObject{
                     {"sheet", sh},
                     {"change", QStringLiteral("modified")},
                     {"rows_old", sOld.maxRow},
                     {"rows_new", sNew.maxRow},
+                    {"hidden_rows_changed", hiddenChanged},
+                    {"merges_changed", mergesChanged},
                     {"changed_cells", cellChanges}
                 });
             }
@@ -2555,7 +2586,6 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
     }
 
     const bool inputTruncated = inputTruncOld || inputTruncNew;
-    const bool incomplete = inputTruncated || incompOld || incompNew;
     QJsonArray unsupportedParts;
     {
         QSet<QString> unsup;
@@ -2564,7 +2594,12 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
         QStringList ul = unsup.values();
         std::sort(ul.begin(), ul.end());
         unsupportedParts = QJsonArray::fromStringList(ul);
+        if (!ul.isEmpty()) {
+            reasons.append(QStringLiteral("Документ содержит неподдерживаемые для полного сравнения части: %1.")
+                               .arg(ul.join(QStringLiteral(", "))));
+        }
     }
+    const bool incomplete = inputTruncated || incompOld || incompNew || !unsupportedParts.isEmpty();
 
     QJsonObject outObj{
         {"comparison_type", extOld == extNew ? extOld : QStringLiteral("text")},

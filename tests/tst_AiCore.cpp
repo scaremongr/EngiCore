@@ -2,27 +2,38 @@
 #include "AiArchiveIndex.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiChangeRegisterService.h"
 #include "AiCronSchedule.h"
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "AiEvalBenchmark.h"
 #include "AiEvalEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
+#include "AiHostRevisionCoordinator.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "AiReconciliationEngine.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
 #include "AiBridgeServer.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiOoxmlArchive.h"
+#include "AiPackageSnapshot.h"
 #include "AiTestFixtures.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
+#include "documents/AiWordDocumentModel.h"
+#include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiWordEditEngine.h"
+#include "documents/AiWordSchemaAndIds.h"
+#include "documents/AiWordStructureEditor.h"
 
 #ifdef AICORE_HAS_UI
+#include "AiChangeRegisterWidget.h"
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiPlanReviewDialog.h"
@@ -34,6 +45,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDomDocument>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -236,8 +248,23 @@ private slots:
     void testFileBoundaryPolicyAndOwnedCleanup();
     void testA07OoxmlDocxXlsxReadingAndSafety();
     void testA08LocalPilotProfileZeroOutboundAndRestore();
+    void testB01DwgStructuredBlockInsertsContractAndPagination();
+    void testB02ExcelFullSpecReaderFormulasAndTemplates();
+    void testB03ProvableTwoWayReconciliationR14AndDeterminism();
+    void testB04PackageSnapshotRevisionPairingAndStaleness();
+    void testB05ChangeRegisterRecheckAndFormulaInjectionGuard();
+    void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
+    void testC01HostBoundaryVersionConflictAndR18();
+    void testC02EvalBenchmarkReproducibilityAndHoldoutSplit();
+    void testC03PilotGateScoringAndStopCriteria();
+    void testOff02WordUnifiedDocumentModelAndCompleteness();
+    void testOff03StampFieldsCellSchemaAndIdAllocator();
+    void testOff04WordRangeReplacementsAndAtomicBatch();
+    void testOff05WordStructuralTableAndBlockEdits();
+    void testOff13ExcelWorkbookModelAndDependencyGraph();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
+    void testB07ChangeRegisterUiWorkflowWithoutChat();
 #endif
 };
 
@@ -1626,7 +1653,8 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
     {
         const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
         const QString dwgCopy = tmp.filePath(QStringLiteral("r11_eom.dwg"));
-        if (!dwgSrc.isEmpty()) {
+        const bool hasShowcase = !dwgSrc.isEmpty();
+        if (hasShowcase) {
             QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
         } else {
             QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required showcase_2_eom_schematic.dwg fixture missing.");
@@ -1651,13 +1679,49 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
             });
             QVERIFY2(AiTestFixtures::validateToolEnvelope(auditRes, true, &err), qPrintable(err));
             const QJsonObject ar = auditRes.value(QStringLiteral("result")).toObject();
-            QCOMPARE(ar.value(QStringLiteral("complete")).toBool(true), false);
-            QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
-            QVERIFY(ar.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
             const QJsonObject cc = ar.value(QStringLiteral("cross_check")).toObject();
-            QCOMPARE(cc.value(QStringLiteral("executed")).toBool(true), false);
-            QCOMPARE(cc.value(QStringLiteral("status")).toString(), QStringLiteral("not_executed"));
-            QVERIFY(!cc.value(QStringLiteral("reason")).toString().trimmed().isEmpty());
+            if (hasShowcase) {
+                QCOMPARE(cc.value(QStringLiteral("executed")).toBool(false), true);
+                QCOMPARE(cc.value(QStringLiteral("dwg_contract_valid")).toBool(false), true);
+                QVERIFY(cc.value(QStringLiteral("matched_pairs")).toInt(0) >= 1);
+
+                const QJsonArray cm = ar.value(QStringLiteral("cross_matches")).toArray();
+                bool foundBreakerMatch = false;
+                for (const QJsonValue &mv : cm) {
+                    const QJsonObject mo = mv.toObject();
+                    if (mo.value(QStringLiteral("dwg_item")).toString() == QLatin1String("EOM_BREAKER")) {
+                        foundBreakerMatch = true;
+                        QCOMPARE(mo.value(QStringLiteral("dwg_qty")).toDouble(), 4.0);
+                        QCOMPARE(mo.value(QStringLiteral("spec_qty")).toDouble(), static_cast<double>(qty));
+                        QCOMPARE(mo.value(QStringLiteral("match")).toBool(), qty == 4);
+                        QCOMPARE(mo.value(QStringLiteral("spec_qty_ref")).toString(), QStringLiteral("B2"));
+                        QCOMPARE(mo.value(QStringLiteral("spec_address")).toString(), QStringLiteral("EOM!B2"));
+                        QCOMPARE(mo.value(QStringLiteral("abs_diff")).toDouble(), qty == 4 ? 0.0 : 5.0);
+                        const QJsonArray insArr = mo.value(QStringLiteral("dwg_inserts")).toArray();
+                        QCOMPARE(insArr.size(), 4);
+                        for (const QJsonValue &iv : insArr) {
+                            const QJsonObject io = iv.toObject();
+                            QVERIFY(!io.value(QStringLiteral("insert_id")).toString().isEmpty());
+                            QVERIFY(!io.value(QStringLiteral("handle")).toString().isEmpty());
+                            QVERIFY(!io.value(QStringLiteral("layout")).toString().isEmpty());
+                        }
+                    }
+                }
+                QVERIFY2(foundBreakerMatch, "Expected EOM_BREAKER in cross_matches after B01");
+
+                if (qty == 4) {
+                    QCOMPARE(ar.value(QStringLiteral("complete")).toBool(false), true);
+                    QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(true), false);
+                } else {
+                    QVERIFY(ar.value(QStringLiteral("status")).toString() != QLatin1String("ok"));
+                    const QString fDump = QString::fromUtf8(QJsonDocument(ar.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
+                    QVERIFY2(fDump.contains(QStringLiteral("Расхождение количества")) && fDump.contains(QStringLiteral("EOM_BREAKER")) &&
+                             fDump.contains(QStringLiteral("B2")) && fDump.contains(QStringLiteral("5")),
+                             qPrintable(fDump));
+                }
+            } else {
+                QCOMPARE(cc.value(QStringLiteral("executed")).toBool(true), false);
+            }
 
             if (qty == 9) {
                 const QString repDocx = ar.value(QStringLiteral("report_docx_path")).toString();
@@ -1667,7 +1731,11 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
                 const QJsonObject readRepDocx = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), repDocx}});
                 QVERIFY(readRepDocx.value(QStringLiteral("ok")).toBool());
                 const QString docxStr = QString::fromUtf8(QJsonDocument(readRepDocx).toJson(QJsonDocument::Compact));
-                QVERIFY2(docxStr.contains(QStringLiteral("Пропущ")) || docxStr.contains(QStringLiteral("Не выполн")), qPrintable(docxStr));
+                if (hasShowcase) {
+                    QVERIFY2(docxStr.contains(QStringLiteral("EOM_BREAKER")) && docxStr.contains(QStringLiteral("Расхождение")), qPrintable(docxStr));
+                } else {
+                    QVERIFY2(docxStr.contains(QStringLiteral("Пропущ")) || docxStr.contains(QStringLiteral("Не выполн")), qPrintable(docxStr));
+                }
                 const QJsonObject inspRepXlsx = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), repXlsx}});
                 QVERIFY(inspRepXlsx.value(QStringLiteral("ok")).toBool());
                 QVERIFY(inspRepXlsx.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheet_count")).toInt() >= 2);
@@ -1677,7 +1745,7 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
         }
     }
 
-    // R13: Excel with >80 rows (meaningful row at row 90) -> partially_checked & incomplete=true
+    // R13: Excel with >80 rows (meaningful row at row 91 = item 90) -> full-range read finds row 91 without truncation
     {
         QJsonArray rows;
         for (int i = 1; i <= 95; ++i) {
@@ -1698,13 +1766,45 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
         });
         QVERIFY2(AiTestFixtures::validateToolEnvelope(r13, true, &err), qPrintable(err));
         const QJsonObject ar = r13.value(QStringLiteral("result")).toObject();
-        QCOMPARE(ar.value(QStringLiteral("complete")).toBool(true), false);
-        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
-        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("partially_checked")).toInt(-1), 1);
+        QCOMPARE(ar.value(QStringLiteral("complete")).toBool(false), true);
+        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(true), false);
+        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("checked")).toInt(-1), 1);
+        QCOMPARE(ar.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("partially_checked")).toInt(-1), 0);
         const QJsonArray fs = ar.value(QStringLiteral("files_status")).toArray();
         QCOMPARE(fs.size(), 1);
-        QCOMPARE(fs.first().toObject().value(QStringLiteral("status")).toString(), QStringLiteral("partially_checked"));
-        QCOMPARE(fs.first().toObject().value(QStringLiteral("truncated")).toBool(false), true);
+        QCOMPARE(fs.first().toObject().value(QStringLiteral("status")).toString(), QStringLiteral("checked"));
+        QCOMPARE(fs.first().toObject().value(QStringLiteral("truncated")).toBool(true), false);
+        QVERIFY(ar.value(QStringLiteral("excel_reader")).toObject().value(QStringLiteral("rows_scanned")).toInt(0) >= 95);
+
+        const QString dwgSrcR13 = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+        if (!dwgSrcR13.isEmpty()) {
+            const QString dwgCopyR13 = tmp.filePath(QStringLiteral("r13_eom.dwg"));
+            QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopyR13, &err), qPrintable(err));
+            const QJsonObject r13Pair = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+                {QStringLiteral("files"), QJsonArray{
+                    QJsonObject{{QStringLiteral("file_path"), dwgCopyR13}},
+                    QJsonObject{{QStringLiteral("file_path"), bigXlsx}}
+                }},
+                {QStringLiteral("check_norms"), false},
+                {QStringLiteral("check_dwg_clashes"), false}
+            });
+            QVERIFY2(AiTestFixtures::validateToolEnvelope(r13Pair, true, &err), qPrintable(err));
+            const QJsonObject pr = r13Pair.value(QStringLiteral("result")).toObject();
+            QCOMPARE(pr.value(QStringLiteral("complete")).toBool(false), true);
+            QCOMPARE(pr.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("executed")).toBool(false), true);
+            bool matchedLate = false;
+            for (const QJsonValue &mv : pr.value(QStringLiteral("cross_matches")).toArray()) {
+                const QJsonObject mo = mv.toObject();
+                if (mo.value(QStringLiteral("dwg_item")).toString() == QLatin1String("EOM_BREAKER")) {
+                    matchedLate = true;
+                    QCOMPARE(mo.value(QStringLiteral("dwg_qty")).toDouble(), 4.0);
+                    QCOMPARE(mo.value(QStringLiteral("spec_qty")).toDouble(), 4.0);
+                    QCOMPARE(mo.value(QStringLiteral("match")).toBool(false), true);
+                    QCOMPARE(mo.value(QStringLiteral("spec_qty_ref")).toString(), QStringLiteral("B91"));
+                }
+            }
+            QVERIFY2(matchedLate, "R13 EOM_BREAKER at row 91 must match DWG 4 inserts");
+        }
     }
 
     // R16: Synthetic inspect JSON payloads via mock AICORE_DWG_CORE in audit_project_consistency
@@ -2994,6 +3094,1570 @@ void tst_AiCore::testA08LocalPilotProfileZeroOutboundAndRestore()
     QVERIFY(cnt.blockedSchedulerStarts >= 2);
 }
 
+void tst_AiCore::testB01DwgStructuredBlockInsertsContractAndPagination()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Tool schema for inspect_dwg must expose B01 parameters
+    {
+        const QJsonArray defs = AiAgentService::coreToolDefinitions();
+        QJsonObject props;
+        for (const QJsonValue &dv : defs) {
+            const QJsonObject d = dv.toObject();
+            if (d.value(QStringLiteral("name")).toString() == QLatin1String("inspect_dwg")) {
+                props = d.value(QStringLiteral("inputSchema")).toObject().value(QStringLiteral("properties")).toObject();
+                break;
+            }
+        }
+        for (const char *param : {"view", "space", "include_xref_inserts", "offset", "page_size"}) {
+            QVERIFY2(props.contains(QLatin1String(param)), param);
+        }
+    }
+
+    // 2. Invalid input error path
+    {
+        const QJsonObject badRes = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("does_not_exist_b01.dwg"))}
+        });
+        QVERIFY2(!badRes.value(QStringLiteral("ok")).toBool(true), "Expected error for missing DWG");
+        QVERIFY(!badRes.value(QStringLiteral("error")).toString().trimmed().isEmpty());
+    }
+
+    // 3. Empty DWG valid empty lists & complete=true
+    {
+        const QString emptyDwg = tmp.filePath(QStringLiteral("b01_empty.dwg"));
+        const QJsonObject buildEmpty = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), emptyDwg},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("line")},
+                    {QStringLiteral("layer"), QStringLiteral("0")},
+                    {QStringLiteral("start"), QJsonArray{0, 0}},
+                    {QStringLiteral("end"), QJsonArray{1000, 0}}
+                }
+            }}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(buildEmpty, true, &err), qPrintable(err));
+        const QJsonObject inspEmpty = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), emptyDwg},
+            {QStringLiteral("view"), QStringLiteral("full")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspEmpty, true, &err), qPrintable(err));
+        const QJsonObject er = inspEmpty.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(er, &err), qPrintable(err));
+        QCOMPARE(er.value(QStringLiteral("blocks")).toArray().size(), 0);
+        QCOMPARE(er.value(QStringLiteral("block_inserts")).toArray().size(), 0);
+        QCOMPARE(er.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(false), true);
+    }
+
+    // 4. Structured blocks + block_inserts, Model/Paper space separation, pagination, limits & cancellation
+    QString dwgPath;
+    const QString fixtureSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    if (!fixtureSrc.isEmpty()) {
+        dwgPath = tmp.filePath(QStringLiteral("b01_showcase2.dwg"));
+        QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgPath, &err), qPrintable(err));
+    } else {
+        QVERIFY2(!AiTestFixtures::isDwgFixturesRequired(), "Required showcase_2_eom_schematic.dwg fixture missing.");
+        dwgPath = tmp.filePath(QStringLiteral("b01_sample.dwg"));
+        QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgPath, &err), qPrintable(err));
+    }
+
+    const QJsonObject inspFull = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("view"), QStringLiteral("full")},
+        {QStringLiteral("space"), QStringLiteral("all")}
+    });
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(inspFull, true, &err), qPrintable(err));
+    const QJsonObject fr = inspFull.value(QStringLiteral("result")).toObject();
+    QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(fr, &err), qPrintable(err));
+    QCOMPARE(fr.value(QStringLiteral("schema_version")).toInt(), 1);
+    QCOMPARE(fr.value(QStringLiteral("contract_version")).toInt(), 1);
+    QVERIFY(fr.contains(QStringLiteral("blocks_summary")));
+    QVERIFY(!fr.value(QStringLiteral("blocks")).toArray().isEmpty());
+    QVERIFY(!fr.value(QStringLiteral("block_inserts")).toArray().isEmpty());
+    QCOMPARE(fr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(false), true);
+
+    if (!fixtureSrc.isEmpty()) {
+        const QJsonObject inspModel = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("space"), QStringLiteral("model")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspModel, true, &err), qPrintable(err));
+        const QJsonObject mr = inspModel.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(mr, &err), qPrintable(err));
+        int breakerCount = 0;
+        for (const QJsonValue &iv : mr.value(QStringLiteral("block_inserts")).toArray()) {
+            const QJsonObject io = iv.toObject();
+            QCOMPARE(io.value(QStringLiteral("space")).toString(), QStringLiteral("ModelSpace"));
+            QCOMPARE(io.value(QStringLiteral("is_paper_space")).toBool(true), false);
+            if (io.value(QStringLiteral("block_name")).toString() == QLatin1String("EOM_BREAKER")) {
+                ++breakerCount;
+            }
+        }
+        QCOMPARE(breakerCount, 4);
+
+        const QJsonObject inspPaper = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("space"), QStringLiteral("paper")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspPaper, true, &err), qPrintable(err));
+        for (const QJsonValue &iv : inspPaper.value(QStringLiteral("result")).toObject().value(QStringLiteral("block_inserts")).toArray()) {
+            QCOMPARE(iv.toObject().value(QStringLiteral("space")).toString(), QStringLiteral("PaperSpace"));
+        }
+
+        // Pagination slice -> has_more=true & complete=false; extractAllBlockInserts gathers every page cleanly
+        const QJsonObject inspPage0 = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("space"), QStringLiteral("model")},
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("page_size"), 2}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(inspPage0, true, &err), qPrintable(err));
+        const QJsonObject p0r = inspPage0.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(p0r, &err), qPrintable(err));
+        QCOMPARE(p0r.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("has_more")).toBool(false), true);
+        QCOMPARE(p0r.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("returned_inserts")).toInt(), 2);
+        QCOMPARE(p0r.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(true), false);
+
+        const QJsonObject allPaged = AiDwgEngine::extractAllBlockInserts(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("space"), QStringLiteral("model")},
+            {QStringLiteral("page_size"), 2}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(allPaged, true, &err), qPrintable(err));
+        const QJsonObject apr = allPaged.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(apr, &err), qPrintable(err));
+        const int totalModelInserts = apr.value(QStringLiteral("pagination")).toObject().value(QStringLiteral("total_inserts")).toInt(0);
+        QVERIFY(totalModelInserts >= 8);
+        QCOMPARE(apr.value(QStringLiteral("block_inserts")).toArray().size(), totalModelInserts);
+        QCOMPARE(apr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(false), true);
+        QSet<QString> seenIds;
+        for (const QJsonValue &iv : apr.value(QStringLiteral("block_inserts")).toArray()) {
+            const QString iid = iv.toObject().value(QStringLiteral("insert_id")).toString();
+            QVERIFY(!iid.isEmpty());
+            QVERIFY(!seenIds.contains(iid));
+            seenIds.insert(iid);
+        }
+
+        // Honest truncation when max_scan_inserts cap is hit
+        const QJsonObject scanCapped = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("view"), QStringLiteral("full")},
+            {QStringLiteral("max_scan_inserts"), 2}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(scanCapped, true, &err), qPrintable(err));
+        const QJsonObject scr = scanCapped.value(QStringLiteral("result")).toObject();
+        QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(scr, &err), qPrintable(err));
+        QCOMPARE(scr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("scan_limit_hit")).toBool(false), true);
+        QCOMPARE(scr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("complete")).toBool(true), false);
+        QVERIFY(!scr.value(QStringLiteral("completeness")).toObject().value(QStringLiteral("reasons")).toArray().isEmpty());
+
+        // C++ audit validator flags incomplete XRef / truncated inspect payloads cleanly
+        QJsonObject unresolvedPayload = mr;
+        unresolvedPayload.insert(QStringLiteral("xrefs_resolved"), false);
+        QJsonObject unresComp = unresolvedPayload.value(QStringLiteral("completeness")).toObject();
+        unresComp.insert(QStringLiteral("complete"), false);
+        unresComp.insert(QStringLiteral("xrefs_resolved"), false);
+        unresComp.insert(QStringLiteral("unresolved_xrefs"), QJsonArray{QStringLiteral("missing_xref.dwg")});
+        unresComp.insert(QStringLiteral("reasons"), QJsonArray{QStringLiteral("Unresolved XRef: missing_xref.dwg")});
+        unresolvedPayload.insert(QStringLiteral("completeness"), unresComp);
+        const QJsonObject vUnres = AiDeliverableEngine::validateDwgInspectPayloadForAudit(unresolvedPayload);
+        QCOMPARE(vUnres.value(QStringLiteral("contract_valid")).toBool(false), true);
+        QCOMPARE(vUnres.value(QStringLiteral("truncated")).toBool(false), true);
+        QCOMPARE(vUnres.value(QStringLiteral("xrefs_resolved")).toBool(true), false);
+        QCOMPARE(vUnres.value(QStringLiteral("unresolved_xrefs")).toArray().size(), 1);
+
+        // Pre-cancelled scope must abort extractAllBlockInserts deterministically
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope cancelScope(&cancelled);
+        const QJsonObject cancelRes = AiDwgEngine::extractAllBlockInserts(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("page_size"), 2}
+        });
+        QCOMPARE(cancelRes.value(QStringLiteral("ok")).toBool(true), false);
+    }
+}
+
+void tst_AiCore::testB02ExcelFullSpecReaderFormulasAndTemplates()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+
+    // 1. Invalid inputs: missing file & malformed non-zip workbook
+    {
+        AiExcelSpecExtractResult specRes;
+        QVERIFY(!AiExcelProEngine::extractSpecificationItems(tmp.filePath(QStringLiteral("missing_b02.xlsx")), QJsonObject{}, specRes, &err));
+        QVERIFY(!err.trimmed().isEmpty());
+
+        const QString brokenXlsx = tmp.filePath(QStringLiteral("broken_b02.xlsx"));
+        {
+            QFile f(brokenXlsx);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("not a workbook");
+        }
+        err.clear();
+        QVERIFY(!AiExcelProEngine::extractSpecificationItems(brokenXlsx, QJsonObject{}, specRes, &err));
+        QVERIFY(!err.trimmed().isEmpty());
+    }
+
+    // 2. Template 1 (simple_spec) >100 rows + hidden row excluded + totals row excluded + unit preserved
+    {
+        QString sheetXml;
+        sheetXml += QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Наименование</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Ед. изм.</t></is></c>"
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>");
+        sheetXml += QStringLiteral(
+            "<row r=\"2\" hidden=\"1\">"
+            "<c r=\"A2\" t=\"inlineStr\"><is><t>HIDDEN_BREAKER</t></is></c>"
+            "<c r=\"B2\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"C2\"><v>99</v></c>"
+            "</row>");
+        for (int r = 3; r <= 104; ++r) {
+            sheetXml += QStringLiteral(
+                "<row r=\"%1\">"
+                "<c r=\"A%1\" t=\"inlineStr\"><is><t>ITEM_%1</t></is></c>"
+                "<c r=\"B%1\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+                "<c r=\"C%1\"><v>1</v></c>"
+                "</row>").arg(r);
+        }
+        sheetXml += QStringLiteral(
+            "<row r=\"105\">"
+            "<c r=\"A105\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"B105\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"C105\"><v>4</v></c>"
+            "</row>");
+        sheetXml += QStringLiteral(
+            "<row r=\"106\">"
+            "<c r=\"A106\" t=\"inlineStr\"><is><t>Итого</t></is></c>"
+            "<c r=\"C106\"><f>SUM(C3:C105)</f><v>106</v></c>"
+            "</row>");
+
+        const QString tmpl1Xlsx = tmp.filePath(QStringLiteral("b02_tmpl1.xlsx"));
+        QVERIFY2(AiTestFixtures::writeMinimalXlsx(tmpl1Xlsx, QStringLiteral("EOM"), sheetXml, &err), qPrintable(err));
+
+        AiExcelSpecExtractResult specRes;
+        QVERIFY2(AiExcelProEngine::extractSpecificationItems(tmpl1Xlsx, QJsonObject{}, specRes, &err), qPrintable(err));
+        QCOMPARE(specRes.complete, true);
+        QCOMPARE(specRes.totalHiddenRowsSkipped, 1);
+        QCOMPARE(specRes.totalTotalsRowsSkipped, 1);
+        QCOMPARE(specRes.items.size(), 103); // rows 3..105 inclusive (hidden row 2 and totals row 106 excluded)
+
+        bool foundLate = false;
+        for (const AiExcelSpecItem &it : specRes.items) {
+            QVERIFY(it.name != QLatin1String("HIDDEN_BREAKER"));
+            QVERIFY(it.name != QLatin1String("Итого"));
+            if (it.name == QLatin1String("EOM_BREAKER")) {
+                foundLate = true;
+                QCOMPARE(it.row, 105);
+                QCOMPARE(it.qtyRef, QStringLiteral("C105"));
+                QCOMPARE(it.qtyAddress, QStringLiteral("EOM!C105"));
+                QCOMPARE(it.unit, QStringLiteral("шт"));
+                QCOMPARE(it.qty, 4.0);
+                QCOMPARE(it.templateKind, QStringLiteral("simple_spec"));
+            }
+        }
+        QVERIFY(foundLate);
+
+        // Chat preview compatibility check
+        const QJsonObject chatPrev = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), tmpl1Xlsx}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(chatPrev, true, &err), qPrintable(err));
+        const QJsonArray sheets = chatPrev.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray();
+        QCOMPARE(sheets.size(), 1);
+        QVERIFY(!sheets.first().toObject().value(QStringLiteral("preview_rows")).toArray().isEmpty());
+    }
+
+    // 3. Template 2 (GOST 21.110-2013) with multi-row merged header + merged section banner
+    {
+        const QString gostXlsx = tmp.filePath(QStringLiteral("b02_gost21110.xlsx"));
+        const QString gostXml = QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Поз.</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Наименование и техническая характеристика</t></is></c>"
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>Тип, марка, обозначение документа</t></is></c>"
+            "<c r=\"D1\" t=\"inlineStr\"><is><t>Код продукции</t></is></c>"
+            "<c r=\"E1\" t=\"inlineStr\"><is><t>Единица измерения</t></is></c>"
+            "<c r=\"F1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>"
+            "<row r=\"2\">"
+            "<c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>2</v></c><c r=\"C2\"><v>3</v></c>"
+            "<c r=\"D2\"><v>4</v></c><c r=\"E2\"><v>5</v></c><c r=\"F2\"><v>6</v></c>"
+            "</row>"
+            "<row r=\"3\">"
+            "<c r=\"B3\" t=\"inlineStr\"><is><t>Щит ЩР-1</t></is></c>"
+            "</row>"
+            "<row r=\"4\">"
+            "<c r=\"A4\" t=\"inlineStr\"><is><t>1</t></is></c>"
+            "<c r=\"B4\" t=\"inlineStr\"><is><t>Автоматический выключатель</t></is></c>"
+            "<c r=\"C4\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"D4\" t=\"inlineStr\"><is><t>QF1</t></is></c>"
+            "<c r=\"E4\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"F4\"><f>2+2</f><v>4</v></c>"
+            "</row>"
+            "<mergeCells count=\"1\"><mergeCell ref=\"B3:F3\"/></mergeCells>");
+        // Note: writeMinimalXlsx wraps inner xml into <sheetData>...</sheetData>, so keep mergeCells separate or pass plain row XML
+        Q_UNUSED(gostXml);
+        const QString gostRowsXml = QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Поз.</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Наименование и техническая характеристика</t></is></c>"
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>Тип, марка, обозначение документа</t></is></c>"
+            "<c r=\"D1\" t=\"inlineStr\"><is><t>Код продукции</t></is></c>"
+            "<c r=\"E1\" t=\"inlineStr\"><is><t>Единица измерения</t></is></c>"
+            "<c r=\"F1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>"
+            "<row r=\"2\">"
+            "<c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>2</v></c><c r=\"C2\"><v>3</v></c>"
+            "<c r=\"D2\"><v>4</v></c><c r=\"E2\"><v>5</v></c><c r=\"F2\"><v>6</v></c>"
+            "</row>"
+            "<row r=\"3\">"
+            "<c r=\"B3\" t=\"inlineStr\"><is><t>Раздел 1. Щитовое оборудование</t></is></c>"
+            "</row>"
+            "<row r=\"4\">"
+            "<c r=\"A4\" t=\"inlineStr\"><is><t>1</t></is></c>"
+            "<c r=\"B4\" t=\"inlineStr\"><is><t>Автоматический выключатель</t></is></c>"
+            "<c r=\"C4\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"D4\" t=\"inlineStr\"><is><t>QF1</t></is></c>"
+            "<c r=\"E4\" t=\"inlineStr\"><is><t>шт</t></is></c>"
+            "<c r=\"F4\"><f>2+2</f><v>4</v></c>"
+            "</row>");
+        QVERIFY2(AiTestFixtures::writeMinimalXlsx(gostXlsx, QStringLiteral("GOST"), gostRowsXml, &err), qPrintable(err));
+
+        AiExcelSpecExtractResult gostRes;
+        QVERIFY2(AiExcelProEngine::extractSpecificationItems(gostXlsx, QJsonObject{}, gostRes, &err), qPrintable(err));
+        QCOMPARE(gostRes.items.size(), 1);
+        const AiExcelSpecItem &gi = gostRes.items.first();
+        QCOMPARE(gi.templateKind, QStringLiteral("gost_21_110"));
+        QCOMPARE(gi.mark, QStringLiteral("EOM_BREAKER"));
+        QCOMPARE(gi.code, QStringLiteral("QF1"));
+        QCOMPARE(gi.unit, QStringLiteral("шт"));
+        QCOMPARE(gi.qty, 4.0);
+        QCOMPARE(gi.qtyValueType, QStringLiteral("formula_cached"));
+        QCOMPARE(gi.qtyFormula, QStringLiteral("=2+2"));
+        QCOMPARE(gi.qtyRef, QStringLiteral("F4"));
+        QCOMPARE(gostRes.sheets.first().skippedSectionRows, 1);
+    }
+
+    // 4. Uncertain formula (no cached <v>) and error cell: never executed, flagged as uncertain/incomplete
+    {
+        const QString uncertXlsx = tmp.filePath(QStringLiteral("b02_uncertain.xlsx"));
+        const QString rowsXml = QStringLiteral(
+            "<row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>Наименование</t></is></c>"
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>Количество</t></is></c>"
+            "</row>"
+            "<row r=\"2\">"
+            "<c r=\"A2\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+            "<c r=\"B2\"><f>2*3</f></c>"
+            "</row>"
+            "<row r=\"3\">"
+            "<c r=\"A3\" t=\"inlineStr\"><is><t>EOM_MOTOR</t></is></c>"
+            "<c r=\"B3\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>"
+            "</row>");
+        QVERIFY2(AiTestFixtures::writeMinimalXlsx(uncertXlsx, QStringLiteral("EOM"), rowsXml, &err), qPrintable(err));
+
+        AiExcelSpecExtractResult uRes;
+        QVERIFY2(AiExcelProEngine::extractSpecificationItems(uncertXlsx, QJsonObject{}, uRes, &err), qPrintable(err));
+        QCOMPARE(uRes.items.size(), 0);
+        QCOMPARE(uRes.uncertainItems.size(), 2);
+        QCOMPARE(uRes.hasUncertainQuantities, true);
+        QCOMPARE(uRes.uncertainItems.at(0).qtyAddress, QStringLiteral("EOM!B2"));
+        QCOMPARE(uRes.uncertainItems.at(0).qtyValueType, QStringLiteral("formula_uncertain"));
+        QCOMPARE(uRes.uncertainItems.at(0).hasReliableQty, false);
+        QCOMPARE(uRes.uncertainItems.at(1).qtyAddress, QStringLiteral("EOM!B3"));
+        QCOMPARE(uRes.uncertainItems.at(1).qtyValueType, QStringLiteral("error"));
+
+        const QJsonObject auditUnc = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), uncertXlsx}}}},
+            {QStringLiteral("check_norms"), false},
+            {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(auditUnc, true, &err), qPrintable(err));
+        const QJsonObject ar = auditUnc.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ar.value(QStringLiteral("incomplete")).toBool(false), true);
+        const QString fDump = QString::fromUtf8(QJsonDocument(ar.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(fDump.contains(QStringLiteral("EOM!B2")), qPrintable(fDump));
+    }
+
+    // 5. Enriched XLSX version comparison exposes Sheet!Cell address, value type, and formula uncertainty
+    {
+        QString oldNo, newNo, oldCa, newCa;
+        QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp.path(), oldNo, newNo, oldCa, newCa, &err), qPrintable(err));
+        const QJsonObject cmp = svc.executeTool(QStringLiteral("compare_document_versions"), QJsonObject{
+            {QStringLiteral("file_path_old"), oldNo},
+            {QStringLiteral("file_path_new"), newNo}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(cmp, true, &err), qPrintable(err));
+        const QJsonObject cr = cmp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(cr.value(QStringLiteral("recalculated")).toBool(true), false);
+        const QString dump = QString::fromUtf8(QJsonDocument(cr.value(QStringLiteral("sheet_diffs")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(dump.contains(QStringLiteral("Scope!C2")) && dump.contains(QStringLiteral("\"new_formula_uncertain\":true")), qPrintable(dump));
+    }
+
+    // 6. Cancellation stops extractSpecificationItems cleanly
+    {
+        const QString someXlsx = tmp.filePath(QStringLiteral("b02_cancel.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(someXlsx, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope scope(&cancelled);
+        AiExcelSpecExtractResult cancelOut;
+        QVERIFY(!AiExcelProEngine::extractSpecificationItems(someXlsx, QJsonObject{}, cancelOut, &err));
+        QVERIFY(!err.trimmed().isEmpty());
+    }
+}
+
+void tst_AiCore::testB03ProvableTwoWayReconciliationR14AndDeterminism()
+{
+    // 1. R14: One-sided items (only_in_dwg, only_in_spec), ambiguous similar names (NO first-substring guessing),
+    //    and resolution via explicit project_dictionary rule
+    QList<AiReconcileDwgInsert> inserts;
+    for (int i = 1; i <= 3; ++i) {
+        AiReconcileDwgInsert ins;
+        ins.file = QStringLiteral("plan.dwg");
+        ins.fileSha256 = QStringLiteral("dwg_v1");
+        ins.insertId = QStringLiteral("Model:%1").arg(i);
+        ins.handle = QStringLiteral("H%1").arg(i);
+        ins.name = QStringLiteral("BREAKER");
+        ins.blockName = QStringLiteral("BREAKER");
+        ins.space = QStringLiteral("ModelSpace");
+        ins.layout = QStringLiteral("Model");
+        ins.sourceKind = QStringLiteral("host");
+        inserts.append(ins);
+    }
+    {
+        AiReconcileDwgInsert onlyDwg;
+        onlyDwg.file = QStringLiteral("plan.dwg");
+        onlyDwg.fileSha256 = QStringLiteral("dwg_v1");
+        onlyDwg.insertId = QStringLiteral("Model:99");
+        onlyDwg.handle = QStringLiteral("H99");
+        onlyDwg.name = QStringLiteral("DWG_ONLY_SOCKET");
+        onlyDwg.blockName = QStringLiteral("DWG_ONLY_SOCKET");
+        onlyDwg.space = QStringLiteral("ModelSpace");
+        onlyDwg.layout = QStringLiteral("Model");
+        onlyDwg.sourceKind = QStringLiteral("host");
+        inserts.append(onlyDwg);
+    }
+
+    QList<AiReconcileSpecSource> specs{
+        AiReconcileSpecSource{QStringLiteral("spec.xlsx"), QStringLiteral("xls_v1"), QStringLiteral("EOM"), 2,
+                              QStringLiteral("BREAKER_16A"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                              QStringLiteral("EOM!B2"), QStringLiteral("шт"), 2.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")},
+        AiReconcileSpecSource{QStringLiteral("spec.xlsx"), QStringLiteral("xls_v1"), QStringLiteral("EOM"), 3,
+                              QStringLiteral("BREAKER_25A"), QString(), QString(), QStringLiteral("A3"), QStringLiteral("B3"),
+                              QStringLiteral("EOM!B3"), QStringLiteral("шт"), 3.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")},
+        AiReconcileSpecSource{QStringLiteral("spec.xlsx"), QStringLiteral("xls_v1"), QStringLiteral("EOM"), 4,
+                              QStringLiteral("SPEC_ONLY_CABLE"), QString(), QString(), QStringLiteral("A4"), QStringLiteral("B4"),
+                              QStringLiteral("EOM!B4"), QStringLiteral("м"), 120.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")}
+    };
+
+    AiReconciliationOptions baseOpts;
+    baseOpts.inputVersions = QJsonArray{
+        QJsonObject{{QStringLiteral("file"), QStringLiteral("plan.dwg")}, {QStringLiteral("sha256"), QStringLiteral("dwg_v1")}},
+        QJsonObject{{QStringLiteral("file"), QStringLiteral("spec.xlsx")}, {QStringLiteral("sha256"), QStringLiteral("xls_v1")}}
+    };
+    const AiReconciliationResult rAmbig = AiReconciliationEngine::reconcile(inserts, specs, baseOpts);
+    QCOMPARE(rAmbig.ambiguousCount, 1);
+    QCOMPARE(rAmbig.onlyInDwgCount, 1);
+    QCOMPARE(rAmbig.onlyInSpecCount, 1);
+    QCOMPARE(rAmbig.matchedCount, 0);
+
+    bool checkedAmbigCandidates = false;
+    for (const AiReconciliationEntry &e : rAmbig.items) {
+        if (e.resultType == QLatin1String("ambiguous")) {
+            checkedAmbigCandidates = true;
+            QCOMPARE(e.ruleId, QStringLiteral("ambiguous_candidates"));
+            QCOMPARE(e.candidates.size(), 2);
+            QVERIFY(!e.explanation.trimmed().isEmpty());
+            QVERIFY(e.inputVersions.size() == 2);
+        }
+    }
+    QVERIFY(checkedAmbigCandidates);
+
+    // Explicit project dictionary resolves BREAKER -> BREAKER_25A deterministically
+    AiReconciliationOptions dictOpts = baseOpts;
+    dictOpts.projectDictionary.insert(QStringLiteral("BREAKER"), QStringLiteral("BREAKER_25A"));
+    const AiReconciliationResult rDict = AiReconciliationEngine::reconcile(inserts, specs, dictOpts);
+    QCOMPARE(rDict.ambiguousCount, 0);
+    QCOMPARE(rDict.matchedCount, 1);
+    bool checkedDictRule = false;
+    for (const AiReconciliationEntry &e : rDict.items) {
+        if (e.resultType == QLatin1String("matched")) {
+            checkedDictRule = true;
+            QCOMPARE(e.ruleId, QStringLiteral("project_dictionary"));
+            QCOMPARE(e.dwgQty, 3.0);
+            QCOMPARE(e.specQty, 3.0);
+        }
+    }
+    QVERIFY(checkedDictRule);
+
+    // 2. Order invariance (permutation invariance across shuffled inputs)
+    QList<AiReconcileDwgInsert> revInserts = inserts;
+    std::reverse(revInserts.begin(), revInserts.end());
+    QList<AiReconcileSpecSource> revSpecs = specs;
+    std::reverse(revSpecs.begin(), revSpecs.end());
+    const AiReconciliationResult rDictRev = AiReconciliationEngine::reconcile(revInserts, revSpecs, dictOpts);
+    QCOMPARE(QJsonDocument(rDict.toJson()).toJson(QJsonDocument::Compact),
+             QJsonDocument(rDictRev.toJson()).toJson(QJsonDocument::Compact));
+
+    // 3. Counting scopes (ModelOnly vs ModelAndPaper vs ModelAndXref vs All) & group notation
+    {
+        AiReconcileDwgInsert m1;
+        m1.file = QStringLiteral("a.dwg"); m1.insertId = QStringLiteral("M:1"); m1.handle = QStringLiteral("1");
+        m1.name = QStringLiteral("FAN"); m1.blockName = QStringLiteral("FAN"); m1.space = QStringLiteral("ModelSpace"); m1.sourceKind = QStringLiteral("host");
+
+        AiReconcileDwgInsert p1;
+        p1.file = QStringLiteral("a.dwg"); p1.insertId = QStringLiteral("P:2"); p1.handle = QStringLiteral("2");
+        p1.name = QStringLiteral("FAN"); p1.blockName = QStringLiteral("FAN"); p1.space = QStringLiteral("PaperSpace");
+        p1.isPaperSpace = true; p1.layout = QStringLiteral("Лист1"); p1.sourceKind = QStringLiteral("host");
+
+        AiReconcileDwgInsert x1;
+        x1.file = QStringLiteral("a.dwg"); x1.insertId = QStringLiteral("X:3"); x1.handle = QStringLiteral("3");
+        x1.name = QStringLiteral("FAN"); x1.blockName = QStringLiteral("FAN"); x1.space = QStringLiteral("ModelSpace");
+        x1.isXref = true; x1.xrefName = QStringLiteral("X_BASE"); x1.sourceKind = QStringLiteral("xref");
+
+        AiReconcileDwgInsert stamp;
+        stamp.file = QStringLiteral("a.dwg"); stamp.insertId = QStringLiteral("P:4"); stamp.handle = QStringLiteral("4");
+        stamp.name = QStringLiteral("GOST_STAMP_A3"); stamp.blockName = QStringLiteral("GOST_STAMP_A3");
+        stamp.space = QStringLiteral("PaperSpace"); stamp.isPaperSpace = true; stamp.sourceKind = QStringLiteral("host");
+
+        AiReconcileSpecSource spFan{QStringLiteral("s.xlsx"), QString(), QStringLiteral("OV"), 2,
+                                    QStringLiteral("FAN"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                                    QStringLiteral("OV!B2"), QStringLiteral("шт"), 2.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")};
+
+        AiReconciliationOptions scModel;
+        scModel.countingScope = AiCountingScope::ModelOnly;
+        const AiReconciliationResult resModel = AiReconciliationEngine::reconcile({m1, p1, x1, stamp}, {spFan}, scModel);
+        QCOMPARE(resModel.countingScope, QStringLiteral("model_only"));
+        QCOMPARE(resModel.excludedCount, 3); // PaperSpace FAN + XRef FAN + STAMP
+        QCOMPARE(resModel.items.first().dwgQty, 1.0);
+        QCOMPARE(resModel.items.first().resultType, QStringLiteral("quantity_mismatch"));
+
+        AiReconciliationOptions scXref;
+        scXref.countingScope = AiCountingScope::ModelAndXref;
+        const AiReconciliationResult resXref = AiReconciliationEngine::reconcile({m1, p1, x1, stamp}, {spFan}, scXref);
+        QCOMPARE(resXref.countingScope, QStringLiteral("model_and_xref"));
+        QCOMPARE(resXref.items.first().dwgQty, 2.0);
+        QCOMPARE(resXref.items.first().resultType, QStringLiteral("matched"));
+
+        AiReconciliationOptions scAll;
+        scAll.countingScope = AiCountingScope::All;
+        const AiReconciliationResult resAll = AiReconciliationEngine::reconcile({m1, p1, x1, stamp}, {spFan}, scAll);
+        QCOMPARE(resAll.countingScope, QStringLiteral("all"));
+        QCOMPARE(resAll.items.first().dwgQty, 3.0);
+
+        // Dedup paper repeat keeps Model count cleanly and records excluded_paper_duplicate
+        AiReconciliationOptions scPaperDedup;
+        scPaperDedup.countingScope = AiCountingScope::ModelAndPaper;
+        scPaperDedup.dedupPaperSpaceDuplicates = true;
+        const AiReconciliationResult resDedup = AiReconciliationEngine::reconcile({m1, p1}, {spFan}, scPaperDedup);
+        QCOMPARE(resDedup.items.first().dwgQty, 1.0);
+        QCOMPARE(resDedup.excludedCount, 1);
+        QCOMPARE(resDedup.excludedItems.first().reason, QStringLiteral("excluded_paper_duplicate"));
+
+        // Group designation attribute ("QF1..QF4") scales insert by 4
+        AiReconcileDwgInsert grpIns;
+        grpIns.file = QStringLiteral("g.dwg"); grpIns.insertId = QStringLiteral("M:10"); grpIns.handle = QStringLiteral("A");
+        grpIns.name = QStringLiteral("EOM_BREAKER"); grpIns.blockName = QStringLiteral("EOM_BREAKER");
+        grpIns.space = QStringLiteral("ModelSpace"); grpIns.sourceKind = QStringLiteral("host");
+        grpIns.attributes = QJsonObject{{QStringLiteral("TAG"), QStringLiteral("QF1..QF4")}};
+        grpIns.groupMultiplier = -1.0;
+        AiReconcileSpecSource spBrk{QStringLiteral("s.xlsx"), QString(), QStringLiteral("EOM"), 2,
+                                    QStringLiteral("EOM_BREAKER"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                                    QStringLiteral("EOM!B2"), QStringLiteral("шт"), 4.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")};
+        const AiReconciliationResult resGrp = AiReconciliationEngine::reconcile({grpIns}, {spBrk}, scModel);
+        QCOMPARE(resGrp.matchedCount, 1);
+        QCOMPARE(resGrp.items.first().dwgQty, 4.0);
+    }
+
+    // 4. Unit mismatch: cable meters ("м") vs discrete block inserts -> critical unit_mismatch
+    {
+        AiReconcileDwgInsert blk;
+        blk.file = QStringLiteral("u.dwg"); blk.insertId = QStringLiteral("M:1"); blk.handle = QStringLiteral("1");
+        blk.name = QStringLiteral("CABLE_TRAY"); blk.blockName = QStringLiteral("CABLE_TRAY"); blk.space = QStringLiteral("ModelSpace"); blk.sourceKind = QStringLiteral("host");
+        AiReconcileSpecSource spM{QStringLiteral("s.xlsx"), QString(), QStringLiteral("EOM"), 2,
+                                  QStringLiteral("CABLE_TRAY"), QString(), QString(), QStringLiteral("A2"), QStringLiteral("B2"),
+                                  QStringLiteral("EOM!B2"), QStringLiteral("м"), 1.0, QString(), false, QStringLiteral("number"), QStringLiteral("simple_spec")};
+        const AiReconciliationResult resUnit = AiReconciliationEngine::reconcile({blk}, {spM});
+        QCOMPARE(resUnit.unitMismatchCount, 1);
+        QCOMPARE(resUnit.items.first().resultType, QStringLiteral("unit_mismatch"));
+        QCOMPARE(resUnit.items.first().unitCompatible, false);
+    }
+
+    // 5. End-to-end audit_project_consistency determinism across reversed file/row ordering
+    const QString dwgSrc = AiTestFixtures::findDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"));
+    if (!dwgSrc.isEmpty()) {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QString err;
+        const QString dwgCopy = tmp.filePath(QStringLiteral("b03_eom.dwg"));
+        QVERIFY2(AiTestFixtures::copyDwgFixture(QStringLiteral("showcase_2_eom_schematic.dwg"), dwgCopy, &err), qPrintable(err));
+
+        const QString specA = tmp.filePath(QStringLiteral("b03_spec_a.xlsx"));
+        const QString specB = tmp.filePath(QStringLiteral("b03_spec_b.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(specA, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{
+                QJsonArray{QStringLiteral("EOM_BREAKER"), 4},
+                QJsonArray{QStringLiteral("ONLY_EXCEL_ITEM"), 7}
+            }, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(specB, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{
+                QJsonArray{QStringLiteral("ONLY_EXCEL_ITEM"), 7},
+                QJsonArray{QStringLiteral("EOM_BREAKER"), 4}
+            }, &err), qPrintable(err));
+
+        AiAgentService svc;
+        const QJsonObject run1 = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dwgCopy}}, QJsonObject{{QStringLiteral("file_path"), specA}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        const QJsonObject run2 = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
+            {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), specB}}, QJsonObject{{QStringLiteral("file_path"), dwgCopy}}}},
+            {QStringLiteral("check_norms"), false}, {QStringLiteral("check_dwg_clashes"), false}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(run1, true, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(run2, true, &err), qPrintable(err));
+
+        const QJsonObject rec1 = run1.value(QStringLiteral("result")).toObject().value(QStringLiteral("reconciliation")).toObject();
+        const QJsonObject rec2 = run2.value(QStringLiteral("result")).toObject().value(QStringLiteral("reconciliation")).toObject();
+        QCOMPARE(rec1.value(QStringLiteral("summary")).toObject(), rec2.value(QStringLiteral("summary")).toObject());
+        QVERIFY(rec1.value(QStringLiteral("summary")).toObject().value(QStringLiteral("only_in_spec")).toInt(0) >= 1);
+        QVERIFY(rec1.value(QStringLiteral("summary")).toObject().value(QStringLiteral("only_in_dwg")).toInt(0) >= 1);
+    }
+}
+
+void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString rev1Dir = tmp.filePath(QStringLiteral("rev1"));
+    const QString rev2Dir = tmp.filePath(QStringLiteral("rev2"));
+    QVERIFY(QDir().mkpath(rev1Dir + QStringLiteral("/sec1")));
+    QVERIFY(QDir().mkpath(rev1Dir + QStringLiteral("/sec2")));
+    QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/sec1")));
+    QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/sec2")));
+
+    // Prepare rev1 & rev2 files:
+    // - modified: same relative path "main_spec.xlsx", changed content
+    // - unchanged: same relative path "note.docx", identical content
+    // - renamed: "old_plan.dwg" in rev1 -> "new_plan_renamed.dwg" in rev2 (same SHA-256)
+    // - removed: "obsolete.xlsx" only in rev1
+    // - added: "new_section.xlsx" only in rev2
+    const QString r1MainSpec = rev1Dir + QStringLiteral("/main_spec.xlsx");
+    const QString r2MainSpec = rev2Dir + QStringLiteral("/main_spec.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r1MainSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r2MainSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+
+    const QString r1Note = rev1Dir + QStringLiteral("/note.docx");
+    const QString r2Note = rev2Dir + QStringLiteral("/note.docx");
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(r1Note, QStringLiteral("Note"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Revision invariant text")}}}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(r1Note, r2Note));
+
+    const QString r1OldPlan = rev1Dir + QStringLiteral("/old_plan.dwg");
+    const QString r2RenamedPlan = rev2Dir + QStringLiteral("/new_plan_renamed.dwg");
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(r1OldPlan, &err), qPrintable(err));
+    QVERIFY(QFile::copy(r1OldPlan, r2RenamedPlan));
+
+    const QString r1Obsolete = rev1Dir + QStringLiteral("/obsolete.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r1Obsolete, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("OLD_ITEM"), 1}}, &err), qPrintable(err));
+
+    const QString r2Added = rev2Dir + QStringLiteral("/new_section.xlsx");
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r2Added, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("NEW_ITEM"), 2}}, &err), qPrintable(err));
+
+    const AiPackageSnapshot snap1 = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Rev 1"),
+        {r1MainSpec, r1Note, r1OldPlan, r1Obsolete},
+        rev1Dir);
+    const AiPackageSnapshot snap2 = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Rev 2"),
+        {r2MainSpec, r2Note, r2RenamedPlan, r2Added},
+        rev2Dir);
+    QCOMPARE(snap1.complete, true);
+    QCOMPARE(snap2.complete, true);
+    QCOMPARE(snap1.documents.size(), 4);
+
+    // Repeat with reversed input order -> identical snapshotId and paired output
+    const AiPackageSnapshot snap1Rev = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Rev 1"),
+        {r1Obsolete, r1OldPlan, r1Note, r1MainSpec},
+        rev1Dir);
+    QCOMPARE(snap1.snapshotId, snap1Rev.snapshotId);
+
+    const AiRevisionPairingResult paired = AiPackageSnapshot::pairRevisions(snap1, snap2);
+    const AiRevisionPairingResult pairedRev = AiPackageSnapshot::pairRevisions(snap1Rev, snap2);
+    QCOMPARE(paired.pairs.size(), 3);
+    QCOMPARE(paired.added.size(), 1);
+    QCOMPARE(paired.removed.size(), 1);
+    QCOMPARE(paired.added.first().fileName, QStringLiteral("new_section.xlsx"));
+    QCOMPARE(paired.removed.first().fileName, QStringLiteral("obsolete.xlsx"));
+
+    QHash<QString, QString> pairStatusByCur;
+    for (const AiRevisionPair &p : paired.pairs) {
+        pairStatusByCur.insert(p.current.fileName, p.status);
+    }
+    QCOMPARE(pairStatusByCur.value(QStringLiteral("main_spec.xlsx")), QStringLiteral("modified"));
+    QCOMPARE(pairStatusByCur.value(QStringLiteral("note.docx")), QStringLiteral("unchanged"));
+    QCOMPARE(pairStatusByCur.value(QStringLiteral("new_plan_renamed.dwg")), QStringLiteral("renamed"));
+    QCOMPARE(QJsonDocument(paired.toJson()).toJson(QJsonDocument::Compact),
+             QJsonDocument(pairedRev.toJson()).toJson(QJsonDocument::Compact));
+
+    // Same basename in different subfolders + different content vs flat basename -> ambiguous & duplicates reported!
+    const QString dupA1 = rev1Dir + QStringLiteral("/sec1/spec.xlsx");
+    const QString dupA2 = rev1Dir + QStringLiteral("/sec2/spec.xlsx");
+    const QString flatB = rev2Dir + QStringLiteral("/flat/spec.xlsx");
+    QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/flat")));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(dupA1, QStringLiteral("S1"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("A1"), 1}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(dupA2, QStringLiteral("S2"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("A2"), 2}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(flatB, QStringLiteral("S3"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("B"), 3}}, &err), qPrintable(err));
+
+    const AiPackageSnapshot dupSnapPrev = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("PrevDup"), {dupA1, dupA2}, rev1Dir);
+    const AiPackageSnapshot dupSnapCurr = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("CurrFlat"), {flatB}, rev2Dir);
+    QCOMPARE(dupSnapPrev.duplicates.size(), 1);
+
+    const AiRevisionPairingResult dupPaired = AiPackageSnapshot::pairRevisions(dupSnapPrev, dupSnapCurr);
+    QCOMPARE(dupPaired.pairs.size(), 0);
+    QCOMPARE(dupPaired.ambiguous.size(), 1);
+    QCOMPARE(dupPaired.ambiguous.first().key, QStringLiteral("spec.xlsx"));
+    QCOMPARE(dupPaired.ambiguous.first().previousCandidates.size(), 2);
+
+    // Manual binding disambiguates sec2/spec.xlsx <-> flat/spec.xlsx deterministically and stays stable on repeat
+    const QList<AiManualRevisionBinding> manual{
+        AiManualRevisionBinding{QStringLiteral("sec2/spec.xlsx"), QStringLiteral("flat/spec.xlsx"), QStringLiteral("Подтверждено инженером")}
+    };
+    const AiRevisionPairingResult boundRun1 = AiPackageSnapshot::pairRevisions(dupSnapPrev, dupSnapCurr, manual);
+    const AiRevisionPairingResult boundRun2 = AiPackageSnapshot::pairRevisions(dupSnapPrev, dupSnapCurr, manual);
+    QCOMPARE(boundRun1.pairs.size(), 1);
+    QCOMPARE(boundRun1.pairs.first().status, QStringLiteral("manual_bound"));
+    QCOMPARE(boundRun1.pairs.first().previous.relativePath, QStringLiteral("sec2/spec.xlsx"));
+    QCOMPARE(boundRun1.removed.size(), 1);
+    QCOMPARE(boundRun1.removed.first().relativePath, QStringLiteral("sec1/spec.xlsx"));
+    QCOMPARE(QJsonDocument(boundRun1.toJson()).toJson(QJsonDocument::Compact),
+             QJsonDocument(boundRun2.toJson()).toJson(QJsonDocument::Compact));
+
+    // Mid-run staleness detection: fresh right after capture, stale after mutating or deleting a file
+    const AiFreshnessCheckResult fresh1 = AiPackageSnapshot::verifyFreshness(snap2);
+    QCOMPARE(fresh1.fresh, true);
+    QCOMPARE(fresh1.stale, false);
+
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(r2MainSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 99}}, &err), qPrintable(err));
+    const AiFreshnessCheckResult stale1 = AiPackageSnapshot::verifyFreshness(snap2);
+    QCOMPARE(stale1.fresh, false);
+    QCOMPARE(stale1.stale, true);
+    QCOMPARE(stale1.changedDocuments.size(), 1);
+
+    // Missing file flagged cleanly, host document entry preserves metadata, cancellation aborts capture
+    const AiPackageSnapshot missingSnap = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Missing"), {tmp.filePath(QStringLiteral("absent_file.dwg"))}, tmp.path());
+    QCOMPARE(missingSnap.complete, false);
+    QCOMPARE(missingSnap.documents.first().readStatus, QStringLiteral("missing"));
+
+    AiHostDocumentInfo hostDoc;
+    hostDoc.id = 505;
+    hostDoc.extension = QStringLiteral("xlsx");
+    hostDoc.versionExt = QStringLiteral("Изм.2");
+    hostDoc.treePath = QStringLiteral("Раздел ЭОМ/spec.xlsx");
+    const AiPackageDocumentEntry hostEntry = AiPackageSnapshot::fromHostDocument(hostDoc, r1MainSpec);
+    QCOMPARE(hostEntry.sourceKind, QStringLiteral("host_document"));
+    QCOMPARE(hostEntry.plotId, 505);
+    QCOMPARE(hostEntry.revision, QStringLiteral("Изм.2"));
+    QCOMPARE(hostEntry.role, QStringLiteral("specification"));
+    QCOMPARE(hostEntry.readStatus, QStringLiteral("ok"));
+
+    std::atomic_bool cancelled{true};
+    AiToolCancelScope scope(&cancelled);
+    QString cancelErr;
+    const AiPackageSnapshot cancelledSnap = AiPackageSnapshot::captureFromPaths(
+        QStringLiteral("Cancelled"), {r1Note}, rev1Dir, {}, &cancelErr);
+    QCOMPARE(cancelledSnap.complete, false);
+    QVERIFY(!cancelErr.isEmpty());
+}
+
+void tst_AiCore::testB05ChangeRegisterRecheckAndFormulaInjectionGuard()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        const QJsonObject res = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("EOM Test")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        });
+        return res.value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("dwg_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("dwg_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("spec_4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("spec_9.xlsx"));
+    const QString brokenXlsx = tmp.filePath(QStringLiteral("broken_spec.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenXlsx);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    auto makeReq = [&](const QString &prevDwg, const QString &prevSpec,
+                       const QString &currDwg, const QString &currSpec) {
+        AiChangeRegisterRequest r;
+        r.previousEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), prevDwg}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), prevSpec}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+        };
+        r.currentEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), currDwg}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), currSpec}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+        };
+        return r;
+    };
+
+    // Case 1: 4/4 -> 9/4 => DWG changed 4->9, new discrepancy of 5
+    const AiChangeRegisterResult r1 = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg9, spec4));
+    QVERIFY2(r1.ok, qPrintable(r1.error));
+    QCOMPARE(r1.complete, true);
+    QCOMPARE(r1.newRemarksCount, 1);
+    QCOMPARE(r1.openRemarksCount, 1);
+    {
+        const QJsonArray pc = r1.registerJson.value(QStringLiteral("period_changes")).toArray();
+        QCOMPARE(pc.size(), 1);
+        QCOMPARE(pc.first().toObject().value(QStringLiteral("change_kind")).toString(), QStringLiteral("dwg_only_change"));
+        QCOMPARE(pc.first().toObject().value(QStringLiteral("previous_dwg_qty")).toDouble(), 4.0);
+        QCOMPARE(pc.first().toObject().value(QStringLiteral("current_dwg_qty")).toDouble(), 9.0);
+        const QJsonObject rem = r1.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject();
+        QCOMPARE(rem.value(QStringLiteral("lifecycle_state")).toString(), QStringLiteral("new"));
+        QCOMPARE(rem.value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+    }
+
+    // Case 2: 4/4 -> 9/9 => coordinated change, 0 open remarks
+    const AiChangeRegisterResult r2 = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg9, spec9));
+    QVERIFY2(r2.ok, qPrintable(r2.error));
+    QCOMPARE(r2.complete, true);
+    QCOMPARE(r2.openRemarksCount, 0);
+    QCOMPARE(r2.registerJson.value(QStringLiteral("period_changes")).toArray().first().toObject().value(QStringLiteral("change_kind")).toString(),
+             QStringLiteral("coordinated_change"));
+
+    // Case 3: 4/9 -> 9/9 => prior remark closed & confirmed
+    const AiChangeRegisterResult r3 = AiChangeRegisterService::run(makeReq(dwg4, spec9, dwg9, spec9));
+    QVERIFY2(r3.ok, qPrintable(r3.error));
+    QCOMPARE(r3.complete, true);
+    QCOMPARE(r3.openRemarksCount, 0);
+    QCOMPARE(r3.closedRemarksCount, 1);
+    {
+        const QJsonObject rem = r3.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject();
+        QCOMPARE(rem.value(QStringLiteral("lifecycle_state")).toString(), QStringLiteral("closed"));
+        QCOMPARE(rem.value(QStringLiteral("verification_status")).toString(), QStringLiteral("verified"));
+        QCOMPARE(rem.value(QStringLiteral("closed_confirmed")).toBool(false), true);
+    }
+
+    // Case 4: 4/9 -> 9/read_error => unknown_unconfirmed, NOT falsely closed, broken file in unchecked_items & XLSX
+    const AiChangeRegisterResult r4 = AiChangeRegisterService::run(makeReq(dwg4, spec9, dwg9, brokenXlsx));
+    QVERIFY2(r4.ok, qPrintable(r4.error));
+    QCOMPARE(r4.complete, false);
+    QCOMPARE(r4.unknownRemarksCount, 1);
+    QCOMPARE(r4.closedRemarksCount, 0);
+    QVERIFY(r4.uncheckedCount >= 2);
+    {
+        const QJsonObject rem = r4.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject();
+        QCOMPARE(rem.value(QStringLiteral("lifecycle_state")).toString(), QStringLiteral("unknown_unconfirmed"));
+        QCOMPARE(rem.value(QStringLiteral("verification_status")).toString(), QStringLiteral("unverified"));
+        QCOMPARE(rem.value(QStringLiteral("closed_confirmed")).toBool(true), false);
+    }
+
+    // Repeat run determinism + XLSX export verification (all 4 sheets match JSON)
+    const AiChangeRegisterResult r4Repeat = AiChangeRegisterService::run(makeReq(dwg4, spec9, dwg9, brokenXlsx));
+    QVERIFY(r4Repeat.ok);
+    QCOMPARE(r4.registerJson.value(QStringLiteral("register_id")).toString(),
+             r4Repeat.registerJson.value(QStringLiteral("register_id")).toString());
+    QCOMPARE(r4.registerJson.value(QStringLiteral("summary")).toObject(),
+             r4Repeat.registerJson.value(QStringLiteral("summary")).toObject());
+
+    const QString outXlsx = tmp.filePath(QStringLiteral("b05_register_case4.xlsx"));
+    QVERIFY2(AiChangeRegisterService::exportXlsx(r4.registerJson, outXlsx, &err), qPrintable(err));
+    QList<AiExcelSheetSnapshot> wbSheets;
+    QVERIFY2(AiExcelProEngine::readWorkbookForCompare(outXlsx, wbSheets, &err), qPrintable(err));
+    QCOMPARE(wbSheets.size(), 4);
+    QCOMPARE(wbSheets.at(0).name, QStringLiteral("Сводка"));
+    QCOMPARE(wbSheets.at(1).name, QStringLiteral("Изменения_ревизий"));
+    QCOMPARE(wbSheets.at(2).name, QStringLiteral("Замечания"));
+    QCOMPARE(wbSheets.at(3).name, QStringLiteral("Непроверенные"));
+    QVERIFY(wbSheets.at(2).maxRow >= 3);
+    QVERIFY(wbSheets.at(3).maxRow >= 4);
+
+    // Formula-injection neutralization check: malicious '=HYPERLINK(...)' / '+1+1' never become <f> formulas in report XLSX!
+    {
+        const QString injSpec = tmp.filePath(QStringLiteral("inj_spec.xlsx"));
+        QVERIFY2(AiTestFixtures::buildXlsxSheet(injSpec, QStringLiteral("EOM"),
+            QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+            QJsonArray{
+                QJsonArray{QStringLiteral("=HYPERLINK(\"http://evil.example\",\"CLICK\")"), 2},
+                QJsonArray{QStringLiteral("+1+1"), 3}
+            }, &err), qPrintable(err));
+        const AiChangeRegisterResult injRes = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg4, injSpec));
+        QVERIFY(injRes.ok);
+        const QString injReportXlsx = tmp.filePath(QStringLiteral("b05_inj_report.xlsx"));
+        QVERIFY2(AiChangeRegisterService::exportXlsx(injRes.registerJson, injReportXlsx, &err), qPrintable(err));
+        QList<AiExcelSheetSnapshot> injWb;
+        QVERIFY2(AiExcelProEngine::readWorkbookForCompare(injReportXlsx, injWb, &err), qPrintable(err));
+        for (const AiExcelSheetSnapshot &sh : injWb) {
+            for (const AiExcelCellSnapshot &cs : sh.cells) {
+                QVERIFY2(cs.formula.isEmpty(),
+                         qPrintable(QStringLiteral("Unexpected executable formula '%1' at %2!%3").arg(cs.formula, sh.name, cs.ref)));
+            }
+        }
+    }
+
+    // Cancellation aborts cleanly
+    {
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope scope(&cancelled);
+        const AiChangeRegisterResult cRes = AiChangeRegisterService::run(makeReq(dwg4, spec4, dwg9, spec9));
+        QCOMPARE(cRes.ok, false);
+        QCOMPARE(cRes.cancelled, true);
+    }
+}
+
+void tst_AiCore::testB06HeadlessCliCheckExitCodesOutputsAndCancel()
+{
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
+
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("CLI EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("cli_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("cli_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("cli_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("cli_spec9.xlsx"));
+    const QString brokenSpec = tmp.filePath(QStringLiteral("cli_broken.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenSpec);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    auto runCli = [&](const QStringList &cliArgs, int &exitCodeOut, QByteArray &stdoutOut) {
+        QProcess proc;
+        proc.start(cliExe, cliArgs);
+        QVERIFY2(proc.waitForStarted(10000), qPrintable(proc.errorString()));
+        QVERIFY2(proc.waitForFinished(60000), "AiCoreCheck timed out");
+        exitCodeOut = proc.exitCode();
+        stdoutOut = proc.readAllStandardOutput();
+    };
+
+    auto writeManifest = [&](const QString &path, const QJsonObject &m) {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(m).toJson(QJsonDocument::Indented));
+    };
+
+    // 1. Complete match (4/4 -> 9/9) => exit code 0, register.json & register.xlsx written, 0 network attempts
+    const QString mMatch = tmp.filePath(QStringLiteral("manifest_match.json"));
+    const QString outMatch1 = tmp.filePath(QStringLiteral("out_match_1"));
+    const QString outMatch2 = tmp.filePath(QStringLiteral("out_match_2"));
+    writeManifest(mMatch, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("previous"), QJsonArray{QStringLiteral("cli_4.dwg"), QStringLiteral("cli_spec4.xlsx")}},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("cli_9.dwg"), QStringLiteral("cli_spec9.xlsx")}}
+    });
+    int code = -1;
+    QByteArray outBytes;
+    runCli({QStringLiteral("--input"), mMatch, QStringLiteral("--out"), outMatch1}, code, outBytes);
+    QCOMPARE(code, 0);
+    const QJsonObject sumMatch1 = QJsonDocument::fromJson(outBytes).object();
+    QCOMPARE(sumMatch1.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(sumMatch1.value(QStringLiteral("outbound_network_attempts")).toInt(-1), 0);
+    QVERIFY(QFileInfo::exists(outMatch1 + QStringLiteral("/register.json")));
+    QVERIFY(QFileInfo::exists(outMatch1 + QStringLiteral("/register.xlsx")));
+
+    // Re-run into fresh output dir produces matching register_id and summary
+    runCli({QStringLiteral("--input"), mMatch, QStringLiteral("--out"), outMatch2}, code, outBytes);
+    QCOMPARE(code, 0);
+    const QJsonObject sumMatch2 = QJsonDocument::fromJson(outBytes).object();
+    QCOMPARE(sumMatch1.value(QStringLiteral("register_id")).toString(), sumMatch2.value(QStringLiteral("register_id")).toString());
+
+    // 2. Open discrepancy (4/4 -> 9/4) => exit code 10
+    const QString mMismatch = tmp.filePath(QStringLiteral("manifest_mismatch.json"));
+    const QString outMismatch = tmp.filePath(QStringLiteral("out_mismatch"));
+    writeManifest(mMismatch, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("previous"), QJsonArray{QStringLiteral("cli_4.dwg"), QStringLiteral("cli_spec4.xlsx")}},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("cli_9.dwg"), QStringLiteral("cli_spec4.xlsx")}}
+    });
+    runCli({QStringLiteral("--input"), mMismatch, QStringLiteral("--out"), outMismatch}, code, outBytes);
+    QCOMPARE(code, 10);
+    QJsonObject regMismatch;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(outMismatch + QStringLiteral("/register.json"), regMismatch, &err), qPrintable(err));
+    QCOMPARE(regMismatch.value(QStringLiteral("complete")).toBool(false), true);
+    QCOMPARE(regMismatch.value(QStringLiteral("summary")).toObject().value(QStringLiteral("open_remarks")).toInt(), 1);
+    QCOMPARE(regMismatch.value(QStringLiteral("remarks")).toArray().first().toObject().value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+
+    // 3. Incomplete package (4/9 -> 9/broken.xlsx) => exit code 20, unchecked_items + XLSX Непроверенные populated
+    const QString mIncomp = tmp.filePath(QStringLiteral("manifest_incomp.json"));
+    const QString outIncomp = tmp.filePath(QStringLiteral("out_incomp"));
+    writeManifest(mIncomp, QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("previous"), QJsonArray{QStringLiteral("cli_4.dwg"), QStringLiteral("cli_spec9.xlsx")}},
+        {QStringLiteral("current"), QJsonArray{QStringLiteral("cli_9.dwg"), QStringLiteral("cli_broken.xlsx")}}
+    });
+    runCli({QStringLiteral("--input"), mIncomp, QStringLiteral("--out"), outIncomp}, code, outBytes);
+    QCOMPARE(code, 20);
+    QJsonObject regIncomp;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(outIncomp + QStringLiteral("/register.json"), regIncomp, &err), qPrintable(err));
+    QCOMPARE(regIncomp.value(QStringLiteral("complete")).toBool(true), false);
+    QVERIFY(!regIncomp.value(QStringLiteral("unchecked_items")).toArray().isEmpty());
+    QList<AiExcelSheetSnapshot> wbIncomp;
+    QVERIFY2(AiExcelProEngine::readWorkbookForCompare(outIncomp + QStringLiteral("/register.xlsx"), wbIncomp, &err), qPrintable(err));
+    QCOMPARE(wbIncomp.size(), 4);
+    QCOMPARE(wbIncomp.at(3).name, QStringLiteral("Непроверенные"));
+    QVERIFY(wbIncomp.at(3).maxRow >= 4);
+
+    // 4. Cancel file => exit code 30 and NO accepted files written
+    const QString cancelFlagFile = tmp.filePath(QStringLiteral("stop.flag"));
+    {
+        QFile cf(cancelFlagFile);
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("cancel");
+    }
+    const QString outCancel = tmp.filePath(QStringLiteral("out_cancel"));
+    runCli({QStringLiteral("--input"), mMatch, QStringLiteral("--out"), outCancel, QStringLiteral("--cancel-file"), cancelFlagFile}, code, outBytes);
+    QCOMPARE(code, 30);
+    QVERIFY(!QFileInfo::exists(outCancel + QStringLiteral("/register.json")));
+    QVERIFY(!QFileInfo::exists(outCancel + QStringLiteral("/register.xlsx")));
+
+    // 5. Missing manifest / invalid arguments => exit code 2
+    runCli({QStringLiteral("--input"), tmp.filePath(QStringLiteral("absent.json")), QStringLiteral("--out"), tmp.filePath(QStringLiteral("out_err"))}, code, outBytes);
+    QCOMPARE(code, 2);
+}
+
+void tst_AiCore::testC01HostBoundaryVersionConflictAndR18()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Host EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("host_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("host_9.dwg"));
+    const QString spec4 = tmp.filePath(QStringLiteral("host_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("host_spec9.xlsx"));
+    const QString artifactOut = tmp.filePath(QStringLiteral("published_register.xlsx"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+
+    struct MockRevisionHostBridge final : public IAiHostBridge {
+        struct Entry {
+            AiHostDocumentInfo info;
+            QString localSourcePath;
+        };
+        QHash<int, Entry> entries;
+        mutable int publishCalls = 0;
+
+        bool getDocumentInfo(int docId, AiHostDocumentInfo &out) const override
+        {
+            if (!entries.contains(docId)) return false;
+            out = entries.value(docId).info;
+            return true;
+        }
+
+        bool downloadDocumentFile(int docId, const QString &destPath, QString *errOut = nullptr) const override
+        {
+            if (!entries.contains(docId)) {
+                if (errOut) *errOut = QStringLiteral("Document not found");
+                return false;
+            }
+            const Entry &e = entries[docId];
+            if (!e.info.canLoad) {
+                if (errOut) *errOut = QStringLiteral("Access denied");
+                return false;
+            }
+            QFile::remove(destPath);
+            if (!QFile::copy(e.localSourcePath, destPath)) {
+                if (errOut) *errOut = QStringLiteral("Copy failed");
+                return false;
+            }
+            return true;
+        }
+
+        QJsonObject createDocumentVersion(int docId,
+                                          const QString &localFilePath,
+                                          const QString &,
+                                          const QString &,
+                                          const QString &,
+                                          int) const override
+        {
+            ++publishCalls;
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("doc_id"), docId},
+                {QStringLiteral("file"), localFilePath},
+                {QStringLiteral("version_id"), publishCalls}
+            };
+        }
+
+        QJsonObject uploadDocument(const QString &localFilePath, const QJsonObject &) const override
+        {
+            ++publishCalls;
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("file"), localFilePath},
+                {QStringLiteral("upload_id"), publishCalls}
+            };
+        }
+    } host;
+
+    auto addDoc = [&](int id, const QString &treePath, const QString &ext, const QString &ver, int vmax, const QString &srcPath, bool canLoad = true) {
+        AiHostDocumentInfo info;
+        info.id = id;
+        info.projectId = 42;
+        info.extension = ext;
+        info.versionInt = ver;
+        info.versionExt = ver;
+        info.fileVersionMax = vmax;
+        info.treePath = treePath;
+        info.canLoad = canLoad;
+        host.entries.insert(id, {info, srcPath});
+    };
+
+    addDoc(101, QStringLiteral("ЭОМ/Схема.dwg"), QStringLiteral("dwg"), QStringLiteral("1"), 1, dwg4);
+    addDoc(102, QStringLiteral("ЭОМ/Спецификация.xlsx"), QStringLiteral("xlsx"), QStringLiteral("1"), 1, spec4);
+    addDoc(201, QStringLiteral("ЭОМ/Схема.dwg"), QStringLiteral("dwg"), QStringLiteral("2"), 2, dwg9);
+    addDoc(202, QStringLiteral("ЭОМ/Спецификация.xlsx"), QStringLiteral("xlsx"), QStringLiteral("2"), 1, spec4);
+    addDoc(203, QStringLiteral("ЭОМ/Секрет.xlsx"), QStringLiteral("xlsx"), QStringLiteral("1"), 1, spec4, false); // access denied
+
+    // 1. Host vs Local parity check (4/4 -> 9/4)
+    AiHostRevisionSelection sel;
+    sel.previousDocIds = {101, 102};
+    sel.currentDocIds = {201, 202};
+    const AiHostCheckResult hostRes = AiHostRevisionCoordinator::runFromHost(host, sel);
+    QVERIFY2(hostRes.registerResult.ok, qPrintable(hostRes.registerResult.error));
+    QCOMPARE(hostRes.registerResult.complete, true);
+    QCOMPARE(hostRes.registerResult.openRemarksCount, 1);
+
+    AiChangeRegisterRequest localReq;
+    localReq.previousEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwg4}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), spec4}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    localReq.currentEntries = QJsonArray{
+        QJsonObject{{QStringLiteral("file_path"), dwg9}, {QStringLiteral("logical_id"), QStringLiteral("eom_dwg")}},
+        QJsonObject{{QStringLiteral("file_path"), spec4}, {QStringLiteral("logical_id"), QStringLiteral("eom_spec")}}
+    };
+    const AiChangeRegisterResult localRes = AiChangeRegisterService::run(localReq);
+    QVERIFY(localRes.ok);
+    QCOMPARE(hostRes.registerResult.registerJson.value(QStringLiteral("summary")).toObject(),
+             localRes.registerJson.value(QStringLiteral("summary")).toObject());
+    QCOMPARE(hostRes.registerResult.registerJson.value(QStringLiteral("remarks")).toArray().first().toObject().value(QStringLiteral("current_abs_diff")).toDouble(), 5.0);
+
+    QVERIFY2(AiChangeRegisterService::exportXlsx(hostRes.registerResult.registerJson, artifactOut, &err), qPrintable(err));
+
+    // 2. Access-denied and unavailable documents -> incomplete=true and flagged cleanly
+    {
+        AiHostRevisionSelection badSel;
+        badSel.previousDocIds = {101, 102};
+        badSel.currentDocIds = {201, 203, 999}; // 203=canLoad false, 999=missing
+        const AiHostCheckResult badRes = AiHostRevisionCoordinator::runFromHost(host, badSel);
+        QVERIFY(badRes.registerResult.ok);
+        QCOMPARE(badRes.registerResult.complete, false);
+        QCOMPARE(badRes.accessDeniedDocs.size(), 1);
+        QCOMPARE(badRes.unavailableDocs.size(), 1);
+        QVERIFY(badRes.registerResult.uncheckedCount >= 2);
+    }
+
+    // 3. LocalPilot strictly blocks host publish
+    {
+        const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
+        QHash<QString, QJsonObject> idempReg;
+        AiHostPublishRequest pReq;
+        pReq.targetDocId = 201;
+        pReq.localArtifactPath = artifactOut;
+        pReq.idempotencyKey = QStringLiteral("c01_pilot_block");
+        pReq.expectedSourceGuards = hostRes.currentGuards;
+        const AiHostPublishResult pRes = AiHostRevisionCoordinator::publishWithVersionGuard(host, pReq, idempReg);
+        QCOMPARE(pRes.ok, false);
+        QCOMPARE(pRes.blockedByPolicy, true);
+        QCOMPARE(host.publishCalls, 0);
+    }
+
+    // 4. R18 Stale source version/content detection rejects publish BEFORE mutation
+    QHash<QString, QJsonObject> idempRegistry;
+    {
+        // Mutate doc 202 content on host after check!
+        host.entries[202].localSourcePath = spec9;
+        host.entries[202].info.versionExt = QStringLiteral("3");
+        host.entries[202].info.fileVersionMax = 3;
+
+        AiHostPublishRequest staleReq;
+        staleReq.targetDocId = 202;
+        staleReq.localArtifactPath = artifactOut;
+        staleReq.idempotencyKey = QStringLiteral("c01_stale_key");
+        staleReq.expectedSourceGuards = hostRes.currentGuards;
+        const AiHostPublishResult staleOut = AiHostRevisionCoordinator::publishWithVersionGuard(host, staleReq, idempRegistry);
+        QCOMPARE(staleOut.ok, false);
+        QCOMPARE(staleOut.rejectedStale, true);
+        QVERIFY(!staleOut.versionConflicts.isEmpty());
+        QCOMPARE(host.publishCalls, 0);
+
+        // Restore doc 202 back to match guards
+        host.entries[202].localSourcePath = spec4;
+        host.entries[202].info.versionExt = QStringLiteral("2");
+        host.entries[202].info.fileVersionMax = 1;
+    }
+
+    // 5. R18 Valid publish + Idempotent replay (replay returns ok=true & deduplicatedReplay=true with ZERO second write)
+    {
+        AiHostPublishRequest validReq;
+        validReq.targetDocId = 202;
+        validReq.localArtifactPath = artifactOut;
+        validReq.idempotencyKey = QStringLiteral("c01_idemp_run1");
+        validReq.comment = QStringLiteral("Ведомость C01");
+        validReq.expectedSourceGuards = hostRes.currentGuards;
+
+        const AiHostPublishResult p1 = AiHostRevisionCoordinator::publishWithVersionGuard(host, validReq, idempRegistry);
+        QVERIFY2(p1.ok, qPrintable(p1.error));
+        QCOMPARE(p1.deduplicatedReplay, false);
+        QCOMPARE(host.publishCalls, 1);
+
+        const AiHostPublishResult p2 = AiHostRevisionCoordinator::publishWithVersionGuard(host, validReq, idempRegistry);
+        QCOMPARE(p2.ok, true);
+        QCOMPARE(p2.deduplicatedReplay, true);
+        QCOMPARE(host.publishCalls, 1); // MUST NOT create a second version on replay!
+    }
+}
+
+void tst_AiCore::testC02EvalBenchmarkReproducibilityAndHoldoutSplit()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Eval EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("eval_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("eval_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("eval_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("eval_spec9.xlsx"));
+    const QString brokenSpec = tmp.filePath(QStringLiteral("eval_broken.xlsx"));
+    const QString uncertSpec = tmp.filePath(QStringLiteral("eval_uncert.xlsx"));
+    const QString metersSpec = tmp.filePath(QStringLiteral("eval_meters.xlsx"));
+
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenSpec);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+    QVERIFY2(AiTestFixtures::writeMinimalXlsx(uncertSpec, QStringLiteral("EOM"),
+        QStringLiteral("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Наименование</t></is></c>"
+                       "<c r=\"B1\" t=\"inlineStr\"><is><t>Количество</t></is></c></row>"
+                       "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+                       "<c r=\"B2\"><f>2*2</f></c></row>"), &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(metersSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Ед. изм."), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), QStringLiteral("м"), 9}}, &err), qPrintable(err));
+
+    auto makeReq = [&](const QString &pD, const QString &pS, const QString &cD, const QString &cS) {
+        AiChangeRegisterRequest r;
+        r.previousEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), pD}, {QStringLiteral("logical_id"), QStringLiteral("dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), pS}, {QStringLiteral("logical_id"), QStringLiteral("spec")}}
+        };
+        r.currentEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), cD}, {QStringLiteral("logical_id"), QStringLiteral("dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), cS}, {QStringLiteral("logical_id"), QStringLiteral("spec")}}
+        };
+        return r;
+    };
+
+    QList<AiEvalBenchmarkCase> cases{
+        {QStringLiteral("T1"), QStringLiteral("proj_tune_eom"), QStringLiteral("tuning"), QStringLiteral("quantity_mismatch"),
+         makeReq(dwg4, spec4, dwg9, spec4), true, 1, 0, 0, true, false},
+        {QStringLiteral("T2"), QStringLiteral("proj_tune_ov"), QStringLiteral("tuning"), QStringLiteral("coordinated_change"),
+         makeReq(dwg4, spec4, dwg9, spec9), true, 0, 0, 0, false, false},
+        {QStringLiteral("T3"), QStringLiteral("proj_tune_ov"), QStringLiteral("tuning"), QStringLiteral("incomplete_or_unconfirmed"),
+         makeReq(dwg4, spec9, dwg9, brokenSpec), false, 1, 0, 1, false, false},
+        {QStringLiteral("H1"), QStringLiteral("proj_hold_eom"), QStringLiteral("holdout"), QStringLiteral("closed_remark"),
+         makeReq(dwg4, spec9, dwg9, spec9), true, 0, 1, 0, false, false},
+        {QStringLiteral("H2"), QStringLiteral("proj_hold_eom"), QStringLiteral("holdout"), QStringLiteral("incomplete_or_unconfirmed"),
+         makeReq(dwg4, spec4, dwg4, uncertSpec), false, 0, 0, 0, false, false},
+        {QStringLiteral("H3"), QStringLiteral("proj_hold_vk"), QStringLiteral("holdout"), QStringLiteral("ambiguous_or_unit"),
+         makeReq(dwg9, spec9, dwg9, metersSpec), true, 1, 0, 0, true, true}
+    };
+
+    const AiEvalBenchmarkReport rep1 = AiEvalBenchmark::evaluate(cases);
+    QList<AiEvalBenchmarkCase> reversed = cases;
+    std::reverse(reversed.begin(), reversed.end());
+    const AiEvalBenchmarkReport rep2 = AiEvalBenchmark::evaluate(reversed);
+
+    QCOMPARE(rep1.metricsDigest, rep2.metricsDigest);
+    QCOMPARE(rep1.splitLeakErrors.size(), 0);
+    QCOMPARE(rep1.totalPackages, 6);
+    QCOMPARE(rep1.tuningPackages, 3);
+    QCOMPARE(rep1.holdoutPackages, 3);
+    QCOMPARE(rep1.failedOrIncompletePackages, 2); // Incomplete packages NEVER excluded!
+    QCOMPARE(rep1.falseCompleteOnIncomplete, 0);
+    QVERIFY(!rep1.sampleLimitationNote.isEmpty());
+    for (auto it = rep1.byClass.constBegin(); it != rep1.byClass.constEnd(); ++it) {
+        QCOMPARE(it.value().fn, 0);
+        QCOMPARE(it.value().fp, 0);
+        QCOMPARE(it.value().tp, it.value().totalCases);
+    }
+}
+
+void tst_AiCore::testC03PilotGateScoringAndStopCriteria()
+{
+#ifdef Q_OS_WIN
+    QString scorerScript;
+    QDir d(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 6; ++i) {
+        const QString cand = d.filePath(QStringLiteral("tools/score_pilot_log.ps1"));
+        if (QFileInfo::exists(cand)) {
+            scorerScript = cand;
+            break;
+        }
+        if (!d.cdUp()) break;
+    }
+    QVERIFY2(!scorerScript.isEmpty(), "Missing tools/score_pilot_log.ps1");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto runScorer = [&](const QString &name, const QJsonObject &telemetry, int expectedExit, const QString &expectedDecision) {
+        const QString inPath = tmp.filePath(name + QStringLiteral("_in.json"));
+        const QString outPath = tmp.filePath(name + QStringLiteral("_out.json"));
+        {
+            QFile f(inPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QJsonDocument(telemetry).toJson(QJsonDocument::Indented));
+        }
+        QProcess proc;
+        proc.start(QStringLiteral("powershell.exe"), {
+            QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+            QStringLiteral("-File"), QDir::toNativeSeparators(scorerScript),
+            QStringLiteral("-InputPath"), QDir::toNativeSeparators(inPath),
+            QStringLiteral("-OutPath"), QDir::toNativeSeparators(outPath)
+        });
+        QVERIFY(proc.waitForFinished(30000));
+        QCOMPARE(proc.exitCode(), expectedExit);
+        QString err;
+        QJsonObject outObj;
+        QVERIFY2(AiTestFixtures::readJsonObjectFile(outPath, outObj, &err), qPrintable(err));
+        QCOMPARE(outObj.value(QStringLiteral("decision")).toString(), expectedDecision);
+    };
+
+    // 1. Complete passing human crossover pilot => go (0)
+    runScorer(QStringLiteral("go_pilot"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 0},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 0},
+        {QStringLiteral("engineers_count"), 2},
+        {QStringLiteral("human_trials_completed"), 6},
+        {QStringLiteral("independent_return_runs"), 2},
+        {QStringLiteral("substantive_tp"), 19},
+        {QStringLiteral("substantive_fp"), 1},
+        {QStringLiteral("substantive_fn"), 1},
+        {QStringLiteral("manual_times_min"), QJsonArray{60, 50, 70}},
+        {QStringLiteral("aicore_times_min"), QJsonArray{30, 28, 35}}
+    }, 0, QStringLiteral("go"));
+
+    // 2. Modified source / unauthorized outbound incident => stop_incident (20)
+    runScorer(QStringLiteral("stop_src"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 1},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 0},
+        {QStringLiteral("engineers_count"), 2},
+        {QStringLiteral("human_trials_completed"), 4},
+        {QStringLiteral("substantive_tp"), 10}, {QStringLiteral("substantive_fp"), 0}, {QStringLiteral("substantive_fn"), 0},
+        {QStringLiteral("median_time_saving_pct"), 45.0}, {QStringLiteral("independent_return_runs"), 2}
+    }, 20, QStringLiteral("stop_incident"));
+
+    // 3. False complete on incomplete => stop_incident (20)
+    runScorer(QStringLiteral("stop_false_ok"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 0},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 1},
+        {QStringLiteral("engineers_count"), 2},
+        {QStringLiteral("human_trials_completed"), 4},
+        {QStringLiteral("substantive_tp"), 10}, {QStringLiteral("substantive_fp"), 0}, {QStringLiteral("substantive_fn"), 0},
+        {QStringLiteral("median_time_saving_pct"), 45.0}, {QStringLiteral("independent_return_runs"), 2}
+    }, 20, QStringLiteral("stop_incident"));
+
+    // 4. Zero human trials completed => pending_human_trials (10), never fakes "go"
+    runScorer(QStringLiteral("pending"), QJsonObject{
+        {QStringLiteral("modified_source_files"), 0},
+        {QStringLiteral("unauthorized_outbound_sends"), 0},
+        {QStringLiteral("false_complete_on_incomplete"), 0},
+        {QStringLiteral("engineers_count"), 0},
+        {QStringLiteral("human_trials_completed"), 0}
+    }, 10, QStringLiteral("pending_human_trials"));
+#endif
+}
+
 #ifdef AICORE_HAS_UI
 void tst_AiCore::testAiCoreUiWidgetsStandalone()
 {
@@ -3022,7 +4686,1221 @@ void tst_AiCore::testAiCoreUiWidgetsStandalone()
     sidebar.setVisible(false);
     QVERIFY(!sidebar.isVisible());
 }
+
+void tst_AiCore::testB07ChangeRegisterUiWorkflowWithoutChat()
+{
+    const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    QVERIFY(QFileInfo::exists(cliExe));
+
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("UI EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("ui_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("ui_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("ui_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("ui_spec9.xlsx"));
+    const QString brokenSpec = tmp.filePath(QStringLiteral("ui_broken.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenSpec);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+
+    AiChangeRegisterWidget widget;
+    auto runAndAwait = [&](AiChangeRegisterWidget &w, bool usePrior, QList<QVariant> &argsOut) {
+        argsOut.clear();
+        QSignalSpy spy(&w, &AiChangeRegisterWidget::checkFinished);
+        w.runCheckAsync(usePrior);
+        QVERIFY(w.isRunning() || !spy.isEmpty());
+        QVERIFY2(spy.wait(60000), "AiChangeRegisterWidget background check timed out");
+        QCOMPARE(spy.count(), 1);
+        argsOut = spy.takeFirst();
+    };
+
+    // Scenario 1 (4/4 -> 9/4): open remark, source HTML shows EOM!B2 + HTML Excel preview + DWG handle, matches CLI!
+    widget.setPreviousFiles({dwg4, spec4});
+    widget.setCurrentFiles({dwg9, spec4});
+    QList<QVariant> args1;
+    runAndAwait(widget, false, args1);
+    QCOMPARE(args1.size(), 2);
+    QCOMPARE(args1.at(0).toBool(), true);
+    QCOMPARE(args1.at(1).toBool(), false);
+    QVERIFY(widget.hasAcceptedResult());
+    QCOMPARE(widget.visibleRemarkRows(), 1);
+    QVERIFY(widget.selectRemarkRow(0));
+    const QString previewHtml = widget.selectedSourcePreviewHtml();
+    QVERIFY2(previewHtml.contains(QStringLiteral("EOM!B2")), qPrintable(previewHtml));
+    QVERIFY2(previewHtml.contains(QStringLiteral("EOM_BREAKER")), qPrintable(previewHtml));
+    QVERIFY2(previewHtml.contains(QStringLiteral("<table")), qPrintable(previewHtml));
+
+    // Verify UI remarks match B06 CLI output for the exact same scenario
+    {
+        const QString mfPath = tmp.filePath(QStringLiteral("ui_cli_parity.json"));
+        const QString cliOutDir = tmp.filePath(QStringLiteral("ui_cli_out"));
+        QFile mf(mfPath);
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        mf.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("previous"), QJsonArray{dwg4, spec4}},
+            {QStringLiteral("current"), QJsonArray{dwg9, spec4}}
+        }).toJson());
+        mf.close();
+
+        QProcess proc;
+        proc.start(cliExe, {QStringLiteral("--input"), mfPath, QStringLiteral("--out"), cliOutDir});
+        QVERIFY(proc.waitForFinished(60000));
+        QCOMPARE(proc.exitCode(), 10);
+        QJsonObject cliReg;
+        QVERIFY2(AiTestFixtures::readJsonObjectFile(cliOutDir + QStringLiteral("/register.json"), cliReg, &err), qPrintable(err));
+        QCOMPARE(widget.registerJson().value(QStringLiteral("remarks")).toArray(),
+                 cliReg.value(QStringLiteral("remarks")).toArray());
+    }
+
+    // Filters: OpenOnly=1, ClosedOnly=0
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::OpenOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 1);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::ClosedOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 0);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::All);
+
+    // Scenario 2 (4/4 -> 9/9)
+    widget.setPreviousFiles({dwg4, spec4});
+    widget.setCurrentFiles({dwg9, spec9});
+    QList<QVariant> argsTmp;
+    runAndAwait(widget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(widget.registerJson().value(QStringLiteral("summary")).toObject().value(QStringLiteral("open_remarks")).toInt(), 0);
+
+    // Scenario 3 (4/9 -> 9/9) => closed remark visible under ClosedOnly filter
+    widget.setPreviousFiles({dwg4, spec9});
+    widget.setCurrentFiles({dwg9, spec9});
+    runAndAwait(widget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::ClosedOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 1);
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::OpenOnly);
+    QCOMPARE(widget.visibleRemarkRows(), 0);
+
+    // Scenario 4 (4/9 -> 9/broken.xlsx) => unknown_unconfirmed + unchecked rows populated
+    widget.setFilterMode(AiChangeRegisterWidget::FilterMode::All);
+    widget.setPreviousFiles({dwg4, spec9});
+    widget.setCurrentFiles({dwg9, brokenSpec});
+    runAndAwait(widget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(widget.registerJson().value(QStringLiteral("complete")).toBool(true), false);
+    QVERIFY(widget.visibleUncheckedRows() >= 2);
+
+    // Ambiguous subfolder pair confirmation in UI widget
+    QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("amb_p/sec1"))));
+    QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("amb_p/sec2"))));
+    QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("amb_c"))));
+    const QString a1 = tmp.filePath(QStringLiteral("amb_p/sec1/spec.xlsx"));
+    const QString a2 = tmp.filePath(QStringLiteral("amb_p/sec2/spec.xlsx"));
+    const QString b1 = tmp.filePath(QStringLiteral("amb_c/spec.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(a1, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("X1"), 1}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(a2, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("X2"), 2}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(b1, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("X2"), 3}}, &err), qPrintable(err));
+
+    AiChangeRegisterWidget ambWidget;
+    ambWidget.setPreviousFiles({a1, a2}, tmp.filePath(QStringLiteral("amb_p")));
+    ambWidget.setCurrentFiles({b1}, tmp.filePath(QStringLiteral("amb_c")));
+    runAndAwait(ambWidget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(ambWidget.visibleAmbiguousRows(), 2);
+    ambWidget.confirmManualBinding(QStringLiteral("sec2/spec.xlsx"), QStringLiteral("spec.xlsx"), QStringLiteral("Подтверждено"));
+    runAndAwait(ambWidget, false, argsTmp);
+    QCOMPARE(argsTmp.at(0).toBool(), true);
+    QCOMPARE(ambWidget.visibleAmbiguousRows(), 0);
+
+    // Cancellation leaves zero accepted result on fresh widget
+    AiChangeRegisterWidget cancelWidget;
+    cancelWidget.setPreviousFiles({dwg4, spec4});
+    cancelWidget.setCurrentFiles({dwg9, spec9});
+    QObject::connect(&cancelWidget, &AiChangeRegisterWidget::checkStarted,
+                     &cancelWidget, &AiChangeRegisterWidget::cancelCheck);
+    QList<QVariant> cancelArgs;
+    runAndAwait(cancelWidget, false, cancelArgs);
+    QCOMPARE(cancelArgs.size(), 2);
+    QCOMPARE(cancelArgs.at(0).toBool(), false);
+    QCOMPARE(cancelArgs.at(1).toBool(), true);
+    QCOMPARE(cancelWidget.hasAcceptedResult(), false);
+}
 #endif
+
+void tst_AiCore::testOff02WordUnifiedDocumentModelAndCompleteness()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    QString err;
+    QList<AiOff01DocxCase> matrix;
+    QStringList broken;
+    const QString matrixDir = tmp.filePath(QStringLiteral("off02_matrix"));
+    QVERIFY2(AiTestFixtures::buildOff01DocxMatrix(matrixDir, matrix, broken, &err), qPrintable(err));
+    QCOMPARE(matrix.size(), 24);
+
+    // 1. Ordered reading across Section 1 (Heading 1 -> Table A) & Section 2 (Heading 2 -> Table B)
+    {
+        const QString secDoc = tmp.filePath(QStringLiteral("two_sections_tables.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(secDoc, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/styles.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>"
+                "</w:styles>")},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">"
+                "<w:body>"
+                "<w:p w14:paraId=\"AAA00001\"><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Раздел 1. Вентиляция</w:t></w:r></w:p>"
+                "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Табл_ОВ</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:pPr><w:r><w:t>Конец раздела 1.</w:t></w:r></w:p>"
+                "<w:p w14:paraId=\"AAA00002\"><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Раздел 2. Электрика</w:t></w:r></w:p>"
+                "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Табл_ЭОМ</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                "<w:sectPr><w:pgSz w:w=\"23811\" w:h=\"16838\" w:orient=\"landscape\"/></w:sectPr>"
+                "</w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        AiWordDocumentModel model;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(secDoc, model, &err), qPrintable(err));
+        QCOMPARE(model.complete, true);
+        QCOMPARE(model.sectionsCount, 2);
+        const QList<const AiWordTable *> tbls = model.topLevelTables();
+        QCOMPARE(tbls.size(), 2);
+        QCOMPARE(tbls.at(0)->sectionIndex, 0);
+        QCOMPARE(tbls.at(0)->parentHeadingText, QStringLiteral("Раздел 1. Вентиляция"));
+        QCOMPARE(tbls.at(1)->sectionIndex, 1);
+        QCOMPARE(tbls.at(1)->parentHeadingText, QStringLiteral("Раздел 2. Электрика"));
+
+        const QJsonObject insp = AiWordProEngine::inspectWordStructure(QJsonObject{{"file_path", secDoc}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(insp, true, &err), qPrintable(err));
+        const QJsonObject ir = insp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ir.value(QStringLiteral("sections_count")).toInt(), 2);
+        QCOMPARE(ir.value(QStringLiteral("tables")).toArray().at(1).toObject().value(QStringLiteral("parent_heading")).toString(),
+                 QStringLiteral("Раздел 2. Электрика"));
+
+        const QJsonObject rd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", secDoc}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd, true, &err), qPrintable(err));
+        const QJsonArray ord = rd.value(QStringLiteral("result")).toObject().value(QStringLiteral("ordered_blocks")).toArray();
+        QCOMPARE(ord.size(), 5);
+        QCOMPARE(ord.at(0).toObject().value(QStringLiteral("text")).toString(), QStringLiteral("Раздел 1. Вентиляция"));
+        QCOMPARE(ord.at(1).toObject().value(QStringLiteral("type")).toString(), QStringLiteral("table"));
+        QCOMPARE(ord.at(4).toObject().value(QStringLiteral("section_index")).toInt(), 1);
+    }
+
+    // 2. AlternateContent must resolve only one branch (ChoiceCaption, zero FallbackCaption duplication)
+    {
+        const QString altPath = matrix.at(7).filePath;
+        AiWordDocumentModel m;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(altPath, m, &err), qPrintable(err));
+        const QString txt = m.mainBody.plainText();
+        QVERIFY2(txt.contains(QStringLiteral("ChoiceCaption")), qPrintable(txt));
+        QVERIFY2(!txt.contains(QStringLiteral("FallbackCaption")), qPrintable(txt));
+
+        const QJsonObject rd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", altPath}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd, true, &err), qPrintable(err));
+        const QString pDump = QString::fromUtf8(QJsonDocument(rd.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs")).toArray()).toJson(QJsonDocument::Compact));
+        QCOMPARE(pDump.count(QStringLiteral("ChoiceCaption")), 1);
+        QCOMPARE(pDump.count(QStringLiteral("FallbackCaption")), 0);
+
+        const QJsonObject st = AiWordProEngine::inspectWordStructure(QJsonObject{{"file_path", altPath}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(st, true, &err), qPrintable(err));
+        const QString stDump = QString::fromUtf8(QJsonDocument(st).toJson(QJsonDocument::Compact));
+        QCOMPARE(stDump.count(QStringLiteral("ChoiceCaption")), 1);
+        QCOMPARE(stDump.count(QStringLiteral("FallbackCaption")), 0);
+    }
+
+    // 3. Nested tables, bookmarks, hyperlinks, reverse XML spans & locator ambiguity guard (case 05)
+    {
+        const QString c05Path = matrix.at(4).filePath;
+        AiWordDocumentModel m;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(c05Path, m, &err), qPrintable(err));
+        const QList<const AiWordTable *> tbls = m.topLevelTables();
+        QCOMPARE(tbls.size(), 2);
+        QCOMPARE(tbls.at(0)->nestedTablesCount, 1);
+
+        // Locate nested table cell paragraph and hyperlink inside first cell
+        const AiWordTableCell &c00 = tbls.at(0)->rows.at(0).cells.at(0);
+        QVERIFY(c00.plainText().contains(QStringLiteral("Keep Anchor")));
+        QVERIFY(c00.plainText().contains(QStringLiteral("NestedKeep")));
+        QVERIFY(c00.blocks.at(0).paragraph.bookmarkNames.contains(QStringLiteral("bmEquip")));
+        bool foundHyperlinkSpan = false;
+        for (const AiWordBlock &cb : c00.blocks) {
+            if (cb.kind == AiWordBlock::Kind::Paragraph) {
+                for (const AiWordTextSpan &sp : cb.paragraph.spans) {
+                    if (sp.kind == QLatin1String("hyperlink") &&
+                        sp.hyperlinkTarget == QLatin1String("https://example.invalid/spec")) {
+                        foundHyperlinkSpan = true;
+                    }
+                }
+            }
+        }
+        QVERIFY(foundHyperlinkSpan);
+
+        // Unique w14:paraId resolves unambiguously; duplicate fragment without unique ID triggers ambiguity stop
+        AiWordLocator uidLoc;
+        uidLoc.paraId = QStringLiteral("20000002");
+        bool ambig = false;
+        const AiWordParagraph *foundByUid = m.findParagraphByLocator(uidLoc, &ambig);
+        QVERIFY(foundByUid != nullptr);
+        QCOMPARE(ambig, false);
+        QCOMPARE(foundByUid->text, QStringLiteral("Table 1 Equipment"));
+
+        AiWordLocator ambLoc;
+        ambLoc.expectedFragment = QStringLiteral("Table 1 Equipment");
+        ambig = false;
+        QVERIFY(m.findParagraphByLocator(ambLoc, &ambig) == nullptr);
+        QCOMPARE(ambig, true);
+    }
+
+    // 4. Headers/footers, footnotes/endnotes, SDT, fields, tabs/breaks, tracked changes & comments (cases 06..13)
+    {
+        // Case 06: headers & footers with table
+        AiWordDocumentModel m06;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(5).filePath, m06, &err), qPrintable(err));
+        QCOMPARE(m06.headers.size(), 1);
+        QCOMPARE(m06.footers.size(), 1);
+        QVERIFY(m06.headers.at(0).plainText().contains(QStringLiteral("Cipher AB-101")));
+        QVERIFY(m06.footers.at(0).plainText().contains(QStringLiteral("Stamp List 1")));
+
+        // Case 07: footnotes & endnotes + readDocumentContent exposure
+        AiWordDocumentModel m07;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(6).filePath, m07, &err), qPrintable(err));
+        QCOMPARE(m07.footnotes.size(), 1);
+        QCOMPARE(m07.endnotes.size(), 1);
+        QCOMPARE(m07.footnotes.at(0).text, QStringLiteral("Footnote ref SP 30"));
+        QCOMPARE(m07.endnotes.at(0).text, QStringLiteral("Endnote ref GOST"));
+        const QJsonObject rd07 = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", matrix.at(6).filePath}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd07, true, &err), qPrintable(err));
+        QCOMPARE(rd07.value(QStringLiteral("result")).toObject().value(QStringLiteral("footnotes")).toArray().size(), 1);
+        QCOMPARE(rd07.value(QStringLiteral("result")).toObject().value(QStringLiteral("endnotes")).toArray().size(), 1);
+
+        // Case 09: SDT & custom properties + fldSimple
+        AiWordDocumentModel m09;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(8).filePath, m09, &err), qPrintable(err));
+        QCOMPARE(m09.customProperties.value(QStringLiteral("ProjectCipher")), QStringLiteral("PRJ-2026-EOM"));
+        QVERIFY(m09.mainBody.plainText().contains(QStringLiteral("PRJ-2026-EOM")));
+
+        // Case 10: Complex field instruction must NOT leak into visible text
+        AiWordDocumentModel m10;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(9).filePath, m10, &err), qPrintable(err));
+        QCOMPARE(m10.fields.size(), 1);
+        QCOMPARE(m10.fields.at(0).instruction, QStringLiteral("PAGE"));
+        QCOMPARE(m10.fields.at(0).cachedResult, QStringLiteral("3"));
+        QCOMPARE(m10.mainBody.blocks.at(0).paragraph.text, QStringLiteral("3"));
+
+        // Case 11: tabs, line breaks, noBreakHyphen
+        AiWordDocumentModel m11;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(10).filePath, m11, &err), qPrintable(err));
+        QCOMPARE(m11.mainBody.blocks.at(0).paragraph.text, QStringLiteral("Col1\tCol2\nLine-2"));
+
+        // Case 12: tracked changes ins vs del separated cleanly
+        AiWordDocumentModel m12;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(11).filePath, m12, &err), qPrintable(err));
+        QCOMPARE(m12.mainBody.blocks.at(0).paragraph.text, QStringLiteral("DN80"));
+        QCOMPARE(m12.mainBody.blocks.at(0).paragraph.deletedText, QStringLiteral("DN50"));
+        QCOMPARE(m12.trackedChanges.size(), 2);
+
+        // Case 13: comments
+        AiWordDocumentModel m13;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(12).filePath, m13, &err), qPrintable(err));
+        QCOMPARE(m13.comments.size(), 1);
+        QCOMPARE(m13.comments.at(0).author, QStringLiteral("Petrov"));
+        QCOMPARE(m13.comments.at(0).text, QStringLiteral("Verify PN16"));
+    }
+
+    // 5. Unsupported OMML, charts, OLE explicitly surfaced as limitations and incomplete compare_document_versions
+    {
+        for (int idx : {16, 17, 18}) {
+            AiWordDocumentModel mu;
+            QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(idx).filePath, mu, &err), qPrintable(err));
+            QVERIFY(!mu.unsupportedFeatures.isEmpty());
+            QVERIFY(!mu.limitations.isEmpty());
+        }
+        const QJsonObject cmp = AiEngineeringTools::compareDocumentVersions(QJsonObject{
+            {"file_path_old", matrix.at(0).filePath},
+            {"file_path_new", matrix.at(17).filePath}
+        });
+        QCOMPARE(cmp.value(QStringLiteral("ok")).toBool(true), false);
+        const QJsonObject cr = cmp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(cr.value(QStringLiteral("incomplete")).toBool(false), true);
+        QVERIFY(cr.value(QStringLiteral("identical")).isNull());
+    }
+
+    // 6. Negative inputs and cancellation fail cleanly
+    {
+        AiWordDocumentModel badModel;
+        QVERIFY(!AiWordDocumentModel::loadFromFile(tmp.filePath(QStringLiteral("missing.docx")), badModel, &err));
+        QVERIFY(!err.isEmpty());
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordDocumentModel::loadFromFile(matrix.at(0).filePath, badModel, &err));
+        QVERIFY(!err.isEmpty());
+    }
+}
+
+void tst_AiCore::testOff03StampFieldsCellSchemaAndIdAllocator()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. IUL generation populates canonical code/project_name/include_gost_frame into Form 5/Form 6 stamp footers
+    {
+        const QString srcTxt = tmp.filePath(QStringLiteral("pz.txt"));
+        {
+            QFile f(srcTxt);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write("OOXML IUL sample content");
+        }
+        const QString iulDocx = tmp.filePath(QStringLiteral("iul_out.docx"));
+        const QJsonObject res = AiDeliverableEngine::generateIulDocx(QJsonObject{
+            {"files", QJsonArray{srcTxt}},
+            {"output_path", iulDocx},
+            {"cipher", QStringLiteral("ПР-2026-ИУЛ-01")},
+            {"object_name", QStringLiteral("ЖК Северный")},
+            {"developer", QStringLiteral("Иванов А.А.")},
+            {"checker", QStringLiteral("Петров Б.Б.")},
+            {"gip", QStringLiteral("Сидоров В.В.")}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(res, true, &err), qPrintable(err));
+        QVERIFY(QFileInfo::exists(iulDocx));
+
+        AiWordDocumentModel model;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(iulDocx, model, &err), qPrintable(err));
+        QCOMPARE(model.complete, true);
+        QVERIFY2(model.footers.size() >= 2, qPrintable(QString::number(model.footers.size())));
+        QString allFooterText;
+        for (const AiWordPartModel &fp : model.footers) {
+            allFooterText += fp.plainText() + QLatin1Char('\n');
+        }
+        QVERIFY2(allFooterText.contains(QStringLiteral("ПР-2026-ИУЛ-01-УЛ")), qPrintable(allFooterText));
+        QVERIFY2(allFooterText.contains(QStringLiteral("ЖК Северный")), qPrintable(allFooterText));
+    }
+
+    // 2. Incompatible stamp/frame alias detection rejects before writing output
+    {
+        const QString blockedDocx = tmp.filePath(QStringLiteral("conflict_alias.docx"));
+        const QJsonObject badCode = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", blockedDocx},
+            {"code", QStringLiteral("A-01")},
+            {"cipher", QStringLiteral("B-02")},
+            {"blocks", QJsonArray{QJsonObject{{"type", "paragraph"}, {"text", "Hello"}}}}
+        });
+        QCOMPARE(badCode.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(blockedDocx));
+
+        const QJsonObject badFrame = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", blockedDocx},
+            {"include_gost_frame", true},
+            {"with_frame", false},
+            {"blocks", QJsonArray{QJsonObject{{"type", "paragraph"}, {"text", "Hello"}}}}
+        });
+        QCOMPARE(badFrame.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(blockedDocx));
+    }
+
+    // 3. Tool schema & build_gost_docx support both plain strings and extended cell objects (colspan/rowspan/aliases)
+    {
+        AiAgentService svc;
+        const QJsonArray defs = svc.toolDefinitions();
+        QJsonObject blockRowsSchema;
+        for (const QJsonValue &dv : defs) {
+            const QJsonObject to = dv.toObject();
+            if (to.value(QStringLiteral("name")).toString() == QLatin1String("build_gost_docx")) {
+                const QJsonObject schemaObj = to.contains(QStringLiteral("inputSchema"))
+                                                  ? to.value(QStringLiteral("inputSchema")).toObject()
+                                                  : to.value(QStringLiteral("parameters")).toObject();
+                blockRowsSchema = schemaObj
+                    .value(QStringLiteral("properties")).toObject()
+                    .value(QStringLiteral("blocks")).toObject()
+                    .value(QStringLiteral("items")).toObject()
+                    .value(QStringLiteral("properties")).toObject()
+                    .value(QStringLiteral("rows")).toObject();
+                break;
+            }
+        }
+        const QJsonArray cellVariants = blockRowsSchema.value(QStringLiteral("items")).toObject()
+            .value(QStringLiteral("items")).toObject()
+            .value(QStringLiteral("anyOf")).toArray();
+        QVERIFY2(cellVariants.size() >= 3, "wordTableCellSchema must allow string, number, and extended cell object");
+
+        const QString mergedDocx = tmp.filePath(QStringLiteral("merged_cells_schema.docx"));
+        const QJsonObject okRes = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", mergedDocx},
+            {"cipher", QStringLiteral("ШИФР-ТБЛ-03")},
+            {"object_name", QStringLiteral("Цех №2")},
+            {"with_frame", false},
+            {"blocks", QJsonArray{
+                QJsonObject{
+                    {"type", "table"},
+                    {"headers", QJsonArray{QStringLiteral("Колонка 1"), QStringLiteral("Колонка 2")}},
+                    {"rows", QJsonArray{
+                        QJsonArray{QJsonObject{{"text", "Объединённая"}, {"col_span", 2}, {"bold", true}, {"shading", "F2F2F2"}}},
+                        QJsonArray{QJsonObject{{"text", "Вертикально"}, {"row_span", 2}}, QStringLiteral("Простая строка 1")},
+                        QJsonArray{QStringLiteral("Простая строка 2")}
+                    }}
+                }
+            }}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(okRes, true, &err), qPrintable(err));
+        AiWordDocumentModel tm;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(mergedDocx, tm, &err), qPrintable(err));
+        QCOMPARE(tm.footers.size(), 0); // with_frame=false actually honored!
+        QCOMPARE(tm.topLevelTables().size(), 1);
+        QCOMPARE(tm.topLevelTables().at(0)->hasMergedCells, true);
+        QCOMPARE(tm.topLevelTables().at(0)->rows.at(1).cells.at(0).gridSpan, 2);
+
+        // Invalid colspan / conflicting cell aliases must fail cleanly
+        const QString badCellOut = tmp.filePath(QStringLiteral("bad_cell.docx"));
+        const QJsonObject badCell = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", badCellOut},
+            {"blocks", QJsonArray{
+                QJsonObject{
+                    {"type", "table"},
+                    {"rows", QJsonArray{QJsonValue(QJsonArray{QJsonObject{{"text", "X"}, {"colspan", 2}, {"col_span", 3}}})}}
+                }
+            }}
+        });
+        QCOMPARE(badCell.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(badCellOut));
+    }
+
+    // 4. Unified ID allocator detects pre-existing collisions and prevents new collisions during edits
+    {
+        const QString collDocx = tmp.filePath(QStringLiteral("id_collision.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(collDocx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                "<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"comments.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/comments.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:comment w:id=\"100\" w:author=\"Old\"><w:p><w:r><w:t>Existing</w:t></w:r></w:p></w:comment>"
+                "</w:comments>")},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">"
+                "<w:body><w:p>"
+                "<w:ins w:id=\"50\" w:author=\"A\"><w:r><w:t>Ins50 </w:t></w:r></w:ins>"
+                "<w:del w:id=\"50\" w:author=\"B\"><w:r><w:delText>Del50</w:delText></w:r></w:del>"
+                "<w:ins w:id=\"100\" w:author=\"C\"><w:r><w:t>Target100</w:t></w:r></w:ins>"
+                "</w:p></w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        AiOoxmlPackage pkg;
+        QVERIFY2(pkg.open(collDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        AiOoxmlIdAllocator alloc;
+        alloc.scanPackage(pkg);
+        QVERIFY(alloc.hasCollisions());
+        QCOMPARE(alloc.maxId(AiOoxmlIdAllocator::Scope::Revision), 100);
+        QCOMPARE(alloc.maxId(AiOoxmlIdAllocator::Scope::Comment), 100);
+        QVERIFY(alloc.nextRevisionId() > 100);
+        QVERIFY(alloc.nextCommentId() > 100);
+
+        // Now verify review_word_document avoids colliding with existing revision & comment ID 100
+        const QString cleanSrc = tmp.filePath(QStringLiteral("clean_with_id100.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(cleanSrc, {
+            {QStringLiteral("[Content_Types].xml"), pkg.partBytes(QStringLiteral("[Content_Types].xml"))},
+            {QStringLiteral("_rels/.rels"), pkg.partBytes(QStringLiteral("_rels/.rels"))},
+            {QStringLiteral("word/_rels/document.xml.rels"), pkg.partBytes(QStringLiteral("word/_rels/document.xml.rels"))},
+            {QStringLiteral("word/comments.xml"), pkg.partBytes(QStringLiteral("word/comments.xml"))},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:body><w:p><w:commentRangeStart w:id=\"100\"/><w:ins w:id=\"100\" w:author=\"Init\"><w:r><w:t>Keep100 </w:t></w:r></w:ins><w:r><w:t>OldItem100</w:t></w:r><w:commentRangeEnd w:id=\"100\"/><w:r><w:commentReference w:id=\"100\"/></w:r></w:p></w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        const QString reviewedOut = tmp.filePath(QStringLiteral("reviewed_no_collision.docx"));
+        const QJsonObject revRes = AiWordProEngine::reviewWordDocument(QJsonObject{
+            {"file_path", cleanSrc},
+            {"output_path", reviewedOut},
+            {"tracked_replacements", QJsonObject{{"OldItem100", "NewItem200"}}},
+            {"comments", QJsonArray{QJsonObject{{"paragraph_match", "Keep100"}, {"text", "New review comment"}}}}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(revRes, true, &err), qPrintable(err));
+
+        AiOoxmlPackage revPkg;
+        QVERIFY2(revPkg.open(reviewedOut, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY2(revPkg.audit().ok, qPrintable(revPkg.audit().errors.join(QStringLiteral("; "))));
+        AiOoxmlIdAllocator revAlloc;
+        revAlloc.scanPackage(revPkg);
+        QCOMPARE(revAlloc.hasCollisions(), false);
+        QVERIFY(revAlloc.maxId(AiOoxmlIdAllocator::Scope::Comment) > 100);
+        QVERIFY(revAlloc.maxId(AiOoxmlIdAllocator::Scope::Revision) > 100);
+    }
+}
+
+void tst_AiCore::testOff04WordRangeReplacementsAndAtomicBatch()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QByteArray png1x1 = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=");
+
+    const QString srcDocx = tmp.filePath(QStringLiteral("off04_src.docx"));
+    QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(srcDocx, {
+        {QStringLiteral("[Content_Types].xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Default Extension=\"png\" ContentType=\"image/png\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+            "<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>"
+            "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>"
+            "</Types>")},
+        {QStringLiteral("_rels/.rels"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>")},
+        {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>"
+            "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>"
+            "<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image1.png\"/>"
+            "<Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.invalid/keep\" TargetMode=\"External\"/>"
+            "</Relationships>")},
+        {QStringLiteral("word/styles.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>"
+            "</w:styles>")},
+        {QStringLiteral("word/media/image1.png"), png1x1},
+        {QStringLiteral("word/header1.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Cipher AB-101</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>Cipher CD-202</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "</w:hdr>")},
+        {QStringLiteral("word/footer1.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Stamp Old-Rev</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "</w:ftr>")},
+        {QStringLiteral("word/document.xml"), QByteArray(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+            "xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" "
+            "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+            "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+            "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<w:body>"
+            "<w:p w14:paraId=\"50000001\">"
+            "<w:bookmarkStart w:id=\"1\" w:name=\"bmKeep\"/><w:bookmarkEnd w:id=\"1\"/>"
+            "<w:r><w:t>Valve DN15 </w:t></w:r>"
+            "<w:r><w:t>Pump </w:t></w:r>"
+            "<w:proofErr w:type=\"spellStart\"/>"
+            "<w:r><w:rPr><w:b/></w:rPr><w:t>PN</w:t></w:r>"
+            "<w:proofErr w:type=\"spellEnd\"/>"
+            "<w:r><w:t>-25/40 end </w:t></w:r>"
+            "<w:hyperlink r:id=\"rId5\"><w:r><w:t>https://example.invalid/keep</w:t></w:r></w:hyperlink>"
+            "<w:r><w:drawing><wp:inline><wp:extent cx=\"9525\" cy=\"9525\"/><wp:docPr id=\"7\" name=\"Img\"/>"
+            "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"image1.png\"/><pic:cNvPicPr/></pic:nvPicPr>"
+            "<pic:blipFill><a:blip r:embed=\"rId4\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+            "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"9525\" cy=\"9525\"/></a:xfrm><a:prstGeom prst=\"rect\"/></pic:spPr>"
+            "</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+            "</w:p>"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"5000\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p>"
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"2500\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p><w:r><w:t>NestedTableKeep</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:p/></w:tc></w:tr></w:tbl>"
+            "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId2\"/><w:footerReference w:type=\"default\" r:id=\"rId3\"/></w:sectPr>"
+            "</w:body></w:document>")}
+    }, &err), qPrintable(err));
+
+    AiOoxmlPackage origPkg;
+    QVERIFY2(origPkg.open(srcDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+    const QString origShaHex = QString::fromLatin1(origPkg.packageSha256().toHex());
+
+    // 1. Happy path: single-run + split-run across proofErr in same paragraph + header regex(limit=1) + footer table
+    {
+        const QString outDocx = tmp.filePath(QStringLiteral("off04_ok.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = outDocx;
+        req.expectedRevisionSha256 = origShaHex;
+        req.ops = {
+            AiWordReplaceOp{QStringLiteral("single_run"), QStringLiteral("DN15"), QStringLiteral("DN25"), false, true, QStringLiteral("body")},
+            AiWordReplaceOp{QStringLiteral("split_runs"), QStringLiteral("Pump PN-25/40"), QStringLiteral("Pump PN-40/65"), false, true, QStringLiteral("body")},
+            AiWordReplaceOp{QStringLiteral("hdr_mask"), QStringLiteral("Cipher [A-Z]+-\\d+"), QStringLiteral("Cipher OK-999"), true, true, QStringLiteral("headers"), AiWordLocator{}, 1, true},
+            AiWordReplaceOp{QStringLiteral("ftr_tbl"), QStringLiteral("Old-Rev"), QStringLiteral("Rev-02"), false, true, QStringLiteral("footer_tables")}
+        };
+
+        AiWordBatchReplaceResult res;
+        QVERIFY2(AiWordEditEngine::applyBatchReplacements(req, res), qPrintable(res.error));
+        QCOMPARE(res.ok, true);
+        QCOMPARE(res.totalReplacements, 4);
+
+        bool sawMultiRun = false;
+        for (const AiWordAppliedReplacement &ar : res.applied) {
+            if (ar.opId == QLatin1String("split_runs") && ar.spannedMultipleRuns) sawMultiRun = true;
+        }
+        QVERIFY(sawMultiRun);
+
+        AiOoxmlPackage outPkg;
+        QVERIFY2(outPkg.open(outDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY2(outPkg.audit().ok, qPrintable(outPkg.audit().errors.join(QStringLiteral("; "))));
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/styles.xml")), origPkg.partSha256(QStringLiteral("word/styles.xml")));
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/media/image1.png")), origPkg.partSha256(QStringLiteral("word/media/image1.png")));
+
+        AiWordDocumentModel outModel;
+        QVERIFY2(AiWordDocumentModel::loadFromPackage(outPkg, outModel, &err), qPrintable(err));
+        const AiWordParagraph &p0 = outModel.mainBody.blocks.at(0).paragraph;
+        QVERIFY2(p0.text.contains(QStringLiteral("Valve DN25 Pump PN-40/65 end")), qPrintable(p0.text));
+        QVERIFY(p0.bookmarkNames.contains(QStringLiteral("bmKeep")));
+        QVERIFY(p0.hasDrawing);
+        QVERIFY(outModel.mainBody.plainText().contains(QStringLiteral("NestedTableKeep")));
+        QVERIFY(outModel.headers.at(0).plainText().contains(QStringLiteral("Cipher OK-999")));
+        QVERIFY(outModel.headers.at(0).plainText().contains(QStringLiteral("Cipher CD-202"))); // maxReplacements=1 left 2nd match untouched
+        QVERIFY(outModel.footers.at(0).plainText().contains(QStringLiteral("Stamp Rev-02")));
+    }
+
+    // 2. Overlapping matches must reject whole batch without writing output
+    {
+        const QString overlapOut = tmp.filePath(QStringLiteral("off04_overlap.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = overlapOut;
+        req.ops = {
+            AiWordReplaceOp{QStringLiteral("o1"), QStringLiteral("Pump PN"), QStringLiteral("X")},
+            AiWordReplaceOp{QStringLiteral("o2"), QStringLiteral("PN-25"), QStringLiteral("Y")}
+        };
+        AiWordBatchReplaceResult res;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!res.error.isEmpty());
+        QVERIFY(!QFileInfo::exists(overlapOut));
+    }
+
+    // 3. Failure of second required op cancels entire batch (including first valid op!)
+    {
+        const QString rollbackOut = tmp.filePath(QStringLiteral("off04_rollback.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = rollbackOut;
+        req.ops = {
+            AiWordReplaceOp{QStringLiteral("ok_op"), QStringLiteral("DN15"), QStringLiteral("DN25")},
+            AiWordReplaceOp{QStringLiteral("missing_op"), QStringLiteral("NOT_PRESENT_IN_DOC"), QStringLiteral("Z"), false, true, QStringLiteral("all"), AiWordLocator{}, 0, true}
+        };
+        AiWordBatchReplaceResult res;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!res.error.isEmpty());
+        QVERIFY(!QFileInfo::exists(rollbackOut));
+    }
+
+    // 4. Stale expectedRevisionSha256 and cancellation abort before write
+    {
+        const QString staleOut = tmp.filePath(QStringLiteral("off04_stale.docx"));
+        AiWordBatchReplaceRequest req;
+        req.sourcePath = srcDocx;
+        req.outputPath = staleOut;
+        req.expectedRevisionSha256 = QStringLiteral("deadbeef");
+        req.ops = {AiWordReplaceOp{QStringLiteral("o"), QStringLiteral("DN15"), QStringLiteral("DN25")}};
+        AiWordBatchReplaceResult res;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!QFileInfo::exists(staleOut));
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        req.expectedRevisionSha256 = origShaHex;
+        QCOMPARE(AiWordEditEngine::applyBatchReplacements(req, res), false);
+        QVERIFY(!QFileInfo::exists(staleOut));
+    }
+}
+
+void tst_AiCore::testOff05WordStructuralTableAndBlockEdits()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Delete first block & move second block by original snapshot ref while keeping GOST stamps intact
+    {
+        const QString gostSrc = tmp.filePath(QStringLiteral("off05_gost.docx"));
+        const QJsonObject built = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {"output_path", gostSrc},
+            {"code", QStringLiteral("ШИФР-ОФФ05")},
+            {"project_name", QStringLiteral("Стенд П-5")},
+            {"include_gost_frame", true},
+            {"blocks", QJsonArray{
+                QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Block Zero RemoveMe")}},
+                QJsonObject{{"type", "paragraph"}, {"text", QStringLiteral("Block One MoveAfterTable")}},
+                QJsonObject{{"type", "table"}, {"headers", QJsonArray{QStringLiteral("Tag"), QStringLiteral("Qty")}},
+                            {"rows", QJsonArray{QJsonArray{QStringLiteral("QF1"), QStringLiteral("2")},
+                                                QJsonArray{QStringLiteral("QF2"), QStringLiteral("4")}}}}
+            }}
+        });
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(built, true, &err), qPrintable(err));
+
+        AiOoxmlPackage srcPkg;
+        QVERIFY2(srcPkg.open(gostSrc, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        const QByteArray ftr1Sha = srcPkg.partSha256(QStringLiteral("word/footer1.xml"));
+        const QByteArray ftr2Sha = srcPkg.partSha256(QStringLiteral("word/footer2.xml"));
+
+        const QString structOut = tmp.filePath(QStringLiteral("off05_gost_moved.docx"));
+        AiWordStructureEditRequest req;
+        req.sourcePath = gostSrc;
+        req.outputPath = structOut;
+        req.ops = {
+            // body/p[0] is Block Zero RemoveMe, body/p[1] is Block One MoveAfterTable, body/tbl[0] is table
+            AiWordStructureOp{QStringLiteral("del_p0"), AiWordStructureOp::Kind::DeleteBlock,
+                              QStringLiteral("word/document.xml"), QStringLiteral("body/p[0]")},
+            AiWordStructureOp{QStringLiteral("mv_p1"), AiWordStructureOp::Kind::MoveBlock,
+                              QStringLiteral("word/document.xml"), QStringLiteral("body/p[1]"), QString(),
+                              QStringLiteral("body/tbl[0]"), false /* after table */}
+        };
+        AiWordStructureEditResult res;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req, res), qPrintable(res.error));
+        QCOMPARE(res.opsApplied, 2);
+
+        AiOoxmlPackage outPkg;
+        QVERIFY2(outPkg.open(structOut, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QVERIFY2(outPkg.audit().ok, qPrintable(outPkg.audit().errors.join(QStringLiteral("; "))));
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/footer1.xml")), ftr1Sha);
+        QCOMPARE(outPkg.partSha256(QStringLiteral("word/footer2.xml")), ftr2Sha);
+
+        AiWordDocumentModel om;
+        QVERIFY2(AiWordDocumentModel::loadFromPackage(outPkg, om, &err), qPrintable(err));
+        QVERIFY(!om.mainBody.plainText().contains(QStringLiteral("RemoveMe")));
+        QCOMPARE(om.mainBody.blocks.at(0).kind, AiWordBlock::Kind::Table);
+        QCOMPARE(om.mainBody.blocks.at(1).paragraph.text, QStringLiteral("Block One MoveAfterTable"));
+    }
+
+    // 2. Edit cell text on 05_nested_table_bookmark_hyperlink preserving nested table, bookmark & hyperlink
+    {
+        QList<AiOff01DocxCase> matrix;
+        QStringList broken;
+        QVERIFY2(AiTestFixtures::buildOff01DocxMatrix(tmp.filePath(QStringLiteral("mtx05")), matrix, broken, &err), qPrintable(err));
+        const QString nestedSrc = matrix.at(4).filePath;
+        const QString nestedOut = tmp.filePath(QStringLiteral("off05_nested_edited.docx"));
+
+        AiWordStructureEditRequest req;
+        req.sourcePath = nestedSrc;
+        req.outputPath = nestedOut;
+        AiWordStructureOp editOp;
+        editOp.opId = QStringLiteral("edit_c00");
+        editOp.kind = AiWordStructureOp::Kind::EditCellTextPreservingChildren;
+        editOp.targetBlockPath = QStringLiteral("body/tbl[0]");
+        editOp.rowIndex = 0;
+        editOp.colIndex = 0;
+        editOp.cellText = QStringLiteral("Updated Anchor Text");
+        req.ops.append(editOp);
+
+        AiWordStructureEditResult res;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req, res), qPrintable(res.error));
+
+        AiWordDocumentModel om;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(nestedOut, om, &err), qPrintable(err));
+        const AiWordTableCell &cell00 = om.topLevelTables().at(0)->rows.at(0).cells.at(0);
+        const QString cTxt = cell00.plainText();
+        QVERIFY2(cTxt.contains(QStringLiteral("Updated Anchor Text")), qPrintable(cTxt));
+        QVERIFY2(cTxt.contains(QStringLiteral("NestedKeep")), qPrintable(cTxt));
+        QVERIFY(cell00.blocks.at(0).paragraph.bookmarkNames.contains(QStringLiteral("bmEquip")));
+    }
+
+    // 3. Table rows/cols insert/delete, SetColumnWidths, MergeCells & SplitCell
+    {
+        const QString tblSrc = tmp.filePath(QStringLiteral("off05_tbl.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(tblSrc, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>")},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:body><w:tbl>"
+                "<w:tblPr/><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>"
+                "<w:tr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc></w:tr>"
+                "<w:tr><w:tc><w:p><w:r><w:t>R1C1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R1C2</w:t></w:r></w:p></w:tc></w:tr>"
+                "</w:tbl><w:sectPr/></w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        const QString mergedOut = tmp.filePath(QStringLiteral("off05_tbl_merged.docx"));
+        AiWordStructureEditRequest req1;
+        req1.sourcePath = tblSrc;
+        req1.outputPath = mergedOut;
+
+        AiWordStructureOp insRow;
+        insRow.opId = QStringLiteral("ins_r");
+        insRow.kind = AiWordStructureOp::Kind::InsertTableRow;
+        insRow.targetBlockPath = QStringLiteral("body/tbl[0]");
+        insRow.rowTexts = QStringList{QStringLiteral("R2C1"), QStringLiteral("R2C2")};
+
+        AiWordStructureOp insCol;
+        insCol.opId = QStringLiteral("ins_c");
+        insCol.kind = AiWordStructureOp::Kind::InsertTableColumn;
+        insCol.targetBlockPath = QStringLiteral("body/tbl[0]");
+        insCol.colIndex = 2;
+        insCol.newColWidthDxa = 2400;
+        insCol.rowTexts = QStringList{QStringLiteral("H3"), QStringLiteral("R1C3"), QStringLiteral("R2C3")};
+
+        AiWordStructureOp setW;
+        setW.opId = QStringLiteral("set_w");
+        setW.kind = AiWordStructureOp::Kind::SetColumnWidths;
+        setW.targetBlockPath = QStringLiteral("body/tbl[0]");
+        setW.colWidthsDxa = {2000, 3500, 2500};
+
+        AiWordStructureOp mergeOp;
+        mergeOp.opId = QStringLiteral("merge_2x2");
+        mergeOp.kind = AiWordStructureOp::Kind::MergeCells;
+        mergeOp.targetBlockPath = QStringLiteral("body/tbl[0]");
+        mergeOp.rowIndex = 1;
+        mergeOp.endRowIndex = 2;
+        mergeOp.colIndex = 0;
+        mergeOp.endColIndex = 1;
+
+        req1.ops = {insRow, insCol, setW, mergeOp};
+        AiWordStructureEditResult res1;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req1, res1), qPrintable(res1.error));
+
+        AiWordDocumentModel m1;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(mergedOut, m1, &err), qPrintable(err));
+        const AiWordTable *t1 = m1.topLevelTables().at(0);
+        QCOMPARE(t1->rows.size(), 3);
+        QCOMPARE(t1->totalCols, 3);
+        QCOMPARE(t1->gridColWidthsDxa, QList<int>({2000, 3500, 2500}));
+        QCOMPARE(t1->hasMergedCells, true);
+        QCOMPARE(t1->rows.at(1).cells.at(0).gridSpan, 2);
+        QCOMPARE(t1->rows.at(1).cells.at(0).vMerge, QStringLiteral("restart"));
+
+        // Now SplitCell, DeleteTableRow(2), DeleteTableColumn(2)
+        const QString splitOut = tmp.filePath(QStringLiteral("off05_tbl_split.docx"));
+        AiWordStructureEditRequest req2;
+        req2.sourcePath = mergedOut;
+        req2.outputPath = splitOut;
+
+        AiWordStructureOp splitOp;
+        splitOp.opId = QStringLiteral("split_m");
+        splitOp.kind = AiWordStructureOp::Kind::SplitCell;
+        splitOp.targetBlockPath = QStringLiteral("body/tbl[0]");
+        splitOp.rowIndex = 1;
+        splitOp.colIndex = 0;
+
+        AiWordStructureOp delRow;
+        delRow.opId = QStringLiteral("del_r2");
+        delRow.kind = AiWordStructureOp::Kind::DeleteTableRow;
+        delRow.targetBlockPath = QStringLiteral("body/tbl[0]");
+        delRow.rowIndex = 2;
+
+        AiWordStructureOp delCol;
+        delCol.opId = QStringLiteral("del_c2");
+        delCol.kind = AiWordStructureOp::Kind::DeleteTableColumn;
+        delCol.targetBlockPath = QStringLiteral("body/tbl[0]");
+        delCol.colIndex = 2;
+
+        req2.ops = {splitOp, delRow, delCol};
+        AiWordStructureEditResult res2;
+        QVERIFY2(AiWordStructureEditor::applyStructuralEdits(req2, res2), qPrintable(res2.error));
+
+        AiWordDocumentModel m2;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(splitOut, m2, &err), qPrintable(err));
+        const AiWordTable *t2 = m2.topLevelTables().at(0);
+        QCOMPARE(t2->rows.size(), 2);
+        QCOMPARE(t2->totalCols, 2);
+        QCOMPARE(t2->hasMergedCells, false);
+
+        // 4. Ragged table rejection + invalid widths + conflict + cancel checks
+        QDomDocument raggedDom;
+        QVERIFY(raggedDom.setContent(QByteArray(
+            "<w:tbl xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid>"
+            "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>")));
+        QString gridErr;
+        QCOMPARE(AiWordStructureEditor::validateTableGrid(raggedDom.documentElement(), &gridErr), false);
+        QVERIFY(!gridErr.isEmpty());
+
+        const QString badOut = tmp.filePath(QStringLiteral("off05_bad.docx"));
+        AiWordStructureEditRequest badReq;
+        badReq.sourcePath = tblSrc;
+        badReq.outputPath = badOut;
+        setW.colWidthsDxa = {1000}; // wrong col count (1 != 2)
+        badReq.ops = {setW};
+        AiWordStructureEditResult badRes;
+        QCOMPARE(AiWordStructureEditor::applyStructuralEdits(badReq, badRes), false);
+        QVERIFY(!QFileInfo::exists(badOut));
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QCOMPARE(AiWordStructureEditor::applyStructuralEdits(req1, badRes), false);
+    }
+}
+
+void tst_AiCore::testOff13ExcelWorkbookModelAndDependencyGraph()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. R07-R09 regressions: identical cached value with changed formula is detected
+    {
+        QString r07Old, r07New, r07Copy;
+        QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp.path(), r07Old, r07New, r07Copy, &err), qPrintable(err));
+        AiExcelWorkbookModel m07;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r07New, m07, &err), qPrintable(err));
+        QCOMPARE(m07.sheets.size(), 1);
+        QVERIFY(m07.findCell(m07.sheets.first().name, QStringLiteral("A1")) != nullptr);
+
+        QString r08OldNo, r08NewNo, r08OldCa, r08NewCa;
+        QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp.path(), r08OldNo, r08NewNo, r08OldCa, r08NewCa, &err), qPrintable(err));
+        AiExcelWorkbookModel mOldCa, mNewCa;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r08OldCa, mOldCa, &err), qPrintable(err));
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r08NewCa, mNewCa, &err), qPrintable(err));
+
+        const QList<AiExcelFormulaDiffItem> diffs = mOldCa.diffFormulasAgainst(mNewCa);
+        bool sawIdenticalCacheDiff = false;
+        for (const AiExcelFormulaDiffItem &d : diffs) {
+            if (d.address.endsWith(QStringLiteral("!C2"), Qt::CaseInsensitive) &&
+                d.identicalCacheFormulaChanged &&
+                d.oldFormula == QLatin1String("A2*B2") &&
+                d.newFormula == QLatin1String("A2+B2")) {
+                sawIdenticalCacheDiff = true;
+            }
+        }
+        QVERIFY2(sawIdenticalCacheDiff, "Formula change must be detected even when cached values match (20 == 20)");
+
+        QString r09Old, r09New;
+        QVERIFY2(AiTestFixtures::buildR09XlsxPair(tmp.path(), r09Old, r09New, &err), qPrintable(err));
+        AiExcelWorkbookModel m09;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(r09New, m09, &err), qPrintable(err));
+        const AiExcelCellSnapshot *e5 = m09.findCell(m09.sheets.first().name, QStringLiteral("E5"));
+        QVERIFY(e5 != nullptr);
+        QCOMPARE(e5->valueType, QStringLiteral("number"));
+        QCOMPARE(e5->numericValue, 7.0);
+        QCOMPARE(m09.sheets.first().maxCol, 5);
+    }
+
+    // 2. Shared formulas expansion + defined names + range dependency graph + topological order
+    {
+        const QString sharedXlsx = tmp.filePath(QStringLiteral("off13_shared_names.xlsx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(sharedXlsx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/workbook.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                "<sheets><sheet name=\"Spec\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+                "<definedNames><definedName name=\"Coeff\">Spec!$D$1</definedName></definedNames>"
+                "</workbook>")},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                "<sheetData>"
+                "<row r=\"1\"><c r=\"D1\"><v>2</v></c></row>"
+                "<row r=\"2\"><c r=\"A2\"><v>5</v></c><c r=\"C2\"><f t=\"shared\" ref=\"C2:C4\" si=\"0\">A2*Coeff</f><v>10</v></c></row>"
+                "<row r=\"3\"><c r=\"A3\"><v>6</v></c><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>12</v></c></row>"
+                "<row r=\"4\"><c r=\"A4\"><v>7</v></c><c r=\"C4\"><f t=\"shared\" si=\"0\"/><v>14</v></c></row>"
+                "<row r=\"5\"><c r=\"C5\"><f>SUM(C2:C4)</f><v>36</v></c></row>"
+                "</sheetData></worksheet>")}
+        }, &err), qPrintable(err));
+
+        AiExcelWorkbookModel ms;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(sharedXlsx, ms, &err), qPrintable(err));
+        QCOMPARE(ms.complete, true);
+        QCOMPARE(ms.definedNames.size(), 1);
+        QCOMPARE(ms.definedNames.first().name, QStringLiteral("Coeff"));
+
+        const AiExcelCellSnapshot *c3 = ms.findCell(QStringLiteral("Spec"), QStringLiteral("C3"));
+        const AiExcelCellSnapshot *c4 = ms.findCell(QStringLiteral("Spec"), QStringLiteral("C4"));
+        const AiExcelCellSnapshot *c5 = ms.findCell(QStringLiteral("Spec"), QStringLiteral("C5"));
+        QVERIFY(c3 && c4 && c5);
+        QCOMPARE(c3->isSharedFormula, true);
+        QCOMPARE(c3->expandedFormula, QStringLiteral("A3*Coeff"));
+        QCOMPARE(c4->expandedFormula, QStringLiteral("A4*Coeff"));
+        QVERIFY(c3->directDependencies.contains(QStringLiteral("Spec!A3")));
+        QVERIFY(c3->directDependencies.contains(QStringLiteral("Spec!D1")));
+        QVERIFY(c5->directDependencies.contains(QStringLiteral("Spec!C2")));
+        QVERIFY(c5->directDependencies.contains(QStringLiteral("Spec!C4")));
+        const int idxC3 = ms.graph.topologicalOrder.indexOf(QStringLiteral("Spec!C3"));
+        const int idxC5 = ms.graph.topologicalOrder.indexOf(QStringLiteral("Spec!C5"));
+        QVERIFY(idxC3 >= 0 && idxC5 > idxC3);
+    }
+
+    // 3. Cyclic, external, and unknown references are NEVER silently coerced to 0
+    {
+        const QString hazardXlsx = tmp.filePath(QStringLiteral("off13_hazards.xlsx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(hazardXlsx, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("xl/workbook.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                "<sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                "<row r=\"1\">"
+                "<c r=\"A1\"><f>B1+1</f><v>0</v></c>"
+                "<c r=\"B1\"><f>A1+1</f><v>0</v></c>"
+                "<c r=\"C1\"><f>[ExternalBook.xlsx]Sheet1!A1</f><v>0</v></c>"
+                "<c r=\"D1\"><f>MissingSheet!A1+UnknownName</f><v>0</v></c>"
+                "</row></sheetData></worksheet>")}
+        }, &err), qPrintable(err));
+
+        AiExcelWorkbookModel mh;
+        QVERIFY2(AiExcelWorkbookModel::loadFromFile(hazardXlsx, mh, &err), qPrintable(err));
+        QVERIFY(mh.graph.cyclicCells.contains(QStringLiteral("Data!A1")));
+        QVERIFY(mh.graph.cyclicCells.contains(QStringLiteral("Data!B1")));
+        QVERIFY(mh.graph.externalDependencyCells.contains(QStringLiteral("Data!C1")));
+        QVERIFY(mh.graph.unknownDependencyCells.contains(QStringLiteral("Data!D1")));
+
+        const AiExcelCellSnapshot *a1 = mh.findCell(QStringLiteral("Data"), QStringLiteral("A1"));
+        const AiExcelCellSnapshot *c1 = mh.findCell(QStringLiteral("Data"), QStringLiteral("C1"));
+        const AiExcelCellSnapshot *d1 = mh.findCell(QStringLiteral("Data"), QStringLiteral("D1"));
+        QVERIFY(a1 && c1 && d1);
+        QCOMPARE(a1->recalcState, QStringLiteral("cyclic"));
+        QCOMPARE(a1->hasNumeric, false);
+        QCOMPARE(c1->recalcState, QStringLiteral("external_ref"));
+        QCOMPARE(c1->hasNumeric, false);
+        QCOMPARE(d1->recalcState, QStringLiteral("unknown_ref"));
+        QCOMPARE(d1->hasNumeric, false);
+    }
+
+    // 4. Negative & cancellation
+    {
+        AiExcelWorkbookModel bad;
+        QVERIFY(!AiExcelWorkbookModel::loadFromFile(tmp.filePath(QStringLiteral("missing.xlsx")), bad, &err));
+        QVERIFY(!err.isEmpty());
+
+        QString r07Old, r07New, r07Copy;
+        QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp.path(), r07Old, r07New, r07Copy, &err), qPrintable(err));
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiExcelWorkbookModel::loadFromFile(r07Old, bad, &err));
+    }
+}
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"

@@ -4,6 +4,7 @@
 
 #include "AiAgentService.h"
 #include "AiBridgeServer.h"
+#include "AiChangeRegisterWidget.h"
 #include "AiChatDockWidget.h"
 #include "AiDwgEngine.h"
 #include "AiMarkdownViewer.h"
@@ -32,6 +33,7 @@
 #include <QSettings>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
 
@@ -91,11 +93,19 @@ void AiStandaloneMainWindow::setupCentralLayout()
     mSplitter->setHandleWidth(4);
 
     mExplorer = new AiWorkspaceExplorer(mSplitter);
-    mChatDock = new AiChatDockWidget(mService, mBridge, mSplitter, mScheduler);
+    mCenterTabs = new QTabWidget(mSplitter);
+    mChatDock = new AiChatDockWidget(mService, mBridge, mCenterTabs, mScheduler);
     mChatDock->setEmbeddedMode(true);
+    mChangeRegisterWidget = new AiChangeRegisterWidget(mCenterTabs);
+
+    mCenterTabs->addTab(mChatDock, tr("💬 Чат ИИ-инженера"));
+    mCenterTabs->addTab(mChangeRegisterWidget, tr("📋 Ведомость изменений (без чата)"));
+    if (AiPrivacyShield::isLocalPilotProfile()) {
+        mCenterTabs->setCurrentIndex(1);
+    }
 
     mSplitter->addWidget(mExplorer);
-    mSplitter->addWidget(mChatDock);
+    mSplitter->addWidget(mCenterTabs);
     mSplitter->setStretchFactor(0, 0);
     mSplitter->setStretchFactor(1, 1);
     mSplitter->setSizes({300, 1040});
@@ -105,6 +115,26 @@ void AiStandaloneMainWindow::setupCentralLayout()
     connect(mExplorer, &AiWorkspaceExplorer::attachFilesRequested,
             this, [this](const QStringList &files) {
         if (mChatDock) mChatDock->attachLocalFiles(files);
+    });
+    connect(mExplorer, &AiWorkspaceExplorer::addToPreviousRevisionRequested,
+            this, [this](const QStringList &files) {
+        if (mChangeRegisterWidget) {
+            mChangeRegisterWidget->addPreviousFiles(files);
+            if (mCenterTabs) mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
+        }
+    });
+    connect(mExplorer, &AiWorkspaceExplorer::addToCurrentRevisionRequested,
+            this, [this](const QStringList &files) {
+        if (mChangeRegisterWidget) {
+            mChangeRegisterWidget->addCurrentFiles(files);
+            if (mCenterTabs) mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
+        }
+    });
+    connect(mChangeRegisterWidget, &AiChangeRegisterWidget::openDwgSourceRequested,
+            this, [this](const QString &dwgPath, const QString &, const QString &) {
+        if (mChatDock && !dwgPath.isEmpty()) {
+            mChatDock->openDrawingMarkupForFile(dwgPath);
+        }
     });
     connect(mExplorer, &AiWorkspaceExplorer::attachFoldersRequested,
             this, [this](const QStringList &folders) {
@@ -174,6 +204,12 @@ void AiStandaloneMainWindow::setupMenus()
     });
 
     toolsMenu->addSeparator();
+
+    toolsMenu->addAction(tr("📋 Ведомость изменений и сверка (без чата)…"), this, [this]() {
+        if (mCenterTabs && mChangeRegisterWidget) {
+            mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
+        }
+    });
 
     toolsMenu->addAction(tr("⏰ Расписание задач (Cron)…"), this, [this]() {
         if (mChatDock) mChatDock->openSchedulesManagerDialog();

@@ -127,6 +127,8 @@ namespace AiDwgCore
                 // Original 7 operations (100% backwards compatible)
                 case "inspect":
                     return DwgInspector.Inspect(req);
+                case "inspect_block_inserts":
+                    return DwgInspector.InspectBlockInserts(req);
                 case "audit":
                     return DwgAuditor.Audit(req);
                 case "render":

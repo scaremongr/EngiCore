@@ -588,6 +588,752 @@ bool validateDwgInspectJsonContract(const QJsonObject &obj, QString *errOut)
         if (errOut) *errOut = QStringLiteral("Field 'blocks_summary' must be an array.");
         return false;
     }
+
+    const bool hasB01Envelope =
+        obj.contains(QStringLiteral("block_inserts")) ||
+        obj.contains(QStringLiteral("pagination")) ||
+        obj.contains(QStringLiteral("completeness"));
+    if (hasB01Envelope) {
+        const QJsonValue sv = obj.value(QStringLiteral("schema_version"));
+        const QJsonValue cv = obj.value(QStringLiteral("contract_version"));
+        if (!sv.isDouble() || sv.toInt(-1) != 1 || !cv.isDouble() || cv.toInt(-1) != 1) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect envelope requires schema_version=1 and contract_version=1.");
+            return false;
+        }
+        const QJsonObject src = obj.value(QStringLiteral("source")).toObject();
+        if (src.isEmpty() || !src.contains(QStringLiteral("file_path")) ||
+            src.value(QStringLiteral("file_name")).toString().trimmed().isEmpty() ||
+            src.value(QStringLiteral("sha256")).toString().trimmed().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("Missing or incomplete 'source' metadata in B01 DWG inspect JSON.");
+            return false;
+        }
+        if (!hasBlocks) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'blocks' array.");
+            return false;
+        }
+        for (const QJsonValue &bv : obj.value(QStringLiteral("blocks")).toArray()) {
+            if (!bv.isObject()) {
+                if (errOut) *errOut = QStringLiteral("Element in 'blocks' must be an object.");
+                return false;
+            }
+            const QJsonObject bo = bv.toObject();
+            const QString sp = bo.value(QStringLiteral("space")).toString();
+            if (bo.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+                bo.value(QStringLiteral("block_name")).toString().trimmed().isEmpty() ||
+                !bo.contains(QStringLiteral("layer")) || !bo.contains(QStringLiteral("layout")) ||
+                (sp != QLatin1String("ModelSpace") && sp != QLatin1String("PaperSpace")) ||
+                !bo.contains(QStringLiteral("is_paper_space")) || !bo.contains(QStringLiteral("is_xref")) ||
+                bo.value(QStringLiteral("count")).toInt(0) < 1 || !bo.value(QStringLiteral("insert_handles")).isArray()) {
+                if (errOut) *errOut = QStringLiteral("Malformed group entry in B01 'blocks' array.");
+                return false;
+            }
+        }
+        if (!obj.value(QStringLiteral("block_inserts")).isArray()) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'block_inserts' array.");
+            return false;
+        }
+        for (const QJsonValue &iv : obj.value(QStringLiteral("block_inserts")).toArray()) {
+            if (!iv.isObject()) {
+                if (errOut) *errOut = QStringLiteral("Element in 'block_inserts' must be an object.");
+                return false;
+            }
+            const QJsonObject io = iv.toObject();
+            const QString sp = io.value(QStringLiteral("space")).toString();
+            const QString sk = io.value(QStringLiteral("source_kind")).toString();
+            if (io.value(QStringLiteral("insert_id")).toString().trimmed().isEmpty() ||
+                io.value(QStringLiteral("handle")).toString().trimmed().isEmpty() ||
+                io.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+                io.value(QStringLiteral("block_name")).toString().trimmed().isEmpty() ||
+                !io.contains(QStringLiteral("layer")) || !io.contains(QStringLiteral("layout")) ||
+                (sp != QLatin1String("ModelSpace") && sp != QLatin1String("PaperSpace")) ||
+                !io.contains(QStringLiteral("is_paper_space")) ||
+                !io.value(QStringLiteral("attributes")).isObject() ||
+                (sk != QLatin1String("host") && sk != QLatin1String("xref")) ||
+                !io.contains(QStringLiteral("source_file"))) {
+                if (errOut) *errOut = QStringLiteral("Malformed insert entry in B01 'block_inserts' array.");
+                return false;
+            }
+        }
+        if (!obj.value(QStringLiteral("pagination")).isObject()) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'pagination' object.");
+            return false;
+        }
+        const QJsonObject pag = obj.value(QStringLiteral("pagination")).toObject();
+        for (const char *key : {"offset", "page_size", "total_inserts", "returned_inserts", "has_more", "next_offset"}) {
+            if (!pag.contains(QLatin1String(key))) {
+                if (errOut) *errOut = QStringLiteral("Missing 'pagination.%1' in B01 DWG inspect JSON.").arg(QLatin1String(key));
+                return false;
+            }
+        }
+        if (!obj.value(QStringLiteral("completeness")).isObject()) {
+            if (errOut) *errOut = QStringLiteral("B01 DWG inspect JSON requires 'completeness' object.");
+            return false;
+        }
+        const QJsonObject comp = obj.value(QStringLiteral("completeness")).toObject();
+        for (const char *key : {"complete", "blocks_complete", "inserts_complete", "xrefs_resolved", "scan_limit_hit"}) {
+            if (!comp.contains(QLatin1String(key)) || !comp.value(QLatin1String(key)).isBool()) {
+                if (errOut) *errOut = QStringLiteral("Missing boolean 'completeness.%1' in B01 DWG inspect JSON.").arg(QLatin1String(key));
+                return false;
+            }
+        }
+        if (!comp.value(QStringLiteral("unresolved_xrefs")).isArray() || !comp.value(QStringLiteral("reasons")).isArray()) {
+            if (errOut) *errOut = QStringLiteral("Missing 'unresolved_xrefs' or 'reasons' arrays in 'completeness'.");
+            return false;
+        }
+        const bool complete = comp.value(QStringLiteral("complete")).toBool(false);
+        const bool hasMore = pag.value(QStringLiteral("has_more")).toBool(false);
+        const bool blocksTrunc = obj.value(QStringLiteral("blocks_truncated")).toBool(false);
+        const bool insertsTrunc = obj.value(QStringLiteral("inserts_truncated")).toBool(false);
+        const bool scanHit = comp.value(QStringLiteral("scan_limit_hit")).toBool(false);
+        const bool xrefsOk = comp.value(QStringLiteral("xrefs_resolved")).toBool(true);
+        if (complete && (hasMore || blocksTrunc || insertsTrunc || scanHit || !xrefsOk)) {
+            if (errOut) *errOut = QStringLiteral("Dishonest completeness=true despite truncation, has_more, scan_limit_hit, or unresolved xrefs.");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validateVerifySummaryJson(const QJsonObject &obj, QString *errOut)
+{
+    if (!obj.value(QStringLiteral("schema_version")).isDouble() ||
+        obj.value(QStringLiteral("schema_version")).toInt(-1) != 1) {
+        if (errOut) *errOut = QStringLiteral("Invalid or missing verify summary schema_version (expected 1).");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("ok")).isBool()) {
+        if (errOut) *errOut = QStringLiteral("Missing boolean 'ok' in verify summary.");
+        return false;
+    }
+    const QString mode = obj.value(QStringLiteral("mode")).toString().trimmed();
+    if (mode.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'mode' string in verify summary.");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("duration_sec")).isDouble() ||
+        obj.value(QStringLiteral("duration_sec")).toDouble(-1.0) < 0.0) {
+        if (errOut) *errOut = QStringLiteral("Invalid or negative 'duration_sec' in verify summary.");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("versions")).isObject()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'versions' object in verify summary.");
+        return false;
+    }
+    const QJsonValue totalsVal = obj.value(QStringLiteral("totals"));
+    if (!totalsVal.isObject()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'totals' object in verify summary.");
+        return false;
+    }
+    const QJsonObject totals = totalsVal.toObject();
+    for (const char *reqIntKey : {"cad_groups_passed", "qtest_passed", "qtest_failed", "qtest_skipped", "mandatory_missing"}) {
+        if (!totals.value(QLatin1String(reqIntKey)).isDouble()) {
+            if (errOut) *errOut = QStringLiteral("Missing integer '%1' in verify totals.").arg(QLatin1String(reqIntKey));
+            return false;
+        }
+    }
+    const QJsonValue stepsVal = obj.value(QStringLiteral("steps"));
+    if (!stepsVal.isArray() || stepsVal.toArray().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Verify summary 'steps' must be a non-empty array.");
+        return false;
+    }
+    for (const QJsonValue &sv : stepsVal.toArray()) {
+        if (!sv.isObject()) {
+            if (errOut) *errOut = QStringLiteral("Verify step entry must be an object.");
+            return false;
+        }
+        const QJsonObject so = sv.toObject();
+        if (so.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+            !so.value(QStringLiteral("ok")).isBool() ||
+            !so.value(QStringLiteral("duration_sec")).isDouble()) {
+            if (errOut) *errOut = QStringLiteral("Malformed step object in verify summary.");
+            return false;
+        }
+    }
+    if (!obj.value(QStringLiteral("errors")).isArray()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'errors' array in verify summary.");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("unavailable_checks")).isArray() ||
+        obj.value(QStringLiteral("unavailable_checks")).toArray().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Verify summary must declare non-empty 'unavailable_checks' list.");
+        return false;
+    }
+
+    const bool ok = obj.value(QStringLiteral("ok")).toBool();
+    const int failed = totals.value(QStringLiteral("qtest_failed")).toInt(0);
+    const int skipped = totals.value(QStringLiteral("qtest_skipped")).toInt(0);
+    const int missing = totals.value(QStringLiteral("mandatory_missing")).toInt(0);
+    const QJsonArray errors = obj.value(QStringLiteral("errors")).toArray();
+    if (ok && (failed > 0 || skipped > 0 || missing > 0 || !errors.isEmpty())) {
+        if (errOut) {
+            *errOut = QStringLiteral(
+                "Dishonest verify summary: ok=true with failed=%1, skipped=%2, missing=%3, errors=%4.")
+                .arg(failed).arg(skipped).arg(missing).arg(errors.size());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool writeCustomOoxmlPackage(const QString &outPath,
+                             const QList<QPair<QString, QByteArray>> &parts,
+                             QString *errOut)
+{
+    QDir().mkpath(QFileInfo(outPath).absolutePath());
+    QFile::remove(outPath);
+    if (!AiCadOfficeEngine::writeStoreZip(outPath, parts) || !QFileInfo::exists(outPath)) {
+        if (errOut) {
+            *errOut = QStringLiteral("Failed to write custom OOXML package '%1'.").arg(outPath);
+        }
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+QByteArray makeMinimalPng1x1()
+{
+    return QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=");
+}
+
+QList<QPair<QString, QByteArray>> makeDocxPackageParts(
+    const QString &documentBodyInnerXml,
+    const QString &mainContentType,
+    const QList<QPair<QString, QByteArray>> &extraParts = {},
+    const QList<QPair<QString, QString>> &extraContentTypeOverrides = {},
+    const QList<QPair<QString, QPair<QString, QString>>> &extraDocRels = {},
+    const QList<QPair<QString, QPair<QString, QString>>> &extraRootRels = {},
+    bool includePngDefault = false,
+    bool includeBinDefault = false)
+{
+    QString overridesXml;
+    overridesXml += QStringLiteral("  <Override PartName=\"/word/document.xml\" ContentType=\"%1\"/>\n")
+                        .arg(xmlEsc(mainContentType));
+    overridesXml += QStringLiteral("  <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\n");
+    for (const auto &ov : extraContentTypeOverrides) {
+        overridesXml += QStringLiteral("  <Override PartName=\"%1\" ContentType=\"%2\"/>\n")
+                            .arg(xmlEsc(ov.first), xmlEsc(ov.second));
+    }
+
+    QString contentTypesXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n"
+        "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n"
+        "  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n");
+    if (includePngDefault) {
+        contentTypesXml += QStringLiteral("  <Default Extension=\"png\" ContentType=\"image/png\"/>\n");
+    }
+    if (includeBinDefault) {
+        contentTypesXml += QStringLiteral("  <Default Extension=\"bin\" ContentType=\"application/vnd.openxmlformats-officedocument.oleObject\"/>\n");
+    }
+    contentTypesXml += overridesXml;
+    contentTypesXml += QStringLiteral("</Types>\n");
+
+    QString rootRelsXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+        "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\n");
+    int rootRelNum = 2;
+    for (const auto &rr : extraRootRels) {
+        rootRelsXml += QStringLiteral("  <Relationship Id=\"rId%1\" Type=\"%2\" Target=\"%3\"/>\n")
+                           .arg(rootRelNum++)
+                           .arg(xmlEsc(rr.first), xmlEsc(rr.second.first));
+    }
+    rootRelsXml += QStringLiteral("</Relationships>\n");
+
+    QString docRelsXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+        "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n");
+    int docRelNum = 2;
+    for (const auto &dr : extraDocRels) {
+        const QString &relId = QStringLiteral("rId%1").arg(docRelNum++);
+        const QString &type = dr.first;
+        const QString &target = dr.second.first;
+        const QString &mode = dr.second.second;
+        if (mode.isEmpty()) {
+            docRelsXml += QStringLiteral("  <Relationship Id=\"%1\" Type=\"%2\" Target=\"%3\"/>\n")
+                              .arg(relId, xmlEsc(type), xmlEsc(target));
+        } else {
+            docRelsXml += QStringLiteral("  <Relationship Id=\"%1\" Type=\"%2\" Target=\"%3\" TargetMode=\"%4\"/>\n")
+                              .arg(relId, xmlEsc(type), xmlEsc(target), xmlEsc(mode));
+        }
+    }
+    docRelsXml += QStringLiteral("</Relationships>\n");
+
+    const QString stylesXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n"
+        "  <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">\n"
+        "    <w:name w:val=\"Normal\"/>\n"
+        "  </w:style>\n"
+        "  <w:style w:type=\"paragraph\" w:styleId=\"Heading1\">\n"
+        "    <w:name w:val=\"heading 1\"/>\n"
+        "  </w:style>\n"
+        "</w:styles>\n");
+
+    const QString documentXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<w:document "
+        "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" "
+        "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" "
+        "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+        "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+        "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" "
+        "xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
+        "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" "
+        "mc:Ignorable=\"w14\">\n"
+        "  <w:body>\n%1\n"
+        "  </w:body>\n"
+        "</w:document>\n").arg(documentBodyInnerXml);
+
+    QList<QPair<QString, QByteArray>> out;
+    out.append(qMakePair(QStringLiteral("[Content_Types].xml"), contentTypesXml.toUtf8()));
+    out.append(qMakePair(QStringLiteral("_rels/.rels"), rootRelsXml.toUtf8()));
+    out.append(qMakePair(QStringLiteral("word/_rels/document.xml.rels"), docRelsXml.toUtf8()));
+    out.append(qMakePair(QStringLiteral("word/styles.xml"), stylesXml.toUtf8()));
+    out.append(qMakePair(QStringLiteral("word/document.xml"), documentXml.toUtf8()));
+    for (const auto &ep : extraParts) {
+        out.append(ep);
+    }
+    return out;
+}
+
+} // namespace
+
+bool buildOff01DocxMatrix(const QString &dir,
+                          QList<AiOff01DocxCase> &validCasesOut,
+                          QStringList &brokenPathsOut,
+                          QString *errOut)
+{
+    validCasesOut.clear();
+    brokenPathsOut.clear();
+
+    const QString kDocxCt = QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+    const QString kDocmCt = QStringLiteral("application/vnd.ms-word.document.macroEnabled.main+xml");
+    const QString kDotxCt = QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml");
+
+    auto addCase = [&](const QString &id,
+                       const QString &fileName,
+                       const QString &category,
+                       const QString &expectedKind,
+                       const QList<QPair<QString, QByteArray>> &parts,
+                       bool macros = false,
+                       bool signedPkg = false,
+                       bool extLinks = false,
+                       bool unsupported = false) -> bool {
+        const QString p = QDir(dir).filePath(fileName);
+        if (!writeCustomOoxmlPackage(p, parts, errOut)) return false;
+        validCasesOut.append(AiOff01DocxCase{id, p, category, expectedKind, macros, signedPkg, extLinks, unsupported});
+        return true;
+    };
+
+    // 01. Plain paragraphs + w14:paraId
+    if (!addCase(QStringLiteral("01_plain"), QStringLiteral("01_plain_paragraphs.docx"),
+                 QStringLiteral("paragraphs_paraid"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p w14:paraId=\"10000001\"><w:r><w:t>Section 1: Fire protection overview.</w:t></w:r></w:p>"
+                     "<w:p w14:paraId=\"10000002\"><w:r><w:t>Cable diameter 16 mm.</w:t></w:r></w:p>"
+                     "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr>"), kDocxCt))) return false;
+
+    // 02. Split runs and proofErr
+    if (!addCase(QStringLiteral("02_split_runs"), QStringLiteral("02_split_runs_and_formatting.docx"),
+                 QStringLiteral("split_runs_prooferr"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Pump </w:t></w:r><w:proofErr w:type=\"spellStart\"/><w:r><w:rPr><w:b/></w:rPr><w:t>PN</w:t></w:r><w:proofErr w:type=\"spellEnd\"/><w:r><w:t>-25/40</w:t></w:r></w:p>"
+                     "<w:sectPr/>"), kDocxCt))) return false;
+
+    // 03. Simple table with tblHeader
+    if (!addCase(QStringLiteral("03_table"), QStringLiteral("03_simple_table_and_header_row.docx"),
+                 QStringLiteral("table_header"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:tbl><w:tblPr><w:tblW w:w=\"9000\" w:type=\"dxa\"/></w:tblPr>"
+                     "<w:tblGrid><w:gridCol w:w=\"4500\"/><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+                     "<w:tr><w:trPr><w:tblHeader/></w:trPr>"
+                     "<w:tc><w:p><w:r><w:t>Tag</w:t></w:r></w:p></w:tc>"
+                     "<w:tc><w:p><w:r><w:t>Qty</w:t></w:r></w:p></w:tc></w:tr>"
+                     "<w:tr><w:tc><w:p><w:r><w:t>QF1</w:t></w:r></w:p></w:tc>"
+                     "<w:tc><w:p><w:r><w:t>4</w:t></w:r></w:p></w:tc></w:tr>"
+                     "</w:tbl><w:sectPr/>"), kDocxCt))) return false;
+
+    // 04. Merged cells (gridSpan + vMerge)
+    if (!addCase(QStringLiteral("04_merged_cells"), QStringLiteral("04_merged_cells_table.docx"),
+                 QStringLiteral("table_merges"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>"
+                     "<w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>Merged Header</w:t></w:r></w:p></w:tc></w:tr>"
+                     "<w:tr><w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr><w:p><w:r><w:t>Group A</w:t></w:r></w:p></w:tc>"
+                     "<w:tc><w:p><w:r><w:t>Row 1</w:t></w:r></w:p></w:tc></w:tr>"
+                     "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
+                     "<w:tc><w:p><w:r><w:t>Row 2</w:t></w:r></w:p></w:tc></w:tr>"
+                     "</w:tbl><w:sectPr/>"), kDocxCt))) return false;
+
+    // 05. Duplicate table captions + nested table + bookmark + external hyperlink (OFFICE.md benchmark doc)
+    if (!addCase(QStringLiteral("05_nested_bookmark_link"), QStringLiteral("05_nested_table_bookmark_hyperlink.docx"),
+                 QStringLiteral("nested_table_bookmark_hyperlink"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p w14:paraId=\"20000001\"><w:r><w:t>Table 1 Equipment</w:t></w:r></w:p>"
+                     "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+                     "<w:tr><w:tc><w:p><w:bookmarkStart w:id=\"1\" w:name=\"bmEquip\"/><w:r><w:t>Keep Anchor</w:t></w:r><w:bookmarkEnd w:id=\"1\"/></w:p>"
+                     "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>NestedKeep</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                     "<w:p><w:hyperlink r:id=\"rId2\"><w:r><w:t>https://example.invalid/spec</w:t></w:r></w:hyperlink></w:p></w:tc>"
+                     "<w:tc><w:p><w:r><w:t>Valve DN15</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                     "<w:p w14:paraId=\"20000002\"><w:r><w:t>Table 1 Equipment</w:t></w:r></w:p>"
+                     "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/><w:gridCol w:w=\"4500\"/></w:tblGrid>"
+                     "<w:tr><w:tc><w:p><w:r><w:t>TargetCell</w:t></w:r></w:p></w:tc>"
+                     "<w:tc><w:p><w:r><w:t>OldValue-100</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                     "<w:sectPr/>"),
+                     kDocxCt,
+                     {},
+                     {},
+                     {qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"),
+                                qMakePair(QStringLiteral("https://example.invalid/spec"), QStringLiteral("External")))}),
+                 false, false, true, false)) return false;
+
+    // 06. Headers & Footers with tables
+    if (!addCase(QStringLiteral("06_headers_footers"), QStringLiteral("06_headers_and_footers_with_tables.docx"),
+                 QStringLiteral("headers_footers"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Body text</w:t></w:r></w:p>"
+                     "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId2\"/><w:footerReference w:type=\"default\" r:id=\"rId3\"/></w:sectPr>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("word/header1.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                             "<w:p><w:r><w:t>Cipher AB-101</w:t></w:r></w:p></w:hdr>")),
+                         qMakePair(QStringLiteral("word/footer1.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                             "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid>"
+                             "<w:tr><w:tc><w:p><w:r><w:t>Stamp List 1</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:ftr>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/word/header1.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")),
+                         qMakePair(QStringLiteral("/word/footer1.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"), qMakePair(QStringLiteral("header1.xml"), QString())),
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"), qMakePair(QStringLiteral("footer1.xml"), QString()))
+                     }))) return false;
+
+    // 07. Footnotes & Endnotes
+    if (!addCase(QStringLiteral("07_footnotes_endnotes"), QStringLiteral("07_footnotes_and_endnotes.docx"),
+                 QStringLiteral("footnotes_endnotes"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Pressure 1.6 MPa</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r>"
+                     "<w:r><w:endnoteReference w:id=\"1\"/></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("word/footnotes.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                             "<w:footnote w:id=\"1\"><w:p><w:r><w:t>Footnote ref SP 30</w:t></w:r></w:p></w:footnote></w:footnotes>")),
+                         qMakePair(QStringLiteral("word/endnotes.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<w:endnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                             "<w:endnote w:id=\"1\"><w:p><w:r><w:t>Endnote ref GOST</w:t></w:r></w:p></w:endnote></w:endnotes>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/word/footnotes.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml")),
+                         qMakePair(QStringLiteral("/word/endnotes.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"), qMakePair(QStringLiteral("footnotes.xml"), QString())),
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"), qMakePair(QStringLiteral("endnotes.xml"), QString()))
+                     }))) return false;
+
+    // 08. AlternateContent
+    if (!addCase(QStringLiteral("08_alternate_content"), QStringLiteral("08_alternate_content_textbox.docx"),
+                 QStringLiteral("alternate_content"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><mc:AlternateContent>"
+                     "<mc:Choice Requires=\"w14\"><w:t>ChoiceCaption</w:t></mc:Choice>"
+                     "<mc:Fallback><w:t>FallbackCaption</w:t></mc:Fallback>"
+                     "</mc:AlternateContent></w:r></w:p><w:sectPr/>"), kDocxCt))) return false;
+
+    // 09. SDT content controls + custom properties
+    if (!addCase(QStringLiteral("09_sdt_props"), QStringLiteral("09_sdt_content_controls_and_custom_props.docx"),
+                 QStringLiteral("sdt_custom_props"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:sdt><w:sdtPr><w:tag w:val=\"ProjectCipher\"/></w:sdtPr>"
+                     "<w:sdtContent><w:p><w:r><w:t>PRJ-2026-EOM</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+                     "<w:p><w:fldSimple w:instr=\" DOCPROPERTY ProjectCipher \"><w:r><w:t>PRJ-2026-EOM</w:t></w:r></w:fldSimple></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("docProps/custom.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" "
+                             "xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">"
+                             "<property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"ProjectCipher\">"
+                             "<vt:lpwstr>PRJ-2026-EOM</vt:lpwstr></property></Properties>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/docProps/custom.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.custom-properties+xml"))
+                     },
+                     {},
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties"),
+                                   qMakePair(QStringLiteral("docProps/custom.xml"), QString()))
+                     }))) return false;
+
+    // 10. Fields (TOC / PAGE / REF)
+    if (!addCase(QStringLiteral("10_fields"), QStringLiteral("10_fields_toc_pageref_crossref.docx"),
+                 QStringLiteral("fields"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+                     "<w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>"
+                     "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"
+                     "<w:r><w:t>3</w:t></w:r>"
+                     "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p><w:sectPr/>"), kDocxCt))) return false;
+
+    // 11. Tabs, breaks, special whitespace chars
+    if (!addCase(QStringLiteral("11_special_chars"), QStringLiteral("11_tabs_breaks_special_chars.docx"),
+                 QStringLiteral("tabs_breaks"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Col1</w:t><w:tab/><w:t>Col2</w:t><w:br/><w:t>Line</w:t><w:noBreakHyphen/><w:t>2</w:t></w:r></w:p><w:sectPr/>"), kDocxCt))) return false;
+
+    // 12. Tracked changes w:ins / w:del
+    if (!addCase(QStringLiteral("12_tracked_changes"), QStringLiteral("12_tracked_changes_ins_del.docx"),
+                 QStringLiteral("tracked_changes"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:del w:id=\"1\" w:author=\"Ivanov\" w:date=\"2026-12-01T10:00:00Z\"><w:r><w:delText>DN50</w:delText></w:r></w:del>"
+                     "<w:ins w:id=\"2\" w:author=\"Ivanov\" w:date=\"2026-12-01T10:01:00Z\"><w:r><w:t>DN80</w:t></w:r></w:ins></w:p><w:sectPr/>"), kDocxCt))) return false;
+
+    // 13. Comments & replies
+    if (!addCase(QStringLiteral("13_comments"), QStringLiteral("13_comments_and_replies.docx"),
+                 QStringLiteral("comments"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:commentRangeStart w:id=\"1\"/><w:r><w:t>Check valve grade</w:t></w:r>"
+                     "<w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("word/comments.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                             "<w:comment w:id=\"1\" w:author=\"Petrov\" w:date=\"2026-12-02T09:00:00Z\" w:initials=\"PV\">"
+                             "<w:p><w:r><w:t>Verify PN16</w:t></w:r></w:p></w:comment></w:comments>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/word/comments.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"), qMakePair(QStringLiteral("comments.xml"), QString()))
+                     }))) return false;
+
+    // 14. Embedded PNG image
+    if (!addCase(QStringLiteral("14_images"), QStringLiteral("14_inline_and_anchored_images.docx"),
+                 QStringLiteral("images"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"9525\" cy=\"9525\"/><wp:docPr id=\"1\" name=\"Logo\"/>"
+                     "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+                     "<pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"image1.png\"/><pic:cNvPicPr/></pic:nvPicPr>"
+                     "<pic:blipFill><a:blip r:embed=\"rId2\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+                     "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"9525\" cy=\"9525\"/></a:xfrm><a:prstGeom prst=\"rect\"/></pic:spPr>"
+                     "</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {qMakePair(QStringLiteral("word/media/image1.png"), makeMinimalPng1x1())},
+                     {},
+                     {qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"), qMakePair(QStringLiteral("media/image1.png"), QString()))},
+                     {},
+                     true))) return false;
+
+    // 15. Multilevel numbering
+    if (!addCase(QStringLiteral("15_numbering"), QStringLiteral("15_multilevel_numbering_lists.docx"),
+                 QStringLiteral("numbering"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>Item 1</w:t></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("word/numbering.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                             "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl></w:abstractNum>"
+                             "<w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/word/numbering.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"), qMakePair(QStringLiteral("numbering.xml"), QString()))
+                     }))) return false;
+
+    // 16. Multi-section portrait + A3 landscape
+    if (!addCase(QStringLiteral("16_multisection"), QStringLiteral("16_multisection_portrait_landscape.docx"),
+                 QStringLiteral("multisection"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Portrait sheet</w:t></w:r></w:p>"
+                     "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:pPr></w:p>"
+                     "<w:p><w:r><w:t>Landscape A3 sheet</w:t></w:r></w:p>"
+                     "<w:sectPr><w:pgSz w:w=\"23811\" w:h=\"16838\" w:orient=\"landscape\"/></w:sectPr>"), kDocxCt))) return false;
+
+    // 17. OMML math formula (unsupported editable feature)
+    if (!addCase(QStringLiteral("17_omml"), QStringLiteral("17_omml_math_equation.docx"),
+                 QStringLiteral("omml_math"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><m:oMathPara><m:oMath><m:r><m:t>Q=I*U</m:t></m:r></m:oMath></m:oMathPara></w:p><w:sectPr/>"), kDocxCt),
+                 false, false, false, true)) return false;
+
+    // 18. Embedded Chart part (unsupported editable part)
+    if (!addCase(QStringLiteral("18_chart"), QStringLiteral("18_embedded_chart_part.docx"),
+                 QStringLiteral("embedded_chart"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"914400\" cy=\"914400\"/><wp:docPr id=\"2\" name=\"Chart1\"/>"
+                     "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">"
+                     "<c:chart r:id=\"rId2\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("word/charts/chart1.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
+                             "<c:chart><c:plotArea><c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart>"
+                             "<c:catAx><c:axId val=\"1\"/><c:scaling/><c:axPos val=\"b\"/><c:crossAx val=\"2\"/></c:catAx>"
+                             "<c:valAx><c:axId val=\"2\"/><c:scaling/><c:axPos val=\"l\"/><c:crossAx val=\"1\"/></c:valAx>"
+                             "</c:plotArea></c:chart></c:chartSpace>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/word/charts/chart1.xml"), QStringLiteral("application/vnd.openxmlformats-officedocument.drawingml.chart+xml"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"), qMakePair(QStringLiteral("charts/chart1.xml"), QString()))
+                     }),
+                 false, false, false, true)) return false;
+
+    // 19. Embedded OLE object (unsupported editable part)
+    if (!addCase(QStringLiteral("19_ole"), QStringLiteral("19_embedded_ole_object.docx"),
+                 QStringLiteral("embedded_ole"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Embedded calculation attachment</w:t></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {qMakePair(QStringLiteral("word/embeddings/oleObject1.bin"), QByteArray("STUB_OLE_BINARY_DATA"))},
+                     {},
+                     {qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"), qMakePair(QStringLiteral("embeddings/oleObject1.bin"), QString()))},
+                     {},
+                     false, true),
+                 false, false, false, true)) return false;
+
+    // 20. GOST stamp / IUL generated DOCX
+    {
+        const QString gostPath = QDir(dir).filePath(QStringLiteral("20_gost_stamp_iul_document.docx"));
+        AiAgentService svc;
+        const QJsonObject res = svc.executeTool(QStringLiteral("build_gost_docx"), QJsonObject{
+            {QStringLiteral("output_path"), gostPath},
+            {QStringLiteral("title"), QStringLiteral("Пояснительная записка")},
+            {QStringLiteral("with_frame"), true},
+            {QStringLiteral("cipher"), QStringLiteral("АИ-01-ПЗ")},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Текст со штампом")}}
+            }}
+        });
+        if (!res.value(QStringLiteral("ok")).toBool() || !QFileInfo::exists(gostPath)) {
+            if (errOut) *errOut = QStringLiteral("Failed to build 20_gost_stamp_iul_document.docx");
+            return false;
+        }
+        validCasesOut.append(AiOff01DocxCase{
+            QStringLiteral("20_gost_stamp"), gostPath, QStringLiteral("gost_stamp_frame"), QStringLiteral("docx"),
+            false, false, false, false});
+    }
+
+    // 21. Bilingual RU/EN + UTF-8 engineering symbols
+    if (!addCase(QStringLiteral("21_bilingual"), QStringLiteral("21_bilingual_ru_en_utf8.docx"),
+                 QStringLiteral("bilingual_utf8"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Щит ЩР-1: Ø32 мм, ±5%, 42 м², № 17 / Switchboard</w:t></w:r></w:p><w:sectPr/>"), kDocxCt))) return false;
+
+    // 22. Macro-enabled DOCM
+    if (!addCase(QStringLiteral("22_docm"), QStringLiteral("22_macro_enabled.docm"),
+                 QStringLiteral("macro_enabled"), QStringLiteral("docm"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Macro enabled engineering template</w:t></w:r></w:p><w:sectPr/>"),
+                     kDocmCt,
+                     {qMakePair(QStringLiteral("word/vbaProject.bin"), QByteArray("DUMMY_VBA_PROJECT_STUB"))},
+                     {qMakePair(QStringLiteral("/word/vbaProject.bin"), QStringLiteral("application/vnd.ms-office.vbaProject"))},
+                     {qMakePair(QStringLiteral("http://schemas.microsoft.com/office/2006/relationships/vbaProject"), qMakePair(QStringLiteral("vbaProject.bin"), QString()))},
+                     {},
+                     false, true),
+                 true, false, false, false)) return false;
+
+    // 23. Template DOTX
+    if (!addCase(QStringLiteral("23_dotx"), QStringLiteral("23_template.dotx"),
+                 QStringLiteral("template_dotx"), QStringLiteral("dotx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Template placeholder text</w:t></w:r></w:p><w:sectPr/>"), kDotxCt))) return false;
+
+    // 24. Digitally signed DOCX
+    if (!addCase(QStringLiteral("24_signed"), QStringLiteral("24_digitally_signed.docx"),
+                 QStringLiteral("digital_signature"), QStringLiteral("docx"),
+                 makeDocxPackageParts(QStringLiteral(
+                     "<w:p><w:r><w:t>Signed official specification</w:t></w:r></w:p><w:sectPr/>"),
+                     kDocxCt,
+                     {
+                         qMakePair(QStringLiteral("_xmlsignatures/sig1.xml"), QByteArray(
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                             "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><SignedInfo/></Signature>"))
+                     },
+                     {
+                         qMakePair(QStringLiteral("/_xmlsignatures/sig1.xml"), QStringLiteral("application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"))
+                     },
+                     {},
+                     {
+                         qMakePair(QStringLiteral("http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature"),
+                                   qMakePair(QStringLiteral("_xmlsignatures/sig1.xml"), QString()))
+                     }),
+                 false, true, false, false)) return false;
+
+    // Negative / broken fixtures (4 cases)
+    auto addBroken = [&](const QString &fileName, const QList<QPair<QString, QByteArray>> &parts) -> bool {
+        const QString p = QDir(dir).filePath(fileName);
+        if (!writeCustomOoxmlPackage(p, parts, errOut)) return false;
+        brokenPathsOut.append(p);
+        return true;
+    };
+
+    // B1: Dangling relationship target
+    if (!addBroken(QStringLiteral("broken_missing_rel_target.docx"),
+                   makeDocxPackageParts(QStringLiteral("<w:p><w:r><w:t>Broken rel</w:t></w:r></w:p>"),
+                                        kDocxCt, {}, {},
+                                        {qMakePair(QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"),
+                                                   qMakePair(QStringLiteral("missing_header.xml"), QString()))}))) return false;
+
+    // B2: Duplicate relationship Id
+    {
+        QList<QPair<QString, QByteArray>> dupParts = makeDocxPackageParts(QStringLiteral("<w:p><w:r><w:t>Dup rId</w:t></w:r></w:p>"), kDocxCt);
+        for (auto &pair : dupParts) {
+            if (pair.first == QLatin1String("word/_rels/document.xml.rels")) {
+                pair.second = QByteArray(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                    "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                    "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n"
+                    "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n"
+                    "</Relationships>\n");
+            }
+        }
+        if (!addBroken(QStringLiteral("broken_duplicate_rel_id.docx"), dupParts)) return false;
+    }
+
+    // B3: Part missing ContentType in [Content_Types].xml
+    if (!addBroken(QStringLiteral("broken_missing_content_type.docx"),
+                   makeDocxPackageParts(QStringLiteral("<w:p><w:r><w:t>Missing CT</w:t></w:r></w:p>"),
+                                        kDocxCt,
+                                        {qMakePair(QStringLiteral("word/custom_blob.unknownext"), QByteArray("DATA"))}))) return false;
+
+    // B4: Malformed XML in word/document.xml
+    {
+        QList<QPair<QString, QByteArray>> badXmlParts = makeDocxPackageParts(QStringLiteral("<w:p><w:r><w:t>Ok</w:t></w:r></w:p>"), kDocxCt);
+        for (auto &pair : badXmlParts) {
+            if (pair.first == QLatin1String("word/document.xml")) {
+                pair.second = QByteArray(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                    "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Unclosed</w:t></w:r></w:body></w:document>");
+            }
+        }
+        if (!addBroken(QStringLiteral("broken_malformed_xml.docx"), badXmlParts)) return false;
+    }
+
     return true;
 }
 

@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — A09** (завершены A01–A08). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Статус очереди A–C — все инженерные карточки `A01–A09`, `B01–B07` и `C01–C04` реализованы и проверены в репозитории** (внешние организационные этапы — очный пилот C03 с двумя инженерами, интеграционный прогон с живым `VProject` в C01 и приёмка на отдельной чистой машине вторым исполнителем в C04 — выполняются отдельно). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -31,18 +31,18 @@
 | A06 | Допустимые источники, рабочая папка и выходы | 5–8 | A01, A05 | Готово · [AiFileBoundaryPolicy.cpp](../src/core/AiFileBoundaryPolicy.cpp), [FileBoundaryGuard.cs](../dwg_core/Core/FileBoundaryGuard.cs), [AiDwgEngine.cpp](../src/core/AiDwgEngine.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | A07 | Чтение контейнеров документов с лимитами | 5–9 | — | Готово · [AiOoxmlArchive.cpp](../src/core/AiOoxmlArchive.cpp), [OOXML_ZIP_DECISION.md](OOXML_ZIP_DECISION.md), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiWordProEngine.cpp](../src/core/AiWordProEngine.cpp), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | A08 | Принудительный локальный профиль | 4–8 | A05, A06 | Готово · [AiPrivacyShield.cpp](../src/core/AiPrivacyShield.cpp), [AiLlmClient.cpp](../src/core/AiLlmClient.cpp), [AiWebTools.cpp](../src/core/AiWebTools.cpp), [AiAgentService.cpp](../src/core/AiAgentService.cpp), [AiCadOfficeEngine.cpp](../src/core/AiCadOfficeEngine.cpp), [AiChatSessionPane.cpp](../src/ui/AiChatSessionPane.cpp), [AiStandaloneMainWindow.cpp](../app/AiStandaloneMainWindow.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R17) |
-| A09 | Проверка границ и повторяемый контроль сборки | 4–8 | A01–A08 | Можно начать |
-| B01 | Структурированные данные о блоках | 7–12 | A02, A04 | Ожидает |
-| B02 | Полное чтение спецификаций и формул | 8–13 | A03, A07 | Ожидает |
-| B03 | Двусторонняя сверка | 10–15 | B01, B02 | Ожидает |
-| B04 | Снимок комплекта и пары ревизий | 5–8 | A04, A06 | Ожидает |
-| B05 | Ведомость и повторная проверка | 10–14 | B03, B04 | Ожидает |
-| B06 | Запуск без интерфейса | 8–12 | B05, A09 | Ожидает |
-| B07 | Просмотр и подтверждение в AiEngineer | 7–11 | B05, B06 | Ожидает |
-| C01 | Граница хоста и контроль версии | 10–15 | B06 | Ожидает |
-| C02 | Отложенные примеры и метрики | 6–10 | B06 | Ожидает |
-| C03 | Пилот с инженерами | 9–15 | A09, B07, C01, C02 | Ожидает |
-| C04 | Установка, сопровождение, решение о выпуске | 5–10 | C03 | Ожидает |
+| A09 | Проверка границ и повторяемый контроль сборки | 4–8 | A01–A08 | Готово · [verify.ps1](../tools/verify.ps1), [VERIFICATION_AND_CI.md](VERIFICATION_AND_CI.md), [AiTestFixtures.cpp](../tests/AiTestFixtures.cpp), [tst_AiTestFixtures.cpp](../tests/tst_AiTestFixtures.cpp) |
+| B01 | Структурированные данные о блоках | 7–12 | A02, A04 | Готово · [DWG_INSERTS_CONTRACT.md](DWG_INSERTS_CONTRACT.md), [DwgInsertContract.cs](../dwg_core/Core/DwgInsertContract.cs), [DwgInspector.cs](../dwg_core/DwgInspector.cs), [AiDwgEngine.cpp](../src/core/AiDwgEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [AiAgentToolSchemas.cpp](../src/core/AiAgentToolSchemas.cpp), [AiTestFixtures.cpp](../tests/AiTestFixtures.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R11, R12, R16) |
+| B02 | Полное чтение спецификаций и формул | 8–13 | A03, A07 | Готово · [EXCEL_SPEC_READER.md](EXCEL_SPEC_READER.md), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiEngineeringTools.cpp](../src/core/AiEngineeringTools.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R07–R10, R12, R13) |
+| B03 | Двусторонняя сверка | 10–15 | B01, B02 | Готово · [RECONCILIATION_RULES.md](RECONCILIATION_RULES.md), [AiReconciliationEngine.cpp](../src/core/AiReconciliationEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [AiAgentToolSchemas.cpp](../src/core/AiAgentToolSchemas.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R11–R14) |
+| B04 | Снимок комплекта и пары ревизий | 5–8 | A04, A06 | Готово · [PACKAGE_SNAPSHOT_CONTRACT.md](PACKAGE_SNAPSHOT_CONTRACT.md), [AiPackageSnapshot.cpp](../src/core/AiPackageSnapshot.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| B05 | Ведомость и повторная проверка | 10–14 | B03, B04 | Готово · [CHANGE_REGISTER_CONTRACT.md](CHANGE_REGISTER_CONTRACT.md), [AiChangeRegisterService.cpp](../src/core/AiChangeRegisterService.cpp), [AiExcelProEngine.cpp](../src/core/AiExcelProEngine.cpp), [AiDeliverableEngine.cpp](../src/core/AiDeliverableEngine.cpp), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| B06 | Запуск без интерфейса | 8–12 | B05, A09 | Готово · [CLI_CHECK_CONTRACT.md](CLI_CHECK_CONTRACT.md), [cli/main.cpp](../cli/main.cpp), [AiCoreCheck.pro](../cli/AiCoreCheck.pro), [CMakeLists.txt](../CMakeLists.txt), [AiCoreAll.pro](../AiCoreAll.pro), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| B07 | Просмотр и подтверждение в AiEngineer | 7–11 | B05, B06 | Готово · [AiChangeRegisterWidget.cpp](../src/ui/AiChangeRegisterWidget.cpp), [AiStandaloneMainWindow.cpp](../app/AiStandaloneMainWindow.cpp), [AiWorkspaceExplorer.cpp](../app/AiWorkspaceExplorer.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCoreUi.pri](../src/ui/AiCoreUi.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| C01 | Граница хоста и контроль версии | 10–15 | B06 | Готово · [HOST_INTEGRATION_C01.md](HOST_INTEGRATION_C01.md), [AiHostRevisionCoordinator.cpp](../src/core/AiHostRevisionCoordinator.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R18) |
+| C02 | Отложенные примеры и метрики | 6–10 | B06 | Готово · [EVAL_BENCHMARK_C02.md](EVAL_BENCHMARK_C02.md), [AiEvalBenchmark.cpp](../src/core/AiEvalBenchmark.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| C03 | Пилот с инженерами | 9–15 | A09, B07, C01, C02 | Готово (протокол, скоринг и технические ворота; полевые замеры инженеров выполняются очно) · [PILOT_PROTOCOL_C03.md](PILOT_PROTOCOL_C03.md), [score_pilot_log.ps1](../tools/score_pilot_log.ps1), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| C04 | Установка, сопровождение, решение о выпуске | 5–10 | C03 | Готово (воспроизводимая сборка и изолированный smoke-тест; установка на отдельной чистой Windows вторым исполнителем и решение о внешнем выпуске принимаются отдельно) · [package_release.ps1](../tools/package_release.ps1), [RELEASE_NOTES_1.0.0_PILOT.md](RELEASE_NOTES_1.0.0_PILOT.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [USER_QUICKSTART.md](USER_QUICKSTART.md) |
 
 **Объём.** A — 35–60 дней, B — 55–85, C — 30–50. Сумма 120–195 человеко-дней, или 24–39 человеко-недель. Для трёх разработчиков с 2,3 эффективной человеко-недели за неделю это примерно 11–17 календарных недель при доступных данных и владельце предметной области. Внешние согласования, закупки, полная проверка защищённости и изменения самой системы VProject в оценку не входят. Это ориентир, который нужно пересмотреть после демонстрации десятого дня.
 

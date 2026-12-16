@@ -3,6 +3,8 @@
 #include "AiHostBridge.h"
 #include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
+#include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordSchemaAndIds.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -578,77 +580,50 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         return makeError(convErr);
     }
 
-    AiOoxmlWorkDir workTempDir(QStringLiteral("wp_struct"));
-    if (!workTempDir.isValid()) {
+    AiWordDocumentModel model;
+    QString modelErr;
+    if (!AiWordDocumentModel::loadFromFile(docxPath, model, &modelErr, AiOoxmlArchive::effectiveDefaultLimits())) {
         cleanup();
-        return makeError(QStringLiteral("Не удалось создать временный каталог для анализа структуры .docx."));
-    }
-    const QString workDir = workTempDir.path();
-    QString unzipErr;
-    if (!AiCadOfficeEngine::extractZipToDir(docxPath, workDir, &unzipErr)) {
-        cleanup();
-        return makeError(unzipErr);
+        return makeError(modelErr);
     }
     if (AiToolCancellation::isCancelled()) {
         cleanup();
         return makeError(QStringLiteral("Анализ структуры Word остановлен пользователем."));
     }
 
-    QDomDocument dom;
-    {
-        QFile f(workDir + QStringLiteral("/word/document.xml"));
-        if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
-            cleanup();
-            return makeError(QStringLiteral("Некорректный .docx: не удалось прочитать word/document.xml."));
-        }
-    }
-
-    const HostHeadingStyles hostStyles = loadHostHeadingStyles(workDir);
-    const QDomElement body = dom.documentElement().firstChildElement(QStringLiteral("w:body"));
-    const QList<QDomElement> bodyElems = directBodyElements(body);
-    const QSet<int> tocIndices = findTocElementIndices(bodyElems);
-
-    auto inspectTableElem = [&](const QDomElement &tblEl, int elemIndex, int tIdx) -> QJsonObject {
-        int rowCount = 0;
-        int colCount = 0;
-        bool hasMergedCells = false;
+    auto inspectTableModel = [](const AiWordTable &tbl, int elemIndex) -> QJsonObject {
         QJsonArray headerCells;
         QJsonArray sampleRows;
-        for (QDomElement tr = tblEl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr"))) {
+        for (int r = 0; r < tbl.rows.size() && r < 3; ++r) {
+            const AiWordTableRow &row = tbl.rows.at(r);
             QJsonArray rowCells;
-            int visCol = 0;
-            for (QDomElement tc = tr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc"))) {
-                const int span = cellGridSpan(tc);
-                const bool vmCont = isVMergeContinuation(tc);
-                if (span > 1 || vmCont) hasMergedCells = true;
-                if (rowCount < 3) {
-                    const QString txt = extractElemText(tc).trimmed().left(80);
-                    rowCells.append(txt);
-                    for (int s = 1; s < span; ++s) rowCells.append(QStringLiteral(""));
-                }
-                visCol += span;
+            for (const AiWordTableCell &cell : row.cells) {
+                rowCells.append(cell.plainText().trimmed().left(80));
+                for (int s = 1; s < cell.gridSpan; ++s) rowCells.append(QStringLiteral(""));
             }
-            colCount = qMax(colCount, visCol);
-            if (rowCount == 0) headerCells = rowCells;
-            else if (rowCount <= 2) sampleRows.append(rowCells);
-            rowCount++;
+            if (r == 0) headerCells = rowCells;
+            else sampleRows.append(rowCells);
         }
         QJsonObject tj{
-            {"table_index", tIdx},
+            {"table_index", tbl.tableIndex},
             {"element_index", elemIndex},
-            {"rows", rowCount},
-            {"cols", colCount},
+            {"section_index", tbl.sectionIndex},
+            {"parent_heading", tbl.parentHeadingText},
+            {"block_path", tbl.locator.blockPath},
+            {"nested_tables_count", tbl.nestedTablesCount},
+            {"rows", tbl.rows.size()},
+            {"cols", tbl.totalCols},
             {"headers", headerCells},
             {"sample_rows", sampleRows}
         };
-        if (hasMergedCells) tj.insert("has_merged_cells", true);
+        if (tbl.hasMergedCells) tj.insert("has_merged_cells", true);
         return tj;
     };
 
     QJsonArray elementsJson;
     QJsonArray outlineJson;
     QJsonArray tablesJson;
-    int tableIdx = 0;
+    QJsonArray sdtJson;
 
     struct HeadingTrack {
         int outlineIdx = 0;
@@ -657,21 +632,21 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
     };
     QList<HeadingTrack> openHeadings;
 
-    for (int i = 0; i < bodyElems.size(); ++i) {
-        const QDomElement &el = bodyElems[i];
-        const QString tag = el.tagName();
-        QJsonObject item{{"index", i}};
+    const QList<AiWordBlock> &bodyBlocks = model.mainBody.blocks;
+    for (int i = 0; i < bodyBlocks.size(); ++i) {
+        const AiWordBlock &blk = bodyBlocks.at(i);
+        QJsonObject item{{"index", i}, {"section_index", blk.sectionIndex}};
 
-        if (tag == QStringLiteral("w:p")) {
-            const QString txt = extractElemText(el).trimmed();
-            const int lvl = tocIndices.contains(i) ? 0 : detectHeadingLevel(el, &hostStyles.styleIdToLevel);
-            const bool hasDrawing = !el.elementsByTagName(QStringLiteral("w:drawing")).isEmpty();
-            const bool hasPageBreak = el.elementsByTagName(QStringLiteral("w:br")).count() > 0 &&
-                el.elementsByTagName(QStringLiteral("w:br")).at(0).toElement().attribute(QStringLiteral("w:type")) == QStringLiteral("page");
-            const bool hasSectPr = !el.firstChildElement(QStringLiteral("w:pPr")).firstChildElement(QStringLiteral("w:sectPr")).isNull();
+        if (blk.kind == AiWordBlock::Kind::Paragraph) {
+            const AiWordParagraph &p = blk.paragraph;
+            const QString txt = p.text.trimmed();
+            const int lvl = p.headingLevel;
+
+            item.insert("block_path", p.locator.blockPath);
+            if (!p.locator.paraId.isEmpty()) item.insert("para_id", p.locator.paraId);
+            if (!p.parentHeadingText.isEmpty()) item.insert("parent_heading", p.parentHeadingText);
 
             if (lvl > 0) {
-                // Close any previous headings of equal or deeper level
                 while (!openHeadings.isEmpty() && openHeadings.last().level >= lvl) {
                     QJsonObject ho = outlineJson.at(openHeadings.last().outlineIdx).toObject();
                     ho.insert("end_element_index", i - 1);
@@ -681,49 +656,61 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
                 const int oIdx = outlineJson.size();
                 outlineJson.append(QJsonObject{
                     {"element_index", i},
+                    {"section_index", blk.sectionIndex},
                     {"level", lvl},
                     {"text", txt.left(180)},
-                    {"end_element_index", bodyElems.size() - 1}
+                    {"end_element_index", bodyBlocks.size() - 1}
                 });
                 openHeadings.append({oIdx, i, lvl});
 
                 item.insert("kind", QStringLiteral("heading"));
                 item.insert("level", lvl);
                 item.insert("text", txt.left(200));
-            } else if (hasDrawing && txt.isEmpty()) {
+            } else if (p.hasDrawing && txt.isEmpty()) {
                 item.insert("kind", QStringLiteral("image"));
-            } else if (hasSectPr && txt.isEmpty()) {
+            } else if (p.hasSectionBreak && txt.isEmpty()) {
                 item.insert("kind", QStringLiteral("section_break"));
-            } else if (hasPageBreak && txt.isEmpty()) {
+            } else if (p.hasPageBreak && txt.isEmpty()) {
                 item.insert("kind", QStringLiteral("page_break"));
             } else if (txt.isEmpty()) {
-                continue; // skip empty spacer paragraphs from cluttering the map
+                continue;
             } else {
                 item.insert("kind", QStringLiteral("paragraph"));
                 item.insert("text", txt.left(180));
-                if (hasDrawing) item.insert("has_image", true);
+                if (p.hasDrawing) item.insert("has_image", true);
+                if (p.hasMath) item.insert("has_math", true);
             }
-            const QDomElement pStyle = el.firstChildElement(QStringLiteral("w:pPr")).firstChildElement(QStringLiteral("w:pStyle"));
-            if (!pStyle.isNull()) item.insert("style", pStyle.attribute(QStringLiteral("w:val")));
-        } else if (tag == QStringLiteral("w:tbl")) {
-            const QJsonObject tj = inspectTableElem(el, i, tableIdx);
+            if (!p.styleId.isEmpty()) item.insert("style", p.styleId);
+        } else if (blk.kind == AiWordBlock::Kind::Table) {
+            const QJsonObject tj = inspectTableModel(blk.table, i);
             tablesJson.append(tj);
             item.insert("kind", QStringLiteral("table"));
-            item.insert("table_index", tableIdx);
+            item.insert("table_index", blk.table.tableIndex);
+            item.insert("block_path", blk.table.locator.blockPath);
+            item.insert("parent_heading", blk.table.parentHeadingText);
             item.insert("rows", tj.value("rows"));
             item.insert("cols", tj.value("cols"));
             item.insert("headers", tj.value("headers"));
-            if (tj.value("has_merged_cells").toBool()) item.insert("has_merged_cells", true);
-            tableIdx++;
-        } else if (tag == QStringLiteral("w:sdt")) {
+            if (blk.table.hasMergedCells) item.insert("has_merged_cells", true);
+            if (blk.table.nestedTablesCount > 0) item.insert("nested_tables_count", blk.table.nestedTablesCount);
+        } else if (blk.kind == AiWordBlock::Kind::ContentControl) {
             item.insert("kind", QStringLiteral("content_control"));
-            item.insert("text", extractElemText(el).trimmed().left(160));
-            const QDomElement sc = el.firstChildElement(QStringLiteral("w:sdtContent"));
+            item.insert("text", blk.plainText().trimmed().left(160));
+            if (!blk.sdtTag.isEmpty() || !blk.sdtAlias.isEmpty()) {
+                if (sdtJson.size() < 80) {
+                    sdtJson.append(QJsonObject{
+                        {"tag", blk.sdtTag},
+                        {"alias", blk.sdtAlias},
+                        {"text", blk.plainText().trimmed().left(120)}
+                    });
+                }
+            }
             QJsonArray sdtTableIndices;
-            for (QDomElement subTbl = sc.firstChildElement(QStringLiteral("w:tbl")); !subTbl.isNull(); subTbl = subTbl.nextSiblingElement(QStringLiteral("w:tbl"))) {
-                tablesJson.append(inspectTableElem(subTbl, i, tableIdx));
-                sdtTableIndices.append(tableIdx);
-                tableIdx++;
+            for (const AiWordBlock &sb : blk.sdtBlocks) {
+                if (sb.kind == AiWordBlock::Kind::Table) {
+                    tablesJson.append(inspectTableModel(sb.table, i));
+                    sdtTableIndices.append(sb.table.tableIndex);
+                }
             }
             if (!sdtTableIndices.isEmpty()) item.insert("table_indices", sdtTableIndices);
         } else {
@@ -735,80 +722,70 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         }
     }
 
-    // Custom Properties (docProps/custom.xml)
     QJsonObject docPropsJson;
-    {
-        QFile cf(workDir + QStringLiteral("/docProps/custom.xml"));
-        QDomDocument cdom;
-        if (cf.open(QIODevice::ReadOnly) && cdom.setContent(&cf)) {
-            const QDomNodeList props = cdom.elementsByTagName(QStringLiteral("property"));
-            for (int i = 0; i < props.count(); ++i) {
-                const QDomElement pe = props.at(i).toElement();
-                const QString name = pe.attribute(QStringLiteral("name"));
-                if (!name.isEmpty()) docPropsJson.insert(name, pe.text().trimmed());
-            }
-        }
+    for (auto it = model.customProperties.constBegin(); it != model.customProperties.constEnd(); ++it) {
+        docPropsJson.insert(it.key(), it.value());
     }
 
-    // Content Controls (<w:sdt>)
-    QJsonArray sdtJson;
-    const QDomNodeList sdts = dom.elementsByTagName(QStringLiteral("w:sdt"));
-    for (int i = 0; i < sdts.count() && sdtJson.size() < 80; ++i) {
-        const QDomElement sdt = sdts.at(i).toElement();
-        const QDomElement pr = sdt.firstChildElement(QStringLiteral("w:sdtPr"));
-        const QString tagVal = pr.firstChildElement(QStringLiteral("w:tag")).attribute(QStringLiteral("w:val"));
-        const QString aliasVal = pr.firstChildElement(QStringLiteral("w:alias")).attribute(QStringLiteral("w:val"));
-        const QString val = extractElemText(sdt.firstChildElement(QStringLiteral("w:sdtContent"))).trimmed();
-        if (!tagVal.isEmpty() || !aliasVal.isEmpty()) {
-            sdtJson.append(QJsonObject{{"tag", tagVal}, {"alias", aliasVal}, {"text", val.left(120)}});
-        }
-    }
-
-    // Existing comments (word/comments.xml)
     QJsonArray commentsJson;
-    {
-        QFile cmf(workDir + QStringLiteral("/word/comments.xml"));
-        QDomDocument cmdom;
-        if (cmf.open(QIODevice::ReadOnly) && cmdom.setContent(&cmf)) {
-            const QDomNodeList cms = cmdom.elementsByTagName(QStringLiteral("w:comment"));
-            for (int i = 0; i < cms.count(); ++i) {
-                const QDomElement ce = cms.at(i).toElement();
-                commentsJson.append(QJsonObject{
-                    {"id", ce.attribute(QStringLiteral("w:id"))},
-                    {"author", ce.attribute(QStringLiteral("w:author"))},
-                    {"date", ce.attribute(QStringLiteral("w:date"))},
-                    {"text", extractElemText(ce).trimmed().left(300)}
-                });
-            }
-        }
+    for (const AiWordComment &cm : model.comments) {
+        commentsJson.append(QJsonObject{
+            {"id", cm.id},
+            {"author", cm.author},
+            {"date", cm.date},
+            {"text", cm.text.trimmed().left(300)}
+        });
     }
 
-    const bool hasTrackChanges = !dom.elementsByTagName(QStringLiteral("w:ins")).isEmpty() ||
-                                 !dom.elementsByTagName(QStringLiteral("w:del")).isEmpty();
-    const int sectionsCount = qMax(1, dom.elementsByTagName(QStringLiteral("w:sectPr")).count());
+    QJsonArray footnotesJson;
+    for (const AiWordNote &fn : model.footnotes) {
+        footnotesJson.append(fn.toJson());
+    }
+    QJsonArray endnotesJson;
+    for (const AiWordNote &en : model.endnotes) {
+        endnotesJson.append(en.toJson());
+    }
+    QJsonArray trackedJson;
+    for (const AiWordTrackedChange &tc : model.trackedChanges) {
+        trackedJson.append(tc.toJson());
+    }
 
     QJsonArray headersFootersFiles;
-    QDir wordDir(workDir + QStringLiteral("/word"));
-    for (const QString &hf : wordDir.entryList(QStringList{QStringLiteral("header*.xml"), QStringLiteral("footer*.xml")}, QDir::Files)) {
-        headersFootersFiles.append(hf);
+    for (const AiWordPartModel &hp : model.headers) {
+        headersFootersFiles.append(hp.partPath.mid(QStringLiteral("word/").size()));
     }
+    for (const AiWordPartModel &fp : model.footers) {
+        headersFootersFiles.append(fp.partPath.mid(QStringLiteral("word/").size()));
+    }
+
+    const bool hasTrackChanges = !model.trackedChanges.isEmpty();
+    const int sectionsCount = model.sectionsCount;
 
     cleanup();
 
     QJsonObject res{
         {"plot_id", reportedPlotId},
-        {"total_body_elements", bodyElems.size()},
+        {"revision_sha256", model.revisionSha256},
+        {"model_complete", model.complete},
+        {"total_body_elements", bodyBlocks.size()},
         {"sections_count", sectionsCount},
         {"has_track_changes", hasTrackChanges},
         {"headers_footers_files", headersFootersFiles},
         {"outline", outlineJson},
         {"tables", tablesJson},
         {"elements", elementsJson},
-        {"elements_truncated", bodyElems.size() > elementsJson.size()}
+        {"elements_truncated", bodyBlocks.size() > elementsJson.size()}
     };
     if (!docPropsJson.isEmpty()) res.insert("doc_properties", docPropsJson);
     if (!sdtJson.isEmpty()) res.insert("content_controls", sdtJson);
     if (!commentsJson.isEmpty()) res.insert("existing_comments", commentsJson);
+    if (!footnotesJson.isEmpty()) res.insert("footnotes", footnotesJson);
+    if (!endnotesJson.isEmpty()) res.insert("endnotes", endnotesJson);
+    if (!trackedJson.isEmpty()) res.insert("tracked_changes", trackedJson);
+    if (!model.limitations.isEmpty()) res.insert("limitations", QJsonArray::fromStringList(model.limitations));
+    if (!model.unsupportedFeatures.isEmpty()) {
+        res.insert("unsupported_features", QJsonArray::fromStringList(model.unsupportedFeatures));
+    }
     return makeOk(res);
 }
 
@@ -1236,11 +1213,11 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
             "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>"));
     }
     QDomElement cRoot = cdom.documentElement();
-    int nextCommentId = 0;
-    const QDomNodeList existingCm = cRoot.elementsByTagName(QStringLiteral("w:comment"));
-    for (int i = 0; i < existingCm.count(); ++i) {
-        nextCommentId = qMax(nextCommentId, existingCm.at(i).toElement().attribute(QStringLiteral("w:id")).toInt() + 1);
-    }
+    AiOoxmlIdAllocator idAlloc;
+    idAlloc.scanWorkDir(workDir);
+    idAlloc.scanDom(docDom, QStringLiteral("word/document.xml"));
+    idAlloc.scanDom(cdom, QStringLiteral("word/comments.xml"));
+    int nextCommentId = static_cast<int>(idAlloc.nextCommentId());
 
     QDomElement body = docDom.documentElement().firstChildElement(QStringLiteral("w:body"));
     const QList<QDomElement> bodyElems = directBodyElements(body);
@@ -1767,7 +1744,10 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
     // 9. Tracked Changes replacements (optional tracked_replacements object)
     const QJsonObject trackedReps = args.value("tracked_replacements").toObject();
     if (!trackedReps.isEmpty()) {
-        int nextRevId = 100;
+        AiOoxmlIdAllocator idAlloc;
+        idAlloc.scanWorkDir(workDir);
+        idAlloc.scanDom(docDom, QStringLiteral("word/document.xml"));
+        int nextRevId = static_cast<int>(idAlloc.nextRevisionId());
         const QString author = args.value("author").toString(QStringLiteral("ИИ-Инженер"));
         stats.trackedChangesApplied += applyTrackedReplacementsToDom(docDom, trackedReps, author, nextRevId);
         if (stats.trackedChangesApplied > 0) enableTrackRevisionsInSettings(workDir);

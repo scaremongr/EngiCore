@@ -92,12 +92,46 @@ QJsonObject wordCommentItemSchema()
     });
 }
 
+QJsonObject wordTableCellSchema()
+{
+    return QJsonObject{
+        {"anyOf", QJsonArray{
+            itemStr(),
+            itemNum(),
+            propObjectItems(QJsonObject{
+                {"text", itemStr()},
+                {"colspan", itemInt()},
+                {"col_span", itemInt()},
+                {"rowspan", itemInt()},
+                {"row_span", itemInt()},
+                {"bold", itemBool()},
+                {"italic", itemBool()},
+                {"align", itemStr()},
+                {"fill", itemStr()},
+                {"shading", itemStr()}
+            })
+        }}
+    };
+}
+
+QJsonObject wordTableRowsSchema()
+{
+    return QJsonObject{
+        {"type", "array"},
+        {"items", QJsonObject{{"type", "array"}, {"items", wordTableCellSchema()}}}
+    };
+}
+
 QJsonObject wordBlockItemSchema()
 {
     return propObjectItems(QJsonObject{
-        {"type", itemStr()}, {"text", itemStr()}, {"level", itemInt()},
-        {"items", itemArrStr()}, {"caption", itemStr()}, {"headers", itemArrStr()},
-        {"rows", itemArr2DStr()}, {"file_path", itemStr()}, {"image_plot_id", itemInt()}
+        {"type", itemStr()}, {"text", itemStr()}, {"level", itemInt()}, {"align", itemStr()},
+        {"bold", itemBool()}, {"italic", itemBool()}, {"font_size_pt", itemNum()},
+        {"indent_first_line", itemBool()}, {"items", itemArrStr()}, {"caption", itemStr()},
+        {"headers", itemArrStr()}, {"header_rows", wordTableRowsSchema()},
+        {"rows", wordTableRowsSchema()}, {"col_widths_pct", itemArrNum()},
+        {"header_fill", itemStr()}, {"file_path", itemStr()}, {"image_plot_id", itemInt()},
+        {"width_mm", itemNum()}, {"max_level", itemInt()}
     });
 }
 
@@ -352,7 +386,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "inspect_dwg",
-        "Deeply inspect a DWG/DXF drawing (R12–R2025) standalone via AiDwgCore (no AutoCAD required): returns layouts, layers with total line/polyline lengths and closed areas, XRefs, title blocks & block attributes with handles, TEXT/MTEXT/MLEADER/TABLE texts, overridden manual dimensions, and proxy object presence.",
+        "Deeply inspect a DWG/DXF drawing (R12–R2025) standalone via AiDwgCore (no AutoCAD required): returns versioned structured block groups & addressable block_inserts[] (with Model/PaperSpace, layer, layout, attributes, handles, and XRef source), completeness & pagination metadata, layers with total line/polyline lengths and closed areas, XRefs, TEXT/MTEXT/MLEADER/TABLE texts, overridden manual dimensions, and proxy object presence.",
         true, "cad_office",
         QJsonObject{
             {"plot_id", propInt("VProject document/plot ID (.dwg / .dxf).")},
@@ -360,8 +394,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"layout", propString("Optional layout name filter (e.g. 'Model', 'Layout1').")},
             {"layer", propString("Optional layer name substring filter.")},
             {"query", propString("Optional substring filter for texts and block attributes.")},
+            {"view", propString("Output detail level: 'chat' (default compact view) or 'full' (full calculation view with larger block/insert pages).")},
+            {"space", propString("Optional space filter for blocks/inserts: 'all' (default), 'model', or 'paper'.")},
+            {"include_xref_inserts", propBool("Include resolved external XRef inserts in structured blocks[]/block_inserts[] (default true).")},
+            {"offset", propInt("Zero-based insert pagination offset for block_inserts[] (default 0).")},
+            {"page_size", propInt("Max addressable inserts per page in block_inserts[] (default 200 in chat, 1000 in full, max 5000).")},
             {"max_texts", propInt("Max text items returned (default 250, max 1000).")},
-            {"max_blocks", propInt("Max attributed blocks returned (default 200, max 500).")},
+            {"max_blocks", propInt("Max block groups/attributed blocks returned (default 200 in chat, max 5000).")},
             {"include_quantities", propBool("Compute per-layer total lengths and closed areas in Model space (default true).")},
             {"include_block_catalog", propBool("Also return corporate block/symbol catalog (block names, bounding boxes, attribute tags) from this .dwg/.dwt template (default false).")},
             {"mode", propString("Optional mode: '' (standard inspect) or 'block_catalog' (fast corporate symbol library catalog extraction).")}
@@ -776,7 +815,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"replacements", propObject("Optional text replacements in template headers/footers when using template_plot_id/template_path.")},
             {"doc_properties", propObject("Optional Custom Document Properties (docProps/custom.xml DOCPROPERTY fields) to store in the generated .docx.")},
             {"title", propString("Document title (shown in Form 5 stamp and VProject card).")},
-            {"project_name", propString("Project / object name for Form 5 stamp.")},
+            {"project_name", propString("Project / object name for Form 5 stamp (alias: object_name).")},
+            {"object_name", propString("Alias of project_name for Form 5 stamp.")},
             {"organization", propString("Design organization name for Form 5 stamp (bottom-right box).")},
             {"organization_logo_path", propString("Optional local PNG/JPEG path of the organization emblem/logo to embed into Form 5's bottom-right organization box.")},
             {"organization_logo_plot_id", propInt("Optional VProject plot_id of a PNG/JPEG organization emblem/logo to embed into Form 5's bottom-right box.")},
@@ -799,7 +839,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"preview_pages", propInt("When also_export_pdf=true, render first N PDF pages (0..4) as Vision images for visual self-check.")},
             {"output_path", propString("Optional output .docx path.")},
             {"project_id", propInt("Optional Project ID to upload the generated .docx into VProject (staged in Plan Mode).")},
-            {"code", propString("Document cipher/code (shown in Form 5 & Form 6 stamps and VProject card).")},
+            {"code", propString("Document cipher/code (shown in Form 5 & Form 6 stamps and VProject card; aliases: cipher, doc_code).")},
+            {"cipher", propString("Alias of code for Form 5 & Form 6 stamps.")},
             {"sheet", propString("Sheet number.")},
             {"stage", propString("Stage (П, Р, ПД, РД — shown in Form 5 stamp and VProject card).")},
             {"section", propString("Section/complect.")},
@@ -1137,6 +1178,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"max_files", propInt("Maximum project files to inspect in one run (default 15, max 40).")},
             {"check_norms", propBool("Also run outdated GOST/SP check on Word docs (default true).")},
             {"check_dwg_clashes", propBool("When 2+ DWG drawings are audited, also run inter-discipline clash coordination (coordinate_project_drawings) and include clashes + composite PNG (default true).")},
+            {"counting_scope", propString("DWG block counting scope: 'model_only' (default), 'model_and_paper', 'model_and_xref', or 'all'.")},
+            {"project_dictionary", propObject("Optional alias map {dwg_or_spec_alias: canonical_key} for deterministic matching without substring guessing.")},
             {"generate_report_docx", propBool("Generate consolidated GIP remarks Word report (default false).")},
             {"generate_report_xlsx", propBool("Generate consolidated GIP remarks Excel report (default false).")}
         }));

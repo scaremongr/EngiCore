@@ -8,6 +8,7 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
+#include "documents/AiOoxmlPackage.h"
 
 #include <QDir>
 #include <QFile>
@@ -30,6 +31,9 @@ private slots:
     void testFileBoundaryPathExtractionAndCanonicalChecks();
     void testOoxmlArchiveLimitsSecurityAndCancellation();
     void testLocalPilotProfileAndOutboundBoundary();
+    void testVerifySummaryJsonContract();
+    void testB01DwgInsertContractSchema();
+    void testOff01OoxmlPackageGraphAndCorpusMatrix();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -713,6 +717,328 @@ void tst_AiTestFixtures::testLocalPilotProfileAndOutboundBoundary()
     // Outside scope, Standard profile is restored cleanly
     QVERIFY(!AiPrivacyShield::isLocalPilotProfile());
     QCOMPARE(AiPrivacyShield::config().allowedPolicy, AiAllowedCloudPolicy::All);
+}
+
+void tst_AiTestFixtures::testVerifySummaryJsonContract()
+{
+    QString err;
+    const QJsonObject validOk{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("mode"), QStringLiteral("All")},
+        {QStringLiteral("clean_build"), false},
+        {QStringLiteral("duration_sec"), 142.5},
+        {QStringLiteral("versions"), QJsonObject{{QStringLiteral("git_short"), QStringLiteral("3cfdd65")}}},
+        {QStringLiteral("totals"), QJsonObject{
+            {QStringLiteral("cad_groups_passed"), 30},
+            {QStringLiteral("qtest_passed"), 61},
+            {QStringLiteral("qtest_failed"), 0},
+            {QStringLiteral("qtest_skipped"), 0},
+            {QStringLiteral("qtest_blacklisted"), 0},
+            {QStringLiteral("mandatory_checked"), 38},
+            {QStringLiteral("mandatory_missing"), 0}
+        }},
+        {QStringLiteral("steps"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("cad_self_test")}, {QStringLiteral("ok"), true}, {QStringLiteral("duration_sec"), 1.2}}
+        }},
+        {QStringLiteral("errors"), QJsonArray{}},
+        {QStringLiteral("unavailable_checks"), QJsonArray{QStringLiteral("R14 -> B03")}}
+    };
+    QVERIFY2(AiTestFixtures::validateVerifySummaryJson(validOk, &err), qPrintable(err));
+
+    QJsonObject validFail = validOk;
+    validFail.insert(QStringLiteral("ok"), false);
+    validFail.insert(QStringLiteral("errors"), QJsonArray{QStringLiteral("QTest failed")});
+    QJsonObject ft = validFail.value(QStringLiteral("totals")).toObject();
+    ft.insert(QStringLiteral("qtest_failed"), 1);
+    validFail.insert(QStringLiteral("totals"), ft);
+    QVERIFY2(AiTestFixtures::validateVerifySummaryJson(validFail, &err), qPrintable(err));
+
+    // Reject ok=true with skipped or missing mandatory tests or failed tests
+    for (const QString &badTotalKey : {QStringLiteral("qtest_skipped"), QStringLiteral("qtest_failed"), QStringLiteral("mandatory_missing")}) {
+        QJsonObject dishonest = validOk;
+        QJsonObject t = dishonest.value(QStringLiteral("totals")).toObject();
+        t.insert(badTotalKey, 1);
+        dishonest.insert(QStringLiteral("totals"), t);
+        QVERIFY2(!AiTestFixtures::validateVerifySummaryJson(dishonest, &err), qPrintable(badTotalKey));
+    }
+
+    // Reject missing required structural fields
+    QJsonObject missingVersions = validOk;
+    missingVersions.remove(QStringLiteral("versions"));
+    QVERIFY(!AiTestFixtures::validateVerifySummaryJson(missingVersions, &err));
+
+    QJsonObject missingUnavail = validOk;
+    missingUnavail.insert(QStringLiteral("unavailable_checks"), QJsonArray{});
+    QVERIFY(!AiTestFixtures::validateVerifySummaryJson(missingUnavail, &err));
+}
+
+void tst_AiTestFixtures::testB01DwgInsertContractSchema()
+{
+    QString err;
+    const QJsonObject validB01{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("contract_version"), 1},
+        {QStringLiteral("source"), QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("C:/demo/test.dwg")},
+            {QStringLiteral("file_name"), QStringLiteral("test.dwg")},
+            {QStringLiteral("sha256"), QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")}
+        }},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("block_name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("layer"), QStringLiteral("E-SYM")},
+                {QStringLiteral("layout"), QStringLiteral("Model")},
+                {QStringLiteral("space"), QStringLiteral("ModelSpace")},
+                {QStringLiteral("is_paper_space"), false},
+                {QStringLiteral("is_xref"), false},
+                {QStringLiteral("count"), 2},
+                {QStringLiteral("insert_handles"), QJsonArray{QStringLiteral("1A"), QStringLiteral("1B")}}
+            }
+        }},
+        {QStringLiteral("block_inserts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("insert_id"), QStringLiteral("Model:1A")},
+                {QStringLiteral("handle"), QStringLiteral("1A")},
+                {QStringLiteral("name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("block_name"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("layer"), QStringLiteral("E-SYM")},
+                {QStringLiteral("layout"), QStringLiteral("Model")},
+                {QStringLiteral("space"), QStringLiteral("ModelSpace")},
+                {QStringLiteral("is_paper_space"), false},
+                {QStringLiteral("attributes"), QJsonObject{{QStringLiteral("TAG"), QStringLiteral("QF1")}}},
+                {QStringLiteral("source_kind"), QStringLiteral("host")},
+                {QStringLiteral("source_file"), QStringLiteral("C:/demo/test.dwg")}
+            }
+        }},
+        {QStringLiteral("blocks_truncated"), false},
+        {QStringLiteral("inserts_truncated"), false},
+        {QStringLiteral("pagination"), QJsonObject{
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("page_size"), 1000},
+            {QStringLiteral("total_inserts"), 1},
+            {QStringLiteral("returned_inserts"), 1},
+            {QStringLiteral("has_more"), false},
+            {QStringLiteral("next_offset"), 1}
+        }},
+        {QStringLiteral("completeness"), QJsonObject{
+            {QStringLiteral("complete"), true},
+            {QStringLiteral("blocks_complete"), true},
+            {QStringLiteral("inserts_complete"), true},
+            {QStringLiteral("xrefs_resolved"), true},
+            {QStringLiteral("scan_limit_hit"), false},
+            {QStringLiteral("unresolved_xrefs"), QJsonArray{}},
+            {QStringLiteral("reasons"), QJsonArray{}}
+        }}
+    };
+    QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(validB01, &err), qPrintable(err));
+
+    // Dishonest complete=true when has_more=true must fail
+    QJsonObject dishonestMore = validB01;
+    QJsonObject pagMore = dishonestMore.value(QStringLiteral("pagination")).toObject();
+    pagMore.insert(QStringLiteral("has_more"), true);
+    dishonestMore.insert(QStringLiteral("pagination"), pagMore);
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(dishonestMore, &err));
+
+    // Malformed insert missing space / invalid space must fail
+    QJsonObject badInsert = validB01;
+    QJsonArray insArr = badInsert.value(QStringLiteral("block_inserts")).toArray();
+    QJsonObject ins0 = insArr.at(0).toObject();
+    ins0.insert(QStringLiteral("space"), QStringLiteral("UnknownSpace"));
+    insArr[0] = ins0;
+    badInsert.insert(QStringLiteral("block_inserts"), insArr);
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(badInsert, &err));
+
+    // Unknown contract_version must fail
+    QJsonObject badVer = validB01;
+    badVer.insert(QStringLiteral("contract_version"), 99);
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(badVer, &err));
+}
+
+void tst_AiTestFixtures::testOff01OoxmlPackageGraphAndCorpusMatrix()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString envOutDir = qEnvironmentVariable("AICORE_OFF01_CORPUS_OUT").trimmed();
+    const QString matrixDir = envOutDir.isEmpty() ? tmp.filePath(QStringLiteral("matrix")) : envOutDir;
+    QDir().mkpath(matrixDir);
+
+    QList<AiOff01DocxCase> validCases;
+    QStringList brokenPaths;
+    QString err;
+    QVERIFY2(AiTestFixtures::buildOff01DocxMatrix(matrixDir, validCases, brokenPaths, &err), qPrintable(err));
+    QCOMPARE(validCases.size(), 24);
+    QCOMPARE(brokenPaths.size(), 4);
+
+    // 1. Validate all 24 valid corpus documents via independent AiOoxmlPackage graph audit
+    for (const AiOff01DocxCase &c : validCases) {
+        AiOoxmlPackage pkg;
+        AiOoxmlErrorCode code = AiOoxmlErrorCode::None;
+        QVERIFY2(pkg.open(c.filePath, AiOoxmlArchive::effectiveDefaultLimits(), &err, &code),
+                 qPrintable(QStringLiteral("Case %1 open failed: %2").arg(c.id, err)));
+        QCOMPARE(code, AiOoxmlErrorCode::None);
+
+        const AiOoxmlPackageAudit audit = pkg.audit();
+        QVERIFY2(audit.ok,
+                 qPrintable(QStringLiteral("Case %1 audit errors: %2").arg(c.id, audit.errors.join(QStringLiteral("; ")))));
+        QCOMPARE(AiOoxmlPackage::packageKindToString(audit.detectedKind), c.expectedKind);
+        QCOMPARE(audit.hasMacros, c.expectMacros);
+        QCOMPARE(audit.hasDigitalSignatures, c.expectSigned);
+        QCOMPARE(audit.hasExternalLinks, c.expectExternalLinks);
+        QCOMPARE(audit.hasUnsupportedParts, c.expectUnsupported);
+        QVERIFY(!audit.mainPartPath.isEmpty());
+        QVERIFY(audit.totalParts >= 5);
+        QVERIFY(audit.totalRelationships >= 2);
+        QVERIFY(!audit.toJson().value(QStringLiteral("parts")).toArray().isEmpty());
+    }
+
+    // 2. Validate all 4 malformed / broken-graph fixtures fail audit honestly
+    for (const QString &badPath : brokenPaths) {
+        AiOoxmlPackage pkg;
+        QVERIFY2(pkg.open(badPath, AiOoxmlArchive::effectiveDefaultLimits(), &err),
+                 qPrintable(QStringLiteral("Broken package '%1' should still open at ZIP level: %2").arg(badPath, err)));
+        const AiOoxmlPackageAudit audit = pkg.audit();
+        QVERIFY2(!audit.ok && !audit.errors.isEmpty(),
+                 qPrintable(QStringLiteral("Broken package '%1' unexpectedly passed audit!").arg(badPath)));
+    }
+
+    // 3. Verify independent graph audit on A02 R04-R06 DOCX pairs
+    {
+        QString r04Old, r04New, r04Copy, r05Old, r05New, r06Old, r06New;
+        QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), r04Old, r04New, r04Copy, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::buildR05DocxPair(tmp.path(), r05Old, r05New, &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::buildR06DocxPair(tmp.path(), r06Old, r06New, &err), qPrintable(err));
+        for (const QString &p : {r04Old, r04New, r05Old, r05New, r06Old, r06New}) {
+            AiOoxmlPackage rPkg;
+            QVERIFY2(rPkg.open(p, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+            const AiOoxmlPackageAudit rAudit = rPkg.audit();
+            QVERIFY2(rAudit.ok, qPrintable(rAudit.errors.join(QStringLiteral("; "))));
+            QCOMPARE(rAudit.detectedKind, AiOoxmlPackageKind::Docx);
+        }
+    }
+
+    // 4. Verify selective draft commit invariants on case 05 (nested table, bookmark, hyperlink)
+    const QString case05Path = validCases.at(4).filePath;
+    AiOoxmlPackage srcPkg;
+    QVERIFY2(srcPkg.open(case05Path, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+    const QByteArray origDocXml = srcPkg.partBytes(QStringLiteral("word/document.xml"));
+    QVERIFY(origDocXml.contains("OldValue-100"));
+    QByteArray editedDocXml = origDocXml;
+    editedDocXml.replace("OldValue-100", "NewValue-200");
+
+    // 4a. Happy path: only word/document.xml allowed & modified -> byte-exact SHA-256 for untouched parts
+    const QString draftOut = tmp.filePath(QStringLiteral("draft_ok.docx"));
+    AiOoxmlDraftCommitReport okReport;
+    QVERIFY2(srcPkg.commitDraftToFile(
+                 draftOut,
+                 QHash<QString, QByteArray>{{QStringLiteral("word/document.xml"), editedDocXml}},
+                 QSet<QString>{QStringLiteral("word/document.xml")},
+                 QSet<QString>{},
+                 false,
+                 false,
+                 okReport),
+             qPrintable(okReport.error));
+    QVERIFY(okReport.ok);
+    QVERIFY(okReport.unchangedHashMismatches.isEmpty());
+    QCOMPARE(okReport.modifiedParts, QStringList{QStringLiteral("word/document.xml")});
+    QCOMPARE(okReport.partStatuses.value(QStringLiteral("word/document.xml")), AiOoxmlPartStatus::ModifiedVerified);
+    QCOMPARE(okReport.partStatuses.value(QStringLiteral("word/styles.xml")), AiOoxmlPartStatus::PreservedOpaque);
+
+    AiOoxmlPackage reopened;
+    QVERIFY2(reopened.open(draftOut, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+    QVERIFY(reopened.audit().ok);
+    QVERIFY(reopened.partBytes(QStringLiteral("word/document.xml")).contains("NewValue-200"));
+    QVERIFY(reopened.partBytes(QStringLiteral("word/document.xml")).contains("NestedKeep"));
+    QVERIFY(reopened.partBytes(QStringLiteral("word/document.xml")).contains("bmEquip"));
+    QCOMPARE(reopened.partSha256(QStringLiteral("word/styles.xml")), srcPkg.partSha256(QStringLiteral("word/styles.xml")));
+    QCOMPARE(reopened.partSha256(QStringLiteral("word/_rels/document.xml.rels")),
+             srcPkg.partSha256(QStringLiteral("word/_rels/document.xml.rels")));
+
+    // 4b. Unauthorized part modification must fail before creating destination
+    const QString unauthOut = tmp.filePath(QStringLiteral("draft_unauth.docx"));
+    AiOoxmlDraftCommitReport unauthReport;
+    QVERIFY(!srcPkg.commitDraftToFile(
+        unauthOut,
+        QHash<QString, QByteArray>{{QStringLiteral("word/styles.xml"), srcPkg.partBytes(QStringLiteral("word/styles.xml"))}},
+        QSet<QString>{QStringLiteral("word/document.xml")},
+        QSet<QString>{},
+        false,
+        false,
+        unauthReport));
+    QVERIFY(!QFileInfo::exists(unauthOut));
+
+    // 4c. Overwrite protection preserves existing file
+    const QByteArray existingSnapshot = AiTestFixtures::snapshotFile(draftOut).sha256;
+    AiOoxmlDraftCommitReport noOverwriteReport;
+    QVERIFY(!srcPkg.commitDraftToFile(
+        draftOut,
+        QHash<QString, QByteArray>{{QStringLiteral("word/document.xml"), editedDocXml}},
+        QSet<QString>{QStringLiteral("word/document.xml")},
+        QSet<QString>{},
+        false,
+        false,
+        noOverwriteReport));
+    QCOMPARE(AiTestFixtures::snapshotFile(draftOut).sha256, existingSnapshot);
+
+    // 4d. Signed document requires explicit allowDropSignatures=true
+    const QString signedSrcPath = validCases.at(23).filePath;
+    AiOoxmlPackage signedPkg;
+    QVERIFY2(signedPkg.open(signedSrcPath, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+    const QByteArray signedDocMod = signedPkg.partBytes(QStringLiteral("word/document.xml")).replace("Signed official", "Draft unsigned");
+    const QString signedBlockedOut = tmp.filePath(QStringLiteral("signed_blocked.docx"));
+    AiOoxmlDraftCommitReport signedBlockedRep;
+    QVERIFY(!signedPkg.commitDraftToFile(
+        signedBlockedOut,
+        QHash<QString, QByteArray>{{QStringLiteral("word/document.xml"), signedDocMod}},
+        QSet<QString>{QStringLiteral("word/document.xml")},
+        QSet<QString>{},
+        false,
+        false,
+        signedBlockedRep));
+    QVERIFY(!QFileInfo::exists(signedBlockedOut));
+
+    const QString signedAllowedOut = tmp.filePath(QStringLiteral("signed_allowed.docx"));
+    AiOoxmlDraftCommitReport signedAllowedRep;
+    QVERIFY2(signedPkg.commitDraftToFile(
+                 signedAllowedOut,
+                 QHash<QString, QByteArray>{{QStringLiteral("word/document.xml"), signedDocMod}},
+                 QSet<QString>{QStringLiteral("word/document.xml")},
+                 QSet<QString>{},
+                 true,
+                 false,
+                 signedAllowedRep),
+             qPrintable(signedAllowedRep.error));
+
+    // 4e. Corrupt XML write fails validation on reopen and leaves no staging temp files
+    const QString corruptOut = tmp.filePath(QStringLiteral("draft_corrupt.docx"));
+    AiOoxmlDraftCommitReport corruptRep;
+    QVERIFY(!srcPkg.commitDraftToFile(
+        corruptOut,
+        QHash<QString, QByteArray>{{QStringLiteral("word/document.xml"), QByteArray("<w:document><w:body><w:p>")}},
+        QSet<QString>{QStringLiteral("word/document.xml")},
+        QSet<QString>{},
+        false,
+        false,
+        corruptRep));
+    QVERIFY(!QFileInfo::exists(corruptOut));
+    QVERIFY(QDir(tmp.path()).entryList({QStringLiteral(".aicore_ooxml_tmp_*")}, QDir::Files).isEmpty());
+
+    // 4f. Cancellation aborts draft commit cleanly
+    std::atomic_bool cancelFlag{true};
+    AiToolCancelScope cancelScope(&cancelFlag);
+    const QString cancelOut = tmp.filePath(QStringLiteral("draft_cancel.docx"));
+    AiOoxmlDraftCommitReport cancelRep;
+    QVERIFY(!srcPkg.commitDraftToFile(
+        cancelOut,
+        QHash<QString, QByteArray>{{QStringLiteral("word/document.xml"), editedDocXml}},
+        QSet<QString>{QStringLiteral("word/document.xml")},
+        QSet<QString>{},
+        false,
+        false,
+        cancelRep));
+    QVERIFY(!QFileInfo::exists(cancelOut));
 }
 
 QTEST_MAIN(tst_AiTestFixtures)
