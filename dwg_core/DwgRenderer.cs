@@ -1065,7 +1065,7 @@ namespace AiDwgCore
                 skipTopLevelFrustumBounds: layUsedSpatialIndex);
         }
 
-        private static IEnumerable<Entity> FilterBlockEntitiesByView(
+        internal static IEnumerable<Entity> FilterBlockEntitiesByView(
             BlockRecord block,
             Xform2D blockToCanvasXf,
             Box2D viewFilter,

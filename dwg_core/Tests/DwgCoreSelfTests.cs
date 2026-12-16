@@ -58,6 +58,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_arc_snaps_and_transforms");
             CadSceneTests.CheckArrayBounds(dir, Assert);
             passed.Add("cad03_array_bounds");
+            CadSceneTests.CheckBlockSnaps(dir, Assert);
+            passed.Add("cad03_nested_block_snaps");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);

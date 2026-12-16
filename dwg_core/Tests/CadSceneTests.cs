@@ -110,6 +110,85 @@ namespace AiDwgCore.Tests
                 "R-tree misses the last MINSERT cell");
         }
 
+        internal static void CheckBlockSnaps(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "insert_" + Guid.NewGuid().ToString("N"))).FullName;
+            string path = Path.Combine(dir, "insert.dwg");
+            var doc = new CadDocument();
+            var leaf = new ACadSharp.Tables.BlockRecord("LEAF");
+            var wrapper = new ACadSharp.Tables.BlockRecord("WRAPPER");
+            doc.BlockRecords.Add(leaf);
+            doc.BlockRecords.Add(wrapper);
+            var hidden = new ACadSharp.Tables.Layer("HIDDEN") { IsOn = false };
+            doc.Layers.Add(hidden);
+            leaf.BlockEntity.BasePoint = new XYZ(1, 1, 0);
+            leaf.Entities.Add(new Line(new XYZ(1, 1, 0), new XYZ(5, 1, 0)));
+            leaf.Entities.Add(new Circle { Center = new XYZ(1, 1, 0), Radius = 1 });
+            leaf.Entities.Add(new Line(new XYZ(2, 1, 0), new XYZ(4, 1, 0)) { Layer = hidden });
+            wrapper.Entities.Add(new Insert(leaf) { InsertPoint = new XYZ(3, 4, 0) });
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(104, 181, 0), new XYZ(104, 223, 0)));
+            doc.ModelSpace.Entities.Add(new Insert(wrapper)
+            {
+                InsertPoint = new XYZ(100, 200, 0), XScale = -2, Rotation = Math.PI / 2,
+                RowCount = 2, RowSpacing = 10, ColumnCount = 2, ColumnSpacing = 20
+            });
+            var vp = new Viewport { Center = new XYZ(50, 40, 0), Width = 12, Height = 8,
+                ViewHeight = 16, ViewTarget = new XYZ(96, 190, 0), TwistAngle = Math.PI / 2 };
+            doc.PaperSpace.Entities.Add(vp);
+            doc.PaperSpace.Entities.Add(new Line(new XYZ(48, 40, 0), new XYZ(52, 40, 0)));
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var request = new JObject { ["file_path"] = path, ["output_dir"] = dir, ["max_px"] = 800,
+                ["layout"] = "Model", ["world_bbox"] = new JArray(80, 180, 110, 225) };
+            bool Has(JArray snaps, string kind, double x, double y) => snaps.Any(s => s[4].Value<string>() == kind &&
+                Math.Abs(s[2].Value<double>() - x) < 1e-4 && Math.Abs(s[3].Value<double>() - y) < 1e-4);
+            foreach (var scene in new[] { InteractiveSceneExporter.RenderInteractiveScene(request),
+                InteractiveSceneExporter.RenderInteractiveTile(request) })
+            {
+                var snaps = (JArray)scene["snap_points"];
+                check(Has(snaps, "I", 100, 200) && Has(snaps, "I", 96, 194) && Has(snaps, "E", 96, 194) &&
+                    Has(snaps, "C", 96, 194) && Has(snaps, "M", 96, 190) && Has(snaps, "E", 96, 186) &&
+                    !Has(snaps, "E", 96, 192) && Has(snaps, "M", 86, 210), $"Nested array snaps: {snaps}");
+            }
+            request["world_bbox"] = new JArray(84, 208, 88, 212);
+            var tile = (JArray)InteractiveSceneExporter.RenderInteractiveTile(request)["snap_points"];
+            check(tile.Count == 1 && Has(tile, "M", 86, 210), $"Clipped tile: {tile}");
+            request["max_snap_points"] = 1;
+            check(InteractiveSceneExporter.RenderInteractiveScene(request)["snap_points"].Count() == 1,
+                "Preview exceeded the snap limit");
+            request.Remove("max_snap_points");
+            request["include_snap_points"] = false;
+            check(!InteractiveSceneExporter.RenderInteractiveTile(request)["snap_points"].Any(),
+                "Tile included unwanted snap points");
+            request.Remove("include_snap_points");
+            request["layout"] = doc.Layouts.First(l => l.IsPaperSpace).Name;
+            request["world_bbox"] = new JArray(40, 30, 60, 50);
+            var sheet = InteractiveSceneExporter.RenderInteractiveTile(request);
+            var paper = (JArray)sheet["snap_points"];
+            var modelEnd = paper.SingleOrDefault(s => (string)s[4] == "E" && (string)s[5] == "M" && (double)s[3] == 194);
+            var paperEnd = paper.SingleOrDefault(s => (string)s[4] == "E" && (string)s[5] == "P" && (double)s[2] == 48);
+            check(modelEnd != null && paperEnd != null && (string)modelEnd[6] == DwgHelpers.FormatHandle(vp.Handle) &&
+                (double)modelEnd[2] == 96 && Math.Abs((double)modelEnd[0] - (double)paperEnd[0]) < .02 &&
+                Math.Abs((double)modelEnd[1] - (double)paperEnd[1]) < .02 && !Has(paper, "M", 86, 210),
+                $"Twisted viewport snaps: {paper}");
+
+            var clipped = new CadDocument();
+            var symbol = new ACadSharp.Tables.BlockRecord("CLIPPED");
+            clipped.BlockRecords.Add(symbol);
+            symbol.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)));
+            var filter = new ACadSharp.Objects.SpatialFilter { Origin = XYZ.Zero, Normal = XYZ.AxisZ };
+            filter.BoundaryPoints.Add(new XY(-1, -1));
+            filter.BoundaryPoints.Add(new XY(5, 1));
+            clipped.ModelSpace.Entities.Add(new Insert(symbol) { SpatialFilter = filter, ColumnCount = 2, ColumnSpacing = 20 });
+            path = Path.Combine(dir, "clip.dwg");
+            DwgHelpers.SaveDocument(clipped, path, overwriteExisting: false);
+            request["file_path"] = path;
+            request["layout"] = "Model";
+            request["world_bbox"] = new JArray(-5, -10, 35, 10);
+            var visible = (JArray)InteractiveSceneExporter.RenderInteractiveTile(request)["snap_points"];
+            check(Has(visible, "M", 5, 0) && Has(visible, "M", 25, 0) && !Has(visible, "E", 10, 0) &&
+                !Has(visible, "E", 30, 0), $"MINSERT XCLIP: {visible}");
+        }
+
         internal static void CheckSnaps(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "snap_" + Guid.NewGuid().ToString("N"))).FullName;
