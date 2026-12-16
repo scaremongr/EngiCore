@@ -2,7 +2,7 @@
 
 Версия плана от 16.12.2026. [Как собрать и сдавать изменения](../AGENTS.md) · [Тестовые данные R01–R18](REGRESSION.md) · [Происхождение и отчёты](ORIGIN.md)
 
-**Ближайшее действие — C02** (завершены этапы A: A01–A09, B: B01–B07 и карточка C01). В конце документа есть задания, которые можно целиком передать исполнителю.
+**Ближайшее действие — C03** (завершены этапы A: A01–A09, B: B01–B07, карточки C01 и C02). В конце документа есть задания, которые можно целиком передать исполнителю.
 
 ## Цель и границы
 
@@ -40,8 +40,8 @@
 | B06 | Запуск без интерфейса | 8–12 | B05, A09 | Готово · [CLI_CHECK_CONTRACT.md](CLI_CHECK_CONTRACT.md), [cli/main.cpp](../cli/main.cpp), [AiCoreCheck.pro](../cli/AiCoreCheck.pro), [CMakeLists.txt](../CMakeLists.txt), [AiCoreAll.pro](../AiCoreAll.pro), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | B07 | Просмотр и подтверждение в AiEngineer | 7–11 | B05, B06 | Готово · [AiChangeRegisterWidget.cpp](../src/ui/AiChangeRegisterWidget.cpp), [AiStandaloneMainWindow.cpp](../app/AiStandaloneMainWindow.cpp), [AiWorkspaceExplorer.cpp](../app/AiWorkspaceExplorer.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCoreUi.pri](../src/ui/AiCoreUi.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
 | C01 | Граница хоста и контроль версии | 10–15 | B06 | Готово · [HOST_INTEGRATION_C01.md](HOST_INTEGRATION_C01.md), [AiHostRevisionCoordinator.cpp](../src/core/AiHostRevisionCoordinator.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) (R18) |
-| C02 | Отложенные примеры и метрики | 6–10 | B06 | Можно начать |
-| C03 | Пилот с инженерами | 9–15 | A09, B07, C01, C02 | Ожидает |
+| C02 | Отложенные примеры и метрики | 6–10 | B06 | Готово · [EVAL_BENCHMARK_C02.md](EVAL_BENCHMARK_C02.md), [AiEvalBenchmark.cpp](../src/core/AiEvalBenchmark.cpp), [CMakeLists.txt](../CMakeLists.txt), [AiCore.pri](../src/core/AiCore.pri), [tst_AiCore.cpp](../tests/tst_AiCore.cpp) |
+| C03 | Пилот с инженерами | 9–15 | A09, B07, C01, C02 | Можно начать |
 | C04 | Установка, сопровождение, решение о выпуске | 5–10 | C03 | Ожидает |
 
 **Объём.** A — 35–60 дней, B — 55–85, C — 30–50. Сумма 120–195 человеко-дней, или 24–39 человеко-недель. Для трёх разработчиков с 2,3 эффективной человеко-недели за неделю это примерно 11–17 календарных недель при доступных данных и владельце предметной области. Внешние согласования, закупки, полная проверка защищённости и изменения самой системы VProject в оценку не входят. Это ориентир, который нужно пересмотреть после демонстрации десятого дня.

@@ -8,6 +8,7 @@
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "AiEvalBenchmark.h"
 #include "AiEvalEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
@@ -248,6 +249,7 @@ private slots:
     void testB05ChangeRegisterRecheckAndFormulaInjectionGuard();
     void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
     void testC01HostBoundaryVersionConflictAndR18();
+    void testC02EvalBenchmarkReproducibilityAndHoldoutSplit();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -4440,6 +4442,118 @@ void tst_AiCore::testC01HostBoundaryVersionConflictAndR18()
         QCOMPARE(p2.ok, true);
         QCOMPARE(p2.deduplicatedReplay, true);
         QCOMPARE(host.publishCalls, 1); // MUST NOT create a second version on replay!
+    }
+}
+
+void tst_AiCore::testC02EvalBenchmarkReproducibilityAndHoldoutSplit()
+{
+    QString err;
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto makeBreakerDwg = [&](const QString &outPath, int count) -> bool {
+        QJsonArray nodes;
+        for (int i = 0; i < count; ++i) {
+            nodes.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("symbol"), QStringLiteral("EOM_BREAKER")},
+                {QStringLiteral("label"), QStringLiteral("QF%1").arg(i + 1)},
+                {QStringLiteral("params"), QStringLiteral("C25A")},
+                {QStringLiteral("col"), i % 5},
+                {QStringLiteral("row"), i / 5}
+            });
+        }
+        return AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("schematic"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Eval EOM")},
+                {QStringLiteral("origin"), QJsonArray{60, 200}},
+                {QStringLiteral("col_spacing"), 60},
+                {QStringLiteral("row_spacing"), 44},
+                {QStringLiteral("nodes"), nodes},
+                {QStringLiteral("connections"), QJsonArray{}}
+            }}
+        }).value(QStringLiteral("ok")).toBool();
+    };
+
+    const QString dwg4 = tmp.filePath(QStringLiteral("eval_4.dwg"));
+    const QString dwg9 = tmp.filePath(QStringLiteral("eval_9.dwg"));
+    QVERIFY(makeBreakerDwg(dwg4, 4));
+    QVERIFY(makeBreakerDwg(dwg9, 9));
+
+    const QString spec4 = tmp.filePath(QStringLiteral("eval_spec4.xlsx"));
+    const QString spec9 = tmp.filePath(QStringLiteral("eval_spec9.xlsx"));
+    const QString brokenSpec = tmp.filePath(QStringLiteral("eval_broken.xlsx"));
+    const QString uncertSpec = tmp.filePath(QStringLiteral("eval_uncert.xlsx"));
+    const QString metersSpec = tmp.filePath(QStringLiteral("eval_meters.xlsx"));
+
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+    {
+        QFile bf(brokenSpec);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("not a workbook");
+    }
+    QVERIFY2(AiTestFixtures::writeMinimalXlsx(uncertSpec, QStringLiteral("EOM"),
+        QStringLiteral("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Наименование</t></is></c>"
+                       "<c r=\"B1\" t=\"inlineStr\"><is><t>Количество</t></is></c></row>"
+                       "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>EOM_BREAKER</t></is></c>"
+                       "<c r=\"B2\"><f>2*2</f></c></row>"), &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(metersSpec, QStringLiteral("EOM"),
+        QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Ед. изм."), QStringLiteral("Количество")},
+        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), QStringLiteral("м"), 9}}, &err), qPrintable(err));
+
+    auto makeReq = [&](const QString &pD, const QString &pS, const QString &cD, const QString &cS) {
+        AiChangeRegisterRequest r;
+        r.previousEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), pD}, {QStringLiteral("logical_id"), QStringLiteral("dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), pS}, {QStringLiteral("logical_id"), QStringLiteral("spec")}}
+        };
+        r.currentEntries = QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), cD}, {QStringLiteral("logical_id"), QStringLiteral("dwg")}},
+            QJsonObject{{QStringLiteral("file_path"), cS}, {QStringLiteral("logical_id"), QStringLiteral("spec")}}
+        };
+        return r;
+    };
+
+    QList<AiEvalBenchmarkCase> cases{
+        {QStringLiteral("T1"), QStringLiteral("proj_tune_eom"), QStringLiteral("tuning"), QStringLiteral("quantity_mismatch"),
+         makeReq(dwg4, spec4, dwg9, spec4), true, 1, 0, 0, true, false},
+        {QStringLiteral("T2"), QStringLiteral("proj_tune_ov"), QStringLiteral("tuning"), QStringLiteral("coordinated_change"),
+         makeReq(dwg4, spec4, dwg9, spec9), true, 0, 0, 0, false, false},
+        {QStringLiteral("T3"), QStringLiteral("proj_tune_ov"), QStringLiteral("tuning"), QStringLiteral("incomplete_or_unconfirmed"),
+         makeReq(dwg4, spec9, dwg9, brokenSpec), false, 1, 0, 1, false, false},
+        {QStringLiteral("H1"), QStringLiteral("proj_hold_eom"), QStringLiteral("holdout"), QStringLiteral("closed_remark"),
+         makeReq(dwg4, spec9, dwg9, spec9), true, 0, 1, 0, false, false},
+        {QStringLiteral("H2"), QStringLiteral("proj_hold_eom"), QStringLiteral("holdout"), QStringLiteral("incomplete_or_unconfirmed"),
+         makeReq(dwg4, spec4, dwg4, uncertSpec), false, 0, 0, 0, false, false},
+        {QStringLiteral("H3"), QStringLiteral("proj_hold_vk"), QStringLiteral("holdout"), QStringLiteral("ambiguous_or_unit"),
+         makeReq(dwg9, spec9, dwg9, metersSpec), true, 1, 0, 0, true, true}
+    };
+
+    const AiEvalBenchmarkReport rep1 = AiEvalBenchmark::evaluate(cases);
+    QList<AiEvalBenchmarkCase> reversed = cases;
+    std::reverse(reversed.begin(), reversed.end());
+    const AiEvalBenchmarkReport rep2 = AiEvalBenchmark::evaluate(reversed);
+
+    QCOMPARE(rep1.metricsDigest, rep2.metricsDigest);
+    QCOMPARE(rep1.splitLeakErrors.size(), 0);
+    QCOMPARE(rep1.totalPackages, 6);
+    QCOMPARE(rep1.tuningPackages, 3);
+    QCOMPARE(rep1.holdoutPackages, 3);
+    QCOMPARE(rep1.failedOrIncompletePackages, 2); // Incomplete packages NEVER excluded!
+    QCOMPARE(rep1.falseCompleteOnIncomplete, 0);
+    QVERIFY(!rep1.sampleLimitationNote.isEmpty());
+    for (auto it = rep1.byClass.constBegin(); it != rep1.byClass.constEnd(); ++it) {
+        QCOMPARE(it.value().fn, 0);
+        QCOMPARE(it.value().fp, 0);
+        QCOMPARE(it.value().tp, it.value().totalCases);
     }
 }
 

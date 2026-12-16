@@ -300,7 +300,8 @@ function Test-AiCoreConfiguration {
         'testB04PackageSnapshotRevisionPairingAndStaleness',
         'testB05ChangeRegisterRecheckAndFormulaInjectionGuard',
         'testB06HeadlessCliCheckExitCodesOutputsAndCancel',
-        'testC01HostBoundaryVersionConflictAndR18'
+        'testC01HostBoundaryVersionConflictAndR18',
+        'testC02EvalBenchmarkReproducibilityAndHoldoutSplit'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'

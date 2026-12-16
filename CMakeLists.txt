@@ -58,6 +58,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiDomainGuide.h
     src/core/AiDwgEngine.h
     src/core/AiEngineeringTools.h
+    src/core/AiEvalBenchmark.h
     src/core/AiEvalEngine.h
     src/core/AiExcelProEngine.h
     src/core/AiFileBoundaryPolicy.h
@@ -92,6 +93,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiDomainGuide.cpp
     src/core/AiDwgEngine.cpp
     src/core/AiEngineeringTools.cpp
+    src/core/AiEvalBenchmark.cpp
     src/core/AiEvalEngine.cpp
     src/core/AiExcelProEngine.cpp
     src/core/AiFileBoundaryPolicy.cpp

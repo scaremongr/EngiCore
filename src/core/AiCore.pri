@@ -26,6 +26,7 @@ HEADERS += \
     $$PWD/AiDomainGuide.h \
     $$PWD/AiDwgEngine.h \
     $$PWD/AiEngineeringTools.h \
+    $$PWD/AiEvalBenchmark.h \
     $$PWD/AiEvalEngine.h \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
@@ -59,6 +60,7 @@ SOURCES += \
     $$PWD/AiDomainGuide.cpp \
     $$PWD/AiDwgEngine.cpp \
     $$PWD/AiEngineeringTools.cpp \
+    $$PWD/AiEvalBenchmark.cpp \
     $$PWD/AiEvalEngine.cpp \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
