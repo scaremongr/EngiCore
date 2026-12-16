@@ -92,10 +92,31 @@ namespace AiDwgCore.Tests
             clip["mode"] = "outsdie";
             Reject(output, "mode", Move(), clip);
 
+            foreach (var bad in new[]
+            {
+                ("factor", "{'action':'scale','factor':-2}"),
+                ("factor", "{'action':'scale','factor':0.00001}"),
+                ("angle", "{'action':'rotate','angle':'NaN'}"),
+                ("delta", "{'action':'translate','delta':[1,'bad']}"),
+                ("dy", "{'action':'move','dx':3,'dy':'Infinity'}"),
+                ("window", "{'action':'stretch','window':[0,0,10,null],'dx':2}"),
+                ("distance", "{'action':'offset','distance':'Infinity'}"),
+                ("vertices", "{'action':'offset','vertices':[[0,1],{}],'distance':1}"),
+                ("p2", "{'action':'mirror','p1':[1,1],'p2':[1,1]}"),
+                ("deltas", "{'action':'copy','deltas':[[1,2],[null,3]]}"),
+                ("properties", "{'action':'match_properties','source_handle':'47','properties':'color'}")
+            })
+            {
+                var malformed = JObject.Parse(bad.Item2);
+                malformed["handle"] = handle;
+                Reject(output, bad.Item1, Move(), malformed);
+            }
+
             var empty = Apply(output, new JObject { ["action"] = "add", ["entities"] = new JArray() });
             check(empty.Value<bool>("no_effective_changes") && !empty.Value<bool>("saved") && !File.Exists(output),
                 "Empty add should not create output");
-            var alias = new JObject { ["op:"] = " TRANSLATE ", ["handles ["] = new JArray(handle), ["dx"] = 2 };
+            var alias = new JObject { ["op:"] = " TRANSLATE ", ["handles ["] = new JArray(handle),
+                ["offset"] = new JObject { ["X"] = 2 } };
             var result = Apply(output, Move(), alias);
             var moved = DwgHelpers.LoadDocumentFromDisk(output, null).ModelSpace.Entities.OfType<Line>().Single();
             check(result.Value<bool>("saved") && result.Value<int>("transformed_count") == 2 &&

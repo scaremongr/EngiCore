@@ -67,18 +67,110 @@ namespace AiDwgCore.Builder
                     _ => throw new ArgumentException($"operations[{i}]: неизвестное действие action '{value}'.")
                 };
                 HashSet<ulong> handles = null;
-                if (action == GeometryAction.ClipToPolygon)
-                    ValidateClip(spec, $"operations[{i}] {value}");
+                string context = $"operations[{i}] {value}";
+                ValidateGeometryArguments(action, spec, context);
                 if (action is GeometryAction.Delete or GeometryAction.Move or GeometryAction.Rotate
                     or GeometryAction.Scale or GeometryAction.Mirror or GeometryAction.Copy
                     or GeometryAction.SetProperties or GeometryAction.Stretch or GeometryAction.Offset
                     or GeometryAction.ClipToPolygon or GeometryAction.MatchProperties)
                 {
-                    handles = ValidateTargetFilter(spec, $"operations[{i}] {value}");
+                    handles = ValidateTargetFilter(spec, context);
                 }
                 result.Add((action, spec, handles));
             }
             return result;
+        }
+
+        private static bool ValidPoint(JToken p)
+        {
+            if (p is JArray pair)
+                return pair.Count >= 2 && pair.Take(3).All(IsFiniteNumber);
+            if (!(p is JObject obj)) return false;
+            var z = obj["z"] ?? obj["Z"];
+            return IsFiniteNumber(obj["x"] ?? obj["X"]) && IsFiniteNumber(obj["y"] ?? obj["Y"]) &&
+                (z == null || IsFiniteNumber(z));
+        }
+
+        private static bool ValidDisplacement(JToken token)
+        {
+            if (!(token is JObject obj)) return ValidPoint(token);
+            // ParseXYZ treats omitted displacement components as zero.
+            var components = new[] { obj["x"] ?? obj["X"], obj["y"] ?? obj["Y"], obj["z"] ?? obj["Z"] };
+            return components.Any(v => v != null) && components.All(v => v == null || IsFiniteNumber(v));
+        }
+
+        private static void ValidateGeometryArguments(GeometryAction action, JObject spec, string context)
+        {
+            void Require(bool valid, string key)
+            {
+                if (!valid) throw new ArgumentException($"{context}: некорректный параметр {key}.");
+            }
+
+            void Numbers(params string[] keys)
+            {
+                foreach (string key in keys)
+                    if (spec[key] != null) Require(IsFiniteNumber(spec[key]), key);
+            }
+
+            if (action is GeometryAction.Move or GeometryAction.Stretch or GeometryAction.Copy)
+            {
+                Numbers("dx", "dy", "dz");
+                var delta = spec["delta"] ?? spec["offset"];
+                if (delta != null) Require(ValidDisplacement(delta), "delta/offset");
+            }
+            if (action is GeometryAction.Scale or GeometryAction.Rotate)
+            {
+                var pivot = spec["base_point"] ?? spec["center"];
+                if (pivot != null) Require(ValidPoint(pivot), "base_point/center");
+            }
+
+            switch (action)
+            {
+                case GeometryAction.Scale:
+                    var factor = spec["factor"] ?? spec["scale"];
+                    Require(IsFiniteNumber(factor) && PrimitiveBuilder.ToDouble(factor) >= 1e-4, "factor/scale (>= 0.0001)");
+                    break;
+                case GeometryAction.Rotate:
+                    Require(IsFiniteNumber(spec["angle_deg"] ?? spec["angle"]), "angle_deg/angle");
+                    break;
+                case GeometryAction.Copy:
+                    Numbers("col_spacing", "row_spacing");
+                    if (spec["deltas"] != null)
+                        Require(spec["deltas"] is JArray deltas && deltas.All(ValidDisplacement), "deltas");
+                    break;
+                case GeometryAction.Mirror:
+                    var a = spec["p1"] ?? spec["axis_start"];
+                    var b = spec["p2"] ?? spec["axis_end"];
+                    if (a != null) Require(ValidPoint(a), "p1/axis_start");
+                    if (b != null) Require(ValidPoint(b) &&
+                        GeometryMath2D.Distance(PrimitiveBuilder.ParseXY(a), PrimitiveBuilder.ParseXY(b)) > 1e-9, "p2/axis_end");
+                    break;
+                case GeometryAction.Stretch:
+                    var polygon = spec["polygon"] ?? spec["window_polygon"] ?? spec["vertices"];
+                    var window = spec["window"] ?? spec["bbox"] ?? spec["filter_bbox"];
+                    if (polygon != null)
+                        Require(polygon is JArray points && points.All(ValidPoint) &&
+                            PolygonBoolean2D.IsUsableRing(ParsePolygonXY(points)), "polygon/window_polygon");
+                    else
+                        Require(window is JArray bounds && bounds.Count >= 4 && bounds.Take(4).All(IsFiniteNumber), "window");
+                    break;
+                case GeometryAction.Offset:
+                    Require(IsFiniteNumber(spec["distance"] ?? spec["dist"] ?? spec["offset"]), "distance");
+                    if (spec["side_point"] != null) Require(ValidPoint(spec["side_point"]), "side_point");
+                    var vertices = spec["vertices"] ?? spec["points"];
+                    if (vertices != null) Require(vertices is JArray path && path.Count >= 2 && path.All(ValidPoint) &&
+                        ParsePolygonXY(path).Count >= 2, "vertices/points");
+                    break;
+                case GeometryAction.ClipToPolygon:
+                    ValidateClip(spec, context);
+                    break;
+                case GeometryAction.MatchProperties:
+                    if (spec["properties"] != null)
+                        Require(spec["properties"] is JArray properties && properties.All(p =>
+                            p.ToString().Trim().ToLowerInvariant() is "layer" or "color" or "linetype" or
+                            "linetype_scale" or "lineweight" or "height"), "properties");
+                    break;
+            }
         }
 
         private static void ValidateClip(JObject spec, string context)
@@ -87,10 +179,6 @@ namespace AiDwgCore.Builder
             if (mode != null && mode.ToString().Trim().ToLowerInvariant() is not
                 ("inside" or "outside" or "cut_inside" or "erase_inside"))
                 throw new ArgumentException($"{context}: неизвестный режим mode.");
-
-            bool ValidPoint(JToken p) =>
-                p is JArray pair && pair.Count >= 2 && IsFiniteNumber(pair[0]) && IsFiniteNumber(pair[1]) ||
-                p is JObject obj && IsFiniteNumber(obj["x"] ?? obj["X"]) && IsFiniteNumber(obj["y"] ?? obj["Y"]);
 
             var boundary = spec["polygon"] ?? spec["vertices"] ?? spec["boundary"];
             if (!(boundary is JArray array) || array.Count < 3 || !array.All(ValidPoint) ||
@@ -427,7 +515,7 @@ namespace AiDwgCore.Builder
                         bool hasExplicitBase = opObj["base_point"] != null || opObj["center"] != null;
                         bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
                         var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
-                        double factor = Math.Max(1e-4, PrimitiveBuilder.ToDouble(opObj["factor"] ?? opObj["scale"], 1.0));
+                        double factor = PrimitiveBuilder.ToDouble(opObj["factor"] ?? opObj["scale"]);
                         if (Math.Abs(factor - 1.0) < 1e-12) break;
 
                         var matched = SelectTargetEntities(doc, opObj, handles);

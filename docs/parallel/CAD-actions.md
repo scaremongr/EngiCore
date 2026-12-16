@@ -30,7 +30,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\dwg_core\Tests\Test-Ge
 | delete, erase, remove | `{"action":"delete","handles":["47"]}` | Удаление выбранных объектов |
 | move, translate | `{"action":"move","handle":"47","delta":[3,-4]}` | Смещение, также offset или dx/dy/dz. Для окружностей и полилиний по умолчанию возможен перенос связанных штриховок |
 | rotate | `{"action":"rotate","handle":"47","angle_deg":90,"base_point":[0,0]}` | Градусы, также angle и center. Без базы используется центр каждого объекта |
-| scale | `{"action":"scale","handle":"47","factor":2,"center":[0,0]}` | Коэффициент factor или scale. Вращение на полный оборот и масштаб 1 не создают новой версии |
+| scale | `{"action":"scale","handle":"47","factor":2,"center":[0,0]}` | Коэффициент factor или scale от 0,0001. Вращение на полный оборот и масштаб 1 не создают новой версии |
 | mirror | `{"action":"mirror","handle":"47","p1":[0,0],"p2":[0,1]}` | Ось также задаётся axis_start/axis_end. По умолчанию копия, delete_source меняет оригинал в черновике |
 | copy, array | `{"action":"copy","handle":"47","delta":[0,10]}` или `{"action":"array","handle":"47","cols":3,"col_spacing":10}` | Копии по delta, deltas или rows/cols с шагом. Ограничение 200 по каждой оси |
 | set_properties, change_properties | `{"action":"set_properties","handle":"47","color":3}` | Слой, цвет, тип, масштаб и толщина линии, для подходящих объектов text и attributes. Повтор прежних значений без записи |
