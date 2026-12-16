@@ -8,6 +8,7 @@
 #include "runtime/AiRunContext.h"
 #include "security/AiChannelAuthzGuard.h"
 #include "security/AiClassifiedStorageManager.h"
+#include "security/AiDataResidencyAndNerEvaluator.h"
 #include "security/AiHostDbBoundaryGuard.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiScopedDlpReleaseVault.h"
@@ -46,6 +47,7 @@ private slots:
     void testSec06HostBridgeDbBoundaryParameterizedCapsAndSqlDefaultOff();
     void testSec07VisionRedactionRotationsMetadataThumbnailsAndFailClosed();
     void testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink();
+    void testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -997,6 +999,95 @@ void tst_AiSecurity::testSec08TamperEvidentDecisionJournalRotationDedupAndMandat
     QCOMPARE(tamperedRep.valid, false);
     QCOMPARE(tamperedRep.tamperDetected, true);
     QCOMPARE(tamperedRep.brokenAtSequence, qint64(2));
+}
+
+void tst_AiSecurity::testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics()
+{
+    AiResidencyPolicyProfile corpPolicy;
+    corpPolicy.profileId = QStringLiteral("corp-strict-ru");
+    corpPolicy.allowedZones = {QStringLiteral("RU-LOCAL"), QStringLiteral("CORP-ONPREM")};
+    corpPolicy.allowedCategories = {QStringLiteral("PROJECT_MARK"), QStringLiteral("COORDINATE")};
+    corpPolicy.maxRetentionHours = 0; // ephemeral only
+
+    // 1. Unknown zone NEVER authorizes external call regardless of UI language or document country formatting!
+    for (const QString &lang : {QStringLiteral("ru"), QStringLiteral("en"), QStringLiteral("de")}) {
+        for (const QString &docCountry : {QStringLiteral("GOST-RU"), QStringLiteral("ANSI-US"), QStringLiteral("DIN-DE")}) {
+            AiResidencyTransferRequest unkReq;
+            unkReq.providerId = QStringLiteral("ext-unknown");
+            unkReq.providerZone = QStringLiteral("UNKNOWN_CLOUD_REGION");
+            unkReq.providerRetentionHours = 0;
+            unkReq.dataCategories = {QStringLiteral("PROJECT_MARK")};
+            unkReq.uiLanguage = lang;
+            unkReq.documentCountryStandard = docCountry;
+            const AiResidencyTransferDecision d = AiDataResidencyAndNerEvaluator::evaluateTransferResidency(unkReq, corpPolicy);
+            QCOMPARE(d.allowed, false);
+            QCOMPARE(d.decisionCode, QStringLiteral("unknown_residency_zone"));
+            QCOMPARE(d.localeIgnoredForPolicy, true);
+
+            // Disallowed EU zone even with RU UI language + GOST-RU formatting is still rejected identically
+            AiResidencyTransferRequest euReq = unkReq;
+            euReq.providerZone = QStringLiteral("EU-CENTRAL");
+            const AiResidencyTransferDecision euDec = AiDataResidencyAndNerEvaluator::evaluateTransferResidency(euReq, corpPolicy);
+            QCOMPARE(euDec.allowed, false);
+            QCOMPARE(euDec.decisionCode, QStringLiteral("residency_zone_forbidden"));
+        }
+    }
+
+    // Excessive retention and disallowed category also fail closed; valid CORP-ONPREM succeeds regardless of en/ANSI-US locale
+    AiResidencyTransferRequest retReq;
+    retReq.providerId = QStringLiteral("corp-local");
+    retReq.providerZone = QStringLiteral("CORP-ONPREM");
+    retReq.providerRetentionHours = 24;
+    retReq.dataCategories = {QStringLiteral("PROJECT_MARK")};
+    retReq.uiLanguage = QStringLiteral("ru");
+    retReq.documentCountryStandard = QStringLiteral("GOST-RU");
+    QCOMPARE(AiDataResidencyAndNerEvaluator::evaluateTransferResidency(retReq, corpPolicy).decisionCode,
+             QStringLiteral("retention_exceeds_policy"));
+
+    retReq.providerRetentionHours = 0;
+    retReq.uiLanguage = QStringLiteral("en");
+    retReq.documentCountryStandard = QStringLiteral("ANSI-US");
+    QCOMPARE(AiDataResidencyAndNerEvaluator::evaluateTransferResidency(retReq, corpPolicy).allowed, true);
+
+    // 2. Expanded synthetic local NER evaluation reporting per-category TP, misses (FN), and false positives (FP)
+    QList<AiNerLabeledSample> corpus = AiDataResidencyAndNerEvaluator::buildBuiltInIndependentCorpus();
+    // Add an extra sample containing an intentional false-positive trigger & one custom-missed pattern to verify metrics reporting
+    corpus.append({
+        QStringLiteral("custom-dict-eval"),
+        QStringLiteral("Custom mark ШП-DICT-01 and missed informal code XYZ-99."),
+        {
+            {AiNerCategory::ProjectMark, QStringLiteral("ШП-DICT-01")},
+            {AiNerCategory::ProjectMark, QStringLiteral("XYZ-99")}
+        }
+    });
+
+    const AiNerCorpusEvaluationReport report = AiDataResidencyAndNerEvaluator::evaluateIndependentCorpus(
+        corpus, {QStringLiteral("ШП-DICT-01")});
+    QCOMPARE(report.perCategory.size(), 4);
+
+    bool checkedProjectMarkMetrics = false;
+    for (const AiNerCategoryMetrics &m : report.perCategory) {
+        if (m.category == AiNerCategory::Pii) {
+            QCOMPARE(m.truePositives, 5);
+            QCOMPARE(m.falseNegatives, 0);
+            QCOMPARE(m.falsePositives, 0);
+        } else if (m.category == AiNerCategory::Secret) {
+            QCOMPARE(m.truePositives, 3);
+            QCOMPARE(m.falseNegatives, 0);
+            QCOMPARE(m.falsePositives, 0);
+        } else if (m.category == AiNerCategory::Coordinate) {
+            QCOMPARE(m.truePositives, 3);
+            QCOMPARE(m.falseNegatives, 0);
+            QCOMPARE(m.falsePositives, 0);
+        } else if (m.category == AiNerCategory::ProjectMark) {
+            checkedProjectMarkMetrics = true;
+            QVERIFY(m.truePositives >= 4);
+            QCOMPARE(m.falseNegatives, 1); // XYZ-99 explicitly reported as miss!
+            QVERIFY(m.missedExamples.contains(QStringLiteral("XYZ-99")));
+        }
+    }
+    QVERIFY(checkedProjectMarkMetrics);
+    QVERIFY(report.macroRecall > 0.90);
 }
 
 QTEST_MAIN(tst_AiSecurity)
