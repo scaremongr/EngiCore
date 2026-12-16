@@ -591,4 +591,85 @@ bool validateDwgInspectJsonContract(const QJsonObject &obj, QString *errOut)
     return true;
 }
 
+bool validateVerifySummaryJson(const QJsonObject &obj, QString *errOut)
+{
+    if (!obj.value(QStringLiteral("schema_version")).isDouble() ||
+        obj.value(QStringLiteral("schema_version")).toInt(-1) != 1) {
+        if (errOut) *errOut = QStringLiteral("Invalid or missing verify summary schema_version (expected 1).");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("ok")).isBool()) {
+        if (errOut) *errOut = QStringLiteral("Missing boolean 'ok' in verify summary.");
+        return false;
+    }
+    const QString mode = obj.value(QStringLiteral("mode")).toString().trimmed();
+    if (mode.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'mode' string in verify summary.");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("duration_sec")).isDouble() ||
+        obj.value(QStringLiteral("duration_sec")).toDouble(-1.0) < 0.0) {
+        if (errOut) *errOut = QStringLiteral("Invalid or negative 'duration_sec' in verify summary.");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("versions")).isObject()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'versions' object in verify summary.");
+        return false;
+    }
+    const QJsonValue totalsVal = obj.value(QStringLiteral("totals"));
+    if (!totalsVal.isObject()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'totals' object in verify summary.");
+        return false;
+    }
+    const QJsonObject totals = totalsVal.toObject();
+    for (const char *reqIntKey : {"cad_groups_passed", "qtest_passed", "qtest_failed", "qtest_skipped", "mandatory_missing"}) {
+        if (!totals.value(QLatin1String(reqIntKey)).isDouble()) {
+            if (errOut) *errOut = QStringLiteral("Missing integer '%1' in verify totals.").arg(QLatin1String(reqIntKey));
+            return false;
+        }
+    }
+    const QJsonValue stepsVal = obj.value(QStringLiteral("steps"));
+    if (!stepsVal.isArray() || stepsVal.toArray().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Verify summary 'steps' must be a non-empty array.");
+        return false;
+    }
+    for (const QJsonValue &sv : stepsVal.toArray()) {
+        if (!sv.isObject()) {
+            if (errOut) *errOut = QStringLiteral("Verify step entry must be an object.");
+            return false;
+        }
+        const QJsonObject so = sv.toObject();
+        if (so.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+            !so.value(QStringLiteral("ok")).isBool() ||
+            !so.value(QStringLiteral("duration_sec")).isDouble()) {
+            if (errOut) *errOut = QStringLiteral("Malformed step object in verify summary.");
+            return false;
+        }
+    }
+    if (!obj.value(QStringLiteral("errors")).isArray()) {
+        if (errOut) *errOut = QStringLiteral("Missing 'errors' array in verify summary.");
+        return false;
+    }
+    if (!obj.value(QStringLiteral("unavailable_checks")).isArray() ||
+        obj.value(QStringLiteral("unavailable_checks")).toArray().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Verify summary must declare non-empty 'unavailable_checks' list.");
+        return false;
+    }
+
+    const bool ok = obj.value(QStringLiteral("ok")).toBool();
+    const int failed = totals.value(QStringLiteral("qtest_failed")).toInt(0);
+    const int skipped = totals.value(QStringLiteral("qtest_skipped")).toInt(0);
+    const int missing = totals.value(QStringLiteral("mandatory_missing")).toInt(0);
+    const QJsonArray errors = obj.value(QStringLiteral("errors")).toArray();
+    if (ok && (failed > 0 || skipped > 0 || missing > 0 || !errors.isEmpty())) {
+        if (errOut) {
+            *errOut = QStringLiteral(
+                "Dishonest verify summary: ok=true with failed=%1, skipped=%2, missing=%3, errors=%4.")
+                .arg(failed).arg(skipped).arg(missing).arg(errors.size());
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace AiTestFixtures

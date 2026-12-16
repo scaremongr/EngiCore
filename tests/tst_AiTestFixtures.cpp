@@ -30,6 +30,7 @@ private slots:
     void testFileBoundaryPathExtractionAndCanonicalChecks();
     void testOoxmlArchiveLimitsSecurityAndCancellation();
     void testLocalPilotProfileAndOutboundBoundary();
+    void testVerifySummaryJsonContract();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -713,6 +714,60 @@ void tst_AiTestFixtures::testLocalPilotProfileAndOutboundBoundary()
     // Outside scope, Standard profile is restored cleanly
     QVERIFY(!AiPrivacyShield::isLocalPilotProfile());
     QCOMPARE(AiPrivacyShield::config().allowedPolicy, AiAllowedCloudPolicy::All);
+}
+
+void tst_AiTestFixtures::testVerifySummaryJsonContract()
+{
+    QString err;
+    const QJsonObject validOk{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("mode"), QStringLiteral("All")},
+        {QStringLiteral("clean_build"), false},
+        {QStringLiteral("duration_sec"), 142.5},
+        {QStringLiteral("versions"), QJsonObject{{QStringLiteral("git_short"), QStringLiteral("3cfdd65")}}},
+        {QStringLiteral("totals"), QJsonObject{
+            {QStringLiteral("cad_groups_passed"), 30},
+            {QStringLiteral("qtest_passed"), 61},
+            {QStringLiteral("qtest_failed"), 0},
+            {QStringLiteral("qtest_skipped"), 0},
+            {QStringLiteral("qtest_blacklisted"), 0},
+            {QStringLiteral("mandatory_checked"), 38},
+            {QStringLiteral("mandatory_missing"), 0}
+        }},
+        {QStringLiteral("steps"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("cad_self_test")}, {QStringLiteral("ok"), true}, {QStringLiteral("duration_sec"), 1.2}}
+        }},
+        {QStringLiteral("errors"), QJsonArray{}},
+        {QStringLiteral("unavailable_checks"), QJsonArray{QStringLiteral("R14 -> B03")}}
+    };
+    QVERIFY2(AiTestFixtures::validateVerifySummaryJson(validOk, &err), qPrintable(err));
+
+    QJsonObject validFail = validOk;
+    validFail.insert(QStringLiteral("ok"), false);
+    validFail.insert(QStringLiteral("errors"), QJsonArray{QStringLiteral("QTest failed")});
+    QJsonObject ft = validFail.value(QStringLiteral("totals")).toObject();
+    ft.insert(QStringLiteral("qtest_failed"), 1);
+    validFail.insert(QStringLiteral("totals"), ft);
+    QVERIFY2(AiTestFixtures::validateVerifySummaryJson(validFail, &err), qPrintable(err));
+
+    // Reject ok=true with skipped or missing mandatory tests or failed tests
+    for (const QString &badTotalKey : {QStringLiteral("qtest_skipped"), QStringLiteral("qtest_failed"), QStringLiteral("mandatory_missing")}) {
+        QJsonObject dishonest = validOk;
+        QJsonObject t = dishonest.value(QStringLiteral("totals")).toObject();
+        t.insert(badTotalKey, 1);
+        dishonest.insert(QStringLiteral("totals"), t);
+        QVERIFY2(!AiTestFixtures::validateVerifySummaryJson(dishonest, &err), qPrintable(badTotalKey));
+    }
+
+    // Reject missing required structural fields
+    QJsonObject missingVersions = validOk;
+    missingVersions.remove(QStringLiteral("versions"));
+    QVERIFY(!AiTestFixtures::validateVerifySummaryJson(missingVersions, &err));
+
+    QJsonObject missingUnavail = validOk;
+    missingUnavail.insert(QStringLiteral("unavailable_checks"), QJsonArray{});
+    QVERIFY(!AiTestFixtures::validateVerifySummaryJson(missingUnavail, &err));
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

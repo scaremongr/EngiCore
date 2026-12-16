@@ -79,6 +79,7 @@ bool verifyXlsxSheetXml(const QString &xlsxPath,
 bool readJsonObjectFile(const QString &path, QJsonObject &out, QString *errOut = nullptr);
 bool validateToolEnvelope(const QJsonObject &resp, bool expectOk, QString *errOut = nullptr);
 bool validateDwgInspectJsonContract(const QJsonObject &obj, QString *errOut = nullptr);
+bool validateVerifySummaryJson(const QJsonObject &obj, QString *errOut = nullptr);
 
 } // namespace AiTestFixtures
 
