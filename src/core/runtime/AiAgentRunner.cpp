@@ -34,6 +34,7 @@ AiAgentRunner::AiAgentRunner(const AiRunContext &runCtx,
     : mRunCtx(runCtx)
     , mConfig(config)
     , mDeps(deps)
+    , mExecutionBudget(config.executionBudget)
 {
     mCatalog = deps.toolCatalog ? deps.toolCatalog : std::make_shared<AiToolCatalog>(deps.toolService);
     if (!mConfig.attachedExtensions.isEmpty()) {
@@ -457,8 +458,15 @@ void AiAgentRunner::pumpLoop()
         }
         if (mStepCount >= mConfig.maxSteps) {
             mLastError = QStringLiteral("Достигнут предел шагов агента (%1).").arg(mConfig.maxSteps);
-            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId,
-                         QJsonObject{{QStringLiteral("error"), mLastError}});
+            mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, mLastError);
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
+            return;
+        }
+        QString budgetReason;
+        if (mExecutionBudget.isExhausted(&budgetReason)) {
+            mLastError = budgetReason;
+            mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, budgetReason);
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
             return;
         }
 
@@ -548,6 +556,8 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         return;
     }
 
+    mExecutionBudget.recordModelUsage(resp.usage.promptTokens, resp.usage.completionTokens, resp.usage.costUsd);
+
     for (const AiToolCall &tc : resp.toolCalls) {
         if (tc.argumentsParseFailed) {
             mLastError = QStringLiteral("Разорванные аргументы вызова инструмента '%1'.").arg(tc.name);
@@ -627,8 +637,20 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             ? AiAgentService::normalizeToolArguments(tc.name, tc.arguments)
             : catVal.normalizedArgs;
 
+        AiCycleGuardDecision cycleDec;
+        if (mConfig.enableCycleGuard && catVal.ok) {
+            cycleDec = mCycleGuard.checkBeforeExecute(tc.name, normArgs);
+        }
+
         QJsonObject rawToolResult;
-        if (!catVal.ok) {
+        if (cycleDec.blocked) {
+            rawToolResult = QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("denied"), true},
+                {QStringLiteral("denial_code"), cycleDec.denialCode},
+                {QStringLiteral("error"), cycleDec.reason}
+            };
+        } else if (!catVal.ok) {
             rawToolResult = QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("denied"), true},
@@ -637,6 +659,8 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             };
         } else {
             rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
+            mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
+            mExecutionBudget.recordToolCall();
         }
         const qint64 elapsed = et.elapsed();
 

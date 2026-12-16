@@ -4,6 +4,7 @@
 #include "AiAgentService.h"
 #include "AiCore_global.h"
 #include "runtime/AiContextBudgetManager.h"
+#include "runtime/AiDependencyPlan.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunContext.h"
@@ -105,6 +106,8 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool readOnlyAttachments = true;
     int contextWindowTokens = 128000;
     bool autoCompactContext = true;
+    AiExecutionBudget executionBudget;
+    bool enableCycleGuard = true;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -148,6 +151,10 @@ public:
     bool hasStagedPlan() const { return !mStagedPlanId.isEmpty() && mPlanStaging.hasPlan(mStagedPlanId); }
     AiStagedPlanSnapshot stagedPlan() const { return mPlanStaging.snapshot(mStagedPlanId); }
     const AiPlanPublishOutcome &lastPublishOutcome() const { return mLastPublishOutcome; }
+    const AiExecutionBudget &executionBudget() const { return mExecutionBudget; }
+    AiDependencyPlan &dependencyPlan() { return mDependencyPlan; }
+    const AiDependencyPlan &dependencyPlan() const { return mDependencyPlan; }
+    const QJsonObject &incompleteReport() const { return mIncompleteReport; }
 
     /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
     int addObserver(std::weak_ptr<void> guard, ObserverFn observer);
@@ -214,6 +221,10 @@ private:
     AiPlanStagingService mPlanStaging;
     QString mStagedPlanId;
     AiPlanPublishOutcome mLastPublishOutcome;
+    AiExecutionBudget mExecutionBudget;
+    AiDependencyPlan mDependencyPlan;
+    AiCycleAndNoOpGuard mCycleGuard;
+    QJsonObject mIncompleteReport;
     bool mAwaitingAsyncTransport = false;
 };
 
