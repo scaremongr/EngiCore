@@ -313,12 +313,14 @@ function Test-AiCoreConfiguration {
         'testOff09WordPartGraphMergeAndPackageTypes',
         'testOff10PdfPaginationCoordinatesAndOcrDedup',
         'testOff11OfficeConversionAdapterIsolationAndCancel',
+        'testOff12WordVisualPreviewEngineAndShift',
         'testOff13ExcelWorkbookModelAndDependencyGraph',
         'testOff14ExcelLocalRecalculationAndTargetedEdits'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
         $coreSlots += 'testB07ChangeRegisterUiWorkflowWithoutChat'
+        $coreSlots += 'testOff12PlanReviewAsyncWordVisualDiff'
     }
 
     $log = Join-Path $logs "$BuildDir.txt"

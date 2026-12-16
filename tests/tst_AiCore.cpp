@@ -38,6 +38,7 @@
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
 #include "documents/AiWordTemplateGenerator.h"
+#include "documents/AiWordVisualPreviewEngine.h"
 
 #ifdef AICORE_HAS_UI
 #include "AiChangeRegisterWidget.h"
@@ -280,11 +281,13 @@ private slots:
     void testOff09WordPartGraphMergeAndPackageTypes();
     void testOff10PdfPaginationCoordinatesAndOcrDedup();
     void testOff11OfficeConversionAdapterIsolationAndCancel();
+    void testOff12WordVisualPreviewEngineAndShift();
     void testOff13ExcelWorkbookModelAndDependencyGraph();
     void testOff14ExcelLocalRecalculationAndTargetedEdits();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
+    void testOff12PlanReviewAsyncWordVisualDiff();
 #endif
 };
 
@@ -7576,6 +7579,201 @@ void tst_AiCore::testOff09WordPartGraphMergeAndPackageTypes()
         QVERIFY(!QFileInfo::exists(cancelReq.outputPath));
     }
 }
+
+void tst_AiCore::testOff12WordVisualPreviewEngineAndShift()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto writeMultiPagePdf = [&](const QString &outPath, int pageCount, int diffPage1, bool drawExtraBar) -> bool {
+        QList<QByteArray> objects;
+        objects << QByteArray(); // 1: Catalog
+        objects << QByteArray(); // 2: Pages
+
+        QStringList pageRefs;
+        for (int p = 1; p <= pageCount; ++p) {
+            const int pageObj = 3 + (p - 1) * 2;
+            const int streamObj = pageObj + 1;
+            pageRefs << QStringLiteral("%1 0 R").arg(pageObj);
+            QByteArray stream = "q 0 0 0 rg 72 700 200 20 re f Q\n";
+            if (p == diffPage1 && drawExtraBar) {
+                stream += "q 0 0 0 rg 120 350 280 50 re f Q\n";
+            }
+            while (objects.size() <= streamObj) objects << QByteArray();
+            objects[pageObj - 1] = QStringLiteral(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents %1 0 R >>")
+                .arg(streamObj).toLatin1();
+            objects[streamObj - 1] = QByteArray("<< /Length ") + QByteArray::number(stream.size())
+                                     + " >>\nstream\n" + stream + "\nendstream";
+        }
+        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+        objects[1] = QStringLiteral("<< /Type /Pages /Kids [%1] /Count %2 >>")
+                         .arg(pageRefs.join(QLatin1Char(' '))).arg(pageCount).toLatin1();
+
+        QByteArray pdf("%PDF-1.4\n");
+        QList<qint64> offs{0};
+        for (int i = 0; i < objects.size(); ++i) {
+            offs << pdf.size();
+            pdf.append(QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n");
+        }
+        const qint64 xref = pdf.size();
+        pdf.append("xref\n0 " + QByteArray::number(objects.size() + 1) + "\n0000000000 65535 f \n");
+        for (int i = 1; i < offs.size(); ++i) {
+            pdf.append(QStringLiteral("%1 00000 n \n").arg(offs.at(i), 10, 10, QLatin1Char('0')).toLatin1());
+        }
+        pdf.append("trailer\n<< /Size " + QByteArray::number(objects.size() + 1)
+                   + " /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n");
+        QFile f(outPath);
+        if (!f.open(QIODevice::WriteOnly)) return false;
+        f.write(pdf);
+        return true;
+    };
+
+    const QString beforePdf = tmp.filePath(QStringLiteral("off12_before.pdf"));
+    const QString afterPdf = tmp.filePath(QStringLiteral("off12_after.pdf"));
+    QVERIFY(writeMultiPagePdf(beforePdf, 5, 5, false));
+    QVERIFY(writeMultiPagePdf(afterPdf, 6, 5, true));
+
+    // Late page window (startPage=4, maxPages=2), zoomScale=1.5, cropNormalizedRect & diagnostics
+    {
+        AiWordVisualPreviewRequest req;
+        req.beforePath = beforePdf;
+        req.afterPath = afterPdf;
+        req.startPage = 4;
+        req.maxPages = 2;
+        req.zoomScale = 1.5;
+        req.cropNormalizedRect = QRectF(0.10, 0.30, 0.80, 0.60);
+        req.expectedRenderer = QStringLiteral("WordCOM");
+        req.expectedFontProfile = QStringLiteral("GOST_Type_A");
+
+        AiWordVisualPreviewResult res;
+        QVERIFY2(AiWordVisualPreviewEngine::renderCompare(req, res), qPrintable(res.error));
+        QCOMPARE(res.beforeTotalPages, 5);
+        QCOMPARE(res.afterTotalPages, 6);
+        QCOMPARE(res.paginationShiftDetected, true);
+        QCOMPARE(res.pages.size(), 2);
+        QCOMPARE(res.pages.at(0).pageNumber, 4);
+        QCOMPARE(res.pages.at(1).pageNumber, 5);
+        QVERIFY(res.pages.at(1).pixelDiffRatio > 0.01);
+        QVERIFY(!res.pages.at(1).overlayImage.isNull());
+        QVERIFY(res.environmentDiagnostics.size() >= 3); // renderer change, font change, pagination shift
+    }
+
+    // Cancellation
+    {
+        AiWordVisualPreviewRequest req;
+        req.beforePath = beforePdf;
+        req.afterPath = afterPdf;
+        AiWordVisualPreviewResult res;
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordVisualPreviewEngine::renderCompare(req, res));
+        QCOMPARE(res.cancelled, true);
+    }
+}
+
+#ifdef AICORE_HAS_UI
+void tst_AiCore::testOff12PlanReviewAsyncWordVisualDiff()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto writeTwoPageDocxStub = [&](const QString &docxPath) -> bool {
+        return AiTestFixtures::buildDocxFromBlocks(docxPath, QStringLiteral("VisTest"),
+            QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                   {QStringLiteral("text"), QStringLiteral("Visual stub")}}});
+    };
+    const QString doc1 = tmp.filePath(QStringLiteral("vis_slow.docx"));
+    const QString doc2 = tmp.filePath(QStringLiteral("vis_fast.docx"));
+    QVERIFY(writeTwoPageDocxStub(doc1));
+    QVERIFY(writeTwoPageDocxStub(doc2));
+
+    auto writeSimpleTwoPagePdf = [&](const QString &pdfPath, int darkPage) -> bool {
+        QList<QByteArray> objects(7);
+        const QByteArray s1 = (darkPage == 1) ? QByteArray("q 0 0 0 rg 100 500 300 80 re f Q\n") : QByteArray("");
+        const QByteArray s2 = (darkPage == 2) ? QByteArray("q 0 0 0 rg 100 200 300 80 re f Q\n") : QByteArray("");
+        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+        objects[1] = "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>";
+        objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 5 0 R >>";
+        objects[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 6 0 R >>";
+        objects[4] = QByteArray("<< /Length ") + QByteArray::number(s1.size()) + " >>\nstream\n" + s1 + "\nendstream";
+        objects[5] = QByteArray("<< /Length ") + QByteArray::number(s2.size()) + " >>\nstream\n" + s2 + "\nendstream";
+        QByteArray pdf("%PDF-1.4\n");
+        QList<qint64> offs{0};
+        for (int i = 0; i < 6; ++i) {
+            offs << pdf.size();
+            pdf.append(QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n");
+        }
+        const qint64 xref = pdf.size();
+        pdf.append("xref\n0 7\n0000000000 65535 f \n");
+        for (int i = 1; i < offs.size(); ++i) pdf.append(QStringLiteral("%1 00000 n \n").arg(offs.at(i), 10, 10, QLatin1Char('0')).toLatin1());
+        pdf.append("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n");
+        QFile f(pdfPath);
+        if (!f.open(QIODevice::WriteOnly)) return false;
+        f.write(pdf);
+        return true;
+    };
+    const QString slowPdf = tmp.filePath(QStringLiteral("slow.pdf"));
+    const QString fastPdfB = tmp.filePath(QStringLiteral("fast_b.pdf"));
+    const QString fastPdfA = tmp.filePath(QStringLiteral("fast_a.pdf"));
+    QVERIFY(writeSimpleTwoPagePdf(slowPdf, 1));
+    QVERIFY(writeSimpleTwoPagePdf(fastPdfB, 1));
+    QVERIFY(writeSimpleTwoPagePdf(fastPdfA, 2));
+
+    QList<AiStagedAction> actions;
+    AiStagedAction act;
+    act.toolName = QStringLiteral("edit_word_document");
+    act.summary = QStringLiteral("OFF12 Visual Diff");
+    actions.append(act);
+
+    AiPlanReviewDialog dlg(&actions, false);
+    QSignalSpy spy(&dlg, &AiPlanReviewDialog::asyncWordVisualPreviewReady);
+
+    // 1. Trigger slow request (gen 1)
+    AiWordVisualPreviewRequest slowReq;
+    slowReq.beforePath = doc1;
+    slowReq.afterPath = doc1;
+    slowReq.expectedFontProfile = QStringLiteral("ExpectedSlow");
+    slowReq.customToPdfConverter = [&](const QString &, const QString &outPdf, QString &rOut, QString &fOut, QString &) {
+        QThread::msleep(160);
+        rOut = QStringLiteral("SlowBackend");
+        fOut = QStringLiteral("WrongSlowFont");
+        QFile::remove(outPdf);
+        return QFile::copy(slowPdf, outPdf);
+    };
+    dlg.loadAsyncWordVisualCompare(slowReq);
+    const quint64 slowGen = dlg.activeVisualGeneration();
+
+    // 2. Immediately switch to fast request before slow request finishes
+    AiWordVisualPreviewRequest fastReq;
+    fastReq.beforePath = doc1;
+    fastReq.afterPath = doc2;
+    fastReq.expectedRenderer = QStringLiteral("WordCOM");
+    fastReq.expectedFontProfile = QStringLiteral("GOST_A");
+    fastReq.customToPdfConverter = [&](const QString &src, const QString &outPdf, QString &rOut, QString &fOut, QString &) {
+        rOut = QStringLiteral("LibreOffice_Fallback");
+        fOut = QStringLiteral("Liberation_Serif");
+        QFile::remove(outPdf);
+        return QFile::copy((src == doc1) ? fastPdfB : fastPdfA, outPdf);
+    };
+    AiWordVisualRemarkAnchor rm2{QStringLiteral("R2"), QStringLiteral("Remark on page 2"), 2, QRectF(0.1, 0.2, 0.5, 0.1)};
+    dlg.loadAsyncWordVisualCompare(fastReq, {rm2});
+    const quint64 fastGen = dlg.activeVisualGeneration();
+
+    QVERIFY(fastGen > slowGen);
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1 && !dlg.isAsyncPreviewBusy(), 5000);
+    // Wait long enough for stale slow gen thread to finish and confirm it is NEVER applied
+    QTest::qWait(220);
+
+    QCOMPARE(dlg.activeVisualGeneration(), fastGen);
+    QCOMPARE(dlg.displayedVisualPageCount(), 2);
+    QVERIFY(dlg.displayedVisualDiagnostics().contains(QStringLiteral("LibreOffice_Fallback")));
+    QVERIFY(!dlg.displayedVisualDiagnostics().contains(QStringLiteral("WrongSlowFont")));
+    QCOMPARE(dlg.currentDisplayedSheetIndex(), 0);
+    QVERIFY(dlg.jumpToVisualRemark(QStringLiteral("R2")));
+    QCOMPARE(dlg.currentDisplayedSheetIndex(), 1);
+}
+#endif // AICORE_HAS_UI
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"

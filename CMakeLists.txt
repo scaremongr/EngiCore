@@ -76,6 +76,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordSchemaAndIds.h
     src/core/documents/AiWordStructureEditor.h
     src/core/documents/AiWordTemplateGenerator.h
+    src/core/documents/AiWordVisualPreviewEngine.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -124,6 +125,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordSchemaAndIds.cpp
     src/core/documents/AiWordStructureEditor.cpp
     src/core/documents/AiWordTemplateGenerator.cpp
+    src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp

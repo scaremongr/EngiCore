@@ -7,6 +7,7 @@
 #include "AiHostBridge.h"
 #include "AiImageViewerDialog.h"
 #include "AiMarkdownViewer.h"
+#include "AiToolCancellation.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -17,6 +18,7 @@
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -39,9 +41,11 @@
 #include <QPen>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QShowEvent>
 #include <QSpinBox>
@@ -53,6 +57,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBrowser>
+#include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
@@ -1744,6 +1749,15 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     canvasToolbar->addWidget(zoom100Btn, 0);
     canvasLay->addLayout(canvasToolbar, 0);
 
+    mVisualDiagLabel = new QLabel(mCanvasContainer);
+    mVisualDiagLabel->setWordWrap(true);
+    mVisualDiagLabel->setVisible(false);
+    mVisualDiagLabel->setStyleSheet(QStringLiteral(
+        "background: rgba(245, 158, 11, 0.14); color: #b45309; "
+        "border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 4px; "
+        "padding: 4px 8px; font-size: 8.5pt;"));
+    canvasLay->addWidget(mVisualDiagLabel, 0);
+
     mCompareCanvas = new AiPlanVisualCompareCanvas(mDarkTheme, mCanvasContainer);
     mCompareCanvas->onZoomChanged = [this](double sc) {
         if (mZoomLabel) mZoomLabel->setText(QStringLiteral("%1%").arg(qRound(sc * 100.0)));
@@ -2025,6 +2039,15 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
 
 AiPlanReviewDialog::~AiPlanReviewDialog()
 {
+    ++mAsyncPreviewGen;
+    if (mAsyncCancelFlag) mAsyncCancelFlag->store(true, std::memory_order_relaxed);
+    if (mAsyncActiveWorkers) {
+        QElapsedTimer wt;
+        wt.start();
+        while (mAsyncActiveWorkers->load(std::memory_order_acquire) > 0 && wt.elapsed() < 3000) {
+            QThread::msleep(10);
+        }
+    }
     delete mTempDir;
     mTempDir = nullptr;
 }
@@ -2816,6 +2839,13 @@ void AiPlanReviewDialog::syncCompareSheetAt(int pageIndex)
 
 void AiPlanReviewDialog::showActionDetails(int row)
 {
+    ++mAsyncPreviewGen;
+    mAsyncPreviewBusy = false;
+    if (mAsyncCancelFlag) mAsyncCancelFlag->store(true, std::memory_order_relaxed);
+    if (mVisualDiagLabel) {
+        mVisualDiagLabel->clear();
+        mVisualDiagLabel->setVisible(false);
+    }
     mDiffTable->setRowCount(0);
     mJsonView->clear();
     mPreviewGalleryImages.clear();
@@ -2956,4 +2986,134 @@ void AiPlanReviewDialog::showActionDetails(int row)
     if (hasVisualPreview && mDetailsTabs->currentIndex() != 2) {
         mDetailsTabs->setCurrentIndex(0);
     }
+}
+
+void AiPlanReviewDialog::loadAsyncWordVisualCompare(const AiWordVisualPreviewRequest &req,
+                                                    const QList<AiWordVisualRemarkAnchor> &remarks)
+{
+    const quint64 myGen = ++mAsyncPreviewGen;
+    if (mAsyncCancelFlag) mAsyncCancelFlag->store(true, std::memory_order_relaxed);
+    mAsyncCancelFlag = std::make_shared<std::atomic_bool>(false);
+    if (!mAsyncActiveWorkers) mAsyncActiveWorkers = std::make_shared<std::atomic_int>(0);
+    mAsyncPreviewBusy = true;
+    mVisualRemarks = remarks;
+
+    if (!mTempDir) mTempDir = new QTemporaryDir();
+    const QString outDir = mTempDir->isValid()
+                               ? (mTempDir->path() + QStringLiteral("/wordvis_%1").arg(myGen))
+                               : QString();
+    if (!outDir.isEmpty()) QDir().mkpath(outDir);
+
+    auto cancelFlag = mAsyncCancelFlag;
+    auto workerCounter = mAsyncActiveWorkers;
+    workerCounter->fetch_add(1, std::memory_order_acq_rel);
+    QPointer<AiPlanReviewDialog> self(this);
+
+    QThread *worker = QThread::create([self, myGen, req, outDir, cancelFlag, workerCounter]() {
+        auto decWorker = qScopeGuard([&]() {
+            workerCounter->fetch_sub(1, std::memory_order_acq_rel);
+        });
+        AiWordVisualPreviewResult res;
+        {
+            AiToolCancelScope scope(cancelFlag.get());
+            AiWordVisualPreviewEngine::renderCompare(req, res);
+        }
+
+        QList<QPair<QString, QString>> beforePairs;
+        QList<QPair<QString, QString>> afterPairs;
+        QList<int> pageNums;
+        if (res.ok && !cancelFlag->load(std::memory_order_relaxed) && !outDir.isEmpty()) {
+            for (const AiWordVisualPageDiff &pd : res.pages) {
+                if (cancelFlag->load(std::memory_order_relaxed)) break;
+                const QString lbl = tr("Стр. %1").arg(pd.pageNumber);
+                QString afterPath, beforePath;
+                if (!pd.afterImage.isNull()) {
+                    afterPath = outDir + QStringLiteral("/after_p%1.png").arg(pd.pageNumber);
+                    pd.afterImage.save(afterPath, "PNG");
+                }
+                if (!pd.beforeImage.isNull()) {
+                    beforePath = outDir + QStringLiteral("/before_p%1.png").arg(pd.pageNumber);
+                    pd.beforeImage.save(beforePath, "PNG");
+                }
+                if (!afterPath.isEmpty()) {
+                    afterPairs.append({afterPath, lbl});
+                    beforePairs.append({beforePath, lbl});
+                    pageNums.append(pd.pageNumber);
+                }
+            }
+        }
+
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, myGen, res, beforePairs, afterPairs, pageNums, cancelFlag]() {
+            if (!self) return;
+            // Strict generation guard: stale slow jobs never overwrite newer selection!
+            if (myGen != self->mAsyncPreviewGen || cancelFlag->load(std::memory_order_relaxed)) {
+                return;
+            }
+            self->mAsyncPreviewBusy = false;
+            self->mVisualPageNumbers = pageNums;
+            self->mCurrentVisuals = CachedActionVisuals{};
+            self->mCurrentVisuals.loaded = res.ok && !afterPairs.isEmpty();
+            self->mCurrentVisuals.preferCanvas = self->mCurrentVisuals.loaded;
+            self->mCurrentVisuals.beforePages = beforePairs;
+            self->mCurrentVisuals.afterPages = afterPairs;
+
+            QStringList diagLines = res.environmentDiagnostics;
+            if (!res.ok && !res.error.isEmpty()) diagLines.prepend(res.error);
+            if (self->mVisualDiagLabel) {
+                const QString diagText = diagLines.join(QStringLiteral(" | "));
+                self->mVisualDiagLabel->setText(diagText);
+                self->mVisualDiagLabel->setVisible(!diagText.isEmpty());
+            }
+
+            if (self->mCurrentVisuals.preferCanvas && !afterPairs.isEmpty()) {
+                self->mPreviewStack->setCurrentWidget(self->mCanvasContainer);
+                self->mSheetCombo->blockSignals(true);
+                self->mSheetCombo->clear();
+                for (int i = 0; i < afterPairs.size(); ++i) {
+                    self->mSheetCombo->addItem(tr("Страница %1/%2 (%3)")
+                                                   .arg(i + 1).arg(afterPairs.size()).arg(afterPairs.at(i).second));
+                }
+                self->mSheetCombo->setCurrentIndex(0);
+                self->mSheetCombo->setVisible(true);
+                self->mSheetCombo->blockSignals(false);
+                self->syncCompareSheetAt(0);
+            }
+            emit self->asyncWordVisualPreviewReady(myGen, res.ok);
+        }, Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+bool AiPlanReviewDialog::jumpToVisualRemark(const QString &remarkId)
+{
+    for (const AiWordVisualRemarkAnchor &rm : mVisualRemarks) {
+        if (rm.remarkId != remarkId) continue;
+        int targetIdx = -1;
+        for (int i = 0; i < mVisualPageNumbers.size(); ++i) {
+            if (mVisualPageNumbers.at(i) == rm.pageNumber) {
+                targetIdx = i;
+                break;
+            }
+        }
+        if (targetIdx < 0 && !mCurrentVisuals.afterPages.isEmpty()) {
+            targetIdx = qBound(0, rm.pageNumber - 1, mCurrentVisuals.afterPages.size() - 1);
+        }
+        if (targetIdx < 0 || targetIdx >= mCurrentVisuals.afterPages.size()) return false;
+        mSheetCombo->blockSignals(true);
+        mSheetCombo->setCurrentIndex(targetIdx);
+        mSheetCombo->blockSignals(false);
+        syncCompareSheetAt(targetIdx);
+        if (mModeOverlayBtn && mModeOverlayBtn->isVisible()) {
+            mModeOverlayBtn->click();
+        }
+        return true;
+    }
+    return false;
+}
+
+QString AiPlanReviewDialog::displayedVisualDiagnostics() const
+{
+    return mVisualDiagLabel ? mVisualDiagLabel->text() : QString();
 }
