@@ -15,6 +15,7 @@
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiDependencyPlan.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiParallelReadScheduler.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
@@ -26,7 +27,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtTest>
+#include <atomic>
 
 class tst_AiAgentRuntime : public QObject
 {
@@ -36,6 +39,7 @@ private slots:
     void testAg05CorePlanModePartialApproveR18AndQuickEditReapproval();
     void testAg06UnifiedRunnerSchedulerCheckpointsAndSessionMigration();
     void testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker();
+    void testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -675,6 +679,149 @@ void tst_AiAgentRuntime::testAg07DependencyPlanSelectiveReplanAndAbabLoopBreaker
     QCOMPARE(inc.value(QStringLiteral("status")).toString(), QStringLiteral("incomplete_budget_exhausted"));
     QCOMPARE(inc.value(QStringLiteral("completed_steps")).toArray().size(), 1);
     QCOMPARE(inc.value(QStringLiteral("remaining_steps")).toArray().size(), 2);
+}
+
+void tst_AiAgentRuntime::testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder()
+{
+    AiParallelReadScheduler scheduler;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    // 1. Staggered delays where higher planIndex finishes fastest -> findings remain strictly in plan order.
+    std::atomic<int> activeGlobal{0};
+    std::atomic<int> peakGlobal{0};
+    auto updatePeak = [](std::atomic<int> &cur, std::atomic<int> &peak, int delta) {
+        const int v = cur.fetch_add(delta) + delta;
+        if (delta > 0) {
+            int p = peak.load();
+            while (v > p && !peak.compare_exchange_weak(p, v)) {}
+        }
+    };
+
+    auto makeReadTasks = [&](bool withDelays) {
+        QList<AiScheduledTaskSpec> specs;
+        const QList<int> delayMs{45, 25, 10, 2};
+        for (int i = 0; i < 4; ++i) {
+            AiScheduledTaskSpec s;
+            s.planIndex = 3 - i; // Supply in unsorted input order to prove deterministic planIndex sort!
+            const int pIdx = s.planIndex;
+            s.taskId = QStringLiteral("read_snap_%1").arg(pIdx);
+            s.targetKey = QStringLiteral("snap_%1").arg(pIdx);
+            s.isWrite = false;
+            s.lane = AiExecutionLane::GeneralRead;
+            const int d = withDelays ? delayMs.at(pIdx) : 0;
+            s.workFn = [&, pIdx, d](const AiRunContext &) {
+                updatePeak(activeGlobal, peakGlobal, +1);
+                if (d > 0) QThread::msleep(d);
+                const QJsonObject res{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("finding"), QStringLiteral("finding_%1").arg(pIdx)}
+                };
+                updatePeak(activeGlobal, peakGlobal, -1);
+                return res;
+            };
+            specs.append(s);
+        }
+        return specs;
+    };
+
+    AiParallelScheduleConfig cfgPar;
+    cfgPar.maxConcurrency = 2;
+    const QList<AiScheduledTaskResult> parRes = scheduler.executePlan(makeReadTasks(true), cfgPar, runCtx);
+    QCOMPARE(parRes.size(), 4);
+    QVERIFY(peakGlobal.load() <= 2);
+
+    // Reducing maxConcurrency to 1 produces the EXACT same plan-ordered list of findings!
+    AiParallelScheduleConfig cfgSeq;
+    cfgSeq.maxConcurrency = 1;
+    const QList<AiScheduledTaskResult> seqRes = scheduler.executePlan(makeReadTasks(false), cfgSeq, runCtx);
+    QCOMPARE(seqRes.size(), 4);
+
+    QStringList parFindings;
+    QStringList seqFindings;
+    for (int i = 0; i < 4; ++i) {
+        QCOMPARE(parRes.at(i).planIndex, i);
+        QCOMPARE(seqRes.at(i).planIndex, i);
+        parFindings << parRes.at(i).payload.value(QStringLiteral("finding")).toString();
+        seqFindings << seqRes.at(i).payload.value(QStringLiteral("finding")).toString();
+    }
+    QCOMPARE(parFindings, QStringList({QStringLiteral("finding_0"), QStringLiteral("finding_1"),
+                                       QStringLiteral("finding_2"), QStringLiteral("finding_3")}));
+    QCOMPARE(parFindings, seqFindings);
+
+    // 2. Concurrent writers targeting the same revision are strictly serialized (max overlap == 1),
+    // CAD lane respects maxCadConcurrency == 1, and HostThread lane runs on caller thread.
+    std::atomic<int> activeSameTargetWriters{0};
+    std::atomic<int> peakSameTargetWriters{0};
+    std::atomic<int> activeCad{0};
+    std::atomic<int> peakCad{0};
+    const quintptr callerTid = reinterpret_cast<quintptr>(QThread::currentThreadId());
+
+    QList<AiScheduledTaskSpec> mixedTasks;
+    for (int w = 0; w < 3; ++w) {
+        AiScheduledTaskSpec wt;
+        wt.planIndex = w;
+        wt.taskId = QStringLiteral("writer_%1").arg(w);
+        wt.targetKey = QStringLiteral("doc_shared_rev5");
+        wt.isWrite = true;
+        wt.lane = AiExecutionLane::GeneralRead;
+        wt.workFn = [&](const AiRunContext &) {
+            updatePeak(activeSameTargetWriters, peakSameTargetWriters, +1);
+            QThread::msleep(15);
+            updatePeak(activeSameTargetWriters, peakSameTargetWriters, -1);
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        };
+        mixedTasks.append(wt);
+    }
+    for (int c = 0; c < 2; ++c) {
+        AiScheduledTaskSpec cad;
+        cad.planIndex = 3 + c;
+        cad.taskId = QStringLiteral("cad_%1").arg(c);
+        cad.targetKey = QStringLiteral("cad_snap_%1").arg(c);
+        cad.isWrite = false;
+        cad.lane = AiExecutionLane::CadQueue;
+        cad.workFn = [&](const AiRunContext &) {
+            updatePeak(activeCad, peakCad, +1);
+            QThread::msleep(15);
+            updatePeak(activeCad, peakCad, -1);
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        };
+        mixedTasks.append(cad);
+    }
+    {
+        AiScheduledTaskSpec hostTask;
+        hostTask.planIndex = 5;
+        hostTask.taskId = QStringLiteral("host_ui_sync");
+        hostTask.targetKey = QStringLiteral("host_tree");
+        hostTask.isWrite = false;
+        hostTask.lane = AiExecutionLane::HostThread;
+        hostTask.workFn = [](const AiRunContext &) {
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        };
+        mixedTasks.append(hostTask);
+    }
+
+    AiParallelScheduleConfig mixedCfg;
+    mixedCfg.maxConcurrency = 4;
+    mixedCfg.maxCadConcurrency = 1;
+    mixedCfg.serializeWritesPerTarget = true;
+    const QList<AiScheduledTaskResult> mixedRes = scheduler.executePlan(mixedTasks, mixedCfg, runCtx);
+    QCOMPARE(mixedRes.size(), 6);
+    QCOMPARE(peakSameTargetWriters.load(), 1);
+    QCOMPARE(peakCad.load(), 1);
+    QCOMPARE(mixedRes.at(5).workerThreadId, callerTid);
+
+    // 3. Cancellation via AiRunContext stops remaining queued work cleanly.
+    AiRunContext cancelCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+    cancelCtx.cancel();
+    QList<AiScheduledTaskSpec> cancelTasks = makeReadTasks(false);
+    const QList<AiScheduledTaskResult> cancelRes = scheduler.executePlan(cancelTasks, mixedCfg, cancelCtx);
+    QCOMPARE(cancelRes.size(), 4);
+    for (const AiScheduledTaskResult &r : cancelRes) {
+        QCOMPARE(r.cancelled, true);
+        QCOMPARE(r.ok, false);
+    }
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)
