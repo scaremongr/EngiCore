@@ -371,7 +371,8 @@ function Test-AiCoreConfiguration {
     Run-MandatoryQTest -StepName "${prefix}_qtest_agent" -Executable $agentProgram -LogPath $agentLog -RequiredSlots $agentSlots
 
     $securitySlots = @(
-        'testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards'
+        'testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards',
+        'testSec02UnifiedOutboundEgressGateAndMockSinkZeroLeak'
     )
     $securityLog = Join-Path $logs "${BuildDir}_security.txt"
     $securityProgram = Join-Path $build 'bin\Release\AiCoreSecurityTests.exe'

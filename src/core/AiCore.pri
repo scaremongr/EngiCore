@@ -62,6 +62,7 @@ HEADERS += \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
     $$PWD/runtime/AiToolCatalog.h \
+    $$PWD/security/AiOutboundEgressGate.h \
     $$PWD/security/AiUnifiedPolicyEngine.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
@@ -128,6 +129,7 @@ SOURCES += \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
+    $$PWD/security/AiOutboundEgressGate.cpp \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
