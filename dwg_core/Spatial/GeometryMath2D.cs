@@ -206,6 +206,49 @@ namespace AiDwgCore.Spatial
         }
     }
 
+    // MINSERT spacing is rotated in the parent's coordinates, independent of the cell scale.
+    internal readonly struct InsertGrid
+    {
+        internal readonly int Rows, Columns;
+        internal readonly Xform2D First;
+        private readonly XY rowStep, columnStep;
+
+        internal InsertGrid(Insert insert)
+        {
+            Rows = Math.Max(1, (int)insert.RowCount);
+            Columns = Math.Max(1, (int)insert.ColumnCount);
+            First = Xform2D.FromInsert(insert);
+            double cos = Math.Cos(insert.Rotation), sin = Math.Sin(insert.Rotation);
+            rowStep = new XY(-insert.RowSpacing * sin, insert.RowSpacing * cos);
+            columnStep = new XY(insert.ColumnSpacing * cos, insert.ColumnSpacing * sin);
+        }
+
+        internal Xform2D CellParent(Xform2D parent, int row, int column)
+        {
+            if (row == 0 && column == 0) return parent;
+            var origin = parent.Apply(row * rowStep.X + column * columnStep.X,
+                row * rowStep.Y + column * columnStep.Y);
+            parent.Dx = origin.X;
+            parent.Dy = origin.Y;
+            return parent;
+        }
+
+        internal Box2D Bounds(Xform2D parent, Box2D firstBounds)
+        {
+            if (!firstBounds.IsValid || (Rows == 1 && Columns == 1)) return firstBounds;
+            // Every coordinate is affine in both indices. Only the grid corners can be extrema.
+            var bounds = firstBounds;
+            for (int r = 0; r < Rows; r += Math.Max(1, Rows - 1))
+            for (int c = 0; c < Columns; c += Math.Max(1, Columns - 1))
+            {
+                var cell = CellParent(parent, r, c);
+                var shift = Xform2D.Translation(cell.Dx - parent.Dx, cell.Dy - parent.Dy);
+                bounds.Include(shift.TransformBox(firstBounds));
+            }
+            return bounds;
+        }
+    }
+
     public struct Xform2D
     {
         public double M11, M12, M21, M22, Dx, Dy;
@@ -1063,16 +1106,17 @@ namespace AiDwgCore.Spatial
                 }
                 else if (ins.Block?.Entities != null && ins.Block.Entities.Count > 0)
                 {
+                    var grid = new InsertGrid(ins);
                     if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
                     {
-                        box.Include(clipBox);
+                        box.Include(grid.Bounds(xf, clipBox));
                     }
                     else
                     {
-                        var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(ins));
+                        var childXf = Xform2D.Multiply(xf, grid.First);
                         var localBlkBox = GetCachedBlockLocalBounds(ins.Block, depth + 1);
                         if (localBlkBox.IsValid)
-                            box.Include(childXf.TransformBox(localBlkBox));
+                            box.Include(grid.Bounds(xf, childXf.TransformBox(localBlkBox)));
                     }
                 }
                 // Include visible non-empty block attributes (never invisible helper attributes at (0,0))

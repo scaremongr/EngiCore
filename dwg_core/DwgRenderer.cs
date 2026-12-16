@@ -1509,26 +1509,16 @@ namespace AiDwgCore
             }
             else if (ent is Insert ins)
             {
-                int rows = Math.Max(1, (int)ins.RowCount);
-                int cols = Math.Max(1, (int)ins.ColumnCount);
-                var baseChildXf = Xform2D.FromInsert(ins);
+                var grid = new InsertGrid(ins);
 
-                for (int r = 0; r < rows && r < 200; r++)
+                for (int r = 0; r < grid.Rows && r < 200; r++)
                 {
-                    for (int c = 0; c < cols && c < 200; c++)
+                    for (int c = 0; c < grid.Columns && c < 200; c++)
                     {
-                        Xform2D instXf = baseChildXf;
-                        if (r > 0 || c > 0)
-                        {
-                            double cos = Math.Cos(ins.Rotation), sin = Math.Sin(ins.Rotation);
-                            double dx = c * ins.ColumnSpacing * cos - r * ins.RowSpacing * sin;
-                            double dy = c * ins.ColumnSpacing * sin + r * ins.RowSpacing * cos;
-                            instXf.Dx += dx;
-                            instXf.Dy += dy;
-                        }
-                        var combinedXf = Xform2D.Multiply(xf, instXf);
+                        var cellParent = grid.CellParent(xf, r, c);
+                        var combinedXf = Xform2D.Multiply(cellParent, grid.First);
 
-                        bool hasClip = XrefResolver.TryGetXClipWorldPolygon(ins, xf, out var clipPoly, out var clipBox);
+                        bool hasClip = XrefResolver.TryGetXClipWorldPolygon(ins, cellParent, out var clipPoly, out var clipBox);
                         if (hasClip)
                             canvas.PushClipPolygon(clipPoly);
 

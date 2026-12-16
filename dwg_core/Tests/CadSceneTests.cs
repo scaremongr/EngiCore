@@ -84,6 +84,32 @@ namespace AiDwgCore.Tests
             check(svg.Contains($"#FF{orange.G:X2}00") && svg.Contains("#0C2238"), "Missing indexed or TrueColor SVG stroke");
         }
 
+        internal static void CheckArrayBounds(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var block = new ACadSharp.Tables.BlockRecord("ARRAY_CELL");
+            doc.BlockRecords.Add(block);
+            block.BlockEntity.BasePoint = new XYZ(1, 1, 0);
+            block.Entities.Add(new Line(new XYZ(1, 1, 0), new XYZ(4, 3, 0)));
+            doc.ModelSpace.Entities.Add(new Insert(block)
+            {
+                InsertPoint = new XYZ(100, 200, 0), XScale = -2, YScale = 3, Rotation = Math.PI / 2,
+                ColumnCount = 3, ColumnSpacing = 12, RowCount = 2, RowSpacing = 20
+            });
+            string path = Path.Combine(root, "array_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
+            var array = reopened.ModelSpace.Entities.OfType<Insert>().Single();
+            check(array.ColumnCount == 3 && array.RowCount == 2, "MINSERT counts lost on round-trip");
+            var bounds = GeometryMath2D.ComputeEntityBounds(array, Xform2D.Identity, 0);
+            check(Math.Abs(bounds.MinX - 74) < 1e-8 && Math.Abs(bounds.MinY - 194) < 1e-8 &&
+                Math.Abs(bounds.MaxX - 100) < 1e-8 && Math.Abs(bounds.MaxY - 224) < 1e-8,
+                $"MINSERT bounds {bounds.MinX},{bounds.MinY}..{bounds.MaxX},{bounds.MaxY}");
+            var index = GeometryMath2D.GetOrBuildBlockSpatialIndex(reopened.ModelSpace);
+            check(index.QueryOrderedIndices(new Box2D(76, 220, 78, 222)).Count == 1,
+                "R-tree misses the last MINSERT cell");
+        }
+
         internal static void CheckSnaps(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "snap_" + Guid.NewGuid().ToString("N"))).FullName;
