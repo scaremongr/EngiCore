@@ -112,20 +112,6 @@
   xcopy /y /q "$(TargetDir)*.exe" "$(AiDwgCoreDeployDir)\"
   xcopy /y /q "$(TargetDir)*.dll" "$(AiDwgCoreDeployDir)\"
   if exist "$(TargetDir)*.config" xcopy /y /q "$(TargetDir)*.config" "$(AiDwgCoreDeployDir)\"
-)
-if exist "$(ProjectDir)..\..\qt\VProjectAll.pro" (
-  if "$(ConfigurationName)" == "Debug" (
-    if not exist "$(ProjectDir)..\..\BUILDSd\bin64\exe\AiDwgCore" mkdir "$(ProjectDir)..\..\BUILDSd\bin64\exe\AiDwgCore"
-    xcopy /y /q "$(TargetDir)*.exe" "$(ProjectDir)..\..\BUILDSd\bin64\exe\AiDwgCore\"
-    xcopy /y /q "$(TargetDir)*.dll" "$(ProjectDir)..\..\BUILDSd\bin64\exe\AiDwgCore\"
-    if exist "$(TargetDir)*.config" xcopy /y /q "$(TargetDir)*.config" "$(ProjectDir)..\..\BUILDSd\bin64\exe\AiDwgCore\"
-  )
-  if "$(ConfigurationName)" == "Release" (
-    if not exist "$(ProjectDir)..\..\BUILDS\bin64\exe\AiDwgCore" mkdir "$(ProjectDir)..\..\BUILDS\bin64\exe\AiDwgCore"
-    xcopy /y /q "$(TargetDir)*.exe" "$(ProjectDir)..\..\BUILDS\bin64\exe\AiDwgCore\"
-    xcopy /y /q "$(TargetDir)*.dll" "$(ProjectDir)..\..\BUILDS\bin64\exe\AiDwgCore\"
-    if exist "$(TargetDir)*.config" xcopy /y /q "$(TargetDir)*.config" "$(ProjectDir)..\..\BUILDS\bin64\exe\AiDwgCore\"
-  )
 )</PostBuildEvent>
   </PropertyGroup>
 </Project>
