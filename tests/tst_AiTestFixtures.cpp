@@ -1,0 +1,158 @@
+#include "AiAgentService.h"
+#include "AiCadOfficeEngine.h"
+#include "AiExcelProEngine.h"
+#include "AiTestFixtures.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include <QtTest>
+
+class tst_AiTestFixtures : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void testDocxAndXlsxGeneratorsAndDeterminism();
+    void testSha256AndCadFixtureCopy();
+    void testJsonContractAndR16Fixtures();
+};
+
+void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
+{
+    QTemporaryDir tmp1;
+    QTemporaryDir tmp2;
+    QVERIFY(tmp1.isValid() && tmp2.isValid());
+
+    QString err;
+    QString r04Old1, r04New1, r04Copy1;
+    QString r04Old2, r04New2, r04Copy2;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp1.path(), r04Old1, r04New1, r04Copy1, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp2.path(), r04Old2, r04New2, r04Copy2, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(r04Old1, {QStringLiteral("Size 15")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(r04New1, {QStringLiteral("Size 25")}, &err), qPrintable(err));
+    QCOMPARE(AiTestFixtures::snapshotFile(r04Old1).sha256, AiTestFixtures::snapshotFile(r04Copy1).sha256);
+
+    // Determinism of semantic text content across two independent temp dirs
+    const QJsonObject read1 = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), r04New1}});
+    const QJsonObject read2 = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), r04New2}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(read1, true, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(read2, true, &err), qPrintable(err));
+    QCOMPARE(read1.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs")).toArray(),
+             read2.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs")).toArray());
+
+    QString r05Old, r05New;
+    QVERIFY2(AiTestFixtures::buildR05DocxPair(tmp1.path(), r05Old, r05New, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(r05Old, {QString(100, QLatin1Char('Q')), QStringLiteral("Size 15")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(r05New, {QString(100, QLatin1Char('Q')), QStringLiteral("Size 25")}, &err), qPrintable(err));
+
+    QString r06Old, r06New;
+    QVERIFY2(AiTestFixtures::buildR06DocxPair(tmp1.path(), r06Old, r06New, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(r06Old, {QStringLiteral("Item"), QStringLiteral("Size"), QStringLiteral("15")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyDocxXmlContains(r06New, {QStringLiteral("Item"), QStringLiteral("Size"), QStringLiteral("15")}, &err), qPrintable(err));
+
+    QString r07Old1, r07New1, r07Copy1;
+    QString r07Old2, r07New2, r07Copy2;
+    QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp1.path(), r07Old1, r07New1, r07Copy1, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildR07XlsxPair(tmp2.path(), r07Old2, r07New2, r07Copy2, &err), qPrintable(err));
+    QCOMPARE(AiTestFixtures::snapshotFile(r07Old1).sha256, AiTestFixtures::snapshotFile(r07Copy1).sha256);
+
+    const QJsonObject xl1 = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), r07New1}});
+    const QJsonObject xl2 = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), r07New2}});
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(xl1, true, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(xl2, true, &err), qPrintable(err));
+    QCOMPARE(xl1.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray(),
+             xl2.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray());
+
+    QString r08OldNo, r08NewNo, r08OldCa, r08NewCa;
+    QVERIFY2(AiTestFixtures::buildR08XlsxPairs(tmp1.path(), r08OldNo, r08NewNo, r08OldCa, r08NewCa, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyXlsxSheetXml(r08OldNo, {QStringLiteral("<f>A2*B2</f>")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyXlsxSheetXml(r08NewNo, {QStringLiteral("<f>A2+B2</f>")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyXlsxSheetXml(r08NewCa, {QStringLiteral("<f>A2+B2</f><v>20</v>")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(
+        AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), r08OldNo}}), true, &err), qPrintable(err));
+
+    QString r09Old, r09New;
+    QVERIFY2(AiTestFixtures::buildR09XlsxPair(tmp1.path(), r09Old, r09New, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyXlsxSheetXml(r09Old, {QStringLiteral("r=\"C2\""), QStringLiteral("r=\"C5\"")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::verifyXlsxSheetXml(r09New, {QStringLiteral("r=\"E2\""), QStringLiteral("r=\"E5\"")}, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(
+        AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), r09New}}), true, &err), qPrintable(err));
+}
+
+void tst_AiTestFixtures::testSha256AndCadFixtureCopy()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString fA = tmp.filePath(QStringLiteral("a.bin"));
+    const QString fB = tmp.filePath(QStringLiteral("b.bin"));
+    {
+        QFile fa(fA), fb(fB);
+        QVERIFY(fa.open(QIODevice::WriteOnly));
+        QVERIFY(fb.open(QIODevice::WriteOnly));
+        fa.write("AiCore-A02-1");
+        fb.write("AiCore-A02-2");
+    }
+    const AiTestFileSnapshot sA = AiTestFixtures::snapshotFile(fA);
+    const AiTestFileSnapshot sB = AiTestFixtures::snapshotFile(fB);
+    QVERIFY(sA.exists && sB.exists);
+    QCOMPARE(sA.size, sB.size);
+    QVERIFY(sA.sha256 != sB.sha256);
+
+    const bool required = AiTestFixtures::isDwgFixturesRequired();
+    QString err;
+    for (const QString &name : {QStringLiteral("m13_raw_plan.dwg"), QStringLiteral("showcase_2_eom_schematic.dwg")}) {
+        const QString src = AiTestFixtures::findDwgFixture(name);
+        if (required) {
+            QVERIFY2(!src.isEmpty(), qPrintable(QStringLiteral(
+                "Required DWG fixture '%1' not found. Run `AiDwgCore.exe --self-test --out-dir artifacts/verify/dwg` "
+                "or set AICORE_VERIFY_DWG_DIR.").arg(name)));
+        }
+        if (!src.isEmpty()) {
+            const QString dst = tmp.filePath(name);
+            QVERIFY2(AiTestFixtures::copyDwgFixture(name, dst, &err), qPrintable(err));
+            QCOMPARE(AiTestFixtures::snapshotFile(dst).sha256, AiTestFixtures::snapshotFile(src).sha256);
+        } else {
+            const QString dst = tmp.filePath(name);
+            QVERIFY2(!AiTestFixtures::copyDwgFixture(name, dst, &err), "copyDwgFixture should return false when missing");
+            QVERIFY2(err.contains(QStringLiteral("AiDwgCore.exe --self-test")), qPrintable(err));
+        }
+    }
+}
+
+void tst_AiTestFixtures::testJsonContractAndR16Fixtures()
+{
+    const QString fxRoot = AiTestFixtures::findTestFixturesDir();
+    QVERIFY2(!fxRoot.isEmpty(), "tests/fixtures directory not found (set AICORE_TEST_FIXTURES_DIR).");
+    const QString r16Dir = QDir(fxRoot).filePath(QStringLiteral("r16"));
+
+    QString err;
+    QJsonObject emptyBlocks, missingBlocks, unknownVer;
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_empty_blocks.json")), emptyBlocks, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_missing_blocks.json")), missingBlocks, &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::readJsonObjectFile(QDir(r16Dir).filePath(QStringLiteral("dwg_inspect_unknown_version.json")), unknownVer, &err), qPrintable(err));
+
+    QVERIFY2(AiTestFixtures::validateDwgInspectJsonContract(emptyBlocks, &err), qPrintable(err));
+
+    QVERIFY2(!AiTestFixtures::validateDwgInspectJsonContract(missingBlocks, &err), "Missing blocks field must fail contract check.");
+    QVERIFY(err.contains(QStringLiteral("blocks")));
+
+    err.clear();
+    QVERIFY2(!AiTestFixtures::validateDwgInspectJsonContract(unknownVer, &err), "Unknown schema_version must fail contract check.");
+    QVERIFY(err.contains(QStringLiteral("999")));
+
+    QJsonObject badType = emptyBlocks;
+    badType.insert(QStringLiteral("blocks"), QStringLiteral("not-an-array"));
+    QVERIFY(!AiTestFixtures::validateDwgInspectJsonContract(badType, &err));
+
+    QVERIFY(AiTestFixtures::validateToolEnvelope(
+        QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), emptyBlocks}}, true, &err));
+    QVERIFY(!AiTestFixtures::validateToolEnvelope(
+        QJsonObject{{QStringLiteral("ok"), false}}, false, &err));
+}
+
+QTEST_MAIN(tst_AiTestFixtures)
+#include "tst_AiTestFixtures.moc"
