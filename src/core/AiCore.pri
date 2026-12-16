@@ -30,6 +30,7 @@ HEADERS += \
     $$PWD/AiLlmClient.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPrivacyShield.h \
+    $$PWD/AiReconciliationEngine.h \
     $$PWD/AiSchedulerManager.h \
     $$PWD/AiSessionStore.h \
     $$PWD/AiToolAccessPolicy.h \
@@ -59,6 +60,7 @@ SOURCES += \
     $$PWD/AiLlmClient.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPrivacyShield.cpp \
+    $$PWD/AiReconciliationEngine.cpp \
     $$PWD/AiSchedulerManager.cpp \
     $$PWD/AiSessionStore.cpp \
     $$PWD/AiToolAccessPolicy.cpp \

@@ -5,6 +5,7 @@
 #include "AiEngineeringTools.h"
 #include "AiExcelProEngine.h"
 #include "AiFileBoundaryPolicy.h"
+#include "AiReconciliationEngine.h"
 #include "AiToolCancellation.h"
 
 #include <QCryptographicHash>
@@ -796,9 +797,10 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
 
     // Aggregated equipment/item counts from DWG blocks vs Excel/Word specifications
     QHash<QString, QPair<QString, double>> dwgItems;  // normKey -> (displayName, count)
-    QHash<QString, QJsonArray> dwgInsertsByKey;      // normKey -> addressable inserts[]
     QHash<QString, QPair<QString, double>> specItems; // normKey -> (displayName, count)
-    QHash<QString, QJsonArray> specSourcesByKey;     // normKey -> addressable spec cell sources[]
+    QList<AiReconcileDwgInsert> reconcileDwgInserts;
+    QList<AiReconcileSpecSource> reconcileSpecSources;
+    QJsonArray reconcileInputVersions;
     int excelRowsScanned = 0;
     int excelHiddenSkipped = 0;
     int excelTotalsSkipped = 0;
@@ -977,7 +979,15 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                     } else {
                         dwgSourceStatus = QStringLiteral("ok");
                     }
-                    // Collect non-stamp block counts from structured blocks[] (never split display strings)
+                    const QString dwgSha = r.value(QStringLiteral("source")).toObject().value(QStringLiteral("sha256")).toString();
+                    reconcileInputVersions.append(QJsonObject{
+                        {QStringLiteral("file"), docLabel},
+                        {QStringLiteral("file_path"), path},
+                        {QStringLiteral("format"), ext},
+                        {QStringLiteral("role"), QStringLiteral("dwg")},
+                        {QStringLiteral("sha256"), dwgSha}
+                    });
+                    // Collect non-stamp block counts from structured blocks[]
                     for (const QJsonValue &bv : r.value("blocks").toArray()) {
                         const QJsonObject bo = bv.toObject();
                         const QString bName = bo.value("name").toString(bo.value("block_name").toString()).trimmed();
@@ -996,24 +1006,54 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                             entry.second += cnt;
                         }
                     }
-                    // Attach addressable individual block inserts for source traceability
-                    for (const QJsonValue &iv : r.value(QStringLiteral("block_inserts")).toArray()) {
-                        const QJsonObject io = iv.toObject();
-                        const QString bName = io.value(QStringLiteral("name")).toString(io.value(QStringLiteral("block_name")).toString()).trimmed();
-                        const QString nk = normalizeItemKey(bName);
-                        if (nk.isEmpty() || !dwgItems.contains(nk)) continue;
-                        QJsonArray list = dwgInsertsByKey.value(nk);
-                        list.append(QJsonObject{
-                            {QStringLiteral("insert_id"), io.value(QStringLiteral("insert_id"))},
-                            {QStringLiteral("handle"), io.value(QStringLiteral("handle"))},
-                            {QStringLiteral("layer"), io.value(QStringLiteral("layer"))},
-                            {QStringLiteral("layout"), io.value(QStringLiteral("layout"))},
-                            {QStringLiteral("space"), io.value(QStringLiteral("space"))},
-                            {QStringLiteral("source_kind"), io.value(QStringLiteral("source_kind"))},
-                            {QStringLiteral("xref_name"), io.value(QStringLiteral("xref_name"))},
-                            {QStringLiteral("source_file"), io.value(QStringLiteral("source_file"))}
-                        });
-                        dwgInsertsByKey.insert(nk, list);
+                    // Collect structured individual inserts for AiReconciliationEngine (B03)
+                    const QJsonArray insertsArr = r.value(QStringLiteral("block_inserts")).toArray();
+                    if (!insertsArr.isEmpty()) {
+                        for (const QJsonValue &iv : insertsArr) {
+                            const QJsonObject io = iv.toObject();
+                            AiReconcileDwgInsert ins;
+                            ins.file = docLabel;
+                            ins.fileSha256 = dwgSha;
+                            ins.insertId = io.value(QStringLiteral("insert_id")).toString();
+                            ins.handle = io.value(QStringLiteral("handle")).toString();
+                            ins.name = io.value(QStringLiteral("name")).toString(io.value(QStringLiteral("block_name")).toString()).trimmed();
+                            ins.blockName = io.value(QStringLiteral("block_name")).toString(ins.name).trimmed();
+                            ins.layer = io.value(QStringLiteral("layer")).toString();
+                            ins.layout = io.value(QStringLiteral("layout")).toString();
+                            ins.space = io.value(QStringLiteral("space")).toString(QStringLiteral("ModelSpace"));
+                            ins.isPaperSpace = io.value(QStringLiteral("is_paper_space")).toBool(ins.space == QLatin1String("PaperSpace"));
+                            ins.isXref = io.value(QStringLiteral("source_kind")).toString() == QLatin1String("xref");
+                            ins.xrefName = io.value(QStringLiteral("xref_name")).toString();
+                            ins.sourceKind = io.value(QStringLiteral("source_kind")).toString(QStringLiteral("host"));
+                            ins.attributes = io.value(QStringLiteral("attributes")).toObject();
+                            ins.groupMultiplier = -1.0; // auto-resolve group notation/attributes
+                            reconcileDwgInserts.append(ins);
+                        }
+                    } else {
+                        // Fallback for minimal synthetic fixtures without block_inserts[]
+                        for (const QJsonValue &bv : r.value(QStringLiteral("blocks")).toArray()) {
+                            const QJsonObject bo = bv.toObject();
+                            const QString bName = bo.value(QStringLiteral("name")).toString(bo.value(QStringLiteral("block_name")).toString()).trimmed();
+                            const int cnt = qMax(0, bo.value(QStringLiteral("count")).toInt(0));
+                            for (int k = 0; k < cnt; ++k) {
+                                AiReconcileDwgInsert ins;
+                                ins.file = docLabel;
+                                ins.fileSha256 = dwgSha;
+                                ins.insertId = QStringLiteral("%1#%2").arg(bName).arg(k + 1);
+                                ins.handle = QStringLiteral("SYN%1").arg(k + 1);
+                                ins.name = bName;
+                                ins.blockName = bName;
+                                ins.layer = bo.value(QStringLiteral("layer")).toString();
+                                ins.layout = bo.value(QStringLiteral("layout")).toString(QStringLiteral("Model"));
+                                ins.space = bo.value(QStringLiteral("space")).toString(QStringLiteral("ModelSpace"));
+                                ins.isPaperSpace = bo.value(QStringLiteral("is_paper_space")).toBool(false);
+                                ins.isXref = bo.value(QStringLiteral("is_xref")).toBool(false);
+                                ins.xrefName = bo.value(QStringLiteral("xref_name")).toString();
+                                ins.sourceKind = ins.isXref ? QStringLiteral("xref") : QStringLiteral("host");
+                                ins.groupMultiplier = 1.0;
+                                reconcileDwgInserts.append(ins);
+                            }
+                        }
                     }
                 }
             } else {
@@ -1088,6 +1128,23 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 excelHiddenSkipped += specRes.totalHiddenRowsSkipped;
                 excelTotalsSkipped += specRes.totalTotalsRowsSkipped;
 
+                QString excelSha;
+                {
+                    QFile ef(path);
+                    if (ef.open(QIODevice::ReadOnly)) {
+                        QCryptographicHash h(QCryptographicHash::Sha256);
+                        while (!ef.atEnd()) h.addData(ef.read(65536));
+                        excelSha = QString::fromLatin1(h.result().toHex());
+                    }
+                }
+                reconcileInputVersions.append(QJsonObject{
+                    {QStringLiteral("file"), docLabel},
+                    {QStringLiteral("file_path"), path},
+                    {QStringLiteral("format"), ext},
+                    {QStringLiteral("role"), QStringLiteral("specification")},
+                    {QStringLiteral("sha256"), excelSha}
+                });
+
                 for (const AiExcelSpecItem &it : specRes.items) {
                     const QString keySource = !it.mark.isEmpty() ? it.mark : it.name;
                     const QString nk = normalizeItemKey(keySource);
@@ -1095,27 +1152,25 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                         auto &entry = specItems[nk];
                         if (entry.first.isEmpty()) entry.first = keySource;
                         entry.second += it.qty;
-                        QJsonArray srcs = specSourcesByKey.value(nk);
-                        srcs.append(QJsonObject{
-                            {QStringLiteral("file"), docLabel},
-                            {QStringLiteral("file_path"), path},
-                            {QStringLiteral("sheet"), it.sheet},
-                            {QStringLiteral("row"), it.row},
-                            {QStringLiteral("name"), it.name},
-                            {QStringLiteral("mark"), it.mark},
-                            {QStringLiteral("code"), it.code},
-                            {QStringLiteral("name_ref"), it.nameRef},
-                            {QStringLiteral("qty_ref"), it.qtyRef},
-                            {QStringLiteral("address"), it.qtyAddress},
-                            {QStringLiteral("unit"), it.unit},
-                            {QStringLiteral("qty"), it.qty},
-                            {QStringLiteral("formula"), it.qtyFormula},
-                            {QStringLiteral("has_cache"), it.qtyHasCachedValue},
-                            {QStringLiteral("value_type"), it.qtyValueType},
-                            {QStringLiteral("template_kind"), it.templateKind}
-                        });
-                        specSourcesByKey.insert(nk, srcs);
                     }
+                    AiReconcileSpecSource src;
+                    src.file = docLabel;
+                    src.fileSha256 = excelSha;
+                    src.sheet = it.sheet;
+                    src.row = it.row;
+                    src.name = it.name;
+                    src.mark = it.mark;
+                    src.code = it.code;
+                    src.nameRef = it.nameRef;
+                    src.qtyRef = it.qtyRef;
+                    src.address = it.qtyAddress;
+                    src.unit = it.unit;
+                    src.qty = it.qty;
+                    src.formula = it.qtyFormula;
+                    src.hasCache = it.qtyHasCachedValue;
+                    src.valueType = it.qtyValueType;
+                    src.templateKind = it.templateKind;
+                    reconcileSpecSources.append(src);
                 }
 
                 for (const AiExcelSpecItem &u : specRes.uncertainItems) {
@@ -1315,19 +1370,22 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         }
     }
 
-    // E. Cross-check equipment/block quantities between DWG drawings and Excel specifications!
+    // E. Cross-check equipment/block quantities between DWG drawings and Excel specifications via AiReconciliationEngine (B03)!
     QJsonArray crossMatches;
     bool crossCheckExecuted = false;
     QString crossCheckStatus = QStringLiteral("not_executed");
     QString crossCheckReason;
+    AiReconciliationResult reconcileResult;
+    reconcileResult.countingScope = AiReconciliationEngine::countingScopeName(
+        AiReconciliationEngine::parseCountingScope(args.value(QStringLiteral("counting_scope")).toString()));
 
     if (dwgRequested && excelRequested) {
         if (!dwgContractValid) {
             crossCheckReason = dwgContractReason;
         } else if (dwgInspectFailed || excelReadFailed) {
             crossCheckReason = QStringLiteral("Сверка DWG ↔ Excel не выполнена из-за ошибки чтения DWG или Excel.");
-        } else if (dwgItems.isEmpty() || specItems.isEmpty()) {
-            crossCheckReason = dwgItems.isEmpty()
+        } else if (reconcileDwgInserts.isEmpty() || reconcileSpecSources.isEmpty()) {
+            crossCheckReason = reconcileDwgInserts.isEmpty()
                 ? QStringLiteral("Сверка DWG ↔ Excel не выполнена: в чертежах DWG не найдено учитываемых блоков.")
                 : QStringLiteral("Сверка DWG ↔ Excel не выполнена: в спецификациях Excel не найдено подходящих строк с количеством.");
         } else {
@@ -1335,66 +1393,105 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             crossCheckStatus = (dwgTruncated || excelTruncated) ? QStringLiteral("partial") : QStringLiteral("executed");
             crossCheckReason = (dwgTruncated || excelTruncated)
                 ? QStringLiteral("Сверка выполнена частично: входные данные были усечены лимитами чтения.")
-                : QStringLiteral("Сверка позиций DWG ↔ Excel выполнена.");
-            for (auto dit = dwgItems.constBegin(); dit != dwgItems.constEnd(); ++dit) {
-                const QString &dKey = dit.key();
-                const QString &dName = dit.value().first;
-                const double dQty = dit.value().second;
+                : QStringLiteral("Двусторонняя сверка позиций DWG ↔ Excel выполнена.");
 
-                QString matchedSpecKey;
-                if (specItems.contains(dKey)) {
-                    matchedSpecKey = dKey;
-                } else {
-                    for (auto sit = specItems.constBegin(); sit != specItems.constEnd(); ++sit) {
-                        if (sit.key().contains(dKey) || dKey.contains(sit.key())) {
-                            matchedSpecKey = sit.key();
-                            break;
-                        }
-                    }
+            // Sort input versions deterministically by file name & sha256 so input order never changes results
+            QList<QJsonObject> verList;
+            for (const QJsonValue &vv : reconcileInputVersions) verList.append(vv.toObject());
+            std::sort(verList.begin(), verList.end(), [](const QJsonObject &a, const QJsonObject &b) {
+                if (a.value(QStringLiteral("file")).toString() != b.value(QStringLiteral("file")).toString()) {
+                    return a.value(QStringLiteral("file")).toString() < b.value(QStringLiteral("file")).toString();
                 }
+                return a.value(QStringLiteral("sha256")).toString() < b.value(QStringLiteral("sha256")).toString();
+            });
+            QJsonArray sortedVersions;
+            for (const QJsonObject &vo : verList) sortedVersions.append(vo);
 
-                if (matchedSpecKey.isEmpty()) {
-                    addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация"), dName, 0,
-                               QStringLiteral("Блок/элемент «%1» (на чертежах: %2 шт.) не найден в спецификации Excel.")
-                                   .arg(dName).arg(dQty, 0, 'g', 6),
-                               QStringLiteral("Проверьте, включена ли позиция в спецификацию оборудования/материалов."));
-                } else {
-                    const double sQty = specItems.value(matchedSpecKey).second;
-                    const QString sName = specItems.value(matchedSpecKey).first;
-                    const QJsonArray itemInserts = dwgInsertsByKey.value(dKey);
-                    const QJsonArray specSrcs = specSourcesByKey.value(matchedSpecKey);
-                    const QJsonObject firstSpecSrc = specSrcs.isEmpty() ? QJsonObject{} : specSrcs.first().toObject();
-                    const QString specAddress = firstSpecSrc.value(QStringLiteral("address")).toString();
-                    const QString specQtyRef = firstSpecSrc.value(QStringLiteral("qty_ref")).toString();
-                    const QString specUnit = firstSpecSrc.value(QStringLiteral("unit")).toString();
-                    const double delta = sQty - dQty;
-                    const double absDiff = qAbs(delta);
+            AiReconciliationOptions recOpts;
+            recOpts.countingScope = AiReconciliationEngine::parseCountingScope(
+                args.value(QStringLiteral("counting_scope")).toString());
+            recOpts.dedupPaperSpaceDuplicates = args.value(QStringLiteral("dedup_paper_repeats")).toBool(false);
+            recOpts.inputVersions = sortedVersions;
 
+            const QJsonObject dictObj = args.value(QStringLiteral("project_dictionary")).toObject();
+            for (auto it = dictObj.constBegin(); it != dictObj.constEnd(); ++it) {
+                recOpts.projectDictionary.insert(it.key(), it.value().toString());
+            }
+            const QJsonArray unitsArr = args.value(QStringLiteral("allowed_units")).toArray();
+            if (!unitsArr.isEmpty()) {
+                for (const QJsonValue &uv : unitsArr) {
+                    recOpts.allowedUnits.insert(AiReconciliationEngine::normalizeUnit(uv.toString()));
+                }
+            }
+
+            reconcileResult = AiReconciliationEngine::reconcile(reconcileDwgInserts, reconcileSpecSources, recOpts);
+
+            for (const AiReconciliationEntry &e : reconcileResult.items) {
+                const QJsonObject firstSpecSrc = e.specSources.isEmpty() ? QJsonObject{} : e.specSources.first().toObject();
+                const QString specAddress = firstSpecSrc.value(QStringLiteral("address")).toString();
+                const QString specQtyRef = firstSpecSrc.value(QStringLiteral("qty_ref")).toString();
+
+                if (e.resultType == QLatin1String("matched") ||
+                    e.resultType == QLatin1String("quantity_mismatch") ||
+                    e.resultType == QLatin1String("unit_mismatch") ||
+                    e.resultType == QLatin1String("ambiguous")) {
                     crossMatches.append(QJsonObject{
-                        {"dwg_item", dName},
-                        {"spec_item", sName},
-                        {"dwg_qty", dQty},
-                        {"spec_qty", sQty},
-                        {"delta", delta},
-                        {"abs_diff", absDiff},
-                        {"unit", specUnit},
+                        {"item_key", e.itemKey},
+                        {"rule_id", e.ruleId},
+                        {"result_type", e.resultType},
+                        {"dwg_item", e.dwgItem},
+                        {"spec_item", e.specItem},
+                        {"dwg_qty", e.dwgQty},
+                        {"spec_qty", e.specQty},
+                        {"delta", e.delta},
+                        {"abs_diff", e.absDiff},
+                        {"unit", e.unit},
+                        {"unit_compatible", e.unitCompatible},
                         {"spec_qty_ref", specQtyRef},
                         {"spec_address", specAddress},
-                        {"spec_sources", specSrcs},
-                        {"match", absDiff < 0.001},
-                        {"dwg_inserts", itemInserts}
+                        {"spec_sources", e.specSources},
+                        {"match", e.resultType == QLatin1String("matched")},
+                        {"dwg_inserts", e.dwgSources},
+                        {"candidates", e.candidates},
+                        {"input_versions", e.inputVersions},
+                        {"explanation", e.explanation}
                     });
-                    if (absDiff >= 0.001) {
-                        const QString addrHint = specAddress.isEmpty() ? QStringLiteral("адрес не определён") : specAddress;
-                        addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),
-                                   QStringLiteral("%1 ↔ %2").arg(dName, sName), 0,
-                                   QStringLiteral("Расхождение количества на %1: на чертежах DWG — %2, в спецификации Excel (%3) — %4!")
-                                       .arg(absDiff, 0, 'g', 6)
-                                       .arg(dQty, 0, 'g', 6)
-                                       .arg(addrHint)
-                                       .arg(sQty, 0, 'g', 6),
-                                   QStringLiteral("Актуализируйте количество в ячейке %1 или проверьте расстановку блоков на чертеже.").arg(addrHint));
-                    }
+                }
+
+                if (e.resultType == QLatin1String("quantity_mismatch")) {
+                    const QString addrHint = specAddress.isEmpty() ? QStringLiteral("адрес не определён") : specAddress;
+                    addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),
+                               QStringLiteral("%1 ↔ %2").arg(e.dwgItem, e.specItem), 0,
+                               QStringLiteral("Расхождение количества на %1 [%2]: на чертежах DWG — %3, в спецификации Excel (%4) — %5!")
+                                   .arg(e.absDiff, 0, 'g', 6)
+                                   .arg(e.ruleId)
+                                   .arg(e.dwgQty, 0, 'g', 6)
+                                   .arg(addrHint)
+                                   .arg(e.specQty, 0, 'g', 6),
+                               QStringLiteral("Актуализируйте количество в ячейке %1 или проверьте расстановку блоков на чертеже.").arg(addrHint));
+                } else if (e.resultType == QLatin1String("unit_mismatch")) {
+                    addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация (единицы)"),
+                               QStringLiteral("%1 ↔ %2").arg(e.dwgItem, e.specItem), 0,
+                               e.explanation,
+                               QStringLiteral("Приведите единицы измерения в спецификации к штучному учёту или задайте правило пересчёта."));
+                } else if (e.resultType == QLatin1String("ambiguous")) {
+                    addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация (неоднозначность)"),
+                               e.dwgItem, 0,
+                               e.explanation,
+                               QStringLiteral("Добавьте однозначное сопоставление в словарь проекта (project_dictionary)."));
+                } else if (e.resultType == QLatin1String("only_in_dwg")) {
+                    addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация"), e.dwgItem, 0,
+                               QStringLiteral("Блок/элемент «%1» (на чертежах: %2 шт.) не найден в спецификации Excel.")
+                                   .arg(e.dwgItem).arg(e.dwgQty, 0, 'g', 6),
+                               QStringLiteral("Проверьте, включена ли позиция в спецификацию оборудования/материалов."));
+                } else if (e.resultType == QLatin1String("only_in_spec")) {
+                    const QString addrHint = specAddress.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(specAddress);
+                    addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация"), e.specItem, 0,
+                               QStringLiteral("Позиция спецификации «%1»%2 (кол-во: %3%4) отсутствует на чертежах DWG.")
+                                   .arg(e.specItem, addrHint)
+                                   .arg(e.specQty, 0, 'g', 6)
+                                   .arg(e.unit.isEmpty() ? QString() : (QStringLiteral(" ") + e.unit)),
+                               QStringLiteral("Проверьте расстановку соответствующего блока на чертеже или правило словаря проекта."));
                 }
             }
         }
@@ -1537,6 +1634,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         {"info_count", infoCount},
         {"total_findings", findings.size()},
         {"cross_matches", crossMatches},
+        {"reconciliation", reconcileResult.toJson()},
         {"findings", findings},
         {"status", statusStr}
     };

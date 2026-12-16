@@ -61,6 +61,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiLlmClient.h
     src/core/AiOoxmlArchive.h
     src/core/AiPrivacyShield.h
+    src/core/AiReconciliationEngine.h
     src/core/AiSchedulerManager.h
     src/core/AiSessionStore.h
     src/core/AiToolAccessPolicy.h
@@ -91,6 +92,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiLlmClient.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPrivacyShield.cpp
+    src/core/AiReconciliationEngine.cpp
     src/core/AiSchedulerManager.cpp
     src/core/AiSessionStore.cpp
     src/core/AiToolAccessPolicy.cpp

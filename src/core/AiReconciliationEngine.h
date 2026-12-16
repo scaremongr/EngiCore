@@ -1,0 +1,137 @@
+#ifndef AIRECONCILIATIONENGINE_H
+#define AIRECONCILIATIONENGINE_H
+
+#include "AiCore_global.h"
+
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+
+enum class AiCountingScope {
+    ModelOnly = 0,
+    ModelAndPaper = 1,
+    ModelAndXref = 2,
+    All = 3
+};
+
+struct AICORE_EXPORT AiReconcileDwgInsert {
+    QString file;
+    QString fileSha256;
+    QString insertId;
+    QString handle;
+    QString name;
+    QString blockName;
+    QString layer;
+    QString layout;
+    QString space;          // "ModelSpace" | "PaperSpace"
+    bool isPaperSpace = false;
+    bool isXref = false;
+    QString xrefName;
+    QString sourceKind;     // "host" | "xref"
+    QJsonObject attributes;
+    double groupMultiplier = 1.0; // <= 0 triggers auto-detection from attributes
+};
+
+struct AICORE_EXPORT AiReconcileSpecSource {
+    QString file;
+    QString fileSha256;
+    QString sheet;
+    int row = 0;
+    QString name;
+    QString mark;
+    QString code;
+    QString nameRef;
+    QString qtyRef;
+    QString address;
+    QString unit;
+    double qty = 0.0;
+    QString formula;
+    bool hasCache = false;
+    QString valueType;
+    QString templateKind;
+};
+
+struct AICORE_EXPORT AiReconciliationOptions {
+    AiCountingScope countingScope = AiCountingScope::ModelOnly;
+    bool dedupPaperSpaceDuplicates = false;
+    QSet<QString> allowedUnits; // normalized lowercase; empty set => default discrete units
+    QHash<QString, QString> projectDictionary; // alias key -> canonical target key
+    QStringList excludeNamePatterns;
+    QJsonArray inputVersions;
+};
+
+struct AICORE_EXPORT AiReconciliationExcludedEntry {
+    QString itemKey;
+    QString name;
+    QString insertId;
+    QString handle;
+    QString space;
+    QString layout;
+    QString sourceKind;
+    QString file;
+    QString reason; // "excluded_paper_space" | "excluded_xref" | "excluded_stamp_or_frame" | "excluded_paper_duplicate" | "excluded_by_pattern"
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiReconciliationEntry {
+    QString itemKey;
+    QString ruleId;      // "exact_key" | "project_dictionary" | "ambiguous_candidates" | "only_in_dwg" | "only_in_spec"
+    QString resultType;  // "matched" | "quantity_mismatch" | "only_in_dwg" | "only_in_spec" | "ambiguous" | "unit_mismatch"
+    QString dwgItem;
+    QString specItem;
+    double dwgQty = 0.0;
+    double specQty = 0.0;
+    double delta = 0.0;
+    double absDiff = 0.0;
+    QString unit;
+    bool unitCompatible = true;
+    QJsonArray dwgSources;
+    QJsonArray specSources;
+    QJsonArray candidates;
+    QJsonArray inputVersions;
+    QString explanation;
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiReconciliationResult {
+    int schemaVersion = 1;
+    QString rulesVersion = QStringLiteral("b03_v1");
+    QString countingScope = QStringLiteral("model_only");
+    QList<AiReconciliationEntry> items;
+    QList<AiReconciliationExcludedEntry> excludedItems;
+    QJsonArray inputVersions;
+
+    int matchedCount = 0;
+    int mismatchCount = 0;
+    int onlyInDwgCount = 0;
+    int onlyInSpecCount = 0;
+    int ambiguousCount = 0;
+    int unitMismatchCount = 0;
+    int excludedCount = 0;
+
+    QJsonObject toJson() const;
+};
+
+/// Standalone deterministic DWG <-> Excel bilateral reconciliation module (B03).
+/// Independent of QtWidgets, LLM clients, or host database state.
+class AICORE_EXPORT AiReconciliationEngine
+{
+public:
+    static QString normalizeKey(const QString &raw);
+    static QString normalizeUnit(const QString &unitRaw);
+    static QSet<QString> defaultDiscreteUnits();
+    static bool isUnitCompatible(const QString &unitRaw, const QSet<QString> &allowedUnits);
+
+    static AiCountingScope parseCountingScope(const QString &scopeStr);
+    static QString countingScopeName(AiCountingScope scope);
+
+    static AiReconciliationResult reconcile(const QList<AiReconcileDwgInsert> &dwgInserts,
+                                            const QList<AiReconcileSpecSource> &specSources,
+                                            const AiReconciliationOptions &options = AiReconciliationOptions{});
+};
+
+#endif // AIRECONCILIATIONENGINE_H

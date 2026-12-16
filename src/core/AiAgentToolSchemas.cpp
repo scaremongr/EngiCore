@@ -1142,6 +1142,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"max_files", propInt("Maximum project files to inspect in one run (default 15, max 40).")},
             {"check_norms", propBool("Also run outdated GOST/SP check on Word docs (default true).")},
             {"check_dwg_clashes", propBool("When 2+ DWG drawings are audited, also run inter-discipline clash coordination (coordinate_project_drawings) and include clashes + composite PNG (default true).")},
+            {"counting_scope", propString("DWG block counting scope: 'model_only' (default), 'model_and_paper', 'model_and_xref', or 'all'.")},
+            {"project_dictionary", propObject("Optional alias map {dwg_or_spec_alias: canonical_key} for deterministic matching without substring guessing.")},
             {"generate_report_docx", propBool("Generate consolidated GIP remarks Word report (default false).")},
             {"generate_report_xlsx", propBool("Generate consolidated GIP remarks Excel report (default false).")}
         }));

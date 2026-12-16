@@ -295,7 +295,8 @@ function Test-AiCoreConfiguration {
         'testA07OoxmlDocxXlsxReadingAndSafety',
         'testA08LocalPilotProfileZeroOutboundAndRestore',
         'testB01DwgStructuredBlockInsertsContractAndPagination',
-        'testB02ExcelFullSpecReaderFormulasAndTemplates'
+        'testB02ExcelFullSpecReaderFormulasAndTemplates',
+        'testB03ProvableTwoWayReconciliationR14AndDeterminism'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
