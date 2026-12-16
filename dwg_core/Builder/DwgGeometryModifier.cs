@@ -734,6 +734,8 @@ namespace AiDwgCore.Builder
                         foreach (var (blk, ent) in sources)
                         {
                             Entity created = null;
+                            if (HasCurvedSegments(ent))
+                                throw new ArgumentException($"operations[{i}] offset: дуговые сегменты полилинии #{DwgHelpers.FormatHandle(ent.Handle)} не поддерживаются.");
                             if (ent is Line ln)
                             {
                                 var pts = new List<XY> { new XY(ln.StartPoint.X, ln.StartPoint.Y), new XY(ln.EndPoint.X, ln.EndPoint.Y) };
@@ -817,6 +819,8 @@ namespace AiDwgCore.Builder
 
                         foreach (var (blk, ent) in clipTargets)
                         {
+                            if (HasCurvedSegments(ent))
+                                throw new ArgumentException($"operations[{i}] clip_to_polygon: дуговые сегменты полилинии #{DwgHelpers.FormatHandle(ent.Handle)} не поддерживаются.");
                             if (ent is Line ln)
                             {
                                 var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
@@ -858,6 +862,8 @@ namespace AiDwgCore.Builder
                                         new List<List<XY>> { pts },
                                         clipRings,
                                         keepInside ? PolyBoolOp.Intersect : PolyBoolOp.Subtract);
+                                    if (boolRes.Holes.Count != 0)
+                                        throw new ArgumentException($"operations[{i}] clip_to_polygon: результат для #{DwgHelpers.FormatHandle(ent.Handle)} содержит отверстия, не представимые одной полилинией.");
                                     double origArea = Math.Abs(PolygonBoolean2D.SignedArea(pts));
                                     if (boolRes.Outers.Count == 1 && Math.Abs(boolRes.TotalArea - origArea) <= Math.Max(1e-3, origArea * 1e-4))
                                         continue;
@@ -1440,6 +1446,15 @@ namespace AiDwgCore.Builder
                    (spec.Value<bool?>("select_all") ?? false);
         }
 
+        private static bool HasCurvedSegments(Entity entity)
+        {
+            if (entity is LwPolyline lw)
+                return lw.Vertices.Take(lw.Vertices.Count - (lw.IsClosed ? 0 : 1)).Any(v => v.Bulge != 0);
+            if (entity is Polyline2D pl)
+                return pl.Vertices.Take(pl.Vertices.Count - (pl.IsClosed ? 0 : 1)).Any(v => v.Bulge != 0);
+            return false;
+        }
+
         private static List<XY> ParsePolygonXY(JToken tok)
         {
             if (!(tok is JArray arr) || arr.Count < 2) return null;
@@ -1550,7 +1565,6 @@ namespace AiDwgCore.Builder
             int edgeCount = closed ? n : (n - 1);
             var offA = new XY[edgeCount];
             var offB = new XY[edgeCount];
-            var normals = new XY[edgeCount];
             for (int i = 0; i < edgeCount; i++)
             {
                 XY a = pts[i], b = pts[(i + 1) % n];
@@ -1558,7 +1572,6 @@ namespace AiDwgCore.Builder
                 double len = Math.Sqrt(dx * dx + dy * dy);
                 if (len < 1e-9) return null;
                 double nx = -dy / len, ny = dx / len; // Left-hand unit normal
-                normals[i] = new XY(nx, ny);
                 offA[i] = new XY(a.X + nx * signedDist, a.Y + ny * signedDist);
                 offB[i] = new XY(b.X + nx * signedDist, b.Y + ny * signedDist);
             }
@@ -1586,9 +1599,19 @@ namespace AiDwgCore.Builder
                 return result;
             }
 
+            // An inward offset can pass through a collapsed state and recover the same winding
+            // (e.g. a square past its inradius). Every surviving edge must still run forwards.
+            double origAreaSign = Math.Sign(PolygonBoolean2D.SignedArea(pts));
+            bool inward = signedDist * origAreaSign > 0;
+            bool Advances(int edge, XY from, XY to)
+            {
+                XY a = pts[edge], b = pts[(edge + 1) % n];
+                return (to.X - from.X) * (b.X - a.X) + (to.Y - from.Y) * (b.Y - a.Y) > 0;
+            }
             for (int i = 0; i < n; i++)
             {
                 int prev = (i + n - 1) % n;
+                int join = result.Count;
                 if (PolygonBoolean2D.LineLineIntersection(offA[prev], offB[prev], offA[i], offB[i], out XY hit) &&
                     GeometryMath2D.Distance(hit, pts[i]) <= miterLimit)
                 {
@@ -1599,10 +1622,11 @@ namespace AiDwgCore.Builder
                     result.Add(offB[prev]);
                     result.Add(offA[i]);
                 }
+                if (inward && i > 0 && !Advances(prev, result[join - 1], result[join])) return null;
             }
+            if (inward && !Advances(n - 1, result[result.Count - 1], result[0])) return null;
 
             // Reject inverted / collapsed inner offsets
-            double origAreaSign = Math.Sign(PolygonBoolean2D.SignedArea(pts));
             double newArea = PolygonBoolean2D.SignedArea(result);
             if (Math.Abs(newArea) < 1e-5 || Math.Sign(newArea) != origAreaSign)
                 return null;
