@@ -228,8 +228,12 @@ namespace AiDwgCore.Spatial
                     {
                         if (chart == 1 && Math.Abs(root) == 1) continue; // both seams belong to chart zero
                         double t = 2 * Math.Atan(root) + chart * Math.PI;
-                        if (GeometryMath2D.OnSweep(t, start, sweep))
-                            Consider(At(c, u, v, t));
+                        if (!GeometryMath2D.OnSweep(t, start, sweep)) continue;
+                        // Keep the half-angle representation for reconstruction. In particular
+                        // z = 0, +1 and -1 give exact axis coordinates in both charts.
+                        double factor = (chart == 0 ? 1 : -1) / (1 + root * root);
+                        double cos = (1 - root * root) * factor, sin = 2 * root * factor;
+                        Consider(new XY(c.X + u.X * cos + v.X * sin, c.Y + u.Y * cos + v.Y * sin));
                     }
                     pu = -pu;
                     pv = -pv;
@@ -244,14 +248,25 @@ namespace AiDwgCore.Spatial
             }
 
             double angle = Math.Atan2(pv, pu);
-            if (GeometryMath2D.OnSweep(angle, start, sweep)) Consider(At(c, u, v, angle));
+            // Reconstruct circular feet radially. sin(pi) would displace an exact axis hit.
+            double distance = GeometryMath2D.Distance(c, query);
+            double scale = Math.Sqrt(uu) / distance;
+            if (!Finite(scale))
+            {
+                double max = Math.Max(Math.Abs(dx), Math.Abs(dy));
+                dx /= max;
+                dy /= max;
+                scale = Math.Sqrt(uu) / Math.Sqrt(dx * dx + dy * dy);
+            }
+            if (GeometryMath2D.OnSweep(angle, start, sweep))
+                Consider(distance == Math.Sqrt(uu) ? query : new XY(c.X + dx * scale, c.Y + dy * scale));
             else if (!perpendicular)
             {
                 Consider(At(c, u, v, start));
                 Consider(At(c, u, v, start + sweep));
             }
             if (perpendicular && GeometryMath2D.OnSweep(angle + Math.PI, start, sweep))
-                Consider(At(c, u, v, angle + Math.PI));
+                Consider(new XY(c.X - dx * scale, c.Y - dy * scale));
             return true;
         }
 

@@ -6,7 +6,7 @@ using CSMath;
 
 namespace AiDwgCore.Spatial
 {
-    internal static class EntitySnaps
+    internal static partial class EntitySnaps
     {
         internal readonly struct CurveSource
         {
@@ -107,10 +107,15 @@ namespace AiDwgCore.Spatial
 
         private static int Compare(CurveSource a, CurveSource b)
         {
-            int cmp = a.Item.RootHandle.CompareTo(b.Item.RootHandle);
-            if (cmp == 0) cmp = a.Item.EntityHandle.CompareTo(b.Item.EntityHandle);
-            if (cmp == 0) cmp = string.CompareOrdinal(a.Item.InsertPath, b.Item.InsertPath);
+            int cmp = CompareOccurrence(a.Item, b.Item);
             return cmp == 0 ? a.Segment.CompareTo(b.Segment) : cmp;
+        }
+
+        private static int CompareOccurrence(SpatialItem a, SpatialItem b)
+        {
+            int cmp = a.RootHandle.CompareTo(b.RootHandle);
+            if (cmp == 0) cmp = a.EntityHandle.CompareTo(b.EntityHandle);
+            return cmp == 0 ? string.CompareOrdinal(a.InsertPath, b.InsertPath) : cmp;
         }
 
         // Local geometry only. The interactive preview samples long polylines.
