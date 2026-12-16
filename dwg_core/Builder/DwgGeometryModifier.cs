@@ -29,9 +29,9 @@ namespace AiDwgCore.Builder
         }
 
         // Resolve the entire batch before loading a mutable drawing, importing libraries or running scripts.
-        private static List<(GeometryAction action, JObject spec)> ValidateOperations(JArray ops)
+        private static List<(GeometryAction action, JObject spec, HashSet<ulong> handles)> ValidateOperations(JArray ops)
         {
-            var result = new List<(GeometryAction, JObject)>(ops.Count);
+            var result = new List<(GeometryAction, JObject, HashSet<ulong>)>(ops.Count);
             for (int i = 0; i < ops.Count; i++)
             {
                 if (!(ops[i] is JObject raw))
@@ -66,9 +66,56 @@ namespace AiDwgCore.Builder
                     "run_script" or "cad_script" or "script" => GeometryAction.RunScript,
                     _ => throw new ArgumentException($"operations[{i}]: неизвестное действие action '{value}'.")
                 };
-                result.Add((action, spec));
+                HashSet<ulong> handles = null;
+                if (action is GeometryAction.Delete or GeometryAction.Move or GeometryAction.Rotate
+                    or GeometryAction.Scale or GeometryAction.Mirror or GeometryAction.Copy
+                    or GeometryAction.SetProperties or GeometryAction.Stretch or GeometryAction.Offset
+                    or GeometryAction.ClipToPolygon or GeometryAction.MatchProperties)
+                {
+                    handles = ValidateTargetFilter(spec, $"operations[{i}] {value}");
+                }
+                result.Add((action, spec, handles));
             }
             return result;
+        }
+
+        // Dropping a malformed handle or window would widen the selection to the remaining filters.
+        private static HashSet<ulong> ValidateTargetFilter(JObject spec, string context)
+        {
+            var handles = new HashSet<ulong>();
+            void AddHandle(string field, string text)
+            {
+                if (!DwgHelpers.TryParseHandle(text, out ulong handle) || handle == 0)
+                    throw new ArgumentException($"{context}: некорректный идентификатор в {field}.");
+                handles.Add(handle);
+            }
+
+            if (spec["handle"] != null)
+                AddHandle("handle", spec["handle"].ToString());
+            string key = spec["handles"] != null ? "handles" : "target_handles";
+            if (spec[key] is JArray array && array.Count > 0)
+            {
+                foreach (var item in array) AddHandle(key, item.ToString());
+            }
+            else if (spec[key] is JValue scalar && scalar.Value != null)
+            {
+                var parts = scalar.ToString().Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) throw new ArgumentException($"{context}: пустой список {key}.");
+                foreach (string part in parts) AddHandle(key, part);
+            }
+            else if (spec[key] != null)
+                throw new ArgumentException($"{context}: требуется непустой список {key}.");
+
+            if (spec["filter_bbox"] != null && (!(spec["filter_bbox"] is JArray box) || box.Count < 4 ||
+                box.Take(4).Any(v => !IsFiniteNumber(v))))
+                throw new ArgumentException($"{context}: filter_bbox требует четыре конечные координаты.");
+            return handles;
+        }
+
+        private static bool IsFiniteNumber(JToken token)
+        {
+            double number = PrimitiveBuilder.ToDouble(token, double.NaN);
+            return !double.IsInfinity(number) && !double.IsNaN(number);
         }
 
         public static JObject ModifyGeometry(JObject req)
@@ -176,7 +223,7 @@ namespace AiDwgCore.Builder
                 if (ce != null && ce.Handle != 0) changedHandleSet.Add(ce.Handle);
             }
 
-            foreach (var (action, opObj) in operations)
+            foreach (var (action, opObj, handles) in operations)
             {
                 var targetBlk = DwgBuilder.ResolveTargetBlock(doc, opObj.Value<string>("layout"));
 
@@ -242,7 +289,7 @@ namespace AiDwgCore.Builder
 
                     case GeometryAction.Delete:
                     {
-                        var matched = SelectTargetEntities(doc, opObj);
+                        var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)
                             builderWarnings.Add($"delete: не найдено объектов по фильтру (ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
                         foreach (var (blk, ent) in matched)
@@ -265,7 +312,7 @@ namespace AiDwgCore.Builder
                         }
                         var xf = Transform.CreateTranslation(delta);
                         bool moveCompanionHatches = opObj.Value<bool?>("move_companion_hatches") ?? true;
-                        var selected = SelectTargetEntities(doc, opObj);
+                        var selected = SelectTargetEntities(doc, opObj, handles);
                         var movedSet = new HashSet<Entity>(selected.Select(s => s.entity));
                         // Precompute hatch bounds ONCE per block (O(H) instead of O(M*H)) for companion hatch moves
                         Dictionary<BlockRecord, List<(Hatch hatch, Box2D bounds)>> hatchCacheByBlk = null;
@@ -321,7 +368,7 @@ namespace AiDwgCore.Builder
                         var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
                         double angleDeg = PrimitiveBuilder.ToDouble(opObj["angle_deg"] ?? opObj["angle"]);
 
-                        var matched = SelectTargetEntities(doc, opObj);
+                        var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)
                             builderWarnings.Add($"rotate: не найдено объектов по фильтру (ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
                         foreach (var (_, ent) in matched)
@@ -346,7 +393,7 @@ namespace AiDwgCore.Builder
                         var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
                         double factor = Math.Max(1e-4, PrimitiveBuilder.ToDouble(opObj["factor"] ?? opObj["scale"], 1.0));
 
-                        var matched = SelectTargetEntities(doc, opObj);
+                        var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)
                             builderWarnings.Add($"scale: не найдено объектов по фильтру (укажите handles:[...], block_name, filter_layer или filter_bbox; получены ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
                         foreach (var (_, ent) in matched)
@@ -370,7 +417,7 @@ namespace AiDwgCore.Builder
                         var p2 = PrimitiveBuilder.ParseXY(opObj["p2"] ?? opObj["axis_end"], new XY(p1.X, p1.Y + 100.0));
                         bool deleteSource = opObj.Value<bool?>("delete_source") ?? false;
 
-                        foreach (var (blk, ent) in SelectTargetEntities(doc, opObj))
+                        foreach (var (blk, ent) in SelectTargetEntities(doc, opObj, handles))
                         {
                             if (!CanMirrorEntity2D(ent))
                             {
@@ -421,7 +468,7 @@ namespace AiDwgCore.Builder
                             deltas.Add(new XYZ(PrimitiveBuilder.ToDouble(opObj["dx"]), PrimitiveBuilder.ToDouble(opObj["dy"]), PrimitiveBuilder.ToDouble(opObj["dz"])));
                         }
 
-                        var sources = SelectTargetEntities(doc, opObj);
+                        var sources = SelectTargetEntities(doc, opObj, handles);
                         foreach (var (blk, ent) in sources)
                         {
                             foreach (var d in deltas)
@@ -440,7 +487,7 @@ namespace AiDwgCore.Builder
 
                     case GeometryAction.SetProperties:
                     {
-                        foreach (var (_, ent) in SelectTargetEntities(doc, opObj))
+                        foreach (var (_, ent) in SelectTargetEntities(doc, opObj, handles))
                         {
                             PrimitiveBuilder.ApplyCommonTraits(doc, ent, opObj, ent.Layer?.Name ?? "0");
                             if (opObj["text"] != null)
@@ -506,12 +553,12 @@ namespace AiDwgCore.Builder
                         }
 
                         // Use explicit entity filter if provided, otherwise select all intersecting entities in stretchBox
-                        var stretchTargets = SelectTargetEntities(doc, opObj);
+                        var stretchTargets = SelectTargetEntities(doc, opObj, handles);
                         if (stretchTargets.Count == 0 && !HasExplicitEntityFilter(opObj))
                         {
                             var autoSpec = (JObject)opObj.DeepClone();
                             autoSpec["filter_bbox"] = new JArray(stretchBox.MinX, stretchBox.MinY, stretchBox.MaxX, stretchBox.MaxY);
-                            stretchTargets = SelectTargetEntities(doc, autoSpec);
+                            stretchTargets = SelectTargetEntities(doc, autoSpec, handles);
                         }
 
                         var xfFull = Transform.CreateTranslation(delta);
@@ -631,7 +678,7 @@ namespace AiDwgCore.Builder
                             break;
                         }
 
-                        var sources = SelectTargetEntities(doc, opObj);
+                        var sources = SelectTargetEntities(doc, opObj, handles);
                         if (sources.Count == 0)
                         {
                             builderWarnings.Add("offset: не найдено объектов по фильтру (укажите handles:[...] или vertices:[[x,y],...]).");
@@ -710,12 +757,12 @@ namespace AiDwgCore.Builder
                         foreach (var pt in clipPoly) clipBox.Include(pt);
                         var clipRings = new List<List<XY>> { clipPoly };
 
-                        var clipTargets = SelectTargetEntities(doc, opObj);
+                        var clipTargets = SelectTargetEntities(doc, opObj, handles);
                         if (clipTargets.Count == 0 && !HasExplicitEntityFilter(opObj))
                         {
                             var autoSpec = (JObject)opObj.DeepClone();
                             autoSpec["filter_bbox"] = new JArray(clipBox.MinX, clipBox.MinY, clipBox.MaxX, clipBox.MaxY);
-                            clipTargets = SelectTargetEntities(doc, autoSpec);
+                            clipTargets = SelectTargetEntities(doc, autoSpec, handles);
                         }
 
                         foreach (var (blk, ent) in clipTargets)
@@ -858,7 +905,7 @@ namespace AiDwgCore.Builder
                                 propArr.Select(p => (p?.ToString() ?? "").Trim().ToLowerInvariant()),
                                 StringComparer.OrdinalIgnoreCase);
                         }
-                        var targets = SelectTargetEntities(doc, opObj);
+                        var targets = SelectTargetEntities(doc, opObj, handles);
                         if (targets.Count == 0)
                             builderWarnings.Add("match_properties: не найдено целевых объектов по фильтру (укажите handles / target_handles / filter_layer / filter_bbox).");
                         foreach (var (_, ent) in targets)
@@ -1089,7 +1136,8 @@ namespace AiDwgCore.Builder
             return XY.Zero;
         }
 
-        private static List<(BlockRecord block, Entity entity)> SelectTargetEntities(CadDocument doc, JObject filterSpec)
+        private static List<(BlockRecord block, Entity entity)> SelectTargetEntities(
+            CadDocument doc, JObject filterSpec, HashSet<ulong> handleSet)
         {
             var matches = new List<(BlockRecord, Entity)>();
             string layoutFilter = (filterSpec.Value<string>("layout") ?? "").Trim();
@@ -1099,23 +1147,6 @@ namespace AiDwgCore.Builder
             string blockFilter = (filterSpec.Value<string>("filter_block")
                                   ?? filterSpec.Value<string>("block_name")
                                   ?? filterSpec.Value<string>("block") ?? "").Trim();
-
-            var handleSet = new HashSet<ulong>();
-            if (filterSpec["handle"] != null && DwgHelpers.TryParseHandle(filterSpec.Value<string>("handle"), out ulong sh))
-                handleSet.Add(sh);
-            var handlesTok = filterSpec["handles"] ?? filterSpec["target_handles"];
-            if (handlesTok is JArray hArr)
-            {
-                foreach (var hv in hArr)
-                    if (DwgHelpers.TryParseHandle(hv?.ToString(), out ulong h))
-                        handleSet.Add(h);
-            }
-            else if (handlesTok is JValue hVal && hVal.Value != null)
-            {
-                foreach (var part in hVal.Value.ToString().Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
-                    if (DwgHelpers.TryParseHandle(part, out ulong h))
-                        handleSet.Add(h);
-            }
 
             Box2D bboxFilter = Box2D.Empty;
             bool hasBbox = false;

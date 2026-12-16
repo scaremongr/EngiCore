@@ -63,6 +63,27 @@ namespace AiDwgCore.Tests
             Reject(output, "action", Move(), JValue.CreateNull());
             Reject(output, "action", Move(), new JValue(42));
 
+            // A broken restriction must not turn a targeted delete into a whole-layer delete.
+            var delete = new JObject { ["action"] = "erase", ["filter_layer"] = "0" };
+            foreach (var bad in new JToken[] { new JValue("ZZ"), new JArray(), new JArray(handle, "?"), JValue.CreateNull() })
+            {
+                delete["handles"] = bad;
+                Reject(output, "handles", Move(), delete);
+            }
+            delete.Remove("handles");
+            delete["handle"] = "#?";
+            Reject(output, "handle", delete);
+            delete.Remove("handle");
+            delete["target_handles"] = "0x" + handle + ",oops";
+            Reject(output, "target_handles", delete);
+            delete.Remove("target_handles");
+            delete["filter_bbox"] = new JArray(0, 0, 20);
+            Reject(output, "filter_bbox", delete);
+            delete["filter_bbox"] = new JArray("invalid", 0, 20, 20);
+            Reject(output, "filter_bbox", delete);
+            delete["filter_bbox"] = new JArray(0, 0, double.PositiveInfinity, 20);
+            Reject(output, "filter_bbox", delete);
+
             var empty = Apply(output, new JObject { ["action"] = "add", ["entities"] = new JArray() });
             check(empty.Value<bool>("no_effective_changes") && !empty.Value<bool>("saved") && !File.Exists(output),
                 "Empty add should not create output");
