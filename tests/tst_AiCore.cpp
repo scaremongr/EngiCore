@@ -26,6 +26,7 @@
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
+#include "documents/AiWordDocumentModel.h"
 
 #ifdef AICORE_HAS_UI
 #include "AiChangeRegisterWidget.h"
@@ -251,6 +252,7 @@ private slots:
     void testC01HostBoundaryVersionConflictAndR18();
     void testC02EvalBenchmarkReproducibilityAndHoldoutSplit();
     void testC03PilotGateScoringAndStopCriteria();
+    void testOff02WordUnifiedDocumentModelAndCompleteness();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -4859,6 +4861,237 @@ void tst_AiCore::testB07ChangeRegisterUiWorkflowWithoutChat()
     QCOMPARE(cancelWidget.hasAcceptedResult(), false);
 }
 #endif
+
+void tst_AiCore::testOff02WordUnifiedDocumentModelAndCompleteness()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    QString err;
+    QList<AiOff01DocxCase> matrix;
+    QStringList broken;
+    const QString matrixDir = tmp.filePath(QStringLiteral("off02_matrix"));
+    QVERIFY2(AiTestFixtures::buildOff01DocxMatrix(matrixDir, matrix, broken, &err), qPrintable(err));
+    QCOMPARE(matrix.size(), 24);
+
+    // 1. Ordered reading across Section 1 (Heading 1 -> Table A) & Section 2 (Heading 2 -> Table B)
+    {
+        const QString secDoc = tmp.filePath(QStringLiteral("two_sections_tables.docx"));
+        QVERIFY2(AiTestFixtures::writeCustomOoxmlPackage(secDoc, {
+            {QStringLiteral("[Content_Types].xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+                "</Types>")},
+            {QStringLiteral("_rels/.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/_rels/document.xml.rels"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+                "</Relationships>")},
+            {QStringLiteral("word/styles.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>"
+                "</w:styles>")},
+            {QStringLiteral("word/document.xml"), QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">"
+                "<w:body>"
+                "<w:p w14:paraId=\"AAA00001\"><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Раздел 1. Вентиляция</w:t></w:r></w:p>"
+                "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Табл_ОВ</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:pPr><w:r><w:t>Конец раздела 1.</w:t></w:r></w:p>"
+                "<w:p w14:paraId=\"AAA00002\"><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Раздел 2. Электрика</w:t></w:r></w:p>"
+                "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Табл_ЭОМ</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                "<w:sectPr><w:pgSz w:w=\"23811\" w:h=\"16838\" w:orient=\"landscape\"/></w:sectPr>"
+                "</w:body></w:document>")}
+        }, &err), qPrintable(err));
+
+        AiWordDocumentModel model;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(secDoc, model, &err), qPrintable(err));
+        QCOMPARE(model.complete, true);
+        QCOMPARE(model.sectionsCount, 2);
+        const QList<const AiWordTable *> tbls = model.topLevelTables();
+        QCOMPARE(tbls.size(), 2);
+        QCOMPARE(tbls.at(0)->sectionIndex, 0);
+        QCOMPARE(tbls.at(0)->parentHeadingText, QStringLiteral("Раздел 1. Вентиляция"));
+        QCOMPARE(tbls.at(1)->sectionIndex, 1);
+        QCOMPARE(tbls.at(1)->parentHeadingText, QStringLiteral("Раздел 2. Электрика"));
+
+        const QJsonObject insp = AiWordProEngine::inspectWordStructure(QJsonObject{{"file_path", secDoc}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(insp, true, &err), qPrintable(err));
+        const QJsonObject ir = insp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ir.value(QStringLiteral("sections_count")).toInt(), 2);
+        QCOMPARE(ir.value(QStringLiteral("tables")).toArray().at(1).toObject().value(QStringLiteral("parent_heading")).toString(),
+                 QStringLiteral("Раздел 2. Электрика"));
+
+        const QJsonObject rd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", secDoc}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd, true, &err), qPrintable(err));
+        const QJsonArray ord = rd.value(QStringLiteral("result")).toObject().value(QStringLiteral("ordered_blocks")).toArray();
+        QCOMPARE(ord.size(), 5);
+        QCOMPARE(ord.at(0).toObject().value(QStringLiteral("text")).toString(), QStringLiteral("Раздел 1. Вентиляция"));
+        QCOMPARE(ord.at(1).toObject().value(QStringLiteral("type")).toString(), QStringLiteral("table"));
+        QCOMPARE(ord.at(4).toObject().value(QStringLiteral("section_index")).toInt(), 1);
+    }
+
+    // 2. AlternateContent must resolve only one branch (ChoiceCaption, zero FallbackCaption duplication)
+    {
+        const QString altPath = matrix.at(7).filePath;
+        AiWordDocumentModel m;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(altPath, m, &err), qPrintable(err));
+        const QString txt = m.mainBody.plainText();
+        QVERIFY2(txt.contains(QStringLiteral("ChoiceCaption")), qPrintable(txt));
+        QVERIFY2(!txt.contains(QStringLiteral("FallbackCaption")), qPrintable(txt));
+
+        const QJsonObject rd = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", altPath}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd, true, &err), qPrintable(err));
+        const QString pDump = QString::fromUtf8(QJsonDocument(rd.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs")).toArray()).toJson(QJsonDocument::Compact));
+        QCOMPARE(pDump.count(QStringLiteral("ChoiceCaption")), 1);
+        QCOMPARE(pDump.count(QStringLiteral("FallbackCaption")), 0);
+
+        const QJsonObject st = AiWordProEngine::inspectWordStructure(QJsonObject{{"file_path", altPath}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(st, true, &err), qPrintable(err));
+        const QString stDump = QString::fromUtf8(QJsonDocument(st).toJson(QJsonDocument::Compact));
+        QCOMPARE(stDump.count(QStringLiteral("ChoiceCaption")), 1);
+        QCOMPARE(stDump.count(QStringLiteral("FallbackCaption")), 0);
+    }
+
+    // 3. Nested tables, bookmarks, hyperlinks, reverse XML spans & locator ambiguity guard (case 05)
+    {
+        const QString c05Path = matrix.at(4).filePath;
+        AiWordDocumentModel m;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(c05Path, m, &err), qPrintable(err));
+        const QList<const AiWordTable *> tbls = m.topLevelTables();
+        QCOMPARE(tbls.size(), 2);
+        QCOMPARE(tbls.at(0)->nestedTablesCount, 1);
+
+        // Locate nested table cell paragraph and hyperlink inside first cell
+        const AiWordTableCell &c00 = tbls.at(0)->rows.at(0).cells.at(0);
+        QVERIFY(c00.plainText().contains(QStringLiteral("Keep Anchor")));
+        QVERIFY(c00.plainText().contains(QStringLiteral("NestedKeep")));
+        QVERIFY(c00.blocks.at(0).paragraph.bookmarkNames.contains(QStringLiteral("bmEquip")));
+        bool foundHyperlinkSpan = false;
+        for (const AiWordBlock &cb : c00.blocks) {
+            if (cb.kind == AiWordBlock::Kind::Paragraph) {
+                for (const AiWordTextSpan &sp : cb.paragraph.spans) {
+                    if (sp.kind == QLatin1String("hyperlink") &&
+                        sp.hyperlinkTarget == QLatin1String("https://example.invalid/spec")) {
+                        foundHyperlinkSpan = true;
+                    }
+                }
+            }
+        }
+        QVERIFY(foundHyperlinkSpan);
+
+        // Unique w14:paraId resolves unambiguously; duplicate fragment without unique ID triggers ambiguity stop
+        AiWordLocator uidLoc;
+        uidLoc.paraId = QStringLiteral("20000002");
+        bool ambig = false;
+        const AiWordParagraph *foundByUid = m.findParagraphByLocator(uidLoc, &ambig);
+        QVERIFY(foundByUid != nullptr);
+        QCOMPARE(ambig, false);
+        QCOMPARE(foundByUid->text, QStringLiteral("Table 1 Equipment"));
+
+        AiWordLocator ambLoc;
+        ambLoc.expectedFragment = QStringLiteral("Table 1 Equipment");
+        ambig = false;
+        QVERIFY(m.findParagraphByLocator(ambLoc, &ambig) == nullptr);
+        QCOMPARE(ambig, true);
+    }
+
+    // 4. Headers/footers, footnotes/endnotes, SDT, fields, tabs/breaks, tracked changes & comments (cases 06..13)
+    {
+        // Case 06: headers & footers with table
+        AiWordDocumentModel m06;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(5).filePath, m06, &err), qPrintable(err));
+        QCOMPARE(m06.headers.size(), 1);
+        QCOMPARE(m06.footers.size(), 1);
+        QVERIFY(m06.headers.at(0).plainText().contains(QStringLiteral("Cipher AB-101")));
+        QVERIFY(m06.footers.at(0).plainText().contains(QStringLiteral("Stamp List 1")));
+
+        // Case 07: footnotes & endnotes + readDocumentContent exposure
+        AiWordDocumentModel m07;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(6).filePath, m07, &err), qPrintable(err));
+        QCOMPARE(m07.footnotes.size(), 1);
+        QCOMPARE(m07.endnotes.size(), 1);
+        QCOMPARE(m07.footnotes.at(0).text, QStringLiteral("Footnote ref SP 30"));
+        QCOMPARE(m07.endnotes.at(0).text, QStringLiteral("Endnote ref GOST"));
+        const QJsonObject rd07 = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", matrix.at(6).filePath}});
+        QVERIFY2(AiTestFixtures::validateToolEnvelope(rd07, true, &err), qPrintable(err));
+        QCOMPARE(rd07.value(QStringLiteral("result")).toObject().value(QStringLiteral("footnotes")).toArray().size(), 1);
+        QCOMPARE(rd07.value(QStringLiteral("result")).toObject().value(QStringLiteral("endnotes")).toArray().size(), 1);
+
+        // Case 09: SDT & custom properties + fldSimple
+        AiWordDocumentModel m09;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(8).filePath, m09, &err), qPrintable(err));
+        QCOMPARE(m09.customProperties.value(QStringLiteral("ProjectCipher")), QStringLiteral("PRJ-2026-EOM"));
+        QVERIFY(m09.mainBody.plainText().contains(QStringLiteral("PRJ-2026-EOM")));
+
+        // Case 10: Complex field instruction must NOT leak into visible text
+        AiWordDocumentModel m10;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(9).filePath, m10, &err), qPrintable(err));
+        QCOMPARE(m10.fields.size(), 1);
+        QCOMPARE(m10.fields.at(0).instruction, QStringLiteral("PAGE"));
+        QCOMPARE(m10.fields.at(0).cachedResult, QStringLiteral("3"));
+        QCOMPARE(m10.mainBody.blocks.at(0).paragraph.text, QStringLiteral("3"));
+
+        // Case 11: tabs, line breaks, noBreakHyphen
+        AiWordDocumentModel m11;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(10).filePath, m11, &err), qPrintable(err));
+        QCOMPARE(m11.mainBody.blocks.at(0).paragraph.text, QStringLiteral("Col1\tCol2\nLine-2"));
+
+        // Case 12: tracked changes ins vs del separated cleanly
+        AiWordDocumentModel m12;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(11).filePath, m12, &err), qPrintable(err));
+        QCOMPARE(m12.mainBody.blocks.at(0).paragraph.text, QStringLiteral("DN80"));
+        QCOMPARE(m12.mainBody.blocks.at(0).paragraph.deletedText, QStringLiteral("DN50"));
+        QCOMPARE(m12.trackedChanges.size(), 2);
+
+        // Case 13: comments
+        AiWordDocumentModel m13;
+        QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(12).filePath, m13, &err), qPrintable(err));
+        QCOMPARE(m13.comments.size(), 1);
+        QCOMPARE(m13.comments.at(0).author, QStringLiteral("Petrov"));
+        QCOMPARE(m13.comments.at(0).text, QStringLiteral("Verify PN16"));
+    }
+
+    // 5. Unsupported OMML, charts, OLE explicitly surfaced as limitations and incomplete compare_document_versions
+    {
+        for (int idx : {16, 17, 18}) {
+            AiWordDocumentModel mu;
+            QVERIFY2(AiWordDocumentModel::loadFromFile(matrix.at(idx).filePath, mu, &err), qPrintable(err));
+            QVERIFY(!mu.unsupportedFeatures.isEmpty());
+            QVERIFY(!mu.limitations.isEmpty());
+        }
+        const QJsonObject cmp = AiEngineeringTools::compareDocumentVersions(QJsonObject{
+            {"file_path_old", matrix.at(0).filePath},
+            {"file_path_new", matrix.at(17).filePath}
+        });
+        QCOMPARE(cmp.value(QStringLiteral("ok")).toBool(true), false);
+        const QJsonObject cr = cmp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(cr.value(QStringLiteral("incomplete")).toBool(false), true);
+        QVERIFY(cr.value(QStringLiteral("identical")).isNull());
+    }
+
+    // 6. Negative inputs and cancellation fail cleanly
+    {
+        AiWordDocumentModel badModel;
+        QVERIFY(!AiWordDocumentModel::loadFromFile(tmp.filePath(QStringLiteral("missing.docx")), badModel, &err));
+        QVERIFY(!err.isEmpty());
+
+        std::atomic_bool cancelFlag{true};
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QVERIFY(!AiWordDocumentModel::loadFromFile(matrix.at(0).filePath, badModel, &err));
+        QVERIFY(!err.isEmpty());
+    }
+}
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"
