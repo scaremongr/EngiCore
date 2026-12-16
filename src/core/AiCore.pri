@@ -54,6 +54,7 @@ HEADERS += \
     $$PWD/runtime/AiDependencyPlan.h \
     $$PWD/runtime/AiEditSelfVerificationGate.h \
     $$PWD/runtime/AiModelTransport.h \
+    $$PWD/runtime/AiMultiTurnEvalBank.h \
     $$PWD/runtime/AiParallelReadScheduler.h \
     $$PWD/runtime/AiPlanStagingService.h \
     $$PWD/runtime/AiProjectKnowledgeIndex.h \
@@ -118,6 +119,7 @@ SOURCES += \
     $$PWD/runtime/AiDependencyPlan.cpp \
     $$PWD/runtime/AiEditSelfVerificationGate.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
+    $$PWD/runtime/AiMultiTurnEvalBank.cpp \
     $$PWD/runtime/AiParallelReadScheduler.cpp \
     $$PWD/runtime/AiPlanStagingService.cpp \
     $$PWD/runtime/AiProjectKnowledgeIndex.cpp \

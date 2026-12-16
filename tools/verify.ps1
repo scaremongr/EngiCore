@@ -363,7 +363,8 @@ function Test-AiCoreConfiguration {
         'testAg08BoundedParallelReadsWriterSerializationAndDeterministicOrder',
         'testAg09VersionedProjectKnowledgeIsolationRollbackAndFts5Metrics',
         'testAg10EditSelfVerificationGateDocxAndDwg',
-        'testAg11SpecialistDelegationIsolationDepthLimitAndComparison'
+        'testAg11SpecialistDelegationIsolationDepthLimitAndComparison',
+        'testAg12MultiTurnEvalBankScoringAndModelComparison'
     )
     $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
     $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'
