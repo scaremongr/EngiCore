@@ -62,6 +62,7 @@
     <Compile Include="Core\TextMetrics.cs" />
     <Compile Include="Core\XrefResolver.cs" />
     <Compile Include="Spatial\GeometryMath2D.cs" />
+    <Compile Include="Spatial\EntitySnaps.cs" />
     <Compile Include="Spatial\RTree2D.cs" />
     <Compile Include="Spatial\SpatialIndexer.cs" />
     <Compile Include="Spatial\TopologyEngine.cs" />
