@@ -36,6 +36,7 @@ HEADERS += \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiWordDocumentModel.h \
+    $$PWD/documents/AiWordDiffRedlineEngine.h \
     $$PWD/documents/AiWordEditEngine.h \
     $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
@@ -79,6 +80,7 @@ SOURCES += \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
+    $$PWD/documents/AiWordDiffRedlineEngine.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
     $$PWD/documents/AiWordReviewEngine.cpp \
     $$PWD/documents/AiWordSchemaAndIds.cpp \
