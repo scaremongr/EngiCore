@@ -43,6 +43,38 @@ namespace AiDwgCore.Spatial
         internal XY AtAngle(double t) => Polar(Center, Radius, t);
         internal bool ContainsAngle(double t) => Full || GeometryMath2D.OnSweep(t, Start, Sweep);
 
+        internal bool Interior(XY point, double endpointTolerance)
+        {
+            if (Full) return true;
+            if (IsArc)
+            {
+                double angle = Atan2(point.Y - Center.Y, point.X - Center.X);
+                double delta = (Sweep > 0 ? angle - Start : Start - angle) % Turn;
+                if (delta < 0) delta += Turn;
+                if (delta <= Abs(Sweep) * .02 || delta >= Abs(Sweep) * .98) return false;
+                return GeometryMath2D.Distance(point, A) > endpointTolerance &&
+                    GeometryMath2D.Distance(point, B) > endpointTolerance;
+            }
+            double minimum = Max(endpointTolerance, Length * .02);
+            return GeometryMath2D.Distance(point, A) > minimum && GeometryMath2D.Distance(point, B) > minimum;
+        }
+
+        internal bool IntersectsRectangle(Box2D box)
+        {
+            if (box.Contains(A.X, A.Y) || box.Contains(B.X, B.Y)) return true;
+            var p = new XY(box.MinX, box.MinY);
+            var q = new XY(box.MaxX, box.MinY);
+            var r = new XY(box.MaxX, box.MaxY);
+            var s = new XY(box.MinX, box.MaxY);
+            return Touches(p, q) || Touches(q, r) || Touches(r, s) || Touches(s, p);
+        }
+
+        private bool Touches(XY a, XY b)
+        {
+            var contacts = CurveIntersections2D.Find(this, new CurvePiece2D(a, b));
+            return contacts.Count > 0 || contacts.Overlap;
+        }
+
         internal Box2D Bounds
         {
             get
