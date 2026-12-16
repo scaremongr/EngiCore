@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using ACadSharp.Entities;
 using CSMath;
 
@@ -9,26 +10,50 @@ namespace AiDwgCore.Spatial
     // A perpendicular must land on the finite curve. Nearest may also select an endpoint.
     internal struct CurveProjection2D
     {
+        // A null point represents the entire interval of a circular curve at its center.
+        internal readonly struct Foot
+        {
+            internal readonly XY? Point;
+            internal readonly double Distance;
+            internal readonly int Segment, Piece;
+
+            internal Foot(XY? point, double distance, int segment, int piece)
+            {
+                Point = point;
+                Distance = distance;
+                Segment = segment;
+                Piece = piece;
+            }
+        }
+
         private XY query;
         private bool perpendicular;
-        private double tolerance;
+        private double tolerance, rootRoundoff;
+        private int segment, piece;
+        private List<Foot> solutions;
         internal List<XY> Points { get; private set; }
         internal double Distance { get; private set; }
-        private double? continuumDistance;
-        internal bool Continuum => continuumDistance.HasValue &&
-            (perpendicular || continuumDistance.Value <= Distance + tolerance);
+        internal bool Continuum { get; private set; }
 
         private static bool Finite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
 
         internal static CurveProjection2D Project(Entity entity, Xform2D transform, XY query,
+            bool perpendicular = false, double tolerance = 1e-9) =>
+            Project(new SpatialItem { Entity = entity, WorldTransform = transform }, query, perpendicular, tolerance);
+
+        internal static CurveProjection2D Project(SpatialItem item, XY query,
             bool perpendicular = false, double tolerance = 1e-9)
         {
-            var projection = new CurveProjection2D { Points = new List<XY>(), perpendicular = perpendicular };
-            if (!projection.Evaluate(entity, transform, query, tolerance))
+            var feet = new List<Foot>();
+            if (!TryProject(item, query, perpendicular, tolerance, feet, default))
                 throw new NotSupportedException("Нет точной проекции для этой геометрии или преобразования.");
-            double best = projection.Distance;
-            if (!perpendicular)
-                projection.Points.RemoveAll(p => GeometryMath2D.Distance(query, p) > best + tolerance);
+            var projection = new CurveProjection2D { Points = new List<XY>(), Distance = double.PositiveInfinity };
+            foreach (var foot in feet)
+            {
+                projection.Distance = Math.Min(projection.Distance, foot.Distance);
+                if (foot.Point.HasValue) projection.Points.Add(foot.Point.Value);
+                else projection.Continuum = true;
+            }
             projection.Points.Sort((a, b) =>
             {
                 int cmp = GeometryMath2D.Distance(a, query).CompareTo(GeometryMath2D.Distance(b, query));
@@ -38,29 +63,69 @@ namespace AiDwgCore.Spatial
             return projection;
         }
 
+        // Reuse the caller's buffer across occurrences. Never offer sampled chords as exact snaps.
+        internal static bool TryProject(SpatialItem item, XY query, bool perpendicular, double tolerance,
+            List<Foot> feet, CancellationToken cancellation)
+        {
+            feet.Clear();
+            cancellation.ThrowIfCancellationRequested();
+            if (item.SampledClip) return false;
+            var projection = new CurveProjection2D { solutions = feet, perpendicular = perpendicular };
+            if (!projection.Evaluate(item, query, tolerance, cancellation))
+            {
+                feet.Clear();
+                return false;
+            }
+            if (!perpendicular && feet.Count > 1)
+            {
+                double limit = projection.Distance + tolerance;
+                feet.RemoveAll(foot => foot.Distance > limit);
+            }
+            return true;
+        }
+
         internal static bool TryDistance(SpatialItem item, XY query, out double distance)
         {
-            if (item.VisiblePieces != null)
-            {
-                distance = double.PositiveInfinity;
-                foreach (var piece in item.VisiblePieces)
-                    distance = Math.Min(distance, GeometryMath2D.Distance(query, piece.Closest(query)));
-                return Finite(distance);
-            }
             // The spatial search needs only the minimum, without a list allocation per entity.
             var projection = new CurveProjection2D();
-            bool supported = projection.Evaluate(item.Entity, item.WorldTransform, query, 0);
+            bool supported = projection.Evaluate(item, query, 0, default);
             distance = projection.Distance;
             return supported && Finite(distance);
         }
 
-        private bool Evaluate(Entity entity, Xform2D xf, XY point, double epsilon)
+        private bool Evaluate(SpatialItem item, XY point, double epsilon, CancellationToken cancellation)
         {
             if (!Finite(point.X) || !Finite(point.Y) || !Finite(epsilon) || epsilon < 0)
                 throw new ArgumentException("Для проекции нужны конечные координаты и неотрицательный допуск.");
             query = point;
             tolerance = epsilon;
             Distance = double.PositiveInfinity;
+            if (item.VisiblePieces != null)
+            {
+                for (int i = 0; i < item.VisiblePieces.Length; i++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    piece = i;
+                    segment = item.SourceSegments?[i] ?? i;
+                    var part = item.VisiblePieces[i];
+                    if (part.IsArc)
+                    {
+                        if (!Circular(Xform2D.Identity, part.Center, part.Radius, part.Start, part.Sweep)) return false;
+                    }
+                    else if (perpendicular && item.ContactTangents != null && item.ContactTangents.TryGetValue(i, out var tangent))
+                    {
+                        double dx = query.X - part.A.X, dy = query.Y - part.A.Y;
+                        double length = GeometryMath2D.Distance(XY.Zero, tangent);
+                        double scale = Math.Max(length, Math.Max(Math.Abs(query.X), Math.Abs(query.Y)));
+                        if (Math.Abs(dx * tangent.X + dy * tangent.Y) <= 16 * 2.2204460492503131e-16 * scale * length)
+                            Consider(part.A);
+                    }
+                    else Segment(part.A, part.B);
+                }
+                return true;
+            }
+            var entity = item.Entity;
+            var xf = item.WorldTransform;
             if (entity is Line line)
             {
                 Segment(xf.Apply(line.StartPoint.X, line.StartPoint.Y), xf.Apply(line.EndPoint.X, line.EndPoint.Y));
@@ -82,6 +147,8 @@ namespace AiDwgCore.Spatial
                 if (segments == 0) return false;
                 for (int i = 0; i < segments; i++)
                 {
+                    cancellation.ThrowIfCancellationRequested();
+                    segment = piece = i;
                     var a = path.Point(i);
                     var b = path.Point((i + 1) % count);
                     if (GeometryMath2D.TryGetBulgeArcParams(a, b, path.Bulge(i),
@@ -96,24 +163,28 @@ namespace AiDwgCore.Spatial
             return false;
         }
 
-        private void Consider(XY p)
+        private void Consider(XY p) => Consider(p, GeometryMath2D.Distance(query, p));
+
+        private void Consider(XY? p, double d)
         {
-            double d = GeometryMath2D.Distance(query, p);
             if (!Finite(d)) throw new ArgumentException("Неконечное расстояние до кривой.");
-            if (Points == null) { Distance = Math.Min(Distance, d); return; }
+            if (solutions == null) { Distance = Math.Min(Distance, d); return; }
             if (!perpendicular)
             {
                 if (d > Distance + tolerance) return;
-                if (d < Distance - tolerance) Points.Clear();
+                if (d < Distance - tolerance) solutions.Clear();
             }
             Distance = Math.Min(Distance, d);
-            for (int i = 0; i < Points.Count; i++)
+            // Coincident solutions on distinct source segments remain addressable.
+            for (int i = solutions.Count - 1; i >= 0 && solutions[i].Piece == piece; i--)
             {
-                if (GeometryMath2D.Distance(Points[i], p) > tolerance) continue;
-                if (d < GeometryMath2D.Distance(query, Points[i])) Points[i] = p;
+                var other = solutions[i];
+                if (!p.HasValue || !other.Point.HasValue || GeometryMath2D.Distance(other.Point.Value, p.Value) > rootRoundoff)
+                    continue;
+                if (d < other.Distance) solutions[i] = new Foot(p, d, segment, piece);
                 return;
             }
-            Points.Add(p);
+            solutions.Add(new Foot(p, d, segment, piece));
         }
 
         private void Segment(XY a, XY b)
@@ -134,6 +205,9 @@ namespace AiDwgCore.Spatial
             double uu = u.X * u.X + u.Y * u.Y, vv = v.X * v.X + v.Y * v.Y;
             double uv = u.X * v.X + u.Y * v.Y;
             if (uu == 0 || vv == 0 || !Finite(uu + vv)) return false;
+            // Only merge numerical repeats of the same root. The caller's distance tolerance
+            // may be larger than the diameter of the curve.
+            rootRoundoff = 16 * 2.2204460492503131e-16 * Math.Sqrt(Math.Max(uu, vv));
             double dx = query.X - c.X, dy = query.Y - c.Y;
             double pu = dx * u.X + dy * u.Y, pv = dx * v.X + dy * v.Y;
             if (Math.Abs(uu - vv) > 1e-14 * (uu + vv) || Math.Abs(uv) > 1e-14 * (uu + vv))
@@ -152,6 +226,7 @@ namespace AiDwgCore.Spatial
                     var poly = new[] { uv - pv, 2 * (d + pu), -6 * uv, 2 * (pu - d), uv + pv };
                     foreach (double root in Roots(poly))
                     {
+                        if (chart == 1 && Math.Abs(root) == 1) continue; // both seams belong to chart zero
                         double t = 2 * Math.Atan(root) + chart * Math.PI;
                         if (GeometryMath2D.OnSweep(t, start, sweep))
                             Consider(At(c, u, v, t));
@@ -164,11 +239,7 @@ namespace AiDwgCore.Spatial
 
             if (dx == 0 && dy == 0)
             {
-                double d = Math.Sqrt(uu);
-                if (!perpendicular && d > Distance + tolerance) return true;
-                if (!perpendicular && d < Distance - tolerance) Points?.Clear();
-                Distance = Math.Min(Distance, d);
-                continuumDistance = Math.Min(continuumDistance ?? double.PositiveInfinity, d);
+                Consider(null, Math.Sqrt(uu));
                 return true;
             }
 

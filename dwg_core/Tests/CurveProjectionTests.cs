@@ -37,6 +37,9 @@ namespace AiDwgCore.Tests
             var circle = new Circle { Radius = 5, Center = XYZ.Zero };
             var both = CurveProjection2D.Project(circle, id, new XY(9, 12), true);
             check(both.Points.Count == 2 && Has(both, 3, 4) && Has(both, -3, -4), "Both circle normals");
+            var small = new Circle { Radius = .01 };
+            check(CurveProjection2D.Project(small, id, new XY(0, 1), true, .1).Points.Count == 2,
+                "Distance tie tolerance merged distinct normals on a small circle");
             var bulge = new Polyline2D(new[] { new Vertex2D(new XY(0, 0)) { Bulge = -1 },
                 new Vertex2D(new XY(10, 0)) }, false);
             var mirrored = new Xform2D { M12 = -2, M21 = -2, Dx = 50, Dy = 100 };
@@ -78,6 +81,8 @@ namespace AiDwgCore.Tests
             var normals = CurveProjection2D.Project(circle, xf, XY.Zero, true);
             check(!tied.Continuum && tied.Points.Count == 2 && normals.Points.Count == 4 &&
                 tied.Points.All(p => Math.Abs(Math.Abs(p.X) - 2) < 1e-9), "Ellipse center normal count");
+            check(CurveProjection2D.Project(circle, xf, XY.Zero, true, 0).Points.Count == 4,
+                "Duplicate roots at affine projection chart boundaries");
             var native = new Ellipse { Center = XYZ.Zero, MajorAxisEndPoint = new XYZ(5, 0, 0),
                 RadiusRatio = .4, StartParameter = 0, EndParameter = Math.PI * 2 };
             var cusp = CurveProjection2D.Project(native, Xform2D.Identity, new XY(4.2, 0), true);

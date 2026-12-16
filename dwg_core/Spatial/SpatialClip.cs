@@ -79,7 +79,20 @@ namespace AiDwgCore.Spatial
             for (int i = 0; i < input.Length; i++)
             {
                 Split(input[i], visible);
-                while (sources.Count < visible.Count) sources.Add(i);
+                while (sources.Count < visible.Count)
+                {
+                    int index = sources.Count;
+                    sources.Add(i);
+                    var part = visible[index];
+                    if (item.SampledClip || part.IsArc || part.Length != 0 || input[i].Length == 0) continue;
+                    // Clipping can leave a single boundary point with a well-defined source tangent.
+                    var original = input[i];
+                    var tangent = original.IsArc
+                        ? new XY(original.Center.Y - part.A.Y, part.A.X - original.Center.X)
+                        : new XY(original.B.X - original.A.X, original.B.Y - original.A.Y);
+                    if (item.ContactTangents == null) item.ContactTangents = new Dictionary<int, XY>();
+                    item.ContactTangents.Add(index, tangent);
+                }
             }
             if (visible.Count == 0) return false;
             item.VisiblePieces = visible.ToArray();
