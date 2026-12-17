@@ -9101,6 +9101,9 @@ void AiChatSessionPane::sendChatCompletionRequest()
         if (t1.changed) {
             mLastPromptTokens = 0;
             mMsgCountAtLastPrompt = 0;
+            if (mAgentTelemetryBar) {
+                mAgentTelemetryBar->recordCompaction(t1.tokensBefore, t1.tokensAfter, 0);
+            }
             if (t1.tokensBefore - t1.tokensAfter >= 1500) {
                 appendSystemNote(
                     tr("🧹 Оптимизация контекста (уровень 1, %1% окна): убран технический шум (~%2k → ~%3k ток.), "
@@ -9136,7 +9139,9 @@ void AiChatSessionPane::sendChatCompletionRequest()
         ? tr("Ожидание ответа ИИ...")
         : tr("Анализ собранных данных… (цикл %1)").arg(mAgentStepCount + 1));
     const QJsonArray tools = activeToolsForCurrentTurn();
-    if (mUseCoreAgentRunner) {
+    const bool routeThroughCoreRunner =
+        mUseCoreAgentRunner && (mCustomCoreTransport != nullptr || mForceCoreRunnerOnLiveChat);
+    if (routeThroughCoreRunner) {
         QString lastUserPrompt;
         bool lastUserIsArray = false;
         for (int i = mMessages.size() - 1; i >= 0; --i) {
@@ -9173,6 +9178,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rCfg.contextWindowTokens = ctxWindow;
         rCfg.autoCompactContext = true;
         rCfg.maxSteps = mMaxAgentSteps;
+        rCfg.initialActiveGroups = mActiveToolGroups;
         rCfg.enableParallelReads = true;
         rCfg.enableStreaming = mEnableStreaming;
         rCfg.enablePromptCaching = mEnablePromptCaching;
@@ -9299,18 +9305,78 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     }
                     selfGuard->scheduleStreamingPreviewRender();
                 }
+            } else if (ev.kind == QLatin1String("assistant_turn")) {
+                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
+                const bool hadCommittedThinking = selfGuard->mStreamThinkingCommitted;
+                const int committedIdx = selfGuard->mStreamThinkingEntryIdx;
+                selfGuard->mStreamThinkingCommitted = false;
+                selfGuard->mStreamThinkingEntryIdx = -1;
+                selfGuard->mStreamingBuffer.clear();
+                selfGuard->mStreamingReasoningBuffer.clear();
+                selfGuard->removeStreamingPreviewTail();
+
+                const QString reasoningText = ev.payload.value(QStringLiteral("reasoning")).toString().trimmed();
+                if (!reasoningText.isEmpty()) {
+                    if (hadCommittedThinking &&
+                        committedIdx >= 0 &&
+                        committedIdx < selfGuard->mTranscript.size() &&
+                        selfGuard->mTranscript.at(committedIdx).kind == AiTranscriptEntry::Kind::Thinking) {
+                        selfGuard->mTranscript[committedIdx].rawText = reasoningText;
+                    } else {
+                        AiTranscriptEntry te;
+                        te.kind = AiTranscriptEntry::Kind::Thinking;
+                        te.rawText = reasoningText;
+                        te.thinkingIndex = selfGuard->mTranscript.size();
+                        selfGuard->mTranscript.append(te);
+                        selfGuard->appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(
+                            te, selfGuard->mToolLogs, selfGuard->isDarkTheme(),
+                            &selfGuard->mCapturedTables, &selfGuard->mCapturedCodeBlocks));
+                    }
+                }
+                const bool hasTools = ev.payload.value(QStringLiteral("has_tool_calls")).toBool(false);
+                const QString contentText = ev.payload.value(QStringLiteral("content")).toString();
+                if (hasTools && !contentText.trimmed().isEmpty()) {
+                    selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, contentText);
+                }
             } else if (ev.kind == QLatin1String("tool_executed")) {
                 const QString tName = ev.payload.value(QStringLiteral("tool")).toString();
                 selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
+                if (tName != QLatin1String("ask_user_options")) {
+                    const QJsonObject tArgs = ev.payload.value(QStringLiteral("args")).toObject();
+                    const QJsonObject tRes = ev.payload.value(QStringLiteral("result")).toObject();
+                    const bool tOk = ev.payload.value(QStringLiteral("ok")).toBool(false);
+                    QString shortErr = ev.payload.value(QStringLiteral("error")).toString().section(QLatin1Char('\n'), 0, 0).trimmed();
+                    if (shortErr.size() > 90) shortErr = shortErr.left(87) + QStringLiteral("...");
+
+                    AiToolLogEntry logEntry;
+                    logEntry.toolName = tName;
+                    logEntry.friendlyName = friendlyToolName(tName);
+                    logEntry.targetSummary = formatToolTarget(tName, tArgs, tRes);
+                    logEntry.outcomeSummary = tOk ? formatToolOutcome(tName, tArgs, tRes) : QString();
+                    logEntry.argsPretty = QString::fromUtf8(QJsonDocument(tArgs).toJson(QJsonDocument::Indented));
+                    logEntry.resultPretty = QString::fromUtf8(QJsonDocument(ev.payload).toJson(QJsonDocument::Indented));
+                    logEntry.ok = tOk;
+                    logEntry.shortError = shortErr;
+                    const int logIdx = selfGuard->mToolLogs.size();
+                    selfGuard->mToolLogs.append(logEntry);
+                    selfGuard->appendToolLogNote(logIdx);
+                }
             } else if (ev.kind == QLatin1String("waiting_input")) {
                 if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
                 selfGuard->removeStreamingPreviewTail();
                 selfGuard->mStreamingBuffer.clear();
+                selfGuard->mStreamingReasoningBuffer.clear();
+                selfGuard->mStreamThinkingCommitted = false;
+                selfGuard->mStreamThinkingEntryIdx = -1;
+                if (selfGuard->mActiveCoreRunner && !selfGuard->mActiveCoreRunner->messages().isEmpty()) {
+                    selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                }
                 selfGuard->setBusy(false);
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateRunnerState(tr("Ждёт ответ"), true);
                 }
                 const QString question = ev.payload.value(QStringLiteral("question")).toString();
+                const bool allowMultiple = ev.payload.value(QStringLiteral("allow_multiple")).toBool(false);
                 QList<AiQuickChoice> choices;
                 for (const QJsonValue &ov : ev.payload.value(QStringLiteral("options")).toArray()) {
                     const QString opt = ov.toString().trimmed();
@@ -9322,8 +9388,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->appendSystemNote(QStringLiteral("❓ ") + question.toHtmlEscaped());
                 }
                 if (!choices.isEmpty()) {
-                    selfGuard->showQuickChoices(choices, question.isEmpty() ? tr("Выберите вариант:") : question, false);
+                    selfGuard->showQuickChoices(
+                        choices,
+                        question.isEmpty() ? tr("Выберите вариант:") : question,
+                        allowMultiple);
                 }
+                selfGuard->saveCurrentSession();
             } else if (ev.kind == QLatin1String("completed")) {
                 if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
                 selfGuard->removeStreamingPreviewTail();
@@ -9337,9 +9407,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
                 if (!answerText.isEmpty()) {
                     selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
-                    const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText);
+                    bool suggestMulti = false;
+                    const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText, &suggestMulti);
                     if (!choices.isEmpty()) {
-                        selfGuard->showQuickChoices(choices, tr("Возможные следующие шаги:"), true);
+                        selfGuard->showQuickChoices(choices, tr("Возможные следующие шаги:"), suggestMulti);
                     }
                 }
                 if (selfGuard->mAgentTelemetryBar) {
@@ -9347,6 +9418,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 }
                 selfGuard->setBusy(false);
                 selfGuard->refreshContextBudgetIndicator();
+                selfGuard->saveCurrentSession();
             } else if (ev.kind == QLatin1String("failed") ||
                        ev.kind == QLatin1String("cancelled") ||
                        ev.kind == QLatin1String("budget_exhausted") ||
@@ -9372,10 +9444,16 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 }
                 selfGuard->setBusy(false);
                 selfGuard->refreshContextBudgetIndicator();
+                selfGuard->saveCurrentSession();
             }
         });
         mActiveCoreRunner->start(0, lastUserPrompt);
         return;
+    }
+
+    refreshContextBudgetIndicator();
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->updateRunnerState(tr("Запрос к модели"), false);
     }
 
     AiChatOptions opts;
@@ -9488,7 +9566,8 @@ void AiChatSessionPane::onLlmStreamReasoningDelta(const QString &reasoningChunk)
     }
 
     // Real-time pure-C++ reasoning loop Watchdog (catches DeepSeek R1/Flash CoT loops early before burning 150k chars!)
-    if (mStreamingBuffer.trimmed().isEmpty() &&
+    if (!mCoreRunnerOwnsLiveClient &&
+        mStreamingBuffer.trimmed().isEmpty() &&
         mStreamingReasoningBuffer.size() >= 4000 &&
         (mStreamingReasoningBuffer.size() - mLastLoopCheckChars) >= 2000) {
         mLastLoopCheckChars = mStreamingReasoningBuffer.size();
@@ -9707,6 +9786,10 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             return;
         }
         setBusy(false);
+        if (mAgentTelemetryBar) {
+            mAgentTelemetryBar->updateRunnerState(tr("Ошибка"), false);
+        }
+        refreshContextBudgetIndicator();
         appendSystemNote(tr("Ошибка LLM: %1").arg(response.error.toHtmlEscaped().replace("\n", "<br>")), true);
         return;
     }
@@ -9765,6 +9848,10 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
 
     if (cleanResp.toolCalls.isEmpty() || !mService) {
         setBusy(false);
+        if (mAgentTelemetryBar) {
+            mAgentTelemetryBar->updateRunnerState(tr("Готов"), false);
+        }
+        refreshContextBudgetIndicator();
         bool suggestMulti = false;
         const auto choices = extractQuickChoices(cleanResp.content, &suggestMulti);
         if (!choices.isEmpty()) {
@@ -9869,6 +9956,9 @@ void AiChatSessionPane::runNextPendingToolCall()
     setBusyPhase(preTarget.isEmpty()
                      ? tr("Выполняется%1: %2").arg(batchProg, friendlyToolName(tc.name))
                      : tr("Выполняется%1: %2 — %3").arg(batchProg, friendlyToolName(tc.name), preTarget));
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->updateRunnerState(tr("Выполнение"), false);
+    }
 
     const AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
         static_cast<int>(mExecutionMode),
@@ -10859,6 +10949,10 @@ void AiChatSessionPane::finishToolCallBatch()
         });
         showQuickChoices(structuredChoices, choiceQuestion, choiceAllowMultiple);
         setBusy(false);
+        if (mAgentTelemetryBar) {
+            mAgentTelemetryBar->updateRunnerState(tr("Ждёт ответ"), false);
+        }
+        refreshContextBudgetIndicator();
         saveCurrentSession();
         return;
     }

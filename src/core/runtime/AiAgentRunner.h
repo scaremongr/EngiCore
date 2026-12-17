@@ -112,6 +112,7 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool stopOnDeniedWrite = false;
     QStringList attachedExtensions;
     bool readOnlyAttachments = true;
+    QSet<QString> initialActiveGroups;
     int contextWindowTokens = 128000;
     bool autoCompactContext = true;
     AiExecutionBudget executionBudget;

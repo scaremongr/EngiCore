@@ -9098,7 +9098,9 @@ void tst_AiCore::testAg02CoreAgentRunnerAcrossCliEvalAndUi()
 
     AiRunContext roRun = AiRunContext::create(QStringLiteral("readonly"),
         AiToolExecutionContext::makeReadOnly(QStringLiteral("readonly"), false));
-    AiAgentRunner injRunner(roRun, AiAgentRunnerConfig{}, AiAgentRunnerDeps{
+    AiAgentRunnerConfig injCfg;
+    injCfg.initialActiveGroups = {QStringLiteral("excel")};
+    AiAgentRunner injRunner(roRun, injCfg, AiAgentRunnerDeps{
         &svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{tReadInj, tTryWrite, tInjEnd}), {}, {}});
     injRunner.start(0, QStringLiteral("Прочитай документ"));
     QCOMPARE(injRunner.state(), AiAgentRunState::Completed);

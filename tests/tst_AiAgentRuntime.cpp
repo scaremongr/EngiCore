@@ -1504,6 +1504,133 @@ void tst_AiAgentRuntime::testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndS
     QCOMPARE(cancelRunner.state(), AiAgentRunState::WaitingInput);
     QCOMPARE(cancelRunner.cancel(cancelRunner.stateVersion()).accepted, true);
     QCOMPARE(cancelRunner.state(), AiAgentRunState::Cancelled);
+
+    // Regression checks for APP02 chat bugs:
+    // (a) Lean default schema groups on plain prompt (no forced word/excel/dwg_analysis/expertise_pdf bloat)
+    // (b) ask_user_options normalization for object choices, alias keys ("choices"), and allow_multiple
+    // (c) _turn_reasoning preserved on tool-call assistant turns & emitted in assistant_turn + completed events
+    // (d) _vision_images base64 stripped from role:"tool" messages sent back to LLM
+    AiRecordedTurn regTurn1;
+    regTurn1.responseId = QStringLiteral("reg_t1");
+    regTurn1.response.ok = true;
+    regTurn1.response.reasoning = QStringLiteral("Проверяю параметры через get_context");
+    regTurn1.response.content = QStringLiteral("Промежуточный текст: проверяю контекст.");
+    regTurn1.response.toolCalls = {
+        AiToolCall{QStringLiteral("c1"), QStringLiteral("get_context"), QJsonObject{}, false, QString()}
+    };
+    regTurn1.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                        {QStringLiteral("content"), regTurn1.response.content}};
+
+    AiRecordedTurn regAskObj;
+    regAskObj.responseId = QStringLiteral("reg_ask_obj");
+    regAskObj.response.ok = true;
+    regAskObj.response.reasoning = QStringLiteral("Нужен выбор пользователя");
+    regAskObj.response.content = QStringLiteral("Пожалуйста, выберите варианты ниже:");
+    regAskObj.response.toolCalls = {
+        AiToolCall{QStringLiteral("a_obj"), QStringLiteral("ask_user_options"),
+                   QJsonObject{
+                       {QStringLiteral("question"), QStringLiteral("Какие листы включить?")},
+                       {QStringLiteral("allow_multiple"), true},
+                       {QStringLiteral("choices"), QJsonArray{
+                           QJsonObject{{QStringLiteral("label"), QStringLiteral("Вариант 1")}},
+                           QJsonObject{{QStringLiteral("title"), QStringLiteral("Вариант 2")}}
+                       }}
+                   },
+                   false, QString()}
+    };
+    regAskObj.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                         {QStringLiteral("content"), regAskObj.response.content}};
+
+    AiRecordedTurn regDone;
+    regDone.responseId = QStringLiteral("reg_done");
+    regDone.response.ok = true;
+    regDone.response.reasoning = QStringLiteral("Финальное рассуждение");
+    regDone.response.content = QStringLiteral("Выбор подтверждён и обработан.");
+    regDone.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                       {QStringLiteral("content"), regDone.response.content}};
+
+    const AiRunContext regRunCtx = AiRunContext::create(
+        QStringLiteral("interactive_chat"),
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("interactive_chat"), false));
+    auto regTransport = std::make_shared<AiRecordedLlmTransport>(
+        QList<AiRecordedTurn>{regTurn1, regAskObj, regDone});
+    AiAgentRunner regRunner(regRunCtx, AiAgentRunnerConfig{}, AiAgentRunnerDeps{&svc, regTransport, {}, {}});
+    QList<AiAgentEvent> regEvents;
+    regRunner.addObserver(guard, [&](const AiAgentEvent &ev) { regEvents << ev; });
+    QCOMPARE(regRunner.start(0, QStringLiteral("Обычный вопрос без файлов")).accepted, true);
+    QCOMPARE(regRunner.state(), AiAgentRunState::WaitingInput);
+    QCOMPARE(regRunner.pendingOptions(), QStringList({QStringLiteral("Вариант 1"), QStringLiteral("Вариант 2")}));
+    QVERIFY(regTransport->recordedRequests().first().tools.size() < 25);
+
+    bool sawWaitingMulti = false;
+    bool sawAssistantReasoning = false;
+    for (const AiAgentEvent &ev : regEvents) {
+        if (ev.kind == QLatin1String("assistant_turn") &&
+            ev.payload.value(QStringLiteral("reasoning")).toString() == QStringLiteral("Проверяю параметры через get_context")) {
+            sawAssistantReasoning = true;
+        }
+        if (ev.kind == QLatin1String("waiting_input") &&
+            ev.payload.value(QStringLiteral("allow_multiple")).toBool()) {
+            sawWaitingMulti = true;
+        }
+    }
+    QVERIFY(sawAssistantReasoning);
+    QVERIFY(sawWaitingMulti);
+
+    bool preservedTurnReasoning = false;
+    for (const QJsonValue &mv : regRunner.messages()) {
+        const QJsonObject mo = mv.toObject();
+        if (mo.value(QStringLiteral("role")).toString() == QLatin1String("assistant") &&
+            mo.value(QStringLiteral("_turn_reasoning")).toString() == QStringLiteral("Проверяю параметры через get_context")) {
+            preservedTurnReasoning = true;
+        }
+    }
+    QVERIFY(preservedTurnReasoning);
+
+    QCOMPARE(regRunner.answer(regRunner.stateVersion(), QStringLiteral("Вариант 1")).accepted, true);
+    QCOMPARE(regRunner.state(), AiAgentRunState::Completed);
+
+    // Verify _vision_images base64 is stripped from tool payloads sent to LLM (never explodes tokens)
+    const QString b64Png = tmp.filePath(QStringLiteral("app02_sample.png"));
+    QFile imgFile(b64Png);
+    QVERIFY(imgFile.open(QIODevice::WriteOnly));
+    // Valid 1x1 PNG
+    QImage px(1, 1, QImage::Format_RGB32);
+    px.fill(Qt::red);
+    QVERIFY(px.save(&imgFile, "PNG"));
+    imgFile.close();
+
+    AiRecordedTurn visTurn;
+    visTurn.responseId = QStringLiteral("vis_t1");
+    visTurn.response.ok = true;
+    visTurn.response.toolCalls = {
+        AiToolCall{QStringLiteral("v1"), QStringLiteral("inspect_document_images"),
+                   QJsonObject{{QStringLiteral("image_path"), b64Png}}, false, QString()}
+    };
+    visTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                       {QStringLiteral("content"), QString()}};
+    AiRecordedTurn visDone;
+    visDone.responseId = QStringLiteral("vis_t2");
+    visDone.response.ok = true;
+    visDone.response.content = QStringLiteral("Изображение проверено.");
+    visDone.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                       {QStringLiteral("content"), visDone.response.content}};
+    AiAgentRunner visRunner(
+        regRunCtx, AiAgentRunnerConfig{},
+        AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{visTurn, visDone}), {}, {}});
+    QCOMPARE(visRunner.start(0, QStringLiteral("Посмотри картинку")).accepted, true);
+    QCOMPARE(visRunner.state(), AiAgentRunState::Completed);
+    bool checkedToolMsg = false;
+    for (const QJsonValue &mv : visRunner.messages()) {
+        const QJsonObject mo = mv.toObject();
+        if (mo.value(QStringLiteral("role")).toString() == QLatin1String("tool")) {
+            checkedToolMsg = true;
+            const QString toolContent = mo.value(QStringLiteral("content")).toString();
+            QVERIFY(!toolContent.contains(QStringLiteral("_vision_images")));
+            QVERIFY(!toolContent.contains(QStringLiteral("iVBORw0")));
+        }
+    }
+    QVERIFY(checkedToolMsg);
 }
 
 void tst_AiAgentRuntime::testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification()
