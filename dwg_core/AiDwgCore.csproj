@@ -118,6 +118,7 @@
     <Compile Include="Tests\CurveProjectionTests.cs" />
     <Compile Include="Tests\CurveIntersectionTests.cs" />
     <Compile Include="Tests\OccurrenceTests.cs" />
+    <Compile Include="Tests\EllipticClipTests.cs" />
     <Compile Include="Tests\BlockRenderingTests.cs" />
     <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
   </ItemGroup>

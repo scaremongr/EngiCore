@@ -90,6 +90,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_nested_xclip");
             OccurrenceTests.CheckEllipticClip(dir, Assert);
             passed.Add("cad03_elliptic_clip");
+            EllipticClipTests.CheckIntervals(Assert);
+            passed.Add("cad03_elliptic_intervals");
+            EllipticClipTests.CheckAffine(Assert);
+            passed.Add("cad03_elliptic_affine");
+            EllipticClipTests.CheckViewport(dir, Assert);
+            passed.Add("cad03_elliptic_viewport");
             OccurrenceTests.CheckClipCurves(Assert);
             passed.Add("cad03_clipped_curves");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
