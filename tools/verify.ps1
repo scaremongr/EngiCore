@@ -7,6 +7,7 @@ param(
     [string]$PackageSource,
     [string]$MSBuildPath,
     [string]$SummaryPath,
+    [string]$CMakeGenerator = '',
     [switch]$CleanBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -260,7 +261,7 @@ function Test-AiCoreConfiguration {
 
     Invoke-TimedStep -StepName "${prefix}_configure" -LogPath '' -Action {
         Invoke-AiCoreCheck 'cmake' @(
-            '-S', $root, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            '-S', $root, '-B', $build, '-G', $script:ResolvedCMakeGenerator, '-A', 'x64',
             "-DCMAKE_PREFIX_PATH=$QtRoot", "-DAICORE_BUILD_UI=$Ui", "-DAICORE_BUILD_APP=$Ui",
             '-DAICORE_BUILD_TESTS=ON', '-DAICORE_BUILD_SHARED=ON'
         )
@@ -486,6 +487,63 @@ function Test-AiCoreConfiguration {
     }
 }
 
+function Resolve-VsWherePath {
+    $candidates = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        'C:\ProgramData\Chocolatey\bin\vswhere.exe'
+    )
+    $cmd = Get-Command 'vswhere.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+    return ''
+}
+
+function Resolve-MSBuildExe {
+    param([string]$ExplicitPath, [string]$VsWhere)
+    if ($ExplicitPath -and (Test-Path -LiteralPath $ExplicitPath)) { return $ExplicitPath }
+    if ($VsWhere) {
+        foreach ($verRange in @('[17.0,18.0)', '[17.0,)')) {
+            $found = & $VsWhere -latest -version $verRange -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+            if ($found -and (Test-Path -LiteralPath $found)) { return $found }
+        }
+    }
+    $cmd = Get-Command 'MSBuild.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) { return $cmd.Source }
+    return ''
+}
+
+function Resolve-CMakeGeneratorName {
+    param([string]$ExplicitGenerator, [string]$VsWhere)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitGenerator)) { return $ExplicitGenerator.Trim() }
+    $major = 0
+    if ($VsWhere) {
+        foreach ($verRange in @('[17.0,18.0)', '[17.0,)')) {
+            $instVer = & $VsWhere -latest -version $verRange -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1
+            if ($instVer -and ($instVer.Trim() -match '^(\d+)')) {
+                $major = [int]$Matches[1]
+                break
+            }
+        }
+    }
+    if ($major -gt 0) {
+        $helpText = Get-SafeCommandLine 'cmake' @('--help')
+        if ($helpText) {
+            foreach ($line in ($helpText -split "`r?`n")) {
+                if ($line -match "^\s*\*?\s*(Visual Studio $major\s+\d{4})\b") {
+                    return $Matches[1].Trim()
+                }
+            }
+        }
+        if ($major -eq 17) { return 'Visual Studio 17 2022' }
+        if ($major -eq 18) { return 'Visual Studio 18 2026' }
+    }
+    return 'Visual Studio 17 2022'
+}
+
+$script:ResolvedCMakeGenerator = 'Visual Studio 17 2022'
+
 Push-Location -LiteralPath $root
 try {
     New-Item -Path $logs -ItemType Directory -Force | Out-Null
@@ -494,12 +552,10 @@ try {
         New-Item -Path $summaryDir -ItemType Directory -Force | Out-Null
     }
 
-    if (!$MSBuildPath) {
-        $finder = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
-        if (!(Test-Path -LiteralPath $finder)) { throw 'VS 2022 not found. Specify -MSBuildPath.' }
-        $MSBuildPath = & $finder -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
-    }
+    $vsWherePath = Resolve-VsWherePath
+    $MSBuildPath = Resolve-MSBuildExe -ExplicitPath $MSBuildPath -VsWhere $vsWherePath
     if (!$MSBuildPath -or !(Test-Path -LiteralPath $MSBuildPath)) { throw 'MSBuild.exe not found.' }
+    $script:ResolvedCMakeGenerator = Resolve-CMakeGeneratorName -ExplicitGenerator $CMakeGenerator -VsWhere $vsWherePath
 
     Collect-ToolchainVersions
 
