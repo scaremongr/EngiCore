@@ -85,13 +85,12 @@ namespace AiDwgCore.Spatial
                             continue;
                         }
                         if (contacts.OverlapsRegion(center, radius)) result.Overlaps.Add((other, current));
-                        void Add(XY p)
+                        for (int k = 0; k < contacts.Count; k++)
                         {
+                            var p = contacts.PointAt(k);
                             double d = GeometryMath2D.Distance(center, p);
-                            if (d <= radius) result.Points.Add((p, d, other, current, contacts.Tangent));
+                            if (d <= radius) result.Points.Add((p, d, other, current, contacts.IsTangent(k)));
                         }
-                        if (contacts.Count > 0) Add(contacts.First);
-                        if (contacts.Count > 1) Add(contacts.Second);
                     }
                     if (result.Truncated) break;
                     previous.Insert(bounds, current);

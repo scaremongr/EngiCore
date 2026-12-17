@@ -101,8 +101,11 @@ namespace AiDwgCore.Tests
             check(EntitySnaps.Intersections(index, new XY(5, 0), 0).Points.Single().Tangent,
                 "Exact tangent lost at zero radius");
             Add(new Circle { Radius = 4 });
-            check(EntitySnaps.Intersections(index, XY.Zero, 6).Unsupported == 1,
-                "Unsupported conic pair not reported");
+            var conics = EntitySnaps.Intersections(index, XY.Zero, 6);
+            var visible = conics.Points.Where(p => p.A.Item == right && p.B.Item.Entity is Circle ||
+                p.B.Item == right && p.A.Item.Entity is Circle).ToList();
+            check(conics.Unsupported == 0 && visible.Count == 2 &&
+                visible.All(p => Abs(p.Point.X - Sqrt(100.0 / 7)) < 1e-9), "Wrong clipped ellipse-circle hits");
             index = new RTree2D<SpatialItem>();
             Add(Oval());
             Vertical(-5, -1, 1);
@@ -172,9 +175,10 @@ namespace AiDwgCore.Tests
             }
             var otherCurve = new SpatialItem { Entity = new Circle { Radius = 4 }, WorldTransform = Xform2D.Identity };
             var warnings = new System.Collections.Generic.List<string>();
-            check(CurveIntersections2D.TryClash(clipped, otherCurve, 0, out _, out _, out _, warnings) &&
-                CurveIntersections2D.TryClash(otherCurve, clipped, 0, out _, out _, out _, warnings) &&
-                warnings.Count == 1 && warnings[0].Contains("аппроксимация"), "Conic fallback warning lost or duplicated");
+            foreach (bool reverse in new[] { false, true })
+                check(CurveIntersections2D.TryClash(reverse ? clipped : otherCurve, reverse ? otherCurve : clipped,
+                    0, out var witness, out var distance, out bool direct, warnings) && direct && distance == 0 &&
+                    Abs(witness.X - Sqrt(100.0 / 7)) < 1e-9 && warnings.Count == 0, "Inexact clipped conic clash");
             var doc = new CadDocument();
             var oval = new BlockRecord("CLIPPED_OVAL");
             doc.BlockRecords.Add(oval);

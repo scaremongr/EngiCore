@@ -151,37 +151,65 @@ namespace AiDwgCore.Spatial
         internal int Count { get; private set; }
         internal XY First { get; private set; }
         internal XY Second { get; private set; }
-        internal bool Tangent { get; private set; }
-        private CurvePiece2D shared, otherShared;
-        internal bool Overlap { get; private set; }
-        private bool twoIntervals;
-        internal XY Witness => shared.IsArc ? shared.AtAngle(shared.Start + .5 * shared.Sweep) :
-            new XY((shared.A.X + shared.B.X) * .5, (shared.A.Y + shared.B.Y) * .5);
+        private XY third, fourth;
+        private int tangentMask;
+        private List<VisibleCurve2D> shared;
+        internal bool Tangent => tangentMask != 0;
+        internal bool IsTangent(int index) => (tangentMask & (1 << index)) != 0;
+        internal XY PointAt(int index)
+        {
+            if (index < 0 || index >= Count) throw new ArgumentOutOfRangeException(nameof(index));
+            return index == 0 ? First : index == 1 ? Second : index == 2 ? third : fourth;
+        }
 
-        internal bool OverlapsRegion(XY center, double radius) =>
-            Overlap && (GeometryMath2D.Distance(shared.Closest(center), center) <= radius ||
-                (twoIntervals && GeometryMath2D.Distance(otherShared.Closest(center), center) <= radius));
+        internal bool Overlap => shared != null;
+        internal XY Witness
+        {
+            get
+            {
+                var part = shared[0];
+                return part.IsArc ? part.AtAngle(part.Start + .5 * part.Sweep) :
+                    new XY((part.A.X + part.B.X) * .5, (part.A.Y + part.B.Y) * .5);
+            }
+        }
+
+        internal bool OverlapsRegion(XY center, double radius)
+        {
+            if (!Overlap) return false;
+            foreach (var part in shared)
+            {
+                var p = part.Frame.HasValue ? CurveProjection2D.ClosestOnEllipse(part, center) : part.Simple.Closest(center);
+                if (GeometryMath2D.Distance(p, center) <= radius) return true;
+            }
+            return false;
+        }
 
         internal void Add(XY point, double eps, bool tangent = false)
         {
-            if (Count == 0)
+            for (int i = 0; i < Count; i++)
             {
-                First = point;
-                Count = 1;
+                if (GeometryMath2D.Distance(point, PointAt(i)) > eps) continue;
+                if (tangent) tangentMask |= 1 << i;
+                return;
             }
-            else if (GeometryMath2D.Distance(point, First) > eps)
+            switch (Count)
             {
-                Second = point;
-                Count = 2;
+                case 0: First = point; break;
+                case 1: Second = point; break;
+                case 2: third = point; break;
+                case 3: fourth = point; break;
+                default: throw new InvalidOperationException("Получено более четырёх изолированных пересечений двух коник.");
             }
-            Tangent |= tangent;
+            if (tangent) tangentMask |= 1 << Count;
+            Count++;
         }
 
-        internal void Shared(CurvePiece2D interval)
+        internal void Shared(CurvePiece2D interval) => Shared(new VisibleCurve2D(interval));
+
+        internal void Shared(VisibleCurve2D interval)
         {
-            if (!Overlap) shared = interval;
-            else { otherShared = interval; twoIntervals = true; }
-            Overlap = true;
+            if (shared == null) shared = new List<VisibleCurve2D>(2);
+            shared.Add(interval);
         }
     }
 
@@ -267,7 +295,7 @@ namespace AiDwgCore.Spatial
         {
             double d = GeometryMath2D.Distance(a.Center, b.Center);
             double sum = a.Radius + b.Radius, diff = Abs(a.Radius - b.Radius);
-            if (d <= eps && diff <= eps) return Coincident(a, b, eps);
+            if (d <= eps && diff <= eps) return Coincident(new VisibleCurve2D(a), b.Start, b.Sweep, eps);
             var result = new CurveContacts();
             if (d > sum + eps || d < diff - eps || d == 0) return result;
             bool tangent = Min(sum - d, d - diff) <= Roundoff * sum;
@@ -329,7 +357,16 @@ namespace AiDwgCore.Spatial
                         return true;
                     }
                     if (clearance <= 0) continue;
-                    if (first.Frame.HasValue) best.IncludeEllipse(first, second.Simple);
+                    if (first.IsArc && second.IsArc && (first.Frame.HasValue || second.Frame.HasValue))
+                    {
+                        if (!best.IncludeConics(first, second, clearance))
+                        {
+                            const string warning = "Коллизии: достигнут предел уточнения зазора между дугами. Возможен пропуск нарушения зазора.";
+                            if (warnings == null) throw new InvalidOperationException(warning);
+                            if (!warnings.Contains(warning)) warnings.Add(warning);
+                        }
+                    }
+                    else if (first.Frame.HasValue) best.IncludeEllipse(first, second.Simple);
                     else if (second.Frame.HasValue) best.IncludeEllipse(second, first.Simple);
                     else best.Include(first.Simple, second.Simple);
                 }
@@ -351,6 +388,53 @@ namespace AiDwgCore.Spatial
                 if (d >= Distance) return;
                 Distance = d;
                 Midpoint = new XY((a.X + b.X) * .5, (a.Y + b.Y) * .5);
+            }
+
+            private void Project(XY p, VisibleCurve2D other)
+            {
+                Test(p, other.Frame.HasValue ? CurveProjection2D.ClosestOnEllipse(other, p) : other.Simple.Closest(p));
+            }
+
+            internal bool IncludeConics(VisibleCurve2D a, VisibleCurve2D b, double clearance)
+            {
+                // Keep circle projections cheap. Otherwise split the arc with the smaller error bound.
+                if (!a.Frame.HasValue || b.Frame.HasValue &&
+                    b.ParameterScale * Abs(b.Sweep) < a.ParameterScale * Abs(a.Sweep)) (a, b) = (b, a);
+                Project(a.A, b);
+                if (!a.Full) Project(a.B, b);
+                Project(b.A, a);
+                if (!b.Full) Project(b.B, a);
+                int remaining = 8192;
+                return Refine(a, b, clearance, ref remaining);
+            }
+
+            private bool Refine(VisibleCurve2D a, VisibleCurve2D b, double clearance, ref int remaining)
+            {
+                // The linear interpolation error on [t,t+h] is <= max |p''| h²/8.
+                // Only the lower bound uses a chord. Every accepted witness lies on both true curves.
+                double error = a.ParameterScale * Abs(a.Sweep) / 8;
+                double half = .5 * a.Sweep;
+                if (remaining-- <= 0 || half == 0) return false;
+                double t = a.Start + half;
+                Project(a.AtAngle(t), b);
+                if (Distance <= 1e-10) return true;
+                if (Abs(a.Sweep) <= PI / 2)
+                {
+                    var chord = new CurvePiece2D(a.A, a.B);
+                    if (!VisibleCurve2D.TryContacts(new VisibleCurve2D(chord), b, out var hits)) return false;
+                    double lower = 0;
+                    if (!hits.Overlap && hits.Count == 0)
+                    {
+                        var bound = new Separation { Distance = double.PositiveInfinity };
+                        if (b.Frame.HasValue) bound.IncludeEllipse(b, chord);
+                        else bound.Include(b.Simple, chord);
+                        lower = bound.Distance - error;
+                    }
+                    if (lower > clearance || lower >= Distance - 1e-10) return true;
+                    if (error <= 1e-12 || t == a.Start || t == a.Start + a.Sweep) return false;
+                }
+                return Refine(a.SubArc(a.Start, half), b, clearance, ref remaining) &&
+                    Refine(a.SubArc(t, half), b, clearance, ref remaining);
             }
 
             internal void IncludeEllipse(VisibleCurve2D arc, CurvePiece2D line)
@@ -399,24 +483,25 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        private static CurveContacts Coincident(CurvePiece2D a, CurvePiece2D b, double eps)
+        // The second arc has already been mapped into the first arc's parameter space.
+        internal static CurveContacts Coincident(VisibleCurve2D a, double bStart, double bSweep, double eps)
         {
             var result = new CurveContacts();
             double start = a.Start + Min(0, a.Sweep);
-            double delta = (b.Start + Min(0, b.Sweep) - start) % CurvePiece2D.Turn;
+            double delta = (bStart + Min(0, bSweep) - start) % CurvePiece2D.Turn;
             if (delta < 0) delta += CurvePiece2D.Turn;
-            if (a.Full || b.Full)
+            if (a.Full || Abs(bSweep) >= CurvePiece2D.Turn)
             {
-                result.Shared(a.Full ? b : a);
+                result.Shared(a.Full ? a.SubArc(bStart, bSweep) : a);
                 return result;
             }
             for (int k = -1; k <= 0; k++)
             {
                 double offset = delta + k * CurvePiece2D.Turn;
-                double lo = Max(0, offset), hi = Min(Abs(a.Sweep), offset + Abs(b.Sweep));
-                double length = (hi - lo) * a.Radius;
+                double lo = Max(0, offset), hi = Min(Abs(a.Sweep), offset + Abs(bSweep));
+                double length = (hi - lo) * a.ParameterScale / Abs(a.Sweep);
                 if (length < -eps) continue;
-                if (length > eps) result.Shared(new CurvePiece2D(a.Center, a.Radius, start + lo, hi - lo));
+                if (length > eps) result.Shared(a.SubArc(start + lo, hi - lo));
                 else result.Add(a.AtAngle(start + (lo + hi) * .5), eps);
             }
             return result;

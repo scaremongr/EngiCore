@@ -17,6 +17,10 @@ namespace AiDwgCore.Spatial
         internal bool Full => local.Full;
         internal double Start => local.Start;
         internal double Sweep => local.Sweep;
+        internal Xform2D ArcFrame => Frame ?? new Xform2D
+        {
+            M11 = local.Radius, M22 = local.Radius, Dx = local.Center.X, Dy = local.Center.Y
+        };
         internal XY A => Frame.HasValue ? AtAngle(Start) : local.A;
         internal XY B => Frame.HasValue ? AtAngle(Full ? Start : Start + Sweep) : local.B;
         internal XY AtAngle(double t)
@@ -163,7 +167,7 @@ namespace AiDwgCore.Spatial
             contacts = default;
             var ellipse = a.Frame.HasValue ? a : b;
             var line = a.Frame.HasValue ? b : a;
-            if (line.IsArc) return false;
+            if (line.IsArc) return ConicIntersections2D.TryFind(a, b, out contacts);
             var angles = ellipse.EdgeAngles(line.A, line.B);
             for (int i = 0; i < angles.count; i++)
             {
