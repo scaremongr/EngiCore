@@ -25,10 +25,13 @@
 #include "AiWorkspaceExplorer.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "runtime/AiAgentRunner.h"
+#include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiSpecialistDelegator.h"
 #include "security/AiSecurityAuditCenter.h"
+#include "twin/AiBuildingIr.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QComboBox>
 #include <QDialog>
@@ -107,6 +110,7 @@ private slots:
     void testUi01AgentFirstMainWindowAndToolMenus();
     void testUi02ContextualChatArtifactLinksAndDispatch();
     void testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics();
+    void testSync04FolderAttachProjectTwinAutoDigest();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -1927,6 +1931,206 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
 
     profilesList->setCurrentRow(0);
     QVERIFY(cliLoginBtn->isVisible());
+}
+
+void tst_AiDrawingUi::testSync04FolderAttachProjectTwinAutoDigest()
+{
+    auto writeBytes = [](const QString &path, const QByteArray &data) -> bool {
+        const QFileInfo fi(path);
+        QDir().mkpath(fi.absolutePath());
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        return f.write(data) == data.size();
+    };
+
+    // 1. Success path: valid project folder with 00_Brief/project_twin.json (1 synced artifact + 1 missing)
+    QTemporaryDir projDir;
+    QVERIFY(projDir.isValid());
+    const QString root = QDir::cleanPath(projDir.path());
+    const QString plan1fPath = QDir(root).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    const QString boqPath = QDir(root).filePath(QStringLiteral("04_Docs/BOQ.xlsx"));
+    QVERIFY(writeBytes(plan1fPath, QByteArray("synthetic_ar_plan_1f")));
+
+    const QJsonObject twinObj{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("2026-UI-SYNC04")},
+            {QStringLiteral("name"), QStringLiteral("Синтетический дом SYNC04")},
+            {QStringLiteral("stage"), QStringLiteral("Р")},
+            {QStringLiteral("units"), QStringLiteral("mm")},
+            {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")},
+            {QStringLiteral("metrics"), QJsonObject{{QStringLiteral("total_area_m2"), 14.0}}}
+        }},
+        {QStringLiteral("datums"), QJsonObject{
+            {QStringLiteral("x"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 4200}}
+            }},
+            {QStringLiteral("y"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 3600}}
+            }},
+            {QStringLiteral("z"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("name"), QStringLiteral("1-й этаж")},
+                            {QStringLiteral("coord_mm"), 0},
+                            {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2900}}}}
+            }}
+        }},
+        {QStringLiteral("domain_data"), QJsonObject{
+            {QStringLiteral("wall_types"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("WT_EXT")}, {QStringLiteral("thickness_mm"), 400},
+                            {QStringLiteral("load_bearing"), true}, {QStringLiteral("material"), QStringLiteral("Газобетон")},
+                            {QStringLiteral("layer"), QStringLiteral("IR_Стены_Наруж")}}
+            }},
+            {QStringLiteral("walls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W_SOUTH")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
+                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}}
+            }},
+            {QStringLiteral("openings"), QJsonArray{}},
+            {QStringLiteral("rooms"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("R101")}, {QStringLiteral("number"), QStringLiteral("101")},
+                            {QStringLiteral("name"), QStringLiteral("Гостиная")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 4000, 3400}}, {QStringLiteral("area_m2"), 12.2}}
+            }}
+        }},
+        {QStringLiteral("artifacts"), QJsonArray{
+            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_plan_1f")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg")},
+                        {QStringLiteral("kind"), QStringLiteral("dwg")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin")}}},
+            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("boq_xlsx")}, {QStringLiteral("path"), QStringLiteral("04_Docs/BOQ.xlsx")},
+                        {QStringLiteral("kind"), QStringLiteral("xlsx")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin"), QStringLiteral("ar_plan_1f")}}}
+        }}
+    };
+
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::fromJson(twinObj, ir, &err), qPrintable(err));
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, QStringLiteral("ar_plan_1f"), root, &err), qPrintable(err));
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    pane.attachLocalFolders(QStringList{root});
+
+    QString normRoot = QFileInfo(root).canonicalFilePath();
+    if (normRoot.isEmpty()) normRoot = root;
+    normRoot = QDir::cleanPath(normRoot);
+
+    QVERIFY(pane.mAttachedFolderTwinStatus.contains(normRoot));
+    QVERIFY(pane.mAttachedFolderTwinStatus.value(normRoot).contains(QStringLiteral("OUT_OF_SYNC")));
+    QVERIFY(pane.mChatView->toPlainText().contains(QStringLiteral("Project Twin")));
+    QVERIFY(pane.mChatView->toPlainText().contains(QStringLiteral("OUT_OF_SYNC")));
+
+    // Tool-group auto-detection must enable both local_folders and bim
+    pane.mActiveToolGroups.clear();
+    pane.expandToolGroupsForTurn(QStringLiteral("Проверь состав папки"));
+    QVERIFY(pane.mActiveToolGroups.contains(QStringLiteral("local_folders")));
+    QVERIFY(pane.mActiveToolGroups.contains(QStringLiteral("bim")));
+
+    // Turn 1..3 mock transport
+    auto makeReplyTurn = [](const QString &id, const QString &reply) {
+        AiRecordedTurn t;
+        t.responseId = id;
+        t.response.ok = true;
+        t.response.content = reply;
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), reply}
+        };
+        return t;
+    };
+    pane.setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeReplyTurn(QStringLiteral("s4_t1"), QStringLiteral("Принял дайджест SYNC04 (Turn 1).")),
+        makeReplyTurn(QStringLiteral("s4_t2"), QStringLiteral("Ок, продолжаю без дубля (Turn 2).")),
+        makeReplyTurn(QStringLiteral("s4_t3"), QStringLiteral("Обновлено до IN_SYNC (Turn 3)."))
+    }));
+
+    // Turn 1: injects full compact digest (~1-2k tokens) + check_project_sync OUT_OF_SYNC status
+    pane.submitPromptText(QStringLiteral("Проверь статус проекта"), true);
+    QVERIFY(pane.coreAgentRunner() != nullptr);
+    QCOMPARE(pane.coreAgentRunner()->state(), AiAgentRunState::Completed);
+
+    auto findUserMsgContaining = [&](const QString &needle) -> QString {
+        for (int i = pane.mMessages.size() - 1; i >= 0; --i) {
+            const QJsonObject msg = pane.mMessages.at(i).toObject();
+            if (msg.value(QStringLiteral("role")).toString() == QLatin1String("user")) {
+                const QString c = msg.value(QStringLiteral("content")).toString();
+                if (c.contains(needle)) return c;
+            }
+        }
+        return {};
+    };
+
+    const QString u1 = findUserMsgContaining(QStringLiteral("Проверь статус проекта"));
+    QVERIFY(u1.contains(QStringLiteral("Автоматически обнаружен Project Twin")));
+    QVERIFY(u1.contains(QStringLiteral("2026-UI-SYNC04")));
+    QVERIFY(u1.contains(QStringLiteral("OUT_OF_SYNC")));
+    QVERIFY(u1.contains(QStringLiteral("check_project_sync")));
+    QVERIFY(AiContextBudgetManager::estimateTextTokens(u1) <= 2200);
+
+    // Turn 2 (unchanged): must NOT re-inject full Project Twin digest, only compact reminder
+    pane.submitPromptText(QStringLiteral("Что ещё не готово?"), true);
+    QCOMPARE(pane.coreAgentRunner()->state(), AiAgentRunState::Completed);
+    const QString u2 = findUserMsgContaining(QStringLiteral("Что ещё не готово?"));
+    QVERIFY(!u2.contains(QStringLiteral("Автоматически обнаружен Project Twin")));
+    QVERIFY(u2.contains(QStringLiteral("Project Twin: OUT_OF_SYNC")));
+
+    // Turn 3: create & stamp missing artifact -> Project Twin sync changes -> auto re-injects IN_SYNC digest
+    QVERIFY(writeBytes(boqPath, QByteArray("synthetic_boq_xlsx")));
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, QStringLiteral("boq_xlsx"), root, &err), qPrintable(err));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    pane.submitPromptText(QStringLiteral("Перепроверь синхронизацию"), true);
+    QCOMPARE(pane.coreAgentRunner()->state(), AiAgentRunState::Completed);
+    const QString u3 = findUserMsgContaining(QStringLiteral("Перепроверь синхронизацию"));
+    QVERIFY(u3.contains(QStringLiteral("Автоматически обнаружен Project Twin")));
+    QVERIFY(u3.contains(QStringLiteral("IN_SYNC (2/2 актуальны)")));
+
+    // 2. Boundary case: tight token budget stays compact
+    QString tightOutPath;
+    bool tightInSync = false;
+    QString tightBadge;
+    QString tightSha;
+    QString tightErr;
+    const QString tightBlock = AiChatSessionPane::buildAttachedFolderTwinDigestBlock(
+        root, 180, &tightOutPath, &tightInSync, &tightBadge, &tightSha, &tightErr);
+    QVERIFY(!tightBlock.isEmpty());
+    QVERIFY(tightInSync);
+    QVERIFY(tightErr.isEmpty());
+    QVERIFY(AiContextBudgetManager::estimateTextTokens(tightBlock) <= 320);
+
+    // 3. Boundary case: folder without project_twin.json (and folder with only project_twin.example.json)
+    QTemporaryDir exampleOnlyDir;
+    QVERIFY(exampleOnlyDir.isValid());
+    QVERIFY(writeBytes(QDir(exampleOnlyDir.path()).filePath(QStringLiteral("00_Brief/project_twin.example.json")),
+                       QByteArray("{}")));
+    QString noTwinErr;
+    const QString emptyBlock = AiChatSessionPane::buildAttachedFolderTwinDigestBlock(
+        exampleOnlyDir.path(), 1600, nullptr, nullptr, nullptr, nullptr, &noTwinErr);
+    QVERIFY(emptyBlock.isEmpty());
+    QVERIFY(noTwinErr.isEmpty());
+
+    // 4. Error input case: corrupt JSON in project_twin.json degrades gracefully without crash
+    QTemporaryDir brokenDir;
+    QVERIFY(brokenDir.isValid());
+    QVERIFY(writeBytes(QDir(brokenDir.path()).filePath(QStringLiteral("00_Brief/project_twin.json")),
+                       QByteArray("{ broken json")));
+    QString corruptErr;
+    const QString corruptBlock = AiChatSessionPane::buildAttachedFolderTwinDigestBlock(
+        brokenDir.path(), 1600, nullptr, nullptr, nullptr, nullptr, &corruptErr);
+    QVERIFY(corruptBlock.isEmpty());
+    QVERIFY(!corruptErr.isEmpty());
+    pane.attachLocalFolders(QStringList{brokenDir.path()});
+    QVERIFY(pane.mChatView->toPlainText().contains(QStringLiteral("ошибка чтения")));
+
+    // Clearing attachments resets folder twin caches cleanly
+    pane.onClearAttachedDocsClicked();
+    QVERIFY(pane.mInjectedFolderTwinSig.isEmpty());
+    QVERIFY(pane.mAttachedFolderTwinStatus.isEmpty());
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
