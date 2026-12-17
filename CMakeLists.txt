@@ -81,6 +81,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordStructureEditor.h
     src/core/documents/AiWordTemplateGenerator.h
     src/core/documents/AiWordVisualPreviewEngine.h
+    src/core/intl/AiComplexScriptEngine.h
     src/core/intl/AiDrawingProfile.h
     src/core/intl/AiLocalizationCatalog.h
     src/core/intl/AiPilotProfileKit.h
@@ -167,6 +168,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordStructureEditor.cpp
     src/core/documents/AiWordTemplateGenerator.cpp
     src/core/documents/AiWordVisualPreviewEngine.cpp
+    src/core/intl/AiComplexScriptEngine.cpp
     src/core/intl/AiDrawingProfile.cpp
     src/core/intl/AiLocalizationCatalog.cpp
     src/core/intl/AiPilotProfileKit.cpp
