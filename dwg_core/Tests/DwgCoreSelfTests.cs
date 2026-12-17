@@ -3712,6 +3712,54 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("cad03_public_snaps_and_completeness");
             }
 
+            // ─── Group 34 (INT01): Unified C# UnitCatalog control vectors ────
+            {
+                var negT = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = -40.0,
+                    ["from_unit"] = "degC",
+                    ["to_unit"] = "degF",
+                    ["profile"] = "strict"
+                });
+                Assert(negT.Value<bool>("ok") && Math.Abs(negT.Value<double>("value") - (-40.0)) < 1e-6, $"INT01 -40C != -40F: {negT}");
+
+                var deltaMix = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = 10.0,
+                    ["from_unit"] = "delta_C",
+                    ["to_unit"] = "degC",
+                    ["profile"] = "strict"
+                });
+                Assert(!deltaMix.Value<bool>("ok"), "INT01 delta_C -> degC must be rejected");
+
+                var hpAmb = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = 10.0,
+                    ["from_unit"] = "hp",
+                    ["to_unit"] = "W",
+                    ["profile"] = "strict"
+                });
+                Assert(!hpAmb.Value<bool>("ok") && hpAmb.Value<bool>("clarification_required"), "INT01 strict hp must request clarification");
+
+                var archFt = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["architectural_length"] = "10'-6 1/2\"",
+                    ["to_unit"] = "mm"
+                });
+                Assert(archFt.Value<bool>("ok") && Math.Abs(archFt.Value<double>("value") - 3213.1) < 1e-3,
+                    $"INT01 fractional feet failed: {archFt}");
+
+                var insUnitless = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["ins_units"] = "Unitless",
+                    ["profile"] = "strict"
+                });
+                Assert(!insUnitless.Value<bool>("ok") && insUnitless.Value<bool>("clarification_required"),
+                    "INT01 Unitless DWG must require clarification");
+
+                passed.Add("int01_unit_catalog_vectors");
+            }
+
             swTotal.Stop();
             return new JObject
             {

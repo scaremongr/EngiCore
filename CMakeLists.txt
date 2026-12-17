@@ -81,6 +81,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordStructureEditor.h
     src/core/documents/AiWordTemplateGenerator.h
     src/core/documents/AiWordVisualPreviewEngine.h
+    src/core/intl/AiUnitCatalog.h
     src/core/runtime/AiAgentRunner.h
     src/core/runtime/AiContextBudgetManager.h
     src/core/runtime/AiDependencyPlan.h
@@ -159,6 +160,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordStructureEditor.cpp
     src/core/documents/AiWordTemplateGenerator.cpp
     src/core/documents/AiWordVisualPreviewEngine.cpp
+    src/core/intl/AiUnitCatalog.cpp
     src/core/runtime/AiAgentRunner.cpp
     src/core/runtime/AiContextBudgetManager.cpp
     src/core/runtime/AiDependencyPlan.cpp
@@ -425,6 +427,17 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
     add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests)
+
+    add_executable(AiCoreIntlTests
+        tests/tst_AiIntl.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreIntlTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network)
+    if(MSVC)
+        target_compile_options(AiCoreIntlTests PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
+    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests)
 
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests

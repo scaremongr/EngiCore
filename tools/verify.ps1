@@ -394,6 +394,13 @@ function Test-AiCoreConfiguration {
     $securityProgram = Join-Path $build 'bin\Release\AiCoreSecurityTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_security" -Executable $securityProgram -LogPath $securityLog -RequiredSlots $securitySlots
 
+    $intlSlots = @(
+        'testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet'
+    )
+    $intlLog = Join-Path $logs "${BuildDir}_intl.txt"
+    $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_intl" -Executable $intlProgram -LogPath $intlLog -RequiredSlots $intlSlots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1

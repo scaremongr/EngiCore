@@ -4,6 +4,7 @@
 #include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
+#include "intl/AiUnitCatalog.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -417,199 +418,6 @@ private:
 
 // ============================================================================
 // Unit conversion registry (Russian + English engineering units)
-// ============================================================================
-struct UnitSpec {
-    const char *dimension; // "power", "energy", "pressure", "flow", "length", "area", "volume", "mass", "force", "velocity"
-    double toBase;         // multiply by toBase to get SI base
-};
-
-QString normalizeUnitKey(QString u)
-{
-    u = u.trimmed().toLower();
-    u.replace(QStringLiteral("²"), QStringLiteral("2"));
-    u.replace(QStringLiteral("³"), QStringLiteral("3"));
-    u.replace(QStringLiteral("·"), QStringLiteral("*"));
-    u.replace(QStringLiteral("°"), QString());
-    u.remove(QChar(' '));
-    u.remove(QChar('.'));
-    return u;
-}
-
-bool lookupLinearUnit(const QString &raw, UnitSpec *out)
-{
-    static const QHash<QString, UnitSpec> kUnits = {
-        // Power / thermal power (base: W)
-        {QStringLiteral("вт"), {"power", 1.0}},
-        {QStringLiteral("w"), {"power", 1.0}},
-        {QStringLiteral("watt"), {"power", 1.0}},
-        {QStringLiteral("квт"), {"power", 1e3}},
-        {QStringLiteral("kw"), {"power", 1e3}},
-        {QStringLiteral("мвт"), {"power", 1e6}},
-        {QStringLiteral("mw"), {"power", 1e6}},
-        {QStringLiteral("ккал/ч"), {"power", 1.163}},
-        {QStringLiteral("kcal/h"), {"power", 1.163}},
-        {QStringLiteral("гкал/ч"), {"power", 1163000.0}},
-        {QStringLiteral("gcal/h"), {"power", 1163000.0}},
-        {QStringLiteral("лс"), {"power", 735.49875}},
-        {QStringLiteral("hp"), {"power", 735.49875}},
-        {QStringLiteral("btu/h"), {"power", 0.29307107}},
-
-        // Energy (base: J)
-        {QStringLiteral("дж"), {"energy", 1.0}},
-        {QStringLiteral("j"), {"energy", 1.0}},
-        {QStringLiteral("кдж"), {"energy", 1e3}},
-        {QStringLiteral("kj"), {"energy", 1e3}},
-        {QStringLiteral("мдж"), {"energy", 1e6}},
-        {QStringLiteral("mj"), {"energy", 1e6}},
-        {QStringLiteral("квт*ч"), {"energy", 3.6e6}},
-        {QStringLiteral("квтч"), {"energy", 3.6e6}},
-        {QStringLiteral("kwh"), {"energy", 3.6e6}},
-        {QStringLiteral("мвт*ч"), {"energy", 3.6e9}},
-        {QStringLiteral("мвтч"), {"energy", 3.6e9}},
-        {QStringLiteral("mwh"), {"energy", 3.6e9}},
-        {QStringLiteral("ккал"), {"energy", 4186.8}},
-        {QStringLiteral("kcal"), {"energy", 4186.8}},
-        {QStringLiteral("гкал"), {"energy", 4.1868e9}},
-        {QStringLiteral("gcal"), {"energy", 4.1868e9}},
-
-        // Pressure (base: Pa)
-        {QStringLiteral("па"), {"pressure", 1.0}},
-        {QStringLiteral("pa"), {"pressure", 1.0}},
-        {QStringLiteral("кпа"), {"pressure", 1e3}},
-        {QStringLiteral("kpa"), {"pressure", 1e3}},
-        {QStringLiteral("мпа"), {"pressure", 1e6}},
-        {QStringLiteral("mpa"), {"pressure", 1e6}},
-        {QStringLiteral("бар"), {"pressure", 1e5}},
-        {QStringLiteral("bar"), {"pressure", 1e5}},
-        {QStringLiteral("атм"), {"pressure", 101325.0}},
-        {QStringLiteral("atm"), {"pressure", 101325.0}},
-        {QStringLiteral("ат"), {"pressure", 98066.5}},
-        {QStringLiteral("at"), {"pressure", 98066.5}},
-        {QStringLiteral("кгс/см2"), {"pressure", 98066.5}},
-        {QStringLiteral("kgf/cm2"), {"pressure", 98066.5}},
-        {QStringLiteral("кгс/м2"), {"pressure", 9.80665}},
-        {QStringLiteral("ммводст"), {"pressure", 9.80665}},
-        {QStringLiteral("ммвст"), {"pressure", 9.80665}},
-        {QStringLiteral("mmh2o"), {"pressure", 9.80665}},
-        {QStringLiteral("мводст"), {"pressure", 9806.65}},
-        {QStringLiteral("мвст"), {"pressure", 9806.65}},
-        {QStringLiteral("mh2o"), {"pressure", 9806.65}},
-        {QStringLiteral("ммртст"), {"pressure", 133.322368}},
-        {QStringLiteral("mmhg"), {"pressure", 133.322368}},
-        {QStringLiteral("torr"), {"pressure", 133.322368}},
-        {QStringLiteral("psi"), {"pressure", 6894.75729}},
-
-        // Volumetric flow (base: m3/s)
-        {QStringLiteral("м3/с"), {"flow", 1.0}},
-        {QStringLiteral("m3/s"), {"flow", 1.0}},
-        {QStringLiteral("м3/ч"), {"flow", 1.0 / 3600.0}},
-        {QStringLiteral("m3/h"), {"flow", 1.0 / 3600.0}},
-        {QStringLiteral("м3/сут"), {"flow", 1.0 / 86400.0}},
-        {QStringLiteral("m3/d"), {"flow", 1.0 / 86400.0}},
-        {QStringLiteral("m3/day"), {"flow", 1.0 / 86400.0}},
-        {QStringLiteral("л/с"), {"flow", 1e-3}},
-        {QStringLiteral("l/s"), {"flow", 1e-3}},
-        {QStringLiteral("л/мин"), {"flow", 1e-3 / 60.0}},
-        {QStringLiteral("l/min"), {"flow", 1e-3 / 60.0}},
-        {QStringLiteral("л/ч"), {"flow", 1e-3 / 3600.0}},
-        {QStringLiteral("l/h"), {"flow", 1e-3 / 3600.0}},
-
-        // Length (base: m)
-        {QStringLiteral("мм"), {"length", 1e-3}},
-        {QStringLiteral("mm"), {"length", 1e-3}},
-        {QStringLiteral("см"), {"length", 1e-2}},
-        {QStringLiteral("cm"), {"length", 1e-2}},
-        {QStringLiteral("дм"), {"length", 0.1}},
-        {QStringLiteral("dm"), {"length", 0.1}},
-        {QStringLiteral("м"), {"length", 1.0}},
-        {QStringLiteral("m"), {"length", 1.0}},
-        {QStringLiteral("км"), {"length", 1e3}},
-        {QStringLiteral("km"), {"length", 1e3}},
-        {QStringLiteral("дюйм"), {"length", 0.0254}},
-        {QStringLiteral("in"), {"length", 0.0254}},
-        {QStringLiteral("inch"), {"length", 0.0254}},
-        {QStringLiteral("фут"), {"length", 0.3048}},
-        {QStringLiteral("ft"), {"length", 0.3048}},
-
-        // Area (base: m2)
-        {QStringLiteral("мм2"), {"area", 1e-6}},
-        {QStringLiteral("mm2"), {"area", 1e-6}},
-        {QStringLiteral("см2"), {"area", 1e-4}},
-        {QStringLiteral("cm2"), {"area", 1e-4}},
-        {QStringLiteral("м2"), {"area", 1.0}},
-        {QStringLiteral("m2"), {"area", 1.0}},
-        {QStringLiteral("сотка"), {"area", 100.0}},
-        {QStringLiteral("га"), {"area", 1e4}},
-        {QStringLiteral("ha"), {"area", 1e4}},
-        {QStringLiteral("км2"), {"area", 1e6}},
-        {QStringLiteral("km2"), {"area", 1e6}},
-
-        // Volume (base: m3)
-        {QStringLiteral("мм3"), {"volume", 1e-9}},
-        {QStringLiteral("mm3"), {"volume", 1e-9}},
-        {QStringLiteral("см3"), {"volume", 1e-6}},
-        {QStringLiteral("cm3"), {"volume", 1e-6}},
-        {QStringLiteral("мл"), {"volume", 1e-6}},
-        {QStringLiteral("ml"), {"volume", 1e-6}},
-        {QStringLiteral("дм3"), {"volume", 1e-3}},
-        {QStringLiteral("dm3"), {"volume", 1e-3}},
-        {QStringLiteral("л"), {"volume", 1e-3}},
-        {QStringLiteral("l"), {"volume", 1e-3}},
-        {QStringLiteral("м3"), {"volume", 1.0}},
-        {QStringLiteral("m3"), {"volume", 1.0}},
-
-        // Mass (base: kg)
-        {QStringLiteral("мг"), {"mass", 1e-6}},
-        {QStringLiteral("mg"), {"mass", 1e-6}},
-        {QStringLiteral("г"), {"mass", 1e-3}},
-        {QStringLiteral("g"), {"mass", 1e-3}},
-        {QStringLiteral("кг"), {"mass", 1.0}},
-        {QStringLiteral("kg"), {"mass", 1.0}},
-        {QStringLiteral("ц"), {"mass", 100.0}},
-        {QStringLiteral("т"), {"mass", 1e3}},
-        {QStringLiteral("t"), {"mass", 1e3}},
-        {QStringLiteral("ton"), {"mass", 1e3}},
-        {QStringLiteral("фунт"), {"mass", 0.45359237}},
-        {QStringLiteral("lb"), {"mass", 0.45359237}},
-
-        // Force (base: N)
-        {QStringLiteral("н"), {"force", 1.0}},
-        {QStringLiteral("n"), {"force", 1.0}},
-        {QStringLiteral("кн"), {"force", 1e3}},
-        {QStringLiteral("kn"), {"force", 1e3}},
-        {QStringLiteral("мн"), {"force", 1e6}},
-        {QStringLiteral("mn"), {"force", 1e6}},
-        {QStringLiteral("кгс"), {"force", 9.80665}},
-        {QStringLiteral("kgf"), {"force", 9.80665}},
-        {QStringLiteral("тс"), {"force", 9806.65}},
-        {QStringLiteral("tf"), {"force", 9806.65}},
-
-        // Velocity (base: m/s)
-        {QStringLiteral("м/с"), {"velocity", 1.0}},
-        {QStringLiteral("m/s"), {"velocity", 1.0}},
-        {QStringLiteral("км/ч"), {"velocity", 1.0 / 3.6}},
-        {QStringLiteral("km/h"), {"velocity", 1.0 / 3.6}},
-        {QStringLiteral("мм/с"), {"velocity", 1e-3}},
-        {QStringLiteral("mm/s"), {"velocity", 1e-3}}
-    };
-
-    const QString k = normalizeUnitKey(raw);
-    auto it = kUnits.constFind(k);
-    if (it == kUnits.cend()) return false;
-    if (out) *out = it.value();
-    return true;
-}
-
-int detectTemperatureScale(const QString &raw)
-{
-    const QString k = normalizeUnitKey(raw);
-    if (k == QStringLiteral("c") || k == QStringLiteral("с") || k == QStringLiteral("celsius")) return 1;
-    if (k == QStringLiteral("k") || k == QStringLiteral("к") || k == QStringLiteral("kelvin")) return 2;
-    if (k == QStringLiteral("f") || k == QStringLiteral("fahrenheit")) return 3;
-    return 0;
-}
-
-// ============================================================================
 // Curated RF Normative Registry (high-frequency superseded GOST/SP/SNiP/SanPiN/PP)
 // ============================================================================
 struct OutdatedNormEntry {
@@ -1498,50 +1306,13 @@ bool AiEngineeringTools::convertUnits(double value,
                                       double *outVal,
                                       QString *errOut)
 {
-    if (!std::isfinite(value)) {
-        if (errOut) *errOut = QStringLiteral("Исходное значение не является конечным числом.");
+    const AiUnitConversionResult res = AiUnitCatalog::convert(
+        value, fromUnit, toUnit, AiUnitProfile::MetricIso);
+    if (!res.ok) {
+        if (errOut) *errOut = res.error;
         return false;
     }
-
-    const int tFrom = detectTemperatureScale(fromUnit);
-    const int tTo = detectTemperatureScale(toUnit);
-    if (tFrom != 0 || tTo != 0) {
-        if (tFrom == 0 || tTo == 0) {
-            if (errOut) *errOut = QStringLiteral("Несовместимые размерности: '%1' и '%2'.").arg(fromUnit, toUnit);
-            return false;
-        }
-        double c = value;
-        if (tFrom == 2) c = value - 273.15;
-        else if (tFrom == 3) c = (value - 32.0) * 5.0 / 9.0;
-
-        double res = c;
-        if (tTo == 2) res = c + 273.15;
-        else if (tTo == 3) res = c * 9.0 / 5.0 + 32.0;
-
-        if (outVal) *outVal = res;
-        return true;
-    }
-
-    UnitSpec sFrom{}, sTo{};
-    if (!lookupLinearUnit(fromUnit, &sFrom)) {
-        if (errOut) *errOut = QStringLiteral("Неизвестная единица измерения: '%1'.").arg(fromUnit);
-        return false;
-    }
-    if (!lookupLinearUnit(toUnit, &sTo)) {
-        if (errOut) *errOut = QStringLiteral("Неизвестная единица измерения: '%1'.").arg(toUnit);
-        return false;
-    }
-    if (QString::fromLatin1(sFrom.dimension) != QString::fromLatin1(sTo.dimension)) {
-        if (errOut) {
-            *errOut = QStringLiteral("Несовместимые физические величины: '%1' (%2) → '%3' (%4).")
-                          .arg(fromUnit, QString::fromLatin1(sFrom.dimension),
-                               toUnit, QString::fromLatin1(sTo.dimension));
-        }
-        return false;
-    }
-
-    const double base = value * sFrom.toBase;
-    if (outVal) *outVal = base / sTo.toBase;
+    if (outVal) *outVal = res.value;
     return true;
 }
 
@@ -1654,8 +1425,37 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         });
     }
 
-    // ── Mode 2: Unit conversion ──
+    // ── Mode 2: Unit conversion (delegated to INT01 AiUnitCatalog) ──
     if (mode == QStringLiteral("convert") || mode == QStringLiteral("units")) {
+        const AiUnitProfile profile = args.value("strict_units").toBool(false)
+            ? AiUnitProfile::StrictUnambiguous
+            : (args.contains("unit_profile")
+                   ? AiUnitCatalog::parseProfile(args.value("unit_profile").toString())
+                   : AiUnitProfile::MetricIso);
+
+        const QString archLen = args.value("architectural_length").toString().trimmed();
+        if (!archLen.isEmpty()) {
+            double meters = 0.0;
+            QString err;
+            if (!AiUnitCatalog::parseArchitecturalLength(archLen, &meters, &err)) {
+                return makeError(err);
+            }
+            const QString toU = args.value("to_unit").toString(QStringLiteral("m")).trimmed();
+            const AiUnitConversionResult conv = AiUnitCatalog::convert(meters, QStringLiteral("m"), toU, profile);
+            if (!conv.ok) {
+                return makeError(conv.error);
+            }
+            return makeOk(QJsonObject{
+                {"mode", QStringLiteral("convert")},
+                {"architectural_length", archLen},
+                {"meters", meters},
+                {"to_unit", conv.toCanonicalId},
+                {"value", roundToDecimals(conv.value, precision)},
+                {"raw_value", conv.value},
+                {"dimension", conv.dimensionId}
+            });
+        }
+
         bool okVal = false;
         const double inputVal = jsonToNumber(args.value("value"), &okVal);
         if (!okVal) {
@@ -1663,21 +1463,29 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         }
         const QString fromU = args.value("from_unit").toString().trimmed();
         const QString toU = args.value("to_unit").toString().trimmed();
-        double outVal = 0.0;
-        QString err;
-        if (!convertUnits(inputVal, fromU, toU, &outVal, &err)) {
-            return makeError(err);
+        const AiUnitConversionResult res = AiUnitCatalog::convert(inputVal, fromU, toU, profile);
+        if (!res.ok) {
+            QJsonObject errObj = makeError(res.error);
+            if (res.ambiguous || res.clarificationRequired) {
+                errObj.insert(QStringLiteral("ambiguous"), res.ambiguous);
+                errObj.insert(QStringLiteral("clarification_required"), res.clarificationRequired);
+                errObj.insert(QStringLiteral("candidate_ids"), QJsonArray::fromStringList(res.candidateIds));
+            }
+            return errObj;
         }
         return makeOk(QJsonObject{
             {"mode", QStringLiteral("convert")},
             {"input_value", inputVal},
             {"from_unit", fromU},
             {"to_unit", toU},
-            {"value", roundToDecimals(outVal, precision)},
-            {"raw_value", outVal},
+            {"from_canonical_id", res.fromCanonicalId},
+            {"to_canonical_id", res.toCanonicalId},
+            {"dimension", res.dimensionId},
+            {"value", roundToDecimals(res.value, precision)},
+            {"raw_value", res.value},
             {"formatted", QStringLiteral("%1 %2 = %3 %4")
                               .arg(QString::number(inputVal, 'g', 10), fromU,
-                                   QString::number(roundToDecimals(outVal, precision), 'g', 10), toU)}
+                                   QString::number(roundToDecimals(res.value, precision), 'g', 10), toU)}
         });
     }
 
