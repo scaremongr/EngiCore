@@ -410,5 +410,88 @@ namespace AiDwgCore.Tests
             var centroid = PolygonBoolean2D.Centroid(ring);
             check(Near(centroid.X, x + 7.0 / 3) && Near(centroid.Y, y + 8.0 / 9), "Translated trapezoid centroid");
         }
+
+        internal static void CheckUnitsAutoDimsAndLayout(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "units_dims_" + Guid.NewGuid().ToString("N"))).FullName;
+            foreach (var (units, mm) in new[] { (UnitsType.Millimeters, 1.0), (UnitsType.Meters, 1000.0), (UnitsType.Inches, 25.4) })
+            {
+                double u = 1.0 / mm;
+                var doc = new CadDocument();
+                doc.Header.InsUnits = units;
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(12000 * u, 0, 0)));
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(12000 * u, 0, 0), new XYZ(12000 * u, 6000 * u, 0)));
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(12000 * u, 6000 * u, 0), new XYZ(0, 6000 * u, 0)));
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 6000 * u, 0), new XYZ(0, 0, 0)));
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(6000 * u, 0, 0), new XYZ(6000 * u, 6000 * u, 0)));
+
+                PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, new JObject
+                    { ["type"] = "mtext", ["pos"] = new JArray(3000 * u, 3000 * u), ["text"] = "Label A", ["paper_height_mm"] = 2.5 }, 50.0);
+                PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, new JObject
+                    { ["type"] = "mtext", ["pos"] = new JArray(3000 * u, 3000 * u), ["text"] = "Label B", ["paper_height_mm"] = 2.5 }, 50.0);
+
+                var calloutLayer = new ACadSharp.Tables.Layer("Выноски");
+                doc.Layers.Add(calloutLayer);
+                var shelf = new Line(new XYZ(1000 * u, 5000 * u, 0), new XYZ(2500 * u, 5000 * u, 0)) { Layer = calloutLayer };
+                var leg = new LwPolyline { Layer = calloutLayer };
+                leg.Vertices.Add(new LwPolyline.Vertex(new XY(800 * u, 4500 * u)));
+                leg.Vertices.Add(new LwPolyline.Vertex(new XY(1000 * u, 5000 * u)));
+                var calloutText = new MText("Callout 1")
+                {
+                    InsertPoint = new XYZ(1050 * u, 5050 * u, 0),
+                    Height = 2.5 * 50.0 * u,
+                    AttachmentPoint = AttachmentPointType.BottomLeft,
+                    Layer = calloutLayer
+                };
+                var overlapCallout = new MText("Fixed Note")
+                {
+                    InsertPoint = new XYZ(1050 * u, 5050 * u, 0),
+                    Height = 3.5 * 50.0 * u,
+                    AttachmentPoint = AttachmentPointType.BottomLeft
+                };
+                doc.ModelSpace.Entities.Add(shelf);
+                doc.ModelSpace.Entities.Add(leg);
+                doc.ModelSpace.Entities.Add(calloutText);
+                doc.ModelSpace.Entities.Add(overlapCallout);
+
+                var autoRes = AutoDimensionEngine.ApplyToDocument(doc,
+                    JObject.Parse("{'add_dimensions':true,'auto_sheet':true,'paper_format':'A3','landscape':true}"));
+                int resolved = AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
+
+                string path = Path.Combine(dir, units + "_auto.dwg");
+                DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+                var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
+
+                double scaleDenom = autoRes.Value<double>("scale_denominator");
+                check(Math.Abs(scaleDenom - 50.0) < 1e-6 &&
+                    autoRes.Value<int>("dimensions_added") == 4 &&
+                    autoRes.Value<int>("x_stations_count") == 3 &&
+                    autoRes.Value<int>("y_stations_count") == 2 &&
+                    resolved >= 2,
+                    $"{units}: scale={scaleDenom}, dims={autoRes["dimensions_added"]}, stations={autoRes["x_stations_count"]}/{autoRes["y_stations_count"]}, resolved={resolved}");
+
+                var dims = reopened.ModelSpace.Entities.OfType<DimensionLinear>().ToList();
+                check(dims.Count == 4, $"{units}: expected 4 reopened dims, got {dims.Count}");
+                foreach (var d in dims)
+                {
+                    double paperDimTextMm = d.Style.TextHeight * d.Style.ScaleFactor * mm / scaleDenom;
+                    check(Math.Abs(paperDimTextMm - 2.5) < 1e-5, $"{units}: dim paper text {paperDimTextMm} != 2.5 mm");
+                }
+                double firstHorizOffsetMm = dims.Where(d => Math.Abs(Math.Sin(d.Rotation)) < 0.5)
+                    .Min(d => -d.DefinitionPoint.Y) * mm / scaleDenom;
+                check(Math.Abs(firstHorizOffsetMm - 12.0) < 0.05,
+                    $"{units}: first horiz dim offset {firstHorizOffsetMm} != 12.0 mm");
+
+                var vp = reopened.Layouts.First(l => l.IsPaperSpace).Viewports.First(v => !v.RepresentsPaper);
+                double vpScale = vp.ViewHeight * mm / vp.Height;
+                check(Math.Abs(vpScale - scaleDenom) < 1e-6, $"{units}: viewport scale {vpScale} != {scaleDenom}");
+
+                var movedShelf = reopened.ModelSpace.Entities.OfType<Line>().Single(l =>
+                    l.Layer != null && l.Layer.Name == "Выноски");
+                var movedCalloutText = reopened.ModelSpace.Entities.OfType<MText>().Single(m => m.Value == "Callout 1");
+                double shelfGapMm = Math.Abs(movedCalloutText.InsertPoint.Y - movedShelf.StartPoint.Y) * mm / scaleDenom;
+                check(shelfGapMm <= 3.0, $"{units}: callout shelf detached ({shelfGapMm} mm)");
+            }
+        }
     }
 }
