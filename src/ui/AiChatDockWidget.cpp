@@ -449,6 +449,28 @@ void AiChatDockWidget::openDrawingMarkupForFile(const QString &filePath)
     pane->openDrawingMarkupForLocalFile(filePath);
 }
 
+void AiChatDockWidget::openDeliverableFile(const QString &filePath, const QString &caption)
+{
+    if (filePath.trimmed().isEmpty()) return;
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        pane = createSessionPane();
+        switchToPane(pane);
+    }
+    pane->openArtifactContextually(filePath, caption);
+}
+
+void AiChatDockWidget::revealDeliverableFile(const QString &filePath)
+{
+    if (filePath.trimmed().isEmpty()) return;
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        pane = createSessionPane();
+        switchToPane(pane);
+    }
+    pane->revealArtifactInFolder(filePath);
+}
+
 bool AiChatDockWidget::isDarkTheme() const
 {
     const int themeOv = AiHostRegistry::host()->themeOverride();
@@ -893,6 +915,11 @@ AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSe
     connect(pane, &AiChatSessionPane::settingsRequested, this, &AiChatDockWidget::onOpenSettingsAtTab);
     connect(pane, &AiChatSessionPane::globalPrefsChanged, this, &AiChatDockWidget::onPaneGlobalPrefsChanged);
     connect(pane, &AiChatSessionPane::fontSizeDeltaRequested, this, &AiChatDockWidget::onPaneFontSizeDeltaRequested);
+    connect(pane, &AiChatSessionPane::sessionFilesChanged, this, [this](const QString &sid) {
+        if (sid == mActiveSessionId) {
+            emitActiveSessionFiles();
+        }
+    });
 
     evictExcessIdlePanes();
     return pane;
@@ -919,6 +946,7 @@ void AiChatDockWidget::switchToPane(AiChatSessionPane *pane)
 
     updateHeaderBar();
     refreshSessionsUi(false);
+    emitActiveSessionFiles();
     pane->focusInput();
 }
 
@@ -1253,6 +1281,16 @@ void AiChatDockWidget::updateHeaderBar()
         mLastHeaderTooltip = tip;
         mSessionSelectorBtn->setToolTip(tip);
     }
+}
+
+void AiChatDockWidget::emitActiveSessionFiles()
+{
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        emit activeSessionFilesChanged(QStringList(), QList<QPair<QString, QString>>());
+        return;
+    }
+    emit activeSessionFilesChanged(pane->attachedLocalFiles(), pane->generatedArtifactFiles());
 }
 
 void AiChatDockWidget::refreshSessionsUi(bool forceReloadStore)

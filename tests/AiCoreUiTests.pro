@@ -14,9 +14,18 @@ include(AiTestFixtures.pri)
 
 DEFINES += AICORE_HAS_UI=1
 
-INCLUDEPATH += $$PWD/../src/core $$PWD/../src/ui
+INCLUDEPATH += $$PWD/../src/core $$PWD/../src/ui $$PWD/../app
 
-SOURCES += tst_AiDrawingUi.cpp
+HEADERS += \
+    ../app/AiStandaloneHostBridge.h \
+    ../app/AiWorkspaceExplorer.h \
+    ../app/AiStandaloneMainWindow.h
+
+SOURCES += \
+    ../app/AiStandaloneHostBridge.cpp \
+    ../app/AiWorkspaceExplorer.cpp \
+    ../app/AiStandaloneMainWindow.cpp \
+    tst_AiDrawingUi.cpp
 
 !isEmpty(AICORE_LIB_DIR) {
     LIBS += -L$$AICORE_LIB_DIR

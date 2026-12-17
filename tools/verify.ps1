@@ -462,7 +462,10 @@ function Test-AiCoreConfiguration {
             'testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi',
             'testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi',
             'testAttachedLocalFolderSaveResolutionAndExecution',
-            'testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup'
+            'testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup',
+            'testUi01AgentFirstMainWindowAndToolMenus',
+            'testUi02ContextualChatArtifactLinksAndDispatch',
+            'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

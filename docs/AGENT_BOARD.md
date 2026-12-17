@@ -5,7 +5,7 @@
 | Поток | Ветка и папка | Назначение | Статус |
 | --- | --- | --- | --- |
 | Основной (координатор) | `main` | Приёмка PR, интеграция общих контрактов (`CMakeLists.txt`, `*.pri`, `tst_AiCore.cpp`), общий план ([NEXT_GENERATION.md](roadmap/NEXT_GENERATION.md), [FUTURE_3D_BIM_SYNC.md](roadmap/FUTURE_3D_BIM_SYNC.md)). | Активен |
-| P1 · Agent UI | `feat/p1-agent-ui` (`c8f0fb7`) | Карточки `UI01–UI03` (`AiStandaloneMainWindow`, `AiWorkspaceExplorer`, `AiCliSubscriptionBackend`, `AiChatSessionPane`, `tst_AiDrawingUi`). | **Готово к интеграции** *(слить с `main`, сопоставить правки в `AiChatSessionPane.*` и прогнать Windows `-Mode All`)* |
+| P1 · Agent UI | `main` (слито `origin/feat/p1-agent-ui`, `c8f0fb7`) | Карточки `UI01–UI03` (`AiStandaloneMainWindow`, `AiWorkspaceExplorer`, `AiCliSubscriptionBackend`, `AiChatSessionPane`, `tst_AiDrawingUi`). | **Готово (`main`)** *(проверено `-Mode All`)* |
 | P2 · Plot-PDF | `main` (`43b64bd`) | Карточки `PLOT01–PLOT04`: чтение `PlotSettings` в `dwg_core`, постраничный экспорт PDF и сшивка альбомов с закладками. | **Готово (`main`)** |
 | P3 · Global Core | `feat/p3-global-standards` | Карточки `GLOB01–GLOB05`: слоёный системный промпт, фильтрация инструментов под стандарт/хост, ISO 5457 / ASME Y14 в `dwg_core`, интеграция `VProject`. | Свободен *(Волна 1A)* |
 | P4 · CAD Benchmarks | `main` (`0ea3dad`+) | Карточка `BENCH04` в `main`; `BENCH01–03` — сложные многовидовые/многолистовые CAD-тесты, пресет `cad_hard`. | Частично в `main` |

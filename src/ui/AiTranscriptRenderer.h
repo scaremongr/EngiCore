@@ -130,6 +130,9 @@ public:
                                         const QString &linkPrefix,
                                         bool dark);
 
+    static bool isContextualArtifactExtension(const QString &ext);
+    static QString makeArtifactActionUrl(const QString &host, const QString &localPath);
+
     /// Renders compact clickable cards for generated/exported deliverable files.
     static QString renderFileCardsHtml(const QList<AiChatFileCard> &files,
                                        const QString &openPrefix,
