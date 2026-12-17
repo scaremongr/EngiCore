@@ -70,6 +70,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad11_parametric_symbols_and_tables");
             Cad11And12Tests.CheckLayoutDensitiesOrientationsAndOverlaps(dir, Assert);
             passed.Add("cad12_layout_density_orientations_and_overlaps");
+            RenderParityTests.CheckPngSvgPdfParity(dir, Assert);
+            passed.Add("cad13_render_parity_png_svg_pdf");
+            Cad14BoqLoopTests.CheckBoqCritiqueLoop(dir, Assert);
+            passed.Add("cad14_boq_generation_and_critique_loop");
+            Cad3DBoundaryTests.CheckBoundaryMatrix(dir, Assert);
+            passed.Add("cad16_3d_boundary_matrix");
             CadSceneTests.CheckUnits(dir, Assert);
             passed.Add("cad02_model_paper_and_origin");
             CadSceneTests.CheckUnitsAutoDimsAndLayout(dir, Assert);
