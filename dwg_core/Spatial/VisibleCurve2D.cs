@@ -118,8 +118,11 @@ namespace AiDwgCore.Spatial
             double u = tx * f.M21 - ty * f.M11, v = tx * f.M22 - ty * f.M12;
             double k = tx * (a.Y - f.Dy) - ty * (a.X - f.Dx);
             double amplitude = Sqrt(u * u + v * v);
-            double error = 8 * 2.2204460492503131e-16 *
-                (amplitude + Abs(tx * (a.Y - f.Dy)) + Abs(ty * (a.X - f.Dx)));
+            // The boundary and the center were rounded separately in world coordinates.
+            // Bound the lost precision along the normal, independently of the snap tolerance.
+            const double ulp = 2.2204460492503131e-16;
+            double error = ulp * (Abs(tx) * (Abs(a.Y) + Abs(f.Dy)) + Abs(ty) * (Abs(a.X) + Abs(f.Dx))) +
+                8 * ulp * (amplitude + Abs(tx * (a.Y - f.Dy)) + Abs(ty * (a.X - f.Dx)));
             if (Abs(k) > amplitude + error) return default;
             double phase = Atan2(v, u);
             bool tangent = amplitude - Abs(k) <= error;
