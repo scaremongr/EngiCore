@@ -4,6 +4,7 @@
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
 #include "AiWebTools.h"
+#include "intl/AiComplexScriptEngine.h"
 #include "intl/AiDrawingProfile.h"
 #include "intl/AiLocalizationCatalog.h"
 #include "intl/AiPilotProfileKit.h"
@@ -38,6 +39,7 @@ private slots:
     void testInt06NeutralRulesPluggableRussianProviderAndProfileIsolation();
     void testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback();
     void testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest();
+    void testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -1002,6 +1004,75 @@ void tst_AiIntl::testInt08TwoInternalProfilesDeliverableSetAndNonCertificationMa
     QCOMPARE(euroRes.manifestJson.value(QStringLiteral("certified")).toBool(), false);
     QVERIFY(euroRes.manifestJson.value(QStringLiteral("certification_disclaimer")).toString().contains(QStringLiteral("certification")));
     QCOMPARE(euroRes.manifestJson.value(QStringLiteral("artifacts")).toArray().size(), 2);
+}
+
+void tst_AiIntl::testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Bilingual RU/EN table + RTL Arabic with numbers + CJK DOCX roundtrip without lost chars
+    const QString docxPath = QDir(tmp.path()).filePath(QStringLiteral("int09_multilingual.docx"));
+    const AiMultilingualDocxCheck docxCheck = AiComplexScriptEngine::verifyMultilingualDocxRoundtrip(docxPath);
+    QVERIFY2(docxCheck.ok, qPrintable(docxCheck.errorMessage));
+    QVERIFY(!docxCheck.hasCharacterLoss);
+    QVERIFY(docxCheck.bilingualTablePreserved);
+    QVERIFY(docxCheck.rtlWithNumbersPreserved);
+    QVERIFY(docxCheck.cjkPreserved);
+    QVERIFY(docxCheck.diagnostics.hasRtl);
+    QVERIFY(docxCheck.diagnostics.hasCjk);
+    QVERIFY(docxCheck.diagnostics.hasCyrillic);
+    QVERIFY(docxCheck.diagnostics.needsBiDiLayout);
+
+    // BiDi control stripping for PDF/text search
+    const QString pdfWithBidiMarks = QString::fromUtf8("\xE2\x80\x8Fمخطط 250 م3\xE2\x80\x8E");
+    const QString searchNorm = AiComplexScriptEngine::extractSearchableTextFromPdfLiteral(pdfWithBidiMarks);
+    QVERIFY(searchNorm.contains(QStringLiteral("مخطط 250")));
+
+    // 2. Font substitution diagnostics & vertical metrics
+    const AiFontSubstitutionDiagnostics gostOnCjk =
+        AiComplexScriptEngine::diagnoseFontCoverage(QStringLiteral("GOST type A"), QStringLiteral("暖通空调 3500"));
+    QVERIFY(gostOnCjk.substitutionOccurred);
+    QVERIFY(gostOnCjk.missingScripts.contains(QStringLiteral("CJK")));
+    QCOMPARE(gostOnCjk.fallbackFont, QStringLiteral("Noto Sans CJK SC"));
+    QVERIFY(gostOnCjk.diagnosticMessage.contains(QStringLiteral("substitution")));
+
+    const AiFontSubstitutionDiagnostics gostOnRtl =
+        AiComplexScriptEngine::diagnoseFontCoverage(QStringLiteral("GOST type A"), QStringLiteral("مخطط 250"));
+    QVERIFY(gostOnRtl.substitutionOccurred);
+    QVERIFY(gostOnRtl.missingScripts.contains(QStringLiteral("RTL")));
+    QCOMPARE(gostOnRtl.fallbackFont, QStringLiteral("Noto Naskh Arabic"));
+
+    const AiFontSubstitutionDiagnostics notoOnCjk =
+        AiComplexScriptEngine::diagnoseFontCoverage(QStringLiteral("Noto Sans CJK SC"), QStringLiteral("暖通空调 3500"));
+    QVERIFY(!notoOnCjk.substitutionOccurred);
+    QVERIFY(notoOnCjk.missingScripts.isEmpty());
+
+    const AiScriptDiagnostics cjkMetrics = AiComplexScriptEngine::analyzeText(QStringLiteral("暖通空调平面图"));
+    const AiScriptDiagnostics latinMetrics = AiComplexScriptEngine::analyzeText(QStringLiteral("HVAC Plan"));
+    QVERIFY(cjkMetrics.recommendedLineHeightFactor > latinMetrics.recommendedLineHeightFactor);
+
+    // 3. Legacy encodings: CP1251, CP1252, and UTF-16LE CJK
+    // "Чертёж №1" in Windows-1251: Ч=0xD7 е=0xE5 р=0xF0 т=0xF2 ё=0xB8 ж=0xE6 ' '=0x20 №=0xB9 1=0x31
+    const QByteArray cp1251Bytes("\xD7\xE5\xF0\xF2\xB8\xE6 \xB9" "1");
+    const AiLegacyDecodeResult ruLegacy =
+        AiComplexScriptEngine::decodeLegacyBytes(cp1251Bytes, QStringLiteral("windows-1251"));
+    QVERIFY(ruLegacy.lossless);
+    QCOMPARE(ruLegacy.decodedText, QStringLiteral("Чертёж №1"));
+
+    // "Maßstab — €" in Windows-1252: ß=0xDF, —=0x97, €=0x80
+    const QByteArray cp1252Bytes("Ma\xDFstab \x97 \x80");
+    const AiLegacyDecodeResult deLegacy =
+        AiComplexScriptEngine::decodeLegacyBytes(cp1252Bytes, QStringLiteral("cp1252"));
+    QVERIFY(deLegacy.lossless);
+    QCOMPARE(deLegacy.decodedText, QStringLiteral("Maßstab — €"));
+
+    // UTF-16LE CJK "风量" (U+98CE U+91CF -> CE 98 CF 91)
+    const QByteArray utf16CjkBytes("\xCE\x98\xCF\x91", 4);
+    const AiLegacyDecodeResult cjkLegacy =
+        AiComplexScriptEngine::decodeLegacyBytes(utf16CjkBytes, QStringLiteral("utf-16le"));
+    QVERIFY(cjkLegacy.lossless);
+    QCOMPARE(cjkLegacy.decodedText, QStringLiteral("风量"));
 }
 
 QTEST_MAIN(tst_AiIntl)
