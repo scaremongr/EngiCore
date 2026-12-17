@@ -1143,7 +1143,16 @@ QString buildDwgLogicalKey(const QJsonObject &args)
 {
     const QString outPath = QDir::cleanPath(args.value(QStringLiteral("output_path")).toString().trimmed()).toLower();
     if (!outPath.isEmpty()) {
-        return outPath;
+        const QFileInfo fi(outPath);
+        static const QRegularExpression kTrialSuffixRe(
+            QStringLiteral("(?:[_-]?(?:v|ver|try|test|fix|draft|tmp|temp|attempt|rev)\\d*|\\(\\d+\\))+$"),
+            QRegularExpression::CaseInsensitiveOption);
+        QString stem = fi.completeBaseName();
+        stem.remove(kTrialSuffixRe);
+        if (stem.isEmpty()) stem = fi.completeBaseName();
+        const QString dir = QDir::cleanPath(fi.path()).toLower();
+        const QString ext = fi.suffix().toLower();
+        return dir + QLatin1Char('/') + stem + (ext.isEmpty() ? QString() : QLatin1Char('.') + ext);
     }
 
     const QJsonObject gs = args.value(QStringLiteral("gost_sheet")).toObject();
@@ -1162,6 +1171,19 @@ QString buildDwgLogicalKey(const QJsonObject &args)
     return QStringLiteral("__default_dwg__");
 }
 
+QString buildDwgSemanticKey(const QJsonObject &args)
+{
+    const QJsonObject gs = args.value(QStringLiteral("gost_sheet")).toObject();
+    const QString code = args.value(QStringLiteral("code")).toString(
+        gs.value(QStringLiteral("code")).toString()).trimmed().toLower();
+    const QString sheet = args.value(QStringLiteral("sheet")).toString(
+        gs.value(QStringLiteral("sheet")).toString()).trimmed().toLower();
+    if (!code.isEmpty() && !sheet.isEmpty()) {
+        return QStringLiteral("sem:") + code + QLatin1Char('|') + sheet;
+    }
+    return {};
+}
+
 } // namespace
 
 void AiToolLoopGuard::reset()
@@ -1173,6 +1195,8 @@ void AiToolLoopGuard::reset()
     mHighScoreBuiltDwgs.clear();
     mBuildDwgLogicalCounts.clear();
     mHighScoreRebuildsAfterPass.clear();
+    mTotalBuildDwgCalls = 0;
+    mSpatialQueriesSinceLastEdit = 0;
 }
 
 AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName, const QJsonObject &normalizedArgs)
@@ -1225,14 +1249,18 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
     }
 
     if (toolName == QLatin1String("build_dwg_drawing")) {
+        ++mTotalBuildDwgCalls;
+        mSpatialQueriesSinceLastEdit = 0;
         const QString outPath = QDir::cleanPath(normalizedArgs.value(QStringLiteral("output_path")).toString().trimmed()).toLower();
         const QString logicalKey = buildDwgLogicalKey(normalizedArgs);
+        const QString semanticKey = buildDwgSemanticKey(normalizedArgs);
         const int buildCount = mBuildDwgLogicalCounts.value(logicalKey, 0) + 1;
         mBuildDwgLogicalCounts.insert(logicalKey, buildCount);
 
         const bool alreadyHighScore =
             (!outPath.isEmpty() && mHighScoreBuiltDwgs.contains(outPath)) ||
-            mHighScoreBuiltDwgs.contains(logicalKey);
+            mHighScoreBuiltDwgs.contains(logicalKey) ||
+            (!semanticKey.isEmpty() && mHighScoreBuiltDwgs.contains(semanticKey));
         if (alreadyHighScore) {
             const int afterPass = mHighScoreRebuildsAfterPass.value(logicalKey, 0) + 1;
             mHighScoreRebuildsAfterPass.insert(logicalKey, afterPass);
@@ -1240,25 +1268,54 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
             if (afterPass >= 2) {
                 dec.action = AiLoopGuardAction::BlockLoop;
                 dec.hint = QStringLiteral(
-                    "⛔ LOOP BREAKER: чертёж уже построен с высокой оценкой (≥90/100) и пересобирался с нуля повторно (%1-й вызов). "
+                    "⛔ LOOP BREAKER: чертёж уже построен с высокой оценкой (≥85/100) и пересобирался с нуля повторно (%1-й вызов). "
                     "Повторная пересборка с нуля заблокирована — используй modify_dwg_geometry для точечной правки или дай итоговый ответ пользователю.")
                     .arg(buildCount);
                 return dec;
             }
             dec.action = AiLoopGuardAction::WarnRepeat;
             dec.hint = QStringLiteral(
-                "⚠️ Чертёж «%1» уже успешно построен с высокой оценкой (≥90/100, 0 коллизий на листе). "
+                "⚠️ Чертёж «%1» уже успешно построен с высокой оценкой (≥85/100, 0 коллизий на листе). "
                 "Не пересобирай с нуля — используй modify_dwg_geometry для точечной правки или переходи к итоговому ответу.")
                 .arg(normalizedArgs.value(QStringLiteral("output_path")).toString(logicalKey).trimmed());
             return dec;
         }
-        if (buildCount >= 4) {
+        if (buildCount >= 4 || mTotalBuildDwgCalls >= 5) {
             dec.action = AiLoopGuardAction::BlockLoop;
-            dec.repeatCount = buildCount;
+            dec.repeatCount = qMax(buildCount, mTotalBuildDwgCalls);
             dec.hint = QStringLiteral(
-                "⛔ LOOP BREAKER: build_dwg_drawing вызван %1 раза подряд для одного и того же чертежа в рамках одного хода. "
-                "Повторная пересборка с нуля заблокирована — доработай существующий файл через modify_dwg_geometry или дай итоговый ответ пользователю.")
-                .arg(buildCount);
+                "⛔ LOOP BREAKER: превышен лимит сборок DWG с нуля (%1 вызов) или попыток создания пробных копий. "
+                "Повторная пересборка с нуля заблокирована — доработай существующий файл точечно через modify_dwg_geometry по quality_report.top_issues или дай итоговый ответ.")
+                .arg(dec.repeatCount);
+            return dec;
+        }
+        if (mTotalBuildDwgCalls == 4) {
+            dec.action = AiLoopGuardAction::WarnRepeat;
+            dec.repeatCount = mTotalBuildDwgCalls;
+            dec.hint = QStringLiteral(
+                "⚠️ Внимание: уже 4-й вызов build_dwg_drawing в одном задании. "
+                "Не создавай дополнительные пробные версии DWG — правь существующий файл через modify_dwg_geometry.");
+            return dec;
+        }
+    } else if (toolName == QLatin1String("modify_dwg_geometry")) {
+        mSpatialQueriesSinceLastEdit = 0;
+    } else if (toolName == QLatin1String("query_dwg_spatial") || toolName == QLatin1String("audit_dwg")) {
+        ++mSpatialQueriesSinceLastEdit;
+        if (mSpatialQueriesSinceLastEdit >= 7) {
+            dec.action = AiLoopGuardAction::BlockLoop;
+            dec.repeatCount = mSpatialQueriesSinceLastEdit;
+            dec.hint = QStringLiteral(
+                "⛔ LOOP BREAKER: выполнено %1 проверок query_dwg_spatial/audit_dwg подряд без правки геометрии. "
+                "Останови поиск пересечений: используй точные handles и bbox из quality_report.top_issues[] либо переходи к итоговому ответу.")
+                .arg(mSpatialQueriesSinceLastEdit);
+            return dec;
+        }
+        if (mSpatialQueriesSinceLastEdit == 5) {
+            dec.action = AiLoopGuardAction::WarnRepeat;
+            dec.repeatCount = mSpatialQueriesSinceLastEdit;
+            dec.hint = QStringLiteral(
+                "⚠️ Уже 5 проверок query_dwg_spatial/audit_dwg без единой правки. "
+                "Не сканируй модель вслепую — бери готовые handles и bbox из quality_report.top_issues[] и сразу правь через modify_dwg_geometry.");
             return dec;
         }
     }
@@ -1322,7 +1379,7 @@ QString AiToolLoopGuard::recordResult(const QString &toolName, const QJsonObject
         if (!scriptRefine.isEmpty()) {
             return scriptRefine;
         }
-        if (score >= 90 && paperCol == 0) {
+        if (score >= 85 && paperCol == 0) {
             if (isScript && scriptEnts > 0 && scriptEnts < 40) {
                 return QStringLiteral(
                     "Чертёж построен скриптом (оценка %1/100, %2 примитивов). "
@@ -1335,6 +1392,8 @@ QString AiToolLoopGuard::recordResult(const QString &toolName, const QJsonObject
                 normalizedArgs.value("output_path").toString()).trimmed()).toLower();
             if (!outPath.isEmpty()) mHighScoreBuiltDwgs.insert(outPath);
             mHighScoreBuiltDwgs.insert(buildDwgLogicalKey(normalizedArgs));
+            const QString semanticKey = buildDwgSemanticKey(normalizedArgs);
+            if (!semanticKey.isEmpty()) mHighScoreBuiltDwgs.insert(semanticKey);
             if (noFixes) {
                 return QStringLiteral(
                     "Чертёж успешно построен (оценка %1/100, 0 коллизий на листе, 0 замечаний скорера). "
@@ -1342,11 +1401,30 @@ QString AiToolLoopGuard::recordResult(const QString &toolName, const QJsonObject
                     "если на рендере заметна неточность, исправь её точечно через modify_dwg_geometry.")
                     .arg(score);
             }
-            if (qr.value(QStringLiteral("text_overlaps")).toInt(0) == 0) {
+            if (qr.value(QStringLiteral("text_overlaps")).toInt(0) == 0 || score >= 85) {
                 return QStringLiteral(
-                    "Чертёж уже получил высокую оценку (%1/100, 0 коллизий на листе, 0 наложений текста). "
-                    "НЕ пересобирай чертёж с нуля через build_dwg_drawing — при необходимости точечной доработки используй modify_dwg_geometry или переходи к итоговому ответу.")
+                    "Чертёж уже получил высокую оценку (%1/100, 0 коллизий на листе). "
+                    "НЕ пересобирай чертёж с нуля через build_dwg_drawing — при необходимости точечной доработки используй modify_dwg_geometry по quality_report.top_issues или переходи к итоговому ответу.")
                     .arg(score);
+            }
+        } else {
+            const QJsonArray topIssues = qr.value(QStringLiteral("top_issues")).toArray();
+            if (!topIssues.isEmpty()) {
+                QStringList bullets;
+                for (int i = 0; i < qMin(2, topIssues.size()); ++i) {
+                    const QJsonObject io = topIssues.at(i).toObject();
+                    QStringList hdls;
+                    for (const QJsonValue &hv : io.value(QStringLiteral("handles")).toArray())
+                        hdls << hv.toString();
+                    bullets << QStringLiteral("%1%2 — %3")
+                        .arg(io.value(QStringLiteral("summary")).toString(),
+                             hdls.isEmpty() ? QString() : QStringLiteral(" [%1]").arg(hdls.join(QLatin1Char(','))),
+                             io.value(QStringLiteral("fix_hint")).toString());
+                }
+                return QStringLiteral(
+                    "Оценка чертежа %1/100 (коллизий листа: %2). Главные замечания: %3. "
+                    "Максимум 1–2 точечные правки через modify_dwg_geometry по указанным handles/bbox (НЕ создавай пробные копии через build_dwg_drawing).")
+                    .arg(score).arg(paperCol).arg(bullets.join(QStringLiteral("; ")));
             }
         }
     }
