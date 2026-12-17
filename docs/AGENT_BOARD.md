@@ -4,9 +4,13 @@
 
 | Поток | Ветка и папка | Назначение |
 | --- | --- | --- |
-| Основной | `main` в `C:\2_WORK\AiCore` | Основной агент ведёт [очередь A–C](PLAN.md), включая B01. Текущую карточку сверять по Git и отчёту агента. |
-| CAD | `feature/cad` в `C:\2_WORK\AiCore-CAD` | Зарезервировано за отдельным чатом пользователя. При запуске чат создаёт дерево и начинает с независимой части [CAD01](roadmap/CAD.md). |
-| Планирование | `docs/platform-roadmap` в `C:\2_WORK\AiCore-roadmap` | Исходный план уже включён в main. Дерево не использовать для разработки. |
+| Основной (координатор) | `main` | Приёмка PR, интеграция общих контрактов (`CMakeLists.txt`, `*.pri`, `tst_AiCore.cpp`), общий план ([NEXT_GENERATION.md](roadmap/NEXT_GENERATION.md)). |
+| P1 · Agent UI | `feat/p1-agent-ui` (отдельный `git worktree`) | Карточки `UI01–UI04`: очистка главного экрана `AiEngineer`, контекстное открытие артефактов из чата, полировка CLI/Diagnostics UX. |
+| P2 · Plot-PDF | `feat/p2-dwg-plot-pdf` (отдельный `git worktree`) | Карточки `PLOT01–PLOT04`: чтение `PlotSettings` в `dwg_core`, постраничный экспорт PDF и сшивка альбомов с закладками. |
+| P3 · Global Core | `feat/p3-global-standards` (отдельный `git worktree`) | Карточки `GLOB01–GLOB05`: слоёный системный промпт, фильтрация инструментов под стандарт/хост, ISO 5457 / ASME Y14 в `dwg_core`, интеграция `VProject`. |
+| P4 · CAD Benchmarks | `feat/p4-cad-benchmarks` (отдельный `git worktree`) | Карточки `BENCH01–BENCH04`: сложные многовидовые/многолистовые CAD-тесты, пресет `cad_hard`, оптимизация инструментов по трейсам. |
+| P5 · GitHub Ops | `feat/p5-github-ops` (отдельный `git worktree`) | Карточки `OPS01–OPS02`: GitHub Actions (`verify.ps1`), гигиена и проверка секретов. |
+| *Архив:* CAD / Planning | `feature/cad`, `docs/platform-roadmap` | Завершены и влиты в `main`. |
 
 ## Как узнать, кто чем занят
 
