@@ -55,6 +55,7 @@
     <Compile Include="DwgRenderer.cs" />
     <Compile Include="DwgEditor.cs" />
     <Compile Include="Core\DocumentSessionCache.cs" />
+    <Compile Include="Core\DrawingStandardProfile.cs" />
     <Compile Include="Core\DwgEditSession.cs" />
     <Compile Include="Core\Dwg3DBoundaryInspector.cs" />
     <Compile Include="Core\DwgInsertContract.cs" />

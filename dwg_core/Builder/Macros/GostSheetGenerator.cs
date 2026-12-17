@@ -61,9 +61,13 @@ namespace AiDwgCore.Builder.Macros
             foreach (var old in toClear)
                 pBlock.Entities.Remove(old);
 
-            var lyrThick = GostStandards.EnsureLayer(doc, "СПДС_Штамп", 7, 0.60);
-            var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Штамп_Тонкие", 7, 0.20);
-            var lyrVp = GostStandards.EnsureLayer(doc, "СПДС_ВидовыеЭкраны", 8, 0.09, "Continuous", plottable: false);
+            var profile = spec["standard_profile"] is JObject profObj
+                ? DrawingStandardProfile.FromJson(profObj)
+                : DrawingStandardProfile.CreateGostSpdsDefault();
+
+            var lyrThick = GostStandards.EnsureLayer(doc, profile.StampThickLayer, 7, 0.60);
+            var lyrThin = GostStandards.EnsureLayer(doc, profile.StampThinLayer, 7, 0.20);
+            var lyrVp = GostStandards.EnsureLayer(doc, profile.ViewportLayer, 8, 0.09, "Continuous", plottable: false);
             var textStyle = GostStandards.EnsureGostTextStyle(doc);
 
             double W = paper.WidthMm;
@@ -73,8 +77,8 @@ namespace AiDwgCore.Builder.Macros
             // 1. Outer paper cut boundary (thin 0.2 mm)
             pBlock.Entities.Add(MakeRect(0, 0, W, H, lyrThin, 0.18));
 
-            // 2. Inner GOST R 21.101-2020 frame: left=20 mm, top=5 mm, right=5 mm, bottom=5 mm (thick 0.6 mm)
-            const double LeftM = 20.0, RightM = 5.0, TopM = 5.0, BotM = 5.0;
+            // 2. Inner GOST R 21.101-2020 frame (default left=20 mm, right/top/bottom=5 mm, thick 0.6 mm)
+            double LeftM = profile.MarginLeftMm, RightM = profile.MarginRightMm, TopM = profile.MarginTopMm, BotM = profile.MarginBottomMm;
             double innerW = W - LeftM - RightM;
             double innerH = H - TopM - BotM;
             pBlock.Entities.Add(MakeRect(LeftM, BotM, innerW, innerH, lyrThick, 0.60));
@@ -85,14 +89,15 @@ namespace AiDwgCore.Builder.Macros
                 DrawLeftSideArchiveBlock(pBlock, LeftM, BotM, lyrThick, lyrThin, textStyle);
             }
 
-            // 4. Main attributed GOST Title Block (Form 3, 4, 5, or 6) at bottom-right (W - 5 - 185, 5)
+            // 4. Main attributed GOST Title Block (Form 3, 4, 5, or 6) at bottom-right (W - RightM - 185, BotM)
             double stampW = 185.0;
             double stampH = formNum == 4 ? 130.0 : (formNum == 5 ? 40.0 : (formNum == 6 ? 15.0 : 55.0));
             double stampX = W - RightM - stampW;
             double stampY = BotM;
 
-            var stampBlock = EnsureGostTitleBlockDefinition(doc, formNum);
-            var stampValues = ExtractStampValues(spec, sheetSequenceIndex);
+            var stampBlock = EnsureGostTitleBlockDefinition(
+                doc, formNum, profile.TitleBlockNamePrefix, profile.StampThickLayer, profile.StampThinLayer);
+            var stampValues = profile.ResolveStampValues(spec, sheetSequenceIndex, out _);
             var stampIns = GostSymbols.CreateBlockInsert(
                 stampBlock,
                 new XYZ(stampX, stampY, 0),
@@ -103,7 +108,10 @@ namespace AiDwgCore.Builder.Macros
             pBlock.Entities.Add(stampIns);
 
             // 5. Format designation caption under bottom-right corner ("Формат А3")
-            pBlock.Entities.Add(new TextEntity($"Формат {paper.FormatName.Replace('A', 'А')}")
+            string fmtCaption = profile.TranslateFormatCyrillicA
+                ? paper.FormatName.Replace('A', 'А')
+                : paper.FormatName;
+            pBlock.Entities.Add(new TextEntity(profile.FormatCaptionPrefix + fmtCaption)
             {
                 InsertPoint = new XYZ(W - RightM - 2.0, 1.4, 0),
                 AlignmentPoint = new XYZ(W - RightM - 2.0, 1.4, 0),
@@ -871,15 +879,20 @@ namespace AiDwgCore.Builder.Macros
             };
         }
 
-        private static BlockRecord EnsureGostTitleBlockDefinition(CadDocument doc, int formNum)
+        private static BlockRecord EnsureGostTitleBlockDefinition(
+            CadDocument doc,
+            int formNum,
+            string blockPrefix = "Штамп_ГОСТ_Форма_",
+            string thickLayerName = "СПДС_Штамп",
+            string thinLayerName = "СПДС_Штамп_Тонкие")
         {
-            string blkName = $"Штамп_ГОСТ_Форма_{formNum}";
+            string blkName = $"{blockPrefix}{formNum}";
             var existing = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase));
             if (existing != null) return existing;
 
             var blk = new BlockRecord(blkName);
-            var lyrThick = GostStandards.EnsureLayer(doc, "СПДС_Штамп", 7, 0.60);
-            var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Штамп_Тонкие", 7, 0.20);
+            var lyrThick = GostStandards.EnsureLayer(doc, thickLayerName, 7, 0.60);
+            var lyrThin = GostStandards.EnsureLayer(doc, thinLayerName, 7, 0.20);
             var ts = GostStandards.EnsureGostTextStyle(doc);
 
             void HLine(double x1, double x2, double y, bool thick = true) =>
