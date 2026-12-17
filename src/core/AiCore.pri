@@ -54,6 +54,7 @@ HEADERS += \
     $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
+    $$PWD/engineering/AiIncrementalDisciplineRegister.h \
     $$PWD/engineering/AiMepGraphCalcVerifier.h \
     $$PWD/engineering/AiMepGraphExtractor.h \
     $$PWD/engineering/AiSpatialClashEngine.h \
@@ -149,6 +150,7 @@ SOURCES += \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
+    $$PWD/engineering/AiIncrementalDisciplineRegister.cpp \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
     $$PWD/engineering/AiMepGraphExtractor.cpp \
     $$PWD/engineering/AiSpatialClashEngine.cpp \

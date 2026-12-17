@@ -86,6 +86,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
     src/core/engineering/AiIfcRevisionDiffer.h
+    src/core/engineering/AiIncrementalDisciplineRegister.h
     src/core/engineering/AiMepGraphCalcVerifier.h
     src/core/engineering/AiMepGraphExtractor.h
     src/core/engineering/AiSpatialClashEngine.h
@@ -182,6 +183,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
+    src/core/engineering/AiIncrementalDisciplineRegister.cpp
     src/core/engineering/AiMepGraphCalcVerifier.cpp
     src/core/engineering/AiMepGraphExtractor.cpp
     src/core/engineering/AiSpatialClashEngine.cpp
