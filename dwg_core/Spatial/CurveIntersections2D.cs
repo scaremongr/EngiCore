@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using ACadSharp.Entities;
 using CSMath;
 using static System.Math;
@@ -112,9 +113,7 @@ namespace AiDwgCore.Spatial
             {
                 piece = default;
                 double xx = xf.M11 * xf.M11 + xf.M21 * xf.M21;
-                double yy = xf.M12 * xf.M12 + xf.M22 * xf.M22;
-                double xy = xf.M11 * xf.M12 + xf.M21 * xf.M22;
-                if (!(xx > 0) || Abs(xx - yy) > 1e-13 * xx || Abs(xy) > 1e-13 * xx ||
+                if (!xf.PreservesCircles ||
                     !(radius > 0) || !Finite(radius + start + sweep)) return false;
                 piece = new CurvePiece2D(xf.Apply(center), radius * Sqrt(xx),
                     xf.ApplyAngle(start), xf.IsMirrored ? -sweep : sweep);
@@ -290,18 +289,38 @@ namespace AiDwgCore.Spatial
         }
 
         internal static bool TryClash(SpatialItem a, SpatialItem b, double clearance,
-            out XY point, out double distance, out bool hard)
+            out XY point, out double distance, out bool hard, List<string> warnings = null)
         {
             var best = new Separation { Distance = double.PositiveInfinity };
             var piecesA = a.ClashPieces();
             var piecesB = b.ClashPieces();
-            foreach (var first in piecesA)
+            for (int i = 0; i < piecesA.Length; i++)
             {
+                var first = piecesA[i];
                 var region = first.Bounds.Inflate(clearance + 1e-9);
-                foreach (var second in piecesB)
+                for (int j = 0; j < piecesB.Length; j++)
                 {
+                    var second = piecesB[j];
                     if (!region.Intersects(second.Bounds)) continue;
-                    var contacts = Find(first, second);
+                    if (!VisibleCurve2D.TryContacts(first, second, out var contacts))
+                    {
+                        const string warning = "Коллизии: для пары эллиптической и другой кривой использована аппроксимация дуги отрезками.";
+                        if (warnings != null && !warnings.Contains(warning)) warnings.Add(warning);
+                        foreach (var pa in a.ApproximateForClash(i))
+                        foreach (var pb in b.ApproximateForClash(j))
+                        {
+                            var approx = Find(pa, pb);
+                            if (approx.Overlap || approx.Count > 0)
+                            {
+                                point = approx.Overlap ? approx.Witness : approx.First;
+                                distance = 0;
+                                hard = true;
+                                return true;
+                            }
+                            if (clearance > 0) best.Include(pa, pb);
+                        }
+                        continue;
+                    }
                     if (contacts.Overlap || contacts.Count != 0)
                     {
                         point = contacts.Overlap ? contacts.Witness : contacts.First;
@@ -309,7 +328,10 @@ namespace AiDwgCore.Spatial
                         hard = true;
                         return true;
                     }
-                    if (clearance > 0) best.Include(first, second);
+                    if (clearance <= 0) continue;
+                    if (first.Frame.HasValue) best.IncludeEllipse(first, second.Simple);
+                    else if (second.Frame.HasValue) best.IncludeEllipse(second, first.Simple);
+                    else best.Include(first.Simple, second.Simple);
                 }
             }
             point = best.Midpoint;
@@ -329,6 +351,25 @@ namespace AiDwgCore.Spatial
                 if (d >= Distance) return;
                 Distance = d;
                 Midpoint = new XY((a.X + b.X) * .5, (a.Y + b.Y) * .5);
+            }
+
+            internal void IncludeEllipse(VisibleCurve2D arc, CurvePiece2D line)
+            {
+                Test(arc.A, line.Closest(arc.A));
+                Test(arc.B, line.Closest(arc.B));
+                Test(line.A, CurveProjection2D.ClosestOnEllipse(arc, line.A));
+                if (line.Length == 0) return;
+                Test(line.B, CurveProjection2D.ClosestOnEllipse(arc, line.B));
+                // Interior minima occur where the ellipse tangent is parallel to the line.
+                var f = arc.Frame.Value;
+                double nx = line.A.Y - line.B.Y, ny = line.B.X - line.A.X;
+                double t = Atan2(nx * f.M12 + ny * f.M22, nx * f.M11 + ny * f.M21);
+                for (int i = 0; i < 2; i++, t += PI)
+                {
+                    if (!GeometryMath2D.OnSweep(t, arc.Start, arc.Sweep)) continue;
+                    var p = arc.AtAngle(t);
+                    Test(p, line.Closest(p));
+                }
             }
 
             internal void Include(CurvePiece2D a, CurvePiece2D b)

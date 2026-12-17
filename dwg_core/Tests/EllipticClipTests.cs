@@ -6,6 +6,7 @@ using ACadSharp.Entities;
 using ACadSharp.Tables;
 using AiDwgCore.Spatial;
 using CSMath;
+using Newtonsoft.Json.Linq;
 using static System.Math;
 
 namespace AiDwgCore.Tests
@@ -154,6 +155,80 @@ namespace AiDwgCore.Tests
                         $"Affine ellipse {i}: off-curve or non-normal projection");
                 }
             }
+        }
+
+        internal static void CheckClashes(string root, Action<bool, string> check)
+        {
+            var clipped = Clip(Oval(), Xform2D.Identity, new Box2D(3, -3, 6, 3));
+            var probeEnd = new SpatialItem { Entity = new Line(new XYZ(6, 0, 0), new XYZ(8, 0, 0)),
+                WorldTransform = Xform2D.Identity };
+            var arcEnd = new SpatialItem { Entity = new Line(new XYZ(2, 1, 0), new XYZ(2, 2, 0)),
+                WorldTransform = Xform2D.Identity };
+            foreach (var item in new[] { probeEnd, arcEnd })
+            {
+                check(CurveIntersections2D.TryClash(item, clipped, 1.01, out _, out double gap, out bool hard) &&
+                    !hard && Abs(gap - 1) < 1e-9 && !CurveIntersections2D.TryClash(clipped, item, .99,
+                    out _, out _, out _), "Incorrect endpoint minimum or asymmetric clearance");
+            }
+            var otherCurve = new SpatialItem { Entity = new Circle { Radius = 4 }, WorldTransform = Xform2D.Identity };
+            var warnings = new System.Collections.Generic.List<string>();
+            check(CurveIntersections2D.TryClash(clipped, otherCurve, 0, out _, out _, out _, warnings) &&
+                CurveIntersections2D.TryClash(otherCurve, clipped, 0, out _, out _, out _, warnings) &&
+                warnings.Count == 1 && warnings[0].Contains("аппроксимация"), "Conic fallback warning lost or duplicated");
+            var doc = new CadDocument();
+            var oval = new BlockRecord("CLIPPED_OVAL");
+            doc.BlockRecords.Add(oval);
+            var reference = new Layer("OVAL");
+            var probe = new Layer("PROBE");
+            doc.Layers.Add(reference);
+            doc.Layers.Add(probe);
+            oval.Entities.Add(new Circle { Radius = 50, Layer = reference });
+            double t = PI / 24, x = 100 * Cos(t), y = 50 * Sin(t);
+            double len = Sqrt(Cos(t) * Cos(t) + 4 * Sin(t) * Sin(t));
+            double nx = Cos(t) / len, ny = 2 * Sin(t) / len;
+            void Pair(double offset, double gap)
+            {
+                var filter = new ACadSharp.Objects.SpatialFilter { Origin = XYZ.Zero, Normal = XYZ.AxisZ };
+                filter.BoundaryPoints.Add(new XY(0, -55));
+                filter.BoundaryPoints.Add(new XY(55, 55));
+                doc.ModelSpace.Entities.Add(new Insert(oval) { XScale = 2, InsertPoint = new XYZ(offset, 0, 0),
+                    SpatialFilter = filter });
+                XYZ At(double normal, double along) =>
+                    new XYZ(offset + x + normal * nx - along * ny, y + normal * ny + along * nx, 0);
+                // The third probe crosses only an approximation chord, inside the true ellipse.
+                var line = gap < 0 ? new Line(At(-1.1, 0), At(-.5, 0)) : new Line(At(gap, -3), At(gap, 3));
+                line.Layer = probe;
+                doc.ModelSpace.Entities.Add(line);
+            }
+            Pair(0, 0);
+            Pair(400, .25);
+            Pair(800, -1);
+            string path = Path.Combine(root, "oval_contacts_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var source = File.ReadAllBytes(path);
+            var contacts = TopologyEngine.DetectClashes(new JObject { ["file_path"] = path, ["clearance_mm"] = .3,
+                ["layers_a"] = new JArray(reference.Name), ["layers_b"] = new JArray(probe.Name) });
+            var hits = (JArray)contacts["clashes"];
+            check(hits.Count == 2 && (int)contacts["hard_clashes_count"] == 1 &&
+                hits.Any(h => Abs((double)h["point"][0] - x) < .1 && (double)h["distance_mm"] == 0) &&
+                hits.Any(h => Abs((double)h["point"][0] - x - 400 - nx * .125) < .1 && (double)h["distance_mm"] == .25),
+                "Elliptic clashes: " + string.Join(", ", hits.Select(h => $"{h["point"][0]} / {h["distance_mm"]}")));
+            string copy = Path.ChangeExtension(path, "second.dwg");
+            File.Copy(path, copy);
+            JObject Part(string file, string name) => new JObject
+            {
+                ["file_path"] = file, ["discipline"] = name, ["include_layers"] = new JArray(name),
+                ["rotation_deg"] = 37, ["scale"] = 2, ["offset"] = new JArray(1200, -500)
+            };
+            var report = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray(Part(path, reference.Name), Part(copy, probe.Name)),
+                ["clearance_mm"] = .6, ["render_composite_png"] = false, ["render_top_clashes"] = 0, ["output_dir"] = root
+            });
+            check((int)report["total_clashes"] == 2 && (int)report["hard_clashes"] == 1,
+                $"Coordinated ellipse contacts: {report["total_clashes"]}/{report["hard_clashes"]}");
+            check(source.SequenceEqual(File.ReadAllBytes(path)) && source.SequenceEqual(File.ReadAllBytes(copy)),
+                "Clash queries changed an input DWG");
         }
 
         internal static void CheckViewport(string root, Action<bool, string> check)

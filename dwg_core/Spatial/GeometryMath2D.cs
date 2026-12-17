@@ -298,6 +298,15 @@ namespace AiDwgCore.Spatial
 
         public double Determinant => M11 * M22 - M12 * M21;
         public double ScaleApprox => Math.Sqrt(Math.Abs(Determinant));
+        internal bool PreservesCircles
+        {
+            get
+            {
+                double xx = M11 * M11 + M21 * M21, yy = M12 * M12 + M22 * M22;
+                double xy = M11 * M12 + M21 * M22;
+                return xx > 0 && Math.Abs(xx - yy) <= 1e-13 * xx && Math.Abs(xy) <= 1e-13 * xx;
+            }
+        }
         public bool IsMirrored => Determinant < 0;
 
         public Box2D TransformBox(Box2D b)

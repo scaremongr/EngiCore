@@ -79,21 +79,29 @@ namespace AiDwgCore.Spatial
         internal Dictionary<int, XY> ContactTangents;
         internal bool SampledClip;
 
-        private CurvePiece2D[] clashPieces;
-        internal CurvePiece2D[] ClashPieces()
+        private VisibleCurve2D[] clashPieces;
+        private Dictionary<int, CurvePiece2D[]> sampledArcs;
+        internal VisibleCurve2D[] ClashPieces()
         {
+            if (VisiblePieces != null) return VisiblePieces;
             if (clashPieces != null) return clashPieces;
-            if (VisiblePieces != null)
-            {
-                clashPieces = HasEllipticPieces
-                    ? (Segments ?? SpatialClip.ToSegments(VisiblePieces)).Select(s => new CurvePiece2D(s.A, s.B)).ToArray()
-                    : Array.ConvertAll(VisiblePieces, p => p.Simple);
-                return clashPieces;
-            }
-            // Keep the existing sampled representation for splines and elliptic arcs.
-            clashPieces = CurvePiece2D.Extract(Entity, WorldTransform) ??
-                Segments.Select(s => new CurvePiece2D(s.A, s.B)).ToArray();
+            clashPieces = VisibleCurve2D.Extract(Entity, WorldTransform) ??
+                Segments.Select(s => new VisibleCurve2D(new CurvePiece2D(s.A, s.B))).ToArray();
             return clashPieces;
+        }
+
+        // Used only for unsupported conic pairs. Never replace a line/ellipse pair by chords.
+        internal CurvePiece2D[] ApproximateForClash(int index)
+        {
+            if (sampledArcs == null) sampledArcs = new Dictionary<int, CurvePiece2D[]>();
+            if (!sampledArcs.TryGetValue(index, out var parts))
+            {
+                var piece = ClashPieces()[index];
+                parts = piece.Frame.HasValue ? SpatialClip.ToSegments(new[] { piece })
+                    .Select(s => new CurvePiece2D(s.A, s.B)).ToArray() : new[] { piece.Simple };
+                sampledArcs.Add(index, parts);
+            }
+            return parts;
         }
     }
 
@@ -149,7 +157,7 @@ namespace AiDwgCore.Spatial
                 entries);
 
             if (traversal.Sampled)
-                warnings?.Add("XCLIP: для части кривых использована аппроксимация отрезками.");
+                warnings?.Add("XCLIP: сегментное представление части кривых использует аппроксимацию отрезками.");
             if (traversal.Windowed)
                 warnings?.Add("MINSERT: индекс развёрнут в пределах области поиска. indexed_total учитывает только проиндексированные объекты.");
             return RTree2D<SpatialItem>.BuildFrom(entries);
@@ -577,6 +585,8 @@ namespace AiDwgCore.Spatial
             }
 
             var outItems = new JArray();
+            if (filtered.Take(maxResults).Any(hit => hit.item.Entity is Circle && !hit.item.WorldTransform.PreservesCircles))
+                warnings.Add("После преобразования блока окружность или дуга стала эллиптической. Поле radius содержит среднее геометрическое полуосей для совместимости.");
             if (filtered.Any(hit => hit.item.VisiblePieces != null))
                 warnings.Add("XCLIP: bbox и расстояние учитывают видимые участки. Геометрические параметры относятся к исходным объектам в мировых координатах.");
             foreach (var (it, dist) in filtered.Take(maxResults))
@@ -592,8 +602,7 @@ namespace AiDwgCore.Spatial
                         Math.Round(it.WorldBounds.MinX, 2), Math.Round(it.WorldBounds.MinY, 2),
                         Math.Round(it.WorldBounds.MaxX, 2), Math.Round(it.WorldBounds.MaxY, 2))
                 };
-                // Emit exact world geometry for lines, circles, arcs, and short polylines so the agent
-                // never loses segment orientation (bbox hides / vs \) or needs read-only cad_script probes!
+                // Keep legacy world coordinates and the scalar radius for existing clients.
                 if (it.Entity is Line lnEnt)
                 {
                     var wp1 = it.WorldTransform.Apply(lnEnt.StartPoint.X, lnEnt.StartPoint.Y);
@@ -613,12 +622,6 @@ namespace AiDwgCore.Spatial
                     var wc = it.WorldTransform.Apply(cirEnt.Center.X, cirEnt.Center.Y);
                     jo["center"] = new JArray(Math.Round(wc.X, 3), Math.Round(wc.Y, 3));
                     jo["radius"] = Math.Round(cirEnt.Radius * it.WorldTransform.ScaleApprox, 3);
-                }
-                else if (it.Entity is Arc arcEnt)
-                {
-                    var wc = it.WorldTransform.Apply(arcEnt.Center.X, arcEnt.Center.Y);
-                    jo["center"] = new JArray(Math.Round(wc.X, 3), Math.Round(wc.Y, 3));
-                    jo["radius"] = Math.Round(arcEnt.Radius * it.WorldTransform.ScaleApprox, 3);
                 }
                 else if (it.Entity is LwPolyline plEnt && plEnt.Vertices != null && plEnt.Vertices.Count >= 2 && plEnt.Vertices.Count <= 24)
                 {

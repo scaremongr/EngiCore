@@ -176,6 +176,9 @@ namespace AiDwgCore.Tests
             var reply = SpatialIndexer.QuerySpatial(request);
             check((int)reply["matched_count"] == 1,
                 $"Expected a visible elliptic arc at t=pi/24, got {reply["matched_count"]}");
+            check(reply["parser_warnings"].Any(w => w.ToString().Contains("radius")) &&
+                Math.Abs((double)reply["items"][0]["radius"] - 7.071) < 1e-8,
+                "Legacy scalar radius on ellipse lacks context");
             var opened = DwgHelpers.LoadDocumentFromDisk(file, null);
             var index = SpatialIndexer.BuildIndex(new LayoutSlice { Name = "Model", Block = opened.ModelSpace },
                 true, false, out var items);
