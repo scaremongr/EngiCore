@@ -4,6 +4,7 @@
 #include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
+#include "engineering/AiCalcRegistry.h"
 #include "intl/AiUnitCatalog.h"
 
 #include <QDir>
@@ -1618,11 +1619,25 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         auto num = [&](const char *k, double defVal) -> double {
             return p.contains(QLatin1String(k)) ? jsonToNumber(p.value(QLatin1String(k))) : defVal;
         };
+        QString requestedProfile = p.value(QStringLiteral("calc_profile")).toString().trimmed();
+        if (requestedProfile.isEmpty()) {
+            requestedProfile = args.value(QStringLiteral("calc_profile")).toString().trimmed();
+        }
+        AiCalcProfile calcProfile;
+        QString effectiveProfileId = QStringLiteral("pue_legacy_380");
+        if (!requestedProfile.isEmpty()) {
+            if (!AiCalcRegistry::resolveProfile(requestedProfile, &calcProfile)) {
+                return makeError(QStringLiteral("Неизвестный расчётный профиль calc_profile: %1").arg(requestedProfile));
+            }
+            effectiveProfileId = calcProfile.id;
+        } else {
+            AiCalcRegistry::resolveProfile(QStringLiteral("pue_legacy_380"), &calcProfile);
+        }
 
         if (f == QStringLiteral("three_phase_current") || f == QStringLiteral("3phase_current")) {
             const double pKw = num("P_kw", num("p_kw", 0.0));
-            const double uV = num("U_v", num("u_v", 380.0));
-            const double cosPhi = num("cos_phi", 0.85);
+            const double uV = num("U_v", num("u_v", calcProfile.threePhaseVoltageV));
+            const double cosPhi = num("cos_phi", calcProfile.defaultCosPhi);
             const double eta = num("eta", 1.0);
             if (pKw <= 0.0 || uV <= 0.0 || cosPhi <= 0.0 || cosPhi > 1.0 || eta <= 0.0) {
                 return makeError(QStringLiteral("three_phase_current: укажите корректные P_kw > 0, U_v > 0, 0 < cos_phi <= 1, eta > 0."));
@@ -1632,6 +1647,7 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
             const double qKvar = sKva * std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
             return makeOk(QJsonObject{
                 {"mode", "formula"}, {"formula", "three_phase_current"},
+                {"calc_profile", effectiveProfileId}, {"U_v", uV},
                 {"expression", "I = (P_kw * 1000) / (sqrt(3) * U_v * cos_phi * eta)"},
                 {"I_a", roundToDecimals(iA, 2)},
                 {"S_kva", roundToDecimals(sKva, 2)},
@@ -1641,7 +1657,7 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
 
         if (f == QStringLiteral("single_phase_current") || f == QStringLiteral("1phase_current")) {
             const double pKw = num("P_kw", num("p_kw", 0.0));
-            const double uV = num("U_v", num("u_v", 220.0));
+            const double uV = num("U_v", num("u_v", calcProfile.singlePhaseVoltageV));
             const double cosPhi = num("cos_phi", 0.9);
             const double eta = num("eta", 1.0);
             if (pKw <= 0.0 || uV <= 0.0 || cosPhi <= 0.0 || cosPhi > 1.0 || eta <= 0.0) {
@@ -1651,6 +1667,7 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
             const double sKva = pKw / (cosPhi * eta);
             return makeOk(QJsonObject{
                 {"mode", "formula"}, {"formula", "single_phase_current"},
+                {"calc_profile", effectiveProfileId}, {"U_v", uV},
                 {"expression", "I = (P_kw * 1000) / (U_v * cos_phi * eta)"},
                 {"I_a", roundToDecimals(iA, 2)},
                 {"S_kva", roundToDecimals(sKva, 2)}
@@ -1660,11 +1677,12 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         if (f == QStringLiteral("voltage_drop")) {
             const double lM = num("L_m", num("l_m", 0.0));
             const double sMm2 = num("S_mm2", num("s_mm2", 0.0));
-            const double uV = num("U_v", num("u_v", 380.0));
             const int phases = static_cast<int>(num("phases", 3.0));
-            const double cosPhi = num("cos_phi", 0.85);
+            const double defaultUv = (phases == 3) ? calcProfile.threePhaseVoltageV : calcProfile.singlePhaseVoltageV;
+            const double uV = num("U_v", num("u_v", defaultUv));
+            const double cosPhi = num("cos_phi", calcProfile.defaultCosPhi);
             const QString mat = p.value("material").toString("cu").trimmed().toLower();
-            const double rho = (mat == "al" || mat == "алюминий") ? 0.0282 : 0.0175; // Ohm*mm2/m at 20C
+            const double rho = (mat == "al" || mat == "алюминий") ? calcProfile.rhoAlOhmMm2PerM : calcProfile.rhoCuOhmMm2PerM; // Ohm*mm2/m at 20C
             double iA = num("I_a", num("i_a", 0.0));
             if (iA <= 0.0) {
                 const double pKw = num("P_kw", num("p_kw", 0.0));
@@ -1682,6 +1700,7 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
             const double dUPct = (dU / uV) * 100.0;
             return makeOk(QJsonObject{
                 {"mode", "formula"}, {"formula", "voltage_drop"},
+                {"calc_profile", effectiveProfileId}, {"U_v", uV},
                 {"material", mat}, {"rho_ohm_mm2_m", rho}, {"I_a", roundToDecimals(iA, 2)},
                 {"dU_v", roundToDecimals(dU, 3)},
                 {"dU_percent", roundToDecimals(dUPct, 2)}

@@ -147,6 +147,9 @@ namespace AiDwgCore.Spatial
                 double totalRawLengthM = 0;
                 double totalDesignLengthM = 0;
                 int warningsCount = 0;
+                string calcProfileId = "";
+                double? resolvedVoltageV = null;
+                double? resolvedRho = null;
 
                 if (mode == "hvac" || mode == "ov")
                 {
@@ -283,14 +286,19 @@ namespace AiDwgCore.Spatial
                 }
                 else // electrical (default)
                 {
+                    var calcProfile = AiDwgCore.Core.EngineeringCalcProfile.Resolve(req.Value<string>("calc_profile"));
+                    calcProfileId = calcProfile.Id;
                     tableTitle = "Кабельный журнал и расчёт потерь ΔU (ПУЭ-7 / ГОСТ 32144)";
                     tableHeaders = new[] { "Линия", "Слой", "L расч., м", "P, кВт", "I, А", "Кабель / Автомат", "ΔU, %" };
                     int phases = req.Value<int?>("phases") ?? 1;
-                    double voltageV = req.Value<double?>("voltage_v") ?? (phases == 3 ? 400.0 : 230.0);
-                    double cosPhi = Math.Max(0.5, Math.Min(1.0, req.Value<double?>("cos_phi") ?? 0.85));
-                    double maxDropPct = Math.Max(1.0, req.Value<double?>("max_voltage_drop_pct") ?? 5.0);
+                    double voltageV = req.Value<double?>("voltage_v")
+                        ?? (phases == 3 ? calcProfile.ThreePhaseVoltageV : calcProfile.SinglePhaseVoltageV);
+                    double cosPhi = Math.Max(0.5, Math.Min(1.0, req.Value<double?>("cos_phi") ?? calcProfile.DefaultCosPhi));
+                    double maxDropPct = Math.Max(1.0, req.Value<double?>("max_voltage_drop_pct") ?? calcProfile.DefaultMaxDropPct);
                     bool isAl = (req.Value<string>("conductor") ?? "Cu").Trim().Equals("Al", StringComparison.OrdinalIgnoreCase);
-                    double rho = isAl ? 0.028 : 0.0175; // Ohm*mm2/m
+                    double rho = isAl ? calcProfile.RhoAlOhmMm2PerM : calcProfile.RhoCuOhmMm2PerM; // Ohm*mm2/m
+                    resolvedVoltageV = voltageV;
+                    resolvedRho = rho;
                     double defaultPowerKw = req.Value<double?>("power_kw") ?? 0.0;
                     double perUnitKw = req.Value<double?>("power_per_unit_kw") ?? 0.35;
 
@@ -357,6 +365,9 @@ namespace AiDwgCore.Spatial
                             ["recommended_cable"] = cableMark,
                             ["section_mm2"] = chosenMm2,
                             ["voltage_drop_pct"] = Math.Round(actualDropPct, 2),
+                            ["calc_profile"] = calcProfileId,
+                            ["voltage_v"] = voltageV,
+                            ["rho_ohm_mm2_m"] = rho,
                             ["status"] = statusStr,
                             ["callout_text"] = label,
                             ["connected_blocks"] = new JArray(comp.ConnectedBlocks)
@@ -498,7 +509,7 @@ namespace AiDwgCore.Spatial
                     savedAnnotatedPath = annotateOutPath;
                 }
 
-                return new JObject
+                var summaryObj = new JObject
                 {
                     ["engine"] = "AiDwgCore Geometry-Linked MEP Calculator",
                     ["mode"] = mode,
@@ -513,6 +524,13 @@ namespace AiDwgCore.Spatial
                     ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                     ["parser_warnings"] = new JArray(warnings)
                 };
+                if (!string.IsNullOrEmpty(calcProfileId))
+                {
+                    summaryObj["calc_profile"] = calcProfileId;
+                    summaryObj["voltage_v"] = resolvedVoltageV.Value;
+                    summaryObj["rho_ohm_mm2_m"] = resolvedRho.Value;
+                }
+                return summaryObj;
             }
         }
 
