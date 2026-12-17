@@ -17,12 +17,73 @@ namespace AiDwgCore.Spatial
         internal bool Full => local.Full;
         internal double Start => local.Start;
         internal double Sweep => local.Sweep;
+        internal XY ArcCenter => Frame.HasValue ? new XY(Frame.Value.Dx, Frame.Value.Dy) : local.Center;
         internal Xform2D ArcFrame => Frame ?? new Xform2D
         {
             M11 = local.Radius, M22 = local.Radius, Dx = local.Center.X, Dy = local.Center.Y
         };
         internal XY A => Frame.HasValue ? AtAngle(Start) : local.A;
         internal XY B => Frame.HasValue ? AtAngle(Full ? Start : Start + Sweep) : local.B;
+
+        private static readonly double[] GaussNodes =
+        {
+            0.18343464249564980494, 0.52553240991632898582, 0.79666647741362673959, 0.96028985649753623168
+        };
+
+        private static readonly double[] GaussWeights =
+        {
+            0.36268378337836198297, 0.31370664587788728734, 0.22238103445337447054, 0.10122853629037625915
+        };
+
+        internal XY Midpoint()
+        {
+            if (!IsArc) return new XY((A.X + B.X) * 0.5, (A.Y + B.Y) * 0.5);
+            if (!Frame.HasValue || Frame.Value.PreservesCircles) return AtAngle(Start + 0.5 * Sweep);
+            double absSweep = Abs(Sweep);
+            int sign = Sign(Sweep);
+            double start = Start;
+            var frame = Frame.Value;
+            double Speed(double t)
+            {
+                double c = Cos(t), s = Sin(t);
+                double tx = frame.M12 * c - frame.M11 * s;
+                double ty = frame.M22 * c - frame.M21 * s;
+                return Sqrt(tx * tx + ty * ty);
+            }
+            double ArcLength(double u0, double u1)
+            {
+                if (u1 <= u0) return 0.0;
+                int panels = Max(2, (int)Ceiling((u1 - u0) / (PI / 8)));
+                double h = (u1 - u0) / panels;
+                double half = 0.5 * h;
+                double sum = 0.0;
+                for (int i = 0; i < panels; i++)
+                {
+                    double mid = u0 + (i + 0.5) * h;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        double offset = half * GaussNodes[k];
+                        sum += GaussWeights[k] * (Speed(start + sign * (mid - offset)) + Speed(start + sign * (mid + offset)));
+                    }
+                }
+                return sum * half;
+            }
+            double total = ArcLength(0.0, absSweep);
+            if (!(total > 0)) return AtAngle(Start + 0.5 * Sweep);
+            double target = 0.5 * total;
+            double lo = 0.0, hi = absSweep, u = 0.5 * absSweep;
+            for (int iter = 0; iter < 32; iter++)
+            {
+                double err = ArcLength(0.0, u) - target;
+                if (Abs(err) <= 1e-13 * target || hi - lo <= 1e-15 * Max(1.0, absSweep)) break;
+                if (err < 0) lo = u;
+                else hi = u;
+                double spd = Speed(start + sign * u);
+                double next = spd > 0 ? u - err / spd : 0.5 * (lo + hi);
+                u = (next > lo && next < hi) ? next : 0.5 * (lo + hi);
+            }
+            return AtAngle(Start + sign * u);
+        }
         internal XY AtAngle(double t)
         {
             if (!Frame.HasValue) return local.AtAngle(t);

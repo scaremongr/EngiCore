@@ -77,6 +77,7 @@ namespace AiDwgCore.Spatial
         internal bool HasEllipticPieces => VisiblePieces != null && Array.Exists(VisiblePieces, p => p.Frame.HasValue);
         internal int[] SourceSegments;
         internal Dictionary<int, XY> ContactTangents;
+        internal SpatialClip Clip;
         internal bool SampledClip;
 
         private VisibleCurve2D[] clashPieces;
@@ -299,6 +300,7 @@ namespace AiDwgCore.Spatial
                             WorldBounds = insBounds,
                             View = traversal.View,
                             WorldTransform = xf,
+                            Clip = activeClip,
                             Entity = ins,
                             RootInsert = depth == 0 ? ins : rootInsert
                         };

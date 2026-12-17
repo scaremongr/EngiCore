@@ -37,7 +37,7 @@ namespace AiDwgCore.Spatial
                 throw new InvalidOperationException($"XCLIP: некорректная граница вставки {DwgHelpers.FormatHandle(insert.Handle)}.");
         }
 
-        private bool Contains(XY p)
+        internal bool Contains(XY p)
         {
             for (var clip = this; clip != null; clip = clip.parent)
             {
@@ -82,7 +82,11 @@ namespace AiDwgCore.Spatial
             {
                 if (!bounds.Intersects(item.WorldBounds, Epsilon)) return false;
                 // Fully contained affine curves retain their exact projection solver.
-                if (bounds.Contains(item.WorldBounds)) return true;
+                if (bounds.Contains(item.WorldBounds))
+                {
+                    item.Clip = this;
+                    return true;
+                }
             }
             var input = VisibleCurve2D.Extract(item.Entity, item.WorldTransform);
             if (input == null)
@@ -100,6 +104,7 @@ namespace AiDwgCore.Spatial
                 while (sources.Count < visible.Count) sources.Add(i);
             }
             if (visible.Count == 0) return false;
+            item.Clip = this;
             item.VisiblePieces = visible.ToArray();
             item.SourceSegments = sources.ToArray();
             var extent = Box2D.Empty;

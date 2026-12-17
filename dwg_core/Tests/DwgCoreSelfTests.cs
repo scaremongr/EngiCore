@@ -104,6 +104,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_polyline_self_affine");
             PolylineSelfIntersectionTests.CheckDocumentAndScale(dir, Assert);
             passed.Add("cad03_polyline_self_dwg");
+            KeyPointSnapTests.CheckSnaps(Assert);
+            passed.Add("cad03_keypoint_snaps");
+            KeyPointSnapTests.CheckEllipticMidpoints(Assert);
+            passed.Add("cad03_elliptic_midpoints");
+            KeyPointSnapTests.CheckDocumentAndViewport(dir, Assert);
+            passed.Add("cad03_keypoint_dwg_viewport");
             OccurrenceTests.CheckArray(dir, Assert);
             passed.Add("cad03_array_occurrences");
             OccurrenceTests.CheckClips(dir, Assert);
