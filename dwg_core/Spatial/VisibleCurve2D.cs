@@ -17,9 +17,20 @@ namespace AiDwgCore.Spatial
         internal bool Full => local.Full;
         internal double Start => local.Start;
         internal double Sweep => local.Sweep;
-        internal XY A => Frame?.Apply(local.A) ?? local.A;
-        internal XY B => Frame?.Apply(local.B) ?? local.B;
-        internal XY AtAngle(double t) => Frame?.Apply(Cos(t), Sin(t)) ?? local.AtAngle(t);
+        internal XY A => Frame.HasValue ? AtAngle(Start) : local.A;
+        internal XY B => Frame.HasValue ? AtAngle(Full ? Start : Start + Sweep) : local.B;
+        internal XY AtAngle(double t)
+        {
+            if (!Frame.HasValue) return local.AtAngle(t);
+            var f = Frame.Value;
+            // Exact quadrant hits must survive a zero-radius query (sin(pi) is not zero).
+            double q = t % CurvePiece2D.Turn;
+            if (q == 0) return f.Apply(1, 0);
+            if (Abs(q) == PI) return f.Apply(-1, 0);
+            if (Abs(q) == .5 * PI) return f.Apply(0, Sign(q));
+            if (Abs(q) == 1.5 * PI) return f.Apply(0, -Sign(q));
+            return f.Apply(Cos(t), Sin(t));
+        }
 
         internal VisibleCurve2D(CurvePiece2D piece)
         {
@@ -101,7 +112,7 @@ namespace AiDwgCore.Spatial
 
         // For a unit edge normal n solve n.(u cos t + v sin t) = n.(a-center).
         // No inverse transform or discretization is needed, even under reflection or shear.
-        internal (int count, double first, double second) EdgeAngles(XY a, XY b)
+        internal (int count, double first, double second, bool tangent) EdgeAngles(XY a, XY b)
         {
             const double eps = 1e-9;
             var f = Frame.Value;
@@ -112,7 +123,7 @@ namespace AiDwgCore.Spatial
                 double t = Atan2((dy * f.M11 - dx * f.M21) / f.Determinant,
                     (dx * f.M22 - dy * f.M12) / f.Determinant);
                 return local.ContainsAngle(t) && GeometryMath2D.Distance(a, AtAngle(t)) <= eps
-                    ? (1, t, 0.0) : default;
+                    ? (1, t, 0.0, false) : default;
             }
             double tx = (b.X - a.X) / length, ty = (b.Y - a.Y) / length;
             double u = tx * f.M21 - ty * f.M11, v = tx * f.M22 - ty * f.M12;
@@ -139,7 +150,30 @@ namespace AiDwgCore.Spatial
                 if (count++ == 0) first = angle;
                 else second = angle;
             }
-            return (count, first, second);
+            return (count, first, second, tangent);
+        }
+
+        internal static bool TryContacts(VisibleCurve2D a, VisibleCurve2D b, out CurveContacts contacts)
+        {
+            if (!a.Frame.HasValue && !b.Frame.HasValue)
+            {
+                contacts = CurveIntersections2D.Find(a.local, b.local);
+                return true;
+            }
+            contacts = default;
+            var ellipse = a.Frame.HasValue ? a : b;
+            var line = a.Frame.HasValue ? b : a;
+            if (line.IsArc) return false;
+            var angles = ellipse.EdgeAngles(line.A, line.B);
+            for (int i = 0; i < angles.count; i++)
+            {
+                var p = ellipse.AtAngle(i == 0 ? angles.first : angles.second);
+                // Keep exact coordinates of horizontal and vertical probes at zero radius.
+                if (line.A.X == line.B.X) p.X = line.A.X;
+                if (line.A.Y == line.B.Y) p.Y = line.A.Y;
+                contacts.Add(p, 1e-9, angles.tangent);
+            }
+            return true;
         }
 
         internal bool IntersectsRectangle(Box2D box)

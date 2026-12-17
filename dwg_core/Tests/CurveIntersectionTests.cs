@@ -137,9 +137,12 @@ namespace AiDwgCore.Tests
             }
             InsertCurve(new Circle { Radius = 3 }, new Xform2D { M11 = 2, M22 = 1 });
             var window = EntitySnaps.Intersections(grid, XY.Zero, 20);
-            check(window.Unsupported == 1 && !window.Truncated && window.Points.Count == 1257 &&
-                window.Points.Select(p => p.Point).Distinct().Count() == 1257 &&
-                window.Points.All(p => p.Distance <= 20), "R-tree window or unsupported ellipse reporting");
+            // 1257 grid crossings plus 24 vertical and 12 horizontal contacts on the ellipse.
+            check(window.Unsupported == 0 && !window.Truncated && window.Points.Count == 1293 &&
+                window.Points.Count(p => p.Tangent) == 4 &&
+                window.Points.Where(p => p.A.Item.Entity is Line && p.B.Item.Entity is Line)
+                    .Select(p => p.Point).Distinct().Count() == 1257 &&
+                window.Points.All(p => p.Distance <= 20), $"R-tree or elliptic contact count: {window.Points.Count}");
         }
 
         internal static void CheckEditFeedback(string root, Action<bool, string> check)

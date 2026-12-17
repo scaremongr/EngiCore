@@ -73,6 +73,42 @@ namespace AiDwgCore.Tests
                 "Coordination transform lost clipped ellipse");
         }
 
+        internal static void CheckCrossings(Action<bool, string> check)
+        {
+            var index = new RTree2D<SpatialItem>();
+            var right = Clip(Oval(), Xform2D.Identity, new Box2D(3, -3, 6, 3));
+            void Add(Entity e)
+            {
+                var item = new SpatialItem { Entity = e, WorldTransform = Xform2D.Identity,
+                    WorldBounds = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity) };
+                index.Insert(item.WorldBounds, item);
+            }
+            void Vertical(double x, double low, double high) =>
+                Add(new Line(new XYZ(x, low, 0), new XYZ(x, high, 0)));
+            Vertical(4, -2, 2);
+            index.Insert(right.WorldBounds, right);
+            Vertical(5, -2, 2);
+            Vertical(3, 0, 2);
+            Vertical(-4, -2, 2);
+            Vertical(3.5, -.2, .2);
+            var hits = EntitySnaps.Intersections(index, XY.Zero, 5);
+            check(hits.Unsupported == 0 && hits.Points.Count == 4 && hits.Points.Count(p => p.Tangent) == 1 &&
+                hits.Points.Count(p => Abs(p.Point.X - 4) < 1e-9 && Abs(Abs(p.Point.Y) - 1.2) < 1e-9) == 2 &&
+                hits.Points.Any(p => GeometryMath2D.Distance(p.Point, new XY(3, 1.6)) < 1e-9) &&
+                hits.Points.All(p => p.A.Item == right || p.B.Item == right),
+                $"Expected 4 finite elliptic hits, got {hits.Points.Count}, unsupported {hits.Unsupported}");
+            check(EntitySnaps.Intersections(index, new XY(5, 0), 0).Points.Single().Tangent,
+                "Exact tangent lost at zero radius");
+            Add(new Circle { Radius = 4 });
+            check(EntitySnaps.Intersections(index, XY.Zero, 6).Unsupported == 1,
+                "Unsupported conic pair not reported");
+            index = new RTree2D<SpatialItem>();
+            Add(Oval());
+            Vertical(-5, -1, 1);
+            check(EntitySnaps.Intersections(index, new XY(-5, 0), 0).Points.Count == 1,
+                "Left extremum displaced by angular reconstruction");
+        }
+
         internal static void CheckAffine(Action<bool, string> check)
         {
             var rng = new Random(3167);

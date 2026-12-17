@@ -12,9 +12,9 @@ namespace AiDwgCore.Spatial
         {
             internal readonly SpatialItem Item;
             internal readonly int Segment;
-            internal readonly CurvePiece2D Piece;
+            internal readonly VisibleCurve2D Piece;
 
-            internal CurveSource(SpatialItem item, int segment, CurvePiece2D piece)
+            internal CurveSource(SpatialItem item, int segment, VisibleCurve2D piece)
             {
                 Item = item;
                 Segment = segment;
@@ -57,21 +57,18 @@ namespace AiDwgCore.Spatial
                         break;
                     }
                 }
-                var pieces = item.VisiblePieces == null ? CurvePiece2D.Extract(item.Entity, item.WorldTransform) : null;
-                if (pieces == null && item.VisiblePieces == null)
+                var pieces = item.VisiblePieces ?? VisibleCurve2D.Extract(item.Entity, item.WorldTransform);
+                if (pieces == null)
                 {
                     if (item.Entity is Circle || item.Entity is LwPolyline || item.Entity is Polyline2D ||
                         item.Entity is Spline || item.Entity is Ellipse || item.Entity is Polyline3D)
                         result.Unsupported++;
                     continue;
                 }
-                int count = item.VisiblePieces?.Length ?? pieces.Length;
-                if (item.HasEllipticPieces) result.Unsupported++;
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < pieces.Length; i++)
                 {
                     if (remaining-- == 0) { result.Truncated = true; break; }
-                    if (item.VisiblePieces != null && item.VisiblePieces[i].Frame.HasValue) continue;
-                    var piece = item.VisiblePieces == null ? pieces[i] : item.VisiblePieces[i].Simple;
+                    var piece = pieces[i];
                     var bounds = piece.Bounds;
                     if (bounds.DistanceSquaredTo(center.X, center.Y) > radius * radius) continue;
                     var current = new CurveSource(item, item.SourceSegments?[i] ?? i, piece);
@@ -82,7 +79,11 @@ namespace AiDwgCore.Spatial
                         result.TestedPairs++;
                         var other = prior.Value;
                         if (ReferenceEquals(item, other.Item)) continue;
-                        var contacts = CurveIntersections2D.Find(other.Piece, piece);
+                        if (!VisibleCurve2D.TryContacts(other.Piece, piece, out var contacts))
+                        {
+                            result.Unsupported++;
+                            continue;
+                        }
                         if (contacts.OverlapsRegion(center, radius)) result.Overlaps.Add((other, current));
                         void Add(XY p)
                         {
