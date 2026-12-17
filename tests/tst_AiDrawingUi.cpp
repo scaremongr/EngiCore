@@ -35,10 +35,12 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTextBrowser>
+#include <QToolButton>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -1116,7 +1118,11 @@ void tst_AiDrawingUi::testSettingsEmptyProfilesKeyboardAndCliTemplates()
     auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsAddProfileBtn"));
     auto *keyRowWidget = dlg.findChild<QWidget *>(QStringLiteral("aiSettingsKeyRowWidget"));
     auto *nameEdit = dlg.findChild<QLineEdit *>(QStringLiteral("aiSettingsProfileNameEdit"));
-    QVERIFY(list && emptyLbl && addBtn && keyRowWidget && nameEdit);
+    auto *statusEdit = dlg.findChild<QPlainTextEdit *>(QStringLiteral("aiSettingsTestStatusEdit"));
+    auto *copyStatusBtn = dlg.findChild<QToolButton *>(QStringLiteral("aiSettingsCopyStatusBtn"));
+    QVERIFY(list && emptyLbl && addBtn && keyRowWidget && nameEdit && statusEdit && copyStatusBtn);
+    QVERIFY(statusEdit->isReadOnly());
+    QVERIFY(statusEdit->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
     QVERIFY(list->count() == 0);
     QVERIFY(emptyLbl->isVisible());
 

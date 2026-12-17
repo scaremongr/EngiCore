@@ -10135,6 +10135,46 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
     QVERIFY(presetIds.contains(QStringLiteral("codex_cli")));
     QVERIFY(presetIds.contains(QStringLiteral("gemini_cli")));
 
+    // 1b. Codex models_cache.json parsing + buildArguments + non-truncated error formatting
+    {
+        const QString fakeCachePath = tmp.filePath(QStringLiteral("models_cache.json"));
+        QFile cf(fakeCachePath);
+        QVERIFY(cf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        cf.write("{\"models\":["
+                 "{\"slug\":\"gpt-6.3-astra\",\"visibility\":\"list\",\"context_window\":272000},"
+                 "{\"slug\":\"gpt-reserve\",\"visibility\":\"hide\",\"context_window\":272000},"
+                 "{\"slug\":\"gpt-6.2-sol\",\"visibility\":\"list\",\"context_window\":500000}"
+                 "]}");
+        cf.close();
+
+        const QList<AiModelInfo> cached = AiCliSubscriptionBackend::loadCodexModelsCache(fakeCachePath);
+        QCOMPARE(cached.size(), 2);
+        QCOMPARE(cached[0].id, QStringLiteral("gpt-6.3-astra"));
+        QCOMPARE(cached[0].contextLength, 272000);
+        QCOMPARE(cached[1].id, QStringLiteral("gpt-6.2-sol"));
+        QCOMPARE(cached[1].contextLength, 500000);
+
+        AiProviderProfile codexArgsProf;
+        codexArgsProf.provider = AiProviderType::CodexCli;
+        codexArgsProf.model = QStringLiteral("auto");
+        const QStringList autoArgs = AiCliSubscriptionBackend::buildArguments(codexArgsProf, false);
+        QVERIFY(autoArgs.contains(QStringLiteral("--ephemeral")));
+        QVERIFY(autoArgs.contains(QStringLiteral("approval_policy=never")));
+        QVERIFY(!autoArgs.contains(QStringLiteral("-m")));
+
+        codexArgsProf.model = QStringLiteral("gpt-6.3-astra");
+        const QStringList modelArgs = AiCliSubscriptionBackend::buildArguments(codexArgsProf, false);
+        QVERIFY(modelArgs.contains(QStringLiteral("-m")));
+        QVERIFY(modelArgs.contains(QStringLiteral("gpt-6.3-astra")));
+
+        const QString longWarn = QStringLiteral("WARNING: This thread is configured...\n") + QString(700, QLatin1Char('x'));
+        const QString formatted = AiCliSubscriptionBackend::formatCliError(
+            AiProviderType::CodexCli, QStringLiteral("codex.cmd"), 1, longWarn, QStringLiteral("ERROR: real cause"));
+        QVERIFY(formatted.contains(QStringLiteral("ERROR: real cause")));
+        QVERIFY(formatted.indexOf(QStringLiteral("ERROR: real cause")) < formatted.indexOf(QStringLiteral("WARNING:")));
+        QVERIFY(formatted.size() > 700);
+    }
+
     AiProviderProfile claudeProf;
     claudeProf.id = QStringLiteral("claude_cli_test");
     claudeProf.displayName = QStringLiteral("Claude CLI Test");

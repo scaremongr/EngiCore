@@ -1,6 +1,7 @@
 #include "AiCliSubscriptionBackend.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -169,6 +170,7 @@ QString AiCliSubscriptionBackend::resolveExecutable(AiProviderType type, const Q
     }
     if (!userProfile.isEmpty()) {
         searchDirs << QDir(userProfile).filePath(QStringLiteral(".local/bin"));
+        searchDirs << QDir(userProfile).filePath(QStringLiteral(".local/node"));
         searchDirs << QDir(userProfile).filePath(QStringLiteral(".claude/local"));
     }
     if (!programFiles.isEmpty()) {
@@ -212,30 +214,122 @@ QString AiCliSubscriptionBackend::cliInstallHint(AiProviderType type)
     }
 }
 
+QList<AiModelInfo> AiCliSubscriptionBackend::loadCodexModelsCache(const QString &overrideCachePath)
+{
+    QStringList candidatePaths;
+    if (!overrideCachePath.trimmed().isEmpty()) {
+        candidatePaths << overrideCachePath.trimmed();
+    } else {
+        const QString codexHome = qEnvironmentVariable("CODEX_HOME").trimmed();
+        if (!codexHome.isEmpty()) {
+            candidatePaths << QDir(codexHome).filePath(QStringLiteral("models_cache.json"));
+        }
+        candidatePaths << QDir(QDir::homePath()).filePath(QStringLiteral(".codex/models_cache.json"));
+    }
+
+    QFile cacheFile;
+    for (const QString &p : candidatePaths) {
+        if (QFileInfo::exists(p)) {
+            cacheFile.setFileName(p);
+            break;
+        }
+    }
+    if (cacheFile.fileName().isEmpty() || !cacheFile.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+
+    QJsonParseError perr{};
+    const QJsonDocument doc = QJsonDocument::fromJson(cacheFile.readAll(), &perr);
+    if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+
+    const QJsonArray arr = doc.object().value(QStringLiteral("models")).toArray();
+    QList<AiModelInfo> visibleModels;
+    QList<AiModelInfo> allModels;
+    QSet<QString> seen;
+
+    for (const QJsonValue &v : arr) {
+        const QJsonObject m = v.toObject();
+        const QString slug = m.value(QStringLiteral("slug")).toString().trimmed();
+        if (slug.isEmpty() || seen.contains(slug)) continue;
+        seen.insert(slug);
+        int ctx = m.value(QStringLiteral("context_window")).toInt(0);
+        if (ctx < 4096) ctx = 272000;
+        const AiModelInfo info{slug, false, ctx};
+        allModels.append(info);
+        const QString vis = m.value(QStringLiteral("visibility")).toString().trimmed().toLower();
+        if (vis != QLatin1String("hide")) {
+            visibleModels.append(info);
+        }
+    }
+    return !visibleModels.isEmpty() ? visibleModels : allModels;
+}
+
 QList<AiModelInfo> AiCliSubscriptionBackend::defaultModels(AiProviderType type)
 {
+    auto readJsonSettingModel = [](const QString &relPath) -> QString {
+        QFile f(QDir(QDir::homePath()).filePath(relPath));
+        if (!f.open(QIODevice::ReadOnly)) return QString();
+        const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+        return d.isObject() ? d.object().value(QStringLiteral("model")).toString().trimmed() : QString();
+    };
+
     switch (type) {
-    case AiProviderType::ClaudeCli:
-        return {
+    case AiProviderType::ClaudeCli: {
+        QList<AiModelInfo> list{
+            {QStringLiteral("auto"), false, 200000},
             {QStringLiteral("sonnet"), false, 200000},
             {QStringLiteral("opus"), false, 200000},
             {QStringLiteral("haiku"), false, 200000},
             {QStringLiteral("claude-sonnet-4-5"), false, 200000},
             {QStringLiteral("claude-opus-4-5"), false, 200000}
         };
-    case AiProviderType::CodexCli:
-        return {
-            {QStringLiteral("gpt-5"), false, 200000},
-            {QStringLiteral("gpt-5-codex"), false, 200000},
-            {QStringLiteral("o4-mini"), false, 200000},
-            {QStringLiteral("o3"), false, 200000}
-        };
-    case AiProviderType::GeminiCli:
-        return {
+        const QString configured = readJsonSettingModel(QStringLiteral(".claude/settings.json"));
+        if (!configured.isEmpty()) {
+            bool exists = false;
+            for (const auto &mi : list) {
+                if (mi.id == configured) { exists = true; break; }
+            }
+            if (!exists) list.insert(1, AiModelInfo{configured, false, 200000});
+        }
+        return list;
+    }
+    case AiProviderType::CodexCli: {
+        QList<AiModelInfo> list{{QStringLiteral("auto"), false, 272000}};
+        QList<AiModelInfo> cached = loadCodexModelsCache();
+        if (cached.isEmpty()) {
+            cached = {
+                {QStringLiteral("gpt-6.3-astra"), false, 272000},
+                {QStringLiteral("gpt-6.2-sol"), false, 500000},
+                {QStringLiteral("gpt-5.3-codex"), false, 272000},
+                {QStringLiteral("o4-mini"), false, 200000}
+            };
+        }
+        for (const auto &mi : cached) {
+            if (mi.id.compare(QLatin1String("auto"), Qt::CaseInsensitive) != 0) {
+                list.append(mi);
+            }
+        }
+        return list;
+    }
+    case AiProviderType::GeminiCli: {
+        QList<AiModelInfo> list{
+            {QStringLiteral("auto"), false, 1000000},
             {QStringLiteral("gemini-2.5-pro"), false, 1000000},
             {QStringLiteral("gemini-2.5-flash"), false, 1000000},
             {QStringLiteral("gemini-2.5-flash-lite"), false, 1000000}
         };
+        const QString configured = readJsonSettingModel(QStringLiteral(".gemini/settings.json"));
+        if (!configured.isEmpty()) {
+            bool exists = false;
+            for (const auto &mi : list) {
+                if (mi.id == configured) { exists = true; break; }
+            }
+            if (!exists) list.insert(1, AiModelInfo{configured, false, 1000000});
+        }
+        return list;
+    }
     default:
         return {};
     }
@@ -245,7 +339,10 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
 {
     Q_UNUSED(isTest);
     QStringList args;
-    const QString model = profile.model.trimmed();
+    QString model = profile.model.trimmed();
+    if (model.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
+        model.clear();
+    }
     const QStringList extra = profile.extraParam.trimmed().isEmpty()
         ? QStringList()
         : QProcess::splitCommand(profile.extraParam.trimmed());
@@ -265,8 +362,11 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
     case AiProviderType::CodexCli:
         args << QStringLiteral("exec")
              << QStringLiteral("--json")
+             << QStringLiteral("--ephemeral")
+             << QStringLiteral("--color") << QStringLiteral("never")
              << QStringLiteral("--skip-git-repo-check")
-             << QStringLiteral("--sandbox") << QStringLiteral("read-only");
+             << QStringLiteral("--sandbox") << QStringLiteral("read-only")
+             << QStringLiteral("-c") << QStringLiteral("approval_policy=never");
         if (!model.isEmpty()) {
             args << QStringLiteral("-m") << model;
         }
@@ -449,7 +549,20 @@ QString AiCliSubscriptionBackend::formatCliError(AiProviderType type,
                                                  const QString &stdErr,
                                                  const QString &stdOut)
 {
-    const QString combined = (stdErr + QLatin1Char('\n') + stdOut).trimmed();
+    QString combined;
+    const QString errTrim = stdErr.trimmed();
+    const QString outTrim = stdOut.trimmed();
+    if (!outTrim.isEmpty() && !errTrim.isEmpty()) {
+        // Put structured/error output first when stderr begins with verbose WARNING banners
+        if (errTrim.startsWith(QLatin1String("WARNING:"), Qt::CaseInsensitive) &&
+            !outTrim.startsWith(QLatin1String("{"), Qt::CaseInsensitive)) {
+            combined = outTrim + QLatin1Char('\n') + errTrim;
+        } else {
+            combined = errTrim + QLatin1Char('\n') + outTrim;
+        }
+    } else {
+        combined = !errTrim.isEmpty() ? errTrim : outTrim;
+    }
     const QString low = combined.toLower();
 
     if (exePath.trimmed().isEmpty()) {
@@ -468,10 +581,10 @@ QString AiCliSubscriptionBackend::formatCliError(AiProviderType type,
         low.contains(QLatin1String("missing api key")) ||
         low.contains(QLatin1String("credentials"))) {
         return QStringLiteral("CLI не авторизован (%1).\n%2\n\nОтвет CLI: %3")
-            .arg(QFileInfo(exePath).fileName(), cliInstallHint(type), combined.left(400));
+            .arg(QFileInfo(exePath).fileName(), cliInstallHint(type), combined.left(2000));
     }
 
-    QString details = combined.left(500);
+    QString details = combined.left(4000);
     if (details.isEmpty()) {
         details = QStringLiteral("Процесс завершился с кодом %1 без вывода.").arg(exitCode);
     }
@@ -764,7 +877,7 @@ AiLlmResponse AiCliSubscriptionBackend::StreamAccumulator::finalizeResponse(int 
 
     if (!errorText.isEmpty() && cleanContent.isEmpty() && resp.toolCalls.isEmpty()) {
         resp.ok = false;
-        resp.error = formatCliError(provider, exePath, exitCode, stdErr, errorText);
+        resp.error = formatCliError(provider, exePath, exitCode, errorText, stdErr);
         return resp;
     }
 
