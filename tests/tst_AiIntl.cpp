@@ -6,6 +6,7 @@
 #include "AiWebTools.h"
 #include "intl/AiDrawingProfile.h"
 #include "intl/AiLocalizationCatalog.h"
+#include "intl/AiPilotProfileKit.h"
 #include "intl/AiProfileSeparationGuard.h"
 #include "intl/AiRegionalRuleProvider.h"
 #include "intl/AiStandardsPackManager.h"
@@ -36,6 +37,7 @@ private slots:
     void testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr();
     void testInt06NeutralRulesPluggableRussianProviderAndProfileIsolation();
     void testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback();
+    void testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -947,6 +949,59 @@ void tst_AiIntl::testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSil
     badLicMeta.symbolId = QStringLiteral("bad_lic_sym");
     badLicMeta.licenseTerms = QStringLiteral("restricted_prohibited");
     QVERIFY(!provA.registerSymbol(badLicMeta));
+}
+
+void tst_AiIntl::testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QJsonObject projectInput{
+        {QStringLiteral("document_code"), QStringLiteral("EP-2026-HVAC")},
+        {QStringLiteral("project_name"), QStringLiteral("Pilot Engineering Hub")},
+        {QStringLiteral("drawing_title"), QStringLiteral("Ventilation Plan L1")},
+        {QStringLiteral("intro_text"), QStringLiteral("Coherent deliverable set generated under internal verification profile.")},
+        {QStringLiteral("stamp_fields"), QJsonObject{
+            {QStringLiteral("document_code"), QStringLiteral("EP-2026-HVAC")},
+            {QStringLiteral("drawing_title"), QStringLiteral("Ventilation Plan L1")},
+            {QStringLiteral("project_name"), QStringLiteral("Pilot Engineering Hub")},
+            {QStringLiteral("organization"), QStringLiteral("Pilot Org")},
+            {QStringLiteral("chief_engineer"), QStringLiteral("Lead Eng")}
+        }},
+        {QStringLiteral("has_iul_sheet"), true},
+        {QStringLiteral("booklet_size_mb"), 24.5}
+    };
+
+    const AiDeliverableProfileSpec gostSpec = AiPilotProfileKit::internalGostBaselineProfile();
+    const AiDeliverableProfileSpec euroSpec = AiPilotProfileKit::internalEuroPilotProfile();
+
+    const AiPilotDeliverableResult gostRes = AiPilotPackageBuilder::buildVerifiedDeliverableSet(
+        gostSpec, projectInput, QDir(tmp.path()).filePath(QStringLiteral("gost_pkg")));
+    QVERIFY2(gostRes.ok, qPrintable(gostRes.errorMessage));
+    QVERIFY(QFileInfo::exists(gostRes.docxPath));
+    QVERIFY(QFileInfo::exists(gostRes.dwgPath));
+    QVERIFY(QFileInfo::exists(gostRes.manifestPath));
+    QCOMPARE(gostRes.manifestJson.value(QStringLiteral("drawing_profile_id")).toString(), QStringLiteral("gost_spds_2020"));
+    QCOMPARE(gostRes.manifestJson.value(QStringLiteral("certified")).toBool(), false);
+    QVERIFY(!gostRes.manifestJson.value(QStringLiteral("completed_checks")).toArray().isEmpty());
+    QVERIFY(!gostRes.manifestJson.value(QStringLiteral("excluded_checks")).toArray().isEmpty());
+
+    const AiPilotDeliverableResult euroRes = AiPilotPackageBuilder::buildVerifiedDeliverableSet(
+        euroSpec, projectInput, QDir(tmp.path()).filePath(QStringLiteral("euro_pkg")));
+    QVERIFY2(euroRes.ok, qPrintable(euroRes.errorMessage));
+    QVERIFY(QFileInfo::exists(euroRes.docxPath));
+    QVERIFY(QFileInfo::exists(euroRes.dwgPath));
+    QVERIFY(QFileInfo::exists(euroRes.manifestPath));
+    QCOMPARE(euroRes.manifestJson.value(QStringLiteral("profile_id")).toString(), QStringLiteral("internal_euro_pilot"));
+    QCOMPARE(euroRes.manifestJson.value(QStringLiteral("drawing_profile_id")).toString(), QStringLiteral("internal_euro_pilot"));
+    QCOMPARE(euroRes.manifestJson.value(QStringLiteral("projection_system")).toString(), QStringLiteral("EPSG:25832"));
+    QCOMPARE(euroRes.manifestJson.value(QStringLiteral("classification_system")).toString(), QStringLiteral("DIN276-Pilot"));
+    QCOMPARE(euroRes.manifestJson.value(QStringLiteral("certified")).toBool(), false);
+    QVERIFY(euroRes.manifestJson.value(QStringLiteral("certification_disclaimer")).toString().contains(QStringLiteral("certification")));
+    QCOMPARE(euroRes.manifestJson.value(QStringLiteral("artifacts")).toArray().size(), 2);
 }
 
 QTEST_MAIN(tst_AiIntl)

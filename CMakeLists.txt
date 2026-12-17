@@ -83,6 +83,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/intl/AiDrawingProfile.h
     src/core/intl/AiLocalizationCatalog.h
+    src/core/intl/AiPilotProfileKit.h
     src/core/intl/AiProfileSeparationGuard.h
     src/core/intl/AiRegionalRuleProvider.h
     src/core/intl/AiStandardsPackManager.h
@@ -168,6 +169,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/intl/AiDrawingProfile.cpp
     src/core/intl/AiLocalizationCatalog.cpp
+    src/core/intl/AiPilotProfileKit.cpp
     src/core/intl/AiProfileSeparationGuard.cpp
     src/core/intl/AiRegionalRuleProvider.cpp
     src/core/intl/AiStandardsPackManager.cpp
