@@ -1,6 +1,7 @@
 #include "AiSessionStore.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
+#include "runtime/AiProjectKnowledgeIndex.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -24,6 +25,9 @@ constexpr const char *kLocalIndexFileName = "_sessions_index.json";
 
 QMutex gSessionCacheMutex;
 QMutex gLocalIndexMutex;
+QString gLocalStorageRootOverride;
+int gDefaultRetentionDays = 30;
+AiDataSensitivityClass gDefaultSensitivity = AiDataSensitivityClass::Confidential;
 bool gSessionCacheValid = false;
 bool gSessionCacheFromDb = false;
 QElapsedTimer gSessionCacheAge;
@@ -36,6 +40,90 @@ struct CachedProjectKnowledgeEntry {
     QElapsedTimer age;
 };
 QHash<int, CachedProjectKnowledgeEntry> gKbCache;
+
+QString sanitizeKeyToken(const QString &raw)
+{
+    QString out;
+    out.reserve(raw.size());
+    for (QChar ch : raw) {
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-') || ch == QLatin1Char('.')) {
+            out += ch;
+        } else {
+            out += QLatin1Char('_');
+        }
+    }
+    return out.isEmpty() ? QStringLiteral("key") : out;
+}
+
+/// Persistent file-backed keystore encrypting session symmetric keys via OS DPAPI (AiPrivacyShield::protectSecret).
+class AiFileBackedDpapiKeyStore final : public IAiProtectedKeyStore
+{
+public:
+    explicit AiFileBackedDpapiKeyStore(const QString &classifiedRootDir)
+        : mKeyDir(classifiedRootDir + QStringLiteral("/keystore"))
+    {}
+
+    bool isAvailable() const override { return true; }
+    QString backendName() const override
+    {
+#ifdef Q_OS_WIN
+        return QStringLiteral("windows_dpapi_file");
+#else
+        return QStringLiteral("protected_file_store");
+#endif
+    }
+
+    QString keyPath(const QString &keyId) const
+    {
+        return mKeyDir + QLatin1Char('/') + sanitizeKeyToken(keyId) + QStringLiteral(".key");
+    }
+
+    bool putSecret(const QString &keyId, const QByteArray &plain, QString *errOut = nullptr) override
+    {
+        QDir().mkpath(mKeyDir);
+        const QString wrapped = AiPrivacyShield::protectSecret(QString::fromLatin1(plain.toBase64()));
+        QFile f(keyPath(keyId));
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось сохранить ключ сессии: %1").arg(f.errorString());
+            return false;
+        }
+        const QByteArray bytes = wrapped.toUtf8();
+        const bool ok = f.write(bytes) == bytes.size();
+        f.close();
+        return ok;
+    }
+
+    bool getSecret(const QString &keyId, QByteArray &plainOut, QString *errOut = nullptr) const override
+    {
+        QFile f(keyPath(keyId));
+        if (!f.open(QIODevice::ReadOnly)) {
+            if (errOut) *errOut = QStringLiteral("Ключ сессии '%1' не найден.").arg(keyId);
+            return false;
+        }
+        const QString wrapped = QString::fromUtf8(f.readAll());
+        f.close();
+        const QString b64 = AiPrivacyShield::unprotectSecret(wrapped);
+        plainOut = QByteArray::fromBase64(b64.toLatin1());
+        if (plainOut.isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("Не удалось расшифровать ключ сессии '%1'.").arg(keyId);
+            return false;
+        }
+        return true;
+    }
+
+    bool removeSecret(const QString &keyId) override
+    {
+        return QFile::remove(keyPath(keyId));
+    }
+
+    bool containsSecret(const QString &keyId) const override
+    {
+        return QFileInfo::exists(keyPath(keyId));
+    }
+
+private:
+    QString mKeyDir;
+};
 
 QString safeSessionFilePathInDir(const QString &dirPath, const QString &sessionId)
 {
@@ -149,7 +237,10 @@ bool persistSessionImpl(const QString &sessionId,
                         const QJsonObject &payload,
                         int projectId,
                         bool allowRemote,
-                        const QString &localDir)
+                        const QString &localDir,
+                        const QString &classifiedDir,
+                        int retentionDays,
+                        AiDataSensitivityClass sensitivity)
 {
     if (allowRemote && AiHostRegistry::host()->saveRemoteSession(sessionId, payload, projectId)) {
         AiSessionStore::invalidateSessionsCache();
@@ -158,20 +249,71 @@ bool persistSessionImpl(const QString &sessionId,
 
     const QByteArray compactJson = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
-    // Local fallback
+    // Local encrypted classified fallback (SEC04 + APP04)
     QMutexLocker idxLk(&gLocalIndexMutex);
-    const QString path = safeSessionFilePathInDir(localDir, sessionId);
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    AiFileBackedDpapiKeyStore keyStore(classifiedDir);
+    AiClassifiedStorageManager mgr(classifiedDir, &keyStore);
+    AiClassifiedSessionMetadata meta;
+    mgr.loadSessionMetadata(sessionId, meta);
+    meta.sessionId = sessionId;
+    meta.projectId = QString::number(projectId > 0 ? projectId : payload.value("project_id").toInt(0));
+    meta.sensitivity = sensitivity;
+    if (meta.createdAtUtcMs <= 0) {
+        meta.createdAtUtcMs = QDateTime::currentMSecsSinceEpoch();
+    }
+    meta.retentionTtlMs = static_cast<qint64>(qMax(1, retentionDays)) * 24LL * 3600LL * 1000LL;
+    meta.allowPlainFallback = false;
+
+    if (!mgr.createOrUpdateSession(meta)) {
         return false;
     }
-    const bool ok = f.write(compactJson) == compactJson.size();
-    f.close();
-    if (ok) {
-        updateLocalIndexEntryInDir(localDir, sessionId, payload, projectId);
-        AiSessionStore::invalidateSessionsCache();
+    const AiStorageOpResult stRes = mgr.storeArtifact(
+        sessionId,
+        AiStorageArtifactClass::History,
+        QStringLiteral("transcript"),
+        compactJson);
+    if (!stRes.ok) {
+        // Fail-closed for Confidential/Restricted local storage
+        return false;
     }
-    return ok;
+
+    // Store non-secret summary metadata in classified dir index; remove any plaintext legacy copy
+    AiSessionSummary s;
+    s.id = sessionId;
+    s.projectId = projectId > 0 ? projectId : payload.value("project_id").toInt(0);
+    s.title = payload.value("title").toString().trimmed();
+    if (s.title.isEmpty()) s.title = QStringLiteral("Сессия без названия");
+    s.createdAt = QDateTime::fromString(payload.value("created_at").toString(), Qt::ISODate);
+    s.updatedAt = QDateTime::fromString(payload.value("updated_at").toString(), Qt::ISODate);
+    const QDateTime nowDt = QDateTime::currentDateTime();
+    if (!s.updatedAt.isValid()) s.updatedAt = nowDt;
+    if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
+    s.messageCount = payload.value("user_message_count").toInt(0);
+
+    const QString cIdxPath = classifiedDir + QStringLiteral("/_classified_index.json");
+    QJsonObject idxRoot;
+    {
+        QFile cf(cIdxPath);
+        if (cf.open(QIODevice::ReadOnly)) {
+            idxRoot = QJsonDocument::fromJson(cf.readAll()).object();
+        }
+    }
+    QJsonObject entries = idxRoot.value(QStringLiteral("entries")).toObject();
+    entries.insert(sessionId, summaryToIndexObj(s, s.updatedAt.toSecsSinceEpoch(), compactJson.size()));
+    idxRoot.insert(QStringLiteral("version"), 1);
+    idxRoot.insert(QStringLiteral("entries"), entries);
+    QFile cOut(cIdxPath);
+    if (cOut.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        cOut.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
+        cOut.close();
+    }
+
+    const QString legacyFile = safeSessionFilePathInDir(localDir, sessionId);
+    if (QFileInfo::exists(legacyFile)) {
+        QFile::remove(legacyFile);
+    }
+    AiSessionStore::invalidateSessionsCache();
+    return true;
 }
 
 QString localKnowledgeFilePath(int projectId)
@@ -185,15 +327,83 @@ QString localKnowledgeFilePath(int projectId)
 // Chat Sessions
 // =========================================================================
 
+void AiSessionStore::setLocalStorageRootOverride(const QString &dirPath)
+{
+    {
+        QMutexLocker lk(&gSessionCacheMutex);
+        gLocalStorageRootOverride = dirPath.trimmed();
+        gSessionCacheValid = false;
+        gSessionCacheList.clear();
+        gKbCache.clear();
+    }
+}
+
 QString AiSessionStore::sessionsDir()
 {
-    QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    if (base.isEmpty()) {
-        base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
+    QString dirPath;
+    if (!gLocalStorageRootOverride.isEmpty()) {
+        dirPath = gLocalStorageRootOverride + QStringLiteral("/AiSessions");
+    } else {
+        QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (base.isEmpty()) {
+            base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
+        }
+        dirPath = base + QStringLiteral("/AiSessions");
     }
-    const QString dirPath = base + QStringLiteral("/AiSessions");
     QDir().mkpath(dirPath);
     return dirPath;
+}
+
+QString AiSessionStore::classifiedSessionsDir()
+{
+    QString dirPath;
+    if (!gLocalStorageRootOverride.isEmpty()) {
+        dirPath = gLocalStorageRootOverride + QStringLiteral("/AiSessionsClassified");
+    } else {
+        QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (base.isEmpty()) {
+            base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
+        }
+        dirPath = base + QStringLiteral("/AiSessionsClassified");
+    }
+    QDir().mkpath(dirPath);
+    return dirPath;
+}
+
+QString AiSessionStore::knowledgeIndexDbPath()
+{
+    return knowledgeDir() + QStringLiteral("/knowledge_index.sqlite");
+}
+
+int AiSessionStore::defaultRetentionDays()
+{
+    if (!gLocalStorageRootOverride.isEmpty()) {
+        return qBound(1, gDefaultRetentionDays, 3650);
+    }
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
+    return qBound(1, s.value(QStringLiteral("storage/retentionDays"), gDefaultRetentionDays).toInt(), 3650);
+}
+
+void AiSessionStore::setDefaultRetentionDays(int days)
+{
+    const int clamped = qBound(1, days, 3650);
+    gDefaultRetentionDays = clamped;
+    if (gLocalStorageRootOverride.isEmpty()) {
+        const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+        QSettings s(appId.settingsOrg, appId.settingsApp);
+        s.setValue(QStringLiteral("storage/retentionDays"), clamped);
+    }
+}
+
+AiDataSensitivityClass AiSessionStore::defaultSessionSensitivity()
+{
+    return gDefaultSensitivity;
+}
+
+void AiSessionStore::setDefaultSessionSensitivity(AiDataSensitivityClass cls)
+{
+    gDefaultSensitivity = cls;
 }
 
 QString AiSessionStore::generateSessionId()
@@ -246,9 +456,44 @@ QList<AiSessionSummary> AiSessionStore::listSessions(bool forceRefresh)
         return out;
     }
 
-    // Fast indexed local JSON fallback: reads lightweight _sessions_index.json instead of parsing full multi-MB sessions!
+    // Fast indexed local JSON fallback + classified encrypted session summaries
     {
         QMutexLocker idxLk(&gLocalIndexMutex);
+        QSet<QString> seenIds;
+
+        // 1. Read non-secret summaries from classified encrypted sessions store
+        const QString cDir = classifiedSessionsDir();
+        QJsonObject cIndexEntries;
+        {
+            QFile cf(cDir + QStringLiteral("/_classified_index.json"));
+            if (cf.open(QIODevice::ReadOnly)) {
+                cIndexEntries = QJsonDocument::fromJson(cf.readAll()).object().value(QStringLiteral("entries")).toObject();
+            }
+        }
+        const QDir cSessionsRoot(cDir + QStringLiteral("/sessions"));
+        const QFileInfoList cDirs = cSessionsRoot.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &sd : cDirs) {
+            const QString sid = sd.fileName();
+            if (!QFileInfo::exists(sd.absoluteFilePath() + QStringLiteral("/history/transcript.dat"))) {
+                continue;
+            }
+            const QJsonObject co = cIndexEntries.value(sid).toObject();
+            AiSessionSummary s;
+            s.id = co.value(QStringLiteral("id")).toString(sid);
+            s.projectId = co.value(QStringLiteral("project_id")).toInt(0);
+            s.title = co.value(QStringLiteral("title")).toString().trimmed();
+            if (s.title.isEmpty()) s.title = sid;
+            s.createdAt = QDateTime::fromString(co.value(QStringLiteral("created_at")).toString(), Qt::ISODate);
+            s.updatedAt = QDateTime::fromString(co.value(QStringLiteral("updated_at")).toString(), Qt::ISODate);
+            if (!s.updatedAt.isValid()) s.updatedAt = sd.lastModified();
+            if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
+            s.messageCount = co.value(QStringLiteral("user_message_count")).toInt(0);
+            s.fromDatabase = false;
+            out.append(s);
+            seenIds.insert(s.id);
+        }
+
+        // 2. Also inspect any legacy JSON sessions not yet migrated
         QDir dir(sessionsDir());
         const QFileInfoList files = dir.entryInfoList(QStringList{QStringLiteral("*.json")}, QDir::Files);
         QHash<QString, QJsonObject> indexMap = readLocalIndex();
@@ -277,7 +522,10 @@ QList<AiSessionSummary> AiSessionStore::listSessions(bool forceRefresh)
                     if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
                     s.messageCount = co.value("user_message_count").toInt(0);
                     s.fromDatabase = false;
-                    out.append(s);
+                    if (!seenIds.contains(s.id)) {
+                        out.append(s);
+                        seenIds.insert(s.id);
+                    }
                     nextIndexMap.insert(fname, co);
                     continue;
                 }
@@ -302,7 +550,10 @@ QList<AiSessionSummary> AiSessionStore::listSessions(bool forceRefresh)
             if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
             s.messageCount = obj.value("user_message_count").toInt(0);
             s.fromDatabase = false;
-            out.append(s);
+            if (!seenIds.contains(s.id)) {
+                out.append(s);
+                seenIds.insert(s.id);
+            }
             nextIndexMap.insert(fname, summaryToIndexObj(s, mtimeSecs, fileSize));
         }
 
@@ -339,7 +590,9 @@ bool AiSessionStore::saveSession(const QString &sessionId, const QJsonObject &pa
     if (hadPendingAsync) {
         AiHostRegistry::host()->waitBackgroundIoIdle(2000);
     }
-    return persistSessionImpl(sessionId, payload, projectId, isDbSessionStorageAvailable(), sessionsDir());
+    return persistSessionImpl(sessionId, payload, projectId,
+                              isDbSessionStorageAvailable(), sessionsDir(),
+                              classifiedSessionsDir(), defaultRetentionDays(), defaultSessionSensitivity());
 }
 
 void AiSessionStore::saveSessionAsync(const QString &sessionId,
@@ -359,6 +612,9 @@ void AiSessionStore::saveSessionAsync(const QString &sessionId,
     auto *host = AiHostRegistry::host();
     const bool useDb = host->isHostReady() && host->isRemoteSessionStorageAvailable();
     const QString localDir = sessionsDir();
+    const QString classifiedDir = classifiedSessionsDir();
+    const int retentionDays = defaultRetentionDays();
+    const AiDataSensitivityClass sensitivity = defaultSessionSensitivity();
     quint64 gen = 0;
     {
         QMutexLocker lk(&gSessionCacheMutex);
@@ -366,14 +622,14 @@ void AiSessionStore::saveSessionAsync(const QString &sessionId,
         gPendingAsyncPayloads.insert(sessionId, payload);
     }
 
-    host->enqueueBackgroundIo(useDb, [sessionId, payload, projectId, useDb, localDir, gen, onFinishedGui]() {
+    host->enqueueBackgroundIo(useDb, [sessionId, payload, projectId, useDb, localDir, classifiedDir, retentionDays, sensitivity, gen, onFinishedGui]() {
         {
             QMutexLocker lk(&gSessionCacheMutex);
             if (gLatestSaveGen.value(sessionId, 0) != gen) {
                 return;
             }
         }
-        const bool ok = persistSessionImpl(sessionId, payload, projectId, useDb, localDir);
+        const bool ok = persistSessionImpl(sessionId, payload, projectId, useDb, localDir, classifiedDir, retentionDays, sensitivity);
         {
             QMutexLocker lk(&gSessionCacheMutex);
             if (gLatestSaveGen.value(sessionId, 0) == gen) {
@@ -413,6 +669,22 @@ bool AiSessionStore::loadSession(const QString &sessionId, QJsonObject &payloadO
 
     if (!localPilot && isDbSessionStorageAvailable() && AiHostRegistry::host()->loadRemoteSession(sessionId, payloadOut)) {
         return finishLoaded();
+    }
+
+    // Check classified encrypted store first (SEC04 + APP04)
+    {
+        const QString cDir = classifiedSessionsDir();
+        AiFileBackedDpapiKeyStore keyStore(cDir);
+        AiClassifiedStorageManager mgr(cDir, &keyStore);
+        QByteArray raw;
+        const AiStorageOpResult rdRes = mgr.readArtifact(sessionId, AiStorageArtifactClass::History, QStringLiteral("transcript"), raw);
+        if (rdRes.ok) {
+            const QJsonDocument doc = QJsonDocument::fromJson(raw);
+            if (doc.isObject()) {
+                payloadOut = doc.object();
+                return finishLoaded();
+            }
+        }
     }
 
     QFile f(safeSessionFilePath(sessionId));
@@ -463,10 +735,161 @@ bool AiSessionStore::deleteSession(const QString &sessionId)
     if (removedLocal) {
         removeLocalIndexEntry(sessionId);
     }
-    if (removedDb || removedLocal) {
+    bool removedClassified = false;
+    {
+        QMutexLocker idxLk(&gLocalIndexMutex);
+        const QString cDir = classifiedSessionsDir();
+        const QString sessPath = cDir + QStringLiteral("/sessions/") + sanitizeKeyToken(sessionId);
+        if (QDir(sessPath).exists()) {
+            removedClassified = QDir(sessPath).removeRecursively();
+        }
+        AiFileBackedDpapiKeyStore keyStore(cDir);
+        keyStore.removeSecret(QStringLiteral("session_key:%1").arg(sanitizeKeyToken(sessionId)));
+        const QString cIdxPath = cDir + QStringLiteral("/_classified_index.json");
+        QFile cf(cIdxPath);
+        if (cf.open(QIODevice::ReadOnly)) {
+            QJsonObject idxRoot = QJsonDocument::fromJson(cf.readAll()).object();
+            cf.close();
+            QJsonObject entries = idxRoot.value(QStringLiteral("entries")).toObject();
+            if (entries.contains(sessionId)) {
+                entries.remove(sessionId);
+                idxRoot.insert(QStringLiteral("entries"), entries);
+                if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    cf.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
+                }
+            }
+        }
+    }
+    if (removedDb || removedLocal || removedClassified) {
         invalidateSessionsCache();
     }
-    return removedDb || removedLocal;
+    return removedDb || removedLocal || removedClassified;
+}
+
+AiMigrationReport AiSessionStore::migrateLegacySessionsToClassified(int failAfterItems)
+{
+    QMutexLocker idxLk(&gLocalIndexMutex);
+    const QString legDir = sessionsDir();
+    const QString cDir = classifiedSessionsDir();
+
+    // Ensure metadata cache index doesn't masquerade as a legacy transcript during migration
+    const QString legIdx = localIndexFilePathInDir(legDir);
+    if (QFileInfo::exists(legIdx)) {
+        QFile::remove(legIdx);
+    }
+
+    AiFileBackedDpapiKeyStore keyStore(cDir);
+    AiClassifiedStorageManager mgr(cDir, &keyStore);
+    const AiMigrationReport rep = mgr.runResumableMigration(
+        legDir, defaultSessionSensitivity(), failAfterItems);
+
+    // Sync migrated items into classified index and remove plaintext legacy copies that succeeded
+    QFile stF(cDir + QStringLiteral("/migration_state.json"));
+    if (stF.open(QIODevice::ReadOnly)) {
+        const QJsonArray doneArr = QJsonDocument::fromJson(stF.readAll()).object().value(QStringLiteral("completed_items")).toArray();
+        QFile cf(cDir + QStringLiteral("/_classified_index.json"));
+        QJsonObject idxRoot;
+        if (cf.open(QIODevice::ReadOnly)) {
+            idxRoot = QJsonDocument::fromJson(cf.readAll()).object();
+            cf.close();
+        }
+        QJsonObject entries = idxRoot.value(QStringLiteral("entries")).toObject();
+        for (const QJsonValue &v : doneArr) {
+            const QString sid = v.toString();
+            if (sid.isEmpty()) continue;
+            const QString legFile = legDir + QLatin1Char('/') + sid + QStringLiteral(".json");
+            if (QFileInfo::exists(legFile)) {
+                QFile lf(legFile);
+                if (lf.open(QIODevice::ReadOnly)) {
+                    const QJsonObject p = QJsonDocument::fromJson(lf.readAll()).object();
+                    lf.close();
+                    AiSessionSummary s;
+                    s.id = sid;
+                    s.projectId = p.value(QStringLiteral("project_id")).toInt(0);
+                    s.title = p.value(QStringLiteral("title")).toString().trimmed();
+                    if (s.title.isEmpty()) s.title = sid;
+                    s.createdAt = QDateTime::fromString(p.value(QStringLiteral("created_at")).toString(), Qt::ISODate);
+                    s.updatedAt = QDateTime::fromString(p.value(QStringLiteral("updated_at")).toString(), Qt::ISODate);
+                    if (!s.updatedAt.isValid()) s.updatedAt = QDateTime::currentDateTime();
+                    if (!s.createdAt.isValid()) s.createdAt = s.updatedAt;
+                    s.messageCount = p.value(QStringLiteral("user_message_count")).toInt(0);
+                    entries.insert(sid, summaryToIndexObj(s, s.updatedAt.toSecsSinceEpoch(), lf.size()));
+                }
+                if (rep.completed) {
+                    QFile::remove(legFile);
+                }
+            }
+        }
+        idxRoot.insert(QStringLiteral("version"), 1);
+        idxRoot.insert(QStringLiteral("entries"), entries);
+        if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            cf.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
+        }
+    }
+    invalidateSessionsCache();
+    return rep;
+}
+
+AiPurgeReport AiSessionStore::purgeExpiredClassifiedSessions(qint64 nowUtcMs)
+{
+    QMutexLocker idxLk(&gLocalIndexMutex);
+    const QString cDir = classifiedSessionsDir();
+    AiFileBackedDpapiKeyStore keyStore(cDir);
+    AiClassifiedStorageManager mgr(cDir, &keyStore);
+    const AiPurgeReport rep = mgr.purgeExpired(nowUtcMs > 0 ? nowUtcMs : QDateTime::currentMSecsSinceEpoch());
+    if (rep.removedSessions > 0) {
+        // Prune index entries whose session dirs were removed
+        const QString cIdxPath = cDir + QStringLiteral("/_classified_index.json");
+        QFile cf(cIdxPath);
+        if (cf.open(QIODevice::ReadOnly)) {
+            QJsonObject idxRoot = QJsonDocument::fromJson(cf.readAll()).object();
+            cf.close();
+            QJsonObject entries = idxRoot.value(QStringLiteral("entries")).toObject();
+            QJsonObject nextEntries;
+            for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+                if (QFileInfo::exists(cDir + QStringLiteral("/sessions/") + sanitizeKeyToken(it.key()) + QStringLiteral("/history/transcript.dat"))) {
+                    nextEntries.insert(it.key(), it.value());
+                }
+            }
+            idxRoot.insert(QStringLiteral("entries"), nextEntries);
+            if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                cf.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
+            }
+        }
+        invalidateSessionsCache();
+    }
+    return rep;
+}
+
+QJsonObject AiSessionStore::classifiedStorageSummary()
+{
+    const QString cDir = classifiedSessionsDir();
+    const QString legDir = sessionsDir();
+    AiFileBackedDpapiKeyStore keyStore(cDir);
+
+    int classifiedCount = 0;
+    const QDir cSessionsRoot(cDir + QStringLiteral("/sessions"));
+    for (const QFileInfo &sd : cSessionsRoot.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (QFileInfo::exists(sd.absoluteFilePath() + QStringLiteral("/history/transcript.dat"))) {
+            ++classifiedCount;
+        }
+    }
+
+    int legacyCount = 0;
+    for (const QFileInfo &fi : QDir(legDir).entryInfoList(QStringList{QStringLiteral("*.json")}, QDir::Files)) {
+        if (fi.fileName() != QLatin1String(kLocalIndexFileName)) {
+            ++legacyCount;
+        }
+    }
+
+    return QJsonObject{
+        {QStringLiteral("backend"), keyStore.backendName()},
+        {QStringLiteral("classified_dir"), cDir},
+        {QStringLiteral("retention_days"), defaultRetentionDays()},
+        {QStringLiteral("sensitivity"), AiClassifiedStorageManager::sensitivityToString(defaultSessionSensitivity())},
+        {QStringLiteral("classified_sessions"), classifiedCount},
+        {QStringLiteral("legacy_unmigrated"), legacyCount}
+    };
 }
 
 int AiSessionStore::deleteSessionsOlderThan(int days)
@@ -545,11 +968,16 @@ QStringList AiSessionStore::rankQuickStartIds(const QStringList &candidateIds,
 
 QString AiSessionStore::knowledgeDir()
 {
-    QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    if (base.isEmpty()) {
-        base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
+    QString dirPath;
+    if (!gLocalStorageRootOverride.isEmpty()) {
+        dirPath = gLocalStorageRootOverride + QStringLiteral("/AiProjectKnowledge");
+    } else {
+        QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (base.isEmpty()) {
+            base = QDir::homePath() + QStringLiteral("/.") + AiHostRegistry::host()->appIdentity().tempSubdir;
+        }
+        dirPath = base + QStringLiteral("/AiProjectKnowledge");
     }
-    const QString dirPath = base + QStringLiteral("/AiProjectKnowledge");
     QDir().mkpath(dirPath);
     return dirPath;
 }
@@ -714,6 +1142,50 @@ bool AiSessionStore::saveProjectKnowledge(int projectId, const QString &contentM
     }
     f.write(contentMd.toUtf8());
     f.close();
+
+    // Sync local save into SQLite FTS5 versioned knowledge index (AG09 + APP04)
+    AiProjectKnowledgeIndex idx(knowledgeIndexDbPath());
+    AiVersionedKnowledgeEntry entry;
+    entry.entryId = QStringLiteral("project_%1_main").arg(projectId);
+    entry.projectId = QString::number(projectId);
+    entry.title = QStringLiteral("База знаний проекта #%1").arg(projectId);
+    entry.marks = QStringLiteral("PROJECT.md");
+    entry.content = contentMd;
+    entry.confirmed = true;
+    entry.updatedAtUtcMs = QDateTime::currentMSecsSinceEpoch();
+    idx.upsertEntry(entry);
+    return true;
+}
+
+bool AiSessionStore::rollbackProjectKnowledge(int projectId,
+                                              const QString &entryId,
+                                              int targetVersion,
+                                              QString *errOut)
+{
+    if (projectId <= 0 || entryId.trimmed().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Не указан ID проекта или записи базы знаний.");
+        return false;
+    }
+    AiProjectKnowledgeIndex idx(knowledgeIndexDbPath());
+    const QString pidStr = QString::number(projectId);
+    if (!idx.revertKnowledgeVersion(pidStr, entryId, targetVersion, errOut)) {
+        return false;
+    }
+    const QList<AiVersionedKnowledgeEntry> hist = idx.historyForEntry(pidStr, entryId);
+    for (const AiVersionedKnowledgeEntry &e : hist) {
+        if (e.version == targetVersion) {
+            QMutexLocker lk(&gSessionCacheMutex);
+            gKbCache.remove(projectId);
+            if (entryId == QStringLiteral("project_%1_main").arg(projectId)) {
+                QFile f(localKnowledgeFilePath(projectId));
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+                    f.write(e.content.toUtf8());
+                    f.close();
+                }
+            }
+            break;
+        }
+    }
     return true;
 }
 

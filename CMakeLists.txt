@@ -255,6 +255,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiDrawingMarkupModel.h
         src/ui/AiEvalDialog.h
         src/ui/AiImageViewerDialog.h
+        src/ui/AiKnowledgeBrowserWidget.h
         src/ui/AiMarkdownViewer.h
         src/ui/AiPlanReviewDialog.h
         src/ui/AiSchedulesUi.h
@@ -274,6 +275,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiDrawingMarkupModel.cpp
         src/ui/AiEvalDialog.cpp
         src/ui/AiImageViewerDialog.cpp
+        src/ui/AiKnowledgeBrowserWidget.cpp
         src/ui/AiMarkdownViewer.cpp
         src/ui/AiPlanReviewDialog.cpp
         src/ui/AiSchedulesUi.cpp

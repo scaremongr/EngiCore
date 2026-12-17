@@ -20,6 +20,7 @@ HEADERS += \
     $$PWD/AiDrawingMarkupModel.h \
     $$PWD/AiEvalDialog.h \
     $$PWD/AiImageViewerDialog.h \
+    $$PWD/AiKnowledgeBrowserWidget.h \
     $$PWD/AiMarkdownViewer.h \
     $$PWD/AiPlanReviewDialog.h \
     $$PWD/AiSchedulesUi.h \
@@ -38,6 +39,7 @@ SOURCES += \
     $$PWD/AiDrawingMarkupModel.cpp \
     $$PWD/AiEvalDialog.cpp \
     $$PWD/AiImageViewerDialog.cpp \
+    $$PWD/AiKnowledgeBrowserWidget.cpp \
     $$PWD/AiMarkdownViewer.cpp \
     $$PWD/AiPlanReviewDialog.cpp \
     $$PWD/AiSchedulesUi.cpp \

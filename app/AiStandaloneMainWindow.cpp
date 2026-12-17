@@ -7,6 +7,7 @@
 #include "AiChangeRegisterWidget.h"
 #include "AiChatDockWidget.h"
 #include "AiDwgEngine.h"
+#include "AiKnowledgeBrowserWidget.h"
 #include "AiMarkdownViewer.h"
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
@@ -100,16 +101,21 @@ void AiStandaloneMainWindow::setupCentralLayout()
     mChatDock->setEmbeddedMode(true);
     mChangeRegisterWidget = new AiChangeRegisterWidget(mCenterTabs);
     mSecurityAuditWidget = new AiSecurityAuditWidget(mCenterTabs);
+    mKnowledgeBrowserWidget = new AiKnowledgeBrowserWidget(QString(), mCenterTabs);
 
     mCenterTabs->addTab(mChatDock, tr("💬 Чат ИИ-инженера"));
     mCenterTabs->addTab(mChangeRegisterWidget, tr("📋 Ведомость изменений (без чата)"));
     mCenterTabs->addTab(mSecurityAuditWidget, tr("🛡️ Аудит безопасности"));
+    mCenterTabs->addTab(mKnowledgeBrowserWidget, tr("📚 База знаний (FTS5)"));
     if (AiPrivacyShield::isLocalPilotProfile()) {
         mCenterTabs->setCurrentIndex(1);
     }
     connect(mCenterTabs, &QTabWidget::currentChanged, this, [this](int idx) {
-        if (mCenterTabs && mSecurityAuditWidget && mCenterTabs->widget(idx) == mSecurityAuditWidget) {
+        if (!mCenterTabs) return;
+        if (mSecurityAuditWidget && mCenterTabs->widget(idx) == mSecurityAuditWidget) {
             mSecurityAuditWidget->refreshNow();
+        } else if (mKnowledgeBrowserWidget && mCenterTabs->widget(idx) == mKnowledgeBrowserWidget) {
+            mKnowledgeBrowserWidget->refreshNow();
         }
     });
 
@@ -216,6 +222,13 @@ void AiStandaloneMainWindow::setupMenus()
         if (mCenterTabs && mSecurityAuditWidget) {
             mSecurityAuditWidget->refreshNow();
             mCenterTabs->setCurrentWidget(mSecurityAuditWidget);
+        }
+    });
+
+    toolsMenu->addAction(tr("📚 База знаний и хранилище (FTS5 / TTL)…"), this, [this]() {
+        if (mCenterTabs && mKnowledgeBrowserWidget) {
+            mKnowledgeBrowserWidget->refreshNow();
+            mCenterTabs->setCurrentWidget(mKnowledgeBrowserWidget);
         }
     });
 

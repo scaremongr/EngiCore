@@ -1,5 +1,6 @@
 #include "AiSettingsDialog.h"
 #include "AiSecurityAuditWidget.h"
+#include "AiSessionStore.h"
 #include "AiDomainGuide.h"
 #include "AiEvalDialog.h"
 #include "AiHostBridge.h"
@@ -975,6 +976,48 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     privForm->addRow("", dlpVisionWarn);
     privForm->addRow(tr("Закрытые проекты:"), confRow);
     privForm->addRow(tr("Аудит-лог:"), auditRow);
+
+    auto *storageRow = new QHBoxLayout();
+    storageRow->setContentsMargins(0, 0, 0, 0);
+    storageRow->setSpacing(6);
+    auto *retentionDaysSpin = new QSpinBox(privTab);
+    retentionDaysSpin->setRange(1, 3650);
+    retentionDaysSpin->setValue(AiSessionStore::defaultRetentionDays());
+    retentionDaysSpin->setSuffix(tr(" дн."));
+    retentionDaysSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    auto *storageStatsLbl = new QLabel(privTab);
+    auto refreshStorageStatsLbl = [storageStatsLbl]() {
+        const QJsonObject sum = AiSessionStore::classifiedStorageSummary();
+        storageStatsLbl->setText(
+            tr("(%1 · шифр.: %2, старых: %3)")
+                .arg(sum.value(QStringLiteral("backend")).toString())
+                .arg(sum.value(QStringLiteral("classified_sessions")).toInt(0))
+                .arg(sum.value(QStringLiteral("legacy_unmigrated")).toInt(0)));
+    };
+    refreshStorageStatsLbl();
+    auto *migrateSessBtn = new QPushButton(tr("Мигрировать"), privTab);
+    migrateSessBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(migrateSessBtn, &QPushButton::clicked, this, [this, refreshStorageStatsLbl]() {
+        const AiMigrationReport rep = AiSessionStore::migrateLegacySessionsToClassified();
+        refreshStorageStatsLbl();
+        QMessageBox::information(this, tr("Миграция сессий"),
+                                 tr("Перенесено: %1, осталось: %2").arg(rep.migratedCount).arg(rep.remainingCount));
+    });
+    auto *purgeSessBtn = new QPushButton(tr("Очистить TTL"), privTab);
+    purgeSessBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(purgeSessBtn, &QPushButton::clicked, this, [this, refreshStorageStatsLbl]() {
+        const AiPurgeReport rep = AiSessionStore::purgeExpiredClassifiedSessions();
+        refreshStorageStatsLbl();
+        QMessageBox::information(this, tr("Очистка по TTL"),
+                                 tr("Удалено артефактов: %1, сессий: %2").arg(rep.removedArtifacts).arg(rep.removedSessions));
+    });
+    storageRow->addWidget(new QLabel(tr("TTL:"), privTab), 0);
+    storageRow->addWidget(retentionDaysSpin, 0);
+    storageRow->addWidget(storageStatsLbl, 1);
+    storageRow->addWidget(migrateSessBtn, 0);
+    storageRow->addWidget(purgeSessBtn, 0);
+    privForm->addRow(tr("Хранение (DPAPI):"), storageRow);
+
     privLayout->addLayout(privForm, 0);
 
     // Place expanding stop-terms editor outside QFormLayout so vertical stretching expands ONLY this box
@@ -1924,7 +1967,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                reasoningCombo, economyCheck, helperCombo, scopeCombo,
                                policyCombo, orDenyCheck, orZdrCheck, dlpScopeCombo, visionBlockCombo,
                                dlpOrgsCheck, dlpPeopleCheck, dlpProjectsCheck, dlpPathsCheck, dlpReqCheck, dlpWebCheck, dlpMcpCheck,
-                               confIdsEdit, confAllowRuCheck, termsEdit, auditCheck,
+                               confIdsEdit, confAllowRuCheck, termsEdit, auditCheck, retentionDaysSpin,
                                proxyModeCombo, proxyHostEdit, proxyUserEdit, proxyPassEdit, proxyBypassEdit,
                                webGroup, webProviderCombo, webKeyEdit, webUrlEdit, webDomainsEdit, webSslCheck, promptEdit]() {
         saveFieldsToEdited();
@@ -1961,6 +2004,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         mData.privacy.confidentialAllowRussian = confAllowRuCheck->isChecked();
         mData.privacy.customProtectedTerms = AiPrivacyShield::parseProtectedTerms(termsEdit->toPlainText());
         mData.privacy.auditLogEnabled = auditCheck->isChecked();
+        AiSessionStore::setDefaultRetentionDays(retentionDaysSpin->value());
 
         mData.proxy.mode = proxyModeCombo->currentData().toInt();
         mData.proxy.hostPort = proxyHostEdit->text().trimmed();

@@ -2,6 +2,7 @@
 #define AISESSIONSTORE_H
 
 #include "AiCore_global.h"
+#include "security/AiClassifiedStorageManager.h"
 
 #include <QDateTime>
 #include <QHash>
@@ -63,6 +64,18 @@ public:
     static bool deleteSession(const QString &sessionId);
     static int deleteSessionsOlderThan(int days);
 
+    // --- Classified local storage (SEC04: DPAPI + TTL + resumable migration) ---
+    static void setLocalStorageRootOverride(const QString &dirPath);
+    static QString classifiedSessionsDir();
+    static QString knowledgeIndexDbPath();
+    static int defaultRetentionDays();
+    static void setDefaultRetentionDays(int days);
+    static AiDataSensitivityClass defaultSessionSensitivity();
+    static void setDefaultSessionSensitivity(AiDataSensitivityClass cls);
+    static AiMigrationReport migrateLegacySessionsToClassified(int failAfterItems = -1);
+    static AiPurgeReport purgeExpiredClassifiedSessions(qint64 nowUtcMs = 0);
+    static QJsonObject classifiedStorageSummary();
+
     // --- Dynamic Quick Start / workflow usage tracking ---
     static void recordWorkflowUsage(const QString &workflowId);
     static void loadWorkflowUsage(QHash<QString, int> &countsOut, QHash<QString, qint64> &lastUsedOut);
@@ -82,6 +95,10 @@ public:
     static void loadProjectKnowledgeAsync(int projectId,
                                           std::function<void(AiProjectKnowledgeRecord)> onLoadedGui);
     static bool saveProjectKnowledge(int projectId, const QString &contentMd, QString *errOut = nullptr);
+    static bool rollbackProjectKnowledge(int projectId,
+                                         const QString &entryId,
+                                         int targetVersion,
+                                         QString *errOut = nullptr);
     static QList<AiKnowledgeHistoryItem> listProjectKnowledgeHistory(int projectId);
 };
 
