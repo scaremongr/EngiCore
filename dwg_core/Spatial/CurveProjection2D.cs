@@ -108,9 +108,13 @@ namespace AiDwgCore.Spatial
                     piece = i;
                     segment = item.SourceSegments?[i] ?? i;
                     var part = item.VisiblePieces[i];
-                    if (part.IsArc)
+                    if (part.Frame.HasValue)
                     {
-                        if (!Circular(Xform2D.Identity, part.Center, part.Radius, part.Start, part.Sweep)) return false;
+                        if (!Circular(part.Frame.Value, XY.Zero, 1, part.Start, part.Sweep)) return false;
+                    }
+                    else if (part.IsArc)
+                    {
+                        if (!Circular(Xform2D.Identity, part.Simple.Center, part.Simple.Radius, part.Start, part.Sweep)) return false;
                     }
                     else if (perpendicular && item.ContactTangents != null && item.ContactTangents.TryGetValue(i, out var tangent))
                     {

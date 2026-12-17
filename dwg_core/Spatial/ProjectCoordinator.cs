@@ -195,9 +195,7 @@ namespace AiDwgCore.Spatial
                         TextValue = it.TextValue,
                         WorldBounds = tb,
                         WorldTransform = Xform2D.Multiply(xf, it.WorldTransform),
-                        VisiblePieces = it.VisiblePieces?.Select(p => p.IsArc
-                            ? new CurvePiece2D(xf.Apply(p.Center), p.Radius * scale, xf.ApplyAngle(p.Start), p.Sweep)
-                            : new CurvePiece2D(xf.Apply(p.A), xf.Apply(p.B))).ToArray(),
+                        VisiblePieces = it.VisiblePieces?.Select(p => p.TransformUniform(xf, scale)).ToArray(),
                         SourceSegments = it.SourceSegments,
                         ContactTangents = it.ContactTangents?.ToDictionary(pair => pair.Key, pair =>
                             new XY(xf.M11 * pair.Value.X + xf.M12 * pair.Value.Y, xf.M21 * pair.Value.X + xf.M22 * pair.Value.Y)),

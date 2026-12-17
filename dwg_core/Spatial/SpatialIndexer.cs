@@ -73,7 +73,8 @@ namespace AiDwgCore.Spatial
         public Entity Entity;
         public Insert RootInsert;
         public List<SpatialSegment2D> Segments;
-        internal CurvePiece2D[] VisiblePieces;
+        internal VisibleCurve2D[] VisiblePieces;
+        internal bool HasEllipticPieces => VisiblePieces != null && Array.Exists(VisiblePieces, p => p.Frame.HasValue);
         internal int[] SourceSegments;
         internal Dictionary<int, XY> ContactTangents;
         internal bool SampledClip;
@@ -81,8 +82,14 @@ namespace AiDwgCore.Spatial
         private CurvePiece2D[] clashPieces;
         internal CurvePiece2D[] ClashPieces()
         {
-            if (VisiblePieces != null) return VisiblePieces;
             if (clashPieces != null) return clashPieces;
+            if (VisiblePieces != null)
+            {
+                clashPieces = HasEllipticPieces
+                    ? (Segments ?? SpatialClip.ToSegments(VisiblePieces)).Select(s => new CurvePiece2D(s.A, s.B)).ToArray()
+                    : Array.ConvertAll(VisiblePieces, p => p.Simple);
+                return clashPieces;
+            }
             // Keep the existing sampled representation for splines and elliptic arcs.
             clashPieces = CurvePiece2D.Extract(Entity, WorldTransform) ??
                 Segments.Select(s => new CurvePiece2D(s.A, s.B)).ToArray();
@@ -324,7 +331,7 @@ namespace AiDwgCore.Spatial
                 if (activeClip != null)
                 {
                     bool visible = activeClip.Apply(item);
-                    traversal.Sampled |= item.SampledClip;
+                    traversal.Sampled |= item.SampledClip || (extractSegments && item.HasEllipticPieces);
                     if (!visible) continue;
                 }
                 if (extractSegments)
