@@ -7,6 +7,7 @@
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
+#include "engineering/AiSpatialClashEngine.h"
 
 #include <QDir>
 #include <QFile>
@@ -29,6 +30,7 @@ private slots:
     void testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard();
     void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
     void testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck();
+    void testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -800,6 +802,124 @@ void tst_AiEng::testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleChe
     QVERIFY(sawDupExclusion);
     QVERIFY(sawXrefExclusion);
     QVERIFY(sawAmbExclusion);
+}
+
+void tst_AiEng::testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch()
+{
+    auto box = [](double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        AiAabb3d b;
+        b.valid = true;
+        b.min = {minX, minY, minZ};
+        b.max = {maxX, maxY, maxZ};
+        return b;
+    };
+
+    // Case 1: XY overlap separated in Z (duct Z=[2.8, 3.2] vs slab Z=[0.0, 0.3]) -> NoClashSeparatedZ (false)
+    const AiSpatialElement ductHigh{
+        QStringLiteral("DUCT-01"), QStringLiteral("OV"), QStringLiteral("Duct Z=3m"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(1.0, 1.0, 2.8, 6.0, 1.5, 3.2), true, {}
+    };
+    const AiSpatialElement slabLow{
+        QStringLiteral("SLAB-01"), QStringLiteral("KR"), QStringLiteral("Floor Slab"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(0.0, 0.0, 0.0, 8.0, 6.0, 0.3), true, {}
+    };
+
+    // Case 2: Hard 3D clash (zone X=[10..18]: duct Z=[2.1, 2.5] vs beam Z=[2.2, 2.7])
+    const AiSpatialElement beamHit{
+        QStringLiteral("BEAM-01"), QStringLiteral("KR"), QStringLiteral("Beam B1"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(12.0, 0.5, 2.2, 12.4, 3.0, 2.7), true, {}
+    };
+    const AiSpatialElement ductHit{
+        QStringLiteral("DUCT-02"), QStringLiteral("OV"), QStringLiteral("Duct Clash"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(11.0, 1.2, 2.1, 15.0, 1.6, 2.5), true, {}
+    };
+
+    // Case 3: Duct passing through an explicit wall void opening (zone X=[20..28]) -> zero clash
+    const AiAabb3d wallVoid = box(22.8, 0.0, 2.0, 23.2, 0.3, 2.6);
+    const AiSpatialElement wallWithVoid{
+        QStringLiteral("WALL-VOID"), QStringLiteral("AR"), QStringLiteral("Wall with void"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(20.0, 0.0, 0.0, 26.0, 0.3, 3.0), true, {wallVoid}
+    };
+    const AiSpatialElement ductThroughVoid{
+        QStringLiteral("DUCT-PASS"), QStringLiteral("OV"), QStringLiteral("Duct through opening"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(22.9, -1.0, 2.1, 23.1, 2.0, 2.4), true, {}
+    };
+
+    // Case 4: Exact face touch (zone X=[30..38]: Z=2.500 touching Z=2.500) -> ConfirmedTouchContact
+    const AiSpatialElement ductTouch{
+        QStringLiteral("DUCT-TOUCH"), QStringLiteral("OV"), QStringLiteral("Duct Touch"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(30.0, 1.0, 2.5, 31.0, 1.5, 2.9), true, {}
+    };
+    const AiSpatialElement beamTouch{
+        QStringLiteral("BEAM-TOUCH"), QStringLiteral("KR"), QStringLiteral("Beam Touch"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(30.2, 0.5, 2.1, 30.6, 2.0, 2.5), true, {}
+    };
+
+    // Case 5: Unknown Z (2D plan element, zone X=[40..48]) -> CandidateUnknownElevation
+    const AiSpatialElement plan2dPipe{
+        QStringLiteral("PIPE-2D"), QStringLiteral("VK"), QStringLiteral("2D Pipe"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(40.0, 1.0, 0.0, 45.0, 1.2, 0.0), false, {}
+    };
+    const AiSpatialElement colAt40{
+        QStringLiteral("COL-20"), QStringLiteral("KR"), QStringLiteral("Column"),
+        QStringLiteral("PROJECT_LOCAL_M"), box(42.0, 0.9, 0.0, 42.4, 1.3, 3.2), true, {}
+    };
+
+    // Case 6: Mismatched coordinate systems -> CoordinateSystemMismatch
+    const AiSpatialElement mskWall{
+        QStringLiteral("WALL-MSK"), QStringLiteral("AR"), QStringLiteral("Wall MSK77"),
+        QStringLiteral("MSK_77"), box(1.0, 1.0, 0.0, 2.0, 2.0, 3.0), true, {}
+    };
+
+    const QList<AiSpatialElement> discA{ductHigh, ductHit, ductThroughVoid, ductTouch, plan2dPipe};
+    const QList<AiSpatialElement> discB{slabLow, beamHit, wallWithVoid, beamTouch, colAt40, mskWall};
+    AiSpatialClashOptions opts;
+    opts.contactToleranceMeters = 1e-3;
+    opts.clearanceMeters = 0.0;
+    const AiSpatialClashReport rep = AiSpatialClashEngine::checkDisciplines(discA, discB, opts);
+    QVERIFY2(rep.ok, qPrintable(rep.errorMessage));
+    QCOMPARE(rep.separatedZCount, 1);
+    QCOMPARE(rep.confirmedHardClashCount, 1);
+    QCOMPARE(rep.confirmedTouchCount, 1);
+    QCOMPARE(rep.unknownElevationCount, 1);
+    QVERIFY(rep.coordinateMismatchCount >= 1);
+
+    auto findPair = [&](const QString& aId, const QString& bId) -> const AiSpatialClashFinding* {
+        for (const AiSpatialClashFinding& f : rep.findings) {
+            if (f.elementAId == aId && f.elementBId == bId) return &f;
+        }
+        return nullptr;
+    };
+
+    const AiSpatialClashFinding* fSep = findPair(QStringLiteral("DUCT-01"), QStringLiteral("SLAB-01"));
+    QVERIFY(fSep != nullptr);
+    QCOMPARE(fSep->kind, AiSpatialClashKind::NoClashSeparatedZ);
+    QVERIFY(!fSep->isConfirmedClash);
+    QVERIFY(std::abs(fSep->zSeparationMeters - 2.5) < 1e-6);
+
+    const AiSpatialClashFinding* fHard = findPair(QStringLiteral("DUCT-02"), QStringLiteral("BEAM-01"));
+    QVERIFY(fHard != nullptr);
+    QCOMPARE(fHard->kind, AiSpatialClashKind::ConfirmedHardClash);
+    QVERIFY(fHard->isConfirmedClash);
+    QVERIFY(std::abs(fHard->penetrationDepthMeters - 0.3) < 1e-4);
+
+    // Wall void opening prevents false clash
+    QVERIFY(findPair(QStringLiteral("DUCT-PASS"), QStringLiteral("WALL-VOID")) == nullptr);
+
+    const AiSpatialClashFinding* fTouch = findPair(QStringLiteral("DUCT-TOUCH"), QStringLiteral("BEAM-TOUCH"));
+    QVERIFY(fTouch != nullptr);
+    QCOMPARE(fTouch->kind, AiSpatialClashKind::ConfirmedTouchContact);
+    QVERIFY(fTouch->isConfirmedClash);
+
+    const AiSpatialClashFinding* fUnk = findPair(QStringLiteral("PIPE-2D"), QStringLiteral("COL-20"));
+    QVERIFY(fUnk != nullptr);
+    QCOMPARE(fUnk->kind, AiSpatialClashKind::CandidateUnknownElevation);
+    QVERIFY(!fUnk->isConfirmedClash);
+
+    const AiSpatialClashFinding* fCrs = findPair(QStringLiteral("DUCT-01"), QStringLiteral("WALL-MSK"));
+    QVERIFY(fCrs != nullptr);
+    QCOMPARE(fCrs->kind, AiSpatialClashKind::CoordinateSystemMismatch);
+    QVERIFY(!fCrs->isConfirmedClash);
 }
 
 QTEST_MAIN(tst_AiEng)
