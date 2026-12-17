@@ -420,7 +420,8 @@ function Test-AiCoreConfiguration {
         'testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch',
         'testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown',
         'testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol',
-        'testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks'
+        'testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks',
+        'testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'

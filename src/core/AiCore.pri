@@ -49,6 +49,7 @@ HEADERS += \
     $$PWD/documents/AiWordStructureEditor.h \
     $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
+    $$PWD/engineering/AiBcfIssueExporter.h \
     $$PWD/engineering/AiCalcRegistry.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
     $$PWD/engineering/AiIfcGeometryProvider.h \
@@ -145,6 +146,7 @@ SOURCES += \
     $$PWD/documents/AiWordStructureEditor.cpp \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
+    $$PWD/engineering/AiBcfIssueExporter.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
