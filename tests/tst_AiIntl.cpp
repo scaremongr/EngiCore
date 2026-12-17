@@ -1,6 +1,7 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "intl/AiProfileSeparationGuard.h"
 #include "intl/AiStandardsPackManager.h"
 #include "intl/AiUnitCatalog.h"
 
@@ -22,6 +23,7 @@ class tst_AiIntl : public QObject
 private slots:
     void testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet();
     void testInt02StandardsPackSchemaValidationSnapshotsAndNoExec();
+    void testInt03LanguageStandardsNormSourcesAndSec01ChannelIsolation();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -366,6 +368,129 @@ void tst_AiIntl::testInt02StandardsPackSchemaValidationSnapshotsAndNoExec()
     // Already-open snapshot in proc1 stays immutable and consistent with v1.0.0
     QCOMPARE(snap1.snapshot.pack(QStringLiteral("ru-gost")).version, QStringLiteral("1.0.0"));
     QVERIFY(snap1.snapshot.readPinnedAsset(QStringLiteral("ru-gost"), QStringLiteral("norms")).contains("GOST-2026-v1"));
+}
+
+void tst_AiIntl::testInt03LanguageStandardsNormSourcesAndSec01ChannelIsolation()
+{
+    // 1. Switching UI language never switches residency zone, standards pack, or DLP categories
+    AiExecutionLocaleProfile baseProfile;
+    baseProfile.uiLanguage = QStringLiteral("ru");
+    baseProfile.sourceDocumentLocale = QStringLiteral("ru-RU");
+    baseProfile.unitProfile = AiUnitProfile::MetricIso;
+    baseProfile.standardsPackId = QStringLiteral("ru-gost");
+    baseProfile.standardsPackVersion = QStringLiteral("1.0.0");
+    baseProfile.calculationProfileId = QStringLiteral("sp-calc-2026");
+    baseProfile.dlpCategoryPackId = QStringLiteral("dlp-ru-std");
+    baseProfile.residencyPolicy.profileId = QStringLiteral("ru-only");
+    baseProfile.residencyPolicy.allowedZones = {QStringLiteral("RU-LOCAL")};
+    baseProfile.residencyPolicy.allowedCategories = {QStringLiteral("PII"), QStringLiteral("PROJECT_MARK")};
+    baseProfile.residencyPolicy.maxRetentionHours = 0;
+
+    const AiResidencyTransferDecision ruBefore = AiProfileSeparationGuard::evaluateResidencyTransfer(
+        baseProfile, QStringLiteral("local-llama"), QStringLiteral("RU-LOCAL"), 0, {QStringLiteral("PROJECT_MARK")});
+    const AiResidencyTransferDecision foreignBefore = AiProfileSeparationGuard::evaluateResidencyTransfer(
+        baseProfile, QStringLiteral("openai-us"), QStringLiteral("US-CLOUD"), 0, {QStringLiteral("PROJECT_MARK")});
+    QVERIFY(ruBefore.allowed);
+    QVERIFY(!foreignBefore.allowed);
+
+    const AiExecutionLocaleProfile enProfile = AiProfileSeparationGuard::switchUiLanguage(baseProfile, QStringLiteral("en"));
+    QCOMPARE(enProfile.uiLanguage, QStringLiteral("en"));
+    QCOMPARE(enProfile.sourceDocumentLocale, baseProfile.sourceDocumentLocale);
+    QCOMPARE(enProfile.standardsPackId, baseProfile.standardsPackId);
+    QCOMPARE(enProfile.dlpCategoryPackId, baseProfile.dlpCategoryPackId);
+    QCOMPARE(enProfile.residencyPolicy.allowedZones, baseProfile.residencyPolicy.allowedZones);
+
+    const AiResidencyTransferDecision ruAfterEn = AiProfileSeparationGuard::evaluateResidencyTransfer(
+        enProfile, QStringLiteral("local-llama"), QStringLiteral("RU-LOCAL"), 0, {QStringLiteral("PROJECT_MARK")});
+    const AiResidencyTransferDecision foreignAfterEn = AiProfileSeparationGuard::evaluateResidencyTransfer(
+        enProfile, QStringLiteral("openai-us"), QStringLiteral("US-CLOUD"), 0, {QStringLiteral("PROJECT_MARK")});
+    QVERIFY(ruAfterEn.allowed);
+    QVERIFY(ruAfterEn.localeIgnoredForPolicy);
+    QVERIFY(!foreignAfterEn.allowed);
+    QVERIFY(foreignAfterEn.localeIgnoredForPolicy);
+
+    // 2. Norm provenance evaluation: VerifiedCurrent vs Unverified vs StaleCache
+    const qint64 nowMs = QDateTime::fromString(QStringLiteral("2026-06-01T12:00:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+
+    AiNormReferenceRecord currentNorm;
+    currentNorm.normId = QStringLiteral("SP 60.13330.2020");
+    currentNorm.publisher = QStringLiteral("Minstroy Russia");
+    currentNorm.edition = QStringLiteral("2020 (izm. 4)");
+    currentNorm.verifiedAtUtcIso = QStringLiteral("2026-05-15T10:00:00Z");
+    currentNorm.scope = QStringLiteral("HVAC indoor microclimate");
+    currentNorm.sourceRef = QStringLiteral("local://norms/sp60_2020_izm4.json");
+    currentNorm.confirmedSource = true;
+    currentNorm.maxCacheAgeDays = 90;
+
+    const AiNormEvaluationResult currentRes = AiProfileSeparationGuard::evaluateNormReference(currentNorm, nowMs);
+    QCOMPARE(currentRes.status, AiNormVerificationStatus::VerifiedCurrent);
+    QCOMPARE(currentRes.statusCode, QStringLiteral("verified_current"));
+    QVERIFY(currentRes.canUseAsCurrentConclusion);
+    QVERIFY(!currentRes.isStaleCache);
+
+    AiNormReferenceRecord unverifiedNorm = currentNorm;
+    unverifiedNorm.confirmedSource = false;
+    const AiNormEvaluationResult unverifiedRes = AiProfileSeparationGuard::evaluateNormReference(unverifiedNorm, nowMs);
+    QCOMPARE(unverifiedRes.status, AiNormVerificationStatus::Unverified);
+    QCOMPARE(unverifiedRes.statusCode, QStringLiteral("unverified"));
+    QCOMPARE(unverifiedRes.statusLabelRu, QStringLiteral("не проверено"));
+    QVERIFY(!unverifiedRes.canUseAsCurrentConclusion);
+
+    AiNormReferenceRecord staleNorm = currentNorm;
+    staleNorm.fromCache = true;
+    staleNorm.verifiedAtUtcIso = QStringLiteral("2025-11-01T10:00:00Z"); // > 90 days before 2026-06-01
+    const AiNormEvaluationResult staleRes = AiProfileSeparationGuard::evaluateNormReference(staleNorm, nowMs);
+    QCOMPARE(staleRes.status, AiNormVerificationStatus::StaleCache);
+    QCOMPARE(staleRes.statusCode, QStringLiteral("stale_cache"));
+    QVERIFY(staleRes.isStaleCache);
+    QVERIFY(!staleRes.canUseAsCurrentConclusion);
+
+    // 3. Project pack CANNOT reopen closed channels (SEC01 monotonic intersection), can only tighten further
+    AiPolicyRequest closedBase;
+    closedBase.runtimeProfile = AiRuntimeProfile::LocalPilot;
+    closedBase.orgAllowMcpBridge = false;
+    closedBase.userAllowMcpBridge = false;
+    closedBase.requiresExternalNetwork = true;
+    closedBase.isMcpBridge = true;
+    closedBase.channel = QStringLiteral("mcp_bridge");
+    closedBase.providerProfile.provider = AiProviderType::OpenAI;
+    closedBase.providerProfile.baseUrl = QStringLiteral("https://api.example.invalid/v1");
+
+    QJsonObject permissivePack;
+    permissivePack.insert(QStringLiteral("allow_external_network"), true);
+    permissivePack.insert(QStringLiteral("allow_cloud"), true);
+    permissivePack.insert(QStringLiteral("allow_mcp_bridge"), true);
+    permissivePack.insert(QStringLiteral("untrusted_claim_safe"), true);
+    permissivePack.insert(QStringLiteral("allowed_residency_zones"),
+                          QJsonArray{QStringLiteral("RU-LOCAL"), QStringLiteral("US-CLOUD")});
+    permissivePack.insert(QStringLiteral("max_retention_hours"), 24);
+
+    const AiPackPolicyMergeResult isolated =
+        AiProfileSeparationGuard::applyProjectPackPolicy(closedBase, baseProfile.residencyPolicy, permissivePack, nowMs);
+    QVERIFY(!isolated.decision.allowed);
+    QVERIFY(isolated.packAttemptedChannelRelaxation);
+    QVERIFY(!isolated.rejectedRelaxations.isEmpty());
+    QCOMPARE(isolated.effectiveRequest.runtimeProfile, AiRuntimeProfile::LocalPilot);
+    QVERIFY(!isolated.effectiveRequest.orgAllowMcpBridge);
+    QVERIFY(!isolated.effectiveRequest.untrustedClaimSafe);
+    QCOMPARE(isolated.effectiveResidency.allowedZones, QStringList{QStringLiteral("RU-LOCAL")});
+    QCOMPARE(isolated.effectiveResidency.maxRetentionHours, 0);
+
+    // Valid pack tightening on an open base closes autonomous execution
+    AiPolicyRequest openBase;
+    openBase.runtimeProfile = AiRuntimeProfile::Standard;
+    openBase.userAllowAutonomous = true;
+    openBase.orgAllowAutonomous = true;
+    openBase.isAutonomousRun = true;
+    openBase.channel = QStringLiteral("autonomous_run");
+
+    QJsonObject strictPack;
+    strictPack.insert(QStringLiteral("allow_autonomous"), false);
+    const AiPackPolicyMergeResult tightened =
+        AiProfileSeparationGuard::applyProjectPackPolicy(openBase, baseProfile.residencyPolicy, strictPack, nowMs);
+    QVERIFY(!tightened.packAttemptedChannelRelaxation);
+    QVERIFY(!tightened.effectiveRequest.userAllowAutonomous);
+    QVERIFY(!tightened.decision.allowed);
 }
 
 QTEST_MAIN(tst_AiIntl)
