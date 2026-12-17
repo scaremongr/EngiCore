@@ -9,7 +9,8 @@
 | [03_FOUNDATION_F01_F05.md](03_FOUNDATION_F01_F05.md) | Общая архитектура и контракты | F01–F05 | `d8281d4` .. `c806e87` | Завершено |
 | [04_AGENT_AG01_AG12.md](04_AGENT_AG01_AG12.md) | 1. Агентный цикл | AG01–AG12 | `131c58d` .. `55aab66` | Завершено |
 | [05_SECURITY_SEC01_SEC11.md](05_SECURITY_SEC01_SEC11.md) | 4. Защита данных и корпоративная эксплуатация | SEC01–SEC11 | `399981b` .. `3832c68` | Завершено |
-| [06_APP_INTEGRATION_APP01_APP05.md](06_APP_INTEGRATION_APP01_APP05.md) | 8. Интеграция ядра и безопасности в `AiEngineer` | APP01–APP05 | `91e1cf8` .. `222dff1` | В работе (APP01–APP05 готовы, APP06 ждёт `feature/cad`) |
+| [06_APP_INTEGRATION_APP01_APP05.md](06_APP_INTEGRATION_APP01_APP05.md) | 8. Интеграция ядра и безопасности в `AiEngineer` | APP01–APP05 | `91e1cf8` .. `222dff1` | Завершено |
+| [07_CAD_AND_APP06_INTEGRATION.md](07_CAD_AND_APP06_INTEGRATION.md) | 7/8. Слияние `feature/cad`, граница `CAD01` и завершение `APP06` | APP06 (+ `CAD01`/`CAD03`/`CAD06`) | `37ffc5d` .. `35e574b` | Завершено |
 
 Правила ведения:
 - В сводки включаются только подтверждённые в репозитории пути файлов, символы, хеши коммитов и результаты `tools/verify.ps1`.
