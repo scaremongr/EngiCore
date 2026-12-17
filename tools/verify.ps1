@@ -401,7 +401,8 @@ function Test-AiCoreConfiguration {
         'testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching',
         'testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr',
         'testInt06NeutralRulesPluggableRussianProviderAndProfileIsolation',
-        'testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback'
+        'testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback',
+        'testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest'
     )
     $intlLog = Join-Path $logs "${BuildDir}_intl.txt"
     $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
