@@ -21,6 +21,7 @@
 #include <QWidget>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 
 class QDragEnterEvent;
@@ -111,6 +112,14 @@ public:
     void triggerOpenEvalDialog();
     void submitPromptText(const QString &prompt, bool sendNow = true);
     void openDrawingMarkupForLocalFile(const QString &filePath);
+    void activateChatLink(const QUrl &url) { onAnchorClicked(url); }
+    void openArtifactContextually(const QString &filePath,
+                                  const QString &caption = QString(),
+                                  bool forceSystemApp = false);
+    void revealArtifactInFolder(const QString &filePath) { revealFileInExplorer(filePath); }
+    QStringList attachedLocalFiles() const { return mAttachedLocalFiles; }
+    QList<QPair<QString, QString>> generatedArtifactFiles() const;
+    void setArtifactActionInterceptor(std::function<bool(const QString &actionKind, const QString &filePath)> interceptor);
 
     /// Attach one or more VProject documents (plotId, display label) to the chat context.
     /// If startReview is true, immediately launches a comprehensive Document Review prompt.
@@ -143,6 +152,8 @@ public:
 signals:
     void statusChanged(const QString &sessionId);
     void sessionPersisted(const QString &sessionId);
+    void sessionFilesChanged(const QString &sessionId);
+    void artifactActionTriggered(const QString &actionKind, const QString &filePath);
     void scheduledRunFinished(const QString &scheduleId,
                               const QString &sessionId,
                               bool ok,
@@ -269,6 +280,9 @@ private:
                                  const QString &initialLayout = QString());
     void submitDrawingMarkupSubmission(const struct AiDrawingMarkupSubmission &sub);
     void revealFileInExplorer(const QString &filePath);
+    void notifySessionFilesChanged();
+    void openOfficeArtifactPreview(const QString &filePath, const QString &caption);
+    bool interceptArtifactAction(const QString &actionKind, const QString &filePath);
     void exportMessageToWord(int entryIndex);
     void exportMessageToMarkdown(int entryIndex);
     int lastAssistantEntryIndex() const;
@@ -570,6 +584,7 @@ private:
     bool mIgnoreNextRunnerCancelNote = false;
     std::shared_ptr<IAiModelTransport> mCustomCoreTransport;
     std::shared_ptr<AiAgentRunner> mActiveCoreRunner;
+    std::function<bool(const QString &, const QString &)> mArtifactActionInterceptor;
 };
 
 #endif // AICHATSESSIONPANE_H

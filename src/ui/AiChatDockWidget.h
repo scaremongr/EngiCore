@@ -79,6 +79,8 @@ public:
     void openMarkdownFile();
     void sendPromptWithAttachments(const QStringList &filePaths, const QString &prompt, bool sendNow = true);
     void openDrawingMarkupForFile(const QString &filePath);
+    void openDeliverableFile(const QString &filePath, const QString &caption = QString());
+    void revealDeliverableFile(const QString &filePath);
 
     /// Reveal the chat dock (even if closed) and focus the specified session.
     void revealSession(const QString &sessionId, bool activateMainWindow = false);
@@ -86,6 +88,10 @@ public:
     int activeSchedulesCount() const;
     QString activeSessionId() const { return mActiveSessionId; }
     AiScheduleBannerWidget *scheduleBanner() const { return mScheduleBanner; }
+
+signals:
+    void activeSessionFilesChanged(const QStringList &attachedFiles,
+                                   const QList<QPair<QString, QString>> &generatedFiles);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -140,6 +146,7 @@ private:
 
     void refreshSessionsUi(bool forceReloadStore = false);
     void updateHeaderBar();
+    void emitActiveSessionFiles();
     void syncHeaderSpinnerState();
     void startHeaderInlineRename();
 

@@ -1,6 +1,8 @@
 #include "AiAgentService.h"
 #include "AiAgentTelemetryBar.h"
+#include "AiChatDockWidget.h"
 #include "AiChatSessionPane.h"
+#include "AiCliSubscriptionBackend.h"
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupDialog.h"
 #include "AiDrawingMarkupModel.h"
@@ -16,7 +18,11 @@
 #include "AiSchedulesUi.h"
 #include "AiSecurityAuditWidget.h"
 #include "AiSettingsDialog.h"
+#include "AiStandaloneHostBridge.h"
+#include "AiStandaloneMainWindow.h"
 #include "AiTestFixtures.h"
+#include "AiTranscriptRenderer.h"
+#include "AiWorkspaceExplorer.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiModelTransport.h"
@@ -25,6 +31,7 @@
 #include "security/AiSecurityAuditCenter.h"
 
 #include <QComboBox>
+#include <QDialog>
 #include <QDir>
 #include <QFrame>
 #include <QImage>
@@ -35,12 +42,16 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMenuBar>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
+#include <QSplitter>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QToolButton>
+#include <QUrl>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -91,6 +102,9 @@ private slots:
     void testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi();
     void testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspector();
     void testSettingsEmptyProfilesKeyboardAndCliTemplates();
+    void testUi01AgentFirstMainWindowAndToolMenus();
+    void testUi02ContextualChatArtifactLinksAndDispatch();
+    void testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -1208,6 +1222,542 @@ void tst_AiDrawingUi::testSettingsEmptyProfilesKeyboardAndCliTemplates()
     QVERIFY(privLbl);
     QVERIFY(privLbl->text().contains(QStringLiteral("Нет профиля")));
     Q_UNUSED(settingsSpy);
+}
+
+void tst_AiDrawingUi::testUi01AgentFirstMainWindowAndToolMenus()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString docxPath = tmp.filePath(QStringLiteral("session_note.docx"));
+    const QString dwgPath = tmp.filePath(QStringLiteral("session_plan.dwg"));
+    QString err;
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+        docxPath, QStringLiteral("Session Note"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Содержимое")}}},
+        &err), qPrintable(err));
+    {
+        QFile f(dwgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("AC1027");
+        f.close();
+    }
+
+    IAiHostBridge *prevHost = AiHostRegistry::hasCustomHost() ? AiHostRegistry::host() : nullptr;
+    struct HostRestoreGuard {
+        IAiHostBridge *prev = nullptr;
+        ~HostRestoreGuard() { AiHostRegistry::setHost(prev); }
+    } hostGuard{prevHost};
+
+    AiStandaloneHostBridge::install();
+
+    // 1. Standard mode: Agent-First central splitter (WorkspaceExplorer + AiChatDockWidget), zero central QTabWidget
+    {
+        AiStandaloneMainWindow win;
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        QSplitter *splitter = win.centralSplitter();
+        QVERIFY(splitter != nullptr);
+        QCOMPARE(win.centralWidget(), static_cast<QWidget *>(splitter));
+        QCOMPARE(splitter->count(), 2);
+        QCOMPARE(splitter->widget(0), static_cast<QWidget *>(win.workspaceExplorer()));
+        QCOMPARE(splitter->widget(1), static_cast<QWidget *>(win.chatDock()));
+        QVERIFY(win.centralWidget()->findChildren<QTabWidget *>().isEmpty());
+
+        QVERIFY(!win.changeRegisterDialog());
+        QVERIFY(!win.securityAuditDialog());
+        QVERIFY(!win.knowledgeBrowserDialog());
+        QVERIFY(!win.officeStudioDialog());
+
+        auto *toolsMenu = win.findChild<QMenu *>(QStringLiteral("aiToolsMenu"));
+        auto *serviceMenu = win.findChild<QMenu *>(QStringLiteral("aiServiceMenu"));
+        auto *securitySub = win.findChild<QMenu *>(QStringLiteral("aiSecuritySubMenu"));
+        QVERIFY(toolsMenu && serviceMenu && securitySub);
+        QCOMPARE(securitySub->parent(), static_cast<QObject *>(serviceMenu));
+
+        auto *changeAct = win.findChild<QAction *>(QStringLiteral("aiActionChangeRegister"));
+        auto *kbAct = win.findChild<QAction *>(QStringLiteral("aiActionKnowledgeBrowser"));
+        auto *officeAct = win.findChild<QAction *>(QStringLiteral("aiActionOfficeStudio"));
+        auto *volumeAct = win.findChild<QAction *>(QStringLiteral("aiActionVolumeAssembler"));
+        auto *secAuditAct = win.findChild<QAction *>(QStringLiteral("aiActionSecurityAudit"));
+        auto *privacyAct = win.findChild<QAction *>(QStringLiteral("aiActionPrivacySettings"));
+        QVERIFY(changeAct && kbAct && officeAct && volumeAct && secAuditAct && privacyAct);
+
+        changeAct->trigger();
+        QVERIFY(win.changeRegisterDialog() != nullptr);
+        QVERIFY(win.changeRegisterDialog()->isVisible());
+        QVERIFY(!win.changeRegisterDialog()->isModal());
+        QVERIFY(!win.changeRegisterDialog()->testAttribute(Qt::WA_QuitOnClose));
+
+        secAuditAct->trigger();
+        QVERIFY(win.securityAuditDialog() != nullptr);
+        QVERIFY(win.securityAuditDialog()->isVisible());
+        QVERIFY(!win.securityAuditDialog()->isModal());
+        QVERIFY(!win.securityAuditDialog()->testAttribute(Qt::WA_QuitOnClose));
+
+        kbAct->trigger();
+        QVERIFY(win.knowledgeBrowserDialog() != nullptr);
+        QVERIFY(win.knowledgeBrowserDialog()->isVisible());
+        QVERIFY(!win.knowledgeBrowserDialog()->testAttribute(Qt::WA_QuitOnClose));
+
+        officeAct->trigger();
+        QVERIFY(win.officeStudioDialog() != nullptr);
+        QVERIFY(win.officeStudioDialog()->isVisible());
+        QVERIFY(!win.officeStudioDialog()->testAttribute(Qt::WA_QuitOnClose));
+        auto *studioWidget = win.officeStudioDialog()->findChild<AiOfficeStudioWidget *>();
+        QVERIFY(studioWidget != nullptr);
+        auto *studioTabs = studioWidget->findChild<QTabWidget *>();
+        QVERIFY(studioTabs != nullptr);
+        QCOMPARE(studioTabs->currentIndex(), 0);
+
+        volumeAct->trigger();
+        QCOMPARE(studioTabs->currentIndex(), 3);
+
+        // Compact attached/generated files panel in left WorkspaceExplorer
+        AiWorkspaceExplorer *exp = win.workspaceExplorer();
+        if (!exp->isVisible()) {
+            exp->setVisible(true);
+        }
+        auto *sessPanel = exp->findChild<QFrame *>(QStringLiteral("wsSessionFilesPanel"));
+        auto *sessList = exp->findChild<QListWidget *>(QStringLiteral("wsSessionFilesList"));
+        QVERIFY(sessPanel && sessList);
+        QVERIFY(!sessPanel->isVisible());
+        QCOMPARE(exp->sessionFilesCount(), 0);
+
+        exp->setSessionFiles({docxPath}, {{dwgPath, QStringLiteral("Схема.dwg")}, {docxPath, QStringLiteral("Дубль.docx")}});
+        QVERIFY(sessPanel->isVisible());
+        QCOMPARE(exp->sessionFilesCount(), 2);
+        QCOMPARE(sessList->count(), 2);
+
+        QSignalSpy openSpy(exp, &AiWorkspaceExplorer::openSessionArtifactRequested);
+        emit sessList->itemClicked(sessList->item(0));
+        QCOMPARE(openSpy.count(), 1);
+        QCOMPARE(QDir::cleanPath(openSpy.at(0).at(0).toString()), QDir::cleanPath(dwgPath));
+
+        exp->setSessionFiles({}, {});
+        QVERIFY(!sessPanel->isVisible());
+        QCOMPARE(exp->sessionFilesCount(), 0);
+
+        QVERIFY(win.close());
+        QVERIFY(!win.changeRegisterDialog()->isVisible());
+        QVERIFY(!win.securityAuditDialog()->isVisible());
+        QVERIFY(!win.knowledgeBrowserDialog()->isVisible());
+        QVERIFY(!win.officeStudioDialog()->isVisible());
+    }
+
+    // 2. LocalPilot mode: auto-opens ONLY Change Register and closes cleanly on window close
+    {
+        const AiScopedRuntimeProfile pilotGuard(AiRuntimeProfile::LocalPilot);
+        AiStandaloneMainWindow pilotWin;
+        pilotWin.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&pilotWin));
+
+        QVERIFY(pilotWin.changeRegisterDialog() != nullptr);
+        QVERIFY(pilotWin.changeRegisterDialog()->isVisible());
+        QVERIFY(!pilotWin.securityAuditDialog());
+        QVERIFY(!pilotWin.knowledgeBrowserDialog());
+        QVERIFY(!pilotWin.officeStudioDialog());
+
+        QVERIFY(pilotWin.close());
+        QVERIFY(!pilotWin.changeRegisterDialog()->isVisible());
+    }
+}
+
+void tst_AiDrawingUi::testUi02ContextualChatArtifactLinksAndDispatch()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString dwgPath = tmp.filePath(QStringLiteral("Лист 1 + АС.dwg"));
+    {
+        QFile f(dwgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("AC1027dummy");
+        f.close();
+    }
+    const QString pdfPath = tmp.filePath(QStringLiteral("Спецификация А3.pdf"));
+    {
+        QFile f(pdfPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("%PDF-1.4\n%%EOF\n");
+        f.close();
+    }
+    QString err;
+    const QString docxPath = tmp.filePath(QStringLiteral("Записка.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+        docxPath, QStringLiteral("Пояснительная записка"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Текст раздела")}}},
+        &err), qPrintable(err));
+    const QString xlsxPath = tmp.filePath(QStringLiteral("Ведомость.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(
+        xlsxPath, QStringLiteral("Spec"),
+        QJsonArray{QStringLiteral("Поз"), QStringLiteral("Наименование")},
+        QJsonArray{QJsonArray{1, QStringLiteral("Кабель ВВГнг")}},
+        &err), qPrintable(err));
+    const QString missingDwg = tmp.filePath(QStringLiteral("missing_plan.dwg"));
+
+    // 1. Markdown, ToolLog, and deliverable card HTML rendering with contextual artifact links
+    const QString md = QStringLiteral(
+        "Готовы файлы: [План АС](%1), [PDF](%2), `%3`, код `JUST_CODE`.")
+        .arg(QUrl::fromLocalFile(dwgPath).toString(QUrl::FullyEncoded),
+             pdfPath,
+             QDir::toNativeSeparators(xlsxPath));
+    const QString mdHtml = AiTranscriptRenderer::formatMarkdownToHtml(md, false);
+    QCOMPARE(mdHtml.count(QStringLiteral("vproject-ai://open-artifact?path=")), 3);
+    QCOMPARE(mdHtml.count(QStringLiteral("vproject-ai://reveal-artifact?path=")), 3);
+    QVERIFY(mdHtml.contains(QStringLiteral(">JUST_CODE</code>")));
+    QVERIFY(mdHtml.contains(QStringLiteral("📁 Показать в папке")));
+
+    AiToolLogEntry logEntry;
+    logEntry.toolName = QStringLiteral("build_dwg_drawing");
+    logEntry.friendlyName = QStringLiteral("Создание чертежа DWG");
+    logEntry.targetSummary = QStringLiteral("Лист 1 + АС.dwg");
+    logEntry.ok = true;
+    logEntry.files = {
+        AiChatFileCard{dwgPath, QStringLiteral("Лист 1 + АС.dwg"), QStringLiteral("dwg"), 1024, dwgPath},
+        AiChatFileCard{docxPath, QStringLiteral("Записка.docx"), QStringLiteral("docx"), 2048, docxPath}
+    };
+    AiTranscriptEntry toolEntry;
+    toolEntry.kind = AiTranscriptEntry::Kind::ToolLog;
+    toolEntry.toolLogIndex = 0;
+    const QString toolHtml = AiTranscriptRenderer::renderEntryHtml(toolEntry, {logEntry}, false);
+    QVERIFY(toolHtml.contains(QStringLiteral("vproject-ai://tool-edit-dwg/0/0")));
+    QVERIFY(toolHtml.contains(QStringLiteral("vproject-ai://tool-preview-file/0/1")));
+    QVERIFY(toolHtml.contains(QStringLiteral("vproject-ai://tool-reveal-file/0/0")));
+    QVERIFY(toolHtml.contains(QStringLiteral("vproject-ai://tool-reveal-file/0/1")));
+
+    const QList<AiChatFileCard> cards{
+        {dwgPath, QStringLiteral("Лист 1 + АС.dwg"), QStringLiteral("dwg"), 1024, dwgPath},
+        {pdfPath, QStringLiteral("Спецификация А3.pdf"), QStringLiteral("pdf"), 512, pdfPath},
+        {docxPath, QStringLiteral("Записка.docx"), QStringLiteral("docx"), 2048, docxPath}
+    };
+    const QString cardsHtml = AiTranscriptRenderer::renderFileCardsHtml(
+        cards,
+        QStringLiteral("vproject-ai://msg-open-file/0"),
+        QStringLiteral("vproject-ai://msg-reveal-file/0"),
+        false,
+        QStringLiteral("vproject-ai://msg-preview-file/0"),
+        QStringLiteral("vproject-ai://msg-edit-dwg/0"));
+    QVERIFY(cardsHtml.contains(QStringLiteral("vproject-ai://msg-edit-dwg/0/0")));
+    QVERIFY(cardsHtml.contains(QStringLiteral("vproject-ai://msg-preview-file/0/1")));
+    QVERIFY(cardsHtml.contains(QStringLiteral("vproject-ai://msg-preview-file/0/2")));
+    QVERIFY(cardsHtml.contains(QStringLiteral("🎨 В CAD-студии")));
+    QVERIFY(cardsHtml.contains(QStringLiteral("👁 Просмотр")));
+    QVERIFY(cardsHtml.contains(QStringLiteral("📁 Показать в папке")));
+
+    // Verify Word/Excel preview backend loads real synthetic DOCX/XLSX cleanly
+    AiOfficeStudioWidget studio;
+    QVERIFY2(studio.inspectWordFile(docxPath, &err), qPrintable(err));
+    QVERIFY2(studio.evaluateExcelFile(xlsxPath, nullptr, &err), qPrintable(err));
+
+    // 2. Contextual link dispatch in AiChatSessionPane (lossless URL decoding for spaces and '+')
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+
+    QList<QPair<QString, QString>> intercepted;
+    pane.setArtifactActionInterceptor([&intercepted](const QString &kind, const QString &path) {
+        intercepted.append({kind, path});
+        return true;
+    });
+    QSignalSpy actionSpy(&pane, &AiChatSessionPane::artifactActionTriggered);
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), dwgPath)));
+    QCOMPARE(intercepted.size(), 1);
+    QCOMPARE(actionSpy.count(), 1);
+    QCOMPARE(intercepted.last().first, QStringLiteral("drawing_markup"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(dwgPath));
+
+    pane.activateChatLink(QUrl::fromLocalFile(dwgPath));
+    QCOMPARE(intercepted.last().first, QStringLiteral("drawing_markup"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(dwgPath));
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), pdfPath)));
+    QCOMPARE(intercepted.last().first, QStringLiteral("pdf_preview"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(pdfPath));
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), docxPath)));
+    QCOMPARE(intercepted.last().first, QStringLiteral("office_preview"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(docxPath));
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), xlsxPath)));
+    QCOMPARE(intercepted.last().first, QStringLiteral("office_preview"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(xlsxPath));
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-system-file"), docxPath)));
+    QCOMPARE(intercepted.last().first, QStringLiteral("system_open"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(docxPath));
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("reveal-artifact"), dwgPath)));
+    QCOMPARE(intercepted.last().first, QStringLiteral("reveal_in_folder"));
+    QCOMPARE(intercepted.last().second, QDir::cleanPath(dwgPath));
+
+    pane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), missingDwg)));
+    QCOMPARE(intercepted.last().first, QStringLiteral("missing_file"));
+
+    // 3. Offline Core Agent Runner tool execution produces clickable tool & deliverable artifact cards + session files
+    const QString generatedDocx = tmp.filePath(QStringLiteral("Итоговая_ПЗ.docx"));
+    AiRecordedTurn tBuildDocx;
+    tBuildDocx.responseId = QStringLiteral("ui02_docx_1");
+    tBuildDocx.response.ok = true;
+    tBuildDocx.response.toolCalls = {
+        AiToolCall{
+            QStringLiteral("ui02_call_1"),
+            QStringLiteral("build_gost_docx"),
+            QJsonObject{
+                {QStringLiteral("output_path"), generatedDocx},
+                {QStringLiteral("title"), QStringLiteral("Пояснительная записка ИИ")},
+                {QStringLiteral("blocks"), QJsonArray{
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                {QStringLiteral("text"), QStringLiteral("Сформировано автоматически.")}}
+                }}
+            },
+            false,
+            QString()}
+    };
+    tBuildDocx.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), QString()}
+    };
+
+    AiRecordedTurn tDoneDocx;
+    tDoneDocx.responseId = QStringLiteral("ui02_docx_2");
+    tDoneDocx.response.ok = true;
+    tDoneDocx.response.content = QStringLiteral("Документ сформирован: [Итоговая_ПЗ.docx](%1)")
+                                    .arg(QUrl::fromLocalFile(generatedDocx).toString(QUrl::FullyEncoded));
+    tDoneDocx.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), tDoneDocx.response.content}
+    };
+
+    QSignalSpy filesSpy(&pane, &AiChatSessionPane::sessionFilesChanged);
+    pane.setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{tBuildDocx, tDoneDocx}));
+    pane.submitPromptText(QStringLiteral("Сформируй ПЗ в Word"), true);
+
+    std::shared_ptr<AiAgentRunner> runner = pane.coreAgentRunner();
+    QVERIFY(runner != nullptr);
+    QCOMPARE(runner->state(), AiAgentRunState::Completed);
+    QVERIFY(QFileInfo::exists(generatedDocx));
+    QVERIFY(filesSpy.count() >= 1);
+
+    const auto sessionArts = pane.generatedArtifactFiles();
+    bool foundGenerated = false;
+    for (const auto &pair : sessionArts) {
+        if (QDir::cleanPath(pair.first) == QDir::cleanPath(generatedDocx)) {
+            foundGenerated = true;
+            break;
+        }
+    }
+    QVERIFY(foundGenerated);
+
+    QTextBrowser *browser = pane.findChild<QTextBrowser *>();
+    QVERIFY(browser != nullptr);
+    const QString browserHtml = browser->toHtml();
+    QVERIFY(browserHtml.contains(QStringLiteral("vproject-ai://tool-preview-file/")));
+    QVERIFY(browserHtml.contains(QStringLiteral("vproject-ai://tool-reveal-file/")));
+    QVERIFY(browserHtml.contains(QStringLiteral("vproject-ai://msg-preview-file/")));
+    QVERIFY(browserHtml.contains(QStringLiteral("vproject-ai://open-artifact?path=")));
+}
+
+void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Claude live config & stats-cache model discovery (including [1m] context)
+    const QString claudeDir = tmp.filePath(QStringLiteral("claude_cfg"));
+    QVERIFY(QDir().mkpath(claudeDir));
+    {
+        QFile f(QDir(claudeDir).filePath(QStringLiteral("settings.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"model\":\"claude-sonnet-4-6[1m]\","
+                "\"env\":{\"ANTHROPIC_DEFAULT_OPUS_MODEL\":\"claude-opus-4-6\","
+                "\"CLAUDE_CODE_SUBAGENT_MODEL\":\"claude-haiku-4-5-20251001\"}}");
+        f.close();
+    }
+    {
+        QFile f(QDir(claudeDir).filePath(QStringLiteral("stats-cache.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"modelUsage\":{\"claude-sonnet-4-5-20250929\":{\"inputTokens\":120}}}");
+        f.close();
+    }
+    QStringList claudeSources;
+    const QList<AiModelInfo> claudeCached = AiCliSubscriptionBackend::loadClaudeModelsCache(claudeDir, &claudeSources);
+    QCOMPARE(claudeSources.size(), 2);
+    auto findModel = [](const QList<AiModelInfo> &list, const QString &id) -> const AiModelInfo * {
+        for (const auto &m : list) {
+            if (m.id == id) return &m;
+        }
+        return nullptr;
+    };
+    const AiModelInfo *claude1m = findModel(claudeCached, QStringLiteral("claude-sonnet-4-6[1m]"));
+    QVERIFY(claude1m != nullptr);
+    QCOMPARE(claude1m->contextLength, 1000000);
+    QVERIFY(findModel(claudeCached, QStringLiteral("claude-opus-4-6")) != nullptr);
+    QVERIFY(findModel(claudeCached, QStringLiteral("claude-haiku-4-5-20251001")) != nullptr);
+    QVERIFY(findModel(claudeCached, QStringLiteral("claude-sonnet-4-5-20250929")) != nullptr);
+
+    const auto claudeDisc = AiCliSubscriptionBackend::discoverModels(AiProviderType::ClaudeCli, claudeDir);
+    QVERIFY(!claudeDisc.models.isEmpty());
+    QCOMPARE(claudeDisc.models.first().id, QStringLiteral("auto"));
+    QCOMPARE(claudeDisc.discoveredCount, 4);
+    QVERIFY(findModel(claudeDisc.models, QStringLiteral("sonnet")) != nullptr);
+    QVERIFY(findModel(claudeDisc.models, QStringLiteral("opus")) != nullptr);
+
+    // 2. Gemini nested object settings.json + models_cache.json discovery (stripping "models/", skipping hidden)
+    const QString geminiDir = tmp.filePath(QStringLiteral("gemini_cfg"));
+    QVERIFY(QDir().mkpath(geminiDir));
+    {
+        QFile f(QDir(geminiDir).filePath(QStringLiteral("settings.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"model\":{\"name\":\"gemini-3-pro-preview\","
+                "\"availableModels\":[\"gemini-2.5-pro\",\"gemini-2.5-flash\"],"
+                "\"aliases\":{\"fast\":\"gemini-2.5-flash-lite\"}}}");
+        f.close();
+    }
+    {
+        QFile f(QDir(geminiDir).filePath(QStringLiteral("models_cache.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"models\":[{\"id\":\"models/gemini-2.5-pro-exp\",\"inputTokenLimit\":2000000},"
+                "{\"id\":\"gemini-hidden\",\"hidden\":true}]}");
+        f.close();
+    }
+    QStringList geminiSources;
+    const QList<AiModelInfo> geminiCached = AiCliSubscriptionBackend::loadGeminiModelsCache(geminiDir, &geminiSources);
+    QCOMPARE(geminiSources.size(), 2);
+    const AiModelInfo *gemExp = findModel(geminiCached, QStringLiteral("gemini-2.5-pro-exp"));
+    QVERIFY(gemExp != nullptr);
+    QCOMPARE(gemExp->contextLength, 2000000);
+    QVERIFY(findModel(geminiCached, QStringLiteral("gemini-3-pro-preview")) != nullptr);
+    QVERIFY(findModel(geminiCached, QStringLiteral("gemini-2.5-flash-lite")) != nullptr);
+    QVERIFY(findModel(geminiCached, QStringLiteral("gemini-hidden")) == nullptr);
+
+    const auto geminiDisc = AiCliSubscriptionBackend::discoverModels(AiProviderType::GeminiCli, geminiDir);
+    QCOMPARE(geminiDisc.models.first().id, QStringLiteral("auto"));
+    QCOMPARE(geminiDisc.discoveredCount, 5);
+
+    // 3. Codex config.toml + models_cache.json discovery (ignores section keys)
+    const QString codexDir = tmp.filePath(QStringLiteral("codex_cfg"));
+    QVERIFY(QDir().mkpath(codexDir));
+    {
+        QFile f(QDir(codexDir).filePath(QStringLiteral("models_cache.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"visibility\":\"list\",\"context_window\":272000}]}");
+        f.close();
+    }
+    {
+        QFile f(QDir(codexDir).filePath(QStringLiteral("config.toml")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("# root model\nmodel = \"gpt-5.4-codex\"\n\n[profiles.fast]\nmodel = \"ignored-section-model\"\n");
+        f.close();
+    }
+    const auto codexDisc = AiCliSubscriptionBackend::discoverModels(AiProviderType::CodexCli, codexDir);
+    QCOMPARE(codexDisc.models.first().id, QStringLiteral("auto"));
+    QCOMPARE(codexDisc.discoveredCount, 2);
+    QVERIFY(findModel(codexDisc.models, QStringLiteral("gpt-6.3-astra")) != nullptr);
+    QVERIFY(findModel(codexDisc.models, QStringLiteral("gpt-5.4-codex")) != nullptr);
+    QVERIFY(findModel(codexDisc.models, QStringLiteral("ignored-section-model")) == nullptr);
+
+    // 4. Terminal login command specs & platform invariants
+    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::ClaudeCli), QStringLiteral("claude login"));
+    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::CodexCli), QStringLiteral("codex login"));
+    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::GeminiCli), QStringLiteral("gemini"));
+
+    const auto nonCliSpec = AiCliSubscriptionBackend::buildTerminalLoginSpec(AiProviderType::OpenAI);
+    QVERIFY(!nonCliSpec.ok);
+
+    const auto claudeSpec = AiCliSubscriptionBackend::buildTerminalLoginSpec(AiProviderType::ClaudeCli);
+    QCOMPARE(claudeSpec.displayCommand, QStringLiteral("claude login"));
+#ifdef Q_OS_WIN
+    QVERIFY(claudeSpec.ok);
+    QCOMPARE(claudeSpec.program, QStringLiteral("powershell.exe"));
+    QVERIFY(claudeSpec.arguments.join(QLatin1Char(' ')).contains(QStringLiteral("claude login")));
+#else
+    if (claudeSpec.ok) {
+        QVERIFY(claudeSpec.arguments.join(QLatin1Char(' ')).contains(QStringLiteral("claude login")));
+    } else {
+        QVERIFY(claudeSpec.error.contains(QStringLiteral("claude login")));
+    }
+#endif
+
+    // 5. Actionable CLI timeout & error diagnostics
+    const QString oauthTimeout = AiCliSubscriptionBackend::formatCliTimeoutError(
+        AiProviderType::ClaudeCli, QStringLiteral("claude.cmd"), QStringLiteral("sonnet"), 35000, true, false,
+        QStringLiteral("Open the following URL to sign in..."), QString());
+    QVERIFY(oauthTimeout.contains(QStringLiteral("35 с")));
+    QVERIFY(oauthTimeout.contains(QStringLiteral("Открыть терминал для входа")));
+    QVERIFY(oauthTimeout.contains(QStringLiteral("claude login")));
+
+    const QString silentTimeout = AiCliSubscriptionBackend::formatCliTimeoutError(
+        AiProviderType::CodexCli, QStringLiteral("codex.cmd"), QString(), 35000, true, false);
+    QVERIFY(silentTimeout.contains(QStringLiteral("не вернул ни одной строки")));
+    QVERIFY(silentTimeout.contains(QStringLiteral("codex login")));
+
+    const QString partialTimeout = AiCliSubscriptionBackend::formatCliTimeoutError(
+        AiProviderType::GeminiCli, QStringLiteral("gemini.cmd"), QStringLiteral("gemini-2.5-pro"), 300000, false, true,
+        QString(), QStringLiteral("{\"type\":\"message\"}"));
+    QVERIFY(partialTimeout.contains(QStringLiteral("начал передавать ответ")));
+    QVERIFY(partialTimeout.contains(QStringLiteral("300 с")));
+
+    const QString err429 = AiCliSubscriptionBackend::formatCliError(
+        AiProviderType::CodexCli, QStringLiteral("codex.cmd"), 1, QStringLiteral("HTTP 429 rate limit exceeded"), QString());
+    QVERIFY(err429.contains(QStringLiteral("лимит")));
+
+    const QString errModel = AiCliSubscriptionBackend::formatCliError(
+        AiProviderType::GeminiCli, QStringLiteral("gemini.cmd"), 1, QStringLiteral("Error: unknown model gemini-9"), QString());
+    QVERIFY(errModel.contains(QStringLiteral("Обновить список")));
+
+    const QString errNet = AiCliSubscriptionBackend::formatCliError(
+        AiProviderType::ClaudeCli, QStringLiteral("claude.cmd"), 1, QStringLiteral("connect ECONNREFUSED 127.0.0.1"), QString());
+    QVERIFY(errNet.contains(QStringLiteral("Сетевая ошибка")));
+
+    const QString longWarn = QStringLiteral("WARNING: config notice\n") + QString(700, QLatin1Char('x'));
+    const QString orderedErr = AiCliSubscriptionBackend::formatCliError(
+        AiProviderType::CodexCli, QStringLiteral("codex.cmd"), 1, longWarn, QStringLiteral("ERROR: real cause"));
+    QVERIFY(orderedErr.contains(QStringLiteral("ERROR: real cause")));
+    QVERIFY(orderedErr.indexOf(QStringLiteral("ERROR: real cause")) < orderedErr.indexOf(QStringLiteral("WARNING:")));
+    QVERIFY(orderedErr.size() > 700);
+
+    // 6. AiSettingsDialog CLI profile UI shows "Открыть терминал для входа" ONLY for CLI profiles & refreshes models
+    AiSettingsData emptyData;
+    AiSettingsDialog dlg(emptyData);
+    dlg.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+
+    auto *cliLoginBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsCliLoginBtn"));
+    auto *refreshBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsRefreshModelsBtn"));
+    auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsAddProfileBtn"));
+    auto *statusEdit = dlg.findChild<QPlainTextEdit *>(QStringLiteral("aiSettingsTestStatusEdit"));
+    auto *profilesList = dlg.findChild<QListWidget *>(QStringLiteral("aiSettingsProfilesList"));
+    QVERIFY(cliLoginBtn && refreshBtn && addBtn && statusEdit && profilesList);
+    QVERIFY(!cliLoginBtn->isVisible());
+
+    QAction *geminiAct = nullptr;
+    QAction *openaiAct = nullptr;
+    for (QAction *a : addBtn->menu()->actions()) {
+        if (a->data().toString() == QLatin1String("gemini_cli")) geminiAct = a;
+        else if (a->data().toString() == QLatin1String("openai")) openaiAct = a;
+    }
+    QVERIFY(geminiAct && openaiAct);
+
+    geminiAct->trigger();
+    QCOMPARE(profilesList->count(), 1);
+    QVERIFY(cliLoginBtn->isVisible());
+    QVERIFY(cliLoginBtn->toolTip().contains(QStringLiteral("gemini")));
+
+    refreshBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(refreshBtn->isEnabled(), 2000);
+    QVERIFY(statusEdit->isVisible());
+    QVERIFY(statusEdit->toPlainText().contains(QStringLiteral("моделей")));
+
+    openaiAct->trigger();
+    QCOMPARE(profilesList->count(), 2);
+    QVERIFY(!cliLoginBtn->isVisible());
+
+    profilesList->setCurrentRow(0);
+    QVERIFY(cliLoginBtn->isVisible());
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

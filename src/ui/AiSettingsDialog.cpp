@@ -1,4 +1,5 @@
 #include "AiSettingsDialog.h"
+#include "AiCliSubscriptionBackend.h"
 #include "AiSecurityAuditWidget.h"
 #include "AiSessionStore.h"
 #include "AiDomainGuide.h"
@@ -689,6 +690,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     modelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     modelCombo->setMinimumContentsLength(12);
     auto *refreshModelsBtn = new QPushButton(tr("Обновить список"), connGroup);
+    refreshModelsBtn->setObjectName(QStringLiteral("aiSettingsRefreshModelsBtn"));
     refreshModelsBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     refreshModelsBtn->setToolTip(tr("Загрузить актуальный каталог моделей с сервера провайдера (/models)"));
     modelRow->addWidget(modelCombo, 1);
@@ -875,7 +877,15 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     testRow->setContentsMargins(0, 2, 0, 0);
     testRow->setSpacing(6);
     auto *testBtn = new QPushButton(tr("Проверить подключение"), infoFrame);
+    testBtn->setObjectName(QStringLiteral("aiSettingsTestConnectionBtn"));
     testBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+
+    auto *cliLoginBtn = new QPushButton(tr("Открыть терминал для входа"), infoFrame);
+    cliLoginBtn->setObjectName(QStringLiteral("aiSettingsCliLoginBtn"));
+    cliLoginBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    cliLoginBtn->setCursor(Qt::PointingHandCursor);
+    cliLoginBtn->setVisible(false);
+
     auto *testStatusEdit = new QPlainTextEdit(infoFrame);
     testStatusEdit->setObjectName(QStringLiteral("aiSettingsTestStatusEdit"));
     testStatusEdit->setReadOnly(true);
@@ -912,20 +922,22 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         testStatusEdit->setStyleSheet(QStringLiteral(
             "QPlainTextEdit#aiSettingsTestStatusEdit { color: %1; background: transparent; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 4px; }")
             .arg(colorHex.isEmpty() ? QStringLiteral("#1e293b") : colorHex));
-        const int lineEst = qMax(trimmed.count(QLatin1Char('\n')) + 1, (trimmed.size() / 64) + 1);
-        const int h = qBound(34, 14 + lineEst * 17, 115);
+        const int lineEst = qMax(trimmed.count(QLatin1Char('\n')) + 1, (trimmed.size() / 76) + 1);
+        const int h = qBound(34, 14 + lineEst * 17, 132);
         testStatusEdit->setFixedHeight(h);
         testStatusEdit->setVisible(true);
         copyStatusBtn->setVisible(true);
     };
 
-    testRow->addWidget(testBtn, 0, Qt::AlignTop);
-    testRow->addWidget(testStatusEdit, 1);
-    testRow->addWidget(copyStatusBtn, 0, Qt::AlignTop);
+    testRow->addWidget(testBtn, 0);
+    testRow->addWidget(cliLoginBtn, 0);
+    testRow->addStretch(1);
+    testRow->addWidget(copyStatusBtn, 0);
 
     infoLay->addWidget(tierBanner);
     infoLay->addWidget(hintLabel);
     infoLay->addLayout(testRow);
+    infoLay->addWidget(testStatusEdit);
     rightCol->addWidget(infoFrame, 0);
 
     // Top-anchor right column so vertical resize never scatters form controls
@@ -1504,7 +1516,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto rebuildProfilesList = [this, profilesList, refreshProfileListItem,
                                 emptyStateLabel, connGroup, paramsGroup, infoFrame,
-                                testBtn, refreshModelsBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn,
+                                testBtn, cliLoginBtn, refreshModelsBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn,
                                 rebuildHelperCombo](int selectIdx) {
         profilesList->blockSignals(true);
         profilesList->clear();
@@ -1523,6 +1535,10 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         paramsGroup->setEnabled(hasProfiles);
         infoFrame->setEnabled(hasProfiles);
         testBtn->setEnabled(hasProfiles);
+        if (!hasProfiles) {
+            cliLoginBtn->setVisible(false);
+            cliLoginBtn->setEnabled(false);
+        }
         refreshModelsBtn->setEnabled(hasProfiles);
         dupProfileBtn->setEnabled(hasProfiles);
         delProfileBtn->setEnabled(hasProfiles);
@@ -1707,7 +1723,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                  tempSpin, syncTempComboFromSpin, updateAutoCtxItemLabel, setCtxUiFromTokens, setMaxOutUiFromTokens,
                                  sslIgnoreCheck, visionCheck, tierBanner, hintLabel, updateTierBanner, setTestStatus,
                                  emptyStateLabel, connGroup, paramsGroup, infoFrame,
-                                 testBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn](int idx) {
+                                 testBtn, cliLoginBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn](int idx) {
         setTestStatus(QString(), QString());
         if (idx < 0 || idx >= mData.profiles.size()) {
             mEditedIdx = -1;
@@ -1731,6 +1747,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             paramsGroup->setEnabled(false);
             infoFrame->setEnabled(false);
             testBtn->setEnabled(false);
+            cliLoginBtn->setVisible(false);
+            cliLoginBtn->setEnabled(false);
             refreshModelsBtn->setEnabled(false);
             dupProfileBtn->setEnabled(false);
             delProfileBtn->setEnabled(false);
@@ -1769,8 +1787,18 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         urlBrowseBtn->setVisible(isCli);
         form->setRowVisible(keyRowWidget, !isCli);
         sslIgnoreCheck->setVisible(!isCli);
+        cliLoginBtn->setVisible(isCli);
+        cliLoginBtn->setEnabled(isCli);
+        if (isCli) {
+            cliLoginBtn->setToolTip(
+                tr("Открыть системный терминал и выполнить авторизацию: %1")
+                    .arg(AiCliSubscriptionBackend::loginCommandHint(p.provider)));
+        } else {
+            cliLoginBtn->setToolTip(QString());
+        }
         refreshModelsBtn->setToolTip(isCli
-            ? tr("Загрузить рекомендуемый список моделей CLI")
+            ? tr("Обновить список моделей из локальных конфигов/кэша CLI (%1)")
+                  .arg(AiCliSubscriptionBackend::executableBaseName(p.provider))
             : tr("Загрузить актуальный каталог моделей с сервера провайдера (/models)"));
 
         keyEdit->blockSignals(true);
@@ -1803,9 +1831,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         case AiProviderType::CodexCli:
         case AiProviderType::GeminiCli: {
             cliSuggestedInfos = AiLlmClient::defaultCliModels(p.provider);
-            const QString exeName = (p.provider == AiProviderType::ClaudeCli) ? QStringLiteral("claude")
-                                  : (p.provider == AiProviderType::CodexCli) ? QStringLiteral("codex")
-                                                                             : QStringLiteral("gemini");
+            const QString exeName = AiCliSubscriptionBackend::executableBaseName(p.provider);
             urlEdit->setPlaceholderText(tr("Пусто = автопоиск в PATH (%1)").arg(exeName));
             extraLabel->setText(tr("Доп. флаги CLI:"));
             extraEdit->setPlaceholderText(tr("Опционально (например, --max-turns 1)"));
@@ -2196,10 +2222,19 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         loadFieldsFromEdited(mEditedIdx);
         refreshProfileListItem(mEditedIdx);
     });
-    connect(urlEdit, &QLineEdit::textChanged, this, [this, updateTierBanner, refreshProfileListItem](const QString &txt) {
+    connect(urlEdit, &QLineEdit::textChanged, this, [this, updateTierBanner, refreshProfileListItem, hintLabel](const QString &txt) {
         if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
             mData.profiles[mEditedIdx].baseUrl = txt.trimmed();
             refreshProfileListItem(mEditedIdx);
+            const auto &p = mData.profiles[mEditedIdx];
+            if (AiLlmClient::isCliSubscriptionProvider(p.provider)) {
+                const QString exeName = AiCliSubscriptionBackend::executableBaseName(p.provider);
+                const QString detected = AiLlmClient::resolveCliExecutable(p.provider, p.baseUrl);
+                const QString statusLine = detected.isEmpty()
+                    ? tr("CLI «%1» пока не найден в PATH или по указанному пути.").arg(exeName)
+                    : tr("Найден CLI: %1").arg(detected);
+                hintLabel->setText(statusLine + QLatin1Char('\n') + AiLlmClient::cliInstallHint(p.provider));
+            }
         }
         updateTierBanner();
     });
@@ -2253,10 +2288,36 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *testClient = new AiLlmClient(this);
     connect(testBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, testBtn, setTestStatus, testClient]() {
+        if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
         saveFieldsToEdited();
         testBtn->setEnabled(false);
-        setTestStatus(tr("Отправка тестового запроса..."), QStringLiteral("#1565c0"));
-        testClient->testConnection(mData.profiles[mEditedIdx]);
+        const auto &p = mData.profiles[mEditedIdx];
+        if (AiLlmClient::isCliSubscriptionProvider(p.provider)) {
+            setTestStatus(
+                tr("Запуск тестового запроса CLI «%1» (ожидание до 35 с). "
+                   "Если профиль ещё не авторизован, нажмите «Открыть терминал для входа»…")
+                    .arg(AiCliSubscriptionBackend::executableBaseName(p.provider)),
+                QStringLiteral("#1565c0"));
+        } else {
+            setTestStatus(tr("Отправка тестового запроса..."), QStringLiteral("#1565c0"));
+        }
+        testClient->testConnection(p);
+    });
+    connect(cliLoginBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, setTestStatus]() {
+        if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
+        saveFieldsToEdited();
+        const auto &p = mData.profiles[mEditedIdx];
+        QString launchedCmd;
+        QString err;
+        if (AiCliSubscriptionBackend::launchTerminalLogin(p.provider, p.baseUrl, &launchedCmd, &err)) {
+            setTestStatus(
+                tr("Открыт терминал для входа (%1). Завершите авторизацию в терминале/браузере, "
+                   "затем нажмите «Проверить подключение».")
+                    .arg(launchedCmd.isEmpty() ? AiCliSubscriptionBackend::loginCommandHint(p.provider) : launchedCmd),
+                QStringLiteral("#1565c0"));
+        } else {
+            setTestStatus(err, QStringLiteral("#c62828"));
+        }
     });
     connect(testClient, &AiLlmClient::testFinished, this, [testBtn, setTestStatus](bool ok, const QString &msg) {
         testBtn->setEnabled(true);
@@ -2264,10 +2325,15 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     connect(refreshModelsBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, refreshModelsBtn, setTestStatus, testClient]() {
+        if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
         saveFieldsToEdited();
         refreshModelsBtn->setEnabled(false);
-        setTestStatus(tr("Загрузка актуального списка моделей..."), QStringLiteral("#1565c0"));
-        testClient->fetchModels(mData.profiles[mEditedIdx]);
+        const auto &p = mData.profiles[mEditedIdx];
+        setTestStatus(AiLlmClient::isCliSubscriptionProvider(p.provider)
+                          ? tr("Поиск моделей в локальных конфигах и кэше CLI...")
+                          : tr("Загрузка актуального списка моделей..."),
+                      QStringLiteral("#1565c0"));
+        testClient->fetchModels(p);
     });
     connect(testClient, &AiLlmClient::modelsFetched, this,
             [this, refreshModelsBtn, modelCombo, visionCheck, updateAutoCtxItemLabel, setTestStatus, stripModelBadge](bool ok, const QList<AiModelInfo> &models, const QString &err) {
@@ -2300,7 +2366,30 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
         if (!prev.isEmpty()) modelCombo->setEditText(prev);
         modelCombo->blockSignals(false);
-        setTestStatus(tr("Загружено моделей: %1 (с поддержкой сканов 👁 Vision: %2)").arg(models.size()).arg(visionCount), QStringLiteral("#2e7d32"));
+        if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size() &&
+            AiLlmClient::isCliSubscriptionProvider(mEditedIdx >= 0 ? mData.profiles[mEditedIdx].provider : AiProviderType::Ollama)) {
+            const auto disc = AiCliSubscriptionBackend::discoverModels(mData.profiles[mEditedIdx].provider);
+            if (disc.discoveredCount > 0 && !disc.sourcePaths.isEmpty()) {
+                QStringList srcNames;
+                for (const QString &sp : disc.sourcePaths) {
+                    srcNames << (sp.startsWith(QLatin1String("env:")) ? sp : QFileInfo(sp).fileName());
+                }
+                srcNames.removeDuplicates();
+                setTestStatus(
+                    tr("Список моделей обновлён: %1 (из локального кэша/конфигов CLI: %2 · %3)")
+                        .arg(models.size())
+                        .arg(disc.discoveredCount)
+                        .arg(srcNames.join(QStringLiteral(", "))),
+                    QStringLiteral("#2e7d32"));
+            } else {
+                setTestStatus(
+                    tr("Загружено моделей: %1 (базовый список CLI; локальный кэш/конфиг пока пуст).")
+                        .arg(models.size()),
+                    QStringLiteral("#2e7d32"));
+            }
+        } else {
+            setTestStatus(tr("Загружено моделей: %1 (с поддержкой сканов 👁 Vision: %2)").arg(models.size()).arg(visionCount), QStringLiteral("#2e7d32"));
+        }
     });
 
     auto collectAllUiToData = [this, saveFieldsToEdited, fontSpin, maxStepsSpin, autoKbCheck, streamCheck, cacheCheck,

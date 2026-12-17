@@ -2,16 +2,18 @@
 #define AISTANDALONEMAINWINDOW_H
 
 #include <QMainWindow>
+#include <QPointer>
+#include <QSize>
 #include <QStringList>
 
 class QAction;
 class QActionGroup;
 class QCloseEvent;
+class QDialog;
 class QDragEnterEvent;
 class QDropEvent;
 class QPushButton;
 class QSplitter;
-class QTabWidget;
 class QTimer;
 class AiAgentService;
 class AiBridgeServer;
@@ -24,8 +26,9 @@ class AiSecurityAuditWidget;
 class AiWorkspaceExplorer;
 
 /// Independent desktop frontend for AiCore & AiCoreUi (zero VProject / DB dependency).
-/// Combines a local disk Workspace File Explorer, full multi-session AI Engineer chat,
-/// LLM & Privacy/DLP settings, Cron scheduler, interactive DWG Markup Studio, and MCP bridge.
+/// Agent-First layout: Workspace File Explorer + active session artifacts on the left,
+/// full multi-session AI Engineer chat in the center, and manual engineering studios
+/// accessible on demand via Tools / Service menus (auto-opening Change Register in LocalPilot).
 class AiStandaloneMainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -34,6 +37,20 @@ public:
     ~AiStandaloneMainWindow() override;
 
     void openInitialPaths(const QStringList &paths);
+
+    AiChatDockWidget *chatDock() const { return mChatDock; }
+    AiWorkspaceExplorer *workspaceExplorer() const { return mExplorer; }
+    QSplitter *centralSplitter() const { return mSplitter; }
+
+    AiChangeRegisterWidget *openChangeRegisterTool();
+    AiSecurityAuditWidget *openSecurityAuditTool();
+    AiKnowledgeBrowserWidget *openKnowledgeBrowserTool();
+    AiOfficeStudioWidget *openOfficeStudioTool(int initialTab = 0);
+
+    QDialog *changeRegisterDialog() const { return mChangeRegisterDialog; }
+    QDialog *securityAuditDialog() const { return mSecurityAuditDialog; }
+    QDialog *knowledgeBrowserDialog() const { return mKnowledgeBrowserDialog; }
+    QDialog *officeStudioDialog() const { return mOfficeStudioDialog; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -57,6 +74,10 @@ private:
     void setupStatusBar();
     void restoreWindowState();
     void saveWindowState();
+    QDialog *createToolDialog(const QString &objectName,
+                              const QString &title,
+                              QWidget *content,
+                              const QSize &size);
 
     AiAgentService *mService = nullptr;
     AiSchedulerManager *mScheduler = nullptr;
@@ -64,12 +85,17 @@ private:
 
     QSplitter *mSplitter = nullptr;
     AiWorkspaceExplorer *mExplorer = nullptr;
-    QTabWidget *mCenterTabs = nullptr;
     AiChatDockWidget *mChatDock = nullptr;
+
     AiChangeRegisterWidget *mChangeRegisterWidget = nullptr;
     AiSecurityAuditWidget *mSecurityAuditWidget = nullptr;
     AiKnowledgeBrowserWidget *mKnowledgeBrowserWidget = nullptr;
     AiOfficeStudioWidget *mOfficeStudioWidget = nullptr;
+
+    QPointer<QDialog> mChangeRegisterDialog;
+    QPointer<QDialog> mSecurityAuditDialog;
+    QPointer<QDialog> mKnowledgeBrowserDialog;
+    QPointer<QDialog> mOfficeStudioDialog;
 
     QAction *mToggleExplorerAct = nullptr;
     QActionGroup *mThemeGroup = nullptr;

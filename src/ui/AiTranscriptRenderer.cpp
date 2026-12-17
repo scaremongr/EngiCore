@@ -15,6 +15,8 @@
 #include <QTextFrame>
 #include <QTextList>
 #include <QTextTable>
+#include <QUrl>
+#include <QUrlQuery>
 
 namespace {
 
@@ -30,6 +32,81 @@ QString stripInlineMarkdownForPlainCell(QString s)
     s.replace('\r', ' ');
     s.replace('\n', ' ');
     return s.trimmed();
+}
+
+bool isAbsoluteArtifactPath(const QString &raw)
+{
+    const QString p = raw.trimmed();
+    if (p.isEmpty() || p.size() > 512) return false;
+    if (p.contains(QLatin1String("://"))) return false;
+    for (const QChar &ch : p) {
+        if (ch == QLatin1Char('\r') || ch == QLatin1Char('\n') ||
+            ch == QLatin1Char('"') || ch == QLatin1Char('\'') ||
+            ch == QLatin1Char('<') || ch == QLatin1Char('>') ||
+            ch == QLatin1Char('|') || ch == QLatin1Char(';')) {
+            return false;
+        }
+    }
+    static const QRegularExpression absRe(
+        QStringLiteral(R"(^(?:[A-Za-z]:[\\/]|\\\\[^\\]|/[^/\s]))"));
+    if (!absRe.match(p).hasMatch()) return false;
+    return AiTranscriptRenderer::isContextualArtifactExtension(QFileInfo(p).suffix().toLower());
+}
+
+QString extractLocalPathFromFileUrl(const QString &target)
+{
+    const QUrl u(target);
+    QString local = u.toLocalFile();
+    if (local.isEmpty() && target.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+        QString rest = target.mid(7);
+        if (rest.startsWith(QLatin1Char('/'))) {
+            rest = rest.mid(1);
+        }
+        local = QUrl::fromPercentEncoding(rest.toUtf8());
+        if (!local.isEmpty() && !local.startsWith(QLatin1Char('/')) &&
+            !(local.size() >= 3 && local.at(0).isLetter() && local.at(1) == QLatin1Char(':'))) {
+            local.prepend(QLatin1Char('/'));
+        }
+    }
+    if (local.size() >= 4 && local.at(0) == QLatin1Char('/') &&
+        local.at(1).isLetter() && local.at(2) == QLatin1Char(':') &&
+        (local.at(3) == QLatin1Char('/') || local.at(3) == QLatin1Char('\\'))) {
+        local.remove(0, 1);
+    }
+    return local;
+}
+
+QString iconForArtifactExt(const QString &ext)
+{
+    const QString lower = ext.trimmed().toLower();
+    if (lower == QLatin1String("dwg") || lower == QLatin1String("dxf") || lower == QLatin1String("svg")) {
+        return QStringLiteral("📐");
+    }
+    if (lower == QLatin1String("pdf")) return QStringLiteral("📕");
+    if (lower == QLatin1String("docx") || lower == QLatin1String("doc") || lower == QLatin1String("rtf")) {
+        return QStringLiteral("📄");
+    }
+    if (lower == QLatin1String("xlsx") || lower == QLatin1String("xls")) return QStringLiteral("📊");
+    if (lower == QLatin1String("md") || lower == QLatin1String("txt")) return QStringLiteral("📝");
+    return QStringLiteral("📎");
+}
+
+QString contextualTipForExt(const QString &ext)
+{
+    const QString lower = ext.trimmed().toLower();
+    if (lower == QLatin1String("dwg") || lower == QLatin1String("dxf")) {
+        return QStringLiteral("Открыть в CAD-студии разметки (AiDrawingMarkupDialog)");
+    }
+    if (lower == QLatin1String("pdf")) {
+        return QStringLiteral("Открыть встроенный просмотр PDF");
+    }
+    if (lower == QLatin1String("docx") || lower == QLatin1String("doc") || lower == QLatin1String("rtf")) {
+        return QStringLiteral("Открыть просмотр / приложение Word");
+    }
+    if (lower == QLatin1String("xlsx") || lower == QLatin1String("xls")) {
+        return QStringLiteral("Открыть просмотр / приложение Excel");
+    }
+    return QStringLiteral("Открыть файл");
 }
 
 } // namespace
@@ -239,17 +316,120 @@ QString AiTranscriptRenderer::formatMarkdownToHtml(const QString &plainOrMarkdow
     const QString tdFg = dark ? "#e5e7eb" : "#1f2937";
     const QString tblBorder = dark ? "#4b5563" : "#bdbdbd";
     const QString mutedActionCol = dark ? "#93c5fd" : "#1d4ed8";
+    const QString mutedCol = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
 
     auto formatInline = [&](const QString &raw) -> QString {
-        QString s = raw.toHtmlEscaped();
-        static const QRegularExpression linkRe(R"(\[([^\]]+)\]\(((?:vproject|file)://[^\s\)]+)\))");
-        s.replace(linkRe, R"(<a href="\2">\1</a>)");
+        QStringList tokens;
+        auto stash = [&tokens](const QString &html) -> QString {
+            const int idx = tokens.size();
+            tokens.append(html);
+            return QStringLiteral("\uE000TOK_%1\uE001").arg(idx);
+        };
+        auto buildArtifactInlineHtml = [&](const QString &localPath,
+                                           const QString &labelHtml,
+                                           bool isCodeChip) -> QString {
+            const QString ext = QFileInfo(localPath).suffix().toLower();
+            const QString icon = iconForArtifactExt(ext);
+            const QString tip = contextualTipForExt(ext);
+            const QString openUrl = makeArtifactActionUrl(QStringLiteral("open-artifact"), localPath);
+            const QString revealUrl = makeArtifactActionUrl(QStringLiteral("reveal-artifact"), localPath);
+            if (isCodeChip) {
+                return QStringLiteral(
+                    "<a href=\"%1\" title=\"%2\" style=\"text-decoration:none;\">"
+                    "<code style='background-color:%3; color:%4; padding:1px 3px; text-decoration:underline;'>%5 %6</code>"
+                    "</a>&nbsp;"
+                    "<a href=\"%7\" title=\"Показать в папке\" style=\"color:%8; text-decoration:none; font-size:86%;\">📁 Показать в папке</a>")
+                    .arg(openUrl.toHtmlEscaped(),
+                         tip.toHtmlEscaped(),
+                         codeBg,
+                         mutedActionCol,
+                         icon,
+                         labelHtml,
+                         revealUrl.toHtmlEscaped(),
+                         mutedCol);
+            }
+            return QStringLiteral(
+                "<a href=\"%1\" title=\"%2\">%3 %4</a>&nbsp;"
+                "<a href=\"%5\" title=\"Показать в папке\" style=\"color:%6; text-decoration:none; font-size:86%;\">📁 Показать в папке</a>")
+                .arg(openUrl.toHtmlEscaped(),
+                     tip.toHtmlEscaped(),
+                     icon,
+                     labelHtml,
+                     revealUrl.toHtmlEscaped(),
+                     mutedCol);
+        };
+
+        // Step A: Markdown links [label](target)
+        static const QRegularExpression linkRe(QStringLiteral(R"(\[([^\]]+)\]\(([^\)\r\n]+)\))"));
+        QString stepA;
+        stepA.reserve(raw.size());
+        int lastA = 0;
+        auto itA = linkRe.globalMatch(raw);
+        while (itA.hasNext()) {
+            const QRegularExpressionMatch m = itA.next();
+            stepA.append(raw.mid(lastA, m.capturedStart() - lastA));
+            lastA = m.capturedEnd();
+
+            const QString label = m.captured(1);
+            const QString target = m.captured(2).trimmed();
+            static const QRegularExpression unsafeCharsRe(QStringLiteral(R"([\s"'<>])"));
+
+            if ((target.startsWith(QLatin1String("vproject://"), Qt::CaseInsensitive) ||
+                 target.startsWith(QLatin1String("vproject-ai://"), Qt::CaseInsensitive)) &&
+                !unsafeCharsRe.match(target).hasMatch()) {
+                stepA.append(stash(QStringLiteral("<a href=\"%1\">%2</a>")
+                                       .arg(target.toHtmlEscaped(), label.toHtmlEscaped())));
+            } else if (target.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+                const QString localPath = extractLocalPathFromFileUrl(target);
+                const QString ext = QFileInfo(localPath).suffix().toLower();
+                if (!localPath.isEmpty() && isContextualArtifactExtension(ext)) {
+                    stepA.append(stash(buildArtifactInlineHtml(localPath, label.toHtmlEscaped(), false)));
+                } else if (!unsafeCharsRe.match(target).hasMatch()) {
+                    stepA.append(stash(QStringLiteral("<a href=\"%1\">%2</a>")
+                                           .arg(target.toHtmlEscaped(), label.toHtmlEscaped())));
+                } else {
+                    stepA.append(m.captured(0));
+                }
+            } else if (isAbsoluteArtifactPath(target)) {
+                stepA.append(stash(buildArtifactInlineHtml(target, label.toHtmlEscaped(), false)));
+            } else {
+                stepA.append(m.captured(0));
+            }
+        }
+        stepA.append(raw.mid(lastA));
+
+        // Step B: Inline code spans `...` (turn local artifact paths into clickable links + reveal button)
+        static const QRegularExpression codeRe(QStringLiteral(R"(`([^`\r\n]+)`)"));
+        QString stepB;
+        stepB.reserve(stepA.size());
+        int lastB = 0;
+        auto itB = codeRe.globalMatch(stepA);
+        while (itB.hasNext()) {
+            const QRegularExpressionMatch m = itB.next();
+            stepB.append(stepA.mid(lastB, m.capturedStart() - lastB));
+            lastB = m.capturedEnd();
+
+            const QString inner = m.captured(1);
+            const QString trimmed = inner.trimmed();
+            if (isAbsoluteArtifactPath(trimmed)) {
+                stepB.append(stash(buildArtifactInlineHtml(trimmed, trimmed.toHtmlEscaped(), true)));
+            } else {
+                stepB.append(stash(QStringLiteral("<code style='background-color:%1; color:%2; padding:1px 3px;'>%3</code>")
+                                       .arg(codeBg, codeFg, inner.toHtmlEscaped())));
+            }
+        }
+        stepB.append(stepA.mid(lastB));
+
+        // Step C: HTML-escape remaining plain text, apply bold/italic, restore stashed HTML tokens
+        QString s = stepB.toHtmlEscaped();
         static const QRegularExpression boldRe(R"(\*\*([^*]+)\*\*)");
         s.replace(boldRe, R"(<b>\1</b>)");
         static const QRegularExpression italicRe(R"((^|[^*])\*([^*\n]+)\*([^*]|$))");
         s.replace(italicRe, R"(\1<i>\2</i>\3)");
-        static const QRegularExpression codeRe(R"(`([^`]+)`)");
-        s.replace(codeRe, QString("<code style='background-color:%1; color:%2; padding:1px 3px;'>\\1</code>").arg(codeBg, codeFg));
+
+        for (int ti = 0; ti < tokens.size(); ++ti) {
+            s.replace(QStringLiteral("\uE000TOK_%1\uE001").arg(ti), tokens.at(ti));
+        }
         return s;
     };
 
@@ -628,6 +808,21 @@ QString AiTranscriptRenderer::renderImageStripHtml(const QList<AiChatImageItem> 
     return out;
 }
 
+bool AiTranscriptRenderer::isContextualArtifactExtension(const QString &ext)
+{
+    const QString lower = ext.trimmed().toLower();
+    return lower == QLatin1String("dwg") || lower == QLatin1String("dxf") ||
+           lower == QLatin1String("pdf") || lower == QLatin1String("docx") ||
+           lower == QLatin1String("doc") || lower == QLatin1String("rtf") ||
+           lower == QLatin1String("xlsx") || lower == QLatin1String("xls");
+}
+
+QString AiTranscriptRenderer::makeArtifactActionUrl(const QString &host, const QString &localPath)
+{
+    const QByteArray encoded = QUrl::toPercentEncoding(localPath);
+    return QStringLiteral("vproject-ai://%1?path=%2").arg(host, QString::fromLatin1(encoded));
+}
+
 QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &files,
                                                   const QString &openPrefix,
                                                   const QString &revealPrefix,
@@ -648,26 +843,41 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
         if (!fi.exists()) continue;
 
         const QString ext = fi.suffix().toLower();
-        QString icon = QStringLiteral("📎");
-        if (ext == QLatin1String("docx") || ext == QLatin1String("doc") || ext == QLatin1String("rtf")) icon = QStringLiteral("📄");
-        else if (ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) icon = QStringLiteral("📊");
-        else if (ext == QLatin1String("pdf")) icon = QStringLiteral("📕");
-        else if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") || ext == QLatin1String("svg")) icon = QStringLiteral("📐");
-        else if (ext == QLatin1String("md") || ext == QLatin1String("txt")) icon = QStringLiteral("📝");
+        const QString icon = iconForArtifactExt(ext);
+        const bool isCad = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"));
+        const bool isPdf = (ext == QLatin1String("pdf"));
+        const bool isOffice = (ext == QLatin1String("docx") || ext == QLatin1String("doc") ||
+                               ext == QLatin1String("rtf") || ext == QLatin1String("xlsx") ||
+                               ext == QLatin1String("xls"));
+        const bool isImg = (ext == QLatin1String("png") || ext == QLatin1String("jpg") ||
+                            ext == QLatin1String("jpeg") || ext == QLatin1String("bmp") ||
+                            ext == QLatin1String("webp"));
 
-        const bool canBuiltinPreview = !previewPrefix.isEmpty() &&
-            (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ||
-             ext == QLatin1String("pdf") || ext == QLatin1String("png") ||
-             ext == QLatin1String("jpg") || ext == QLatin1String("jpeg") ||
-             ext == QLatin1String("bmp") || ext == QLatin1String("webp"));
-        const QString previewHtml = canBuiltinPreview
-            ? QStringLiteral("<a href='%1/%2'>👁 Превью</a> · ").arg(previewPrefix).arg(i)
-            : QString();
-        const bool canInteractiveEdit = !editDwgPrefix.isEmpty() &&
-            (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"));
-        const QString editDwgHtml = canInteractiveEdit
-            ? QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🎨 Править</a> · ").arg(editDwgPrefix).arg(i)
-            : QString();
+        QString primaryHref = QStringLiteral("%1/%2").arg(openPrefix).arg(i);
+        if (isCad && !editDwgPrefix.isEmpty()) {
+            primaryHref = QStringLiteral("%1/%2").arg(editDwgPrefix).arg(i);
+        } else if ((isCad || isPdf || isOffice || isImg) && !previewPrefix.isEmpty()) {
+            primaryHref = QStringLiteral("%1/%2").arg(previewPrefix).arg(i);
+        }
+        const QString primaryTip = contextualTipForExt(ext);
+
+        QStringList actionsParts;
+        if (isCad && !editDwgPrefix.isEmpty()) {
+            actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🎨 В CAD-студии</a>")
+                                .arg(editDwgPrefix).arg(i);
+        }
+        if ((isCad || isPdf || isOffice || isImg) && !previewPrefix.isEmpty()) {
+            const QString lbl = (isCad || isImg) ? QStringLiteral("👁 Превью") : QStringLiteral("👁 Просмотр");
+            const QString styleAttr = (isPdf || isOffice) ? QStringLiteral(" style='font-weight:bold;'") : QString();
+            actionsParts << QStringLiteral("<a href='%1/%2'%3>%4</a>")
+                                .arg(previewPrefix).arg(i).arg(styleAttr, lbl);
+        }
+        if (isCad || isPdf || isOffice) {
+            actionsParts << QStringLiteral("<a href='%1/%2'>↗ Приложение</a>").arg(openPrefix).arg(i);
+        } else {
+            actionsParts << QStringLiteral("<a href='%1/%2'>Открыть</a>").arg(openPrefix).arg(i);
+        }
+        actionsParts << QStringLiteral("<a href='%1/%2'>📁 Показать в папке</a>").arg(revealPrefix).arg(i);
 
         const qint64 sz = fc.sizeBytes > 0 ? fc.sizeBytes : fi.size();
         const QString sizeStr = sz >= 1024 * 1024
@@ -675,14 +885,20 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
             : QStringLiteral("%1 КБ").arg(qMax<qint64>(1, sz / 1024));
         const QString dispName = fc.label.isEmpty() ? fi.fileName() : fc.label;
 
+        const QString titleLinkHtml = QStringLiteral(
+            "<a href='%1' title='%2' style='color:%3; text-decoration:underline;'>%4 <b>%5</b></a>")
+            .arg(primaryHref.toHtmlEscaped(),
+                 primaryTip.toHtmlEscaped(),
+                 textCol,
+                 icon,
+                 dispName.toHtmlEscaped());
+
         out += QStringLiteral(
             "<div style='margin:3px 0; padding:4px 8px; border:1px solid %1; background:%2; color:%3; font-size:88%;'>"
-            "%4 <b>%5</b> <span style='color:%6;'>(%7)</span> · "
-            "%11%12<a href='%8/%9'>Открыть</a> · <a href='%10/%9'>В папке</a>"
+            "%4 <span style='color:%5;'>(%6)</span> · %7"
             "</div>")
-            .arg(borderCol, bgCol, textCol, icon, dispName.toHtmlEscaped(), mutedCol, sizeStr, openPrefix)
-            .arg(i)
-            .arg(revealPrefix, previewHtml, editDwgHtml);
+            .arg(borderCol, bgCol, textCol, titleLinkHtml, mutedCol, sizeStr,
+                 actionsParts.join(QStringLiteral(" · ")));
     }
     return out;
 }
@@ -965,17 +1181,47 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                               .arg(imgLbl);
         }
         if (!log.files.isEmpty()) {
-            const QString ext0 = QFileInfo(log.files.first().filePath).suffix().toLower();
-            if (log.images.isEmpty() && (ext0 == QLatin1String("dwg") || ext0 == QLatin1String("dxf") || ext0 == QLatin1String("pdf"))) {
-                mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/0\">👁 превью</a>")
-                                  .arg(entry.toolLogIndex);
+            const int maxInlineFiles = qMin(log.files.size(), 6);
+            for (int fIdx = 0; fIdx < maxInlineFiles; ++fIdx) {
+                const auto &fc = log.files.at(fIdx);
+                const QFileInfo ffi(fc.filePath);
+                const QString ext = ffi.suffix().toLower();
+                const QString fname = ffi.fileName().isEmpty() ? fc.label : ffi.fileName();
+                const QString icon = iconForArtifactExt(ext);
+                const QString tip = contextualTipForExt(ext);
+                const bool isCad = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"));
+                const bool isOfficeOrPdf = (ext == QLatin1String("pdf") ||
+                                            ext == QLatin1String("docx") || ext == QLatin1String("doc") ||
+                                            ext == QLatin1String("rtf") ||
+                                            ext == QLatin1String("xlsx") || ext == QLatin1String("xls"));
+                if (isCad) {
+                    mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-edit-dwg/%1/%2\" title=\"%3\">%4 %5</a>")
+                                      .arg(entry.toolLogIndex)
+                                      .arg(fIdx)
+                                      .arg(tip.toHtmlEscaped(), icon, fname.toHtmlEscaped());
+                    if (log.images.isEmpty()) {
+                        mediaLinks += QStringLiteral(" <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"Быстрое превью\">👁</a>")
+                                          .arg(entry.toolLogIndex)
+                                          .arg(fIdx);
+                    }
+                } else if (isOfficeOrPdf) {
+                    mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"%3\">%4 %5</a>")
+                                      .arg(entry.toolLogIndex)
+                                      .arg(fIdx)
+                                      .arg(tip.toHtmlEscaped(), icon, fname.toHtmlEscaped());
+                } else {
+                    mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-open-file/%1/%2\">%3 %4</a>")
+                                      .arg(entry.toolLogIndex)
+                                      .arg(fIdx)
+                                      .arg(icon, fname.toHtmlEscaped());
+                }
+                mediaLinks += QStringLiteral(" <a href=\"vproject-ai://tool-reveal-file/%1/%2\" title=\"Показать в папке\">📁 Показать в папке</a>")
+                                  .arg(entry.toolLogIndex)
+                                  .arg(fIdx);
             }
-            if (ext0 == QLatin1String("dwg") || ext0 == QLatin1String("dxf")) {
-                mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-edit-dwg/%1/0\">🎨 править</a>")
-                                  .arg(entry.toolLogIndex);
+            if (log.files.size() > maxInlineFiles) {
+                mediaLinks += QStringLiteral(" (+%1)").arg(log.files.size() - maxInlineFiles);
             }
-            mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-open-file/%1/0\">📎 файл</a>")
-                              .arg(entry.toolLogIndex);
         }
 
         return QString("<p style='margin-top:2px; margin-bottom:2px; color:%1; font-size:90%; text-align:left;'>"

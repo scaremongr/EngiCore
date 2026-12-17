@@ -42,9 +42,9 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `UI01` | Главный экран `AiEngineer` только для работы с агентом | — | К работе | `app/AiStandaloneMainWindow.cpp`, `src/ui/*` |
-| `UI02` | Контекстный просмотр артефактов из карточек чата | `UI01` | К работе | `src/ui/AiChatSessionPane.cpp`, `src/ui/AiDrawingMarkupDialog.*` |
-| `UI03` | Полировка UX подписок CLI (автопоиск, кэш моделей, вход) | — | К работе | `src/core/AiCliSubscriptionBackend.*`, `src/ui/AiSettingsDialog.cpp` |
+| `UI01` | Главный экран `AiEngineer` только для работы с агентом | — | Готово | `app/AiStandaloneMainWindow.*`, `app/AiWorkspaceExplorer.*`, `src/ui/AiChatDockWidget.*` |
+| `UI02` | Контекстный просмотр артефактов из карточек чата | `UI01` | Готово | `src/ui/AiChatSessionPane.*`, `src/ui/AiTranscriptRenderer.*`, `src/ui/AiOfficeStudioWidget.cpp` |
+| `UI03` | Полировка UX подписок CLI (автопоиск, кэш моделей, вход) | — | Готово | `src/core/AiCliSubscriptionBackend.*`, `src/core/AiLlmClient.cpp`, `src/ui/AiSettingsDialog.cpp` |
 | `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + быстрый пресет `cad_hard` | `BENCH03` | К работе | `src/ui/AiEvalDialog.*` |
 
 ### `UI01` · Очистка главного окна `AiEngineer` (Agent-First)
