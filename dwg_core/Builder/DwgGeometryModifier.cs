@@ -178,7 +178,7 @@ namespace AiDwgCore.Builder
                     var window = spec["window"] ?? spec["bbox"] ?? spec["filter_bbox"];
                     if (polygon != null)
                         Require(polygon is JArray points && points.All(ValidPoint) &&
-                            PolygonBoolean2D.IsUsableRing(ParsePolygonXY(points)), "polygon/window_polygon");
+                            PolygonBoolean2D.IsSimpleRing(ProceduralGeometry.CleanPolylinePoints(ParsePolygonXY(points), true, 1e-5)), "polygon/window_polygon");
                     else
                         Require(window is JArray bounds && bounds.Count >= 4 && bounds.Take(4).All(IsFiniteNumber), "window");
                     break;
@@ -210,8 +210,8 @@ namespace AiDwgCore.Builder
 
             var boundary = spec["polygon"] ?? spec["vertices"] ?? spec["boundary"];
             if (!(boundary is JArray array) || array.Count < 3 || !array.All(ValidPoint) ||
-                !PolygonBoolean2D.IsUsableRing(ProceduralGeometry.CleanPolylinePoints(ParsePolygonXY(array), true, 1e-5)))
-                throw new ArgumentException($"{context}: требуется невырожденный polygon с конечными координатами.");
+                !PolygonBoolean2D.IsSimpleRing(ProceduralGeometry.CleanPolylinePoints(ParsePolygonXY(array), true, 1e-5)))
+                throw new ArgumentException($"{context}: требуется невырожденный несамопересекающийся polygon с конечными координатами.");
         }
 
         // Dropping a malformed handle or window would widen the selection to the remaining filters.

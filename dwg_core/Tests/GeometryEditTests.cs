@@ -50,6 +50,26 @@ namespace AiDwgCore.Tests
             Reject("clip_arc", @"{'action':'clip','filter_bbox':[0,15,10,21],
                 'polygon':[[2,16],[8,16],[8,21],[2,21]]}");
             Reject("offset_arc", @"{'action':'offset','distance':1,'filter_bbox':[0,15,10,21],'keep_original':false}");
+            Reject("clip_self_bowtie", @"{'action':'clip','filter_bbox':[0,0,10,10],
+                'polygon':[[0,0],[10,10],[10,0],[0,4]]}");
+            Reject("clip_self_pinch", @"{'action':'clip','filter_bbox':[0,0,10,10],
+                'polygon':[[0,0],[10,0],[5,0],[10,5],[0,5]]}");
+            Reject("stretch_self_bowtie", @"{'action':'stretch',
+                'polygon':[[0,0],[10,10],[10,0],[0,4]],'dx':1,'dy':0}");
+            string mixedOut = Path.Combine(dir, "mixed_self.dwg");
+            bool mixedRejected = false;
+            try
+            {
+                DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = source, ["output_path"] = mixedOut, ["overwrite_existing"] = false,
+                    ["operations"] = new JArray(
+                        JObject.Parse(@"{'action':'move','filter_bbox':[0,0,10,10],'dx':1}"),
+                        JObject.Parse(@"{'action':'clip','filter_bbox':[0,0,10,10],'polygon':[[0,0],[10,10],[10,0],[0,4]]}"))
+                });
+            }
+            catch (ArgumentException ex) { mixedRejected = ex.Message.Contains("operations[1]") && !File.Exists(mixedOut); }
+            check(mixedRejected, "Mixed batch with self-intersecting clip polygon was not rejected at operations[1]");
             check(failures.Count == 0 && before.SequenceEqual(File.ReadAllBytes(source)),
                 "Lossy contour edits accepted: " + string.Join(", ", failures));
             foreach (bool reverse in new[] { false, true })
