@@ -154,6 +154,49 @@ namespace AiDwgCore.Tests
                 "Indexing changed source geometry");
         }
 
+        internal static void CheckEllipticClip(string root, Action<bool, string> check)
+        {
+            // The visible interval lies between two samples of the old 24-chord approximation.
+            var doc = new CadDocument();
+            var block = new BlockRecord("NARROW");
+            doc.BlockRecords.Add(block);
+            block.Entities.Add(new Circle { Radius = 5 });
+            double t = Math.PI / 24;
+            var point = new XY(10 * Math.Cos(t), 5 * Math.Sin(t));
+            doc.ModelSpace.Entities.Add(new Insert(block)
+            {
+                XScale = 2, SpatialFilter = Filter(new XY(point.X / 2 - .01, point.Y - .01),
+                    new XY(point.X / 2 + .01, point.Y + .01))
+            });
+            string file = Path.Combine(root, "elliptic_clip_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, file, overwriteExisting: false);
+            byte[] source = File.ReadAllBytes(file);
+            var request = new JObject { ["file_path"] = file, ["types"] = new JArray("CIRCLE"),
+                ["center"] = new JArray(point.X, point.Y), ["radius"] = 1e-7 };
+            var reply = SpatialIndexer.QuerySpatial(request);
+            check((int)reply["matched_count"] == 1,
+                $"Expected a visible elliptic arc at t=pi/24, got {reply["matched_count"]}");
+            var opened = DwgHelpers.LoadDocumentFromDisk(file, null);
+            var index = SpatialIndexer.BuildIndex(new LayoutSlice { Name = "Model", Block = opened.ModelSpace },
+                true, false, out var items);
+            var item = items.Single(i => i.Entity is Circle);
+            check(!item.SampledClip && Math.Abs(item.WorldBounds.MinY - point.Y + .01) < 1e-9 &&
+                Math.Abs(item.WorldBounds.MaxY - point.Y - .01) < 1e-9, "Narrow elliptic bounds");
+            var query = new XY(point.X + Math.Cos(t), point.Y + 2 * Math.Sin(t));
+            var result = EntitySnaps.Projections(index, query, 2,
+                EntitySnaps.ProjectionKind.Nearest | EntitySnaps.ProjectionKind.Perpendicular);
+            check(result.Complete && result.Candidates.Count == 2 &&
+                result.Candidates.All(c => GeometryMath2D.Distance(c.Foot.Point.Value, point) < 1e-9),
+                "Expected the exact normal and nearest point inside the narrow window");
+            request.Remove("center");
+            request.Remove("radius");
+            request["bbox"] = new JArray(point.X - 1e-5, point.Y - 1e-5, point.X + 1e-5, point.Y + 1e-5);
+            check((int)SpatialIndexer.QuerySpatial(request)["matched_count"] == 1, "Elliptic bbox crossing lost");
+            request["bbox"] = new JArray(point.X - .002, point.Y - .009, point.X - .001, point.Y - .008);
+            check((int)SpatialIndexer.QuerySpatial(request)["matched_count"] == 0, "Empty corner of ellipse bounds hit");
+            check(source.SequenceEqual(File.ReadAllBytes(file)), "Ellipse lookup mutated the DWG");
+        }
+
         internal static void CheckClipCurves(Action<bool, string> check)
         {
             var doc = new CadDocument();
@@ -182,12 +225,12 @@ namespace AiDwgCore.Tests
             var arcs = items.Where(i => i.Entity is Circle).ToArray();
             check(arcs.Length == 3, "Fully hidden circle retained");
             var reflected = arcs.Single(i => i.RootInsert == mirror);
-            var piece = reflected.VisiblePieces.Single();
+            var piece = reflected.VisiblePieces.Single().Simple;
             check(piece.IsArc && piece.Sweep < 0 && Math.Abs(piece.Length - 10 * Math.Acos(.6)) < 1e-10 &&
                 Math.Abs(reflected.WorldBounds.MinX - 95) < 1e-10 && Math.Abs(reflected.WorldBounds.MaxY - 4) < 1e-10 &&
                 CurveProjection2D.TryDistance(reflected, new XY(105, 0), out var d) && Math.Abs(d - Math.Sqrt(80)) < 1e-10,
                 "Mirrored arc seam, extrema or distance corrupted");
-            var contact = arcs.Single(i => i.RootInsert == tangent).VisiblePieces.Single();
+            var contact = arcs.Single(i => i.RootInsert == tangent).VisiblePieces.Single().Simple;
             check(contact.Length == 0 && contact.A.X == 205, "Isolated boundary point lost or duplicated");
             var isolated = arcs.Single(i => i.RootInsert == tangent);
             check(CurveProjection2D.Project(isolated, new XY(210, 0), true).Points.SingleOrDefault().X == 205 &&
@@ -200,11 +243,11 @@ namespace AiDwgCore.Tests
                 "Clipped arc center or mirrored normal is incorrect");
             var hits = EntitySnaps.Intersections(index, new XY(200, 0), 150);
             check(hits.Points.Count == 1 && hits.Points[0].Point.X == 95 && hits.Unsupported == 1 &&
-                warnings.Any(s => s.Contains("XCLIP")) && arcs.Single(i => i.RootInsert == stretched).SampledClip,
+                warnings.Any(s => s.Contains("XCLIP")) && arcs.Single(i => i.RootInsert == stretched).HasEllipticPieces,
                 "Chord promoted to a snap or seam duplicated");
-            var approximated = EntitySnaps.Projections(index, new XY(310, 0), 1);
-            check(!approximated.Complete && approximated.Unsupported == 1 &&
-                approximated.Candidates.All(c => !c.Item.SampledClip), "Approximate projection returned as exact");
+            var elliptic = EntitySnaps.Projections(index, new XY(310, 0), 1);
+            check(elliptic.Complete && elliptic.Candidates.Any(c => c.Item.RootInsert == stretched &&
+                c.Foot.Point.Value.X == 310 && c.Foot.Distance == 0), "Exact elliptic projection omitted");
 
             var path = new LwPolyline();
             path.Vertices.Add(new LwPolyline.Vertex(new XY(-10, 0)));
@@ -224,7 +267,7 @@ namespace AiDwgCore.Tests
                 Math.Abs(normal.Candidates[0].Foot.Point.Value.Y - 5) < 1e-9, "Clipped bulge lost segment identity");
             var edge = new SpatialItem { Entity = new Line(new XYZ(-9, 0, 0), new XYZ(12, 0, 0)),
                 WorldTransform = Xform2D.Identity };
-            check(inner.Apply(edge) && Math.Abs(edge.VisiblePieces.Single().Length - 6) < 1e-10,
+            check(inner.Apply(edge) && Math.Abs(edge.VisiblePieces.Single().Simple.Length - 6) < 1e-10,
                 "Collinear boundary incorrectly excluded");
             Place(500, 1, 6);
             bool rejected = false;

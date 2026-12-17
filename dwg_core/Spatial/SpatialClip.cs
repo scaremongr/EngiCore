@@ -84,33 +84,20 @@ namespace AiDwgCore.Spatial
                 // Fully contained affine curves retain their exact projection solver.
                 if (bounds.Contains(item.WorldBounds)) return true;
             }
-            var input = CurvePiece2D.Extract(item.Entity, item.WorldTransform);
+            var input = VisibleCurve2D.Extract(item.Entity, item.WorldTransform);
             if (input == null)
             {
                 var segments = SpatialIndexer.ExtractEntitySegments(item.Entity, item.WorldTransform);
                 if (segments.Count == 0) return Intersects(item.WorldBounds);
-                input = segments.Select(s => new CurvePiece2D(s.A, s.B)).ToArray();
+                input = segments.Select(s => new VisibleCurve2D(new CurvePiece2D(s.A, s.B))).ToArray();
                 item.SampledClip = true;
             }
-            var visible = new List<CurvePiece2D>();
+            var visible = new List<VisibleCurve2D>();
             var sources = new List<int>();
             for (int i = 0; i < input.Length; i++)
             {
-                Split(input[i], visible);
-                while (sources.Count < visible.Count)
-                {
-                    int index = sources.Count;
-                    sources.Add(i);
-                    var part = visible[index];
-                    if (item.SampledClip || part.IsArc || part.Length != 0 || input[i].Length == 0) continue;
-                    // Clipping can leave a single boundary point with a well-defined source tangent.
-                    var original = input[i];
-                    var tangent = original.IsArc
-                        ? new XY(original.Center.Y - part.A.Y, part.A.X - original.Center.X)
-                        : new XY(original.B.X - original.A.X, original.B.Y - original.A.Y);
-                    if (item.ContactTangents == null) item.ContactTangents = new Dictionary<int, XY>();
-                    item.ContactTangents.Add(index, tangent);
-                }
+                Split(input[i], visible, item);
+                while (sources.Count < visible.Count) sources.Add(i);
             }
             if (visible.Count == 0) return false;
             item.VisiblePieces = visible.ToArray();
@@ -121,12 +108,12 @@ namespace AiDwgCore.Spatial
             return true;
         }
 
-        private void Split(CurvePiece2D piece, List<CurvePiece2D> output)
+        private void Split(VisibleCurve2D piece, List<VisibleCurve2D> output, SpatialItem item)
         {
             var box = piece.Bounds;
             for (var clip = this; clip != null; clip = clip.parent)
                 if (!clip.bounds.Intersects(box, Epsilon)) return;
-            double length = piece.Length;
+            double length = piece.ParameterScale;
             if (length == 0)
             {
                 if (Contains(piece.A)) output.Add(piece);
@@ -134,18 +121,24 @@ namespace AiDwgCore.Spatial
             }
 
             var cuts = new List<double> { 0, 1 };
-            void Cut(XY point)
+            void Cut(double t)
             {
-                double t;
-                if (!piece.IsArc) t = GeometryMath2D.SegmentParameter(point, piece.A, piece.B);
+                if (t * length > Epsilon && (1 - t) * length > Epsilon) cuts.Add(t);
+            }
+            void CutAngle(double angle)
+            {
+                double delta = ((angle - piece.Start) * Sign(piece.Sweep)) % CurvePiece2D.Turn;
+                if (delta < 0) delta += CurvePiece2D.Turn;
+                Cut(delta / Abs(piece.Sweep));
+            }
+            void CutPoint(XY point)
+            {
+                if (!piece.IsArc) Cut(GeometryMath2D.SegmentParameter(point, piece.A, piece.B));
                 else
                 {
-                    double angle = Atan2(point.Y - piece.Center.Y, point.X - piece.Center.X);
-                    double delta = ((angle - piece.Start) * Sign(piece.Sweep)) % CurvePiece2D.Turn;
-                    if (delta < 0) delta += CurvePiece2D.Turn;
-                    t = delta / Abs(piece.Sweep);
+                    var center = piece.Simple.Center;
+                    CutAngle(Atan2(point.Y - center.Y, point.X - center.X));
                 }
-                if (t * length > Epsilon && (1 - t) * length > Epsilon) cuts.Add(t);
             }
             for (var clip = this; clip != null; clip = clip.parent)
             {
@@ -154,10 +147,17 @@ namespace AiDwgCore.Spatial
                 {
                     var edge = new CurvePiece2D(poly[j], poly[i]);
                     if (!edge.Bounds.Intersects(box, Epsilon)) continue;
-                    var contacts = CurveIntersections2D.Find(piece, edge);
-                    if (contacts.Count > 0) Cut(contacts.First);
-                    if (contacts.Count > 1) Cut(contacts.Second);
-                    if (contacts.Overlap) { Cut(edge.A); Cut(edge.B); }
+                    if (piece.Frame.HasValue)
+                    {
+                        var angles = piece.EdgeAngles(edge.A, edge.B);
+                        if (angles.count > 0) CutAngle(angles.first);
+                        if (angles.count > 1) CutAngle(angles.second);
+                        continue;
+                    }
+                    var contacts = CurveIntersections2D.Find(piece.Simple, edge);
+                    if (contacts.Count > 0) CutPoint(contacts.First);
+                    if (contacts.Count > 1) CutPoint(contacts.Second);
+                    if (contacts.Overlap) { CutPoint(edge.A); CutPoint(edge.B); }
                 }
             }
             cuts.Sort();
@@ -193,13 +193,21 @@ namespace AiDwgCore.Spatial
             foreach (var span in spans)
             {
                 if (span.from == 0 && span.to == 1) output.Add(piece);
-                else if (!piece.IsArc || span.from == span.to) output.Add(new CurvePiece2D(At(span.from), At(span.to)));
-                else output.Add(new CurvePiece2D(piece.Center, piece.Radius, piece.Start + span.from * piece.Sweep,
+                else if (!piece.IsArc || span.from == span.to)
+                {
+                    if (!item.SampledClip && span.from == span.to)
+                    {
+                        if (item.ContactTangents == null) item.ContactTangents = new Dictionary<int, XY>();
+                        item.ContactTangents.Add(output.Count, piece.TangentAt(piece.Start + span.from * piece.Sweep));
+                    }
+                    output.Add(new VisibleCurve2D(new CurvePiece2D(At(span.from), At(span.to))));
+                }
+                else output.Add(piece.SubArc(piece.Start + span.from * piece.Sweep,
                     (span.to - span.from) * piece.Sweep));
             }
         }
 
-        internal static List<SpatialSegment2D> ToSegments(CurvePiece2D[] pieces)
+        internal static List<SpatialSegment2D> ToSegments(VisibleCurve2D[] pieces)
         {
             var segments = new List<SpatialSegment2D>();
             foreach (var piece in pieces)

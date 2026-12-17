@@ -88,6 +88,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_array_occurrences");
             OccurrenceTests.CheckClips(dir, Assert);
             passed.Add("cad03_nested_xclip");
+            OccurrenceTests.CheckEllipticClip(dir, Assert);
+            passed.Add("cad03_elliptic_clip");
             OccurrenceTests.CheckClipCurves(Assert);
             passed.Add("cad03_clipped_curves");
             GeometryEditTests.CheckTitleBlock(dir, Assert);

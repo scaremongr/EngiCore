@@ -57,18 +57,21 @@ namespace AiDwgCore.Spatial
                         break;
                     }
                 }
-                var pieces = item.VisiblePieces ?? CurvePiece2D.Extract(item.Entity, item.WorldTransform);
-                if (pieces == null)
+                var pieces = item.VisiblePieces == null ? CurvePiece2D.Extract(item.Entity, item.WorldTransform) : null;
+                if (pieces == null && item.VisiblePieces == null)
                 {
                     if (item.Entity is Circle || item.Entity is LwPolyline || item.Entity is Polyline2D ||
                         item.Entity is Spline || item.Entity is Ellipse || item.Entity is Polyline3D)
                         result.Unsupported++;
                     continue;
                 }
-                for (int i = 0; i < pieces.Length; i++)
+                int count = item.VisiblePieces?.Length ?? pieces.Length;
+                if (item.HasEllipticPieces) result.Unsupported++;
+                for (int i = 0; i < count; i++)
                 {
                     if (remaining-- == 0) { result.Truncated = true; break; }
-                    var piece = pieces[i];
+                    if (item.VisiblePieces != null && item.VisiblePieces[i].Frame.HasValue) continue;
+                    var piece = item.VisiblePieces == null ? pieces[i] : item.VisiblePieces[i].Simple;
                     var bounds = piece.Bounds;
                     if (bounds.DistanceSquaredTo(center.X, center.Y) > radius * radius) continue;
                     var current = new CurveSource(item, item.SourceSegments?[i] ?? i, piece);
