@@ -415,4 +415,18 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
     add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests)
+
+    if(AICORE_BUILD_UI)
+        add_executable(AiCoreUiTests
+            tests/tst_AiDrawingUi.cpp
+            tests/AiTestFixtures.h
+            tests/AiTestFixtures.cpp
+        )
+        target_link_libraries(AiCoreUiTests PRIVATE AiCore::Core AiCore::Ui Qt6::Test Qt6::Widgets Qt6::Xml Qt6::Sql Qt6::Network)
+        target_compile_definitions(AiCoreUiTests PRIVATE AICORE_HAS_UI=1)
+        if(MSVC)
+            target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8)
+        endif()
+        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests)
+    endif()
 endif()

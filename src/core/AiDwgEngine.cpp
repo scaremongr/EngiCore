@@ -1828,6 +1828,7 @@ QJsonObject AiDwgEngine::renderDwgInteractiveScene(const QJsonObject &args)
         {"include_xref_pickables", args.value(QStringLiteral("include_xref_pickables")).toBool(true)},
         {"full_extents", args.value(QStringLiteral("full_extents")).toBool(false)}
     };
+    if (args.contains(QStringLiteral("max_snap_points"))) req.insert(QStringLiteral("max_snap_points"), args.value(QStringLiteral("max_snap_points")));
     if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
     if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
@@ -1881,12 +1882,16 @@ QJsonObject AiDwgEngine::renderDwgInteractiveTile(const QJsonObject &args)
         {"include_xref_pickables", args.value(QStringLiteral("include_xref_pickables")).toBool(true)}
     };
     if (args.contains(QStringLiteral("output_path"))) req.insert(QStringLiteral("output_path"), args.value(QStringLiteral("output_path")));
+    if (args.contains(QStringLiteral("show_handles"))) req.insert(QStringLiteral("show_handles"), args.value(QStringLiteral("show_handles")));
+    if (args.contains(QStringLiteral("include_snap_points"))) req.insert(QStringLiteral("include_snap_points"), args.value(QStringLiteral("include_snap_points")));
+    if (args.contains(QStringLiteral("max_snap_points"))) req.insert(QStringLiteral("max_snap_points"), args.value(QStringLiteral("max_snap_points")));
     if (args.contains(QStringLiteral("image_format"))) req.insert(QStringLiteral("image_format"), args.value(QStringLiteral("image_format")));
     if (args.contains(QStringLiteral("units_per_mm"))) req.insert(QStringLiteral("units_per_mm"), args.value(QStringLiteral("units_per_mm")));
     if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
     if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
     if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
+    forwardBoundaryArgsToDwgCore(args, req);
 
     return runDwgCore(req, 30000);
 }
