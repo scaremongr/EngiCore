@@ -124,7 +124,6 @@ namespace AiDwgCore.Rendering
                 var layerCounts = new Dictionary<string, (int count, RgbColor color)>(StringComparer.OrdinalIgnoreCase);
                 var candidates = new List<PickableCandidate>();
                 var snapPoints = maxSnapPoints > 0 ? new List<SnapPointCandidate>() : null;
-                var snapDedup = maxSnapPoints > 0 ? new HashSet<long>() : null;
 
                 using (var canvas = new GdiPlusCanvas(imgW, imgH, bounds, marginPx, unitsPerMm))
                 {
@@ -157,7 +156,6 @@ namespace AiDwgCore.Rendering
                             layerCounts: layerCounts,
                             sourceBlock: targetLay.Block,
                             snapPoints: snapPoints,
-                            snapDedup: snapDedup,
                             maxSnapPoints: maxSnapPoints);
 
                         // 2. Active PaperSpace Viewports + ModelSpace entities projected through each Viewport
@@ -220,7 +218,6 @@ namespace AiDwgCore.Rendering
                                     layerCounts: layerCounts,
                                     sourceBlock: doc.ModelSpace,
                                     snapPoints: snapPoints,
-                                    snapDedup: snapDedup,
                                     maxSnapPoints: maxSnapPoints);
                             }
                         }
@@ -242,7 +239,6 @@ namespace AiDwgCore.Rendering
                             layerCounts: layerCounts,
                             sourceBlock: targetLay.Block,
                             snapPoints: snapPoints,
-                            snapDedup: snapDedup,
                             maxSnapPoints: maxSnapPoints);
                     }
                 }
@@ -458,7 +454,6 @@ namespace AiDwgCore.Rendering
                 var candidates = includePickables ? new List<PickableCandidate>() : null;
                 var layerCounts = includePickables ? new Dictionary<string, (int count, RgbColor color)>(StringComparer.OrdinalIgnoreCase) : null;
                 var snapPoints = includeSnapPoints ? new List<SnapPointCandidate>() : null;
-                var snapDedup = includeSnapPoints ? new HashSet<long>() : null;
 
                 using (var canvas = new GdiPlusCanvas(tileW, tileH, region, marginPx: 0, unitsPerMm: unitsPerMm))
                 {
@@ -492,7 +487,7 @@ namespace AiDwgCore.Rendering
                                 includeXrefs: includeXrefPickables, hostDir: Path.GetDirectoryName(path) ?? "",
                                 candidates: candidates, layerCounts: layerCounts,
                                 sourceBlock: targetLay.Block,
-                                snapPoints: snapPoints, snapDedup: snapDedup, maxSnapPoints: maxSnapPoints);
+                                snapPoints: snapPoints, maxSnapPoints: maxSnapPoints);
 
                             if (doc.ModelSpace?.Entities != null)
                             {
@@ -524,7 +519,7 @@ namespace AiDwgCore.Rendering
                                         includeXrefs: includeXrefPickables, hostDir: Path.GetDirectoryName(path) ?? "",
                                         candidates: candidates, layerCounts: layerCounts,
                                         sourceBlock: doc.ModelSpace,
-                                        snapPoints: snapPoints, snapDedup: snapDedup, maxSnapPoints: maxSnapPoints);
+                                        snapPoints: snapPoints, maxSnapPoints: maxSnapPoints);
                                 }
                             }
                         }
@@ -536,7 +531,7 @@ namespace AiDwgCore.Rendering
                                 includeXrefs: includeXrefPickables, hostDir: Path.GetDirectoryName(path) ?? "",
                                 candidates: candidates, layerCounts: layerCounts,
                                 sourceBlock: targetLay.Block,
-                                snapPoints: snapPoints, snapDedup: snapDedup, maxSnapPoints: maxSnapPoints);
+                                snapPoints: snapPoints, maxSnapPoints: maxSnapPoints);
                         }
                     }
                 }
@@ -616,10 +611,11 @@ namespace AiDwgCore.Rendering
             Dictionary<string, (int count, RgbColor color)> layerCounts,
             BlockRecord sourceBlock = null,
             List<SnapPointCandidate> snapPoints = null,
-            HashSet<long> snapDedup = null,
             int maxSnapPoints = 0)
         {
             if (entities == null) return;
+            var snaps = snapPoints == null || maxSnapPoints <= 0 ? null :
+                new SnapCollector(canvas, paperClipRect, spaceTag, viewportHandle, vpFrozen, snapPoints, maxSnapPoints);
             int xrefPickablesAdded = 0;
             const int maxXrefPickables = 1500;
 
@@ -671,7 +667,7 @@ namespace AiDwgCore.Rendering
                     continue;
 
                 string layerName = effLayer?.Name ?? "0";
-                var col = DwgRenderer.ResolveEntityColor(ent, effLayer, null);
+                var col = DwgRenderer.ResolveEntityColor(ent, effLayer, canvas: canvas);
 
                 // Handle XRef Insert specially: optionally collect top-level underlay objects marked with xr=<xrefName>
                 if (ent is Insert ins && !(ent is TableEntity) && XrefResolver.IsXrefBlock(ins.Block))
@@ -799,11 +795,7 @@ namespace AiDwgCore.Rendering
                                 PixelSpan = pxSpan
                             });
                         }
-                        if (snapPoints != null && snapPoints.Count < maxSnapPoints * 2)
-                        {
-                            CollectSnapPointsForEntity(xEnt, insXf, xrefToCanvas, canvas, paperClipRect,
-                                spaceTag, viewportHandle, snapPoints, snapDedup, maxSnapPoints * 2);
-                        }
+                        snaps?.Add(xEnt, insXf, xrefToCanvas, hasXClip ? xClipPoly : null);
                         xrefPickablesAdded++;
                     }
                     }
@@ -871,134 +863,137 @@ namespace AiDwgCore.Rendering
                     });
                 }
 
-                if (snapPoints != null && snapPoints.Count < maxSnapPoints * 2)
-                {
-                    CollectSnapPointsForEntity(ent, Xform2D.Identity, entityToCanvasWorld, canvas, paperClipRect,
-                        spaceTag, viewportHandle, snapPoints, snapDedup, maxSnapPoints * 2);
-                }
+                snaps?.AddHost(ent, entityToCanvasWorld);
             }
             }
             finally
             {
                 fallbackEnum?.Dispose();
             }
+            snaps?.Expand(entityToCanvasWorld);
         }
 
-        private static void TryEmitSnap(
-            double localX, double localY,
-            char kind, int priority,
-            Xform2D localToNative,
-            Xform2D localToCanvas,
-            GdiPlusCanvas canvas,
-            Box2D paperClipRect,
-            string spaceTag,
-            string viewportHandle,
-            List<SnapPointCandidate> snapPoints,
-            HashSet<long> snapDedup,
-            int hardCap)
+        // One collector per model, sheet or viewport. Coordinates may coincide across views.
+        private sealed class SnapCollector
         {
-            if (snapPoints == null || snapPoints.Count >= hardCap) return;
-            if (double.IsNaN(localX) || double.IsInfinity(localX) || double.IsNaN(localY) || double.IsInfinity(localY))
-                return;
+            private readonly GdiPlusCanvas canvas;
+            private readonly Box2D clip;
+            private readonly string space, viewport;
+            private readonly HashSet<string> frozen;
+            private readonly List<SnapPointCandidate> points;
+            private readonly HashSet<(double, double, char)> seen = new HashSet<(double, double, char)>();
+            private readonly List<List<XY>> clips = new List<List<XY>>();
+            private readonly List<Insert> inserts = new List<Insert>();
+            private readonly int limit;
+            private int remainingVisits;
 
-            var cw = localToCanvas.Apply(localX, localY);
-            if (paperClipRect.IsValid && !paperClipRect.Contains(cw.X, cw.Y))
-                return;
-
-            var sp = canvas.WorldToScreen(cw.X, cw.Y);
-            if (sp.X < -1 || sp.X > canvas.ImageWidth + 1 || sp.Y < -1 || sp.Y > canvas.ImageHeight + 1)
-                return;
-
-            if (snapDedup != null)
+            internal SnapCollector(GdiPlusCanvas canvas, Box2D clip, string space, string viewport,
+                HashSet<string> frozen, List<SnapPointCandidate> points, int limit)
             {
-                // Quantize at 0.5 px + kind bucket so identical coincident vertices don't flood the index
-                long qx = (long)Math.Round(sp.X * 2.0) + 100000L;
-                long qy = (long)Math.Round(sp.Y * 2.0) + 100000L;
-                long key = ((qx & 0xFFFFFL) << 24) | ((qy & 0xFFFFFL) << 4) | ((long)(priority & 0xF));
-                if (!snapDedup.Add(key)) return;
+                this.canvas = canvas;
+                this.clip = clip;
+                this.space = space;
+                this.viewport = viewport;
+                this.frozen = frozen;
+                this.points = points;
+                this.limit = limit;
+                // Bound traversal even for recursive definitions and coincident/offscreen arrays.
+                remainingVisits = Math.Max(4096, limit * 16);
             }
 
-            var nw = localToNative.Apply(localX, localY);
-            snapPoints.Add(new SnapPointCandidate
+            private static bool Inside(XY p, List<XY> polygon)
             {
-                PxX = sp.X,
-                PxY = sp.Y,
-                WorldX = nw.X,
-                WorldY = nw.Y,
-                Kind = kind,
-                Space = spaceTag,
-                ViewportHandle = viewportHandle,
-                Priority = priority
-            });
-        }
-
-        private static void CollectSnapPointsForEntity(
-            Entity ent,
-            Xform2D localToNative,
-            Xform2D localToCanvas,
-            GdiPlusCanvas canvas,
-            Box2D paperClipRect,
-            string spaceTag,
-            string viewportHandle,
-            List<SnapPointCandidate> snapPoints,
-            HashSet<long> snapDedup,
-            int hardCap)
-        {
-            if (ent == null || snapPoints == null || snapPoints.Count >= hardCap) return;
-
-            if (ent is Line ln)
-            {
-                TryEmitSnap(ln.StartPoint.X, ln.StartPoint.Y, 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-                TryEmitSnap(ln.EndPoint.X, ln.EndPoint.Y, 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-                TryEmitSnap((ln.StartPoint.X + ln.EndPoint.X) * 0.5, (ln.StartPoint.Y + ln.EndPoint.Y) * 0.5, 'M', 2, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
+                if (GeometryMath2D.PointInPolygon(p, polygon)) return true;
+                for (int i = 0; i < polygon.Count; i++)
+                    if (GeometryMath2D.DistancePointToSegment(p, polygon[i], polygon[(i + 1) % polygon.Count], out _) <= 1e-9)
+                        return true;
+                return false;
             }
-            else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count > 0)
+
+            internal void Add(Entity entity, Xform2D native, Xform2D projection, List<XY> xclip = null)
             {
-                int vc = lwp.Vertices.Count;
-                int stride = vc <= 40 ? 1 : Math.Max(1, vc / 40);
-                for (int i = 0; i < vc; i += stride)
+                if (points.Count >= limit * 2) return;
+                foreach (var snap in EntitySnaps.Preview(entity))
                 {
-                    var v = lwp.Vertices[i];
-                    TryEmitSnap(v.Location.X, v.Location.Y, 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-                }
-                if (vc <= 20)
-                {
-                    int segs = lwp.IsClosed ? vc : vc - 1;
-                    for (int i = 0; i < segs && i < 12; i++)
+                    if (points.Count >= limit * 2) break;
+                    var cw = projection.Apply(snap.X, snap.Y);
+                    if (clip.IsValid && !clip.Contains(cw.X, cw.Y)) continue;
+                    var sp = canvas.WorldToScreen(cw);
+                    if (!(sp.X >= -1 && sp.X <= canvas.ImageWidth + 1 && sp.Y >= -1 && sp.Y <= canvas.ImageHeight + 1))
+                        continue;
+                    if (xclip != null && !Inside(cw, xclip)) continue;
+                    bool visible = true;
+                    foreach (var polygon in clips)
+                        if (!Inside(cw, polygon)) { visible = false; break; }
+                    if (!visible) continue;
+
+                    var nw = native.Apply(snap.X, snap.Y);
+                    // Deduplicate at the precision of the wire coordinates, retaining coincident kinds.
+                    if (!seen.Add((Math.Round(nw.X, 4), Math.Round(nw.Y, 4), snap.Kind))) continue;
+                    points.Add(new SnapPointCandidate
                     {
-                        var a = lwp.Vertices[i].Location;
-                        var b = lwp.Vertices[(i + 1) % vc].Location;
-                        TryEmitSnap((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5, 'M', 2, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
+                        PxX = sp.X, PxY = sp.Y, WorldX = nw.X, WorldY = nw.Y, Kind = snap.Kind,
+                        Space = space, ViewportHandle = viewport, Priority = snap.Priority
+                    });
+                }
+            }
+
+            internal void AddHost(Entity entity, Xform2D projection)
+            {
+                Add(entity, Xform2D.Identity, projection);
+                if (points.Count < limit && inserts.Count < limit && entity is Insert insert && !(entity is TableEntity))
+                    inserts.Add(insert);
+            }
+
+            internal void Expand(Xform2D projection)
+            {
+                // Preserve the original top-level selection when its budget is already exhausted.
+                if (points.Count >= limit) return;
+                foreach (var insert in inserts)
+                {
+                    if (remainingVisits <= 0 || points.Count >= limit * 2) break;
+                    Visit(insert, insert.Layer, Xform2D.Identity, projection, 1);
+                }
+            }
+
+            private void Visit(Insert insert, Layer layer, Xform2D native, Xform2D projection, int depth)
+            {
+                if (depth > 7 || insert.Block?.Entities == null || XrefResolver.IsXrefBlock(insert.Block)) return;
+                var grid = new InsertGrid(insert);
+                var filter = clip.IsValid ? clip : canvas.ViewBounds;
+                var bounds = GeometryMath2D.GetCachedBlockLocalBounds(insert.Block, depth);
+                var range = grid.VisibleRange(projection, filter, bounds);
+                for (int row = range.firstRow; row < range.endRow; row++)
+                for (int col = range.firstColumn; col < range.endColumn; col++)
+                {
+                    if (--remainingVisits < 0 || points.Count >= limit * 2) return;
+                    var parent = grid.CellParent(projection, row, col);
+                    var child = Xform2D.Multiply(parent, grid.First);
+                    if (bounds.IsValid && !child.TransformBox(bounds).Intersects(filter)) continue;
+                    var childNative = Xform2D.Multiply(grid.CellParent(native, row, col), grid.First);
+                    bool clipped = XrefResolver.TryGetXClipWorldPolygon(insert, parent, out var polygon, out var box);
+                    if (clipped && !box.Intersects(filter)) continue;
+                    if (clipped) clips.Add(polygon);
+                    try
+                    {
+                        if (row != 0 || col != 0)
+                            Add(insert, grid.CellParent(native, row, col), parent);
+                        foreach (var ent in DwgRenderer.FilterBlockEntitiesByView(insert.Block, child, filter, out _))
+                        {
+                            if (--remainingVisits < 0 || points.Count >= limit * 2) return;
+                            if (ent == null || ent.IsInvisible || ent is Viewport || ent is AttributeDefinition) continue;
+                            var effective = ent.Layer == null || ent.Layer.Name == "0" ? layer ?? ent.Layer : ent.Layer;
+                            if (!DwgRenderer.IsLayerVisible(effective, frozen)) continue;
+                            Add(ent, childNative, child);
+                            if (ent is Insert nested && !(ent is TableEntity))
+                                Visit(nested, effective, childNative, child, depth + 1);
+                        }
+                    }
+                    finally
+                    {
+                        if (clipped) clips.RemoveAt(clips.Count - 1);
                     }
                 }
-            }
-            else if (ent is Polyline2D p2 && p2.Vertices != null && p2.Vertices.Count > 0)
-            {
-                int vc = p2.Vertices.Count;
-                int stride = vc <= 40 ? 1 : Math.Max(1, vc / 40);
-                for (int i = 0; i < vc; i += stride)
-                {
-                    var v = p2.Vertices[i];
-                    TryEmitSnap(v.Location.X, v.Location.Y, 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-                }
-            }
-            else if (ent is Arc arc)
-            {
-                TryEmitSnap(arc.Center.X, arc.Center.Y, 'C', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-                TryEmitSnap(arc.Center.X + arc.Radius * Math.Cos(arc.StartAngle), arc.Center.Y + arc.Radius * Math.Sin(arc.StartAngle), 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-                TryEmitSnap(arc.Center.X + arc.Radius * Math.Cos(arc.EndAngle), arc.Center.Y + arc.Radius * Math.Sin(arc.EndAngle), 'E', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-            }
-            else if (ent is Circle cir)
-            {
-                TryEmitSnap(cir.Center.X, cir.Center.Y, 'C', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-            }
-            else if (ent is Ellipse ell)
-            {
-                TryEmitSnap(ell.Center.X, ell.Center.Y, 'C', 0, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
-            }
-            else if (ent is Insert ins && !(ent is TableEntity))
-            {
-                TryEmitSnap(ins.InsertPoint.X, ins.InsertPoint.Y, 'I', 1, localToNative, localToCanvas, canvas, paperClipRect, spaceTag, viewportHandle, snapPoints, snapDedup, hardCap);
             }
         }
 

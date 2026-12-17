@@ -68,7 +68,7 @@ namespace AiDwgCore.Spatial
             double snapTol = Math.Max(minSnap, req.Value<double?>("snap_tolerance") ?? defSnap);
             var lay = SpatialIndexer.ResolveLayout(doc, layoutName);
 
-            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: false, extractSegments: true, out var topItems, expandXrefs: true);
+            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: false, extractSegments: true, out var topItems, expandXrefs: true, warnings: warnings);
 
             // 1. Collect architectural boundary segments (walls + door/window opening bridges)
             var wallSegments = new List<(XY a, XY b)>();
@@ -377,7 +377,7 @@ namespace AiDwgCore.Spatial
             var doc = DwgHelpers.LoadDocument(path, warnings);
             var lay = SpatialIndexer.ResolveLayout(doc, layoutName);
 
-            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out var allItems, expandXrefs: true);
+            var tree = SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out var allItems, expandXrefs: true, warnings: warnings);
 
             // Build discipline pairs to check
             var pairs = new List<(HashSet<string> a, HashSet<string> b, string label)>();
@@ -440,20 +440,18 @@ namespace AiDwgCore.Spatial
                     foreach (var cand in tree.Query(searchBox))
                     {
                         var b = cand.Value;
-                        if (string.Equals(a.XrefName, b.XrefName, StringComparison.OrdinalIgnoreCase) &&
-                            a.EntityHandle == b.EntityHandle)
-                            continue;
+                        if (ReferenceEquals(a, b)) continue;
                         if (string.IsNullOrEmpty(a.XrefName) && string.IsNullOrEmpty(b.XrefName) && b.RootHandle == a.RootHandle)
                             continue;
                         if (b.Segments == null || b.Segments.Count == 0) continue;
                         if (!MatchesSource(b, sourceB) || !MatchesGroup(b, patB)) continue;
 
-                        string idA = $"{a.XrefName}#{a.EntityHandle}";
-                        string idB = $"{b.XrefName}#{b.EntityHandle}";
+                        string idA = $"{a.XrefName}#{a.InsertPath}#{a.EntityHandle}";
+                        string idB = $"{b.XrefName}#{b.InsertPath}#{b.EntityHandle}";
                         string pairKey = string.CompareOrdinal(idA, idB) <= 0 ? (idA + "|" + idB) : (idB + "|" + idA);
                         if (seenPairs.Contains(pairKey)) continue;
 
-                        if (TryFindMinimumClash(a.Segments, b.Segments, clearanceMm, out XY clashPt, out double minDist, out bool isHard))
+                        if (CurveIntersections2D.TryClash(a, b, clearanceMm, out XY clashPt, out double minDist, out bool isHard, warnings))
                         {
                             seenPairs.Add(pairKey);
                             double zoomPad = Math.Max(800.0, Math.Max(a.WorldBounds.Width, b.WorldBounds.Width) * 0.4);
@@ -502,49 +500,6 @@ namespace AiDwgCore.Spatial
                 ["parser_warnings"] = new JArray(warnings)
             };
             }
-        }
-
-        private static bool TryFindMinimumClash(
-            List<SpatialSegment2D> segsA,
-            List<SpatialSegment2D> segsB,
-            double clearanceMm,
-            out XY clashPoint,
-            out double minDist,
-            out bool isHard)
-        {
-            clashPoint = XY.Zero;
-            minDist = double.PositiveInfinity;
-            isHard = false;
-
-            for (int i = 0; i < segsA.Count; i++)
-            {
-                var sa = segsA[i];
-                for (int j = 0; j < segsB.Count; j++)
-                {
-                    var sb = segsB[j];
-                    if (GeometryMath2D.SegmentsIntersect(sa.A, sa.B, sb.A, sb.B, out XY ip, 1e-5))
-                    {
-                        clashPoint = ip;
-                        minDist = 0.0;
-                        isHard = true;
-                        return true;
-                    }
-
-                    if (clearanceMm > 1e-4)
-                    {
-                        double d1 = GeometryMath2D.DistancePointToSegment(sa.A, sb.A, sb.B, out XY c1);
-                        if (d1 < minDist) { minDist = d1; clashPoint = new XY((sa.A.X + c1.X) * 0.5, (sa.A.Y + c1.Y) * 0.5); }
-                        double d2 = GeometryMath2D.DistancePointToSegment(sa.B, sb.A, sb.B, out XY c2);
-                        if (d2 < minDist) { minDist = d2; clashPoint = new XY((sa.B.X + c2.X) * 0.5, (sa.B.Y + c2.Y) * 0.5); }
-                        double d3 = GeometryMath2D.DistancePointToSegment(sb.A, sa.A, sa.B, out XY c3);
-                        if (d3 < minDist) { minDist = d3; clashPoint = new XY((sb.A.X + c3.X) * 0.5, (sb.A.Y + c3.Y) * 0.5); }
-                        double d4 = GeometryMath2D.DistancePointToSegment(sb.B, sa.A, sa.B, out XY c4);
-                        if (d4 < minDist) { minDist = d4; clashPoint = new XY((sb.B.X + c4.X) * 0.5, (sb.B.Y + c4.Y) * 0.5); }
-                    }
-                }
-            }
-
-            return clearanceMm > 1e-4 && minDist <= clearanceMm;
         }
 
         private static List<DetectedRoom> ExtractMinimalFaces(

@@ -1861,20 +1861,19 @@ namespace AiDwgCore.Builder.Scripting
                 double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
                 double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 string txt = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
-                double h = (a.Count > 3 && !(a[3] is Dictionary<string, object>))
-                    ? CadScriptEvaluator.ToNumber(a[3], 2.5 * _effScale)
-                    : 2.5 * _effScale;
                 var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
 
                 var spec = new JObject
                 {
                     ["pos"] = new JArray(x, y),
                     ["text"] = txt,
-                    ["height"] = h,
                     ["align"] = GetOptStr(opts, "align", "left"),
                     ["rotation_deg"] = GetOptDouble(opts, "rotation_deg", GetOptDouble(opts, "angle_deg", 0.0))
                 };
-                var te = PrimitiveBuilder.BuildTextEntity(_doc, spec, _effScale);
+                if (a.Count > 3 && !(a[3] is Dictionary<string, object>))
+                    spec["height"] = CadScriptEvaluator.ToNumber(a[3], 2.5 * _effScale);
+                var te = PrimitiveBuilder.BuildTextEntity(_doc, spec, _effScale,
+                    _targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase));
                 return (double)RegisterEntity(te, opts, "СПДС_Текст");
             }
 
@@ -1884,7 +1883,6 @@ namespace AiDwgCore.Builder.Scripting
                 double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 string txt = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
                 double w = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], 0.0) : 0.0;
-                double h = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], 2.5 * _effScale) : 2.5 * _effScale;
                 var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
 
                 var spec = new JObject
@@ -1892,11 +1890,13 @@ namespace AiDwgCore.Builder.Scripting
                     ["pos"] = new JArray(x, y),
                     ["text"] = txt,
                     ["width"] = w,
-                    ["height"] = h,
                     ["align"] = GetOptStr(opts, "align", GetOptStr(opts, "anchor", "top_left")),
                     ["background_mask"] = GetOptBool(opts, "background_mask", false)
                 };
-                var mt = PrimitiveBuilder.BuildMTextEntity(_doc, spec, _effScale);
+                if (a.Count > 4 && !(a[4] is Dictionary<string, object>))
+                    spec["height"] = CadScriptEvaluator.ToNumber(a[4], 2.5 * _effScale);
+                var mt = PrimitiveBuilder.BuildMTextEntity(_doc, spec, _effScale,
+                    _targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase));
                 return (double)RegisterEntity(mt, opts, "СПДС_Текст");
             }
 

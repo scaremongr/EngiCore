@@ -410,14 +410,14 @@ namespace AiDwgCore.Builder
 
                 case "text":
                 {
-                    var te = BuildTextEntity(doc, spec, effScale);
+                    var te = BuildTextEntity(doc, spec, effScale, isPaper);
                     if (te != null) Emit(te, "СПДС_Текст");
                     break;
                 }
 
                 case "mtext":
                 {
-                    var mt = BuildMTextEntity(doc, spec, effScale);
+                    var mt = BuildMTextEntity(doc, spec, effScale, isPaper);
                     if (mt != null) Emit(mt, "СПДС_Текст");
                     break;
                 }
@@ -863,16 +863,23 @@ namespace AiDwgCore.Builder
             return hatch;
         }
 
-        public static TextEntity BuildTextEntity(CadDocument doc, JObject spec, double effScale)
+        private static double TextHeight(CadDocument doc, JObject spec, double scale, bool isPaper)
+        {
+            // Explicit height is in drawing units. Paper dimensions and the legacy floor are in mm.
+            double mmPerUnit = isPaper ? 1.0 : DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double height = spec["height"] != null
+                ? ToDouble(spec["height"])
+                : ToDouble(spec["paper_height_mm"], 2.5) * scale / mmPerUnit;
+            return Math.Max(0.5 / mmPerUnit, height);
+        }
+
+        public static TextEntity BuildTextEntity(CadDocument doc, JObject spec, double effScale, bool isPaper)
         {
             string val = spec.Value<string>("text") ?? spec.Value<string>("value") ?? spec.Value<string>("content") ?? spec.Value<string>("label") ?? "";
             if (string.IsNullOrEmpty(val)) return null;
 
             var posTok = spec["pos"] ?? spec["position"] ?? spec["point"] ?? spec["insert_point"];
             var pos = posTok != null ? ParseXYZ(posTok) : new XYZ(ToDouble(spec["x"]), ToDouble(spec["y"]), 0);
-            double height = spec["height"] != null
-                ? ToDouble(spec["height"])
-                : ToDouble(spec["paper_height_mm"], 2.5) * effScale;
             double rotRad = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0));
             double wf = ToDouble(spec["width_factor"], 0.85);
 
@@ -886,7 +893,7 @@ namespace AiDwgCore.Builder
             {
                 InsertPoint = pos,
                 AlignmentPoint = pos,
-                Height = Math.Max(0.5, height),
+                Height = TextHeight(doc, spec, effScale, isPaper),
                 Rotation = rotRad,
                 WidthFactor = wf,
                 HorizontalAlignment = hAlign,
@@ -895,23 +902,20 @@ namespace AiDwgCore.Builder
             };
         }
 
-        public static MText BuildMTextEntity(CadDocument doc, JObject spec, double effScale)
+        public static MText BuildMTextEntity(CadDocument doc, JObject spec, double effScale, bool isPaper)
         {
             string val = spec.Value<string>("text") ?? spec.Value<string>("value") ?? spec.Value<string>("content") ?? spec.Value<string>("label") ?? "";
             if (string.IsNullOrEmpty(val)) return null;
 
             var posTok = spec["pos"] ?? spec["position"] ?? spec["point"] ?? spec["insert_point"];
             var pos = posTok != null ? ParseXYZ(posTok) : new XYZ(ToDouble(spec["x"]), ToDouble(spec["y"]), 0);
-            double height = spec["height"] != null
-                ? ToDouble(spec["height"])
-                : ToDouble(spec["paper_height_mm"], 2.5) * effScale;
             double width = ToDouble(spec["width"] ?? spec["rect_width"], 0.0);
             double rotRad = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0));
 
             var mt = new MText(val.Replace("\r\n", "\n").Replace("\n", "\\P"))
             {
                 InsertPoint = pos,
-                Height = Math.Max(0.5, height),
+                Height = TextHeight(doc, spec, effScale, isPaper),
                 RectangleWidth = width,
                 AttachmentPoint = ParseAttachmentPoint(spec.Value<string>("anchor") ?? spec.Value<string>("align")),
                 Style = GostStandards.EnsureGostTextStyle(doc)
@@ -944,7 +948,8 @@ namespace AiDwgCore.Builder
             {
                 var p1 = ParseXYZ(spec["p1"] ?? spec["start"] ?? spec["from"]);
                 var p2 = ParseXYZ(spec["p2"] ?? spec["end"] ?? spec["to"]);
-                double offset = ToDouble(spec["offset"], 8.0 * effScale);
+                double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+                double offset = ToDouble(spec["offset"], 8.0 * effScale / mmPerUnit);
                 XYZ defPt;
                 if (spec["dim_point"] != null)
                 {
@@ -1099,7 +1104,10 @@ namespace AiDwgCore.Builder
             var style = dim.Style ?? GostStandards.EnsureGostDimStyle(doc, effScale);
             dim.Style = style;
 
-            double styleScale = (style != null && style.ScaleFactor > 1e-6) ? style.ScaleFactor : Math.Max(0.1, effScale);
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double styleScale = (style != null && style.ScaleFactor > 1e-6)
+                ? style.ScaleFactor
+                : Math.Max(1e-6, Math.Max(0.1, effScale) / mmPerUnit);
             double textH = ((style != null && style.TextHeight > 1e-6) ? style.TextHeight : 2.5) * styleScale;
             double tickSz = ((style != null && (style.TickSize > 1e-6 || style.ArrowSize > 1e-6))
                 ? Math.Max(style.TickSize, style.ArrowSize)
@@ -1112,9 +1120,16 @@ namespace AiDwgCore.Builder
 
             string FormatVal(double val)
             {
+                string fmt;
+                if (mmPerUnit >= 500.0)
+                    fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                else if (mmPerUnit > 2.0)
+                    fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                else
+                    fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
                 if (!string.IsNullOrWhiteSpace(dim.Text) && dim.Text != "<>")
-                    return DwgHelpers.CleanMText(dim.Text).Replace("<>", Math.Round(val, 0).ToString(System.Globalization.CultureInfo.InvariantCulture));
-                return Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    return DwgHelpers.CleanMText(dim.Text).Replace("<>", fmt);
+                return fmt;
             }
 
             string blkName = $"*D{_dimBlkSeq++}";

@@ -1,0 +1,761 @@
+using System;
+using System.Collections.Generic;
+using ACadSharp.Entities;
+using AiDwgCore.Spatial;
+using CSMath;
+using static System.Math;
+
+namespace AiDwgCore.Builder
+{
+    /// <summary>
+    /// Analytical 2D curve editing primitives (CAD07): Trim, Extend, Fillet, and Chamfer
+    /// for finite lines, circular arcs, and circles with explicit ambiguity and limit rejection.
+    /// </summary>
+    internal static class CurveEditing2D
+    {
+        internal readonly struct TrimResult
+        {
+            internal readonly bool Success;
+            internal readonly CurvePiece2D Piece;
+            internal readonly string Error;
+
+            internal TrimResult(bool success, CurvePiece2D piece, string error)
+            {
+                Success = success;
+                Piece = piece;
+                Error = error;
+            }
+        }
+
+        internal readonly struct ExtendResult
+        {
+            internal readonly bool Success;
+            internal readonly CurvePiece2D Piece;
+            internal readonly XY HitPoint;
+            internal readonly string Error;
+
+            internal ExtendResult(bool success, CurvePiece2D piece, XY hitPoint, string error)
+            {
+                Success = success;
+                Piece = piece;
+                HitPoint = hitPoint;
+                Error = error;
+            }
+        }
+
+        internal readonly struct FilletResult
+        {
+            internal readonly bool Success;
+            internal readonly CurvePiece2D First;
+            internal readonly CurvePiece2D Second;
+            internal readonly CurvePiece2D? FilletArc;
+            internal readonly XY TangentA;
+            internal readonly XY TangentB;
+            internal readonly string Error;
+
+            internal FilletResult(bool success, CurvePiece2D first, CurvePiece2D second,
+                CurvePiece2D? filletArc, XY tangentA, XY tangentB, string error)
+            {
+                Success = success;
+                First = first;
+                Second = second;
+                FilletArc = filletArc;
+                TangentA = tangentA;
+                TangentB = tangentB;
+                Error = error;
+            }
+        }
+
+        internal readonly struct ChamferResult
+        {
+            internal readonly bool Success;
+            internal readonly CurvePiece2D First;
+            internal readonly CurvePiece2D Second;
+            internal readonly CurvePiece2D? ChamferLine;
+            internal readonly XY PointA;
+            internal readonly XY PointB;
+            internal readonly string Error;
+
+            internal ChamferResult(bool success, CurvePiece2D first, CurvePiece2D second,
+                CurvePiece2D? chamferLine, XY pointA, XY pointB, string error)
+            {
+                Success = success;
+                First = first;
+                Second = second;
+                ChamferLine = chamferLine;
+                PointA = pointA;
+                PointB = pointB;
+                Error = error;
+            }
+        }
+
+        private static bool Finite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+        private static bool Finite(XY p) => Finite(p.X) && Finite(p.Y);
+        private static double Cross(XY a, XY b) => a.X * b.Y - a.Y * b.X;
+        private static double Dot(XY a, XY b) => a.X * b.X + a.Y * b.Y;
+        private static double Clamp(double v, double lo, double hi) => v < lo ? lo : (v > hi ? hi : v);
+
+        private static double NormalizeAngle(double angle)
+        {
+            double a = angle % CurvePiece2D.Turn;
+            return a < 0 ? a + CurvePiece2D.Turn : a;
+        }
+
+        private static double SignedShortAngle(double from, double to)
+        {
+            double d = (to - from) % CurvePiece2D.Turn;
+            if (d > PI) d -= CurvePiece2D.Turn;
+            else if (d <= -PI) d += CurvePiece2D.Turn;
+            return d;
+        }
+
+        internal static bool FromEntity(Entity entity, out CurvePiece2D piece)
+        {
+            piece = default;
+            if (entity is Line ln)
+            {
+                var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
+                var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
+                if (!Finite(a) || !Finite(b)) return false;
+                piece = new CurvePiece2D(a, b);
+                return true;
+            }
+            if (entity is Arc arc)
+            {
+                var c = new XY(arc.Center.X, arc.Center.Y);
+                double sweep = GeometryMath2D.ArcSweep(arc);
+                if (!Finite(c) || !(arc.Radius > 0) || !Finite(arc.Radius) || !Finite(arc.StartAngle) || !(sweep > 0))
+                    return false;
+                piece = new CurvePiece2D(c, arc.Radius, arc.StartAngle, sweep);
+                return true;
+            }
+            if (entity is Circle cir)
+            {
+                var c = new XY(cir.Center.X, cir.Center.Y);
+                if (!Finite(c) || !(cir.Radius > 0) || !Finite(cir.Radius)) return false;
+                piece = new CurvePiece2D(c, cir.Radius, 0, CurvePiece2D.Turn);
+                return true;
+            }
+            return false;
+        }
+
+        internal static Entity ToEntity(CurvePiece2D piece, Entity template = null)
+        {
+            double z = template is Line ln ? ln.StartPoint.Z : (template is Circle cir ? cir.Center.Z : 0.0);
+            Entity created;
+            if (!piece.IsArc)
+            {
+                created = new Line(new XYZ(piece.A.X, piece.A.Y, z), new XYZ(piece.B.X, piece.B.Y, z));
+            }
+            else if (piece.Full)
+            {
+                created = new Circle { Center = new XYZ(piece.Center.X, piece.Center.Y, z), Radius = piece.Radius };
+            }
+            else
+            {
+                double start = piece.Sweep >= 0 ? piece.Start : piece.Start + piece.Sweep;
+                double end = piece.Sweep >= 0 ? piece.Start + piece.Sweep : piece.Start;
+                created = new Arc
+                {
+                    Center = new XYZ(piece.Center.X, piece.Center.Y, z),
+                    Radius = piece.Radius,
+                    StartAngle = NormalizeAngle(start),
+                    EndAngle = NormalizeAngle(end)
+                };
+            }
+            if (template != null)
+            {
+                created.Layer = template.Layer;
+                created.Color = template.Color;
+                created.LineWeight = template.LineWeight;
+                created.LineType = template.LineType;
+                created.LineTypeScale = template.LineTypeScale;
+            }
+            return created;
+        }
+
+        internal static TrimResult Trim(CurvePiece2D target, IList<CurvePiece2D> cutters, XY keepPoint, double tolerance = 1e-9)
+        {
+            if (!Finite(keepPoint) || !(tolerance >= 0) || double.IsInfinity(tolerance))
+                return new TrimResult(false, default, "Некорректная точка выбора или допуск trim.");
+            if (cutters == null || cutters.Count == 0)
+                return new TrimResult(false, default, "Требуется хотя бы одна режущая кривая для trim.");
+            double totalLen = target.Length;
+            if (!(totalLen > tolerance))
+                return new TrimResult(false, default, "Вырожденная целевая кривая для trim.");
+
+            var cuts = new List<double>();
+            bool sawOverlap = false;
+            double paramTol = tolerance / totalLen;
+
+            foreach (var cutter in cutters)
+            {
+                var contacts = CurveIntersections2D.Find(target, cutter, tolerance);
+                if (contacts.Overlap) sawOverlap = true;
+                for (int k = 0; k < contacts.Count; k++)
+                {
+                    var p = contacts.PointAt(k);
+                    if (!target.IsArc)
+                    {
+                        double u = GeometryMath2D.SegmentParameter(p, target.A, target.B);
+                        if (u > paramTol && u < 1.0 - paramTol) cuts.Add(u);
+                    }
+                    else
+                    {
+                        double angle = Atan2(p.Y - target.Center.Y, p.X - target.Center.X);
+                        double delta = ((angle - target.Start) * Sign(target.Sweep)) % CurvePiece2D.Turn;
+                        if (delta < 0) delta += CurvePiece2D.Turn;
+                        double u = delta / Abs(target.Sweep);
+                        if (target.Full)
+                        {
+                            if (u >= 1.0 - paramTol) u = 0.0;
+                            cuts.Add(u);
+                        }
+                        else if (u > paramTol && u < 1.0 - paramTol)
+                        {
+                            cuts.Add(u);
+                        }
+                    }
+                }
+            }
+
+            cuts.Sort();
+            var distinct = new List<double>();
+            foreach (double u in cuts)
+            {
+                if (distinct.Count == 0 || (u - distinct[distinct.Count - 1]) > paramTol)
+                    distinct.Add(u);
+            }
+            if (target.Full && distinct.Count > 1 && (1.0 - distinct[distinct.Count - 1] + distinct[0]) <= paramTol)
+                distinct.RemoveAt(distinct.Count - 1);
+
+            if (target.Full ? distinct.Count < 2 : distinct.Count < 1)
+                return new TrimResult(false, default,
+                    sawOverlap
+                        ? "Невозможно выполнить trim: режущая кривая совпадает с целевой без достаточных пересечений."
+                        : "Не найдено достаточного числа пересечений для trim.");
+
+            var pieces = new List<CurvePiece2D>();
+            CurvePiece2D Sub(double u0, double u1)
+            {
+                if (!target.IsArc)
+                {
+                    var p0 = u0 == 0 ? target.A : new XY(target.A.X + u0 * (target.B.X - target.A.X), target.A.Y + u0 * (target.B.Y - target.A.Y));
+                    var p1 = u1 == 1 ? target.B : new XY(target.A.X + u1 * (target.B.X - target.A.X), target.A.Y + u1 * (target.B.Y - target.A.Y));
+                    return new CurvePiece2D(p0, p1);
+                }
+                return new CurvePiece2D(target.Center, target.Radius, target.Start + u0 * target.Sweep, (u1 - u0) * target.Sweep);
+            }
+
+            if (target.Full)
+            {
+                for (int i = 0; i < distinct.Count; i++)
+                {
+                    double u0 = distinct[i];
+                    double u1 = i + 1 < distinct.Count ? distinct[i + 1] : distinct[0] + 1.0;
+                    pieces.Add(Sub(u0, u1));
+                }
+            }
+            else
+            {
+                double prev = 0.0;
+                foreach (double u in distinct)
+                {
+                    pieces.Add(Sub(prev, u));
+                    prev = u;
+                }
+                pieces.Add(Sub(prev, 1.0));
+            }
+
+            double bestDist = double.PositiveInfinity;
+            var dists = new double[pieces.Count];
+            for (int i = 0; i < pieces.Count; i++)
+            {
+                double d = GeometryMath2D.Distance(keepPoint, pieces[i].Closest(keepPoint));
+                dists[i] = d;
+                if (d < bestDist) bestDist = d;
+            }
+
+            int bestIdx = -1;
+            int ties = 0;
+            for (int i = 0; i < pieces.Count; i++)
+            {
+                if (dists[i] <= bestDist + tolerance)
+                {
+                    bestIdx = i;
+                    ties++;
+                }
+            }
+            if (ties != 1)
+                return new TrimResult(false, default, "Неоднозначная точка выбора сохраняемого участка при trim.");
+
+            return new TrimResult(true, pieces[bestIdx], null);
+        }
+
+        internal static ExtendResult Extend(CurvePiece2D target, IList<CurvePiece2D> boundaries, XY extendEndPoint, double tolerance = 1e-9)
+        {
+            if (!Finite(extendEndPoint) || !(tolerance >= 0) || double.IsInfinity(tolerance))
+                return new ExtendResult(false, default, default, "Некорректная точка стороны или допуск extend.");
+            if (boundaries == null || boundaries.Count == 0)
+                return new ExtendResult(false, default, default, "Требуется хотя бы одна ограничивающая кривая для extend.");
+            if (target.Full)
+                return new ExtendResult(false, default, default, "Полная окружность не может быть удлинена через extend.");
+            double len = target.Length;
+            if (!(len > tolerance))
+                return new ExtendResult(false, default, default, "Вырожденная кривая для extend.");
+
+            double dA = GeometryMath2D.Distance(extendEndPoint, target.A);
+            double dB = GeometryMath2D.Distance(extendEndPoint, target.B);
+            if (Abs(dA - dB) <= tolerance)
+                return new ExtendResult(false, default, default, "Неоднозначный выбор удлиняемого конца кривой.");
+            bool extendStart = dA < dB;
+
+            if (!target.IsArc)
+            {
+                var fixedEnd = extendStart ? target.B : target.A;
+                var movingEnd = extendStart ? target.A : target.B;
+                var dir = new XY((movingEnd.X - fixedEnd.X) / len, (movingEnd.Y - fixedEnd.Y) / len);
+                double bestS = double.PositiveInfinity;
+                XY bestHit = default;
+
+                void ConsiderRayHit(double s, XY pt)
+                {
+                    if (s > tolerance && s < bestS)
+                    {
+                        bestS = s;
+                        bestHit = pt;
+                    }
+                }
+
+                foreach (var boundary in boundaries)
+                {
+                    if (!boundary.IsArc)
+                    {
+                        double bLen = boundary.Length;
+                        if (!(bLen > tolerance)) continue;
+                        var v = new XY(boundary.B.X - boundary.A.X, boundary.B.Y - boundary.A.Y);
+                        double det = Cross(dir, v);
+                        if (Abs(det) <= 1e-12 * bLen) continue;
+                        var diff = new XY(boundary.A.X - movingEnd.X, boundary.A.Y - movingEnd.Y);
+                        double s = Cross(diff, v) / det;
+                        double t = Cross(diff, dir) / det;
+                        double tTol = tolerance / bLen;
+                        if (t >= -tTol && t <= 1.0 + tTol)
+                        {
+                            double tc = Clamp(t, 0.0, 1.0);
+                            ConsiderRayHit(s, new XY(boundary.A.X + tc * v.X, boundary.A.Y + tc * v.Y));
+                        }
+                    }
+                    else
+                    {
+                        var offset = new XY(boundary.Center.X - movingEnd.X, boundary.Center.Y - movingEnd.Y);
+                        double d = Abs(Cross(offset, dir));
+                        double proj = Dot(offset, dir);
+                        if (d > boundary.Radius + tolerance) continue;
+                        const double roundoff = 8 * 2.2204460492503131e-16;
+                        bool tangent = boundary.Radius - d <= roundoff * (boundary.Radius + Abs(offset.X) + Abs(offset.Y));
+                        double h = tangent ? 0.0 : Sqrt(Max(0.0, (boundary.Radius - d) * (boundary.Radius + d)));
+                        void TryS(double sVal)
+                        {
+                            if (sVal <= tolerance) return;
+                            var pt = new XY(movingEnd.X + dir.X * sVal, movingEnd.Y + dir.Y * sVal);
+                            if (boundary.ContainsAngle(Atan2(pt.Y - boundary.Center.Y, pt.X - boundary.Center.X)))
+                                ConsiderRayHit(sVal, pt);
+                        }
+                        TryS(proj - h);
+                        if (!tangent) TryS(proj + h);
+                    }
+                }
+
+                if (double.IsInfinity(bestS))
+                    return new ExtendResult(false, default, default, "Продолжение отрезка не пересекает ни одной границы.");
+
+                var extended = extendStart ? new CurvePiece2D(bestHit, fixedEnd) : new CurvePiece2D(fixedEnd, bestHit);
+                return new ExtendResult(true, extended, bestHit, null);
+            }
+            else
+            {
+                double absSweep = Abs(target.Sweep);
+                double maxExtra = CurvePiece2D.Turn - absSweep;
+                double angTol = tolerance / target.Radius;
+                if (maxExtra <= angTol)
+                    return new ExtendResult(false, default, default, "Дуга не имеет свободного угла для удлинения.");
+
+                int sweepSign = Sign(target.Sweep);
+                double extStart = extendStart ? target.Start : target.Start + target.Sweep;
+                double extSweep = (extendStart ? -sweepSign : sweepSign) * maxExtra;
+                var extArc = new CurvePiece2D(target.Center, target.Radius, extStart, extSweep);
+                double bestDelta = double.PositiveInfinity;
+                XY bestHit = default;
+
+                foreach (var boundary in boundaries)
+                {
+                    var contacts = CurveIntersections2D.Find(extArc, boundary, tolerance);
+                    for (int k = 0; k < contacts.Count; k++)
+                    {
+                        var p = contacts.PointAt(k);
+                        double angle = Atan2(p.Y - target.Center.Y, p.X - target.Center.X);
+                        double delta = ((angle - extStart) * Sign(extSweep)) % CurvePiece2D.Turn;
+                        if (delta < 0) delta += CurvePiece2D.Turn;
+                        if (delta > angTol && delta <= maxExtra + angTol && delta < bestDelta)
+                        {
+                            bestDelta = Min(delta, maxExtra);
+                            bestHit = p;
+                        }
+                    }
+                }
+
+                if (double.IsInfinity(bestDelta))
+                    return new ExtendResult(false, default, default, "Продолжение дуги не пересекает ни одной границы.");
+
+                double newSweepAbs = Min(CurvePiece2D.Turn, absSweep + bestDelta);
+                double newStart = extendStart ? target.Start - sweepSign * bestDelta : target.Start;
+                var extended = new CurvePiece2D(target.Center, target.Radius, newStart, sweepSign * newSweepAbs);
+                return new ExtendResult(true, extended, bestHit, null);
+            }
+        }
+
+        internal static FilletResult Fillet(CurvePiece2D a, CurvePiece2D b, double radius, XY keepA, XY keepB, double tolerance = 1e-9)
+        {
+            if (!(radius >= 0) || double.IsInfinity(radius) || !Finite(keepA) || !Finite(keepB) ||
+                !(tolerance >= 0) || double.IsInfinity(tolerance))
+                return new FilletResult(false, default, default, null, default, default, "Некорректные параметры fillet.");
+            if (a.Length <= tolerance || b.Length <= tolerance)
+                return new FilletResult(false, default, default, null, default, default, "Вырожденная кривая для fillet.");
+
+            if (!a.IsArc && !b.IsArc)
+                return FilletLines(a, b, radius, keepA, keepB, tolerance);
+
+            if (radius <= tolerance)
+                return FilletZeroCorner(a, b, keepA, keepB, tolerance);
+
+            return FilletWithArcs(a, b, radius, keepA, keepB, tolerance);
+        }
+
+        private static FilletResult FilletLines(CurvePiece2D a, CurvePiece2D b, double radius, XY keepA, XY keepB, double tolerance)
+        {
+            if (!TryIntersectLines(a.A, a.B, b.A, b.B, out var corner))
+                return new FilletResult(false, default, default, null, default, default, "Параллельные или коллинеарные отрезки для fillet.");
+
+            var dirA = new XY((a.B.X - a.A.X) / a.Length, (a.B.Y - a.A.Y) / a.Length);
+            var dirB = new XY((b.B.X - b.A.X) / b.Length, (b.B.Y - b.A.Y) / b.Length);
+
+            double projA = Dot(new XY(keepA.X - corner.X, keepA.Y - corner.Y), dirA);
+            double projB = Dot(new XY(keepB.X - corner.X, keepB.Y - corner.Y), dirB);
+            if (Abs(projA) <= tolerance || Abs(projB) <= tolerance)
+                return new FilletResult(false, default, default, null, default, default, "Неоднозначный выбор стороны угла для fillet.");
+
+            var uA = projA > 0 ? dirA : new XY(-dirA.X, -dirA.Y);
+            var uB = projB > 0 ? dirB : new XY(-dirB.X, -dirB.Y);
+
+            double farADist = Max(Dot(new XY(a.A.X - corner.X, a.A.Y - corner.Y), uA),
+                                  Dot(new XY(a.B.X - corner.X, a.B.Y - corner.Y), uA));
+            double farBDist = Max(Dot(new XY(b.A.X - corner.X, b.A.Y - corner.Y), uB),
+                                  Dot(new XY(b.B.X - corner.X, b.B.Y - corner.Y), uB));
+            var farA = Dot(new XY(a.A.X - corner.X, a.A.Y - corner.Y), uA) >= Dot(new XY(a.B.X - corner.X, a.B.Y - corner.Y), uA) ? a.A : a.B;
+            var farB = Dot(new XY(b.A.X - corner.X, b.A.Y - corner.Y), uB) >= Dot(new XY(b.B.X - corner.X, b.B.Y - corner.Y), uB) ? b.A : b.B;
+
+            if (radius <= tolerance)
+            {
+                if (farADist <= tolerance || farBDist <= tolerance)
+                    return new FilletResult(false, default, default, null, default, default, "Отрезок целиком лежит за вершиной угла.");
+                return new FilletResult(true, new CurvePiece2D(farA, corner), new CurvePiece2D(farB, corner), null, corner, corner, null);
+            }
+
+            double halfTheta = 0.5 * Acos(Clamp(Dot(uA, uB), -1.0, 1.0));
+            if (halfTheta <= 1e-9 || halfTheta >= 0.5 * PI - 1e-9)
+                return new FilletResult(false, default, default, null, default, default, "Вырожденный угол для fillet.");
+
+            double tanDist = radius / Tan(halfTheta);
+            double centerDist = radius / Sin(halfTheta);
+            if (farADist <= tanDist + tolerance || farBDist <= tanDist + tolerance)
+                return new FilletResult(false, default, default, null, default, default, "Радиус скругления превышает предельно допустимый для отрезка.");
+
+            var ta = new XY(corner.X + tanDist * uA.X, corner.Y + tanDist * uA.Y);
+            var tb = new XY(corner.X + tanDist * uB.X, corner.Y + tanDist * uB.Y);
+            var bis = new XY(uA.X + uB.X, uA.Y + uB.Y);
+            double bisLen = Sqrt(bis.X * bis.X + bis.Y * bis.Y);
+            var center = new XY(corner.X + centerDist * bis.X / bisLen, corner.Y + centerDist * bis.Y / bisLen);
+            double angA = Atan2(ta.Y - center.Y, ta.X - center.X);
+            double angB = Atan2(tb.Y - center.Y, tb.X - center.X);
+            double sweep = SignedShortAngle(angA, angB);
+            var arc = new CurvePiece2D(center, radius, angA, sweep);
+
+            return new FilletResult(true, new CurvePiece2D(farA, ta), new CurvePiece2D(farB, tb), arc, ta, tb, null);
+        }
+
+        private static FilletResult FilletZeroCorner(CurvePiece2D a, CurvePiece2D b, XY keepA, XY keepB, double tolerance)
+        {
+            var contacts = CurveIntersections2D.Find(a, b, tolerance);
+            if (contacts.Count == 0)
+                return new FilletResult(false, default, default, null, default, default, "Кривые не пересекаются для сопряжения нулевым радиусом.");
+
+            var mid = new XY((keepA.X + keepB.X) * 0.5, (keepA.Y + keepB.Y) * 0.5);
+            double bestD = double.PositiveInfinity;
+            int bestIdx = -1;
+            int ties = 0;
+            for (int i = 0; i < contacts.Count; i++)
+            {
+                double d = GeometryMath2D.Distance(mid, contacts.PointAt(i));
+                if (d < bestD - tolerance) { bestD = d; bestIdx = i; ties = 1; }
+                else if (Abs(d - bestD) <= tolerance) ties++;
+            }
+            if (ties != 1)
+                return new FilletResult(false, default, default, null, default, default, "Неоднозначная точка сопряжения нулевым радиусом.");
+
+            var pt = contacts.PointAt(bestIdx);
+            if (!TryTrimToPoint(a, pt, keepA, tolerance, out var first) ||
+                !TryTrimToPoint(b, pt, keepB, tolerance, out var second))
+                return new FilletResult(false, default, default, null, default, default, "Не удалось обрезать кривую до точки сопряжения.");
+
+            return new FilletResult(true, first, second, null, pt, pt, null);
+        }
+
+        private static FilletResult FilletWithArcs(CurvePiece2D a, CurvePiece2D b, double radius, XY keepA, XY keepB, double tolerance)
+        {
+            var centers = CollectOffsetIntersections(a, b, radius, tolerance);
+            if (centers.Count == 0)
+                return new FilletResult(false, default, default, null, default, default, "Нет сопрягающей дуги заданного радиуса.");
+
+            double bestSideDist = double.PositiveInfinity;
+            double bestCornerDist = double.PositiveInfinity;
+            FilletResult best = default;
+            int ties = 0;
+
+            foreach (var o in centers)
+            {
+                if (!TryTangentPointOnCurve(a, o, radius, tolerance, out var ta)) continue;
+                if (!TryTangentPointOnCurve(b, o, radius, tolerance, out var tb)) continue;
+                if (GeometryMath2D.Distance(ta, tb) <= tolerance) continue;
+                if (!TryTrimToPoint(a, ta, keepA, tolerance, out var trimA)) continue;
+                if (!TryTrimToPoint(b, tb, keepB, tolerance, out var trimB)) continue;
+
+                double angA = Atan2(ta.Y - o.Y, ta.X - o.X);
+                double angB = Atan2(tb.Y - o.Y, tb.X - o.X);
+                double sweep = SignedShortAngle(angA, angB);
+                if (Abs(sweep) <= 1e-9 || Abs(sweep) >= PI - 1e-9) continue;
+
+                var filletArc = new CurvePiece2D(o, radius, angA, sweep);
+                double sideDist = GeometryMath2D.Distance(keepA, trimA.Closest(keepA)) +
+                                  GeometryMath2D.Distance(keepB, trimB.Closest(keepB));
+                double cornerDist = GeometryMath2D.Distance(keepA, ta) + GeometryMath2D.Distance(keepB, tb);
+
+                if (sideDist < bestSideDist - tolerance ||
+                    (Abs(sideDist - bestSideDist) <= tolerance && cornerDist < bestCornerDist - tolerance))
+                {
+                    bestSideDist = sideDist;
+                    bestCornerDist = cornerDist;
+                    best = new FilletResult(true, trimA, trimB, filletArc, ta, tb, null);
+                    ties = 1;
+                }
+                else if (Abs(sideDist - bestSideDist) <= tolerance && Abs(cornerDist - bestCornerDist) <= tolerance)
+                {
+                    ties++;
+                }
+            }
+
+            if (ties == 0)
+                return new FilletResult(false, default, default, null, default, default, "Радиус скругления несовместим с границами дуги и отрезка.");
+            if (ties > 1)
+                return new FilletResult(false, default, default, null, default, default, "Неоднозначное скругление дуги и кривой.");
+            return best;
+        }
+
+        private static List<XY> CollectOffsetIntersections(CurvePiece2D a, CurvePiece2D b, double radius, double tolerance)
+        {
+            var centers = new List<XY>();
+            void AddCenter(XY p)
+            {
+                foreach (var ex in centers)
+                    if (GeometryMath2D.Distance(ex, p) <= tolerance) return;
+                centers.Add(p);
+            }
+
+            if (!a.IsArc || !b.IsArc)
+            {
+                var line = a.IsArc ? b : a;
+                var arc = a.IsArc ? a : b;
+                var u = new XY((line.B.X - line.A.X) / line.Length, (line.B.Y - line.A.Y) / line.Length);
+                var n = new XY(-u.Y, u.X);
+
+                foreach (int sgn in new[] { -1, 1 })
+                {
+                    var origin = new XY(line.A.X + sgn * radius * n.X, line.A.Y + sgn * radius * n.Y);
+                    var offset = new XY(arc.Center.X - origin.X, arc.Center.Y - origin.Y);
+                    double d = Abs(Cross(offset, u));
+                    double proj = Dot(offset, u);
+
+                    foreach (double rOff in new[] { arc.Radius + radius, arc.Radius - radius })
+                    {
+                        if (rOff <= tolerance) continue;
+                        if (d > rOff + tolerance) continue;
+                        const double roundoff = 8 * 2.2204460492503131e-16;
+                        bool tangent = rOff - d <= roundoff * (rOff + Abs(offset.X) + Abs(offset.Y));
+                        double h = tangent ? 0.0 : Sqrt(Max(0.0, (rOff - d) * (rOff + d)));
+                        AddCenter(new XY(origin.X + (proj - h) * u.X, origin.Y + (proj - h) * u.Y));
+                        if (!tangent)
+                            AddCenter(new XY(origin.X + (proj + h) * u.X, origin.Y + (proj + h) * u.Y));
+                    }
+                }
+                return centers;
+            }
+
+            double dist = GeometryMath2D.Distance(a.Center, b.Center);
+            if (dist <= tolerance) return centers;
+            var axis = new XY((b.Center.X - a.Center.X) / dist, (b.Center.Y - a.Center.Y) / dist);
+            var perp = new XY(-axis.Y, axis.X);
+
+            foreach (double rA in new[] { a.Radius + radius, a.Radius - radius })
+            {
+                if (rA <= tolerance) continue;
+                foreach (double rB in new[] { b.Radius + radius, b.Radius - radius })
+                {
+                    if (rB <= tolerance) continue;
+                    double sum = rA + rB, diff = Abs(rA - rB);
+                    if (dist > sum + tolerance || dist < diff - tolerance) continue;
+                    const double roundoff = 8 * 2.2204460492503131e-16;
+                    bool tangent = Min(sum - dist, dist - diff) <= roundoff * sum;
+                    double along = (dist + (rA - rB) * sum / dist) * 0.5;
+                    double h = tangent ? 0.0 : 0.5 * Sqrt(Max(0.0, (sum - dist) * (sum + dist) * (dist - diff) * (dist + diff))) / dist;
+                    var foot = new XY(a.Center.X + along * axis.X, a.Center.Y + along * axis.Y);
+                    AddCenter(new XY(foot.X + h * perp.X, foot.Y + h * perp.Y));
+                    if (!tangent)
+                        AddCenter(new XY(foot.X - h * perp.X, foot.Y - h * perp.Y));
+                }
+            }
+            return centers;
+        }
+
+        private static bool TryTangentPointOnCurve(CurvePiece2D curve, XY center, double radius, double tolerance, out XY pt)
+        {
+            pt = default;
+            if (!curve.IsArc)
+            {
+                double t = GeometryMath2D.SegmentParameter(center, curve.A, curve.B);
+                double tolT = tolerance / curve.Length;
+                if (t < -tolT || t > 1.0 + tolT) return false;
+                double tc = Clamp(t, 0.0, 1.0);
+                pt = new XY(curve.A.X + tc * (curve.B.X - curve.A.X), curve.A.Y + tc * (curve.B.Y - curve.A.Y));
+                return Abs(GeometryMath2D.Distance(center, pt) - radius) <= Max(tolerance, 1e-6 * Max(1.0, radius));
+            }
+            double d = GeometryMath2D.Distance(curve.Center, center);
+            if (d <= tolerance) return false;
+            var u = new XY((center.X - curve.Center.X) / d, (center.Y - curve.Center.Y) / d);
+            pt = new XY(curve.Center.X + curve.Radius * u.X, curve.Center.Y + curve.Radius * u.Y);
+            double ang = Atan2(u.Y, u.X);
+            if (!curve.ContainsAngle(ang))
+            {
+                if (GeometryMath2D.Distance(pt, curve.A) <= tolerance) pt = curve.A;
+                else if (GeometryMath2D.Distance(pt, curve.B) <= tolerance) pt = curve.B;
+                else return false;
+            }
+            return Abs(GeometryMath2D.Distance(center, pt) - radius) <= Max(tolerance, 1e-6 * Max(1.0, radius));
+        }
+
+        private static bool TryTrimToPoint(CurvePiece2D curve, XY pt, XY keepPoint, double tolerance, out CurvePiece2D trimmed)
+        {
+            trimmed = default;
+            if (!curve.IsArc)
+            {
+                double dA = GeometryMath2D.Distance(pt, curve.A);
+                double dB = GeometryMath2D.Distance(pt, curve.B);
+                if (dA <= tolerance && dB <= tolerance) return false;
+                if (dA <= tolerance) { trimmed = new CurvePiece2D(pt, curve.B); return trimmed.Length > tolerance; }
+                if (dB <= tolerance) { trimmed = new CurvePiece2D(curve.A, pt); return trimmed.Length > tolerance; }
+                var p1 = new CurvePiece2D(curve.A, pt);
+                var p2 = new CurvePiece2D(pt, curve.B);
+                double k1 = GeometryMath2D.Distance(keepPoint, p1.Closest(keepPoint));
+                double k2 = GeometryMath2D.Distance(keepPoint, p2.Closest(keepPoint));
+                if (Abs(k1 - k2) <= tolerance) return false;
+                trimmed = k1 < k2 ? p1 : p2;
+                return trimmed.Length > tolerance;
+            }
+            if (curve.Full)
+            {
+                trimmed = curve;
+                return true;
+            }
+            double ang = Atan2(pt.Y - curve.Center.Y, pt.X - curve.Center.X);
+            double delta = ((ang - curve.Start) * Sign(curve.Sweep)) % CurvePiece2D.Turn;
+            if (delta < 0) delta += CurvePiece2D.Turn;
+            double absSweep = Abs(curve.Sweep);
+            double angTol = tolerance / curve.Radius;
+            if (delta <= angTol || absSweep - delta <= angTol)
+            {
+                trimmed = curve;
+                return true;
+            }
+            int sgn = Sign(curve.Sweep);
+            var a1 = new CurvePiece2D(curve.Center, curve.Radius, curve.Start, sgn * delta);
+            var a2 = new CurvePiece2D(curve.Center, curve.Radius, curve.Start + sgn * delta, sgn * (absSweep - delta));
+            double c1 = GeometryMath2D.Distance(keepPoint, a1.Closest(keepPoint));
+            double c2 = GeometryMath2D.Distance(keepPoint, a2.Closest(keepPoint));
+            if (Abs(c1 - c2) <= tolerance) return false;
+            trimmed = c1 < c2 ? a1 : a2;
+            return trimmed.Length > tolerance;
+        }
+
+        internal static ChamferResult Chamfer(CurvePiece2D a, CurvePiece2D b, double distA, double distB,
+            XY keepA, XY keepB, double tolerance = 1e-9)
+        {
+            if (a.IsArc || b.IsArc)
+                return new ChamferResult(false, default, default, null, default, default, "Chamfer поддерживается только для отрезков.");
+            if (!(distA >= 0) || double.IsInfinity(distA) || !(distB >= 0) || double.IsInfinity(distB) ||
+                !Finite(keepA) || !Finite(keepB) || !(tolerance >= 0) || double.IsInfinity(tolerance))
+                return new ChamferResult(false, default, default, null, default, default, "Некорректные параметры chamfer.");
+            if (a.Length <= tolerance || b.Length <= tolerance)
+                return new ChamferResult(false, default, default, null, default, default, "Вырожденный отрезок для chamfer.");
+
+            if (!TryIntersectLines(a.A, a.B, b.A, b.B, out var corner))
+                return new ChamferResult(false, default, default, null, default, default, "Параллельные или коллинеарные отрезки для chamfer.");
+
+            var dirA = new XY((a.B.X - a.A.X) / a.Length, (a.B.Y - a.A.Y) / a.Length);
+            var dirB = new XY((b.B.X - b.A.X) / b.Length, (b.B.Y - b.A.Y) / b.Length);
+
+            double projA = Dot(new XY(keepA.X - corner.X, keepA.Y - corner.Y), dirA);
+            double projB = Dot(new XY(keepB.X - corner.X, keepB.Y - corner.Y), dirB);
+            if (Abs(projA) <= tolerance || Abs(projB) <= tolerance)
+                return new ChamferResult(false, default, default, null, default, default, "Неоднозначный выбор стороны угла для chamfer.");
+
+            var uA = projA > 0 ? dirA : new XY(-dirA.X, -dirA.Y);
+            var uB = projB > 0 ? dirB : new XY(-dirB.X, -dirB.Y);
+
+            double dA1 = Dot(new XY(a.A.X - corner.X, a.A.Y - corner.Y), uA);
+            double dA2 = Dot(new XY(a.B.X - corner.X, a.B.Y - corner.Y), uA);
+            double dB1 = Dot(new XY(b.A.X - corner.X, b.A.Y - corner.Y), uB);
+            double dB2 = Dot(new XY(b.B.X - corner.X, b.B.Y - corner.Y), uB);
+
+            var farA = dA1 >= dA2 ? a.A : a.B;
+            var farB = dB1 >= dB2 ? b.A : b.B;
+            double maxLenA = Max(dA1, dA2);
+            double maxLenB = Max(dB1, dB2);
+
+            if (maxLenA <= distA + tolerance || maxLenB <= distB + tolerance)
+                return new ChamferResult(false, default, default, null, default, default, "Длина фаски превышает допустимую длину отрезка.");
+
+            if (distA <= tolerance && distB <= tolerance)
+                return new ChamferResult(true, new CurvePiece2D(farA, corner), new CurvePiece2D(farB, corner), null, corner, corner, null);
+
+            var pa = new XY(corner.X + distA * uA.X, corner.Y + distA * uA.Y);
+            var pb = new XY(corner.X + distB * uB.X, corner.Y + distB * uB.Y);
+            var chamfer = new CurvePiece2D(pa, pb);
+            return new ChamferResult(true, new CurvePiece2D(farA, pa), new CurvePiece2D(farB, pb), chamfer, pa, pb, null);
+        }
+
+        private static bool TryIntersectLines(XY a1, XY a2, XY b1, XY b2, out XY intersection)
+        {
+            intersection = default;
+            double dxA = a2.X - a1.X, dyA = a2.Y - a1.Y;
+            double dxB = b2.X - b1.X, dyB = b2.Y - b1.Y;
+            double lenA = Sqrt(dxA * dxA + dyA * dyA);
+            double lenB = Sqrt(dxB * dxB + dyB * dyB);
+            if (lenA == 0 || lenB == 0) return false;
+            double det = dxA * dyB - dyA * dxB;
+            if (Abs(det) <= 1e-12 * lenA * lenB) return false;
+            double qx = b1.X - a1.X, qy = b1.Y - a1.Y;
+            double t = (qx * dyB - qy * dxB) / det;
+            intersection = new XY(a1.X + t * dxA, a1.Y + t * dyA);
+            return Finite(intersection);
+        }
+    }
+}

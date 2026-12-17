@@ -75,11 +75,13 @@ namespace AiDwgCore.Builder
             var lay = SpatialIndexer.ResolveLayout(doc, (req.Value<string>("layout") ?? "Model").Trim());
             var blk = lay.Block;
 
+            double mmPerUnit = lay.IsPaperSpace ? 1.0 : DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double unitsPerMm = 1.0 / mmPerUnit;
             bool doDims = req.Value<bool?>("add_dimensions") ?? true;
             bool doAutoSheet = req.Value<bool?>("auto_sheet") ?? req.Value<bool?>("create_gost_sheet") ?? false;
             bool bothSides = req.Value<bool?>("both_sides") ?? false;
-            double clusterTol = Math.Max(30.0, req.Value<double?>("cluster_tolerance_mm") ?? 420.0);
-            double minSegmentLen = Math.Max(100.0, req.Value<double?>("min_segment_mm") ?? 450.0);
+            double clusterTol = Math.Max(30.0 * unitsPerMm, (req.Value<double?>("cluster_tolerance_mm") ?? 420.0) * unitsPerMm);
+            double minSegmentLen = Math.Max(100.0 * unitsPerMm, (req.Value<double?>("min_segment_mm") ?? 450.0) * unitsPerMm);
             double scaleDenom = GostStandards.ParseScaleDenominator(req.Value<string>("scale"), 0.0);
 
             // 1. Collect structural/wall segments & overall geometry bounds
@@ -107,19 +109,19 @@ namespace AiDwgCore.Builder
                     double len = GeometryMath2D.Distance(seg.A, seg.B);
                     if (len < minSegmentLen) continue;
 
-                    if (dx <= Math.Max(15.0, dy * 0.02) && dy >= minSegmentLen)
+                    if (dx <= Math.Max(15.0 * unitsPerMm, dy * 0.02) && dy >= minSegmentLen)
                         verticalXs.Add((seg.A.X + seg.B.X) * 0.5);
-                    else if (dy <= Math.Max(15.0, dx * 0.02) && dx >= minSegmentLen)
+                    else if (dy <= Math.Max(15.0 * unitsPerMm, dx * 0.02) && dx >= minSegmentLen)
                         horizontalYs.Add((seg.A.Y + seg.B.Y) * 0.5);
                 }
             }
 
             if (!geomBounds.IsValid)
-                geomBounds = new Box2D(0, 0, 10000, 6000);
+                geomBounds = new Box2D(0, 0, 10000 * unitsPerMm, 6000 * unitsPerMm);
 
             // Auto-pick scale denominator if not specified
             if (scaleDenom <= 0.0)
-                scaleDenom = PickOptimalGostScale(geomBounds, "A3", landscape: true);
+                scaleDenom = PickOptimalGostScale(geomBounds, "A3", landscape: true, mmPerUnit);
 
             int dimsAdded = 0;
             int chainXStations = 0;
@@ -145,41 +147,42 @@ namespace AiDwgCore.Builder
                     double dx = Math.Abs(exDim.SecondPoint.X - exDim.FirstPoint.X);
                     double dy = Math.Abs(exDim.SecondPoint.Y - exDim.FirstPoint.Y);
                     bool isH = Math.Abs(Math.Sin(exDim.Rotation)) < 0.5;
-                    if (isH && dx > 10.0)
+                    if (isH && dx > 10.0 * unitsPerMm)
                     {
                         existingHorizDimYs.Add(exDim.DefinitionPoint.Y);
                         existingHorizStations.Add(exDim.FirstPoint.X);
                         existingHorizStations.Add(exDim.SecondPoint.X);
-                        if (Math.Abs(dx - geomBounds.Width) <= Math.Max(450.0, geomBounds.Width * 0.04))
+                        if (Math.Abs(dx - geomBounds.Width) <= Math.Max(450.0 * unitsPerMm, geomBounds.Width * 0.04))
                             hasOverallHorizDim = true;
                     }
-                    else if (!isH && dy > 10.0)
+                    else if (!isH && dy > 10.0 * unitsPerMm)
                     {
                         existingVertDimXs.Add(exDim.DefinitionPoint.X);
                         existingVertStations.Add(exDim.FirstPoint.Y);
                         existingVertStations.Add(exDim.SecondPoint.Y);
-                        if (Math.Abs(dy - geomBounds.Height) <= Math.Max(450.0, geomBounds.Height * 0.04))
+                        if (Math.Abs(dy - geomBounds.Height) <= Math.Max(450.0 * unitsPerMm, geomBounds.Height * 0.04))
                             hasOverallVertDim = true;
                     }
                 }
 
                 // Merge nearby double-line wall faces into clean architectural centerlines/stations
-                var xStations = ClusterValues(verticalXs, clusterTol, geomBounds.MinX, geomBounds.MaxX);
-                var yStations = ClusterValues(horizontalYs, clusterTol, geomBounds.MinY, geomBounds.MaxY);
+                int roundDigits = unitsPerMm >= 0.5 ? 1 : (unitsPerMm >= 0.01 ? 3 : 4);
+                var xStations = ClusterValues(verticalXs, clusterTol, geomBounds.MinX, geomBounds.MaxX, roundDigits);
+                var yStations = ClusterValues(horizontalYs, clusterTol, geomBounds.MinY, geomBounds.MaxY, roundDigits);
 
                 // Cap excessive dense stations (keep overall extremes + largest structural intervals)
-                xStations = PruneStations(xStations, 14, minStep: Math.Max(500.0, scaleDenom * 5.0));
-                yStations = PruneStations(yStations, 14, minStep: Math.Max(500.0, scaleDenom * 5.0));
+                xStations = PruneStations(xStations, 14, minStep: Math.Max(500.0, scaleDenom * 5.0) * unitsPerMm);
+                yStations = PruneStations(yStations, 14, minStep: Math.Max(500.0, scaleDenom * 5.0) * unitsPerMm);
                 chainXStations = xStations.Count;
                 chainYStations = yStations.Count;
 
-                double tierStep = 9.0 * scaleDenom; // 9 mm on paper between GOST dimension chains (SPDS >= 7 mm)
-                double firstOffset = 12.0 * scaleDenom; // 12 mm from outer wall contour (SPDS >= 10 mm)
+                double tierStep = 9.0 * scaleDenom * unitsPerMm; // 9 mm on paper between GOST dimension chains (SPDS >= 7 mm)
+                double firstOffset = 12.0 * scaleDenom * unitsPerMm; // 12 mm from outer wall contour (SPDS >= 10 mm)
 
                 bool AllStationsCovered(List<double> stations, List<double> covered)
                 {
                     if (covered.Count < 2) return false;
-                    return stations.All(s => covered.Any(c => Math.Abs(c - s) <= Math.Max(280.0, clusterTol * 0.75)));
+                    return stations.All(s => covered.Any(c => Math.Abs(c - s) <= Math.Max(280.0 * unitsPerMm, clusterTol * 0.75)));
                 }
 
                 double ResolveClearTierCoord(double preferred, List<double> occupied, double step, bool goNegative)
@@ -187,7 +190,7 @@ namespace AiDwgCore.Builder
                     double cand = preferred;
                     for (int guard = 0; guard < 8; guard++)
                     {
-                        bool collides = occupied.Any(o => Math.Abs(o - cand) < 6.0 * scaleDenom);
+                        bool collides = occupied.Any(o => Math.Abs(o - cand) < 6.0 * scaleDenom * unitsPerMm);
                         if (!collides) break;
                         cand += goNegative ? -step : step;
                     }
@@ -199,8 +202,8 @@ namespace AiDwgCore.Builder
                 if (!skipHorizChain && xStations.Count >= 3)
                 {
                     // If SPDS grid dims exist around -10..-20*scale, try inner pier chain at -7*scale first, else step clear outside!
-                    double prefY = existingHorizDimYs.Count > 0 ? (geomBounds.MinY - 7.5 * scaleDenom) : (geomBounds.MinY - firstOffset);
-                    if (existingHorizDimYs.Any(o => Math.Abs(o - prefY) < 5.5 * scaleDenom))
+                    double prefY = existingHorizDimYs.Count > 0 ? (geomBounds.MinY - 7.5 * scaleDenom * unitsPerMm) : (geomBounds.MinY - firstOffset);
+                    if (existingHorizDimYs.Any(o => Math.Abs(o - prefY) < 5.5 * scaleDenom * unitsPerMm))
                         prefY = ResolveClearTierCoord(geomBounds.MinY - firstOffset, existingHorizDimYs, tierStep, goNegative: true);
 
                     for (int i = 0; i < xStations.Count - 1; i++)
@@ -231,8 +234,8 @@ namespace AiDwgCore.Builder
                 bool skipVertChain = AllStationsCovered(yStations, existingVertStations);
                 if (!skipVertChain && yStations.Count >= 3)
                 {
-                    double prefX = existingVertDimXs.Count > 0 ? (geomBounds.MinX - 7.5 * scaleDenom) : (geomBounds.MinX - firstOffset);
-                    if (existingVertDimXs.Any(o => Math.Abs(o - prefX) < 5.5 * scaleDenom))
+                    double prefX = existingVertDimXs.Count > 0 ? (geomBounds.MinX - 7.5 * scaleDenom * unitsPerMm) : (geomBounds.MinX - firstOffset);
+                    if (existingVertDimXs.Any(o => Math.Abs(o - prefX) < 5.5 * scaleDenom * unitsPerMm))
                         prefX = ResolveClearTierCoord(geomBounds.MinX - firstOffset, existingVertDimXs, tierStep, goNegative: true);
 
                     for (int i = 0; i < yStations.Count - 1; i++)
@@ -288,7 +291,7 @@ namespace AiDwgCore.Builder
 
                 string reqFmt = (req.Value<string>("paper_format") ?? req.Value<string>("format") ?? "").Trim();
                 bool landscape = req.Value<bool?>("landscape") ?? (fullBounds.Width >= fullBounds.Height * 0.85);
-                PickOptimalPaperAndScale(fullBounds, reqFmt, req.Value<string>("scale"), ref landscape, out chosenPaper, out chosenScale);
+                PickOptimalPaperAndScale(fullBounds, reqFmt, req.Value<string>("scale"), ref landscape, out chosenPaper, out chosenScale, mmPerUnit);
 
                 var sheetSpec = req["gost_sheet"] is JObject gs ? (JObject)gs.DeepClone() : new JObject();
                 sheetSpec["name"] = sheetSpec.Value<string>("name") ?? (req.Value<string>("sheet_name") ?? "Лист 1");
@@ -339,7 +342,7 @@ namespace AiDwgCore.Builder
             blk.Entities.Add(dim);
         }
 
-        private static List<double> ClusterValues(List<double> values, double tol, double minBound, double maxBound)
+        private static List<double> ClusterValues(List<double> values, double tol, double minBound, double maxBound, int roundDigits = 1)
         {
             var sorted = new List<double>(values) { minBound, maxBound };
             sorted.Sort();
@@ -358,7 +361,7 @@ namespace AiDwgCore.Builder
                     cnt++;
                     j++;
                 }
-                clusters.Add(Math.Round(sum / cnt, 1));
+                clusters.Add(Math.Round(sum / cnt, roundDigits));
                 i = j;
             }
             return clusters;
@@ -388,12 +391,12 @@ namespace AiDwgCore.Builder
             return res;
         }
 
-        private static double PickOptimalGostScale(Box2D bounds, string paperFmt, bool landscape)
+        private static double PickOptimalGostScale(Box2D bounds, string paperFmt, bool landscape, double mmPerUnit = 1.0)
         {
             var paper = GostStandards.ResolvePaperSize(paperFmt, landscape);
             double availW = Math.Max(50.0, paper.WidthMm - 20.0 - 5.0 - 16.0);
             double availH = Math.Max(50.0, paper.HeightMm - 5.0 - 5.0 - 55.0 - 16.0);
-            double needScale = Math.Max(bounds.Width / availW, bounds.Height / availH) * 1.15;
+            double needScale = Math.Max((bounds.Width * mmPerUnit) / availW, (bounds.Height * mmPerUnit) / availH) * 1.15;
             foreach (double sc in GostScales)
                 if (sc >= needScale) return sc;
             return GostScales[GostScales.Length - 1];
@@ -401,7 +404,7 @@ namespace AiDwgCore.Builder
 
         private static void PickOptimalPaperAndScale(
             Box2D bounds, string requestedFmt, string requestedScale, ref bool landscape,
-            out string chosenFmt, out double chosenScale)
+            out string chosenFmt, out double chosenScale, double mmPerUnit = 1.0)
         {
             double fixedScale = GostStandards.ParseScaleDenominator(requestedScale, 0.0);
             string[] candidates = !string.IsNullOrEmpty(requestedFmt)
@@ -415,7 +418,7 @@ namespace AiDwgCore.Builder
                     var p = GostStandards.ResolvePaperSize(fmt, landscape);
                     double availW = p.WidthMm - 35.0;
                     double availH = p.HeightMm - 70.0;
-                    if (bounds.Width / fixedScale <= availW && bounds.Height / fixedScale <= availH)
+                    if ((bounds.Width * mmPerUnit) / fixedScale <= availW && (bounds.Height * mmPerUnit) / fixedScale <= availH)
                     {
                         chosenFmt = fmt;
                         chosenScale = fixedScale;
@@ -432,7 +435,7 @@ namespace AiDwgCore.Builder
             {
                 if (!string.IsNullOrEmpty(requestedFmt) && !fmt.Equals(requestedFmt, StringComparison.OrdinalIgnoreCase))
                     continue;
-                double sc = PickOptimalGostScale(bounds, fmt, landscape);
+                double sc = PickOptimalGostScale(bounds, fmt, landscape, mmPerUnit);
                 if (sc <= 100.0 || !string.IsNullOrEmpty(requestedFmt))
                 {
                     chosenFmt = fmt;
@@ -441,7 +444,7 @@ namespace AiDwgCore.Builder
                 }
             }
             chosenFmt = !string.IsNullOrEmpty(requestedFmt) ? requestedFmt : "A3";
-            chosenScale = PickOptimalGostScale(bounds, chosenFmt, landscape);
+            chosenScale = PickOptimalGostScale(bounds, chosenFmt, landscape, mmPerUnit);
         }
 
         private static bool IsAnnotationLayer(string layer)

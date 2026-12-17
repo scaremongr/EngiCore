@@ -68,6 +68,7 @@ namespace AiDwgCore.Builder.Macros
 
             double W = paper.WidthMm;
             double H = paper.HeightMm;
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
 
             // 1. Outer paper cut boundary (thin 0.2 mm)
             pBlock.Entities.Add(MakeRect(0, 0, W, H, lyrThin, 0.18));
@@ -385,9 +386,9 @@ namespace AiDwgCore.Builder.Macros
 
                         double scDenom = vs["scale"] != null
                             ? GostStandards.ParseScaleDenominator(vs["scale"].ToString(), defaultModelScale)
-                            : PickAutoGostScale(mBox.Width * 1.08, mBox.Height * 1.08, vpW, vpH, defaultModelScale);
+                            : PickAutoGostScale(mBox.Width * mmPerUnit * 1.08, mBox.Height * mmPerUnit * 1.08, vpW, vpH, defaultModelScale);
 
-                        layout.AddViewport(CreateConfiguredViewport(lyrVp, pRect.Center.X, vpCy, vpW, vpH, mBox.Center, scDenom));
+                        layout.AddViewport(CreateConfiguredViewport(lyrVp, pRect.Center.X, vpCy, vpW, vpH, mBox.Center, scDenom, mmPerUnit));
 
                         if (vs.Value<bool?>("show_border") ?? false)
                             pBlock.Entities.Add(MakeRect(pRect.MinX, pRect.MinY, vpW, vpH, lyrThin, 0.18));
@@ -448,18 +449,18 @@ namespace AiDwgCore.Builder.Macros
 
                         double scaleDenom = spec["scale"] != null
                             ? GostStandards.ParseScaleDenominator(spec["scale"].ToString(), defaultModelScale)
-                            : PickAutoGostScale(modelBox.Width * 1.06, modelBox.Height * 1.06, vpW, vpH, defaultModelScale);
+                            : PickAutoGostScale(modelBox.Width * mmPerUnit * 1.06, modelBox.Height * mmPerUnit * 1.06, vpW, vpH, defaultModelScale);
 
                         // Tall-zone L-shaped sheet optimization: if a tall drawing (e.g. riser axonometric on A3)
                         // overflows vertically above the title block, check if it fits cleanly to the LEFT of the title block
                         // using the full sheet height (BotM + 4 .. workTop)!
                         if (spec["viewport_rect"] == null && vpRight > stampX - 2.0 && vpBot > BotM + 10.0 &&
-                            modelBox.Height / Math.Max(0.1, scaleDenom) > vpH * 0.96)
+                            (modelBox.Height * mmPerUnit) / Math.Max(0.1, scaleDenom) > vpH * 0.96)
                         {
                             double tallRight = Math.Min(vpRight, stampX - 4.0);
                             double tallW = tallRight - vpLeft;
                             double tallH = vpTop - (BotM + 4.0);
-                            if (tallW >= 60.0 && modelBox.Width / Math.Max(0.1, scaleDenom) <= tallW * 0.98 &&
+                            if (tallW >= 60.0 && (modelBox.Width * mmPerUnit) / Math.Max(0.1, scaleDenom) <= tallW * 0.98 &&
                                 tallH > vpH + 15.0)
                             {
                                 vpRight = tallRight;
@@ -470,7 +471,7 @@ namespace AiDwgCore.Builder.Macros
                         }
 
                         layout.AddViewport(CreateConfiguredViewport(
-                            lyrVp, (vpLeft + vpRight) * 0.5, (vpBot + vpTop) * 0.5, vpW, vpH, modelBox.Center, scaleDenom));
+                            lyrVp, (vpLeft + vpRight) * 0.5, (vpBot + vpTop) * 0.5, vpW, vpH, modelBox.Center, scaleDenom, mmPerUnit));
                     }
                 }
             }
@@ -511,6 +512,7 @@ namespace AiDwgCore.Builder.Macros
 
             double W = paper.WidthMm;
             double H = paper.HeightMm;
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
             const double LeftM = 20.0, RightM = 5.0, TopM = 5.0, BotM = 5.0;
             int formNum = sheetSpec.Value<int?>("form") ?? 3;
             double stampH = formNum == 4 ? 130.0 : (formNum == 5 ? 40.0 : (formNum == 6 ? 15.0 : 55.0));
@@ -679,7 +681,7 @@ namespace AiDwgCore.Builder.Macros
         }
 
         private static Viewport CreateConfiguredViewport(
-            Layer lyrVp, double cx, double cy, double vpW, double vpH, XY viewCenter, double scaleDenom)
+            Layer lyrVp, double cx, double cy, double vpW, double vpH, XY viewCenter, double scaleDenom, double mmPerUnit = 1.0)
         {
             return new Viewport
             {
@@ -689,7 +691,7 @@ namespace AiDwgCore.Builder.Macros
                 Height = vpH,
                 ViewTarget = XYZ.Zero,
                 ViewCenter = viewCenter,
-                ViewHeight = vpH * Math.Max(0.1, scaleDenom),
+                ViewHeight = vpH * Math.Max(0.1, scaleDenom) / Math.Max(1e-6, mmPerUnit),
                 ViewDirection = new XYZ(0, 0, 1),
                 Status = ViewportStatusFlags.AdaptiveGridDisplay |
                          ViewportStatusFlags.DisplayGridBeyondDrawingLimits |

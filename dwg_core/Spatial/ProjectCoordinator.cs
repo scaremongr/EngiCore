@@ -140,7 +140,7 @@ namespace AiDwgCore.Spatial
                 List<SpatialItem> rawItems;
                 using (XrefResolver.BeginScope(fPath, req, resolveOverride: false))
                 {
-                    SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out rawItems, expandXrefs: false);
+                    SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out rawItems, expandXrefs: false, warnings: warnings);
                 }
 
                 // Apply discipline transform & filter clashable geometry
@@ -169,7 +169,7 @@ namespace AiDwgCore.Spatial
                     if (it.Segments == null || it.Segments.Count == 0) continue;
 
                     var tSegs = new List<SpatialSegment2D>(it.Segments.Count);
-                    var tb = Box2D.Empty;
+                    var tb = xf.TransformBox(it.WorldBounds);
                     foreach (var s in it.Segments)
                     {
                         var a = xf.Apply(s.A);
@@ -190,10 +190,16 @@ namespace AiDwgCore.Spatial
                         XrefName = discName,
                         EntityType = it.EntityType,
                         BlockPath = it.BlockPath,
+                        InsertPath = it.InsertPath,
                         BlockName = it.BlockName,
                         TextValue = it.TextValue,
                         WorldBounds = tb,
                         WorldTransform = Xform2D.Multiply(xf, it.WorldTransform),
+                        VisiblePieces = it.VisiblePieces?.Select(p => p.TransformUniform(xf, scale)).ToArray(),
+                        SourceSegments = it.SourceSegments,
+                        ContactTangents = it.ContactTangents?.ToDictionary(pair => pair.Key, pair =>
+                            new XY(xf.M11 * pair.Value.X + xf.M12 * pair.Value.Y, xf.M21 * pair.Value.X + xf.M22 * pair.Value.Y)),
+                        SampledClip = it.SampledClip,
                         Entity = it.Entity,
                         Segments = tSegs
                     };
@@ -273,7 +279,7 @@ namespace AiDwgCore.Spatial
                     {
                         if (allClashes.Count >= maxClashes || pairClashes >= perPairLimit) break;
                         var itemB = hit.Value;
-                        if (TrySegmentsClash(itemA.Segments, itemB.Segments, clearanceMm, out XY pt, out double minDist, out bool isHard))
+                        if (CurveIntersections2D.TryClash(itemA, itemB, clearanceMm, out XY pt, out double minDist, out bool isHard, warnings))
                         {
                             // Cluster near-duplicate clash points within same pair (e.g. duct entering & exiting 2 sides of same column)
                             if (localPoints.Any(p => GeometryMath2D.Distance(p, pt) < clusterTol))
@@ -586,52 +592,6 @@ namespace AiDwgCore.Spatial
             }
 
             DwgHelpers.SaveDocument(merged, outputDwg);
-        }
-
-        private static bool TrySegmentsClash(
-            List<SpatialSegment2D> segsA,
-            List<SpatialSegment2D> segsB,
-            double clearanceMm,
-            out XY clashPt,
-            out double minDist,
-            out bool isHard)
-        {
-            clashPt = XY.Zero;
-            minDist = double.PositiveInfinity;
-            isHard = false;
-
-            for (int i = 0; i < segsA.Count; i++)
-            {
-                var sa = segsA[i];
-                for (int j = 0; j < segsB.Count; j++)
-                {
-                    var sb = segsB[j];
-                    if (GeometryMath2D.SegmentsIntersect(sa.A, sa.B, sb.A, sb.B, out XY ip, 1e-4))
-                    {
-                        clashPt = ip;
-                        minDist = 0.0;
-                        isHard = true;
-                        return true;
-                    }
-                    if (clearanceMm > 0)
-                    {
-                        double d1 = GeometryMath2D.DistancePointToSegment(sa.A, sb.A, sb.B, out XY c1);
-                        double d2 = GeometryMath2D.DistancePointToSegment(sa.B, sb.A, sb.B, out XY c2);
-                        double d3 = GeometryMath2D.DistancePointToSegment(sb.A, sa.A, sa.B, out XY c3);
-                        double d4 = GeometryMath2D.DistancePointToSegment(sb.B, sa.A, sa.B, out XY c4);
-                        double best = d1; XY pt = new XY((sa.A.X + c1.X) * 0.5, (sa.A.Y + c1.Y) * 0.5);
-                        if (d2 < best) { best = d2; pt = new XY((sa.B.X + c2.X) * 0.5, (sa.B.Y + c2.Y) * 0.5); }
-                        if (d3 < best) { best = d3; pt = new XY((sb.A.X + c3.X) * 0.5, (sb.A.Y + c3.Y) * 0.5); }
-                        if (d4 < best) { best = d4; pt = new XY((sb.B.X + c4.X) * 0.5, (sb.B.Y + c4.Y) * 0.5); }
-                        if (best < minDist)
-                        {
-                            minDist = best;
-                            clashPt = pt;
-                        }
-                    }
-                }
-            }
-            return minDist <= clearanceMm;
         }
 
         private static bool IsUnderlayDiscipline(string disc)
