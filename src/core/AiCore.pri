@@ -96,6 +96,9 @@ HEADERS += \
     $$PWD/security/AiSecurityDecisionJournal.h \
     $$PWD/security/AiUnifiedPolicyEngine.h \
     $$PWD/security/AiVisionPrivacyGate.h \
+    $$PWD/twin/AiBuildingIr.h \
+    $$PWD/twin/AiTwinDomainPack.h \
+    $$PWD/twin/AiProjectTwinSync.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
     $$PWD/AiPrivacyShield.h \
@@ -195,6 +198,9 @@ SOURCES += \
     $$PWD/security/AiSecurityDecisionJournal.cpp \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
     $$PWD/security/AiVisionPrivacyGate.cpp \
+    $$PWD/twin/AiBuildingIr.cpp \
+    $$PWD/twin/AiTwinDomainPack.cpp \
+    $$PWD/twin/AiProjectTwinSync.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \
     $$PWD/AiPrivacyShield.cpp \
