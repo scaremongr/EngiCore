@@ -358,6 +358,10 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("merge_excel_specs", "office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Merge multiple Excel specifications");
         list << makeDesc("generate_iul_docx", "deliverables", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Generate GOST ИУЛ DOCX");
         list << makeDesc("assemble_expertise_booklet", "deliverables", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad | E::ExternalProcess, false, false, "Assemble full expertise PDF booklet and ИУЛ");
+        list << makeDesc("generate_word_redline", "word", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Compare two DOCX files and generate OOXML Track Changes Redline");
+        list << makeDesc("recalculate_excel_formulas", "excel", E::ReadInput, false, true, "Evaluate Excel formulas locally and optionally apply targeted cell edits");
+        list << makeDesc("read_pdf_pages", "expertise", E::ReadInput, false, true, "Read PDF pages with rotation normalization, cropped regions, and optional OCR");
+        list << makeDesc("assemble_volume_release", "deliverables", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Assemble volume PDF package, sheet index, bookmarks, and SHA-256 manifest");
 
         // ── Hidden / Legacy tools (not exposed in core schema) ──────────────
         list << makeDesc("create_dwg_drawing", "cad_office",
@@ -616,6 +620,14 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
     if (toolName == QLatin1String("extract_ifc_boq")) {
         if (hasNonEmptyStr(normalizedArgs, "output_xlsx") ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("recalculate_excel_formulas")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_path") ||
+            !normalizedArgs.value(QStringLiteral("edits")).toArray().isEmpty()) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         }
         return eff;

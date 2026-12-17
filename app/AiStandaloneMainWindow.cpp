@@ -9,6 +9,7 @@
 #include "AiDwgEngine.h"
 #include "AiKnowledgeBrowserWidget.h"
 #include "AiMarkdownViewer.h"
+#include "AiOfficeStudioWidget.h"
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSecurityAuditWidget.h"
@@ -102,11 +103,13 @@ void AiStandaloneMainWindow::setupCentralLayout()
     mChangeRegisterWidget = new AiChangeRegisterWidget(mCenterTabs);
     mSecurityAuditWidget = new AiSecurityAuditWidget(mCenterTabs);
     mKnowledgeBrowserWidget = new AiKnowledgeBrowserWidget(QString(), mCenterTabs);
+    mOfficeStudioWidget = new AiOfficeStudioWidget(mCenterTabs);
 
     mCenterTabs->addTab(mChatDock, tr("💬 Чат ИИ-инженера"));
     mCenterTabs->addTab(mChangeRegisterWidget, tr("📋 Ведомость изменений (без чата)"));
     mCenterTabs->addTab(mSecurityAuditWidget, tr("🛡️ Аудит безопасности"));
     mCenterTabs->addTab(mKnowledgeBrowserWidget, tr("📚 База знаний (FTS5)"));
+    mCenterTabs->addTab(mOfficeStudioWidget, tr("📄 Office-студия"));
     if (AiPrivacyShield::isLocalPilotProfile()) {
         mCenterTabs->setCurrentIndex(1);
     }
@@ -237,6 +240,20 @@ void AiStandaloneMainWindow::setupMenus()
     toolsMenu->addAction(tr("📋 Ведомость изменений и сверка (без чата)…"), this, [this]() {
         if (mCenterTabs && mChangeRegisterWidget) {
             mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
+        }
+    });
+
+    toolsMenu->addAction(tr("📄 Office-студия (Word · Excel · PDF · Сборка тома)…"), this, [this]() {
+        if (mCenterTabs && mOfficeStudioWidget) {
+            mOfficeStudioWidget->setActiveTab(0);
+            mCenterTabs->setCurrentWidget(mOfficeStudioWidget);
+        }
+    });
+
+    toolsMenu->addAction(tr("📦 Мастер сборки тома (PDF + Манифест)…"), this, [this]() {
+        if (mCenterTabs && mOfficeStudioWidget) {
+            mOfficeStudioWidget->setActiveTab(3);
+            mCenterTabs->setCurrentWidget(mOfficeStudioWidget);
         }
     });
 

@@ -40,6 +40,7 @@ private slots:
     void testF02ContractAdapterRoundtripAndR15R16();
     void testF05ContractCompatibilitySchemasAndLegacyFixtures();
     void testAg01RecordedTransportAndReplayScenarios();
+    void testApp05OfficeChatToolsRedlineExcelPdfAndVolume();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -1473,6 +1474,174 @@ void tst_AiTestFixtures::testAg01RecordedTransportAndReplayScenarios()
     QVERIFY(!AiReplayComparator::compareRuns(runA, runDiff, &err));
 
     QCOMPARE(AiPrivacyShield::outboundCounters().totalNetworkAttempts(), quint64(0));
+}
+
+void tst_AiTestFixtures::testApp05OfficeChatToolsRedlineExcelPdfAndVolume()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1) generate_word_redline via AiAgentService
+    QString oldDocx, newDocx, sameDocx;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), oldDocx, newDocx, sameDocx, &err), qPrintable(err));
+    const QString redlineDocx = tmp.filePath(QStringLiteral("redline.docx"));
+
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // Schema registration & ReadOnly refusal for mutating Office tools
+    const QJsonArray toolDefs = svc.coreToolDefinitions();
+    QStringList defNames;
+    for (const QJsonValue &v : toolDefs) defNames.append(v.toObject().value(QStringLiteral("name")).toString());
+    QVERIFY(defNames.contains(QStringLiteral("generate_word_redline")));
+    QVERIFY(defNames.contains(QStringLiteral("recalculate_excel_formulas")));
+    QVERIFY(defNames.contains(QStringLiteral("read_pdf_pages")));
+    QVERIFY(defNames.contains(QStringLiteral("assemble_volume_release")));
+
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const QJsonObject deniedRedline = svc.executeTool(
+        QStringLiteral("generate_word_redline"),
+        QJsonObject{{QStringLiteral("old_file_path"), oldDocx},
+                    {QStringLiteral("new_file_path"), newDocx},
+                    {QStringLiteral("output_path"), redlineDocx}},
+        roCtx);
+    QVERIFY(!deniedRedline.value(QStringLiteral("ok")).toBool(true));
+
+    const QJsonObject redlineResp = svc.executeTool(
+        QStringLiteral("generate_word_redline"),
+        QJsonObject{{QStringLiteral("old_file_path"), oldDocx},
+                    {QStringLiteral("new_file_path"), newDocx},
+                    {QStringLiteral("output_path"), redlineDocx},
+                    {QStringLiteral("author"), QStringLiteral("Reviewer")}},
+        trusted);
+    QVERIFY2(redlineResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(redlineResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject redlineRes = redlineResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(QFileInfo::exists(redlineDocx));
+    QVERIFY(redlineRes.value(QStringLiteral("total_insertions")).toInt() +
+                redlineRes.value(QStringLiteral("total_deletions")).toInt() > 0);
+
+    // 2) recalculate_excel_formulas (eval + targeted cell edit recalc)
+    const QString xlsxIn = tmp.filePath(QStringLiteral("calc.xlsx"));
+    const QString xlsxOut = tmp.filePath(QStringLiteral("calc_edited.xlsx"));
+    const QString sheetXml = QStringLiteral(
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Item</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Val</t></is></c></row>"
+        "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>X</t></is></c><c r=\"B2\"><v>10</v></c></row>"
+        "<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>Y</t></is></c><c r=\"B3\"><v>20</v></c></row>"
+        "<row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>Sum</t></is></c><c r=\"B4\"><f>SUM(B2:B3)</f><v>30</v></c></row>");
+    QVERIFY2(AiTestFixtures::writeMinimalXlsx(xlsxIn, QStringLiteral("Spec"), sheetXml, &err), qPrintable(err));
+
+    const QJsonObject evalResp = svc.executeTool(
+        QStringLiteral("recalculate_excel_formulas"),
+        QJsonObject{{QStringLiteral("file_path"), xlsxIn}},
+        roCtx);
+    QVERIFY2(evalResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(evalResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject cells = evalResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("cells")).toObject();
+    QVERIFY(!cells.isEmpty());
+
+    const QJsonObject editResp = svc.executeTool(
+        QStringLiteral("recalculate_excel_formulas"),
+        QJsonObject{
+            {QStringLiteral("file_path"), xlsxIn},
+            {QStringLiteral("output_path"), xlsxOut},
+            {QStringLiteral("edits"), QJsonArray{QJsonObject{
+                {QStringLiteral("sheet_name"), QStringLiteral("Spec")},
+                {QStringLiteral("cell_ref"), QStringLiteral("B2")},
+                {QStringLiteral("number_value"), 50.0}
+            }}}
+        },
+        trusted);
+    QVERIFY2(editResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(editResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(xlsxOut));
+    const QJsonObject editAfterCells = editResp.value(QStringLiteral("result")).toObject()
+        .value(QStringLiteral("after_eval")).toObject()
+        .value(QStringLiteral("cells")).toObject();
+    bool saw70 = false;
+    for (auto it = editAfterCells.constBegin(); it != editAfterCells.constEnd(); ++it) {
+        const QJsonObject cObj = it.value().toObject().value(QStringLiteral("computed")).toObject();
+        if (qAbs(cObj.value(QStringLiteral("number")).toDouble() - 70.0) < 1e-6) saw70 = true;
+    }
+    QVERIFY(saw70);
+
+    // 3) read_pdf_pages on synthetic 2-page PDF
+    auto writeTextTwoPagePdf = [&](const QString &pdfPath) -> bool {
+        QList<QByteArray> objects(6);
+        const QByteArray s1("BT /F1 12 Tf 72 720 Td (Page 1 alpha) Tj ET\n");
+        const QByteArray s2("BT /F1 12 Tf 72 720 Td (Page 2 beta) Tj ET\n");
+        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+        objects[1] = "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>";
+        objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 5 0 R >>";
+        objects[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 6 0 R >>";
+        objects[4] = QByteArray("<< /Length ") + QByteArray::number(s1.size()) + " >>\nstream\n" + s1 + "\nendstream";
+        objects[5] = QByteArray("<< /Length ") + QByteArray::number(s2.size()) + " >>\nstream\n" + s2 + "\nendstream";
+        QByteArray pdf("%PDF-1.4\n");
+        QList<qint64> offs{0};
+        for (int i = 0; i < 6; ++i) {
+            offs << pdf.size();
+            pdf.append(QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n");
+        }
+        const qint64 xref = pdf.size();
+        pdf.append("xref\n0 7\n0000000000 65535 f \n");
+        for (int i = 1; i < offs.size(); ++i) pdf.append(QStringLiteral("%1 00000 n \n").arg(offs.at(i), 10, 10, QLatin1Char('0')).toLatin1());
+        pdf.append("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n");
+        QFile f(pdfPath);
+        if (!f.open(QIODevice::WriteOnly)) return false;
+        f.write(pdf);
+        return true;
+    };
+    const QString samplePdf = tmp.filePath(QStringLiteral("sample2p.pdf"));
+    QVERIFY(writeTextTwoPagePdf(samplePdf));
+
+    const QJsonObject pdfResp = svc.executeTool(
+        QStringLiteral("read_pdf_pages"),
+        QJsonObject{{QStringLiteral("file_path"), samplePdf},
+                    {QStringLiteral("page_range"), QStringLiteral("1-2")},
+                    {QStringLiteral("enable_ocr"), false}},
+        roCtx);
+    QVERIFY2(pdfResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(pdfResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject pdfRes = pdfResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(pdfRes.value(QStringLiteral("total_pages")).toInt(), 2);
+    QCOMPARE(pdfRes.value(QStringLiteral("pages")).toArray().size(), 2);
+
+    // 4) assemble_volume_release via AiAgentService
+    const QString deniedVol = svc.executeTool(
+        QStringLiteral("assemble_volume_release"),
+        QJsonObject{{QStringLiteral("volume_code"), QStringLiteral("KZH-1")},
+                    {QStringLiteral("project_name"), QStringLiteral("TestProj")},
+                    {QStringLiteral("output_dir"), tmp.filePath(QStringLiteral("vol_ro"))},
+                    {QStringLiteral("volume_base_name"), QStringLiteral("vol")}},
+        roCtx).value(QStringLiteral("error")).toString();
+    QVERIFY(!deniedVol.isEmpty());
+
+    const QString volOutDir = tmp.filePath(QStringLiteral("volume_out"));
+    const QJsonObject volResp = svc.executeTool(
+        QStringLiteral("assemble_volume_release"),
+        QJsonObject{
+            {QStringLiteral("volume_code"), QStringLiteral("КЖ-01")},
+            {QStringLiteral("project_name"), QStringLiteral("Тестовый том APP05")},
+            {QStringLiteral("output_dir"), volOutDir},
+            {QStringLiteral("volume_base_name"), QStringLiteral("tom_kzh")},
+            {QStringLiteral("entries"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("artifact_id"), QStringLiteral("sheet_pdf")},
+                    {QStringLiteral("kind"), QStringLiteral("pdf")},
+                    {QStringLiteral("section_code"), QStringLiteral("КЖ")},
+                    {QStringLiteral("title"), QStringLiteral("ЛистPdf")},
+                    {QStringLiteral("source_path"), samplePdf}
+                }
+            }}
+        },
+        trusted);
+    QVERIFY2(volResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(volResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject volRes = volResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(QFileInfo::exists(volRes.value(QStringLiteral("volume_pdf_path")).toString()));
+    QVERIFY(QFileInfo::exists(volRes.value(QStringLiteral("manifest_json_path")).toString()));
+    QVERIFY(volRes.value(QStringLiteral("total_pages")).toInt() >= 2);
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

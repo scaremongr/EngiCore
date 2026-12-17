@@ -1246,6 +1246,76 @@ QJsonArray AiAgentService::coreToolDefinitions()
         },
         {"action"}));
 
+    tools.append(makeToolDef(
+        "generate_word_redline",
+        "Compare two DOCX versions semantically and generate a Word document with genuine OOXML Track Changes (w:ins / w:del) redlines without Microsoft Word.",
+        false, "word",
+        QJsonObject{
+            {"old_file_path", propString("Path to the baseline/old DOCX file.")},
+            {"new_file_path", propString("Path to the revised/new DOCX file.")},
+            {"output_path", propString("Output path for the redline DOCX artifact.")},
+            {"author", propString("Reviewer author name written into OOXML revisions (default 'AiCore').")},
+            {"overwrite_dest", propBool("Allow overwriting an existing destination file (default false).")}
+        },
+        {"old_file_path", "new_file_path", "output_path"}));
+
+    tools.append(makeToolDef(
+        "recalculate_excel_formulas",
+        "Evaluate Excel workbook formulas locally in pure C++ (detecting stale caches, errors, and hidden-row dependencies), and optionally apply targeted cell edits to a new XLSX file.",
+        true, "excel",
+        QJsonObject{
+            {"file_path", propString("Path to the source XLSX workbook.")},
+            {"output_path", propString("Optional output XLSX path when applying targeted edits.")},
+            {"edits", propArray("Optional targeted cell edits (sheet_name, cell_ref, number_value | text_value | formula).",
+                                QJsonObject{
+                                    {"type", "object"},
+                                    {"properties", QJsonObject{
+                                        {"sheet_name", propString("Worksheet name.")},
+                                        {"cell_ref", propString("Cell reference, e.g. 'B2'.")},
+                                        {"number_value", QJsonObject{{"type", "number"}, {"description", "Numeric value to set."}}},
+                                        {"text_value", propString("Text string to set.")},
+                                        {"formula", propString("Formula string to set (e.g. '=SUM(B2:B3)').")}
+                                    }}
+                                })}
+        },
+        {"file_path"}));
+
+    tools.append(makeToolDef(
+        "read_pdf_pages",
+        "Read selected PDF pages (1-based ranges like '1-3,5') with automatic rotation normalization, optional cropped region, text-layer/OCR provenance, and deduplication.",
+        true, "expertise",
+        QJsonObject{
+            {"file_path", propString("Path to the PDF file.")},
+            {"page_range", propString("Optional 1-based page range, e.g. '1-2,4' (omit for all pages).")},
+            {"enable_ocr", propBool("Run Windows OCR on scan pages lacking a text layer (default true).")},
+            {"render_dpi", propInt("Render DPI for scan inspection/OCR (72..300, default 150).")}
+        },
+        {"file_path"}));
+
+    tools.append(makeToolDef(
+        "assemble_volume_release",
+        "Assemble PDF/DOCX/XLSX deliverables into a single release volume PDF with sheet index, bookmarks, mapped review remarks, untouched parts SHA-256 protocol, and JSON manifest.",
+        false, "deliverables",
+        QJsonObject{
+            {"volume_code", propString("Volume designation/code, e.g. 'ТОМ 1 · ЭОМ'.")},
+            {"project_name", propString("Project name written to the release manifest.")},
+            {"output_dir", propString("Output directory for assembled PDF and manifest JSON.")},
+            {"volume_base_name", propString("Base filename (without extension) for output artifacts.")},
+            {"overwrite_dest", propBool("Allow overwriting existing release output (default false).")},
+            {"entries", propArray("Ordered list of deliverable artifacts.",
+                                  QJsonObject{
+                                      {"type", "object"},
+                                      {"properties", QJsonObject{
+                                          {"artifact_id", propString("Unique artifact ID.")},
+                                          {"kind", propString("Kind: 'pdf', 'docx', or 'xlsx'.")},
+                                          {"title", propString("Human title shown in TOC/bookmarks.")},
+                                          {"section_code", propString("Section code, e.g. 'ПЗ', 'ЭОМ'.")},
+                                          {"source_path", propString("Path to the source file.")}
+                                      }}
+                                  })}
+        },
+        {"volume_code", "output_dir", "volume_base_name", "entries"}));
+
         return tools;
     }();
     return s_coreTools;
