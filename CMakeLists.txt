@@ -102,6 +102,7 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiPortableSecretAndSiemAdapter.h
     src/core/security/AiProviderQualificationController.h
     src/core/security/AiScopedDlpReleaseVault.h
+    src/core/security/AiSecurityAuditCenter.h
     src/core/security/AiSecurityDecisionJournal.h
     src/core/security/AiUnifiedPolicyEngine.h
     src/core/security/AiVisionPrivacyGate.h
@@ -179,6 +180,7 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiPortableSecretAndSiemAdapter.cpp
     src/core/security/AiProviderQualificationController.cpp
     src/core/security/AiScopedDlpReleaseVault.cpp
+    src/core/security/AiSecurityAuditCenter.cpp
     src/core/security/AiSecurityDecisionJournal.cpp
     src/core/security/AiUnifiedPolicyEngine.cpp
     src/core/security/AiVisionPrivacyGate.cpp
@@ -255,6 +257,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiMarkdownViewer.h
         src/ui/AiPlanReviewDialog.h
         src/ui/AiSchedulesUi.h
+        src/ui/AiSecurityAuditWidget.h
         src/ui/AiSessionsSidebar.h
         src/ui/AiSettingsDialog.h
         src/ui/AiTranscriptRenderer.h
@@ -272,6 +275,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiMarkdownViewer.cpp
         src/ui/AiPlanReviewDialog.cpp
         src/ui/AiSchedulesUi.cpp
+        src/ui/AiSecurityAuditWidget.cpp
         src/ui/AiSessionsSidebar.cpp
         src/ui/AiSettingsDialog.cpp
         src/ui/AiTranscriptRenderer.cpp

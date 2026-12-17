@@ -14,6 +14,7 @@
 #include "security/AiPortableSecretAndSiemAdapter.h"
 #include "security/AiProviderQualificationController.h"
 #include "security/AiScopedDlpReleaseVault.h"
+#include "security/AiSecurityAuditCenter.h"
 #include "security/AiSecurityDecisionJournal.h"
 #include "security/AiUnifiedPolicyEngine.h"
 #include "security/AiVisionPrivacyGate.h"
@@ -52,6 +53,7 @@ private slots:
     void testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics();
     void testSec10ProviderQualificationAdminGateRiskMatrixAndMidSessionRevocation();
     void testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegration();
+    void testApp01SecurityAuditCenterLiveDlpMappingsMarkdownAndSiemExport();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -1274,6 +1276,148 @@ void tst_AiSecurity::testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegratio
     QCOMPARE(erasure.decisionCode, QStringLiteral("erasure_verified"));
     QVERIFY(!QDir(eraseRoot).exists());
     QCOMPARE(osStore.containsSecret(okKeyRefPath), false);
+}
+
+void tst_AiSecurity::testApp01SecurityAuditCenterLiveDlpMappingsMarkdownAndSiemExport()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    struct AuditOverrideReset {
+        ~AuditOverrideReset() { AiSecurityAuditCenter::instance().setAuditRootDirOverride(QString()); }
+    } resetGuard;
+
+    const QString auditRoot = tmp.filePath(QStringLiteral("sec_audit"));
+    AiSecurityAuditCenter::instance().setAuditRootDirOverride(auditRoot);
+
+    // 1. Exercise real AiDlpVault masking & snapshotMappings()
+    AiDlpVault vault;
+    AiDlpMaskOptions opts;
+    opts.maskRequisitesAndContacts = true;
+    opts.maskPeople = true;
+    opts.maskAddressesAndPaths = true;
+    vault.setMaskOptions(opts);
+
+    const QString secretFio = QStringLiteral("Смирнов Алексей Петрович");
+    const QString secretInn = QStringLiteral("7707083893");
+    const QString secretTerm = QStringLiteral("СИНТ_ОБЪЕКТ_СЕВЕР");
+    const QJsonArray rawMsgs{
+        QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"),
+             QStringLiteral("Заказчик %1 (ИНН %2) по объекту %3 прислал чертёж C:\\Projects\\North\\plan.dwg.")
+                 .arg(secretFio, secretInn, secretTerm)}
+        }
+    };
+    AiOutboundTransformStats stats;
+    const QJsonArray maskedMsgs = vault.prepareOutboundMessages(
+        rawMsgs, /*applyMasking=*/true, /*blockVisionImages=*/true, {secretTerm}, &stats);
+    QVERIFY(stats.maskedOccurrences >= 3);
+    const QList<AiDlpMaskMappingEntry> mappings = vault.snapshotMappings();
+    QVERIFY(mappings.size() >= 2);
+    const QString preview = AiSecurityAuditCenter::buildMaskedMessagesPreview(maskedMsgs);
+    QVERIFY(!preview.contains(secretFio));
+    QVERIFY(!preview.contains(secretInn));
+    QVERIFY(!preview.contains(secretTerm));
+
+    // 2. Record an allowed event with mappings + preview, plus a blocked event
+    AiSecurityAuditEvent evAllowed;
+    evAllowed.channel = QStringLiteral("chat");
+    evAllowed.outcome = QStringLiteral("allowed");
+    evAllowed.decisionCode = QStringLiteral("outbound_allowed");
+    evAllowed.basis = QStringLiteral("Запрос обезличен DLP и разрешён политикой.");
+    evAllowed.providerId = QStringLiteral("corp_cloud");
+    evAllowed.providerName = QStringLiteral("Corp Cloud");
+    evAllowed.providerTier = QStringLiteral("russian_cloud");
+    evAllowed.host = QStringLiteral("llm.corp.local");
+    evAllowed.model = QStringLiteral("model-pro");
+    evAllowed.messageCount = 1;
+    evAllowed.payloadBytes = 420;
+    evAllowed.imagesStripped = 1;
+    evAllowed.zdrApplied = true;
+    evAllowed.dlpMaskedOccurrences = stats.maskedOccurrences;
+    evAllowed.dlpUniqueTokens = stats.uniqueMaskedItems;
+    evAllowed.sourceFiles = {QStringLiteral("plan.dwg")};
+    evAllowed.outboundMaskedPreview = preview;
+    const QString serialized = QString::fromUtf8(QJsonDocument(maskedMsgs).toJson(QJsonDocument::Compact));
+    for (AiDlpMaskMappingEntry e : mappings) {
+        e.occurrences = qMax(1, int(serialized.count(e.token)));
+        evAllowed.maskMappings.append(e);
+        evAllowed.categoryCounts[e.category] = evAllowed.categoryCounts.value(e.category, 0) + e.occurrences;
+    }
+    QVERIFY(AiSecurityAuditCenter::instance().recordEvent(evAllowed).ok);
+
+    AiSecurityAuditEvent evBlocked;
+    evBlocked.channel = QStringLiteral("link_guard");
+    evBlocked.outcome = QStringLiteral("blocked");
+    evBlocked.decisionCode = QStringLiteral("external_link_blocked");
+    evBlocked.basis = QStringLiteral("Внешняя ссылка отклонена политикой LocalPilot.");
+    evBlocked.providerName = QStringLiteral("HTTPS");
+    evBlocked.host = QStringLiteral("untrusted.example");
+    QVERIFY(AiSecurityAuditCenter::instance().recordEvent(evBlocked).ok);
+
+    // 3. Decision journal on disk contains ZERO raw secrets/originals & passes SHA-256 verification
+    const AiJournalIntegrityReport chain = AiSecurityAuditCenter::instance().verifyDecisionChain();
+    QCOMPARE(chain.valid, true);
+    QCOMPARE(chain.verifiedRecordCount, 2);
+
+    QFile decFile(auditRoot + QStringLiteral("/decisions/decision_journal.jsonl"));
+    QVERIFY(decFile.open(QIODevice::ReadOnly));
+    const QByteArray decBytes = decFile.readAll();
+    QVERIFY(!decBytes.contains(secretFio.toUtf8()));
+    QVERIFY(!decBytes.contains(secretInn.toUtf8()));
+    QVERIFY(!decBytes.contains(secretTerm.toUtf8()));
+
+    // On Windows local_details.jsonl stores originals protected via DPAPI (not plaintext)
+#ifdef Q_OS_WIN
+    QFile detFile(auditRoot + QStringLiteral("/local_details.jsonl"));
+    QVERIFY(detFile.open(QIODevice::ReadOnly));
+    const QByteArray detBytes = detFile.readAll();
+    QVERIFY(detBytes.contains("dpapi:v1:"));
+    QVERIFY(!detBytes.contains(secretFio.toUtf8()));
+    QVERIFY(!detBytes.contains(secretInn.toUtf8()));
+#endif
+
+    // 4. Markdown report WITH decryption shows original->token mappings; WITHOUT decryption contains zero originals
+    AiSecurityAuditReportOptions fullOpts;
+    fullOpts.includeMaskDecryptionTable = true;
+    fullOpts.includeOutboundPreviews = true;
+    const QString fullMd = AiSecurityAuditCenter::instance().generateMarkdownReport(fullOpts);
+    QVERIFY(fullMd.contains(secretInn));
+    QVERIFY(fullMd.contains(secretTerm));
+    QVERIFY(fullMd.contains(QStringLiteral("## 3. Сводка DLP-маскировки")));
+    QVERIFY(fullMd.contains(QStringLiteral("external_link_blocked")));
+
+    AiSecurityAuditReportOptions sanitizedOpts;
+    sanitizedOpts.includeMaskDecryptionTable = false;
+    sanitizedOpts.includeOutboundPreviews = true;
+    const QString sanitizedMd = AiSecurityAuditCenter::instance().generateMarkdownReport(sanitizedOpts);
+    QVERIFY(!sanitizedMd.contains(secretFio));
+    QVERIFY(!sanitizedMd.contains(secretInn));
+    QVERIFY(!sanitizedMd.contains(secretTerm));
+    QVERIFY(sanitizedMd.contains(QStringLiteral("## 3. Сводка DLP-маскировки")));
+
+    // 5. File exports (.md, .json OCSF, .cef SIEM)
+    const QString mdOut = tmp.filePath(QStringLiteral("audit.md"));
+    const QString jsonOut = tmp.filePath(QStringLiteral("siem.json"));
+    const QString cefOut = tmp.filePath(QStringLiteral("siem.cef"));
+    QVERIFY(AiSecurityAuditCenter::instance().exportMarkdownReport(mdOut, fullOpts));
+    QVERIFY(AiSecurityAuditCenter::instance().exportSiemBundle(jsonOut, /*cefFormat=*/false));
+    QVERIFY(AiSecurityAuditCenter::instance().exportSiemBundle(cefOut, /*cefFormat=*/true));
+
+    QFile siemJsonFile(jsonOut);
+    QVERIFY(siemJsonFile.open(QIODevice::ReadOnly));
+    const QByteArray sj = siemJsonFile.readAll();
+    QVERIFY(!sj.contains(secretInn.toUtf8()));
+    QVERIFY(!sj.contains(secretTerm.toUtf8()));
+    const QJsonObject siemObj = QJsonDocument::fromJson(sj).object();
+    QCOMPARE(siemObj.value(QStringLiteral("payload_included")).toBool(), false);
+    QCOMPARE(siemObj.value(QStringLiteral("event_count")).toInt(), 2);
+
+    QFile siemCefFile(cefOut);
+    QVERIFY(siemCefFile.open(QIODevice::ReadOnly));
+    const QByteArray cefData = siemCefFile.readAll();
+    QVERIFY(cefData.contains("CEF:0|AiCore|SecurityDecisionGate|1.0|"));
+    QVERIFY(!cefData.contains(secretInn.toUtf8()));
 }
 
 QTEST_MAIN(tst_AiSecurity)
