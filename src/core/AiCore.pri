@@ -54,6 +54,7 @@ HEADERS += \
     $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
+    $$PWD/engineering/AiMepGraphExtractor.h \
     $$PWD/engineering/AiSpatialClashEngine.h \
     $$PWD/intl/AiComplexScriptEngine.h \
     $$PWD/intl/AiDrawingProfile.h \
@@ -147,6 +148,7 @@ SOURCES += \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
+    $$PWD/engineering/AiMepGraphExtractor.cpp \
     $$PWD/engineering/AiSpatialClashEngine.cpp \
     $$PWD/intl/AiComplexScriptEngine.cpp \
     $$PWD/intl/AiDrawingProfile.cpp \
