@@ -158,6 +158,8 @@ namespace AiDwgCore
                     return DwgGeometryModifier.ModifyGeometry(req);
                 case "capabilities":
                     return DwgProtocolInfo.BuildCapabilitiesPayload();
+                case "convert_units":
+                    return UnitCatalog.HandleRequest(req);
 
                 // Milestone 3: Spatial-topological engine
                 case "query_spatial":
