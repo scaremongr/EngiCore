@@ -1774,7 +1774,12 @@ namespace AiDwgCore.Builder
             if (modelSpace?.Entities == null || addedEntities == null || addedEntities.Count == 0)
                 return outArr;
 
-            var newSegs = new List<(string handle, CurvePiece2D piece, Box2D box)>();
+            var newSegs = new List<(string handle, VisibleCurve2D piece, Box2D box)>();
+            void WarnUnsupported()
+            {
+                const string message = "new_intersections: неполная проверка, не удалось вычислить пересечения эллиптической дуги.";
+                if (!warnings.Contains(message)) warnings.Add(message);
+            }
             var newUnion = Box2D.Empty;
             const int maxPieces = 300;
             bool partial = false;
@@ -1786,14 +1791,18 @@ namespace AiDwgCore.Builder
                     partial = true;
                     continue;
                 }
-                var pieces = CurvePiece2D.Extract(ent, Xform2D.Identity);
-                if (pieces == null) continue;
+                var pieces = VisibleCurve2D.Extract(ent, Xform2D.Identity);
+                if (pieces == null)
+                {
+                    if (ent is Ellipse) WarnUnsupported();
+                    continue;
+                }
                 string handle = DwgHelpers.FormatHandle(ent.Handle);
                 foreach (var piece in pieces)
                 {
                     if (newSegs.Count == maxPieces) { partial = true; break; }
                     var box = piece.Bounds;
-                    if (!box.IsValid || piece.Length <= 1e-4) continue;
+                    if (!box.IsValid || piece.ParameterScale <= 1e-4) continue;
                     newSegs.Add((handle, piece, box));
                     newUnion.Include(box);
                 }
@@ -1847,12 +1856,13 @@ namespace AiDwgCore.Builder
                     skippedLong = true;
                     continue;
                 }
-                var existing = CurvePiece2D.Extract(ex, Xform2D.Identity);
+                var existing = VisibleCurve2D.Extract(ex, Xform2D.Identity);
                 if (existing == null)
                 {
+                    if (ex is Ellipse) { WarnUnsupported(); continue; }
                     var sampled = SpatialIndexer.ExtractEntitySegments(ex, Xform2D.Identity);
                     if (sampled.Count > 120) { skippedLong = true; continue; }
-                    existing = sampled.Select(s => new CurvePiece2D(s.A, s.B)).ToArray();
+                    existing = sampled.Select(s => new VisibleCurve2D(new CurvePiece2D(s.A, s.B))).ToArray();
                 }
 
                 foreach (var ns in newSegs)
@@ -1864,13 +1874,21 @@ namespace AiDwgCore.Builder
 
                     foreach (var piece in existing)
                     {
-                        var contacts = CurveIntersections2D.Find(ns.piece, piece);
-                        if (contacts.Tangent || contacts.Overlap) continue;
-                        bool Interior(XY p) => ns.piece.Interior(p, endpointTol) && piece.Interior(p, endpointTol);
-                        XY hit;
-                        if (contacts.Count > 0 && Interior(contacts.First)) hit = contacts.First;
-                        else if (contacts.Count > 1 && Interior(contacts.Second)) hit = contacts.Second;
-                        else continue;
+                        if (!VisibleCurve2D.TryContacts(ns.piece, piece, out var contacts))
+                        {
+                            WarnUnsupported();
+                            continue;
+                        }
+                        if (contacts.Overlap) continue;
+                        XY hit = default;
+                        int k = 0;
+                        for (; k < contacts.Count; k++)
+                        {
+                            if (contacts.IsTangent(k)) continue;
+                            hit = contacts.PointAt(k);
+                            if (ns.piece.Interior(hit, endpointTol) && piece.Interior(hit, endpointTol)) break;
+                        }
+                        if (k == contacts.Count) continue;
                         seenPairs.Add(pairKey);
                         outArr.Add(new JObject
                         {

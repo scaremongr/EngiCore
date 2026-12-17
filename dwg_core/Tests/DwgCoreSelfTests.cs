@@ -88,6 +88,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_conic_clearance");
             ConicContactTests.CheckDocument(dir, Assert);
             passed.Add("cad03_conic_dwg");
+            ConicContactTests.CheckEdits(dir, Assert);
+            passed.Add("cad03_conic_edits");
             EllipticClipTests.CheckCrossings(Assert);
             passed.Add("cad03_elliptic_line_contacts");
             EllipticClipTests.CheckClashes(dir, Assert);
