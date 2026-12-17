@@ -49,6 +49,7 @@ private slots:
     void testAg11SpecialistDelegationIsolationDepthLimitAndComparison();
     void testAg12MultiTurnEvalBankScoringAndModelComparison();
     void testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists();
+    void testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -1503,6 +1504,84 @@ void tst_AiAgentRuntime::testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndS
     QCOMPARE(cancelRunner.state(), AiAgentRunState::WaitingInput);
     QCOMPARE(cancelRunner.cancel(cancelRunner.stateVersion()).accepted, true);
     QCOMPARE(cancelRunner.state(), AiAgentRunState::Cancelled);
+}
+
+void tst_AiAgentRuntime::testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Scheduler checkpoint persistence & resumption across restarts
+    const QString schedFile = tmp.filePath(QStringLiteral("schedules.json"));
+    const QString cpDir = tmp.filePath(QStringLiteral("checkpoints"));
+    {
+        AiSchedulerManager sched(nullptr, schedFile);
+        sched.setCheckpointStorageDir(cpDir);
+
+        AiRunCheckpoint cpWait;
+        cpWait.runId = QStringLiteral("sched_run_app03_1");
+        cpWait.sessionId = QStringLiteral("sess_app03_1");
+        cpWait.channel = QStringLiteral("scheduled_task");
+        cpWait.scheduledTaskId = QStringLiteral("task_1");
+        cpWait.state = AiAgentRunState::WaitingInput;
+        cpWait.stateVersion = 3;
+        cpWait.stepCount = 2;
+        cpWait.pendingQuestion = QStringLiteral("Утвердить отправку отчёта?");
+        cpWait.pendingOptions = {QStringLiteral("Да"), QStringLiteral("Нет")};
+        QVERIFY2(sched.saveRunCheckpoint(cpWait, &err), qPrintable(err));
+
+        // Unknown future schema v99 checkpoint must stay read-only and refuse resume
+        AiRunCheckpoint cpFuture;
+        cpFuture.runId = QStringLiteral("sched_run_app03_v99");
+        cpFuture.sessionId = QStringLiteral("sess_v99");
+        cpFuture.state = AiAgentRunState::WaitingApproval;
+        cpFuture.checkpointVersion = 99;
+        AiRunCheckpointStore cpStore(cpDir);
+        QVERIFY2(cpStore.saveCheckpointAtomic(cpFuture, &err), qPrintable(err));
+        QFile futFile(cpStore.checkpointFilePath(cpFuture.runId));
+        QVERIFY(futFile.open(QIODevice::ReadOnly));
+        QJsonObject futObj = QJsonDocument::fromJson(futFile.readAll()).object();
+        futFile.close();
+        futObj.insert(QStringLiteral("checkpoint_version"), 99);
+        QVERIFY(futFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        futFile.write(QJsonDocument(futObj).toJson());
+        futFile.close();
+    }
+
+    // Reload cleanly in a second AiSchedulerManager instance
+    AiSchedulerManager schedReloaded(nullptr, schedFile);
+    schedReloaded.setCheckpointStorageDir(cpDir);
+    QCOMPARE(schedReloaded.listAllCheckpoints().size(), 2);
+    const QList<AiRunCheckpoint> waiting = schedReloaded.listWaitingCheckpoints();
+    QCOMPARE(waiting.size(), 2);
+
+    const QJsonObject cpToolRes = schedReloaded.executeTool(QJsonObject{{QStringLiteral("action"), QStringLiteral("list_checkpoints")}});
+    QCOMPARE(cpToolRes.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(cpToolRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("waiting_count")).toInt(), 2);
+
+    // Resuming future unknown v99 checkpoint fails cleanly
+    const AiRunContext validCtx = AiRunContext::create(
+        QStringLiteral("scheduler"),
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("scheduler"), false));
+    QCOMPARE(schedReloaded.resumeWaitingCheckpoint(QStringLiteral("sched_run_app03_v99"), validCtx, nullptr, &err), false);
+    QVERIFY(!err.isEmpty());
+
+    // Cancelled context refuses resume even for valid v2 checkpoint
+    AiRunContext cancelledCtx = AiRunContext::create(
+        QStringLiteral("scheduler"),
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("scheduler"), false));
+    cancelledCtx.cancel();
+    QCOMPARE(schedReloaded.resumeWaitingCheckpoint(QStringLiteral("sched_run_app03_1"), cancelledCtx, nullptr, &err), false);
+
+    // Valid context resumes waiting checkpoint and emits signal
+    QString resumedRunId;
+    QObject::connect(&schedReloaded, &AiSchedulerManager::checkpointResumeRequested,
+                     &schedReloaded, [&](const QString &rid, const QString &) { resumedRunId = rid; });
+    AiRunCheckpoint resumed;
+    QVERIFY2(schedReloaded.resumeWaitingCheckpoint(QStringLiteral("sched_run_app03_1"), validCtx, &resumed, &err), qPrintable(err));
+    QCOMPARE(resumedRunId, QStringLiteral("sched_run_app03_1"));
+    QCOMPARE(resumed.pendingQuestion, QStringLiteral("Утвердить отправку отчёта?"));
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

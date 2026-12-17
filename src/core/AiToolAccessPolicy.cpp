@@ -480,6 +480,11 @@ QString AiToolAccessPolicy::normalizeScheduleAction(const QString &rawAction,
         if (isValidOut) *isValidOut = true;
         return QStringLiteral("run_now");
     }
+    if (action == QLatin1String("list_checkpoints") ||
+        action == QLatin1String("checkpoints")) {
+        if (isValidOut) *isValidOut = true;
+        return QStringLiteral("list_checkpoints");
+    }
 
     if (isValidOut) *isValidOut = false;
     return action;
@@ -580,7 +585,7 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         bool validAction = false;
         const QString act = normalizeScheduleAction(
             normalizedArgs.value(QStringLiteral("action")).toString(), &validAction);
-        if (validAction && act == QLatin1String("list")) {
+        if (validAction && (act == QLatin1String("list") || act == QLatin1String("list_checkpoints"))) {
             return AiToolEffect::ScheduleRead;
         }
         return AiToolEffect::ScheduleMutate;

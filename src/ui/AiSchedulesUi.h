@@ -23,6 +23,7 @@ class QSpinBox;
 class QTimer;
 class QToolButton;
 class AiSchedulerManager;
+struct AiRunCheckpoint;
 
 /// Pure presentation/reveal decision computed when a scheduled task triggers or completes.
 /// Decouples window-reveal and focus-preservation policy from VProject singletons so it is 100% unit-testable.
@@ -99,8 +100,10 @@ public:
     void setDarkTheme(bool dark);
     void setCompactHeaderCloseVisible(bool visible);
     void setSchedules(const QList<AiScheduledTask> &tasks);
+    void setWaitingCheckpoints(const QList<AiRunCheckpoint> &checkpoints);
 
     int rowCount() const;
+    int waitingCheckpointCount() const { return mCheckpoints.size(); }
 
 signals:
     void createRequested();
@@ -109,20 +112,33 @@ signals:
     void runNowRequested(const QString &taskId);
     void openSessionRequested(const QString &sessionId);
     void deleteRequested(const QString &taskId);
+    void resumeCheckpointRequested(const QString &runId);
     void closeRequested();
 
 private:
+    struct CheckpointEntry {
+        QString runId;
+        QString sessionId;
+        QString stateLabel;
+        QString summary;
+        bool readOnlyUnknown = false;
+    };
+
     void applyTheme();
     void rebuildList();
+    void rebuildCheckpointsList();
 
     bool mDark = false;
     QList<AiScheduledTask> mTasks;
+    QList<CheckpointEntry> mCheckpoints;
 
     QLabel *mHeaderTitle = nullptr;
     QPushButton *mNewBtn = nullptr;
     QToolButton *mCloseBtn = nullptr;
     QListWidget *mList = nullptr;
     QLabel *mEmptyLabel = nullptr;
+    QLabel *mCheckpointsHeader = nullptr;
+    QListWidget *mCheckpointsList = nullptr;
 };
 
 /// Standalone dialog wrapper around AiSchedulesPanel (opened e.g. from MainWindow status bar
@@ -136,9 +152,12 @@ public:
                                QWidget *parent = nullptr);
 
     void setDarkTheme(bool dark);
+    int waitingCheckpointCount() const;
+    bool triggerResumeCheckpoint(const QString &runId, QString *errOut = nullptr);
 
 signals:
     void openSessionRequested(const QString &sessionId);
+    void resumeCheckpointRequested(const QString &runId);
 
 private slots:
     void refreshFromManager();
@@ -147,6 +166,7 @@ private slots:
     void onToggleEnabledRequested(const QString &taskId, bool enabled);
     void onRunNowRequested(const QString &taskId);
     void onDeleteRequested(const QString &taskId);
+    void onResumeCheckpointRequested(const QString &runId);
 
 private:
     AiSchedulerManager *mScheduler = nullptr;

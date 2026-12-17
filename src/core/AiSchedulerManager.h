@@ -12,6 +12,8 @@
 #include <QString>
 
 class QTimer;
+struct AiRunCheckpoint;
+struct AiRunContext;
 
 /// Persistent cron & one-shot scheduler daemon + agent tool executor for VProject AI.
 /// Lives in AiModule for the entire lifetime of VProject (even while AiChatDockWidget is closed),
@@ -72,10 +74,27 @@ public:
 
     static QString generateTaskId();
 
+    /// Persistent RunCheckpointStore integration (APP03 / AG06)
+    QString checkpointStorageDir() const { return mCheckpointDir; }
+    void setCheckpointStorageDir(const QString &dirPath);
+    bool saveRunCheckpoint(const AiRunCheckpoint &checkpoint, QString *errOut = nullptr);
+    bool loadRunCheckpoint(const QString &runId,
+                           AiRunCheckpoint &out,
+                           bool *readOnlyUnknownOut = nullptr,
+                           QString *errOut = nullptr) const;
+    QList<AiRunCheckpoint> listWaitingCheckpoints() const;
+    QList<AiRunCheckpoint> listAllCheckpoints() const;
+    bool resumeWaitingCheckpoint(const QString &runId,
+                                 const AiRunContext &reauthorizedCtx,
+                                 AiRunCheckpoint *resumedOut = nullptr,
+                                 QString *errOut = nullptr);
+
 signals:
     void schedulesChanged();
     void taskTriggered(const AiScheduledTask &task);
     void taskRunCompleted(const AiScheduledTask &task, bool ok, const QString &previewOrError);
+    void checkpointsChanged();
+    void checkpointResumeRequested(const QString &runId, const QString &sessionId);
 
 private slots:
     void onPollTimeout();
@@ -88,6 +107,7 @@ private:
     void fireTaskInternal(int idx, const QDateTime &fireTime, bool manualTrigger);
 
     QString mStoragePath;
+    QString mCheckpointDir;
     QList<AiScheduledTask> mTasks;
     QSet<QString> mRunningTaskIds;
     QTimer *mTimer = nullptr;

@@ -4,7 +4,10 @@
 #include "AiCoreUi_global.h"
 #include "AiImageViewerDialog.h"
 #include "AiTranscriptRenderer.h"
+#include "artifacts/AiDraftTransaction.h"
 #include "documents/AiWordVisualPreviewEngine.h"
+#include "runtime/AiEditSelfVerificationGate.h"
+#include "runtime/AiPlanStagingService.h"
 
 #include <QDialog>
 #include <QJsonObject>
@@ -81,6 +84,18 @@ public:
     QString displayedVisualDiagnostics() const;
     bool isAsyncPreviewBusy() const { return mAsyncPreviewBusy; }
 
+    /// APP03 Core PlanStaging + DraftTransaction + EditSelfVerificationGate accessors
+    AiStagedPlanSnapshot corePlanSnapshot() const;
+    AiEditVerificationOutcome verificationOutcomeForRow(int row) const;
+    AiPublishReceipt recoveredDraftReceiptForRow(int row) const;
+    bool rerunVerificationForRow(int row);
+    bool applyQuickEditViaCorePlan(int row,
+                                   const QJsonObject &patch,
+                                   const QString &branchDisplayPath = QString(),
+                                   QString *errOut = nullptr);
+    QString verificationSummaryText() const;
+    int blockedActionCount() const;
+
 signals:
     void linkActivated(const QUrl &url);
     void asyncWordVisualPreviewReady(quint64 generation, bool ok);
@@ -106,6 +121,9 @@ private:
     void onOpenFullscreenGallery();
     CachedActionVisuals loadVisualsForAction(const AiStagedAction &act);
     void syncCompareSheetAt(int pageIndex);
+    void syncCorePlanStaging();
+    QString actionKeyForRow(int row) const;
+    void refreshVerificationUiForRow(int row);
 
     QList<AiStagedAction> *mActions = nullptr;
     AiAgentService *mService = nullptr;
@@ -156,6 +174,17 @@ private:
 
     // Tab 2: Technical JSON Parameters
     QPlainTextEdit *mJsonView = nullptr;
+
+    // Tab 3: APP03 Self-Verification & Draft Transaction Inspector
+    QLabel *mVerificationBadge = nullptr;
+    QPlainTextEdit *mVerificationView = nullptr;
+    QPushButton *mRerunVerifyBtn = nullptr;
+
+    // Core staging & verification state (APP03)
+    AiPlanStagingService mCoreStagingService;
+    QString mCorePlanId;
+    QHash<QString, AiEditVerificationOutcome> mVerificationByActionId;
+    QHash<QString, AiPublishReceipt> mRecoveredDraftReceipts;
 
     // Footer controls
     QLineEdit *mFeedbackEdit = nullptr;

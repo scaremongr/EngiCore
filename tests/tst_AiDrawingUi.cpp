@@ -5,10 +5,15 @@
 #include "AiDrawingMarkupModel.h"
 #include "AiDwgEngine.h"
 #include "AiLlmClient.h"
+#include "AiPlanReviewDialog.h"
+#include "AiSchedulerManager.h"
+#include "AiSchedulesUi.h"
 #include "AiSecurityAuditWidget.h"
 #include "AiTestFixtures.h"
+#include "artifacts/AiDraftTransaction.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiSpecialistDelegator.h"
 #include "security/AiSecurityAuditCenter.h"
 
@@ -61,6 +66,7 @@ private slots:
     void testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation();
     void testApp01SecurityAuditWidgetAndMarkdownReportUi();
     void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
+    void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -574,6 +580,103 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     QVERIFY(bar->runnerStateText().contains(QStringLiteral("Отменён")));
 
     delete pane;
+}
+
+void tst_AiDrawingUi::testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Build genuine edited DOCX pair + identical zero-effect pair + DraftTransaction journal
+    const QString beforeDoc = tmp.filePath(QStringLiteral("before_app03.docx"));
+    const QString afterDoc = tmp.filePath(QStringLiteral("after_app03.docx"));
+    const QString zeroDoc = tmp.filePath(QStringLiteral("zero_app03.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+        beforeDoc, QStringLiteral("До"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Исходный текст")}}},
+        &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+        afterDoc, QStringLiteral("После"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Обновлённый текст ПЗ")}}},
+        &err), qPrintable(err));
+    QVERIFY(QFile::copy(beforeDoc, zeroDoc));
+
+    // Persist a DraftTransaction journal pointing to afterDoc
+    AiDraftTransaction tx;
+    const AiRunContext txCtx = AiRunContext::create(
+        QStringLiteral("interactive_chat"), AiToolExecutionContext::makeTrustedProgrammatic());
+    const QString txDir = tmp.filePath(QStringLiteral("tx"));
+    const QString journalDir = tmp.filePath(QStringLiteral("journals"));
+    QVERIFY2(tx.begin(txCtx, QStringLiteral("docx"), {}, tmp.filePath(QStringLiteral("final_app03.docx")),
+                      txDir, tmp.filePath(QStringLiteral("work")), journalDir, true, &err), qPrintable(err));
+    QVERIFY(QFile::remove(tx.stagingPath()) || !QFile::exists(tx.stagingPath()));
+    QVERIFY(QFile::copy(afterDoc, tx.stagingPath()));
+    QVERIFY2(tx.stageProducedArtifact({}, QStringLiteral("sec-v2"), true, &err), qPrintable(err));
+    const QString journalPath = tx.journalFilePath();
+
+    AiStagedAction okAct;
+    okAct.id = QStringLiteral("act_ok_docx");
+    okAct.toolName = QStringLiteral("update_plot_metadata");
+    okAct.summary = QStringLiteral("Обновить метаданные и ПЗ");
+    okAct.baseFilePath = beforeDoc;
+    okAct.previewFilePath = afterDoc;
+    okAct.draftJournalPath = journalPath;
+    okAct.arguments = QJsonObject{{QStringLiteral("plot_id"), 101}, {QStringLiteral("code"), QStringLiteral("01-ЭОМ")}};
+
+    AiStagedAction zeroAct;
+    zeroAct.id = QStringLiteral("act_zero_docx");
+    zeroAct.toolName = QStringLiteral("load_document_file");
+    zeroAct.summary = QStringLiteral("Нулевая правка без отличий");
+    zeroAct.baseFilePath = beforeDoc;
+    zeroAct.previewFilePath = zeroDoc;
+    zeroAct.arguments = QJsonObject{{QStringLiteral("file_path"), zeroDoc}, {QStringLiteral("code"), QStringLiteral("02-АТМ")}};
+
+    QList<AiStagedAction> actions{okAct, zeroAct};
+    AiPlanReviewDialog dlg(&actions, false);
+
+    // Row 0 passes EditSelfVerificationGate and recovers DraftTransaction receipt
+    const AiEditVerificationOutcome verOk = dlg.verificationOutcomeForRow(0);
+    QCOMPARE(verOk.passed, true);
+    QCOMPARE(verOk.status, QStringLiteral("verified"));
+    const AiPublishReceipt rec0 = dlg.recoveredDraftReceiptForRow(0);
+    QCOMPARE(rec0.state, AiTransactionState::Staged);
+    QVERIFY(!rec0.artifact.sha256.isEmpty());
+    QVERIFY(dlg.verificationSummaryText().contains(QStringLiteral("[AiDraftTransaction]")));
+
+    // Row 1 fails EditSelfVerificationGate with rejected_zero_effect -> blocked
+    const AiEditVerificationOutcome verZero = dlg.verificationOutcomeForRow(1);
+    QCOMPARE(verZero.passed, false);
+    QCOMPARE(verZero.status, QStringLiteral("rejected_zero_effect"));
+    QCOMPARE(dlg.blockedActionCount(), 1);
+
+    // Quick edit through CorePlanStaging bumps approvalVersion to v2 & requires re-approval
+    QCOMPARE(dlg.corePlanSnapshot().approvalVersion, quint64(1));
+    QVERIFY2(dlg.applyQuickEditViaCorePlan(0, QJsonObject{{QStringLiteral("code"), QStringLiteral("01-ЭОМ-Изм1")}}, QString(), &err),
+             qPrintable(err));
+    const AiStagedPlanSnapshot updatedSnap = dlg.corePlanSnapshot();
+    QCOMPARE(updatedSnap.approvalVersion, quint64(2));
+    QCOMPARE(updatedSnap.requiresReapproval, true);
+
+    // 2. AiSchedulesDialog renders waiting AiRunCheckpoint and triggers resume cleanly
+    AiSchedulerManager sched(nullptr, tmp.filePath(QStringLiteral("ui_sched.json")));
+    sched.setCheckpointStorageDir(tmp.filePath(QStringLiteral("ui_cp")));
+    AiRunCheckpoint cp;
+    cp.runId = QStringLiteral("ui_cp_1");
+    cp.sessionId = QStringLiteral("ui_sess_1");
+    cp.state = AiAgentRunState::WaitingApproval;
+    cp.pendingQuestion = QStringLiteral("Ожидает утверждения плана");
+    QVERIFY2(sched.saveRunCheckpoint(cp, &err), qPrintable(err));
+
+    AiSchedulesDialog schedDlg(&sched, false);
+    QCOMPARE(schedDlg.waitingCheckpointCount(), 1);
+    QString resumedSignalRunId;
+    QObject::connect(&schedDlg, &AiSchedulesDialog::resumeCheckpointRequested,
+                     &schedDlg, [&](const QString &rid) { resumedSignalRunId = rid; });
+    QVERIFY2(schedDlg.triggerResumeCheckpoint(QStringLiteral("ui_cp_1"), &err), qPrintable(err));
+    QCOMPARE(resumedSignalRunId, QStringLiteral("ui_cp_1"));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
