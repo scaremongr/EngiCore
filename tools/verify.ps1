@@ -381,7 +381,8 @@ function Test-AiCoreConfiguration {
         'testSec08TamperEvidentDecisionJournalRotationDedupAndMandatorySink',
         'testSec09DataResidencyZonesLanguageDecouplingAndNerCorpusMetrics',
         'testSec10ProviderQualificationAdminGateRiskMatrixAndMidSessionRevocation',
-        'testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegration'
+        'testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegration',
+        'testApp01SecurityAuditCenterLiveDlpMappingsMarkdownAndSiemExport'
     )
     $securityLog = Join-Path $logs "${BuildDir}_security.txt"
     $securityProgram = Join-Path $build 'bin\Release\AiCoreSecurityTests.exe'
@@ -400,7 +401,8 @@ function Test-AiCoreConfiguration {
         $uiSlots = @(
             'testCad03MergeTileSnapPointsViewportAndSpaceCoincidence',
             'testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates',
-            'testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation'
+            'testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation',
+            'testApp01SecurityAuditWidgetAndMarkdownReportUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

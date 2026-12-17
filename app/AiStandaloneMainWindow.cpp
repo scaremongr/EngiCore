@@ -10,6 +10,8 @@
 #include "AiMarkdownViewer.h"
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
+#include "AiSecurityAuditWidget.h"
+#include "security/AiSecurityAuditCenter.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -97,12 +99,19 @@ void AiStandaloneMainWindow::setupCentralLayout()
     mChatDock = new AiChatDockWidget(mService, mBridge, mCenterTabs, mScheduler);
     mChatDock->setEmbeddedMode(true);
     mChangeRegisterWidget = new AiChangeRegisterWidget(mCenterTabs);
+    mSecurityAuditWidget = new AiSecurityAuditWidget(mCenterTabs);
 
     mCenterTabs->addTab(mChatDock, tr("💬 Чат ИИ-инженера"));
     mCenterTabs->addTab(mChangeRegisterWidget, tr("📋 Ведомость изменений (без чата)"));
+    mCenterTabs->addTab(mSecurityAuditWidget, tr("🛡️ Аудит безопасности"));
     if (AiPrivacyShield::isLocalPilotProfile()) {
         mCenterTabs->setCurrentIndex(1);
     }
+    connect(mCenterTabs, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (mCenterTabs && mSecurityAuditWidget && mCenterTabs->widget(idx) == mSecurityAuditWidget) {
+            mSecurityAuditWidget->refreshNow();
+        }
+    });
 
     mSplitter->addWidget(mExplorer);
     mSplitter->addWidget(mCenterTabs);
@@ -203,6 +212,13 @@ void AiStandaloneMainWindow::setupMenus()
         if (mChatDock) mChatDock->openSettings(2);
     });
 
+    toolsMenu->addAction(tr("🛡️ Аудит безопасности и отчёт ИБ…"), this, [this]() {
+        if (mCenterTabs && mSecurityAuditWidget) {
+            mSecurityAuditWidget->refreshNow();
+            mCenterTabs->setCurrentWidget(mSecurityAuditWidget);
+        }
+    });
+
     toolsMenu->addSeparator();
 
     toolsMenu->addAction(tr("📋 Ведомость изменений и сверка (без чата)…"), this, [this]() {
@@ -285,6 +301,14 @@ void AiStandaloneMainWindow::setupStatusBar()
         if (mChatDock) mChatDock->openDomainGuide();
     });
 
+    mSecurityStatusBtn = makePill(tr("Открыть Центр аудита безопасности и отчёт ИБ"));
+    connect(mSecurityStatusBtn, &QPushButton::clicked, this, [this]() {
+        if (mCenterTabs && mSecurityAuditWidget) {
+            mSecurityAuditWidget->refreshNow();
+            mCenterTabs->setCurrentWidget(mSecurityAuditWidget);
+        }
+    });
+
     mDwgStatusBtn = makePill(tr("Нажмите для диагностики CAD/DWG-ядра (AiDwgCore и AutoCAD)"));
     connect(mDwgStatusBtn, &QPushButton::clicked, this, &AiStandaloneMainWindow::onShowDwgCapabilities);
 
@@ -303,6 +327,31 @@ void AiStandaloneMainWindow::updateStatusBarIndicators()
     if (mToolsStatusBtn && mService) {
         const int toolCount = mService->toolDefinitions().size();
         mToolsStatusBtn->setText(tr("🤖 AiCore · %1 инстр.").arg(toolCount));
+    }
+
+    if (mSecurityStatusBtn) {
+        const quint64 gen = AiSecurityAuditCenter::instance().generation();
+        if (mSecurityStatusBtn->text().isEmpty() || gen != mLastAuditGeneration) {
+            mLastAuditGeneration = gen;
+            const AiSecurityAuditSummary sum = AiSecurityAuditCenter::instance().computeSummary();
+            const QString modeTxt = AiPrivacyShield::isLocalPilotProfile()
+                ? tr("Локальный")
+                : tr("Защита");
+            mSecurityStatusBtn->setText(
+                tr("🛡️ %1 · DLP: %2 · Блок: %3")
+                    .arg(modeTxt)
+                    .arg(sum.totalMaskedOccurrences)
+                    .arg(sum.blockedCount));
+            mSecurityStatusBtn->setToolTip(
+                tr("Событий аудита: %1 (разрешено: %2, заблокировано: %3)\n"
+                   "Замаскировано фрагментов DLP: %4 · Цепочка SHA-256: %5\n"
+                   "Нажмите, чтобы открыть отчёт аудита ИБ.")
+                    .arg(sum.totalEvents)
+                    .arg(sum.allowedCount)
+                    .arg(sum.blockedCount)
+                    .arg(sum.totalMaskedOccurrences)
+                    .arg(sum.chainIntegrity.valid ? tr("OK") : tr("НАРУШЕНИЕ")));
+        }
     }
 
     if (mDwgStatusBtn) {

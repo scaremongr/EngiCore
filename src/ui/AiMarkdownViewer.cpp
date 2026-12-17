@@ -1,5 +1,6 @@
 #include "AiMarkdownViewer.h"
 #include "AiHostBridge.h"
+#include "security/AiSecurityAuditCenter.h"
 #include "security/AiUnifiedPolicyEngine.h"
 
 #include <QApplication>
@@ -593,6 +594,14 @@ void AiMarkdownViewerWidget::onAnchorClicked(const QUrl &url)
     req.userConfig = mPolicyConfig;
     const AiPolicyDecision dec = AiUnifiedPolicyEngine::evaluateLinkOpen(url, req);
     if (!dec.allowed) {
+        AiSecurityAuditEvent sev;
+        sev.channel = QStringLiteral("link_guard");
+        sev.outcome = QStringLiteral("blocked");
+        sev.decisionCode = dec.decisionCode;
+        sev.basis = dec.reason;
+        sev.providerName = url.scheme().toUpper();
+        sev.host = url.host();
+        AiSecurityAuditCenter::instance().recordEvent(sev);
         emit linkBlocked(url, dec.decisionCode, dec.reason);
         return;
     }
