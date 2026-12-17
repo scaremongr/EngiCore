@@ -21,6 +21,51 @@ QByteArray serializeCompact(const QJsonArray &arr)
     return QJsonDocument(arr).toJson(QJsonDocument::Compact);
 }
 
+void measureMessagesExcludingBase64(const QJsonArray &messages, qint64 &bytesOut, int &tokensOut)
+{
+    constexpr int kVisionImageTokens = 1024;
+    constexpr qint64 kVisionImageBytes = 3276;
+
+    qint64 textBytes = 0;
+    int imageCount = 0;
+
+    for (const QJsonValue &mv : messages) {
+        const QJsonObject obj = mv.toObject();
+        textBytes += 24; // JSON framing per message
+        textBytes += obj.value(QStringLiteral("role")).toString().toUtf8().size();
+        const QString name = obj.value(QStringLiteral("name")).toString();
+        if (!name.isEmpty()) textBytes += name.toUtf8().size();
+        const QString toolCallId = obj.value(QStringLiteral("tool_call_id")).toString();
+        if (!toolCallId.isEmpty()) textBytes += toolCallId.toUtf8().size();
+
+        const QJsonValue contentVal = obj.value(QStringLiteral("content"));
+        if (contentVal.isString()) {
+            textBytes += contentVal.toString().toUtf8().size();
+        } else if (contentVal.isArray()) {
+            for (const QJsonValue &pv : contentVal.toArray()) {
+                const QJsonObject po = pv.toObject();
+                if (po.value(QStringLiteral("type")).toString() == QLatin1String("image_url")) {
+                    ++imageCount;
+                } else if (po.contains(QStringLiteral("text"))) {
+                    textBytes += po.value(QStringLiteral("text")).toString().toUtf8().size() + 16;
+                } else {
+                    textBytes += QJsonDocument(po).toJson(QJsonDocument::Compact).size();
+                }
+            }
+        } else if (contentVal.isObject()) {
+            textBytes += QJsonDocument(contentVal.toObject()).toJson(QJsonDocument::Compact).size();
+        }
+
+        const QJsonArray toolCalls = obj.value(QStringLiteral("tool_calls")).toArray();
+        if (!toolCalls.isEmpty()) {
+            textBytes += serializeCompact(toolCalls).size();
+        }
+    }
+
+    bytesOut = textBytes + static_cast<qint64>(imageCount) * kVisionImageBytes;
+    tokensOut = estimateBytesTokens(textBytes) + imageCount * kVisionImageTokens;
+}
+
 bool sameDocumentIdentity(const AiDocumentRef &a, const AiDocumentRef &b)
 {
     if (!a.logicalId.isEmpty() && !b.logicalId.isEmpty() && a.logicalId == b.logicalId) {
@@ -250,10 +295,12 @@ AiMeasuredContextBudget AiContextBudgetManager::measureBudget(const QString &sys
     b.toolSchemasCount = activeToolDefs.size();
     b.toolSchemasTokens = estimateBytesTokens(b.toolSchemasBytes);
 
-    const QByteArray msgBytes = serializeCompact(messages);
-    b.messagesBytes = msgBytes.size();
+    qint64 msgBytes = 0;
+    int msgTokens = 0;
+    measureMessagesExcludingBase64(messages, msgBytes, msgTokens);
+    b.messagesBytes = msgBytes;
     b.messagesCount = messages.size();
-    b.messagesTokens = estimateBytesTokens(b.messagesBytes);
+    b.messagesTokens = msgTokens;
 
     b.totalBytes = b.systemPromptBytes + b.toolSchemasBytes + b.messagesBytes;
     b.totalTokens = b.systemPromptTokens + b.toolSchemasTokens + b.messagesTokens;

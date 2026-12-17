@@ -272,7 +272,7 @@ namespace AiDwgCore.Audit
                     double aMax = aHoriz ? Math.Max(a.FirstPoint.X, a.SecondPoint.X) : Math.Max(a.FirstPoint.Y, a.SecondPoint.Y);
                     double aSpan = aMax - aMin;
                     if (aSpan < 10.0) continue;
-                    double dimClear = Math.Max(150.0, (a.Style?.TextHeight > 0 ? a.Style.TextHeight : 2.5) * Math.Max(1.0, a.Style?.ScaleFactor ?? 1.0) * 1.4);
+                    double aTextH = (a.Style?.TextHeight > 0 ? a.Style.TextHeight : 2.5) * Math.Max(1.0, a.Style?.ScaleFactor ?? 1.0);
 
                     for (int j = i + 1; j < linearDims.Count; j++)
                     {
@@ -280,6 +280,8 @@ namespace AiDwgCore.Audit
                         bool bHoriz = Math.Abs(Math.Sin(b.Rotation)) < 0.5;
                         if (aHoriz != bHoriz) continue;
                         double bLine = bHoriz ? b.DefinitionPoint.Y : b.DefinitionPoint.X;
+                        double bTextH = (b.Style?.TextHeight > 0 ? b.Style.TextHeight : 2.5) * Math.Max(1.0, b.Style?.ScaleFactor ?? 1.0);
+                        double dimClear = Math.Max(3.5, Math.Max(aTextH, bTextH) * 1.4);
                         if (Math.Abs(aLine - bLine) > dimClear) continue;
                         double bMin = bHoriz ? Math.Min(b.FirstPoint.X, b.SecondPoint.X) : Math.Min(b.FirstPoint.Y, b.SecondPoint.Y);
                         double bMax = bHoriz ? Math.Max(b.FirstPoint.X, b.SecondPoint.X) : Math.Max(b.FirstPoint.Y, b.SecondPoint.Y);

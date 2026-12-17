@@ -3,6 +3,7 @@
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
 #include "AiChangeRegisterService.h"
+#include "AiContextCompactor.h"
 #include "AiCronSchedule.h"
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
@@ -2118,6 +2119,75 @@ void tst_AiCore::testLoopGuardAndNormalization()
         QJsonObject{{"path", QStringLiteral("C:/tmp/test.dwg")}},
         &notes);
     QCOMPARE(norm.value(QStringLiteral("file_path")).toString(), QStringLiteral("C:/tmp/test.dwg"));
+
+    // Logical-key rebuild guard for build_dwg_drawing without output_path:
+    // 1st high-score build -> next rebuild WarnRepeat -> 2nd rebuild BlockLoop.
+    AiToolLoopGuard dwgGuard;
+    const QJsonObject build1{
+        {QStringLiteral("code"), QStringLiteral("НЖ-01.00.00")},
+        {QStringLiteral("name"), QStringLiteral("Нож охотничий")},
+        {QStringLiteral("cad_script"), QStringLiteral("cad.line(0,0,100,0);")}
+    };
+    QCOMPARE(dwgGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), build1).action, AiLoopGuardAction::Allow);
+    const QString hint1 = dwgGuard.recordResult(
+        QStringLiteral("build_dwg_drawing"),
+        build1,
+        QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("output_path"), QStringLiteral("C:/Temp/knife_1.dwg")},
+                {QStringLiteral("quality_report"), QJsonObject{
+                    {QStringLiteral("score"), 95},
+                    {QStringLiteral("paper_space_collisions"), 0},
+                    {QStringLiteral("text_overlaps"), 0},
+                    {QStringLiteral("actionable_fixes"), QJsonArray()}
+                }}
+            }}
+        });
+    QVERIFY(hint1.contains(QStringLiteral("не пересобирай"), Qt::CaseInsensitive));
+
+    QJsonObject build2 = build1;
+    build2.insert(QStringLiteral("cad_script"), QStringLiteral("cad.line(0,0,120,0);"));
+    QCOMPARE(dwgGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), build2).action, AiLoopGuardAction::WarnRepeat);
+
+    QJsonObject build3 = build1;
+    build3.insert(QStringLiteral("cad_script"), QStringLiteral("cad.line(0,0,140,0);"));
+    QCOMPARE(dwgGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), build3).action, AiLoopGuardAction::BlockLoop);
+
+    // Without high score, 4th from-scratch build on same logical key is blocked cleanly.
+    AiToolLoopGuard dwgLowScoreGuard;
+    for (int i = 1; i <= 3; ++i) {
+        QJsonObject b = build1;
+        b.insert(QStringLiteral("cad_script"), QStringLiteral("cad.line(0,0,%1,0);").arg(i * 10));
+        QCOMPARE(dwgLowScoreGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), b).action, AiLoopGuardAction::Allow);
+        dwgLowScoreGuard.recordResult(QStringLiteral("build_dwg_drawing"), b, QJsonObject{{QStringLiteral("ok"), true}});
+    }
+    QJsonObject b4 = build1;
+    b4.insert(QStringLiteral("cad_script"), QStringLiteral("cad.line(0,0,40,0);"));
+    QCOMPARE(dwgLowScoreGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), b4).action, AiLoopGuardAction::BlockLoop);
+
+    // Reasoning loop watchdog: catches 3-cycle ~900-char CoT loop (< 3000 chars), ignores normal reasoning.
+    QString cycleBlock;
+    for (int i = 0; i < 12; ++i) {
+        cycleBlock += QStringLiteral("Вычисляю контрольную точку профиля клинка %1: координата X=%2 мм, Y=%3 мм. ")
+                          .arg(i).arg(i * 12).arg(i * 2);
+    }
+    QVERIFY(cycleBlock.size() >= 850 && cycleBlock.size() <= 1150);
+    const QString loopedReasoning = cycleBlock + cycleBlock + cycleBlock;
+    const auto loopRes = AiContextCompactor::detectReasoningLoop(loopedReasoning);
+    QVERIFY2(loopRes.loopDetected, qPrintable(QStringLiteral("Expected 3-cycle CoT loop detection, len=%1").arg(loopedReasoning.size())));
+
+    QString normalReasoning;
+    for (int i = 0; i < 45; ++i) {
+        normalReasoning += QStringLiteral("Шаг анализа %1: проверяем сопряжение участка %2 с радиусом скругления %3 мм и допуском ±0.1.%4 ")
+                               .arg(i + 1)
+                               .arg(QChar('A' + (i % 26)))
+                               .arg(5 + (i % 19))
+                               .arg((i % 3 == 0) ? QStringLiteral(" Готово.") : QString());
+    }
+    QVERIFY(normalReasoning.size() >= 4000);
+    const auto cleanRes = AiContextCompactor::detectReasoningLoop(normalReasoning);
+    QVERIFY2(!cleanRes.loopDetected, qPrintable(cleanRes.reason));
 }
 
 void tst_AiCore::testToolAccessPolicyMatrixAndR17()

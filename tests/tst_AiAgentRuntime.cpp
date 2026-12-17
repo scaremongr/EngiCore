@@ -71,6 +71,22 @@ void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
     QVERIFY(allBudget.toolSchemasTokens > autoBudget.toolSchemasTokens);
     QCOMPARE(allBudget.totalTokens, allBudget.systemPromptTokens + allBudget.toolSchemasTokens + allBudget.messagesTokens);
 
+    // 1b. Base64 Vision images must NOT inflate measured message tokens or bytes by raw base64 size.
+    const QString bigB64(300 * 1024, QLatin1Char('A'));
+    QJsonArray visionMsgs = sampleMsgs;
+    visionMsgs.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), QStringLiteral("Проверь лист.")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                        {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), QStringLiteral("data:image/jpeg;base64,") + bigB64}}}}
+        }}
+    });
+    const AiMeasuredContextBudget visionBudget = AiContextBudgetManager::measureBudget(
+        QStringLiteral("Sys"), compactAutoTools, visionMsgs, 128000);
+    QVERIFY2(visionBudget.messagesTokens >= 1000 && visionBudget.messagesTokens <= 2500,
+             qPrintable(QStringLiteral("Unexpected base64-inflated vision tokens: %1").arg(visionBudget.messagesTokens)));
+
     // 2. Working context digest tracks active revisions, draft IDs, handles, GlobalIds, open questions & corrections.
     AiDocumentRef dwgRev1;
     dwgRev1.logicalId = QStringLiteral("plan_kzh_1");

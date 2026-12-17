@@ -565,7 +565,7 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
 {
     ReasoningLoopInfo info;
     info.originalChars = reasoning.size();
-    if (reasoning.size() < 3000) {
+    if (reasoning.size() < 2400) {
         return info;
     }
 
@@ -590,6 +590,16 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                 if (found < 0) break;
                 hits.append(found);
                 searchFrom = found - 1;
+            }
+            if (hits.size() >= 3) {
+                const int d0 = hits[0] - hits[1];
+                const int d1 = hits[1] - hits[2];
+                if (d0 >= 28 && d0 <= 2800 && std::abs(d1 - d0) <= qMax(36, d0 / 4)) {
+                    info.loopDetected = true;
+                    info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
+                    info.loopStartHint = baseOffset + hits.last();
+                    return info;
+                }
             }
             if (hits.size() >= 4) {
                 // Check if spacings are periodic OR dense enough to prove cyclic repetition
@@ -638,7 +648,7 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
             }
             if (key == prevKey) {
                 ++consecutive;
-                if (consecutive >= 4) {
+                if (consecutive >= 3) {
                     info.loopDetected = true;
                     info.reason = QStringLiteral("повтор одной и той же мысли %1 раза подряд").arg(consecutive);
                     info.loopStartHint = baseOffset + firstPos.value(key, start);
@@ -648,7 +658,7 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                 prevKey = key;
                 consecutive = 1;
             }
-            if (key.size() >= 45 && cnt >= 5 && recentCount.value(key, 0) >= 2) {
+            if (key.size() >= 45 && cnt >= 4 && recentCount.value(key, 0) >= 2) {
                 info.loopDetected = true;
                 info.reason = QStringLiteral("многократный повтор блока рассуждений (%1 раз)").arg(cnt);
                 info.loopStartHint = baseOffset + firstPos.value(key, start);
