@@ -60,6 +60,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiEngineeringTools.h
     src/core/AiEvalBenchmark.h
     src/core/AiEvalEngine.h
+    src/core/AiEvalStore.h
     src/core/AiExcelProEngine.h
     src/core/AiFileBoundaryPolicy.h
     src/core/artifacts/AiDraftTransaction.h
@@ -158,6 +159,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiEngineeringTools.cpp
     src/core/AiEvalBenchmark.cpp
     src/core/AiEvalEngine.cpp
+    src/core/AiEvalStore.cpp
     src/core/AiExcelProEngine.cpp
     src/core/AiFileBoundaryPolicy.cpp
     src/core/artifacts/AiDraftTransaction.cpp

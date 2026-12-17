@@ -28,6 +28,7 @@ HEADERS += \
     $$PWD/AiEngineeringTools.h \
     $$PWD/AiEvalBenchmark.h \
     $$PWD/AiEvalEngine.h \
+    $$PWD/AiEvalStore.h \
     $$PWD/AiExcelProEngine.h \
     $$PWD/AiFileBoundaryPolicy.h \
     $$PWD/artifacts/AiDraftTransaction.h \
@@ -125,6 +126,7 @@ SOURCES += \
     $$PWD/AiEngineeringTools.cpp \
     $$PWD/AiEvalBenchmark.cpp \
     $$PWD/AiEvalEngine.cpp \
+    $$PWD/AiEvalStore.cpp \
     $$PWD/AiExcelProEngine.cpp \
     $$PWD/AiFileBoundaryPolicy.cpp \
     $$PWD/artifacts/AiDraftTransaction.cpp \
