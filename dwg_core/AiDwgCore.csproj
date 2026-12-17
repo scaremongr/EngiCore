@@ -66,6 +66,8 @@
     <Compile Include="Spatial\EntitySnaps.Projections.cs" />
     <Compile Include="Spatial\CurveProjection2D.cs" />
     <Compile Include="Spatial\CurveIntersections2D.cs" />
+    <Compile Include="Spatial\ConicIntersections2D.cs" />
+    <Compile Include="Spatial\PolynomialRoots.cs" />
     <Compile Include="Spatial\RTree2D.cs" />
     <Compile Include="Spatial\SpatialIndexer.cs" />
     <Compile Include="Spatial\SpatialClip.cs" />
@@ -119,6 +121,7 @@
     <Compile Include="Tests\CurveIntersectionTests.cs" />
     <Compile Include="Tests\OccurrenceTests.cs" />
     <Compile Include="Tests\EllipticClipTests.cs" />
+    <Compile Include="Tests\ConicContactTests.cs" />
     <Compile Include="Tests\BlockRenderingTests.cs" />
     <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
   </ItemGroup>

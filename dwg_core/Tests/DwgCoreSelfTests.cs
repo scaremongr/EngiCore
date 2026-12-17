@@ -82,6 +82,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_analytic_intersections");
             CurveIntersectionTests.CheckEditFeedback(dir, Assert);
             passed.Add("cad03_post_edit_intersections");
+            ConicContactTests.CheckContacts(Assert);
+            passed.Add("cad03_conic_contacts");
+            ConicContactTests.CheckClearance(Assert);
+            passed.Add("cad03_conic_clearance");
             EllipticClipTests.CheckCrossings(Assert);
             passed.Add("cad03_elliptic_line_contacts");
             EllipticClipTests.CheckClashes(dir, Assert);
