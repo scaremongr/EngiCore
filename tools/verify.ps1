@@ -414,6 +414,7 @@ function Test-AiCoreConfiguration {
         'testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects',
         'testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics',
         'testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses',
+        'testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard',
         'testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
