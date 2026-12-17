@@ -138,6 +138,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad05_differ_geometry_and_renumbering");
             Cad05TitleBlockAndDiffTests.CheckD02TitleBlockRoundtrip(dir, Assert);
             passed.Add("cad05_d02_title_block_roundtrip");
+            DwgEditSessionTests.CheckAtomicAndUndo(dir, Assert);
+            passed.Add("cad04_edit_session_atomic_and_undo");
+            DwgEditSessionTests.CheckRevisionAndProxy(dir, Assert);
+            passed.Add("cad04_edit_session_revision_and_proxy");
             CadSceneTests.CheckPalette(dir, Assert);
             passed.Add("cad06_indexed_palette");
             BlockRenderingTests.Run(dir, Assert);
