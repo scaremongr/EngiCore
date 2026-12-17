@@ -415,7 +415,8 @@ function Test-AiCoreConfiguration {
         'testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics',
         'testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses',
         'testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard',
-        'testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard'
+        'testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard',
+        'testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'

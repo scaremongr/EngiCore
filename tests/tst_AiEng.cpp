@@ -3,6 +3,7 @@
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiCrossSourceLinker.h"
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
@@ -27,6 +28,7 @@ private slots:
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
     void testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard();
     void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
+    void testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -726,6 +728,78 @@ void tst_AiEng::testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupported
     QVERIFY(assess.contains(QStringLiteral("builtin_subset_provider")));
     QVERIFY(assess.contains(QStringLiteral("external_library_option")));
     QVERIFY(assess.value(QStringLiteral("external_library_option")).toObject().value(QStringLiteral("upgrade_recommended")).toBool());
+}
+
+void tst_AiEng::testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck()
+{
+    AiCrossSourceLinkConfig cfg;
+    cfg.aliasDictionary.insert(QStringLiteral("щиток щр-1"), QStringLiteral("PANEL-SHR-1"));
+    cfg.confirmedMappings.append(AiConfirmedLinkMapping{
+        QStringLiteral("pdf_frag_01"), QStringLiteral("PANEL-SHR-1"), QStringLiteral("pdf-r1"), QStringLiteral("lead_eng")
+    });
+    // Ambiguous mapping for amb_inst -> two distinct targets
+    cfg.confirmedMappings.append(AiConfirmedLinkMapping{
+        QStringLiteral("amb_inst"), QStringLiteral("PANEL-SHR-1"), QStringLiteral("r1"), QStringLiteral("eng1")
+    });
+    cfg.confirmedMappings.append(AiConfirmedLinkMapping{
+        QStringLiteral("amb_inst"), QStringLiteral("PANEL-SHR-2"), QStringLiteral("r1"), QStringLiteral("eng2")
+    });
+    cfg.expectedRevisionsBySourceId.insert(QStringLiteral("ifc_main"), QStringLiteral("r1"));
+    cfg.expectedRevisionsBySourceId.insert(QStringLiteral("dwg_plan"), QStringLiteral("r2")); // r1 record -> stale
+
+    QList<AiCrossSourceRecord> records{
+        AiCrossSourceRecord{AiSourceKind::IfcElement, QStringLiteral("ifc_main"), QStringLiteral("r1"),
+                            QStringLiteral("GID_PANEL_1"), QStringLiteral("PANEL-SHR-1"), QStringLiteral("Panel SHR-1"), 2.0, QStringLiteral("pcs"), false, {}},
+        AiCrossSourceRecord{AiSourceKind::DwgBlockInsert, QStringLiteral("dwg_plan"), QStringLiteral("r1"),
+                            QStringLiteral("dwg_h_101"), QString(), QStringLiteral("Щиток ЩР-1"), 1.0, QStringLiteral("pcs"), false, {}},
+        AiCrossSourceRecord{AiSourceKind::DwgBlockInsert, QStringLiteral("dwg_plan"), QStringLiteral("r1"),
+                            QStringLiteral("dwg_h_102"), QString(), QStringLiteral("Щиток ЩР-1"), 1.0, QStringLiteral("pcs"), false, {}},
+        // Duplicate of dwg_h_102 must NOT be double counted
+        AiCrossSourceRecord{AiSourceKind::DwgBlockInsert, QStringLiteral("dwg_plan"), QStringLiteral("r1"),
+                            QStringLiteral("dwg_h_102"), QString(), QStringLiteral("Щиток ЩР-1"), 1.0, QStringLiteral("pcs"), false, {}},
+        // XRef mirror of active ifc_main/dwg_plan must NOT be double counted
+        AiCrossSourceRecord{AiSourceKind::DwgBlockInsert, QStringLiteral("dwg_sheet_xref"), QStringLiteral("r1"),
+                            QStringLiteral("xref_h_901"), QStringLiteral("PANEL-SHR-1"), QStringLiteral("Panel SHR-1"), 2.0, QStringLiteral("pcs"), true, QStringLiteral("dwg_plan")},
+        AiCrossSourceRecord{AiSourceKind::XlsxRow, QStringLiteral("spec_xlsx"), QStringLiteral("r1"),
+                            QStringLiteral("Spec!R5"), QStringLiteral("PANEL-SHR-1"), QStringLiteral("ЩР-1"), 2.0, QStringLiteral("pcs"), false, {}},
+        AiCrossSourceRecord{AiSourceKind::PdfFragment, QStringLiteral("spec_pdf"), QStringLiteral("pdf-r1"),
+                            QStringLiteral("pdf_frag_01"), QString(), QStringLiteral("Шкаф силовой"), 2.0, QStringLiteral("pcs"), false, {}},
+        AiCrossSourceRecord{AiSourceKind::XlsxRow, QStringLiteral("spec_xlsx"), QStringLiteral("r1"),
+                            QStringLiteral("amb_inst"), QString(), QStringLiteral("Unknown"), 5.0, QStringLiteral("pcs"), false, {}},
+        AiCrossSourceRecord{AiSourceKind::PdfFragment, QStringLiteral("spec_pdf"), QStringLiteral("pdf-r1"),
+                            QStringLiteral("unmapped_01"), QString(), QStringLiteral("Неизвестный прибор"), 1.0, QStringLiteral("pcs"), false, {}}
+    };
+
+    const AiCrossSourceReconcileReport rep = AiCrossSourceLinker::reconcile(records, cfg);
+    QVERIFY2(rep.ok, qPrintable(rep.errorMessage));
+    QCOMPARE(rep.unmatchedRecords.size(), 1);
+
+    const AiCrossSourcePositionReport* pos = rep.findPosition(QStringLiteral("PANEL-SHR-1"));
+    QVERIFY(pos != nullptr);
+    QCOMPARE(pos->ifcTotal, 2.0);
+    QCOMPARE(pos->dwgTotal, 2.0);
+    QCOMPARE(pos->xlsxTotal, 2.0);
+    QCOMPARE(pos->pdfTotal, 2.0);
+    QCOMPARE(pos->reconciledQuantity, 2.0);
+    QVERIFY(!pos->hasQuantityMismatch);
+    QCOMPARE(pos->excludedDuplicateCount, 1);
+    QCOMPARE(pos->excludedXrefMirrorCount, 1);
+    QVERIFY(pos->hasStaleBinding);
+    QVERIFY(pos->hasAmbiguity);
+    QVERIFY(rep.staleBindingCount >= 1);
+    QVERIFY(rep.ambiguityCount >= 1);
+
+    bool sawDupExclusion = false;
+    bool sawXrefExclusion = false;
+    bool sawAmbExclusion = false;
+    for (const AiQuantityExplanationItem& item : pos->provenance) {
+        if (!item.includedInTotal && item.reason == QStringLiteral("excluded_duplicate_instance")) sawDupExclusion = true;
+        if (!item.includedInTotal && item.reason == QStringLiteral("excluded_xref_already_counted")) sawXrefExclusion = true;
+        if (!item.includedInTotal && item.reason == QStringLiteral("excluded_ambiguous_mapping")) sawAmbExclusion = true;
+    }
+    QVERIFY(sawDupExclusion);
+    QVERIFY(sawXrefExclusion);
+    QVERIFY(sawAmbExclusion);
 }
 
 QTEST_MAIN(tst_AiEng)

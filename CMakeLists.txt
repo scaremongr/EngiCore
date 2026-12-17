@@ -82,6 +82,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordTemplateGenerator.h
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/engineering/AiCalcRegistry.h
+    src/core/engineering/AiCrossSourceLinker.h
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
     src/core/engineering/AiIfcRevisionDiffer.h
@@ -174,6 +175,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordTemplateGenerator.cpp
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/engineering/AiCalcRegistry.cpp
+    src/core/engineering/AiCrossSourceLinker.cpp
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
