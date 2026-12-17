@@ -21,11 +21,13 @@
 #include "security/AiSecurityAuditCenter.h"
 
 #include <QDir>
+#include <QFrame>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QTextBrowser>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -494,10 +496,13 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     QCOMPARE(bar->isDetailsExpanded(), true);
     QVERIFY(bar->detailsSummaryText().contains(QStringLiteral("[Контекст]")));
 
-    // Multi-turn UI test: Turn 1 (2 parallel reads) -> Turn 2 (WaitingInput) -> Answer -> Completed
+    // Multi-turn UI test: Turn 1 (2 parallel reads + reasoning + intermediate text)
+    //                   -> Turn 2 (WaitingInput with object options) -> Answer -> Completed
     AiRecordedTurn tParallel;
     tParallel.responseId = QStringLiteral("ui_app02_1");
     tParallel.response.ok = true;
+    tParallel.response.reasoning = QStringLiteral("Мысль шага 1: читаю оба документа параллельно");
+    tParallel.response.content = QStringLiteral("Запускаю параллельное чтение DOCX и XLSX.");
     tParallel.response.toolCalls = {
         AiToolCall{QStringLiteral("u_doc"), QStringLiteral("inspect_word_structure"),
                    QJsonObject{{QStringLiteral("file_path"), docxPath}}, false, QString()},
@@ -505,15 +510,19 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
                    QJsonObject{{QStringLiteral("file_path"), xlsxPath}}, false, QString()}
     };
     tParallel.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
-                                                       {QStringLiteral("content"), QString()}};
+                                                       {QStringLiteral("content"), tParallel.response.content}};
 
     AiRecordedTurn tAsk;
     tAsk.responseId = QStringLiteral("ui_app02_2");
     tAsk.response.ok = true;
+    tAsk.response.reasoning = QStringLiteral("Мысль шага 2: требуется выбор пользователя");
     tAsk.response.toolCalls = {
         AiToolCall{QStringLiteral("u_ask"), QStringLiteral("ask_user_options"),
                    QJsonObject{{QStringLiteral("question"), QStringLiteral("Сохранить итог?")},
-                               {QStringLiteral("options"), QJsonArray{QStringLiteral("Да"), QStringLiteral("Отмена")}}},
+                               {QStringLiteral("choices"), QJsonArray{
+                                   QJsonObject{{QStringLiteral("label"), QStringLiteral("Да")}},
+                                   QJsonObject{{QStringLiteral("title"), QStringLiteral("Отмена")}}
+                               }}},
                    false, QString()}
     };
     tAsk.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
@@ -522,6 +531,7 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     AiRecordedTurn tDone;
     tDone.responseId = QStringLiteral("ui_app02_3");
     tDone.response.ok = true;
+    tDone.response.reasoning = QStringLiteral("Мысль шага 3: формирую итоговый ответ");
     tDone.response.content = QStringLiteral("Готово по результатам параллельного анализа.");
     tDone.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
                                                    {QStringLiteral("content"), tDone.response.content}};
@@ -537,10 +547,26 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     QVERIFY(bar->parallelText().contains(QStringLiteral("2")));
     QVERIFY(bar->runnerStateText().contains(QStringLiteral("Ждёт ответ")));
 
+    QTextBrowser *chatBrowser = pane->findChild<QTextBrowser *>();
+    QVERIFY(chatBrowser != nullptr);
+    const QString chatMidText = chatBrowser->toPlainText();
+    QVERIFY(chatMidText.contains(QStringLiteral("Запускаю параллельное чтение DOCX и XLSX.")));
+    QVERIFY(chatMidText.contains(QStringLiteral("Рассуждения")) || chatMidText.contains(QStringLiteral("Мысль шага 1")));
+    QVERIFY(chatMidText.contains(QStringLiteral("Сохранить итог?")));
+
+    QFrame *choicesBar = pane->findChild<QFrame *>(QStringLiteral("aiChoicesBar"));
+    QVERIFY(choicesBar != nullptr);
+    QVERIFY(!choicesBar->isHidden());
+
     // Answering via chat input seamlessly resumes AiAgentRunner::answer()
     pane->submitPromptText(QStringLiteral("Да"), true);
     QCOMPARE(runner->state(), AiAgentRunState::Completed);
     QCOMPARE(runner->toolTrace().size(), 2);
+
+    const QString chatEndText = chatBrowser->toPlainText();
+    QVERIFY(chatEndText.contains(QStringLiteral("Запускаю параллельное чтение DOCX и XLSX.")));
+    QVERIFY(chatEndText.contains(QStringLiteral("Готово по результатам параллельного анализа.")));
+    QVERIFY(chatEndText.contains(QStringLiteral("Мысль шага 3")) || chatEndText.contains(QStringLiteral("Рассуждения")));
 
     // Exercise live DAG plan, selective replan, and specialist telemetry updates in UI
     AiPlanStep s1;

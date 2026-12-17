@@ -134,6 +134,8 @@ public:
     /// AG02 toggle: route turn execution through headless Core AiAgentRunner with weak lifetime guard.
     void setUseCoreAgentRunner(bool enabled) { mUseCoreAgentRunner = enabled; }
     bool useCoreAgentRunner() const { return mUseCoreAgentRunner; }
+    void setForceCoreRunnerOnLiveChat(bool enabled) { mForceCoreRunnerOnLiveChat = enabled; }
+    bool forceCoreRunnerOnLiveChat() const { return mForceCoreRunnerOnLiveChat; }
     void setCoreRunnerTransport(std::shared_ptr<IAiModelTransport> transport) { mCustomCoreTransport = std::move(transport); }
     std::shared_ptr<AiAgentRunner> coreAgentRunner() const { return mActiveCoreRunner; }
     AiAgentTelemetryBar *agentTelemetryBar() const { return mAgentTelemetryBar; }
@@ -563,6 +565,7 @@ private:
     AiAgentTelemetryBar *mAgentTelemetryBar = nullptr;
     std::shared_ptr<int> mRunnerObserverLifetime = std::make_shared<int>(1);
     bool mUseCoreAgentRunner = true;
+    bool mForceCoreRunnerOnLiveChat = false;
     bool mCoreRunnerOwnsLiveClient = false;
     bool mIgnoreNextRunnerCancelNote = false;
     std::shared_ptr<IAiModelTransport> mCustomCoreTransport;

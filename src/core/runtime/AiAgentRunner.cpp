@@ -40,10 +40,12 @@ AiAgentRunner::AiAgentRunner(const AiRunContext &runCtx,
     , mExecutionBudget(config.executionBudget)
 {
     mCatalog = deps.toolCatalog ? deps.toolCatalog : std::make_shared<AiToolCatalog>(deps.toolService);
+    mActiveGroups = mConfig.initialActiveGroups;
     if (!mConfig.attachedExtensions.isEmpty()) {
-        mActiveGroups = mCatalog->detectGroups(QString(), mConfig.attachedExtensions, mConfig.readOnlyAttachments);
-    } else {
-        mActiveGroups = {QStringLiteral("word"), QStringLiteral("excel"), QStringLiteral("dwg_analysis"), QStringLiteral("expertise_pdf")};
+        mActiveGroups.unite(mCatalog->detectGroups(QString(), mConfig.attachedExtensions, mConfig.readOnlyAttachments));
+    }
+    if (mConfig.readOnlyAttachments) {
+        mActiveGroups.remove(QStringLiteral("dwg_edit"));
     }
 }
 
@@ -613,7 +615,7 @@ void AiAgentRunner::pumpLoop()
         req.turnIndex = mStepCount;
 
         mAwaitingAsyncTransport = true;
-        bool completedSynchronously = false;
+        auto completedSynchronously = std::make_shared<bool>(false);
         const quint64 dispatchVersion = mStateVersion;
 
         mDeps.transport->sendRequest(
@@ -622,14 +624,14 @@ void AiAgentRunner::pumpLoop()
                 // Streaming chunks are strictly display-only
                 emitEvent(QStringLiteral("stream_delta"), stepId, QJsonObject{{QStringLiteral("chunk"), chunk}});
             },
-            [this, &completedSynchronously, dispatchVersion, stepId](const QString &responseId, const AiLlmResponse &resp) {
+            [this, completedSynchronously, dispatchVersion, stepId](const QString &responseId, const AiLlmResponse &resp) {
                 Q_UNUSED(dispatchVersion);
                 mAwaitingAsyncTransport = false;
-                completedSynchronously = true;
+                *completedSynchronously = true;
                 handleModelResponse(responseId, resp, stepId);
             });
 
-        if (!completedSynchronously) {
+        if (!*completedSynchronously) {
             // Asynchronous transport (e.g. WinHTTP in UI); callback will drive handleModelResponse
             return;
         }
@@ -685,6 +687,9 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             assistantMsg.insert(QStringLiteral("content"), resp.content);
         }
     }
+    if (!resp.toolCalls.isEmpty() && !resp.reasoning.trimmed().isEmpty()) {
+        assistantMsg.insert(QStringLiteral("_turn_reasoning"), resp.reasoning.trimmed());
+    }
     if (!resp.toolCalls.isEmpty() && assistantMsg.value(QStringLiteral("tool_calls")).toArray().isEmpty()) {
         QJsonArray tcArr;
         for (const AiToolCall &tc : resp.toolCalls) {
@@ -700,6 +705,12 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         assistantMsg.insert(QStringLiteral("tool_calls"), tcArr);
     }
     mMessages.append(assistantMsg);
+    emitEvent(QStringLiteral("assistant_turn"), stepId, QJsonObject{
+        {QStringLiteral("content"), resp.content},
+        {QStringLiteral("reasoning"), resp.reasoning},
+        {QStringLiteral("has_tool_calls"), !resp.toolCalls.isEmpty()},
+        {QStringLiteral("tool_calls_count"), resp.toolCalls.size()}
+    });
 
     if (resp.toolCalls.isEmpty()) {
         // Block claiming success if a mandatory domain post-edit check failed and was never repaired
@@ -727,7 +738,8 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         mFinalAnswer = resp.content;
         mDecisions.append(QStringLiteral("final_answer"));
         transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId,
-                     QJsonObject{{QStringLiteral("content"), mFinalAnswer}});
+                     QJsonObject{{QStringLiteral("content"), mFinalAnswer},
+                                 {QStringLiteral("reasoning"), resp.reasoning}});
         return;
     }
 
@@ -743,18 +755,30 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             }
 
             if (tc.name == QLatin1String("ask_user_options")) {
-                mPendingChoiceCallId = tc.id;
-                mPendingQuestion = tc.arguments.value(QStringLiteral("question")).toString();
-                mPendingOptions.clear();
-                for (const QJsonValue &ov : tc.arguments.value(QStringLiteral("options")).toArray()) {
-                    mPendingOptions << ov.toString();
+                const QJsonObject optRes = mDeps.toolService->executeTool(
+                    QStringLiteral("ask_user_options"), tc.arguments, mRunCtx);
+                if (optRes.value(QStringLiteral("ok")).toBool(false)) {
+                    const QJsonObject rObj = optRes.value(QStringLiteral("result")).toObject();
+                    mPendingChoiceCallId = tc.id;
+                    mPendingQuestion = rObj.value(QStringLiteral("question")).toString();
+                    const bool allowMultiple = rObj.value(QStringLiteral("allow_multiple")).toBool(false);
+                    mPendingOptions.clear();
+                    for (const QJsonValue &ov : rObj.value(QStringLiteral("options")).toArray()) {
+                        const QString s = ov.toString().trimmed();
+                        if (!s.isEmpty()) mPendingOptions << s;
+                    }
+                    mDecisions.append(QStringLiteral("waiting_input:%1").arg(mPendingQuestion.left(64)));
+                    ++mStepCount;
+                    transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("waiting_input"), stepId,
+                                 QJsonObject{{QStringLiteral("question"), mPendingQuestion},
+                                             {QStringLiteral("options"), QJsonArray::fromStringList(mPendingOptions)},
+                                             {QStringLiteral("allow_multiple"), allowMultiple},
+                                             {QStringLiteral("assistant_content"), resp.content},
+                                             {QStringLiteral("reasoning"), resp.reasoning}});
+                    return;
                 }
-                mDecisions.append(QStringLiteral("waiting_input:%1").arg(mPendingQuestion.left(64)));
-                ++mStepCount;
-                transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("waiting_input"), stepId,
-                             QJsonObject{{QStringLiteral("question"), mPendingQuestion},
-                                         {QStringLiteral("options"), QJsonArray::fromStringList(mPendingOptions)}});
-                return;
+                finishExecutedToolRecord(tc, tc.arguments, optRes, 0, stepId);
+                continue;
             }
 
             QElapsedTimer et;
@@ -914,20 +938,54 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
         }
     }
 
+    QJsonObject leanResult = rec.result;
+    int strippedImages = 0;
+    if (leanResult.contains(QStringLiteral("_vision_images"))) {
+        const QJsonArray imgs = leanResult.take(QStringLiteral("_vision_images")).toArray();
+        strippedImages = imgs.size();
+        if (strippedImages > 0) {
+            leanResult.insert(QStringLiteral("vision_images_stripped"), strippedImages);
+        }
+    }
+
     emitEvent(QStringLiteral("tool_executed"), stepId, QJsonObject{
         {QStringLiteral("tool"), tc.name},
+        {QStringLiteral("args"), tc.arguments},
+        {QStringLiteral("result"), leanResult},
         {QStringLiteral("ok"), rec.ok},
         {QStringLiteral("denied"), rec.denied},
-        {QStringLiteral("denial_code"), rec.denialCode}
+        {QStringLiteral("denial_code"), rec.denialCode},
+        {QStringLiteral("error"), rec.error},
+        {QStringLiteral("duration_ms"), elapsedMs}
     });
 
     // Wrap tool response strictly as untrusted tool payload (prompt-injection in documents stays passive data)
+    // and strip raw base64 _vision_images so image payloads never bloat LLM text token usage.
     QJsonObject toolPayloadForLlm = rawToolResult;
+    if (toolPayloadForLlm.value(QStringLiteral("result")).isObject()) {
+        QJsonObject resObj = toolPayloadForLlm.value(QStringLiteral("result")).toObject();
+        if (resObj.contains(QStringLiteral("_vision_images"))) {
+            const int imgCnt = resObj.take(QStringLiteral("_vision_images")).toArray().size();
+            resObj.insert(QStringLiteral("vision_images_stripped"), imgCnt);
+        }
+        toolPayloadForLlm.insert(QStringLiteral("result"), resObj);
+    }
     toolPayloadForLlm.insert(QStringLiteral("_untrusted_tool_data"), true);
+    QString serializedStr = QString::fromUtf8(QJsonDocument(toolPayloadForLlm).toJson(QJsonDocument::Compact));
+    if (serializedStr.size() > 48000) {
+        const QJsonObject truncatedEnvelope{
+            {QStringLiteral("ok"), rec.ok},
+            {QStringLiteral("_untrusted_tool_data"), true},
+            {QStringLiteral("truncated"), true},
+            {QStringLiteral("original_chars"), serializedStr.size()},
+            {QStringLiteral("preview"), serializedStr.left(44000)}
+        };
+        serializedStr = QString::fromUtf8(QJsonDocument(truncatedEnvelope).toJson(QJsonDocument::Compact));
+    }
     mMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), tc.id},
-        {QStringLiteral("content"), QString::fromUtf8(QJsonDocument(toolPayloadForLlm).toJson(QJsonDocument::Compact))}
+        {QStringLiteral("content"), serializedStr}
     });
 }
 
