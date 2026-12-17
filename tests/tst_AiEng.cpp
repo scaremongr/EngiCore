@@ -2,6 +2,7 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiCrossSourceLinker.h"
 #include "engineering/AiIfcGeometryProvider.h"
@@ -38,6 +39,7 @@ private slots:
     void testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown();
     void testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol();
     void testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks();
+    void testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -1119,6 +1121,65 @@ void tst_AiEng::testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks()
     AiIncrementalDisciplineRegister fullReg;
     fullReg.fullRebuild({r1, r2Updated, r3});
     QVERIFY(AiIncrementalDisciplineRegister::equivalentResults(incReg, fullReg));
+}
+
+void tst_AiEng::testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = QDir(tmp.path()).filePath(QStringLiteral("eng11_ifc4.ifc"));
+    QString ioErr;
+    QVERIFY2(AiIfcSyntheticCorpus::writeSyntheticIfc4(ifcPath, &ioErr), qPrintable(ioErr));
+
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+
+    const QList<AiInfoRequirementRule> rules{
+        AiInfoRequirementRule{QStringLiteral("R-PASS"), QStringLiteral("required_property"), QStringLiteral("IFCWALL"),
+                              QStringLiteral("FireRating"), QString(), 0.0, QStringLiteral("Error")},
+        AiInfoRequirementRule{QStringLiteral("R-FAIL"), QStringLiteral("property_regex"), QStringLiteral("IFCWALL"),
+                              QStringLiteral("FireRating"), QStringLiteral("^EI\\s*120$"), 0.0, QStringLiteral("Error")},
+        AiInfoRequirementRule{QStringLiteral("R-UNHANDLED"), QStringLiteral("thermal_u_value_layer"), QStringLiteral("IFCWALL"),
+                              QStringLiteral("UValue"), QString(), 0.0, QStringLiteral("Warning")}
+    };
+
+    const AiInfoCheckReport chk = AiBcfIssueExporter::checkModelRequirements(idx, rules);
+    QVERIFY(chk.ok);
+    QCOMPARE(chk.evaluatedRuleCount, 2);
+    QCOMPARE(chk.unhandledRuleCount, 1);
+    QCOMPARE(chk.unhandledRuleIds, QStringList{QStringLiteral("R-UNHANDLED")});
+    QCOMPARE(chk.findings.size(), 1);
+    QCOMPARE(chk.findings.first().ruleId, QStringLiteral("R-FAIL"));
+    QCOMPARE(chk.findings.first().elementGlobalId, QStringLiteral("0000000000000000000212"));
+
+    AiBcfTopic topic;
+    topic.topicGuid = QStringLiteral("11111111-2222-3333-4444-555555555555");
+    topic.title = QStringLiteral("FireRating mismatch on Wall-4A");
+    topic.description = chk.findings.first().message;
+    topic.author = QStringLiteral("QA-Engineer");
+    topic.ifcGlobalId = chk.findings.first().elementGlobalId;
+    topic.cameraPositionMeters = chk.findings.first().cameraTargetMeters;
+
+    for (const QString& ver : {QStringLiteral("2.1"), QStringLiteral("3.0")}) {
+        const QString bcfPath = QDir(tmp.path()).filePath(QStringLiteral("issues_%1.bcfzip").arg(ver));
+        const AiBcfExportResult exp = AiBcfIssueExporter::exportBcfZip(bcfPath, {topic}, ver);
+        QVERIFY2(exp.ok, qPrintable(exp.errorMessage));
+        QCOMPARE(exp.exportedTopicCount, 1);
+        QVERIFY(exp.archiveParts.contains(QStringLiteral("bcf.version")));
+
+        QString detVer;
+        QStringList topicGuids, ifcGuids;
+        QString valErr;
+        QVERIFY2(AiBcfIssueExporter::validateBcfZip(bcfPath, &detVer, &topicGuids, &ifcGuids, &valErr),
+                 qPrintable(valErr));
+        QCOMPARE(detVer, ver);
+        QCOMPARE(topicGuids, QStringList{topic.topicGuid});
+        QCOMPARE(ifcGuids, QStringList{QStringLiteral("0000000000000000000212")});
+    }
+
+    const AiBcfExportResult badVer = AiBcfIssueExporter::exportBcfZip(
+        QDir(tmp.path()).filePath(QStringLiteral("bad.bcfzip")), {topic}, QStringLiteral("1.0"));
+    QVERIFY(!badVer.ok);
 }
 
 QTEST_MAIN(tst_AiEng)

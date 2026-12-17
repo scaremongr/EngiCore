@@ -1,0 +1,94 @@
+#ifndef AIBCFISSUEEXPORTER_H
+#define AIBCFISSUEEXPORTER_H
+
+#include "AiCore_global.h"
+#include "engineering/AiIfcModelIndex.h"
+
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+
+struct AICORE_EXPORT AiInfoRequirementRule
+{
+    QString ruleId;
+    QString ruleKind; // required_property | property_regex | min_quantity
+    QString targetIfcClass;
+    QString propertyName;
+    QString expectedPattern;
+    double minQuantity = 0.0;
+    QString severity = QStringLiteral("Error");
+};
+
+struct AICORE_EXPORT AiInfoRequirementFinding
+{
+    QString ruleId;
+    QString elementGlobalId;
+    QString elementName;
+    QString ifcClass;
+    QString severity;
+    QString message;
+    AiVec3d cameraTargetMeters;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiInfoCheckReport
+{
+    bool ok = false;
+    int evaluatedRuleCount = 0;
+    int unhandledRuleCount = 0;
+    QStringList unhandledRuleIds;
+    QStringList unhandledRuleReasons;
+    QList<AiInfoRequirementFinding> findings;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiBcfTopic
+{
+    QString topicGuid;
+    QString title;
+    QString description;
+    QString author;
+    QString topicStatus = QStringLiteral("Open");
+    QString priority = QStringLiteral("Normal");
+    QString ifcGlobalId;
+    AiVec3d cameraPositionMeters;
+    AiVec3d cameraDirection{0.0, 1.0, 0.0};
+    AiVec3d cameraUpVector{0.0, 0.0, 1.0};
+};
+
+struct AICORE_EXPORT AiBcfExportResult
+{
+    bool ok = false;
+    QString bcfVersion;
+    QString outputPath;
+    int exportedTopicCount = 0;
+    QStringList archiveParts;
+    QString errorMessage;
+
+    QJsonObject toJson() const;
+};
+
+class AICORE_EXPORT AiBcfIssueExporter
+{
+public:
+    static QStringList supportedBcfVersions();
+    static QStringList supportedRuleKinds();
+
+    static AiInfoCheckReport checkModelRequirements(const AiIfcModelIndex& index,
+                                                    const QList<AiInfoRequirementRule>& rules);
+
+    static AiBcfExportResult exportBcfZip(const QString& outputPath,
+                                          const QList<AiBcfTopic>& topics,
+                                          const QString& bcfVersion = QStringLiteral("2.1"));
+
+    static bool validateBcfZip(const QString& bcfPath,
+                               QString* detectedVersionOut = nullptr,
+                               QStringList* topicGuidsOut = nullptr,
+                               QStringList* selectedIfcGuidsOut = nullptr,
+                               QString* errOut = nullptr);
+};
+
+#endif // AIBCFISSUEEXPORTER_H
