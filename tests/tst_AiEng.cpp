@@ -7,6 +7,7 @@
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
+#include "engineering/AiIncrementalDisciplineRegister.h"
 #include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiSpatialClashEngine.h"
@@ -36,6 +37,7 @@ private slots:
     void testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch();
     void testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown();
     void testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol();
+    void testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -1063,6 +1065,60 @@ void tst_AiEng::testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtoc
     QCOMPARE(staleProt.passCount, 0);
     QCOMPARE(staleProt.unverifiableCount, 3);
     QCOMPARE(staleProt.entries.at(0).verdict, AiMepVerificationVerdict::UnverifiableStaleNorm);
+}
+
+void tst_AiEng::testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks()
+{
+    AiDisciplineRowInput r1{
+        QStringLiteral("ROW-1"), QStringLiteral("GID-1"), QStringLiteral("H_101"), QStringLiteral("Spec!B4"),
+        QStringLiteral("EOM"), 50.0, 50.0, 0.1,
+        QStringLiteral("voltage_drop"), QJsonObject{{QStringLiteral("L_m"), 50.0}, {QStringLiteral("S_mm2"), 10.0}, {QStringLiteral("I_a"), 20.0}},
+        QStringLiteral("gost_32144_2013"), QStringLiteral("r1")
+    };
+    AiDisciplineRowInput r2{
+        QStringLiteral("ROW-2"), QStringLiteral("GID-2"), QStringLiteral("H_102"), QStringLiteral("Spec!B5"),
+        QStringLiteral("EOM"), 40.0, 40.0, 0.1,
+        QStringLiteral("voltage_drop"), QJsonObject{{QStringLiteral("L_m"), 40.0}, {QStringLiteral("S_mm2"), 6.0}, {QStringLiteral("I_a"), 16.0}},
+        QStringLiteral("gost_32144_2013"), QStringLiteral("r1")
+    };
+    AiDisciplineRowInput r3{
+        QStringLiteral("ROW-3"), QStringLiteral("GID-3"), QStringLiteral("H_103"), QStringLiteral("Spec!B6"),
+        QStringLiteral("AR"), 12.5, 12.5, 0.05,
+        QString(), QJsonObject{}, QStringLiteral("gost_32144_2013"), QStringLiteral("r1")
+    };
+
+    AiIncrementalDisciplineRegister incReg;
+    const AiDisciplineUpdateStats initStats = incReg.fullRebuild({r1, r2, r3});
+    QCOMPARE(initStats.totalRows, 3);
+    QCOMPARE(initStats.recomputedRows, 3);
+    QVERIFY(incReg.addManualRemark(QStringLiteral("ROW-1"), QStringLiteral("Проверено ГИП")));
+    QVERIFY(incReg.addManualRemark(QStringLiteral("ROW-2"), QStringLiteral("Уточнить трассу")));
+
+    // Update ONLY ROW-2 cleanly -> length & quantity discrepancy triggers attention_required
+    AiDisciplineRowInput r2Updated = r2;
+    r2Updated.measuredQuantity = 48.0;
+    r2Updated.revisionId = QStringLiteral("r2");
+    r2Updated.calcInputs.insert(QStringLiteral("L_m"), 48.0);
+
+    const AiDisciplineUpdateStats incStats = incReg.incrementalUpdate({r2Updated});
+    QCOMPARE(incStats.recomputedRows, 1);
+    QCOMPARE(incStats.untouchedRows, 2);
+    QCOMPARE(incStats.recomputedRowKeys, QStringList{QStringLiteral("ROW-2")});
+
+    QCOMPARE(incReg.findRow(QStringLiteral("ROW-1"))->recomputeCount, 1);
+    QCOMPARE(incReg.findRow(QStringLiteral("ROW-3"))->recomputeCount, 1);
+    QCOMPARE(incReg.findRow(QStringLiteral("ROW-2"))->recomputeCount, 2);
+    QCOMPARE(incReg.findRow(QStringLiteral("ROW-2"))->status, QStringLiteral("attention_required"));
+    QVERIFY(incReg.findRow(QStringLiteral("ROW-2"))->issueCodes.contains(QStringLiteral("quantity_mismatch")));
+
+    // Remarks on BOTH untouched and updated rows are preserved!
+    QCOMPARE(incReg.findRow(QStringLiteral("ROW-1"))->preservedRemarks, QStringList{QStringLiteral("Проверено ГИП")});
+    QCOMPARE(incReg.findRow(QStringLiteral("ROW-2"))->preservedRemarks, QStringList{QStringLiteral("Уточнить трассу")});
+
+    // Incremental state matches fresh full rebuild on the updated revision snapshot
+    AiIncrementalDisciplineRegister fullReg;
+    fullReg.fullRebuild({r1, r2Updated, r3});
+    QVERIFY(AiIncrementalDisciplineRegister::equivalentResults(incReg, fullReg));
 }
 
 QTEST_MAIN(tst_AiEng)
