@@ -3975,6 +3975,72 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("eng01_ifc_vs_mechanical_step_guard");
             }
 
+            // Test 38 (ENG05): Unified EngineeringCalcProfile & MepNetworkAnalyzer voltage/conductor parity
+            {
+                var pGost = AiDwgCore.Core.EngineeringCalcProfile.Resolve(null);
+                var pPue = AiDwgCore.Core.EngineeringCalcProfile.Resolve("pue_legacy_380");
+                var pNec = AiDwgCore.Core.EngineeringCalcProfile.Resolve("nec_us_480");
+                Assert(pGost.Id == "gost_32144_2013" && Math.Abs(pGost.ThreePhaseVoltageV - 400.0) < 1e-6 && Math.Abs(pGost.SinglePhaseVoltageV - 230.0) < 1e-6,
+                    $"ENG05 GOST profile mismatch: {pGost.ThreePhaseVoltageV}/{pGost.SinglePhaseVoltageV}");
+                Assert(pPue.Id == "pue_legacy_380" && Math.Abs(pPue.ThreePhaseVoltageV - 380.0) < 1e-6 && Math.Abs(pPue.SinglePhaseVoltageV - 220.0) < 1e-6,
+                    $"ENG05 PUE profile mismatch: {pPue.ThreePhaseVoltageV}/{pPue.SinglePhaseVoltageV}");
+                Assert(pNec.Id == "nec_us_480" && Math.Abs(pNec.ThreePhaseVoltageV - 480.0) < 1e-6 && Math.Abs(pNec.SinglePhaseVoltageV - 120.0) < 1e-6,
+                    $"ENG05 NEC profile mismatch: {pNec.ThreePhaseVoltageV}/{pNec.SinglePhaseVoltageV}");
+                Assert(Math.Abs(pGost.RhoAlOhmMm2PerM - 0.0282) < 1e-9 && Math.Abs(pGost.RhoCuOhmMm2PerM - 0.0175) < 1e-9,
+                    $"ENG05 resistivity mismatch: Cu={pGost.RhoCuOhmMm2PerM}, Al={pGost.RhoAlOhmMm2PerM}");
+
+                bool badProfileThrew = false;
+                try { AiDwgCore.Core.EngineeringCalcProfile.Resolve("unknown_profile_xyz"); }
+                catch (ArgumentException) { badProfileThrew = true; }
+                Assert(badProfileThrew, "ENG05 unknown calc_profile must throw ArgumentException");
+
+                string mepDwg = Path.Combine(dir, "eng05_mep.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = mepDwg,
+                    ["scale"] = "1:100",
+                    ["entities"] = new JArray(
+                        new JObject
+                        {
+                            ["type"] = "polyline",
+                            ["layer"] = "ЭОМ_Кабели",
+                            ["points"] = new JArray(new JArray(0, 0), new JArray(50000, 0))
+                        }
+                    )
+                });
+                var mepGost = AiDwgCore.Spatial.MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
+                {
+                    ["file_path"] = mepDwg,
+                    ["mode"] = "electrical",
+                    ["phases"] = 3,
+                    ["power_kw"] = 15.0,
+                    ["reserve_factor"] = 1.0,
+                    ["conductor"] = "Cu",
+                    ["calc_profile"] = "gost_32144_2013"
+                });
+                var mepPue = AiDwgCore.Spatial.MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
+                {
+                    ["file_path"] = mepDwg,
+                    ["mode"] = "electrical",
+                    ["phases"] = 3,
+                    ["power_kw"] = 15.0,
+                    ["reserve_factor"] = 1.0,
+                    ["conductor"] = "Cu",
+                    ["calc_profile"] = "pue_legacy_380"
+                });
+                Assert(mepGost.Value<int>("branches_count") == 1 && mepPue.Value<int>("branches_count") == 1,
+                    $"ENG05 expected 1 branch: gost={mepGost}, pue={mepPue}");
+                Assert(mepGost.Value<string>("calc_profile") == "gost_32144_2013" && Math.Abs(mepGost.Value<double>("voltage_v") - 400.0) < 1e-6,
+                    $"ENG05 GOST MepNetworkAnalyzer mismatch: {mepGost}");
+                Assert(mepPue.Value<string>("calc_profile") == "pue_legacy_380" && Math.Abs(mepPue.Value<double>("voltage_v") - 380.0) < 1e-6,
+                    $"ENG05 PUE MepNetworkAnalyzer mismatch: {mepPue}");
+                double dropGost = ((JArray)mepGost["branches"])[0].Value<double>("voltage_drop_pct");
+                double dropPue = ((JArray)mepPue["branches"])[0].Value<double>("voltage_drop_pct");
+                Assert(dropPue > dropGost, $"ENG05 PUE 380V drop ({dropPue}%) must exceed GOST 400V drop ({dropGost}%)");
+
+                passed.Add("eng05_unified_calc_profile_voltage");
+            }
+
             swTotal.Stop();
             return new JObject
             {

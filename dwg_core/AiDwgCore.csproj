@@ -60,6 +60,7 @@
     <Compile Include="Core\Dwg3DBoundaryInspector.cs" />
     <Compile Include="Core\DwgInsertContract.cs" />
     <Compile Include="Core\DwgServerHost.cs" />
+    <Compile Include="Core\EngineeringCalcProfile.cs" />
     <Compile Include="Core\FileBoundaryGuard.cs" />
     <Compile Include="Core\GostStandards.cs" />
     <Compile Include="Core\MessageCatalog.cs" />

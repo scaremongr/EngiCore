@@ -413,7 +413,8 @@ function Test-AiCoreConfiguration {
     $engSlots = @(
         'testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects',
         'testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics',
-        'testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses'
+        'testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses',
+        'testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'

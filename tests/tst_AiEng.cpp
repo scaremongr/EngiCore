@@ -1,6 +1,8 @@
 #include "AiBimEngine.h"
 #include "AiDwgEngine.h"
+#include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "engineering/AiCalcRegistry.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
 
@@ -22,6 +24,7 @@ private slots:
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
+    void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -405,6 +408,201 @@ void tst_AiEng::testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresse
     const AiIfcDiffReport invalidDiff = AiIfcRevisionDiffer::compare(emptyIdx, idx2);
     QVERIFY(!invalidDiff.ok);
     QVERIFY(!invalidDiff.errorMessage.isEmpty());
+}
+
+void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    // 1. Unified profiles parity across all 3 standard profiles
+    AiCalcProfile profGost, profPue, profNec;
+    QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("gost_32144_2013"), &profGost));
+    QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("pue_legacy_380"), &profPue));
+    QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("nec_us_480"), &profNec));
+    QCOMPARE(profGost.threePhaseVoltageV, 400.0);
+    QCOMPARE(profGost.singlePhaseVoltageV, 230.0);
+    QCOMPARE(profPue.threePhaseVoltageV, 380.0);
+    QCOMPARE(profPue.singlePhaseVoltageV, 220.0);
+    QCOMPARE(profNec.threePhaseVoltageV, 480.0);
+    QCOMPARE(profNec.singlePhaseVoltageV, 120.0);
+    QCOMPARE(profGost.rhoCuOhmMm2PerM, 0.0175);
+    QCOMPARE(profGost.rhoAlOhmMm2PerM, 0.0282);
+    QVERIFY(AiCalcRegistry::listProcedures().size() >= 4);
+
+    // 2. Golden calculations + INT01 unit conversion (L_mm = 50000 -> 50 m) + provenance + warnings
+    const AiCalcResult dropGost = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{
+            {QStringLiteral("L_mm"), 50000.0},
+            {QStringLiteral("S_mm2"), 10.0},
+            {QStringLiteral("I_a"), 25.0},
+            {QStringLiteral("phases"), 3},
+            {QStringLiteral("cos_phi"), 1.0},
+            {QStringLiteral("material"), QStringLiteral("cu")}
+        },
+        QStringLiteral("gost_32144_2013"),
+        {{QStringLiteral("L_m"), QStringLiteral("model_extracted")}});
+    QVERIFY2(dropGost.ok, qPrintable(dropGost.errorMessage));
+    QCOMPARE(dropGost.status, AiCalcStatus::Ok);
+    QCOMPARE(dropGost.procedureVersion, QStringLiteral("1.0.0"));
+    QCOMPARE(dropGost.calcProfileId, QStringLiteral("gost_32144_2013"));
+    QVERIFY(!dropGost.methodologySource.isEmpty());
+    QVERIFY(!dropGost.roundingRule.isEmpty());
+
+    bool foundExtractedL = false;
+    bool foundDefaultU = false;
+    for (const AiCalcInputValue& iv : dropGost.resolvedInputs) {
+        if (iv.name == QStringLiteral("L_m") && iv.source == QStringLiteral("model_extracted") && std::abs(iv.value - 50.0) < 1e-6) {
+            foundExtractedL = true;
+        }
+        if (iv.name == QStringLiteral("U_v") && iv.source == QStringLiteral("profile_default") && std::abs(iv.value - 400.0) < 1e-6) {
+            foundDefaultU = true;
+        }
+    }
+    QVERIFY(foundExtractedL);
+    QVERIFY(foundDefaultU);
+    QVERIFY(dropGost.outputs.value(QStringLiteral("dU_percent")) > 0.0);
+
+    // High voltage drop triggers >5% warning
+    const AiCalcResult highDrop = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{
+            {QStringLiteral("L_m"), 400.0},
+            {QStringLiteral("S_mm2"), 2.5},
+            {QStringLiteral("I_a"), 25.0},
+            {QStringLiteral("phases"), 1},
+            {QStringLiteral("material"), QStringLiteral("al")}
+        },
+        QStringLiteral("gost_32144_2013"));
+    QVERIFY(highDrop.ok);
+    QVERIFY(highDrop.outputs.value(QStringLiteral("dU_percent")) > 5.0);
+    QVERIFY(!highDrop.warnings.isEmpty());
+
+    // 3. Negative guards: incomplete / out-of-domain / contradictory / unknown NEVER emit numeric outputs
+    const AiCalcResult incomplete = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{{QStringLiteral("L_m"), 50.0}},
+        QStringLiteral("gost_32144_2013"));
+    QVERIFY(!incomplete.ok);
+    QCOMPARE(incomplete.status, AiCalcStatus::IncompleteInputs);
+    QVERIFY(incomplete.outputs.isEmpty());
+    QVERIFY(incomplete.missingInputs.contains(QStringLiteral("S_mm2")));
+
+    const AiCalcResult outDom = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{{QStringLiteral("L_m"), 50.0}, {QStringLiteral("S_mm2"), 10.0}, {QStringLiteral("I_a"), 10.0}, {QStringLiteral("phases"), 2}},
+        QStringLiteral("gost_32144_2013"));
+    QVERIFY(!outDom.ok);
+    QCOMPARE(outDom.status, AiCalcStatus::OutOfDomain);
+    QVERIFY(outDom.outputs.isEmpty());
+
+    const AiCalcResult contra = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{{QStringLiteral("L_m"), 50.0}, {QStringLiteral("S_mm2"), 10.0}, {QStringLiteral("I_a"), 10.0}, {QStringLiteral("P_kw"), 50.0}},
+        QStringLiteral("gost_32144_2013"));
+    QVERIFY(!contra.ok);
+    QCOMPARE(contra.status, AiCalcStatus::ContradictoryInputs);
+    QVERIFY(contra.outputs.isEmpty());
+
+    const AiCalcResult unkProc = AiCalcRegistry::execute(QStringLiteral("no_such_calc"), QJsonObject{});
+    QVERIFY(!unkProc.ok);
+    QCOMPARE(unkProc.status, AiCalcStatus::UnknownProcedure);
+    QVERIFY(unkProc.outputs.isEmpty());
+
+    const AiCalcResult unkProf = AiCalcRegistry::execute(
+        QStringLiteral("three_phase_current"),
+        QJsonObject{{QStringLiteral("P_kw"), 10.0}},
+        QStringLiteral("no_such_profile"));
+    QVERIFY(!unkProf.ok);
+    QCOMPARE(unkProf.status, AiCalcStatus::UnknownProfile);
+    QVERIFY(unkProf.outputs.isEmpty());
+
+    // 4. AiEngineeringTools backward compatibility & profile selection
+    const QJsonObject legacyTool = AiEngineeringTools::engineeringCalc(QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("formula")},
+        {QStringLiteral("formula"), QStringLiteral("three_phase_current")},
+        {QStringLiteral("P_kw"), 15.0}
+    });
+    QVERIFY(legacyTool.value(QStringLiteral("ok")).toBool());
+    const QJsonObject legacyRes = legacyTool.value(QStringLiteral("result")).toObject();
+    QCOMPARE(legacyRes.value(QStringLiteral("U_v")).toDouble(), 380.0);
+    QCOMPARE(legacyRes.value(QStringLiteral("calc_profile")).toString(), QStringLiteral("pue_legacy_380"));
+
+    const QJsonObject gostTool = AiEngineeringTools::engineeringCalc(QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("formula")},
+        {QStringLiteral("formula"), QStringLiteral("three_phase_current")},
+        {QStringLiteral("calc_profile"), QStringLiteral("gost_32144_2013")},
+        {QStringLiteral("P_kw"), 15.0}
+    });
+    QVERIFY(gostTool.value(QStringLiteral("ok")).toBool());
+    const QJsonObject gostRes = gostTool.value(QStringLiteral("result")).toObject();
+    QCOMPARE(gostRes.value(QStringLiteral("U_v")).toDouble(), 400.0);
+    QCOMPARE(gostRes.value(QStringLiteral("calc_profile")).toString(), QStringLiteral("gost_32144_2013"));
+
+    // 5. Cross-engine C++ AiCalcRegistry vs C# MepNetworkAnalyzer parity on identical electrical line
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dwgPath = QDir(tmp.path()).filePath(QStringLiteral("eng05_parity.dwg"));
+    const QJsonObject built = AiDwgEngine::runDwgBatch(QJsonArray{
+        QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("build_drawing")},
+            {QStringLiteral("output_path"), dwgPath},
+            {QStringLiteral("scale"), QStringLiteral("1:100")},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("polyline")},
+                    {QStringLiteral("layer"), QStringLiteral("ЭОМ_Кабели")},
+                    {QStringLiteral("points"), QJsonArray{
+                        QJsonArray{0, 0},
+                        QJsonArray{50000, 0}
+                    }}
+                }
+            }}
+        }
+    });
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(built.value(QStringLiteral("error")).toString()));
+
+    for (const QString& profId : {QStringLiteral("gost_32144_2013"), QStringLiteral("pue_legacy_380")}) {
+        const QJsonObject mepCall = AiDwgEngine::analyzeMepNetwork(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("mode"), QStringLiteral("electrical")},
+            {QStringLiteral("phases"), 3},
+            {QStringLiteral("power_kw"), 15.0},
+            {QStringLiteral("reserve_factor"), 1.0},
+            {QStringLiteral("conductor"), QStringLiteral("Cu")},
+            {QStringLiteral("calc_profile"), profId},
+            {QStringLiteral("also_render_preview"), false}
+        });
+        QVERIFY2(mepCall.value(QStringLiteral("ok")).toBool(), qPrintable(mepCall.value(QStringLiteral("error")).toString()));
+        const QJsonObject mepRes = mepCall.value(QStringLiteral("result")).toObject();
+        QCOMPARE(mepRes.value(QStringLiteral("calc_profile")).toString(), profId);
+        const QJsonArray branches = mepRes.value(QStringLiteral("branches")).toArray();
+        QCOMPARE(branches.size(), 1);
+        const QJsonObject br = branches.first().toObject();
+        const double csSectionMm2 = br.value(QStringLiteral("section_mm2")).toDouble();
+        const double csDropPct = br.value(QStringLiteral("voltage_drop_pct")).toDouble();
+        const double csVoltageV = mepRes.value(QStringLiteral("voltage_v")).toDouble();
+
+        const AiCalcResult cppRes = AiCalcRegistry::execute(
+            QStringLiteral("voltage_drop"),
+            QJsonObject{
+                {QStringLiteral("L_m"), 50.0},
+                {QStringLiteral("S_mm2"), csSectionMm2},
+                {QStringLiteral("P_kw"), 15.0},
+                {QStringLiteral("phases"), 3},
+                {QStringLiteral("material"), QStringLiteral("cu")}
+            },
+            profId);
+        QVERIFY2(cppRes.ok, qPrintable(cppRes.errorMessage));
+        QCOMPARE(cppRes.calcProfileId, profId);
+        double cppUv = 0.0;
+        for (const AiCalcInputValue& iv : cppRes.resolvedInputs) {
+            if (iv.name == QStringLiteral("U_v")) cppUv = iv.value;
+        }
+        QCOMPARE(cppUv, csVoltageV);
+        QVERIFY(std::abs(cppRes.outputs.value(QStringLiteral("dU_percent")) - csDropPct) <= 0.01);
+    }
 }
 
 QTEST_MAIN(tst_AiEng)
