@@ -30,6 +30,96 @@ namespace AiDwgCore.Spatial
             internal int TestedPairs;
             internal int Unsupported;
             internal bool Truncated;
+            internal bool Complete => !Truncated && Unsupported == 0;
+        }
+
+        private readonly struct PolylineTopology
+        {
+            private readonly PolylinePath2D path;
+            private readonly int[] run;
+            private readonly int count;
+            private readonly int segments;
+
+            internal PolylineTopology(Entity entity)
+            {
+                if (!(entity is LwPolyline || entity is Polyline2D))
+                {
+                    path = default;
+                    run = null;
+                    count = 0;
+                    segments = 0;
+                    return;
+                }
+                path = new PolylinePath2D(entity);
+                count = path.Count;
+                segments = path.Segments;
+                if (segments < 2)
+                {
+                    run = null;
+                    return;
+                }
+                run = new int[count];
+                var prev = path.Point(0);
+                int id = 0;
+                for (int i = 1; i < count; i++)
+                {
+                    var cur = path.Point(i);
+                    if (cur.X != prev.X || cur.Y != prev.Y)
+                    {
+                        id++;
+                        prev = cur;
+                    }
+                    run[i] = id;
+                }
+                if (path.IsClosed && id > 0)
+                {
+                    var first = path.Point(0);
+                    for (int i = count - 1; i >= 1; i--)
+                    {
+                        var cur = path.Point(i);
+                        if (cur.X != first.X || cur.Y != first.Y) break;
+                        run[i] = 0;
+                    }
+                }
+            }
+
+            internal bool IsZeroLength(int segment) =>
+                segments > 0 && run[segment] == run[(segment + 1) % count];
+
+            internal int SharedVertices(int segA, int segB, Xform2D xf, out XY v1, out XY v2)
+            {
+                v1 = default;
+                v2 = default;
+                if (segments < 2) return 0;
+                int n = 0;
+                if (run[(segA + 1) % count] == run[segB])
+                {
+                    v1 = xf.Apply(path.Point(segB));
+                    n = 1;
+                }
+                if (run[(segB + 1) % count] == run[segA])
+                {
+                    var p = xf.Apply(path.Point(segA));
+                    if (n == 0)
+                    {
+                        v1 = p;
+                        n = 1;
+                    }
+                    else if (p.X != v1.X || p.Y != v1.Y)
+                    {
+                        v2 = p;
+                        n = 2;
+                    }
+                }
+                return n;
+            }
+        }
+
+        private static bool IsSharedVertex(XY point, XY vertex)
+        {
+            double scale = Math.Max(1.0, Math.Max(Math.Abs(vertex.X), Math.Abs(vertex.Y)));
+            double tol = Math.Max(1e-9, 512 * 2.2204460492503131e-16 * scale);
+            return GeometryMath2D.Distance(point, vertex) <= tol;
         }
 
         // Index and query must refer to a single space. Keep distinct source pairs even at identical coordinates.
@@ -65,8 +155,11 @@ namespace AiDwgCore.Spatial
                         result.Unsupported++;
                     continue;
                 }
+                PolylineTopology topology = default;
+                bool hasTopology = false;
                 for (int i = 0; i < pieces.Length; i++)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     if (remaining-- == 0) { result.Truncated = true; break; }
                     var piece = pieces[i];
                     var bounds = piece.Bounds;
@@ -75,19 +168,35 @@ namespace AiDwgCore.Spatial
                     foreach (var prior in previous.Query(bounds, 1e-9))
                     {
                         cancellation.ThrowIfCancellationRequested();
+                        var other = prior.Value;
+                        bool sameItem = ReferenceEquals(item, other.Item);
+                        if (sameItem)
+                        {
+                            if (other.Segment == current.Segment) continue;
+                            if (!hasTopology)
+                            {
+                                topology = new PolylineTopology(item.Entity);
+                                hasTopology = true;
+                            }
+                            if (topology.IsZeroLength(other.Segment) || topology.IsZeroLength(current.Segment)) continue;
+                        }
                         if (result.TestedPairs == maxPairs) { result.Truncated = true; break; }
                         result.TestedPairs++;
-                        var other = prior.Value;
-                        if (ReferenceEquals(item, other.Item)) continue;
                         if (!VisibleCurve2D.TryContacts(other.Piece, piece, out var contacts))
                         {
                             result.Unsupported++;
                             continue;
                         }
                         if (contacts.OverlapsRegion(center, radius)) result.Overlaps.Add((other, current));
+                        XY shared1 = default, shared2 = default;
+                        int sharedCount = sameItem && contacts.Count > 0
+                            ? topology.SharedVertices(other.Segment, current.Segment, item.WorldTransform, out shared1, out shared2)
+                            : 0;
                         for (int k = 0; k < contacts.Count; k++)
                         {
                             var p = contacts.PointAt(k);
+                            if (sharedCount > 0 && (IsSharedVertex(p, shared1) || (sharedCount > 1 && IsSharedVertex(p, shared2))))
+                                continue;
                             double d = GeometryMath2D.Distance(center, p);
                             if (d <= radius) result.Points.Add((p, d, other, current, contacts.IsTangent(k)));
                         }
