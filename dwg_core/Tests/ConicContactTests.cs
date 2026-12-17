@@ -4,6 +4,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
+using AiDwgCore.Builder;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
@@ -113,6 +114,41 @@ namespace AiDwgCore.Tests
                         $"Shifted tangency {i}/{side}: {pair.Points.Count} hits");
                 }
             }
+        }
+
+        internal static void CheckEdits(string root, Action<bool, string> check)
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(root, "conic_edit_" + Guid.NewGuid().ToString("N")));
+            string source = Path.Combine(dir.FullName, "before.dwg"), target = Path.Combine(dir.FullName, "after.dwg");
+            var doc = new CadDocument();
+            doc.ModelSpace.Entities.Add(new Circle { Center = new XYZ(2, 0, 0), Radius = 3 });
+            foreach (int x in new[] { 40, 80, 120, 200 })
+                doc.ModelSpace.Entities.Add(new Ellipse { Center = new XYZ(x, 0, 0),
+                    MajorAxisEndPoint = new XYZ(5, 0, 0), RadiusRatio = .4, EndParameter = 2 * PI });
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(160, -4, 0), new XYZ(160, 4, 0)));
+            DwgHelpers.SaveDocument(doc, source, overwriteExisting: false);
+            var original = File.ReadAllBytes(source);
+            var edits = JArray.Parse(@"[
+                {'type':'ellipse','center':[0,0],'rx':5,'ry':2},
+                {'type':'line','p1':[43,-5],'p2':[43,5]},
+                {'type':'circle','center':[80,0],'radius':2},
+                {'type':'ellipse','center':[120,0],'rx':5,'ry':2},
+                {'type':'ellipse','center':[160,0],'rx':5,'ry':2,'start_angle_deg':270,'end_angle_deg':90},
+                {'type':'ellipse','center':[200,0],'rx':2,'ry':5}]");
+            var reply = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = source, ["output_path"] = target, ["overwrite_existing"] = false,
+                ["operations"] = new JArray(new JObject { ["action"] = "add", ["layout"] = "Model", ["entities"] = edits })
+            });
+            var hits = reply["new_intersections"] as JArray ?? new JArray();
+            bool Has(double x, double y) => hits.Any(h => (string)h["kind"] == "crossing" &&
+                (double)h["point"][0] == x && Abs((double)h["point"][1]) == y);
+            double d = Round(10 / Sqrt(29), 3);
+            check(hits.Count == 3 && Has(-.238, 1.998) && Has(43, 1.6) && (Has(200 + d, d) || Has(200 - d, d)),
+                $"Expected three strict conic crossings, got {hits}");
+            var edited = DwgHelpers.LoadDocumentFromDisk(target, null);
+            check(edited.ModelSpace.Entities.OfType<Ellipse>().Count() == 8 &&
+                original.SequenceEqual(File.ReadAllBytes(source)), "Edited ellipse missing or input changed");
         }
 
         internal static void CheckDocument(string root, Action<bool, string> check)

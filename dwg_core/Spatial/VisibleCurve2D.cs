@@ -82,7 +82,7 @@ namespace AiDwgCore.Spatial
             ? new VisibleCurve2D(Frame.Value, start, sweep)
             : new VisibleCurve2D(new CurvePiece2D(local.Center, local.Radius, start, sweep));
 
-        // Upper bound on speed per unit of normalized parameter. Used only for cut deduplication.
+        // Upper bound on speed per unit of normalized parameter.
         internal double ParameterScale
         {
             get
@@ -91,6 +91,20 @@ namespace AiDwgCore.Spatial
                 var f = Frame.Value;
                 return Abs(Sweep) * Sqrt(f.M11 * f.M11 + f.M12 * f.M12 + f.M21 * f.M21 + f.M22 * f.M22);
             }
+        }
+
+        internal bool Interior(XY point, double endpointTolerance)
+        {
+            if (!Frame.HasValue) return local.Interior(point, endpointTolerance);
+            if (Full) return true;
+            if (GeometryMath2D.Distance(point, A) <= endpointTolerance ||
+                GeometryMath2D.Distance(point, B) <= endpointTolerance) return false;
+            var f = Frame.Value;
+            double dx = point.X - f.Dx, dy = point.Y - f.Dy;
+            var unit = new XY((f.M22 * dx - f.M12 * dy) / f.Determinant,
+                (f.M11 * dy - f.M21 * dx) / f.Determinant);
+            // Apply the relative endpoint exclusion in parameter space, keeping absolute units in WCS.
+            return local.Interior(unit, 0);
         }
 
         internal Box2D Bounds
