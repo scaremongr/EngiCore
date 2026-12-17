@@ -7,9 +7,11 @@
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
+#include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiSpatialClashEngine.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -33,6 +35,7 @@ private slots:
     void testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck();
     void testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch();
     void testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown();
+    void testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -971,6 +974,95 @@ void tst_AiEng::testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreak
     QCOMPARE(dc.roundedDesignLengthM, 14.19);
     QVERIFY(dc.highlightHandles.contains(QStringLiteral("H_W1")));
     QVERIFY(dc.highlightHandles.contains(QStringLiteral("H_W2")));
+}
+
+void tst_AiEng::testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol()
+{
+    const QList<AiMepSourceSegment> segs{
+        AiMepSourceSegment{QStringLiteral("B1"), QStringLiteral("H_B1"), QStringLiteral("CABLE"), AiVec3d{0.0, 0.0, 0.0}, AiVec3d{50.0, 0.0, 0.0}},
+        AiMepSourceSegment{QStringLiteral("B2"), QStringLiteral("H_B2"), QStringLiteral("CABLE"), AiVec3d{0.0, 20.0, 0.0}, AiVec3d{50.0, 20.0, 0.0}},
+        AiMepSourceSegment{QStringLiteral("B3"), QStringLiteral("H_B3"), QStringLiteral("CABLE"), AiVec3d{0.0, 40.0, 0.0}, AiVec3d{30.0, 40.0, 0.0}}
+    };
+    AiMepExtractOptions gOpts;
+    gOpts.designReserveFactor = 1.0;
+    const AiMepGraphResult graph = AiMepGraphExtractor::extract(segs, {}, gOpts);
+    QVERIFY(graph.ok);
+    QCOMPARE(graph.components.size(), 3);
+
+    // Compute exact reference value for L=50m, S=10mm2, I=25A, 3ph, cos=1.0, cu, 400V:
+    // dU_v = sqrt(3)*25*(0.0175*50/10)*1.0 = 3.78886V -> dU% = 0.9472% -> rounded 0.95%
+    QList<AiMepBranchCalcInput> inputs;
+    {
+        AiMepBranchCalcInput b1;
+        b1.componentId = 1;
+        b1.branchLabel = QStringLiteral("Gr.1 Pass");
+        b1.parameters = QJsonObject{{QStringLiteral("S_mm2"), 10.0}, {QStringLiteral("I_a"), 25.0}, {QStringLiteral("cos_phi"), 1.0}};
+        b1.hasReferenceValue = true;
+        b1.referenceValue = 0.95;
+        b1.allowedAbsTolerance = 0.02;
+        b1.referenceSource = QStringLiteral("Engineer Excel Sheet v2");
+        inputs.append(b1);
+    }
+    {
+        AiMepBranchCalcInput b2;
+        b2.componentId = 2;
+        b2.branchLabel = QStringLiteral("Gr.2 Fail");
+        b2.parameters = QJsonObject{{QStringLiteral("S_mm2"), 10.0}, {QStringLiteral("I_a"), 25.0}, {QStringLiteral("cos_phi"), 1.0}};
+        b2.hasReferenceValue = true;
+        b2.referenceValue = 0.40; // Intentional mismatch beyond +-0.05 tolerance
+        b2.allowedAbsTolerance = 0.05;
+        b2.referenceSource = QStringLiteral("Engineer HandCalc");
+        inputs.append(b2);
+    }
+    {
+        AiMepBranchCalcInput b3;
+        b3.componentId = 3;
+        b3.branchLabel = QStringLiteral("Gr.3 Incomplete");
+        b3.parameters = QJsonObject{{QStringLiteral("I_a"), 15.0}}; // Missing S_mm2!
+        b3.hasReferenceValue = true;
+        b3.referenceValue = 1.0;
+        b3.allowedAbsTolerance = 0.05;
+        b3.referenceSource = QStringLiteral("Engineer HandCalc");
+        inputs.append(b3);
+    }
+
+    const qint64 fixedNowMs = 1797500000000LL; // ~2026-12-17
+    AiNormReferenceRecord freshNorm;
+    freshNorm.normId = QStringLiteral("ГОСТ 32144-2013");
+    freshNorm.publisher = QStringLiteral("Росстандарт");
+    freshNorm.edition = QStringLiteral("2013");
+    freshNorm.scope = QStringLiteral("Электрические сети 0.4 кВ");
+    freshNorm.sourceRef = QStringLiteral("ФГИС Росстандарта ГОСТ 32144-2013");
+    freshNorm.verifiedAtUtcIso = QDateTime::fromMSecsSinceEpoch(fixedNowMs - 86400000LL, Qt::UTC).toString(Qt::ISODate);
+    freshNorm.confirmedSource = true;
+    freshNorm.fromCache = false;
+
+    const AiMepVerificationProtocol prot = AiMepGraphCalcVerifier::verifyGraph(graph, inputs, freshNorm, fixedNowMs);
+    QVERIFY(prot.ok);
+    QVERIFY(!prot.allBranchesVerifiedPassed);
+    QCOMPARE(prot.passCount, 1);
+    QCOMPARE(prot.failCount, 1);
+    QCOMPARE(prot.unverifiableCount, 1);
+    QCOMPARE(prot.entries.at(0).verdict, AiMepVerificationVerdict::Pass);
+    QVERIFY(prot.entries.at(0).highlightHandles.contains(QStringLiteral("H_B1")));
+    QCOMPARE(prot.entries.at(1).verdict, AiMepVerificationVerdict::FailDeviation);
+    QCOMPARE(prot.entries.at(2).verdict, AiMepVerificationVerdict::UnverifiableMissingInputs);
+    QVERIFY(!prot.entries.at(2).passed);
+
+    const QString md = prot.toMarkdownReport();
+    QVERIFY(md.contains(QStringLiteral("Gr.1 Pass")));
+    QVERIFY(md.contains(QStringLiteral("fail_deviation")));
+    QVERIFY(md.contains(QStringLiteral("H_B1")));
+
+    // Stale/cached norm prevents ANY branch from passing
+    AiNormReferenceRecord staleNorm = freshNorm;
+    staleNorm.fromCache = true;
+    staleNorm.verifiedAtUtcIso = QStringLiteral("2020-01-01T00:00:00Z");
+    const AiMepVerificationProtocol staleProt = AiMepGraphCalcVerifier::verifyGraph(graph, inputs, staleNorm, fixedNowMs);
+    QVERIFY(staleProt.ok);
+    QCOMPARE(staleProt.passCount, 0);
+    QCOMPARE(staleProt.unverifiableCount, 3);
+    QCOMPARE(staleProt.entries.at(0).verdict, AiMepVerificationVerdict::UnverifiableStaleNorm);
 }
 
 QTEST_MAIN(tst_AiEng)
