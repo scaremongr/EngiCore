@@ -5,6 +5,7 @@
 #include "twin/AiBuildingIr.h"
 #include "twin/AiLayout2dEngine.h"
 #include "twin/AiProjectTwinSync.h"
+#include "twin/AiTwinDwgProjector.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -31,6 +32,7 @@ private slots:
     void testSync03And04SheetOverridesAndCompactDigest();
     void testSync05UniversalNonAecTwin();
     void testSync05CoreUniversalLayout2dEngine();
+    void testSync05AecProjectorAndBuildDwgFromTwin();
     void testAgentServiceTwinToolsEndToEnd();
 };
 
@@ -1058,6 +1060,241 @@ void tst_AiTwin::testSync05CoreUniversalLayout2dEngine()
         QCOMPARE(ovScene.annotations[1].hidden, true);
         const QJsonArray emittedAnns = ovScene.toLayoutSceneJson().value(QStringLiteral("annotations")).toArray();
         QCOMPARE(emittedAnns.size(), 2); // hidden A2 omitted!
+    }
+}
+
+void tst_AiTwin::testSync05AecProjectorAndBuildDwgFromTwin()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY2(!exPath.isEmpty(), "examples/house_2f_pilot/00_Brief/project_twin.example.json not found");
+
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    const AiIrValidationReport val = ir.validate();
+    QVERIFY2(val.ok, qPrintable(QJsonDocument(val.toJson()).toJson(QJsonDocument::Compact)));
+
+    // 1. Success: Layer 2 projection for L1 and L2 (0 door clashes, strictly exterior dims, IR_* layers, stair clear)
+    for (const QString &lvl : {QStringLiteral("L1"), QStringLiteral("L2")}) {
+        AiTwinProjectionOptions opts;
+        opts.levelId = lvl;
+        opts.discipline = QStringLiteral("AR");
+        opts.sheetFormat = QStringLiteral("A2");
+        opts.landscape = true;
+
+        AiLayout2dScene scene;
+        QVERIFY2(AiTwinDwgProjector::projectPlan(ir, opts, scene, nullptr, &err), qPrintable(err));
+        QVERIFY2(scene.clearanceClashes.isEmpty(),
+                 qPrintable(QStringLiteral("Unexpected clearance clashes on %1: %2")
+                                .arg(lvl).arg(scene.clearanceClashes.size())));
+        QVERIFY(!scene.boundaries.isEmpty());
+        QVERIFY(scene.sheet.viewportPaperRectMm.isValid());
+
+        // Verify ALL semantic elements use IR_* layers
+        QVERIFY(scene.datumGrid.layer.startsWith(QLatin1String("IR_")));
+        for (const AiBoundaryElement2d &b : scene.boundaries) {
+            QVERIFY2(b.layer.startsWith(QLatin1String("IR_")), qPrintable(b.layer));
+        }
+        for (const AiClearanceEnvelope2d &c : scene.clearances) {
+            QVERIFY2(c.layer.startsWith(QLatin1String("IR_")), qPrintable(c.layer));
+        }
+        for (const AiDimensionChain2d &dc : scene.dimensionChains) {
+            QVERIFY2(dc.layer.startsWith(QLatin1String("IR_")), qPrintable(dc.layer));
+            // Strictly exterior dimension chains (never inside contentBoundsMm!)
+            if (dc.side == QLatin1String("bottom")) {
+                QVERIFY2(dc.resolvedOffsetCoordMm < scene.contentBoundsMm.minY - 10.0,
+                         qPrintable(QStringLiteral("Internal bottom dim chain on %1").arg(lvl)));
+            } else if (dc.side == QLatin1String("top")) {
+                QVERIFY(dc.resolvedOffsetCoordMm > scene.contentBoundsMm.maxY + 10.0);
+            } else if (dc.side == QLatin1String("left")) {
+                QVERIFY2(dc.resolvedOffsetCoordMm < scene.contentBoundsMm.minX - 10.0,
+                         qPrintable(QStringLiteral("Internal left dim chain on %1").arg(lvl)));
+            } else if (dc.side == QLatin1String("right")) {
+                QVERIFY(dc.resolvedOffsetCoordMm > scene.contentBoundsMm.maxX + 10.0);
+            }
+        }
+
+        if (lvl == QLatin1String("L1")) {
+            QCOMPARE(scene.clearances.size(), 3); // DN_1, D_102, D_106
+            bool verifiedR102OutsideStair = false;
+            for (const AiAnnotationItem2d &a : scene.annotations) {
+                QVERIFY2(a.layer.startsWith(QLatin1String("IR_")), qPrintable(a.layer));
+                if (a.id == QLatin1String("room_tag:R102")) {
+                    // Must NOT sit inside SHAFT_STAIR [4325..7075, 4325..8800]
+                    QVERIFY2(a.placedPosMm.yMm < 4325.0,
+                             qPrintable(QStringLiteral("R102 tag placed inside stair shaft y=%1").arg(a.placedPosMm.yMm)));
+                    verifiedR102OutsideStair = true;
+                }
+            }
+            QVERIFY(verifiedR102OutsideStair);
+
+            bool foundStairWithEmptyMark = false;
+            for (const AiLayoutSpecialElement2d &sp : scene.specialElements) {
+                QVERIFY(sp.layer.startsWith(QLatin1String("IR_")));
+                if (sp.id == QLatin1String("SHAFT_STAIR")) {
+                    QVERIFY(sp.props.value(QStringLiteral("mark")).toString().isEmpty());
+                    foundStairWithEmptyMark = true;
+                }
+            }
+            QVERIFY(foundStairWithEmptyMark);
+        }
+    }
+
+    // 2. End-to-end tool build_dwg_from_twin -> real DWG + quality_report gate
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString outDwg = QDir(tmp.path()).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot();
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    // Schema registration and ReadOnly access denial check
+    bool foundSchema = false;
+    for (const QJsonValue &v : svc.openAiToolDefinitions(false)) {
+        const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+        if (fn.value(QStringLiteral("name")).toString() == QLatin1String("build_dwg_from_twin")) {
+            foundSchema = true;
+            break;
+        }
+    }
+    QVERIFY(foundSchema);
+    QVERIFY(!svc.isReadOnlyTool(QStringLiteral("build_dwg_from_twin")));
+
+    const QJsonObject deniedResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{{QStringLiteral("file_path"), exPath}, {QStringLiteral("output_path"), outDwg}},
+        roCtx);
+    QVERIFY(!deniedResp.value(QStringLiteral("ok")).toBool(true));
+
+    // Success build on L1
+    const QJsonObject okResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), exPath},
+            {QStringLiteral("level"), QStringLiteral("L1")},
+            {QStringLiteral("discipline"), QStringLiteral("AR")},
+            {QStringLiteral("sheet_format"), QStringLiteral("A2")},
+            {QStringLiteral("landscape"), true},
+            {QStringLiteral("sheet_code"), QStringLiteral("2026-ИЖС-01-АР")},
+            {QStringLiteral("title"), QStringLiteral("План 1-го этажа на отм. 0.000")},
+            {QStringLiteral("output_path"), outDwg},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(okResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(okResp).toJson(QJsonDocument::Compact))));
+    QVERIFY2(QFileInfo::exists(outDwg) && QFileInfo(outDwg).size() > 2048, "Generated AR_01_Plan_1F.dwg missing");
+
+    const QJsonObject resObj = okResp.value(QStringLiteral("result")).toObject();
+    const QJsonObject tp = resObj.value(QStringLiteral("twin_projection")).toObject();
+    QCOMPARE(tp.value(QStringLiteral("level")).toString(), QStringLiteral("L1"));
+    QCOMPARE(tp.value(QStringLiteral("clearance_clashes_count")).toInt(-1), 0);
+
+    const QJsonObject qr = resObj.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(qr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(qr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(qr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+    QCOMPARE(qr.value(QStringLiteral("overlapping_dimensions")).toInt(-1), 0);
+
+    // 3. Error cases: unknown level, invalid twin validation failure, and strict door clash abort
+    {
+        const QJsonObject badLevel = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), exPath},
+                {QStringLiteral("level"), QStringLiteral("L99")},
+                {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("bad_lvl.dwg"))},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY(!badLevel.value(QStringLiteral("ok")).toBool(true));
+
+        AiBuildingIr brokenIr = ir;
+        brokenIr.openings[0].offsetMm = 999999.0; // out of wall bounds -> Rule 4 error
+        const QJsonObject badTwin = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("twin_json"), brokenIr.toJson(true)},
+                {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("bad_twin.dwg"))},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY(!badTwin.value(QStringLiteral("ok")).toBool(true));
+        QVERIFY(!badTwin.value(QStringLiteral("validation")).toObject().value(QStringLiteral("ok")).toBool(true));
+
+        AiBuildingIr clashIr = ir;
+        for (AiBuildingOpening &o : clashIr.openings) {
+            if (o.id == QLatin1String("D_102")) {
+                o.swing = QStringLiteral("right");
+                o.widthMm = 1700.0;
+            } else if (o.id == QLatin1String("D_106")) {
+                o.swing = QStringLiteral("left");
+                o.widthMm = 1700.0;
+            }
+        }
+        const QJsonObject clashResp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("twin_json"), clashIr.toJson(true)},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("fail_on_clearance_clash"), true},
+                {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("clash.dwg"))},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY(!clashResp.value(QStringLiteral("ok")).toBool(true));
+        QVERIFY(!clashResp.value(QStringLiteral("clearance_clashes")).toArray().isEmpty());
+    }
+
+    // 4. Boundary / edge cases: sheet_overrides.json + non-AEC fallback projection
+    {
+        const QString ovPath = QDir(tmp.path()).filePath(QStringLiteral("sheet_overrides.json"));
+        AiSheetOverrides ov;
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("room_tag:R101"), QStringLiteral("Лист 1"),
+            120.0, 80.0, true, QString(), false, QString()
+        });
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("opening_mark:WIN_1_S1"), QStringLiteral("Лист 1"),
+            0.0, 0.0, false, QString(), true, QString()
+        });
+        QVERIFY2(ov.saveToFile(ovPath, &err), qPrintable(err));
+
+        const QString ovDwg = QDir(tmp.path()).filePath(QStringLiteral("AR_01_Overrides.dwg"));
+        const QJsonObject ovResp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), exPath},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("overrides_path"), ovPath},
+                {QStringLiteral("output_path"), ovDwg},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY2(ovResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(ovResp).toJson(QJsonDocument::Compact))));
+        QCOMPARE(ovResp.value(QStringLiteral("result")).toObject()
+                     .value(QStringLiteral("twin_projection")).toObject()
+                     .value(QStringLiteral("overrides_applied")).toBool(false),
+                 true);
+
+        // Non-AEC twin projection fallback
+        AiBuildingIr mechIr;
+        QVERIFY2(AiBuildingIr::fromJson(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+            {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("MECH-1")}, {QStringLiteral("name"), QStringLiteral("Frame")}}},
+            {QStringLiteral("datums"), QJsonObject{
+                {QStringLiteral("x"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("X0")}, {QStringLiteral("coord_mm"), 0.0}}, QJsonObject{{QStringLiteral("id"), QStringLiteral("X1")}, {QStringLiteral("coord_mm"), 2000.0}}}},
+                {QStringLiteral("y"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("Y0")}, {QStringLiteral("coord_mm"), 0.0}}, QJsonObject{{QStringLiteral("id"), QStringLiteral("Y1")}, {QStringLiteral("coord_mm"), 1200.0}}}}
+            }},
+            {QStringLiteral("nodes"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("BASE")}, {QStringLiteral("kind"), QStringLiteral("plate")}, {QStringLiteral("props"), QJsonObject{{QStringLiteral("bounds_mm"), QJsonArray{0.0, 0.0, 2000.0, 1200.0}}}}}}}
+        }, mechIr, &err), qPrintable(err));
+        AiLayout2dScene mechScene;
+        QVERIFY2(AiTwinDwgProjector::projectPlan(mechIr, AiTwinProjectionOptions{}, mechScene, nullptr, &err), qPrintable(err));
+        QCOMPARE(mechScene.boundaries.size(), 1);
+        QVERIFY(mechScene.clearances.isEmpty());
     }
 }
 

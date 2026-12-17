@@ -19,6 +19,7 @@
 #include "documents/AiWordDiffRedlineEngine.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
+#include "twin/AiTwinDwgProjector.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -223,10 +224,12 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"),
             QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
-            QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync")
+            QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
+            QStringLiteral("build_dwg_from_twin")
         }},
         {QStringLiteral("dwg_edit"), {
-            QStringLiteral("build_dwg_drawing"), QStringLiteral("modify_dwg_geometry"),
+            QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
+            QStringLiteral("modify_dwg_geometry"),
             QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
             QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
             QStringLiteral("publish_dwg_album"), QStringLiteral("convert_cad_bim"),
@@ -331,6 +334,7 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("audit_purge_dwg"),
         QStringLiteral("modify_dwg_geometry"),
         QStringLiteral("build_dwg_drawing"),
+        QStringLiteral("build_dwg_from_twin"),
         QStringLiteral("build_gost_docx"),
         QStringLiteral("parse_expertise_remarks"),
         QStringLiteral("build_expertise_response_docx"),
@@ -620,6 +624,149 @@ QJsonObject execCheckProjectSyncTool(const QJsonObject &arguments)
                 resObj.insert(QStringLiteral("digest"), dig.toJson());
             }
         }
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
+QJsonObject execBuildDwgFromTwinTool(const QJsonObject &arguments)
+{
+    AiBuildingIr ir;
+    QString resolvedPath;
+    QString err;
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", ir, &resolvedPath, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+
+    const AiIrValidationReport val = ir.validate();
+    if (!val.ok) {
+        QStringList firstErrors;
+        for (int i = 0; i < std::min<int>(val.errors.size(), 3); ++i) {
+            firstErrors.append(val.errors.at(i).message);
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Модель project_twin.json не прошла валидацию (%1): %2")
+                 .arg(val.errors.size())
+                 .arg(firstErrors.join(QStringLiteral("; ")))},
+            {QStringLiteral("validation"), val.toJson()}
+        };
+    }
+
+    QString overridesPath = arguments.value(QStringLiteral("overrides_path")).toString().trimmed();
+    if (overridesPath.isEmpty() && !resolvedPath.isEmpty()) {
+        const QString sibling = QFileInfo(resolvedPath).dir().filePath(QStringLiteral("sheet_overrides.json"));
+        if (QFileInfo::exists(sibling)) {
+            overridesPath = sibling;
+        }
+    }
+    AiSheetOverrides overrides;
+    bool hasOverrides = false;
+    if (!overridesPath.isEmpty() && QFileInfo::exists(overridesPath)) {
+        QString ovErr;
+        if (!AiSheetOverrides::loadFromFile(overridesPath, overrides, &ovErr)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), ovErr.isEmpty() ? QStringLiteral("Ошибка загрузки sheet_overrides.json.") : ovErr}
+            };
+        }
+        hasOverrides = true;
+    }
+
+    AiTwinProjectionOptions opts;
+    opts.levelId = arguments.value(QStringLiteral("level")).toString().trimmed();
+    const QString disc = arguments.value(QStringLiteral("discipline")).toString().trimmed();
+    if (!disc.isEmpty()) opts.discipline = disc;
+    const QString vk = arguments.value(QStringLiteral("view_kind")).toString().trimmed();
+    if (!vk.isEmpty()) opts.viewKind = vk;
+    const QString sf = arguments.value(QStringLiteral("sheet_format")).toString().trimmed();
+    if (!sf.isEmpty()) opts.sheetFormat = sf;
+    opts.landscape = arguments.value(QStringLiteral("landscape")).toBool(true);
+    opts.requestedScaleDenom = arguments.value(QStringLiteral("scale")).toDouble(0.0);
+    opts.sheetName = arguments.value(QStringLiteral("sheet_name")).toString().trimmed();
+    const QString snum = arguments.value(QStringLiteral("sheet_number")).toString().trimmed();
+    if (!snum.isEmpty()) opts.sheetNumber = snum;
+    opts.sheetCode = arguments.value(QStringLiteral("sheet_code")).toString().trimmed();
+    opts.drawingTitle = arguments.value(QStringLiteral("title")).toString().trimmed();
+    opts.includeRoomExplication = arguments.value(QStringLiteral("include_room_explication")).toBool(true);
+    opts.includeOpeningMarks = arguments.value(QStringLiteral("include_opening_marks")).toBool(true);
+    opts.includeMepPanels = arguments.value(QStringLiteral("include_mep_panels")).toBool(true);
+    opts.failOnValidationErrors = true;
+
+    AiLayout2dScene scene;
+    QString projErr;
+    if (!AiTwinDwgProjector::projectPlan(ir, opts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), projErr.isEmpty() ? QStringLiteral("Ошибка 2D-проекции модели project_twin.json.") : projErr}
+        };
+    }
+
+    if (arguments.value(QStringLiteral("fail_on_clearance_clash")).toBool(false) && !scene.clearanceClashes.isEmpty()) {
+        QJsonArray clashArr;
+        for (const AiClearanceClash2d &c : scene.clearanceClashes) {
+            clashArr.append(c.toJson());
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Обнаружены пересечения зон открывания/зазоров (%1 шт.).").arg(scene.clearanceClashes.size())},
+            {QStringLiteral("clearance_clashes"), clashArr}
+        };
+    }
+
+    QString outPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!outPath.isEmpty() && QFileInfo(outPath).isRelative()) {
+        QString baseRoot = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+        if (baseRoot.isEmpty() && !resolvedPath.isEmpty()) {
+            const QDir twinDir = QFileInfo(resolvedPath).absoluteDir();
+            baseRoot = (twinDir.dirName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0)
+                ? QFileInfo(twinDir.absolutePath()).absolutePath()
+                : twinDir.absolutePath();
+        } else if (!baseRoot.isEmpty() &&
+                   QFileInfo(baseRoot).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0) {
+            baseRoot = QFileInfo(QFileInfo(baseRoot).absoluteFilePath()).absolutePath();
+        }
+        if (!baseRoot.isEmpty()) {
+            outPath = QDir(baseRoot).filePath(outPath);
+        }
+    }
+    if (!outPath.isEmpty()) {
+        QDir().mkpath(QFileInfo(outPath).absolutePath());
+    }
+    const bool renderPreview = arguments.value(QStringLiteral("also_render_preview")).toBool(true);
+    QJsonObject dwgReq = scene.toDwgBuilderRequestJson(outPath, renderPreview);
+
+    static const char *kForwardKeys[] = {
+        "target_project_id", "project_id", "upload_to_db", "_no_db_upload", "save_to_project", "doc_code"
+    };
+    for (const char *k : kForwardKeys) {
+        const QString key = QLatin1String(k);
+        if (arguments.contains(key)) {
+            dwgReq.insert(key, arguments.value(key));
+        }
+    }
+
+    const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgReq);
+    if (!dwgResp.value(QStringLiteral("ok")).toBool()) {
+        return dwgResp;
+    }
+
+    QJsonObject resObj = dwgResp.value(QStringLiteral("result")).toObject();
+    const QString effLevel = opts.levelId.isEmpty()
+        ? AiTwinDwgProjector::resolveDefaultLevelId(ir)
+        : opts.levelId;
+    resObj.insert(QStringLiteral("twin_projection"), QJsonObject{
+        {QStringLiteral("domain"), ir.effectiveDomain()},
+        {QStringLiteral("level"), effLevel},
+        {QStringLiteral("ir_sha256"), ir.computeModelSha256()},
+        {QStringLiteral("validation_warnings_count"), val.warnings.size()},
+        {QStringLiteral("clearance_clashes_count"), scene.clearanceClashes.size()},
+        {QStringLiteral("overrides_applied"), hasOverrides},
+        {QStringLiteral("scene_summary"), scene.buildSummaryJson()}
+    });
+    if (!resolvedPath.isEmpty()) {
+        resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
     }
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
 }
@@ -1727,6 +1874,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("assemble_expertise_booklet") ||
             toolName == QLatin1String("audit_project_consistency") ||
             toolName == QLatin1String("build_dwg_drawing") ||
+            toolName == QLatin1String("build_dwg_from_twin") ||
             toolName == QLatin1String("modify_dwg_geometry") ||
             toolName == QLatin1String("diff_dwg_drawings") ||
             toolName == QLatin1String("convert_cad_bim") ||
@@ -1956,6 +2104,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("edit_word_document")) return AiCadOfficeEngine::editWordDocument(workerArgs);
     if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);
     if (toolName == QStringLiteral("build_dwg_drawing")) return AiDwgEngine::buildDwgDrawing(workerArgs);
+    if (toolName == QStringLiteral("build_dwg_from_twin")) return execBuildDwgFromTwinTool(workerArgs);
     if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
     if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
     if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);

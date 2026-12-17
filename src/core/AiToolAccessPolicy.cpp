@@ -323,6 +323,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
+        list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
         list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
 
         // ── DWG analysis (AiDwgCore managed local CAD) ──────────────────────
@@ -771,11 +772,14 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         toolName == QLatin1String("fix_dwg_layers") ||
         toolName == QLatin1String("audit_purge_dwg") ||
         toolName == QLatin1String("modify_dwg_geometry") ||
-        toolName == QLatin1String("build_dwg_drawing")) {
+        toolName == QLatin1String("build_dwg_drawing") ||
+        toolName == QLatin1String("build_dwg_from_twin")) {
         if (normalizedArgs.value(QStringLiteral("use_autocad")).toBool(false)) {
             eff |= AiToolEffect::ExternalProcess;
         }
-        const bool projectIdIsUploadTarget = (toolName == QLatin1String("build_dwg_drawing"));
+        const bool projectIdIsUploadTarget =
+            (toolName == QLatin1String("build_dwg_drawing") ||
+             toolName == QLatin1String("build_dwg_from_twin"));
         if (hasUploadTargetArgs(normalizedArgs, projectIdIsUploadTarget)) {
             eff |= AiToolEffect::MutateProject;
         }
