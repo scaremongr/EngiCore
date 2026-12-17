@@ -479,6 +479,15 @@ QString AiWebTools::defaultNormativeDomains()
     return QStringLiteral("docs.cntd.ru, consultant.ru, minstroyrf.gov.ru, gge.ru, mos.ru, gost.ru, protect.gost.ru, normacs.ru, publication.pravo.gov.ru");
 }
 
+QString AiWebTools::defaultNormativeDomainsForLanguage(const QString &language)
+{
+    const QString lang = language.trimmed().toLower();
+    if (lang == QLatin1String("en") || lang.startsWith(QLatin1String("en-")) || lang.startsWith(QLatin1String("en_"))) {
+        return QStringLiteral("iso.org, astm.org, ashrae.org, din.de, bsigroup.com, iccsafe.org, cen.eu");
+    }
+    return defaultNormativeDomains();
+}
+
 AiWebSearchConfig AiWebTools::config()
 {
     QMutexLocker lk(&gWebCfgMutex);
@@ -511,6 +520,8 @@ AiWebSearchConfig AiWebTools::loadFromSettings()
     c.customEndpoint = s.value(QStringLiteral("webSearch/customEndpoint")).toString().trimmed();
     c.allowedDomains = s.value(QStringLiteral("webSearch/allowedDomains")).toString().trimmed();
     c.ignoreSslErrors = s.value(QStringLiteral("webSearch/ignoreSslErrors"), false).toBool();
+    c.searchLanguage = s.value(QStringLiteral("webSearch/searchLanguage"), QStringLiteral("ru")).toString().trimmed().toLower();
+    if (c.searchLanguage.isEmpty()) c.searchLanguage = QStringLiteral("ru");
     return c;
 }
 
@@ -525,6 +536,7 @@ void AiWebTools::saveToSettings(const AiWebSearchConfig &cfg)
     s.setValue(QStringLiteral("webSearch/customEndpoint"), cfg.customEndpoint);
     s.setValue(QStringLiteral("webSearch/allowedDomains"), cfg.allowedDomains);
     s.setValue(QStringLiteral("webSearch/ignoreSslErrors"), cfg.ignoreSslErrors);
+    s.setValue(QStringLiteral("webSearch/searchLanguage"), cfg.searchLanguage.isEmpty() ? QStringLiteral("ru") : cfg.searchLanguage);
 }
 
 QStringList AiWebTools::parseDomainList(const QString &raw)
@@ -1563,6 +1575,8 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
 
     const QString rawQuery = query;
     const QString site = args.value("site").toString().trimmed().toLower();
+    const QString reqLangRaw = args.value("language").toString(cfg.searchLanguage).trimmed().toLower();
+    const bool useEnglishSearch = reqLangRaw == QLatin1String("en") || reqLangRaw.startsWith(QLatin1String("en-"));
     const int maxResults = qBound(1, args.value("max_results").toInt(8), 15);
     const QStringList whitelist = parseDomainList(cfg.allowedDomains);
 
@@ -1660,7 +1674,7 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
         QUrlQuery q;
         q.addQueryItem(QStringLiteral("q"), query);
         q.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
-        q.addQueryItem(QStringLiteral("language"), QStringLiteral("ru-RU"));
+        q.addQueryItem(QStringLiteral("language"), useEnglishSearch ? QStringLiteral("en-US") : QStringLiteral("ru-RU"));
         u.setQuery(q);
         const WebHttpReply rep = httpRequestSync(
             QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
@@ -1694,7 +1708,7 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
         QUrl ul(QStringLiteral("https://lite.duckduckgo.com/lite/"));
         QUrlQuery ql;
         ql.addQueryItem(QStringLiteral("q"), query);
-        ql.addQueryItem(QStringLiteral("kl"), QStringLiteral("ru-ru"));
+        ql.addQueryItem(QStringLiteral("kl"), useEnglishSearch ? QStringLiteral("en-us") : QStringLiteral("ru-ru"));
         ul.setQuery(ql);
 
         WebHttpReply rep = httpRequestSync(
@@ -1784,9 +1798,9 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
 
         // Last-resort encyclopedia fallback (MediaWiki API) ONLY if BOTH DuckDuckGo and Bing returned 0 results
         if (results.isEmpty() && site.isEmpty() && !AiToolCancellation::isCancelled()) {
-            const QStringList langs = queryHasCyrillic(rawQuery)
-                ? QStringList{QStringLiteral("ru"), QStringLiteral("en")}
-                : QStringList{QStringLiteral("en"), QStringLiteral("ru")};
+            const QStringList langs = (useEnglishSearch || !queryHasCyrillic(rawQuery))
+                ? QStringList{QStringLiteral("en"), QStringLiteral("ru")}
+                : QStringList{QStringLiteral("ru"), QStringLiteral("en")};
             QStringList usedLangs;
             for (const QString &lang : langs) {
                 if (results.size() >= maxResults || AiToolCancellation::isCancelled()) break;

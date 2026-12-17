@@ -1,11 +1,15 @@
 #include "AiCadOfficeEngine.h"
+#include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "AiWebTools.h"
 #include "intl/AiDrawingProfile.h"
+#include "intl/AiLocalizationCatalog.h"
 #include "intl/AiProfileSeparationGuard.h"
 #include "intl/AiStandardsPackManager.h"
 #include "intl/AiUnitCatalog.h"
+#include "security/AiUnifiedPolicyEngine.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -27,6 +31,7 @@ private slots:
     void testInt02StandardsPackSchemaValidationSnapshotsAndNoExec();
     void testInt03LanguageStandardsNormSourcesAndSec01ChannelIsolation();
     void testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching();
+    void testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -628,6 +633,125 @@ void tst_AiIntl::testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching()
         }
     }
     QVERIFY2(foundAcmeBlock, "Expected org-switched DWG sheet to contain ACME_TB_F3 title block insert");
+}
+
+void tst_AiIntl::testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr()
+{
+    // 1. Missing translation key detection
+    QVERIFY(AiLocalizationCatalog::findMissingKeys(QStringLiteral("ru")).isEmpty());
+    QVERIFY(AiLocalizationCatalog::findMissingKeys(QStringLiteral("en")).isEmpty());
+    bool foundMissing = true;
+    const QString unknownRes = AiLocalizationCatalog::translateCode(
+        QStringLiteral("nonexistent.test.key"), QStringLiteral("en"), {}, &foundMissing);
+    QVERIFY(!foundMissing);
+    QCOMPARE(unknownRes, QStringLiteral("nonexistent.test.key"));
+
+    // 2. C# -> C++ message_code roundtrip localization
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+    const QJsonObject batchResp = AiDwgEngine::runDwgBatch(QJsonArray{
+        QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("convert_units")},
+            {QStringLiteral("value"), 10.0},
+            {QStringLiteral("from_unit"), QStringLiteral("hp")},
+            {QStringLiteral("to_unit"), QStringLiteral("W")},
+            {QStringLiteral("profile"), QStringLiteral("strict")}
+        }
+    });
+    QVERIFY(batchResp.value(QStringLiteral("ok")).toBool());
+    const QJsonArray results = batchResp.value(QStringLiteral("result")).toObject()
+        .value(QStringLiteral("results")).toArray();
+    QVERIFY(!results.isEmpty());
+    const QJsonObject csharpPayload = results.first().toObject().value(QStringLiteral("result")).toObject().isEmpty()
+        ? results.first().toObject()
+        : results.first().toObject().value(QStringLiteral("result")).toObject();
+    const QString msgCode = csharpPayload.value(QStringLiteral("message_code")).toString();
+    QCOMPARE(msgCode, QStringLiteral("cad.error.ambiguous_unit"));
+
+    bool foundRu = false;
+    bool foundEn = false;
+    const QVariantMap msgParams{
+        {QStringLiteral("unit"), QStringLiteral("hp")},
+        {QStringLiteral("candidates"), QStringLiteral("hp_metric, hp_mech, hp_elec")}
+    };
+    const QString locRu = AiLocalizationCatalog::translateCode(msgCode, QStringLiteral("ru"), msgParams, &foundRu);
+    const QString locEn = AiLocalizationCatalog::translateCode(msgCode, QStringLiteral("en"), msgParams, &foundEn);
+    QVERIFY(foundRu && foundEn);
+    QVERIFY(locRu != locEn);
+    QVERIFY(locRu.contains(QStringLiteral("hp_mech")));
+    QVERIFY(locEn.contains(QStringLiteral("hp_mech")));
+
+    // 3. Bilingual equivalent request routing, SEC01 policy parity & DomainGuide separation
+    const AiCanonicalToolRoute excelRu = AiLocalizationCatalog::resolveCanonicalToolRoute(
+        QStringLiteral("Проверь формулы в таблице Excel"), QStringLiteral("ru"));
+    const AiCanonicalToolRoute excelEn = AiLocalizationCatalog::resolveCanonicalToolRoute(
+        QStringLiteral("Audit formulas in Excel spreadsheet"), QStringLiteral("en"));
+    QVERIFY(excelRu.matched && excelEn.matched);
+    QCOMPARE(excelRu.toolName, QStringLiteral("audit_excel_formulas"));
+    QCOMPARE(excelEn.toolName, excelRu.toolName);
+    QCOMPARE(excelEn.normalizedAction, excelRu.normalizedAction);
+    QCOMPARE(excelEn.requiredEffects, excelRu.requiredEffects);
+
+    const AiCanonicalToolRoute dwgRu = AiLocalizationCatalog::resolveCanonicalToolRoute(
+        QStringLiteral("Проверь чертёж DWG"), QStringLiteral("ru"));
+    const AiCanonicalToolRoute dwgEn = AiLocalizationCatalog::resolveCanonicalToolRoute(
+        QStringLiteral("Audit the DWG drawing"), QStringLiteral("en"));
+    QVERIFY(dwgRu.matched && dwgEn.matched);
+    QCOMPARE(dwgRu.toolName, QStringLiteral("audit_dwg"));
+    QCOMPARE(dwgEn.toolName, dwgRu.toolName);
+    QCOMPARE(dwgEn.requiredEffects, dwgRu.requiredEffects);
+
+    AiPolicyRequest reqRu;
+    reqRu.toolName = dwgRu.toolName;
+    reqRu.actionEffects = dwgRu.requiredEffects;
+    AiPolicyRequest reqEn = reqRu;
+    reqEn.toolName = dwgEn.toolName;
+    reqEn.actionEffects = dwgEn.requiredEffects;
+    const AiPolicyDecision polRu = AiUnifiedPolicyEngine::evaluateAction(reqRu);
+    const AiPolicyDecision polEn = AiUnifiedPolicyEngine::evaluateAction(reqEn);
+    QCOMPARE(polRu.allowed, polEn.allowed);
+    QCOMPARE(polRu.decisionCode, polEn.decisionCode);
+
+    const QString guideRu = AiDomainGuide::loadCompactGuideForLanguage(QStringLiteral("ru"));
+    const QString guideEn = AiDomainGuide::loadCompactGuideForLanguage(QStringLiteral("en"));
+    QVERIFY(guideRu != guideEn);
+    QVERIFY(guideRu.contains(QStringLiteral("audit_excel_formulas")) && guideEn.contains(QStringLiteral("audit_excel_formulas")));
+    QVERIFY(guideRu.contains(QStringLiteral("build_dwg_drawing")) && guideEn.contains(QStringLiteral("build_dwg_drawing")));
+    QVERIFY(guideRu.contains(QStringLiteral("build_gost_docx")) && guideEn.contains(QStringLiteral("build_gost_docx")));
+
+    // 4. Source-locale number parsing (strictly obeys source document locale)
+    double parsed = 0.0;
+    QString parseErr;
+    QVERIFY2(AiLocalizationCatalog::parseLocalizedNumber(QStringLiteral("1 234,56"), QStringLiteral("ru-RU"), &parsed, &parseErr),
+             qPrintable(parseErr));
+    QCOMPARE(parsed, 1234.56);
+
+    QVERIFY2(AiLocalizationCatalog::parseLocalizedNumber(QStringLiteral("1,234.56"), QStringLiteral("en-US"), &parsed, &parseErr),
+             qPrintable(parseErr));
+    QCOMPARE(parsed, 1234.56);
+
+    QVERIFY(AiLocalizationCatalog::parseLocalizedNumber(QStringLiteral("1,234"), QStringLiteral("ru-RU"), &parsed, &parseErr));
+    QCOMPARE(parsed, 1.234);
+    QVERIFY(AiLocalizationCatalog::parseLocalizedNumber(QStringLiteral("1,234"), QStringLiteral("en-US"), &parsed, &parseErr));
+    QCOMPARE(parsed, 1234.0);
+
+    QVERIFY(!AiLocalizationCatalog::parseLocalizedNumber(QStringLiteral("1,234.56"), QStringLiteral("ru-RU"), &parsed, &parseErr));
+    QVERIFY(!parseErr.isEmpty());
+    QVERIFY(!AiLocalizationCatalog::parseLocalizedNumber(QStringLiteral("1 234,56"), QStringLiteral("en-US"), &parsed, &parseErr));
+
+    // 5. Web domain & OCR language decoupling
+    const QString domainsRu = AiWebTools::defaultNormativeDomainsForLanguage(QStringLiteral("ru"));
+    const QString domainsEn = AiWebTools::defaultNormativeDomainsForLanguage(QStringLiteral("en"));
+    QVERIFY(domainsRu.contains(QStringLiteral("gost.ru")));
+    QVERIFY(domainsEn.contains(QStringLiteral("iso.org")));
+    QVERIFY(domainsRu != domainsEn);
+
+    const QStringList ocrRuUnderEnUi = AiLocalizationCatalog::resolveOcrLanguages(
+        QStringLiteral("ru-RU"), QStringLiteral("en"));
+    QCOMPARE(ocrRuUnderEnUi, (QStringList{QStringLiteral("rus"), QStringLiteral("eng")}));
+    const QStringList ocrEnUnderRuUi = AiLocalizationCatalog::resolveOcrLanguages(
+        QStringLiteral("en-US"), QStringLiteral("ru"));
+    QCOMPARE(ocrEnUnderRuUi, (QStringList{QStringLiteral("eng")}));
 }
 
 QTEST_MAIN(tst_AiIntl)

@@ -16,6 +16,7 @@ struct AiWebSearchConfig {
     QString customEndpoint; // SearXNG URL
     QString allowedDomains; // comma/newline separated whitelist; empty = any public domain
     bool ignoreSslErrors = false;
+    QString searchLanguage = QStringLiteral("ru");
 };
 
 /// Native C++/WinHTTP web search & web page reader for AiLib (zero Python dependency).
@@ -29,6 +30,7 @@ public:
     static void saveToSettings(const AiWebSearchConfig &cfg);
 
     static QString defaultNormativeDomains();
+    static QString defaultNormativeDomainsForLanguage(const QString &language);
 
     /// Validates that a URL is public HTTP(S), non-SSRF, and matches allowedDomains (if configured).
     /// When resolveDns is false, validates scheme, host syntax, IP literals, and whitelist without DNS lookup.
