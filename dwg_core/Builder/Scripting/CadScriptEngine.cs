@@ -18,6 +18,7 @@ namespace AiDwgCore.Builder.Scripting
         public bool Success;
         public string Error;
         public int ErrorLine;
+        public bool IsSandboxLimit;
         public int EntitiesCreated;
         public int EntitiesRemoved;
         public int EntitiesModified;
@@ -44,7 +45,10 @@ namespace AiDwgCore.Builder.Scripting
             JObject scriptParams = null,
             List<JObject> outPaperTables = null,
             string defaultPaperLayout = null,
-            List<string> warnings = null)
+            List<string> warnings = null,
+            int maxOps = 300000,
+            int maxCallDepth = 64,
+            int timeoutMs = 3000)
         {
             var res = new CadScriptResult();
             if (doc == null || targetBlock == null)
@@ -67,9 +71,9 @@ namespace AiDwgCore.Builder.Scripting
 
                 var eval = new CadScriptEvaluator(lexer)
                 {
-                    MaxOps = 300000,
-                    MaxCallDepth = 64,
-                    TimeoutMs = 3000
+                    MaxOps = Math.Max(10, maxOps),
+                    MaxCallDepth = Math.Max(2, maxCallDepth),
+                    TimeoutMs = Math.Max(10, timeoutMs)
                 };
 
                 var env = new ScriptEnv();
@@ -103,6 +107,7 @@ namespace AiDwgCore.Builder.Scripting
                 res.Success = false;
                 res.Error = ex.Message;
                 res.ErrorLine = ex.Line;
+                res.IsSandboxLimit = ex.IsSandboxLimit;
                 res.EntitiesCreated = res.CreatedEntities.Count;
                 return res;
             }
@@ -166,7 +171,7 @@ namespace AiDwgCore.Builder.Scripting
             {
                 if (e == null) return -1;
                 if (_registry.Count >= MaxEntitiesPerScript)
-                    throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})");
+                    throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})", isSandboxLimit: true);
 
                 string lyrName = GetOptStr(opts, "layer", null)
                                  ?? (preferCanonicalLayer && !string.IsNullOrEmpty(fallbackLayer)
@@ -225,7 +230,7 @@ namespace AiDwgCore.Builder.Scripting
             {
                 if (clone == null) return -1;
                 if (_registry.Count >= MaxEntitiesPerScript)
-                    throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})");
+                    throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})", isSandboxLimit: true);
 
                 _targetBlock.Entities.Add(clone);
                 int idx = _registry.Count;
@@ -373,7 +378,87 @@ namespace AiDwgCore.Builder.Scripting
                     ["setProps"] = (NativeScriptFunc)FnSetProps,
                     ["listLayers"] = (NativeScriptFunc)(a => _doc.Layers.Select(l => (object)l.Name).ToList()),
                     ["clearLayer"] = (NativeScriptFunc)FnClearLayer,
-                    ["autoDimensions"] = (NativeScriptFunc)FnAutoDimensions
+                    ["autoDimensions"] = (NativeScriptFunc)FnAutoDimensions,
+                    ["geom"] = BuildGeomNamespace()
+                };
+            }
+
+            private static Dictionary<string, object> BuildGeomNamespace()
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["dist"] = (NativeScriptFunc)(a =>
+                    {
+                        double x1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                        double y1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                        double x2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                        double y2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                        return (object)GeometryMath2D.Distance(new XY(x1, y1), new XY(x2, y2));
+                    }),
+                    ["angle"] = (NativeScriptFunc)(a =>
+                    {
+                        double x1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                        double y1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                        double x2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                        double y2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                        return (object)(Math.Atan2(y2 - y1, x2 - x1) * 180.0 / Math.PI);
+                    }),
+                    ["lerp"] = (NativeScriptFunc)(a =>
+                    {
+                        double x1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                        double y1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                        double x2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                        double y2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                        double t = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4));
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["x"] = x1 + t * (x2 - x1),
+                            ["y"] = y1 + t * (y2 - y1)
+                        };
+                    }),
+                    ["midpoint"] = (NativeScriptFunc)(a =>
+                    {
+                        double x1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                        double y1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                        double x2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                        double y2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["x"] = 0.5 * (x1 + x2),
+                            ["y"] = 0.5 * (y1 + y2)
+                        };
+                    }),
+                    ["offsetPoint"] = (NativeScriptFunc)(a =>
+                    {
+                        double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                        double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                        double d = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                        double deg = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                        double rad = deg * Math.PI / 180.0;
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["x"] = x + d * Math.Cos(rad),
+                            ["y"] = y + d * Math.Sin(rad)
+                        };
+                    }),
+                    ["intersectLines"] = (NativeScriptFunc)(a =>
+                    {
+                        double x1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                        double y1 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                        double x2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                        double y2 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                        double x3 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4));
+                        double y3 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5));
+                        double x4 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(6));
+                        double y4 = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(7));
+                        if (!PolygonBoolean2D.LineLineIntersection(new XY(x1, y1), new XY(x2, y2), new XY(x3, y3), new XY(x4, y4), out var pt))
+                            return null;
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["x"] = pt.X,
+                            ["y"] = pt.Y
+                        };
+                    })
                 };
             }
 

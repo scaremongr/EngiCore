@@ -16,6 +16,25 @@ namespace AiDwgCore.Builder
     ///   so shifting a callout moves its shelf & landing cleanly without EVER detaching text from its shelf!
     /// - Registers symbols, tables, viewports, and dimensions as obstacles.
     /// </summary>
+    internal sealed class AnnotationOverlapIssue
+    {
+        public string HandleA;
+        public string HandleB;
+        public string LabelA;
+        public string LabelB;
+        public Box2D OverlapBox;
+        public string Reason;
+    }
+
+    internal sealed class AnnotationLayoutReport
+    {
+        public int MovedCount;
+        public int ResolvedCount;
+        public int TotalLabels;
+        public List<AnnotationOverlapIssue> UnresolvedOverlaps = new List<AnnotationOverlapIssue>();
+        public bool Complete => UnresolvedOverlaps.Count == 0;
+    }
+
     internal static class AnnotationLayoutSolver
     {
         private sealed class LabelSlot
@@ -36,10 +55,14 @@ namespace AiDwgCore.Builder
             public List<LwPolyline> CoupledLegs = new List<LwPolyline>();
         }
 
-        public static int ResolveOverlaps(BlockRecord block, double paddingFactor = 0.22)
+        public static int ResolveOverlaps(BlockRecord block, double paddingFactor = 0.22) =>
+            ResolveOverlapsDetailed(block, paddingFactor).MovedCount;
+
+        public static AnnotationLayoutReport ResolveOverlapsDetailed(BlockRecord block, double paddingFactor = 0.22)
         {
+            var report = new AnnotationLayoutReport();
             if (block?.Entities == null || block.Entities.Count < 2)
-                return 0;
+                return report;
 
             double mmPerUnit = (block.Layout?.IsPaperSpace == true || block.Document == null)
                 ? 1.0
@@ -275,7 +298,8 @@ namespace AiDwgCore.Builder
                 }
             }
 
-            if (slots.Count == 0) return 0;
+            if (slots.Count == 0) return report;
+            report.TotalLabels = slots.Count;
             var lineTree = lineEntries.Count > 0 ? RTree2D<int>.BuildFrom(lineEntries) : null;
 
             // Fixed & larger headers stay anchored; smaller movable labels yield way
@@ -356,7 +380,60 @@ namespace AiDwgCore.Builder
                 placedTree.Insert(slot.CurrentObb.ToAabb(), slot);
             }
 
-            return nudgedCount;
+            // Final pass: verify residual collisions between placed labels and fixed obstacles
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var sa = ordered[i];
+                var boxA = sa.CurrentObb.ToAabb();
+                for (int j = i + 1; j < ordered.Count; j++)
+                {
+                    var sb = ordered[j];
+                    if (sa.IsFixed && sb.IsFixed) continue;
+                    if (!sa.CurrentObb.Intersects(sb.CurrentObb)) continue;
+
+                    var boxB = sb.CurrentObb.ToAabb();
+                    report.UnresolvedOverlaps.Add(new AnnotationOverlapIssue
+                    {
+                        HandleA = DwgHelpers.FormatHandle(sa.Entity.Handle),
+                        HandleB = DwgHelpers.FormatHandle(sb.Entity.Handle),
+                        LabelA = sa.PlainText,
+                        LabelB = sb.PlainText,
+                        OverlapBox = new Box2D(
+                            Math.Max(boxA.MinX, boxB.MinX),
+                            Math.Max(boxA.MinY, boxB.MinY),
+                            Math.Min(boxA.MaxX, boxB.MaxX),
+                            Math.Min(boxA.MaxY, boxB.MaxY)),
+                        Reason = "label_overlap"
+                    });
+                }
+
+                if (!sa.IsFixed)
+                {
+                    foreach (var obs in obstacleTree.Query(boxA))
+                    {
+                        if (obs.Bounds.OverlapArea(boxA) > boxA.Area * 0.20)
+                        {
+                            report.UnresolvedOverlaps.Add(new AnnotationOverlapIssue
+                            {
+                                HandleA = DwgHelpers.FormatHandle(sa.Entity.Handle),
+                                HandleB = DwgHelpers.FormatHandle(obs.Value.Handle),
+                                LabelA = sa.PlainText,
+                                LabelB = obs.Value.ObjectType.ToString(),
+                                OverlapBox = new Box2D(
+                                    Math.Max(boxA.MinX, obs.Bounds.MinX),
+                                    Math.Max(boxA.MinY, obs.Bounds.MinY),
+                                    Math.Min(boxA.MaxX, obs.Bounds.MaxX),
+                                    Math.Min(boxA.MaxY, obs.Bounds.MaxY)),
+                                Reason = "obstacle_overlap"
+                            });
+                        }
+                    }
+                }
+            }
+
+            report.MovedCount = nudgedCount;
+            report.ResolvedCount = nudgedCount;
+            return report;
         }
 
         private static bool HasCollision(

@@ -23,6 +23,156 @@ namespace AiDwgCore.Builder.Macros
         public static TableEntity BuildTable(CadDocument doc, JObject spec, double effScale = 1.0)
         {
             if (doc == null || spec == null) return null;
+            if (!HasTableRows(spec)) return null;
+
+            string rawKey = (spec.Value<string>("table_key") ?? "").Trim();
+            string blkName;
+            if (!string.IsNullOrEmpty(rawKey))
+            {
+                blkName = FormatTableKeyBlockName(rawKey);
+            }
+            else
+            {
+                blkName = $"*T_AIDWG_{_tableSeq++}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
+                while (doc.BlockRecords.Any(b => b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase)))
+                    blkName = $"*T_AIDWG_{_tableSeq++}";
+            }
+
+            var blk = doc.BlockRecords.FirstOrDefault(b => b != null && b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase));
+            if (blk == null)
+            {
+                blk = new BlockRecord(blkName);
+                doc.BlockRecords.Add(blk);
+            }
+
+            var tableStyle = doc.TableStyles.FirstOrDefault(s => s != null && s.Name.Equals("Standard", StringComparison.OrdinalIgnoreCase))
+                             ?? doc.TableStyles.FirstOrDefault(s => s != null);
+            var tbl = new TableEntity(blk)
+            {
+                HorizontalDirection = XYZ.AxisX,
+                Style = tableStyle
+            };
+            PopulateTableAndBlock(doc, tbl, blk, spec, effScale);
+            return tbl;
+        }
+
+        internal static TableEntity UpsertTable(
+            CadDocument doc,
+            BlockRecord targetBlock,
+            string tableKey,
+            JObject spec,
+            double effScale = 1.0)
+        {
+            if (doc == null || targetBlock == null || spec == null) return null;
+            if (string.IsNullOrWhiteSpace(tableKey))
+                throw new ArgumentException("Параметр tableKey обязателен для UpsertTable.");
+
+            string blkName = FormatTableKeyBlockName(tableKey);
+            var existing = targetBlock.Entities
+                .OfType<TableEntity>()
+                .Where(t => t?.Block?.Name != null && t.Block.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (existing.Count > 1)
+            {
+                for (int i = 1; i < existing.Count; i++)
+                    targetBlock.Entities.Remove(existing[i]);
+            }
+
+            if (existing.Count >= 1)
+            {
+                var tbl = existing[0];
+                PopulateTableAndBlock(doc, tbl, tbl.Block, spec, effScale);
+                return tbl;
+            }
+
+            var clonedSpec = (JObject)spec.DeepClone();
+            clonedSpec["table_key"] = tableKey;
+            var created = BuildTable(doc, clonedSpec, effScale);
+            if (created != null)
+                targetBlock.Entities.Add(created);
+            return created;
+        }
+
+        internal static bool UpdateTableCell(
+            CadDocument doc,
+            TableEntity table,
+            int row,
+            int col,
+            string newValue)
+        {
+            if (doc == null || table == null || table.Block == null)
+                throw new ArgumentNullException(nameof(table));
+            if (row < 0 || row >= table.Rows.Count)
+                throw new ArgumentOutOfRangeException(nameof(row), $"Строка {row} вне диапазона таблицы [0..{table.Rows.Count - 1}].");
+            if (col < 0 || col >= table.Columns.Count)
+                throw new ArgumentOutOfRangeException(nameof(col), $"Столбец {col} вне диапазона таблицы [0..{table.Columns.Count - 1}].");
+
+            var existingTitle = table.Block.Entities.OfType<TextEntity>().FirstOrDefault()?.Value ?? "";
+            var colWidths = new JArray(table.Columns.Select(c => c?.Width ?? 25.0));
+            var extractedGrid = DwgHelpers.ExtractTableContent(table, int.MaxValue, out string fbTitle);
+            if (string.IsNullOrEmpty(existingTitle) && !string.IsNullOrEmpty(fbTitle))
+                existingTitle = fbTitle;
+
+            var rowsArr = new JArray();
+            for (int r = 0; r < table.Rows.Count; r++)
+            {
+                var tr = table.Rows[r];
+                var rowCells = new JArray();
+                for (int c = 0; c < table.Columns.Count; c++)
+                {
+                    string val = "";
+                    if (tr != null && c < tr.Cells.Count)
+                        val = DwgHelpers.ExtractCellText(tr.Cells[c]);
+                    if (string.IsNullOrEmpty(val) && r < extractedGrid.Count && c < extractedGrid[r].Count)
+                        val = extractedGrid[r][c] ?? "";
+                    if (r == row && c == col)
+                        val = newValue ?? "";
+                    rowCells.Add(val);
+                }
+                rowsArr.Add(rowCells);
+            }
+
+            var rebuiltSpec = new JObject
+            {
+                ["pos"] = new JArray(table.InsertPoint.X, table.InsertPoint.Y, table.InsertPoint.Z),
+                ["raw_units"] = true,
+                ["col_widths"] = colWidths,
+                ["rows"] = rowsArr,
+                ["layer"] = table.Layer?.Name ?? "СПДС_Таблицы"
+            };
+            if (!string.IsNullOrEmpty(existingTitle))
+                rebuiltSpec["title"] = existingTitle;
+
+            PopulateTableAndBlock(doc, table, table.Block, rebuiltSpec, 1.0);
+            return true;
+        }
+
+        private static string FormatTableKeyBlockName(string tableKey)
+        {
+            var sb = new System.Text.StringBuilder("*T_AIDWG_KEY_");
+            foreach (char ch in tableKey.Trim())
+                sb.Append(char.IsLetterOrDigit(ch) || ch == '_' || ch == '-' ? ch : '_');
+            return sb.ToString();
+        }
+
+        private static bool HasTableRows(JObject spec)
+        {
+            bool hasHdr = spec["headers"] is JArray hArr && hArr.Count > 0;
+            bool hasData = spec["rows"] is JArray rArr && rArr.OfType<JArray>().Any(rr => rr.Count > 0);
+            return hasHdr || hasData;
+        }
+
+        private static void PopulateTableAndBlock(
+            CadDocument doc,
+            TableEntity tbl,
+            BlockRecord blk,
+            JObject spec,
+            double effScale)
+        {
+            blk.Entities.Clear();
+            tbl.Rows.Clear();
+            tbl.Columns.Clear();
 
             var pos = PrimitiveBuilder.ParseXYZ(spec["pos"] ?? spec["origin"] ?? spec["insert_point"]);
             string title = (spec.Value<string>("title") ?? "").Trim();
@@ -51,7 +201,7 @@ namespace AiDwgCore.Builder.Macros
             }
 
             int colCount = Math.Max(headers.Count, dataRows.Count > 0 ? dataRows.Max(r => r.Count) : 0);
-            if (colCount == 0) return null;
+            if (colCount == 0) return;
 
             var colWidths = new double[colCount];
             if (spec["col_widths"] is JArray wArr && wArr.Count > 0)
@@ -102,14 +252,7 @@ namespace AiDwgCore.Builder.Macros
             foreach (var dr in dataRows)
                 allGridRows.Add((dr, false));
 
-            if (allGridRows.Count == 0) return null;
-
-            string blkName = $"*T_AIDWG_{_tableSeq++}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
-            while (doc.BlockRecords.Any(b => b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase)))
-                blkName = $"*T_AIDWG_{_tableSeq++}";
-
-            var blk = new BlockRecord(blkName);
-            doc.BlockRecords.Add(blk);
+            if (allGridRows.Count == 0) return;
 
             var lyrMain = GostStandards.EnsureLayer(doc, spec.Value<string>("layer") ?? "СПДС_Таблицы", 7, 0.45);
             var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Штамп_Тонкие", 7, 0.20);
@@ -117,15 +260,8 @@ namespace AiDwgCore.Builder.Macros
             double baseWf = textStyle != null && textStyle.Width > 0.05 && textStyle.Width <= 2.0
                 ? textStyle.Width : TextMetrics.DefaultWidthFactor;
 
-            var tableStyle = doc.TableStyles.FirstOrDefault(s => s != null && s.Name.Equals("Standard", StringComparison.OrdinalIgnoreCase))
-                             ?? doc.TableStyles.FirstOrDefault(s => s != null);
-            var tbl = new TableEntity(blk)
-            {
-                InsertPoint = pos,
-                HorizontalDirection = XYZ.AxisX,
-                Style = tableStyle,
-                Layer = lyrMain
-            };
+            tbl.InsertPoint = pos;
+            tbl.Layer = lyrMain;
 
             for (int c = 0; c < colCount; c++)
             {
@@ -299,8 +435,6 @@ namespace AiDwgCore.Builder.Macros
                     LineWeight = GostStandards.MillimetersToLineWeight(0.22)
                 });
             }
-
-            return tbl;
         }
 
         /// <summary>

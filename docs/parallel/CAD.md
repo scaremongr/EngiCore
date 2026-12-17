@@ -426,3 +426,17 @@ Cad — 70 групп. В сохранённой копии восемь элл�
   - `EditProvenanceMap` и `FindAffectedDimensions` (отслеживание происхождения объектов и связанных размеров `DimensionAligned`/`DimensionLinear`/`DimensionRadius`/`DimensionDiameter`).
 - В [CurveEditingTests.cs](../../dwg_core/Tests/CurveEditingTests.cs) добавлена группа `cad07_polyline_curve_edits`, а в [PolylineEditingTests.cs](../../dwg_core/Tests/PolylineEditingTests.cs) — группы `cad08_break_join_vertex_bulge` и `cad08_align_explode_contours_provenance`.
 - Прогон `verify.ps1 -Mode Cad`: **89 групп CAD без ошибок и пропусков**.
+
+## CAD09–CAD12 · скриптовый движок, параметрические блоки/таблицы и отчёт перекрытий
+
+- **CAD09/CAD10 ([CadScriptEngine.cs](../../dwg_core/Builder/Scripting/CadScriptEngine.cs), [CadScriptInterpreter.cs](../../dwg_core/Builder/Scripting/CadScriptInterpreter.cs), [CadScriptBenchmarkTests.cs](../../dwg_core/Tests/CadScriptBenchmarkTests.cs))**:
+  - На .NET Framework 4.8 в качестве штатного движка сохранён встроенный бесключевой интерпретатор `CadScriptInterpreter` с декларативным набором `operations` для неподдержанных ES-конструкций (решение: ноль внешних зависимостей, детерминированный контроль `MaxOps`/`MaxCallDepth`/`TimeoutMs`/`MaxEntitiesPerScript` и точная диагностика `line`/`col`/`IsSandboxLimit`).
+  - Поддержано в контрольной матрице: `let`/`const`/`var`, замыкания, стрелочные функции, циклы `for`/`while`, массивы/объекты, `try/catch/throw`, `Math.*` и новое пространство аналитических геом-функций только для чтения `cad.geom` (`dist`, `angle`, `lerp`, `midpoint`, `offsetPoint`, `intersectLines`). Неподдержанные конструкции (`class`, `async/await` и др.) отвергаются с указанием строки без частичной записи DWG.
+  - Исправлено: `IsSandboxLimit` теперь пробрасывается в `CadScriptResult` для всех 4 лимитов (`MaxOps`, `TimeoutMs`, `MaxCallDepth`, `MaxEntitiesPerScript`), добавлены опциональные лимиты в `Execute`.
+- **CAD11 ([ParametricSymbolEngine.cs](../../dwg_core/Builder/ParametricSymbolEngine.cs), [GostTableGenerator.cs](../../dwg_core/Builder/Macros/GostTableGenerator.cs))**:
+  - Реализован `ParametricSymbolEngine`: параметрическая сборка блока с именованными якорями (`CENTER`, `LEFT_PORT`, `RIGHT_PORT`, углы), перестроением зависимых размеров `DimensionAligned` и атрибутов при смене параметров, а также явный отказ для неподдержанных сущностей без скрытого разложения в отрезки.
+  - В `GostTableGenerator` добавлены `UpsertTable` (обновление на месте по ключу `*T_AIDWG_KEY_*` без дублирования таблиц при повторном выпуске) и `UpdateTableCell` с чтением резервных текстов блока `*T_AIDWG_*` после roundtrip DWG.
+- **CAD12 ([AnnotationLayoutSolver.cs](../../dwg_core/Builder/AnnotationLayoutSolver.cs), [Cad11And12Tests.cs](../../dwg_core/Tests/Cad11And12Tests.cs))**:
+  - Добавлены `ResolveOverlapsDetailed`, `AnnotationLayoutReport` и `AnnotationOverlapIssue` для явного перечисления неразрешённых перекрытий меток/препятствий с сохранением обратной совместимости `ResolveOverlaps`. Проверены 2 варианта плотности и 2 ориентации листа (`A3` альбомная / `A4` книжная) без искажения физических размеров модели.
+- Добавлены группы `cad09_cad10_script_benchmark_and_limits`, `cad11_parametric_symbols_and_tables`, `cad12_layout_density_orientations_and_overlaps`.
+- Прогон `verify.ps1 -Mode Cad`: **92 группы CAD без ошибок и пропусков**.

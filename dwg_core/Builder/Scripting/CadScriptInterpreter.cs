@@ -1626,7 +1626,7 @@ namespace AiDwgCore.Builder.Scripting
             if (callee is ScriptClosure cl)
             {
                 if (_callDepth >= MaxCallDepth)
-                    throw new CadScriptException($"Превышена максимальная глубина стека вызовов ({MaxCallDepth})", line, 0, _lexer.GetSourceLine(line));
+                    throw new CadScriptException($"Превышена максимальная глубина стека вызовов ({MaxCallDepth})", line, 0, _lexer.GetSourceLine(line), isSandboxLimit: true);
                 _callDepth++;
                 try
                 {
