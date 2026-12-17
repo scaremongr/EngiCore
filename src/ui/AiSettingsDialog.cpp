@@ -1,4 +1,5 @@
 #include "AiSettingsDialog.h"
+#include "AiSecurityAuditWidget.h"
 #include "AiDomainGuide.h"
 #include "AiEvalDialog.h"
 #include "AiHostBridge.h"
@@ -949,14 +950,21 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *auditCheck = new QCheckBox(tr("Вести локальный журнал аудита (только метаданные, без текстов и ключей)"), privTab);
     auditCheck->setChecked(mData.privacy.auditLogEnabled);
     if (mData.privacy.gpoLocks.auditLogEnabled) auditCheck->setEnabled(false);
-    auto *openAuditBtn = new QPushButton(tr("Открыть журнал"), privTab);
+    auto *openAuditBtn = new QPushButton(tr("Открыть центр аудита…"), privTab);
     openAuditBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    connect(openAuditBtn, &QPushButton::clicked, this, []() {
+    connect(openAuditBtn, &QPushButton::clicked, this, [this]() {
+        AiSecurityAuditDialog dlg(this);
+        dlg.exec();
+    });
+    auto *openAuditDirBtn = new QPushButton(tr("Папка"), privTab);
+    openAuditDirBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(openAuditDirBtn, &QPushButton::clicked, this, []() {
         const QString p = AiPrivacyShield::auditLogPath();
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(p).absolutePath()));
     });
     auditRow->addWidget(auditCheck, 1);
     auditRow->addWidget(openAuditBtn, 0);
+    auditRow->addWidget(openAuditDirBtn, 0);
 
     privForm->addRow(tr("Разрешённые контуры:"), policyCombo);
     privForm->addRow(tr("OpenRouter ZDR:"), orDenyCheck);

@@ -219,6 +219,13 @@ struct AiOutboundTransformStats {
     int imagesSent = 0;
 };
 
+struct AICORE_EXPORT AiDlpMaskMappingEntry {
+    QString token;
+    QString category;
+    QString original;
+    int occurrences = 0;
+};
+
 struct AiTempCleanupStats {
     int removedFiles = 0;
     int removedDirs = 0;
@@ -235,6 +242,7 @@ public:
     void clear();
     bool isEmpty() const { return mTokenToOriginal.isEmpty(); }
     int uniqueCount() const { return mTokenToOriginal.size(); }
+    QList<AiDlpMaskMappingEntry> snapshotMappings() const;
 
     void setMaskOptions(const AiDlpMaskOptions &opts);
     AiDlpMaskOptions maskOptions() const { return mMaskOptions; }
@@ -396,7 +404,8 @@ public:
                                          const AiOutboundTransformStats &stats,
                                          bool zdrApplied,
                                          bool blocked,
-                                         const QString &blockReason = QString());
+                                         const QString &blockReason = QString(),
+                                         bool recordToSecurityCenter = true);
 
     // ── Stale temporary files / renders cleanup ──
     static AiTempCleanupStats cleanupStaleTempFiles(const QStringList &targetDirs,

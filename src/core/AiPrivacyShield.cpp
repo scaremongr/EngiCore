@@ -2,6 +2,7 @@
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiToolAccessPolicy.h"
+#include "security/AiSecurityAuditCenter.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -645,6 +646,32 @@ void AiDlpVault::clear()
         mLearnedOrgAliases.clear();
         mCatalogDirty = true;
     }
+}
+
+QList<AiDlpMaskMappingEntry> AiDlpVault::snapshotMappings() const
+{
+    QList<AiDlpMaskMappingEntry> out;
+    out.reserve(mTokenToOriginal.size());
+    for (auto it = mTokenToOriginal.constBegin(); it != mTokenToOriginal.constEnd(); ++it) {
+        AiDlpMaskMappingEntry entry;
+        entry.token = it.key();
+        entry.original = it.value();
+        // Token format is "[CATEGORY_N]"
+        const int uIdx = entry.token.lastIndexOf(QLatin1Char('_'));
+        if (entry.token.startsWith(QLatin1Char('[')) && uIdx > 1) {
+            entry.category = entry.token.mid(1, uIdx - 1);
+        } else {
+            entry.category = QStringLiteral("DLP");
+        }
+        out.append(entry);
+    }
+    std::sort(out.begin(), out.end(), [](const AiDlpMaskMappingEntry &a, const AiDlpMaskMappingEntry &b) {
+        if (a.category != b.category) {
+            return a.category < b.category;
+        }
+        return a.token < b.token;
+    });
+    return out;
 }
 
 void AiDlpVault::setMaskOptions(const AiDlpMaskOptions &opts)
@@ -3122,7 +3149,8 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
                                                const AiOutboundTransformStats &stats,
                                                bool zdrApplied,
                                                bool blocked,
-                                               const QString &blockReason)
+                                               const QString &blockReason,
+                                               bool recordToSecurityCenter)
 {
     if (!config().auditLogEnabled) {
         return;
@@ -3169,6 +3197,30 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
         f.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
         f.write("\n");
         f.close();
+    }
+
+    if (recordToSecurityCenter) {
+        AiSecurityAuditEvent sev;
+        sev.channel = purpose.trimmed().isEmpty() ? QStringLiteral("llm") : purpose.trimmed();
+        sev.outcome = blocked ? QStringLiteral("blocked") : QStringLiteral("allowed");
+        sev.decisionCode = blocked ? QStringLiteral("policy_blocked") : QStringLiteral("outbound_allowed");
+        sev.basis = !blockReason.trimmed().isEmpty()
+            ? blockReason.trimmed()
+            : QStringLiteral("Outbound request verified by AiPrivacyShield.");
+        sev.providerId = profile.id;
+        sev.providerName = profile.displayName;
+        sev.providerTier = tierCode(classifyProviderTier(profile));
+        sev.host = url.host();
+        sev.model = profile.model;
+        sev.projectIds = involvedProjectIds;
+        sev.messageCount = messageCount;
+        sev.payloadBytes = payloadBytes;
+        sev.imagesSent = stats.imagesSent;
+        sev.imagesStripped = stats.imagesStripped;
+        sev.zdrApplied = zdrApplied;
+        sev.dlpMaskedOccurrences = stats.maskedOccurrences;
+        sev.dlpUniqueTokens = stats.uniqueMaskedItems;
+        AiSecurityAuditCenter::instance().recordEvent(sev);
     }
 }
 

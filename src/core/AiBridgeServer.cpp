@@ -3,6 +3,7 @@
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
 #include "security/AiChannelAuthzGuard.h"
+#include "security/AiSecurityAuditCenter.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -273,6 +274,15 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
             const AiChannelAuthzDecision authDec = mAuthzGuard->authorizeOperation(
                 AiInvocationChannel::BridgeIpc, grantId, QStringLiteral("tools/list"), 0, false);
             if (!authDec.allowed) {
+                AiSecurityAuditEvent sev;
+                sev.channel = QStringLiteral("mcp_bridge");
+                sev.outcome = QStringLiteral("blocked");
+                sev.decisionCode = authDec.decisionCode;
+                sev.basis = authDec.reason;
+                sev.providerId = QStringLiteral("mcp_bridge");
+                sev.providerName = QStringLiteral("MCP Named Pipe Bridge");
+                sev.model = QStringLiteral("tools/list");
+                AiSecurityAuditCenter::instance().recordEvent(sev);
                 sendJson(socket, QJsonObject{
                     {"id", id},
                     {"ok", false},
@@ -307,6 +317,16 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
                     pid,
                     mightWrite);
                 if (!capDec.allowed) {
+                    AiSecurityAuditEvent sev;
+                    sev.channel = QStringLiteral("mcp_bridge");
+                    sev.outcome = QStringLiteral("blocked");
+                    sev.decisionCode = capDec.decisionCode;
+                    sev.basis = capDec.reason;
+                    sev.providerId = QStringLiteral("mcp_bridge");
+                    sev.providerName = QStringLiteral("MCP Named Pipe Bridge");
+                    sev.model = toolName;
+                    sev.projectIds = pid > 0 ? QList<int>{pid} : QList<int>{};
+                    AiSecurityAuditCenter::instance().recordEvent(sev);
                     sendJson(socket, QJsonObject{
                         {"id", id},
                         {"ok", false},
@@ -363,6 +383,16 @@ void AiBridgeServer::handleRequestLine(QLocalSocket *socket, const QByteArray &l
                     pid,
                     requiresWrite);
                 if (!capDec.allowed) {
+                    AiSecurityAuditEvent sev;
+                    sev.channel = QStringLiteral("mcp_bridge");
+                    sev.outcome = QStringLiteral("blocked");
+                    sev.decisionCode = capDec.decisionCode;
+                    sev.basis = capDec.reason;
+                    sev.providerId = QStringLiteral("mcp_bridge");
+                    sev.providerName = QStringLiteral("MCP Named Pipe Bridge");
+                    sev.model = toolName;
+                    sev.projectIds = pid > 0 ? QList<int>{pid} : QList<int>{};
+                    AiSecurityAuditCenter::instance().recordEvent(sev);
                     sendJson(socket, QJsonObject{
                         {"id", id},
                         {"ok", false},

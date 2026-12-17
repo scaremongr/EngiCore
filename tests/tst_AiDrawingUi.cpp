@@ -1,6 +1,8 @@
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiDwgEngine.h"
+#include "AiSecurityAuditWidget.h"
+#include "security/AiSecurityAuditCenter.h"
 
 #include <QDir>
 #include <QImage>
@@ -49,6 +51,7 @@ private slots:
     void testCad03MergeTileSnapPointsViewportAndSpaceCoincidence();
     void testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates();
     void testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation();
+    void testApp01SecurityAuditWidgetAndMarkdownReportUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -391,6 +394,49 @@ void tst_AiDrawingUi::testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncat
     QCOMPARE(liveScene.snapPoints.size(), beforeCount + liveAdded);
     // Repeated merge of the exact same live tile produces 0 duplicates
     QCOMPARE(liveScene.mergeTileSnapPoints(liveTile), 0);
+}
+
+void tst_AiDrawingUi::testApp01SecurityAuditWidgetAndMarkdownReportUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    struct AuditOverrideReset {
+        ~AuditOverrideReset() { AiSecurityAuditCenter::instance().setAuditRootDirOverride(QString()); }
+    } resetGuard;
+
+    AiSecurityAuditCenter::instance().setAuditRootDirOverride(tmp.filePath(QStringLiteral("ui_audit")));
+
+    AiSecurityAuditEvent ev;
+    ev.channel = QStringLiteral("chat");
+    ev.outcome = QStringLiteral("allowed");
+    ev.decisionCode = QStringLiteral("outbound_allowed");
+    ev.basis = QStringLiteral("UI Audit Test Event");
+    ev.providerName = QStringLiteral("Test Cloud");
+    ev.host = QStringLiteral("cloud.example");
+    ev.dlpMaskedOccurrences = 2;
+    ev.dlpUniqueTokens = 1;
+    ev.categoryCounts.insert(QStringLiteral("ИНН"), 2);
+    ev.maskMappings.append({QStringLiteral("[ИНН_1]"), QStringLiteral("ИНН"), QStringLiteral("7701999888"), 2});
+    ev.outboundMaskedPreview = QStringLiteral("[user]: Проверка [ИНН_1]");
+    QVERIFY(AiSecurityAuditCenter::instance().recordEvent(ev).ok);
+
+    AiSecurityAuditWidget widget;
+    widget.refreshNow();
+    QCOMPARE(widget.eventRowCount(), 1);
+    QVERIFY(widget.currentMarkdownReport().contains(QStringLiteral("7701999888")));
+    QVERIFY(widget.currentMarkdownReport().contains(QStringLiteral("[ИНН_1]")));
+
+    // Toggling off mask decryption immediately removes raw original from rendered report
+    widget.setIncludeMaskDecryption(false);
+    QVERIFY(!widget.currentMarkdownReport().contains(QStringLiteral("7701999888")));
+    QVERIFY(widget.currentMarkdownReport().contains(QStringLiteral("[ИНН_1]")));
+
+    const QString mdFile = tmp.filePath(QStringLiteral("ui_report.md"));
+    const QString siemFile = tmp.filePath(QStringLiteral("ui_siem.json"));
+    QVERIFY(widget.exportMarkdownToPath(mdFile));
+    QVERIFY(widget.exportSiemToPath(siemFile, false));
+    QVERIFY(QFile::exists(mdFile));
+    QVERIFY(QFile::exists(siemFile));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
