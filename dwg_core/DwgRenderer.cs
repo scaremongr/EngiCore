@@ -32,6 +32,26 @@ namespace AiDwgCore
         private static bool _monochromePlotActive;
         [ThreadStatic]
         private static bool _respectPlotFlag;
+        [ThreadStatic]
+        private static RenderLimitScope _activeLimitScope;
+
+        internal sealed class RenderLimitScope : IDisposable
+        {
+            private readonly RenderLimitScope _prev;
+            public readonly int MaxEntities;
+            public bool LimitReached;
+            public int SkippedCount;
+            public RenderLimitScope(int maxEntities = 250000)
+            {
+                MaxEntities = Math.Max(1, maxEntities);
+                _prev = _activeLimitScope;
+                _activeLimitScope = this;
+            }
+            public void Dispose()
+            {
+                _activeLimitScope = _prev;
+            }
+        }
 
         internal sealed class PlotStyleScope : IDisposable
         {
@@ -62,6 +82,7 @@ namespace AiDwgCore
             var outputDir = (req.Value<string>("output_dir") ?? "").Trim();
             int maxPx = Math.Max(600, Math.Min(3200, req.Value<int?>("max_px") ?? 1600));
             int maxLayouts = Math.Max(1, Math.Min(24, req.Value<int?>("max_layouts") ?? 8));
+            int maxEntities = Math.Max(1, req.Value<int?>("max_entities") ?? 250000);
             int timeBudgetMs = Math.Max(0, req.Value<int?>("time_budget_ms") ?? 0);
             bool showGrid = req.Value<bool?>("show_grid") ?? false;
             bool showHandles = req.Value<bool?>("show_handles") ?? false;
@@ -79,6 +100,7 @@ namespace AiDwgCore
 
             var warnings = new List<string>();
             using (new PlotStyleScope(req, respectPlotFlag: true))
+            using (var limitScope = new RenderLimitScope(maxEntities))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
             CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
@@ -140,12 +162,21 @@ namespace AiDwgCore
                 });
             }
 
+            int expectedLayouts = string.IsNullOrEmpty(requestedLayout) ? allLayouts.Count : targets.Count;
+            int skippedLayouts = Math.Max(0, expectedLayouts - renderedArr.Count);
+            bool limitReached = truncatedByTime || limitScope.LimitReached || skippedLayouts > 0;
+            int skippedCount = limitScope.SkippedCount + skippedLayouts;
+            bool complete = !limitReached && skippedCount == 0;
+
             return new JObject
             {
                 ["engine"] = "AiDwgCore Vision Renderer v2 (ACadSharp)",
                 ["dwg_version"] = doc.Header.Version.ToString(),
                 ["rendered_count"] = renderedArr.Count,
                 ["truncated_by_time_budget"] = truncatedByTime,
+                ["limit_reached"] = limitReached,
+                ["skipped_count"] = skippedCount,
+                ["complete"] = complete,
                 ["available_layouts"] = new JArray(allLayouts.Select(l => l.Name)),
                 ["images"] = renderedArr,
                 ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
@@ -165,12 +196,14 @@ namespace AiDwgCore
             var outputPath = (req.Value<string>("output_path") ?? "").Trim();
             var outputDir = (req.Value<string>("output_dir") ?? "").Trim();
             int maxPx = Math.Max(600, Math.Min(3200, req.Value<int?>("max_px") ?? 1600));
+            int maxEntities = Math.Max(1, req.Value<int?>("max_entities") ?? 250000);
             bool showGrid = req.Value<bool?>("show_grid") ?? true;
             bool showHandles = req.Value<bool?>("show_handles") ?? false;
             double padding = req.Value<double?>("padding") ?? -1.0;
 
             var warnings = new List<string>();
             using (new PlotStyleScope(req, respectPlotFlag: true))
+            using (var limitScope = new RenderLimitScope(maxEntities))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
             CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
@@ -388,6 +421,10 @@ namespace AiDwgCore
                 canvas.SavePng(outputPath);
             }
 
+            bool limitReached = limitScope.LimitReached;
+            int skippedCount = limitScope.SkippedCount;
+            bool complete = !limitReached && skippedCount == 0;
+
             return new JObject
             {
                 ["engine"] = "AiDwgCore Vision Region Renderer v2",
@@ -398,6 +435,9 @@ namespace AiDwgCore
                 ["width"] = imgW,
                 ["height"] = imgH,
                 ["entities_drawn"] = drawnCount,
+                ["limit_reached"] = limitReached,
+                ["skipped_count"] = skippedCount,
+                ["complete"] = complete,
                 ["bbox"] = new JArray(
                     Math.Round(region.MinX, 2),
                     Math.Round(region.MinY, 2),
@@ -1112,8 +1152,21 @@ namespace AiDwgCore
             bool skipTopLevelFrustumBounds = false,
             BlockStroke? parentStroke = null)
         {
-            if (entities == null || depth > 7 || drawn > 250000)
+            int entityCap = _activeLimitScope != null ? _activeLimitScope.MaxEntities : 250000;
+            if (entities == null) return;
+            if (depth > 7 || drawn >= entityCap)
+            {
+                if (_activeLimitScope != null)
+                {
+                    _activeLimitScope.LimitReached = true;
+                    foreach (var _e in entities)
+                    {
+                        if (_e != null && !_e.IsInvisible && !(_e is Viewport))
+                            _activeLimitScope.SkippedCount++;
+                    }
+                }
                 return;
+            }
 
             string currentLayerTag = null;
             double scaleApprox = xf.ScaleApprox;
@@ -1123,6 +1176,16 @@ namespace AiDwgCore
                 if (ent == null || ent.IsInvisible) continue;
                 if (ent is Viewport) continue;
                 if (ent is AttributeDefinition && depth > 0) continue;
+
+                if (drawn >= entityCap)
+                {
+                    if (_activeLimitScope != null)
+                    {
+                        _activeLimitScope.LimitReached = true;
+                        _activeLimitScope.SkippedCount++;
+                    }
+                    continue;
+                }
 
                 var effLayer = (ent.Layer != null && !ent.Layer.Name.Equals("0", StringComparison.OrdinalIgnoreCase))
                     ? ent.Layer

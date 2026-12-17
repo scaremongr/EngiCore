@@ -308,6 +308,7 @@ private slots:
     void testF05CppCSharpProtocolNegotiationAndRefClient();
     void testAg02CoreAgentRunnerAcrossCliEvalAndUi();
     void testAg03PerRunToolCatalogValidationAndLocalProviders();
+    void testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -9424,6 +9425,254 @@ void tst_AiCore::testAg03PerRunToolCatalogValidationAndLocalProviders()
     };
     const QList<AiProviderSchemaIssue> issues = AiToolCatalog::lintProviderSchemas(brokenSchemas);
     QVERIFY(issues.size() >= 4);
+}
+
+void tst_AiCore::testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sampleDwg = tmp.filePath(QStringLiteral("cad01_src.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(sampleDwg, &err), qPrintable(err));
+    const QByteArray srcSha = AiTestFixtures::snapshotFile(sampleDwg).sha256;
+
+    // 1. operations + cad_script conflict MUST fail BEFORE invoking AiDwgCore or creating any output file
+    const QString countLog = tmp.filePath(QStringLiteral("core_calls.log"));
+    const QString mockCounterCmd = tmp.filePath(QStringLiteral("mock_count.cmd"));
+    {
+        QFile f(mockCounterCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        const QByteArray script =
+            QByteArray("@echo off\r\n") +
+            "echo called>>\"" + QDir::toNativeSeparators(countLog).toUtf8() + "\"\r\n" +
+            "exit /b 1\r\n";
+        f.write(script);
+    }
+
+    const QByteArray prevDwgCore = qgetenv("AICORE_DWG_CORE");
+    const QByteArray prevDisableSrv = qgetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+    const QByteArray prevAcad = qgetenv("AUTOCAD_CORE_CONSOLE");
+    const bool hadDwgCore = qEnvironmentVariableIsSet("AICORE_DWG_CORE");
+    const bool hadDisableSrv = qEnvironmentVariableIsSet("VPROJECT_AI_DWG_DISABLE_SERVER");
+    const bool hadAcad = qEnvironmentVariableIsSet("AUTOCAD_CORE_CONSOLE");
+
+    AiDwgEngine::shutdownServer();
+    auto restoreEnv = qScopeGuard([&]() {
+        AiDwgEngine::shutdownServer();
+        if (hadDwgCore) qputenv("AICORE_DWG_CORE", prevDwgCore); else qunsetenv("AICORE_DWG_CORE");
+        if (hadDisableSrv) qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", prevDisableSrv); else qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+        if (hadAcad) qputenv("AUTOCAD_CORE_CONSOLE", prevAcad); else qunsetenv("AUTOCAD_CORE_CONSOLE");
+    });
+
+    qputenv("AICORE_DWG_CORE", QDir::toNativeSeparators(mockCounterCmd).toUtf8());
+    qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", "1");
+
+    AiAgentService svc;
+    const QString conflictOut = tmp.filePath(QStringLiteral("conflict_out.dwg"));
+    const QJsonObject conflictRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), conflictOut},
+        {QStringLiteral("operations"), QJsonArray{QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("add")},
+            {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("center"), QJsonArray{0, 0}}, {QStringLiteral("radius"), 2}}}}
+        }}},
+        {QStringLiteral("cad_script"), QStringLiteral("cad.line(1,2,3,4);")}
+    });
+    QCOMPARE(conflictRes.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(conflictRes.value(QStringLiteral("error")).toString(),
+             QStringLiteral("Укажите либо operations, либо cad_script. Для последовательного исполнения используйте run_script внутри operations."));
+    QVERIFY(!QFileInfo::exists(conflictOut));
+    QVERIFY(!QFileInfo::exists(countLog));
+    QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, srcSha);
+
+    // 2. Indexed error on operations[1] with unknown action
+    const QString badIdxOut = tmp.filePath(QStringLiteral("bad_idx_out.dwg"));
+    const QJsonObject badIdxRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), badIdxOut},
+        {QStringLiteral("operations"), QJsonArray{
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("move")}, {QStringLiteral("handle"), QStringLiteral("47")}, {QStringLiteral("dx"), 1}},
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("unknown_edit")}}
+        }}
+    });
+    QCOMPARE(badIdxRes.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(badIdxRes.value(QStringLiteral("denied")).toBool(), true);
+    QCOMPARE(badIdxRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("incompatible_write_action"));
+    QVERIFY(badIdxRes.value(QStringLiteral("error")).toString().contains(QStringLiteral("operations[1]")));
+    QVERIFY(!QFileInfo::exists(badIdxOut));
+    QVERIFY(!QFileInfo::exists(countLog));
+
+    // Switch back to real AiDwgCore.exe for schema/standalone checks
+    if (hadDwgCore) qputenv("AICORE_DWG_CORE", prevDwgCore); else qunsetenv("AICORE_DWG_CORE");
+    if (hadDisableSrv) qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", prevDisableSrv); else qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+    AiDwgEngine::shutdownServer();
+
+    // Schema documents expanded actions and audit_purge_dwg modes
+    QString modifySchemaJson;
+    for (const QJsonValue &tv : svc.coreToolDefinitions()) {
+        const QJsonObject to = tv.toObject();
+        if (to.value(QStringLiteral("name")).toString() == QLatin1String("modify_dwg_geometry")) {
+            modifySchemaJson = QString::fromUtf8(QJsonDocument(to).toJson(QJsonDocument::Compact));
+        }
+    }
+    for (const char *reqTok : {"stretch", "offset", "clip_to_polygon", "match_properties", "window", "polygon", "source_handle"}) {
+        QVERIFY2(modifySchemaJson.contains(QLatin1String(reqTok)), reqTok);
+    }
+
+    // Empty operations + cad_script still works; run_script inside operations still works
+    const QString scriptOut = tmp.filePath(QStringLiteral("empty_ops_script.dwg"));
+    const QJsonObject emptyOpsRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), scriptOut},
+        {QStringLiteral("operations"), QJsonArray{}},
+        {QStringLiteral("cad_script"), QStringLiteral("cad.line(1,2,3,4);")},
+        {QStringLiteral("also_render_preview"), false}
+    });
+    QVERIFY2(emptyOpsRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(emptyOpsRes).toJson(QJsonDocument::Compact)));
+    QCOMPARE(emptyOpsRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("added_count")).toInt(), 1);
+
+    const QString runScriptInOpsOut = tmp.filePath(QStringLiteral("ops_run_script.dwg"));
+    const QJsonObject runScriptInOpsRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), runScriptInOpsOut},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("operations"), QJsonArray{
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("add")},
+                        {QStringLiteral("entities"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("center"), QJsonArray{0, 0}}, {QStringLiteral("radius"), 2}}}}},
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("run_script")},
+                        {QStringLiteral("code"), QStringLiteral("cad.line(1,2,3,4);")}}
+        }}
+    });
+    QVERIFY2(runScriptInOpsRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(runScriptInOpsRes).toJson(QJsonDocument::Compact)));
+    QCOMPARE(runScriptInOpsRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("added_count")).toInt(), 2);
+
+    // 3. audit_purge_dwg separates AutoCAD flags vs standalone empty_layers mode
+    qputenv("AUTOCAD_CORE_CONSOLE", "disabled");
+    const QString purgeBlockedOut = tmp.filePath(QStringLiteral("purge_blocked.dwg"));
+    const QJsonObject purgeDenied = svc.executeTool(QStringLiteral("audit_purge_dwg"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), purgeBlockedOut},
+        {QStringLiteral("audit"), true},
+        {QStringLiteral("purge_all"), true}
+    });
+    QCOMPARE(purgeDenied.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(purgeDenied.value(QStringLiteral("error")).toString().contains(QStringLiteral("audit")));
+    QVERIFY(purgeDenied.value(QStringLiteral("error")).toString().contains(QStringLiteral("purge_all")));
+    QVERIFY(!QFileInfo::exists(purgeBlockedOut));
+
+    // Standalone empty_layers works without AutoCAD
+    const QString purgeStandaloneOut = tmp.filePath(QStringLiteral("purge_standalone.dwg"));
+    const QJsonObject purgeStandalone = svc.executeTool(QStringLiteral("audit_purge_dwg"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), purgeStandaloneOut},
+        {QStringLiteral("mode"), QStringLiteral("empty_layers")}
+    });
+    QVERIFY2(purgeStandalone.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(purgeStandalone).toJson(QJsonDocument::Compact)));
+    QCOMPARE(purgeStandalone.value(QStringLiteral("result")).toObject().value(QStringLiteral("mode")).toString(),
+             QStringLiteral("empty_layers_only"));
+
+    // Mock AutoCAD Core Console runner executes explicit flags
+    const QString mockAcadPs1 = tmp.filePath(QStringLiteral("mock_acad_purge.ps1"));
+    {
+        QFile f(mockAcadPs1);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(
+            "$inDwg = ''; $scrPath = ''\n"
+            "for ($i = 0; $i -lt $args.Count; $i++) {\n"
+            "  if ($args[$i] -eq '/i' -and $i + 1 -lt $args.Count) { $inDwg = $args[$i + 1] }\n"
+            "  if ($args[$i] -eq '/s' -and $i + 1 -lt $args.Count) { $scrPath = $args[$i + 1] }\n"
+            "}\n"
+            "$scr = Get-Content -LiteralPath $scrPath -Raw -Encoding UTF8\n"
+            "$m = [regex]::Match($scr, '_SAVEAS\\s+\\S+\\s+\"([^\"]+)\"')\n"
+            "$savePath = $m.Groups[1].Value\n"
+            "Copy-Item -LiteralPath $inDwg -Destination $savePath -Force\n"
+            "exit 0\n");
+    }
+    const QString mockAcadCmd = tmp.filePath(QStringLiteral("mock_acad_purge.cmd"));
+    {
+        QFile f(mockAcadCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                    .arg(QDir::toNativeSeparators(mockAcadPs1)).toUtf8());
+    }
+    qputenv("AUTOCAD_CORE_CONSOLE", QDir::toNativeSeparators(mockAcadCmd).toUtf8());
+    const QString purgeAcadOut = tmp.filePath(QStringLiteral("purge_acad.dwg"));
+    const QJsonObject purgeAcadOk = svc.executeTool(QStringLiteral("audit_purge_dwg"), QJsonObject{
+        {QStringLiteral("file_path"), sampleDwg},
+        {QStringLiteral("output_path"), purgeAcadOut},
+        {QStringLiteral("audit"), true},
+        {QStringLiteral("purge_all"), true},
+        {QStringLiteral("reset_scales"), false}
+    });
+    QVERIFY2(purgeAcadOk.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(purgeAcadOk).toJson(QJsonDocument::Compact)));
+    QCOMPARE(purgeAcadOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("mode")).toString(),
+             QStringLiteral("full_autocad"));
+    QCOMPARE(purgeAcadOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("executed_flags")).toArray(),
+             QJsonArray({QStringLiteral("audit"), QStringLiteral("purge_all")}));
+    QVERIFY(QFileInfo::exists(purgeAcadOut));
+
+    // 4. F05 render completeness + preview layout matching non-Model PaperSpace edits
+    const QString sheetDwg = tmp.filePath(QStringLiteral("sheet_for_preview.dwg"));
+    const QJsonObject built = svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+        {QStringLiteral("output_path"), sheetDwg},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{100, 0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("p1"), QJsonArray{0, 10}}, {QStringLiteral("p2"), QJsonArray{100, 10}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("p1"), QJsonArray{0, 20}}, {QStringLiteral("p2"), QJsonArray{100, 20}}}
+        }},
+        {QStringLiteral("gost_sheet"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Лист_2")},
+            {QStringLiteral("format"), QStringLiteral("A4")},
+            {QStringLiteral("landscape"), true},
+            {QStringLiteral("form"), 3}
+        }}
+    });
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(built).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject truncatedRender = AiDwgEngine::runDwgBatch(QJsonArray{QJsonObject{
+        {QStringLiteral("op"), QStringLiteral("render_region")},
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(sheetDwg)},
+        {QStringLiteral("layout"), QStringLiteral("Model")},
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(tmp.filePath(QStringLiteral("lim1.png")))},
+        {QStringLiteral("max_entities"), 1}
+    }});
+    QVERIFY2(truncatedRender.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(truncatedRender).toJson(QJsonDocument::Compact)));
+    const QJsonObject trStep = truncatedRender.value(QStringLiteral("result")).toObject()
+        .value(QStringLiteral("results")).toArray().first().toObject()
+        .value(QStringLiteral("result")).toObject();
+    QCOMPARE(trStep.value(QStringLiteral("limit_reached")).toBool(), true);
+    QCOMPARE(trStep.value(QStringLiteral("complete")).toBool(), false);
+    QVERIFY(trStep.value(QStringLiteral("skipped_count")).toInt() > 0);
+
+    const QString paperEditOut = tmp.filePath(QStringLiteral("paper_edit.dwg"));
+    const QJsonObject paperModRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), sheetDwg},
+        {QStringLiteral("output_path"), paperEditOut},
+        {QStringLiteral("also_render_preview"), true},
+        {QStringLiteral("operations"), QJsonArray{QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("add")},
+            {QStringLiteral("layout"), QStringLiteral("Лист_2")},
+            {QStringLiteral("entities"), QJsonArray{QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("line")},
+                {QStringLiteral("p1"), QJsonArray{30, 30}},
+                {QStringLiteral("p2"), QJsonArray{80, 60}}
+            }}}
+        }}}
+    });
+    QVERIFY2(paperModRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(paperModRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject pmObj = paperModRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(pmObj.value(QStringLiteral("changed_layout")).toString(), QStringLiteral("Лист_2"));
+    QCOMPARE(pmObj.value(QStringLiteral("preview_layout_used")).toString(), QStringLiteral("Лист_2"));
 }
 
 QTEST_MAIN(tst_AiCore)
