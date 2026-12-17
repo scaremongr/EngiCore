@@ -7,6 +7,7 @@
 #include "runtime/AiDependencyPlan.h"
 #include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
+#include "runtime/AiParallelReadScheduler.h"
 #include "runtime/AiPlanStagingService.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
@@ -21,6 +22,8 @@
 #include <memory>
 
 struct AiRunCheckpoint;
+struct AiSpecialistTaskRequest;
+struct AiSpecialistProposal;
 
 /// Explicit lifecycle states of a headless agent run (AG02).
 enum class AiAgentRunState {
@@ -113,6 +116,12 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool autoCompactContext = true;
     AiExecutionBudget executionBudget;
     bool enableCycleGuard = true;
+    QJsonArray initialMessages;
+    bool enableParallelReads = true;
+    AiParallelScheduleConfig parallelScheduleConfig;
+    bool enableStreaming = true;
+    bool enablePromptCaching = true;
+    int maxOutputTokens = 0;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -161,6 +170,21 @@ public:
     const AiDependencyPlan &dependencyPlan() const { return mDependencyPlan; }
     const QJsonObject &incompleteReport() const { return mIncompleteReport; }
 
+    /// Live DAG dependency plan, selective replanning & specialist telemetry helpers (APP02).
+    void setDependencyPlanSteps(const QList<AiPlanStep> &steps);
+    bool markDependencyStepDone(const QString &stepId, const QString &resultSummary = QString());
+    bool markDependencyStepFailed(const QString &stepId, const QString &error);
+    QStringList replanDependencyTarget(const QString &targetKey,
+                                       const AiDocumentRef *updatedDocRef = nullptr);
+    AiSpecialistProposal delegateToSpecialist(const AiSpecialistTaskRequest &request,
+                                              const std::shared_ptr<IAiModelTransport> &specialistTransport = nullptr);
+
+    int compactionCount() const { return mCompactionCount; }
+    int parallelBatchesExecuted() const { return mParallelBatchesExecuted; }
+    int parallelReadsExecuted() const { return mParallelReadsExecuted; }
+    int replanCount() const { return mReplanCount; }
+    const QJsonArray &specialistProposalRecords() const { return mSpecialistProposalRecords; }
+
     /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
     int addObserver(std::weak_ptr<void> guard, ObserverFn observer);
     void removeObserver(int observerId);
@@ -191,6 +215,12 @@ private:
     bool refreshAndValidatePolicy(const QString &stageLabel, const QString &stepId);
     void pumpLoop();
     void handleModelResponse(const QString &responseId, const AiLlmResponse &resp, const QString &stepId);
+    void finishExecutedToolRecord(const AiToolCall &tc,
+                                  const QJsonObject &normArgs,
+                                  const QJsonObject &rawToolResult,
+                                  qint64 elapsedMs,
+                                  const QString &stepId);
+    bool tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId);
     QJsonArray resolveToolsForRequest() const;
     AiAgentCommandResult makeConflictResult() const;
 
@@ -233,6 +263,11 @@ private:
     bool mHasUnverifiedEditFailure = false;
     AiEditVerificationOutcome mLastEditVerification;
     bool mAwaitingAsyncTransport = false;
+    int mCompactionCount = 0;
+    int mParallelBatchesExecuted = 0;
+    int mParallelReadsExecuted = 0;
+    int mReplanCount = 0;
+    QJsonArray mSpecialistProposalRecords;
 };
 
 #endif // AIAGENTRUNNER_H

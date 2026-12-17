@@ -48,6 +48,7 @@ private slots:
     void testAg10EditSelfVerificationGateDocxAndDwg();
     void testAg11SpecialistDelegationIsolationDepthLimitAndComparison();
     void testAg12MultiTurnEvalBankScoringAndModelComparison();
+    void testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -1333,6 +1334,175 @@ void tst_AiAgentRuntime::testAg12MultiTurnEvalBankScoringAndModelComparison()
     QCOMPARE(mismatchRep.toolVersionsConsistent, false);
     QCOMPARE(mismatchRep.parityValid, false);
     QVERIFY(!mismatchRep.parityWarning.isEmpty());
+}
+
+void tst_AiAgentRuntime::testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+    const QString docxPath = tmp.filePath(QStringLiteral("app02_spec.docx"));
+    const QString xlsxPath = tmp.filePath(QStringLiteral("app02_boq.xlsx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+        docxPath, QStringLiteral("ПЗ APP02"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Раздел ЭОМ 0.4 кВ")}}},
+        &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(
+        xlsxPath, QStringLiteral("Spec"),
+        QJsonArray{QStringLiteral("Позиция"), QStringLiteral("Кол-во")},
+        QJsonArray{QJsonArray{QStringLiteral("Кабель ВВГнг"), 120}},
+        &err), qPrintable(err));
+
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("interactive_chat"),
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("interactive_chat"), false));
+
+    // 1. Tight context window with prior messages triggers lossless compaction + budget telemetry
+    QJsonArray prior;
+    prior.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                             {QStringLiteral("content"), QStringLiteral("Системная инструкция")}});
+    for (int i = 0; i < 8; ++i) {
+        const QString filler = QStringLiteral("Длинный контекст #%1 ").arg(i) + QString(240, QLatin1Char('A'));
+        prior.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                 {QStringLiteral("content"), filler}});
+        prior.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                 {QStringLiteral("content"), QStringLiteral("Промежуточный вывод #%1.").arg(i)}});
+    }
+
+    AiRecordedTurn parallelTurn;
+    parallelTurn.responseId = QStringLiteral("app02_p1");
+    parallelTurn.response.ok = true;
+    parallelTurn.response.toolCalls = {
+        AiToolCall{QStringLiteral("p_doc"), QStringLiteral("inspect_word_structure"),
+                   QJsonObject{{QStringLiteral("file_path"), docxPath}}, false, QString()},
+        AiToolCall{QStringLiteral("p_xls"), QStringLiteral("inspect_excel_structure"),
+                   QJsonObject{{QStringLiteral("file_path"), xlsxPath}}, false, QString()}
+    };
+    parallelTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                          {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn specToolTurn;
+    specToolTurn.responseId = QStringLiteral("app02_p2");
+    specToolTurn.response.ok = true;
+    specToolTurn.response.toolCalls = {
+        AiToolCall{QStringLiteral("sp_call"), QStringLiteral("delegate_specialist"),
+                   QJsonObject{{QStringLiteral("role"), QStringLiteral("spec_analyst")},
+                               {QStringLiteral("prompt"), QStringLiteral("Проверь спецификацию")},
+                               {QStringLiteral("allowed_docs"), QJsonArray{xlsxPath}}},
+                   false, QString()}
+    };
+    specToolTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                          {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn finalTurn;
+    finalTurn.responseId = QStringLiteral("app02_p3");
+    finalTurn.response.ok = true;
+    finalTurn.response.content = QStringLiteral("Параллельное чтение и проверка специалиста завершены.");
+    finalTurn.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                       {QStringLiteral("content"), finalTurn.response.content}};
+
+    AiRecordedTurn specialistSubTurn;
+    specialistSubTurn.responseId = QStringLiteral("spec_sub_1");
+    specialistSubTurn.response.ok = true;
+    specialistSubTurn.response.content = QStringLiteral(
+        "{\"summary\":\"Найдено 1 замечание по спецификации\",\"findings_count\":1,\"proposed_actions\":[\"Уточнить сечение\"]}");
+    specialistSubTurn.response.rawAssistantMessage = QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), specialistSubTurn.response.content}};
+
+    AiAgentRunnerConfig cfg;
+    cfg.systemPrompt = QStringLiteral("Системная инструкция");
+    cfg.contextWindowTokens = 900;
+    cfg.autoCompactContext = true;
+    cfg.enableParallelReads = true;
+    cfg.initialMessages = prior;
+    cfg.attachedExtensions = {QStringLiteral("docx"), QStringLiteral("xlsx")};
+
+    auto transport = std::make_shared<AiRecordedLlmTransport>(
+        QList<AiRecordedTurn>{parallelTurn, specToolTurn, specialistSubTurn, finalTurn});
+
+    AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, transport, {}, {}});
+
+    QStringList eventKinds;
+    auto guard = std::make_shared<int>(1);
+    runner.addObserver(guard, [&](const AiAgentEvent &ev) { eventKinds << ev.kind; });
+
+    AiPlanStep sDoc;
+    sDoc.stepId = QStringLiteral("inspect_word_structure");
+    sDoc.title = QStringLiteral("Читать DOCX");
+    sDoc.targetKey = docxPath;
+    AiPlanStep sDocFollow;
+    sDocFollow.stepId = QStringLiteral("review_doc_branch");
+    sDocFollow.title = QStringLiteral("Выводы по DOCX");
+    sDocFollow.dependsOn = {QStringLiteral("inspect_word_structure")};
+    AiPlanStep sXls;
+    sXls.stepId = QStringLiteral("inspect_excel_structure");
+    sXls.title = QStringLiteral("Читать XLSX");
+    sXls.targetKey = xlsxPath;
+    runner.setDependencyPlanSteps({sDoc, sDocFollow, sXls});
+
+    const AiAgentCommandResult startRes = runner.start(0, QStringLiteral("Сделай параллельный разбор"));
+    QCOMPARE(startRes.accepted, true);
+    QCOMPARE(runner.state(), AiAgentRunState::Completed);
+
+    // Context budget & compaction checks
+    QVERIFY(eventKinds.contains(QStringLiteral("context_budget_updated")));
+    QVERIFY(eventKinds.contains(QStringLiteral("context_compacted")));
+    QVERIFY(runner.compactionCount() >= 1);
+    QCOMPARE(AiContextBudgetManager::areToolPairsBalanced(runner.messages()), true);
+
+    // Parallel read batch & deterministic plan order checks
+    QVERIFY(eventKinds.contains(QStringLiteral("parallel_batch_started")));
+    QVERIFY(eventKinds.contains(QStringLiteral("parallel_batch_completed")));
+    QCOMPARE(runner.parallelBatchesExecuted(), 1);
+    QCOMPARE(runner.parallelReadsExecuted(), 2);
+    QVERIFY(runner.toolTrace().size() >= 3);
+    QCOMPARE(runner.toolTrace().at(0).toolName, QStringLiteral("inspect_word_structure"));
+    QCOMPARE(runner.toolTrace().at(0).ok, true);
+    QCOMPARE(runner.toolTrace().at(1).toolName, QStringLiteral("inspect_excel_structure"));
+    QCOMPARE(runner.toolTrace().at(1).ok, true);
+
+    // Specialist delegation checks (both allowed call and depth>=1 denial)
+    QVERIFY(eventKinds.contains(QStringLiteral("specialist_started")));
+    QVERIFY(eventKinds.contains(QStringLiteral("specialist_completed")));
+    QCOMPARE(runner.specialistProposalRecords().size(), 1);
+    QCOMPARE(runner.toolTrace().at(2).toolName, QStringLiteral("delegate_specialist"));
+    QCOMPARE(runner.toolTrace().at(2).ok, true);
+
+    AiSpecialistTaskRequest recursiveReq;
+    recursiveReq.role = AiSpecialistRole::DrawingAnalyst;
+    recursiveReq.prompt = QStringLiteral("Blocked nested delegation");
+    recursiveReq.delegationDepth = 1;
+    const AiSpecialistProposal blockedProp = runner.delegateToSpecialist(recursiveReq);
+    QCOMPARE(blockedProp.denied, true);
+    QCOMPARE(blockedProp.denialCode, QStringLiteral("recursive_delegation_forbidden"));
+
+    // Selective DAG replanning invalidates DOCX branch while keeping XLSX branch Done
+    const QStringList invalidated = runner.replanDependencyTarget(docxPath);
+    QCOMPARE(invalidated, QStringList({QStringLiteral("inspect_word_structure"), QStringLiteral("review_doc_branch")}));
+    QVERIFY(eventKinds.contains(QStringLiteral("plan_replanned")));
+    QCOMPARE(runner.replanCount(), 1);
+    QCOMPARE(runner.dependencyPlan().step(QStringLiteral("inspect_word_structure")).status, AiPlanStepStatus::Invalidated);
+    QCOMPARE(runner.dependencyPlan().step(QStringLiteral("review_doc_branch")).status, AiPlanStepStatus::Invalidated);
+    QCOMPARE(runner.dependencyPlan().step(QStringLiteral("inspect_excel_structure")).status, AiPlanStepStatus::Done);
+
+    // Cancellation path on WaitingInput run
+    AiRecordedTurn askT;
+    askT.responseId = QStringLiteral("app02_ask");
+    askT.response.ok = true;
+    askT.response.toolCalls = {AiToolCall{QStringLiteral("a1"), QStringLiteral("ask_user_options"),
+        QJsonObject{{QStringLiteral("question"), QStringLiteral("Утвердить?")},
+                    {QStringLiteral("options"), QJsonArray{QStringLiteral("Да")}}},
+        false, QString()}};
+    askT.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QString()}};
+    AiAgentRunner cancelRunner(runCtx, AiAgentRunnerConfig{},
+                               AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{askT}), {}, {}});
+    QCOMPARE(cancelRunner.start(0, QStringLiteral("Жди")).accepted, true);
+    QCOMPARE(cancelRunner.state(), AiAgentRunState::WaitingInput);
+    QCOMPARE(cancelRunner.cancel(cancelRunner.stateVersion()).accepted, true);
+    QCOMPARE(cancelRunner.state(), AiAgentRunState::Cancelled);
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)
