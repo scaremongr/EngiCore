@@ -5,10 +5,13 @@
 #include "AiDrawingMarkupDialog.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiDwgEngine.h"
+#include "AiEvalDialog.h"
+#include "AiEvalStore.h"
 #include "AiKnowledgeBrowserWidget.h"
 #include "AiLlmClient.h"
 #include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
+#include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
 #include "AiSecurityAuditWidget.h"
@@ -76,6 +79,7 @@ private slots:
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
     void testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi();
+    void testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspector();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -918,6 +922,141 @@ void tst_AiDrawingUi::testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi()
     for (const AiDrawingPickable &pk : dlg.scene().pickables) {
         QVERIFY(pk.layer.compare(QStringLiteral("LAY_HIDE"), Qt::CaseInsensitive) != 0);
     }
+}
+
+void tst_AiDrawingUi::testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspector()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString reportsDir = tmp.filePath(QStringLiteral("eval_reports"));
+    const QString customCasesDir = tmp.filePath(QStringLiteral("custom_cases"));
+    QVERIFY(QDir().mkpath(reportsDir));
+    QVERIFY(QDir().mkpath(customCasesDir));
+
+    // 1. Custom case saved in customCasesDir must appear in AiEvalDialog case table
+    AiEvalCustomCaseSpec cs;
+    cs.id = QStringLiteral("custom_ui_smoke");
+    cs.title = QStringLiteral("Пользовательский UI тест");
+    cs.prompts = QStringList{QStringLiteral("Проверь расчёт")};
+    QString err;
+    QVERIFY2(AiEvalStore::saveCustomCase(cs, customCasesDir, nullptr, &err), qPrintable(err));
+
+    // 2. Seed two saved runs: one Golden Baseline and one Candidate with 1 regression + 1 pass
+    const QString dummyArtifact = tmp.filePath(QStringLiteral("knife_ref.dwg"));
+    {
+        QFile af(dummyArtifact);
+        QVERIFY(af.open(QIODevice::WriteOnly));
+        af.write("DWG_PLACEHOLDER");
+    }
+
+    auto makeCase = [&](const QString &id, bool pass, int chkP, int chkT, qint64 llmMs, const QString &reason) {
+        AiEvalCaseReport r;
+        r.caseId = id;
+        r.title = id;
+        r.category = QStringLiteral("Test");
+        r.passed = pass;
+        r.checksPassed = chkP;
+        r.checksTotal = chkT;
+        r.checks << AiEvalCheckResult{QStringLiteral("check_1"), pass, QStringLiteral("detail")};
+        r.stepsCount = 2;
+        r.toolCallsCount = 1;
+        r.promptTokens = 800;
+        r.completionTokens = 160;
+        r.llmElapsedMs = llmMs;
+        r.toolsElapsedMs = 200;
+        r.elapsedMs = llmMs + 200;
+        r.finalAnswer = QStringLiteral("Готовый ответ для ") + id;
+        r.generatedArtifacts << dummyArtifact;
+        r.trace << AiEvalToolTrace{1, 1, QStringLiteral("calculate_engineering"), QJsonObject{}, {}, true, false, QStringLiteral("OK"), QString(), 200};
+        r.llmTrace << AiEvalLlmCallTrace{1, 1, 220, llmMs, 800, 160, 200, 0.004, static_cast<int>(reason.size()), reason, 1, false, QString(), true, QString()};
+        return r;
+    };
+
+    AiEvalSuiteReport baseRun;
+    baseRun.runId = QStringLiteral("base_ui_01");
+    baseRun.modelName = QStringLiteral("antigravity-ref");
+    baseRun.providerName = QStringLiteral("Baseline");
+    baseRun.startedAt = QDateTime(QDate(2026, 12, 17), QTime(10, 0, 0));
+    baseRun.finishedAt = QDateTime(QDate(2026, 12, 17), QTime(10, 0, 15));
+    baseRun.cases << makeCase(QStringLiteral("word_table_and_frame"), true, 3, 3, 4000, QStringLiteral("Ref CoT step A"))
+                  << makeCase(QStringLiteral("cot_loop_resistance_table_calc"), true, 3, 3, 4500, QStringLiteral("Ref CoT step B"));
+    QVERIFY2(AiEvalStore::saveRun(baseRun, reportsDir, &err), qPrintable(err));
+    QVERIFY2(AiEvalStore::setRunBaseline(baseRun.jsonReportPath, true, QStringLiteral("Antigravity Ref"), &err), qPrintable(err));
+
+    AiEvalSuiteReport candRun;
+    candRun.runId = QStringLiteral("cand_ui_02");
+    candRun.modelName = QStringLiteral("cand-fast");
+    candRun.providerName = QStringLiteral("Candidate");
+    candRun.startedAt = QDateTime(QDate(2026, 12, 17), QTime(10, 5, 0));
+    candRun.finishedAt = QDateTime(QDate(2026, 12, 17), QTime(10, 5, 8));
+    candRun.cases << makeCase(QStringLiteral("word_table_and_frame"), true, 3, 3, 2000, QStringLiteral("Fast CoT A"))
+                  << makeCase(QStringLiteral("cot_loop_resistance_table_calc"), false, 1, 3, 2200, QStringLiteral("Fast CoT B"));
+    QVERIFY2(AiEvalStore::saveRun(candRun, reportsDir, &err), qPrintable(err));
+
+    // 3. Construct AiEvalDialog against temporary dirs
+    AiProviderProfile p1;
+    p1.id = QStringLiteral("ollama_1");
+    p1.displayName = QStringLiteral("Local Ollama 1");
+    p1.provider = AiProviderType::Ollama;
+    p1.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+    p1.model = QStringLiteral("qwen2.5:14b");
+
+    AiProviderProfile p2 = p1;
+    p2.id = QStringLiteral("ollama_2");
+    p2.displayName = QStringLiteral("Local Ollama 2");
+    p2.model = QStringLiteral("deepseek-r1:14b");
+
+    AiEvalRunConfig initCfg;
+    initCfg.profile = p1;
+    initCfg.outputDir = reportsDir;
+    initCfg.customCasesDir = customCasesDir;
+
+    AiAgentService svc;
+    AiEvalDialog dlg(&svc, initCfg, nullptr, {p1, p2}, 0);
+
+    // 4. Verify case list, preset selection, search filter, history, baseline comparison & trace inspector
+    QVERIFY(dlg.visibleCaseCount() >= 46);
+    dlg.applyPresetById(QStringLiteral("smoke_fast"));
+    QCOMPARE(dlg.checkedCaseCount(), 6);
+
+    dlg.setSearchFilter(QStringLiteral("dwg_mech_1to1_part_gost"));
+    QCOMPARE(dlg.visibleCaseCount(), 1);
+    dlg.setSearchFilter(QString());
+    QVERIFY(dlg.visibleCaseCount() >= 46);
+
+    QCOMPARE(dlg.historyRunCount(), 2);
+    QVERIFY(dlg.selectBaselineByRunId(QStringLiteral("base_ui_01")));
+    QCOMPARE(dlg.comparisonDeltaRowCount(), 2);
+    const QString cmpSummary = dlg.comparisonSummaryText();
+    QVERIFY(cmpSummary.contains(QStringLiteral("Antigravity Ref")));
+    QVERIFY(cmpSummary.contains(QStringLiteral("-1")));
+
+    QVERIFY(dlg.inspectRunByJsonPath(baseRun.jsonReportPath));
+    const QString inspTrace = dlg.inspectorTraceText();
+    QVERIFY(inspTrace.contains(QStringLiteral("Ref CoT step A")));
+    QVERIFY(inspTrace.contains(QStringLiteral("calculate_engineering")));
+    QVERIFY(inspTrace.contains(QStringLiteral("Готовый ответ для word_table_and_frame")));
+
+    // 5. Offline single-case run + sequential A/B batch execution under LocalPilot (zero network)
+    const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
+    dlg.startSingleCaseById(QStringLiteral("cot_loop_resistance_table_calc"));
+    QTRY_COMPARE_WITH_TIMEOUT(dlg.pendingBatchCount(), 0, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(dlg.historyRunCount(), 3, 5000);
+
+    AiEvalRunConfig b1 = initCfg;
+    b1.selectedCaseIds = {QStringLiteral("cot_loop_resistance_table_calc")};
+    b1.reasoningEffort = AiReasoningEffort::Low;
+    b1.runTag = QStringLiteral("batch_low");
+
+    AiEvalRunConfig b2 = initCfg;
+    b2.profile = p2;
+    b2.selectedCaseIds = {QStringLiteral("cot_loop_resistance_table_calc")};
+    b2.reasoningEffort = AiReasoningEffort::High;
+    b2.runTag = QStringLiteral("batch_high");
+
+    dlg.enqueueBatchConfigs({b1, b2});
+    QTRY_COMPARE_WITH_TIMEOUT(dlg.pendingBatchCount(), 0, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(dlg.historyRunCount(), 5, 5000);
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
