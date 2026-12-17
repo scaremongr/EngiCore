@@ -349,7 +349,8 @@ function Test-AiCoreConfiguration {
         'testOff01OoxmlPackageGraphAndCorpusMatrix',
         'testF02ContractAdapterRoundtripAndR15R16',
         'testF05ContractCompatibilitySchemasAndLegacyFixtures',
-        'testAg01RecordedTransportAndReplayScenarios'
+        'testAg01RecordedTransportAndReplayScenarios',
+        'testApp05OfficeChatToolsRedlineExcelPdfAndVolume'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
@@ -408,7 +409,8 @@ function Test-AiCoreConfiguration {
             'testApp01SecurityAuditWidgetAndMarkdownReportUi',
             'testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi',
             'testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi',
-            'testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi'
+            'testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi',
+            'testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

@@ -6,6 +6,7 @@
 #include "AiDwgEngine.h"
 #include "AiKnowledgeBrowserWidget.h"
 #include "AiLlmClient.h"
+#include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
@@ -69,6 +70,7 @@ private slots:
     void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
     void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
+    void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -727,6 +729,99 @@ void tst_AiDrawingUi::testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi()
     // Rollback to v1 restores v1 content in UI preview immediately
     QVERIFY2(browser.rollbackSelectedOrVersion(QStringLiteral("kzh_concrete"), 1, &err), qPrintable(err));
     QVERIFY(browser.previewText().contains(QStringLiteral("B25")));
+}
+
+void tst_AiDrawingUi::testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    AiOfficeStudioWidget studio;
+
+    // 1) Word & Redline tab
+    QString oldDocx, newDocx, sameDocx;
+    QVERIFY2(AiTestFixtures::buildR04DocxPair(tmp.path(), oldDocx, newDocx, sameDocx, &err), qPrintable(err));
+    QVERIFY2(studio.inspectWordFile(oldDocx, &err), qPrintable(err));
+    QVERIFY(!studio.wordSummaryText().isEmpty());
+
+    const QString redlineOut = tmp.filePath(QStringLiteral("ui_redline.docx"));
+    AiWordRedlineResult redlineRes;
+    QVERIFY2(studio.compareAndGenerateRedline(oldDocx, newDocx, redlineOut, &redlineRes),
+             qPrintable(redlineRes.error));
+    QVERIFY(redlineRes.ok);
+    QVERIFY(QFileInfo::exists(redlineOut));
+    QVERIFY(studio.wordSummaryText().contains(QStringLiteral("Redline")));
+
+    // 2) Excel formula eval + cell edit recalc tab
+    const QString xlsxIn = tmp.filePath(QStringLiteral("ui_calc.xlsx"));
+    const QString xlsxOut = tmp.filePath(QStringLiteral("ui_calc_out.xlsx"));
+    const QString sheetXml = QStringLiteral(
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Name</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Val</t></is></c></row>"
+        "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>A</t></is></c><c r=\"B2\"><v>10</v></c></row>"
+        "<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>B</t></is></c><c r=\"B3\"><v>20</v></c></row>"
+        "<row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>Sum</t></is></c><c r=\"B4\"><f>SUM(B2:B3)</f><v>30</v></c></row>");
+    QVERIFY2(AiTestFixtures::writeMinimalXlsx(xlsxIn, QStringLiteral("Spec"), sheetXml, &err), qPrintable(err));
+
+    AiExcelWorkbookEvalReport evalRep;
+    QVERIFY2(studio.evaluateExcelFile(xlsxIn, &evalRep, &err), qPrintable(err));
+    QVERIFY(studio.excelRowCount() >= 1);
+
+    AiExcelTargetedEditResult editRes;
+    QVERIFY2(studio.applyExcelCellEdit(xlsxIn, xlsxOut, QStringLiteral("Spec"), QStringLiteral("B2"), 50.0, &editRes),
+             qPrintable(editRes.error));
+    QVERIFY(editRes.ok);
+    QVERIFY(QFileInfo::exists(xlsxOut));
+    QCOMPARE(editRes.afterEval.cellsByAddress.value(QStringLiteral("Spec!B4")).computed.numberValue, 70.0);
+
+    // 3) PDF pages tab (load 2 pages and switch page 0 -> 1)
+    auto writeTextTwoPagePdf = [&](const QString &pdfPath) -> bool {
+        QList<QByteArray> objects(6);
+        const QByteArray s1("BT /F1 12 Tf 72 720 Td (Page One Alpha) Tj ET\n");
+        const QByteArray s2("BT /F1 12 Tf 72 720 Td (Page Two Beta) Tj ET\n");
+        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+        objects[1] = "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>";
+        objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 5 0 R >>";
+        objects[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 6 0 R >>";
+        objects[4] = QByteArray("<< /Length ") + QByteArray::number(s1.size()) + " >>\nstream\n" + s1 + "\nendstream";
+        objects[5] = QByteArray("<< /Length ") + QByteArray::number(s2.size()) + " >>\nstream\n" + s2 + "\nendstream";
+        QByteArray pdf("%PDF-1.4\n");
+        QList<qint64> offs{0};
+        for (int i = 0; i < 6; ++i) {
+            offs << pdf.size();
+            pdf.append(QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n");
+        }
+        const qint64 xref = pdf.size();
+        pdf.append("xref\n0 7\n0000000000 65535 f \n");
+        for (int i = 1; i < offs.size(); ++i) pdf.append(QStringLiteral("%1 00000 n \n").arg(offs.at(i), 10, 10, QLatin1Char('0')).toLatin1());
+        pdf.append("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n");
+        QFile f(pdfPath);
+        if (!f.open(QIODevice::WriteOnly)) return false;
+        f.write(pdf);
+        return true;
+    };
+    const QString pdfPath = tmp.filePath(QStringLiteral("ui_pages.pdf"));
+    QVERIFY(writeTextTwoPagePdf(pdfPath));
+
+    QVERIFY2(studio.loadPdfFile(pdfPath, QString(), false, &err), qPrintable(err));
+    QCOMPARE(studio.pdfPageCount(), 2);
+    QCOMPARE(studio.currentPdfPageIndex(), 0);
+    QVERIFY(studio.selectPdfPageIndex(1));
+    QCOMPARE(studio.currentPdfPageIndex(), 1);
+    QVERIFY(studio.pdfPageText().contains(QStringLiteral("Two")) || studio.pdfPageText().contains(QStringLiteral("Beta")));
+
+    // 4) Volume Release assembler tab
+    studio.setActiveTab(3);
+    studio.addVolumeFile(pdfPath, QStringLiteral("КЖ"), QStringLiteral("Чертеж PDF"));
+    const QString volOutDir = tmp.filePath(QStringLiteral("ui_volume"));
+    AiVolumeReleaseResult volRes;
+    QVERIFY2(studio.assembleVolumeRelease(QStringLiteral("КЖ-02"), QStringLiteral("Проект UI"),
+                                          volOutDir, QStringLiteral("release_ui"), &volRes),
+             qPrintable(volRes.error));
+    QVERIFY(volRes.ok);
+    QVERIFY(QFileInfo::exists(volRes.volumePdfPath));
+    QVERIFY(QFileInfo::exists(volRes.manifestJsonPath));
+    QVERIFY(studio.volumeSummaryText().contains(QStringLiteral("release_ui")));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

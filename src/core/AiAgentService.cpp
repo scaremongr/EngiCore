@@ -13,6 +13,10 @@
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "AiWordProEngine.h"
+#include "documents/AiExcelFormulaEvaluator.h"
+#include "documents/AiPdfDocumentReader.h"
+#include "documents/AiVolumeReleaseAssembler.h"
+#include "documents/AiWordDiffRedlineEngine.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -195,12 +199,13 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
     QHash<QString, QSet<QString>> map = {
         {QStringLiteral("word"), {
             QStringLiteral("edit_word_document"), QStringLiteral("review_word_document"),
-            QStringLiteral("build_gost_docx"),
+            QStringLiteral("generate_word_redline"), QStringLiteral("build_gost_docx"),
             QStringLiteral("merge_word_documents"), QStringLiteral("convert_to_pdf"),
             QStringLiteral("compare_document_versions"), QStringLiteral("audit_normative_references")
         }},
         {QStringLiteral("excel"), {
-            QStringLiteral("audit_excel_formulas"), QStringLiteral("build_excel_pro"),
+            QStringLiteral("audit_excel_formulas"), QStringLiteral("recalculate_excel_formulas"),
+            QStringLiteral("build_excel_pro"),
             QStringLiteral("edit_excel_document"),
             QStringLiteral("merge_excel_specs"), QStringLiteral("convert_to_pdf"),
             QStringLiteral("compare_document_versions")
@@ -224,9 +229,11 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("render_dwg_preview"), QStringLiteral("render_dwg_region")
         }},
         {QStringLiteral("expertise_pdf"), {
-            QStringLiteral("inspect_pdf_booklet"), QStringLiteral("merge_pdf_files"),
+            QStringLiteral("inspect_pdf_booklet"), QStringLiteral("read_pdf_pages"),
+            QStringLiteral("merge_pdf_files"),
             QStringLiteral("convert_to_pdf"), QStringLiteral("generate_iul_docx"),
-            QStringLiteral("assemble_expertise_booklet"), QStringLiteral("audit_project_consistency"),
+            QStringLiteral("assemble_expertise_booklet"), QStringLiteral("assemble_volume_release"),
+            QStringLiteral("audit_project_consistency"),
             QStringLiteral("parse_expertise_remarks"), QStringLiteral("build_expertise_response_docx"),
             QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions")
         }},
@@ -346,6 +353,133 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("diff_ifc_models")
     };
     return kHeavyTools;
+}
+
+QJsonObject execGenerateWordRedlineTool(const QJsonObject &arguments)
+{
+    AiWordRedlineRequest req;
+    req.oldDocxPath = arguments.value(QStringLiteral("old_file_path")).toString().trimmed();
+    req.newDocxPath = arguments.value(QStringLiteral("new_file_path")).toString().trimmed();
+    req.outputRedlinePath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    req.author = arguments.value(QStringLiteral("author")).toString(QStringLiteral("AiCore")).trimmed();
+    if (req.author.isEmpty()) req.author = QStringLiteral("AiCore");
+    req.overwriteDest = arguments.value(QStringLiteral("overwrite_dest")).toBool(false);
+
+    AiWordRedlineResult res;
+    if (!AiWordDiffRedlineEngine::generateRedlineDocx(req, res) || !res.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), res.error.isEmpty() ? QStringLiteral("Не удалось сформировать Redline DOCX.") : res.error},
+            {QStringLiteral("result"), res.toJson()}
+        };
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), res.toJson()}};
+}
+
+QJsonObject execRecalculateExcelFormulasTool(const QJsonObject &arguments)
+{
+    const QString filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    const QString outPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    const QJsonArray editsArr = arguments.value(QStringLiteral("edits")).toArray();
+
+    if (!editsArr.isEmpty() && !outPath.isEmpty()) {
+        AiExcelTargetedEditRequest req;
+        req.sourcePath = filePath;
+        req.outputPath = outPath;
+        req.overwriteDest = arguments.value(QStringLiteral("overwrite_dest")).toBool(false);
+        req.updateComputedCaches = true;
+        for (const QJsonValue &ev : editsArr) {
+            const QJsonObject eo = ev.toObject();
+            AiExcelCellEditOp op;
+            op.sheetName = eo.value(QStringLiteral("sheet_name")).toString();
+            op.cellRef = eo.value(QStringLiteral("cell_ref")).toString();
+            if (eo.contains(QStringLiteral("formula")) && !eo.value(QStringLiteral("formula")).toString().isEmpty()) {
+                op.kind = AiExcelCellEditOp::Kind::SetFormula;
+                op.formula = eo.value(QStringLiteral("formula")).toString();
+            } else if (eo.contains(QStringLiteral("text_value"))) {
+                op.kind = AiExcelCellEditOp::Kind::SetText;
+                op.textValue = eo.value(QStringLiteral("text_value")).toString();
+            } else {
+                op.kind = AiExcelCellEditOp::Kind::SetNumber;
+                op.numberValue = eo.value(QStringLiteral("number_value")).toDouble(0.0);
+            }
+            req.edits.append(op);
+        }
+        AiExcelTargetedEditResult res;
+        if (!AiExcelFormulaEvaluator::applyTargetedEdits(req, res) || !res.ok) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), res.error.isEmpty() ? QStringLiteral("Ошибка пересчёта правок Excel.") : res.error},
+                {QStringLiteral("result"), res.toJson()}
+            };
+        }
+        return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), res.toJson()}};
+    }
+
+    AiExcelWorkbookEvalReport rep;
+    QString err;
+    if (!AiExcelFormulaEvaluator::evaluateFile(filePath, rep, &err) || !rep.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), !rep.error.isEmpty() ? rep.error : err},
+            {QStringLiteral("result"), rep.toJson()}
+        };
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), rep.toJson()}};
+}
+
+QJsonObject execReadPdfPagesTool(const QJsonObject &arguments)
+{
+    AiPdfReadRequest req;
+    req.filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    req.pageRange = arguments.value(QStringLiteral("page_range")).toString().trimmed();
+    req.enableOcr = arguments.value(QStringLiteral("enable_ocr")).toBool(true);
+    req.renderDpi = arguments.value(QStringLiteral("render_dpi")).toInt(150);
+
+    AiPdfReadResult out;
+    if (!AiPdfDocumentReader::readPdf(req, out) || !out.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), out.error.isEmpty() ? QStringLiteral("Не удалось прочитать PDF.") : out.error},
+            {QStringLiteral("result"), out.toJson()}
+        };
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), out.toJson()}};
+}
+
+QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)
+{
+    AiVolumeReleaseRequest req;
+    req.volumeCode = arguments.value(QStringLiteral("volume_code")).toString().trimmed();
+    req.projectName = arguments.value(QStringLiteral("project_name")).toString().trimmed();
+    req.outputDir = arguments.value(QStringLiteral("output_dir")).toString().trimmed();
+    req.volumeBaseName = arguments.value(QStringLiteral("volume_base_name")).toString().trimmed();
+    req.overwriteDest = arguments.value(QStringLiteral("overwrite_dest")).toBool(false);
+
+    int seq = 1;
+    for (const QJsonValue &v : arguments.value(QStringLiteral("entries")).toArray()) {
+        const QJsonObject eo = v.toObject();
+        AiVolumeArtifactEntry e;
+        e.artifactId = eo.value(QStringLiteral("artifact_id")).toString();
+        if (e.artifactId.isEmpty()) e.artifactId = QStringLiteral("item_%1").arg(seq);
+        e.kind = eo.value(QStringLiteral("kind")).toString(QStringLiteral("pdf")).toLower();
+        e.title = eo.value(QStringLiteral("title")).toString();
+        e.sectionCode = eo.value(QStringLiteral("section_code")).toString();
+        e.sourcePath = eo.value(QStringLiteral("source_path")).toString();
+        if (e.title.isEmpty()) e.title = QFileInfo(e.sourcePath).completeBaseName();
+        req.entries.append(e);
+        ++seq;
+    }
+
+    AiVolumeReleaseResult res;
+    if (!AiVolumeReleaseAssembler::assembleVolume(req, res) || !res.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), res.error.isEmpty() ? QStringLiteral("Сборка тома завершилась с ошибкой.") : res.error},
+            {QStringLiteral("result"), res.toJson()}
+        };
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), res.toJson()}};
 }
 
 } // namespace
@@ -1353,6 +1487,10 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("read_document_content")) return AiCadOfficeEngine::readDocumentContent(arguments);
         if (toolName == QLatin1String("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(arguments);
         if (toolName == QLatin1String("inspect_word_structure")) return AiWordProEngine::inspectWordStructure(arguments);
+        if (toolName == QLatin1String("generate_word_redline")) return execGenerateWordRedlineTool(arguments);
+        if (toolName == QLatin1String("recalculate_excel_formulas")) return execRecalculateExcelFormulasTool(arguments);
+        if (toolName == QLatin1String("read_pdf_pages")) return execReadPdfPagesTool(arguments);
+        if (toolName == QLatin1String("assemble_volume_release")) return execAssembleVolumeReleaseTool(arguments);
         if (toolName == QLatin1String("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(arguments);
         if (toolName == QLatin1String("inspect_dwg")) return AiDwgEngine::inspectDwg(arguments);
         if (toolName == QLatin1String("audit_dwg")) return AiDwgEngine::auditDwg(arguments);

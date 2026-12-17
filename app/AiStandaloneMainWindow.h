@@ -18,6 +18,7 @@ class AiBridgeServer;
 class AiChangeRegisterWidget;
 class AiChatDockWidget;
 class AiKnowledgeBrowserWidget;
+class AiOfficeStudioWidget;
 class AiSchedulerManager;
 class AiSecurityAuditWidget;
 class AiWorkspaceExplorer;
@@ -68,6 +69,7 @@ private:
     AiChangeRegisterWidget *mChangeRegisterWidget = nullptr;
     AiSecurityAuditWidget *mSecurityAuditWidget = nullptr;
     AiKnowledgeBrowserWidget *mKnowledgeBrowserWidget = nullptr;
+    AiOfficeStudioWidget *mOfficeStudioWidget = nullptr;
 
     QAction *mToggleExplorerAct = nullptr;
     QActionGroup *mThemeGroup = nullptr;
