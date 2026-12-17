@@ -242,7 +242,8 @@ namespace AiDwgCore.Tests
                 CurveProjection2D.Project(reflected, new XY(105, 0)).Points.Count == 2,
                 "Clipped arc center or mirrored normal is incorrect");
             var hits = EntitySnaps.Intersections(index, new XY(200, 0), 150);
-            check(hits.Points.Count == 1 && hits.Points[0].Point.X == 95 && hits.Unsupported == 1 &&
+            check(hits.Points.Count == 2 && hits.Points.Any(p => p.Point.X == 95) &&
+                hits.Points.Any(p => p.Point.X == 310) && hits.Unsupported == 0 &&
                 warnings.Any(s => s.Contains("XCLIP")) && arcs.Single(i => i.RootInsert == stretched).HasEllipticPieces,
                 "Chord promoted to a snap or seam duplicated");
             var elliptic = EntitySnaps.Projections(index, new XY(310, 0), 1);
