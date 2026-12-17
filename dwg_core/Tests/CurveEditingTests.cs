@@ -329,5 +329,94 @@ namespace AiDwgCore.Tests
 
             check(sourceBytes.SequenceEqual(File.ReadAllBytes(source)), "CurveEditingTests mutated source DWG");
         }
+
+        internal static void CheckPolylineEdits(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(
+                Path.Combine(root, "cad07_poly_" + Guid.NewGuid().ToString("N"))).FullName;
+            string source = Path.Combine(dir, "poly_src.dwg");
+            string edited = Path.Combine(dir, "poly_edited.dwg");
+
+            // 1. Open LwPolyline with straight + semicircle bulge + straight, trim at two cutters (closed + open)
+            var poly = new LwPolyline { IsClosed = false, Elevation = 4.25 };
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)) { Bulge = 0.0 });
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(10, 0)) { Bulge = 1.0 }); // CCW semicircle radius 5, center (15,0) -> ends (20,0)
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(20, 0)) { Bulge = 0.0 });
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(30, 0)) { Bulge = 0.0 });
+
+            var cutter = new Line(new XYZ(15, -10, 0), new XYZ(15, 2, 0));
+            var trimRes = CurveEditing2D.TrimPolyline(poly, new Entity[] { cutter }, new XY(5, 0));
+            check(trimRes.Success && trimRes.Polyline != null,
+                $"CAD07 TrimPolyline open+bulge failed: {trimRes.Error}");
+            // Kept piece starts at (0,0), goes through (10,0) and quarter arc (bulge = tan(-pi/8) or tan(pi/8) CCW +pi/2 -> tan(pi/8)) to (15,-5)
+            var tLast = trimRes.Polyline.Vertices[trimRes.Polyline.Vertices.Count - 1].Location;
+            check(GeometryMath2D.Distance(tLast, new XY(15, -5)) < 1e-6 &&
+                  Abs(trimRes.Polyline.Vertices[1].Bulge - Tan(PI / 8.0)) < 1e-7 &&
+                  Abs(trimRes.Polyline.Elevation - 4.25) < 1e-9,
+                $"CAD07 TrimPolyline bulge split mismatch: end={tLast}, bulge={trimRes.Polyline.Vertices[1].Bulge}");
+
+            // Closed rectangle trimmed by two vertical lines keeps right fragment
+            var rect = new LwPolyline { IsClosed = true };
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(20, 0)));
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(20, 10)));
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 10)));
+            var rc1 = new Line(new XYZ(10, -2, 0), new XYZ(10, 12, 0));
+            var closedTrim = CurveEditing2D.TrimPolyline(rect, new Entity[] { rc1 }, new XY(20, 5));
+            check(closedTrim.Success && !closedTrim.Polyline.IsClosed &&
+                  Abs(GeometryMath2D.ComputeExactLwPolylineLength(closedTrim.Polyline) - 30.0) < 1e-6,
+                $"CAD07 closed polyline trim mismatch: len={GeometryMath2D.ComputeExactLwPolylineLength(closedTrim.Polyline)}");
+
+            // 2. Extend open polyline with trailing arc segment
+            var openExt = new LwPolyline { IsClosed = false };
+            openExt.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+            openExt.Vertices.Add(new LwPolyline.Vertex(new XY(10, 0)) { Bulge = 1.0 }); // ends (20,0) center (15,0) r=5? No, bottom semicircle passes (15,-5)
+            // Half-circle bulge=+1 goes from (10,0)->(20,0) bottom half; shrink to quarter arc bulge=tan(pi/8) from (10,0) to (15,-5)
+            openExt.Vertices[1].Bulge = Tan(PI / 8.0);
+            openExt.Vertices.Add(new LwPolyline.Vertex(new XY(15, -5)));
+            var wallY0 = new Line(new XYZ(18, 0, 0), new XYZ(25, 0, 0));
+            var extRes = CurveEditing2D.ExtendPolyline(openExt, new Entity[] { wallY0 }, new XY(15, -5));
+            check(extRes.Success &&
+                  GeometryMath2D.Distance(extRes.Polyline.Vertices.Last().Location, new XY(20, 0)) < 1e-6 &&
+                  Abs(extRes.Polyline.Vertices[1].Bulge - 1.0) < 1e-6,
+                $"CAD07 ExtendPolyline arc end mismatch: err={extRes.Error}");
+            check(!CurveEditing2D.ExtendPolyline(rect, new Entity[] { wallY0 }, new XY(20, 5)).Success,
+                "CAD07 closed polyline extend must fail");
+
+            // 3. FilletPolylineVertex (including wrapped vertex 0 on closed rect) and ChamferPolylineVertex
+            var filletRect = CurveEditing2D.FilletPolylineVertex(rect, 0, 3.0);
+            check(filletRect.Success && filletRect.Polyline.IsClosed && filletRect.Polyline.Vertices.Count == 5,
+                $"CAD07 FilletPolylineVertex on vertex 0 failed: {filletRect.Error}");
+            double expectedLen = 60.0 - 6.0 + 0.5 * PI * 3.0; // perimeter 60 - 2*3 + quarter circle R=3
+            check(Abs(GeometryMath2D.ComputeExactLwPolylineLength(filletRect.Polyline) - expectedLen) < 1e-6,
+                $"CAD07 FilletPolylineVertex length mismatch: {GeometryMath2D.ComputeExactLwPolylineLength(filletRect.Polyline)} != {expectedLen}");
+
+            // Oversized fillet radius fails without mutating input rect
+            check(!CurveEditing2D.FilletPolylineVertex(rect, 1, 15.0).Success && rect.Vertices.Count == 4,
+                "CAD07 oversized polyline fillet must fail without mutating input");
+
+            var chamferRect = CurveEditing2D.ChamferPolylineVertex(rect, 2, 2.0, 4.0);
+            check(chamferRect.Success && chamferRect.Polyline.Vertices.Count == 5,
+                $"CAD07 ChamferPolylineVertex failed: {chamferRect.Error}");
+            double expectedChamferLen = 60.0 - 6.0 + Sqrt(20.0);
+            check(Abs(GeometryMath2D.ComputeExactLwPolylineLength(chamferRect.Polyline) - expectedChamferLen) < 1e-6,
+                $"CAD07 ChamferPolylineVertex length mismatch");
+
+            // 4. DWG Save & Reopen verification preserving exact bulges & Z
+            var doc = new CadDocument();
+            doc.ModelSpace.Entities.Add(poly);
+            DwgHelpers.SaveDocument(doc, source, overwriteExisting: false);
+            byte[] srcBytes = File.ReadAllBytes(source);
+
+            var outDoc = new CadDocument();
+            outDoc.ModelSpace.Entities.Add(filletRect.Polyline);
+            outDoc.ModelSpace.Entities.Add(trimRes.Polyline);
+            DwgHelpers.SaveDocument(outDoc, edited, overwriteExisting: false);
+            var reopened = DwgHelpers.LoadDocumentFromDisk(edited, null);
+            var rPolys = reopened.ModelSpace.Entities.OfType<LwPolyline>().ToList();
+            check(rPolys.Count == 2 && rPolys.Any(p => p.IsClosed && p.Vertices.Any(v => Abs(v.Bulge) > 0.1)),
+                "CAD07 polyline edits failed DWG reopen check");
+            check(srcBytes.SequenceEqual(File.ReadAllBytes(source)), "CAD07 polyline test mutated source DWG");
+        }
     }
 }

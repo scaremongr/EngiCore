@@ -412,3 +412,17 @@ Cad — 70 групп. В сохранённой копии восемь элл�
   - стеки `Undo`/`Redo`, журнал `SessionJournalEntry` (`BeforeSha256`/`AfterSha256`/handles), выгрузка предпросмотра `ExportPreviewDraft` и атомарная публикация `CommitToCopy` с проверкой `stale_revision` и запретом перезаписи исходника.
 - В [DwgEditSessionTests.cs](../../dwg_core/Tests/DwgEditSessionTests.cs) добавлены 2 группы (`cad04_edit_session_atomic_and_undo`, `cad04_edit_session_revision_and_proxy`): проверка отката `operations[1]`, отмены, двойного `Undo -> Redo` через `DwgDiffer`, отклонения устаревшей ревизии, прокси-защиты и неизменности исходных DWG.
 - Прогон `verify.ps1 -Mode Cad`: **86 групп CAD без ошибок и пропусков**.
+
+## CAD07 (полилинии с bulge) и CAD08 (`PolylineEditing2D`)
+
+- В [CurveEditing2D.cs](../../dwg_core/Builder/CurveEditing2D.cs) добавлена аналитическая обработка `LwPolyline` (открытых и замкнутых, с прямолинейными и дуговыми сегментами `bulge`): `TrimPolyline`, `ExtendPolyline`, `FilletPolylineVertex` (включая замыкающую вершину `0` через `OrientPiece`) и `ChamferPolylineVertex`.
+- В [PolylineEditing2D.cs](../../dwg_core/Builder/PolylineEditing2D.cs) реализовано внутреннее ядро CAD08:
+  - `Break` (1 или 2 точки на `Line`, `Arc`, `Circle`, открытых и замкнутых `LwPolyline` с сохранением или вырезом участка и точным делением `bulge`),
+  - `Join` (сборка `Line`/`Arc`/`LwPolyline` с автоматическим обращением ориентации, инверсией `bulge` и определением замкнутого контура),
+  - неразрушающее редактирование вершин и дуг (`InsertVertex`, `MoveVertex`, `DeleteVertex`, `SetSegmentBulge`),
+  - `Align` (по двум опорным парам, с единым масштабом или без него),
+  - `ExplodeInsert` (явный отказ `RequiresSemanticLossConsent` при потере атрибутов или круговых дуг от неравномерного масштаба, наследование `ByBlock`, точное преобразование неравномерных кругов/дуг в `Ellipse`),
+  - `BooleanContoursByHandle` (обёртка над `PolygonBoolean2D` с проверкой `IsSimpleRing`, выделением наружных контуров и отверстий),
+  - `EditProvenanceMap` и `FindAffectedDimensions` (отслеживание происхождения объектов и связанных размеров `DimensionAligned`/`DimensionLinear`/`DimensionRadius`/`DimensionDiameter`).
+- В [CurveEditingTests.cs](../../dwg_core/Tests/CurveEditingTests.cs) добавлена группа `cad07_polyline_curve_edits`, а в [PolylineEditingTests.cs](../../dwg_core/Tests/PolylineEditingTests.cs) — группы `cad08_break_join_vertex_bulge` и `cad08_align_explode_contours_provenance`.
+- Прогон `verify.ps1 -Mode Cad`: **89 групп CAD без ошибок и пропусков**.
