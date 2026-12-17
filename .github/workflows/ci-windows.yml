@@ -1,0 +1,105 @@
+name: EngiCore Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Verification mode (Cad, Headless, All)"
+        required: false
+        default: "All"
+        type: choice
+        options:
+          - Cad
+          - Headless
+          - All
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-cad:
+    name: Hygiene & C# CAD Self-Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Repository hygiene & size guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $badTracked = git ls-files | Where-Object {
+            $_ -match '(^\.env($|\.)|\.(pfx|p12|pem|key)$)'
+          }
+          if ($badTracked) {
+            throw "Forbidden secret/key files tracked in git: $($badTracked -join ', ')"
+          }
+          $oversized = git ls-files | ForEach-Object {
+            if (Test-Path -LiteralPath $_) {
+              $item = Get-Item -LiteralPath $_
+              if ($item.Length -gt 5MB) { "$($item.Length) bytes: $_" }
+            }
+          }
+          if ($oversized) {
+            throw "Tracked files > 5 MB detected: $($oversized -join '; ')"
+          }
+
+      - name: Setup MSBuild (.NET Framework 4.8)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore NuGet & verify CAD (verify.ps1 -Mode Cad)
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode Cad
+
+      - name: Upload CAD verify artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-cad-artifacts
+          path: |
+            artifacts/verify/summary.json
+            artifacts/verify/dwg.json
+          if-no-files-found: ignore
+
+  full-qt-all:
+    name: Full C++ / Qt 6.10 & CAD Verification
+    needs: hygiene-and-cad
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'Cad'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild (.NET Framework 4.8)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup Qt 6.10.1 (MSVC 2022 x64 + qtpdf)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.10.1'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtpdf'
+          install-deps: 'false'
+
+      - name: Run verify.ps1 -Mode ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'All' }}
+        shell: powershell
+        run: |
+          $verifyMode = "${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'All' }}"
+          $qtRoot = Split-Path -Parent (Split-Path -Parent (Get-Command qmake.exe).Source)
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode $verifyMode -QtRoot $qtRoot
+
+      - name: Upload full verify summary & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-full-artifacts
+          path: artifacts/verify/
+          if-no-files-found: ignore

@@ -154,8 +154,8 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `OPS01` | GitHub CI (`verify.ps1`), гигиена репозитория и секреты | — | К работе | `.github/workflows/`, `.gitignore`, `tools/verify.ps1` |
-| `OPS02` | Рабочий регламент параллельных веток / worktree агентов | — | К работе | `docs/AGENT_BOARD.md`, `docs/MODULE_OWNERSHIP.md`, `docs/INTEGRATION.md` |
+| `OPS01` | GitHub CI (`verify.ps1`), гигиена репозитория и секреты | — | Готово | `.github/workflows/ci-windows.yml`, `.github/pull_request_template.md`, `.gitignore` |
+| `OPS02` | Рабочий регламент параллельных веток / PR для `EngiCore` | — | Готово | `docs/AGENT_BOARD.md`, `docs/MODULE_OWNERSHIP.md`, `docs/INTEGRATION.md` |
 
 ### `OPS01` · Подготовка к публикации на GitHub
 - Проверить историю и рабочее дерево на отсутствие клиентских чертежей, логов с путями заказчика, токенов и бинарных артефактов (`artifacts/`, `build_*` в `.gitignore`).

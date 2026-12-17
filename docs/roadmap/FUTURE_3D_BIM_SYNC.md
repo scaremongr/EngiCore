@@ -2,7 +2,7 @@
 
 Редакция от 17.12.2026. Продолжение текущего этапа [NEXT_GENERATION.md (`P1–P5`)](NEXT_GENERATION.md). Документ фиксирует архитектурные шаги, необходимые для перехода от генерации разрозненных 2D-чертежей в отдельных чатах к **полноценному сквозному проектированию объектов** (уровня двухэтажного дома и выше) с единой моделью данных, синхронизацией изменений и генерацией 3D BIM.
 
-Навигация: [PLAN.md](../PLAN.md) · [roadmap/README.md](README.md) · [NEXT_GENERATION.md (`P1–P5`)](NEXT_GENERATION.md) · [Пилотный пример дома](../../examples/house_2f_pilot/README.md)
+Навигация: [PLAN.md](../PLAN.md) · [roadmap/README.md](README.md) · [NEXT_GENERATION.md (`P1–P5`)](NEXT_GENERATION.md) · [Спецификация `Building IR v1`](../specs/BUILDING_IR_V1.md) · [Пилотный пример дома](../../examples/house_2f_pilot/README.md)
 
 ---
 
@@ -35,7 +35,8 @@
 | `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | К работе | `src/core/runtime/AiContextBudgetManager.*`, `src/ui/AiChatSessionPane.cpp` |
 
 ### Детализация `P6`
-- **`SYNC01` (`project_twin.json`):** версионируемый JSON-двойник рядом с проектом (`00_Brief/project_twin.json`), содержащий сетку осей (`grid_x[]`, `grid_y[]`), уровни (`levels[]`), конструктив стен/шахт, помещения (`rooms[]` с авто-расчётом площадей), проёмы, инженерные группы и реестр документов с привязкой к шифрам и SHA-256. Новые инструменты `inspect_project_twin` / `update_project_twin`.
+*(Технический контракт, правила валидации, формат `diff_project_twin` и схема `sheet_overrides.json` зафиксированы в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md) и примере [`project_twin.example.json`](../../examples/house_2f_pilot/00_Brief/project_twin.example.json).)*
+- **`SYNC01` (`project_twin.json`):** версионируемый JSON-двойник рядом с проектом (`00_Brief/project_twin.json`), содержащий сетку осей (`grid.x[]`, `grid.y[]`), уровни (`levels[]`), конструктив стен/шахт, помещения (`rooms[]` с авто-расчётом площадей), проёмы, инженерные группы и реестр документов с привязкой к шифрам и SHA-256. Новые инструменты `inspect_project_twin` / `update_project_twin` / `validate_project_twin`.
 - **`SYNC02` (Граф зависимостей):** фиксация связей `project_twin.json → AR_01_Plan_1F.dwg → EOM_01.dwg (XRef) → BOQ.xlsx → PZ.docx → Album.pdf`. При изменении `project_twin.json` или родительского DWG инструмент `check_project_sync` мгновенно показывает точный список устаревших (stale) артефактов и конкретные затронутые узлы.
 - **`SYNC03` (Управляемый каскад правок):** пакетный сценарий `propagate_project_changes`: формирует по затронутым файлам staging-диффы (перенос/обновление XRef-подосновы, пересчёт таблиц в XLSX/DOCX, перепубликация PDF), выносит единое окно согласования человеку и применяет только подтверждённые версии без поломки ручных доработок.
 - **`SYNC04` (Кросс-чатная память проекта):** при создании нового чата в прикреплённой папке система автоматически подгружает компактный (~1–2k токенов) дайджест `project_twin.json` + статус синхронизации артефактов, убирая необходимость каждый раз перечитывать длинные ТЗ.
@@ -71,7 +72,7 @@
 | `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless) | `GLOB03` | Исследование / опция | `src/core/AiCadOfficeEngine.*`, внешний опциональный адаптер |
 
 ### Детализация `P8`
-- **`BIM3D01` (`IfcBuilder`):** расширить существующий read-only парсер `AiBimEngine` модулем генерации валидного STEP Physical File (`IFC4`): `IfcProject → IfcSite → IfcBuilding → IfcBuildingStorey`, стены (`IfcWallStandardCase`/`IfcWall`), перекрытия (`IfcSlab`), проёмы с вырезами (`IfcOpeningElement` + `IfcRelVoidsElement`), окна/двери (`IfcWindow`/`IfcDoor`), лестницы (`IfcStair`), крыша (`IfcRoof`), зоны (`IfcSpace`) и базовые инженерные трассы (`IfcFlowSegment`). Результат сразу проходит встроенную входную проверку `audit_ifc_model` и 3D-коллизии `AiSpatialClashEngine`!
+- **`BIM3D01` (`IfcBuilder`):** расширить существующий read-only парсер `AiBimEngine` модулем генерации валидного STEP Physical File (`IFC4`) **на чистом C++20 без тяжёлых внешних 3D-библиотек** (см. ограничение в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md)): `IfcProject → IfcSite → IfcBuilding → IfcBuildingStorey`, стены (`IfcWallStandardCase`/`IfcWall`), перекрытия (`IfcSlab`), проёмы с вырезами (`IfcOpeningElement` + `IfcRelVoidsElement`), окна/двери (`IfcWindow`/`IfcDoor`), лестницы (`IfcStair`), крыша (`IfcRoof`), зоны (`IfcSpace`) и базовые инженерные трассы (`IfcFlowSegment`). Результат сразу проходит встроенную входную проверку `audit_ifc_model` и 3D-коллизии `AiSpatialClashEngine`!
 - **`BIM3D02` (3D → 2D-листы DWG):** вместо ручного перерисовывания разрезов/фасадов агент генерирует 3D-модель `.ifc`, а детерминированный слайсер режет её горизонтальными плоскостями на отметках этажей (`+1.2 м`, `+4.3 м`), вертикальными плоскостями разрезов и ортогональными видами фасадов — передавая чистые контуры в `dwg_core` для простановки осей, размеров и рамок ГОСТ/ISO/ASME.
 - **`BIM3D03` (3D-контроль глазами):** рендер изометрии, разрезов и 4 фасадов в PNG для агента (`Vision` self-check) и интерактивное вращение/скрытие этажей пользователем прямо в интерфейсе `AiEngineer`.
 - **`BIM3D04` (Механика / машиностроение):** для не-строительных задач (детали, узлы, корпуса) — выделить опциональный плагинный адаптер поверх OpenCASCADE / FreeCAD headless для экспорта 3D `.step` и снятия 3 видов + изометрии в DWG ЕСКД/ISO/ASME *(не утяжеляя базовую поставку ядра обязательными тяжёлыми C++-зависимостями)*.
