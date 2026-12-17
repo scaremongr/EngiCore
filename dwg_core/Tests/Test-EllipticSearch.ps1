@@ -1,6 +1,6 @@
 # Use only synthetic files produced by the CAD self-tests in this worktree.
 [CmdletBinding()]
-param()
+param([switch]$Stress)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -67,6 +67,17 @@ try {
         foreach ($i in -25..25) {
             @{ id = "conic-$i"; op = 'detect_clashes'; file_path = $pair; clearance_mm = 0.25 + $i * 1e-7
                 layers_a = @('CONIC_A'); layers_b = @('CONIC_B') }
+        }
+        if ($Stress) {
+            # Repeat both layer orders around the inclusive threshold on the same server.
+            foreach ($i in -250..249) {
+                foreach ($order in 0, 1) {
+                    $layers = @('CONIC_A', 'CONIC_B')
+                    @{ id = "conic-stress-$i-$order"; op = 'detect_clashes'; file_path = $pair
+                        clearance_mm = 0.25 + $i * 1e-7
+                        layers_a = @($layers[$order]); layers_b = @($layers[1 - $order]) }
+                }
+            }
         }
         foreach ($angle in 0, 17, 37, 90, 123, 180, 220, 270, 317) {
             $drawings = foreach ($name in 'CONIC_A', 'CONIC_B') {
