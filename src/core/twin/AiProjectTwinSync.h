@@ -2,41 +2,34 @@
 #define AIPROJECTTWINSYNC_H
 
 #include "AiCore_global.h"
-#include "twin/AiBuildingIr.h"
+#include "twin/AiProjectTwin.h"
 
+#include <QJsonArray>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QList>
 #include <QString>
 #include <QStringList>
 
-struct AICORE_EXPORT AiAxisDelta
+struct AICORE_EXPORT AiParamDelta
 {
-    QString axis; // e.g. "y:Б" or "x:2"
+    QString name;
+    QString changeKind; // "added" | "removed" | "modified"
+    QJsonValue fromValue;
+    QJsonValue toValue;
+    QString unit;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiDatumDelta
+{
+    QString axis; // e.g. "x:2", "y:Б", "z:L1"
+    QString changeKind; // "added" | "removed" | "modified"
     double fromMm = 0.0;
     double toMm = 0.0;
-
-    QJsonObject toJson() const;
-};
-
-struct AICORE_EXPORT AiLevelDelta
-{
-    QString id;
-    double fromElevationMm = 0.0;
-    double toElevationMm = 0.0;
-    double fromClearHeightMm = 0.0;
-    double toClearHeightMm = 0.0;
-    QString changeKind; // "added" | "removed" | "modified"
-
-    QJsonObject toJson() const;
-};
-
-struct AICORE_EXPORT AiDerivedDelta
-{
-    QString kind; // "room_area" | "total_area" | "wall_length" | "panel_power" | "total_electrical_power" | "heating_load"
-    QString id;
-    double fromValue = 0.0;
-    double toValue = 0.0;
-    QString unit;
+    QJsonObject fromMeta;
+    QJsonObject toMeta;
 
     QJsonObject toJson() const;
 };
@@ -56,15 +49,17 @@ struct AICORE_EXPORT AiTwinDiffReport
 {
     bool ok = false;
     QString error;
+    QString domain;
     bool hasChanges = false;
     QString oldIrSha256;
     QString newIrSha256;
-    QList<AiAxisDelta> axesChanged;
-    QList<AiLevelDelta> levelsChanged;
-    QStringList elementsAdded;
-    QStringList elementsRemoved;
-    QStringList elementsModified;
-    QList<AiDerivedDelta> derivedDeltas;
+    QList<AiParamDelta> parametersChanged;
+    QList<AiDatumDelta> datumsChanged;
+    QStringList nodesAdded;
+    QStringList nodesRemoved;
+    QStringList nodesModified;
+    QStringList constraintsChanged;
+    QJsonArray derivedDeltas;
     QStringList staleArtifacts;
     QList<AiStaleArtifactEntry> staleArtifactDetails;
 
@@ -93,6 +88,7 @@ struct AICORE_EXPORT AiProjectSyncReport
 {
     bool ok = false;
     QString error;
+    QString domain;
     bool inSync = false;
     QString twinPath;
     QString projectRootDir;
@@ -128,6 +124,7 @@ struct AICORE_EXPORT AiCascadePlan
 {
     bool ok = false;
     bool requiresUserApproval = true;
+    QString domain;
     QString irSha256;
     QString projectRootDir;
     QList<AiCascadeStep> steps;
@@ -138,7 +135,7 @@ struct AICORE_EXPORT AiCascadePlan
 
 struct AICORE_EXPORT AiSheetAnnotationOverride
 {
-    QString semanticId; // e.g. "dim:axis:1-2", "tag:room:103", "callout:stair:1"
+    QString semanticId; // e.g. "dim:axis:1-2", "tag:node:N1", or domain-pack semantic ID
     QString layout;
     double offsetDxMm = 0.0;
     double offsetDyMm = 0.0;
@@ -166,12 +163,13 @@ struct AICORE_EXPORT AiSheetOverrides
 
     void upsertOverride(const AiSheetAnnotationOverride &item);
     const AiSheetAnnotationOverride *findOverride(const QString &semanticId, const QString &layout) const;
-    QStringList findOrphanedSemanticIds(const AiBuildingIr &ir) const;
+    QStringList findOrphanedSemanticIds(const AiProjectTwin &twin) const;
 };
 
 struct AICORE_EXPORT AiProjectDigest
 {
     QString markdown;
+    QString domain;
     QString irSha256;
     int estimatedTokens = 0;
     bool truncated = false;
@@ -182,32 +180,32 @@ struct AICORE_EXPORT AiProjectDigest
 class AICORE_EXPORT AiProjectTwinSync
 {
 public:
-    static AiTwinDiffReport diffProjectTwin(const AiBuildingIr &oldIr, const AiBuildingIr &newIr);
+    static AiTwinDiffReport diffProjectTwin(const AiProjectTwin &oldTwin, const AiProjectTwin &newTwin);
 
     static QString computeFileSha256(const QString &filePath, QString *errOut = nullptr);
     static QString inferProjectRootDir(const QString &twinFilePath,
-                                       const AiBuildingIr &ir,
+                                       const AiProjectTwin &twin,
                                        const QString &explicitRootDir = QString());
     static QString findProjectTwinInFolder(const QString &folderPath, bool allowExampleFallback = false);
 
-    static AiProjectSyncReport checkProjectSync(const AiBuildingIr &ir,
+    static AiProjectSyncReport checkProjectSync(const AiProjectTwin &twin,
                                                 const QString &projectRootDir,
                                                 const AiSheetOverrides *overrides = nullptr);
     static AiProjectSyncReport checkProjectSyncFromFile(const QString &twinFilePath,
                                                         const QString &explicitRootDir = QString(),
                                                         const QString &explicitOverridesPath = QString());
 
-    static bool stampArtifactSynced(AiBuildingIr &ir,
+    static bool stampArtifactSynced(AiProjectTwin &twin,
                                     const QString &logicalId,
                                     const QString &projectRootDir,
                                     QString *errOut = nullptr);
 
     static bool isIrManagedLayer(const QString &layerName);
-    static AiCascadePlan buildCascadePlan(const AiBuildingIr &ir,
+    static AiCascadePlan buildCascadePlan(const AiProjectTwin &twin,
                                           const AiProjectSyncReport &syncReport,
                                           const AiSheetOverrides *overrides = nullptr);
 
-    static AiProjectDigest generateProjectDigest(const AiBuildingIr &ir,
+    static AiProjectDigest generateProjectDigest(const AiProjectTwin &twin,
                                                  const AiProjectSyncReport *syncReport = nullptr,
                                                  int maxTokens = 1800);
 };

@@ -17,7 +17,7 @@
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiVolumeReleaseAssembler.h"
 #include "documents/AiWordDiffRedlineEngine.h"
-#include "twin/AiBuildingIr.h"
+#include "twin/AiProjectTwin.h"
 #include "twin/AiProjectTwinSync.h"
 
 #include <QDateTime>
@@ -490,14 +490,14 @@ bool loadTwinFromSourceArgs(const QJsonObject &arguments,
                             const char *fileKey,
                             const char *folderKey,
                             const char *inlineKey,
-                            AiBuildingIr &irOut,
+                            AiProjectTwin &twinOut,
                             QString *resolvedPathOut,
                             QString &errOut)
 {
     const QString fp = arguments.value(QLatin1String(fileKey)).toString().trimmed();
     if (!fp.isEmpty()) {
         if (resolvedPathOut) *resolvedPathOut = fp;
-        return AiBuildingIr::loadFromFile(fp, irOut, &errOut);
+        return AiProjectTwin::loadFromFile(fp, twinOut, &errOut);
     }
     if (folderKey != nullptr) {
         const QString dirPath = arguments.value(QLatin1String(folderKey)).toString().trimmed();
@@ -508,12 +508,12 @@ bool loadTwinFromSourceArgs(const QJsonObject &arguments,
                 return false;
             }
             if (resolvedPathOut) *resolvedPathOut = found;
-            return AiBuildingIr::loadFromFile(found, irOut, &errOut);
+            return AiProjectTwin::loadFromFile(found, twinOut, &errOut);
         }
     }
     const QJsonValue inlineVal = arguments.value(QLatin1String(inlineKey));
     if (inlineVal.isObject()) {
-        return AiBuildingIr::fromJson(inlineVal.toObject(), irOut, &errOut);
+        return AiProjectTwin::fromJson(inlineVal.toObject(), twinOut, &errOut);
     }
     errOut = QStringLiteral("Укажите %1 или %2.").arg(QLatin1String(fileKey), QLatin1String(inlineKey));
     return false;
@@ -521,22 +521,22 @@ bool loadTwinFromSourceArgs(const QJsonObject &arguments,
 
 QJsonObject execInspectProjectTwinTool(const QJsonObject &arguments)
 {
-    AiBuildingIr ir;
+    AiProjectTwin twin;
     QString resolvedPath;
     QString err;
-    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", ir, &resolvedPath, err)) {
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", twin, &resolvedPath, err)) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
     const bool includeResolved = arguments.value(QStringLiteral("include_resolved_geometry")).toBool(true);
     const bool includeDigest = arguments.value(QStringLiteral("include_digest")).toBool(true);
     const int digestMaxTokens = qBound(128, arguments.value(QStringLiteral("digest_max_tokens")).toInt(1800), 8000);
 
-    QJsonObject result = ir.buildInspectSummary(includeResolved);
+    QJsonObject result = twin.buildInspectSummary(includeResolved);
     if (!resolvedPath.isEmpty()) {
         result.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(resolvedPath));
     }
     if (includeDigest) {
-        const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(ir, nullptr, digestMaxTokens);
+        const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(twin, nullptr, digestMaxTokens);
         result.insert(QStringLiteral("digest"), digest.toJson());
     }
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}};
@@ -544,13 +544,13 @@ QJsonObject execInspectProjectTwinTool(const QJsonObject &arguments)
 
 QJsonObject execValidateProjectTwinTool(const QJsonObject &arguments)
 {
-    AiBuildingIr ir;
+    AiProjectTwin twin;
     QString resolvedPath;
     QString err;
-    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", ir, &resolvedPath, err)) {
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", twin, &resolvedPath, err)) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
-    QJsonObject resObj = ir.validate().toJson();
+    QJsonObject resObj = twin.validate().toJson();
     if (!resolvedPath.isEmpty()) {
         resObj.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(resolvedPath));
     }
@@ -559,16 +559,16 @@ QJsonObject execValidateProjectTwinTool(const QJsonObject &arguments)
 
 QJsonObject execDiffProjectTwinTool(const QJsonObject &arguments)
 {
-    AiBuildingIr oldIr;
-    AiBuildingIr newIr;
+    AiProjectTwin oldTwin;
+    AiProjectTwin newTwin;
     QString err;
-    if (!loadTwinFromSourceArgs(arguments, "file_path_old", nullptr, "old_twin", oldIr, nullptr, err)) {
+    if (!loadTwinFromSourceArgs(arguments, "file_path_old", nullptr, "old_twin", oldTwin, nullptr, err)) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
-    if (!loadTwinFromSourceArgs(arguments, "file_path_new", nullptr, "new_twin", newIr, nullptr, err)) {
+    if (!loadTwinFromSourceArgs(arguments, "file_path_new", nullptr, "new_twin", newTwin, nullptr, err)) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
-    const AiTwinDiffReport diff = AiProjectTwinSync::diffProjectTwin(oldIr, newIr);
+    const AiTwinDiffReport diff = AiProjectTwinSync::diffProjectTwin(oldTwin, newTwin);
     if (!diff.ok) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), diff.error}};
     }
@@ -605,18 +605,18 @@ QJsonObject execCheckProjectSyncTool(const QJsonObject &arguments)
     const bool includePlan = arguments.value(QStringLiteral("include_cascade_plan")).toBool(true);
     const bool includeDigest = arguments.value(QStringLiteral("include_digest")).toBool(false);
     if (includePlan || includeDigest) {
-        AiBuildingIr ir;
-        QString irErr;
-        if (AiBuildingIr::loadFromFile(twinPath, ir, &irErr)) {
+        AiProjectTwin twin;
+        QString twinErr;
+        if (AiProjectTwin::loadFromFile(twinPath, twin, &twinErr)) {
             if (includePlan) {
                 AiSheetOverrides ov;
                 const bool hasOv = !overridesPath.isEmpty() && AiSheetOverrides::loadFromFile(overridesPath, ov);
                 const AiCascadePlan plan = AiProjectTwinSync::buildCascadePlan(
-                    ir, syncReport, hasOv ? &ov : nullptr);
+                    twin, syncReport, hasOv ? &ov : nullptr);
                 resObj.insert(QStringLiteral("cascade_plan"), plan.toJson());
             }
             if (includeDigest) {
-                const AiProjectDigest dig = AiProjectTwinSync::generateProjectDigest(ir, &syncReport);
+                const AiProjectDigest dig = AiProjectTwinSync::generateProjectDigest(twin, &syncReport);
                 resObj.insert(QStringLiteral("digest"), dig.toJson());
             }
         }
@@ -766,7 +766,7 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     if (hasAny({"dwg", "dxf", "чертеж", "чертёж", "autocad", "xref", "подложк", "коллиз", "штамп", "блок", "уго", "кабел", "воздуховод", "труб", "вентилятор", "светильник", "помещен", "пуэ", "аксонометр", "однолинейн", "армирован", "врс", "профил", "экспликац"})) {
         groups.insert(QStringLiteral("dwg_analysis"));
     }
-    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз"})) {
+    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "mech_assembly", "twin", "двойник", "синхрониз"})) {
         groups.insert(QStringLiteral("bim"));
     }
     if (hasAny({"начерт", "нарису", "постро", "спроектир", "сделай черт", "выпусти черт", "поправь черт", "измени черт", "исправь черт", "атрибут", "слои", "слой", "альбом", "конверт", "ifc", "geojson", "размер", "оси спдс", "аксонометр", "однолинейн", "шкаф", "щит", "профил", "пирог", "гребёнк", "гребенк", "армирован", "врс", "общие данные", "лестниц", "сварн", "план этажа", "облак", "очист", "overkill"})) {
