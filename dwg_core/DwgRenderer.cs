@@ -999,7 +999,8 @@ namespace AiDwgCore
             HashSet<ulong> highlightHandles,
             List<RenderHandleBadge> badgesOut,
             ref int drawnCount,
-            RgbColor? forcedColor = null)
+            RgbColor? forcedColor = null,
+            HashSet<string> extraHiddenLayers = null)
         {
             if (lay?.Block?.Entities == null) return;
 
@@ -1041,6 +1042,13 @@ namespace AiDwgCore
                         vpFrozen = new HashSet<string>(
                             vp.FrozenLayers.Where(fl => fl != null).Select(fl => fl.Name),
                             StringComparer.OrdinalIgnoreCase);
+                    }
+                    if (extraHiddenLayers != null && extraHiddenLayers.Count > 0)
+                    {
+                        if (vpFrozen == null)
+                            vpFrozen = new HashSet<string>(extraHiddenLayers, StringComparer.OrdinalIgnoreCase);
+                        else
+                            foreach (var hl in extraHiddenLayers) vpFrozen.Add(hl);
                     }
 
                     canvas.PushClipRect(clipRect);
@@ -1094,7 +1102,7 @@ namespace AiDwgCore
                 canvas,
                 Xform2D.Identity,
                 null,
-                null,
+                extraHiddenLayers,
                 viewFilter,
                 globalLtScale,
                 highlightHandles,

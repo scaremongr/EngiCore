@@ -416,6 +416,7 @@ AiDrawingScene AiDrawingScene::fromJson(const QJsonObject &resultObj,
         s.displayTitle = QFileInfo(s.sourceFilePath).fileName();
     }
     s.dwgVersion = resultObj.value(QStringLiteral("dwg_version")).toString();
+    s.documentSha256 = resultObj.value(QStringLiteral("document_sha256")).toString();
     s.layoutName = resultObj.value(QStringLiteral("layout")).toString();
     s.isPaperSpace = resultObj.value(QStringLiteral("is_paper_space")).toBool(false);
     s.unitsCode = resultObj.value(QStringLiteral("units")).toString(QStringLiteral("mm"));
@@ -1465,6 +1466,70 @@ AiDrawingSceneTile AiDrawingSceneTile::fromJson(const QJsonObject &resultObj, co
 
     tile.valid = true;
     return tile;
+}
+
+AiDrawingDynamicSnapResult AiDrawingDynamicSnapResult::fromJson(const QJsonObject &resultObj)
+{
+    AiDrawingDynamicSnapResult out;
+    out.complete = resultObj.value(QStringLiteral("complete")).toBool(false);
+    out.truncated = resultObj.value(QStringLiteral("truncated")).toBool(false);
+    out.unsupportedCount = resultObj.value(QStringLiteral("unsupported_count")).toInt(0);
+    out.testedPieces = resultObj.value(QStringLiteral("tested_pieces")).toInt(0);
+    out.testedPairs = resultObj.value(QStringLiteral("tested_pairs")).toInt(0);
+    out.closestCount = resultObj.value(QStringLiteral("closest_count")).toInt(0);
+    out.ambiguousClosest = resultObj.value(QStringLiteral("ambiguous_closest")).toBool(false);
+    out.layout = resultObj.value(QStringLiteral("layout")).toString();
+    out.space = resultObj.value(QStringLiteral("space")).toString();
+    out.documentSha256 = resultObj.value(QStringLiteral("document_sha256")).toString();
+
+    for (const QJsonValue &v : resultObj.value(QStringLiteral("candidates")).toArray()) {
+        const QJsonObject co = v.toObject();
+        AiDrawingDynamicSnapCandidate c;
+        c.kind = co.value(QStringLiteral("kind")).toString();
+        c.distance = co.value(QStringLiteral("distance")).toDouble(0.0);
+        c.continuousLocus = co.value(QStringLiteral("continuous_locus")).toBool(false);
+        c.tangent = co.value(QStringLiteral("tangent")).toBool(false);
+        const QJsonArray ptArr = co.value(QStringLiteral("point")).toArray();
+        if (ptArr.size() >= 2) {
+            c.hasPoint = true;
+            c.point = QPointF(ptArr.at(0).toDouble(), ptArr.at(1).toDouble());
+        }
+        const QJsonArray spArr = co.value(QStringLiteral("source_point")).toArray();
+        if (spArr.size() >= 2) {
+            c.sourcePoint = QPointF(spArr.at(0).toDouble(), spArr.at(1).toDouble());
+        }
+        const QJsonObject loc = co.value(QStringLiteral("locator")).toObject();
+        c.documentSha256 = loc.value(QStringLiteral("document_ref")).toObject().value(QStringLiteral("sha256")).toString();
+        const QJsonObject addr = loc.value(QStringLiteral("address")).toObject();
+        c.space = addr.value(QStringLiteral("space")).toString();
+        c.layout = addr.value(QStringLiteral("layout")).toString();
+        c.handle = addr.value(QStringLiteral("handle")).toString();
+        c.viewportHandle = addr.value(QStringLiteral("viewport_handle")).toString();
+        c.segment = addr.value(QStringLiteral("segment")).toInt(-1);
+        c.insertPath = formatInsertPathArray(addr.value(QStringLiteral("insert_path")).toArray());
+        const QJsonObject locB = co.value(QStringLiteral("locator_b")).toObject();
+        if (!locB.isEmpty()) {
+            const QJsonObject addrB = locB.value(QStringLiteral("address")).toObject();
+            c.peerHandle = addrB.value(QStringLiteral("handle")).toString();
+            c.peerSegment = addrB.value(QStringLiteral("segment")).toInt(-1);
+            c.peerInsertPath = formatInsertPathArray(addrB.value(QStringLiteral("insert_path")).toArray());
+        }
+        out.candidates.append(c);
+    }
+    return out;
+}
+
+bool AiDrawingDynamicSnapResult::validateAgainstScene(const AiDrawingScene &scene, QString *errOut) const
+{
+    if (!scene.documentSha256.isEmpty() && !documentSha256.isEmpty() &&
+        documentSha256.compare(scene.documentSha256, Qt::CaseInsensitive) != 0) {
+        if (errOut) {
+            *errOut = QStringLiteral("stale_revision: ревизия результата привязок (%1) не совпадает со сценой (%2).")
+                          .arg(documentSha256, scene.documentSha256);
+        }
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------

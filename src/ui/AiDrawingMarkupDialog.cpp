@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QPainter>
@@ -270,6 +271,34 @@ void AiDrawingMarkupDialog::setupUi()
     mOsnapBtn->setToolTip(tr("Объектная привязка OSNAP к вершинам, серединам отрезков, центрам и точкам вставки блоков (временно отключить — удерживайте Alt)"));
     connect(mOsnapBtn, &QToolButton::toggled, this, &AiDrawingMarkupDialog::onOsnapToggled);
     row1->addWidget(mOsnapBtn);
+
+    mOsnapModeCombo = new QComboBox(this);
+    mOsnapModeCombo->addItem(tr("Ключевые (E/M/C/I)"), QStringLiteral("keypoints"));
+    mOsnapModeCombo->addItem(tr("Проекции (Near/Perp)"), QStringLiteral("projections"));
+    mOsnapModeCombo->addItem(tr("Пересечения (Int)"), QStringLiteral("intersection"));
+    mOsnapModeCombo->addItem(tr("Все привязки"), QStringLiteral("all"));
+    mOsnapModeCombo->setToolTip(tr("Режим объектной привязки OSNAP (CAD03)"));
+    connect(mOsnapModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &AiDrawingMarkupDialog::onOsnapFilterChanged);
+    row1->addWidget(mOsnapModeCombo);
+
+    mOsnapSpaceCombo = new QComboBox(this);
+    mOsnapSpaceCombo->addItem(tr("Пространство: Авто"), QStringLiteral(""));
+    mOsnapSpaceCombo->addItem(tr("Модель (M)"), QStringLiteral("M"));
+    mOsnapSpaceCombo->addItem(tr("Лист (P)"), QStringLiteral("P"));
+    mOsnapSpaceCombo->setToolTip(tr("Фильтр пространства OSNAP для PaperSpace / ModelSpace"));
+    connect(mOsnapSpaceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &AiDrawingMarkupDialog::onOsnapFilterChanged);
+    row1->addWidget(mOsnapSpaceCombo);
+
+    mLayersBtn = new QToolButton(this);
+    mLayersBtn->setText(tr("🗂 Слои"));
+    mLayersBtn->setPopupMode(QToolButton::InstantPopup);
+    mLayersBtn->setToolTip(tr("Управление видимостью слоёв DWG и подложек XRef"));
+    mLayersMenu = new QMenu(this);
+    connect(mLayersMenu, &QMenu::aboutToShow, this, &AiDrawingMarkupDialog::onLayerMenuAboutToShow);
+    mLayersBtn->setMenu(mLayersMenu);
+    row1->addWidget(mLayersBtn);
 
     mFullExtentsBtn = new QToolButton(this);
     mFullExtentsBtn->setText(tr("⊞ Все выбросы"));
@@ -709,6 +738,15 @@ void AiDrawingMarkupDialog::loadSceneIntoUi(const AiDrawingScene &scene, bool re
     }
     mCanvas->setScene(scene, resetView);
     mCanvas->setAnnotations(mItems, mSelectedIndex);
+    for (const auto &lay : scene.layers) {
+        auto it = std::find_if(mKnownLayers.begin(), mKnownLayers.end(), [&](const AiDrawingLayerInfo &k) {
+            return k.name.compare(lay.name, Qt::CaseInsensitive) == 0;
+        });
+        if (it == mKnownLayers.end()) mKnownLayers.append(lay);
+        else *it = lay;
+    }
+    rebuildLayersMenu();
+    applyOsnapQueryToCanvas();
     updateSceneMetaLabel();
     mSyncingUi = false;
     if (!resetView) {
@@ -725,6 +763,15 @@ void AiDrawingMarkupDialog::updateSceneMetaLabel()
                        .arg(mScene.pickables.size());
     if (mScene.pickablesTruncated && mScene.pickablesTotal > mScene.pickables.size()) {
         meta += tr(" из %1 (при зуме подгружаются локально)").arg(mScene.pickablesTotal);
+    }
+    if (!mKnownLayers.isEmpty()) {
+        const int visibleLayers = qMax(0, mKnownLayers.size() - mHiddenLayers.size());
+        meta += tr(" · слои: %1/%2").arg(visibleLayers).arg(mKnownLayers.size());
+    }
+    if (mScene.snapPointsTruncated) {
+        meta += tr(" · ⚠ Привязки неполные (%1/%2)")
+                    .arg(mScene.snapPoints.size())
+                    .arg(mScene.snapPointsTotal);
     }
     if (mScene.boundsTrimmed && mScene.trimmedOutliersCount > 0) {
         meta += tr(" · ✂ отсечено выбросов: %1").arg(mScene.trimmedOutliersCount);
@@ -961,6 +1008,7 @@ void AiDrawingMarkupDialog::reloadScene(const QString &layoutName, bool monochro
                 if (!errMsg.isEmpty()) {
                     QMessageBox::warning(self, tr("Ошибка рендеринга листа"), errMsg);
                 }
+                emit self->sceneReloadFinished(false);
                 return;
             }
 
@@ -1002,6 +1050,7 @@ void AiDrawingMarkupDialog::reloadScene(const QString &layoutName, bool monochro
                     self->mCanvas->zoomToImageRect(nextVisImg);
                 }
             }
+            emit self->sceneReloadFinished(true);
         }, Qt::QueuedConnection);
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
@@ -1087,6 +1136,187 @@ void AiDrawingMarkupDialog::onHoverEntitiesToggled(bool enabled)
 void AiDrawingMarkupDialog::onOsnapToggled(bool enabled)
 {
     if (mCanvas) mCanvas->setOsnapEnabled(enabled);
+}
+
+void AiDrawingMarkupDialog::onOsnapFilterChanged()
+{
+    applyOsnapQueryToCanvas();
+}
+
+void AiDrawingMarkupDialog::setOsnapMode(int modeIndex)
+{
+    if (!mOsnapModeCombo) return;
+    if (modeIndex >= 0 && modeIndex < mOsnapModeCombo->count()) {
+        mOsnapModeCombo->setCurrentIndex(modeIndex);
+    }
+}
+
+int AiDrawingMarkupDialog::osnapMode() const
+{
+    return mOsnapModeCombo ? mOsnapModeCombo->currentIndex() : 0;
+}
+
+void AiDrawingMarkupDialog::setOsnapSpaceFilter(const QString &spaceCode)
+{
+    if (!mOsnapSpaceCombo) return;
+    const QString norm = spaceCode.trimmed().toUpper();
+    for (int i = 0; i < mOsnapSpaceCombo->count(); ++i) {
+        if (mOsnapSpaceCombo->itemData(i).toString().compare(norm, Qt::CaseInsensitive) == 0) {
+            mOsnapSpaceCombo->setCurrentIndex(i);
+            return;
+        }
+    }
+}
+
+QStringList AiDrawingMarkupDialog::activeDynamicSnapKinds() const
+{
+    const QString code = mOsnapModeCombo ? mOsnapModeCombo->currentData().toString() : QStringLiteral("keypoints");
+    if (code == QLatin1String("projections")) {
+        return {QStringLiteral("nearest"), QStringLiteral("perpendicular")};
+    }
+    if (code == QLatin1String("intersection")) {
+        return {QStringLiteral("intersection")};
+    }
+    if (code == QLatin1String("all")) {
+        return {QStringLiteral("endpoint"), QStringLiteral("midpoint"), QStringLiteral("center"),
+                QStringLiteral("insertion"), QStringLiteral("nearest"), QStringLiteral("perpendicular"),
+                QStringLiteral("intersection")};
+    }
+    return {QStringLiteral("endpoint"), QStringLiteral("midpoint"), QStringLiteral("center"), QStringLiteral("insertion")};
+}
+
+void AiDrawingMarkupDialog::applyOsnapQueryToCanvas()
+{
+    if (!mCanvas) return;
+    AiDrawingSnapQuery q;
+    const QString sp = mOsnapSpaceCombo ? mOsnapSpaceCombo->currentData().toString() : QString();
+    if (sp == QLatin1String("P")) q.spaceFilter = AiDrawingSnapSpaceFilter::PaperSpace;
+    else if (sp == QLatin1String("M")) q.spaceFilter = AiDrawingSnapSpaceFilter::ModelSpace;
+    else q.spaceFilter = AiDrawingSnapSpaceFilter::Any;
+    q.requiredDocumentRevision = mScene.documentSha256;
+    mCanvas->setOsnapQuery(q);
+}
+
+void AiDrawingMarkupDialog::onLayerMenuAboutToShow()
+{
+    rebuildLayersMenu();
+}
+
+void AiDrawingMarkupDialog::rebuildLayersMenu()
+{
+    if (!mLayersMenu) return;
+    mLayersMenu->clear();
+    if (mKnownLayers.isEmpty()) {
+        QAction *emptyAct = mLayersMenu->addAction(tr("(Нет данных о слоях)"));
+        emptyAct->setEnabled(false);
+        return;
+    }
+
+    QAction *showAllAct = mLayersMenu->addAction(tr("Показать все слои"));
+    connect(showAllAct, &QAction::triggered, this, [this]() {
+        setHiddenLayers(QStringList(), true);
+    });
+    mLayersMenu->addSeparator();
+
+    QSet<QString> hiddenLower;
+    for (const QString &h : mHiddenLayers) hiddenLower.insert(h.toLower());
+
+    for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+        const QString title = lay.name.contains(QLatin1Char('|'))
+            ? tr("%1 (%2 · XRef)").arg(lay.name).arg(lay.entityCount)
+            : tr("%1 (%2)").arg(lay.name).arg(lay.entityCount);
+        QAction *act = mLayersMenu->addAction(title);
+        act->setCheckable(true);
+        const bool isVisible = !hiddenLower.contains(lay.name.toLower());
+        act->setChecked(isVisible);
+        const QString layerName = lay.name;
+        connect(act, &QAction::triggered, this, [this, layerName](bool checked) {
+            QStringList next = mHiddenLayers;
+            if (checked) {
+                for (int i = next.size() - 1; i >= 0; --i) {
+                    if (next.at(i).compare(layerName, Qt::CaseInsensitive) == 0) next.removeAt(i);
+                }
+            } else if (!next.contains(layerName, Qt::CaseInsensitive)) {
+                next.append(layerName);
+            }
+            setHiddenLayers(next, true);
+        });
+    }
+    if (mLayersBtn) {
+        const int hiddenCnt = mHiddenLayers.size();
+        mLayersBtn->setText(hiddenCnt > 0 ? tr("🗂 Слои (скрыто: %1)").arg(hiddenCnt) : tr("🗂 Слои"));
+    }
+}
+
+void AiDrawingMarkupDialog::setHiddenLayers(const QStringList &layerNames, bool reloadNow)
+{
+    mHiddenLayers.clear();
+    for (const QString &l : layerNames) {
+        const QString t = l.trimmed();
+        if (!t.isEmpty() && !mHiddenLayers.contains(t, Qt::CaseInsensitive)) {
+            mHiddenLayers.append(t);
+        }
+    }
+    if (mHiddenLayers.isEmpty()) {
+        mExtraRenderArgs.remove(QStringLiteral("hidden_layers"));
+    } else {
+        mExtraRenderArgs.insert(QStringLiteral("hidden_layers"), QJsonArray::fromStringList(mHiddenLayers));
+    }
+    rebuildLayersMenu();
+    updateSceneMetaLabel();
+    if (reloadNow && !mScene.sourceFilePath.isEmpty() && QFileInfo::exists(mScene.sourceFilePath)) {
+        reloadScene(mScene.layoutName, mMonochrome, mShowGrid, false);
+    }
+}
+
+QString AiDrawingMarkupDialog::sceneMetaText() const
+{
+    return mSceneMetaLabel ? mSceneMetaLabel->text() : QString();
+}
+
+bool AiDrawingMarkupDialog::queryDynamicSnapsAtWorldPoint(const QPointF &worldPt,
+                                                          double radius,
+                                                          const QStringList &kinds,
+                                                          AiDrawingDynamicSnapResult *outResult,
+                                                          QString *errOut) const
+{
+    if (mScene.sourceFilePath.isEmpty() || !QFileInfo::exists(mScene.sourceFilePath)) {
+        if (errOut) *errOut = tr("Файл чертежа недоступен для динамической привязки.");
+        return false;
+    }
+    const QStringList effectiveKinds = kinds.isEmpty() ? activeDynamicSnapKinds() : kinds;
+    QJsonObject args{
+        {QStringLiteral("file_path"), mScene.sourceFilePath},
+        {QStringLiteral("layout"), mScene.layoutName.isEmpty() ? QStringLiteral("Model") : mScene.layoutName},
+        {QStringLiteral("center"), QJsonArray{worldPt.x(), worldPt.y()}},
+        {QStringLiteral("radius"), radius},
+        {QStringLiteral("kinds"), QJsonArray::fromStringList(effectiveKinds)}
+    };
+    const QString sp = mOsnapSpaceCombo ? mOsnapSpaceCombo->currentData().toString() : QString();
+    if (!sp.isEmpty()) {
+        args.insert(QStringLiteral("space"), sp);
+        if (sp == QLatin1String("P")) args.insert(QStringLiteral("include_viewports"), true);
+    } else if (mScene.isPaperSpace) {
+        args.insert(QStringLiteral("space"), QStringLiteral("P"));
+        args.insert(QStringLiteral("include_viewports"), true);
+    }
+    if (!mScene.documentSha256.isEmpty()) {
+        args.insert(QStringLiteral("expected_sha256"), mScene.documentSha256);
+    }
+
+    const QJsonObject resp = AiDwgEngine::queryDwgSnaps(args);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        if (errOut) *errOut = resp.value(QStringLiteral("error")).toString();
+        return false;
+    }
+    const AiDrawingDynamicSnapResult parsed = AiDrawingDynamicSnapResult::fromJson(resp.value(QStringLiteral("result")).toObject());
+    QString valErr;
+    if (!parsed.validateAgainstScene(mScene, &valErr)) {
+        if (errOut) *errOut = valErr;
+        return false;
+    }
+    if (outResult) *outResult = parsed;
+    return true;
 }
 
 void AiDrawingMarkupDialog::onToolButtonClicked(int toolId)

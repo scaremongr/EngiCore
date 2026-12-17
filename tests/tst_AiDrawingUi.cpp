@@ -2,6 +2,7 @@
 #include "AiAgentTelemetryBar.h"
 #include "AiChatSessionPane.h"
 #include "AiDrawingMarkupCanvas.h"
+#include "AiDrawingMarkupDialog.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiDwgEngine.h"
 #include "AiKnowledgeBrowserWidget.h"
@@ -25,6 +26,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QSignalSpy>
 #include <QtTest>
 
 #include <cmath>
@@ -71,6 +73,7 @@ private slots:
     void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
+    void testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -822,6 +825,73 @@ void tst_AiDrawingUi::testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi()
     QVERIFY(QFileInfo::exists(volRes.volumePdfPath));
     QVERIFY(QFileInfo::exists(volRes.manifestJsonPath));
     QVERIFY(studio.volumeSummaryText().contains(QStringLiteral("release_ui")));
+}
+
+void tst_AiDrawingUi::testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dwgPath = tmp.filePath(QStringLiteral("app06_studio.dwg"));
+
+    AiAgentService svc;
+    const QJsonObject built = svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+        {QStringLiteral("output_path"), dwgPath},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("LAY_KEEP")}, {QStringLiteral("p1"), QJsonArray{0.0, 0.0}}, {QStringLiteral("p2"), QJsonArray{3.0, 4.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("LAY_HIDE")}, {QStringLiteral("p1"), QJsonArray{1.5, -1.0}}, {QStringLiteral("p2"), QJsonArray{1.5, 2.1}}}
+        }}
+    }, AiToolExecutionContext::makeTrustedProgrammatic());
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(built).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject scResp = AiDwgEngine::renderDwgInteractiveScene(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("output_dir"), tmp.filePath(QStringLiteral("scene_init"))},
+        {QStringLiteral("max_snap_points"), 2}
+    });
+    QVERIFY2(scResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(scResp).toJson(QJsonDocument::Compact)));
+
+    const AiDrawingScene initialScene = AiDrawingScene::fromJson(
+        scResp.value(QStringLiteral("result")).toObject(), dwgPath, 0, QStringLiteral("APP06 Studio"));
+    QVERIFY(initialScene.valid);
+    QCOMPARE(initialScene.snapPointsTruncated, true);
+    QVERIFY(initialScene.documentSha256.size() == 64);
+
+    AiDrawingMarkupDialog dlg(initialScene, tmp.path(), false);
+    // Snap completeness warning & layer counts appear in Studio meta bar
+    QVERIFY(dlg.sceneMetaText().contains(QStringLiteral("Привязки неполные")));
+    QVERIFY(dlg.knownLayerCount() >= 2);
+
+    // Switching OSNAP modes & space filter updates dynamic snap kind set
+    dlg.setOsnapMode(1); // Проекции (Near/Perp)
+    QCOMPARE(dlg.activeDynamicSnapKinds(), QStringList({QStringLiteral("nearest"), QStringLiteral("perpendicular")}));
+    dlg.setOsnapMode(2); // Пересечения (Int)
+    QCOMPARE(dlg.activeDynamicSnapKinds(), QStringList({QStringLiteral("intersection")}));
+    dlg.setOsnapSpaceFilter(QStringLiteral("M"));
+
+    // Dynamic snap query validates F02 revision match against scene documentSha256
+    AiDrawingDynamicSnapResult dynRes;
+    QVERIFY2(dlg.queryDynamicSnapsAtWorldPoint(QPointF(0.0, 5.0), 3.1,
+                                               {QStringLiteral("nearest"), QStringLiteral("perpendicular")},
+                                               &dynRes, &err),
+             qPrintable(err));
+    QCOMPARE(dynRes.candidates.size(), 2);
+    QVERIFY(qAbs(dynRes.candidates.first().point.x() - 2.4) < 1e-4);
+
+    // Hiding a layer reloads scene and removes entities of that layer from pickables
+    QSignalSpy reloadSpy(&dlg, &AiDrawingMarkupDialog::sceneReloadFinished);
+    dlg.setHiddenLayers({QStringLiteral("LAY_HIDE")}, true);
+    QVERIFY2(reloadSpy.wait(15000), "Timed out waiting for Studio layer reload");
+    QCOMPARE(reloadSpy.takeFirst().at(0).toBool(), true);
+    QCOMPARE(dlg.hiddenLayers(), QStringList({QStringLiteral("LAY_HIDE")}));
+    for (const AiDrawingPickable &pk : dlg.scene().pickables) {
+        QVERIFY(pk.layer.compare(QStringLiteral("LAY_HIDE"), Qt::CaseInsensitive) != 0);
+    }
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

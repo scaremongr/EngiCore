@@ -35,6 +35,7 @@ public:
     static QJsonObject buildDwgDrawing(const QJsonObject &args);
     static QJsonObject modifyDwgGeometry(const QJsonObject &args);
     static QJsonObject queryDwgSpatial(const QJsonObject &args);
+    static QJsonObject queryDwgSnaps(const QJsonObject &args);
     static QJsonObject cleanupDwgGeometry(const QJsonObject &args);
     static QJsonObject diffDwgDrawings(const QJsonObject &args);
     static QJsonObject convertCadBim(const QJsonObject &args);
