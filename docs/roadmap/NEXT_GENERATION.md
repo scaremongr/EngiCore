@@ -2,7 +2,7 @@
 
 Редакция от 17.12.2026. Покрывает цели после завершения базовых очередей `A01–C04`, `OFF01–OFF15`, `F01–F05`, `AG01–AG12`, `SEC01–SEC11`, `APP01–APP06`, `CAD01–CAD16`, `INT01–INT10`, `ENG01–ENG11`, а также практических этапов оптимизации, диагностики и CLI-подписок (`OPT01`, `EVAL01–EVAL03`, `CLI01–CLI03`).
 
-Навигация: [PLAN.md](../PLAN.md) · [roadmap/README.md](README.md) · [Назначения и параллельные ветки](../AGENT_BOARD.md) · [Границы модулей](../MODULE_OWNERSHIP.md) · [Сборка и проверка](../../AGENTS.md)
+Навигация: [PLAN.md](../PLAN.md) · [roadmap/README.md](README.md) · [Перспектива `P6–P9`: 3D, BIM и автосинхронизация](FUTURE_3D_BIM_SYNC.md) · [Назначения и параллельные ветки](../AGENT_BOARD.md) · [Границы модулей](../MODULE_OWNERSHIP.md) · [Сборка и проверка](../../AGENTS.md)
 
 ---
 
@@ -164,3 +164,9 @@
 ### `OPS02` · Как безопасно запускать несколько агентов параллельно
 - Каждое направление (`P1`, `P2`, `P3`, `P4`, `P5`) работает в своём `git worktree` и своей ветке (`feat/p1-...`..`feat/p5-...`), обновляя свою запись в `docs/parallel/<поток>.md`.
 - Чтобы два агента не ломали друг другу сборку: общие точки входа (`CMakeLists.txt`, `src/core/AiCore.pri`, `src/ui/AiCoreUi.pri`, `tests/tst_AiCore.cpp`, `src/core/AiAgentToolSchemas.cpp`) интегрируются по очереди через PR в `main` согласно [MODULE_OWNERSHIP.md](../MODULE_OWNERSHIP.md).
+
+---
+
+## Горизонт после `P1–P5` (`P6–P9`: 3D, OpenBIM и синхронизация комплекта)
+
+Архитектурный план перехода к единой модели проекта (`project_twin.json`), каскадному обновлению DWG/DOCX/XLSX/PDF, 3D OpenBIM-генерации (`IFC4` → нарезка 2D-чертежей) и мульти-агентной оркестрации вынесен в [**FUTURE_3D_BIM_SYNC.md**](FUTURE_3D_BIM_SYNC.md). Для практической обкатки текущего стека подготовлен готовый пилотный проект двухэтажного дома: [examples/house_2f_pilot/README.md](../../examples/house_2f_pilot/README.md).
