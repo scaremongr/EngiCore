@@ -236,24 +236,10 @@ namespace AiDwgCore.Spatial
                     Consider(At(c, u, v, start + sweep));
                 }
                 // For C(t) = c + u cos(t) + v sin(t) solve (C(t)-query) dot C'(t) = 0.
-                // Two half-angle charts keep z = tan(t/2) in [-1,1] and include t = pi.
-                for (int chart = 0; chart < 2; chart++)
+                foreach (var root in PolynomialRoots.StationaryAngles(vv - uu, uv, -pu, -pv))
                 {
-                    double d = vv - uu;
-                    var poly = new[] { uv - pv, 2 * (d + pu), -6 * uv, 2 * (pu - d), uv + pv };
-                    foreach (double root in PolynomialRoots.InUnitInterval(poly))
-                    {
-                        if (chart == 1 && Math.Abs(root) == 1) continue; // both seams belong to chart zero
-                        double t = 2 * Math.Atan(root) + chart * Math.PI;
-                        if (!GeometryMath2D.OnSweep(t, start, sweep)) continue;
-                        // Keep the half-angle representation for reconstruction. In particular
-                        // z = 0, +1 and -1 give exact axis coordinates in both charts.
-                        double factor = (chart == 0 ? 1 : -1) / (1 + root * root);
-                        double cos = (1 - root * root) * factor, sin = 2 * root * factor;
-                        Consider(new XY(c.X + u.X * cos + v.X * sin, c.Y + u.Y * cos + v.Y * sin));
-                    }
-                    pu = -pu;
-                    pv = -pv;
+                    if (GeometryMath2D.OnSweep(root.angle, start, sweep))
+                        Consider(new XY(c.X + u.X * root.cos + v.X * root.sin, c.Y + u.Y * root.cos + v.Y * root.sin));
                 }
                 return true;
             }

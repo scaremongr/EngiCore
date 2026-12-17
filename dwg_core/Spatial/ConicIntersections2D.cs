@@ -39,27 +39,64 @@ namespace AiDwgCore.Spatial
                 return true;
             }
 
-            // |o + u cos(t) + v sin(t)|² = 1. Two bounded half-angle charts avoid a
-            // pole at pi. The positive chart owns both endpoints on the shared seam.
-            double middle = 2 * (oo - uu - 1) + 4 * vv;
-            for (int s = 1; s >= -1; s -= 2)
+            // Split F(t) = |o + u cos(t) + v sin(t)|² - 1 at its extrema, not at
+            // the extrema of F times the half-angle denominator. Only F has a
+            // geometric residual that can be compared to the precision of WCS coordinates.
+            var extrema = new System.Collections.Generic.List<(double angle, double cos, double sin)>(
+                PolynomialRoots.StationaryAngles(vv - uu, uv, Dot(o, u), Dot(o, v)));
+            if (extrema.Count == 0) return true; // constant residual, concentric similar curves
+            var result = new CurveContacts();
+            XY Map(double c, double h) => new XY(o.X + u.X * c + v.X * h, o.Y + u.Y * c + v.Y * h);
+            void Add(double c, double h, bool tangent)
             {
-                var left = new XY(o.X + s * u.X, o.Y + s * u.Y);
-                var right = new XY(o.X - s * u.X, o.Y - s * u.Y);
-                var poly = new[] { Dot(left, left) - 1, 4 * s * Dot(left, v), middle,
-                    4 * s * Dot(right, v), Dot(right, right) - 1 };
-                foreach (double z in PolynomialRoots.InUnitInterval(poly))
-                {
-                    if (s < 0 && Abs(z) == 1) continue;
-                    double c = s * (1 - z * z) / (1 + z * z), h = s * 2 * z / (1 + z * z);
-                    if (!GeometryMath2D.OnSweep(Atan2(h, c), a.Start, a.Sweep)) continue;
-                    var w = new XY(o.X + u.X * c + v.X * h, o.Y + u.Y * c + v.Y * h);
-                    if (!GeometryMath2D.OnSweep(Atan2(w.Y, w.X), b.Start, b.Sweep)) continue;
-                    var velocity = new XY(v.X * c - u.X * h, v.Y * c - u.Y * h);
-                    bool tangent = Abs(Dot(w, velocity)) <= 1e-12 * Sqrt(Dot(velocity, velocity));
-                    contacts.Add(p.Apply(c, h), Eps, tangent);
-                }
+                var w = Map(c, h);
+                if (GeometryMath2D.OnSweep(Atan2(h, c), a.Start, a.Sweep) &&
+                    GeometryMath2D.OnSweep(Atan2(w.Y, w.X), b.Start, b.Sweep))
+                    result.Add(p.Apply(c, h), Eps, tangent);
             }
+
+            int Side(double c, double h)
+            {
+                var w = Map(c, h);
+                double value = Dot(w, w) - 1;
+                // Propagate rounding of the two independently stored centers along
+                // the world gradient 2 Q^(-T) w. Do not use the OSNAP search radius.
+                const double ulp = 2.2204460492503131e-16;
+                double nx = (q.M22 * w.X - q.M21 * w.Y) / q.Determinant;
+                double ny = (q.M11 * w.Y - q.M12 * w.X) / q.Determinant;
+                double dx = p.Dx == q.Dx ? 0 : Abs(p.Dx) + Abs(q.Dx);
+                double dy = p.Dy == q.Dy ? 0 : Abs(p.Dy) + Abs(q.Dy);
+                double error = 2 * ulp * (Abs(nx) * dx + Abs(ny) * dy + 8 * (1 + Sqrt(oo) + Sqrt(uu + vv)));
+                return Abs(value) <= error ? 0 : Sign(value);
+            }
+
+            var previous = extrema[extrema.Count - 1];
+            double start = previous.angle - CurvePiece2D.Turn;
+            int side = Side(previous.cos, previous.sin);
+            foreach (var current in extrema)
+            {
+                int next = Side(current.cos, current.sin);
+                if (next == 0) Add(current.cos, current.sin, true);
+                else if (side * next < 0)
+                {
+                    double lo = start, hi = current.angle;
+                    for (int i = 0; i < 56; i++)
+                    {
+                        double mid = (lo + hi) * .5;
+                        if (mid == lo || mid == hi) break;
+                        var w = Map(Cos(mid), Sin(mid));
+                        double value = Dot(w, w) - 1;
+                        if (value == 0) { lo = hi = mid; break; }
+                        if (Sign(value) == side) lo = mid;
+                        else hi = mid;
+                    }
+                    double t = (lo + hi) * .5;
+                    Add(Cos(t), Sin(t), false);
+                }
+                start = current.angle;
+                side = next;
+            }
+            contacts = result;
             return true;
         }
     }

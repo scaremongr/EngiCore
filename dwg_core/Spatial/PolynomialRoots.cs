@@ -5,6 +5,27 @@ namespace AiDwgCore.Spatial
 {
     internal static class PolynomialRoots
     {
+        // Critical angles of |o + u cos(t) + v sin(t)|². The two half-angle charts
+        // cover a full turn in order, starting at -pi/2. Only chart zero owns the seams.
+        internal static IEnumerable<(double angle, double cos, double sin)> StationaryAngles(
+            double difference, double uv, double ou, double ov)
+        {
+            for (int chart = 0; chart < 2; chart++)
+            {
+                var poly = new[] { uv + ov, 2 * (difference - ou), -6 * uv,
+                    -2 * (difference + ou), uv - ov };
+                foreach (double root in InUnitInterval(poly))
+                {
+                    if (chart == 1 && Math.Abs(root) == 1) continue;
+                    double factor = (chart == 0 ? 1 : -1) / (1 + root * root);
+                    yield return (2 * Math.Atan(root) + chart * Math.PI,
+                        (1 - root * root) * factor, 2 * root * factor);
+                }
+                ou = -ou;
+                ov = -ov;
+            }
+        }
+
         // Degree <= 4. Derivative roots partition [-1,1] into monotone intervals.
         // Test the partitions themselves as well, since even multiplicities do not change sign.
         internal static List<double> InUnitInterval(double[] coefficients)
