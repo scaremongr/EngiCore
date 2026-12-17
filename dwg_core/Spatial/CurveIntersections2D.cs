@@ -277,14 +277,19 @@ namespace AiDwgCore.Spatial
             if (d > arc.Radius + eps) return result;
             // The length tolerance applies to the separation of the roots. Using it on
             // penetration depth would collapse two resolvable intersections into a tangent.
-            bool tangent = arc.Radius - d <= Roundoff * (arc.Radius + Abs(offset.X) + Abs(offset.Y));
+            double coordScale = Abs(line.A.X) + Abs(line.A.Y) + Abs(line.B.X) + Abs(line.B.Y) +
+                Abs(arc.Center.X) + Abs(arc.Center.Y);
+            bool tangent = arc.Radius - d <= Roundoff * (arc.Radius + coordScale);
             double h = tangent ? 0 : Sqrt((arc.Radius - d) * (arc.Radius + d));
             if (2 * h <= eps) { tangent = true; h = 0; }
             void Add(double s)
             {
                 if (s < -eps || s > length + eps) return;
                 var p = Along(line.A, u, Max(0, Min(length, s)));
-                if (arc.ContainsAngle(Atan2(p.Y - arc.Center.Y, p.X - arc.Center.X))) result.Add(p, eps, tangent);
+                if (arc.ContainsAngle(Atan2(p.Y - arc.Center.Y, p.X - arc.Center.X)) ||
+                    GeometryMath2D.Distance(p, arc.A) <= eps ||
+                    GeometryMath2D.Distance(p, arc.B) <= eps)
+                    result.Add(p, eps, tangent);
             }
             Add(t - h);
             if (!tangent) Add(t + h);
@@ -298,7 +303,8 @@ namespace AiDwgCore.Spatial
             if (d <= eps && diff <= eps) return Coincident(new VisibleCurve2D(a), b.Start, b.Sweep, eps);
             var result = new CurveContacts();
             if (d > sum + eps || d < diff - eps || d == 0) return result;
-            bool tangent = Min(sum - d, d - diff) <= Roundoff * sum;
+            double coordScale = Abs(a.Center.X) + Abs(a.Center.Y) + Abs(b.Center.X) + Abs(b.Center.Y);
+            bool tangent = Min(sum - d, d - diff) <= Roundoff * (sum + coordScale);
             double along = (d + (a.Radius - b.Radius) * sum / d) * .5;
             // Factored circle intersection height avoids cancellation near either tangency.
             double h = tangent ? 0 : .5 * Sqrt((sum - d) * (sum + d) * (d - diff) * (d + diff)) / d;
@@ -308,8 +314,11 @@ namespace AiDwgCore.Spatial
             var normal = new XY(-u.Y, u.X);
             void Add(XY p)
             {
-                if (a.ContainsAngle(Atan2(p.Y - a.Center.Y, p.X - a.Center.X)) &&
-                    b.ContainsAngle(Atan2(p.Y - b.Center.Y, p.X - b.Center.X))) result.Add(p, eps, tangent);
+                if ((a.ContainsAngle(Atan2(p.Y - a.Center.Y, p.X - a.Center.X)) ||
+                        GeometryMath2D.Distance(p, a.A) <= eps || GeometryMath2D.Distance(p, a.B) <= eps) &&
+                    (b.ContainsAngle(Atan2(p.Y - b.Center.Y, p.X - b.Center.X)) ||
+                        GeometryMath2D.Distance(p, b.A) <= eps || GeometryMath2D.Distance(p, b.B) <= eps))
+                    result.Add(p, eps, tangent);
             }
             Add(Along(foot, normal, h));
             if (!tangent) Add(Along(foot, normal, -h));

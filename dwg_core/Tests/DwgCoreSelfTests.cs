@@ -52,6 +52,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad01_offset_clip_roundtrip");
             GeometryEditTests.CheckXrefs(dir, Assert);
             passed.Add("cad01_xref_block_ownership");
+            CurveEditingTests.CheckTrimAndExtend(Assert);
+            passed.Add("cad07_trim_extend_analytic");
+            CurveEditingTests.CheckFilletAndChamfer(Assert);
+            passed.Add("cad07_fillet_chamfer_analytic");
+            CurveEditingTests.CheckRoundtrip(dir, Assert);
+            passed.Add("cad07_curve_edit_dwg_roundtrip");
             CadSceneTests.CheckUnits(dir, Assert);
             passed.Add("cad02_model_paper_and_origin");
             CadSceneTests.CheckUnitsAutoDimsAndLayout(dir, Assert);
