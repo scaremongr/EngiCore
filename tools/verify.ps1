@@ -437,6 +437,7 @@ function Test-AiCoreConfiguration {
         'testSync03And04SheetOverridesAndCompactDigest',
         'testSync05UniversalNonAecTwin',
         'testSync05CoreUniversalLayout2dEngine',
+        'testSync05AecProjectorAndBuildDwgFromTwin',
         'testAgentServiceTwinToolsEndToEnd'
     )
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"

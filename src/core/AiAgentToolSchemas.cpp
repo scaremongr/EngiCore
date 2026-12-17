@@ -1387,6 +1387,33 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"include_digest", propBool("Include compact project digest reflecting sync state (default false).")}
         }));
 
+    tools.append(makeToolDef(
+        "build_dwg_from_twin",
+        "Deterministic Layer 2+1 projection from a validated Building IR v1 project_twin.json (or inline twin_json) into a 2D DWG plan on semantic IR_* layers with automatic SPDS grid, cut walls, 90-degree door swing clearances, exterior-only multi-tier dimension chains, shaft-free room tags, docked room explication table, and Paper Space GOST/ISO sheet.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Optional project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
+            {"level", propString("Target building level ID (e.g. 'L1' or 'L2'; defaults to first level with walls).")},
+            {"discipline", propString("Target discipline tag ('AR', 'KR', 'MEP'; default 'AR').")},
+            {"view_kind", propString("Projection view kind ('plan'; default 'plan').")},
+            {"output_path", propString("Output DWG path (relative paths resolve against attached folder / temp dir).")},
+            {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
+            {"landscape", propBool("Use landscape sheet orientation (default true).")},
+            {"scale", propNumber("Optional explicit scale denominator (e.g. 50 or 100; <=0 or omitted => auto-fit).")},
+            {"sheet_code", propString("Optional title block code (e.g. '2026-ИЖС-01-АР').")},
+            {"title", propString("Optional drawing title in title block.")},
+            {"sheet_number", propString("Optional sheet number string (default '1').")},
+            {"sheet_name", propString("Optional layout tab name (default 'Лист 1').")},
+            {"include_room_explication", propBool("Include Paper Space top-right room explication table (default true).")},
+            {"include_opening_marks", propBool("Include window/door mark annotations (default true).")},
+            {"include_mep_panels", propBool("Include electrical panel block symbols on the level (default true).")},
+            {"overrides_path", propString("Optional path to sheet_overrides.json (auto-detected beside project_twin.json if present).")},
+            {"fail_on_clearance_clash", propBool("Abort build if any door swing or clearance envelope clash is detected (default false).")},
+            {"also_render_preview", propBool("Also render PNG sheet preview and compute quality_report (default true).")}
+        }));
+
         return tools;
     }();
     return s_coreTools;
