@@ -4,10 +4,13 @@
 #include "engineering/AiIfcModelIndex.h"
 
 #include <QDir>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QtTest>
+
+#include <cmath>
 
 class tst_AiEng : public QObject
 {
@@ -15,6 +18,7 @@ class tst_AiEng : public QObject
 
 private slots:
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
+    void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -84,6 +88,135 @@ void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
         }
     }
     QVERIFY(foundDupIssue);
+}
+
+void tst_AiEng::testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics()
+{
+    // 1. Golden coordinate transforms from ENGINEERING.md (order sensitivity, mm->m, X-reflection, distant origin)
+    const AiVec3d pt{1.0, 0.0, 0.0};
+    const AiMat4d rotThenTrans = AiMat4d::multiply(AiMat4d::translation(10.0, 0.0, 0.0), AiMat4d::rotationZ(90.0));
+    const AiVec3d r1 = rotThenTrans.transformPoint(pt);
+    QVERIFY(std::abs(r1.x - 10.0) < 1e-6);
+    QVERIFY(std::abs(r1.y - 1.0) < 1e-6);
+    QVERIFY(std::abs(r1.z) < 1e-6);
+
+    const AiMat4d transThenRot = AiMat4d::multiply(AiMat4d::rotationZ(90.0), AiMat4d::translation(10.0, 0.0, 0.0));
+    const AiVec3d r2 = transThenRot.transformPoint(pt);
+    QVERIFY(std::abs(r2.x - 0.0) < 1e-6);
+    QVERIFY(std::abs(r2.y - 11.0) < 1e-6);
+    QVERIFY(std::abs(r1.x - r2.x) > 5.0);
+
+    const AiVec3d reflected = AiMat4d::reflectionX().transformPoint(pt);
+    QVERIFY(std::abs(reflected.x + 1.0) < 1e-6);
+
+    // 2. Indexed IFC with mm->m conversion, rotated nested placement, distant site origin,
+    //    type vs instance properties, void/fill relationships, and a placement cycle
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = QDir(tmp.path()).filePath(QStringLiteral("eng02_transform_cycle.ifc"));
+    {
+        QFile f(ifcPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(
+            "ISO-10303-21;\n"
+            "HEADER;\nFILE_DESCRIPTION(('CoordTest'),'2;1');\n"
+            "FILE_NAME('t.ifc','2026-01-01',(''),(''),'','','');\n"
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\n"
+            "DATA;\n"
+            "#1=IFCPROJECT('0000000000000000000401',$,'P',$,$,$,$,$,#2);\n"
+            "#2=IFCUNITASSIGNMENT((#3));\n"
+            "#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+            "#4=IFCCARTESIANPOINT((500000000.,6000000000.,0.));\n" // 500,000 m, 6,000,000 m
+            "#5=IFCCARTESIANPOINT((10000.,0.,0.));\n"              // 10 m along rotated parent X -> 0, 10 in parent? Wait:
+            "#6=IFCCARTESIANPOINT((1000.,0.,0.));\n"               // 1 m
+            "#7=IFCDIRECTION((0.,0.,1.));\n"
+            "#8=IFCDIRECTION((0.,1.,0.));\n"                       // +90 deg Z rotation
+            "#9=IFCAXIS2PLACEMENT3D(#4,$,$);\n"
+            "#10=IFCLOCALPLACEMENT($,#9);\n"                       // Site at distant origin (500km, 6000km, 0)
+            "#11=IFCSITE('0000000000000000000402',$,'Site',$,$,#10,$,$,.ELEMENT.,$,$,$,$,$);\n"
+            "#12=IFCAXIS2PLACEMENT3D(#5,#7,#8);\n"                 // +10m along X, rotated +90 deg Z
+            "#13=IFCLOCALPLACEMENT(#10,#12);\n"
+            "#14=IFCAXIS2PLACEMENT3D(#6,$,$);\n"                   // +1m local X (becomes +1m world Y!)
+            "#15=IFCLOCALPLACEMENT(#13,#14);\n"
+            "#20=IFCWALLTYPE('0000000000000000000403',$,'WT',$,$,(#30),$,$,$,.STANDARD.);\n"
+            "#21=IFCWALL('0000000000000000000404',$,'WallRot',$,'WT',#15,$,$,.STANDARD.);\n"
+            "#22=IFCOPENINGELEMENT('0000000000000000000405',$,'Open',$,$,#15,$,$,.OPENING.);\n"
+            "#23=IFCRELVOIDSELEMENT('0000000000000000000406',$,$,$,#21,#22);\n"
+            "#30=IFCPROPERTYSET('0000000000000000000407',$,'Pset_Type',$,(#31,#32));\n"
+            "#31=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI 30'),$);\n"
+            "#32=IFCPROPERTYSINGLEVALUE('Material',$,IFCLABEL('Brick'),$);\n"
+            "#33=IFCPROPERTYSET('0000000000000000000408',$,'Pset_Inst',$,(#34));\n"
+            "#34=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI 90'),$);\n" // instance overrides type!
+            "#35=IFCRELDEFINESBYPROPERTIES('0000000000000000000409',$,$,$,(#21),#33);\n"
+            "#36=IFCRELDEFINESBYTYPE('0000000000000000000410',$,$,$,(#21),#20);\n"
+            "#80=IFCLOCALPLACEMENT(#81,#14);\n"                    // Cycle #80 <-> #81
+            "#81=IFCLOCALPLACEMENT(#80,#14);\n"
+            "#82=IFCCOLUMN('0000000000000000000411',$,'ColCycle',$,$,#80,$,$,.COLUMN.);\n"
+            "ENDSEC;\nEND-ISO-10303-21;\n");
+    }
+
+    AiIfcLoadOptions opts;
+    opts.fileId = QStringLiteral("f-eng02");
+    opts.revisionId = QStringLiteral("r-1");
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath, opts);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    QVERIFY(std::abs(idx.lengthToMeters() - 0.001) < 1e-9);
+    QVERIFY(!idx.diagnostics().placementCycleIds.isEmpty());
+
+    const AiIfcIndexedElement* wall = idx.findByStepId(21);
+    QVERIFY(wall != nullptr);
+    QCOMPARE(wall->address.fileId, QStringLiteral("f-eng02"));
+    QCOMPARE(wall->address.revisionId, QStringLiteral("r-1"));
+    QVERIFY(wall->voidOpeningIds.contains(22));
+    // Distant site (500000, 6000000, 0) + (10, 0, 0) + rotated(1, 0, 0) = (500010, 6000001, 0)
+    QVERIFY(std::abs(wall->localOriginOffsetMeters.x - 10.0) < 1e-6);
+    QVERIFY(std::abs(wall->localOriginOffsetMeters.y - 1.0) < 1e-6);
+    QVERIFY(std::abs(wall->worldOriginMeters.x - 500010.0) < 1e-4);
+    QVERIFY(std::abs(wall->worldOriginMeters.y - 6000001.0) < 1e-4);
+
+    // Instance property overrides type property while inheriting type-only property
+    const QMap<QString, QString> effProps = wall->effectiveProperties();
+    QCOMPARE(effProps.value(QStringLiteral("FireRating")), QStringLiteral("EI 90"));
+    QCOMPARE(effProps.value(QStringLiteral("Material")), QStringLiteral("Brick"));
+
+    // 3. Large synthetic IFC (~5000 entities): resource measurement + maxEntities cap + cancellation
+    const QString bigIfcPath = QDir(tmp.path()).filePath(QStringLiteral("eng02_large.ifc"));
+    {
+        QFile bf(bigIfcPath);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Large'),'2;1');\n"
+                 "FILE_NAME('big.ifc','2026-01-01',(''),(''),'','','');\n"
+                 "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+                 "#1=IFCPROJECT('0000000000000000000001',$,'Big',$,$,$,$,$,#2);\n"
+                 "#2=IFCUNITASSIGNMENT((#3));\n#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n");
+        for (int i = 10; i < 5010; ++i) {
+            bf.write(QStringLiteral("#%1=IFCWALL('BIG_WALL_%2',$,'W%1',$,$,$,$,$,.STANDARD.);\n")
+                         .arg(i)
+                         .arg(i, 13, 10, QLatin1Char('0'))
+                         .toUtf8());
+        }
+        bf.write("ENDSEC;\nEND-ISO-10303-21;\n");
+    }
+
+    const AiIfcModelIndex bigFull = AiIfcModelIndex::loadFromFile(bigIfcPath);
+    QVERIFY(bigFull.isOk());
+    QCOMPARE(bigFull.elements().size(), 5000);
+    QVERIFY(bigFull.diagnostics().estimatedMemoryBytes > 100000);
+
+    AiIfcLoadOptions capOpts;
+    capOpts.maxEntities = 100;
+    const AiIfcModelIndex bigCapped = AiIfcModelIndex::loadFromFile(bigIfcPath, capOpts);
+    QVERIFY(bigCapped.isOk());
+    QVERIFY(bigCapped.diagnostics().partialParse);
+    QVERIFY(bigCapped.diagnostics().entityLimitHit);
+    QVERIFY(bigCapped.elements().size() <= 100);
+
+    AiIfcLoadOptions cancelOpts;
+    cancelOpts.shouldCancel = []() { return true; };
+    const AiIfcModelIndex cancelledIdx = AiIfcModelIndex::loadFromFile(bigIfcPath, cancelOpts);
+    QVERIFY(!cancelledIdx.isOk());
+    QVERIFY(cancelledIdx.diagnostics().cancelled);
+    QCOMPARE(cancelledIdx.diagnostics().errorCode, QStringLiteral("cancelled"));
 }
 
 QTEST_MAIN(tst_AiEng)
