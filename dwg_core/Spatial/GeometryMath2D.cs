@@ -206,6 +206,79 @@ namespace AiDwgCore.Spatial
         }
     }
 
+    // MINSERT spacing is rotated in the parent's coordinates, independent of the cell scale.
+    internal readonly struct InsertGrid
+    {
+        internal readonly int Rows, Columns;
+        internal readonly Xform2D First;
+        private readonly XY rowStep, columnStep;
+        private readonly double localRowStep, localColumnStep;
+
+        internal InsertGrid(Insert insert)
+        {
+            Rows = Math.Max(1, (int)insert.RowCount);
+            Columns = Math.Max(1, (int)insert.ColumnCount);
+            First = Xform2D.FromInsert(insert);
+            double cos = Math.Cos(insert.Rotation), sin = Math.Sin(insert.Rotation);
+            rowStep = new XY(-insert.RowSpacing * sin, insert.RowSpacing * cos);
+            columnStep = new XY(insert.ColumnSpacing * cos, insert.ColumnSpacing * sin);
+            localRowStep = insert.RowSpacing / Xform2D.InsertScale(insert.YScale);
+            localColumnStep = insert.ColumnSpacing / Xform2D.InsertScale(insert.XScale);
+        }
+
+        internal (int firstRow, int endRow, int firstColumn, int endColumn) VisibleRange(
+            Xform2D parent, Box2D view, Box2D localBounds, int axisLimit = 200)
+        {
+            var fallback = (0, Math.Min(Rows, axisLimit), 0, Math.Min(Columns, axisLimit));
+            if ((Rows == 1 && Columns == 1) || !view.IsValid || !localBounds.IsValid ||
+                !Xform2D.Multiply(parent, First).TryInvert(out var inverse))
+                return fallback;
+
+            // In the first cell's coordinates each array axis is independent, even in a twisted viewport.
+            var query = inverse.TransformBox(view);
+            if (!query.IsValid) return fallback;
+            // Apply the rendering budget to the visible interval, never to the cell address.
+            var r = AxisRange(Rows, localRowStep, query.MinY - localBounds.MaxY, query.MaxY - localBounds.MinY);
+            var c = AxisRange(Columns, localColumnStep, query.MinX - localBounds.MaxX, query.MaxX - localBounds.MinX);
+            return (r.first, r.first + Math.Min(r.end - r.first, axisLimit),
+                c.first, c.first + Math.Min(c.end - c.first, axisLimit));
+        }
+
+        private static (int first, int end) AxisRange(int count, double step, double low, double high)
+        {
+            if (count == 1 || step == 0 || double.IsNaN(step)) return (0, count);
+            double start = (step > 0 ? low : high) / step, last = (step > 0 ? high : low) / step;
+            // Round outwards to tolerate small projection errors at the edge of a cell.
+            return ((int)Math.Max(0, Math.Min(count, Math.Floor(start))),
+                (int)Math.Max(0, Math.Min(count, Math.Ceiling(last) + 1)));
+        }
+
+        internal Xform2D CellParent(Xform2D parent, int row, int column)
+        {
+            if (row == 0 && column == 0) return parent;
+            var origin = parent.Apply(row * rowStep.X + column * columnStep.X,
+                row * rowStep.Y + column * columnStep.Y);
+            parent.Dx = origin.X;
+            parent.Dy = origin.Y;
+            return parent;
+        }
+
+        internal Box2D Bounds(Xform2D parent, Box2D firstBounds)
+        {
+            if (!firstBounds.IsValid || (Rows == 1 && Columns == 1)) return firstBounds;
+            // Every coordinate is affine in both indices. Only the grid corners can be extrema.
+            var bounds = firstBounds;
+            for (int r = 0; r < Rows; r += Math.Max(1, Rows - 1))
+            for (int c = 0; c < Columns; c += Math.Max(1, Columns - 1))
+            {
+                var cell = CellParent(parent, r, c);
+                var shift = Xform2D.Translation(cell.Dx - parent.Dx, cell.Dy - parent.Dy);
+                bounds.Include(shift.TransformBox(firstBounds));
+            }
+            return bounds;
+        }
+    }
+
     public struct Xform2D
     {
         public double M11, M12, M21, M22, Dx, Dy;
@@ -225,6 +298,15 @@ namespace AiDwgCore.Spatial
 
         public double Determinant => M11 * M22 - M12 * M21;
         public double ScaleApprox => Math.Sqrt(Math.Abs(Determinant));
+        internal bool PreservesCircles
+        {
+            get
+            {
+                double xx = M11 * M11 + M21 * M21, yy = M12 * M12 + M22 * M22;
+                double xy = M11 * M12 + M21 * M22;
+                return xx > 0 && Math.Abs(xx - yy) <= 1e-13 * xx && Math.Abs(xy) <= 1e-13 * xx;
+            }
+        }
         public bool IsMirrored => Determinant < 0;
 
         public Box2D TransformBox(Box2D b)
@@ -250,12 +332,14 @@ namespace AiDwgCore.Spatial
         public static Xform2D Translation(double dx, double dy) =>
             new Xform2D { M11 = 1.0, M22 = 1.0, Dx = dx, Dy = dy };
 
+        internal static double InsertScale(double scale) => Math.Abs(scale) < 1e-8 ? 1 : scale;
+
         public static Xform2D FromInsert(Insert ins)
         {
             double cos = Math.Cos(ins.Rotation);
             double sin = Math.Sin(ins.Rotation);
-            double sx = Math.Abs(ins.XScale) < 1e-8 ? 1.0 : ins.XScale;
-            double sy = Math.Abs(ins.YScale) < 1e-8 ? 1.0 : ins.YScale;
+            double sx = InsertScale(ins.XScale);
+            double sy = InsertScale(ins.YScale);
             double bx = ins.Block?.BlockEntity?.BasePoint.X ?? 0.0;
             double by = ins.Block?.BlockEntity?.BasePoint.Y ?? 0.0;
 
@@ -356,6 +440,30 @@ namespace AiDwgCore.Spatial
             };
             return true;
         }
+    }
+
+    // The bulge belongs to the outgoing segment, including the closing edge.
+    internal readonly struct PolylinePath2D
+    {
+        private readonly LwPolyline lightweight;
+        private readonly Polyline2D classic;
+
+        internal PolylinePath2D(Entity entity)
+        {
+            lightweight = entity as LwPolyline;
+            classic = entity as Polyline2D;
+        }
+
+        internal int Count => lightweight?.Vertices?.Count ?? classic?.Vertices?.Count ?? 0;
+        internal bool IsClosed => lightweight?.IsClosed ?? classic?.IsClosed ?? false;
+        internal int Segments => Count < 2 ? 0 : Count - (IsClosed ? 0 : 1);
+        internal XY Point(int i)
+        {
+            if (lightweight != null) return lightweight.Vertices[i].Location;
+            var p = classic.Vertices[i].Location;
+            return new XY(p.X, p.Y);
+        }
+        internal double Bulge(int i) => lightweight != null ? lightweight.Vertices[i].Bulge : classic.Vertices[i].Bulge;
     }
 
     internal static class GeometryMath2D
@@ -493,6 +601,7 @@ namespace AiDwgCore.Spatial
 
             double signedDoubleArea = 0.0;
             double bulgeSegmentsArea = 0.0;
+            XY origin = pl.Vertices[0].Location;
 
             for (int i = 0; i < n; i++)
             {
@@ -500,7 +609,7 @@ namespace AiDwgCore.Spatial
                 var v2 = pl.Vertices[(i + 1) % n];
                 var a = v1.Location;
                 var b = v2.Location;
-                signedDoubleArea += (a.X * b.Y - b.X * a.Y);
+                signedDoubleArea += LocalCross(origin, a, b);
 
                 if (Math.Abs(v1.Bulge) > 1e-7)
                 {
@@ -524,9 +633,8 @@ namespace AiDwgCore.Spatial
         {
             var pts = new List<XY>();
             if (radius <= 1e-9) return pts;
-            double sweep = ccw ? (endRad - startRad) : (startRad - endRad);
-            while (sweep <= 1e-9) sweep += 2.0 * Math.PI;
-            while (sweep > 2.0 * Math.PI + 1e-7) sweep -= 2.0 * Math.PI;
+            double sweep = PositiveSweep(ccw ? endRad - startRad : startRad - endRad);
+            if (double.IsNaN(sweep)) return pts;
             if (!ccw) sweep = -sweep;
 
             int steps = Math.Max(6, (int)Math.Ceiling(Math.Abs(sweep) / (2.0 * Math.PI) * stepsPerCircle));
@@ -536,6 +644,22 @@ namespace AiDwgCore.Spatial
                 pts.Add(new XY(center.X + radius * Math.Cos(a), center.Y + radius * Math.Sin(a)));
             }
             return pts;
+        }
+
+        internal static bool TryEllipseFrame(Ellipse el, Xform2D xf, out Xform2D frame,
+            out double start, out double sweep)
+        {
+            var u = el.MajorAxisEndPoint;
+            double ratio = el.RadiusRatio * (el.Normal.Z < 0 ? -1 : 1);
+            frame = Xform2D.Multiply(xf, new Xform2D
+            {
+                M11 = u.X, M21 = u.Y, M12 = -u.Y * ratio, M22 = u.X * ratio,
+                Dx = el.Center.X, Dy = el.Center.Y
+            });
+            start = el.IsFullEllipse ? 0 : el.StartParameter;
+            sweep = el.IsFullEllipse ? 2 * Math.PI : PositiveSweep(el.EndParameter - start);
+            return el.Normal.X == 0 && el.Normal.Y == 0 && u.Z == 0 &&
+                frame.Determinant != 0 && !double.IsNaN(frame.Determinant) && !double.IsInfinity(frame.Determinant);
         }
 
         public static List<XY> SampleEllipse(Ellipse el, int steps = 64)
@@ -795,6 +919,35 @@ namespace AiDwgCore.Spatial
             return col == 0 ? AttachmentPointType.BottomLeft : (col == 1 ? AttachmentPointType.BottomCenter : AttachmentPointType.BottomRight);
         }
 
+        internal static void IncludeArcExtrema(ref Box2D box, Xform2D xf, XY center, double radius,
+            double start, double sweep)
+        {
+            // An affine image has coordinates A cos(t) + B sin(t) + C. Each derivative
+            // vanishes at atan2(B,A) and its antipode. Keep only angles on the signed arc.
+            double xAngle = Math.Atan2(xf.M12, xf.M11), yAngle = Math.Atan2(xf.M22, xf.M21);
+            for (int i = 0; i < 4; i++)
+            {
+                double t = (i < 2 ? xAngle : yAngle) + (i % 2) * Math.PI;
+                if (OnSweep(t, start, sweep))
+                    box.Include(xf.Apply(center.X + radius * Math.Cos(t), center.Y + radius * Math.Sin(t)));
+            }
+        }
+
+        internal static bool OnSweep(double angle, double start, double sweep)
+        {
+            double distance = (sweep < 0 ? start - angle : angle - start) % (2 * Math.PI);
+            if (distance < 0) distance += 2 * Math.PI;
+            return distance <= Math.Abs(sweep) + 1e-12 || distance >= 2 * Math.PI - 1e-12;
+        }
+
+        internal static double ArcSweep(Arc arc) => PositiveSweep(arc.EndAngle - arc.StartAngle);
+
+        private static double PositiveSweep(double radians)
+        {
+            double sweep = radians % (2 * Math.PI);
+            return sweep <= 0 ? sweep + 2 * Math.PI : sweep;
+        }
+
         public static Box2D ComputeEntityBounds(Entity ent, Xform2D xf, int depth = 0)
         {
             var box = Box2D.Empty;
@@ -811,15 +964,19 @@ namespace AiDwgCore.Spatial
                 Add(ln.StartPoint.X, ln.StartPoint.Y);
                 Add(ln.EndPoint.X, ln.EndPoint.Y);
             }
-            else if (ent is LwPolyline lwp)
+            else if (ent is LwPolyline || ent is Polyline2D)
             {
-                foreach (var pt in SampleLwPolyline(lwp, 12))
-                    Add(pt.X, pt.Y);
-            }
-            else if (ent is Polyline2D p2 && p2.Vertices != null)
-            {
-                foreach (var v in p2.Vertices)
-                    Add(v.Location.X, v.Location.Y);
+                var path = new PolylinePath2D(ent);
+                int count = path.Count, segments = path.Segments;
+                for (int i = 0; i < count; i++)
+                {
+                    var vertex = path.Point(i);
+                    box.Include(xf.Apply(vertex));
+                    if (i >= segments || path.Bulge(i) == 0) continue;
+                    if (TryGetBulgeArcParams(vertex, path.Point((i + 1) % count), path.Bulge(i),
+                        out var center, out double radius, out double start, out double sweep))
+                        IncludeArcExtrema(ref box, xf, center, radius, start, sweep);
+                }
             }
             else if (ent is Polyline3D p3 && p3.Vertices != null)
             {
@@ -830,22 +987,29 @@ namespace AiDwgCore.Spatial
             {
                 if (a.Radius > 0 && a.Radius < 1e7 && !double.IsNaN(a.Radius) && !double.IsInfinity(a.Radius))
                 {
-                    foreach (var pt in SampleArc(new XY(a.Center.X, a.Center.Y), a.Radius, a.StartAngle, a.EndAngle, true, 24))
-                        Add(pt.X, pt.Y);
+                    Add(a.Center.X + a.Radius * Math.Cos(a.StartAngle), a.Center.Y + a.Radius * Math.Sin(a.StartAngle));
+                    Add(a.Center.X + a.Radius * Math.Cos(a.EndAngle), a.Center.Y + a.Radius * Math.Sin(a.EndAngle));
+                    IncludeArcExtrema(ref box, xf, new XY(a.Center.X, a.Center.Y), a.Radius, a.StartAngle, ArcSweep(a));
                 }
             }
             else if (ent is Circle c)
             {
                 if (c.Radius > 0 && c.Radius < 1e7 && !double.IsNaN(c.Radius) && !double.IsInfinity(c.Radius))
                 {
-                    foreach (var pt in SampleArc(new XY(c.Center.X, c.Center.Y), c.Radius, 0, 2.0 * Math.PI, true, 24))
-                        Add(pt.X, pt.Y);
+                    IncludeArcExtrema(ref box, xf, new XY(c.Center.X, c.Center.Y), c.Radius, 0, 2 * Math.PI);
                 }
             }
             else if (ent is Ellipse el)
             {
-                foreach (var pt in SampleEllipse(el, 32))
-                    Add(pt.X, pt.Y);
+                if (TryEllipseFrame(el, xf, out var frame, out double start, out double sweep))
+                {
+                    box.Include(frame.Apply(Math.Cos(start), Math.Sin(start)));
+                    box.Include(frame.Apply(Math.Cos(start + sweep), Math.Sin(start + sweep)));
+                    IncludeArcExtrema(ref box, frame, XY.Zero, 1, start, sweep);
+                }
+                else
+                    foreach (var pt in SampleEllipse(el, 32))
+                        Add(pt.X, pt.Y);
             }
             else if (ent is Spline spl)
             {
@@ -1026,12 +1190,13 @@ namespace AiDwgCore.Spatial
             }
             else if (ent is Insert ins)
             {
+                var grid = new InsertGrid(ins);
                 if (XrefResolver.IsXrefBlock(ins.Block))
                 {
-                    // If XCLIP (SpatialFilter) is present, the clipped boundary defines the exact visible bounds!
+                    // A filter bounds the first occurrence. Translate its extent to the grid corners.
                     if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
                     {
-                        box.Include(clipBox);
+                        box.Include(grid.Bounds(xf, clipBox));
                     }
                     else
                     {
@@ -1043,13 +1208,15 @@ namespace AiDwgCore.Spatial
                         {
                             try
                             {
-                                var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(ins));
+                                var childXf = Xform2D.Multiply(xf, grid.First);
+                                var firstCell = Box2D.Empty;
                                 foreach (var sub in rec.Document.ModelSpace.Entities)
                                 {
                                     if (sub == null || sub.IsInvisible) continue;
                                     if (sub.Layer != null && (!sub.Layer.IsOn || sub.Layer.Flags.HasFlag(LayerFlags.Frozen))) continue;
-                                    box.Include(ComputeEntityBounds(sub, childXf, depth + 1));
+                                    firstCell.Include(ComputeEntityBounds(sub, childXf, depth + 1));
                                 }
+                                box.Include(grid.Bounds(xf, firstCell));
                             }
                             finally
                             {
@@ -1064,14 +1231,14 @@ namespace AiDwgCore.Spatial
                 {
                     if (XrefResolver.TryGetXClipWorldPolygon(ins, xf, out _, out Box2D clipBox))
                     {
-                        box.Include(clipBox);
+                        box.Include(grid.Bounds(xf, clipBox));
                     }
                     else
                     {
-                        var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(ins));
+                        var childXf = Xform2D.Multiply(xf, grid.First);
                         var localBlkBox = GetCachedBlockLocalBounds(ins.Block, depth + 1);
                         if (localBlkBox.IsValid)
-                            box.Include(childXf.TransformBox(localBlkBox));
+                            box.Include(grid.Bounds(xf, childXf.TransformBox(localBlkBox)));
                     }
                 }
                 // Include visible non-empty block attributes (never invisible helper attributes at (0,0))
@@ -1157,19 +1324,19 @@ namespace AiDwgCore.Spatial
             return false;
         }
 
-        public static double DistancePointToSegment(XY p, XY a, XY b, out XY closest)
+        internal static double SegmentParameter(XY p, XY a, XY b)
         {
             double dx = b.X - a.X;
             double dy = b.Y - a.Y;
             double len2 = dx * dx + dy * dy;
-            if (len2 < 1e-12)
-            {
-                closest = a;
-                return Distance(p, a);
-            }
-            double t = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
-            t = Math.Max(0.0, Math.Min(1.0, t));
-            closest = new XY(a.X + t * dx, a.Y + t * dy);
+            return len2 == 0 ? double.NaN : ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
+        }
+
+        public static double DistancePointToSegment(XY p, XY a, XY b, out XY closest)
+        {
+            double t = SegmentParameter(p, a, b);
+            closest = double.IsNaN(t) || t <= 0 ? a : t >= 1 ? b :
+                new XY(a.X + t * (b.X - a.X), a.Y + t * (b.Y - a.Y));
             return Distance(p, closest);
         }
 
@@ -1189,39 +1356,39 @@ namespace AiDwgCore.Spatial
             return inside;
         }
 
+        // Work relative to a vertex so large survey coordinates do not cancel small areas.
+        private static double LocalCross(XY origin, XY a, XY b) =>
+            (a.X - origin.X) * (b.Y - origin.Y) - (b.X - origin.X) * (a.Y - origin.Y);
+
         public static double ComputePolygonSignedArea(IList<XY> poly)
         {
             if (poly == null || poly.Count < 3) return 0.0;
             double sum = 0.0;
-            int n = poly.Count;
-            for (int i = 0; i < n; i++)
-            {
-                var a = poly[i];
-                var b = poly[(i + 1) % n];
-                sum += a.X * b.Y - b.X * a.Y;
-            }
+            var origin = poly[0];
+            for (int i = 1; i < poly.Count - 1; i++)
+                sum += LocalCross(origin, poly[i], poly[i + 1]);
             return 0.5 * sum;
         }
 
         public static XY ComputePolygonCentroid(IList<XY> poly)
         {
             if (poly == null || poly.Count == 0) return XY.Zero;
-            double a6 = 0.0, cx = 0.0, cy = 0.0;
-            int n = poly.Count;
-            for (int i = 0; i < n; i++)
+            var origin = poly[0];
+            double area2 = 0.0, cx = 0.0, cy = 0.0;
+            for (int i = 1; i < poly.Count - 1; i++)
             {
                 var p0 = poly[i];
-                var p1 = poly[(i + 1) % n];
-                double cross = p0.X * p1.Y - p1.X * p0.Y;
-                a6 += cross;
-                cx += (p0.X + p1.X) * cross;
-                cy += (p0.Y + p1.Y) * cross;
+                var p1 = poly[i + 1];
+                double cross = LocalCross(origin, p0, p1);
+                area2 += cross;
+                cx += ((p0.X - origin.X) + (p1.X - origin.X)) * cross;
+                cy += ((p0.Y - origin.Y) + (p1.Y - origin.Y)) * cross;
             }
-            if (Math.Abs(a6) < 1e-9)
+            if (Math.Abs(area2) < 1e-9)
             {
                 return new XY(poly.Average(p => p.X), poly.Average(p => p.Y));
             }
-            return new XY(cx / (3.0 * a6), cy / (3.0 * a6));
+            return new XY(origin.X + cx / (3.0 * area2), origin.Y + cy / (3.0 * area2));
         }
 
         // -----------------------------------------------------------------------

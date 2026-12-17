@@ -880,25 +880,61 @@ namespace AiDwgCore
             return true;
         }
 
-        internal static RgbColor ResolveEntityColor(Entity ent, Layer parentLayer, RgbColor? colorOverride = null)
+        // Resolve ByBlock per insertion, before display overrides such as selection or XRef fade.
+        internal readonly struct BlockStroke
+        {
+            public readonly RgbColor Color;
+            public readonly double WeightMm;
+            public readonly LineType LineType;
+
+            public BlockStroke(Entity entity, Layer layer, BlockStroke? parent, RgbColor? forced, ICanvas2D canvas)
+            {
+                Color = ResolveEntityColor(entity, layer, forced, parent?.Color, canvas);
+                WeightMm = GostStandards.ResolveLineWeightMm(entity, layer, parent?.WeightMm);
+                var lt = entity.LineType;
+                if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
+                    lt = layer?.LineType;
+                if (lt != null && lt.Name.Equals("ByBlock", StringComparison.OrdinalIgnoreCase))
+                    lt = parent?.LineType ?? layer?.LineType;
+                LineType = lt;
+            }
+        }
+
+        internal static RgbColor ResolveEntityColor(Entity ent, Layer effectiveLayer, RgbColor? colorOverride = null,
+            RgbColor? blockColor = null, ICanvas2D canvas = null)
         {
             if (colorOverride.HasValue)
                 return colorOverride.Value;
 
+            bool dark = canvas is GdiPlusCanvas raster && raster.HasDarkBackground;
             if (_monochromePlotActive)
-                return new RgbColor(18, 20, 24);
+                return dark ? RgbColor.White : new RgbColor(18, 20, 24);
 
             ACadSharp.Color c = ent.Color;
-            if (c.IsByLayer)
-                c = ent.Layer?.Color ?? parentLayer?.Color ?? new ACadSharp.Color(7);
-            else if (c.IsByBlock && parentLayer != null)
-                c = parentLayer.Color;
+            if (c.IsByBlock && blockColor.HasValue)
+                return blockColor.Value;
+            if (c.IsByLayer || c.IsByBlock)
+                c = effectiveLayer?.Color ?? ent.Layer?.Color ?? new ACadSharp.Color(7);
 
             if (c.IsTrueColor)
             {
-                if (c.R > 225 && c.G > 225 && c.B > 225)
+                if (dark && c.R < 30 && c.G < 30 && c.B < 30)
+                    return RgbColor.White;
+                if (!dark && c.R > 225 && c.G > 225 && c.B > 225)
                     return new RgbColor(28, 30, 36);
                 return new RgbColor(c.R, c.G, c.B);
+            }
+
+            if (dark && c.Index == 7) return RgbColor.White;
+
+            // Keep the existing paper palette for 1..9 and use ACadSharp's indexed RGB table for the rest.
+            if (c.Index >= 10 && c.Index <= 255)
+            {
+                var rgb = ACadSharp.Color.GetIndexRGB((byte)c.Index);
+                // Keep palette lookups exact outside rendering. Avoid invisible white strokes on paper.
+                if (canvas != null && !dark && rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+                    return new RgbColor(28, 30, 36);
+                return new RgbColor(rgb[0], rgb[1], rgb[2]);
             }
 
             switch (c.Index)
@@ -970,10 +1006,9 @@ namespace AiDwgCore
                     canvas.PushClipRect(clipRect);
                     try
                     {
-                        bool usedSpatialIndex = false;
-                        IEnumerable<Entity> vpEntities = badgesOut == null
-                            ? FilterBlockEntitiesByView(doc.ModelSpace, modelToPaper, effectiveFilter, out usedSpatialIndex)
-                            : doc.ModelSpace.Entities;
+                        // Badges still need precise projected bounds, but only for the visible candidates.
+                        var vpEntities = FilterBlockEntitiesByView(doc.ModelSpace, modelToPaper, effectiveFilter,
+                            out bool usedSpatialIndex);
 
                         DrawEntitySequence(
                             vpEntities,
@@ -1011,10 +1046,8 @@ namespace AiDwgCore
             }
 
             // 2. Render entities directly in the layout (R-Tree accelerated for large ModelSpace/sheets!)
-            bool layUsedSpatialIndex = false;
-            IEnumerable<Entity> layEntities = badgesOut == null
-                ? FilterBlockEntitiesByView(lay.Block, Xform2D.Identity, viewFilter, out layUsedSpatialIndex)
-                : lay.Block.Entities;
+            var layEntities = FilterBlockEntitiesByView(lay.Block, Xform2D.Identity, viewFilter,
+                out bool layUsedSpatialIndex);
 
             DrawEntitySequence(
                 layEntities,
@@ -1032,7 +1065,7 @@ namespace AiDwgCore
                 skipTopLevelFrustumBounds: layUsedSpatialIndex);
         }
 
-        private static IEnumerable<Entity> FilterBlockEntitiesByView(
+        internal static IEnumerable<Entity> FilterBlockEntitiesByView(
             BlockRecord block,
             Xform2D blockToCanvasXf,
             Box2D viewFilter,
@@ -1076,7 +1109,8 @@ namespace AiDwgCore
             CadDocument hostDocForXref = null,
             string currentXrefName = null,
             string currentHostDir = null,
-            bool skipTopLevelFrustumBounds = false)
+            bool skipTopLevelFrustumBounds = false,
+            BlockStroke? parentStroke = null)
         {
             if (entities == null || depth > 7 || drawn > 250000)
                 return;
@@ -1125,19 +1159,18 @@ namespace AiDwgCore
                 }
 
                 bool isHighlighted = highlightHandles != null && highlightHandles.Contains(ent.Handle);
-                RgbColor col = isHighlighted
-                    ? new RgbColor(225, 0, 120)
-                    : ResolveEntityColor(ent, effLayer, forcedColor);
+                var stroke = new BlockStroke(ent, effLayer, parentStroke, forcedColor, canvas);
+                RgbColor col = isHighlighted ? new RgbColor(225, 0, 120) : stroke.Color;
 
                 if (!isHighlighted && colorFade > 0.01)
                 {
                     col = ApplyWhiteFade(col, colorFade);
                 }
 
-                double lwMm = GostStandards.ResolveLineWeightMm(ent, effLayer) * (isHighlighted ? 2.2 : 1.0);
+                double lwMm = stroke.WeightMm * (isHighlighted ? 2.2 : 1.0);
                 if (colorFade > 0.01) lwMm = Math.Max(0.13, lwMm * 0.78);
 
-                double[] dashWorld = GostStandards.ResolveDashPatternUnits(ent, effLayer, globalLtScale);
+                double[] dashWorld = GostStandards.ResolveDashPatternUnits(ent, stroke.LineType, globalLtScale);
                 if (dashWorld != null && Math.Abs(scaleApprox - 1.0) > 1e-4)
                 {
                     dashWorld = dashWorld.Select(d => d * scaleApprox).ToArray();
@@ -1156,7 +1189,7 @@ namespace AiDwgCore
 
                 DrawSingleEntity(
                     ent, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale,
-                    highlightHandles, badgesOut, col, lwMm, dashWorld, depth, ref drawn, forcedColor,
+                    highlightHandles, badgesOut, col, lwMm, dashWorld, depth, ref drawn, forcedColor, stroke,
                     colorFade, hostDocForXref, currentXrefName, currentHostDir);
             }
 
@@ -1189,6 +1222,7 @@ namespace AiDwgCore
             int depth,
             ref int drawn,
             RgbColor? forcedColor,
+            BlockStroke stroke,
             double colorFade = 0.0,
             CadDocument hostDocForXref = null,
             string currentXrefName = null,
@@ -1475,26 +1509,20 @@ namespace AiDwgCore
             }
             else if (ent is Insert ins)
             {
-                int rows = Math.Max(1, (int)ins.RowCount);
-                int cols = Math.Max(1, (int)ins.ColumnCount);
-                var baseChildXf = Xform2D.FromInsert(ins);
-
-                for (int r = 0; r < rows && r < 200; r++)
+                var grid = new InsertGrid(ins);
+                var localBounds = Box2D.Empty;
+                if ((grid.Rows > 1 || grid.Columns > 1) && viewFilter.IsValid &&
+                    ins.Block != null && !XrefResolver.IsXrefBlock(ins.Block))
+                    localBounds = GeometryMath2D.GetCachedBlockLocalBounds(ins.Block, depth + 1);
+                var range = grid.VisibleRange(xf, viewFilter, localBounds);
+                for (int r = range.firstRow; r < range.endRow; r++)
                 {
-                    for (int c = 0; c < cols && c < 200; c++)
+                    for (int c = range.firstColumn; c < range.endColumn; c++)
                     {
-                        Xform2D instXf = baseChildXf;
-                        if (r > 0 || c > 0)
-                        {
-                            double cos = Math.Cos(ins.Rotation), sin = Math.Sin(ins.Rotation);
-                            double dx = c * ins.ColumnSpacing * cos - r * ins.RowSpacing * sin;
-                            double dy = c * ins.ColumnSpacing * sin + r * ins.RowSpacing * cos;
-                            instXf.Dx += dx;
-                            instXf.Dy += dy;
-                        }
-                        var combinedXf = Xform2D.Multiply(xf, instXf);
+                        var cellParent = grid.CellParent(xf, r, c);
+                        var combinedXf = Xform2D.Multiply(cellParent, grid.First);
 
-                        bool hasClip = XrefResolver.TryGetXClipWorldPolygon(ins, xf, out var clipPoly, out var clipBox);
+                        bool hasClip = XrefResolver.TryGetXClipWorldPolygon(ins, cellParent, out var clipPoly, out var clipBox);
                         if (hasClip)
                             canvas.PushClipPolygon(clipPoly);
 
@@ -1534,7 +1562,7 @@ namespace AiDwgCore
                                                 Math.Max(1e-6, rec.Document.Header.LineTypeScale),
                                                 null, null, depth + 1, ref drawn, forcedColor,
                                                 xFade, hostDocForXref ?? ins.Document, rec.BlockName, nextDir,
-                                                skipTopLevelFrustumBounds: xUsedIdx);
+                                                skipTopLevelFrustumBounds: xUsedIdx, parentStroke: stroke);
                                         }
                                     }
                                     finally
@@ -1565,7 +1593,7 @@ namespace AiDwgCore
                                         childFilter, globalLtScale, highlightHandles, null,
                                         depth + 1, ref drawn, forcedColor,
                                         colorFade, hostDocForXref, currentXrefName, currentHostDir,
-                                        skipTopLevelFrustumBounds: blkUsedIdx);
+                                        skipTopLevelFrustumBounds: blkUsedIdx, parentStroke: stroke);
                                 }
                             }
                         }
@@ -1589,7 +1617,10 @@ namespace AiDwgCore
                         if (att == null || att.IsInvisible || string.IsNullOrWhiteSpace(att.Value))
                             continue;
                         bool attHighlighted = highlightHandles != null && highlightHandles.Contains(att.Handle);
-                        var attCol = attHighlighted ? new RgbColor(225, 0, 120) : ResolveEntityColor(att, effLayer, forcedColor);
+                        var attLayer = att.Layer == null || att.Layer.Name == "0" ? effLayer : att.Layer;
+                        if (!IsLayerVisible(attLayer, vpFrozenLayers)) continue;
+                        var attCol = attHighlighted ? new RgbColor(225, 0, 120)
+                            : ResolveEntityColor(att, attLayer, forcedColor, stroke.Color, canvas);
                         if (!attHighlighted && colorFade > 0.01)
                             attCol = ApplyWhiteFade(attCol, colorFade);
 

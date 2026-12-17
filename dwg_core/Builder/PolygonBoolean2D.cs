@@ -35,42 +35,9 @@ namespace AiDwgCore.Builder
 
         // ===================== CORE POLYGON MATH =====================
 
-        public static double SignedArea(IList<XY> ring)
-        {
-            if (ring == null || ring.Count < 3) return 0.0;
-            double sum = 0.0;
-            for (int i = 0; i < ring.Count; i++)
-            {
-                XY a = ring[i];
-                XY b = ring[(i + 1) % ring.Count];
-                sum += a.X * b.Y - b.X * a.Y;
-            }
-            return sum * 0.5;
-        }
+        public static double SignedArea(IList<XY> ring) => GeometryMath2D.ComputePolygonSignedArea(ring);
 
-        public static XY Centroid(IList<XY> ring)
-        {
-            if (ring == null || ring.Count == 0) return new XY(0, 0);
-            if (ring.Count < 3)
-            {
-                double sx = 0, sy = 0;
-                foreach (var p in ring) { sx += p.X; sy += p.Y; }
-                return new XY(sx / ring.Count, sy / ring.Count);
-            }
-            double a2 = 0.0, cx = 0.0, cy = 0.0;
-            for (int i = 0; i < ring.Count; i++)
-            {
-                XY p0 = ring[i];
-                XY p1 = ring[(i + 1) % ring.Count];
-                double cross = p0.X * p1.Y - p1.X * p0.Y;
-                a2 += cross;
-                cx += (p0.X + p1.X) * cross;
-                cy += (p0.Y + p1.Y) * cross;
-            }
-            if (Math.Abs(a2) < 1e-9)
-                return new XY(ring.Average(p => p.X), ring.Average(p => p.Y));
-            return new XY(cx / (3.0 * a2), cy / (3.0 * a2));
-        }
+        public static XY Centroid(IList<XY> ring) => GeometryMath2D.ComputePolygonCentroid(ring);
 
         /// <summary>
         /// Exact even-odd / non-zero ray-cast point-in-polygon test.
@@ -670,6 +637,33 @@ namespace AiDwgCore.Builder
 
         // ===================== INTERNAL HELPERS =====================
 
+        internal static bool IsUsableRing(IList<XY> ring)
+        {
+            double area = Math.Abs(SignedArea(ring));
+            return area > AreaEps && !double.IsInfinity(area);
+        }
+
+        public static bool IsSimpleRing(IList<XY> ring)
+        {
+            if (!IsUsableRing(ring)) return false;
+            var poly = new ACadSharp.Entities.LwPolyline { IsClosed = true };
+            var bounds = Box2D.Empty;
+            for (int i = 0; i < ring.Count; i++)
+            {
+                poly.Vertices.Add(new ACadSharp.Entities.LwPolyline.Vertex(ring[i]));
+                bounds.Include(ring[i]);
+            }
+            if (!bounds.IsValid) return false;
+            double diag = Math.Sqrt(bounds.Width * bounds.Width + bounds.Height * bounds.Height);
+            var item = new SpatialItem { Entity = poly, WorldTransform = Xform2D.Identity, WorldBounds = bounds };
+            var tree = new RTree2D<SpatialItem>();
+            tree.Insert(bounds, item);
+            int limit = Math.Max(20000, ring.Count * 16);
+            var hits = EntitySnaps.Intersections(tree, bounds.Center, diag,
+                maxPairs: limit, maxPieces: Math.Max(20000, ring.Count + 1));
+            return hits.Complete && hits.Points.Count == 0 && hits.Overlaps.Count == 0;
+        }
+
         private static List<List<XY>> NormalizePolySet(IList<List<XY>> raw)
         {
             var res = new List<List<XY>>();
@@ -677,7 +671,7 @@ namespace AiDwgCore.Builder
             foreach (var r in raw)
             {
                 var clean = ProceduralGeometry.CleanPolylinePoints(r, true, 1e-5);
-                if (clean.Count >= 3 && Math.Abs(SignedArea(clean)) > AreaEps)
+                if (IsUsableRing(clean))
                     res.Add(clean);
             }
             return res;

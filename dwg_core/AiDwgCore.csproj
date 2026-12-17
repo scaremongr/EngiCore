@@ -62,8 +62,17 @@
     <Compile Include="Core\TextMetrics.cs" />
     <Compile Include="Core\XrefResolver.cs" />
     <Compile Include="Spatial\GeometryMath2D.cs" />
+    <Compile Include="Spatial\EntitySnaps.cs" />
+    <Compile Include="Spatial\EntitySnaps.KeyPoints.cs" />
+    <Compile Include="Spatial\EntitySnaps.Projections.cs" />
+    <Compile Include="Spatial\CurveProjection2D.cs" />
+    <Compile Include="Spatial\CurveIntersections2D.cs" />
+    <Compile Include="Spatial\ConicIntersections2D.cs" />
+    <Compile Include="Spatial\PolynomialRoots.cs" />
     <Compile Include="Spatial\RTree2D.cs" />
     <Compile Include="Spatial\SpatialIndexer.cs" />
+    <Compile Include="Spatial\SpatialClip.cs" />
+    <Compile Include="Spatial\VisibleCurve2D.cs" />
     <Compile Include="Spatial\TopologyEngine.cs" />
     <Compile Include="Spatial\ProjectCoordinator.cs" />
     <Compile Include="Spatial\MepNetworkAnalyzer.cs" />
@@ -92,6 +101,7 @@
     <Compile Include="Builder\AnnotationLayoutSolver.cs" />
     <Compile Include="Builder\DwgBuilder.cs" />
     <Compile Include="Builder\DwgGeometryModifier.cs" />
+    <Compile Include="Builder\CurveEditing2D.cs" />
     <Compile Include="Builder\XrefManager.cs" />
     <Compile Include="Builder\BlockLibraryImporter.cs" />
     <Compile Include="Builder\AutoDimensionEngine.cs" />
@@ -106,6 +116,18 @@
     <Compile Include="Builder\Macros\DetailAndStructuralGenerator.cs" />
     <Compile Include="Builder\Macros\RoadAndTrussGenerator.cs" />
     <Compile Include="Tests\DwgCoreSelfTests.cs" />
+    <Compile Include="Tests\GeometryBatchTests.cs" />
+    <Compile Include="Tests\GeometryEditTests.cs" />
+    <Compile Include="Tests\CadSceneTests.cs" />
+    <Compile Include="Tests\CurveProjectionTests.cs" />
+    <Compile Include="Tests\CurveIntersectionTests.cs" />
+    <Compile Include="Tests\PolylineSelfIntersectionTests.cs" />
+    <Compile Include="Tests\KeyPointSnapTests.cs" />
+    <Compile Include="Tests\CurveEditingTests.cs" />
+    <Compile Include="Tests\OccurrenceTests.cs" />
+    <Compile Include="Tests\EllipticClipTests.cs" />
+    <Compile Include="Tests\ConicContactTests.cs" />
+    <Compile Include="Tests\BlockRenderingTests.cs" />
     <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />

@@ -189,14 +189,9 @@ namespace AiDwgCore.Core
         /// <summary>
         /// Resolves effective dash array in drawing units for an entity/layer, or null for solid Continuous line.
         /// </summary>
-        public static double[] ResolveDashPatternUnits(Entity ent, Layer parentLayer, double globalLtScale = 1.0)
+        public static double[] ResolveDashPatternUnits(Entity ent, LineType lt, double globalLtScale = 1.0)
         {
             if (ent == null) return null;
-            LineType lt = ent.LineType;
-            if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
-                lt = ent.Layer?.LineType ?? parentLayer?.LineType;
-            if (lt == null || lt.Name.Equals("ByBlock", StringComparison.OrdinalIgnoreCase))
-                lt = parentLayer?.LineType;
             if (lt == null || lt.Name.Equals("Continuous", StringComparison.OrdinalIgnoreCase))
                 return null;
 
@@ -231,20 +226,19 @@ namespace AiDwgCore.Core
             return null;
         }
 
-        public static double ResolveLineWeightMm(Entity ent, Layer parentLayer)
+        public static double ResolveLineWeightMm(Entity ent, Layer effectiveLayer, double? blockWeight = null)
         {
             LineWeightType lw = ent?.LineWeight ?? LineWeightType.ByLayer;
-            if (lw == LineWeightType.ByLayer)
-                lw = ent?.Layer?.LineWeight ?? parentLayer?.LineWeight ?? LineWeightType.Default;
-            else if (lw == LineWeightType.ByBlock && parentLayer != null)
-                lw = parentLayer.LineWeight;
+            if (lw == LineWeightType.ByBlock && blockWeight.HasValue) return blockWeight.Value;
+            if (lw == LineWeightType.ByLayer || lw == LineWeightType.ByBlock)
+                lw = effectiveLayer?.LineWeight ?? ent?.Layer?.LineWeight ?? LineWeightType.Default;
 
             int val = (int)lw;
             if (val > 0 && val <= 211)
                 return val / 100.0; // ACadSharp LineWeightType enum values are hundredths of mm (e.g. W50 = 50 -> 0.50 mm)
 
             // Heuristic default by layer role per GOST 2.303
-            string lyr = (ent?.Layer?.Name ?? parentLayer?.Name ?? "").ToUpperInvariant();
+            string lyr = (effectiveLayer?.Name ?? ent?.Layer?.Name ?? "").ToUpperInvariant();
             if (lyr.Contains("РАМК") || lyr.Contains("FRAME") || lyr.Contains("СТЕН") || lyr.Contains("WALL") || lyr.Contains("КОНСТР"))
                 return 0.50;
             if (lyr.Contains("ОС") || lyr.Contains("AXIS") || lyr.Contains("РАЗМ") || lyr.Contains("DIM") || lyr.Contains("ШТРИХ") || lyr.Contains("HATCH"))
@@ -395,11 +389,12 @@ namespace AiDwgCore.Core
 
             var textStyle = EnsureGostTextStyle(doc);
             var tickBlk = EnsureArchTickBlock(doc);
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
 
             var dsNew = new DimensionStyle(name)
             {
                 Style = textStyle,
-                ScaleFactor = Math.Max(0.1, scaleDenom),
+                ScaleFactor = Math.Max(1e-6, Math.Max(0.1, scaleDenom) / mmPerUnit),
                 TextHeight = 2.5,
                 ArrowSize = 2.0,
                 TickSize = 1.8,

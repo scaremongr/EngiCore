@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using AiDwgCore.Builder;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -33,16 +34,7 @@ namespace AiDwgCore.Core
             "import_gis_to_dwg", "publish_dwg_album", "auto_dimension_drawing", "merge_pdf"
         };
 
-        public static readonly string[] AllowedModifyActions =
-        {
-            "add", "delete", "erase", "remove", "move", "translate",
-            "rotate", "scale", "mirror", "copy", "array",
-            "set_properties", "change_properties", "stretch", "offset",
-            "clip_to_polygon", "trim_to_polygon", "clip",
-            "match_properties", "clone_style", "resolve_overlaps",
-            "attach_xref", "bind_xref", "detach_xref", "fix_xref_paths",
-            "run_script", "cad_script", "script"
-        };
+        public static readonly string[] AllowedModifyActions = DwgGeometryModifier.ActionNames();
 
         public static readonly string[] Capabilities =
         {
@@ -65,19 +57,8 @@ namespace AiDwgCore.Core
 
         public static void ValidateModifyGeometryActions(JObject req)
         {
-            if (req == null) return;
-            var ops = req["operations"] as JArray;
-            if (ops == null) return;
-            var allowed = new System.Collections.Generic.HashSet<string>(AllowedModifyActions, StringComparer.OrdinalIgnoreCase);
-            foreach (var token in ops)
-            {
-                if (!(token is JObject opObj)) continue;
-                string act = (opObj.Value<string>("action") ?? opObj.Value<string>("op") ?? "").Trim().ToLowerInvariant();
-                if (!string.IsNullOrEmpty(act) && !allowed.Contains(act))
-                {
-                    throw new ArgumentException($"Несовместимое действие записи modify_geometry: '{act}'.");
-                }
-            }
+            if (req?["operations"] is JArray ops)
+                DwgGeometryModifier.ValidateActionNames(ops);
         }
     }
 
