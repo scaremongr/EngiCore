@@ -29,10 +29,10 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `SYNC01` | Формат `project_twin.json` (оси, отметки, помещения, проёмы, нагрузки, шифры) | — | К работе | `src/core/contracts/`, `src/core/AiAgentToolSchemas.cpp` |
-| `SYNC02` | Граф зависимостей артефактов и контроль устаревания (SHA-256) | `SYNC01` | К работе | `src/core/engineering/AiCrossSourceLinker.*`, `src/core/runtime/AiProjectKnowledgeIndex.*` |
-| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | К работе | `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp`, `src/core/documents/` |
-| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | К работе | `src/core/runtime/AiContextBudgetManager.*`, `src/ui/AiChatSessionPane.cpp` |
+| `SYNC01` | Формат `project_twin.json` (оси, отметки, помещения, проёмы, нагрузки, шифры) | — | Готово (`feat/p6-building-ir`, Windows CI) | `src/core/twin/AiBuildingIr.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC02` | Граф зависимостей артефактов и контроль устаревания (SHA-256) | `SYNC01` | Готово (`feat/p6-building-ir`, Windows CI) | `src/core/twin/AiProjectTwinSync.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | Ядро готово (`feat/p6-building-ir`); UI/DWG-хуки — далее | `src/core/twin/AiProjectTwinSync.*` (`sheet_overrides.json`, `buildCascadePlan`, `IR_*`), далее `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp` |
+| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | Ядро готово (`feat/p6-building-ir`); инжект в `AiChatSessionPane` — далее | `src/core/twin/AiProjectTwinSync.*` (`generateProjectDigest`, `findProjectTwinInFolder`), далее `src/ui/AiChatSessionPane.cpp` |
 
 ### Детализация `P6`
 *(Технический контракт, правила валидации, формат `diff_project_twin` и схема `sheet_overrides.json` зафиксированы в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md) и примере [`project_twin.example.json`](../../examples/house_2f_pilot/00_Brief/project_twin.example.json).)*

@@ -1,0 +1,633 @@
+#include "AiAgentService.h"
+#include "AiTestFixtures.h"
+#include "AiToolAccessPolicy.h"
+#include "twin/AiBuildingIr.h"
+#include "twin/AiProjectTwinSync.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include <cmath>
+
+class tst_AiTwin : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void testSync01LoadResolveAndValidatePilotExample();
+    void testSync01ValidatorDefectsAllSixRules();
+    void testSync02SemanticDiffAxisBShiftAndStaleArtifacts();
+    void testSync02CheckProjectSyncAndCascadePlan();
+    void testSync03And04SheetOverridesAndCompactDigest();
+    void testAgentServiceTwinToolsEndToEnd();
+};
+
+namespace {
+
+QString findPilotTwinExamplePath()
+{
+    QStringList roots;
+    roots << QDir::currentPath();
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        QDir d(appDir);
+        for (int i = 0; i < 7; ++i) {
+            const QString p = d.absolutePath();
+            if (!roots.contains(p)) roots << p;
+            if (!d.cdUp()) break;
+        }
+    }
+    const QString rel = QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json");
+    for (const QString &base : roots) {
+        const QString cand = QDir(base).filePath(rel);
+        if (QFileInfo::exists(cand) && QFileInfo(cand).isFile()) {
+            return QDir::cleanPath(QFileInfo(cand).absoluteFilePath());
+        }
+    }
+    return {};
+}
+
+bool hasIssueCode(const AiIrValidationReport &rep, int expectedRule, const QString &expectedCode)
+{
+    for (const AiIrValidationIssue &iss : rep.errors) {
+        if ((expectedRule <= 0 || iss.rule == expectedRule) && iss.code == expectedCode) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool writeTextFile(const QString &path, const QByteArray &content)
+{
+    const QFileInfo fi(path);
+    if (!fi.absolutePath().isEmpty()) {
+        QDir().mkpath(fi.absolutePath());
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return f.write(content) == content.size();
+}
+
+} // namespace
+
+void tst_AiTwin::testSync01LoadResolveAndValidatePilotExample()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY2(!exPath.isEmpty(), "Missing examples/house_2f_pilot/00_Brief/project_twin.example.json");
+
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    QCOMPARE(ir.schemaVersion, 1);
+    QCOMPARE(ir.project.code, QStringLiteral("2026-ИЖС-01"));
+    QCOMPARE(ir.project.standardsProfile, QStringLiteral("RU_GOST"));
+    QCOMPARE(ir.grid.x.size(), 4);
+    QCOMPARE(ir.grid.y.size(), 3);
+    QCOMPARE(ir.levels.size(), 4);
+    QCOMPARE(ir.wallTypes.size(), 3);
+    QCOMPARE(ir.walls.size(), 16);
+    QCOMPARE(ir.openings.size(), 16);
+    QCOMPARE(ir.shafts.size(), 2);
+    QCOMPARE(ir.rooms.size(), 12);
+    QCOMPARE(ir.artifacts.size(), 8);
+
+    const AiIrValidationReport report = ir.validate();
+    QString errDump;
+    if (!report.errors.isEmpty()) {
+        errDump = QString::fromUtf8(QJsonDocument(report.toJson()).toJson(QJsonDocument::Compact));
+    }
+    QVERIFY2(report.ok && report.errors.isEmpty(), qPrintable(errDump));
+
+    // Coordinate resolver checks
+    const AiBuildingWall *tamburWall = ir.findWall(QStringLiteral("W1_TAMBUR"));
+    QVERIFY(tamburWall != nullptr);
+    AiPoint2dMm pt;
+    QVERIFY(ir.resolveAnchor(tamburWall->from, pt, &err));
+    QVERIFY(std::abs(pt.xMm - 4200.0) < 1e-6);
+    QVERIFY(std::abs(pt.yMm - 2160.0) < 1e-6);
+
+    const AiBuildingWall *southWall = ir.findWall(QStringLiteral("W1_SOUTH"));
+    QVERIFY(southWall != nullptr);
+    AiResolvedWall rw;
+    QVERIFY(ir.resolveWall(*southWall, rw, &err));
+    QVERIFY(std::abs(rw.lengthMm - 10200.0) < 1e-6);
+    QVERIFY(std::abs(rw.thicknessMm - 400.0) < 1e-6);
+    QVERIFY(rw.loadBearing);
+
+    const AiBuildingShaft *stair = ir.findShaft(QStringLiteral("SHAFT_STAIR"));
+    QVERIFY(stair != nullptr);
+    AiRectMm stairRect;
+    QVERIFY(ir.resolveShaftBounds(*stair, stairRect, &err));
+    QVERIFY(std::abs(stairRect.minX - 4325.0) < 1e-6);
+    QVERIFY(std::abs(stairRect.minY - 4325.0) < 1e-6);
+    QVERIFY(std::abs(stairRect.maxX - 7075.0) < 1e-6);
+    QVERIFY(std::abs(stairRect.maxY - 8800.0) < 1e-6);
+
+    // JSON round-trip preserves canonical model SHA-256; artifact hash stamps do not mutate model SHA-256
+    const QString sha1 = ir.computeModelSha256();
+    AiBuildingIr roundTrip;
+    QVERIFY2(AiBuildingIr::fromJson(ir.toJson(true), roundTrip, &err), qPrintable(err));
+    QCOMPARE(roundTrip.computeModelSha256(), sha1);
+
+    roundTrip.artifacts[0].sourceIrSha256 = sha1;
+    roundTrip.artifacts[0].fileSha256 = QStringLiteral("abcdef");
+    QCOMPARE(roundTrip.computeModelSha256(), sha1);
+
+    // Error handling on invalid inputs
+    AiBuildingIr badIr;
+    QVERIFY(!AiBuildingIr::loadFromFile(QStringLiteral("/nonexistent/missing_twin_123.json"), badIr, &err));
+    QVERIFY(!err.isEmpty());
+
+    QJsonObject badVerObj = ir.toJson(true);
+    badVerObj.insert(QStringLiteral("schema_version"), 99);
+    QVERIFY(!AiBuildingIr::fromJson(badVerObj, badIr, &err));
+    QVERIFY(!err.isEmpty());
+}
+
+void tst_AiTwin::testSync01ValidatorDefectsAllSixRules()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    AiBuildingIr baseIr;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, baseIr, &err), qPrintable(err));
+
+    // Rule 1: duplicate case-insensitive ID
+    {
+        AiBuildingIr ir = baseIr;
+        ir.walls[1].id = QStringLiteral("w1_south");
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 1, QStringLiteral("duplicate_id")));
+    }
+
+    // Rule 2a: non-monotonic X grid
+    {
+        AiBuildingIr ir = baseIr;
+        ir.grid.x[2].coordMm = 4200.0; // equal to axis "2"
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 2, QStringLiteral("non_monotonic_grid")));
+    }
+
+    // Rule 2b: non-monotonic Y grid
+    {
+        AiBuildingIr ir = baseIr;
+        ir.grid.y[2].coordMm = 4000.0; // < axis "Б" (4200)
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 2, QStringLiteral("non_monotonic_grid")));
+    }
+
+    // Rule 2c: storey step < 2000 mm
+    {
+        AiBuildingIr ir = baseIr;
+        ir.levels[2].elevationMm = 1800.0; // L1=0 -> L2=1800 (<2000)
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 2, QStringLiteral("level_step_too_small")));
+    }
+
+    // Rule 3: dangling host_wall_id reference
+    {
+        AiBuildingIr ir = baseIr;
+        ir.openings[0].hostWallId = QStringLiteral("W_DOES_NOT_EXIST");
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 3, QStringLiteral("invalid_host_wall_ref")));
+    }
+
+    // Rule 4a: window extending outside host wall length
+    {
+        AiBuildingIr ir = baseIr;
+        for (AiBuildingOpening &o : ir.openings) {
+            if (o.id == QLatin1String("WIN_1_S1")) {
+                o.offsetMm = 9000.0; // 9000 + 1800 = 10800 > 10200
+                break;
+            }
+        }
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 4, QStringLiteral("opening_out_of_wall_bounds")));
+    }
+
+    // Rule 4b: two overlapping openings on the same wall
+    {
+        AiBuildingIr ir = baseIr;
+        for (AiBuildingOpening &o : ir.openings) {
+            if (o.id == QLatin1String("WIN_1_S2")) {
+                o.offsetMm = 2500.0; // overlaps WIN_1_S1 [1200..3000]
+                break;
+            }
+        }
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 4, QStringLiteral("opening_overlap")));
+    }
+
+    // Rule 4c: pier between adjacent openings < 100 mm
+    {
+        AiBuildingIr ir = baseIr;
+        for (AiBuildingOpening &o : ir.openings) {
+            if (o.id == QLatin1String("WIN_1_S2")) {
+                o.offsetMm = 3050.0; // 50 mm pier after WIN_1_S1 [1200..3000]
+                break;
+            }
+        }
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 4, QStringLiteral("opening_pier_too_narrow")));
+    }
+
+    // Rule 5a: load-bearing wall cutting stair shaft on L2
+    {
+        AiBuildingIr ir = baseIr;
+        AiBuildingWall badWall;
+        badWall.id = QStringLiteral("W2_BAD_STAIR_CUT");
+        badWall.level = QStringLiteral("L2");
+        badWall.type = QStringLiteral("WT_INT_250");
+        badWall.from = AiAxisAnchor{QStringLiteral("2"), QStringLiteral("Б"), 0.0, 2000.0, false, true};
+        badWall.to = AiAxisAnchor{QStringLiteral("3"), QStringLiteral("Б"), 0.0, 2000.0, false, true};
+        ir.walls.append(badWall);
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 5, QStringLiteral("shaft_cut_by_load_bearing_wall")));
+    }
+
+    // Rule 5b: wet_mep shaft placed outside wet zone
+    {
+        AiBuildingIr ir = baseIr;
+        for (AiBuildingShaft &s : ir.shafts) {
+            if (s.id == QLatin1String("SHAFT_WET_1")) {
+                s.anchor.dxMm = -2000.0; // falls into dry hall R102 / R201
+                break;
+            }
+        }
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 5, QStringLiteral("wet_shaft_outside_wet_zone")));
+    }
+
+    // Rule 6a: total area mismatch > 5%
+    {
+        AiBuildingIr ir = baseIr;
+        ir.project.totalAreaM2 = 220.0;
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 6, QStringLiteral("project_total_area_mismatch")));
+    }
+
+    // Rule 6b: breaker exceeds cable ampacity
+    {
+        AiBuildingIr ir = baseIr;
+        ir.mep.electricalPanels[0].groups[0].breaker = QStringLiteral("C32"); // 3x1.5 cable allows 19A
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 6, QStringLiteral("group_breaker_exceeds_cable_ampacity")));
+    }
+
+    // Rule 6c: boiler underpowered
+    {
+        AiBuildingIr ir = baseIr;
+        ir.mep.heating.boilerKw = 10.0; // < designHeatLossKw 14.5
+        const AiIrValidationReport rep = ir.validate();
+        QVERIFY(!rep.ok);
+        QVERIFY(hasIssueCode(rep, 6, QStringLiteral("boiler_underpowered")));
+    }
+}
+
+void tst_AiTwin::testSync02SemanticDiffAxisBShiftAndStaleArtifacts()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    AiBuildingIr oldIr;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, oldIr, &err), qPrintable(err));
+
+    // Identical diff
+    const AiTwinDiffReport noDiff = AiProjectTwinSync::diffProjectTwin(oldIr, oldIr);
+    QVERIFY(noDiff.ok);
+    QVERIFY(!noDiff.hasChanges);
+    QCOMPARE(noDiff.oldIrSha256, noDiff.newIrSha256);
+    QVERIFY(noDiff.staleArtifacts.isEmpty());
+
+    // Shift axis Б: 4200 -> 4600
+    AiBuildingIr newIr = oldIr;
+    bool shifted = false;
+    for (AiGridAxis &ax : newIr.grid.y) {
+        if (ax.id == QStringLiteral("Б")) {
+            ax.coordMm = 4600.0;
+            shifted = true;
+            break;
+        }
+    }
+    QVERIFY(shifted);
+
+    const AiTwinDiffReport diff = AiProjectTwinSync::diffProjectTwin(oldIr, newIr);
+    QVERIFY(diff.ok);
+    QVERIFY(diff.hasChanges);
+    QVERIFY(diff.oldIrSha256 != diff.newIrSha256);
+    QCOMPARE(diff.axesChanged.size(), 1);
+    QCOMPARE(diff.axesChanged.first().axis, QStringLiteral("y:Б"));
+    QCOMPARE(diff.axesChanged.first().fromMm, 4200.0);
+    QCOMPARE(diff.axesChanged.first().toMm, 4600.0);
+
+    QVERIFY(diff.elementsModified.contains(QStringLiteral("wall:W1_AXIS_B")));
+    QVERIFY(diff.elementsModified.contains(QStringLiteral("wall:W2_AXIS_B_WEST")));
+    QVERIFY(diff.elementsModified.contains(QStringLiteral("wall:W2_AXIS_B_EAST")));
+    QVERIFY(diff.elementsModified.contains(QStringLiteral("shaft:SHAFT_STAIR")));
+    QVERIFY(diff.elementsModified.contains(QStringLiteral("shaft:SHAFT_WET_1")));
+
+    // Topological stale propagation reaches every downstream artifact including album_pdf
+    QCOMPARE(diff.staleArtifacts.size(), 8);
+    QCOMPARE(diff.staleArtifacts.first(), QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    QVERIFY(diff.staleArtifacts.contains(QStringLiteral("01_AR/AR_02_Plan_2F.dwg")));
+    QVERIFY(diff.staleArtifacts.contains(QStringLiteral("03_MEP/EOM_01_Plan_and_Schematic.dwg")));
+    QVERIFY(diff.staleArtifacts.contains(QStringLiteral("04_Docs/BOQ_House_2F.xlsx")));
+    QVERIFY(diff.staleArtifacts.contains(QStringLiteral("04_Docs/PZ_House_2F.docx")));
+    QCOMPARE(diff.staleArtifacts.last(), QStringLiteral("05_PDF/2026-IJS-01_Full_Album.pdf"));
+
+    // Derived deltas for room area and panel electrical load
+    AiBuildingIr areaPowerIr = oldIr;
+    for (AiBuildingRoom &r : areaPowerIr.rooms) {
+        if (r.id == QLatin1String("R103")) {
+            r.areaM2 = 35.1;
+            break;
+        }
+    }
+    areaPowerIr.mep.electricalPanels[0].groups[0].powerKw = 2.4;
+    const AiTwinDiffReport deltaDiff = AiProjectTwinSync::diffProjectTwin(oldIr, areaPowerIr);
+    QVERIFY(deltaDiff.ok);
+    bool hasRoomDelta = false;
+    bool hasPowerDelta = false;
+    for (const AiDerivedDelta &d : deltaDiff.derivedDeltas) {
+        if (d.kind == QLatin1String("room_area") && d.id == QLatin1String("room:R103")) {
+            hasRoomDelta = (std::abs(d.fromValue - 32.6) < 1e-3 && std::abs(d.toValue - 35.1) < 1e-3);
+        }
+        if (d.kind == QLatin1String("total_electrical_power")) {
+            hasPowerDelta = (std::abs(d.fromValue - 22.0) < 1e-3 && std::abs(d.toValue - 23.2) < 1e-3);
+        }
+    }
+    QVERIFY(hasRoomDelta);
+    QVERIFY(hasPowerDelta);
+}
+
+void tst_AiTwin::testSync02CheckProjectSyncAndCascadePlan()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projRoot = tmp.path();
+    const QString twinPath = QDir(projRoot).filePath(QStringLiteral("00_Brief/project_twin.json"));
+
+    for (const AiTwinArtifact &a : ir.artifacts) {
+        const QString p = QDir(projRoot).filePath(a.path);
+        QVERIFY(writeTextFile(p, QByteArray("synthetic_v1_") + a.logicalId.toUtf8()));
+        QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, a.logicalId, projRoot, &err), qPrintable(err));
+    }
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    const AiProjectSyncReport syncOk = AiProjectTwinSync::checkProjectSyncFromFile(twinPath);
+    QVERIFY2(syncOk.ok, qPrintable(syncOk.error));
+    QVERIFY(syncOk.inSync);
+    QCOMPARE(syncOk.totalArtifacts, 8);
+    QCOMPARE(syncOk.upToDateCount, 8);
+    QCOMPARE(syncOk.staleCount, 0);
+    QCOMPARE(syncOk.missingCount, 0);
+
+    // Modify ar_plan_1f on disk -> ar_plan_1f modified_externally, downstream stale_dependency, siblings up_to_date
+    const QString plan1fPath = QDir(projRoot).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    QVERIFY(writeTextFile(plan1fPath, QByteArray("modified_ar_plan_1f_bytes")));
+
+    const AiProjectSyncReport syncDiskEdit = AiProjectTwinSync::checkProjectSyncFromFile(twinPath);
+    QVERIFY(syncDiskEdit.ok);
+    QVERIFY(!syncDiskEdit.inSync);
+    auto stateFor = [&](const QString &logicalId) -> QString {
+        for (const AiArtifactSyncStatus &s : syncDiskEdit.artifacts) {
+            if (s.logicalId == logicalId) return s.state;
+        }
+        return {};
+    };
+    QCOMPARE(stateFor(QStringLiteral("ar_plan_1f")), QStringLiteral("modified_externally"));
+    QCOMPARE(stateFor(QStringLiteral("ar_plan_2f")), QStringLiteral("stale_dependency"));
+    QCOMPARE(stateFor(QStringLiteral("mep_eom")), QStringLiteral("stale_dependency"));
+    QCOMPARE(stateFor(QStringLiteral("boq_xlsx")), QStringLiteral("stale_dependency"));
+    QCOMPARE(stateFor(QStringLiteral("pz_docx")), QStringLiteral("stale_dependency"));
+    QCOMPARE(stateFor(QStringLiteral("album_pdf")), QStringLiteral("stale_dependency"));
+    QCOMPARE(stateFor(QStringLiteral("ar_sec_fac")), QStringLiteral("up_to_date"));
+    QCOMPARE(stateFor(QStringLiteral("kr_main")), QStringLiteral("up_to_date"));
+
+    // Restore file and shift axis Б in project_twin.json -> all 8 artifacts stale
+    QVERIFY(writeTextFile(plan1fPath, QByteArray("synthetic_v1_ar_plan_1f")));
+    for (AiGridAxis &ax : ir.grid.y) {
+        if (ax.id == QStringLiteral("Б")) {
+            ax.coordMm = 4600.0;
+            break;
+        }
+    }
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    const AiProjectSyncReport syncIrShifted = AiProjectTwinSync::checkProjectSyncFromFile(twinPath);
+    QVERIFY(syncIrShifted.ok);
+    QVERIFY(!syncIrShifted.inSync);
+    QCOMPARE(syncIrShifted.staleCount, 8);
+    QCOMPARE(syncIrShifted.staleArtifacts.size(), 8);
+
+    const AiCascadePlan plan = AiProjectTwinSync::buildCascadePlan(ir, syncIrShifted);
+    QVERIFY(plan.ok);
+    QVERIFY(plan.requiresUserApproval);
+    QCOMPARE(plan.steps.size(), 8);
+    QCOMPARE(plan.steps.first().logicalId, QStringLiteral("ar_plan_1f"));
+    QVERIFY(plan.steps.first().preservesUserLayers);
+    QCOMPARE(plan.steps.last().logicalId, QStringLiteral("album_pdf"));
+
+    QVERIFY(AiProjectTwinSync::isIrManagedLayer(QStringLiteral("IR_Стены_Наруж")));
+    QVERIFY(AiProjectTwinSync::isIrManagedLayer(QStringLiteral("ir_axes")));
+    QVERIFY(!AiProjectTwinSync::isIrManagedLayer(QStringLiteral("USER_Заметки")));
+}
+
+void tst_AiTwin::testSync03And04SheetOverridesAndCompactDigest()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ovPath = QDir(tmp.path()).filePath(QStringLiteral("00_Brief/sheet_overrides.json"));
+
+    AiSheetOverrides ov;
+    ov.projectCode = ir.project.code;
+    ov.upsertOverride(AiSheetAnnotationOverride{
+        QStringLiteral("dim:axis:1-2"), QStringLiteral("AR-1"), 0.0, 250.0, false, QString(), false, QStringLiteral("Сдвиг размерной цепи")
+    });
+    ov.upsertOverride(AiSheetAnnotationOverride{
+        QStringLiteral("tag:room:103"), QStringLiteral("AR-1"), -150.0, 100.0, true, QStringLiteral("Гостиная 32.6"), false, QString()
+    });
+    ov.upsertOverride(AiSheetAnnotationOverride{
+        QStringLiteral("callout:stair:SHAFT_STAIR"), QStringLiteral("AR-1"), 0.0, 0.0, false, QString(), true, QString()
+    });
+    ov.upsertOverride(AiSheetAnnotationOverride{
+        QStringLiteral("tag:room:R999"), QStringLiteral("AR-1"), 10.0, 20.0, false, QString(), false, QString()
+    });
+
+    // Test upsert replaces existing key rather than duplicating
+    ov.upsertOverride(AiSheetAnnotationOverride{
+        QStringLiteral("dim:axis:1-2"), QStringLiteral("AR-1"), 0.0, 320.0, false, QString(), false, QStringLiteral("Обновлённый сдвиг")
+    });
+    QCOMPARE(ov.overrides.size(), 4);
+
+    QVERIFY2(ov.saveToFile(ovPath, &err), qPrintable(err));
+
+    AiSheetOverrides loaded;
+    QVERIFY2(AiSheetOverrides::loadFromFile(ovPath, loaded, &err), qPrintable(err));
+    QCOMPARE(loaded.overrides.size(), 4);
+    const AiSheetAnnotationOverride *dimOv = loaded.findOverride(QStringLiteral("dim:axis:1-2"), QStringLiteral("AR-1"));
+    QVERIFY(dimOv != nullptr);
+    QCOMPARE(dimOv->offsetDyMm, 320.0);
+
+    const AiSheetAnnotationOverride *roomOv = loaded.findOverride(QStringLiteral("tag:room:103"), QStringLiteral("AR-1"));
+    QVERIFY(roomOv != nullptr);
+    QCOMPARE(roomOv->labelOverride, QStringLiteral("Гостиная 32.6"));
+
+    const QStringList orphaned = loaded.findOrphanedSemanticIds(ir);
+    QCOMPARE(orphaned, QStringList{QStringLiteral("tag:room:R999")});
+
+    // Compact digest generation
+    const AiProjectSyncReport syncRep = AiProjectTwinSync::checkProjectSync(ir, tmp.path(), &loaded);
+    const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(ir, &syncRep, 1800);
+    QVERIFY(!digest.truncated);
+    QVERIFY(digest.estimatedTokens > 50);
+    QVERIFY(digest.estimatedTokens <= 1800);
+    QVERIFY(digest.markdown.contains(QStringLiteral("2026-ИЖС-01")));
+    QVERIFY(digest.markdown.contains(QStringLiteral("4200")));
+    QVERIFY(digest.markdown.contains(QStringLiteral("SHAFT_STAIR")));
+    QVERIFY(digest.markdown.contains(QStringLiteral("152.3")));
+
+    const AiProjectDigest tightDigest = AiProjectTwinSync::generateProjectDigest(ir, &syncRep, 180);
+    QVERIFY(tightDigest.truncated);
+    QVERIFY(tightDigest.estimatedTokens <= 180);
+    QVERIFY(!tightDigest.markdown.isEmpty());
+}
+
+void tst_AiTwin::testAgentServiceTwinToolsEndToEnd()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+
+    const QJsonArray defs = AiAgentService::coreToolDefinitions();
+    QStringList foundTools;
+    for (const QJsonValue &v : defs) {
+        const QJsonObject obj = v.toObject();
+        const QString name = obj.value(QStringLiteral("name")).toString();
+        if (name == QLatin1String("inspect_project_twin") ||
+            name == QLatin1String("validate_project_twin") ||
+            name == QLatin1String("diff_project_twin") ||
+            name == QLatin1String("check_project_sync")) {
+            foundTools.append(name);
+            QCOMPARE(obj.value(QStringLiteral("readOnly")).toBool(false), true);
+            QCOMPARE(obj.value(QStringLiteral("category")).toString(), QStringLiteral("bim"));
+            QVERIFY(AiToolAccessPolicy::hasCoreDescriptor(name));
+        }
+    }
+    QCOMPARE(foundTools.size(), 4);
+
+    AiAgentService svc;
+    QVERIFY(svc.isReadOnlyTool(QStringLiteral("inspect_project_twin")));
+    QVERIFY(svc.isReadOnlyTool(QStringLiteral("validate_project_twin")));
+    QVERIFY(svc.isReadOnlyTool(QStringLiteral("diff_project_twin")));
+    QVERIFY(svc.isReadOnlyTool(QStringLiteral("check_project_sync")));
+
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot();
+
+    QString err;
+    const QJsonObject inspResp = svc.executeTool(
+        QStringLiteral("inspect_project_twin"),
+        QJsonObject{{QStringLiteral("file_path"), exPath}},
+        roCtx);
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(inspResp, true, &err), qPrintable(err));
+    const QJsonObject inspRes = inspResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(!inspRes.value(QStringLiteral("ir_sha256")).toString().isEmpty());
+    QVERIFY(inspRes.value(QStringLiteral("digest")).toObject().value(QStringLiteral("estimated_tokens")).toInt() > 50);
+
+    const QJsonObject valResp = svc.executeTool(
+        QStringLiteral("validate_project_twin"),
+        QJsonObject{{QStringLiteral("file_path"), exPath}},
+        pilotCtx);
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(valResp, true, &err), qPrintable(err));
+    const QJsonObject valRes = valResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(valRes.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(valRes.value(QStringLiteral("error_count")).toInt(-1), 0);
+
+    // Temp workspace for diff_project_twin and check_project_sync
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiBuildingIr oldIr;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, oldIr, &err), qPrintable(err));
+    AiBuildingIr newIr = oldIr;
+    for (AiGridAxis &ax : newIr.grid.y) {
+        if (ax.id == QStringLiteral("Б")) {
+            ax.coordMm = 4600.0;
+            break;
+        }
+    }
+    const QString oldPath = QDir(tmp.path()).filePath(QStringLiteral("00_Brief/old_twin.json"));
+    const QString newPath = QDir(tmp.path()).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    QVERIFY(oldIr.saveToFile(oldPath, &err));
+    QVERIFY(newIr.saveToFile(newPath, &err));
+
+    const QJsonObject diffResp = svc.executeTool(
+        QStringLiteral("diff_project_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path_old"), oldPath},
+            {QStringLiteral("file_path_new"), newPath}
+        },
+        roCtx);
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(diffResp, true, &err), qPrintable(err));
+    const QJsonObject diffRes = diffResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(diffRes.value(QStringLiteral("has_changes")).toBool(), true);
+    QCOMPARE(diffRes.value(QStringLiteral("axes_changed")).toArray().size(), 1);
+    QCOMPARE(diffRes.value(QStringLiteral("stale_artifacts")).toArray().size(), 8);
+
+    const QJsonObject syncResp = svc.executeTool(
+        QStringLiteral("check_project_sync"),
+        QJsonObject{
+            {QStringLiteral("folder_path"), tmp.path()},
+            {QStringLiteral("include_cascade_plan"), true},
+            {QStringLiteral("include_digest"), true}
+        },
+        roCtx);
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(syncResp, true, &err), qPrintable(err));
+    const QJsonObject syncRes = syncResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(syncRes.value(QStringLiteral("in_sync")).toBool(), false);
+    QCOMPARE(syncRes.value(QStringLiteral("missing_count")).toInt(), 8);
+    QCOMPARE(syncRes.value(QStringLiteral("cascade_plan")).toObject().value(QStringLiteral("requires_user_approval")).toBool(), true);
+    QVERIFY(!syncRes.value(QStringLiteral("digest")).toObject().value(QStringLiteral("markdown")).toString().isEmpty());
+
+    // Error path when missing file
+    const QJsonObject badResp = svc.executeTool(
+        QStringLiteral("validate_project_twin"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(tmp.path()).filePath(QStringLiteral("missing.json"))}},
+        roCtx);
+    QVERIFY2(AiTestFixtures::validateToolEnvelope(badResp, false, &err), qPrintable(err));
+}
+
+QTEST_MAIN(tst_AiTwin)
+#include "tst_AiTwin.moc"

@@ -128,6 +128,8 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiSecurityDecisionJournal.h
     src/core/security/AiUnifiedPolicyEngine.h
     src/core/security/AiVisionPrivacyGate.h
+    src/core/twin/AiBuildingIr.h
+    src/core/twin/AiProjectTwinSync.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
     src/core/AiPrivacyShield.h
@@ -228,6 +230,8 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiSecurityDecisionJournal.cpp
     src/core/security/AiUnifiedPolicyEngine.cpp
     src/core/security/AiVisionPrivacyGate.cpp
+    src/core/twin/AiBuildingIr.cpp
+    src/core/twin/AiProjectTwinSync.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
     src/core/AiPrivacyShield.cpp
@@ -491,6 +495,17 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreEngTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
     add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests)
+
+    add_executable(AiCoreTwinTests
+        tests/tst_AiTwin.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreTwinTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml)
+    if(MSVC)
+        target_compile_options(AiCoreTwinTests PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
+    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests)
 
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests
