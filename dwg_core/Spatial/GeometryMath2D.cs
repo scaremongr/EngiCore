@@ -455,7 +455,8 @@ namespace AiDwgCore.Spatial
         }
 
         internal int Count => lightweight?.Vertices?.Count ?? classic?.Vertices?.Count ?? 0;
-        internal int Segments => Count < 2 ? 0 : Count - ((lightweight?.IsClosed ?? classic.IsClosed) ? 0 : 1);
+        internal bool IsClosed => lightweight?.IsClosed ?? classic?.IsClosed ?? false;
+        internal int Segments => Count < 2 ? 0 : Count - (IsClosed ? 0 : 1);
         internal XY Point(int i)
         {
             if (lightweight != null) return lightweight.Vertices[i].Location;

@@ -119,6 +119,7 @@
     <Compile Include="Tests\CadSceneTests.cs" />
     <Compile Include="Tests\CurveProjectionTests.cs" />
     <Compile Include="Tests\CurveIntersectionTests.cs" />
+    <Compile Include="Tests\PolylineSelfIntersectionTests.cs" />
     <Compile Include="Tests\OccurrenceTests.cs" />
     <Compile Include="Tests\EllipticClipTests.cs" />
     <Compile Include="Tests\ConicContactTests.cs" />

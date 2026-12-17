@@ -150,12 +150,17 @@ namespace AiDwgCore.Spatial
             // The boundary and the center were rounded separately in world coordinates.
             // Bound the lost precision along the normal, independently of the snap tolerance.
             const double ulp = 2.2204460492503131e-16;
-            double error = ulp * (Abs(tx) * (Abs(a.Y) + Abs(f.Dy)) + Abs(ty) * (Abs(a.X) + Abs(f.Dx))) +
+            double error = 4 * ulp * (Abs(tx) * (Abs(a.Y) + Abs(b.Y) + Abs(f.Dy)) + Abs(ty) * (Abs(a.X) + Abs(b.X) + Abs(f.Dx))) +
                 8 * ulp * (amplitude + Abs(tx * (a.Y - f.Dy)) + Abs(ty * (a.X - f.Dx)));
             if (Abs(k) > amplitude + error) return default;
             double phase = Atan2(v, u);
             bool tangent = amplitude - Abs(k) <= error;
             double offset = tangent ? (k < 0 ? PI : 0) : Acos(k / amplitude);
+            if (!tangent && GeometryMath2D.Distance(AtAngle(phase - offset), AtAngle(phase + offset)) <= eps)
+            {
+                tangent = true;
+                offset = k < 0 ? PI : 0;
+            }
             int count = 0;
             double first = 0, second = 0;
             for (int i = 0; i < (tangent ? 1 : 2); i++)

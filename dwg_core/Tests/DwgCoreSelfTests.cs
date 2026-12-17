@@ -98,6 +98,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_elliptic_clashes");
             CurveIntersectionTests.CheckRegion(dir, Assert);
             passed.Add("cad03_intersection_region");
+            PolylineSelfIntersectionTests.CheckBasicAndClosed(Assert);
+            passed.Add("cad03_polyline_self_intersections");
+            PolylineSelfIntersectionTests.CheckAffineAndClips(Assert);
+            passed.Add("cad03_polyline_self_affine");
+            PolylineSelfIntersectionTests.CheckDocumentAndScale(dir, Assert);
+            passed.Add("cad03_polyline_self_dwg");
             OccurrenceTests.CheckArray(dir, Assert);
             passed.Add("cad03_array_occurrences");
             OccurrenceTests.CheckClips(dir, Assert);
