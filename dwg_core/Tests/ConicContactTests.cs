@@ -116,6 +116,41 @@ namespace AiDwgCore.Tests
             }
         }
 
+        internal static void CheckAffinePairs(Action<bool, string> check)
+        {
+            // Independent oracle: intersect circles in their original plane, then apply the
+            // same nonsingular transform to the known solutions and to each input curve.
+            var random = new Random(7123);
+            for (int i = 0; i < 1024; i++)
+            {
+                double r = 3 + random.NextDouble(), s = 1 + random.NextDouble();
+                double angle = i % 8 == 0 ? PI / 2 : random.NextDouble() * 2 * PI;
+                double c = Cos(angle), h = Sin(angle);
+                double d = i % 5 == 0 ? r + s : i % 5 == 1 ? r - s : i % 5 == 2 ? r + s + .25 : r;
+                var f = new Xform2D { M11 = (i % 2 == 0 ? -1 : 1) * (1 + 10 * random.NextDouble()),
+                    M21 = .3, M12 = random.NextDouble() - .5, M22 = .5 + random.NextDouble(),
+                    Dx = 123456.78, Dy = -456789.01 };
+                VisibleCurve2D Map(SpatialItem item) => VisibleCurve2D.Extract(item.Entity,
+                    Xform2D.Multiply(f, item.WorldTransform))[0];
+                var a = Map(Oval(r, r));
+                var b = Map(Oval(s, s, d * c, d * h, rotation: random.NextDouble() * PI));
+                int expected = i % 5 < 2 ? 1 : i % 5 == 2 ? 0 : 2;
+                bool solved = VisibleCurve2D.TryContacts(a, b, out var hits);
+                check(solved && !hits.Overlap && hits.Count == expected && hits.Tangent == (expected == 1),
+                    $"Transformed pair {i}: expected {expected}, got {hits.Count}, tangent {hits.Tangent}");
+                if (expected == 0) continue;
+                double along = (r * r - s * s + d * d) / (2 * d);
+                double normal = expected == 1 ? 0 : Sqrt(r * r - along * along);
+                foreach (int sign in new[] { -1, 1 })
+                {
+                    var point = f.Apply(c * along - sign * h * normal, h * along + sign * c * normal);
+                    check(GeometryMath2D.Distance(point, hits.First) < 1e-7 ||
+                        expected == 2 && GeometryMath2D.Distance(point, hits.Second) < 1e-7,
+                        "Transformed contact position " + i);
+                }
+            }
+        }
+
         internal static void CheckEdits(string root, Action<bool, string> check)
         {
             var dir = Directory.CreateDirectory(Path.Combine(root, "conic_edit_" + Guid.NewGuid().ToString("N")));
