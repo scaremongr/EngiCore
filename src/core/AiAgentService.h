@@ -48,6 +48,8 @@ private:
     int mConsecutiveErrorsOnTool = 0;
     int mConsecutiveNoOpsOnTool = 0;
     QSet<QString> mHighScoreBuiltDwgs;
+    QHash<QString, int> mBuildDwgLogicalCounts;
+    QHash<QString, int> mHighScoreRebuildsAfterPass;
 };
 
 enum class AiToolScope {

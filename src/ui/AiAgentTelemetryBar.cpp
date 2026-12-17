@@ -341,7 +341,7 @@ void AiAgentTelemetryBar::refreshLabels()
         mRunnerStateBadge->setText(
             mCoreRunnerActive
                 ? tr("⚙️ Core Runner · %1").arg(mRunnerStateLabel)
-                : tr("Режим совместимости · %1").arg(mRunnerStateLabel));
+                : tr("Чат · %1").arg(mRunnerStateLabel));
     }
 
     rebuildDetailsText();

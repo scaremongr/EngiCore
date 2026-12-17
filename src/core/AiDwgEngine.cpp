@@ -2906,14 +2906,27 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
 
     // Attach rendered sheets to _vision_images so Vision models self-verify immediately!
     if (renderPreview && resObj.value(QStringLiteral("rendered_images")).isArray()) {
+        const QJsonArray renderedImgs = resObj.value(QStringLiteral("rendered_images")).toArray();
+        bool hasPaperLayout = false;
+        for (const QJsonValue &iv : renderedImgs) {
+            const QString lay = iv.toObject().value(QStringLiteral("layout")).toString().trimmed();
+            if (!lay.isEmpty() && lay.compare(QStringLiteral("Model"), Qt::CaseInsensitive) != 0) {
+                hasPaperLayout = true;
+                break;
+            }
+        }
+
         QJsonArray visionImages;
-        const int visionMaxPx = qMin(renderMaxPx, 1800);
-        for (const QJsonValue &iv : resObj.value(QStringLiteral("rendered_images")).toArray()) {
+        const int visionMaxPx = qMin(renderMaxPx, 1400);
+        for (const QJsonValue &iv : renderedImgs) {
             if (visionImages.size() >= 6) break;
             const QJsonObject im = iv.toObject();
             const QString imgPath = im.value(QStringLiteral("image_path")).toString();
-            const QString lay = im.value(QStringLiteral("layout")).toString();
-            const QString dataUrl = encodeFileToJpegDataUrl(imgPath, visionMaxPx, 86);
+            const QString lay = im.value(QStringLiteral("layout")).toString().trimmed();
+            if (hasPaperLayout && lay.compare(QStringLiteral("Model"), Qt::CaseInsensitive) == 0) {
+                continue; // Paper Space sheets already frame Model Space cleanly; avoid duplicate Vision image
+            }
+            const QString dataUrl = encodeFileToJpegDataUrl(imgPath, visionMaxPx, 80);
             if (!dataUrl.isEmpty()) {
                 visionImages.append(QJsonObject{
                     {QStringLiteral("label"), QStringLiteral("Созданный чертёж — лист %1").arg(lay)},

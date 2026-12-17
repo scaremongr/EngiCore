@@ -8960,14 +8960,41 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         }
 
         if (applyMasking) {
-            const QString serializedMsgs = QString::fromUtf8(QJsonDocument(outboundMessagesOut).toJson(QJsonDocument::Compact));
             const QList<AiDlpMaskMappingEntry> snapshot = mDlpVault.snapshotMappings();
-            for (AiDlpMaskMappingEntry entry : snapshot) {
-                const int hits = serializedMsgs.count(entry.token);
-                if (hits > 0) {
-                    entry.occurrences = hits;
-                    sev.maskMappings.append(entry);
-                    sev.categoryCounts[entry.category] = sev.categoryCounts.value(entry.category, 0) + hits;
+            if (!snapshot.isEmpty()) {
+                QStringList textChunks;
+                textChunks.reserve(outboundMessagesOut.size() * 2);
+                for (const QJsonValue &mv : outboundMessagesOut) {
+                    const QJsonObject mo = mv.toObject();
+                    const QJsonValue cv = mo.value(QStringLiteral("content"));
+                    if (cv.isString()) {
+                        textChunks.append(cv.toString());
+                    } else if (cv.isArray()) {
+                        for (const QJsonValue &pv : cv.toArray()) {
+                            const QJsonObject po = pv.toObject();
+                            if (po.value(QStringLiteral("type")).toString() == QLatin1String("image_url")) {
+                                continue;
+                            }
+                            if (po.contains(QStringLiteral("text"))) {
+                                textChunks.append(po.value(QStringLiteral("text")).toString());
+                            }
+                        }
+                    }
+                    const QJsonArray tcs = mo.value(QStringLiteral("tool_calls")).toArray();
+                    for (const QJsonValue &tcv : tcs) {
+                        const QJsonObject fn = tcv.toObject().value(QStringLiteral("function")).toObject();
+                        const QString fnArgs = fn.value(QStringLiteral("arguments")).toString();
+                        if (!fnArgs.isEmpty()) textChunks.append(fnArgs);
+                    }
+                }
+                const QString joinedText = textChunks.join(QLatin1Char('\n'));
+                for (AiDlpMaskMappingEntry entry : snapshot) {
+                    const int hits = joinedText.count(entry.token);
+                    if (hits > 0) {
+                        entry.occurrences = hits;
+                        sev.maskMappings.append(entry);
+                        sev.categoryCounts[entry.category] = sev.categoryCounts.value(entry.category, 0) + hits;
+                    }
                 }
             }
         }
@@ -9568,8 +9595,8 @@ void AiChatSessionPane::onLlmStreamReasoningDelta(const QString &reasoningChunk)
     // Real-time pure-C++ reasoning loop Watchdog (catches DeepSeek R1/Flash CoT loops early before burning 150k chars!)
     if (!mCoreRunnerOwnsLiveClient &&
         mStreamingBuffer.trimmed().isEmpty() &&
-        mStreamingReasoningBuffer.size() >= 4000 &&
-        (mStreamingReasoningBuffer.size() - mLastLoopCheckChars) >= 2000) {
+        mStreamingReasoningBuffer.size() >= 2400 &&
+        (mStreamingReasoningBuffer.size() - mLastLoopCheckChars) >= 800) {
         mLastLoopCheckChars = mStreamingReasoningBuffer.size();
         const auto loopInfo = AiContextCompactor::detectReasoningLoop(mStreamingReasoningBuffer);
         if (loopInfo.loopDetected) {

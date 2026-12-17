@@ -4041,6 +4041,55 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("eng05_unified_calc_profile_voltage");
             }
 
+            {
+                var docMech = new CadDocument();
+                var ds1to1 = new DimensionStyle("MECH_1_1")
+                {
+                    TextHeight = 2.5,
+                    ScaleFactor = 1.0
+                };
+                docMech.DimensionStyles.Add(ds1to1);
+
+                var d1 = new DimensionLinear
+                {
+                    FirstPoint = new XYZ(0, 0, 0),
+                    SecondPoint = new XYZ(100, 0, 0),
+                    DefinitionPoint = new XYZ(100, 30, 0),
+                    Rotation = 0.0,
+                    Style = ds1to1
+                };
+                var d2 = new DimensionLinear
+                {
+                    FirstPoint = new XYZ(0, 0, 0),
+                    SecondPoint = new XYZ(100, 0, 0),
+                    DefinitionPoint = new XYZ(100, 40, 0),
+                    Rotation = 0.0,
+                    Style = ds1to1
+                };
+                docMech.ModelSpace.Entities.Add(d1);
+                docMech.ModelSpace.Entities.Add(d2);
+
+                var qrClean = DrawingQualityScorer.EvaluateDocument(docMech);
+                Assert(qrClean.Value<int>("overlapping_dimensions") == 0,
+                    $"1:1 parallel dimensions spaced 10mm apart should not trigger overlap: {qrClean}");
+
+                var d3 = new DimensionLinear
+                {
+                    FirstPoint = new XYZ(0, 0, 0),
+                    SecondPoint = new XYZ(100, 0, 0),
+                    DefinitionPoint = new XYZ(100, 31.5, 0),
+                    Rotation = 0.0,
+                    Style = ds1to1
+                };
+                docMech.ModelSpace.Entities.Add(d3);
+
+                var qrOverlap = DrawingQualityScorer.EvaluateDocument(docMech);
+                Assert(qrOverlap.Value<int>("overlapping_dimensions") >= 1,
+                    $"1:1 parallel dimensions spaced 1.5mm apart must trigger overlap: {qrOverlap}");
+
+                passed.Add("mech_parallel_dimensions_no_false_overlap");
+            }
+
             swTotal.Stop();
             return new JObject
             {
