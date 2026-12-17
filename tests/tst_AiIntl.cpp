@@ -1,9 +1,12 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "intl/AiStandardsPackManager.h"
 #include "intl/AiUnitCatalog.h"
 
+#include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -18,6 +21,7 @@ class tst_AiIntl : public QObject
 
 private slots:
     void testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet();
+    void testInt02StandardsPackSchemaValidationSnapshotsAndNoExec();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -144,6 +148,224 @@ void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFee
     });
     QCOMPARE(strictTool.value(QStringLiteral("ok")).toBool(), false);
     QCOMPARE(strictTool.value(QStringLiteral("clarification_required")).toBool(), true);
+}
+
+namespace {
+
+bool writePackFile(const QString& path, const QByteArray& bytes, QString* outSha256 = nullptr)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    if (f.write(bytes) != bytes.size()) {
+        return false;
+    }
+    f.close();
+    if (outSha256) {
+        *outSha256 = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    }
+    return true;
+}
+
+bool createSyntheticPack(const QString& repoRoot,
+                         const QString& packId,
+                         const QString& version,
+                         const QJsonArray& deps,
+                         const QByteArray& normsJsonBytes,
+                         int schemaVersion = 1,
+                         const QJsonObject& extraManifestFields = {})
+{
+    const QString packDir = QDir(repoRoot).filePath(QStringLiteral("packs/%1/%2").arg(packId, version));
+    QString assetSha;
+    if (!writePackFile(QDir(packDir).filePath(QStringLiteral("assets/norms.json")), normsJsonBytes, &assetSha)) {
+        return false;
+    }
+    QJsonObject assetEntry;
+    assetEntry.insert(QStringLiteral("id"), QStringLiteral("norms"));
+    assetEntry.insert(QStringLiteral("path"), QStringLiteral("assets/norms.json"));
+    assetEntry.insert(QStringLiteral("kind"), QStringLiteral("norms"));
+    assetEntry.insert(QStringLiteral("sha256"), assetSha);
+
+    QJsonObject manifest;
+    manifest.insert(QStringLiteral("schema_version"), schemaVersion);
+    manifest.insert(QStringLiteral("pack_id"), packId);
+    manifest.insert(QStringLiteral("version"), version);
+    manifest.insert(QStringLiteral("name"), QStringLiteral("%1 %2").arg(packId, version));
+    manifest.insert(QStringLiteral("dependencies"), deps);
+    manifest.insert(QStringLiteral("assets"), QJsonArray{assetEntry});
+    for (auto it = extraManifestFields.constBegin(); it != extraManifestFields.constEnd(); ++it) {
+        manifest.insert(it.key(), it.value());
+    }
+    return writePackFile(QDir(packDir).filePath(QStringLiteral("manifest.json")),
+                         QJsonDocument(manifest).toJson(QJsonDocument::Indented));
+}
+
+} // namespace
+
+void tst_AiIntl::testInt02StandardsPackSchemaValidationSnapshotsAndNoExec()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+
+    // 1. Valid base + dependent pack
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("core-units"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{},
+                                R"({"unit_profile":"metric_iso","revision":1})"));
+
+    QJsonObject depCore1;
+    depCore1.insert(QStringLiteral("pack_id"), QStringLiteral("core-units"));
+    depCore1.insert(QStringLiteral("version_range"), QStringLiteral("^1.0.0"));
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("ru-gost"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{depCore1},
+                                R"({"edition":"GOST-2026-v1","norms":["SP 20.13330"]})"));
+
+    const AiStandardsPackValidationResult validCheck =
+        AiStandardsPackManager::validatePackDirectory(QDir(root).filePath(QStringLiteral("packs/ru-gost/1.0.0")));
+    QVERIFY2(validCheck.ok, qPrintable(validCheck.errorMessage));
+    QCOMPARE(validCheck.descriptor.fingerprintSha256.size(), 64);
+
+    // 2. Foreign schema version -> SchemaVersionUnsupported
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("bad-schema"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{},
+                                R"({"ok":true})",
+                                99));
+    const AiStandardsPackValidationResult badSchemaCheck =
+        AiStandardsPackManager::validatePackDirectory(QDir(root).filePath(QStringLiteral("packs/bad-schema/1.0.0")));
+    QVERIFY(!badSchemaCheck.ok);
+    QCOMPARE(badSchemaCheck.errorCode, AiStandardsPackErrorCode::SchemaVersionUnsupported);
+    QCOMPARE(badSchemaCheck.errorCodeString, QStringLiteral("schema_version_unsupported"));
+
+    // 3. Executable parameter forbidden in declarative manifest AND inside JSON assets
+    QJsonObject execManifestField;
+    execManifestField.insert(QStringLiteral("post_hook"), QStringLiteral("calc.exe"));
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("exec-manifest"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{},
+                                R"({"safe":true})",
+                                1,
+                                execManifestField));
+    const AiStandardsPackValidationResult execManifestCheck =
+        AiStandardsPackManager::validatePackDirectory(QDir(root).filePath(QStringLiteral("packs/exec-manifest/1.0.0")));
+    QVERIFY(!execManifestCheck.ok);
+    QCOMPARE(execManifestCheck.errorCode, AiStandardsPackErrorCode::ExecutableParameterForbidden);
+
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("exec-asset"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{},
+                                R"({"nested":{"cad_script":"LINE 0,0 1,1"}})"));
+    const AiStandardsPackValidationResult execAssetCheck =
+        AiStandardsPackManager::validatePackDirectory(QDir(root).filePath(QStringLiteral("packs/exec-asset/1.0.0")));
+    QVERIFY(!execAssetCheck.ok);
+    QCOMPARE(execAssetCheck.errorCode, AiStandardsPackErrorCode::ExecutableParameterForbidden);
+
+    // 4. Missing asset & checksum mismatch -> explicit error codes
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("missing-asset-pack"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{},
+                                R"({"ok":true})"));
+    QVERIFY(QFile::remove(QDir(root).filePath(QStringLiteral("packs/missing-asset-pack/1.0.0/assets/norms.json"))));
+    const AiStandardsPackValidationResult missingCheck =
+        AiStandardsPackManager::validatePackDirectory(QDir(root).filePath(QStringLiteral("packs/missing-asset-pack/1.0.0")));
+    QVERIFY(!missingCheck.ok);
+    QCOMPARE(missingCheck.errorCode, AiStandardsPackErrorCode::MissingAsset);
+    QCOMPARE(missingCheck.errorCodeString, QStringLiteral("missing_asset"));
+
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("tampered-asset-pack"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{},
+                                R"({"ok":true})"));
+    QVERIFY(writePackFile(QDir(root).filePath(QStringLiteral("packs/tampered-asset-pack/1.0.0/assets/norms.json")),
+                          R"({"ok":false})"));
+    const AiStandardsPackValidationResult tamperCheck =
+        AiStandardsPackManager::validatePackDirectory(QDir(root).filePath(QStringLiteral("packs/tampered-asset-pack/1.0.0")));
+    QVERIFY(!tamperCheck.ok);
+    QCOMPARE(tamperCheck.errorCode, AiStandardsPackErrorCode::AssetChecksumMismatch);
+
+    // 5. Dependency conflict across requested packs
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("core-units"),
+                                QStringLiteral("2.0.0"),
+                                QJsonArray{},
+                                R"({"unit_profile":"imperial_us","revision":2})"));
+    QJsonObject depCore2;
+    depCore2.insert(QStringLiteral("pack_id"), QStringLiteral("core-units"));
+    depCore2.insert(QStringLiteral("version_range"), QStringLiteral("^2.0.0"));
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("us-asce"),
+                                QStringLiteral("1.0.0"),
+                                QJsonArray{depCore2},
+                                R"({"edition":"ASCE7-22"})"));
+
+    AiStandardsPackManager mgr(root);
+    const AiStandardsUpdateStageResult conflictRes = mgr.resolvePackSet({
+        {QStringLiteral("ru-gost"), QStringLiteral("1.0.0")},
+        {QStringLiteral("us-asce"), QStringLiteral("1.0.0")}
+    });
+    QVERIFY(!conflictRes.ok);
+    QCOMPARE(conflictRes.errorCode, AiStandardsPackErrorCode::DependencyConflict);
+    QCOMPARE(conflictRes.errorCodeString, QStringLiteral("dependency_conflict"));
+
+    // 6. Two processes read consistent active snapshot and keep reading it when update is staged;
+    //    update applies only between launches.
+    const AiStandardsUpdateStageResult initRes = mgr.activateInitialSnapshot({
+        {QStringLiteral("ru-gost"), QStringLiteral("1.0.0")}
+    });
+    QVERIFY2(initRes.ok, qPrintable(initRes.errorMessage));
+
+    AiStandardsPackManager proc1(root);
+    AiStandardsPackManager proc2(root);
+    const AiStandardsSnapshotLoadResult snap1 = proc1.openRuntimeSnapshot();
+    const AiStandardsSnapshotLoadResult snap2 = proc2.openRuntimeSnapshot();
+    QVERIFY(snap1.ok && snap2.ok);
+    QCOMPARE(snap1.snapshot.generation(), 1);
+    QCOMPARE(snap1.snapshot.fingerprintSha256(), snap2.snapshot.fingerprintSha256());
+    QCOMPARE(snap1.snapshot.pack(QStringLiteral("ru-gost")).version, QStringLiteral("1.0.0"));
+    QVERIFY(snap1.snapshot.readPinnedAsset(QStringLiteral("ru-gost"), QStringLiteral("norms")).contains("GOST-2026-v1"));
+
+    // Stage 1.1.0 update while proc1 & proc2 are active
+    QVERIFY(createSyntheticPack(root,
+                                QStringLiteral("ru-gost"),
+                                QStringLiteral("1.1.0"),
+                                QJsonArray{depCore1},
+                                R"({"edition":"GOST-2026-v2","norms":["SP 20.13330","SP 63.13330"]})"));
+    const AiStandardsUpdateStageResult staged = mgr.stageUpdateBetweenLaunches({
+        {QStringLiteral("ru-gost"), QStringLiteral("1.1.0")}
+    });
+    QVERIFY2(staged.ok, qPrintable(staged.errorMessage));
+    QVERIFY(staged.stagedForNextLaunch);
+    QVERIFY(mgr.hasPendingUpdate());
+
+    // During current launch, reopening from disk in proc2 STILL sees consistent v1.0.0 snapshot!
+    const AiStandardsSnapshotLoadResult snap2MidRun = proc2.openRuntimeSnapshot();
+    QVERIFY(snap2MidRun.ok);
+    QCOMPARE(snap2MidRun.snapshot.generation(), 1);
+    QCOMPARE(snap2MidRun.snapshot.fingerprintSha256(), snap1.snapshot.fingerprintSha256());
+    QCOMPARE(snap2MidRun.snapshot.pack(QStringLiteral("ru-gost")).version, QStringLiteral("1.0.0"));
+
+    // Simulate restart boundary: apply pending update at next startup
+    const AiStandardsSnapshotLoadResult applied = proc2.applyPendingUpdateAtStartup();
+    QVERIFY2(applied.ok, qPrintable(applied.errorMessage));
+    QCOMPARE(applied.snapshot.generation(), 2);
+    QCOMPARE(applied.snapshot.pack(QStringLiteral("ru-gost")).version, QStringLiteral("1.1.0"));
+    QVERIFY(applied.snapshot.readPinnedAsset(QStringLiteral("ru-gost"), QStringLiteral("norms")).contains("GOST-2026-v2"));
+    QVERIFY(!mgr.hasPendingUpdate());
+
+    // Already-open snapshot in proc1 stays immutable and consistent with v1.0.0
+    QCOMPARE(snap1.snapshot.pack(QStringLiteral("ru-gost")).version, QStringLiteral("1.0.0"));
+    QVERIFY(snap1.snapshot.readPinnedAsset(QStringLiteral("ru-gost"), QStringLiteral("norms")).contains("GOST-2026-v1"));
 }
 
 QTEST_MAIN(tst_AiIntl)
