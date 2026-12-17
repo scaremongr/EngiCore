@@ -4392,6 +4392,142 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("bench04_scorer_top_issues_and_axis_no_false_crossing");
             }
 
+            // SYNC05-CORE: Industry-neutral Layer 1 universal 2D layout renderer
+            {
+                string sync05Dwg = Path.Combine(dir, "sync05_core_mech_layout.dwg");
+                var syncReq = new JObject
+                {
+                    ["op"] = "build_drawing",
+                    ["output_path"] = sync05Dwg,
+                    ["scale"] = "1:50",
+                    ["auto_resolve_overlaps"] = false,
+                    ["layout_scene"] = new JObject
+                    {
+                        ["scale_denom"] = 50.0,
+                        ["content_bounds_mm"] = new JArray(0, 0, 4500, 2800),
+                        ["datum_grid"] = new JObject
+                        {
+                            ["layer"] = "IR_Оси",
+                            ["x_axes"] = new JArray(
+                                new JObject { ["id"] = "A", ["coord_mm"] = 0 },
+                                new JObject { ["id"] = "B", ["coord_mm"] = 4500 }),
+                            ["y_axes"] = new JArray(
+                                new JObject { ["id"] = "1", ["coord_mm"] = 0 },
+                                new JObject { ["id"] = "2", ["coord_mm"] = 2800 })
+                        },
+                        ["boundary_elements"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "FRAME_SOUTH",
+                                ["kind"] = "segment",
+                                ["layer"] = "IR_Контуры",
+                                ["thickness_mm"] = 180.0,
+                                ["hatch_pattern"] = "ANSI31",
+                                ["hatch_layer"] = "IR_Штриховка",
+                                ["start_mm"] = new JArray(0, 0),
+                                ["end_mm"] = new JArray(4500, 0),
+                                ["cutouts"] = new JArray(
+                                    new JObject { ["id"] = "HATCH_DOOR", ["kind"] = "door", ["offset_mm"] = 1800, ["width_mm"] = 800 }),
+                                ["resolved_polygons_mm"] = new JArray(
+                                    new JArray(new JArray(-90, 90), new JArray(1800, 90), new JArray(1800, -90), new JArray(-90, -90)),
+                                    new JArray(new JArray(2600, 90), new JArray(4590, 90), new JArray(4590, -90), new JArray(2600, -90)))
+                            },
+                            new JObject
+                            {
+                                ["id"] = "FRAME_NORTH",
+                                ["kind"] = "segment",
+                                ["layer"] = "IR_Контуры",
+                                ["thickness_mm"] = 180.0,
+                                ["start_mm"] = new JArray(0, 2800),
+                                ["end_mm"] = new JArray(4500, 2800)
+                            }),
+                        ["clearance_envelopes"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "CLR_HATCH_DOOR",
+                                ["kind"] = "arc_sweep",
+                                ["layer"] = "IR_Зазоры",
+                                ["pivot_mm"] = new JArray(1800, 90),
+                                ["radius_mm"] = 800,
+                                ["start_angle_deg"] = 0,
+                                ["sweep_angle_deg"] = 90,
+                                ["leaf_angle_deg"] = 90
+                            },
+                            new JObject
+                            {
+                                ["id"] = "CLR_SERVICE",
+                                ["kind"] = "rect_zone",
+                                ["layer"] = "IR_Зазоры",
+                                ["rect_mm"] = new JArray(3200, 900, 4100, 1700)
+                            }),
+                        ["dimension_chains"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "DIM_X1",
+                                ["orientation"] = "horizontal",
+                                ["side"] = "bottom",
+                                ["tier"] = 1,
+                                ["layer"] = "IR_Размеры",
+                                ["anchor_coord_mm"] = 0,
+                                ["resolved_offset_coord_mm"] = -600,
+                                ["stations_mm"] = new JArray(0, 1800, 2600, 4500)
+                            },
+                            new JObject
+                            {
+                                ["id"] = "DIM_Y1",
+                                ["orientation"] = "vertical",
+                                ["side"] = "left",
+                                ["tier"] = 1,
+                                ["layer"] = "IR_Размеры",
+                                ["anchor_coord_mm"] = 0,
+                                ["resolved_offset_coord_mm"] = -600,
+                                ["stations_mm"] = new JArray(0, 2800)
+                            }),
+                        ["annotations"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "ANN_UNIT_1",
+                                ["text"] = "Узел привода М1",
+                                ["style"] = "text",
+                                ["layer"] = "IR_Аннотации",
+                                ["preferred_pos_mm"] = new JArray(1100, 1400),
+                                ["placed_pos_mm"] = new JArray(1100, 1400),
+                                ["text_height_paper_mm"] = 3.0
+                            }),
+                        ["tables"] = new JArray(
+                            new JObject
+                            {
+                                ["title"] = "Спецификация рамы",
+                                ["dock"] = "top_right",
+                                ["headers"] = new JArray("Поз.", "Наименование", "Кол."),
+                                ["col_widths"] = new JArray(16, 52, 16),
+                                ["rows"] = new JArray(
+                                    new JArray("1", "Рама сварная М1", "1"),
+                                    new JArray("2", "Люк ревизионный", "1"))
+                            })
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["scale"] = "1:50",
+                        ["code"] = "SYNC05-MECH-01",
+                        ["drawing_title"] = "Рама привода (Слой 1)"
+                    }
+                };
+                var syncRes = DwgBuilder.BuildDrawing(syncReq);
+                Assert(File.Exists(sync05Dwg), "sync05_core_mech_layout.dwg was not created");
+                var syncQr = syncRes["quality_report"] as JObject;
+                Assert(syncQr != null, "Missing quality_report on SYNC05-CORE layout_scene");
+                Assert(syncQr.Value<int>("score") >= 88, $"SYNC05-CORE quality score too low: {syncQr}");
+                Assert(syncQr.Value<int>("paper_space_collisions") == 0, $"SYNC05-CORE paper collisions: {syncQr}");
+                Assert(syncQr.Value<int>("overlapping_dimensions") == 0, $"SYNC05-CORE overlapping dims: {syncQr}");
+                Assert(syncQr.Value<int>("geometry_text_crossings") == 0, $"SYNC05-CORE text crossings: {syncQr}");
+                passed.Add("sync05_core_universal_layout2d");
+            }
+
             swTotal.Stop();
             return new JObject
             {

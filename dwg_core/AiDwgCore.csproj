@@ -114,6 +114,7 @@
     <Compile Include="Builder\XrefManager.cs" />
     <Compile Include="Builder\BlockLibraryImporter.cs" />
     <Compile Include="Builder\AutoDimensionEngine.cs" />
+    <Compile Include="Builder\UniversalLayout2dRenderer.cs" />
     <Compile Include="Builder\Macros\GostTableGenerator.cs" />
     <Compile Include="Builder\Macros\SpdsGridGenerator.cs" />
     <Compile Include="Builder\Macros\GostSheetGenerator.cs" />

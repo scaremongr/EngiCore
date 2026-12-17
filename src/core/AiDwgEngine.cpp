@@ -2725,6 +2725,7 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
     auto hasNonEmptyArr = [&](const char *k) { return args.value(QLatin1String(k)).isArray() && !args.value(QLatin1String(k)).toArray().isEmpty(); };
     auto hasNonEmptyObj = [&](const char *k) { return args.value(QLatin1String(k)).isObject() && !args.value(QLatin1String(k)).toObject().isEmpty(); };
     const bool hasAnyContent =
+        hasNonEmptyObj("layout_scene") ||
         hasNonEmptyArr("entities") ||
         hasNonEmptyObj("spds_grid") ||
         hasNonEmptyObj("grid") ||

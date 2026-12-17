@@ -129,6 +129,7 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiUnifiedPolicyEngine.h
     src/core/security/AiVisionPrivacyGate.h
     src/core/twin/AiBuildingIr.h
+    src/core/twin/AiLayout2dEngine.h
     src/core/twin/AiTwinDomainPack.h
     src/core/twin/AiProjectTwinSync.h
     src/core/AiOoxmlArchive.h
@@ -232,6 +233,7 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiUnifiedPolicyEngine.cpp
     src/core/security/AiVisionPrivacyGate.cpp
     src/core/twin/AiBuildingIr.cpp
+    src/core/twin/AiLayout2dEngine.cpp
     src/core/twin/AiTwinDomainPack.cpp
     src/core/twin/AiProjectTwinSync.cpp
     src/core/AiOoxmlArchive.cpp

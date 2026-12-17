@@ -1,7 +1,9 @@
 #include "AiAgentService.h"
+#include "AiDwgEngine.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "twin/AiBuildingIr.h"
+#include "twin/AiLayout2dEngine.h"
 #include "twin/AiProjectTwinSync.h"
 
 #include <QCoreApplication>
@@ -28,6 +30,7 @@ private slots:
     void testSync02CheckProjectSyncAndCascadePlan();
     void testSync03And04SheetOverridesAndCompactDigest();
     void testSync05UniversalNonAecTwin();
+    void testSync05CoreUniversalLayout2dEngine();
     void testAgentServiceTwinToolsEndToEnd();
 };
 
@@ -800,6 +803,262 @@ void tst_AiTwin::testSync05UniversalNonAecTwin()
     const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(mutated, &syncRep, 2000);
     QVERIFY(digest.markdown.contains(QStringLiteral("mech_assembly_v1")));
     QVERIFY(digest.markdown.contains(QStringLiteral("SHAFT_IN")));
+}
+
+void tst_AiTwin::testSync05CoreUniversalLayout2dEngine()
+{
+    // 1. Success path + DWG roundtrip: industry-neutral mechanical frame through all 6 Layer 1 components
+    AiLayout2dScene scene;
+    scene.datumGrid.xAxes = {
+        {QStringLiteral("A"), 0.0, QStringLiteral("A")},
+        {QStringLiteral("B"), 3200.0, QStringLiteral("B")},
+        {QStringLiteral("C"), 6400.0, QStringLiteral("C")}
+    };
+    scene.datumGrid.yAxes = {
+        {QStringLiteral("1"), 0.0, QStringLiteral("1")},
+        {QStringLiteral("2"), 4000.0, QStringLiteral("2")}
+    };
+    scene.datumGrid.layer = QStringLiteral("IR_Оси");
+
+    AiBoundaryElement2d south;
+    south.id = QStringLiteral("FRAME_SOUTH");
+    south.kind = QStringLiteral("segment");
+    south.layer = QStringLiteral("IR_Контуры");
+    south.thicknessMm = 200.0;
+    south.hatchPattern = QStringLiteral("ANSI31");
+    south.startMm = {0.0, 0.0};
+    south.endMm = {6400.0, 0.0};
+    south.cutouts = {
+        {QStringLiteral("HATCH_1"), QStringLiteral("door"), 1400.0, 900.0, QStringLiteral("Л-1"), QStringLiteral("inward"), {}}
+    };
+
+    AiBoundaryElement2d north;
+    north.id = QStringLiteral("FRAME_NORTH");
+    north.kind = QStringLiteral("segment");
+    north.layer = QStringLiteral("IR_Контуры");
+    north.thicknessMm = 200.0;
+    north.startMm = {0.0, 4000.0};
+    north.endMm = {6400.0, 4000.0};
+
+    AiBoundaryElement2d west;
+    west.id = QStringLiteral("FRAME_WEST");
+    west.kind = QStringLiteral("segment");
+    west.layer = QStringLiteral("IR_Контуры");
+    west.thicknessMm = 200.0;
+    west.startMm = {0.0, 0.0};
+    west.endMm = {0.0, 4000.0};
+
+    AiBoundaryElement2d east;
+    east.id = QStringLiteral("FRAME_EAST");
+    east.kind = QStringLiteral("segment");
+    east.layer = QStringLiteral("IR_Контуры");
+    east.thicknessMm = 200.0;
+    east.startMm = {6400.0, 0.0};
+    east.endMm = {6400.0, 4000.0};
+
+    AiBoundaryElement2d centerRib;
+    centerRib.id = QStringLiteral("RIB_MID");
+    centerRib.kind = QStringLiteral("segment");
+    centerRib.layer = QStringLiteral("IR_Контуры");
+    centerRib.thicknessMm = 140.0;
+    centerRib.startMm = {3200.0, 0.0};
+    centerRib.endMm = {3200.0, 4000.0};
+
+    scene.boundaries = {south, north, west, east, centerRib};
+
+    // Service hatch clearance arc swinging cleanly into clear left bay (+Y) without hitting RIB_MID
+    AiClearanceEnvelope2d doorClearance;
+    doorClearance.id = QStringLiteral("CLR_HATCH_1");
+    doorClearance.ownerId = QStringLiteral("HATCH_1");
+    doorClearance.hostBoundaryId = QStringLiteral("FRAME_SOUTH");
+    doorClearance.kind = QStringLiteral("arc_sweep");
+    doorClearance.layer = QStringLiteral("IR_Зазоры");
+    doorClearance.pivotMm = {1400.0, 100.0};
+    doorClearance.radiusMm = 900.0;
+    doorClearance.startAngleDeg = 0.0;
+    doorClearance.sweepAngleDeg = 90.0;
+    doorClearance.leafAngleDeg = 90.0;
+
+    AiClearanceEnvelope2d serviceZone;
+    serviceZone.id = QStringLiteral("CLR_SERV_RIGHT");
+    serviceZone.ownerId = QStringLiteral("PUMP_B");
+    serviceZone.kind = QStringLiteral("rect_zone");
+    serviceZone.layer = QStringLiteral("IR_Зазоры");
+    serviceZone.rectMm = {4200.0, 1400.0, 5600.0, 2600.0};
+    scene.clearances = {doorClearance, serviceZone};
+
+    // Two bottom dimension tiers + one left dimension chain (intentionally seeded with same tier to test auto-tiering!)
+    scene.dimensionChains = {
+        {QStringLiteral("DIM_X_STEPS"), QStringLiteral("horizontal"), QStringLiteral("bottom"), 1, {0.0, 3200.0, 6400.0}, QStringLiteral("IR_Размеры"), 0.0, 0.0},
+        {QStringLiteral("DIM_X_ALL"), QStringLiteral("horizontal"), QStringLiteral("bottom"), 1, {0.0, 6400.0}, QStringLiteral("IR_Размеры"), 0.0, 0.0},
+        {QStringLiteral("DIM_Y_ALL"), QStringLiteral("vertical"), QStringLiteral("left"), 1, {0.0, 4000.0}, QStringLiteral("IR_Размеры"), 0.0, 0.0}
+    };
+
+    // Two intentionally colliding annotations -> AnnotationPlacer must resolve overlap without leaving bounds
+    AiAnnotationItem2d annA;
+    annA.id = QStringLiteral("callout:unit:A1");
+    annA.text = QStringLiteral("Блок насосный БН-1");
+    annA.style = QStringLiteral("callout");
+    annA.layer = QStringLiteral("IR_Аннотации");
+    annA.preferredPosMm = {4800.0, 3100.0};
+    annA.useLeaderIfMoved = true;
+
+    AiAnnotationItem2d annB;
+    annB.id = QStringLiteral("callout:unit:A2");
+    annB.text = QStringLiteral("Датчик давления ДД-2");
+    annB.style = QStringLiteral("callout");
+    annB.layer = QStringLiteral("IR_Аннотации");
+    annB.preferredPosMm = {4800.0, 3100.0};
+    annB.useLeaderIfMoved = true;
+
+    AiAnnotationItem2d annWallHit;
+    annWallHit.id = QStringLiteral("callout:rib:R1");
+    annWallHit.text = QStringLiteral("Ребро Р-1");
+    annWallHit.style = QStringLiteral("text");
+    annWallHit.layer = QStringLiteral("IR_Аннотации");
+    annWallHit.preferredPosMm = {3200.0, 2000.0}; // sits right on RIB_MID!
+
+    scene.annotations = {annA, annB, annWallHit};
+
+    AiSheetTable2d specTbl;
+    specTbl.title = QStringLiteral("Ведомость узлов");
+    specTbl.headers = {QStringLiteral("Поз."), QStringLiteral("Элемент"), QStringLiteral("Кол.")};
+    specTbl.colWidthsMm = {16.0, 52.0, 16.0};
+    specTbl.rows = {
+        {QStringLiteral("1"), QStringLiteral("Рама опорная"), QStringLiteral("1")},
+        {QStringLiteral("2"), QStringLiteral("Люк ревизии Л-1"), QStringLiteral("1")}
+    };
+    scene.sheetTables = {specTbl};
+
+    scene.sheet.preferredFormat = QStringLiteral("AUTO");
+    scene.sheet.sheetCode = QStringLiteral("SYNC05-CORE-01");
+    scene.sheet.drawingTitle = QStringLiteral("Рама технологическая (Слой 1)");
+
+    QString err;
+    QVERIFY2(AiLayout2dEngine::compose(scene, nullptr, &err), qPrintable(err));
+    QVERIFY(scene.clearanceClashes.isEmpty());
+    QVERIFY(scene.contentBoundsMm.isValid());
+    QVERIFY(scene.boundaries[0].resolvedPolygonsMm.size() == 2); // split around HATCH_1 cutout!
+
+    // Dimension chains must stay strictly outside contentBoundsMm and in distinct non-overlapping tiers
+    QCOMPARE(scene.dimensionChains[0].tier, 1);
+    QCOMPARE(scene.dimensionChains[1].tier, 2);
+    QVERIFY(scene.dimensionChains[0].resolvedOffsetCoordMm < scene.contentBoundsMm.minY);
+    QVERIFY(scene.dimensionChains[1].resolvedOffsetCoordMm < scene.dimensionChains[0].resolvedOffsetCoordMm - 10.0);
+    QVERIFY(scene.dimensionChains[2].resolvedOffsetCoordMm < scene.contentBoundsMm.minX);
+
+    // AnnotationPlacer moved colliding labels away from each other and RIB_MID
+    QVERIFY(scene.movedAnnotationsCount >= 2);
+    QCOMPARE(scene.unresolvedAnnotationsCount, 0);
+    QVERIFY(std::hypot(scene.annotations[1].placedPosMm.xMm - scene.annotations[0].placedPosMm.xMm,
+                       scene.annotations[1].placedPosMm.yMm - scene.annotations[0].placedPosMm.yMm) > 50.0);
+    QVERIFY(std::abs(scene.annotations[2].placedPosMm.xMm - 3200.0) > 80.0 ||
+            std::abs(scene.annotations[2].placedPosMm.yMm - 2000.0) > 80.0);
+
+    // SheetComposer chose non-overlapping viewport and valid standard scale
+    QVERIFY(scene.sheet.resolvedScaleDenom > 0.0);
+    QVERIFY(scene.sheet.viewportPaperRectMm.isValid());
+    QVERIFY(scene.sheet.viewportPaperRectMm.maxX <= scene.sheet.titleBlockPaperRectMm.minX + 1.0 ||
+            scene.sheet.viewportPaperRectMm.minY >= scene.sheet.titleBlockPaperRectMm.maxY - 1.0);
+
+    // Roundtrip to DWG via AiDwgEngine + DrawingQualityScorer gate
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString outDwg = QDir(tmp.path()).filePath(QStringLiteral("sync05_core_roundtrip.dwg"));
+    const QJsonObject buildRes = AiDwgEngine::buildDwgDrawing(scene.toDwgBuilderRequestJson(outDwg, false));
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject resultObj = buildRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(QFileInfo::exists(outDwg));
+    const QJsonObject qr = resultObj.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(qr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(qr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(qr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+    QCOMPARE(qr.value(QStringLiteral("overlapping_dimensions")).toInt(-1), 0);
+    QCOMPARE(qr.value(QStringLiteral("geometry_text_crossings")).toInt(-1), 0);
+
+    // 2. Error input cases
+    {
+        AiLayout2dScene emptyScene;
+        QString e;
+        QVERIFY(!AiLayout2dEngine::compose(emptyScene, nullptr, &e));
+        QVERIFY(!e.isEmpty());
+    }
+    {
+        AiLayout2dScene badGrid = scene;
+        badGrid.datumGrid.xAxes = {
+            {QStringLiteral("A"), 2000.0, QStringLiteral("A")},
+            {QStringLiteral("B"), 1000.0, QStringLiteral("B")}
+        };
+        QString e;
+        QVERIFY(!AiLayout2dEngine::compose(badGrid, nullptr, &e));
+        QVERIFY(!e.isEmpty());
+    }
+    {
+        AiLayout2dScene badClearance = scene;
+        badClearance.clearances[0].radiusMm = -100.0;
+        QString e;
+        QVERIFY(!AiLayout2dEngine::compose(badClearance, nullptr, &e));
+        QVERIFY(!e.isEmpty());
+    }
+
+    // 3. Edge cases:
+    // (a) ClearanceEnvelope clash detection (arc vs boundary AND arc vs arc)
+    {
+        AiLayout2dScene clashScene = scene;
+        // Move hatch pivot next to RIB_MID so it swings straight into RIB_MID
+        clashScene.clearances[0].pivotMm = {2800.0, 100.0};
+        clashScene.clearances[0].radiusMm = 900.0;
+        AiClearanceEnvelope2d collidingArc = clashScene.clearances[0];
+        collidingArc.id = QStringLiteral("CLR_HATCH_2");
+        collidingArc.ownerId = QStringLiteral("HATCH_2");
+        collidingArc.pivotMm = {2950.0, 100.0};
+        clashScene.clearances.append(collidingArc);
+
+        QVERIFY2(AiLayout2dEngine::compose(clashScene, nullptr, &err), qPrintable(err));
+        bool sawOverlap = false;
+        bool sawBoundary = false;
+        for (const AiClearanceClash2d &c : clashScene.clearanceClashes) {
+            if (c.kind == QLatin1String("envelope_overlap")) sawOverlap = true;
+            if (c.kind == QLatin1String("envelope_vs_boundary")) sawBoundary = true;
+        }
+        QVERIFY(sawOverlap);
+        QVERIFY(sawBoundary);
+    }
+
+    // (b) Giant 120m x 80m factory boundary -> SheetComposer scales up cleanly without clipping
+    {
+        AiLayout2dScene bigScene;
+        AiBoundaryElement2d bigRect;
+        bigRect.id = QStringLiteral("YARD");
+        bigRect.kind = QStringLiteral("rect");
+        bigRect.boundsMm = {0.0, 0.0, 120000.0, 80000.0};
+        bigScene.boundaries = {bigRect};
+        bigScene.sheet.preferredFormat = QStringLiteral("AUTO");
+        QVERIFY2(AiLayout2dEngine::compose(bigScene, nullptr, &err), qPrintable(err));
+        QVERIFY(bigScene.sheet.resolvedScaleDenom >= 100.0);
+        QVERIFY((bigScene.totalBoundsMm.widthMm() / bigScene.sheet.resolvedScaleDenom) <=
+                bigScene.sheet.viewportPaperRectMm.widthMm() + 1.0);
+    }
+
+    // (c) AiSheetOverrides shifts, relabels, and hides semantic annotations
+    {
+        AiLayout2dScene ovScene = scene;
+        AiSheetOverrides ov;
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("callout:unit:A1"), QStringLiteral("Лист 1"),
+            250.0, -150.0, true, QStringLiteral("Насос БН-1 (перенос)"), false, QString()
+        });
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("callout:unit:A2"), QStringLiteral("Лист 1"),
+            0.0, 0.0, false, QString(), true, QString()
+        });
+        QVERIFY2(AiLayout2dEngine::compose(ovScene, &ov, &err), qPrintable(err));
+        QCOMPARE(ovScene.annotations[0].text, QStringLiteral("Насос БН-1 (перенос)"));
+        QCOMPARE(ovScene.annotations[1].hidden, true);
+        const QJsonArray emittedAnns = ovScene.toLayoutSceneJson().value(QStringLiteral("annotations")).toArray();
+        QCOMPARE(emittedAnns.size(), 2); // hidden A2 omitted!
+    }
 }
 
 QTEST_MAIN(tst_AiTwin)

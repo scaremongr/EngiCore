@@ -1,0 +1,1606 @@
+#include "twin/AiLayout2dEngine.h"
+
+#include <QHash>
+#include <QPair>
+#include <QSet>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kGeomEps = 1e-6;
+
+double degToRad(double deg)
+{
+    return deg * (kPi / 180.0);
+}
+
+double wrapAngle0To2Pi(double rad)
+{
+    const double twoPi = 2.0 * kPi;
+    double a = std::fmod(rad, twoPi);
+    if (a < 0.0) {
+        a += twoPi;
+    }
+    return a;
+}
+
+double pointDist(const AiPoint2dMm &a, const AiPoint2dMm &b)
+{
+    return std::hypot(b.xMm - a.xMm, b.yMm - a.yMm);
+}
+
+double distPointToSegment(const AiPoint2dMm &p, const AiPoint2dMm &a, const AiPoint2dMm &b)
+{
+    const double dx = b.xMm - a.xMm;
+    const double dy = b.yMm - a.yMm;
+    const double len2 = dx * dx + dy * dy;
+    if (len2 <= kGeomEps) {
+        return pointDist(p, a);
+    }
+    double t = ((p.xMm - a.xMm) * dx + (p.yMm - a.yMm) * dy) / len2;
+    t = std::max(0.0, std::min(1.0, t));
+    const AiPoint2dMm proj{a.xMm + dx * t, a.yMm + dy * t};
+    return pointDist(p, proj);
+}
+
+void includePoint(AiRectMm &box, const AiPoint2dMm &pt, bool &initialized)
+{
+    if (!initialized) {
+        box = AiRectMm{pt.xMm, pt.yMm, pt.xMm, pt.yMm};
+        initialized = true;
+    } else {
+        box.minX = std::min(box.minX, pt.xMm);
+        box.minY = std::min(box.minY, pt.yMm);
+        box.maxX = std::max(box.maxX, pt.xMm);
+        box.maxY = std::max(box.maxY, pt.yMm);
+    }
+}
+
+void includeRect(AiRectMm &box, const AiRectMm &r, bool &initialized)
+{
+    if (!r.isValid()) {
+        return;
+    }
+    if (!initialized) {
+        box = r;
+        initialized = true;
+    } else {
+        box.minX = std::min(box.minX, r.minX);
+        box.minY = std::min(box.minY, r.minY);
+        box.maxX = std::max(box.maxX, r.maxX);
+        box.maxY = std::max(box.maxY, r.maxY);
+    }
+}
+
+AiRectMm polygonBounds(const QList<AiPoint2dMm> &poly)
+{
+    AiRectMm box{};
+    bool init = false;
+    for (const AiPoint2dMm &p : poly) {
+        includePoint(box, p, init);
+    }
+    return init ? box : AiRectMm{};
+}
+
+double rectOverlapArea(const AiRectMm &a, const AiRectMm &b)
+{
+    const double ox = std::min(a.maxX, b.maxX) - std::max(a.minX, b.minX);
+    const double oy = std::min(a.maxY, b.maxY) - std::max(a.minY, b.minY);
+    if (ox <= 0.0 || oy <= 0.0) {
+        return 0.0;
+    }
+    return ox * oy;
+}
+
+AiRectMm rectIntersection(const AiRectMm &a, const AiRectMm &b)
+{
+    return AiRectMm{
+        std::max(a.minX, b.minX),
+        std::max(a.minY, b.minY),
+        std::min(a.maxX, b.maxX),
+        std::min(a.maxY, b.maxY)
+    };
+}
+
+AiRectMm inflateRect(const AiRectMm &r, double pad)
+{
+    return AiRectMm{r.minX - pad, r.minY - pad, r.maxX + pad, r.maxY + pad};
+}
+
+bool pointInPolygon(const AiPoint2dMm &pt, const QList<AiPoint2dMm> &poly)
+{
+    const int n = poly.size();
+    if (n < 3) {
+        return false;
+    }
+    bool inside = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        const AiPoint2dMm &a = poly.at(i);
+        const AiPoint2dMm &b = poly.at(j);
+        const bool intersect = ((a.yMm > pt.yMm) != (b.yMm > pt.yMm)) &&
+                               (pt.xMm < (b.xMm - a.xMm) * (pt.yMm - a.yMm) / ((b.yMm - a.yMm) + 1e-12) + a.xMm);
+        if (intersect) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+bool pointInArcSectorInterior(const AiPoint2dMm &pt,
+                              const AiClearanceEnvelope2d &env,
+                              double minPenetrationMm,
+                              double angleMarginRad)
+{
+    if (env.kind != QLatin1String("arc_sweep") || env.radiusMm <= 1.0 || std::abs(env.sweepAngleDeg) <= 1.0) {
+        return false;
+    }
+    const double dx = pt.xMm - env.pivotMm.xMm;
+    const double dy = pt.yMm - env.pivotMm.yMm;
+    const double dist = std::hypot(dx, dy);
+    const double rMin = std::max(30.0, env.radiusMm * 0.16);
+    const double rMax = env.radiusMm - minPenetrationMm;
+    if (rMax <= rMin || dist < rMin || dist > rMax) {
+        return false;
+    }
+
+    const double ptAng = std::atan2(dy, dx);
+    const double a0 = degToRad(env.startAngleDeg);
+    const double sweepAbs = degToRad(std::abs(env.sweepAngleDeg));
+    const double rel = (env.sweepAngleDeg >= 0.0)
+        ? wrapAngle0To2Pi(ptAng - a0)
+        : wrapAngle0To2Pi(a0 - ptAng);
+    const double effMargin = std::min(angleMarginRad, sweepAbs * 0.25);
+    return rel >= effMargin && rel <= (sweepAbs - effMargin);
+}
+
+QList<AiPoint2dMm> sampleArcSectorInteriorPoints(const AiClearanceEnvelope2d &env)
+{
+    QList<AiPoint2dMm> pts;
+    if (env.kind != QLatin1String("arc_sweep") || env.radiusMm <= 1.0 || std::abs(env.sweepAngleDeg) <= 1.0) {
+        return pts;
+    }
+    const double a0 = degToRad(env.startAngleDeg);
+    const double sw = degToRad(env.sweepAngleDeg);
+    const double margin = std::min(0.14, std::abs(sw) * 0.20);
+    const double rFactors[] = {0.35, 0.55, 0.75, 0.90};
+    constexpr int kAngSteps = 7;
+    for (double rf : rFactors) {
+        const double r = env.radiusMm * rf;
+        for (int ai = 0; ai < kAngSteps; ++ai) {
+            const double frac = static_cast<double>(ai) / static_cast<double>(kAngSteps - 1);
+            const double ang = (sw >= 0.0)
+                ? (a0 + margin + (sw - 2.0 * margin) * frac)
+                : (a0 - margin + (sw + 2.0 * margin) * frac);
+            pts.append(AiPoint2dMm{
+                env.pivotMm.xMm + r * std::cos(ang),
+                env.pivotMm.yMm + r * std::sin(ang)
+            });
+        }
+    }
+    return pts;
+}
+
+double computeSegmentEndAdjustment(const AiPoint2dMm &endpoint,
+                                   const AiBoundaryElement2d &self,
+                                   int selfIdx,
+                                   const QList<AiBoundaryElement2d> &all)
+{
+    const double selfLen = pointDist(self.startMm, self.endMm);
+    if (selfLen < 1.0) {
+        return 0.0;
+    }
+    const double sux = (self.endMm.xMm - self.startMm.xMm) / selfLen;
+    const double suy = (self.endMm.yMm - self.startMm.yMm) / selfLen;
+
+    double maxExtend = 0.0;
+    double maxRetract = 0.0;
+
+    for (int j = 0; j < all.size(); ++j) {
+        if (j == selfIdx) {
+            continue;
+        }
+        const AiBoundaryElement2d &other = all.at(j);
+        if (other.kind != QLatin1String("segment")) {
+            continue;
+        }
+        const double oLen = pointDist(other.startMm, other.endMm);
+        if (oLen < 1.0) {
+            continue;
+        }
+        const double oux = (other.endMm.xMm - other.startMm.xMm) / oLen;
+        const double ouy = (other.endMm.yMm - other.startMm.yMm) / oLen;
+        if (std::abs(sux * oux + suy * ouy) >= 0.35) {
+            continue;
+        }
+
+        const double dStart = pointDist(endpoint, other.startMm);
+        const double dEnd = pointDist(endpoint, other.endMm);
+        const bool hitsEndpoint = (dStart <= other.thicknessMm * 0.6 || dEnd <= other.thicknessMm * 0.6);
+
+        if (hitsEndpoint) {
+            if (self.thicknessMm > other.thicknessMm + 1.0 ||
+                (std::abs(self.thicknessMm - other.thicknessMm) <= 1.0 && selfIdx < j)) {
+                maxExtend = std::max(maxExtend, other.thicknessMm * 0.5);
+            } else {
+                maxRetract = std::max(maxRetract, other.thicknessMm * 0.5);
+            }
+        } else {
+            const double dSeg = distPointToSegment(endpoint, other.startMm, other.endMm);
+            if (dSeg <= other.thicknessMm * 0.6) {
+                maxRetract = std::max(maxRetract, other.thicknessMm * 0.5);
+            }
+        }
+    }
+
+    if (maxRetract > 0.0) {
+        return -maxRetract;
+    }
+    return maxExtend;
+}
+
+QString formatScaleText(double denom)
+{
+    if (denom >= 1.0) {
+        return QStringLiteral("1:%1").arg(qRound(denom));
+    }
+    const double inv = std::max(1.0, std::round(1.0 / std::max(1e-6, denom)));
+    return QStringLiteral("%1:1").arg(qRound(inv));
+}
+
+struct PaperFormatDef
+{
+    const char *name;
+    double shortMm;
+    double longMm;
+};
+
+constexpr PaperFormatDef kGostFormats[] = {
+    {"A4", 210.0, 297.0},
+    {"A3", 297.0, 420.0},
+    {"A2", 420.0, 594.0},
+    {"A1", 594.0, 841.0},
+    {"A0", 841.0, 1189.0}
+};
+
+constexpr double kStandardScales[] = {
+    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0
+};
+
+void resolveFormatDimensions(const QString &formatName,
+                             bool landscape,
+                             QString &resolvedOut,
+                             double &widthMmOut,
+                             double &heightMmOut)
+{
+    QString key = formatName.trimmed().toUpper();
+    key.replace(QChar(0x0410), QLatin1Char('A')); // Cyrillic А -> Latin A
+    for (const PaperFormatDef &f : kGostFormats) {
+        if (key == QLatin1String(f.name)) {
+            resolvedOut = QLatin1String(f.name);
+            widthMmOut = landscape ? f.longMm : f.shortMm;
+            heightMmOut = landscape ? f.shortMm : f.longMm;
+            return;
+        }
+    }
+    resolvedOut = QStringLiteral("A3");
+    widthMmOut = landscape ? 420.0 : 297.0;
+    heightMmOut = landscape ? 297.0 : 420.0;
+}
+
+void computeSheetZones(double paperW,
+                       double paperH,
+                       int titleForm,
+                       double dockedTableW,
+                       double &stampX,
+                       double &stampY,
+                       double &stampW,
+                       double &stampH,
+                       AiRectMm &viewportRect)
+{
+    const double leftM = 20.0;
+    const double rightM = 5.0;
+    const double topM = 5.0;
+    const double botM = 5.0;
+
+    stampW = 185.0;
+    stampH = (titleForm == 4) ? 130.0 : ((titleForm == 5) ? 40.0 : ((titleForm == 6) ? 15.0 : 55.0));
+    stampX = paperW - rightM - stampW;
+    stampY = botM;
+
+    const double workLeft = leftM + 3.0;
+    double workRight = paperW - rightM - 3.0;
+    if (dockedTableW > 1.0) {
+        workRight = std::max(workLeft + 60.0, (paperW - rightM - dockedTableW) - 5.0);
+    }
+    const double workTop = paperH - topM - 3.0;
+    const double workBot = (workRight <= stampX - 2.0)
+        ? (botM + 4.0)
+        : (botM + stampH + 4.0);
+
+    viewportRect = AiRectMm{
+        workLeft,
+        workBot,
+        std::max(workLeft + 40.0, workRight),
+        std::max(workBot + 40.0, workTop)
+    };
+}
+
+double pickStandardScale(double modelW, double modelH, double vpW, double vpH)
+{
+    const double needed = std::max(modelW / std::max(1.0, vpW), modelH / std::max(1.0, vpH));
+    if (needed <= 1e-6) {
+        return 100.0;
+    }
+    for (double s : kStandardScales) {
+        if (s >= needed * 1.03) {
+            return s;
+        }
+    }
+    return std::ceil((needed * 1.03) / 100.0) * 100.0;
+}
+
+double estimateAnnotationWidthMm(const AiAnnotationItem2d &ann, double scaleDenom)
+{
+    if (ann.estimatedWidthMm > 1.0) {
+        return ann.estimatedWidthMm;
+    }
+    const double hMm = std::max(1.8, ann.textHeightPaperMm) * scaleDenom;
+    if (ann.style == QLatin1String("room_tag")) {
+        const QString nameStr = ann.meta.value(QStringLiteral("name")).toString(ann.text);
+        const double nameW = std::max(11.0 * scaleDenom, static_cast<double>(nameStr.size()) * hMm * 0.68);
+        return std::max(nameW, 13.0 * scaleDenom);
+    }
+    const QStringList lines = ann.text.split(QLatin1Char('\n'));
+    qsizetype maxChars = 1;
+    for (const QString &l : lines) {
+        maxChars = std::max(maxChars, l.trimmed().size());
+    }
+    return std::max(4.0 * scaleDenom, static_cast<double>(maxChars) * hMm * 0.72);
+}
+
+double estimateAnnotationHeightMm(const AiAnnotationItem2d &ann, double scaleDenom)
+{
+    if (ann.estimatedHeightMm > 1.0) {
+        return ann.estimatedHeightMm;
+    }
+    const double hMm = std::max(1.8, ann.textHeightPaperMm) * scaleDenom;
+    if (ann.style == QLatin1String("room_tag")) {
+        // SPDS_ROOM_TAG block spans roughly Y=[-10..+8] mm on paper
+        return 18.0 * scaleDenom;
+    }
+    const int lineCount = std::max(1, static_cast<int>(ann.text.split(QLatin1Char('\n')).size()));
+    return std::max(3.5 * scaleDenom, static_cast<double>(lineCount) * hMm * 1.35);
+}
+
+AiRectMm annotationBoxAt(const AiPoint2dMm &center, double wMm, double hMm, const QString &style)
+{
+    if (style == QLatin1String("room_tag")) {
+        // Circle at +3.5, underline at -9.2 relative to insert point
+        return AiRectMm{
+            center.xMm - wMm * 0.5,
+            center.yMm - hMm * 0.58,
+            center.xMm + wMm * 0.5,
+            center.yMm + hMm * 0.45
+        };
+    }
+    return AiRectMm{
+        center.xMm - wMm * 0.5,
+        center.yMm - hMm * 0.5,
+        center.xMm + wMm * 0.5,
+        center.yMm + hMm * 0.5
+    };
+}
+
+} // namespace
+
+QJsonObject AiDatumLine2d::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("coord_mm"), coordMm},
+        {QStringLiteral("label"), label.isEmpty() ? id : label}
+    };
+}
+
+QJsonObject AiDatumLevel2d::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("elevation_mm"), elevationMm}
+    };
+}
+
+bool AiDatumGrid2d::validate(QString *errOut) const
+{
+    auto checkAxisList = [&](const QList<AiDatumLine2d> &axes, const QString &axisName) -> bool {
+        QSet<QString> seen;
+        double prev = -std::numeric_limits<double>::infinity();
+        for (int i = 0; i < axes.size(); ++i) {
+            const AiDatumLine2d &ax = axes.at(i);
+            const QString idTrim = ax.id.trimmed();
+            if (idTrim.isEmpty()) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Сетка %1[%2]: отсутствует идентификатор оси.").arg(axisName).arg(i);
+                }
+                return false;
+            }
+            const QString low = idTrim.toLower();
+            if (seen.contains(low)) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Дублирующийся идентификатор оси '%1' в сетке %2.").arg(idTrim, axisName);
+                }
+                return false;
+            }
+            seen.insert(low);
+            if (!std::isfinite(ax.coordMm)) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Ось '%1': некорректная координата.").arg(idTrim);
+                }
+                return false;
+            }
+            if (i > 0 && ax.coordMm <= prev + 1e-3) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Координаты осей %1 должны строго возрастать (ось '%2': %3 <= %4).")
+                                  .arg(axisName, idTrim)
+                                  .arg(ax.coordMm)
+                                  .arg(prev);
+                }
+                return false;
+            }
+            prev = ax.coordMm;
+        }
+        return true;
+    };
+
+    if (!checkAxisList(xAxes, QStringLiteral("datums.x"))) {
+        return false;
+    }
+    if (!checkAxisList(yAxes, QStringLiteral("datums.y"))) {
+        return false;
+    }
+
+    QSet<QString> seenLevels;
+    double prevElev = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < levels.size(); ++i) {
+        const AiDatumLevel2d &lvl = levels.at(i);
+        const QString idTrim = lvl.id.trimmed();
+        if (idTrim.isEmpty()) {
+            if (errOut) {
+                *errOut = QStringLiteral("Уровень[%1]: отсутствует идентификатор.").arg(i);
+            }
+            return false;
+        }
+        const QString low = idTrim.toLower();
+        if (seenLevels.contains(low)) {
+            if (errOut) {
+                *errOut = QStringLiteral("Дублирующийся уровень '%1'.").arg(idTrim);
+            }
+            return false;
+        }
+        seenLevels.insert(low);
+        if (i > 0 && lvl.elevationMm <= prevElev + 1e-3) {
+            if (errOut) {
+                *errOut = QStringLiteral("Отметки уровней должны строго возрастать ('%1').").arg(idTrim);
+            }
+            return false;
+        }
+        prevElev = lvl.elevationMm;
+    }
+
+    return true;
+}
+
+QJsonObject AiDatumGrid2d::toJson() const
+{
+    QJsonArray xArr, yArr, lvlArr;
+    for (const AiDatumLine2d &x : xAxes) {
+        xArr.append(x.toJson());
+    }
+    for (const AiDatumLine2d &y : yAxes) {
+        yArr.append(y.toJson());
+    }
+    for (const AiDatumLevel2d &l : levels) {
+        lvlArr.append(l.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("x_axes"), xArr},
+        {QStringLiteral("y_axes"), yArr},
+        {QStringLiteral("levels"), lvlArr},
+        {QStringLiteral("layer"), layer},
+        {QStringLiteral("bubbles_both_sides"), bubblesBothSides},
+        {QStringLiteral("bubble_radius_paper_mm"), bubbleRadiusPaperMm}
+    };
+}
+
+QJsonObject AiBoundaryCutout2d::toJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("offset_mm"), offsetMm},
+        {QStringLiteral("width_mm"), widthMm},
+        {QStringLiteral("mark"), mark},
+        {QStringLiteral("swing"), swing}
+    };
+    if (!meta.isEmpty()) {
+        obj.insert(QStringLiteral("meta"), meta);
+    }
+    return obj;
+}
+
+QJsonObject AiBoundaryElement2d::toJson() const
+{
+    QJsonArray cutoutsArr;
+    for (const AiBoundaryCutout2d &c : cutouts) {
+        cutoutsArr.append(c.toJson());
+    }
+    QJsonArray polysArr;
+    for (const QList<AiPoint2dMm> &poly : resolvedPolygonsMm) {
+        QJsonArray pts;
+        for (const AiPoint2dMm &p : poly) {
+            pts.append(QJsonArray{p.xMm, p.yMm});
+        }
+        polysArr.append(pts);
+    }
+    QJsonArray vertsArr;
+    for (const AiPoint2dMm &v : verticesMm) {
+        vertsArr.append(QJsonArray{v.xMm, v.yMm});
+    }
+
+    QJsonObject obj{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("layer"), layer},
+        {QStringLiteral("thickness_mm"), thicknessMm},
+        {QStringLiteral("hatch_pattern"), hatchPattern},
+        {QStringLiteral("hatch_layer"), hatchLayer},
+        {QStringLiteral("solid_fill"), solidFill},
+        {QStringLiteral("start_mm"), QJsonArray{startMm.xMm, startMm.yMm}},
+        {QStringLiteral("end_mm"), QJsonArray{endMm.xMm, endMm.yMm}},
+        {QStringLiteral("bounds_mm"), boundsMm.toJsonArray()},
+        {QStringLiteral("vertices_mm"), vertsArr},
+        {QStringLiteral("cutouts"), cutoutsArr},
+        {QStringLiteral("resolved_polygons_mm"), polysArr}
+    };
+    if (!meta.isEmpty()) {
+        obj.insert(QStringLiteral("meta"), meta);
+    }
+    return obj;
+}
+
+AiRectMm AiClearanceEnvelope2d::boundingBoxMm() const
+{
+    if (kind == QLatin1String("rect_zone")) {
+        return rectMm;
+    }
+    if (radiusMm <= 0.0) {
+        return AiRectMm{};
+    }
+    AiRectMm box{pivotMm.xMm, pivotMm.yMm, pivotMm.xMm, pivotMm.yMm};
+    bool init = true;
+    const int steps = 16;
+    const double a0 = degToRad(startAngleDeg);
+    const double sw = degToRad(sweepAngleDeg);
+    for (int i = 0; i <= steps; ++i) {
+        const double ang = a0 + sw * (static_cast<double>(i) / static_cast<double>(steps));
+        includePoint(box, AiPoint2dMm{
+            pivotMm.xMm + radiusMm * std::cos(ang),
+            pivotMm.yMm + radiusMm * std::sin(ang)
+        }, init);
+    }
+    return box;
+}
+
+QJsonObject AiClearanceEnvelope2d::toJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("owner_id"), ownerId},
+        {QStringLiteral("host_boundary_id"), hostBoundaryId},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("layer"), layer},
+        {QStringLiteral("pivot_mm"), QJsonArray{pivotMm.xMm, pivotMm.yMm}},
+        {QStringLiteral("radius_mm"), radiusMm},
+        {QStringLiteral("start_angle_deg"), startAngleDeg},
+        {QStringLiteral("sweep_angle_deg"), sweepAngleDeg},
+        {QStringLiteral("leaf_angle_deg"), leafAngleDeg},
+        {QStringLiteral("rect_mm"), rectMm.toJsonArray()}
+    };
+    if (!meta.isEmpty()) {
+        obj.insert(QStringLiteral("meta"), meta);
+    }
+    return obj;
+}
+
+QJsonObject AiClearanceClash2d::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("envelope_a_id"), envelopeAId},
+        {QStringLiteral("target_b_id"), targetBId},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("message"), message},
+        {QStringLiteral("intersection_mm"), intersectionMm.toJsonArray()}
+    };
+}
+
+QJsonObject AiDimensionChain2d::toJson() const
+{
+    QJsonArray stArr;
+    for (double s : stationsMm) {
+        stArr.append(s);
+    }
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("orientation"), orientation},
+        {QStringLiteral("side"), side},
+        {QStringLiteral("tier"), tier},
+        {QStringLiteral("stations_mm"), stArr},
+        {QStringLiteral("layer"), layer},
+        {QStringLiteral("resolved_offset_coord_mm"), resolvedOffsetCoordMm},
+        {QStringLiteral("anchor_coord_mm"), anchorCoordMm}
+    };
+}
+
+QJsonObject AiAnnotationItem2d::toJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("text"), text},
+        {QStringLiteral("style"), style},
+        {QStringLiteral("layer"), layer},
+        {QStringLiteral("preferred_pos_mm"), QJsonArray{preferredPosMm.xMm, preferredPosMm.yMm}},
+        {QStringLiteral("placed_pos_mm"), QJsonArray{placedPosMm.xMm, placedPosMm.yMm}},
+        {QStringLiteral("text_height_paper_mm"), textHeightPaperMm},
+        {QStringLiteral("use_leader_if_moved"), useLeaderIfMoved},
+        {QStringLiteral("moved"), moved},
+        {QStringLiteral("collision_free"), collisionFree},
+        {QStringLiteral("hidden"), hidden}
+    };
+    if (!meta.isEmpty()) {
+        obj.insert(QStringLiteral("meta"), meta);
+    }
+    return obj;
+}
+
+QJsonObject AiLayoutSpecialElement2d::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("layer"), layer},
+        {QStringLiteral("bounds_mm"), boundsMm.toJsonArray()},
+        {QStringLiteral("props"), props}
+    };
+}
+
+double AiSheetTable2d::estimatedWidthPaperMm() const
+{
+    double w = 0.0;
+    for (double cw : colWidthsMm) {
+        w += cw;
+    }
+    if (w > 1.0) {
+        return w;
+    }
+    return std::max(60.0, static_cast<double>(headers.size()) * 25.0);
+}
+
+double AiSheetTable2d::estimatedHeightPaperMm() const
+{
+    const double titlePad = title.trimmed().isEmpty() ? 0.0 : 8.5;
+    const double headerH = headers.isEmpty() ? 0.0 : 8.0;
+    const double rowsH = static_cast<double>(rows.size()) * 7.5;
+    return titlePad + headerH + rowsH;
+}
+
+QJsonObject AiSheetTable2d::toJson(const QString &layoutName) const
+{
+    QJsonArray cwArr;
+    for (double cw : colWidthsMm) {
+        cwArr.append(cw);
+    }
+    QJsonArray rowsArr;
+    for (const QStringList &r : rows) {
+        rowsArr.append(QJsonArray::fromStringList(r));
+    }
+    return QJsonObject{
+        {QStringLiteral("title"), title},
+        {QStringLiteral("layout"), layoutName},
+        {QStringLiteral("dock"), dock.isEmpty() ? QStringLiteral("top_right") : dock},
+        {QStringLiteral("headers"), QJsonArray::fromStringList(headers)},
+        {QStringLiteral("col_widths"), cwArr},
+        {QStringLiteral("rows"), rowsArr}
+    };
+}
+
+QJsonObject AiSheetComposition2d::toGostSheetJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("name"), sheetName.isEmpty() ? QStringLiteral("Лист 1") : sheetName},
+        {QStringLiteral("format"), resolvedFormat.isEmpty() ? QStringLiteral("A3") : resolvedFormat},
+        {QStringLiteral("landscape"), landscape},
+        {QStringLiteral("form"), titleBlockForm},
+        {QStringLiteral("scale"), formatScaleText(resolvedScaleDenom)}
+    };
+    if (!sheetNumber.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("sheet"), sheetNumber);
+    }
+    if (!sheetCode.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("code"), sheetCode);
+    }
+    if (!drawingTitle.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("drawing_title"), drawingTitle);
+    }
+    if (!projectName.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("project_name"), projectName);
+    }
+    if (!buildingName.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("building_name"), buildingName);
+    }
+    if (!stage.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("stage"), stage);
+    }
+    return obj;
+}
+
+QJsonObject AiSheetComposition2d::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("preferred_format"), preferredFormat},
+        {QStringLiteral("resolved_format"), resolvedFormat},
+        {QStringLiteral("landscape"), landscape},
+        {QStringLiteral("standards_profile"), standardsProfile},
+        {QStringLiteral("paper_width_mm"), paperWidthMm},
+        {QStringLiteral("paper_height_mm"), paperHeightMm},
+        {QStringLiteral("scale"), formatScaleText(resolvedScaleDenom)},
+        {QStringLiteral("scale_denom"), resolvedScaleDenom},
+        {QStringLiteral("viewport_paper_rect_mm"), viewportPaperRectMm.toJsonArray()},
+        {QStringLiteral("view_center_model_mm"), QJsonArray{viewCenterModelMm.xMm, viewCenterModelMm.yMm}},
+        {QStringLiteral("title_block_paper_rect_mm"), titleBlockPaperRectMm.toJsonArray()}
+    };
+}
+
+QJsonObject AiLayout2dScene::toLayoutSceneJson() const
+{
+    QJsonArray bArr, cArr, dArr, aArr, spArr, tblArr;
+    for (const AiBoundaryElement2d &b : boundaries) {
+        bArr.append(b.toJson());
+    }
+    for (const AiClearanceEnvelope2d &c : clearances) {
+        cArr.append(c.toJson());
+    }
+    for (const AiDimensionChain2d &d : dimensionChains) {
+        dArr.append(d.toJson());
+    }
+    for (const AiAnnotationItem2d &a : annotations) {
+        if (!a.hidden) {
+            aArr.append(a.toJson());
+        }
+    }
+    for (const AiLayoutSpecialElement2d &sp : specialElements) {
+        spArr.append(sp.toJson());
+    }
+    const QString layName = sheet.sheetName.isEmpty() ? QStringLiteral("Лист 1") : sheet.sheetName;
+    for (const AiSheetTable2d &t : sheetTables) {
+        tblArr.append(t.toJson(layName));
+    }
+
+    return QJsonObject{
+        {QStringLiteral("scale_denom"), sheet.resolvedScaleDenom},
+        {QStringLiteral("datum_grid"), datumGrid.toJson()},
+        {QStringLiteral("boundary_elements"), bArr},
+        {QStringLiteral("clearance_envelopes"), cArr},
+        {QStringLiteral("dimension_chains"), dArr},
+        {QStringLiteral("annotations"), aArr},
+        {QStringLiteral("special_elements"), spArr},
+        {QStringLiteral("tables"), tblArr},
+        {QStringLiteral("content_bounds_mm"), contentBoundsMm.toJsonArray()},
+        {QStringLiteral("total_bounds_mm"), totalBoundsMm.toJsonArray()}
+    };
+}
+
+QJsonObject AiLayout2dScene::toDwgBuilderRequestJson(const QString &outputPath,
+                                                     bool alsoRenderPreview) const
+{
+    QJsonObject req{
+        {QStringLiteral("scale"), formatScaleText(sheet.resolvedScaleDenom)},
+        {QStringLiteral("units"), QStringLiteral("mm")},
+        {QStringLiteral("auto_resolve_overlaps"), false},
+        {QStringLiteral("also_render_preview"), alsoRenderPreview},
+        {QStringLiteral("layout_scene"), toLayoutSceneJson()},
+        {QStringLiteral("gost_sheet"), sheet.toGostSheetJson()}
+    };
+    if (!outputPath.trimmed().isEmpty()) {
+        req.insert(QStringLiteral("output_path"), outputPath.trimmed());
+    }
+    return req;
+}
+
+QJsonObject AiLayout2dScene::buildSummaryJson() const
+{
+    QJsonArray clashArr;
+    for (const AiClearanceClash2d &c : clearanceClashes) {
+        clashArr.append(c.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("boundaries_count"), boundaries.size()},
+        {QStringLiteral("clearances_count"), clearances.size()},
+        {QStringLiteral("clearance_clashes_count"), clearanceClashes.size()},
+        {QStringLiteral("clearance_clashes"), clashArr},
+        {QStringLiteral("dimension_chains_count"), dimensionChains.size()},
+        {QStringLiteral("annotations_count"), annotations.size()},
+        {QStringLiteral("moved_annotations_count"), movedAnnotationsCount},
+        {QStringLiteral("unresolved_annotations_count"), unresolvedAnnotationsCount},
+        {QStringLiteral("sheet"), sheet.toJson()},
+        {QStringLiteral("content_bounds_mm"), contentBoundsMm.toJsonArray()},
+        {QStringLiteral("total_bounds_mm"), totalBoundsMm.toJsonArray()}
+    };
+}
+
+bool AiLayout2dEngine::validateSceneInputs(const AiLayout2dScene &scene, QString *errOut)
+{
+    if (scene.datumGrid.isEmpty() &&
+        scene.boundaries.isEmpty() &&
+        scene.clearances.isEmpty() &&
+        scene.annotations.isEmpty() &&
+        scene.specialElements.isEmpty()) {
+        if (errOut) {
+            *errOut = QStringLiteral("Сцена 2D-компоновки пуста: задайте хотя бы сетку осей, контуры или элементы.");
+        }
+        return false;
+    }
+
+    if (!scene.datumGrid.validate(errOut)) {
+        return false;
+    }
+
+    for (int i = 0; i < scene.boundaries.size(); ++i) {
+        const AiBoundaryElement2d &b = scene.boundaries.at(i);
+        if (b.kind == QLatin1String("segment")) {
+            if (b.thicknessMm <= 0.0 || !std::isfinite(b.thicknessMm)) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Контур '%1': толщина должна быть > 0.").arg(b.id);
+                }
+                return false;
+            }
+            if (pointDist(b.startMm, b.endMm) < 1.0) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Контур '%1': нулевая длина сегмента.").arg(b.id);
+                }
+                return false;
+            }
+        } else if (b.kind == QLatin1String("rect")) {
+            if (!b.boundsMm.isValid()) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Контур '%1': некорректный прямоугольник bounds_mm.").arg(b.id);
+                }
+                return false;
+            }
+        } else if (b.kind == QLatin1String("polygon")) {
+            if (b.verticesMm.size() < 3) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Контур '%1': полигон должен содержать минимум 3 вершины.").arg(b.id);
+                }
+                return false;
+            }
+        } else {
+            if (errOut) {
+                *errOut = QStringLiteral("Контур '%1': неизвестный тип '%2'.").arg(b.id, b.kind);
+            }
+            return false;
+        }
+    }
+
+    for (int i = 0; i < scene.clearances.size(); ++i) {
+        const AiClearanceEnvelope2d &c = scene.clearances.at(i);
+        if (c.kind == QLatin1String("arc_sweep")) {
+            if (c.radiusMm <= 0.0 || !std::isfinite(c.radiusMm) || std::abs(c.sweepAngleDeg) <= 1.0) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Зона зазора '%1': радиус должен быть > 0 и угол дуги > 1°.").arg(c.id);
+                }
+                return false;
+            }
+        } else if (c.kind == QLatin1String("rect_zone")) {
+            if (!c.rectMm.isValid()) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Зона зазора '%1': некорректный прямоугольник rect_mm.").arg(c.id);
+                }
+                return false;
+            }
+        } else {
+            if (errOut) {
+                *errOut = QStringLiteral("Зона зазора '%1': неизвестный тип '%2'.").arg(c.id, c.kind);
+            }
+            return false;
+        }
+    }
+
+    for (const AiDimensionChain2d &dc : scene.dimensionChains) {
+        if (dc.stationsMm.size() < 2) {
+            if (errOut) {
+                *errOut = QStringLiteral("Размерная цепь '%1' должна содержать минимум 2 станции.").arg(dc.id);
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void AiLayout2dEngine::resolveBoundaries(QList<AiBoundaryElement2d> &boundaries,
+                                         AiRectMm &contentBoundsOut)
+{
+    bool boundsInit = false;
+    contentBoundsOut = AiRectMm{};
+
+    for (int i = 0; i < boundaries.size(); ++i) {
+        AiBoundaryElement2d &b = boundaries[i];
+        b.resolvedPolygonsMm.clear();
+
+        if (b.kind == QLatin1String("rect")) {
+            const QList<AiPoint2dMm> poly{
+                {b.boundsMm.minX, b.boundsMm.minY},
+                {b.boundsMm.maxX, b.boundsMm.minY},
+                {b.boundsMm.maxX, b.boundsMm.maxY},
+                {b.boundsMm.minX, b.boundsMm.maxY}
+            };
+            b.resolvedPolygonsMm.append(poly);
+            includeRect(contentBoundsOut, b.boundsMm, boundsInit);
+            continue;
+        }
+
+        if (b.kind == QLatin1String("polygon")) {
+            if (b.verticesMm.size() >= 3) {
+                b.resolvedPolygonsMm.append(b.verticesMm);
+                includeRect(contentBoundsOut, polygonBounds(b.verticesMm), boundsInit);
+            }
+            continue;
+        }
+
+        // Segment with optional cutouts + L/T corner extension/retraction
+        const double len = pointDist(b.startMm, b.endMm);
+        if (len < 1.0) {
+            continue;
+        }
+        const double ux = (b.endMm.xMm - b.startMm.xMm) / len;
+        const double uy = (b.endMm.yMm - b.startMm.yMm) / len;
+        const double nx = -uy;
+        const double ny = ux;
+        const double halfT = b.thicknessMm * 0.5;
+
+        const double startAdj = computeSegmentEndAdjustment(b.startMm, b, i, boundaries);
+        const double endAdj = computeSegmentEndAdjustment(b.endMm, b, i, boundaries);
+
+        QList<QPair<double, double>> cutoutSpans;
+        for (const AiBoundaryCutout2d &c : b.cutouts) {
+            if (c.widthMm <= 1.0) {
+                continue;
+            }
+            const double t0 = std::max(0.0, c.offsetMm);
+            const double t1 = std::min(len, c.offsetMm + c.widthMm);
+            if (t1 - t0 >= 50.0) {
+                cutoutSpans.append(qMakePair(t0, t1));
+            }
+        }
+        std::sort(cutoutSpans.begin(), cutoutSpans.end(),
+                  [](const QPair<double, double> &a, const QPair<double, double> &c) {
+                      return a.first < c.first;
+                  });
+
+        QList<QPair<double, double>> solidSpans;
+        double cursor = -startAdj;
+        for (const QPair<double, double> &cs : cutoutSpans) {
+            if (cs.first > cursor + 1.0) {
+                solidSpans.append(qMakePair(cursor, cs.first));
+            }
+            cursor = std::max(cursor, cs.second);
+        }
+        if (len + endAdj > cursor + 1.0) {
+            solidSpans.append(qMakePair(cursor, len + endAdj));
+        }
+
+        for (const QPair<double, double> &sp : solidSpans) {
+            const AiPoint2dMm pA{b.startMm.xMm + ux * sp.first, b.startMm.yMm + uy * sp.first};
+            const AiPoint2dMm pB{b.startMm.xMm + ux * sp.second, b.startMm.yMm + uy * sp.second};
+            const QList<AiPoint2dMm> poly{
+                {pA.xMm + nx * halfT, pA.yMm + ny * halfT},
+                {pB.xMm + nx * halfT, pB.yMm + ny * halfT},
+                {pB.xMm - nx * halfT, pB.yMm - ny * halfT},
+                {pA.xMm - nx * halfT, pA.yMm - ny * halfT}
+            };
+            b.resolvedPolygonsMm.append(poly);
+            includeRect(contentBoundsOut, polygonBounds(poly), boundsInit);
+        }
+    }
+}
+
+QList<AiClearanceClash2d> AiLayout2dEngine::detectClearanceClashes(
+    const QList<AiClearanceEnvelope2d> &envelopes,
+    const QList<AiBoundaryElement2d> &boundaries,
+    double minPenetrationMm)
+{
+    QList<AiClearanceClash2d> clashes;
+    const double pen = std::max(5.0, minPenetrationMm);
+
+    // 1. Pairwise envelope-vs-envelope overlap
+    for (int i = 0; i < envelopes.size(); ++i) {
+        const AiClearanceEnvelope2d &a = envelopes.at(i);
+        const AiRectMm boxA = a.boundingBoxMm();
+        if (!boxA.isValid()) {
+            continue;
+        }
+        for (int j = i + 1; j < envelopes.size(); ++j) {
+            const AiClearanceEnvelope2d &b = envelopes.at(j);
+            if (!a.ownerId.isEmpty() && !b.ownerId.isEmpty() &&
+                a.ownerId.compare(b.ownerId, Qt::CaseInsensitive) == 0) {
+                continue;
+            }
+            const AiRectMm boxB = b.boundingBoxMm();
+            if (!boxB.isValid()) {
+                continue;
+            }
+            const AiRectMm inter = rectIntersection(boxA, boxB);
+            if (!inter.isValid() || inter.widthMm() < pen || inter.depthMm() < pen) {
+                continue;
+            }
+
+            bool hit = false;
+            if (a.kind == QLatin1String("rect_zone") && b.kind == QLatin1String("rect_zone")) {
+                hit = true;
+            } else if (a.kind == QLatin1String("arc_sweep") && b.kind == QLatin1String("arc_sweep")) {
+                const QList<AiPoint2dMm> ptsA = sampleArcSectorInteriorPoints(a);
+                for (const AiPoint2dMm &pt : ptsA) {
+                    if (pointInArcSectorInterior(pt, b, pen, 0.10)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    const QList<AiPoint2dMm> ptsB = sampleArcSectorInteriorPoints(b);
+                    for (const AiPoint2dMm &pt : ptsB) {
+                        if (pointInArcSectorInterior(pt, a, pen, 0.10)) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const AiClearanceEnvelope2d &arcEnv = (a.kind == QLatin1String("arc_sweep")) ? a : b;
+                const AiClearanceEnvelope2d &rectEnv = (a.kind == QLatin1String("rect_zone")) ? a : b;
+                const AiRectMm shrunk = inflateRect(rectEnv.rectMm, -pen * 0.5);
+                if (shrunk.isValid()) {
+                    for (const AiPoint2dMm &pt : sampleArcSectorInteriorPoints(arcEnv)) {
+                        if (pt.xMm >= shrunk.minX && pt.xMm <= shrunk.maxX &&
+                            pt.yMm >= shrunk.minY && pt.yMm <= shrunk.maxY) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (hit) {
+                clashes.append(AiClearanceClash2d{
+                    a.id,
+                    b.id,
+                    QStringLiteral("envelope_overlap"),
+                    QStringLiteral("Пересечение зон зазора '%1' и '%2'.").arg(a.id, b.id),
+                    inter
+                });
+            }
+        }
+    }
+
+    // 2. Envelope vs solid boundary polygons (excluding own hostBoundaryId)
+    for (const AiClearanceEnvelope2d &env : envelopes) {
+        const AiRectMm envBox = env.boundingBoxMm();
+        if (!envBox.isValid()) {
+            continue;
+        }
+        const QList<AiPoint2dMm> sectorPts = (env.kind == QLatin1String("arc_sweep"))
+            ? sampleArcSectorInteriorPoints(env)
+            : QList<AiPoint2dMm>();
+
+        for (const AiBoundaryElement2d &b : boundaries) {
+            if (!env.hostBoundaryId.isEmpty() &&
+                b.id.compare(env.hostBoundaryId, Qt::CaseInsensitive) == 0) {
+                continue;
+            }
+            bool hitBoundary = false;
+            AiRectMm hitInter{};
+
+            for (const QList<AiPoint2dMm> &poly : b.resolvedPolygonsMm) {
+                if (poly.size() < 3) {
+                    continue;
+                }
+                const AiRectMm pBox = polygonBounds(poly);
+                const AiRectMm inter = rectIntersection(envBox, pBox);
+                if (!inter.isValid() || inter.widthMm() < 10.0 || inter.depthMm() < 10.0) {
+                    continue;
+                }
+
+                if (env.kind == QLatin1String("rect_zone")) {
+                    if (inter.widthMm() >= pen && inter.depthMm() >= pen) {
+                        hitBoundary = true;
+                        hitInter = inter;
+                        break;
+                    }
+                    continue;
+                }
+
+                // Check sector interior sample points against boundary polygon interior
+                for (const AiPoint2dMm &pt : sectorPts) {
+                    if (pointInPolygon(pt, poly)) {
+                        hitBoundary = true;
+                        hitInter = inter;
+                        break;
+                    }
+                }
+                if (hitBoundary) {
+                    break;
+                }
+
+                // Also check polygon edges sampled into sector interior (catches thin walls!)
+                const int vc = poly.size();
+                for (int vi = 0; vi < vc && !hitBoundary; ++vi) {
+                    const AiPoint2dMm &pa = poly.at(vi);
+                    const AiPoint2dMm &pb = poly.at((vi + 1) % vc);
+                    const double eLen = pointDist(pa, pb);
+                    const int steps = std::max(8, std::min(64, static_cast<int>(std::ceil(eLen / 25.0))));
+                    for (int si = 1; si < steps; ++si) {
+                        const double t = static_cast<double>(si) / static_cast<double>(steps);
+                        const AiPoint2dMm sp{pa.xMm + (pb.xMm - pa.xMm) * t, pa.yMm + (pb.yMm - pa.yMm) * t};
+                        if (pointInArcSectorInterior(sp, env, pen, 0.12)) {
+                            hitBoundary = true;
+                            hitInter = inter;
+                            break;
+                        }
+                    }
+                }
+                if (hitBoundary) {
+                    break;
+                }
+            }
+
+            if (hitBoundary) {
+                clashes.append(AiClearanceClash2d{
+                    env.id,
+                    b.id,
+                    QStringLiteral("envelope_vs_boundary"),
+                    QStringLiteral("Зона зазора '%1' пересекает твёрдый контур '%2'.").arg(env.id, b.id),
+                    hitInter
+                });
+            }
+        }
+    }
+
+    return clashes;
+}
+
+void AiLayout2dEngine::layoutDimensionChains(QList<AiDimensionChain2d> &chains,
+                                             const AiRectMm &contentBoundsMm,
+                                             double scaleDenom,
+                                             double firstOffsetPaperMm,
+                                             double tierStepPaperMm)
+{
+    if (chains.isEmpty()) {
+        return;
+    }
+    const AiRectMm bounds = contentBoundsMm.isValid()
+        ? contentBoundsMm
+        : AiRectMm{0.0, 0.0, 10000.0, 6000.0};
+    const double effScale = std::max(1.0, scaleDenom);
+
+    QHash<QString, QList<int>> indicesBySide;
+    for (int i = 0; i < chains.size(); ++i) {
+        AiDimensionChain2d &dc = chains[i];
+        QString side = dc.side.trimmed().toLower();
+        if (side.isEmpty()) {
+            side = (dc.orientation == QLatin1String("vertical"))
+                ? QStringLiteral("left")
+                : QStringLiteral("bottom");
+            dc.side = side;
+        }
+        if (side == QLatin1String("bottom") || side == QLatin1String("top")) {
+            dc.orientation = QStringLiteral("horizontal");
+        } else if (side == QLatin1String("left") || side == QLatin1String("right")) {
+            dc.orientation = QStringLiteral("vertical");
+        }
+        std::sort(dc.stationsMm.begin(), dc.stationsMm.end());
+        indicesBySide[side].append(i);
+    }
+
+    for (auto it = indicesBySide.begin(); it != indicesBySide.end(); ++it) {
+        const QString &side = it.key();
+        QList<int> &idxs = it.value();
+        std::sort(idxs.begin(), idxs.end(), [&](int a, int b) {
+            if (chains.at(a).tier != chains.at(b).tier) {
+                return chains.at(a).tier < chains.at(b).tier;
+            }
+            return a < b;
+        });
+
+        int prevTier = 0;
+        for (int idx : idxs) {
+            AiDimensionChain2d &dc = chains[idx];
+            const int assignedTier = std::max(dc.tier, prevTier + 1);
+            dc.tier = assignedTier;
+            prevTier = assignedTier;
+
+            const double distOut = (firstOffsetPaperMm + static_cast<double>(assignedTier - 1) * tierStepPaperMm) * effScale;
+            if (side == QLatin1String("bottom")) {
+                dc.anchorCoordMm = bounds.minY;
+                dc.resolvedOffsetCoordMm = bounds.minY - distOut;
+            } else if (side == QLatin1String("top")) {
+                dc.anchorCoordMm = bounds.maxY;
+                dc.resolvedOffsetCoordMm = bounds.maxY + distOut;
+            } else if (side == QLatin1String("left")) {
+                dc.anchorCoordMm = bounds.minX;
+                dc.resolvedOffsetCoordMm = bounds.minX - distOut;
+            } else {
+                dc.anchorCoordMm = bounds.maxX;
+                dc.resolvedOffsetCoordMm = bounds.maxX + distOut;
+            }
+        }
+    }
+}
+
+void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
+                                        const QList<AiBoundaryElement2d> &boundaries,
+                                        const QList<AiClearanceEnvelope2d> &clearances,
+                                        const QList<AiDimensionChain2d> &dimChains,
+                                        double scaleDenom,
+                                        const AiSheetOverrides *overrides,
+                                        const QString &sheetLayoutName,
+                                        int *movedCountOut,
+                                        int *unresolvedCountOut)
+{
+    int movedCount = 0;
+    int unresolvedCount = 0;
+    const double effScale = std::max(1.0, scaleDenom);
+
+    QList<AiRectMm> hardObstacles;
+    for (const AiBoundaryElement2d &b : boundaries) {
+        for (const QList<AiPoint2dMm> &poly : b.resolvedPolygonsMm) {
+            const AiRectMm r = polygonBounds(poly);
+            if (r.isValid()) {
+                hardObstacles.append(inflateRect(r, 0.8 * effScale));
+            }
+        }
+    }
+    for (const AiDimensionChain2d &dc : dimChains) {
+        if (dc.stationsMm.size() < 2) {
+            continue;
+        }
+        const double s0 = dc.stationsMm.first();
+        const double s1 = dc.stationsMm.last();
+        const double halfBand = 2.5 * effScale;
+        if (dc.orientation == QLatin1String("horizontal")) {
+            hardObstacles.append(AiRectMm{s0, dc.resolvedOffsetCoordMm - halfBand, s1, dc.resolvedOffsetCoordMm + halfBand});
+        } else {
+            hardObstacles.append(AiRectMm{dc.resolvedOffsetCoordMm - halfBand, s0, dc.resolvedOffsetCoordMm + halfBand, s1});
+        }
+    }
+
+    QList<AiRectMm> softObstacles;
+    for (const AiClearanceEnvelope2d &c : clearances) {
+        const AiRectMm r = c.boundingBoxMm();
+        if (r.isValid()) {
+            softObstacles.append(r);
+        }
+    }
+
+    QList<AiRectMm> placedLabelBoxes;
+    const double pad = 0.8 * effScale;
+
+    for (AiAnnotationItem2d &ann : annotations) {
+        ann.hidden = false;
+        ann.moved = false;
+        ann.collisionFree = true;
+        AiPoint2dMm basePt = ann.preferredPosMm;
+
+        if (overrides && !ann.id.trimmed().isEmpty()) {
+            const AiSheetAnnotationOverride *ov = overrides->findOverride(ann.id, sheetLayoutName);
+            if (!ov && !sheetLayoutName.isEmpty()) {
+                ov = overrides->findOverride(ann.id, QString());
+            }
+            if (ov) {
+                if (ov->hidden) {
+                    ann.hidden = true;
+                    ann.placedPosMm = basePt;
+                    continue;
+                }
+                if (ov->hasLabelOverride) {
+                    ann.text = ov->labelOverride;
+                }
+                basePt.xMm += ov->offsetDxMm;
+                basePt.yMm += ov->offsetDyMm;
+            }
+        }
+
+        const double wMm = estimateAnnotationWidthMm(ann, effScale);
+        const double hMm = estimateAnnotationHeightMm(ann, effScale);
+
+        auto scoreCandidate = [&](const AiPoint2dMm &cand, double &penaltyOut) {
+            const AiRectMm box = annotationBoxAt(cand, wMm, hMm, ann.style);
+            double pen = 0.0;
+            for (const AiRectMm &obs : hardObstacles) {
+                pen += rectOverlapArea(box, obs) * 10.0;
+            }
+            for (const AiRectMm &pb : placedLabelBoxes) {
+                pen += rectOverlapArea(box, inflateRect(pb, pad)) * 12.0;
+            }
+            for (const AiRectMm &so : softObstacles) {
+                pen += rectOverlapArea(box, so) * 0.5;
+            }
+            if (ann.hasConfinement && ann.confinementBoundsMm.isValid()) {
+                const AiRectMm &conf = ann.confinementBoundsMm;
+                if (box.minX < conf.minX) pen += (conf.minX - box.minX) * 5000.0;
+                if (box.maxX > conf.maxX) pen += (box.maxX - conf.maxX) * 5000.0;
+                if (box.minY < conf.minY) pen += (conf.minY - box.minY) * 5000.0;
+                if (box.maxY > conf.maxY) pen += (box.maxY - conf.maxY) * 5000.0;
+            }
+            penaltyOut = pen;
+        };
+
+        AiPoint2dMm bestPt = basePt;
+        double bestPenalty = std::numeric_limits<double>::infinity();
+        scoreCandidate(basePt, bestPenalty);
+
+        if (bestPenalty > 1e-3) {
+            const double baseStep = std::max(2.2 * effScale, std::min(wMm, hMm) * 0.45);
+            const double dirs[8][2] = {
+                {1.0, 0.0}, {0.0, 1.0}, {-1.0, 0.0}, {0.0, -1.0},
+                {0.707, 0.707}, {-0.707, 0.707}, {-0.707, -0.707}, {0.707, -0.707}
+            };
+            for (int ring = 1; ring <= 6 && bestPenalty > 1e-3; ++ring) {
+                const double rDist = baseStep * static_cast<double>(ring);
+                for (int d = 0; d < 8; ++d) {
+                    const AiPoint2dMm cand{basePt.xMm + dirs[d][0] * rDist, basePt.yMm + dirs[d][1] * rDist};
+                    double pen = 0.0;
+                    scoreCandidate(cand, pen);
+                    if (pen + 1e-3 < bestPenalty) {
+                        bestPenalty = pen;
+                        bestPt = cand;
+                        if (bestPenalty <= 1e-3) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        ann.placedPosMm = bestPt;
+        ann.moved = (pointDist(bestPt, basePt) > 1.0);
+        ann.collisionFree = (bestPenalty < 1.0);
+        if (ann.moved) {
+            ++movedCount;
+        }
+        if (!ann.collisionFree) {
+            ++unresolvedCount;
+        }
+        placedLabelBoxes.append(annotationBoxAt(bestPt, wMm, hMm, ann.style));
+    }
+
+    if (movedCountOut) {
+        *movedCountOut = movedCount;
+    }
+    if (unresolvedCountOut) {
+        *unresolvedCountOut = unresolvedCount;
+    }
+}
+
+void AiLayout2dEngine::computeSheetComposition(const AiRectMm &totalModelBoundsMm,
+                                             AiSheetComposition2d &sheet)
+{
+    const AiRectMm bounds = totalModelBoundsMm.isValid()
+        ? totalModelBoundsMm
+        : AiRectMm{0.0, 0.0, 10000.0, 6000.0};
+
+    const double modelW = std::max(100.0, bounds.widthMm());
+    const double modelH = std::max(100.0, bounds.depthMm());
+
+    QString chosenFormat = sheet.preferredFormat.trimmed().toUpper();
+    if (chosenFormat.isEmpty() || chosenFormat == QLatin1String("AUTO")) {
+        chosenFormat = QStringLiteral("A3");
+        const QStringList candidates = {QStringLiteral("A3"), QStringLiteral("A2"), QStringLiteral("A1"), QStringLiteral("A0")};
+        for (const QString &cand : candidates) {
+            QString rf;
+            double pw = 0.0, ph = 0.0;
+            resolveFormatDimensions(cand, sheet.landscape, rf, pw, ph);
+            double sx = 0.0, sy = 0.0, sw = 0.0, sh = 0.0;
+            AiRectMm vp{};
+            computeSheetZones(pw, ph, sheet.titleBlockForm, sheet.dockedTableWidthPaperMm, sx, sy, sw, sh, vp);
+            const double sc = sheet.requestedScaleDenom > 0.0
+                ? sheet.requestedScaleDenom
+                : pickStandardScale(modelW, modelH, vp.widthMm(), vp.depthMm());
+            if ((modelW / sc) <= vp.widthMm() * 0.94 && (modelH / sc) <= vp.depthMm() * 0.94 && sc <= 100.0) {
+                chosenFormat = cand;
+                break;
+            }
+            if (cand == QLatin1String("A0")) {
+                chosenFormat = QStringLiteral("A1");
+            }
+        }
+    }
+
+    resolveFormatDimensions(chosenFormat, sheet.landscape, sheet.resolvedFormat, sheet.paperWidthMm, sheet.paperHeightMm);
+
+    double stampX = 0.0, stampY = 0.0, stampW = 0.0, stampH = 0.0;
+    AiRectMm vpRect{};
+    computeSheetZones(sheet.paperWidthMm,
+                      sheet.paperHeightMm,
+                      sheet.titleBlockForm,
+                      sheet.dockedTableWidthPaperMm,
+                      stampX, stampY, stampW, stampH,
+                      vpRect);
+
+    sheet.titleBlockPaperRectMm = AiRectMm{stampX, stampY, stampX + stampW, stampY + stampH};
+    sheet.viewportPaperRectMm = vpRect;
+    sheet.viewCenterModelMm = AiPoint2dMm{
+        (bounds.minX + bounds.maxX) * 0.5,
+        (bounds.minY + bounds.maxY) * 0.5
+    };
+    sheet.resolvedScaleDenom = sheet.requestedScaleDenom > 0.0
+        ? sheet.requestedScaleDenom
+        : pickStandardScale(modelW, modelH, vpRect.widthMm(), vpRect.depthMm());
+}
+
+bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
+                               const AiSheetOverrides *overrides,
+                               QString *errOut)
+{
+    if (!validateSceneInputs(scene, errOut)) {
+        return false;
+    }
+
+    // 1. Resolve solid boundary polygons & initial content envelope
+    resolveBoundaries(scene.boundaries, scene.contentBoundsMm);
+    bool contentInit = scene.contentBoundsMm.isValid();
+    for (const AiLayoutSpecialElement2d &sp : scene.specialElements) {
+        if (sp.boundsMm.isValid()) {
+            includeRect(scene.contentBoundsMm, sp.boundsMm, contentInit);
+        }
+    }
+    if (!contentInit) {
+        if (!scene.datumGrid.isEmpty()) {
+            const double minX = scene.datumGrid.xAxes.isEmpty() ? 0.0 : scene.datumGrid.xAxes.first().coordMm;
+            const double maxX = scene.datumGrid.xAxes.isEmpty() ? 4000.0 : scene.datumGrid.xAxes.last().coordMm;
+            const double minY = scene.datumGrid.yAxes.isEmpty() ? 0.0 : scene.datumGrid.yAxes.first().coordMm;
+            const double maxY = scene.datumGrid.yAxes.isEmpty() ? 4000.0 : scene.datumGrid.yAxes.last().coordMm;
+            scene.contentBoundsMm = AiRectMm{minX, minY, std::max(minX + 1000.0, maxX), std::max(minY + 1000.0, maxY)};
+        } else {
+            scene.contentBoundsMm = AiRectMm{0.0, 0.0, 5000.0, 5000.0};
+        }
+    }
+
+    // Auto-reserve Paper Space docked table size if sheetTables present
+    if (!scene.sheetTables.isEmpty() && scene.sheet.dockedTableWidthPaperMm <= 1.0) {
+        double maxTblW = 0.0;
+        double sumTblH = 0.0;
+        for (const AiSheetTable2d &t : scene.sheetTables) {
+            if (t.dock.isEmpty() || t.dock == QLatin1String("top_right") || t.dock == QLatin1String("above_stamp")) {
+                maxTblW = std::max(maxTblW, t.estimatedWidthPaperMm());
+                sumTblH += t.estimatedHeightPaperMm() + 5.0;
+            }
+        }
+        scene.sheet.dockedTableWidthPaperMm = maxTblW;
+        scene.sheet.dockedTableHeightPaperMm = sumTblH;
+    }
+
+    // 2. Clearance envelope clash detection
+    scene.clearanceClashes = detectClearanceClashes(scene.clearances, scene.boundaries);
+
+    // Helper to compute total model bounds including datum bubbles, dim chains, clearances & annotations
+    auto computeTotalBounds = [&](double effScale) -> AiRectMm {
+        AiRectMm total = scene.contentBoundsMm;
+        bool init = total.isValid();
+        for (const AiClearanceEnvelope2d &c : scene.clearances) {
+            includeRect(total, c.boundingBoxMm(), init);
+        }
+        double minBottomY = scene.contentBoundsMm.minY;
+        double maxTopY = scene.contentBoundsMm.maxY;
+        double minLeftX = scene.contentBoundsMm.minX;
+        double maxRightX = scene.contentBoundsMm.maxX;
+        bool hasBottomDims = false, hasTopDims = false, hasLeftDims = false, hasRightDims = false;
+
+        for (const AiDimensionChain2d &dc : scene.dimensionChains) {
+            if (dc.stationsMm.size() < 2) {
+                continue;
+            }
+            const double s0 = dc.stationsMm.first();
+            const double s1 = dc.stationsMm.last();
+            if (dc.orientation == QLatin1String("horizontal")) {
+                includePoint(total, AiPoint2dMm{s0, dc.resolvedOffsetCoordMm}, init);
+                includePoint(total, AiPoint2dMm{s1, dc.resolvedOffsetCoordMm}, init);
+                if (dc.side == QLatin1String("bottom")) {
+                    hasBottomDims = true;
+                    minBottomY = std::min(minBottomY, dc.resolvedOffsetCoordMm);
+                } else {
+                    hasTopDims = true;
+                    maxTopY = std::max(maxTopY, dc.resolvedOffsetCoordMm);
+                }
+            } else {
+                includePoint(total, AiPoint2dMm{dc.resolvedOffsetCoordMm, s0}, init);
+                includePoint(total, AiPoint2dMm{dc.resolvedOffsetCoordMm, s1}, init);
+                if (dc.side == QLatin1String("left")) {
+                    hasLeftDims = true;
+                    minLeftX = std::min(minLeftX, dc.resolvedOffsetCoordMm);
+                } else {
+                    hasRightDims = true;
+                    maxRightX = std::max(maxRightX, dc.resolvedOffsetCoordMm);
+                }
+            }
+        }
+
+        if (!scene.datumGrid.isEmpty()) {
+            const double bubbleR = std::max(2.0, scene.datumGrid.bubbleRadiusPaperMm) * effScale;
+            const double bubblePad = 8.0 * effScale + 2.0 * bubbleR;
+            const double plainExt = 6.0 * effScale;
+            const double yBot = (hasBottomDims ? (minBottomY - bubblePad) : (scene.contentBoundsMm.minY - 14.0 * effScale - 2.0 * bubbleR));
+            const double yTop = (scene.datumGrid.bubblesBothSides
+                ? (hasTopDims ? (maxTopY + bubblePad) : (scene.contentBoundsMm.maxY + 14.0 * effScale + 2.0 * bubbleR))
+                : (scene.contentBoundsMm.maxY + plainExt));
+            const double xLeft = (hasLeftDims ? (minLeftX - bubblePad) : (scene.contentBoundsMm.minX - 14.0 * effScale - 2.0 * bubbleR));
+            const double xRight = (scene.datumGrid.bubblesBothSides
+                ? (hasRightDims ? (maxRightX + bubblePad) : (scene.contentBoundsMm.maxX + 14.0 * effScale + 2.0 * bubbleR))
+                : (scene.contentBoundsMm.maxX + plainExt));
+            includeRect(total, AiRectMm{xLeft, yBot, xRight, yTop}, init);
+        }
+
+        for (const AiAnnotationItem2d &a : scene.annotations) {
+            if (a.hidden) {
+                continue;
+            }
+            const double aw = estimateAnnotationWidthMm(a, effScale);
+            const double ah = estimateAnnotationHeightMm(a, effScale);
+            includeRect(total, annotationBoxAt(a.placedPosMm, aw, ah, a.style), init);
+        }
+        return total;
+    };
+
+    // 3. Pass 1 scale estimate -> layoutDimensionChains -> placeAnnotations -> SheetComposer -> Pass 2 converge
+    AiSheetComposition2d probeSheet = scene.sheet;
+    const AiRectMm paddedContent = inflateRect(
+        scene.contentBoundsMm,
+        std::max(1500.0, std::max(scene.contentBoundsMm.widthMm(), scene.contentBoundsMm.depthMm()) * 0.22));
+    computeSheetComposition(paddedContent, probeSheet);
+    double passScale = probeSheet.resolvedScaleDenom;
+
+    layoutDimensionChains(scene.dimensionChains, scene.contentBoundsMm, passScale);
+    placeAnnotations(scene.annotations,
+                     scene.boundaries,
+                     scene.clearances,
+                     scene.dimensionChains,
+                     passScale,
+                     overrides,
+                     scene.sheet.sheetName,
+                     &scene.movedAnnotationsCount,
+                     &scene.unresolvedAnnotationsCount);
+    scene.totalBoundsMm = computeTotalBounds(passScale);
+    computeSheetComposition(scene.totalBoundsMm, scene.sheet);
+
+    if (scene.sheet.requestedScaleDenom <= 0.0 &&
+        std::abs(scene.sheet.resolvedScaleDenom - passScale) > 1e-3) {
+        const double finalScale = scene.sheet.resolvedScaleDenom;
+        layoutDimensionChains(scene.dimensionChains, scene.contentBoundsMm, finalScale);
+        placeAnnotations(scene.annotations,
+                         scene.boundaries,
+                         scene.clearances,
+                         scene.dimensionChains,
+                         finalScale,
+                         overrides,
+                         scene.sheet.sheetName,
+                         &scene.movedAnnotationsCount,
+                         &scene.unresolvedAnnotationsCount);
+        scene.totalBoundsMm = computeTotalBounds(finalScale);
+        computeSheetComposition(scene.totalBoundsMm, scene.sheet);
+    }
+
+    return true;
+}
