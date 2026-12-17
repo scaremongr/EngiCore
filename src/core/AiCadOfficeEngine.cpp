@@ -10,6 +10,7 @@
 #include "AiWordProEngine.h"
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordSchemaAndIds.h"
+#include "intl/AiDrawingProfile.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -5866,8 +5867,17 @@ QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
     });
 }
 
-QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
+QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgs)
 {
+    AiDrawingStandardProfile activeProfile = AiDrawingStandardProfile::gostSpdsDefault();
+    if (rawArgs.value("standard_profile").isObject()) {
+        QString profErr;
+        if (!AiDrawingStandardProfile::fromJson(rawArgs.value("standard_profile").toObject(), activeProfile, &profErr)) {
+            return makeError(profErr);
+        }
+    }
+    const QJsonObject args = activeProfile.applyToDocxBuildArgs(rawArgs);
+    const QJsonObject canonicalStamp = activeProfile.resolveCanonicalStampFields(args);
     const QString docType = args.value("doc_type").toString(QStringLiteral("gost_text_doc")).trimmed().toLower();
     AiWordStampFields stampFields;
     QString stampErr;
@@ -6151,6 +6161,8 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
             {"output_path", QDir::toNativeSeparators(outPath)},
             {"used_template", true},
             {"gost_frame", true},
+            {"profile_id", activeProfile.profileId},
+            {"canonical_stamp_fields", canonicalStamp},
             {"orientation", ctx.landscape ? QStringLiteral("landscape") : QStringLiteral("portrait")},
             {"pages_rendered", ctx.pagesRendered},
             {"blocks_rendered", ctx.blocksRendered},
@@ -6267,7 +6279,24 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
                          .arg(ef.fileName);
         }
     }
-    const QJsonObject customDocProps = args.value("doc_properties").toObject();
+    QJsonObject customDocProps = args.value("doc_properties").toObject();
+    auto putPropIfMissing = [&](const QString &propName, const QString &val) {
+        if (!val.isEmpty() && !customDocProps.contains(propName)) {
+            customDocProps.insert(propName, val);
+        }
+    };
+    putPropIfMissing(QStringLiteral("AiProfileId"), activeProfile.profileId);
+    putPropIfMissing(QStringLiteral("DocumentCode"), canonicalStamp.value(QStringLiteral("document_code")).toString());
+    putPropIfMissing(QStringLiteral("ProjectName"), canonicalStamp.value(QStringLiteral("project_name")).toString());
+    putPropIfMissing(QStringLiteral("Organization"), canonicalStamp.value(QStringLiteral("organization")).toString());
+    putPropIfMissing(QStringLiteral("Stage"), canonicalStamp.value(QStringLiteral("stage")).toString());
+    putPropIfMissing(QStringLiteral("Section"), canonicalStamp.value(QStringLiteral("section")).toString());
+    putPropIfMissing(QStringLiteral("Developer"), canonicalStamp.value(QStringLiteral("developer")).toString());
+    putPropIfMissing(QStringLiteral("Checker"), canonicalStamp.value(QStringLiteral("checker")).toString());
+    putPropIfMissing(QStringLiteral("ChiefEngineer"), canonicalStamp.value(QStringLiteral("chief_engineer")).toString());
+    putPropIfMissing(QStringLiteral("NormControl"), canonicalStamp.value(QStringLiteral("norm_control")).toString());
+    putPropIfMissing(QStringLiteral("Approver"), canonicalStamp.value(QStringLiteral("approver")).toString());
+    putPropIfMissing(QStringLiteral("DrawingTitle"), title);
     if (!customDocProps.isEmpty()) {
         ctXml += QStringLiteral("<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>");
     }
@@ -6361,6 +6390,8 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &args)
     QJsonObject res{
         {"output_path", QDir::toNativeSeparators(outPath)},
         {"gost_frame", includeGostFrame},
+        {"profile_id", activeProfile.profileId},
+        {"canonical_stamp_fields", canonicalStamp},
         {"gost_stamps", includeGostFrame ? QStringLiteral("GOST R 21.101-2020 Form 5 (page 1) + Form 6 (pages 2+)") : QStringLiteral("none")},
         {"orientation", firstSecGeom.landscape ? QStringLiteral("landscape") : QStringLiteral("portrait")},
         {"sections_rendered", ctx.sectionsRendered},

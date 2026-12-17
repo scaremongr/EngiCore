@@ -1,6 +1,8 @@
+#include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "intl/AiDrawingProfile.h"
 #include "intl/AiProfileSeparationGuard.h"
 #include "intl/AiStandardsPackManager.h"
 #include "intl/AiUnitCatalog.h"
@@ -24,6 +26,7 @@ private slots:
     void testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet();
     void testInt02StandardsPackSchemaValidationSnapshotsAndNoExec();
     void testInt03LanguageStandardsNormSourcesAndSec01ChannelIsolation();
+    void testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -491,6 +494,140 @@ void tst_AiIntl::testInt03LanguageStandardsNormSourcesAndSec01ChannelIsolation()
     QVERIFY(!tightened.packAttemptedChannelRelaxation);
     QVERIFY(!tightened.effectiveRequest.userAllowAutonomous);
     QVERIFY(!tightened.decision.allowed);
+}
+
+void tst_AiIntl::testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Build a reference GOST DOCX using legacy aliases, read back canonical fields, and re-issue
+    const QString refDocx = QDir(tmp.path()).filePath(QStringLiteral("ref_gost.docx"));
+    const QJsonObject build1 = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), refDocx},
+        {QStringLiteral("cipher"), QStringLiteral("42-OV-PZ")},
+        {QStringLiteral("object_name"), QStringLiteral("Корпус Северный")},
+        {QStringLiteral("company"), QStringLiteral("ООО Проектный Дом")},
+        {QStringLiteral("stage"), QStringLiteral("П")},
+        {QStringLiteral("section"), QStringLiteral("ОВ")},
+        {QStringLiteral("author"), QStringLiteral("Иванов А.А.")},
+        {QStringLiteral("checked_by"), QStringLiteral("Петров Б.Б.")},
+        {QStringLiteral("chief_engineer"), QStringLiteral("Сидоров В.В.")},
+        {QStringLiteral("n_kontr"), QStringLiteral("Кузнецов Г.Г.")},
+        {QStringLiteral("title"), QStringLiteral("Пояснительная записка ОВ")},
+        {QStringLiteral("intro_text"), QStringLiteral("Раздел выполнен в соответствии с СП 60.13330.")}
+    });
+    QVERIFY2(build1.value(QStringLiteral("ok")).toBool(), qPrintable(build1.value(QStringLiteral("error")).toString()));
+    QCOMPARE(build1.value(QStringLiteral("result")).toObject().value(QStringLiteral("profile_id")).toString(),
+             QStringLiteral("gost_spds_2020"));
+
+    QString readErr;
+    const QJsonObject extracted1 = AiDrawingStandardProfile::extractCanonicalStampFieldsFromDocx(refDocx, &readErr);
+    QVERIFY2(readErr.isEmpty(), qPrintable(readErr));
+    QCOMPARE(extracted1.value(QStringLiteral("document_code")).toString(), QStringLiteral("42-OV-PZ"));
+    QCOMPARE(extracted1.value(QStringLiteral("project_name")).toString(), QStringLiteral("Корпус Северный"));
+    QCOMPARE(extracted1.value(QStringLiteral("organization")).toString(), QStringLiteral("ООО Проектный Дом"));
+    QCOMPARE(extracted1.value(QStringLiteral("chief_engineer")).toString(), QStringLiteral("Сидоров В.В."));
+    QCOMPARE(extracted1.value(QStringLiteral("norm_control")).toString(), QStringLiteral("Кузнецов Г.Г."));
+
+    // Re-issue second DOCX purely from extracted canonical fields
+    const QString reissuedDocx = QDir(tmp.path()).filePath(QStringLiteral("reissued_gost.docx"));
+    QJsonObject reissueArgs = extracted1;
+    reissueArgs.insert(QStringLiteral("output_path"), reissuedDocx);
+    reissueArgs.insert(QStringLiteral("intro_text"), QStringLiteral("Раздел выполнен в соответствии с СП 60.13330."));
+    const QJsonObject build2 = AiCadOfficeEngine::buildGostDocx(reissueArgs);
+    QVERIFY2(build2.value(QStringLiteral("ok")).toBool(), qPrintable(build2.value(QStringLiteral("error")).toString()));
+    const QJsonObject extracted2 = AiDrawingStandardProfile::extractCanonicalStampFieldsFromDocx(reissuedDocx, &readErr);
+    QCOMPARE(extracted2.value(QStringLiteral("document_code")).toString(), extracted1.value(QStringLiteral("document_code")).toString());
+    QCOMPARE(extracted2.value(QStringLiteral("project_name")).toString(), extracted1.value(QStringLiteral("project_name")).toString());
+    QCOMPARE(extracted2.value(QStringLiteral("organization")).toString(), extracted1.value(QStringLiteral("organization")).toString());
+    QCOMPARE(extracted2.value(QStringLiteral("chief_engineer")).toString(), extracted1.value(QStringLiteral("chief_engineer")).toString());
+
+    // 2. Switch to a test organization profile on DOCX without modifying generator
+    const QJsonObject orgProfileJson{
+        {QStringLiteral("profile_id"), QStringLiteral("test_org_euro")},
+        {QStringLiteral("organization_name"), QStringLiteral("TestOrg GmbH")},
+        {QStringLiteral("docx_title_prefix"), QStringLiteral("[TestOrg] ")},
+        {QStringLiteral("docx_include_gost_frame"), false},
+        {QStringLiteral("stamp_field_aliases"), QJsonObject{
+            {QStringLiteral("document_code"), QJsonArray{QStringLiteral("org_ref")}}
+        }}
+    };
+    const QString orgDocx = QDir(tmp.path()).filePath(QStringLiteral("org_switched.docx"));
+    const QJsonObject orgBuild = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), orgDocx},
+        {QStringLiteral("standard_profile"), orgProfileJson},
+        {QStringLiteral("org_ref"), QStringLiteral("EURO-77-HVAC")},
+        {QStringLiteral("project_name"), QStringLiteral("Berlin Office Hub")},
+        {QStringLiteral("title"), QStringLiteral("HVAC Design Note")},
+        {QStringLiteral("intro_text"), QStringLiteral("Compliance overview.")}
+    });
+    QVERIFY2(orgBuild.value(QStringLiteral("ok")).toBool(), qPrintable(orgBuild.value(QStringLiteral("error")).toString()));
+    const QJsonObject orgResult = orgBuild.value(QStringLiteral("result")).toObject();
+    QCOMPARE(orgResult.value(QStringLiteral("profile_id")).toString(), QStringLiteral("test_org_euro"));
+    QCOMPARE(orgResult.value(QStringLiteral("gost_frame")).toBool(), false);
+    const QJsonObject orgExtracted = AiDrawingStandardProfile::extractCanonicalStampFieldsFromDocx(orgDocx, &readErr);
+    QCOMPARE(orgExtracted.value(QStringLiteral("document_code")).toString(), QStringLiteral("EURO-77-HVAC"));
+    QCOMPARE(orgExtracted.value(QStringLiteral("organization")).toString(), QStringLiteral("TestOrg GmbH"));
+    QCOMPARE(orgExtracted.value(QStringLiteral("drawing_title")).toString(), QStringLiteral("[TestOrg] HVAC Design Note"));
+
+    // 3. End-to-end C# AiDwgEngine build_dwg_drawing with org-switched standard_profile
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    const QString orgDwg = QDir(tmp.path()).filePath(QStringLiteral("org_sheet.dwg"));
+    const QJsonObject dwgBuildRes = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), orgDwg},
+        {QStringLiteral("layers"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("MODEL")}, {QStringLiteral("color"), 7}}
+        }},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("LINE")}, {QStringLiteral("layer"), QStringLiteral("MODEL")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{5000, 3000}}}
+        }},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Sheet 1")},
+                {QStringLiteral("format"), QStringLiteral("A3")},
+                {QStringLiteral("form"), 3},
+                {QStringLiteral("acme_doc_no"), QStringLiteral("ACME-DWG-01")},
+                {QStringLiteral("drawing_title"), QStringLiteral("Ventilation Plan")},
+                {QStringLiteral("standard_profile"), QJsonObject{
+                    {QStringLiteral("profile_id"), QStringLiteral("acme_eng_org")},
+                    {QStringLiteral("organization_name"), QStringLiteral("ACME Engineering Ltd.")},
+                    {QStringLiteral("layers"), QJsonObject{
+                        {QStringLiteral("stamp_thick"), QStringLiteral("ACME_STAMP")},
+                        {QStringLiteral("stamp_thin"), QStringLiteral("ACME_STAMP_THIN")},
+                        {QStringLiteral("viewport"), QStringLiteral("ACME_VP")}
+                    }},
+                    {QStringLiteral("title_block_prefix"), QStringLiteral("ACME_TB_F")},
+                    {QStringLiteral("format_caption_prefix"), QStringLiteral("Sheet ")},
+                    {QStringLiteral("translate_format_cyrillic_a"), false},
+                    {QStringLiteral("stamp_field_aliases"), QJsonObject{
+                        {QStringLiteral("document_code"), QJsonArray{QStringLiteral("acme_doc_no")}}
+                    }}
+                }}
+            }
+        }}
+    });
+    QVERIFY2(dwgBuildRes.value(QStringLiteral("ok")).toBool(), qPrintable(QString::fromUtf8(QJsonDocument(dwgBuildRes).toJson())));
+
+    const QJsonObject dwgInspect = AiDwgEngine::extractAllBlockInserts(QJsonObject{{QStringLiteral("file_path"), orgDwg}});
+    QVERIFY2(dwgInspect.value(QStringLiteral("ok")).toBool(), qPrintable(dwgInspect.value(QStringLiteral("error")).toString()));
+    const QJsonArray inserts = dwgInspect.value(QStringLiteral("result")).toObject().value(QStringLiteral("block_inserts")).toArray();
+    bool foundAcmeBlock = false;
+    for (const QJsonValue& iv : inserts) {
+        const QJsonObject io = iv.toObject();
+        const QString blkName = io.contains(QStringLiteral("block_name"))
+            ? io.value(QStringLiteral("block_name")).toString()
+            : io.value(QStringLiteral("block")).toString();
+        if (blkName == QStringLiteral("ACME_TB_F3")) {
+            foundAcmeBlock = true;
+            const QJsonObject attrs = io.value(QStringLiteral("attributes")).toObject();
+            QCOMPARE(attrs.value(QStringLiteral("ШИФР")).toString(), QStringLiteral("ACME-DWG-01"));
+            QCOMPARE(attrs.value(QStringLiteral("ОРГАНИЗАЦИЯ")).toString(), QStringLiteral("ACME Engineering Ltd."));
+        }
+    }
+    QVERIFY2(foundAcmeBlock, "Expected org-switched DWG sheet to contain ACME_TB_F3 title block insert");
 }
 
 QTEST_MAIN(tst_AiIntl)

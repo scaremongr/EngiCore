@@ -49,6 +49,7 @@ HEADERS += \
     $$PWD/documents/AiWordStructureEditor.h \
     $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
+    $$PWD/intl/AiDrawingProfile.h \
     $$PWD/intl/AiProfileSeparationGuard.h \
     $$PWD/intl/AiStandardsPackManager.h \
     $$PWD/intl/AiUnitCatalog.h \
@@ -129,6 +130,7 @@ SOURCES += \
     $$PWD/documents/AiWordStructureEditor.cpp \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
+    $$PWD/intl/AiDrawingProfile.cpp \
     $$PWD/intl/AiProfileSeparationGuard.cpp \
     $$PWD/intl/AiStandardsPackManager.cpp \
     $$PWD/intl/AiUnitCatalog.cpp \

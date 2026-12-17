@@ -11,6 +11,7 @@ using ACadSharp.IO;
 using ACadSharp.Tables;
 using AiDwgCore.Audit;
 using AiDwgCore.Builder;
+using AiDwgCore.Builder.Macros;
 using AiDwgCore.Converters;
 using AiDwgCore.Rendering;
 using AiDwgCore.Core;
@@ -3758,6 +3759,119 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                     "INT01 Unitless DWG must require clarification");
 
                 passed.Add("int01_unit_catalog_vectors");
+            }
+
+            // ─── Group 35 (INT04): GOST/SPDS profile extraction, canonical roundtrip & org switch ────
+            {
+                string profDir = Path.Combine(dir, "int04_profile");
+                Directory.CreateDirectory(profDir);
+
+                var doc1 = new CadDocument();
+                var refSpec = new JObject
+                {
+                    ["name"] = "Лист П-1",
+                    ["format"] = "A3",
+                    ["form"] = 3,
+                    ["code"] = "PRJ-42-OV",
+                    ["project_name"] = "Жилой комплекс Север",
+                    ["drawing_title"] = "План вентиляции",
+                    ["stage"] = "Р",
+                    ["sheet"] = "1",
+                    ["total_sheets"] = "4",
+                    ["organization"] = "ООО ПроектСтрой",
+                    ["developer"] = "Иванов",
+                    ["checker"] = "Петров",
+                    ["gip"] = "Сидоров",
+                    ["norm_control"] = "Кузнецов"
+                };
+                var lay1 = GostSheetGenerator.GenerateSheet(doc1, refSpec, 1, 100.0);
+                Assert(lay1 != null, "INT04 reference GOST sheet must be created");
+
+                string dwg1Path = Path.Combine(profDir, "int04_ref_gost.dwg");
+                DwgWriter.Write(dwg1Path, doc1);
+
+                CadDocument reloaded1 = DwgReader.Read(dwg1Path);
+                var canonical1 = DrawingStandardProfile.ReadCanonicalStampFields(reloaded1);
+                Assert(canonical1.TryGetValue("document_code", out string rcCode) && rcCode == "PRJ-42-OV",
+                    $"INT04 ReadCanonicalStampFields document_code mismatch: {rcCode}");
+                Assert(canonical1.TryGetValue("project_name", out string rcProj) && rcProj == "Жилой комплекс Север",
+                    $"INT04 ReadCanonicalStampFields project_name mismatch: {rcProj}");
+                Assert(canonical1.TryGetValue("organization", out string rcOrg) && rcOrg == "ООО ПроектСтрой",
+                    $"INT04 ReadCanonicalStampFields organization mismatch: {rcOrg}");
+                Assert(canonical1.TryGetValue("chief_engineer", out string rcGip) && rcGip == "Сидоров",
+                    $"INT04 ReadCanonicalStampFields chief_engineer mismatch: {rcGip}");
+
+                // Re-issue a second DWG strictly from canonical fields
+                var doc2 = new CadDocument();
+                var reissueSpec = new JObject
+                {
+                    ["name"] = "Лист П-1",
+                    ["format"] = "A3",
+                    ["form"] = 3
+                };
+                foreach (var kv in canonical1)
+                    reissueSpec[kv.Key] = kv.Value;
+
+                var lay2 = GostSheetGenerator.GenerateSheet(doc2, reissueSpec, 1, 100.0);
+                Assert(lay2 != null, "INT04 re-issued GOST sheet must be created");
+                string dwg2Path = Path.Combine(profDir, "int04_reissued_gost.dwg");
+                DwgWriter.Write(dwg2Path, doc2);
+                CadDocument reloaded2 = DwgReader.Read(dwg2Path);
+                var canonical2 = DrawingStandardProfile.ReadCanonicalStampFields(reloaded2);
+                foreach (var kv in canonical1)
+                {
+                    Assert(canonical2.TryGetValue(kv.Key, out string v2) && v2 == kv.Value,
+                        $"INT04 re-issue canonical field '{kv.Key}' mismatch: '{kv.Value}' vs '{v2}'");
+                }
+
+                // Switch to synthetic test organization profile without modifying generator
+                var orgDoc = new CadDocument();
+                var orgSpec = new JObject
+                {
+                    ["name"] = "Sheet E-1",
+                    ["format"] = "A3",
+                    ["form"] = 3,
+                    ["acme_doc_no"] = "ACME-900-HVAC",
+                    ["drawing_title"] = "Ventilation Plan",
+                    ["standard_profile"] = new JObject
+                    {
+                        ["profile_id"] = "acme_eng_org",
+                        ["organization_name"] = "ACME Engineering Ltd.",
+                        ["margins_mm"] = new JObject { ["left"] = 15, ["right"] = 10, ["top"] = 10, ["bottom"] = 10 },
+                        ["layers"] = new JObject
+                        {
+                            ["stamp_thick"] = "ACME_STAMP",
+                            ["stamp_thin"] = "ACME_STAMP_THIN",
+                            ["viewport"] = "ACME_VP"
+                        },
+                        ["title_block_prefix"] = "ACME_TB_F",
+                        ["format_caption_prefix"] = "Sheet ",
+                        ["translate_format_cyrillic_a"] = false,
+                        ["stamp_field_aliases"] = new JObject
+                        {
+                            ["document_code"] = new JArray("acme_doc_no")
+                        }
+                    }
+                };
+                var orgLay = GostSheetGenerator.GenerateSheet(orgDoc, orgSpec, 1, 100.0);
+                Assert(orgLay != null, "INT04 org-switched sheet must be created");
+                var orgInsert = orgLay.AssociatedBlock.Entities.OfType<Insert>()
+                    .FirstOrDefault(i => (i.Block?.Name ?? "").StartsWith("ACME_TB_F", StringComparison.Ordinal));
+                Assert(orgInsert != null, "INT04 org switch must instantiate ACME_TB_F3 title block without changing generator");
+                Assert(string.Equals(orgInsert.Layer?.Name, "ACME_STAMP", StringComparison.Ordinal),
+                    $"INT04 org switch layer mismatch: {orgInsert.Layer?.Name}");
+                var hasSheetCaption = orgLay.AssociatedBlock.Entities.OfType<TextEntity>()
+                    .Any(t => string.Equals(t.Value, "Sheet A3", StringComparison.Ordinal));
+                Assert(hasSheetCaption, "INT04 org switch must emit 'Sheet A3' format caption");
+
+                var orgProf = DrawingStandardProfile.FromJson((JObject)orgSpec["standard_profile"]);
+                var orgCanonical = DrawingStandardProfile.ReadCanonicalStampFields(orgDoc, orgProf);
+                Assert(orgCanonical.TryGetValue("document_code", out string acmeCode) && acmeCode == "ACME-900-HVAC",
+                    $"INT04 org alias resolution mismatch: {acmeCode}");
+                Assert(orgCanonical.TryGetValue("organization", out string acmeOrg) && acmeOrg == "ACME Engineering Ltd.",
+                    $"INT04 org default organization mismatch: {acmeOrg}");
+
+                passed.Add("int04_gost_profile_and_org_switch");
             }
 
             swTotal.Stop();
