@@ -37,6 +37,15 @@ namespace AiDwgCore.Diff
         public string BlockName;
         public Dictionary<string, string> Attributes;
         public List<XY> KeyPoints;
+        public List<double> Bulges;
+        public bool IsClosed;
+        public double AngleStart;
+        public double AngleEnd;
+        public XY MajorAxis;
+        public double Ratio;
+        public double Rotation;
+        public XY Scale;
+        public bool HasTransformDetails;
         public double ScalarMetric; // radius or length
     }
 
@@ -69,6 +78,7 @@ namespace AiDwgCore.Diff
         public List<string> RemovedTexts = new List<string>();
         public List<JObject> ModifiedTexts = new List<JObject>();
         public List<string> Warnings = new List<string>();
+        public int RenumberedHandlesCount;
     }
 
     /// <summary>
@@ -219,6 +229,13 @@ namespace AiDwgCore.Diff
                                 ["old_value"] = oi.TextValue ?? "",
                                 ["new_value"] = ni.TextValue ?? ""
                             });
+                            comp.ModifiedTexts.Add(new JObject
+                            {
+                                ["layout"] = nLay.Name,
+                                ["entity_type"] = ni.Type,
+                                ["old"] = oi.TextValue ?? "",
+                                ["new"] = ni.TextValue ?? ""
+                            });
                         }
                     }
                 }
@@ -233,6 +250,8 @@ namespace AiDwgCore.Diff
                 ["layout_new"] = comp.LayoutNew?.Name ?? "",
                 ["identical"] = comp.Changes.Count == 0 && paperSpaceChanges.Count == 0,
                 ["unchanged_count"] = comp.UnchangedNew.Count,
+                ["renumbered_handles_count"] = comp.RenumberedHandlesCount,
+                ["geometric_changes_count"] = addedCnt + deletedCnt + movedCnt + modGeomCnt,
                 ["total_changes"] = comp.Changes.Count,
                 ["paper_space_changes_count"] = paperSpaceChanges.Count,
                 ["paper_space_changes"] = paperSpaceChanges,
@@ -318,6 +337,8 @@ namespace AiDwgCore.Diff
                     if (!textDiff && !layerDiff)
                     {
                         res.UnchangedNew.Add(n);
+                        if (o.Handle > 0 && n.Handle > 0 && o.Handle != n.Handle)
+                            res.RenumberedHandlesCount++;
                     }
                     else if (textDiff)
                     {
@@ -550,16 +571,63 @@ namespace AiDwgCore.Diff
                         info.ScalarMetric = GeometryMath2D.Distance(info.KeyPoints[0], info.KeyPoints[1]);
                         break;
                     case LwPolyline lwp:
+                        info.IsClosed = lwp.IsClosed;
                         if (lwp.Vertices != null)
                         {
+                            info.Bulges = new List<double>(lwp.Vertices.Count);
                             foreach (var v in lwp.Vertices)
+                            {
                                 info.KeyPoints.Add(v.Location);
+                                info.Bulges.Add(v.Bulge);
+                            }
                             info.ScalarMetric = GeometryMath2D.ComputeExactLwPolylineLength(lwp);
+                        }
+                        break;
+                    case Polyline2D p2d:
+                        info.IsClosed = p2d.IsClosed;
+                        if (p2d.Vertices != null)
+                        {
+                            var pPts = new List<XY>();
+                            info.Bulges = new List<double>();
+                            foreach (var v in p2d.Vertices)
+                            {
+                                var xy = new XY(v.Location.X, v.Location.Y);
+                                info.KeyPoints.Add(xy);
+                                pPts.Add(xy);
+                                info.Bulges.Add(v.Bulge);
+                            }
+                            double plen = 0;
+                            int segCount = p2d.IsClosed ? pPts.Count : Math.Max(0, pPts.Count - 1);
+                            for (int si = 0; si < segCount; si++)
+                            {
+                                int sj = (si + 1) % pPts.Count;
+                                plen += GeometryMath2D.ComputeBulgeSegmentLength(pPts[si], pPts[sj], info.Bulges[si]);
+                            }
+                            info.ScalarMetric = plen;
                         }
                         break;
                     case Arc arc:
                         info.KeyPoints.Add(new XY(arc.Center.X, arc.Center.Y));
                         info.ScalarMetric = arc.Radius;
+                        info.AngleStart = NormalizeAngle2Pi(arc.StartAngle);
+                        info.AngleEnd = NormalizeAngle2Pi(arc.EndAngle);
+                        break;
+                    case Ellipse ell:
+                        info.KeyPoints.Add(new XY(ell.Center.X, ell.Center.Y));
+                        info.MajorAxis = new XY(ell.MajorAxisEndPoint.X, ell.MajorAxisEndPoint.Y);
+                        info.Ratio = ell.RadiusRatio;
+                        info.ScalarMetric = Math.Sqrt(info.MajorAxis.X * info.MajorAxis.X + info.MajorAxis.Y * info.MajorAxis.Y);
+                        info.IsClosed = ell.IsFullEllipse;
+                        info.AngleStart = ell.IsFullEllipse ? 0.0 : NormalizeAngle2Pi(ell.StartParameter);
+                        info.AngleEnd = ell.IsFullEllipse ? 2.0 * Math.PI : NormalizeAngle2Pi(ell.EndParameter);
+                        break;
+                    case Spline spl:
+                        info.IsClosed = spl.IsClosed;
+                        if (spl.ControlPoints != null)
+                        {
+                            foreach (var cp in spl.ControlPoints)
+                                info.KeyPoints.Add(new XY(cp.X, cp.Y));
+                        }
                         break;
                     case Circle c:
                         info.KeyPoints.Add(new XY(c.Center.X, c.Center.Y));
@@ -589,6 +657,9 @@ namespace AiDwgCore.Diff
                     case Insert ins:
                         info.BlockName = ins.Block?.Name ?? "";
                         info.KeyPoints.Add(new XY(ins.InsertPoint.X, ins.InsertPoint.Y));
+                        info.Rotation = NormalizeAngle2Pi(ins.Rotation);
+                        info.Scale = new XY(ins.XScale, ins.YScale);
+                        info.HasTransformDetails = true;
                         if (ins.Attributes != null && ins.Attributes.Count > 0)
                         {
                             info.Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -607,6 +678,20 @@ namespace AiDwgCore.Diff
             return list;
         }
 
+        private static double NormalizeAngle2Pi(double rad)
+        {
+            double twoPi = 2.0 * Math.PI;
+            double v = rad % twoPi;
+            return v < 0 ? v + twoPi : v;
+        }
+
+        private static bool AnglesEqual(double a, double b, double angTol)
+        {
+            double d = Math.Abs(NormalizeAngle2Pi(a) - NormalizeAngle2Pi(b));
+            if (d > Math.PI) d = 2.0 * Math.PI - d;
+            return d <= angTol;
+        }
+
         private static bool IsGeometryEqual(DiffEntityInfo a, DiffEntityInfo b, double tol)
         {
             if (Math.Abs(a.Bounds.MinX - b.Bounds.MinX) > tol ||
@@ -616,6 +701,9 @@ namespace AiDwgCore.Diff
                 return false;
 
             if (Math.Abs(a.ScalarMetric - b.ScalarMetric) > tol)
+                return false;
+
+            if (a.IsClosed != b.IsClosed)
                 return false;
 
             if (!string.Equals(a.BlockName, b.BlockName, StringComparison.OrdinalIgnoreCase))
@@ -631,6 +719,80 @@ namespace AiDwgCore.Diff
                 bool rev = GeometryMath2D.Distance(a.KeyPoints[0], b.KeyPoints[1]) <= tol &&
                            GeometryMath2D.Distance(a.KeyPoints[1], b.KeyPoints[0]) <= tol;
                 return fwd || rev;
+            }
+
+            if (a.Type == "ARC")
+            {
+                if (GeometryMath2D.Distance(a.KeyPoints[0], b.KeyPoints[0]) > tol)
+                    return false;
+                double angTol = Math.Max(1e-4, tol / Math.Max(1.0, a.ScalarMetric));
+                return AnglesEqual(a.AngleStart, b.AngleStart, angTol) &&
+                       AnglesEqual(a.AngleEnd, b.AngleEnd, angTol);
+            }
+
+            if (a.Type == "ELLIPSE")
+            {
+                if (GeometryMath2D.Distance(a.KeyPoints[0], b.KeyPoints[0]) > tol)
+                    return false;
+                if (GeometryMath2D.Distance(a.MajorAxis, b.MajorAxis) > tol ||
+                    Math.Abs(a.Ratio - b.Ratio) > Math.Max(1e-5, tol / Math.Max(1.0, a.ScalarMetric)))
+                    return false;
+                if (a.IsClosed)
+                    return true;
+                double angTol = Math.Max(1e-4, tol / Math.Max(1.0, a.ScalarMetric));
+                return AnglesEqual(a.AngleStart, b.AngleStart, angTol) &&
+                       AnglesEqual(a.AngleEnd, b.AngleEnd, angTol);
+            }
+
+            if (a.HasTransformDetails || b.HasTransformDetails)
+            {
+                double maxExtent = Math.Max(1.0, Math.Max(a.Bounds.Width, a.Bounds.Height));
+                double rotTol = Math.Max(1e-4, tol / maxExtent);
+                double scaleTol = Math.Max(1e-4, tol / maxExtent);
+                if (!AnglesEqual(a.Rotation, b.Rotation, rotTol) ||
+                    Math.Abs(a.Scale.X - b.Scale.X) > scaleTol ||
+                    Math.Abs(a.Scale.Y - b.Scale.Y) > scaleTol)
+                    return false;
+            }
+
+            if (a.Bulges != null && b.Bulges != null && a.Bulges.Count == b.Bulges.Count)
+            {
+                int n = a.KeyPoints.Count;
+                double bulgeTol = Math.Max(1e-4, tol * 0.05);
+                bool fwd = true;
+                int checkBulgeCount = a.IsClosed ? n : Math.Max(0, n - 1);
+                for (int i = 0; i < n; i++)
+                {
+                    if (GeometryMath2D.Distance(a.KeyPoints[i], b.KeyPoints[i]) > tol ||
+                        (i < checkBulgeCount && Math.Abs(a.Bulges[i] - b.Bulges[i]) > bulgeTol))
+                    {
+                        fwd = false;
+                        break;
+                    }
+                }
+                if (fwd) return true;
+
+                // Open polylines can have reversed vertex order (which negates segment bulges)
+                if (!a.IsClosed && n >= 2)
+                {
+                    bool rev = true;
+                    for (int i = 0; i < n; i++)
+                    {
+                        int j = n - 1 - i;
+                        if (GeometryMath2D.Distance(a.KeyPoints[i], b.KeyPoints[j]) > tol)
+                        {
+                            rev = false;
+                            break;
+                        }
+                        if (i < n - 1 && Math.Abs(a.Bulges[i] + b.Bulges[j - 1]) > bulgeTol)
+                        {
+                            rev = false;
+                            break;
+                        }
+                    }
+                    if (rev) return true;
+                }
+                return false;
             }
 
             for (int i = 0; i < a.KeyPoints.Count; i++)

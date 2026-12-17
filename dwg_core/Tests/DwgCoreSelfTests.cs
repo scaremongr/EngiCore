@@ -134,6 +134,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_clipped_curves");
             GeometryEditTests.CheckTitleBlock(dir, Assert);
             passed.Add("cad05_sheet_attribute_roundtrip");
+            Cad05TitleBlockAndDiffTests.CheckDiffGeometryAndRenumbering(dir, Assert);
+            passed.Add("cad05_differ_geometry_and_renumbering");
+            Cad05TitleBlockAndDiffTests.CheckD02TitleBlockRoundtrip(dir, Assert);
+            passed.Add("cad05_d02_title_block_roundtrip");
             CadSceneTests.CheckPalette(dir, Assert);
             passed.Add("cad06_indexed_palette");
             BlockRenderingTests.Run(dir, Assert);

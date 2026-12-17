@@ -562,6 +562,18 @@ namespace AiDwgCore.Spatial
             return res;
         }
 
+        public static double ComputeBulgeSegmentLength(XY a, XY b, double bulge)
+        {
+            double chord = Distance(a, b);
+            if (Math.Abs(bulge) > 1e-7 && chord > 1e-9)
+            {
+                double theta = 4.0 * Math.Atan(Math.Abs(bulge));
+                double r = chord / (2.0 * Math.Sin(theta * 0.5));
+                return r * theta;
+            }
+            return chord;
+        }
+
         public static double ComputeExactLwPolylineLength(LwPolyline pl)
         {
             if (pl?.Vertices == null || pl.Vertices.Count < 2) return 0.0;
@@ -572,17 +584,7 @@ namespace AiDwgCore.Spatial
             {
                 var a = pl.Vertices[i];
                 var b = pl.Vertices[(i + 1) % n];
-                double chord = Distance(a.Location, b.Location);
-                if (Math.Abs(a.Bulge) > 1e-7 && chord > 1e-9)
-                {
-                    double theta = 4.0 * Math.Atan(Math.Abs(a.Bulge));
-                    double r = chord / (2.0 * Math.Sin(theta * 0.5));
-                    total += r * theta;
-                }
-                else
-                {
-                    total += chord;
-                }
+                total += ComputeBulgeSegmentLength(a.Location, b.Location, a.Bulge);
             }
             return total;
         }

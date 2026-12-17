@@ -130,6 +130,7 @@
     <Compile Include="Tests\ConicContactTests.cs" />
     <Compile Include="Tests\BlockRenderingTests.cs" />
     <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
+    <Compile Include="Tests\Cad05TitleBlockAndDiffTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>

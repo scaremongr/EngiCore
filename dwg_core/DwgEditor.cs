@@ -69,6 +69,12 @@ namespace AiDwgCore
                 ulong parsedHandle = 0;
                 bool hasHandle = DwgHelpers.TryParseHandle(targetHandle, out parsedHandle);
 
+                if (!string.IsNullOrEmpty(layoutFilter) &&
+                    !layouts.Any(l => l.Name.Equals(layoutFilter, StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new ArgumentException($"Лист '{layoutFilter}' не найден в чертеже.");
+                }
+
                 foreach (var lay in layouts)
                 {
                     if (!string.IsNullOrEmpty(layoutFilter) &&
