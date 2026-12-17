@@ -4649,7 +4649,9 @@ void AiEvalEngine::finishEntireSuite()
     const QString outDir = mConfig.outputDir.trimmed().isEmpty() ? defaultReportsDir() : mConfig.outputDir.trimmed();
     QDir().mkpath(outDir);
     AiEvalStore::recomputeDerivedMetrics(mSuite);
-    AiEvalStore::saveRun(mSuite, outDir);
+    if (!mSuite.cases.isEmpty()) {
+        AiEvalStore::saveRun(mSuite, outDir);
+    }
 
     QString matrixMdPath;
     if (generateComparisonMatrix(outDir, &matrixMdPath, nullptr)) {

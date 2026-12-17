@@ -2764,7 +2764,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         return;
     }
 
-    const QStringList args = AiCliSubscriptionBackend::buildArguments(profile, isTest);
+    const QStringList args = AiCliSubscriptionBackend::buildArguments(profile, isTest, options.reasoningEffort);
     const QByteArray promptBytes = AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest).toUtf8();
 
     struct CliRunState {

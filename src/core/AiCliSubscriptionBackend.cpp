@@ -335,7 +335,9 @@ QList<AiModelInfo> AiCliSubscriptionBackend::defaultModels(AiProviderType type)
     }
 }
 
-QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &profile, bool isTest)
+QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &profile,
+                                                     bool isTest,
+                                                     AiReasoningEffort reasoningEffort)
 {
     Q_UNUSED(isTest);
     QStringList args;
@@ -366,7 +368,23 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
              << QStringLiteral("--color") << QStringLiteral("never")
              << QStringLiteral("--skip-git-repo-check")
              << QStringLiteral("--sandbox") << QStringLiteral("read-only")
+             << QStringLiteral("--disable") << QStringLiteral("shell_tool")
+             << QStringLiteral("--disable") << QStringLiteral("apps")
+             << QStringLiteral("--disable") << QStringLiteral("browser_use")
              << QStringLiteral("-c") << QStringLiteral("approval_policy=never");
+        if (reasoningEffort != AiReasoningEffort::Auto) {
+            QString rLevel;
+            switch (reasoningEffort) {
+            case AiReasoningEffort::Off:
+            case AiReasoningEffort::Low:    rLevel = QStringLiteral("low"); break;
+            case AiReasoningEffort::Medium: rLevel = QStringLiteral("medium"); break;
+            case AiReasoningEffort::High:   rLevel = QStringLiteral("high"); break;
+            default: break;
+            }
+            if (!rLevel.isEmpty()) {
+                args << QStringLiteral("-c") << QStringLiteral("model_reasoning_effort=%1").arg(rLevel);
+            }
+        }
         if (!model.isEmpty()) {
             args << QStringLiteral("-m") << model;
         }
@@ -466,7 +484,12 @@ QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMess
         sections.append(QStringLiteral("### ДИАЛОГ ###\n%1").arg(historyParts.join(QStringLiteral("\n\n"))));
     }
 
-    sections.append(QStringLiteral("Сформируй следующий ответ ассистента (либо <tool_call>...</tool_call>, либо итоговый ответ пользователю)."));
+    sections.append(openAiTools.isEmpty()
+        ? QStringLiteral("Сформируй следующий ответ ассистента.")
+        : QStringLiteral(
+              "Сформируй следующий ответ ассистента. "
+              "ВАЖНО: если для выполнения запроса нужно создать/изменить/прочитать чертёж или документ, "
+              "НЕ ограничивайся описанием намерения в тексте — обязательно выведи в ответе блок <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>."));
     return sections.join(QStringLiteral("\n\n"));
 }
 
@@ -665,6 +688,38 @@ void AiCliSubscriptionBackend::StreamAccumulator::mergeUsageObject(const QJsonOb
     }
 }
 
+static QString extractCodexItemText(const QJsonObject &item)
+{
+    const QString direct = item.value(QStringLiteral("text")).toString();
+    if (!direct.isEmpty()) {
+        return direct;
+    }
+    QStringList parts;
+    const QJsonArray summaryArr = item.value(QStringLiteral("summary")).toArray();
+    for (const QJsonValue &sv : summaryArr) {
+        if (sv.isString()) {
+            const QString s = sv.toString();
+            if (!s.isEmpty()) parts.append(s);
+        } else if (sv.isObject()) {
+            const QString s = sv.toObject().value(QStringLiteral("text")).toString();
+            if (!s.isEmpty()) parts.append(s);
+        }
+    }
+    const QJsonArray contentArr = item.value(QStringLiteral("content")).toArray();
+    for (const QJsonValue &cv : contentArr) {
+        if (cv.isString()) {
+            const QString s = cv.toString();
+            if (!s.isEmpty()) parts.append(s);
+        } else if (cv.isObject()) {
+            const QJsonObject co = cv.toObject();
+            const QString s = co.value(QStringLiteral("text")).toString(
+                co.value(QStringLiteral("output_text")).toString());
+            if (!s.isEmpty()) parts.append(s);
+        }
+    }
+    return parts.join(QLatin1Char('\n'));
+}
+
 AiCliSubscriptionBackend::StreamAccumulator::LineDelta
 AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &rawLine)
 {
@@ -714,12 +769,14 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
             if (dt == QLatin1String("text_delta")) {
                 const QString txt = d.value(QStringLiteral("text")).toString();
                 if (!txt.isEmpty()) {
+                    sawTextDelta = true;
                     accumulatedText.append(txt);
                     delta.textDelta = filterStreamingToolTags(txt);
                 }
             } else if (dt == QLatin1String("thinking_delta")) {
                 const QString th = d.value(QStringLiteral("thinking")).toString();
                 if (!th.isEmpty()) {
+                    sawReasoningDelta = true;
                     accumulatedReasoning.append(th);
                     delta.reasoningDelta = th;
                 }
@@ -745,31 +802,44 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
                 msgReasoning += part.value(QStringLiteral("thinking")).toString();
             }
         }
-        if (accumulatedText.isEmpty() && !msgText.isEmpty()) {
-            accumulatedText = msgText;
-            delta.textDelta = filterStreamingToolTags(msgText);
+        if (!sawTextDelta && !msgText.isEmpty()) {
+            const QString sep = accumulatedText.isEmpty() ? QString() : QStringLiteral("\n\n");
+            accumulatedText += sep + msgText;
+            delta.textDelta = filterStreamingToolTags(sep + msgText);
         }
-        if (accumulatedReasoning.isEmpty() && !msgReasoning.isEmpty()) {
-            accumulatedReasoning = msgReasoning;
-            delta.reasoningDelta = msgReasoning;
+        if (!sawReasoningDelta && !msgReasoning.isEmpty()) {
+            const QString sep = accumulatedReasoning.isEmpty() ? QString() : QStringLiteral("\n");
+            accumulatedReasoning += sep + msgReasoning;
+            delta.reasoningDelta = sep + msgReasoning;
         }
         return delta;
     }
 
     // 2. OpenAI Codex --json events
-    if (type == QLatin1String("item.delta") || type == QLatin1String("agent_message.delta")) {
+    if (type == QLatin1String("item.delta") ||
+        type == QLatin1String("agent_message.delta") ||
+        type == QLatin1String("response.output_text.delta") ||
+        type == QLatin1String("response.reasoning_text.delta") ||
+        type == QLatin1String("response.reasoning_summary_text.delta")) {
         const QJsonObject item = obj.value(QStringLiteral("item")).toObject();
         const QString itemType = item.value(QStringLiteral("type")).toString();
+        const QString itemId = obj.value(QStringLiteral("item_id")).toString(item.value(QStringLiteral("id")).toString());
         QString txt = obj.value(QStringLiteral("delta")).toString();
         if (txt.isEmpty() && obj.value(QStringLiteral("delta")).isObject()) {
             txt = obj.value(QStringLiteral("delta")).toObject().value(QStringLiteral("text")).toString();
         }
-        if (itemType == QLatin1String("reasoning")) {
+        const bool isReason = (itemType == QLatin1String("reasoning")) ||
+                              type.contains(QLatin1String("reasoning"));
+        if (isReason) {
             if (!txt.isEmpty()) {
+                sawReasoningDelta = true;
+                if (!itemId.isEmpty()) streamedReasoningItemIds.insert(itemId);
                 accumulatedReasoning.append(txt);
                 delta.reasoningDelta = txt;
             }
         } else if (!txt.isEmpty()) {
+            sawTextDelta = true;
+            if (!itemId.isEmpty()) streamedTextItemIds.insert(itemId);
             accumulatedText.append(txt);
             delta.textDelta = filterStreamingToolTags(txt);
         }
@@ -779,13 +849,27 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
     if (type == QLatin1String("item.completed")) {
         const QJsonObject item = obj.value(QStringLiteral("item")).toObject();
         const QString itemType = item.value(QStringLiteral("type")).toString();
-        const QString txt = item.value(QStringLiteral("text")).toString();
-        if (itemType == QLatin1String("agent_message") && accumulatedText.isEmpty() && !txt.isEmpty()) {
-            accumulatedText = txt;
-            delta.textDelta = filterStreamingToolTags(txt);
-        } else if (itemType == QLatin1String("reasoning") && accumulatedReasoning.isEmpty() && !txt.isEmpty()) {
-            accumulatedReasoning = txt;
-            delta.reasoningDelta = txt;
+        const QString itemId = obj.value(QStringLiteral("item_id")).toString(item.value(QStringLiteral("id")).toString());
+        if (itemType == QLatin1String("agent_message") || itemType == QLatin1String("message")) {
+            const QString txt = extractCodexItemText(item).trimmed();
+            const bool alreadyStreamed = !itemId.isEmpty()
+                ? streamedTextItemIds.contains(itemId)
+                : (sawTextDelta && !txt.isEmpty() && accumulatedText.trimmed().endsWith(txt));
+            if (!alreadyStreamed && !txt.isEmpty()) {
+                const QString sep = accumulatedText.isEmpty() ? QString() : QStringLiteral("\n\n");
+                accumulatedText += sep + txt;
+                delta.textDelta = filterStreamingToolTags(sep + txt);
+            }
+        } else if (itemType == QLatin1String("reasoning")) {
+            const QString th = extractCodexItemText(item).trimmed();
+            const bool alreadyStreamed = !itemId.isEmpty()
+                ? streamedReasoningItemIds.contains(itemId)
+                : (sawReasoningDelta && !th.isEmpty() && accumulatedReasoning.trimmed().endsWith(th));
+            if (!alreadyStreamed && !th.isEmpty()) {
+                const QString sep = accumulatedReasoning.isEmpty() ? QString() : QStringLiteral("\n");
+                accumulatedReasoning += sep + th;
+                delta.reasoningDelta = sep + th;
+            }
         }
         return delta;
     }
