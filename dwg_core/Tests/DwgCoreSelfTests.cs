@@ -84,6 +84,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_post_edit_intersections");
             EllipticClipTests.CheckCrossings(Assert);
             passed.Add("cad03_elliptic_line_contacts");
+            EllipticClipTests.CheckClashes(dir, Assert);
+            passed.Add("cad03_elliptic_clashes");
             CurveIntersectionTests.CheckRegion(dir, Assert);
             passed.Add("cad03_intersection_region");
             OccurrenceTests.CheckArray(dir, Assert);

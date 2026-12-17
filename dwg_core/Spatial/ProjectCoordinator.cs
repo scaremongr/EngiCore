@@ -279,7 +279,7 @@ namespace AiDwgCore.Spatial
                     {
                         if (allClashes.Count >= maxClashes || pairClashes >= perPairLimit) break;
                         var itemB = hit.Value;
-                        if (CurveIntersections2D.TryClash(itemA, itemB, clearanceMm, out XY pt, out double minDist, out bool isHard))
+                        if (CurveIntersections2D.TryClash(itemA, itemB, clearanceMm, out XY pt, out double minDist, out bool isHard, warnings))
                         {
                             // Cluster near-duplicate clash points within same pair (e.g. duct entering & exiting 2 sides of same column)
                             if (localPoints.Any(p => GeometryMath2D.Distance(p, pt) < clusterTol))

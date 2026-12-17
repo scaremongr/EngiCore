@@ -451,7 +451,7 @@ namespace AiDwgCore.Spatial
                         string pairKey = string.CompareOrdinal(idA, idB) <= 0 ? (idA + "|" + idB) : (idB + "|" + idA);
                         if (seenPairs.Contains(pairKey)) continue;
 
-                        if (CurveIntersections2D.TryClash(a, b, clearanceMm, out XY clashPt, out double minDist, out bool isHard))
+                        if (CurveIntersections2D.TryClash(a, b, clearanceMm, out XY clashPt, out double minDist, out bool isHard, warnings))
                         {
                             seenPairs.Add(pairKey);
                             double zoomPad = Math.Max(800.0, Math.Max(a.WorldBounds.Width, b.WorldBounds.Width) * 0.4);

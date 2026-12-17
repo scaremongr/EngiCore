@@ -93,6 +93,19 @@ namespace AiDwgCore.Spatial
             return supported && Finite(distance);
         }
 
+        internal static XY ClosestOnEllipse(VisibleCurve2D arc, XY query)
+        {
+            var projection = new CurveProjection2D
+            {
+                query = query, Distance = double.PositiveInfinity, solutions = new List<Foot>(4)
+            };
+            if (!projection.Circular(arc.Frame.Value, XY.Zero, 1, arc.Start, arc.Sweep) ||
+                projection.solutions.Count == 0)
+                throw new InvalidOperationException("Не удалось вычислить расстояние до эллиптической дуги.");
+            // With zero tie tolerance any minimum is a valid clearance witness.
+            return projection.solutions[0].Point ?? arc.A;
+        }
+
         private bool Evaluate(SpatialItem item, XY point, double epsilon, CancellationToken cancellation)
         {
             if (!Finite(point.X) || !Finite(point.Y) || !Finite(epsilon) || epsilon < 0)
