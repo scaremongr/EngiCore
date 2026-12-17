@@ -84,6 +84,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad03_post_edit_intersections");
             ConicContactTests.CheckContacts(Assert);
             passed.Add("cad03_conic_contacts");
+            ConicContactTests.CheckAffinePairs(Assert);
+            passed.Add("cad03_conic_affine_pairs");
             ConicContactTests.CheckClearance(Assert);
             passed.Add("cad03_conic_clearance");
             ConicContactTests.CheckDocument(dir, Assert);
