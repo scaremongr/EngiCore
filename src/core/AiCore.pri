@@ -50,6 +50,7 @@ HEADERS += \
     $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
     $$PWD/engineering/AiCalcRegistry.h \
+    $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
     $$PWD/intl/AiComplexScriptEngine.h \
@@ -140,6 +141,7 @@ SOURCES += \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
+    $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
     $$PWD/intl/AiComplexScriptEngine.cpp \

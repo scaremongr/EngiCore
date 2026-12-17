@@ -3,6 +3,7 @@
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
 
@@ -24,6 +25,7 @@ private slots:
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
+    void testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard();
     void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
 };
 
@@ -603,6 +605,127 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
         QCOMPARE(cppUv, csVoltageV);
         QVERIFY(std::abs(cppRes.outputs.value(QStringLiteral("dU_percent")) - csDropPct) <= 0.01);
     }
+}
+
+void tst_AiEng::testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = QDir(tmp.path()).filePath(QStringLiteral("eng04_geom.ifc"));
+    {
+        QFile f(ifcPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('GeomTest'),'2;1');\n"
+            "FILE_NAME('g.ifc','2026-01-01',(''),(''),'','','');\n"
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+            "#1=IFCPROJECT('0000000000000000000600',$,'P',$,$,$,$,$,#2);\n"
+            "#2=IFCUNITASSIGNMENT((#3));\n"
+            "#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+            "#4=IFCCARTESIANPOINT((0.,0.,0.));\n"
+            "#5=IFCDIRECTION((0.,0.,1.));\n"
+            "#6=IFCDIRECTION((1.,0.,0.));\n"
+            "#7=IFCAXIS2PLACEMENT3D(#4,#5,#6);\n"
+            "#8=IFCLOCALPLACEMENT($,#7);\n"
+            "#9=IFCBUILDINGSTOREY('0000000000000000000601',$,'L1',$,$,#8,$,$,.ELEMENT.,0.);\n"
+            // Wall: centered at (5.0, 0.15, 0), 10.0 x 0.3 x 3.0 m -> X:[0,10], Y:[0,0.3], Z:[0,3], gross=9.0 m3
+            "#10=IFCCARTESIANPOINT((5.,0.15,0.));\n"
+            "#11=IFCAXIS2PLACEMENT3D(#10,#5,#6);\n"
+            "#12=IFCLOCALPLACEMENT(#8,#11);\n"
+            "#13=IFCRECTANGLEPROFILEDEF(.AREA.,'WProf',$,10.0,0.3);\n"
+            "#14=IFCEXTRUDEDAREASOLID(#13,#7,#5,3.0);\n"
+            "#15=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#14));\n"
+            "#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));\n"
+            "#17=IFCWALL('GID_GEOM_WALL_00000001',$,'Wall-1',$,$,#12,#16,'W1',.STANDARD.);\n"
+            // Opening inside wall at (3.0, 0.15, 0), 1.0 x 0.3 x 2.1 m -> X:[2.5,3.5], Y:[0,0.3], Z:[0,2.1], cut=0.63 m3
+            "#20=IFCCARTESIANPOINT((3.,0.15,0.));\n"
+            "#21=IFCAXIS2PLACEMENT3D(#20,#5,#6);\n"
+            "#22=IFCLOCALPLACEMENT(#8,#21);\n"
+            "#23=IFCRECTANGLEPROFILEDEF(.AREA.,'OProf',$,1.0,0.3);\n"
+            "#24=IFCEXTRUDEDAREASOLID(#23,#7,#5,2.1);\n"
+            "#25=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#24));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));\n"
+            "#27=IFCOPENINGELEMENT('GID_GEOM_OPEN_00000002',$,'DoorVoid',$,$,#22,#26,'O1',.OPENING.);\n"
+            "#28=IFCRELVOIDSELEMENT('0000000000000000000602',$,$,$,#17,#27);\n"
+            // Mapped columns sharing RepresentationMap #31
+            "#30=IFCRECTANGLEPROFILEDEF(.AREA.,'CProf',$,0.4,0.4);\n"
+            "#31=IFCEXTRUDEDAREASOLID(#30,#7,#5,3.2);\n"
+            "#32=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#31));\n"
+            "#33=IFCREPRESENTATIONMAP(#7,#32);\n"
+            "#34=IFCMAPPEDITEM(#33,$);\n"
+            "#35=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#34));\n"
+            "#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\n"
+            "#37=IFCCARTESIANPOINT((12.,0.,0.));\n"
+            "#38=IFCLOCALPLACEMENT(#8,#39);\n"
+            "#39=IFCAXIS2PLACEMENT3D(#37,#5,#6);\n"
+            "#40=IFCCOLUMN('GID_GEOM_COL_000000003',$,'Col-A',$,$,#38,#36,'C1',.COLUMN.);\n"
+            "#41=IFCCARTESIANPOINT((16.,0.,0.));\n"
+            "#42=IFCAXIS2PLACEMENT3D(#41,#5,#6);\n"
+            "#43=IFCLOCALPLACEMENT(#8,#42);\n"
+            "#44=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#34));\n"
+            "#45=IFCPRODUCTDEFINITIONSHAPE($,$,(#44));\n"
+            "#46=IFCCOLUMN('GID_GEOM_COL_000000004',$,'Col-B',$,$,#43,#45,'C2',.COLUMN.);\n"
+            // Approximated BoundingBox element
+            "#50=IFCBOUNDINGBOX(#4,2.0,1.0,1.5);\n"
+            "#51=IFCSHAPEREPRESENTATION($,'Body','BoundingBox',(#50));\n"
+            "#52=IFCPRODUCTDEFINITIONSHAPE($,$,(#51));\n"
+            "#53=IFCFURNISHINGELEMENT('GID_GEOM_BBOX_00000005',$,'BoxObj',$,$,#8,#52,'B1',.NOTDEFINED.);\n"
+            // Unsupported AdvancedBrep element
+            "#60=IFCADVANCEDBREP($);\n"
+            "#61=IFCSHAPEREPRESENTATION($,'Body','AdvancedBrep',(#60));\n"
+            "#62=IFCPRODUCTDEFINITIONSHAPE($,$,(#61));\n"
+            "#63=IFCBUILDINGELEMENTPROXY('GID_GEOM_UNSUP_0000006',$,'CustomBrep',$,$,#8,#62,'U1',.ELEMENT.);\n"
+            "ENDSEC;\nEND-ISO-10303-21;\n");
+    }
+
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+
+    const AiIfcGeometryProviderReport rep = AiIfcGeometryProvider::extractFromIfcFile(ifcPath, idx);
+    QVERIFY2(rep.ok, qPrintable(rep.errorMessage));
+    QCOMPARE(rep.exactCount, 3);
+    QCOMPARE(rep.approximatedCount, 1);
+    QCOMPARE(rep.unsupportedCount, 1);
+    QCOMPARE(rep.mappedReuseCount, 2);
+    QCOMPARE(rep.openingsSubtractedCount, 1);
+
+    // 1. Opening subtraction: void inside wall is NOT solid; solid wall body IS solid
+    const AiIfcElementGeometry* wall = rep.findByGlobalId(QStringLiteral("GID_GEOM_WALL_00000001"));
+    QVERIFY(wall != nullptr);
+    QCOMPARE(wall->accuracy, AiIfcGeometryAccuracy::ExactSubset);
+    QVERIFY(std::abs(wall->grossVolumeM3 - 9.0) < 1e-4);
+    QVERIFY(std::abs(wall->openingsVolumeM3 - 0.63) < 1e-4);
+    QVERIFY(std::abs(wall->netVolumeM3 - 8.37) < 1e-4);
+    QVERIFY(!AiIfcGeometryProvider::isPointInsideElementSolid(*wall, AiVec3d{3.0, 0.15, 1.0}));
+    QVERIFY(AiIfcGeometryProvider::isPointInsideElementSolid(*wall, AiVec3d{8.0, 0.15, 1.5}));
+
+    // 2. Mapped item reuse
+    const AiIfcElementGeometry* colA = rep.findByGlobalId(QStringLiteral("GID_GEOM_COL_000000003"));
+    const AiIfcElementGeometry* colB = rep.findByGlobalId(QStringLiteral("GID_GEOM_COL_000000004"));
+    QVERIFY(colA != nullptr && colB != nullptr);
+    QVERIFY(colA->isMappedReuse && colB->isMappedReuse);
+    QCOMPARE(colA->mappedSourceStepId, 33);
+    QCOMPARE(colB->mappedSourceStepId, 33);
+    QVERIFY(std::abs(colA->worldBounds.min.x - 11.8) < 1e-4);
+    QVERIFY(std::abs(colB->worldBounds.min.x - 15.8) < 1e-4);
+
+    // 3. Approximated vs Unsupported representations explicitly tagged
+    const AiIfcElementGeometry* bboxObj = rep.findByGlobalId(QStringLiteral("GID_GEOM_BBOX_00000005"));
+    QVERIFY(bboxObj != nullptr);
+    QCOMPARE(bboxObj->accuracy, AiIfcGeometryAccuracy::ApproximatedBounding);
+    QVERIFY(!bboxObj->approximationNote.isEmpty());
+
+    const AiIfcElementGeometry* unsupObj = rep.findByGlobalId(QStringLiteral("GID_GEOM_UNSUP_0000006"));
+    QVERIFY(unsupObj != nullptr);
+    QCOMPARE(unsupObj->accuracy, AiIfcGeometryAccuracy::UnsupportedRepresentation);
+    QVERIFY(unsupObj->hasFallbackPlacementMarker);
+    QVERIFY(!AiIfcGeometryProvider::isPointInsideElementSolid(*unsupObj, AiVec3d{0.0, 0.0, 0.0}));
+
+    // 4. Industrial coverage assessment includes both built-in and external trade-offs
+    const QJsonObject assess = rep.industrialCoverageAssessment();
+    QVERIFY(assess.contains(QStringLiteral("builtin_subset_provider")));
+    QVERIFY(assess.contains(QStringLiteral("external_library_option")));
+    QVERIFY(assess.value(QStringLiteral("external_library_option")).toObject().value(QStringLiteral("upgrade_recommended")).toBool());
 }
 
 QTEST_MAIN(tst_AiEng)

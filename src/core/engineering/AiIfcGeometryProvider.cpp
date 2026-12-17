@@ -1,0 +1,1028 @@
+#include "engineering/AiIfcGeometryProvider.h"
+
+#include <QFile>
+#include <QJsonArray>
+#include <QRegularExpression>
+#include <QSet>
+
+#include <algorithm>
+#include <cmath>
+
+namespace
+{
+
+constexpr double kPi = 3.14159265358979323846;
+
+struct RawGeomStepEntity
+{
+    int id = 0;
+    QString type;
+    QStringList args;
+};
+
+QStringList splitTopArgs(const QString& body)
+{
+    QStringList out;
+    QString cur;
+    int depth = 0;
+    bool inStr = false;
+    const int n = body.size();
+    for (int i = 0; i < n; ++i) {
+        const QChar ch = body.at(i);
+        if (inStr) {
+            cur.append(ch);
+            if (ch == QLatin1Char('\'')) {
+                if (i + 1 < n && body.at(i + 1) == QLatin1Char('\'')) {
+                    cur.append(body.at(++i));
+                } else {
+                    inStr = false;
+                }
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('\'')) {
+            inStr = true;
+            cur.append(ch);
+        } else if (ch == QLatin1Char('(')) {
+            ++depth;
+            cur.append(ch);
+        } else if (ch == QLatin1Char(')')) {
+            if (depth > 0) --depth;
+            cur.append(ch);
+        } else if (ch == QLatin1Char(',') && depth == 0) {
+            out.append(cur.trimmed());
+            cur.clear();
+        } else {
+            cur.append(ch);
+        }
+    }
+    if (!cur.trimmed().isEmpty() || !out.isEmpty()) {
+        out.append(cur.trimmed());
+    }
+    return out;
+}
+
+QString unquoteStepStr(const QString& arg)
+{
+    QString t = arg.trimmed();
+    if (t == QLatin1String("$") || t == QLatin1String("*")) {
+        return {};
+    }
+    if (t.startsWith(QLatin1Char('\'')) && t.endsWith(QLatin1Char('\'')) && t.size() >= 2) {
+        t = t.mid(1, t.size() - 2);
+    }
+    return t.trimmed();
+}
+
+int refId(const QString& arg)
+{
+    const QString t = arg.trimmed();
+    if (!t.startsWith(QLatin1Char('#'))) {
+        return 0;
+    }
+    bool ok = false;
+    const int id = t.mid(1).toInt(&ok);
+    return ok ? id : 0;
+}
+
+QList<int> refIds(const QString& arg)
+{
+    QList<int> out;
+    QString t = arg.trimmed();
+    if (t.startsWith(QLatin1Char('(')) && t.endsWith(QLatin1Char(')'))) {
+        t = t.mid(1, t.size() - 2);
+    }
+    for (const QString& p : t.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        const int id = refId(p);
+        if (id > 0) out.append(id);
+    }
+    return out;
+}
+
+double stepNum(const QString& arg, double fallback = 0.0)
+{
+    QString t = arg.trimmed();
+    if (t == QLatin1String("$") || t == QLatin1String("*") || t.isEmpty()) {
+        return fallback;
+    }
+    const int lp = t.indexOf(QLatin1Char('('));
+    const int rp = t.lastIndexOf(QLatin1Char(')'));
+    if (lp > 0 && rp > lp) {
+        t = t.mid(lp + 1, rp - lp - 1).trimmed();
+    }
+    bool ok = false;
+    const double v = t.toDouble(&ok);
+    return ok ? v : fallback;
+}
+
+AiVec3d readCartesianOrDir(const QHash<int, RawGeomStepEntity>& ents, int id, double scale, const AiVec3d& def, bool* okOut = nullptr)
+{
+    if (okOut) *okOut = false;
+    const auto it = ents.constFind(id);
+    if (it == ents.constEnd() || it->args.isEmpty()) {
+        return def;
+    }
+    QString c = it->args.first().trimmed();
+    if (c.startsWith(QLatin1Char('(')) && c.endsWith(QLatin1Char(')'))) {
+        c = c.mid(1, c.size() - 2);
+    }
+    const QStringList parts = c.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    if (parts.size() < 2) {
+        return def;
+    }
+    AiVec3d v;
+    v.x = stepNum(parts.at(0)) * scale;
+    v.y = stepNum(parts.at(1)) * scale;
+    v.z = (parts.size() >= 3) ? stepNum(parts.at(2)) * scale : 0.0;
+    if (okOut) *okOut = true;
+    return v;
+}
+
+AiMat4d readAxis2Placement3D(const QHash<int, RawGeomStepEntity>& ents, int placementId, double scaleToM)
+{
+    if (placementId <= 0) {
+        return AiMat4d::identity();
+    }
+    const auto it = ents.constFind(placementId);
+    if (it == ents.constEnd()) {
+        return AiMat4d::identity();
+    }
+    if (it->type == QLatin1String("IFCAXIS2PLACEMENT3D") && !it->args.isEmpty()) {
+        const AiVec3d origin = readCartesianOrDir(ents, refId(it->args.at(0)), scaleToM, {0.0, 0.0, 0.0});
+        bool hasZ = false;
+        const AiVec3d z = (it->args.size() >= 2) ? readCartesianOrDir(ents, refId(it->args.at(1)), 1.0, {0.0, 0.0, 1.0}, &hasZ) : AiVec3d{0.0, 0.0, 1.0};
+        bool hasX = false;
+        const AiVec3d x = (it->args.size() >= 3) ? readCartesianOrDir(ents, refId(it->args.at(2)), 1.0, {1.0, 0.0, 0.0}, &hasX) : AiVec3d{1.0, 0.0, 0.0};
+        return AiMat4d::fromAxis2Placement3D(origin, z, x, hasZ, hasX);
+    }
+    if (it->type == QLatin1String("IFCCARTESIANTRANSFORMATIONOPERATOR3D") && it->args.size() >= 4) {
+        bool h1 = false, h2 = false, h3 = false;
+        const AiVec3d a1 = readCartesianOrDir(ents, refId(it->args.at(0)), 1.0, {1.0, 0.0, 0.0}, &h1);
+        const AiVec3d a2 = readCartesianOrDir(ents, refId(it->args.at(1)), 1.0, {0.0, 1.0, 0.0}, &h2);
+        const AiVec3d origin = readCartesianOrDir(ents, refId(it->args.at(2)), scaleToM, {0.0, 0.0, 0.0});
+        const double sc = stepNum(it->args.at(3), 1.0);
+        const AiVec3d a3 = (it->args.size() >= 5) ? readCartesianOrDir(ents, refId(it->args.at(4)), 1.0, {0.0, 0.0, 1.0}, &h3) : AiVec3d{0.0, 0.0, 1.0};
+        return AiMat4d::fromCartesianTransformOp3D(a1, a2, a3, origin, sc, h1, h2, h3);
+    }
+    return AiMat4d::identity();
+}
+
+struct Profile2DResult
+{
+    bool ok = false;
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+    double areaM2 = 0.0;
+    QString note;
+};
+
+Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int profileId, double scaleToM)
+{
+    Profile2DResult res;
+    const auto it = ents.constFind(profileId);
+    if (it == ents.constEnd()) {
+        res.note = QStringLiteral("missing_profile_%1").arg(profileId);
+        return res;
+    }
+
+    auto readAxis2D = [&](int posId, AiVec3d* offsetOut, double* angleRadOut) {
+        *offsetOut = {0.0, 0.0, 0.0};
+        *angleRadOut = 0.0;
+        const auto pit = ents.constFind(posId);
+        if (pit != ents.constEnd() && pit->type == QLatin1String("IFCAXIS2PLACEMENT2D") && !pit->args.isEmpty()) {
+            *offsetOut = readCartesianOrDir(ents, refId(pit->args.at(0)), scaleToM, {0.0, 0.0, 0.0});
+            if (pit->args.size() >= 2) {
+                bool hasDir = false;
+                const AiVec3d dir = readCartesianOrDir(ents, refId(pit->args.at(1)), 1.0, {1.0, 0.0, 0.0}, &hasDir);
+                if (hasDir) {
+                    *angleRadOut = std::atan2(dir.y, dir.x);
+                }
+            }
+        }
+    };
+
+    if (it->type == QLatin1String("IFCRECTANGLEPROFILEDEF") && it->args.size() >= 5) {
+        const double xDim = stepNum(it->args.at(3)) * scaleToM;
+        const double yDim = stepNum(it->args.at(4)) * scaleToM;
+        if (xDim <= 0.0 || yDim <= 0.0) {
+            res.note = QStringLiteral("invalid_rectangle_dims");
+            return res;
+        }
+        AiVec3d off;
+        double ang = 0.0;
+        readAxis2D(refId(it->args.at(2)), &off, &ang);
+        const double hx = xDim * 0.5;
+        const double hy = yDim * 0.5;
+        const double c = std::cos(ang);
+        const double s = std::sin(ang);
+        const double xs[4] = {-hx, hx, hx, -hx};
+        const double ys[4] = {-hy, -hy, hy, hy};
+        res.minX = 1e18; res.minY = 1e18;
+        res.maxX = -1e18; res.maxY = -1e18;
+        for (int i = 0; i < 4; ++i) {
+            const double px = off.x + xs[i] * c - ys[i] * s;
+            const double py = off.y + xs[i] * s + ys[i] * c;
+            res.minX = std::min(res.minX, px);
+            res.minY = std::min(res.minY, py);
+            res.maxX = std::max(res.maxX, px);
+            res.maxY = std::max(res.maxY, py);
+        }
+        res.areaM2 = xDim * yDim;
+        res.ok = true;
+        return res;
+    }
+
+    if (it->type == QLatin1String("IFCCIRCLEPROFILEDEF") && it->args.size() >= 4) {
+        const double r = stepNum(it->args.at(3)) * scaleToM;
+        if (r <= 0.0) {
+            res.note = QStringLiteral("invalid_circle_radius");
+            return res;
+        }
+        AiVec3d off;
+        double ang = 0.0;
+        readAxis2D(refId(it->args.at(2)), &off, &ang);
+        res.minX = off.x - r;
+        res.minY = off.y - r;
+        res.maxX = off.x + r;
+        res.maxY = off.y + r;
+        res.areaM2 = kPi * r * r;
+        res.ok = true;
+        return res;
+    }
+
+    if (it->type == QLatin1String("IFCARBITRARYCLOSEDPROFILEDEF") && it->args.size() >= 3) {
+        const auto polyIt = ents.constFind(refId(it->args.at(2)));
+        if (polyIt != ents.constEnd() && polyIt->type == QLatin1String("IFCPOLYLINE") && !polyIt->args.isEmpty()) {
+            const QList<int> ptIds = refIds(polyIt->args.first());
+            QList<AiVec3d> pts;
+            for (int pid : ptIds) {
+                bool ptOk = false;
+                const AiVec3d p = readCartesianOrDir(ents, pid, scaleToM, {}, &ptOk);
+                if (ptOk) pts.append(p);
+            }
+            if (pts.size() >= 3) {
+                res.minX = 1e18; res.minY = 1e18;
+                res.maxX = -1e18; res.maxY = -1e18;
+                double area2 = 0.0;
+                for (int i = 0; i < pts.size(); ++i) {
+                    const AiVec3d& a = pts.at(i);
+                    const AiVec3d& b = pts.at((i + 1) % pts.size());
+                    res.minX = std::min(res.minX, a.x);
+                    res.minY = std::min(res.minY, a.y);
+                    res.maxX = std::max(res.maxX, a.x);
+                    res.maxY = std::max(res.maxY, a.y);
+                    area2 += (a.x * b.y - b.x * a.y);
+                }
+                res.areaM2 = std::fabs(area2) * 0.5;
+                res.ok = (res.areaM2 > 1e-12);
+                return res;
+            }
+        }
+    }
+
+    res.note = QStringLiteral("unsupported_profile:%1").arg(it->type);
+    return res;
+}
+
+void collectCartesianPointsRecursive(const QHash<int, RawGeomStepEntity>& ents,
+                                     int entityId,
+                                     double scaleToM,
+                                     QSet<int>& visited,
+                                     QList<AiVec3d>& outPts,
+                                     int depth = 0)
+{
+    if (entityId <= 0 || depth > 8 || visited.contains(entityId)) {
+        return;
+    }
+    visited.insert(entityId);
+    const auto it = ents.constFind(entityId);
+    if (it == ents.constEnd()) {
+        return;
+    }
+    if (it->type == QLatin1String("IFCCARTESIANPOINT")) {
+        bool ok = false;
+        const AiVec3d pt = readCartesianOrDir(ents, entityId, scaleToM, {}, &ok);
+        if (ok) outPts.append(pt);
+        return;
+    }
+    if (it->type == QLatin1String("IFCCARTESIANPOINTLIST3D") && !it->args.isEmpty()) {
+        const QString raw = it->args.first();
+        static const QRegularExpression re(QStringLiteral("\\(([^()]+)\\)"));
+        auto matchIt = re.globalMatch(raw);
+        while (matchIt.hasNext()) {
+            const QStringList nums = matchIt.next().captured(1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+            if (nums.size() >= 3) {
+                outPts.append(AiVec3d{
+                    stepNum(nums.at(0)) * scaleToM,
+                    stepNum(nums.at(1)) * scaleToM,
+                    stepNum(nums.at(2)) * scaleToM
+                });
+            }
+        }
+        return;
+    }
+    for (const QString& arg : it->args) {
+        if (!arg.contains(QLatin1Char('#'))) continue;
+        for (int childId : refIds(arg)) {
+            collectCartesianPointsRecursive(ents, childId, scaleToM, visited, outPts, depth + 1);
+        }
+    }
+}
+
+struct ItemGeomExtract
+{
+    AiIfcGeometryAccuracy accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+    QString repType;
+    AiAabb3d worldBounds;
+    double grossVolumeM3 = 0.0;
+    bool isMappedReuse = false;
+    int mappedSourceStepId = 0;
+    bool hasFallbackMarker = false;
+    QString note;
+};
+
+ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& ents,
+                                          int itemId,
+                                          const AiMat4d& parentToWorld,
+                                          double scaleToM,
+                                          int depth = 0)
+{
+    ItemGeomExtract res;
+    if (depth > 8) {
+        res.accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+        res.hasFallbackMarker = true;
+        res.note = QStringLiteral("representation_depth_limit");
+        return res;
+    }
+    const auto it = ents.constFind(itemId);
+    if (it == ents.constEnd()) {
+        res.accuracy = AiIfcGeometryAccuracy::MissingRepresentation;
+        res.note = QStringLiteral("missing_rep_entity_%1").arg(itemId);
+        return res;
+    }
+    res.repType = it->type;
+
+    if (it->type == QLatin1String("IFCEXTRUDEDAREASOLID") && it->args.size() >= 4) {
+        const Profile2DResult prof = readProfile2D(ents, refId(it->args.at(0)), scaleToM);
+        if (!prof.ok) {
+            res.accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+            res.hasFallbackMarker = true;
+            res.note = prof.note;
+            return res;
+        }
+        const AiMat4d localMat = readAxis2Placement3D(ents, refId(it->args.at(1)), scaleToM);
+        bool hasDir = false;
+        const AiVec3d dir = readCartesianOrDir(ents, refId(it->args.at(2)), 1.0, {0.0, 0.0, 1.0}, &hasDir);
+        const double depthM = stepNum(it->args.at(3)) * scaleToM;
+        if (depthM <= 0.0 || !hasDir) {
+            res.accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+            res.hasFallbackMarker = true;
+            res.note = QStringLiteral("invalid_extrusion_depth_or_direction");
+            return res;
+        }
+        const double dirLen = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        const AiVec3d uDir = (dirLen > 1e-12)
+            ? AiVec3d{dir.x / dirLen, dir.y / dirLen, dir.z / dirLen}
+            : AiVec3d{0.0, 0.0, 1.0};
+
+        const AiMat4d itemWorld = AiMat4d::multiply(parentToWorld, localMat);
+        const double px[2] = {prof.minX, prof.maxX};
+        const double py[2] = {prof.minY, prof.maxY};
+        for (int ix = 0; ix < 2; ++ix) {
+            for (int iy = 0; iy < 2; ++iy) {
+                const AiVec3d basePt{px[ix], py[iy], 0.0};
+                const AiVec3d topPt{
+                    px[ix] + uDir.x * depthM,
+                    py[iy] + uDir.y * depthM,
+                    uDir.z * depthM
+                };
+                res.worldBounds.includePoint(itemWorld.transformPoint(basePt));
+                res.worldBounds.includePoint(itemWorld.transformPoint(topPt));
+            }
+        }
+        res.grossVolumeM3 = prof.areaM2 * depthM * std::fabs(uDir.z > 1e-6 ? uDir.z : 1.0);
+        if (res.grossVolumeM3 <= 0.0) {
+            res.grossVolumeM3 = prof.areaM2 * depthM;
+        }
+        res.accuracy = AiIfcGeometryAccuracy::ExactSubset;
+        res.note = QStringLiteral("exact_extruded_area_solid");
+        return res;
+    }
+
+    if (it->type == QLatin1String("IFCMAPPEDITEM") && it->args.size() >= 2) {
+        const int repMapId = refId(it->args.at(0));
+        const auto mapIt = ents.constFind(repMapId);
+        if (mapIt == ents.constEnd() || mapIt->type != QLatin1String("IFCREPRESENTATIONMAP") || mapIt->args.size() < 2) {
+            res.accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+            res.hasFallbackMarker = true;
+            res.note = QStringLiteral("invalid_representation_map");
+            return res;
+        }
+        const AiMat4d mapOriginMat = readAxis2Placement3D(ents, refId(mapIt->args.at(0)), scaleToM);
+        const AiMat4d targetMat = readAxis2Placement3D(ents, refId(it->args.at(1)), scaleToM);
+        const AiMat4d combinedWorld = AiMat4d::multiply(parentToWorld, AiMat4d::multiply(targetMat, mapOriginMat));
+
+        const int mappedRepId = refId(mapIt->args.at(1));
+        const auto mappedRepIt = ents.constFind(mappedRepId);
+        if (mappedRepIt == ents.constEnd() || mappedRepIt->args.size() < 4) {
+            res.accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+            res.hasFallbackMarker = true;
+            res.note = QStringLiteral("missing_mapped_shape_representation");
+            return res;
+        }
+        const QList<int> subItems = refIds(mappedRepIt->args.at(3));
+        if (subItems.isEmpty()) {
+            res.accuracy = AiIfcGeometryAccuracy::MissingRepresentation;
+            res.note = QStringLiteral("empty_mapped_representation");
+            return res;
+        }
+
+        res.accuracy = AiIfcGeometryAccuracy::ExactSubset;
+        res.isMappedReuse = true;
+        res.mappedSourceStepId = repMapId;
+        res.repType = QStringLiteral("MappedRepresentation");
+        for (int subId : subItems) {
+            const ItemGeomExtract sub = extractRepresentationItem(ents, subId, combinedWorld, scaleToM, depth + 1);
+            if (sub.worldBounds.valid) {
+                res.worldBounds.includeBox(sub.worldBounds);
+                res.grossVolumeM3 += sub.grossVolumeM3;
+            }
+            if (static_cast<int>(sub.accuracy) > static_cast<int>(res.accuracy)) {
+                res.accuracy = sub.accuracy;
+            }
+            if (sub.hasFallbackMarker) res.hasFallbackMarker = true;
+            res.note = sub.note;
+        }
+        return res;
+    }
+
+    if (it->type == QLatin1String("IFCBOUNDINGBOX") && it->args.size() >= 4) {
+        const AiVec3d corner = readCartesianOrDir(ents, refId(it->args.at(0)), scaleToM, {0.0, 0.0, 0.0});
+        const double dx = stepNum(it->args.at(1)) * scaleToM;
+        const double dy = stepNum(it->args.at(2)) * scaleToM;
+        const double dz = stepNum(it->args.at(3)) * scaleToM;
+        if (dx > 0.0 && dy > 0.0 && dz > 0.0) {
+            for (int ix = 0; ix < 2; ++ix) {
+                for (int iy = 0; iy < 2; ++iy) {
+                    for (int iz = 0; iz < 2; ++iz) {
+                        res.worldBounds.includePoint(parentToWorld.transformPoint(AiVec3d{
+                            corner.x + (ix ? dx : 0.0),
+                            corner.y + (iy ? dy : 0.0),
+                            corner.z + (iz ? dz : 0.0)
+                        }));
+                    }
+                }
+            }
+            res.grossVolumeM3 = dx * dy * dz;
+            res.accuracy = AiIfcGeometryAccuracy::ApproximatedBounding;
+            res.note = QStringLiteral("ifc_bounding_box_approximation");
+            return res;
+        }
+    }
+
+    if (it->type == QLatin1String("IFCFACETEDBREP") || it->type == QLatin1String("IFCTRIANGULATEDFACESET")) {
+        QSet<int> visited;
+        QList<AiVec3d> pts;
+        collectCartesianPointsRecursive(ents, itemId, scaleToM, visited, pts);
+        if (!pts.isEmpty()) {
+            for (const AiVec3d& p : pts) {
+                res.worldBounds.includePoint(parentToWorld.transformPoint(p));
+            }
+            res.grossVolumeM3 = res.worldBounds.volumeM3();
+            res.accuracy = AiIfcGeometryAccuracy::ApproximatedBounding;
+            res.note = QStringLiteral("tessellated_aabb_approximation");
+            return res;
+        }
+    }
+
+    // Explicitly flag unsupported representations rather than faking a silent empty solid
+    res.accuracy = AiIfcGeometryAccuracy::UnsupportedRepresentation;
+    res.hasFallbackMarker = true;
+    res.note = QStringLiteral("unsupported_representation:%1").arg(it->type);
+    return res;
+}
+
+AiMat4d resolveLocalPlacementWorld(const QHash<int, RawGeomStepEntity>& ents,
+                                   int placementId,
+                                   double scaleToM,
+                                   QHash<int, AiMat4d>& cache,
+                                   QSet<int>& visiting)
+{
+    if (placementId <= 0) {
+        return AiMat4d::identity();
+    }
+    if (cache.contains(placementId)) {
+        return cache.value(placementId);
+    }
+    if (visiting.contains(placementId)) {
+        return AiMat4d::identity();
+    }
+    const auto it = ents.constFind(placementId);
+    if (it == ents.constEnd() || it->type != QLatin1String("IFCLOCALPLACEMENT") || it->args.size() < 2) {
+        return AiMat4d::identity();
+    }
+    visiting.insert(placementId);
+    const AiMat4d parentMat = resolveLocalPlacementWorld(ents, refId(it->args.at(0)), scaleToM, cache, visiting);
+    const AiMat4d localMat = readAxis2Placement3D(ents, refId(it->args.at(1)), scaleToM);
+    const AiMat4d combined = AiMat4d::multiply(parentMat, localMat);
+    visiting.remove(placementId);
+    cache.insert(placementId, combined);
+    return combined;
+}
+
+void extractEntityShapeFromRaw(const QHash<int, RawGeomStepEntity>& ents,
+                               int stepId,
+                               const AiMat4d& worldMatrix,
+                               double scaleToM,
+                               AiIfcElementGeometry& geom)
+{
+    const auto entIt = ents.constFind(stepId);
+    int prodShapeId = 0;
+    if (entIt != ents.constEnd() && entIt->args.size() >= 7) {
+        prodShapeId = refId(entIt->args.at(6));
+    }
+
+    QList<int> shapeRepIds;
+    if (prodShapeId > 0) {
+        const auto psIt = ents.constFind(prodShapeId);
+        if (psIt != ents.constEnd() && psIt->type == QLatin1String("IFCPRODUCTDEFINITIONSHAPE") && psIt->args.size() >= 3) {
+            shapeRepIds = refIds(psIt->args.at(2));
+        }
+    }
+
+    if (shapeRepIds.isEmpty()) {
+        geom.accuracy = AiIfcGeometryAccuracy::MissingRepresentation;
+        geom.approximationNote = QStringLiteral("no_shape_representation");
+        return;
+    }
+
+    int chosenRepId = shapeRepIds.first();
+    for (int rid : shapeRepIds) {
+        const auto rIt = ents.constFind(rid);
+        if (rIt != ents.constEnd() && rIt->args.size() >= 4) {
+            const QString ident = unquoteStepStr(rIt->args.at(1)).toLower();
+            if (ident == QLatin1String("body")) {
+                chosenRepId = rid;
+                break;
+            }
+        }
+    }
+    const auto rIt = ents.constFind(chosenRepId);
+    if (rIt == ents.constEnd() || rIt->args.size() < 4) {
+        geom.accuracy = AiIfcGeometryAccuracy::MissingRepresentation;
+        geom.approximationNote = QStringLiteral("invalid_shape_representation");
+        return;
+    }
+    geom.representationType = unquoteStepStr(rIt->args.at(2));
+    const QList<int> itemIds = refIds(rIt->args.at(3));
+    if (itemIds.isEmpty()) {
+        geom.accuracy = AiIfcGeometryAccuracy::MissingRepresentation;
+        geom.approximationNote = QStringLiteral("empty_shape_items");
+        return;
+    }
+
+    geom.accuracy = AiIfcGeometryAccuracy::ExactSubset;
+    for (int iid : itemIds) {
+        const ItemGeomExtract ex = extractRepresentationItem(ents, iid, worldMatrix, scaleToM);
+        if (geom.representationType.isEmpty() && !ex.repType.isEmpty()) {
+            geom.representationType = ex.repType;
+        }
+        if (ex.worldBounds.valid) {
+            geom.worldBounds.includeBox(ex.worldBounds);
+            geom.grossVolumeM3 += ex.grossVolumeM3;
+        }
+        if (ex.isMappedReuse) {
+            geom.isMappedReuse = true;
+            geom.mappedSourceStepId = ex.mappedSourceStepId;
+        }
+        if (ex.hasFallbackMarker) {
+            geom.hasFallbackPlacementMarker = true;
+        }
+        if (static_cast<int>(ex.accuracy) > static_cast<int>(geom.accuracy)) {
+            geom.accuracy = ex.accuracy;
+        }
+        if (geom.approximationNote.isEmpty()) {
+            geom.approximationNote = ex.note;
+        }
+    }
+}
+
+QHash<int, RawGeomStepEntity> parseStepFileEntities(const QString& filePath, QString* errOut)
+{
+    QHash<int, RawGeomStepEntity> ents;
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) {
+            *errOut = QStringLiteral("Cannot open IFC file '%1': %2").arg(filePath, f.errorString());
+        }
+        return ents;
+    }
+
+    QString content = QString::fromUtf8(f.readAll());
+    // Remove STEP /* ... */ comments
+    content.replace(QRegularExpression(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption), QString());
+
+    const int dataIdx = content.indexOf(QStringLiteral("DATA;"), 0, Qt::CaseInsensitive);
+    const QString dataSection = (dataIdx >= 0) ? content.mid(dataIdx + 5) : content;
+
+    static const QRegularExpression recRe(QStringLiteral("#(\\d+)\\s*=\\s*([A-Z0-9_]+)\\s*\\((.*)\\)\\s*;"),
+                                          QRegularExpression::CaseInsensitiveOption);
+
+    // Split on ';' outside string literals
+    QString current;
+    bool inStr = false;
+    for (int i = 0; i < dataSection.size(); ++i) {
+        const QChar ch = dataSection.at(i);
+        if (ch == QLatin1Char('\'')) {
+            inStr = !inStr;
+        }
+        current.append(ch);
+        if (ch == QLatin1Char(';') && !inStr) {
+            const QString stmt = current.trimmed();
+            current.clear();
+            if (stmt.isEmpty() || !stmt.startsWith(QLatin1Char('#'))) {
+                continue;
+            }
+            const QRegularExpressionMatch m = recRe.match(stmt);
+            if (!m.hasMatch()) {
+                continue;
+            }
+            RawGeomStepEntity e;
+            e.id = m.captured(1).toInt();
+            e.type = m.captured(2).trimmed().toUpper();
+            e.args = splitTopArgs(m.captured(3));
+            if (e.id > 0) {
+                ents.insert(e.id, e);
+            }
+        }
+    }
+    return ents;
+}
+
+} // namespace
+
+QString aiIfcGeometryAccuracyToString(AiIfcGeometryAccuracy accuracy)
+{
+    switch (accuracy) {
+    case AiIfcGeometryAccuracy::ExactSubset:
+        return QStringLiteral("exact_subset");
+    case AiIfcGeometryAccuracy::ApproximatedBounding:
+        return QStringLiteral("approximated_bounding");
+    case AiIfcGeometryAccuracy::UnsupportedRepresentation:
+        return QStringLiteral("unsupported_representation");
+    case AiIfcGeometryAccuracy::MissingRepresentation:
+        return QStringLiteral("missing_representation");
+    }
+    return QStringLiteral("unknown");
+}
+
+void AiAabb3d::includePoint(const AiVec3d& p)
+{
+    if (!valid) {
+        valid = true;
+        min = p;
+        max = p;
+        return;
+    }
+    min.x = std::min(min.x, p.x);
+    min.y = std::min(min.y, p.y);
+    min.z = std::min(min.z, p.z);
+    max.x = std::max(max.x, p.x);
+    max.y = std::max(max.y, p.y);
+    max.z = std::max(max.z, p.z);
+}
+
+void AiAabb3d::includeBox(const AiAabb3d& other)
+{
+    if (!other.valid) {
+        return;
+    }
+    includePoint(other.min);
+    includePoint(other.max);
+}
+
+double AiAabb3d::volumeM3() const
+{
+    if (!valid) {
+        return 0.0;
+    }
+    return std::max(0.0, max.x - min.x)
+         * std::max(0.0, max.y - min.y)
+         * std::max(0.0, max.z - min.z);
+}
+
+bool AiAabb3d::intersects(const AiAabb3d& other, double tol) const
+{
+    if (!valid || !other.valid) {
+        return false;
+    }
+    return (min.x <= other.max.x + tol && max.x + tol >= other.min.x)
+        && (min.y <= other.max.y + tol && max.y + tol >= other.min.y)
+        && (min.z <= other.max.z + tol && max.z + tol >= other.min.z);
+}
+
+bool AiAabb3d::intersectsXY(const AiAabb3d& other, double tol) const
+{
+    if (!valid || !other.valid) {
+        return false;
+    }
+    return (min.x <= other.max.x + tol && max.x + tol >= other.min.x)
+        && (min.y <= other.max.y + tol && max.y + tol >= other.min.y);
+}
+
+AiAabb3d AiAabb3d::intersection(const AiAabb3d& other) const
+{
+    AiAabb3d out;
+    if (!intersects(other)) {
+        return out;
+    }
+    out.min = {
+        std::max(min.x, other.min.x),
+        std::max(min.y, other.min.y),
+        std::max(min.z, other.min.z)
+    };
+    out.max = {
+        std::min(max.x, other.max.x),
+        std::min(max.y, other.max.y),
+        std::min(max.z, other.max.z)
+    };
+    out.valid = (out.max.x >= out.min.x && out.max.y >= out.min.y && out.max.z >= out.min.z);
+    return out;
+}
+
+bool AiAabb3d::containsBox(const AiAabb3d& inner, double tol) const
+{
+    if (!valid || !inner.valid) {
+        return false;
+    }
+    return inner.min.x >= min.x - tol && inner.max.x <= max.x + tol
+        && inner.min.y >= min.y - tol && inner.max.y <= max.y + tol
+        && inner.min.z >= min.z - tol && inner.max.z <= max.z + tol;
+}
+
+QJsonObject AiAabb3d::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("valid"), valid},
+        {QStringLiteral("min"), QJsonObject{{QStringLiteral("x"), min.x}, {QStringLiteral("y"), min.y}, {QStringLiteral("z"), min.z}}},
+        {QStringLiteral("max"), QJsonObject{{QStringLiteral("x"), max.x}, {QStringLiteral("y"), max.y}, {QStringLiteral("z"), max.z}}}
+    };
+}
+
+QJsonObject AiIfcGeometryOpeningCut::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("opening_step_id"), openingStepId},
+        {QStringLiteral("opening_global_id"), openingGlobalId},
+        {QStringLiteral("world_box"), worldBox.toJson()},
+        {QStringLiteral("cut_volume_m3"), cutVolumeM3}
+    };
+}
+
+QJsonObject AiIfcElementGeometry::toJson() const
+{
+    QJsonArray openArr;
+    for (const AiIfcGeometryOpeningCut& c : openings) {
+        openArr.append(c.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("address"), address.toJson()},
+        {QStringLiteral("ifc_class"), ifcClass},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("representation_type"), representationType},
+        {QStringLiteral("accuracy"), aiIfcGeometryAccuracyToString(accuracy)},
+        {QStringLiteral("is_opening_void"), isOpeningVoid},
+        {QStringLiteral("is_mapped_reuse"), isMappedReuse},
+        {QStringLiteral("mapped_source_step_id"), mappedSourceStepId},
+        {QStringLiteral("has_fallback_placement_marker"), hasFallbackPlacementMarker},
+        {QStringLiteral("world_bounds"), worldBounds.toJson()},
+        {QStringLiteral("gross_volume_m3"), grossVolumeM3},
+        {QStringLiteral("openings_volume_m3"), openingsVolumeM3},
+        {QStringLiteral("net_volume_m3"), netVolumeM3},
+        {QStringLiteral("openings"), openArr},
+        {QStringLiteral("approximation_note"), approximationNote}
+    };
+}
+
+const AiIfcElementGeometry* AiIfcGeometryProviderReport::findByStepId(int stepId) const
+{
+    const auto it = stepIdToGeomIndex.constFind(stepId);
+    if (it == stepIdToGeomIndex.constEnd()) {
+        return nullptr;
+    }
+    return &geometries.at(it.value());
+}
+
+const AiIfcElementGeometry* AiIfcGeometryProviderReport::findByGlobalId(const QString& globalId) const
+{
+    const auto it = globalIdToGeomIndex.constFind(globalId);
+    if (it == globalIdToGeomIndex.constEnd()) {
+        return nullptr;
+    }
+    return &geometries.at(it.value());
+}
+
+QJsonObject AiIfcGeometryProviderReport::industrialCoverageAssessment() const
+{
+    const int total = geometries.size();
+    const double unsupportedRatio = (total > 0) ? (static_cast<double>(unsupportedCount) / total) : 0.0;
+    return QJsonObject{
+        {QStringLiteral("builtin_subset_provider"), QJsonObject{
+            {QStringLiteral("supported_representations"), QJsonArray{
+                QStringLiteral("IFCEXTRUDEDAREASOLID (Rectangle/Circle/ArbitraryPolyline)"),
+                QStringLiteral("IFCMAPPEDITEM"),
+                QStringLiteral("IFCBOUNDINGBOX"),
+                QStringLiteral("IFCFACETEDBREP / IFCTRIANGULATEDFACESET (AABB approx)"),
+                QStringLiteral("IFCRELVOIDSELEMENT opening subtraction")
+            }},
+            {QStringLiteral("exact_count"), exactCount},
+            {QStringLiteral("approximated_count"), approximatedCount},
+            {QStringLiteral("unsupported_count"), unsupportedCount},
+            {QStringLiteral("missing_count"), missingCount},
+            {QStringLiteral("binary_overhead_mb"), 0.0}
+        }},
+        {QStringLiteral("external_library_option"), QJsonObject{
+            {QStringLiteral("candidate"), QStringLiteral("IfcOpenShell + OpenCASCADE (LGPL)")},
+            {QStringLiteral("gains"), QStringLiteral("Full NURBS, BooleanClippingResult, RevolvedAreaSolid, SweptDiskSolid mesh B-Rep")},
+            {QStringLiteral("estimated_footprint_mb"), 65.0},
+            {QStringLiteral("upgrade_trigger"), QStringLiteral("Trigger upgrade when unsupported_ratio > 0.15 on target BIM projects or exact curved Boolean clash precision is required.")},
+            {QStringLiteral("current_unsupported_ratio"), unsupportedRatio},
+            {QStringLiteral("upgrade_recommended"), unsupportedRatio > 0.15}
+        }}
+    };
+}
+
+QJsonObject AiIfcGeometryProviderReport::toJson() const
+{
+    QJsonArray arr;
+    for (const AiIfcElementGeometry& g : geometries) {
+        arr.append(g.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("error_message"), errorMessage},
+        {QStringLiteral("exact_count"), exactCount},
+        {QStringLiteral("approximated_count"), approximatedCount},
+        {QStringLiteral("unsupported_count"), unsupportedCount},
+        {QStringLiteral("missing_count"), missingCount},
+        {QStringLiteral("mapped_reuse_count"), mappedReuseCount},
+        {QStringLiteral("openings_subtracted_count"), openingsSubtractedCount},
+        {QStringLiteral("geometries"), arr},
+        {QStringLiteral("industrial_coverage_assessment"), industrialCoverageAssessment()}
+    };
+}
+
+AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QString& filePath,
+                                                                      const AiIfcModelIndex& index)
+{
+    AiIfcGeometryProviderReport report;
+    if (!index.isOk()) {
+        report.ok = false;
+        report.errorMessage = QStringLiteral("AiIfcModelIndex must be loaded successfully before geometry extraction.");
+        return report;
+    }
+
+    QString ioErr;
+    const QHash<int, RawGeomStepEntity> ents = parseStepFileEntities(filePath, &ioErr);
+    if (!ioErr.isEmpty()) {
+        report.ok = false;
+        report.errorMessage = ioErr;
+        return report;
+    }
+
+    const double scaleToM = index.lengthToMeters();
+    const QVector<AiIfcIndexedElement>& elems = index.elements();
+    report.geometries.reserve(elems.size());
+
+    for (const AiIfcIndexedElement& el : elems) {
+        AiIfcElementGeometry geom;
+        geom.address = el.address;
+        geom.ifcClass = el.ifcClass;
+        geom.name = el.name;
+        geom.isOpeningVoid = (el.ifcClass == QLatin1String("IFCOPENINGELEMENT"));
+
+        extractEntityShapeFromRaw(ents, el.address.stepId, el.worldMatrix, scaleToM, geom);
+        if (!geom.worldBounds.valid &&
+            (geom.accuracy == AiIfcGeometryAccuracy::UnsupportedRepresentation ||
+             geom.accuracy == AiIfcGeometryAccuracy::MissingRepresentation)) {
+            geom.worldBounds.includePoint(el.worldOriginMeters);
+        }
+        if (geom.isMappedReuse) {
+            report.mappedReuseCount++;
+        }
+        switch (geom.accuracy) {
+        case AiIfcGeometryAccuracy::ExactSubset:
+            report.exactCount++;
+            break;
+        case AiIfcGeometryAccuracy::ApproximatedBounding:
+            report.approximatedCount++;
+            break;
+        case AiIfcGeometryAccuracy::UnsupportedRepresentation:
+            report.unsupportedCount++;
+            break;
+        case AiIfcGeometryAccuracy::MissingRepresentation:
+            report.missingCount++;
+            break;
+        }
+
+        geom.netVolumeM3 = geom.grossVolumeM3;
+        const int idx = report.geometries.size();
+        report.geometries.append(geom);
+        report.stepIdToGeomIndex.insert(geom.address.stepId, idx);
+        if (!geom.address.globalId.isEmpty() && !report.globalIdToGeomIndex.contains(geom.address.globalId)) {
+            report.globalIdToGeomIndex.insert(geom.address.globalId, idx);
+        }
+    }
+
+    // Second pass: subtract IFCRELVOIDSELEMENT openings from host elements
+    QHash<int, AiMat4d> openingPlacementCache;
+    for (int i = 0; i < elems.size(); ++i) {
+        const AiIfcIndexedElement& el = elems.at(i);
+        if (el.voidOpeningIds.isEmpty()) {
+            continue;
+        }
+        AiIfcElementGeometry& host = report.geometries[i];
+        if (!host.worldBounds.valid) {
+            continue;
+        }
+        for (int openStepId : el.voidOpeningIds) {
+            AiAabb3d openBox;
+            QString openGid;
+            const auto oIdxIt = report.stepIdToGeomIndex.constFind(openStepId);
+            if (oIdxIt != report.stepIdToGeomIndex.constEnd()) {
+                const AiIfcElementGeometry& openGeom = report.geometries.at(oIdxIt.value());
+                openBox = openGeom.worldBounds;
+                openGid = openGeom.address.globalId;
+            } else {
+                const auto oEntIt = ents.constFind(openStepId);
+                if (oEntIt != ents.constEnd()) {
+                    if (!oEntIt->args.isEmpty()) {
+                        openGid = unquoteStepStr(oEntIt->args.at(0));
+                    }
+                    const int openPlacementId = (oEntIt->args.size() > 5) ? refId(oEntIt->args.at(5)) : 0;
+                    QSet<int> visiting;
+                    const AiMat4d openMat = resolveLocalPlacementWorld(
+                        ents, openPlacementId, scaleToM, openingPlacementCache, visiting);
+                    AiIfcElementGeometry tempOpen;
+                    extractEntityShapeFromRaw(ents, openStepId, openMat, scaleToM, tempOpen);
+                    openBox = tempOpen.worldBounds;
+                }
+            }
+            if (!openBox.valid) {
+                continue;
+            }
+            const AiAabb3d inter = host.worldBounds.intersection(openBox);
+            if (!inter.valid) {
+                continue;
+            }
+            const double cutVol = inter.volumeM3();
+            host.openings.append(AiIfcGeometryOpeningCut{
+                openStepId,
+                openGid,
+                openBox,
+                cutVol
+            });
+            host.openingsVolumeM3 += cutVol;
+        }
+        if (!host.openings.isEmpty()) {
+            host.openingsVolumeM3 = std::min(host.grossVolumeM3, host.openingsVolumeM3);
+            host.netVolumeM3 = std::max(0.0, host.grossVolumeM3 - host.openingsVolumeM3);
+            report.openingsSubtractedCount++;
+        }
+    }
+
+    report.ok = true;
+    return report;
+}
+
+bool AiIfcGeometryProvider::isPointInsideElementSolid(const AiIfcElementGeometry& geom,
+                                                      const AiVec3d& pointMeters,
+                                                      double tol)
+{
+    if (geom.isOpeningVoid
+        || geom.accuracy == AiIfcGeometryAccuracy::UnsupportedRepresentation
+        || geom.accuracy == AiIfcGeometryAccuracy::MissingRepresentation
+        || !geom.worldBounds.valid) {
+        return false;
+    }
+
+    const bool inOuter = (pointMeters.x >= geom.worldBounds.min.x - tol && pointMeters.x <= geom.worldBounds.max.x + tol)
+        && (pointMeters.y >= geom.worldBounds.min.y - tol && pointMeters.y <= geom.worldBounds.max.y + tol)
+        && (pointMeters.z >= geom.worldBounds.min.z - tol && pointMeters.z <= geom.worldBounds.max.z + tol);
+    if (!inOuter) {
+        return false;
+    }
+
+    for (const AiIfcGeometryOpeningCut& cut : geom.openings) {
+        if (!cut.worldBox.valid) continue;
+        const bool inVoid = (pointMeters.x > cut.worldBox.min.x + tol && pointMeters.x < cut.worldBox.max.x - tol)
+            && (pointMeters.y > cut.worldBox.min.y + tol && pointMeters.y < cut.worldBox.max.y - tol)
+            && (pointMeters.z > cut.worldBox.min.z + tol && pointMeters.z < cut.worldBox.max.z - tol);
+        if (inVoid) {
+            return false;
+        }
+    }
+    return true;
+}
