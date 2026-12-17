@@ -3925,6 +3925,56 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("int05_message_codes_contract");
             }
 
+            // ─── Group 37 (ENG01): IFC schema vs mechanical STEP guard ────
+            {
+                string engDir = Path.Combine(dir, "eng01_ifc");
+                Directory.CreateDirectory(engDir);
+
+                string ifc4Path = Path.Combine(engDir, "valid_ifc4.ifc");
+                File.WriteAllText(ifc4Path,
+                    "ISO-10303-21;\n" +
+                    "HEADER;\n" +
+                    "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n" +
+                    "FILE_NAME('valid.ifc','2026-01-01T00:00:00',('Eng'),('Org'),'AiCore','Test','');\n" +
+                    "FILE_SCHEMA(('IFC4'));\n" +
+                    "ENDSEC;\n" +
+                    "DATA;\n" +
+                    "#1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,(#2),#3);\n" +
+                    "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n" +
+                    "#3=IFCUNITASSIGNMENT((#5));\n" +
+                    "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n" +
+                    "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" +
+                    "#6=IFCCARTESIANPOINT((0.,0.,0.));\n" +
+                    "#10=IFCBUILDINGSTOREY('0000000000000000000010',$,'L1',$,$,#4,$,$,.ELEMENT.,0.);\n" +
+                    "#11=IFCWALL('0000000000000000000011',$,'W1',$,$,#4,$,$,.STANDARD.);\n" +
+                    "#12=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000012',$,$,$,(#11),#10);\n" +
+                    "ENDSEC;\n" +
+                    "END-ISO-10303-21;\n",
+                    Encoding.UTF8);
+
+                var okIfc = IfcStepEngine.InspectIfc(new JObject { ["file_path"] = ifc4Path });
+                Assert(okIfc.Value<string>("ifc_schema") == "IFC4" && okIfc.Value<int>("total_building_elements") == 1,
+                    $"ENG01 valid IFC4 inspect mismatch: {okIfc}");
+
+                string mechStepPath = Path.Combine(engDir, "mech_ap214.stp");
+                File.WriteAllText(mechStepPath,
+                    "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('STEP AP214'),'2;1');\nFILE_NAME('part.stp','2026-01-01',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n",
+                    Encoding.UTF8);
+
+                bool rejected = false;
+                try
+                {
+                    IfcStepEngine.InspectIfc(new JObject { ["file_path"] = mechStepPath });
+                }
+                catch (NotSupportedException ex) when (ex.Message.Contains("mechanical_step_not_supported"))
+                {
+                    rejected = true;
+                }
+                Assert(rejected, "ENG01 mechanical STEP AP214 must throw NotSupportedException with mechanical_step_not_supported");
+
+                passed.Add("eng01_ifc_vs_mechanical_step_guard");
+            }
+
             swTotal.Stop();
             return new JObject
             {

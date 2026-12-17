@@ -630,6 +630,17 @@ namespace AiDwgCore.Converters
             var sm = Regex.Match(content, @"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", RegexOptions.IgnoreCase);
             if (sm.Success) model.Schema = sm.Groups[1].Value.Trim();
 
+            string schemaUpper = (model.Schema ?? "").Trim().ToUpperInvariant();
+            if (schemaUpper.Contains("AUTOMOTIVE_DESIGN") ||
+                schemaUpper.Contains("CONFIG_CONTROL_DESIGN") ||
+                schemaUpper.StartsWith("AP242", StringComparison.Ordinal) ||
+                schemaUpper.StartsWith("AP214", StringComparison.Ordinal) ||
+                schemaUpper.StartsWith("AP203", StringComparison.Ordinal))
+            {
+                throw new NotSupportedException(
+                    $"mechanical_step_not_supported: схема '{model.Schema}' относится к машиностроительному STEP, а не OpenBIM IFC.");
+            }
+
             int dataIdx = content.IndexOf("DATA;", StringComparison.OrdinalIgnoreCase);
             if (dataIdx < 0)
                 throw new InvalidDataException("Файл не содержит секцию DATA; формата IFC STEP (ISO 10303-21).");
