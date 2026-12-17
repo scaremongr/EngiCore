@@ -55,6 +55,7 @@
     <Compile Include="DwgRenderer.cs" />
     <Compile Include="DwgEditor.cs" />
     <Compile Include="Core\DocumentSessionCache.cs" />
+    <Compile Include="Core\DwgEditSession.cs" />
     <Compile Include="Core\DwgInsertContract.cs" />
     <Compile Include="Core\DwgServerHost.cs" />
     <Compile Include="Core\FileBoundaryGuard.cs" />
@@ -131,6 +132,7 @@
     <Compile Include="Tests\BlockRenderingTests.cs" />
     <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
     <Compile Include="Tests\Cad05TitleBlockAndDiffTests.cs" />
+    <Compile Include="Tests\DwgEditSessionTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>

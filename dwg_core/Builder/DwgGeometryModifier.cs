@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
@@ -292,34 +293,7 @@ namespace AiDwgCore.Builder
                 };
             }
 
-            // Resolve explicit layouts against the starting document, before any mutation or script.
-            // DwgBuilder's creation-time fallback to Model is unsafe for an existing drawing.
-            var layouts = DwgHelpers.GetLayouts(doc);
-            var targetBlocks = new BlockRecord[operations.Count];
-            for (int i = 0; i < operations.Count; i++)
-            {
-                var op = operations[i];
-                string layout = op.spec.Value<string>("layout")?.Trim();
-                targetBlocks[i] = string.IsNullOrEmpty(layout) || layout.Equals("Model", StringComparison.OrdinalIgnoreCase)
-                    ? doc.ModelSpace
-                    : layouts.FirstOrDefault(l => string.Equals(l.Name, layout, StringComparison.OrdinalIgnoreCase))?.Block;
-                if (targetBlocks[i] == null)
-                    throw new ArgumentException($"operations[{i}] {op.action}: не найден лист '{layout}'.");
-            }
-
-            // Snapshot pre-edit ModelSpace bounds BEFORE mutations so RefitSingleMainViewportsIfClipped
-            // only refits sheets where the ENTIRE model previously fit inside the viewport (never destroying
-            // an engineer's intentional cropped detail/fragment viewport on a real production masterplan!).
-            bool? explicitRefit = req.Value<bool?>("refit_viewports");
-            bool checkViewportRefit = explicitRefit ?? true;
-            Box2D preEditModelBounds = (checkViewportRefit && explicitRefit != true)
-                ? ComputeModelSpaceBoundsFast(doc)
-                : Box2D.Empty;
-
-            int addedCount = 0;
-            int deletedCount = 0;
-            int transformedCount = 0;
-            int copiedCount = 0;
+            // Import optional block libraries before running operations.
 
             string libPath = (req.Value<string>("library_path") ?? "").Trim();
             if (!string.IsNullOrEmpty(libPath))
@@ -343,6 +317,109 @@ namespace AiDwgCore.Builder
                     }
                 }
             }
+
+            if (string.IsNullOrEmpty(outPath))
+                outPath = Path.Combine(Path.GetTempPath(), $"dwg_mod_{Guid.NewGuid():N}.dwg");
+
+            var execRes = ExecuteValidatedOperations(
+                doc,
+                operations,
+                defaultScale,
+                path,
+                outPath,
+                req,
+                boundaryGuard,
+                req.Value<bool?>("auto_resolve_overlaps") ?? false,
+                req.Value<bool?>("refit_viewports"),
+                warnings,
+                builderWarnings,
+                CancellationToken.None,
+                out _);
+
+            if (execRes.Value<bool>("no_effective_changes"))
+            {
+                execRes["has_proxies"] = proxies.HasProxies;
+                return execRes;
+            }
+
+            bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
+            DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
+
+            execRes["saved"] = true;
+            execRes["no_effective_changes"] = false;
+            execRes["output_path"] = outPath;
+            execRes["has_proxies"] = proxies.HasProxies;
+            execRes["parser_warnings"] = new JArray(warnings);
+            return execRes;
+        }
+
+        internal static JObject ApplyOperationsToDocument(
+            CadDocument doc,
+            JArray ops,
+            double defaultScale = 0.0,
+            CancellationToken ct = default,
+            bool autoResolveOverlaps = false,
+            bool? explicitRefit = null,
+            List<string> warnings = null)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (ops == null || ops.Count == 0)
+                throw new ArgumentException("Укажите непустой массив operations.");
+
+            var operations = ValidateOperations(ops);
+            double effScale = defaultScale > 1e-6 ? defaultScale : DetectExistingDrawingScale(doc, 100.0);
+            warnings = warnings ?? new List<string>();
+            var builderWarnings = new List<string>();
+            var res = ExecuteValidatedOperations(
+                doc, operations, effScale, "", "", new JObject(), FileBoundaryGuard.FromRequest(new JObject()),
+                autoResolveOverlaps, explicitRefit, warnings, builderWarnings, ct, out int failedIdx);
+            res["failed_operation_index"] = failedIdx;
+            res["parser_warnings"] = new JArray(warnings);
+            return res;
+        }
+
+        private static JObject ExecuteValidatedOperations(
+            CadDocument doc,
+            List<(GeometryAction action, JObject spec, HashSet<ulong> handles)> operations,
+            double defaultScale,
+            string sourcePathContext,
+            string outPathContext,
+            JObject reqContext,
+            FileBoundaryGuard boundaryGuard,
+            bool autoResolveOverlaps,
+            bool? explicitRefit,
+            List<string> warnings,
+            List<string> builderWarnings,
+            CancellationToken ct,
+            out int currentOpIndex)
+        {
+            currentOpIndex = -1;
+            var layouts = DwgHelpers.GetLayouts(doc);
+            var targetBlocks = new BlockRecord[operations.Count];
+            for (int i = 0; i < operations.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var op = operations[i];
+                string layout = op.spec.Value<string>("layout")?.Trim();
+                targetBlocks[i] = string.IsNullOrEmpty(layout) || layout.Equals("Model", StringComparison.OrdinalIgnoreCase)
+                    ? doc.ModelSpace
+                    : layouts.FirstOrDefault(l => string.Equals(l.Name, layout, StringComparison.OrdinalIgnoreCase))?.Block;
+                if (targetBlocks[i] == null)
+                    throw new ArgumentException($"operations[{i}] {op.action}: не найден лист '{layout}'.");
+            }
+
+            // Snapshot pre-edit ModelSpace bounds BEFORE mutations so RefitSingleMainViewportsIfClipped
+            // only refits sheets where the ENTIRE model previously fit inside the viewport (never destroying
+            // an engineer's intentional cropped detail/fragment viewport on a real production masterplan!).
+            bool checkViewportRefit = explicitRefit ?? true;
+            Box2D preEditModelBounds = (checkViewportRefit && explicitRefit != true)
+                ? ComputeModelSpaceBoundsFast(doc)
+                : Box2D.Empty;
+
+            int addedCount = 0;
+            int deletedCount = 0;
+            int transformedCount = 0;
+            int copiedCount = 0;
             int propsChangedCount = 0;
             int overlapsResolved = 0;
             var addedHandles = new JArray();
@@ -382,6 +459,8 @@ namespace AiDwgCore.Builder
 
             for (int i = 0; i < operations.Count; i++)
             {
+                ct.ThrowIfCancellationRequested();
+                currentOpIndex = i;
                 var (action, opObj, handles) = operations[i];
                 var targetBlk = targetBlocks[i];
 
@@ -1116,7 +1195,7 @@ namespace AiDwgCore.Builder
 
                     case GeometryAction.AttachXref:
                     {
-                        var xrIns = XrefManager.AttachXref(doc, targetBlk, opObj, string.IsNullOrEmpty(outPath) ? path : outPath, null, boundaryGuard);
+                        var xrIns = XrefManager.AttachXref(doc, targetBlk, opObj, string.IsNullOrEmpty(outPathContext) ? sourcePathContext : outPathContext, null, boundaryGuard);
                         if (xrIns != null)
                         {
                             addedCount++;
@@ -1129,7 +1208,7 @@ namespace AiDwgCore.Builder
                     {
                         string xName = (opObj.Value<string>("name") ?? opObj.Value<string>("xref_name") ?? "").Trim();
                         bool insMode = opObj.Value<bool?>("insert_mode") ?? false;
-                        int bound = XrefManager.BindXref(doc, xName, insMode, path, req);
+                        int bound = XrefManager.BindXref(doc, xName, insMode, sourcePathContext, reqContext);
                         addedCount += bound;
                         break;
                     }
@@ -1143,7 +1222,7 @@ namespace AiDwgCore.Builder
 
                     case GeometryAction.FixXrefPaths:
                     {
-                        propsChangedCount += XrefManager.FixXrefPaths(doc, string.IsNullOrEmpty(outPath) ? path : outPath, opObj);
+                        propsChangedCount += XrefManager.FixXrefPaths(doc, string.IsNullOrEmpty(outPathContext) ? sourcePathContext : outPathContext, opObj);
                         break;
                     }
 
@@ -1183,7 +1262,7 @@ namespace AiDwgCore.Builder
                 }
             }
 
-            if (req.Value<bool?>("auto_resolve_overlaps") ?? false)
+            if (autoResolveOverlaps)
             {
                 overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
             }
@@ -1196,7 +1275,6 @@ namespace AiDwgCore.Builder
                     ["saved"] = false,
                     ["engine"] = "AiDwgCore Geometry Modifier v2 (ACadSharp)",
                     ["output_path"] = "",
-                    ["has_proxies"] = proxies.HasProxies,
                     ["added_count"] = 0,
                     ["deleted_count"] = 0,
                     ["transformed_count"] = 0,
@@ -1219,9 +1297,6 @@ namespace AiDwgCore.Builder
             {
                 RefitSingleMainViewportsIfClipped(doc, preEditModelBounds, forceEvenIfPreviouslyCropped: explicitRefit == true);
             }
-
-            if (string.IsNullOrEmpty(outPath))
-                outPath = Path.Combine(Path.GetTempPath(), $"dwg_mod_{Guid.NewGuid():N}.dwg");
 
             var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc);
             var changedHandlesArr = new JArray();
@@ -1262,17 +1337,12 @@ namespace AiDwgCore.Builder
             var newIntersections = DetectNewEntityIntersections(doc.ModelSpace, addedEntitiesTrack, preEditHandles,
                 changedHandleSet, builderWarnings);
 
-            bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
-            DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
-
             var resObj = new JObject
             {
-                ["saved"] = true,
+                ["saved"] = false,
                 ["no_effective_changes"] = false,
                 ["complete"] = builderWarnings.Count == 0,
                 ["engine"] = "AiDwgCore Geometry Modifier v2 (ACadSharp)",
-                ["output_path"] = outPath,
-                ["has_proxies"] = proxies.HasProxies,
                 ["added_count"] = addedCount,
                 ["deleted_count"] = deletedCount,
                 ["transformed_count"] = transformedCount,

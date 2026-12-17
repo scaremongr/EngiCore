@@ -402,3 +402,13 @@ Cad — 70 групп. В сохранённой копии восемь элл�
   - Добавлен счётчик `renumbered_handles_count` для геометрически неизменённых объектов с перенумерованными handle, а также `unchanged_count` и `geometric_changes_count` при сохранении обратной совместимости ответа JSON.
 - В [DwgEditor.cs](../../dwg_core/DwgEditor.cs): `EditAttributes` отклоняет неизвестный `layout` (`ArgumentException`) до создания выходного файла.
 - Прогон `verify.ps1 -Mode Cad`: **84 группы CAD без ошибок и пропусков**.
+
+## CAD04 · атомарная сессия правки `DwgEditSession`
+
+- В [DwgGeometryModifier.cs](../../dwg_core/Builder/DwgGeometryModifier.cs) выделен общий внутренний цикл `ApplyOperationsToDocument` / `ExecuteValidatedOperations` с проверкой `CancellationToken` и сохранением прежнего поведения `ModifyGeometry`.
+- В [DwgEditSession.cs](../../dwg_core/Core/DwgEditSession.cs) реализована сессия изменения на снимках в памяти (`DwgWriter`/`DwgReader` через `MemoryStream`):
+  - фиксация `BaseSha256` и защита прокси/сложных таблиц при `Open` (`needs_autocad_backend`, `allowProxySave`);
+  - атомарный откат пакета при ошибке или отмене `CancellationToken` без изменения текущего снимка;
+  - стеки `Undo`/`Redo`, журнал `SessionJournalEntry` (`BeforeSha256`/`AfterSha256`/handles), выгрузка предпросмотра `ExportPreviewDraft` и атомарная публикация `CommitToCopy` с проверкой `stale_revision` и запретом перезаписи исходника.
+- В [DwgEditSessionTests.cs](../../dwg_core/Tests/DwgEditSessionTests.cs) добавлены 2 группы (`cad04_edit_session_atomic_and_undo`, `cad04_edit_session_revision_and_proxy`): проверка отката `operations[1]`, отмены, двойного `Undo -> Redo` через `DwgDiffer`, отклонения устаревшей ревизии, прокси-защиты и неизменности исходных DWG.
+- Прогон `verify.ps1 -Mode Cad`: **86 групп CAD без ошибок и пропусков**.
