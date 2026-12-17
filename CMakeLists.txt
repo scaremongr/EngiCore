@@ -514,7 +514,14 @@ if(AICORE_BUILD_TESTS)
             tests/tst_AiDrawingUi.cpp
             tests/AiTestFixtures.h
             tests/AiTestFixtures.cpp
+            app/AiStandaloneHostBridge.h
+            app/AiStandaloneHostBridge.cpp
+            app/AiWorkspaceExplorer.h
+            app/AiWorkspaceExplorer.cpp
+            app/AiStandaloneMainWindow.h
+            app/AiStandaloneMainWindow.cpp
         )
+        target_include_directories(AiCoreUiTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app")
         target_link_libraries(AiCoreUiTests PRIVATE AiCore::Core AiCore::Ui Qt6::Test Qt6::Widgets Qt6::Xml Qt6::Sql Qt6::Network)
         target_compile_definitions(AiCoreUiTests PRIVATE AICORE_HAS_UI=1)
         if(MSVC)

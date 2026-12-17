@@ -13,6 +13,7 @@
 #include "AiHostBridge.h"
 #include "AiImageViewerDialog.h"
 #include "AiMarkdownViewer.h"
+#include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
 #include "AiSessionStore.h"
 #include "AiSettingsDialog.h"
@@ -90,6 +91,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrlQuery>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -1933,6 +1935,7 @@ void AiChatSessionPane::updateAttachmentsBar()
     }
     if (totalCount == 0) {
         mAttachBarCollapsed = false;
+        notifySessionFilesChanged();
         return;
     }
 
@@ -2219,6 +2222,7 @@ void AiChatSessionPane::updateAttachmentsBar()
         }
     }
     setAttachBarCollapsed(mAttachBarCollapsed);
+    notifySessionFilesChanged();
 }
 
 void AiChatSessionPane::onReviewAttachedDocsClicked()
@@ -5480,6 +5484,48 @@ void AiChatSessionPane::showToolLogDialog(int index)
     hdrLbl->setWordWrap(true);
     layout->addWidget(hdrLbl);
 
+    if (!entry.files.isEmpty()) {
+        auto *artFrame = new QFrame(&dlg);
+        artFrame->setFrameShape(QFrame::StyledPanel);
+        auto *artLay = new QVBoxLayout(artFrame);
+        artLay->setContentsMargins(6, 5, 6, 5);
+        artLay->setSpacing(4);
+        artLay->addWidget(new QLabel(tr("<b>Артефакты операции:</b>"), artFrame));
+
+        const int maxDlgFiles = qMin(entry.files.size(), 8);
+        for (int fiIdx = 0; fiIdx < maxDlgFiles; ++fiIdx) {
+            const AiChatFileCard fc = entry.files.at(fiIdx);
+            const QFileInfo ffi(fc.filePath);
+            const QString ext = ffi.suffix().toLower();
+            const QString fName = ffi.fileName().isEmpty() ? fc.label : ffi.fileName();
+            QString icon = QStringLiteral("📎");
+            if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) icon = QStringLiteral("📐");
+            else if (ext == QLatin1String("pdf")) icon = QStringLiteral("📕");
+            else if (ext == QLatin1String("docx") || ext == QLatin1String("doc") || ext == QLatin1String("rtf")) icon = QStringLiteral("📄");
+            else if (ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) icon = QStringLiteral("📊");
+
+            auto *row = new QHBoxLayout();
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(6);
+            auto *openArtBtn = new QPushButton(QStringLiteral("%1 %2").arg(icon, fName), artFrame);
+            openArtBtn->setCursor(Qt::PointingHandCursor);
+            openArtBtn->setToolTip(QDir::toNativeSeparators(fc.filePath));
+            connect(openArtBtn, &QPushButton::clicked, &dlg, [this, &dlg, fc]() {
+                dlg.accept();
+                openArtifactContextually(fc.filePath, fc.label);
+            });
+            auto *revealBtn = new QPushButton(tr("📁 Показать в папке"), artFrame);
+            revealBtn->setCursor(Qt::PointingHandCursor);
+            connect(revealBtn, &QPushButton::clicked, &dlg, [this, fc]() {
+                revealFileInExplorer(fc.filePath);
+            });
+            row->addWidget(openArtBtn, 1);
+            row->addWidget(revealBtn, 0);
+            artLay->addLayout(row);
+        }
+        layout->addWidget(artFrame);
+    }
+
     layout->addWidget(new QLabel(tr("Входные параметры:"), &dlg));
     auto *argsEdit = new QPlainTextEdit(entry.argsPretty, &dlg);
     argsEdit->setReadOnly(true);
@@ -6410,6 +6456,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     mWelcomeCardsAnchorPos = -1;
     mSessionDirty = false;
     rerenderTranscript();
+    notifySessionFilesChanged();
 
     // Restore quick choices if the last message in the loaded session proposed options
     for (int i = mTranscript.size() - 1; i >= 0; --i) {
@@ -7736,6 +7783,181 @@ void AiChatSessionPane::openGalleryAt(const QList<AiChatImageItem> &images, int 
     }
 }
 
+void AiChatSessionPane::setArtifactActionInterceptor(
+    std::function<bool(const QString &actionKind, const QString &filePath)> interceptor)
+{
+    mArtifactActionInterceptor = std::move(interceptor);
+}
+
+bool AiChatSessionPane::interceptArtifactAction(const QString &actionKind, const QString &filePath)
+{
+    emit artifactActionTriggered(actionKind, filePath);
+    if (mArtifactActionInterceptor) {
+        return mArtifactActionInterceptor(actionKind, filePath);
+    }
+    return false;
+}
+
+void AiChatSessionPane::notifySessionFilesChanged()
+{
+    emit sessionFilesChanged(mCurrentSessionId);
+}
+
+QList<QPair<QString, QString>> AiChatSessionPane::generatedArtifactFiles() const
+{
+    QList<QPair<QString, QString>> out;
+    QSet<QString> seen;
+
+    auto collectList = [&](const QList<AiChatFileCard> &cards) {
+        for (int i = cards.size() - 1; i >= 0; --i) {
+            if (out.size() >= 24) return;
+            const auto &fc = cards.at(i);
+            const QFileInfo fi(fc.filePath.trimmed());
+            if (!fi.exists() || !fi.isFile()) continue;
+            const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
+            const QString normKey = absPath.toLower();
+            if (seen.contains(normKey)) continue;
+            seen.insert(normKey);
+            const QString lbl = fc.label.trimmed().isEmpty() ? fi.fileName() : fc.label.trimmed();
+            out.append({absPath, lbl});
+        }
+    };
+
+    collectList(mTurnFinalFiles);
+    for (int i = mTranscript.size() - 1; i >= 0 && out.size() < 24; --i) {
+        collectList(mTranscript.at(i).files);
+    }
+    for (int i = mToolLogs.size() - 1; i >= 0 && out.size() < 24; --i) {
+        collectList(mToolLogs.at(i).files);
+    }
+    return out;
+}
+
+void AiChatSessionPane::openOfficeArtifactPreview(const QString &filePath, const QString &caption)
+{
+    const QFileInfo fi(filePath);
+    const QString absPath = fi.absoluteFilePath();
+    const QString ext = fi.suffix().toLower();
+    const QString titleName = caption.trimmed().isEmpty() ? fi.fileName() : caption.trimmed();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(ext == QLatin1String("docx")
+                           ? tr("📄 Просмотр Word: %1").arg(titleName)
+                           : tr("📊 Просмотр Excel: %1").arg(titleName));
+    dlg.resize(920, 640);
+
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *topRow = new QHBoxLayout();
+    auto *pathLbl = new QLabel(QDir::toNativeSeparators(absPath), &dlg);
+    pathLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    pathLbl->setWordWrap(true);
+    auto *sysBtn = new QPushButton(tr("↗ Открыть в системном приложении"), &dlg);
+    sysBtn->setCursor(Qt::PointingHandCursor);
+    connect(sysBtn, &QPushButton::clicked, &dlg, [absPath]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(absPath));
+    });
+    auto *revBtn = new QPushButton(tr("📁 Показать в папке"), &dlg);
+    revBtn->setCursor(Qt::PointingHandCursor);
+    connect(revBtn, &QPushButton::clicked, &dlg, [this, absPath]() {
+        revealFileInExplorer(absPath);
+    });
+    topRow->addWidget(pathLbl, 1);
+    topRow->addWidget(sysBtn, 0);
+    topRow->addWidget(revBtn, 0);
+    lay->addLayout(topRow);
+
+    auto *studio = new AiOfficeStudioWidget(&dlg);
+    bool loaded = false;
+    QString err;
+    if (ext == QLatin1String("docx")) {
+        studio->setActiveTab(0);
+        loaded = studio->inspectWordFile(absPath, &err);
+    } else if (ext == QLatin1String("xlsx")) {
+        studio->setActiveTab(1);
+        loaded = studio->evaluateExcelFile(absPath, nullptr, &err);
+    }
+    if (!loaded) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(absPath));
+        return;
+    }
+
+    lay->addWidget(studio, 1);
+    auto *closeRow = new QHBoxLayout();
+    closeRow->addStretch(1);
+    auto *closeBtn = new QPushButton(tr("Закрыть"), &dlg);
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    closeRow->addWidget(closeBtn);
+    lay->addLayout(closeRow);
+
+    dlg.exec();
+}
+
+void AiChatSessionPane::openArtifactContextually(const QString &filePath,
+                                                 const QString &caption,
+                                                 bool forceSystemApp)
+{
+    const QString trimmed = filePath.trimmed();
+    if (trimmed.isEmpty() || !QFileInfo::exists(trimmed)) {
+        if (!interceptArtifactAction(QStringLiteral("missing_file"), trimmed)) {
+            appendSystemNote(tr("Файл не найден: %1").arg(trimmed.toHtmlEscaped()), true);
+        }
+        return;
+    }
+
+    const QFileInfo fi(trimmed);
+    const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
+    const QString ext = fi.suffix().toLower();
+
+    if (forceSystemApp) {
+        if (interceptArtifactAction(QStringLiteral("system_open"), absPath)) return;
+        QDesktopServices::openUrl(QUrl::fromLocalFile(absPath));
+        return;
+    }
+
+    if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
+        openDrawingMarkupEditor(absPath, 0, caption);
+        return;
+    }
+
+    if (ext == QLatin1String("pdf")) {
+        if (interceptArtifactAction(QStringLiteral("pdf_preview"), absPath)) return;
+        previewDeliverableFile(absPath, caption);
+        return;
+    }
+
+    if (ext == QLatin1String("docx") || ext == QLatin1String("xlsx")) {
+        if (interceptArtifactAction(QStringLiteral("office_preview"), absPath)) return;
+        openOfficeArtifactPreview(absPath, caption);
+        return;
+    }
+
+    if (ext == QLatin1String("doc") || ext == QLatin1String("rtf") || ext == QLatin1String("xls")) {
+        if (interceptArtifactAction(QStringLiteral("system_open"), absPath)) return;
+        QDesktopServices::openUrl(QUrl::fromLocalFile(absPath));
+        return;
+    }
+
+    if (ext == QLatin1String("png") || ext == QLatin1String("jpg") ||
+        ext == QLatin1String("jpeg") || ext == QLatin1String("bmp") ||
+        ext == QLatin1String("webp")) {
+        if (interceptArtifactAction(QStringLiteral("image_viewer"), absPath)) return;
+        AiImageViewerDialog::showSingleImage(absPath, caption, isDarkTheme(), this);
+        return;
+    }
+
+    if (ext == QLatin1String("md")) {
+        if (interceptArtifactAction(QStringLiteral("markdown_viewer"), absPath)) return;
+        AiMarkdownViewerDialog mdDlg(fi.fileName(), this);
+        mdDlg.viewer()->openLocalFile(absPath);
+        connect(mdDlg.viewer(), &AiMarkdownViewerWidget::linkActivated, this, &AiChatSessionPane::onAnchorClicked);
+        mdDlg.exec();
+        return;
+    }
+
+    if (interceptArtifactAction(QStringLiteral("system_open"), absPath)) return;
+    QDesktopServices::openUrl(QUrl::fromLocalFile(absPath));
+}
+
 void AiChatSessionPane::openLocalFileOrViewer(const QString &filePath, const QString &caption)
 {
     if (!QFileInfo::exists(filePath)) {
@@ -7908,6 +8130,12 @@ void AiChatSessionPane::openDrawingMarkupEditor(const QString &dwgPath,
                     : (effectiveCaption + tr(" (черновик)"));
             }
         }
+    }
+
+    if (!effectivePath.isEmpty() &&
+        interceptArtifactAction(QStringLiteral("drawing_markup"),
+                                QDir::cleanPath(QFileInfo(effectivePath).absoluteFilePath()))) {
+        return;
     }
 
     AiDrawingMarkupSubmission sub;
@@ -8174,8 +8402,17 @@ void AiChatSessionPane::previewAttachedPlot(int plotId, const QString &label)
 void AiChatSessionPane::revealFileInExplorer(const QString &filePath)
 {
     const QFileInfo fi(filePath);
-    if (!fi.exists()) return;
-    const QString nativePath = QDir::toNativeSeparators(fi.absoluteFilePath());
+    if (!fi.exists()) {
+        if (!interceptArtifactAction(QStringLiteral("missing_file"), filePath)) {
+            appendSystemNote(tr("Файл не найден: %1").arg(filePath.toHtmlEscaped()), true);
+        }
+        return;
+    }
+    const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
+    if (interceptArtifactAction(QStringLiteral("reveal_in_folder"), absPath)) {
+        return;
+    }
+    const QString nativePath = QDir::toNativeSeparators(absPath);
 #ifdef Q_OS_WIN
     QProcess::startDetached(QStringLiteral("explorer.exe"), QStringList{QStringLiteral("/select,"), nativePath});
 #else
@@ -8444,6 +8681,7 @@ void AiChatSessionPane::flushTurnFinalVisualsIfAny()
                 }
             }
         }
+        notifySessionFilesChanged();
     }
     if (mTurnFinalImages.isEmpty() && mTurnFinalFiles.isEmpty()) return;
     AiTranscriptEntry e;
@@ -8702,7 +8940,26 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         addFile(resObj.value("merged_dwg_path").toString(), tr("Сводный чертёж координации: %1").arg(QFileInfo(resObj.value("merged_dwg_path").toString()).fileName()));
         addFile(resObj.value("pdf_output_path").toString(), tr("PDF: %1").arg(QFileInfo(resObj.value("pdf_output_path").toString()).fileName()));
         addFile(resObj.value("pdf_path").toString(), tr("PDF: %1").arg(QFileInfo(resObj.value("pdf_path").toString()).fileName()));
+        addFile(resObj.value("output_pdf").toString(), tr("PDF: %1").arg(QFileInfo(resObj.value("output_pdf").toString()).fileName()));
+        addFile(resObj.value("volume_pdf_path").toString(), tr("Том PDF: %1").arg(QFileInfo(resObj.value("volume_pdf_path").toString()).fileName()));
+        addFile(resObj.value("redline_docx_path").toString(), tr("Redline (Word): %1").arg(QFileInfo(resObj.value("redline_docx_path").toString()).fileName()));
+        addFile(resObj.value("output_docx_path").toString(), QString());
         addFile(resObj.value("xlsx_output_path").toString(), tr("Excel: %1").arg(QFileInfo(resObj.value("xlsx_output_path").toString()).fileName()));
+        addFile(resObj.value("output_xlsx_path").toString(), tr("Excel: %1").arg(QFileInfo(resObj.value("output_xlsx_path").toString()).fileName()));
+        const QJsonArray pagePdfs = resObj.value("page_pdfs").toArray();
+        for (const QJsonValue &pv : pagePdfs) {
+            if (pv.isString()) {
+                addFile(pv.toString(), QString());
+            } else if (pv.isObject()) {
+                const QJsonObject po = pv.toObject();
+                const QString pp = po.value("path").toString(
+                    po.value("pdf_path").toString(
+                        po.value("page_pdf_path").toString(po.value("file_path").toString())));
+                const QString lay = po.value("layout").toString(po.value("sheet").toString()).trimmed();
+                const QString fn = QFileInfo(pp).fileName();
+                addFile(pp, lay.isEmpty() ? fn : tr("Лист %1: %2").arg(lay, fn));
+            }
+        }
         const QString stagedOut = resObj.value("staged_file_path").toString().trimmed();
         if (!stagedOut.isEmpty()) {
             addFile(stagedOut, QFileInfo(stagedOut).fileName());
@@ -8750,7 +9007,19 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         const int idx = segs.isEmpty() ? 0 : segs.at(0).toInt();
         const int subIdx = segs.size() >= 2 ? segs.at(1).toInt() : 0;
 
-        if (url.host() == "tool") {
+        auto decodeArtifactPath = [&url]() -> QString {
+            const QUrlQuery q(url);
+            const QString enc = q.queryItemValue(QStringLiteral("path"), QUrl::FullyEncoded);
+            return QUrl::fromPercentEncoding(enc.toUtf8()).trimmed();
+        };
+
+        if (url.host() == "open-artifact") {
+            openArtifactContextually(decodeArtifactPath());
+        } else if (url.host() == "reveal-artifact") {
+            revealFileInExplorer(decodeArtifactPath());
+        } else if (url.host() == "open-system-file") {
+            openArtifactContextually(decodeArtifactPath(), QString(), true);
+        } else if (url.host() == "tool") {
             showToolLogDialog(idx);
         } else if (url.host() == "tool-image" && idx >= 0 && idx < mToolLogs.size()) {
             openGalleryAt(mToolLogs.at(idx).images, subIdx);
@@ -8759,12 +9028,24 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         } else if (url.host() == "tool-preview-file" && idx >= 0 && idx < mToolLogs.size()) {
             const auto &files = mToolLogs.at(idx).files;
             if (subIdx >= 0 && subIdx < files.size()) {
-                previewDeliverableFile(files.at(subIdx).filePath, files.at(subIdx).label);
+                const auto &fc = files.at(subIdx);
+                const QString ext = QFileInfo(fc.filePath).suffix().toLower();
+                if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
+                    previewDeliverableFile(fc.filePath, fc.label);
+                } else {
+                    openArtifactContextually(fc.filePath, fc.label);
+                }
             }
         } else if (url.host() == "tool-open-file" && idx >= 0 && idx < mToolLogs.size()) {
             const auto &files = mToolLogs.at(idx).files;
             if (subIdx >= 0 && subIdx < files.size()) {
-                openLocalFileOrViewer(files.at(subIdx).filePath, files.at(subIdx).label);
+                const auto &fc = files.at(subIdx);
+                const QString ext = QFileInfo(fc.filePath).suffix().toLower();
+                if (AiTranscriptRenderer::isContextualArtifactExtension(ext)) {
+                    openArtifactContextually(fc.filePath, fc.label, true);
+                } else {
+                    openLocalFileOrViewer(fc.filePath, fc.label);
+                }
             }
         } else if (url.host() == "tool-reveal-file" && idx >= 0 && idx < mToolLogs.size()) {
             const auto &files = mToolLogs.at(idx).files;
@@ -8779,7 +9060,13 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         } else if (url.host() == "msg-preview-file" && idx >= 0 && idx < mTranscript.size()) {
             const auto &files = mTranscript.at(idx).files;
             if (subIdx >= 0 && subIdx < files.size()) {
-                previewDeliverableFile(files.at(subIdx).filePath, files.at(subIdx).label);
+                const auto &fc = files.at(subIdx);
+                const QString ext = QFileInfo(fc.filePath).suffix().toLower();
+                if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
+                    previewDeliverableFile(fc.filePath, fc.label);
+                } else {
+                    openArtifactContextually(fc.filePath, fc.label);
+                }
             }
         } else if (url.host() == "msg-edit-dwg" && idx >= 0 && idx < mTranscript.size()) {
             const auto &files = mTranscript.at(idx).files;
@@ -8789,7 +9076,13 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         } else if (url.host() == "msg-open-file" && idx >= 0 && idx < mTranscript.size()) {
             const auto &files = mTranscript.at(idx).files;
             if (subIdx >= 0 && subIdx < files.size()) {
-                openLocalFileOrViewer(files.at(subIdx).filePath, files.at(subIdx).label);
+                const auto &fc = files.at(subIdx);
+                const QString ext = QFileInfo(fc.filePath).suffix().toLower();
+                if (AiTranscriptRenderer::isContextualArtifactExtension(ext)) {
+                    openArtifactContextually(fc.filePath, fc.label, true);
+                } else {
+                    openLocalFileOrViewer(fc.filePath, fc.label);
+                }
             }
         } else if (url.host() == "msg-reveal-file" && idx >= 0 && idx < mTranscript.size()) {
             const auto &files = mTranscript.at(idx).files;
@@ -8847,8 +9140,13 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         return;
     }
     if (url.scheme() == "file") {
-        const QString localPath = url.toLocalFile();
-        openLocalFileOrViewer(localPath);
+        QString localPath = url.toLocalFile();
+        if (localPath.size() >= 4 && localPath.at(0) == QLatin1Char('/') &&
+            localPath.at(1).isLetter() && localPath.at(2) == QLatin1Char(':') &&
+            (localPath.at(3) == QLatin1Char('/') || localPath.at(3) == QLatin1Char('\\'))) {
+            localPath.remove(0, 1);
+        }
+        openArtifactContextually(localPath);
         return;
     }
     if (!mService || url.scheme() != "vproject") {
@@ -9895,9 +10193,21 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     logEntry.resultPretty = QString::fromUtf8(QJsonDocument(ev.payload).toJson(QJsonDocument::Indented));
                     logEntry.ok = tOk;
                     logEntry.shortError = shortErr;
+                    if (tOk) {
+                        extractToolVisualsAndFiles(tName, tRes, QJsonArray(), selfGuard->sessionMediaDir(),
+                                                   logEntry.images, logEntry.files);
+                    }
                     const int logIdx = selfGuard->mToolLogs.size();
                     selfGuard->mToolLogs.append(logEntry);
                     selfGuard->appendToolLogNote(logIdx);
+                    if (!logEntry.images.isEmpty() || !logEntry.files.isEmpty()) {
+                        QString srcInPath = tArgs.value(QStringLiteral("file_path")).toString();
+                        if (srcInPath.isEmpty()) {
+                            srcInPath = tArgs.value(QStringLiteral("output_path")).toString();
+                        }
+                        selfGuard->recordTurnFinalVisualsAndFiles(tName, logEntry.images, logEntry.files, srcInPath);
+                        selfGuard->notifySessionFilesChanged();
+                    }
                 }
             } else if (ev.kind == QLatin1String("waiting_input")) {
                 if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
@@ -9943,12 +10253,21 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
                 }
                 const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
-                if (!answerText.isEmpty()) {
-                    selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
-                    bool suggestMulti = false;
-                    const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText, &suggestMulti);
-                    if (!choices.isEmpty()) {
-                        selfGuard->showQuickChoices(choices, tr("Возможные следующие шаги:"), suggestMulti);
+                const QList<AiChatImageItem> finalImgs = selfGuard->mTurnFinalImages;
+                const QList<AiChatFileCard> finalFiles = selfGuard->mTurnFinalFiles;
+                selfGuard->mTurnFinalImages.clear();
+                selfGuard->mTurnFinalFiles.clear();
+                if (!answerText.isEmpty() || !finalImgs.isEmpty() || !finalFiles.isEmpty()) {
+                    selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText, finalImgs, finalFiles);
+                    if (!answerText.isEmpty()) {
+                        bool suggestMulti = false;
+                        const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText, &suggestMulti);
+                        if (!choices.isEmpty()) {
+                            selfGuard->showQuickChoices(choices, tr("Возможные следующие шаги:"), suggestMulti);
+                        }
+                    }
+                    if (!finalFiles.isEmpty()) {
+                        selfGuard->notifySessionFilesChanged();
                     }
                 }
                 if (selfGuard->mAgentTelemetryBar) {
@@ -10374,6 +10693,9 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             e.files = mTurnFinalFiles;
             mTurnFinalImages.clear();
             mTurnFinalFiles.clear();
+            if (!e.files.isEmpty()) {
+                notifySessionFilesChanged();
+            }
         }
         const int entryIdx = mTranscript.size();
         mTranscript.append(e);

@@ -21,6 +21,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDateTime>
+#include <QDialog>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -37,9 +38,9 @@
 #include <QSettings>
 #include <QSplitter>
 #include <QStatusBar>
-#include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
+#include <QVBoxLayout>
 
 AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -80,6 +81,8 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     updateStatusBarIndicators();
     if (!AiPrivacyShield::isLocalPilotProfile()) {
         mScheduler->start();
+    } else {
+        openChangeRegisterTool();
     }
 }
 
@@ -93,65 +96,51 @@ AiStandaloneMainWindow::~AiStandaloneMainWindow()
 void AiStandaloneMainWindow::setupCentralLayout()
 {
     mSplitter = new QSplitter(Qt::Horizontal, this);
+    mSplitter->setObjectName(QStringLiteral("aiStandaloneSplitter"));
     mSplitter->setChildrenCollapsible(false);
     mSplitter->setHandleWidth(4);
 
     mExplorer = new AiWorkspaceExplorer(mSplitter);
-    mCenterTabs = new QTabWidget(mSplitter);
-    mChatDock = new AiChatDockWidget(mService, mBridge, mCenterTabs, mScheduler);
+    mChatDock = new AiChatDockWidget(mService, mBridge, mSplitter, mScheduler);
+    mChatDock->setObjectName(QStringLiteral("aiStandaloneChatDock"));
     mChatDock->setEmbeddedMode(true);
-    mChangeRegisterWidget = new AiChangeRegisterWidget(mCenterTabs);
-    mSecurityAuditWidget = new AiSecurityAuditWidget(mCenterTabs);
-    mKnowledgeBrowserWidget = new AiKnowledgeBrowserWidget(QString(), mCenterTabs);
-    mOfficeStudioWidget = new AiOfficeStudioWidget(mCenterTabs);
-
-    mCenterTabs->addTab(mChatDock, tr("💬 Чат ИИ-инженера"));
-    mCenterTabs->addTab(mChangeRegisterWidget, tr("📋 Ведомость изменений (без чата)"));
-    mCenterTabs->addTab(mSecurityAuditWidget, tr("🛡️ Аудит безопасности"));
-    mCenterTabs->addTab(mKnowledgeBrowserWidget, tr("📚 База знаний (FTS5)"));
-    mCenterTabs->addTab(mOfficeStudioWidget, tr("📄 Office-студия"));
-    if (AiPrivacyShield::isLocalPilotProfile()) {
-        mCenterTabs->setCurrentIndex(1);
-    }
-    connect(mCenterTabs, &QTabWidget::currentChanged, this, [this](int idx) {
-        if (!mCenterTabs) return;
-        if (mSecurityAuditWidget && mCenterTabs->widget(idx) == mSecurityAuditWidget) {
-            mSecurityAuditWidget->refreshNow();
-        } else if (mKnowledgeBrowserWidget && mCenterTabs->widget(idx) == mKnowledgeBrowserWidget) {
-            mKnowledgeBrowserWidget->refreshNow();
-        }
-    });
 
     mSplitter->addWidget(mExplorer);
-    mSplitter->addWidget(mCenterTabs);
+    mSplitter->addWidget(mChatDock);
     mSplitter->setStretchFactor(0, 0);
     mSplitter->setStretchFactor(1, 1);
-    mSplitter->setSizes({300, 1040});
+    mSplitter->setSizes({280, 1060});
 
     setCentralWidget(mSplitter);
 
+    connect(mChatDock, &AiChatDockWidget::activeSessionFilesChanged,
+            mExplorer, &AiWorkspaceExplorer::setSessionFiles);
+    connect(mExplorer, &AiWorkspaceExplorer::openSessionArtifactRequested,
+            this, [this](const QString &filePath) {
+        if (mChatDock && !filePath.isEmpty()) {
+            mChatDock->openDeliverableFile(filePath);
+        }
+    });
+    connect(mExplorer, &AiWorkspaceExplorer::revealSessionArtifactRequested,
+            this, [this](const QString &filePath) {
+        if (mChatDock && !filePath.isEmpty()) {
+            mChatDock->revealDeliverableFile(filePath);
+        }
+    });
     connect(mExplorer, &AiWorkspaceExplorer::attachFilesRequested,
             this, [this](const QStringList &files) {
         if (mChatDock) mChatDock->attachLocalFiles(files);
     });
     connect(mExplorer, &AiWorkspaceExplorer::addToPreviousRevisionRequested,
             this, [this](const QStringList &files) {
-        if (mChangeRegisterWidget) {
-            mChangeRegisterWidget->addPreviousFiles(files);
-            if (mCenterTabs) mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
+        if (auto *cr = openChangeRegisterTool()) {
+            cr->addPreviousFiles(files);
         }
     });
     connect(mExplorer, &AiWorkspaceExplorer::addToCurrentRevisionRequested,
             this, [this](const QStringList &files) {
-        if (mChangeRegisterWidget) {
-            mChangeRegisterWidget->addCurrentFiles(files);
-            if (mCenterTabs) mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
-        }
-    });
-    connect(mChangeRegisterWidget, &AiChangeRegisterWidget::openDwgSourceRequested,
-            this, [this](const QString &dwgPath, const QString &, const QString &) {
-        if (mChatDock && !dwgPath.isEmpty()) {
-            mChatDock->openDrawingMarkupForFile(dwgPath);
+        if (auto *cr = openChangeRegisterTool()) {
+            cr->addCurrentFiles(files);
         }
     });
     connect(mExplorer, &AiWorkspaceExplorer::attachFoldersRequested,
@@ -175,6 +164,108 @@ void AiStandaloneMainWindow::setupCentralLayout()
         st.setValue(QStringLiteral("standalone/workspace_folder"), folder);
         statusBar()->showMessage(tr("Рабочая папка: %1").arg(QDir::toNativeSeparators(folder)), 4000);
     });
+}
+
+QDialog *AiStandaloneMainWindow::createToolDialog(const QString &objectName,
+                                                  const QString &title,
+                                                  QWidget *content,
+                                                  const QSize &size)
+{
+    auto *dlg = new QDialog(
+        this,
+        Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
+            Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
+    dlg->setObjectName(objectName);
+    dlg->setWindowTitle(title);
+    dlg->setModal(false);
+    dlg->setAttribute(Qt::WA_QuitOnClose, false);
+    auto *lay = new QVBoxLayout(dlg);
+    lay->setContentsMargins(4, 4, 4, 4);
+    if (content) {
+        content->setParent(dlg);
+        lay->addWidget(content, 1);
+    }
+    dlg->resize(size);
+    return dlg;
+}
+
+AiChangeRegisterWidget *AiStandaloneMainWindow::openChangeRegisterTool()
+{
+    if (!mChangeRegisterDialog) {
+        mChangeRegisterWidget = new AiChangeRegisterWidget();
+        connect(mChangeRegisterWidget, &AiChangeRegisterWidget::openDwgSourceRequested,
+                this, [this](const QString &dwgPath, const QString &, const QString &) {
+            if (mChatDock && !dwgPath.isEmpty()) {
+                mChatDock->openDrawingMarkupForFile(dwgPath);
+            }
+        });
+        mChangeRegisterDialog = createToolDialog(
+            QStringLiteral("aiChangeRegisterDialog"),
+            tr("📋 Ведомость изменений и сверка (без чата)"),
+            mChangeRegisterWidget,
+            QSize(1120, 740));
+    }
+    if (mChangeRegisterDialog->isMinimized()) mChangeRegisterDialog->showNormal();
+    mChangeRegisterDialog->show();
+    mChangeRegisterDialog->raise();
+    mChangeRegisterDialog->activateWindow();
+    return mChangeRegisterWidget;
+}
+
+AiSecurityAuditWidget *AiStandaloneMainWindow::openSecurityAuditTool()
+{
+    if (!mSecurityAuditDialog) {
+        mSecurityAuditWidget = new AiSecurityAuditWidget();
+        mSecurityAuditDialog = createToolDialog(
+            QStringLiteral("aiSecurityAuditDialog"),
+            tr("🛡️ Аудит безопасности и отчёт ИБ"),
+            mSecurityAuditWidget,
+            QSize(1020, 700));
+    }
+    if (mSecurityAuditWidget) mSecurityAuditWidget->refreshNow();
+    if (mSecurityAuditDialog->isMinimized()) mSecurityAuditDialog->showNormal();
+    mSecurityAuditDialog->show();
+    mSecurityAuditDialog->raise();
+    mSecurityAuditDialog->activateWindow();
+    return mSecurityAuditWidget;
+}
+
+AiKnowledgeBrowserWidget *AiStandaloneMainWindow::openKnowledgeBrowserTool()
+{
+    if (!mKnowledgeBrowserDialog) {
+        mKnowledgeBrowserWidget = new AiKnowledgeBrowserWidget(QString());
+        mKnowledgeBrowserDialog = createToolDialog(
+            QStringLiteral("aiKnowledgeBrowserDialog"),
+            tr("📚 База знаний и хранилище (FTS5 / TTL)"),
+            mKnowledgeBrowserWidget,
+            QSize(1020, 700));
+    }
+    if (mKnowledgeBrowserWidget) mKnowledgeBrowserWidget->refreshNow();
+    if (mKnowledgeBrowserDialog->isMinimized()) mKnowledgeBrowserDialog->showNormal();
+    mKnowledgeBrowserDialog->show();
+    mKnowledgeBrowserDialog->raise();
+    mKnowledgeBrowserDialog->activateWindow();
+    return mKnowledgeBrowserWidget;
+}
+
+AiOfficeStudioWidget *AiStandaloneMainWindow::openOfficeStudioTool(int initialTab)
+{
+    if (!mOfficeStudioDialog) {
+        mOfficeStudioWidget = new AiOfficeStudioWidget();
+        mOfficeStudioDialog = createToolDialog(
+            QStringLiteral("aiOfficeStudioDialog"),
+            tr("📄 Office-студия (Word · Excel · PDF · Сборка тома)"),
+            mOfficeStudioWidget,
+            QSize(1060, 720));
+    }
+    if (mOfficeStudioWidget && initialTab >= 0) {
+        mOfficeStudioWidget->setActiveTab(initialTab);
+    }
+    if (mOfficeStudioDialog->isMinimized()) mOfficeStudioDialog->showNormal();
+    mOfficeStudioDialog->show();
+    mOfficeStudioDialog->raise();
+    mOfficeStudioDialog->activateWindow();
+    return mOfficeStudioWidget;
 }
 
 void AiStandaloneMainWindow::setupMenus()
@@ -211,51 +302,29 @@ void AiStandaloneMainWindow::setupMenus()
 
     // ── Инструменты ─────────────────────────────────────────────────────────
     QMenu *toolsMenu = menuBar()->addMenu(tr("&Инструменты"));
+    toolsMenu->setObjectName(QStringLiteral("aiToolsMenu"));
 
-    QAction *settingsAct = toolsMenu->addAction(tr("⚙ Настройки ИИ, моделей и приватности (DLP)…"), this, [this]() {
-        if (mChatDock) mChatDock->openSettings(0);
+    QAction *changeRegAct = toolsMenu->addAction(tr("📋 Ведомость изменений и сверка (без чата)…"), this, [this]() {
+        openChangeRegisterTool();
     });
-    settingsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
+    changeRegAct->setObjectName(QStringLiteral("aiActionChangeRegister"));
 
-    toolsMenu->addAction(tr("🔒 Настройки приватности и DLP…"), this, [this]() {
-        if (mChatDock) mChatDock->openSettings(2);
+    QAction *kbAct = toolsMenu->addAction(tr("📚 База знаний и хранилище (FTS5 / TTL)…"), this, [this]() {
+        openKnowledgeBrowserTool();
     });
+    kbAct->setObjectName(QStringLiteral("aiActionKnowledgeBrowser"));
 
-    toolsMenu->addAction(tr("🛡️ Аудит безопасности и отчёт ИБ…"), this, [this]() {
-        if (mCenterTabs && mSecurityAuditWidget) {
-            mSecurityAuditWidget->refreshNow();
-            mCenterTabs->setCurrentWidget(mSecurityAuditWidget);
-        }
+    QAction *officeAct = toolsMenu->addAction(tr("📄 Office-студия (Word · Excel · PDF · Сборка тома)…"), this, [this]() {
+        openOfficeStudioTool(0);
     });
+    officeAct->setObjectName(QStringLiteral("aiActionOfficeStudio"));
 
-    toolsMenu->addAction(tr("📚 База знаний и хранилище (FTS5 / TTL)…"), this, [this]() {
-        if (mCenterTabs && mKnowledgeBrowserWidget) {
-            mKnowledgeBrowserWidget->refreshNow();
-            mCenterTabs->setCurrentWidget(mKnowledgeBrowserWidget);
-        }
+    QAction *volumeAct = toolsMenu->addAction(tr("📦 Мастер сборки тома (PDF + Манифест)…"), this, [this]() {
+        openOfficeStudioTool(3);
     });
+    volumeAct->setObjectName(QStringLiteral("aiActionVolumeAssembler"));
 
     toolsMenu->addSeparator();
-
-    toolsMenu->addAction(tr("📋 Ведомость изменений и сверка (без чата)…"), this, [this]() {
-        if (mCenterTabs && mChangeRegisterWidget) {
-            mCenterTabs->setCurrentWidget(mChangeRegisterWidget);
-        }
-    });
-
-    toolsMenu->addAction(tr("📄 Office-студия (Word · Excel · PDF · Сборка тома)…"), this, [this]() {
-        if (mCenterTabs && mOfficeStudioWidget) {
-            mOfficeStudioWidget->setActiveTab(0);
-            mCenterTabs->setCurrentWidget(mOfficeStudioWidget);
-        }
-    });
-
-    toolsMenu->addAction(tr("📦 Мастер сборки тома (PDF + Манифест)…"), this, [this]() {
-        if (mCenterTabs && mOfficeStudioWidget) {
-            mOfficeStudioWidget->setActiveTab(3);
-            mCenterTabs->setCurrentWidget(mOfficeStudioWidget);
-        }
-    });
 
     toolsMenu->addAction(tr("⏰ Расписание задач (Cron)…"), this, [this]() {
         if (mChatDock) mChatDock->openSchedulesManagerDialog();
@@ -271,6 +340,29 @@ void AiStandaloneMainWindow::setupMenus()
                          this, &AiStandaloneMainWindow::onShowDwgCapabilities);
     toolsMenu->addAction(tr("🔌 Скопировать адрес локального MCP-моста"),
                          this, &AiStandaloneMainWindow::onCopyMcpPipeInfo);
+
+    // ── Сервис ──────────────────────────────────────────────────────────────
+    QMenu *serviceMenu = menuBar()->addMenu(tr("&Сервис"));
+    serviceMenu->setObjectName(QStringLiteral("aiServiceMenu"));
+
+    QAction *settingsAct = serviceMenu->addAction(tr("⚙ Настройки ИИ, моделей и приватности (DLP)…"), this, [this]() {
+        if (mChatDock) mChatDock->openSettings(0);
+    });
+    settingsAct->setObjectName(QStringLiteral("aiActionSettings"));
+    settingsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
+
+    QMenu *securitySubMenu = serviceMenu->addMenu(tr("🛡️ Безопасность"));
+    securitySubMenu->setObjectName(QStringLiteral("aiSecuritySubMenu"));
+
+    QAction *secAuditAct = securitySubMenu->addAction(tr("🛡️ Аудит безопасности и отчёт ИБ…"), this, [this]() {
+        openSecurityAuditTool();
+    });
+    secAuditAct->setObjectName(QStringLiteral("aiActionSecurityAudit"));
+
+    QAction *privacyAct = securitySubMenu->addAction(tr("🔒 Настройки приватности и DLP…"), this, [this]() {
+        if (mChatDock) mChatDock->openSettings(1);
+    });
+    privacyAct->setObjectName(QStringLiteral("aiActionPrivacySettings"));
 
     // ── Вид ─────────────────────────────────────────────────────────────────
     QMenu *viewMenu = menuBar()->addMenu(tr("&Вид"));
@@ -333,10 +425,7 @@ void AiStandaloneMainWindow::setupStatusBar()
 
     mSecurityStatusBtn = makePill(tr("Открыть Центр аудита безопасности и отчёт ИБ"));
     connect(mSecurityStatusBtn, &QPushButton::clicked, this, [this]() {
-        if (mCenterTabs && mSecurityAuditWidget) {
-            mSecurityAuditWidget->refreshNow();
-            mCenterTabs->setCurrentWidget(mSecurityAuditWidget);
-        }
+        openSecurityAuditTool();
     });
 
     mDwgStatusBtn = makePill(tr("Нажмите для диагностики CAD/DWG-ядра (AiDwgCore и AutoCAD)"));
@@ -633,6 +722,12 @@ void AiStandaloneMainWindow::saveWindowState()
 void AiStandaloneMainWindow::closeEvent(QCloseEvent *event)
 {
     saveWindowState();
+    for (QDialog *dlg : {mChangeRegisterDialog.data(),
+                         mSecurityAuditDialog.data(),
+                         mKnowledgeBrowserDialog.data(),
+                         mOfficeStudioDialog.data()}) {
+        if (dlg) dlg->close();
+    }
     if (mScheduler) mScheduler->stop();
     if (mBridge) mBridge->stop();
     AiDwgEngine::shutdownServer();
