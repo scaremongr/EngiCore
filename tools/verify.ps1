@@ -395,7 +395,8 @@ function Test-AiCoreConfiguration {
     Run-MandatoryQTest -StepName "${prefix}_qtest_security" -Executable $securityProgram -LogPath $securityLog -RequiredSlots $securitySlots
 
     $intlSlots = @(
-        'testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet'
+        'testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet',
+        'testInt02StandardsPackSchemaValidationSnapshotsAndNoExec'
     )
     $intlLog = Join-Path $logs "${BuildDir}_intl.txt"
     $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
