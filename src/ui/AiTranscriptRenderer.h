@@ -46,6 +46,12 @@ struct AiStagedAction {
     QString previewFilePath;
     QList<QPair<QString, QString>> companionImages; // (filePath, caption) e.g. Visual Diff PNG, Composite Coordination PNG
     bool selected = true;
+    QString baseFilePath;
+    QString draftTxId;
+    QString draftJournalPath;
+    QString verifiedDraftSha256;
+    QJsonObject verificationOutcomeJson;
+    QStringList blockReasons;
 };
 
 struct AiToolLogEntry {

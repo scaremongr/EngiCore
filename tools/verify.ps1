@@ -365,7 +365,8 @@ function Test-AiCoreConfiguration {
         'testAg10EditSelfVerificationGateDocxAndDwg',
         'testAg11SpecialistDelegationIsolationDepthLimitAndComparison',
         'testAg12MultiTurnEvalBankScoringAndModelComparison',
-        'testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists'
+        'testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists',
+        'testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification'
     )
     $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
     $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'
@@ -404,7 +405,8 @@ function Test-AiCoreConfiguration {
             'testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates',
             'testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation',
             'testApp01SecurityAuditWidgetAndMarkdownReportUi',
-            'testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi'
+            'testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi',
+            'testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

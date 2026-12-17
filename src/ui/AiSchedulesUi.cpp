@@ -1,5 +1,6 @@
 #include "AiSchedulesUi.h"
 #include "AiSchedulerManager.h"
+#include "runtime/AiRunCheckpointStore.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -603,8 +604,24 @@ AiSchedulesPanel::AiSchedulesPanel(QWidget *parent)
     mEmptyLabel->setContentsMargins(16, 28, 16, 28);
     root->addWidget(mEmptyLabel, 1);
 
+    mCheckpointsHeader = new QLabel(tr("⏸ Ожидающие контрольные точки (AiRunCheckpointStore)"), this);
+    mCheckpointsHeader->setObjectName(QStringLiteral("aiSchedCheckpointsHdr"));
+    mCheckpointsHeader->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 8.5pt; padding-top: 4px;"));
+    mCheckpointsHeader->setVisible(false);
+    root->addWidget(mCheckpointsHeader);
+
+    mCheckpointsList = new QListWidget(this);
+    mCheckpointsList->setObjectName(QStringLiteral("aiSchedCheckpointsList"));
+    mCheckpointsList->setFrameShape(QFrame::NoFrame);
+    mCheckpointsList->setSelectionMode(QAbstractItemView::NoSelection);
+    mCheckpointsList->setMaximumHeight(130);
+    mCheckpointsList->setSpacing(4);
+    mCheckpointsList->setVisible(false);
+    root->addWidget(mCheckpointsList);
+
     applyTheme();
     rebuildList();
+    rebuildCheckpointsList();
 }
 
 void AiSchedulesPanel::setDarkTheme(bool dark)
@@ -612,6 +629,7 @@ void AiSchedulesPanel::setDarkTheme(bool dark)
     mDark = dark;
     applyTheme();
     rebuildList();
+    rebuildCheckpointsList();
 }
 
 void AiSchedulesPanel::setCompactHeaderCloseVisible(bool visible)
@@ -632,6 +650,30 @@ void AiSchedulesPanel::setSchedules(const QList<AiScheduledTask> &tasks)
             : tr("⏰ Расписание ИИ"));
     }
     rebuildList();
+}
+
+void AiSchedulesPanel::setWaitingCheckpoints(const QList<AiRunCheckpoint> &checkpoints)
+{
+    mCheckpoints.clear();
+    mCheckpoints.reserve(checkpoints.size());
+    for (const AiRunCheckpoint &cp : checkpoints) {
+        CheckpointEntry e;
+        e.runId = cp.runId;
+        e.sessionId = cp.sessionId;
+        e.stateLabel = AiAgentRunner::stateToString(cp.state);
+        e.readOnlyUnknown = cp.readOnlyUnknownVersion;
+        if (cp.readOnlyUnknownVersion) {
+            e.summary = tr("Схема v%1 (только чтение)").arg(cp.checkpointVersion);
+        } else if (!cp.pendingQuestion.isEmpty()) {
+            e.summary = tr("Вопрос: %1").arg(cp.pendingQuestion.left(80));
+        } else if (!cp.planSnapshot.actions.isEmpty()) {
+            e.summary = tr("Действий на согласовании: %1").arg(cp.planSnapshot.actions.size());
+        } else {
+            e.summary = tr("Шаг %1 · v%2").arg(cp.stepCount).arg(cp.stateVersion);
+        }
+        mCheckpoints.append(e);
+    }
+    rebuildCheckpointsList();
 }
 
 int AiSchedulesPanel::rowCount() const
@@ -701,6 +743,51 @@ void AiSchedulesPanel::rebuildList()
     }
 }
 
+void AiSchedulesPanel::rebuildCheckpointsList()
+{
+    if (!mCheckpointsHeader || !mCheckpointsList) return;
+    mCheckpointsList->clear();
+    const bool has = !mCheckpoints.isEmpty();
+    mCheckpointsHeader->setVisible(has);
+    mCheckpointsList->setVisible(has);
+    if (!has) return;
+
+    mCheckpointsHeader->setText(
+        tr("⏸ Ожидающие контрольные точки: %1").arg(mCheckpoints.size()));
+
+    for (const CheckpointEntry &e : mCheckpoints) {
+        auto *item = new QListWidgetItem(mCheckpointsList);
+        auto *rowW = new QFrame(mCheckpointsList);
+        rowW->setFrameShape(QFrame::StyledPanel);
+        auto *rowLay = new QHBoxLayout(rowW);
+        rowLay->setContentsMargins(8, 5, 8, 5);
+        rowLay->setSpacing(6);
+
+        auto *lbl = new QLabel(
+            QStringLiteral("<b>%1</b> · %2<br><span style='font-size:8pt;'>%3</span>")
+                .arg(e.runId.toHtmlEscaped(), e.stateLabel.toHtmlEscaped(), e.summary.toHtmlEscaped()),
+            rowW);
+        lbl->setWordWrap(true);
+        rowLay->addWidget(lbl, 1);
+
+        auto *resumeBtn = new QPushButton(
+            e.readOnlyUnknown ? tr("🔒 Только чтение") : tr("▶ Возобновить"),
+            rowW);
+        resumeBtn->setCursor(Qt::PointingHandCursor);
+        resumeBtn->setFixedHeight(24);
+        resumeBtn->setEnabled(!e.readOnlyUnknown);
+        const QString runIdCopy = e.runId;
+        connect(resumeBtn, &QPushButton::clicked, this, [this, runIdCopy]() {
+            emit resumeCheckpointRequested(runIdCopy);
+        });
+        rowLay->addWidget(resumeBtn, 0);
+
+        item->setSizeHint(rowW->sizeHint().expandedTo(QSize(240, 44)));
+        mCheckpointsList->addItem(item);
+        mCheckpointsList->setItemWidget(item, rowW);
+    }
+}
+
 // ============================================================================
 // AiSchedulesDialog
 // ============================================================================
@@ -730,6 +817,7 @@ AiSchedulesDialog::AiSchedulesDialog(AiSchedulerManager *scheduler,
     connect(mPanel, &AiSchedulesPanel::toggleEnabledRequested, this, &AiSchedulesDialog::onToggleEnabledRequested);
     connect(mPanel, &AiSchedulesPanel::runNowRequested, this, &AiSchedulesDialog::onRunNowRequested);
     connect(mPanel, &AiSchedulesPanel::deleteRequested, this, &AiSchedulesDialog::onDeleteRequested);
+    connect(mPanel, &AiSchedulesPanel::resumeCheckpointRequested, this, &AiSchedulesDialog::onResumeCheckpointRequested);
     connect(mPanel, &AiSchedulesPanel::openSessionRequested, this, [this](const QString &sid) {
         emit openSessionRequested(sid);
         accept();
@@ -737,6 +825,7 @@ AiSchedulesDialog::AiSchedulesDialog(AiSchedulerManager *scheduler,
 
     if (mScheduler) {
         connect(mScheduler, &AiSchedulerManager::schedulesChanged, this, &AiSchedulesDialog::refreshFromManager);
+        connect(mScheduler, &AiSchedulerManager::checkpointsChanged, this, &AiSchedulesDialog::refreshFromManager);
     }
     refreshFromManager();
 }
@@ -747,10 +836,34 @@ void AiSchedulesDialog::setDarkTheme(bool dark)
     if (mPanel) mPanel->setDarkTheme(dark);
 }
 
+int AiSchedulesDialog::waitingCheckpointCount() const
+{
+    return mPanel ? mPanel->waitingCheckpointCount() : 0;
+}
+
+bool AiSchedulesDialog::triggerResumeCheckpoint(const QString &runId, QString *errOut)
+{
+    if (!mScheduler) {
+        if (errOut) *errOut = QStringLiteral("Планировщик не подключён.");
+        return false;
+    }
+    const AiRunContext reauthCtx = AiRunContext::create(
+        QStringLiteral("scheduler"),
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("scheduler"), false));
+    AiRunCheckpoint resumed;
+    if (!mScheduler->resumeWaitingCheckpoint(runId, reauthCtx, &resumed, errOut)) {
+        return false;
+    }
+    emit resumeCheckpointRequested(resumed.runId);
+    refreshFromManager();
+    return true;
+}
+
 void AiSchedulesDialog::refreshFromManager()
 {
     if (!mPanel || !mScheduler) return;
     mPanel->setSchedules(mScheduler->tasks());
+    mPanel->setWaitingCheckpoints(mScheduler->listWaitingCheckpoints());
 }
 
 void AiSchedulesDialog::onCreateRequested()
@@ -817,6 +930,14 @@ void AiSchedulesDialog::onDeleteRequested(const QString &taskId)
     QString err;
     if (!mScheduler->removeTask(taskId, &err)) {
         QMessageBox::warning(this, tr("Ошибка удаления"), err);
+    }
+}
+
+void AiSchedulesDialog::onResumeCheckpointRequested(const QString &runId)
+{
+    QString err;
+    if (!triggerResumeCheckpoint(runId, &err)) {
+        QMessageBox::warning(this, tr("Возобновление контрольной точки"), err);
     }
 }
 

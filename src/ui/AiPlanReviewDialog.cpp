@@ -7,6 +7,7 @@
 #include "AiHostBridge.h"
 #include "AiImageViewerDialog.h"
 #include "AiMarkdownViewer.h"
+#include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
 
 #include <QApplication>
@@ -1601,8 +1602,12 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mDetailTitleLabel->setWordWrap(true);
     mDetailMetaLabel = new QLabel(rightCard);
     mDetailMetaLabel->setWordWrap(true);
+    mVerificationBadge = new QLabel(rightCard);
+    mVerificationBadge->setObjectName(QStringLiteral("aiPlanVerifyBadge"));
+    mVerificationBadge->setStyleSheet(QStringLiteral("font-size: 8pt; font-weight: 600;"));
     detailTextCol->addWidget(mDetailTitleLabel);
     detailTextCol->addWidget(mDetailMetaLabel);
+    detailTextCol->addWidget(mVerificationBadge);
     detailHdr->addLayout(detailTextCol, 1);
 
     mEditParamsBtn = new QPushButton(tr("✎ Параметры"), rightCard);
@@ -1829,6 +1834,35 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     });
     mDetailsTabs->addTab(jsonPage, tr("{ } Параметры JSON"));
 
+    // ── Tab 3: APP03 Self-Verification, Core PlanStaging & Draft Transaction Inspector ──
+    auto *verifyPage = new QWidget(mDetailsTabs);
+    auto *verifyLay = new QVBoxLayout(verifyPage);
+    verifyLay->setContentsMargins(4, 5, 4, 4);
+    verifyLay->setSpacing(4);
+    auto *verifyTopRow = new QHBoxLayout();
+    auto *verifyHint = new QLabel(
+        tr("Проверка результата правки (AiEditSelfVerificationGate), метаданные черновика (AiDraftTransaction) и статус Core PlanStaging."),
+        verifyPage);
+    verifyHint->setWordWrap(true);
+    verifyHint->setStyleSheet(QStringLiteral("font-size: 8pt;"));
+    mRerunVerifyBtn = new QPushButton(tr("🔍 Повторить самопроверку"), verifyPage);
+    mRerunVerifyBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
+    mRerunVerifyBtn->setCursor(Qt::PointingHandCursor);
+    mRerunVerifyBtn->setFixedHeight(23);
+    connect(mRerunVerifyBtn, &QPushButton::clicked, this, [this]() {
+        rerunVerificationForRow(mListWidget ? mListWidget->currentRow() : -1);
+    });
+    verifyTopRow->addWidget(verifyHint, 1);
+    verifyTopRow->addWidget(mRerunVerifyBtn, 0);
+    verifyLay->addLayout(verifyTopRow);
+
+    mVerificationView = new QPlainTextEdit(verifyPage);
+    mVerificationView->setObjectName(QStringLiteral("aiPlanVerificationView"));
+    mVerificationView->setFrameShape(QFrame::NoFrame);
+    mVerificationView->setReadOnly(true);
+    verifyLay->addWidget(mVerificationView, 1);
+    mDetailsTabs->addTab(verifyPage, tr("✅ Самопроверка и черновики"));
+
     rightLay->addWidget(mDetailsTabs, 1);
     splitter->addWidget(rightCard);
     splitter->setStretchFactor(0, 34);
@@ -2015,14 +2049,43 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
 
     connect(mApproveBtn, &QPushButton::clicked, this, [this]() {
         mSelectedIndices.clear();
+        QStringList approvedIds;
+        QStringList rejectedIds;
+        const AiStagedPlanSnapshot snap = corePlanSnapshot();
+        QStringList blockedSelectedMsgs;
         if (mActions) {
             for (int i = 0; i < mActions->size(); ++i) {
-                if ((*mActions)[i].selected) mSelectedIndices.append(i);
+                const QString aid = actionKeyForRow(i);
+                if ((*mActions)[i].selected) {
+                    mSelectedIndices.append(i);
+                    approvedIds << aid;
+                    if (i < snap.actions.size() && !snap.actions.at(i).blockReasons.isEmpty()) {
+                        blockedSelectedMsgs << tr("• %1: %2")
+                                                   .arg((*mActions)[i].summary,
+                                                        snap.actions.at(i).blockReasons.join(QStringLiteral("; ")));
+                    }
+                } else {
+                    rejectedIds << aid;
+                }
             }
         }
         if (mSelectedIndices.isEmpty()) {
             QMessageBox::information(this, tr("План изменений"), tr("Не отмечено ни одного действия для сохранения."));
             return;
+        }
+        if (!blockedSelectedMsgs.isEmpty()) {
+            if (mDetailsTabs && mDetailsTabs->count() > 3) {
+                mDetailsTabs->setCurrentIndex(3);
+            }
+            QMessageBox::warning(
+                this,
+                tr("Самопроверка не пройдена"),
+                tr("Нельзя утвердить действия, заблокированные доменной самопроверкой:\n\n%1")
+                    .arg(blockedSelectedMsgs.join(QLatin1Char('\n'))));
+            return;
+        }
+        if (!mCorePlanId.isEmpty()) {
+            mCoreStagingService.decideActions(mCorePlanId, snap.approvalVersion, approvedIds, rejectedIds);
         }
         mOutcome = Outcome::ApproveSelected;
         accept();
@@ -2031,6 +2094,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
 
     applyTheme();
+    syncCorePlanStaging();
     refillList(0);
     if (mListWidget->count() > 0) {
         showActionDetails(0);
@@ -2431,8 +2495,7 @@ void AiPlanReviewDialog::onEditActionAtRow(int row)
             if (verExtEdit && (!verExtEdit->text().trimmed().isEmpty() || a.contains("version_ext"))) patch.insert("version_ext", verExtEdit->text().trimmed());
             if (commentEdit && (!commentEdit->text().trimmed().isEmpty() || a.contains("comment"))) patch.insert("comment", commentEdit->text().trimmed());
 
-            if (applyQuickEditsToAction(act, patch, branchPath)) {
-                mListModified = true;
+            if (applyQuickEditViaCorePlan(row, patch, branchPath)) {
                 refillList(row);
                 showActionDetails(row);
             }
@@ -2464,8 +2527,7 @@ void AiPlanReviewDialog::onEditActionAtRow(int row)
             if (!deadlineEdit->text().trimmed().isEmpty() || a.contains("deadline_date")) patch.insert("deadline_date", deadlineEdit->text().trimmed());
             if (a.contains("priority") || prioSpin->value() != 2) patch.insert("priority", prioSpin->value());
             if (!descEdit->toPlainText().trimmed().isEmpty() || a.contains("description")) patch.insert("description", descEdit->toPlainText().trimmed());
-            if (applyQuickEditsToAction(act, patch)) {
-                mListModified = true;
+            if (applyQuickEditViaCorePlan(row, patch)) {
                 refillList(row);
                 showActionDetails(row);
             }
@@ -2494,8 +2556,7 @@ void AiPlanReviewDialog::onEditActionAtRow(int row)
             if (!orgEdit->text().trimmed().isEmpty() || a.contains("customer_name")) patch.insert("customer_name", orgEdit->text().trimmed());
             if (!custNumEdit->text().trimmed().isEmpty() || a.contains("cust_num")) patch.insert("cust_num", custNumEdit->text().trimmed());
             if (!commEdit->toPlainText().trimmed().isEmpty() || a.contains("comments")) patch.insert("comments", commEdit->toPlainText().trimmed());
-            if (applyQuickEditsToAction(act, patch)) {
-                mListModified = true;
+            if (applyQuickEditViaCorePlan(row, patch)) {
                 refillList(row);
                 showActionDetails(row);
             }
@@ -2983,7 +3044,8 @@ void AiPlanReviewDialog::showActionDetails(int row)
     }
 
     mDetailsTabs->setTabText(1, tr("⇄ Карточка: Было → Станет (%1)").arg(diffRows.size()));
-    if (hasVisualPreview && mDetailsTabs->currentIndex() != 2) {
+    refreshVerificationUiForRow(row);
+    if (hasVisualPreview && mDetailsTabs->currentIndex() != 2 && mDetailsTabs->currentIndex() != 3) {
         mDetailsTabs->setCurrentIndex(0);
     }
 }
@@ -3116,4 +3178,311 @@ bool AiPlanReviewDialog::jumpToVisualRemark(const QString &remarkId)
 QString AiPlanReviewDialog::displayedVisualDiagnostics() const
 {
     return mVisualDiagLabel ? mVisualDiagLabel->text() : QString();
+}
+
+QString AiPlanReviewDialog::actionKeyForRow(int row) const
+{
+    if (!mActions || row < 0 || row >= mActions->size()) {
+        return QString();
+    }
+    const AiStagedAction &act = mActions->at(row);
+    return act.id.trimmed().isEmpty() ? QStringLiteral("act_%1").arg(row) : act.id.trimmed();
+}
+
+void AiPlanReviewDialog::syncCorePlanStaging()
+{
+    mVerificationByActionId.clear();
+    mRecoveredDraftReceipts.clear();
+    if (!mActions) {
+        return;
+    }
+
+    QList<AiStagedPlanAction> planActions;
+    planActions.reserve(mActions->size());
+
+    for (int i = 0; i < mActions->size(); ++i) {
+        const AiStagedAction &act = mActions->at(i);
+        const QString aid = actionKeyForRow(i);
+
+        AiStagedPlanAction pa;
+        pa.actionId = aid;
+        pa.toolName = act.toolName;
+        pa.arguments = act.arguments;
+        pa.draftTxId = act.draftTxId;
+        pa.verifiedDraftSha256 = act.verifiedDraftSha256;
+        pa.effects = AiToolAccessPolicy::evaluateEffects(act.toolName, act.arguments);
+        pa.blockReasons = act.blockReasons;
+
+        const QString jPath = act.draftJournalPath.trimmed();
+        if (!jPath.isEmpty() && QFileInfo::exists(jPath)) {
+            QFile jf(jPath);
+            AiPublishReceipt rec;
+            if (jf.open(QIODevice::ReadOnly)) {
+                const QJsonDocument jDoc = QJsonDocument::fromJson(jf.readAll());
+                if (jDoc.isObject() && AiPublishReceipt::fromJson(jDoc.object(), rec)) {
+                    mRecoveredDraftReceipts.insert(aid, rec);
+                    if (pa.draftTxId.isEmpty() && !rec.transactionId.isEmpty()) {
+                        pa.draftTxId = rec.transactionId;
+                    }
+                    if (pa.verifiedDraftSha256.isEmpty() && !rec.artifact.sha256.isEmpty()) {
+                        pa.verifiedDraftSha256 = rec.artifact.sha256;
+                    }
+                    if (rec.outcomeUnknown || rec.state == AiTransactionState::UnknownOutcome) {
+                        pa.blockReasons << tr("Неподтверждённый исход публикации черновика (%1) — требуется сверка реестра")
+                                               .arg(rec.idempotencyKey);
+                    }
+                }
+            }
+        }
+
+        if (!act.verificationOutcomeJson.isEmpty()) {
+            AiEditVerificationOutcome vo;
+            vo.passed = act.verificationOutcomeJson.value(QStringLiteral("passed")).toBool(false);
+            vo.status = act.verificationOutcomeJson.value(QStringLiteral("status")).toString(QStringLiteral("verified"));
+            vo.clarificationPrompt = act.verificationOutcomeJson.value(QStringLiteral("clarification_prompt")).toString();
+            vo.beforeSha256 = act.verificationOutcomeJson.value(QStringLiteral("before_sha256")).toString();
+            vo.afterSha256 = act.verificationOutcomeJson.value(QStringLiteral("after_sha256")).toString();
+            for (const QJsonValue &v : act.verificationOutcomeJson.value(QStringLiteral("verified_checks")).toArray()) {
+                vo.verifiedChecks << v.toString();
+            }
+            for (const QJsonValue &v : act.verificationOutcomeJson.value(QStringLiteral("failed_checks")).toArray()) {
+                vo.failedChecks << v.toString();
+            }
+            mVerificationByActionId.insert(aid, vo);
+            if (pa.verifiedDraftSha256.isEmpty() && !vo.afterSha256.isEmpty()) {
+                pa.verifiedDraftSha256 = vo.afterSha256;
+            }
+            if (!vo.passed) {
+                pa.blockReasons << tr("Самопроверка (%1): %2")
+                                       .arg(vo.status, vo.failedChecks.join(QStringLiteral("; ")));
+            }
+        } else {
+            const QString ext = QFileInfo(act.previewFilePath).suffix().toLower();
+            if (!act.previewFilePath.isEmpty() &&
+                (ext == QLatin1String("docx") || ext == QLatin1String("dwg"))) {
+                AiEditVerificationSpec spec;
+                spec.domain = ext;
+                spec.beforeFilePath = act.baseFilePath;
+                spec.afterFilePath = act.previewFilePath;
+                spec.expectedSha256Changed = !act.baseFilePath.trimmed().isEmpty();
+                spec.reportedChangeCount = 1;
+                const AiEditVerificationOutcome vo = AiEditSelfVerificationGate::verifyEdit(spec);
+                mVerificationByActionId.insert(aid, vo);
+                if (pa.verifiedDraftSha256.isEmpty() && !vo.afterSha256.isEmpty()) {
+                    pa.verifiedDraftSha256 = vo.afterSha256;
+                }
+                if (!vo.passed) {
+                    pa.blockReasons << tr("Самопроверка (%1): %2")
+                                           .arg(vo.status, vo.failedChecks.join(QStringLiteral("; ")));
+                }
+            }
+        }
+
+        planActions.append(pa);
+    }
+
+    const AiStagedPlanSnapshot snap = mCoreStagingService.stageActions(QStringLiteral("ui_plan_review"), planActions);
+    mCorePlanId = snap.planId;
+}
+
+void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
+{
+    const AiStagedPlanSnapshot snap = corePlanSnapshot();
+    const QString aid = actionKeyForRow(row);
+    const bool hasVer = !aid.isEmpty() && mVerificationByActionId.contains(aid);
+    const AiEditVerificationOutcome ver = mVerificationByActionId.value(aid);
+    const bool hasRec = !aid.isEmpty() && mRecoveredDraftReceipts.contains(aid);
+    const AiPublishReceipt rec = mRecoveredDraftReceipts.value(aid);
+
+    QStringList actionBlocks;
+    if (row >= 0 && row < snap.actions.size()) {
+        actionBlocks = snap.actions.at(row).blockReasons;
+    }
+
+    if (mVerificationBadge) {
+        if (!actionBlocks.isEmpty()) {
+            mVerificationBadge->setText(tr("⛔ Заблокировано самопроверкой (%1)").arg(actionBlocks.size()));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: #dc2626; font-size: 8pt; font-weight: 600;"));
+        } else if (hasVer && ver.passed) {
+            mVerificationBadge->setText(tr("✅ Самопроверка пройдена (%1) · Версия плана v%2")
+                                            .arg(ver.status)
+                                            .arg(snap.approvalVersion));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: #16a34a; font-size: 8pt; font-weight: 600;"));
+        } else if (hasRec) {
+            mVerificationBadge->setText(tr("🧾 Черновик %1 (%2) · Версия плана v%3")
+                                            .arg(rec.transactionId, AiPublishReceipt::stateToString(rec.state))
+                                            .arg(snap.approvalVersion));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: #2563eb; font-size: 8pt; font-weight: 600;"));
+        } else {
+            mVerificationBadge->setText(tr("📋 План Core v%1 · Эффекты: %2")
+                                            .arg(snap.approvalVersion)
+                                            .arg(AiStagedPlanSnapshot::effectsToSummaryString(snap.totalEffects)));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: #64748b; font-size: 8pt;"));
+        }
+    }
+
+    if (mDetailsTabs && mDetailsTabs->count() > 3) {
+        mDetailsTabs->setTabText(
+            3,
+            snap.blockReasons.isEmpty()
+                ? tr("✅ Самопроверка и черновики (v%1)").arg(snap.approvalVersion)
+                : tr("⛔ Самопроверка (%1 бл.)").arg(snap.blockReasons.size()));
+    }
+
+    if (!mVerificationView) {
+        return;
+    }
+
+    QStringList lines;
+    lines << QStringLiteral("Core Plan ID: %1 | Версия согласования: v%2 | Требует переутверждения: %3")
+                 .arg(snap.planId.isEmpty() ? QStringLiteral("—") : snap.planId)
+                 .arg(snap.approvalVersion)
+                 .arg(snap.requiresReapproval ? QStringLiteral("ДА (после быстрой правки)") : QStringLiteral("нет"));
+    lines << QStringLiteral("Эффекты плана (AiToolAccessPolicy): %1")
+                 .arg(AiStagedPlanSnapshot::effectsToSummaryString(snap.totalEffects));
+    if (!snap.blockReasons.isEmpty()) {
+        lines << QStringLiteral("Блокировки плана: ") + snap.blockReasons.join(QStringLiteral(" | "));
+    }
+    lines << QString();
+
+    if (hasVer) {
+        lines << QStringLiteral("[AiEditSelfVerificationGate]");
+        lines << QStringLiteral("  Статус: %1 (passed=%2)")
+                     .arg(ver.status, ver.passed ? QStringLiteral("true") : QStringLiteral("false"));
+        if (!ver.beforeSha256.isEmpty()) {
+            lines << QStringLiteral("  SHA-256 до:    %1").arg(ver.beforeSha256);
+        }
+        if (!ver.afterSha256.isEmpty()) {
+            lines << QStringLiteral("  SHA-256 после: %1").arg(ver.afterSha256);
+        }
+        if (!ver.verifiedChecks.isEmpty()) {
+            lines << QStringLiteral("  Пройдено проверок (%1): %2")
+                         .arg(ver.verifiedChecks.size())
+                         .arg(ver.verifiedChecks.join(QStringLiteral(", ")));
+        }
+        if (!ver.failedChecks.isEmpty()) {
+            lines << QStringLiteral("  Ошибки (%1): %2")
+                         .arg(ver.failedChecks.size())
+                         .arg(ver.failedChecks.join(QStringLiteral(", ")));
+        }
+        if (!ver.clarificationPrompt.isEmpty()) {
+            lines << QStringLiteral("  Уточнение: %1").arg(ver.clarificationPrompt);
+        }
+    } else {
+        lines << QStringLiteral("[AiEditSelfVerificationGate] Доменная файловая проверка не требуется для этого типа действия.");
+    }
+    lines << QString();
+
+    if (hasRec) {
+        lines << QStringLiteral("[AiDraftTransaction]");
+        lines << QStringLiteral("  Transaction ID: %1").arg(rec.transactionId);
+        lines << QStringLiteral("  Состояние: %1 | Idempotency Key: %2")
+                     .arg(AiPublishReceipt::stateToString(rec.state), rec.idempotencyKey);
+        if (!rec.artifact.sha256.isEmpty()) {
+            lines << QStringLiteral("  SHA-256 артефакта: %1 (%2 Б)")
+                         .arg(rec.artifact.sha256)
+                         .arg(rec.artifact.sizeBytes);
+        }
+        if (!rec.artifact.stagingPath.isEmpty()) {
+            lines << QStringLiteral("  Черновик: %1").arg(rec.artifact.stagingPath);
+        }
+        if (!rec.error.isEmpty()) {
+            lines << QStringLiteral("  Примечание: %1").arg(rec.error);
+        }
+    } else {
+        lines << QStringLiteral("[AiDraftTransaction] Журнал транзакции для этого действия не передан.");
+    }
+
+    mVerificationView->setPlainText(lines.join(QLatin1Char('\n')));
+}
+
+AiStagedPlanSnapshot AiPlanReviewDialog::corePlanSnapshot() const
+{
+    if (mCorePlanId.isEmpty() || !mCoreStagingService.hasPlan(mCorePlanId)) {
+        return AiStagedPlanSnapshot();
+    }
+    return mCoreStagingService.snapshot(mCorePlanId);
+}
+
+AiEditVerificationOutcome AiPlanReviewDialog::verificationOutcomeForRow(int row) const
+{
+    return mVerificationByActionId.value(actionKeyForRow(row));
+}
+
+AiPublishReceipt AiPlanReviewDialog::recoveredDraftReceiptForRow(int row) const
+{
+    return mRecoveredDraftReceipts.value(actionKeyForRow(row));
+}
+
+bool AiPlanReviewDialog::rerunVerificationForRow(int row)
+{
+    if (!mActions || row < 0 || row >= mActions->size()) {
+        return false;
+    }
+    const QString aid = actionKeyForRow(row);
+    AiStagedAction &act = (*mActions)[row];
+    const QString ext = QFileInfo(act.previewFilePath).suffix().toLower();
+    if (act.previewFilePath.isEmpty() || (ext != QLatin1String("docx") && ext != QLatin1String("dwg"))) {
+        refreshVerificationUiForRow(row);
+        return true;
+    }
+    AiEditVerificationSpec spec;
+    spec.domain = ext;
+    spec.beforeFilePath = act.baseFilePath;
+    spec.afterFilePath = act.previewFilePath;
+    spec.expectedSha256Changed = !act.baseFilePath.trimmed().isEmpty();
+    spec.reportedChangeCount = 1;
+    const AiEditVerificationOutcome vo = AiEditSelfVerificationGate::verifyEdit(spec);
+    mVerificationByActionId.insert(aid, vo);
+    act.verifiedDraftSha256 = vo.afterSha256;
+    if (vo.passed) {
+        act.blockReasons.clear();
+    } else {
+        act.blockReasons = {tr("Самопроверка (%1): %2").arg(vo.status, vo.failedChecks.join(QStringLiteral("; ")))};
+    }
+    syncCorePlanStaging();
+    showActionDetails(row);
+    return vo.passed;
+}
+
+bool AiPlanReviewDialog::applyQuickEditViaCorePlan(int row,
+                                                   const QJsonObject &patch,
+                                                   const QString &branchDisplayPath,
+                                                   QString *errOut)
+{
+    if (!mActions || row < 0 || row >= mActions->size()) {
+        if (errOut) *errOut = QStringLiteral("Некорректный индекс действия.");
+        return false;
+    }
+    AiStagedAction &act = (*mActions)[row];
+    if (!applyQuickEditsToAction(act, patch, branchDisplayPath)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось применить патч к действию.");
+        return false;
+    }
+    mListModified = true;
+    const QString aid = actionKeyForRow(row);
+    if (!mCorePlanId.isEmpty()) {
+        if (!mCoreStagingService.applyQuickEdit(mCorePlanId, aid, act.arguments, act.verifiedDraftSha256, errOut)) {
+            return false;
+        }
+    }
+    refreshVerificationUiForRow(row);
+    return true;
+}
+
+QString AiPlanReviewDialog::verificationSummaryText() const
+{
+    return mVerificationView ? mVerificationView->toPlainText() : QString();
+}
+
+int AiPlanReviewDialog::blockedActionCount() const
+{
+    const AiStagedPlanSnapshot snap = corePlanSnapshot();
+    int cnt = 0;
+    for (const AiStagedPlanAction &a : snap.actions) {
+        if (!a.blockReasons.isEmpty()) {
+            ++cnt;
+        }
+    }
+    return cnt;
 }

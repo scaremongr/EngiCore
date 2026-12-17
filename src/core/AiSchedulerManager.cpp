@@ -2,6 +2,7 @@
 #include "AiPrivacyShield.h"
 #include "AiToolAccessPolicy.h"
 #include "AiHostBridge.h"
+#include "runtime/AiRunCheckpointStore.h"
 
 #include <QDir>
 #include <QFile>
@@ -65,6 +66,7 @@ AiSchedulerManager::AiSchedulerManager(QObject *parent, const QString &customSto
     : QObject(parent)
     , mStoragePath(customStoragePath.trimmed().isEmpty() ? defaultStoragePath() : customStoragePath.trimmed())
 {
+    mCheckpointDir = QFileInfo(mStoragePath).absolutePath() + QStringLiteral("/checkpoints");
     mTimer = new QTimer(this);
     connect(mTimer, &QTimer::timeout, this, &AiSchedulerManager::onPollTimeout);
     load();
@@ -626,7 +628,34 @@ QJsonObject AiSchedulerManager::executeTool(const QJsonObject &args)
             {QStringLiteral("current_local_time"), now.toString(QStringLiteral("yyyy-MM-dd HH:mm"))},
             {QStringLiteral("total_count"), mTasks.size()},
             {QStringLiteral("active_count"), activeTaskCount()},
+            {QStringLiteral("waiting_checkpoints_count"), listWaitingCheckpoints().size()},
             {QStringLiteral("schedules"), arr}
+        });
+    }
+
+    if (action == QLatin1String("list_checkpoints")) {
+        const QList<AiRunCheckpoint> all = listAllCheckpoints();
+        const QList<AiRunCheckpoint> waiting = listWaitingCheckpoints();
+        QJsonArray arr;
+        for (const AiRunCheckpoint &cp : all) {
+            arr.append(QJsonObject{
+                {QStringLiteral("run_id"), cp.runId},
+                {QStringLiteral("session_id"), cp.sessionId},
+                {QStringLiteral("channel"), cp.channel},
+                {QStringLiteral("scheduled_task_id"), cp.scheduledTaskId},
+                {QStringLiteral("state"), AiAgentRunner::stateToString(cp.state)},
+                {QStringLiteral("state_version"), static_cast<qint64>(cp.stateVersion)},
+                {QStringLiteral("step_count"), cp.stepCount},
+                {QStringLiteral("pending_question"), cp.pendingQuestion},
+                {QStringLiteral("read_only_unknown_version"), cp.readOnlyUnknownVersion},
+                {QStringLiteral("checkpoint_version"), cp.checkpointVersion}
+            });
+        }
+        return makeOk(QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("list_checkpoints")},
+            {QStringLiteral("count"), all.size()},
+            {QStringLiteral("waiting_count"), waiting.size()},
+            {QStringLiteral("checkpoints"), arr}
         });
     }
 
@@ -765,5 +794,86 @@ QJsonObject AiSchedulerManager::executeTool(const QJsonObject &args)
         });
     }
 
-    return makeErr(QStringLiteral("Неизвестное действие «%1». Используйте: create, list, update, delete, run_now.").arg(action));
+    return makeErr(QStringLiteral("Неизвестное действие «%1». Используйте: create, list, list_checkpoints, update, delete, run_now.").arg(action));
+}
+
+void AiSchedulerManager::setCheckpointStorageDir(const QString &dirPath)
+{
+    mCheckpointDir = dirPath.trimmed().isEmpty()
+        ? (QFileInfo(mStoragePath).absolutePath() + QStringLiteral("/checkpoints"))
+        : dirPath.trimmed();
+    emit checkpointsChanged();
+}
+
+bool AiSchedulerManager::saveRunCheckpoint(const AiRunCheckpoint &checkpoint, QString *errOut)
+{
+    AiRunCheckpointStore store(mCheckpointDir);
+    if (!store.saveCheckpointAtomic(checkpoint, errOut)) {
+        return false;
+    }
+    emit checkpointsChanged();
+    return true;
+}
+
+bool AiSchedulerManager::loadRunCheckpoint(const QString &runId,
+                                           AiRunCheckpoint &out,
+                                           bool *readOnlyUnknownOut,
+                                           QString *errOut) const
+{
+    AiRunCheckpointStore store(mCheckpointDir);
+    return store.loadCheckpoint(runId, out, readOnlyUnknownOut, errOut);
+}
+
+QList<AiRunCheckpoint> AiSchedulerManager::listWaitingCheckpoints() const
+{
+    AiRunCheckpointStore store(mCheckpointDir);
+    return store.listWaitingCheckpoints();
+}
+
+QList<AiRunCheckpoint> AiSchedulerManager::listAllCheckpoints() const
+{
+    AiRunCheckpointStore store(mCheckpointDir);
+    return store.listAllCheckpoints();
+}
+
+bool AiSchedulerManager::resumeWaitingCheckpoint(const QString &runId,
+                                                 const AiRunContext &reauthorizedCtx,
+                                                 AiRunCheckpoint *resumedOut,
+                                                 QString *errOut)
+{
+    AiRunCheckpoint cp;
+    bool readOnlyUnknown = false;
+    if (!loadRunCheckpoint(runId, cp, &readOnlyUnknown, errOut)) {
+        return false;
+    }
+    if (readOnlyUnknown || cp.readOnlyUnknownVersion) {
+        if (errOut) {
+            *errOut = QStringLiteral("Контрольная точка %1 версии v%2 доступна только для чтения (несовместимая будущая схема).")
+                          .arg(cp.runId)
+                          .arg(cp.checkpointVersion);
+        }
+        return false;
+    }
+    if (cp.state != AiAgentRunState::WaitingInput && cp.state != AiAgentRunState::WaitingApproval) {
+        if (errOut) {
+            *errOut = QStringLiteral("Запуск %1 находится в состоянии %2 и не ожидает возобновления.")
+                          .arg(cp.runId, AiAgentRunner::stateToString(cp.state));
+        }
+        return false;
+    }
+    QString code;
+    QString reason;
+    if (!reauthorizedCtx.validate(&code, &reason)) {
+        if (errOut) {
+            *errOut = reason.isEmpty()
+                ? QStringLiteral("Повторная авторизация контекста не пройдена (%1).").arg(code)
+                : reason;
+        }
+        return false;
+    }
+    if (resumedOut) {
+        *resumedOut = cp;
+    }
+    emit checkpointResumeRequested(cp.runId, cp.sessionId);
+    return true;
 }
