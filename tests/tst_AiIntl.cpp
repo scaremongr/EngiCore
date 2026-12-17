@@ -7,6 +7,7 @@
 #include "intl/AiDrawingProfile.h"
 #include "intl/AiLocalizationCatalog.h"
 #include "intl/AiProfileSeparationGuard.h"
+#include "intl/AiRegionalRuleProvider.h"
 #include "intl/AiStandardsPackManager.h"
 #include "intl/AiUnitCatalog.h"
 #include "security/AiUnifiedPolicyEngine.h"
@@ -32,6 +33,7 @@ private slots:
     void testInt03LanguageStandardsNormSourcesAndSec01ChannelIsolation();
     void testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching();
     void testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr();
+    void testInt06NeutralRulesPluggableRussianProviderAndProfileIsolation();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -752,6 +754,83 @@ void tst_AiIntl::testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr
     const QStringList ocrEnUnderRuUi = AiLocalizationCatalog::resolveOcrLanguages(
         QStringLiteral("en-US"), QStringLiteral("ru"));
     QCOMPARE(ocrEnUnderRuUi, (QStringList{QStringLiteral("eng")}));
+}
+
+void tst_AiIntl::testInt06NeutralRulesPluggableRussianProviderAndProfileIsolation()
+{
+    // 1. Neutral check runs cleanly WITHOUT regional provider registered
+    const AiAuditRuleProfile neutral = AiAuditRuleProfile::neutralDefault();
+    const AiAuditRuleProfile ruGost = AiAuditRuleProfile::russianGost783();
+
+    const QJsonObject samplePkg{
+        {QStringLiteral("stamp_fields"), QJsonObject{
+            {QStringLiteral("document_code"), QStringLiteral("ISO-01")},
+            {QStringLiteral("drawing_title"), QStringLiteral("Ventilation Diagram")}
+        }},
+        {QStringLiteral("booklet_size_mb"), 95.0},
+        {QStringLiteral("has_iul_sheet"), false},
+        {QStringLiteral("boq_columns"), QJsonArray{
+            QStringLiteral("Item"), QStringLiteral("Description"), QStringLiteral("Unit"), QStringLiteral("Qty")
+        }},
+        {QStringLiteral("mep_segments"), QJsonArray{
+            QJsonObject{{QStringLiteral("kind"), QStringLiteral("air_duct")}, {QStringLiteral("velocity_ms"), 7.0}}
+        }}
+    };
+
+    const AiPackageRuleReport repNeutral1 = AiNeutralRuleEngine::evaluatePackageRules(neutral, samplePkg);
+    QVERIFY2(repNeutral1.ok, "Neutral profile must pass 95 MB booklet without RU IUL and at 7.0 m/s duct velocity");
+    QCOMPARE(repNeutral1.profileId, QStringLiteral("neutral_iso"));
+    QVERIFY(repNeutral1.findings.isEmpty());
+
+    // 2. Russian GOST 783 profile flags 80MB cap, missing IUL, missing RU stamp fields & BOQ, and >6.0 m/s duct
+    const AiPackageRuleReport repRu = AiNeutralRuleEngine::evaluatePackageRules(ruGost, samplePkg);
+    QVERIFY(!repRu.ok);
+    QCOMPARE(repRu.profileId, QStringLiteral("ru_gost_783"));
+    QVERIFY(repRu.findings.size() >= 4);
+
+    // Re-running neutral in the same process stays completely unaffected by RU profile
+    const AiPackageRuleReport repNeutral2 = AiNeutralRuleEngine::evaluatePackageRules(neutral, samplePkg);
+    QVERIFY(repNeutral2.ok);
+    QCOMPARE(repNeutral2.toJson(), repNeutral1.toJson());
+
+    // 3. Pluggable Russian Deliverables Provider via IAiToolProvider & AiHostRegistry
+    AiRussianDeliverablesToolProvider ruProv;
+    struct UnregGuard {
+        IAiToolProvider* p;
+        ~UnregGuard() { AiHostRegistry::unregisterToolProvider(p); }
+    } guard{&ruProv};
+
+    AiHostRegistry::registerToolProvider(&ruProv);
+    const QList<IAiToolProvider*> providers = AiHostRegistry::globalToolProviders();
+    bool foundProv = false;
+    for (IAiToolProvider* p : providers) {
+        if (p && p->providerId() == QStringLiteral("intl.ru_deliverables")) {
+            foundProv = true;
+        }
+    }
+    QVERIFY(foundProv);
+    QVERIFY(ruProv.handlesTool(QStringLiteral("generate_iul_docx")));
+    QVERIFY(ruProv.handlesTool(QStringLiteral("build_expertise_response_docx")));
+    QVERIFY(ruProv.supportedTemplates().contains(QStringLiteral("iul_gost_2_051")));
+
+    // Execute generate_iul_docx through the pluggable provider on a synthetic input file
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString srcFile = QDir(tmp.path()).filePath(QStringLiteral("spec_input.txt"));
+    QFile sf(srcFile);
+    QVERIFY(sf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    sf.write("GOST 2.051 sample input");
+    sf.close();
+
+    const QString iulDocx = QDir(tmp.path()).filePath(QStringLiteral("iul_out.docx"));
+    const QJsonObject iulRes = ruProv.executeTool(QStringLiteral("generate_iul_docx"), QJsonObject{
+        {QStringLiteral("output_path"), iulDocx},
+        {QStringLiteral("code"), QStringLiteral("42-OV")},
+        {QStringLiteral("project_name"), QStringLiteral("Синтетический объект")},
+        {QStringLiteral("files"), QJsonArray{srcFile}}
+    });
+    QVERIFY2(iulRes.value(QStringLiteral("ok")).toBool(), qPrintable(iulRes.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo::exists(iulDocx));
 }
 
 QTEST_MAIN(tst_AiIntl)
