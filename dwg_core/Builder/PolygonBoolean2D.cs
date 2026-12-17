@@ -643,6 +643,27 @@ namespace AiDwgCore.Builder
             return area > AreaEps && !double.IsInfinity(area);
         }
 
+        public static bool IsSimpleRing(IList<XY> ring)
+        {
+            if (!IsUsableRing(ring)) return false;
+            var poly = new ACadSharp.Entities.LwPolyline { IsClosed = true };
+            var bounds = Box2D.Empty;
+            for (int i = 0; i < ring.Count; i++)
+            {
+                poly.Vertices.Add(new ACadSharp.Entities.LwPolyline.Vertex(ring[i]));
+                bounds.Include(ring[i]);
+            }
+            if (!bounds.IsValid) return false;
+            double diag = Math.Sqrt(bounds.Width * bounds.Width + bounds.Height * bounds.Height);
+            var item = new SpatialItem { Entity = poly, WorldTransform = Xform2D.Identity, WorldBounds = bounds };
+            var tree = new RTree2D<SpatialItem>();
+            tree.Insert(bounds, item);
+            int limit = Math.Max(20000, ring.Count * 16);
+            var hits = EntitySnaps.Intersections(tree, bounds.Center, diag,
+                maxPairs: limit, maxPieces: Math.Max(20000, ring.Count + 1));
+            return hits.Complete && hits.Points.Count == 0 && hits.Overlaps.Count == 0;
+        }
+
         private static List<List<XY>> NormalizePolySet(IList<List<XY>> raw)
         {
             var res = new List<List<XY>>();
