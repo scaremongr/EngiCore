@@ -136,6 +136,9 @@ public:
                                bool isBaseline,
                                const QString &baselineLabel = QString(),
                                QString *errOut = nullptr);
+    static bool deleteRun(const QString &jsonPath,
+                          const QString &reportsDir = QString(),
+                          QString *errOut = nullptr);
 
     static AiEvalBaselineComparison compareAgainstBaseline(const AiEvalSuiteReport &candidate,
                                                            const AiEvalSuiteReport &baseline);

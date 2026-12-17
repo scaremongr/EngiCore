@@ -47,6 +47,7 @@ public:
     void applyPresetById(const QString &presetId);
     void setSearchFilter(const QString &text);
     bool inspectRunByJsonPath(const QString &jsonPath);
+    bool deleteRunByJsonPath(const QString &jsonPath, QString *errOut = nullptr);
     bool selectBaselineByRunId(const QString &runId);
     int comparisonDeltaRowCount() const;
     QString comparisonSummaryText() const;
@@ -80,6 +81,7 @@ private slots:
     void onExportCsvClicked();
     void onExportCompareMdClicked();
     void onInspectSelectedRunClicked();
+    void onDeleteRunClicked();
 
     void onInspectorCaseSelectionChanged();
     void onOpenSelectedArtifact();
@@ -161,6 +163,7 @@ private:
     QPushButton *mExportCsvBtn = nullptr;
     QPushButton *mExportCmpMdBtn = nullptr;
     QPushButton *mInspectRunBtn = nullptr;
+    QPushButton *mDeleteRunBtn = nullptr;
     QTableWidget *mHistoryTable = nullptr;
     QLabel *mCompareSummaryLabel = nullptr;
     QTableWidget *mCompareTable = nullptr;
@@ -180,6 +183,7 @@ private:
     QListWidget *mInspectorArtifactsList = nullptr;
     QPushButton *mInspectorOpenArtifactBtn = nullptr;
     AiEvalSuiteReport mInspectedSuite;
+    QString mInspectedJsonPath;
 
     // Sequential A/B batch queue
     QList<AiEvalRunConfig> mBatchQueue;

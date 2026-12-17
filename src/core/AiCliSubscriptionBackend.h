@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QList>
 #include <QProcess>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -22,7 +23,9 @@ public:
     static QList<AiModelInfo> loadCodexModelsCache(const QString &overrideCachePath = QString());
     static QList<AiModelInfo> defaultModels(AiProviderType type);
 
-    static QStringList buildArguments(const AiProviderProfile &profile, bool isTest);
+    static QStringList buildArguments(const AiProviderProfile &profile,
+                                      bool isTest,
+                                      AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto);
     static QString buildPromptForCli(const QJsonArray &openAiMessages,
                                      const QJsonArray &openAiTools,
                                      bool isTest = false);
@@ -41,6 +44,10 @@ public:
         QString errorText;
         AiTokenUsage usage;
         bool sawStructuredJson = false;
+        bool sawTextDelta = false;
+        bool sawReasoningDelta = false;
+        QSet<QString> streamedTextItemIds;
+        QSet<QString> streamedReasoningItemIds;
         bool suppressToolCallStream = false;
         bool insideToolCallTag = false;
         QString streamTagHoldback;

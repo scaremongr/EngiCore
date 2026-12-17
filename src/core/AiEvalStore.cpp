@@ -907,6 +907,53 @@ bool AiEvalStore::setRunBaseline(const QString &jsonPath,
     return true;
 }
 
+bool AiEvalStore::deleteRun(const QString &jsonPath, const QString &reportsDir, QString *errOut)
+{
+    const QString trimmedPath = jsonPath.trimmed();
+    if (trimmedPath.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Не указан путь к отчёту прогона.");
+        return false;
+    }
+    const QString root = reportsDir.trimmed().isEmpty()
+        ? resolveReportsRootForJson(trimmedPath)
+        : reportsDir.trimmed();
+    const QString cleanRoot = QDir::cleanPath(QFileInfo(root).absoluteFilePath());
+    const QString cleanJson = QDir::cleanPath(QFileInfo(trimmedPath).absoluteFilePath());
+    const QString rootPrefix = cleanRoot.endsWith(QLatin1Char('/')) ? cleanRoot : (cleanRoot + QLatin1Char('/'));
+    if (!cleanJson.startsWith(rootPrefix, Qt::CaseInsensitive)) {
+        if (errOut) *errOut = QStringLiteral("Отказано в удалении файла за пределами каталога отчётов.");
+        return false;
+    }
+
+    const QFileInfo fi(cleanJson);
+    const QString runsRoot = QDir::cleanPath(QDir(cleanRoot).filePath(QStringLiteral("runs")));
+    const QString runsPrefix = runsRoot.endsWith(QLatin1Char('/')) ? runsRoot : (runsRoot + QLatin1Char('/'));
+    const QString parentPath = QDir::cleanPath(fi.absolutePath());
+
+    if (fi.fileName().compare(QLatin1String("report.json"), Qt::CaseInsensitive) == 0 &&
+        parentPath.startsWith(runsPrefix, Qt::CaseInsensitive) &&
+        parentPath.size() > runsPrefix.size()) {
+        QDir runDir(parentPath);
+        if (runDir.exists() && !runDir.removeRecursively()) {
+            if (errOut) *errOut = QStringLiteral("Не удалось удалить каталог прогона: %1").arg(parentPath);
+            return false;
+        }
+    } else {
+        if (QFileInfo::exists(cleanJson) && !QFile::remove(cleanJson)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось удалить файл отчёта: %1").arg(cleanJson);
+            return false;
+        }
+        const QString mdSibling = fi.dir().filePath(fi.completeBaseName() + QStringLiteral(".md"));
+        if (QFileInfo::exists(mdSibling)) {
+            QFile::remove(mdSibling);
+        }
+    }
+
+    const QList<AiEvalRunIndexEntry> remaining = listRuns(cleanRoot);
+    updateIndexFile(cleanRoot, remaining);
+    return true;
+}
+
 AiEvalBaselineComparison AiEvalStore::compareAgainstBaseline(const AiEvalSuiteReport &candidate,
                                                              const AiEvalSuiteReport &baseline)
 {

@@ -10163,9 +10163,11 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QVERIFY(!autoArgs.contains(QStringLiteral("-m")));
 
         codexArgsProf.model = QStringLiteral("gpt-6.3-astra");
-        const QStringList modelArgs = AiCliSubscriptionBackend::buildArguments(codexArgsProf, false);
+        const QStringList modelArgs = AiCliSubscriptionBackend::buildArguments(codexArgsProf, false, AiReasoningEffort::Medium);
         QVERIFY(modelArgs.contains(QStringLiteral("-m")));
         QVERIFY(modelArgs.contains(QStringLiteral("gpt-6.3-astra")));
+        QVERIFY(modelArgs.contains(QStringLiteral("shell_tool")));
+        QVERIFY(modelArgs.contains(QStringLiteral("model_reasoning_effort=medium")));
 
         const QString longWarn = QStringLiteral("WARNING: This thread is configured...\n") + QString(700, QLatin1Char('x'));
         const QString formatted = AiCliSubscriptionBackend::formatCliError(
@@ -10251,17 +10253,54 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QCOMPARE(resp.rawAssistantMessage.value(QStringLiteral("tool_calls")).toArray().size(), 1);
     }
 
-    // Codex & Gemini NDJSON accumulators
+    // Codex & Gemini NDJSON accumulators (including multi-item commentary + <tool_call> + summary reasoning)
     {
         AiCliSubscriptionBackend::StreamAccumulator codexAcc;
         codexAcc.provider = AiProviderType::CodexCli;
-        codexAcc.feedStdoutLine("{\"type\":\"item.delta\",\"item\":{\"type\":\"agent_message\"},\"delta\":{\"text\":\"Codex answer\"}}\n");
+        codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"summary\":[{\"text\":\"Step 1: plan knife profile\"}]}}\n");
+        codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Начерчу охотничий нож.\"}}\n");
+        codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"r2\",\"type\":\"reasoning\",\"text\":\"Step 2: emit tool call\"}}\n");
+        codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"<tool_call>{\\\"name\\\":\\\"build_dwg_drawing\\\",\\\"arguments\\\":{\\\"code\\\":\\\"KNIFE\\\"}}</tool_call>\"}}\n");
         codexAcc.feedStdoutLine("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"cached_input_tokens\":20,\"output_tokens\":15}}\n");
         const AiLlmResponse resp = codexAcc.finalizeResponse(0, QString(), QStringLiteral("codex.exe"));
         QVERIFY(resp.ok);
-        QCOMPARE(resp.content, QStringLiteral("Codex answer"));
+        QVERIFY(resp.content.contains(QStringLiteral("Начерчу охотничий нож.")));
+        QCOMPARE(resp.toolCalls.size(), 1);
+        QCOMPARE(resp.toolCalls[0].name, QStringLiteral("build_dwg_drawing"));
+        QCOMPARE(resp.toolCalls[0].arguments.value(QStringLiteral("code")).toString(), QStringLiteral("KNIFE"));
+        QVERIFY(resp.reasoning.contains(QStringLiteral("Step 1: plan knife profile")));
+        QVERIFY(resp.reasoning.contains(QStringLiteral("Step 2: emit tool call")));
         QCOMPARE(resp.usage.cachedTokens, 20);
         QCOMPARE(resp.usage.totalTokens, 95);
+    }
+
+    // AiEvalStore::deleteRun removes run directory + index entry, and blocks path traversal
+    {
+        const QString reportsRoot = tmp.filePath(QStringLiteral("del_reports"));
+        AiEvalSuiteReport r1, r2;
+        r1.runId = QStringLiteral("run_keep_1");
+        r1.modelName = QStringLiteral("m1");
+        AiEvalCaseReport c1;
+        c1.caseId = QStringLiteral("c1");
+        c1.passed = true;
+        c1.checksTotal = 1;
+        c1.checksPassed = 1;
+        r1.cases.append(c1);
+        r2 = r1;
+        r2.runId = QStringLiteral("run_drop_2");
+        QString err;
+        QVERIFY2(AiEvalStore::saveRun(r1, reportsRoot, &err), qPrintable(err));
+        QVERIFY2(AiEvalStore::saveRun(r2, reportsRoot, &err), qPrintable(err));
+        QCOMPARE(AiEvalStore::listRuns(reportsRoot).size(), 2);
+
+        const QString outsidePath = tmp.filePath(QStringLiteral("outside.json"));
+        QVERIFY(!AiEvalStore::deleteRun(outsidePath, reportsRoot, &err));
+
+        QVERIFY2(AiEvalStore::deleteRun(r2.jsonReportPath, reportsRoot, &err), qPrintable(err));
+        QVERIFY(!QFileInfo::exists(r2.jsonReportPath));
+        const QList<AiEvalRunIndexEntry> afterDel = AiEvalStore::listRuns(reportsRoot);
+        QCOMPARE(afterDel.size(), 1);
+        QCOMPARE(afterDel[0].runId, QStringLiteral("run_keep_1"));
     }
     {
         AiCliSubscriptionBackend::StreamAccumulator gemAcc;

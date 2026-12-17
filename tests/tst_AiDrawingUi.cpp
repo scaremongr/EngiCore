@@ -1080,6 +1080,14 @@ void tst_AiDrawingUi::testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspect
     dlg.enqueueBatchConfigs({b1, b2});
     QTRY_COMPARE_WITH_TIMEOUT(dlg.pendingBatchCount(), 0, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(dlg.historyRunCount(), 5, 5000);
+
+    // 6. CLI03: Delete button exists & deleteRunByJsonPath removes a run from disk, history table, and inspector
+    auto *delHistBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiEvalDeleteRunBtn"));
+    QVERIFY(delHistBtn);
+    QString delErr;
+    QVERIFY2(dlg.deleteRunByJsonPath(candRun.jsonReportPath, &delErr), qPrintable(delErr));
+    QCOMPARE(dlg.historyRunCount(), 4);
+    QVERIFY(!QFileInfo::exists(candRun.jsonReportPath));
 }
 
 void tst_AiDrawingUi::testSettingsEmptyProfilesKeyboardAndCliTemplates()

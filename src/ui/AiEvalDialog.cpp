@@ -30,6 +30,7 @@
 #include <QRadioButton>
 #include <QScrollBar>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -493,12 +494,16 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mExportCsvBtn = new QPushButton(tr("📤 Экспорт CSV…"), tabHist);
     mExportCmpMdBtn = new QPushButton(tr("📄 Сравнение (.md)…"), tabHist);
     mInspectRunBtn = new QPushButton(tr("🔍 Открыть в инспекторе"), tabHist);
+    mDeleteRunBtn = new QPushButton(tr("🗑 Удалить"), tabHist);
+    mDeleteRunBtn->setObjectName(QStringLiteral("aiEvalDeleteRunBtn"));
+    mDeleteRunBtn->setToolTip(tr("Удалить выбранный прогон (или несколько прогонов с Ctrl/Shift) из истории и с диска (Del)"));
     histBar->addWidget(mToggleBaselineBtn);
     histBar->addWidget(mRefreshHistoryBtn);
     histBar->addWidget(mImportBaselineBtn);
     histBar->addWidget(mExportCsvBtn);
     histBar->addWidget(mExportCmpMdBtn);
     histBar->addWidget(mInspectRunBtn);
+    histBar->addWidget(mDeleteRunBtn);
     histLay->addLayout(histBar);
 
     auto *histSplit = new QSplitter(Qt::Vertical, tabHist);
@@ -525,6 +530,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
             tr("Суммарные входные + выходные токены и % попаданий в Prompt Cache"),
             tr("Суммарная стоимость прогона в USD")
         });
+    mHistoryTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     histSplit->addWidget(mHistoryTable);
 
     auto *cmpBox = new QWidget(histSplit);
@@ -691,6 +697,8 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     connect(mExportCsvBtn, &QPushButton::clicked, this, &AiEvalDialog::onExportCsvClicked);
     connect(mExportCmpMdBtn, &QPushButton::clicked, this, &AiEvalDialog::onExportCompareMdClicked);
     connect(mInspectRunBtn, &QPushButton::clicked, this, &AiEvalDialog::onInspectSelectedRunClicked);
+    connect(mDeleteRunBtn, &QPushButton::clicked, this, &AiEvalDialog::onDeleteRunClicked);
+    new QShortcut(QKeySequence::Delete, mHistoryTable, this, &AiEvalDialog::onDeleteRunClicked, Qt::WidgetWithChildrenShortcut);
 
     connect(mInspectorModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (mInspectorStack && idx >= 0 && idx < mInspectorStack->count()) {
@@ -1046,6 +1054,7 @@ void AiEvalDialog::updateActionButtons()
                             mHistoryTable->currentRow() < mHistoryEntries.size();
     if (mToggleBaselineBtn) mToggleBaselineBtn->setEnabled(!running && hasHistSel);
     if (mInspectRunBtn) mInspectRunBtn->setEnabled(hasHistSel);
+    if (mDeleteRunBtn) mDeleteRunBtn->setEnabled(!running && hasHistSel);
     if (mExportCsvBtn) mExportCsvBtn->setEnabled(!mHistoryEntries.isEmpty());
     if (mExportCmpMdBtn) mExportCmpMdBtn->setEnabled(mHasLastComparison);
     if (mInspectorOpenMdBtn) {
@@ -1911,13 +1920,79 @@ bool AiEvalDialog::inspectRunByJsonPath(const QString &jsonPath)
     if (!AiEvalStore::loadRun(jsonPath, rep, &err)) {
         return false;
     }
+    mInspectedJsonPath = QDir::cleanPath(jsonPath);
     populateInspector(rep);
     return true;
+}
+
+bool AiEvalDialog::deleteRunByJsonPath(const QString &jsonPath, QString *errOut)
+{
+    const QString cleanTarget = QDir::cleanPath(jsonPath);
+    if (!AiEvalStore::deleteRun(jsonPath, effectiveReportsDir(), errOut)) {
+        return false;
+    }
+    if (!mInspectedJsonPath.isEmpty() &&
+        QDir::cleanPath(mInspectedJsonPath).compare(cleanTarget, Qt::CaseInsensitive) == 0) {
+        mInspectedJsonPath.clear();
+        mInspectedSuite = AiEvalSuiteReport{};
+        if (mInspectorHeaderLabel) mInspectorHeaderLabel->setText(tr("Откройте прогон на вкладке «История и сравнения»."));
+        if (mInspectorCaseList) mInspectorCaseList->clear();
+        if (mInspectorDialogView) mInspectorDialogView->clear();
+        if (mInspectorRawView) mInspectorRawView->clear();
+        if (mInspectorArtifactsList) mInspectorArtifactsList->clear();
+    }
+    reloadHistory();
+    return true;
+}
+
+void AiEvalDialog::onDeleteRunClicked()
+{
+    if (!mHistoryTable || mHistoryEntries.isEmpty()) return;
+    QList<int> rows;
+    if (mHistoryTable->selectionModel()) {
+        for (const QModelIndex &mi : mHistoryTable->selectionModel()->selectedRows()) {
+            const int r = mi.row();
+            if (r >= 0 && r < mHistoryEntries.size() && !rows.contains(r)) {
+                rows.append(r);
+            }
+        }
+    }
+    if (rows.isEmpty()) {
+        const int cr = mHistoryTable->currentRow();
+        if (cr >= 0 && cr < mHistoryEntries.size()) rows.append(cr);
+    }
+    if (rows.isEmpty()) return;
+
+    const QString prompt = (rows.size() == 1)
+        ? tr("Удалить прогон «%1 · %2» (%3) из истории и с диска?")
+              .arg(mHistoryEntries[rows.first()].modelName,
+                   mHistoryEntries[rows.first()].finishedAt,
+                   mHistoryEntries[rows.first()].runId)
+        : tr("Удалить выбранные прогоны (%1 шт.) из истории и с диска?").arg(rows.size());
+    if (QMessageBox::question(this, tr("Удаление прогона"), prompt) != QMessageBox::Yes) {
+        return;
+    }
+
+    QStringList targetPaths;
+    targetPaths.reserve(rows.size());
+    for (int r : rows) {
+        targetPaths.append(mHistoryEntries[r].jsonPath);
+    }
+    QString err;
+    for (const QString &jp : targetPaths) {
+        if (!deleteRunByJsonPath(jp, &err)) {
+            QMessageBox::warning(this, tr("Ошибка удаления"), err);
+            break;
+        }
+    }
 }
 
 void AiEvalDialog::populateInspector(const AiEvalSuiteReport &suite, const QString &selectCaseId)
 {
     mInspectedSuite = suite;
+    if (!suite.jsonReportPath.trimmed().isEmpty()) {
+        mInspectedJsonPath = QDir::cleanPath(suite.jsonReportPath);
+    }
     if (!mInspectorHeaderLabel || !mInspectorCaseList) return;
 
     const int evalCnt = qMax(0, suite.cases.size() - suite.skippedCases);
