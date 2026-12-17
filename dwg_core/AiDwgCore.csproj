@@ -101,6 +101,7 @@
     <Compile Include="Builder\AnnotationLayoutSolver.cs" />
     <Compile Include="Builder\DwgBuilder.cs" />
     <Compile Include="Builder\DwgGeometryModifier.cs" />
+    <Compile Include="Builder\CurveEditing2D.cs" />
     <Compile Include="Builder\XrefManager.cs" />
     <Compile Include="Builder\BlockLibraryImporter.cs" />
     <Compile Include="Builder\AutoDimensionEngine.cs" />
@@ -122,6 +123,7 @@
     <Compile Include="Tests\CurveIntersectionTests.cs" />
     <Compile Include="Tests\PolylineSelfIntersectionTests.cs" />
     <Compile Include="Tests\KeyPointSnapTests.cs" />
+    <Compile Include="Tests\CurveEditingTests.cs" />
     <Compile Include="Tests\OccurrenceTests.cs" />
     <Compile Include="Tests\EllipticClipTests.cs" />
     <Compile Include="Tests\ConicContactTests.cs" />

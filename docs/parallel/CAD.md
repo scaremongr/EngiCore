@@ -367,3 +367,28 @@ Cad — 70 групп. В сохранённой копии восемь элл�
 Полный прогон `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"` на базе main 91e1cf8 (в main параллельно появился APP02 10b3c5c без пересечений с C#) прошёл за 182,4 с: CAD — 77 групп, Desktop — 5/5 CTest и 101 QTest, Headless — 4/4 CTest и 91 QTest, всего 192 QTest, 178/178 обязательных проверок, ошибок и пропусков нет. Отдельные сценарии PowerShell после сборки: `Test-GeometryExamples.ps1` (19 примеров и отказы), `Test-SpatialNeighbors.ps1` (586 мс), `Test-SpatialOccurrences.ps1` (638 мс), `Test-EllipticSearch.ps1 -Stress` (1426 запросов за 968 мс, 6 хешей сохранены). Внешние редакторы и VProject не проверялись; публичные C++/JSON контракты не менялись.
 
 Следующие независимые задачи: единично-зависимые пороги и допуски в `AutoDimensionEngine` / `AnnotationLayoutSolver` (подготовка CAD02), аналитические операции `trim` / `extend` / `fillet` / `chamfer` на базе `CurveIntersections2D` и `ConicIntersections2D` (подготовка CAD07) и синхронизация с актуальной `main` по мере готовности INT01/CAD02, F02 и F05. Общая приёмка CAD03 остаётся открытой до CAD02/INT01, F02 и маршрута F05.
+
+## CAD02 · единицы в авторазмерах, стилях, видовых экранах и раскладке (34d6a7c)
+
+В [CadSceneTests.cs](../../dwg_core/Tests/CadSceneTests.cs) добавлен тест `cad02_units_dims_and_layout` для одинакового физического плана 12 м × 6 м в мм, метрах и дюймах. До правки сценарий в метрах выбирал масштаб 1 вместо 50 (`dims=2`, `stations=1/1`) из-за фиксированных миллиметровых порогов.
+
+- [GostStandards.cs](../../dwg_core/Core/GostStandards.cs): `EnsureGostDimStyle` вычисляет `ScaleFactor = scaleDenom / mmPerUnit`.
+- [PrimitiveBuilder.cs](../../dwg_core/Builder/PrimitiveBuilder.cs): в `BuildDimension` и `FinalizeDimension` учтён `mmPerUnit` для отступа по умолчанию, резервного `styleScale` и точности форматирования `FormatVal` (до 3 знаков для метров, до 2 для дюймов, прежний формат для мм).
+- [GostSheetGenerator.cs](../../dwg_core/Builder/Macros/GostSheetGenerator.cs): автоподбор масштаба видового экрана, оптимизация L-зоны и `ViewHeight` в `CreateConfiguredViewport` переведены в физические мм через `mmPerUnit`.
+- [AutoDimensionEngine.cs](../../dwg_core/Builder/AutoDimensionEngine.cs) и [AnnotationLayoutSolver.cs](../../dwg_core/Builder/AnnotationLayoutSolver.cs): линейные пороги кластеризации, фильтрации, отступов, обхода препятствий и связки выносок масштабируются через `unitsPerMm = 1 / mmPerUnit`; в `ClusterValues` увеличена точность округления для м/дюймов. На этапе 34d6a7c Cad прошёл 78 групп без пропусков.
+
+## CAD07 · аналитическое редактирование кривых (Trim, Extend, Fillet, Chamfer)
+
+В [CurveEditing2D.cs](../../dwg_core/Builder/CurveEditing2D.cs) реализован внутренний аналитический движок для `Line`, `Arc` и `Circle` (`FromEntity` / `ToEntity` с сохранением слоя, цвета, веса, типа линии, масштаба типа линии и высоты Z):
+
+- `Trim`: разбиение по точным точкам пересечения `CurveIntersections2D.Find`, выбор уникального участка по `keepPoint`, поддержка замкнутых окружностей при ≥ 2 разрезах, отказ при неоднозначности, совпадении или отсутствии разрезов.
+- `Extend`: аналитическое удлинение отрезков и открытых дуг (в обе стороны, CW и CCW) до ближайшей границы с отказом для окружностей, параллельных границ и равноудалённой стороны.
+- `Fillet`: точное скругление `Line–Line`, `Line–Arc` и `Arc–Arc` (внешнее и внутреннее касание через аналитические пересечения смещённых кривых), режим острого угла `r=0`, проверка предельного радиуса и неоднозначности.
+- `Chamfer`: симметричная и асимметричная фаска для отрезков с проверкой предельных длин и режима `(0, 0)`.
+- В [CurveIntersections2D.cs](../../dwg_core/Spatial/CurveIntersections2D.cs) оценка округления в `LineArc` и `Arcs` учла масштаб мировых координат, а проверка концов дуг согласована с допуском `eps`, что устранило потерю касания на больших координатах (123456.78, −456789.01).
+
+В [CurveEditingTests.cs](../../dwg_core/Tests/CurveEditingTests.cs) добавлены 3 группы (`cad07_trim_extend_analytic`, `cad07_fillet_chamfer_analytic`, `cad07_curve_edit_dwg_roundtrip`): проверка всех режимов, отказов, предельных радиусов, касаний через `CurveIntersections2D`, повторного открытия DWG и сохранности исходного файла.
+
+Полный прогон `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"` на базе main 91e1cf8 (в main добавлены APP02 10b3c5c и APP03 e5bc2c6 без пересечений с C#) прошёл за 177,7 с: CAD — 81 группа, Desktop — 5/5 CTest и 101 QTest, Headless — 4/4 CTest и 91 QTest, всего 192 QTest, 178/178 обязательных проверок, ошибок и пропусков нет. Отдельные сценарии PowerShell после сборки: `Test-GeometryExamples.ps1` (19 примеров и отказы), `Test-SpatialNeighbors.ps1` (580 мс), `Test-SpatialOccurrences.ps1` (617 мс), `Test-EllipticSearch.ps1 -Stress` (1426 запросов за 943 мс, 6 хешей сохранены). Внешние редакторы и VProject не проверялись; публичные C++/JSON контракты не менялись.
+
+Следующие независимые задачи: привязка полилиний/дуг в `CurveEditing2D` (`Break` / `Join` / редактирование вершин и `bulge` для CAD08), диагностика/подготовка CAD09 (эксперимент JS-движка в отдельном процессе) и синхронизация `feature/cad` с `main` по мере появления INT01/CAD02, F02 и F05. Общая приёмка CAD01–07 остаётся открытой до интеграционных зависимостей и общих маршрутов.
