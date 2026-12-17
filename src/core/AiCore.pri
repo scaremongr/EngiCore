@@ -52,6 +52,7 @@ HEADERS += \
     $$PWD/intl/AiDrawingProfile.h \
     $$PWD/intl/AiLocalizationCatalog.h \
     $$PWD/intl/AiProfileSeparationGuard.h \
+    $$PWD/intl/AiRegionalRuleProvider.h \
     $$PWD/intl/AiStandardsPackManager.h \
     $$PWD/intl/AiUnitCatalog.h \
     $$PWD/runtime/AiAgentRunner.h \
@@ -134,6 +135,7 @@ SOURCES += \
     $$PWD/intl/AiDrawingProfile.cpp \
     $$PWD/intl/AiLocalizationCatalog.cpp \
     $$PWD/intl/AiProfileSeparationGuard.cpp \
+    $$PWD/intl/AiRegionalRuleProvider.cpp \
     $$PWD/intl/AiStandardsPackManager.cpp \
     $$PWD/intl/AiUnitCatalog.cpp \
     $$PWD/runtime/AiAgentRunner.cpp \
