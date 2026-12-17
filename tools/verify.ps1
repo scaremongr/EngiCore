@@ -410,6 +410,13 @@ function Test-AiCoreConfiguration {
     $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_intl" -Executable $intlProgram -LogPath $intlLog -RequiredSlots $intlSlots
 
+    $engSlots = @(
+        'testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects'
+    )
+    $engLog = Join-Path $logs "${BuildDir}_eng.txt"
+    $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_eng" -Executable $engProgram -LogPath $engLog -RequiredSlots $engSlots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1
