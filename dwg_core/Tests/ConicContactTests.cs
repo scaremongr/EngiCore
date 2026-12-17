@@ -1,8 +1,12 @@
 using System;
+using System.IO;
 using System.Linq;
+using ACadSharp;
 using ACadSharp.Entities;
+using ACadSharp.Tables;
 using AiDwgCore.Spatial;
 using CSMath;
+using Newtonsoft.Json.Linq;
 using static System.Math;
 
 namespace AiDwgCore.Tests
@@ -96,7 +100,90 @@ namespace AiDwgCore.Tests
                 }
                 var touch = Search(Map(5, 2), Map(2, 2), frame.Apply(0, 0), 20);
                 check(touch.Points.Count == 2 && touch.Points.All(h => h.Tangent), "Affine double tangency " + i);
+
+                double angle = i * .27;
+                double x = frame.Dx, y = frame.Dy;
+                var support = Oval(5, 2, x, y, rotation: angle);
+                foreach (int side in new[] { -1, 0, 1 })
+                {
+                    double shift = 6 + side * 1e-8;
+                    var circle = Oval(1, 1, x + shift * Cos(angle), y + shift * Sin(angle));
+                    var pair = Search(circle, support, new XY(x, y), 10);
+                    check(pair.Points.Count == 1 - side && pair.Points.All(h => h.Tangent == (side == 0)),
+                        $"Shifted tangency {i}/{side}: {pair.Points.Count} hits");
+                }
             }
+        }
+
+        internal static void CheckDocument(string root, Action<bool, string> check)
+        {
+            var doc = new CadDocument();
+            var first = new Layer("CONIC_A");
+            var second = new Layer("CONIC_B");
+            doc.Layers.Add(first);
+            doc.Layers.Add(second);
+            const double x = 123456.78, y = -456789.01;
+            void Add(double offset, double a, double b, Layer layer, double angle = 0, double shift = 0)
+            {
+                var center = new XYZ(x + offset + shift * Cos(angle), y + shift * Sin(angle), 0);
+                Entity entity = a == b ? new Circle { Center = center, Radius = a } :
+                    new Ellipse { Center = center, MajorAxisEndPoint = new XYZ(a * Cos(angle), a * Sin(angle), 0),
+                        RadiusRatio = b / a, StartParameter = 0, EndParameter = 2 * PI };
+                entity.Layer = layer;
+                doc.ModelSpace.Entities.Add(entity);
+            }
+            Add(0, 5, 2, first);
+            Add(0, 4, 4, second);
+            Add(400, 5, 2, first, .723);
+            Add(400, 1, 1, second, .723, 6);
+            Add(800, 5, 2, first, .217);
+            Add(800, 3, 1, second, .217, 8.25);
+            Add(1200, 5, 2, first);
+            Add(1200, 3, 3, second, 0, 2);
+            string path = Path.Combine(root, "conic_pairs_" + Guid.NewGuid().ToString("N") + ".dwg");
+            DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
+            var data = File.ReadAllBytes(path);
+            var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
+            var index = SpatialIndexer.BuildIndex(new LayoutSlice { Block = reopened.ModelSpace, Name = "Model" },
+                true, false, out _);
+            var all = EntitySnaps.Intersections(index, new XY(x + 600, y), 650);
+            check(!all.Truncated && all.Unsupported == 0 && all.Points.Count == 8 &&
+                all.Points.Count(p => p.Tangent) == 2 && all.Points.All(p => p.A.Item.Entity.Layer != p.B.Item.Entity.Layer),
+                $"DWG contacts {all.Points.Count}, tangencies {all.Points.Count(p => p.Tangent)}, unsupported {all.Unsupported}");
+            var single = EntitySnaps.Intersections(index, new XY(x + 400 + 5 * Cos(.723), y + 5 * Sin(.723)), 1e-7);
+            check(single.Points.Count == 1 && single.Points.Single().Tangent, "Shifted tangent lost");
+            bool rejected = false, cancelled = false;
+            try { EntitySnaps.Intersections(index, XY.Zero, double.NaN); }
+            catch (ArgumentException) { rejected = true; }
+            try { EntitySnaps.Intersections(index, XY.Zero, 1e6, cancellation: new System.Threading.CancellationToken(true)); }
+            catch (OperationCanceledException) { cancelled = true; }
+            check(rejected && cancelled && EntitySnaps.Intersections(index, XY.Zero, 1e6, maxPairs: 1).Truncated,
+                "Invalid or incomplete query went unreported");
+
+            var report = TopologyEngine.DetectClashes(new JObject { ["file_path"] = path, ["clearance_mm"] = .3,
+                ["layers_a"] = new JArray(first.Name), ["layers_b"] = new JArray(second.Name) });
+            var hits = (JArray)report["clashes"];
+            check(hits.Count == 4 && (int)report["hard_clashes_count"] == 3 &&
+                hits.Count(p => (double)p["distance_mm"] == .25) == 1 &&
+                !report["parser_warnings"].Any(w => w.ToString().Contains("Коллизии")),
+                $"Conic clashes {hits.Count}/{report["hard_clashes_count"]}, {report["parser_warnings"]}");
+            string copy = Path.ChangeExtension(path, "copy.dwg");
+            File.Copy(path, copy);
+            JObject Part(string file, string name) => new JObject
+            {
+                ["file_path"] = file, ["discipline"] = name, ["include_layers"] = new JArray(name),
+                ["rotation_deg"] = 37, ["scale"] = 2, ["offset"] = new JArray(1200, -500)
+            };
+            var merged = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray(Part(path, first.Name), Part(copy, second.Name)),
+                ["clearance_mm"] = .6, ["render_composite_png"] = false, ["render_top_clashes"] = 0, ["output_dir"] = root
+            });
+            check((int)merged["total_clashes"] == 4 && (int)merged["hard_clashes"] == 3 &&
+                !merged["parser_warnings"].Any(w => w.ToString().Contains("Коллизии")),
+                $"Combined conics {merged["total_clashes"]}/{merged["hard_clashes"]}, {merged["parser_warnings"]}");
+            check(data.SequenceEqual(File.ReadAllBytes(path)) && data.SequenceEqual(File.ReadAllBytes(copy)),
+                "Conic clash detection changed DWG content");
         }
 
         internal static void CheckClearance(Action<bool, string> check)
@@ -121,6 +208,10 @@ namespace AiDwgCore.Tests
             {
                 double x = Cos(r), y = Sin(r);
                 Gap(Oval(5, 2, rotation: r), Oval(3, 1, 8.25 * x, 8.25 * y, rotation: r), .25, "Rotated separation");
+                // The parallel support lines with normal (x,y) are exactly .25 apart.
+                double d1 = Sqrt(25 * x * x + 4 * y * y), d2 = Sqrt(x * x + 9 * y * y);
+                var offset = Oval(1, 3, 25 * x / d1 + x / d2 + .25 * x, 4 * y / d1 + 9 * y / d2 + .25 * y);
+                Gap(Oval(5, 2), offset, .25, "Common normal away from both axes");
             }
         }
     }
