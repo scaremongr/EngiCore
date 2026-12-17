@@ -41,6 +41,11 @@ namespace AiDwgCore.Builder
             if (block?.Entities == null || block.Entities.Count < 2)
                 return 0;
 
+            double mmPerUnit = (block.Layout?.IsPaperSpace == true || block.Document == null)
+                ? 1.0
+                : DwgHelpers.GetUnitToMetersFromHeader(block.Document) * 1000.0;
+            double unitsPerMm = 1.0 / mmPerUnit;
+
             var slots = new List<LabelSlot>();
             var obstacleTree = new RTree2D<Entity>();
             var lineSegs = new List<(XY a, XY b)>();
@@ -56,8 +61,8 @@ namespace AiDwgCore.Builder
                 bool isCalloutLayer = lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       lyr.IndexOf("Расчёт", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       lyr.IndexOf("Leader", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (isCalloutLayer && ent is Line ln && Math.Abs(ln.StartPoint.Y - ln.EndPoint.Y) < 1e-3 &&
-                    Math.Abs(ln.EndPoint.X - ln.StartPoint.X) > 1.0)
+                if (isCalloutLayer && ent is Line ln && Math.Abs(ln.StartPoint.Y - ln.EndPoint.Y) < 1e-3 * unitsPerMm &&
+                    Math.Abs(ln.EndPoint.X - ln.StartPoint.X) > 1.0 * unitsPerMm)
                 {
                     shelfLines.Add(ln);
                 }
@@ -80,7 +85,7 @@ namespace AiDwgCore.Builder
                 if (ent is TextEntity te)
                 {
                     string txt = (te.Value ?? "").Trim();
-                    if (string.IsNullOrEmpty(txt) || te.Height <= 1e-5) continue;
+                    if (string.IsNullOrEmpty(txt) || te.Height <= 1e-5 * unitsPerMm) continue;
 
                     TextMetrics.ResolveTextEntityPlacement(te, Xform2D.Identity,
                         out XY anchor, out var att, out double h, out double wf, out double rot);
@@ -102,7 +107,7 @@ namespace AiDwgCore.Builder
                 {
                     if (subTextConsumed.Contains(mt)) continue;
                     string txt = DwgHelpers.GetMTextPlain(mt);
-                    if (string.IsNullOrEmpty(txt) || mt.Height <= 1e-5) continue;
+                    if (string.IsNullOrEmpty(txt) || mt.Height <= 1e-5 * unitsPerMm) continue;
                     XY anchor = new XY(mt.InsertPoint.X, mt.InsertPoint.Y);
                     double wf = TextMetrics.ExtractMTextWidthFactor(mt);
 
@@ -123,19 +128,19 @@ namespace AiDwgCore.Builder
                     // Detect if this MText sits on a BuildGostLeader horizontal shelf — couple shelf, leg(s), and subtext!
                     if (mt.AttachmentPoint == AttachmentPointType.BottomLeft && shelfLines.Count > 0)
                     {
-                        double tolY = Math.Max(1.0, mt.Height * 1.2);
+                        double tolY = Math.Max(1.0 * unitsPerMm, mt.Height * 1.2);
                         var shelf = shelfLines.FirstOrDefault(sl =>
                         {
                             double sy = sl.StartPoint.Y;
                             double minX = Math.Min(sl.StartPoint.X, sl.EndPoint.X);
                             double maxX = Math.Max(sl.StartPoint.X, sl.EndPoint.X);
-                            return anchor.Y >= sy - 0.2 && anchor.Y <= sy + tolY &&
+                            return anchor.Y >= sy - 0.2 * unitsPerMm && anchor.Y <= sy + tolY &&
                                    anchor.X >= minX - mt.Height && anchor.X <= maxX + mt.Height;
                         });
                         if (shelf != null)
                         {
                             slot.CoupledShelf = shelf;
-                            double legTol = Math.Max(0.5, mt.Height * 0.5);
+                            double legTol = Math.Max(0.5 * unitsPerMm, mt.Height * 0.5);
                             foreach (var leg in leaderLegs)
                             {
                                 var vEnd = leg.Vertices[1].Location;
@@ -149,7 +154,7 @@ namespace AiDwgCore.Builder
                                 !ReferenceEquals(other, mt) &&
                                 other.AttachmentPoint == AttachmentPointType.TopLeft &&
                                 Math.Abs(other.InsertPoint.X - mt.InsertPoint.X) <= mt.Height * 0.8 &&
-                                other.InsertPoint.Y <= shelf.StartPoint.Y + 0.2 &&
+                                other.InsertPoint.Y <= shelf.StartPoint.Y + 0.2 * unitsPerMm &&
                                 other.InsertPoint.Y >= shelf.StartPoint.Y - mt.Height * 1.4);
                             if (subMt != null)
                             {
@@ -165,7 +170,7 @@ namespace AiDwgCore.Builder
                 {
                     string txt = DwgHelpers.CleanMText(ml.ContextData.TextLabel ?? "");
                     if (string.IsNullOrEmpty(txt)) continue;
-                    double th = ml.ContextData.TextHeight > 0 ? ml.ContextData.TextHeight : 2.5;
+                    double th = ml.ContextData.TextHeight > 0 ? ml.ContextData.TextHeight : 2.5 * unitsPerMm;
                     XY anchor = new XY(ml.ContextData.TextLocation.X, ml.ContextData.TextLocation.Y);
 
                     slots.Add(new LabelSlot
@@ -190,7 +195,7 @@ namespace AiDwgCore.Builder
                 {
                     // Treat equipment symbols & axis bubbles as obstacles that free labels shouldn't cover
                     var b = GeometryMath2D.ComputeEntityBounds(ins, Xform2D.Identity);
-                    if (b.IsValid && b.Width < 15000 && b.Height < 15000)
+                    if (b.IsValid && b.Width < 15000 * unitsPerMm && b.Height < 15000 * unitsPerMm)
                         obstacleTree.Insert(b, ins);
                 }
                 else if (ent is Line obsLn && !isStampOrTable && lineSegs.Count < 3000)
@@ -230,7 +235,7 @@ namespace AiDwgCore.Builder
                         }
                     }
                 }
-                else if (ent is Circle obsCir && !isStampOrTable && obsCir.Radius > 1e-3 && lineSegs.Count < 6000)
+                else if (ent is Circle obsCir && !isStampOrTable && obsCir.Radius > 1e-3 * unitsPerMm && lineSegs.Count < 6000)
                 {
                     if (layerName.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
                         layerName.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0)
@@ -248,7 +253,7 @@ namespace AiDwgCore.Builder
                         }
                     }
                 }
-                else if (ent is Arc obsArc && !isStampOrTable && obsArc.Radius > 1e-3 && lineSegs.Count < 6000)
+                else if (ent is Arc obsArc && !isStampOrTable && obsArc.Radius > 1e-3 * unitsPerMm && lineSegs.Count < 6000)
                 {
                     if (layerName.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
                         layerName.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0)
@@ -300,7 +305,7 @@ namespace AiDwgCore.Builder
                 double pad = slot.CapHeight * paddingFactor;
                 bool checkLines = lineTree != null && slot.CoupledShelf == null &&
                                   !(slot.Entity is MText mtMasked && mtMasked.BackgroundFillFlags != BackgroundFillFlags.None);
-                if (!HasCollision(slot.CurrentObb, pad, slot.CapHeight, placedTree, obstacleTree, checkLines ? lineSegs : null, checkLines ? lineTree : null))
+                if (!HasCollision(slot.CurrentObb, pad, slot.CapHeight, unitsPerMm, placedTree, obstacleTree, checkLines ? lineSegs : null, checkLines ? lineTree : null))
                 {
                     placedTree.Insert(slot.CurrentObb.ToAabb(), slot);
                     continue;
@@ -330,7 +335,7 @@ namespace AiDwgCore.Builder
                             slot.PlainText, candAnchor, slot.CapHeight,
                             slot.WidthFactor, slot.RotationRad, slot.Attachment, slot.WrapWidth);
 
-                        if (!HasCollision(candObb, pad, slot.CapHeight, placedTree, obstacleTree, checkLines ? lineSegs : null, checkLines ? lineTree : null))
+                        if (!HasCollision(candObb, pad, slot.CapHeight, unitsPerMm, placedTree, obstacleTree, checkLines ? lineSegs : null, checkLines ? lineTree : null))
                         {
                             bestAnchor = candAnchor;
                             bestObb = candObb;
@@ -341,7 +346,7 @@ namespace AiDwgCore.Builder
                     if (foundClean) break;
                 }
 
-                if (foundClean && GeometryMath2D.Distance(bestAnchor, slot.OriginalAnchor) > 1e-4)
+                if (foundClean && GeometryMath2D.Distance(bestAnchor, slot.OriginalAnchor) > 1e-4 * unitsPerMm)
                 {
                     ApplyNewAnchor(slot, bestAnchor);
                     slot.CurrentObb = bestObb;
@@ -358,6 +363,7 @@ namespace AiDwgCore.Builder
             Obb2D candidate,
             double pad,
             double capHeight,
+            double unitsPerMm,
             RTree2D<LabelSlot> placedLabels,
             RTree2D<Entity> symbolObstacles,
             List<(XY a, XY b)> lineSegs,
@@ -387,14 +393,14 @@ namespace AiDwgCore.Builder
                     aabb.MinY + capHeight * 0.22,
                     aabb.MaxX - capHeight * 0.16,
                     aabb.MaxY - capHeight * 0.22);
-                if (core.IsValid && core.Width > 1e-3 && core.Height > 1e-3)
+                if (core.IsValid && core.Width > 1e-3 * unitsPerMm && core.Height > 1e-3 * unitsPerMm)
                 {
                     foreach (var hit in lineTree.Query(core))
                     {
                         var seg = lineSegs[hit.Value];
                         double segLen = GeometryMath2D.Distance(seg.a, seg.b);
                         if (segLen < capHeight * 0.25) continue;
-                        if (SegmentCrossesBoxInterior(seg.a, seg.b, core, capHeight * 0.20))
+                        if (SegmentCrossesBoxInterior(seg.a, seg.b, core, capHeight * 0.20, unitsPerMm))
                             return true;
                     }
                 }
@@ -403,15 +409,15 @@ namespace AiDwgCore.Builder
             return false;
         }
 
-        private static bool SegmentCrossesBoxInterior(XY a, XY b, Box2D box, double minClipLen = 0.0)
+        private static bool SegmentCrossesBoxInterior(XY a, XY b, Box2D box, double minClipLen = 0.0, double unitsPerMm = 1.0)
         {
             double dx = b.X - a.X, dy = b.Y - a.Y;
             double segLen = Math.Sqrt(dx * dx + dy * dy);
-            if (segLen < 1e-7) return false;
+            if (segLen < 1e-7 * unitsPerMm) return false;
             double t0 = 0.0, t1 = 1.0;
             bool Clip(double p, double q)
             {
-                if (Math.Abs(p) < 1e-9) return q >= 0.0;
+                if (Math.Abs(p) < 1e-9 * unitsPerMm) return q >= 0.0;
                 double r = q / p;
                 if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
                 else { if (r < t0) return false; if (r < t1) t1 = r; }
@@ -422,7 +428,7 @@ namespace AiDwgCore.Builder
             if (!Clip(-dy, a.Y - box.MinY)) return false;
             if (!Clip(dy, box.MaxY - a.Y)) return false;
             double clippedLen = (t1 - t0) * segLen;
-            if (minClipLen > 1e-6)
+            if (minClipLen > 1e-6 * unitsPerMm)
                 return clippedLen > minClipLen;
             return (t1 - t0) > 0.02 && t0 > 0.01 && t1 < 0.99;
         }

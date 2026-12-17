@@ -948,7 +948,8 @@ namespace AiDwgCore.Builder
             {
                 var p1 = ParseXYZ(spec["p1"] ?? spec["start"] ?? spec["from"]);
                 var p2 = ParseXYZ(spec["p2"] ?? spec["end"] ?? spec["to"]);
-                double offset = ToDouble(spec["offset"], 8.0 * effScale);
+                double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+                double offset = ToDouble(spec["offset"], 8.0 * effScale / mmPerUnit);
                 XYZ defPt;
                 if (spec["dim_point"] != null)
                 {
@@ -1103,7 +1104,10 @@ namespace AiDwgCore.Builder
             var style = dim.Style ?? GostStandards.EnsureGostDimStyle(doc, effScale);
             dim.Style = style;
 
-            double styleScale = (style != null && style.ScaleFactor > 1e-6) ? style.ScaleFactor : Math.Max(0.1, effScale);
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double styleScale = (style != null && style.ScaleFactor > 1e-6)
+                ? style.ScaleFactor
+                : Math.Max(1e-6, Math.Max(0.1, effScale) / mmPerUnit);
             double textH = ((style != null && style.TextHeight > 1e-6) ? style.TextHeight : 2.5) * styleScale;
             double tickSz = ((style != null && (style.TickSize > 1e-6 || style.ArrowSize > 1e-6))
                 ? Math.Max(style.TickSize, style.ArrowSize)
@@ -1116,9 +1120,16 @@ namespace AiDwgCore.Builder
 
             string FormatVal(double val)
             {
+                string fmt;
+                if (mmPerUnit >= 500.0)
+                    fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                else if (mmPerUnit > 2.0)
+                    fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                else
+                    fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
                 if (!string.IsNullOrWhiteSpace(dim.Text) && dim.Text != "<>")
-                    return DwgHelpers.CleanMText(dim.Text).Replace("<>", Math.Round(val, 0).ToString(System.Globalization.CultureInfo.InvariantCulture));
-                return Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    return DwgHelpers.CleanMText(dim.Text).Replace("<>", fmt);
+                return fmt;
             }
 
             string blkName = $"*D{_dimBlkSeq++}";

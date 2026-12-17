@@ -389,11 +389,12 @@ namespace AiDwgCore.Core
 
             var textStyle = EnsureGostTextStyle(doc);
             var tickBlk = EnsureArchTickBlock(doc);
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
 
             var dsNew = new DimensionStyle(name)
             {
                 Style = textStyle,
-                ScaleFactor = Math.Max(0.1, scaleDenom),
+                ScaleFactor = Math.Max(1e-6, Math.Max(0.1, scaleDenom) / mmPerUnit),
                 TextHeight = 2.5,
                 ArrowSize = 2.0,
                 TickSize = 1.8,

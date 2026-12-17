@@ -54,6 +54,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad01_xref_block_ownership");
             CadSceneTests.CheckUnits(dir, Assert);
             passed.Add("cad02_model_paper_and_origin");
+            CadSceneTests.CheckUnitsAutoDimsAndLayout(dir, Assert);
+            passed.Add("cad02_units_dims_and_layout");
             CadSceneTests.CheckSnaps(dir, Assert);
             passed.Add("cad03_arc_snaps_and_transforms");
             CadSceneTests.CheckArrayBounds(dir, Assert);
