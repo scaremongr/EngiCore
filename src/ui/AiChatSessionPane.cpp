@@ -1399,6 +1399,16 @@ void AiChatSessionPane::setupUi()
 
     auto *attachHeaderRow = new QHBoxLayout();
     attachHeaderRow->setSpacing(3);
+    mAttachCollapseBtn = new QToolButton(mAttachBar);
+    mAttachCollapseBtn->setObjectName(QStringLiteral("aiAttachCollapseBtn"));
+    mAttachCollapseBtn->setAutoRaise(true);
+    mAttachCollapseBtn->setCursor(Qt::PointingHandCursor);
+    mAttachCollapseBtn->setFixedSize(20, 20);
+    mAttachCollapseBtn->setText(QStringLiteral("▾"));
+    mAttachCollapseBtn->setToolTip(tr("Свернуть или развернуть панель прикреплённых файлов и папок"));
+    connect(mAttachCollapseBtn, &QToolButton::clicked, this, [this]() {
+        setAttachBarCollapsed(!mAttachBarCollapsed);
+    });
     mAttachLabel = new QLabel(tr("Прикреплённые документы:"), mAttachBar);
     mAttachActionsBtn = new QPushButton(tr("⚡ Действия"), mAttachBar);
     mAttachActionsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -1410,26 +1420,33 @@ void AiChatSessionPane::setupUi()
     mRegisterCorrBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     mRegisterCorrBtn->setToolTip(tr("Распознать прикреплённый скан/файл и создать запись в корреспонденции"));
     mRegisterCorrBtn->setVisible(false);
-    auto *reviewDocsBtn = new QPushButton(tr("Ревью"), mAttachBar);
-    reviewDocsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    reviewDocsBtn->setToolTip(tr("Запустить инженерное ревью прикреплённых документов и файлов"));
+    mReviewDocsBtn = new QPushButton(tr("Ревью"), mAttachBar);
+    mReviewDocsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mReviewDocsBtn->setToolTip(tr("Запустить инженерное ревью прикреплённых документов и файлов"));
     auto *clearDocsBtn = new QPushButton(tr("Сброс"), mAttachBar);
     clearDocsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     connect(mRegisterCorrBtn, &QPushButton::clicked, this, &AiChatSessionPane::onRegisterScanInCorrespondenceClicked);
-    connect(reviewDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onReviewAttachedDocsClicked);
+    connect(mReviewDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onReviewAttachedDocsClicked);
     connect(clearDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onClearAttachedDocsClicked);
+    attachHeaderRow->addWidget(mAttachCollapseBtn, 0);
     attachHeaderRow->addWidget(mAttachLabel, 1);
     attachHeaderRow->addWidget(mAttachActionsBtn, 0);
     attachHeaderRow->addWidget(mRegisterCorrBtn, 0);
-    attachHeaderRow->addWidget(reviewDocsBtn, 0);
+    attachHeaderRow->addWidget(mReviewDocsBtn, 0);
     attachHeaderRow->addWidget(clearDocsBtn, 0);
     attachOuter->addLayout(attachHeaderRow);
 
+    mAttachBodyWidget = new QWidget(mAttachBar);
+    mAttachBodyWidget->setObjectName(QStringLiteral("aiAttachBodyWidget"));
+    auto *attachBodyLayout = new QVBoxLayout(mAttachBodyWidget);
+    attachBodyLayout->setContentsMargins(0, 0, 0, 0);
+    attachBodyLayout->setSpacing(2);
+
     mAttachChipsLayout = new QHBoxLayout();
     mAttachChipsLayout->setSpacing(3);
-    attachOuter->addLayout(mAttachChipsLayout);
+    attachBodyLayout->addLayout(mAttachChipsLayout);
 
-    mAttachHintLabel = new QLabel(mAttachBar);
+    mAttachHintLabel = new QLabel(mAttachBodyWidget);
     mAttachHintLabel->setWordWrap(true);
     {
         QFont hf = mAttachHintLabel->font();
@@ -1437,7 +1454,9 @@ void AiChatSessionPane::setupUi()
         mAttachHintLabel->setFont(hf);
     }
     mAttachHintLabel->setVisible(false);
-    attachOuter->addWidget(mAttachHintLabel);
+    attachBodyLayout->addWidget(mAttachHintLabel);
+
+    attachOuter->addWidget(mAttachBodyWidget);
 
     mAttachBar->setVisible(false);
     root->addWidget(mAttachBar);
@@ -1765,6 +1784,9 @@ void AiChatSessionPane::attachDocuments(const QList<QPair<int, QString>> &docs, 
             added++;
         }
     }
+    if (added > 0) {
+        mAttachBarCollapsed = false;
+    }
     updateAttachmentsBar();
 
     if (added > 0 && !startReview) {
@@ -1791,6 +1813,9 @@ void AiChatSessionPane::attachLocalFiles(const QStringList &filePaths)
             addedNames.append(fi.fileName().toHtmlEscaped());
             added++;
         }
+    }
+    if (added > 0) {
+        mAttachBarCollapsed = false;
     }
     updateAttachmentsBar();
     raise();
@@ -1827,6 +1852,9 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
             added++;
         }
     }
+    if (added > 0) {
+        mAttachBarCollapsed = false;
+    }
     updateAttachmentsBar();
     raise();
     show();
@@ -1834,10 +1862,59 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
     if (added > 0) {
         mSessionDirty = true;
         appendSystemNote(tr("Прикреплено локальных папок: <b>%1</b> (%2). "
-                            "ИИ-инженер получил безопасный доступ <b>только для чтения</b> строго внутри указанной папки. "
+                            "ИИ-инженер получил безопасный доступ строго внутри указанной папки (чтение и сохранение результатов; в Режиме плана изменения сначала собираются на утверждение). "
                             "Напишите задачу (например, «переработай документы из папки и загрузи в проект …») или выберите действие в «⚡ Действия ▾».")
                              .arg(added)
                              .arg(addedDescs.join(QStringLiteral(", "))));
+    }
+}
+
+void AiChatSessionPane::setAttachBarCollapsed(bool collapsed)
+{
+    mAttachBarCollapsed = collapsed;
+    if (mAttachCollapseBtn) {
+        mAttachCollapseBtn->setText(collapsed ? QStringLiteral("▸") : QStringLiteral("▾"));
+        mAttachCollapseBtn->setToolTip(collapsed
+                                           ? tr("Развернуть панель прикреплённых файлов и папок")
+                                           : tr("Свернуть панель прикреплённых файлов и папок"));
+    }
+    if (mAttachBodyWidget) {
+        mAttachBodyWidget->setVisible(!collapsed);
+    }
+    if (mAttachActionsBtn) {
+        mAttachActionsBtn->setVisible(!collapsed);
+    }
+    if (mReviewDocsBtn) {
+        mReviewDocsBtn->setVisible(!collapsed);
+    }
+    if (mRegisterCorrBtn) {
+        mRegisterCorrBtn->setVisible(!collapsed && !mAttachedLocalFiles.isEmpty());
+    }
+    if (mAttachLabel) {
+        QStringList labelParts;
+        if (!mAttachedDocs.isEmpty()) labelParts << tr("БД: %1").arg(mAttachedDocs.size());
+        if (!mAttachedLocalFolders.isEmpty()) labelParts << tr("папок: %1").arg(mAttachedLocalFolders.size());
+        if (!mAttachedLocalFiles.isEmpty()) labelParts << tr("файлов: %1").arg(mAttachedLocalFiles.size());
+        const QString summary = labelParts.join(QStringLiteral(", "));
+        if (collapsed && !summary.isEmpty()) {
+            QString singleName;
+            if (mAttachedLocalFolders.size() == 1 && mAttachedDocs.isEmpty() && mAttachedLocalFiles.isEmpty()) {
+                singleName = QFileInfo(mAttachedLocalFolders.first()).fileName();
+            } else if (mAttachedLocalFiles.size() == 1 && mAttachedDocs.isEmpty() && mAttachedLocalFolders.isEmpty()) {
+                singleName = QFileInfo(mAttachedLocalFiles.first()).fileName();
+            }
+            mAttachLabel->setText(singleName.isEmpty()
+                                      ? tr("Прикреплено (%1) — нажмите ▸ для просмотра").arg(summary)
+                                      : tr("Прикреплено (%1: «%2») — нажмите ▸ для просмотра").arg(summary, singleName));
+        } else if (labelParts.size() > 1) {
+            mAttachLabel->setText(tr("Прикреплено (%1):").arg(summary));
+        } else if (!mAttachedLocalFolders.isEmpty()) {
+            mAttachLabel->setText(tr("Прикреплённые папки (%1):").arg(mAttachedLocalFolders.size()));
+        } else if (!mAttachedLocalFiles.isEmpty()) {
+            mAttachLabel->setText(tr("Прикреплённые файлы (%1):").arg(mAttachedLocalFiles.size()));
+        } else {
+            mAttachLabel->setText(tr("Прикреплённые документы (%1):").arg(mAttachedDocs.size()));
+        }
     }
 }
 
@@ -1852,9 +1929,12 @@ void AiChatSessionPane::updateAttachmentsBar()
     const int totalCount = mAttachedDocs.size() + mAttachedLocalFiles.size() + mAttachedLocalFolders.size();
     mAttachBar->setVisible(totalCount > 0);
     if (mRegisterCorrBtn) {
-        mRegisterCorrBtn->setVisible(!mAttachedLocalFiles.isEmpty());
+        mRegisterCorrBtn->setVisible(!mAttachBarCollapsed && !mAttachedLocalFiles.isEmpty());
     }
-    if (totalCount == 0) return;
+    if (totalCount == 0) {
+        mAttachBarCollapsed = false;
+        return;
+    }
 
     QStringList labelParts;
     if (!mAttachedDocs.isEmpty()) labelParts << tr("БД: %1").arg(mAttachedDocs.size());
@@ -2138,6 +2218,7 @@ void AiChatSessionPane::updateAttachmentsBar()
             mAttachHintLabel->setVisible(true);
         }
     }
+    setAttachBarCollapsed(mAttachBarCollapsed);
 }
 
 void AiChatSessionPane::onReviewAttachedDocsClicked()
@@ -2181,6 +2262,7 @@ void AiChatSessionPane::onClearAttachedDocsClicked()
     mAnnouncedAttachedPlots.clear();
     mAnnouncedAttachedFiles.clear();
     mAnnouncedAttachedFolders.clear();
+    mAttachBarCollapsed = false;
     updateAttachmentsBar();
 }
 
@@ -3380,7 +3462,9 @@ void AiChatSessionPane::updateStagingBar()
 {
     if (!mStagingBar) return;
     const int count = mStagedActions.size();
-    mStagingBar->setVisible(count > 0 || mApplyingPlan);
+    // Do not pop up the Plan Review bar with active "Approve" buttons mid-generation;
+    // wait until the assistant turn finishes (or while plan execution itself is running).
+    mStagingBar->setVisible(mApplyingPlan || (!mBusy && count > 0));
     if (mReviewBtn) mReviewBtn->setEnabled(!mApplyingPlan);
     if (mApproveBtn) mApproveBtn->setEnabled(!mApplyingPlan);
     if (mDiscardBtn) mDiscardBtn->setEnabled(!mApplyingPlan);
@@ -3388,9 +3472,25 @@ void AiChatSessionPane::updateStagingBar()
         return;
     }
     if (count > 0) {
-        mStagingLabel->setText(tr("План изменений (черновик): %1 %2 — в Базу проектов ещё не сохранено")
+        bool hasDbActions = false;
+        bool hasLocalActions = false;
+        for (const auto &act : mStagedActions) {
+            if (act.toolName == QLatin1String("save_local_file")) {
+                hasLocalActions = true;
+            } else {
+                hasDbActions = true;
+            }
+        }
+        QString statusTail = tr("изменения ещё не применены");
+        if (hasLocalActions && !hasDbActions) {
+            statusTail = tr("в прикреплённую папку ещё не сохранено");
+        } else if (hasDbActions && !hasLocalActions) {
+            statusTail = tr("в Базу проектов ещё не сохранено");
+        }
+        mStagingLabel->setText(tr("План изменений (черновик): %1 %2 — %3")
                                    .arg(count)
-                                   .arg(count == 1 ? tr("действие") : (count < 5 ? tr("действия") : tr("действий"))));
+                                   .arg(count == 1 ? tr("действие") : (count < 5 ? tr("действия") : tr("действий")),
+                                        statusTail));
     }
     emit statusChanged(mCurrentSessionId);
 }
@@ -8195,7 +8295,8 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
         const QString t = p.trimmed();
         if (t.isEmpty()) return QString();
         if (t.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive) ||
-            t.startsWith(QLatin1String("gen:"), Qt::CaseInsensitive)) return t.toLower();
+            t.startsWith(QLatin1String("gen:"), Qt::CaseInsensitive) ||
+            t.startsWith(QLatin1String("local:"), Qt::CaseInsensitive)) return t.toLower();
         return QDir::cleanPath(t).toLower();
     };
 
@@ -8216,9 +8317,57 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
         if (!im.targetKey.isEmpty()) supersedeKeys.insert(normKey(im.targetKey));
     }
 
-    if (!imgs.isEmpty() && !isZoomOnlyCrop) {
-        // Only supersede previews belonging to the EXACT SAME target/plot/input file being re-edited,
-        // NEVER wipe out previews of earlier distinct drawings/documents generated in the same turn!
+    QList<AiChatImageItem> effectiveImgs = imgs;
+    QList<AiChatFileCard> effectiveFiles = files;
+
+    if (!effectiveFiles.isEmpty()) {
+        // First prune obsolete files from EARLIER steps only (never let sibling outputs from
+        // the same tool call — e.g. build_gost_docx returning both .pdf and .docx — delete each other!).
+        QSet<QString> batchKinds;
+        for (const auto &fc : effectiveFiles) {
+            if (!fc.kind.isEmpty()) batchKinds.insert(fc.kind.toLower());
+        }
+        QStringList inheritedTargetKeys;
+        for (int i = mTurnFinalFiles.size() - 1; i >= 0; --i) {
+            const auto &ex = mTurnFinalFiles.at(i);
+            const QString exKey = normKey(ex.filePath);
+            const QString exTk = normKey(ex.targetKey);
+            const bool samePathOrChain = !exKey.isEmpty() && supersedeKeys.contains(exKey);
+            const bool sameLogicalDoc = !exTk.isEmpty() &&
+                                        batchKinds.contains(ex.kind.toLower()) &&
+                                        supersedeKeys.contains(exTk);
+            if (samePathOrChain || sameLogicalDoc) {
+                if (!exTk.isEmpty()) {
+                    supersedeKeys.insert(exTk);
+                    inheritedTargetKeys.append(ex.targetKey);
+                }
+                if (!exKey.isEmpty()) {
+                    supersedeKeys.insert(exKey);
+                }
+                mTurnFinalFiles.removeAt(i);
+            }
+        }
+        if (!inheritedTargetKeys.isEmpty()) {
+            const QString canonicalInherited = inheritedTargetKeys.first();
+            for (auto &fc : effectiveFiles) {
+                if (fc.targetKey.isEmpty()) fc.targetKey = canonicalInherited;
+            }
+            for (auto &im : effectiveImgs) {
+                if (im.targetKey.isEmpty()) im.targetKey = canonicalInherited;
+            }
+        }
+        QSet<QString> presentPaths;
+        for (const auto &ex : mTurnFinalFiles) presentPaths.insert(normKey(ex.filePath));
+        for (const auto &fc : effectiveFiles) {
+            const QString fk = normKey(fc.filePath);
+            if (!fk.isEmpty() && presentPaths.contains(fk)) continue;
+            mTurnFinalFiles.append(fc);
+            if (!fk.isEmpty()) presentPaths.insert(fk);
+        }
+    }
+
+    if (!effectiveImgs.isEmpty() && !isZoomOnlyCrop) {
+        // Prune previews belonging to any earlier superseded targetKey, source DWG, or plot ID.
         if (!supersedeKeys.isEmpty()) {
             for (int i = mTurnFinalImages.size() - 1; i >= 0; --i) {
                 const QString existingKey = normKey(mTurnFinalImages.at(i).targetKey);
@@ -8237,7 +8386,7 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
         // If this drawing has formatted Paper Space sheet(s), prefer them in the final summary gallery
         // instead of duplicating every drawing with a raw Model-space card right beside its GOST sheet.
         bool hasPrimarySheet = false;
-        for (const auto &im : imgs) {
+        for (const auto &im : effectiveImgs) {
             if (!im.isAuxiliaryModel) {
                 hasPrimarySheet = true;
                 break;
@@ -8247,7 +8396,7 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
         QSet<QString> existingImgPaths;
         for (const auto &ex : mTurnFinalImages) existingImgPaths.insert(normKey(ex.filePath));
 
-        for (const auto &im : imgs) {
+        for (const auto &im : effectiveImgs) {
             if (hasPrimarySheet && im.isAuxiliaryModel) continue;
             const QString ik = normKey(im.filePath);
             if (ik.isEmpty() || existingImgPaths.contains(ik)) continue;
@@ -8257,39 +8406,45 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
             }
         }
     }
-
-    if (!files.isEmpty()) {
-        // First prune obsolete files from EARLIER steps only (never let sibling outputs from
-        // the same tool call — e.g. build_gost_docx returning both .pdf and .docx — delete each other!).
-        QSet<QString> batchKinds;
-        for (const auto &fc : files) {
-            if (!fc.kind.isEmpty()) batchKinds.insert(fc.kind.toLower());
-        }
-        for (int i = mTurnFinalFiles.size() - 1; i >= 0; --i) {
-            const auto &ex = mTurnFinalFiles.at(i);
-            const QString exKey = normKey(ex.filePath);
-            const QString exTk = normKey(ex.targetKey);
-            const bool samePathOrChain = !exKey.isEmpty() && supersedeKeys.contains(exKey);
-            const bool sameLogicalDoc = !exTk.isEmpty() &&
-                                        batchKinds.contains(ex.kind.toLower()) &&
-                                        supersedeKeys.contains(exTk);
-            if (samePathOrChain || sameLogicalDoc) {
-                mTurnFinalFiles.removeAt(i);
-            }
-        }
-        QSet<QString> presentPaths;
-        for (const auto &ex : mTurnFinalFiles) presentPaths.insert(normKey(ex.filePath));
-        for (const auto &fc : files) {
-            const QString fk = normKey(fc.filePath);
-            if (!fk.isEmpty() && presentPaths.contains(fk)) continue;
-            mTurnFinalFiles.append(fc);
-            if (!fk.isEmpty()) presentPaths.insert(fk);
-        }
-    }
 }
 
 void AiChatSessionPane::flushTurnFinalVisualsIfAny()
 {
+    if (!mCurrentTurnStagedActionIds.isEmpty() && (!mTurnFinalImages.isEmpty() || !mTurnFinalFiles.isEmpty())) {
+        QHash<QString, QString> activeDraftByLocalTarget;
+        for (const AiStagedAction &act : mStagedActions) {
+            if (!mCurrentTurnStagedActionIds.contains(act.id)) {
+                continue;
+            }
+            if (act.toolName == QLatin1String("save_local_file")) {
+                const QString tgt = QDir::cleanPath(act.arguments.value(QStringLiteral("target_path")).toString().trimmed()).toLower();
+                const QString draft = QDir::cleanPath(act.arguments.value(QStringLiteral("file_path")).toString().trimmed()).toLower();
+                if (!tgt.isEmpty() && !draft.isEmpty()) {
+                    activeDraftByLocalTarget.insert(QStringLiteral("local:%1").arg(tgt), draft);
+                }
+            }
+        }
+        if (!activeDraftByLocalTarget.isEmpty()) {
+            for (int i = mTurnFinalFiles.size() - 1; i >= 0; --i) {
+                const QString tk = mTurnFinalFiles.at(i).targetKey.trimmed().toLower();
+                if (activeDraftByLocalTarget.contains(tk)) {
+                    const QString fp = QDir::cleanPath(mTurnFinalFiles.at(i).filePath.trimmed()).toLower();
+                    if (fp != activeDraftByLocalTarget.value(tk)) {
+                        mTurnFinalFiles.removeAt(i);
+                    }
+                }
+            }
+            for (int i = mTurnFinalImages.size() - 1; i >= 0; --i) {
+                const QString tk = mTurnFinalImages.at(i).targetKey.trimmed().toLower();
+                if (activeDraftByLocalTarget.contains(tk)) {
+                    const QString srcDwg = QDir::cleanPath(mTurnFinalImages.at(i).sourceDwgPath.trimmed()).toLower();
+                    if (!srcDwg.isEmpty() && srcDwg != activeDraftByLocalTarget.value(tk)) {
+                        mTurnFinalImages.removeAt(i);
+                    }
+                }
+            }
+        }
+    }
     if (mTurnFinalImages.isEmpty() && mTurnFinalFiles.isEmpty()) return;
     AiTranscriptEntry e;
     e.kind = AiTranscriptEntry::Kind::Message;
@@ -8938,6 +9093,9 @@ void AiChatSessionPane::onSendClicked()
                 "При необходимости списка файлов используй list_attached_folder.]\n\n%2")
                 .arg(existingFolderCtxLines.join(QStringLiteral("; ")), llmContent);
         }
+    }
+    if (!mAttachedDocs.isEmpty() || !mAttachedLocalFiles.isEmpty() || !mAttachedLocalFolders.isEmpty()) {
+        setAttachBarCollapsed(true);
     }
 
     // Zero-hop active project header + shared project knowledge base (saves 2-3 exploratory tool hops!)
@@ -11198,9 +11356,49 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         if (!stagedPath.isEmpty()) extraKeys.append(stagedPath);
         const int effPlotId = resObjForLog.value(QStringLiteral("plot_id")).toInt(
             tc.arguments.value(QStringLiteral("plot_id")).toInt(0));
+
+        QString canonicalTargetKey;
         if (effPlotId > 0) {
-            extraKeys.append(QStringLiteral("plot:%1").arg(effPlotId));
-        } else if (planModeHeavyFileGeneratorTools().contains(tc.name)) {
+            canonicalTargetKey = QStringLiteral("plot:%1").arg(effPlotId);
+            extraKeys.append(canonicalTargetKey);
+        } else {
+            QString localTarget = resObjForLog.value(QStringLiteral("staged_target_path")).toString().trimmed();
+            if (localTarget.isEmpty() && !mAttachedLocalFolders.isEmpty()) {
+                const bool isEditorTool = planModeFileEditorTools().contains(tc.name);
+                const QString reqOut = extractRequestedLocalOutputPath(tc.arguments, isEditorTool, mAttachedLocalFolders);
+                if (!reqOut.isEmpty()) {
+                    resolveAttachedLocalOutputPath(reqOut, mAttachedLocalFolders, &localTarget);
+                }
+            }
+            if (!localTarget.isEmpty()) {
+                canonicalTargetKey = QStringLiteral("local:%1").arg(QDir::cleanPath(localTarget).toLower());
+                extraKeys.append(canonicalTargetKey);
+            }
+        }
+
+        if (canonicalTargetKey.isEmpty() && !srcInPath.isEmpty()) {
+            const QString srcClean = QDir::cleanPath(srcInPath).toLower();
+            for (int i = mTurnFinalFiles.size() - 1; i >= 0; --i) {
+                if (QDir::cleanPath(mTurnFinalFiles.at(i).filePath).toLower() == srcClean &&
+                    !mTurnFinalFiles.at(i).targetKey.isEmpty()) {
+                    canonicalTargetKey = mTurnFinalFiles.at(i).targetKey;
+                    extraKeys.append(canonicalTargetKey);
+                    break;
+                }
+            }
+            if (canonicalTargetKey.isEmpty()) {
+                for (int i = mTurnFinalImages.size() - 1; i >= 0; --i) {
+                    if (QDir::cleanPath(mTurnFinalImages.at(i).sourceDwgPath).toLower() == srcClean &&
+                        !mTurnFinalImages.at(i).targetKey.isEmpty()) {
+                        canonicalTargetKey = mTurnFinalImages.at(i).targetKey;
+                        extraKeys.append(canonicalTargetKey);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (planModeHeavyFileGeneratorTools().contains(tc.name)) {
             // Re-generating the same brand-new document/drawing (e.g. build_gost_docx called twice with
             // the same code/sheet/name after Vision self-check) produces a new random UID suffix on disk,
             // so assign a stable logical generator key to supersede the earlier rough draft cleanly!
@@ -11217,19 +11415,42 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
                 ? QStringLiteral("gen:%1|%2|%3|%4").arg(tc.name, gCode, gSheet, gName)
                 : QStringLiteral("gen:%1").arg(tc.name);
             extraKeys.append(genKey);
+            if (canonicalTargetKey.isEmpty()) {
+                canonicalTargetKey = genKey;
+            }
+        }
+
+        if (!canonicalTargetKey.isEmpty()) {
             for (auto &im : extractedImages) {
                 if (!im.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
-                    im.targetKey = genKey;
+                    im.targetKey = canonicalTargetKey;
                 }
             }
             for (auto &fc : extractedFiles) {
                 if (!fc.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
-                    fc.targetKey = genKey;
+                    fc.targetKey = canonicalTargetKey;
                 }
             }
         }
 
-        recordTurnFinalVisualsAndFiles(tc.name, extractedImages, extractedFiles, srcInPath, extraKeys);
+        static const QSet<QString> kReadOnlyInspectRenderTools = {
+            QStringLiteral("inspect_dwg"),
+            QStringLiteral("render_dwg"),
+            QStringLiteral("render_dwg_region"),
+            QStringLiteral("inspect_dwg_region"),
+            QStringLiteral("check_drawing_quality"),
+            QStringLiteral("analyze_dwg_layout"),
+            QStringLiteral("audit_dwg_drawing"),
+            QStringLiteral("verify_dwg_drawing")
+        };
+        const bool skipDiagnosticRenderForFinal =
+            kReadOnlyInspectRenderTools.contains(tc.name) &&
+            rawOutPath.isEmpty() &&
+            stagedPath.isEmpty();
+
+        if (!skipDiagnosticRenderForFinal) {
+            recordTurnFinalVisualsAndFiles(tc.name, extractedImages, extractedFiles, srcInPath, extraKeys);
+        }
         if (tc.name == mLastFailedToolName) {
             mLastFailedToolName.clear();
             mConsecutiveSameToolFailures = 0;
@@ -11834,6 +12055,7 @@ void AiChatSessionPane::setBusy(bool busy)
         }
         updateIdleStatusLabel();
     }
+    updateStagingBar();
     emit statusChanged(mCurrentSessionId);
 }
 

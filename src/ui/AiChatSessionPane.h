@@ -58,6 +58,7 @@ struct AiQuickChoice {
 class AICOREUI_EXPORT AiChatSessionPane : public QWidget
 {
     Q_OBJECT
+    friend class tst_AiDrawingUi;
 public:
     explicit AiChatSessionPane(AiAgentService *service,
                                AiBridgeServer *bridge,
@@ -148,6 +149,7 @@ public:
                                            const QString &targetPath,
                                            const QStringList &attachedFolders,
                                            QString *errorOut = nullptr);
+    void setAttachBarCollapsed(bool collapsed);
 
 signals:
     void statusChanged(const QString &sessionId);
@@ -426,12 +428,16 @@ private:
     // Attached VProject documents & local files bar
     QLabel *mDropHintLabel = nullptr;
     QFrame *mAttachBar = nullptr;
+    QToolButton *mAttachCollapseBtn = nullptr;
     QLabel *mAttachLabel = nullptr;
+    QWidget *mAttachBodyWidget = nullptr;
     QLabel *mAttachHintLabel = nullptr;
     QPushButton *mAttachActionsBtn = nullptr;
     QMenu *mAttachActionsMenu = nullptr;
     QPushButton *mRegisterCorrBtn = nullptr;
+    QPushButton *mReviewDocsBtn = nullptr;
     QHBoxLayout *mAttachChipsLayout = nullptr;
+    bool mAttachBarCollapsed = false;
     QList<AiAttachedDoc> mAttachedDocs;
     QStringList mAttachedLocalFiles;
     QStringList mAttachedLocalFolders;
