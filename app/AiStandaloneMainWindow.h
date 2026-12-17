@@ -18,6 +18,7 @@ class AiBridgeServer;
 class AiChangeRegisterWidget;
 class AiChatDockWidget;
 class AiSchedulerManager;
+class AiSecurityAuditWidget;
 class AiWorkspaceExplorer;
 
 /// Independent desktop frontend for AiCore & AiCoreUi (zero VProject / DB dependency).
@@ -64,14 +65,17 @@ private:
     QTabWidget *mCenterTabs = nullptr;
     AiChatDockWidget *mChatDock = nullptr;
     AiChangeRegisterWidget *mChangeRegisterWidget = nullptr;
+    AiSecurityAuditWidget *mSecurityAuditWidget = nullptr;
 
     QAction *mToggleExplorerAct = nullptr;
     QActionGroup *mThemeGroup = nullptr;
 
     QPushButton *mToolsStatusBtn = nullptr;
+    QPushButton *mSecurityStatusBtn = nullptr;
     QPushButton *mDwgStatusBtn = nullptr;
     QPushButton *mMcpStatusBtn = nullptr;
     QPushButton *mSchedStatusBtn = nullptr;
+    quint64 mLastAuditGeneration = 0;
     QTimer *mStatusRefreshTimer = nullptr;
 };
 

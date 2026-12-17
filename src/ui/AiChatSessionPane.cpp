@@ -17,6 +17,8 @@
 #include "AiToolCancellation.h"
 #include "AiTranscriptRenderer.h"
 #include "AiWebTools.h"
+#include "security/AiOutboundEgressGate.h"
+#include "security/AiSecurityAuditCenter.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -8660,6 +8662,19 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
     if (AiPrivacyShield::isLocalPilotProfile()) {
         const AiOutboundSendValidation lpCheck = AiPrivacyShield::validateOutboundLlmSend(
             profile, rawMessages, purpose, projectIds, effPrivacy, mSessionHasConfidentialRecord);
+        AiSecurityAuditEvent sev;
+        sev.channel = purpose;
+        sev.outcome = QStringLiteral("blocked");
+        sev.decisionCode = QStringLiteral("local_pilot_outbound_blocked");
+        sev.basis = lpCheck.blockReason;
+        sev.providerId = profile.id;
+        sev.providerName = profile.displayName;
+        sev.providerTier = AiPrivacyShield::tierCode(AiPrivacyShield::classifyProviderTier(profile));
+        sev.host = QUrl::fromUserInput(profile.baseUrl.trimmed()).host();
+        sev.model = profile.model;
+        sev.projectIds = projectIds;
+        sev.messageCount = rawMessages.size();
+        AiSecurityAuditCenter::instance().recordEvent(sev);
         if (showBlockInChat) {
             setBusy(false);
             appendSystemNote(tr("🔒 <b>Заблокировано локальным профилем пилота:</b><br>%1")
@@ -8682,6 +8697,45 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         return false;
     }
 
+    // SEC02 Egress Gate verification when explicit endpoint URL is configured
+    const QUrl explicitUrl = QUrl::fromUserInput(profile.baseUrl.trimmed());
+    if (!profile.baseUrl.trimmed().isEmpty() && explicitUrl.isValid()) {
+        AiEgressRequest egReq;
+        egReq.purpose = (purpose == QLatin1String("helper"))
+            ? AiOutboundPurpose::HelperModel
+            : (purpose == QLatin1String("compaction") ? AiOutboundPurpose::ContextCompaction : AiOutboundPurpose::PrimaryChat);
+        egReq.primaryUrl = explicitUrl;
+        egReq.profile = profile;
+        egReq.policyContext.runtimeProfile = AiPrivacyShield::runtimeProfile();
+        egReq.policyContext.userConfig = effPrivacy;
+        egReq.policyContext.involvedProjectIds = projectIds;
+        egReq.policyContext.hasConfidentialRecord = mSessionHasConfidentialRecord;
+        egReq.policyContext.containsVisionImages = AiPrivacyShield::messagesContainVisionImages(rawMessages);
+        egReq.policyContext.channel = QStringLiteral("interactive_chat");
+        const AiEgressDecision egDec = AiOutboundEgressGate::evaluateAndAudit(egReq);
+        if (!egDec.allowed) {
+            AiSecurityAuditEvent sev;
+            sev.channel = purpose;
+            sev.outcome = QStringLiteral("blocked");
+            sev.decisionCode = egDec.decisionCode;
+            sev.basis = egDec.reason;
+            sev.providerId = profile.id;
+            sev.providerName = profile.displayName;
+            sev.providerTier = AiPrivacyShield::tierCode(check.tier);
+            sev.host = explicitUrl.host();
+            sev.model = profile.model;
+            sev.projectIds = projectIds;
+            sev.messageCount = rawMessages.size();
+            AiSecurityAuditCenter::instance().recordEvent(sev);
+            if (showBlockInChat) {
+                setBusy(false);
+                appendSystemNote(tr("🛡️ <b>Заблокировано шлюзом исходящих проверок (%1):</b><br>%2")
+                                     .arg(egDec.decisionCode.toHtmlEscaped(), egDec.reason.toHtmlEscaped()), true);
+            }
+            return false;
+        }
+    }
+
     optsInOut.openRouterDenyDataCollection = effPrivacy.openRouterDenyDataCollection;
     optsInOut.openRouterStrictZdr = effPrivacy.openRouterStrictZdr;
 
@@ -8701,6 +8755,19 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
     const AiOutboundSendValidation finalSendCheck = AiPrivacyShield::validateOutboundLlmSend(
         profile, outboundMessagesOut, purpose, projectIds, effPrivacy, mSessionHasConfidentialRecord);
     if (!finalSendCheck.allowed) {
+        AiSecurityAuditEvent sev;
+        sev.channel = purpose;
+        sev.outcome = QStringLiteral("blocked");
+        sev.decisionCode = QStringLiteral("final_outbound_validation_blocked");
+        sev.basis = finalSendCheck.blockReason;
+        sev.providerId = profile.id;
+        sev.providerName = profile.displayName;
+        sev.providerTier = AiPrivacyShield::tierCode(check.tier);
+        sev.host = explicitUrl.host();
+        sev.model = profile.model;
+        sev.projectIds = projectIds;
+        sev.messageCount = outboundMessagesOut.size();
+        AiSecurityAuditCenter::instance().recordEvent(sev);
         if (showBlockInChat) {
             setBusy(false);
             appendSystemNote(tr("🛡️ <b>Отправка остановлена на границе проверки:</b><br>%1")
@@ -8716,7 +8783,53 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
 
     AiPrivacyShield::appendOutboundAuditEntry(
         purpose, profile, projectIds, outboundMessagesOut.size(), approxBytes,
-        stats, zdrApplied, false);
+        stats, zdrApplied, false, QString(), /*recordToSecurityCenter=*/false);
+
+    {
+        AiSecurityAuditEvent sev;
+        sev.channel = purpose;
+        sev.outcome = QStringLiteral("allowed");
+        sev.decisionCode = QStringLiteral("outbound_allowed");
+        sev.basis = applyMasking
+            ? QStringLiteral("Запрос обезличен DLP (%1 замен) и разрешён политикой.").arg(stats.maskedOccurrences)
+            : QStringLiteral("Запрос разрешён политикой контура.");
+        sev.dataClass = mSessionHasConfidentialRecord ? QStringLiteral("restricted") : QStringLiteral("confidential");
+        sev.providerId = profile.id;
+        sev.providerName = profile.displayName;
+        sev.providerTier = AiPrivacyShield::tierCode(check.tier);
+        sev.host = explicitUrl.host();
+        sev.model = profile.model;
+        sev.projectIds = projectIds;
+        sev.messageCount = outboundMessagesOut.size();
+        sev.payloadBytes = approxBytes;
+        sev.imagesSent = stats.imagesSent;
+        sev.imagesStripped = stats.imagesStripped;
+        sev.zdrApplied = zdrApplied;
+        sev.dlpMaskedOccurrences = stats.maskedOccurrences;
+        sev.dlpUniqueTokens = stats.uniqueMaskedItems;
+        sev.outboundMaskedPreview = AiSecurityAuditCenter::buildMaskedMessagesPreview(outboundMessagesOut);
+
+        for (const QString &lf : mAttachedLocalFiles) {
+            sev.sourceFiles.append(QFileInfo(lf).fileName());
+        }
+        for (const AiAttachedDoc &ad : mAttachedDocs) {
+            if (!ad.label.isEmpty()) sev.sourceFiles.append(ad.label);
+        }
+
+        if (applyMasking) {
+            const QString serializedMsgs = QString::fromUtf8(QJsonDocument(outboundMessagesOut).toJson(QJsonDocument::Compact));
+            const QList<AiDlpMaskMappingEntry> snapshot = mDlpVault.snapshotMappings();
+            for (AiDlpMaskMappingEntry entry : snapshot) {
+                const int hits = serializedMsgs.count(entry.token);
+                if (hits > 0) {
+                    entry.occurrences = hits;
+                    sev.maskMappings.append(entry);
+                    sev.categoryCounts[entry.category] = sev.categoryCounts.value(entry.category, 0) + hits;
+                }
+            }
+        }
+        AiSecurityAuditCenter::instance().recordEvent(sev);
+    }
 
     if (applyMasking) {
         updatePrivacyBadge();

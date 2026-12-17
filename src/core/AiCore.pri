@@ -70,6 +70,7 @@ HEADERS += \
     $$PWD/security/AiPortableSecretAndSiemAdapter.h \
     $$PWD/security/AiProviderQualificationController.h \
     $$PWD/security/AiScopedDlpReleaseVault.h \
+    $$PWD/security/AiSecurityAuditCenter.h \
     $$PWD/security/AiSecurityDecisionJournal.h \
     $$PWD/security/AiUnifiedPolicyEngine.h \
     $$PWD/security/AiVisionPrivacyGate.h \
@@ -146,6 +147,7 @@ SOURCES += \
     $$PWD/security/AiPortableSecretAndSiemAdapter.cpp \
     $$PWD/security/AiProviderQualificationController.cpp \
     $$PWD/security/AiScopedDlpReleaseVault.cpp \
+    $$PWD/security/AiSecurityAuditCenter.cpp \
     $$PWD/security/AiSecurityDecisionJournal.cpp \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
     $$PWD/security/AiVisionPrivacyGate.cpp \
