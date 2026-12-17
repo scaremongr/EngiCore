@@ -10,7 +10,7 @@
 
 | Поток | Цель | Ключевой эффект | Карточки | Рекомендуемый порядок |
 |---|---|---|---:|---:|
-| **P6 · Project Twin & Sync** | Единая параметрическая модель проекта (`project_twin.json`), граф зависимостей и каскадная синхронизация между документами | Изменение оси, площади или нагрузки автоматически находит устаревшие DWG/DOCX/XLSX и готовит согласованные правки | `SYNC01–SYNC04` | **1-й** *(база для всего)* |
+| **P6 · Project Twin & Sync** | Единая 2-слойная модель проекта (`project_twin.json`), универсальный движок 2D-компоновки и синхронизация комплекта | Изменение оси, площади или нагрузки находит устаревшие DWG/DOCX/XLSX, а чертежи собираются без координатных галлюцинаций | `SYNC01–SYNC06` | **1-й** *(база для всего)* |
 | **P7 · Next-Gen 2D Arch CAD** | Умные стены/проёмы, лестницы, авто-проекции фасадов/разрезов и визуальный редактор в GUI | Сокращение длины `cad_script` в 3–5 раз и устранение ручных просчётов координат на разрезах | `CADX01–CADX04` | **2-й** |
 | **P8 · 3D & OpenBIM Authoring** | Нативный генератор 3D IFC4 (`IfcBuilder`), 2D-нарезка планов/разрезов из 3D, встроенный 3D-вьюер и опциональный STEP-мост для КД | Настоящий 3D-источник истины вместо ручной увязки планов, разрезов и фасадов в 2D | `BIM3D01–BIM3D04` | **3-й** |
 | **P9 · Calculations & Multi-Agent** | Инженерные калькуляторы (теплопотери, предварительный подбор сечений), оркестрация «команды дисциплин» и сквозной бенчмарк дома | ГИП-оркестратор параллельно ведёт АР/КР/ЭОМ/ОВ/ВОР поверх единого `project_twin.json` | `ORCH01–ORCH03` | **4-й** |
@@ -25,21 +25,27 @@
 
 ---
 
-## Направление P6 · Единая модель проекта и автосинхронизация (`SYNC01–SYNC04`)
+## Направление P6 · Единая модель проекта, автосинхронизация и 2D-проекция (`SYNC01–SYNC06`)
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `SYNC01` | Формат `project_twin.json` (оси, отметки, помещения, проёмы, нагрузки, шифры) | — | Готово (`feat/p6-building-ir`, Windows CI) | `src/core/twin/AiBuildingIr.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
-| `SYNC02` | Граф зависимостей артефактов и контроль устаревания (SHA-256) | `SYNC01` | Готово (`feat/p6-building-ir`, Windows CI) | `src/core/twin/AiProjectTwinSync.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
-| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | Ядро готово (`feat/p6-building-ir`); UI/DWG-хуки — далее | `src/core/twin/AiProjectTwinSync.*` (`sheet_overrides.json`, `buildCascadePlan`, `IR_*`), далее `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp` |
-| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | Ядро готово (`feat/p6-building-ir`); инжект в `AiChatSessionPane` — далее | `src/core/twin/AiProjectTwinSync.*` (`generateProjectDigest`, `findProjectTwinInFolder`), далее `src/ui/AiChatSessionPane.cpp` |
+| `SYNC01` | Формат `project_twin.json` (2-слойное ядро + `IAiTwinDomainPack`, `aec_building_v1`, `door_swing_conflict`) | — | **Готово (`main`, `c99cade`)** | `src/core/twin/AiBuildingIr.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC02` | Граф зависимостей артефактов, семантический diff (включая `parameters`/`nodes`/`constraints`) и контроль устаревания (SHA-256) | `SYNC01` | **Готово (`main`, `c99cade`)** | `src/core/twin/AiProjectTwinSync.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | Ядро готово (`main`, `c99cade`); UI/DWG-хуки — далее | `src/core/twin/AiProjectTwinSync.*` (`sheet_overrides.json`, `buildCascadePlan`, `IR_*`), далее `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp` |
+| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | Ядро готово (`main`, `c99cade`); авто-инжект при прикреплении папки — далее | `src/core/twin/AiProjectTwinSync.*` (`generateProjectDigest`, `findProjectTwinInFolder`), далее `src/ui/AiChatSessionPane.cpp` |
+| `SYNC05` | **Универсальный движок 2D-компоновки + доменные проекторы из Project Twin (`Layer 1` + `Layer 2`)** | `SYNC01–SYNC02` | К работе *(приоритет)* | `src/core/twin/`, `dwg_core/Builder/` (`DatumGrid`, `BoundaryElement`, `ClearanceEnvelope`, `DimensionChain`, `AnnotationPlacer`, `SheetComposer`, `aec_building_v1`, `mech_assembly_v1`) |
+| `SYNC06` | **Обратный мост `extract_twin_from_dwg` для существующих DWG** | `SYNC02` | К работе | `dwg_core/`, `src/core/twin/`, `AiAgentService.cpp` |
 
 ### Детализация `P6`
 *(Двухслойный технический контракт — универсальное ядро `AiProjectTwin` + подключаемые доменные пакеты `IAiTwinDomainPack`, первым из которых идёт `aec_building_v1` с заделом под `mech_assembly_v1`/`aero_v1` — зафиксирован в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md) и примере [`project_twin.example.json`](../../examples/house_2f_pilot/00_Brief/project_twin.example.json).)*
-- **`SYNC01` (`project_twin.json` + двухслойная модель):** версионируемый JSON-двойник рядом с проектом (`00_Brief/project_twin.json`), разделённый на отраслево-нейтральное ядро (`parameters`, `datums.x/y/z`, `nodes`, `constraints`, `artifacts`) и подключаемые пакеты (`domain_data` для `aec_building_v1` и будущих доменов). Новые инструменты `inspect_project_twin` / `update_project_twin` / `validate_project_twin`.
+- **`SYNC01` (`project_twin.json` + двухслойная модель):** версионируемый JSON-двойник рядом с проектом (`00_Brief/project_twin.json`), разделённый на отраслево-нейтральное ядро (`parameters`, `datums.x/y/z`, `nodes`, `constraints`, `artifacts`) и подключаемые пакеты (`domain_data` для `aec_building_v1` и будущих доменов), плюс семантический контроль конфликтов открывания дверей (`door_swing_conflict`). Новые инструменты `inspect_project_twin` / `validate_project_twin`.
 - **`SYNC02` (Граф зависимостей):** фиксация связей `project_twin.json → AR_01_Plan_1F.dwg → EOM_01.dwg (XRef) → BOQ.xlsx → PZ.docx → Album.pdf`. При изменении `project_twin.json` или родительского DWG инструмент `check_project_sync` мгновенно показывает точный список устаревших (stale) артефактов и конкретные затронутые узлы.
 - **`SYNC03` (Управляемый каскад правок):** пакетный сценарий `propagate_project_changes`: формирует по затронутым файлам staging-диффы (перенос/обновление XRef-подосновы, пересчёт таблиц в XLSX/DOCX, перепубликация PDF), выносит единое окно согласования человеку и применяет только подтверждённые версии без поломки ручных доработок.
 - **`SYNC04` (Кросс-чатная память проекта):** при создании нового чата в прикреплённой папке система автоматически подгружает компактный (~1–2k токенов) дайджест `project_twin.json` + статус синхронизации артефактов, убирая необходимость каждый раз перечитывать длинные ТЗ.
+- **`SYNC05` (Универсальный движок 2D-компоновки и доменные проекторы):** детерминированный генератор 2D DWG из валидированного `project_twin.json`, разделённый на два переиспользуемых слоя:
+  - **Слой 1 — отраслево-нейтральный движок геометрии и оформления**: `DatumGrid` (сетки осей/уровней/баз), `BoundaryElement` (контуры, толщины, штриховки, вырезы), `ClearanceEnvelope` / `KeepOutZone` (универсальные зоны зазоров/открывания — одна математика для дверных полотен, створок электрощитов, люков обслуживания и хода подвижных рычагов), `DimensionChain` (автовынос размерных цепей наружу за габарит контура с ярусами без наложений), `AnnotationPlacer` (раскладка марок/выносок без пересечения с геометрией) и `SheetComposer` (автоподбор стандартного масштаба и центрирование вида на листе над штампом).
+  - **Слой 2 — доменные проекторы (`IAiTwinProjection`)**: `aec_building_v1` транслирует стены, проёмы, лестницы, шахты, помещения и сети в примитивы Слоя 1 с учётом профиля стандарта (ГОСТ/СПДС, ISO, ASME); `mech_assembly_v1` транслирует валы, корпуса и крепёж в тот же движок размеров, зазоров и компоновки листа.
+- **`SYNC06` (Обратный мост для готовых DWG без `project_twin.json`):** инструмент `extract_twin_from_dwg` извлекает координатную сетку (`datums`), замкнутые контуры помещений/зон, блоки и атрибуты из существующего стороннего DWG в частичный `project_twin.json`, чтобы кросс-листовая сверка (`check_project_sync`, `reconcile_package`) работала и на унаследованных чертежах.
 
 ---
 
@@ -59,6 +65,7 @@
   - `cad.staircase(bbox, floorsHeight, flights)` — расчёт и прорисовка ступеней, линий обрыва и стрелки подъёма;
   - `cad.roomTag(contourOrBbox, number, name)` — авторасчёт площади `м²` и вставка марки без наложений.
 - **`CADX02`:** инструмент проекций `project_2d_elevations_and_sections` на основе `project_twin.json`: по отметкам этажей, окон и контуру кровли автоматически строит каркас разреза и четырёх фасадов в 2D DWG.
+- **Редактирование существующих чужих DWG и универсальные 2D-инварианты (`DrawingQualityScorer`):** точечные правки готовых DWG без перегенерации идут через `inspect_dwg` + `modify_dwg_geometry` / `edit_dwg_attributes` / `replace_dwg_text` / `fix_dwg_layers` поверх `AiDraftTransaction` (с сохранением пользовательских слоёв и блоков). В `DrawingQualityScorer` добавляются универсальные (не привязанные к одному типу чертежа) 2D-инварианты: коллизии текста/марок с геометрией, наезд размерных цепей внутрь плотного контура, замкнутость штриховок, пересечение дуговых зон открывания/зазоров (`ARC` 90° радиусом 400–1500 мм) с отрезками стен/линий и попадание вида в рабочую область листа над штампом.
 
 ---
 

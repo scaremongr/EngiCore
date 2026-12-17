@@ -2,7 +2,10 @@ name: EngiCore Windows CI
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
+      - 'feat/**'
+      - 'goal/**'
   pull_request:
     branches: [ main ]
   workflow_dispatch:
