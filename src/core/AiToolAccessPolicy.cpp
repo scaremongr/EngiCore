@@ -319,6 +319,10 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");
         list << makeDesc("extract_ifc_boq", "bim", E::ReadInput, false, true, "Extract IFC BOQ (optional XLSX export)");
         list << makeDesc("diff_ifc_models", "bim", E::ReadInput, false, true, "Compare two IFC models");
+        list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect two-layer Project Twin (domain packs: aec_building_v1, mech_assembly_v1, generic) and compact digest");
+        list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Project Twin universal invariants and active domain pack rules (aec_building_v1, mech_assembly_v1, generic)");
+        list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and topologically ordered stale artifacts between two Project Twin versions");
+        list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against Project Twin dependency graph");
         list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
 
         // ── DWG analysis (AiDwgCore managed local CAD) ──────────────────────

@@ -17,6 +17,8 @@
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiVolumeReleaseAssembler.h"
 #include "documents/AiWordDiffRedlineEngine.h"
+#include "twin/AiProjectTwin.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -219,7 +221,9 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         }},
         {QStringLiteral("bim"), {
             QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"),
-            QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim")
+            QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
+            QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
+            QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync")
         }},
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("modify_dwg_geometry"),
@@ -482,6 +486,144 @@ QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), res.toJson()}};
 }
 
+bool loadTwinFromSourceArgs(const QJsonObject &arguments,
+                            const char *fileKey,
+                            const char *folderKey,
+                            const char *inlineKey,
+                            AiProjectTwin &twinOut,
+                            QString *resolvedPathOut,
+                            QString &errOut)
+{
+    const QString fp = arguments.value(QLatin1String(fileKey)).toString().trimmed();
+    if (!fp.isEmpty()) {
+        if (resolvedPathOut) *resolvedPathOut = fp;
+        return AiProjectTwin::loadFromFile(fp, twinOut, &errOut);
+    }
+    if (folderKey != nullptr) {
+        const QString dirPath = arguments.value(QLatin1String(folderKey)).toString().trimmed();
+        if (!dirPath.isEmpty()) {
+            const QString found = AiProjectTwinSync::findProjectTwinInFolder(dirPath, true);
+            if (found.isEmpty()) {
+                errOut = QStringLiteral("В папке '%1' не найден файл project_twin.json.").arg(dirPath);
+                return false;
+            }
+            if (resolvedPathOut) *resolvedPathOut = found;
+            return AiProjectTwin::loadFromFile(found, twinOut, &errOut);
+        }
+    }
+    const QJsonValue inlineVal = arguments.value(QLatin1String(inlineKey));
+    if (inlineVal.isObject()) {
+        return AiProjectTwin::fromJson(inlineVal.toObject(), twinOut, &errOut);
+    }
+    errOut = QStringLiteral("Укажите %1 или %2.").arg(QLatin1String(fileKey), QLatin1String(inlineKey));
+    return false;
+}
+
+QJsonObject execInspectProjectTwinTool(const QJsonObject &arguments)
+{
+    AiProjectTwin twin;
+    QString resolvedPath;
+    QString err;
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", twin, &resolvedPath, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+    const bool includeResolved = arguments.value(QStringLiteral("include_resolved_geometry")).toBool(true);
+    const bool includeDigest = arguments.value(QStringLiteral("include_digest")).toBool(true);
+    const int digestMaxTokens = qBound(128, arguments.value(QStringLiteral("digest_max_tokens")).toInt(1800), 8000);
+
+    QJsonObject result = twin.buildInspectSummary(includeResolved);
+    if (!resolvedPath.isEmpty()) {
+        result.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(resolvedPath));
+    }
+    if (includeDigest) {
+        const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(twin, nullptr, digestMaxTokens);
+        result.insert(QStringLiteral("digest"), digest.toJson());
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}};
+}
+
+QJsonObject execValidateProjectTwinTool(const QJsonObject &arguments)
+{
+    AiProjectTwin twin;
+    QString resolvedPath;
+    QString err;
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", twin, &resolvedPath, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+    QJsonObject resObj = twin.validate().toJson();
+    if (!resolvedPath.isEmpty()) {
+        resObj.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(resolvedPath));
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
+QJsonObject execDiffProjectTwinTool(const QJsonObject &arguments)
+{
+    AiProjectTwin oldTwin;
+    AiProjectTwin newTwin;
+    QString err;
+    if (!loadTwinFromSourceArgs(arguments, "file_path_old", nullptr, "old_twin", oldTwin, nullptr, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+    if (!loadTwinFromSourceArgs(arguments, "file_path_new", nullptr, "new_twin", newTwin, nullptr, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+    const AiTwinDiffReport diff = AiProjectTwinSync::diffProjectTwin(oldTwin, newTwin);
+    if (!diff.ok) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), diff.error}};
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), diff.toJson()}};
+}
+
+QJsonObject execCheckProjectSyncTool(const QJsonObject &arguments)
+{
+    QString twinPath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    const QString folderPath = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (twinPath.isEmpty() && !folderPath.isEmpty()) {
+        twinPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+    }
+    if (twinPath.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Укажите file_path или folder_path к project_twin.json.")}
+        };
+    }
+
+    const QString overridesPath = arguments.value(QStringLiteral("overrides_path")).toString().trimmed();
+    const QString explicitRoot = (!folderPath.isEmpty() &&
+                                  QFileInfo(folderPath).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) != 0)
+        ? folderPath
+        : QString();
+
+    const AiProjectSyncReport syncReport = AiProjectTwinSync::checkProjectSyncFromFile(
+        twinPath, explicitRoot, overridesPath);
+    if (!syncReport.ok) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), syncReport.error}};
+    }
+
+    QJsonObject resObj = syncReport.toJson();
+    const bool includePlan = arguments.value(QStringLiteral("include_cascade_plan")).toBool(true);
+    const bool includeDigest = arguments.value(QStringLiteral("include_digest")).toBool(false);
+    if (includePlan || includeDigest) {
+        AiProjectTwin twin;
+        QString twinErr;
+        if (AiProjectTwin::loadFromFile(twinPath, twin, &twinErr)) {
+            if (includePlan) {
+                AiSheetOverrides ov;
+                const bool hasOv = !overridesPath.isEmpty() && AiSheetOverrides::loadFromFile(overridesPath, ov);
+                const AiCascadePlan plan = AiProjectTwinSync::buildCascadePlan(
+                    twin, syncReport, hasOv ? &ov : nullptr);
+                resObj.insert(QStringLiteral("cascade_plan"), plan.toJson());
+            }
+            if (includeDigest) {
+                const AiProjectDigest dig = AiProjectTwinSync::generateProjectDigest(twin, &syncReport);
+                resObj.insert(QStringLiteral("digest"), dig.toJson());
+            }
+        }
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
 } // namespace
 
 QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope) const
@@ -624,7 +766,7 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     if (hasAny({"dwg", "dxf", "чертеж", "чертёж", "autocad", "xref", "подложк", "коллиз", "штамп", "блок", "уго", "кабел", "воздуховод", "труб", "вентилятор", "светильник", "помещен", "пуэ", "аксонометр", "однолинейн", "армирован", "врс", "профил", "экспликац"})) {
         groups.insert(QStringLiteral("dwg_analysis"));
     }
-    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим"})) {
+    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "mech_assembly", "twin", "двойник", "синхрониз"})) {
         groups.insert(QStringLiteral("bim"));
     }
     if (hasAny({"начерт", "нарису", "постро", "спроектир", "сделай черт", "выпусти черт", "поправь черт", "измени черт", "исправь черт", "атрибут", "слои", "слой", "альбом", "конверт", "ifc", "geojson", "размер", "оси спдс", "аксонометр", "однолинейн", "шкаф", "щит", "профил", "пирог", "гребёнк", "гребенк", "армирован", "врс", "общие данные", "лестниц", "сварн", "план этажа", "облак", "очист", "overkill"})) {
@@ -1632,6 +1774,10 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("recalculate_excel_formulas")) return execRecalculateExcelFormulasTool(arguments);
         if (toolName == QLatin1String("read_pdf_pages")) return execReadPdfPagesTool(arguments);
         if (toolName == QLatin1String("assemble_volume_release")) return execAssembleVolumeReleaseTool(arguments);
+        if (toolName == QLatin1String("inspect_project_twin")) return execInspectProjectTwinTool(arguments);
+        if (toolName == QLatin1String("validate_project_twin")) return execValidateProjectTwinTool(arguments);
+        if (toolName == QLatin1String("diff_project_twin")) return execDiffProjectTwinTool(arguments);
+        if (toolName == QLatin1String("check_project_sync")) return execCheckProjectSyncTool(arguments);
         if (toolName == QLatin1String("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(arguments);
         if (toolName == QLatin1String("inspect_dwg")) return AiDwgEngine::inspectDwg(arguments);
         if (toolName == QLatin1String("audit_dwg")) return AiDwgEngine::auditDwg(arguments);

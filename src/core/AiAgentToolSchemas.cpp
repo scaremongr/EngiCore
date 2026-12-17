@@ -1341,6 +1341,52 @@ QJsonArray AiAgentService::coreToolDefinitions()
         },
         {"volume_code", "output_dir", "volume_base_name", "entries"}));
 
+    tools.append(makeToolDef(
+        "inspect_project_twin",
+        "Load and inspect a two-layer Project Twin project_twin.json model (or inline twin_json): resolves universal datums/nodes/constraints, delegates domain inspection/geometry resolution to the active pack (e.g. aec_building_v1, mech_assembly_v1, generic), and optionally builds a compact (~1-2k token) cross-chat project digest.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Optional local project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
+            {"include_resolved_geometry", propBool("Include resolved wall/shaft/room coordinates in mm (default true).")},
+            {"include_digest", propBool("Include compact project digest for cross-chat memory (default true).")},
+            {"digest_max_tokens", propInt("Maximum estimated tokens for compact project digest (default 1800).")}
+        }));
+
+    tools.append(makeToolDef(
+        "validate_project_twin",
+        "Run deterministic validation on a two-layer Project Twin (or inline twin_json): universal rules (unique IDs, monotonic datums, DAG artifact depends_on cycles, node/constraint refs) plus pluggable domain pack rules (e.g. aec_building_v1 openings/shafts/areas/MEP).",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Optional local project folder containing project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")}
+        }));
+
+    tools.append(makeToolDef(
+        "diff_project_twin",
+        "Compute semantic diff between two Project Twin versions (parameters_changed, datums_changed, nodes_added/removed/modified, constraints_changed, pluggable domain pack derived_deltas, and topologically ordered stale_artifacts[]).",
+        true, "bim",
+        QJsonObject{
+            {"file_path_old", propString("Local path to older/baseline project_twin.json.")},
+            {"file_path_new", propString("Local path to newer/revised project_twin.json.")},
+            {"old_twin", propObject("Optional inline older Building IR v1 JSON object.")},
+            {"new_twin", propObject("Optional inline newer Building IR v1 JSON object.")}
+        }));
+
+    tools.append(makeToolDef(
+        "check_project_sync",
+        "Check SHA-256 synchronization status of all project artifacts (DWG/IFC/STEP/IGES/XLSX/DOCX/PDF) against a two-layer Project Twin dependency graph, detect external edits or missing files, validate sheet_overrides.json semantic IDs (via core + domain pack), and optionally emit a non-destructive cascade update plan.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path provided).")},
+            {"folder_path", propString("Optional project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"overrides_path", propString("Optional path to sheet_overrides.json (auto-detected if omitted).")},
+            {"include_cascade_plan", propBool("Include non-destructive cascade update plan requiring approval (default true).")},
+            {"include_digest", propBool("Include compact project digest reflecting sync state (default false).")}
+        }));
+
         return tools;
     }();
     return s_coreTools;

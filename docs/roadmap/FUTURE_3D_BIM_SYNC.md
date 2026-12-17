@@ -29,10 +29,10 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `SYNC01` | Формат `project_twin.json` (оси, отметки, помещения, проёмы, нагрузки, шифры) | — | К работе | `src/core/contracts/`, `src/core/AiAgentToolSchemas.cpp` |
-| `SYNC02` | Граф зависимостей артефактов и контроль устаревания (SHA-256) | `SYNC01` | К работе | `src/core/engineering/AiCrossSourceLinker.*`, `src/core/runtime/AiProjectKnowledgeIndex.*` |
-| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | К работе | `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp`, `src/core/documents/` |
-| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | К работе | `src/core/runtime/AiContextBudgetManager.*`, `src/ui/AiChatSessionPane.cpp` |
+| `SYNC01` | Формат `project_twin.json`: двухслойное ядро (`parameters`, `datums.x/y/z`, `nodes`, `constraints`, `domain_data`, `artifacts`) + пакет `aec_building_v1` | — | Готово (`feat/p6-building-ir`, двухслойное ядро + `aec_building_v1`) | `src/core/twin/AiProjectTwin.*`, `src/core/twin/AiAecBuildingDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC02` | Граф зависимостей артефактов (DAG `depends_on`) и контроль устаревания (SHA-256) | `SYNC01` | Готово (`feat/p6-building-ir`, отраслево-нейтральное ядро + доменный diff) | `src/core/twin/AiProjectTwinSync.*`, `src/core/twin/AiAecBuildingDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | Ядро готово (`feat/p6-building-ir`); UI/DWG-хуки — далее | `src/core/twin/AiProjectTwinSync.*` (`sheet_overrides.json`, `buildCascadePlan`, `IR_*`), далее `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp` |
+| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | Ядро готово (`feat/p6-building-ir`, базовый + `formatDomainDigest`); инжект в `AiChatSessionPane` — далее | `src/core/twin/AiProjectTwinSync.*` (`generateProjectDigest`, `findProjectTwinInFolder`), `AiAecBuildingDomainPack.*`, далее `src/ui/AiChatSessionPane.cpp` |
 
 ### Детализация `P6`
 *(Двухслойный технический контракт — универсальное ядро `AiProjectTwin` + подключаемые доменные пакеты `IAiTwinDomainPack`, первым из которых идёт `aec_building_v1` с заделом под `mech_assembly_v1`/`aero_v1` — зафиксирован в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md) и примере [`project_twin.example.json`](../../examples/house_2f_pilot/00_Brief/project_twin.example.json).)*
