@@ -19,6 +19,7 @@ public:
     static QString executableBaseName(AiProviderType type);
     static QString resolveExecutable(AiProviderType type, const QString &customPath = QString());
     static QString cliInstallHint(AiProviderType type);
+    static QList<AiModelInfo> loadCodexModelsCache(const QString &overrideCachePath = QString());
     static QList<AiModelInfo> defaultModels(AiProviderType type);
 
     static QStringList buildArguments(const AiProviderProfile &profile, bool isTest);

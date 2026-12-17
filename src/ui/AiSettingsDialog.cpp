@@ -873,14 +873,55 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *testRow = new QHBoxLayout();
     testRow->setContentsMargins(0, 2, 0, 0);
-    testRow->setSpacing(8);
+    testRow->setSpacing(6);
     auto *testBtn = new QPushButton(tr("Проверить подключение"), infoFrame);
     testBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    auto *testStatus = new QLabel(infoFrame);
-    testStatus->setWordWrap(true);
-    testStatus->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    testRow->addWidget(testBtn, 0);
-    testRow->addWidget(testStatus, 1);
+    auto *testStatusEdit = new QPlainTextEdit(infoFrame);
+    testStatusEdit->setObjectName(QStringLiteral("aiSettingsTestStatusEdit"));
+    testStatusEdit->setReadOnly(true);
+    testStatusEdit->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    testStatusEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    testStatusEdit->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    testStatusEdit->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    testStatusEdit->setFrameShape(QFrame::StyledPanel);
+    testStatusEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    testStatusEdit->setFixedHeight(36);
+    testStatusEdit->setVisible(false);
+
+    auto *copyStatusBtn = new QToolButton(infoFrame);
+    copyStatusBtn->setObjectName(QStringLiteral("aiSettingsCopyStatusBtn"));
+    copyStatusBtn->setText(QStringLiteral("📋"));
+    copyStatusBtn->setFixedSize(26, 26);
+    copyStatusBtn->setToolTip(tr("Скопировать текст результата / ошибки в буфер обмена"));
+    copyStatusBtn->setVisible(false);
+    connect(copyStatusBtn, &QToolButton::clicked, this, [testStatusEdit]() {
+        if (QClipboard *cb = QApplication::clipboard()) {
+            cb->setText(testStatusEdit->toPlainText());
+        }
+    });
+
+    auto setTestStatus = [testStatusEdit, copyStatusBtn](const QString &msg, const QString &colorHex) {
+        const QString trimmed = msg.trimmed();
+        if (trimmed.isEmpty()) {
+            testStatusEdit->clear();
+            testStatusEdit->setVisible(false);
+            copyStatusBtn->setVisible(false);
+            return;
+        }
+        testStatusEdit->setPlainText(trimmed);
+        testStatusEdit->setStyleSheet(QStringLiteral(
+            "QPlainTextEdit#aiSettingsTestStatusEdit { color: %1; background: transparent; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 4px; }")
+            .arg(colorHex.isEmpty() ? QStringLiteral("#1e293b") : colorHex));
+        const int lineEst = qMax(trimmed.count(QLatin1Char('\n')) + 1, (trimmed.size() / 64) + 1);
+        const int h = qBound(34, 14 + lineEst * 17, 115);
+        testStatusEdit->setFixedHeight(h);
+        testStatusEdit->setVisible(true);
+        copyStatusBtn->setVisible(true);
+    };
+
+    testRow->addWidget(testBtn, 0, Qt::AlignTop);
+    testRow->addWidget(testStatusEdit, 1);
+    testRow->addWidget(copyStatusBtn, 0, Qt::AlignTop);
 
     infoLay->addWidget(tierBanner);
     infoLay->addWidget(hintLabel);
@@ -1664,9 +1705,10 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto loadFieldsFromEdited = [this, form, profileNameEdit, providerTypeCombo, urlLabel, urlEdit, urlBrowseBtn,
                                  keyRowWidget, keyEdit, modelCombo, refreshModelsBtn, extraEdit, extraLabel,
                                  tempSpin, syncTempComboFromSpin, updateAutoCtxItemLabel, setCtxUiFromTokens, setMaxOutUiFromTokens,
-                                 sslIgnoreCheck, visionCheck, tierBanner, hintLabel, updateTierBanner,
+                                 sslIgnoreCheck, visionCheck, tierBanner, hintLabel, updateTierBanner, setTestStatus,
                                  emptyStateLabel, connGroup, paramsGroup, infoFrame,
                                  testBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn](int idx) {
+        setTestStatus(QString(), QString());
         if (idx < 0 || idx >= mData.profiles.size()) {
             mEditedIdx = -1;
             profileNameEdit->blockSignals(true);
@@ -1754,14 +1796,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         const bool showExtraRow = isCli || (p.provider == AiProviderType::GigaChat || p.provider == AiProviderType::YandexGpt);
         form->setRowVisible(extraEdit, showExtraRow);
 
+        QList<AiModelInfo> cliSuggestedInfos;
         QStringList suggestedModels;
         switch (p.provider) {
         case AiProviderType::ClaudeCli:
         case AiProviderType::CodexCli:
         case AiProviderType::GeminiCli: {
-            for (const auto &mi : AiLlmClient::defaultCliModels(p.provider)) {
-                suggestedModels.append(mi.id);
-            }
+            cliSuggestedInfos = AiLlmClient::defaultCliModels(p.provider);
             const QString exeName = (p.provider == AiProviderType::ClaudeCli) ? QStringLiteral("claude")
                                   : (p.provider == AiProviderType::CodexCli) ? QStringLiteral("codex")
                                                                              : QStringLiteral("gemini");
@@ -1872,16 +1913,30 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
         modelCombo->blockSignals(true);
         modelCombo->clear();
-        for (const QString &m : suggestedModels) {
-            if (!m.isEmpty()) {
-                const bool vis = AiLlmClient::guessModelSupportsVision(m, p.provider);
-                const int ctx = AiLlmClient::guessModelContextWindow(m, p.provider);
-                const QString lbl = QStringLiteral("%1%2 · %3K")
-                                        .arg(vis ? QStringLiteral("👁 ") : QStringLiteral("📝 "), m)
-                                        .arg(qMax(1, ctx / 1000));
-                modelCombo->addItem(lbl, m);
-                modelCombo->setItemData(modelCombo->count() - 1, vis, Qt::UserRole + 1);
-                modelCombo->setItemData(modelCombo->count() - 1, ctx, Qt::UserRole + 2);
+        if (!cliSuggestedInfos.isEmpty()) {
+            for (const auto &mi : cliSuggestedInfos) {
+                if (mi.id.isEmpty()) continue;
+                const QString lbl = (mi.id.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0)
+                    ? QStringLiteral("📝 auto · по умолчанию CLI")
+                    : QStringLiteral("%1%2 · %3K")
+                          .arg(mi.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 "), mi.id)
+                          .arg(qMax(1, mi.contextLength / 1000));
+                modelCombo->addItem(lbl, mi.id);
+                modelCombo->setItemData(modelCombo->count() - 1, mi.supportsVision, Qt::UserRole + 1);
+                modelCombo->setItemData(modelCombo->count() - 1, mi.contextLength, Qt::UserRole + 2);
+            }
+        } else {
+            for (const QString &m : suggestedModels) {
+                if (!m.isEmpty()) {
+                    const bool vis = AiLlmClient::guessModelSupportsVision(m, p.provider);
+                    const int ctx = AiLlmClient::guessModelContextWindow(m, p.provider);
+                    const QString lbl = QStringLiteral("%1%2 · %3K")
+                                            .arg(vis ? QStringLiteral("👁 ") : QStringLiteral("📝 "), m)
+                                            .arg(qMax(1, ctx / 1000));
+                    modelCombo->addItem(lbl, m);
+                    modelCombo->setItemData(modelCombo->count() - 1, vis, Qt::UserRole + 1);
+                    modelCombo->setItemData(modelCombo->count() - 1, ctx, Qt::UserRole + 2);
+                }
             }
         }
         modelCombo->setCurrentText(p.model);
@@ -2197,32 +2252,28 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     auto *testClient = new AiLlmClient(this);
-    connect(testBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, testBtn, testStatus, testClient]() {
+    connect(testBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, testBtn, setTestStatus, testClient]() {
         saveFieldsToEdited();
         testBtn->setEnabled(false);
-        testStatus->setStyleSheet("color: #1565c0;");
-        testStatus->setText(tr("Отправка тестового запроса..."));
+        setTestStatus(tr("Отправка тестового запроса..."), QStringLiteral("#1565c0"));
         testClient->testConnection(mData.profiles[mEditedIdx]);
     });
-    connect(testClient, &AiLlmClient::testFinished, this, [testBtn, testStatus](bool ok, const QString &msg) {
+    connect(testClient, &AiLlmClient::testFinished, this, [testBtn, setTestStatus](bool ok, const QString &msg) {
         testBtn->setEnabled(true);
-        testStatus->setStyleSheet(ok ? "color: #2e7d32;" : "color: #c62828;");
-        testStatus->setText(msg);
+        setTestStatus(msg, ok ? QStringLiteral("#2e7d32") : QStringLiteral("#c62828"));
     });
 
-    connect(refreshModelsBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, refreshModelsBtn, testStatus, testClient]() {
+    connect(refreshModelsBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, refreshModelsBtn, setTestStatus, testClient]() {
         saveFieldsToEdited();
         refreshModelsBtn->setEnabled(false);
-        testStatus->setStyleSheet("color: #1565c0;");
-        testStatus->setText(tr("Загрузка актуального списка моделей с сервера..."));
+        setTestStatus(tr("Загрузка актуального списка моделей..."), QStringLiteral("#1565c0"));
         testClient->fetchModels(mData.profiles[mEditedIdx]);
     });
     connect(testClient, &AiLlmClient::modelsFetched, this,
-            [this, refreshModelsBtn, modelCombo, visionCheck, updateAutoCtxItemLabel, testStatus, stripModelBadge](bool ok, const QList<AiModelInfo> &models, const QString &err) {
+            [this, refreshModelsBtn, modelCombo, visionCheck, updateAutoCtxItemLabel, setTestStatus, stripModelBadge](bool ok, const QList<AiModelInfo> &models, const QString &err) {
         refreshModelsBtn->setEnabled(true);
         if (!ok) {
-            testStatus->setStyleSheet("color: #c62828;");
-            testStatus->setText(tr("Не удалось загрузить модели: %1").arg(err));
+            setTestStatus(tr("Не удалось загрузить модели: %1").arg(err), QStringLiteral("#c62828"));
             return;
         }
         const QString prev = stripModelBadge(modelCombo->currentText());
@@ -2234,7 +2285,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             const QString ctxBadge = mi.contextLength >= 4096
                 ? QStringLiteral(" · %1K").arg(mi.contextLength / 1000)
                 : QString();
-            const QString lbl = (mi.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ")) + mi.id + ctxBadge;
+            const QString lbl = (mi.id.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0)
+                ? QStringLiteral("📝 auto · по умолчанию CLI")
+                : (mi.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ")) + mi.id + ctxBadge;
             modelCombo->addItem(lbl, mi.id);
             modelCombo->setItemData(modelCombo->count() - 1, mi.supportsVision, Qt::UserRole + 1);
             modelCombo->setItemData(modelCombo->count() - 1, mi.contextLength, Qt::UserRole + 2);
@@ -2247,8 +2300,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
         if (!prev.isEmpty()) modelCombo->setEditText(prev);
         modelCombo->blockSignals(false);
-        testStatus->setStyleSheet("color: #2e7d32;");
-        testStatus->setText(tr("Загружено моделей: %1 (с поддержкой сканов 👁 Vision: %2)").arg(models.size()).arg(visionCount));
+        setTestStatus(tr("Загружено моделей: %1 (с поддержкой сканов 👁 Vision: %2)").arg(models.size()).arg(visionCount), QStringLiteral("#2e7d32"));
     });
 
     auto collectAllUiToData = [this, saveFieldsToEdited, fontSpin, maxStepsSpin, autoKbCheck, streamCheck, cacheCheck,

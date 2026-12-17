@@ -931,14 +931,21 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
 {
     const QString m = modelId.trimmed().toLower();
 
-    // Very large context families (1M+)
+    // Large Codex / 500K-1M+ context families
     if (m.contains("gemini-2") || m.contains("gemini-1.5") || m.contains("gemini-3") ||
         m.contains("gpt-4.1") || m.contains("llama-4-scout") || m.contains("qwen-plus") || m.contains("qwen3.5")) {
         return 1000000;
     }
+    if (m.contains("sol") || m.contains("terra")) {
+        return 500000;
+    }
     // 400K family (GPT-5)
     if (m.contains("gpt-5")) {
         return 400000;
+    }
+    // 272K family (GPT-6 / Astra)
+    if (m.contains("gpt-6") || m.contains("astra")) {
+        return 272000;
     }
     // 200K-256K family (Claude 3/4, OpenAI o3/o4, Grok-4, Kimi K2/K2.5, Qwen3-Max, GLM-4.7/5)
     if (m.contains("claude") || m.contains("openai/o3") || m.contains("openai/o4") ||
@@ -1048,15 +1055,15 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
         },
         AiProviderProfile{
             "claude_cli", "Claude Code CLI (подписка Pro/Max)", AiProviderType::ClaudeCli,
-            "", "", "sonnet", "", false, 0.2, false
+            "", "", "auto", "", false, 0.2, false
         },
         AiProviderProfile{
             "codex_cli", "OpenAI Codex CLI (подписка ChatGPT Plus/Pro)", AiProviderType::CodexCli,
-            "", "", "gpt-5", "", false, 0.2, false
+            "", "", "auto", "", false, 0.2, false
         },
         AiProviderProfile{
             "gemini_cli", "Gemini CLI (подписка Google / AI Pro)", AiProviderType::GeminiCli,
-            "", "", "gemini-2.5-pro", "", false, 0.2, false
+            "", "", "auto", "", false, 0.2, false
         }
     };
 }
