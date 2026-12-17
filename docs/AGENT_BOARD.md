@@ -2,15 +2,26 @@
 
 [Границы модулей](MODULE_OWNERSHIP.md) · [Рабочие деревья и интеграция](INTEGRATION.md) · [Промт для CAD](CAD_PROMPT.md)
 
-| Поток | Ветка и папка | Назначение |
-| --- | --- | --- |
-| Основной (координатор) | `main` | Приёмка PR, интеграция общих контрактов (`CMakeLists.txt`, `*.pri`, `tst_AiCore.cpp`), общий план ([NEXT_GENERATION.md](roadmap/NEXT_GENERATION.md)). |
-| P1 · Agent UI | `feat/p1-agent-ui` (отдельный `git worktree`) | Карточки `UI01–UI04`: очистка главного экрана `AiEngineer`, контекстное открытие артефактов из чата, полировка CLI/Diagnostics UX. |
-| P2 · Plot-PDF | `feat/p2-dwg-plot-pdf` (отдельный `git worktree`) | Карточки `PLOT01–PLOT04`: чтение `PlotSettings` в `dwg_core`, постраничный экспорт PDF и сшивка альбомов с закладками. |
-| P3 · Global Core | `feat/p3-global-standards` (отдельный `git worktree`) | Карточки `GLOB01–GLOB05`: слоёный системный промпт, фильтрация инструментов под стандарт/хост, ISO 5457 / ASME Y14 в `dwg_core`, интеграция `VProject`. |
-| P4 · CAD Benchmarks | `feat/p4-cad-benchmarks` (отдельный `git worktree`) | Карточки `BENCH01–BENCH04`: сложные многовидовые/многолистовые CAD-тесты, пресет `cad_hard`, оптимизация инструментов по трейсам. |
-| P5 · GitHub Ops | `feat/p5-github-ops` (отдельный `git worktree`) | Карточки `OPS01–OPS02`: GitHub Actions (`verify.ps1`), гигиена и проверка секретов. |
-| *Архив:* CAD / Planning | `feature/cad`, `docs/platform-roadmap` | Завершены и влиты в `main`. |
+| Поток | Ветка и папка | Назначение | Статус |
+| --- | --- | --- | --- |
+| Основной (координатор) | `main` | Приёмка PR, интеграция общих контрактов (`CMakeLists.txt`, `*.pri`, `tst_AiCore.cpp`), общий план ([NEXT_GENERATION.md](roadmap/NEXT_GENERATION.md), [FUTURE_3D_BIM_SYNC.md](roadmap/FUTURE_3D_BIM_SYNC.md)). | Активен |
+| P1 · Agent UI | `feat/p1-agent-ui` | Карточки `UI01–UI04`: Agent-First главный экран `AiEngineer`, контекстное открытие артефактов из чата, полировка CLI/Diagnostics UX. | Свободен *(Волна 1A)* |
+| P2 · Plot-PDF | `main` (`43b64bd`) | Карточки `PLOT01–PLOT04`: чтение `PlotSettings` в `dwg_core`, постраничный экспорт PDF и сшивка альбомов с закладками. | **Готово (`main`)** |
+| P3 · Global Core | `feat/p3-global-standards` | Карточки `GLOB01–GLOB05`: слоёный системный промпт, фильтрация инструментов под стандарт/хост, ISO 5457 / ASME Y14 в `dwg_core`, интеграция `VProject`. | Свободен *(Волна 1A)* |
+| P4 · CAD Benchmarks | `feat/p4-cad-benchmarks` | Карточки `BENCH01–BENCH04`: сложные многовидовые/многолистовые CAD-тесты, пресет `cad_hard`, оптимизация инструментов по трейсам. | Свободен *(Волна 1B)* |
+| P5 · GitHub Ops | `main` | Карточки `OPS01–OPS02`: Windows CI (`verify.ps1`), PR-шаблон, гигиена и регламент параллельных PR для `EngiCore`. | **Готово (`main`)** |
+| P6 · Building IR & Sync | `feat/p6-building-ir` | Карточки `SYNC01–SYNC04` по спецификации [BUILDING_IR_V1.md](specs/BUILDING_IR_V1.md): `project_twin.json`, валидатор, `diff_project_twin`, граф зависимостей SHA-256 и кросс-чатная память. | Свободен *(Волна 1A)* |
+| P7 · Next-Gen 2D CAD | `feat/p7-arch-cad-macros` | Карточки `CADX01–CADX04`: `cad.wall` / проёмы / лестницы и генерация 2D-разрезов/фасадов поверх `Building IR`. | Ожидает `P6` *(Волна 2)* |
+| P8 · 3D OpenBIM | `feat/p8-ifc-builder` | Карточки `BIM3D01–BIM3D04`: чистый C++ `IfcBuilder` (IFC4), 2D-нарезка (`IFC → DWG`) и встроенный 3D-вьюер. | Ожидает `P6` *(Волна 2)* |
+| *Архив:* CAD / Planning | `feature/cad`, `docs/platform-roadmap` | Завершены и влиты в `main`. | Завершён |
+
+## Рекомендуемая параллельность для `EngiCore` (2–3 агента на волну)
+
+Оптимальный баланс по лимитам и минимальным конфликтам — запускать **по 2–3 параллельных агента** в изолированных ветках / PR:
+- **Волна 1A (2–3 агента без пересечения файлов):** `P1 · Agent UI` (`app/*`, `src/ui/*`) + `P6 · Building IR` (`src/core/twin/*`, `tests/tst_AiTwin.cpp`) + при необходимости `P3 · Global Core` (`AiDomainGuide.*`, `src/core/intl/*`, `dwg_core/Builder|Audit`).
+- **Волна 1B / Волна 2 (после влития `P6`):** `P7 · Arch CAD Macros` + `P8 · 3D OpenBIM` + `P4 · CAD Benchmarks`.
+
+> **Важно для облачных Linux-агентов GitHub:** сборка и тесты стека (`Qt 6.10.1 MSVC 2022` + `.NET Framework 4.8`) выполняются на **Windows**. Облачный Linux-агент готовит код и PR в своей ветке, а финальная проверка запускается через [Windows CI](.github/workflows/ci-windows.yml) или локальным Windows-интегратором (`verify.ps1 -Mode All`) перед влитием в `main`.
 
 ## Как узнать, кто чем занят
 
