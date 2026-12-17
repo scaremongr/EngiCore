@@ -8,6 +8,7 @@
 #include "intl/AiDrawingProfile.h"
 #include "intl/AiLocalizationCatalog.h"
 #include "intl/AiPilotProfileKit.h"
+#include "intl/AiProfileSdkKit.h"
 #include "intl/AiProfileSeparationGuard.h"
 #include "intl/AiRegionalRuleProvider.h"
 #include "intl/AiStandardsPackManager.h"
@@ -40,6 +41,7 @@ private slots:
     void testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback();
     void testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest();
     void testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip();
+    void testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -1073,6 +1075,132 @@ void tst_AiIntl::testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDoc
         AiComplexScriptEngine::decodeLegacyBytes(utf16CjkBytes, QStringLiteral("utf-16le"));
     QVERIFY(cjkLegacy.lossless);
     QCOMPARE(cjkLegacy.decodedText, QStringLiteral("风量"));
+}
+
+void tst_AiIntl::testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString repoRoot = tmp.path();
+
+    // 1. Independent engineer scaffolds v1.0.0 custom profile pack without modifying Core
+    AiProfileScaffoldRequest reqV1;
+    reqV1.packId = QStringLiteral("partner-nordic");
+    reqV1.version = QStringLiteral("1.0.0");
+    reqV1.displayName = QStringLiteral("Nordic Partner Profile v1");
+    reqV1.organizationName = QStringLiteral("Nordic Design AS");
+    reqV1.targetMarket = QStringLiteral("NO-SE");
+    reqV1.unitSystem = QStringLiteral("metric_iso");
+    reqV1.classificationSystem = QStringLiteral("NS3451");
+    reqV1.drawingProfileJson = QJsonObject{
+        {QStringLiteral("margins_mm"), QJsonObject{{QStringLiteral("left"), 18.0}, {QStringLiteral("right"), 8.0}, {QStringLiteral("top"), 8.0}, {QStringLiteral("bottom"), 8.0}}},
+        {QStringLiteral("docx_include_gost_frame"), false},
+        {QStringLiteral("docx_title_prefix"), QStringLiteral("[Nordic-v1] ")}
+    };
+    reqV1.auditRulesJson = QJsonObject{
+        {QStringLiteral("max_booklet_file_size_mb"), 50.0}
+    };
+
+    const AiProfileScaffoldResult scaf1 = AiProfileSdkKit::scaffoldProfilePack(repoRoot, reqV1);
+    QVERIFY2(scaf1.ok, qPrintable(scaf1.errorMessage));
+    QCOMPARE(scaf1.fingerprintSha256.size(), 64);
+
+    AiStandardsPackManager mgr(repoRoot);
+    const AiStandardsUpdateStageResult act1 = mgr.activateInitialSnapshot({
+        {QStringLiteral("partner-nordic"), QStringLiteral("1.0.0")}
+    });
+    QVERIFY2(act1.ok, qPrintable(act1.errorMessage));
+    const AiStandardsSnapshotLoadResult snapV1 = mgr.openRuntimeSnapshot();
+    QVERIFY(snapV1.ok);
+
+    // Build v1 deliverable DOCX from pinned drawing_profile asset
+    const QJsonObject profObjV1 = QJsonDocument::fromJson(
+        snapV1.snapshot.readPinnedAsset(QStringLiteral("partner-nordic"), QStringLiteral("drawing_profile"))).object();
+    const QString docxV1 = QDir(repoRoot).filePath(QStringLiteral("nordic_v1.docx"));
+    const QJsonObject builtV1 = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), docxV1},
+        {QStringLiteral("standard_profile"), profObjV1},
+        {QStringLiteral("code"), QStringLiteral("ND-100")},
+        {QStringLiteral("title"), QStringLiteral("Ventilation Basis")},
+        {QStringLiteral("intro_text"), QStringLiteral("Nordic edition v1.")}
+    });
+    QVERIFY(builtV1.value(QStringLiteral("ok")).toBool());
+    QString err;
+    const QJsonObject canonV1 = AiDrawingStandardProfile::extractCanonicalStampFieldsFromDocx(docxV1, &err);
+    QCOMPARE(canonV1.value(QStringLiteral("organization")).toString(), QStringLiteral("Nordic Design AS"));
+    QCOMPARE(canonV1.value(QStringLiteral("drawing_title")).toString(), QStringLiteral("[Nordic-v1] Ventilation Basis"));
+
+    // 2. Scaffold edition v2.0.0 with changed org, margins, and max_booklet_file_size_mb, install between launches
+    AiProfileScaffoldRequest reqV2 = reqV1;
+    reqV2.version = QStringLiteral("2.0.0");
+    reqV2.displayName = QStringLiteral("Nordic Partner Profile v2");
+    reqV2.organizationName = QStringLiteral("Nordic Design Group ASA");
+    reqV2.drawingProfileJson = QJsonObject{
+        {QStringLiteral("margins_mm"), QJsonObject{{QStringLiteral("left"), 20.0}, {QStringLiteral("right"), 10.0}, {QStringLiteral("top"), 10.0}, {QStringLiteral("bottom"), 10.0}}},
+        {QStringLiteral("docx_include_gost_frame"), false},
+        {QStringLiteral("docx_title_prefix"), QStringLiteral("[Nordic-v2] ")}
+    };
+    reqV2.auditRulesJson = QJsonObject{
+        {QStringLiteral("max_booklet_file_size_mb"), 120.0}
+    };
+    const AiProfileScaffoldResult scaf2 = AiProfileSdkKit::scaffoldProfilePack(repoRoot, reqV2);
+    QVERIFY2(scaf2.ok, qPrintable(scaf2.errorMessage));
+
+    QVERIFY(mgr.stageUpdateBetweenLaunches({{QStringLiteral("partner-nordic"), QStringLiteral("2.0.0")}}).ok);
+    const AiStandardsSnapshotLoadResult snapV2 = mgr.applyPendingUpdateAtStartup();
+    QVERIFY(snapV2.ok);
+    QCOMPARE(snapV2.snapshot.pack(QStringLiteral("partner-nordic")).version, QStringLiteral("2.0.0"));
+
+    // 3. Diff v1.0.0 vs v2.0.0 detects modified assets and exact changed fields
+    const AiPackEditionDiff diffRes = AiProfileSdkKit::diffPackEditions(
+        repoRoot, QStringLiteral("partner-nordic"), QStringLiteral("1.0.0"), QStringLiteral("2.0.0"));
+    QVERIFY2(diffRes.ok, qPrintable(diffRes.errorMessage));
+    QVERIFY(diffRes.modifiedAssets.contains(QStringLiteral("assets/drawing_profile.json")));
+    QVERIFY(diffRes.modifiedAssets.contains(QStringLiteral("assets/audit_rules.json")));
+    QVERIFY(diffRes.changedDrawingFields.contains(QStringLiteral("organization_name")));
+    QVERIFY(diffRes.changedDrawingFields.contains(QStringLiteral("margins_mm")));
+    QVERIFY(diffRes.changedRuleFields.contains(QStringLiteral("max_booklet_file_size_mb")));
+
+    // 4. Rollback to local v1.0.0 reproduces identical pack fingerprint and identical DOCX stamp output
+    const AiStandardsSnapshotLoadResult rolled = AiProfileSdkKit::rollbackToLocalVersion(
+        repoRoot, {{QStringLiteral("partner-nordic"), QStringLiteral("1.0.0")}});
+    QVERIFY2(rolled.ok, qPrintable(rolled.errorMessage));
+    QCOMPARE(rolled.snapshot.pack(QStringLiteral("partner-nordic")).version, QStringLiteral("1.0.0"));
+    QCOMPARE(rolled.snapshot.pack(QStringLiteral("partner-nordic")).fingerprintSha256, scaf1.fingerprintSha256);
+
+    const QJsonObject profObjRolled = QJsonDocument::fromJson(
+        rolled.snapshot.readPinnedAsset(QStringLiteral("partner-nordic"), QStringLiteral("drawing_profile"))).object();
+    const QString docxRolled = QDir(repoRoot).filePath(QStringLiteral("nordic_v1_reproduced.docx"));
+    QVERIFY(AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), docxRolled},
+        {QStringLiteral("standard_profile"), profObjRolled},
+        {QStringLiteral("code"), QStringLiteral("ND-100")},
+        {QStringLiteral("title"), QStringLiteral("Ventilation Basis")},
+        {QStringLiteral("intro_text"), QStringLiteral("Nordic edition v1.")}
+    }).value(QStringLiteral("ok")).toBool());
+    const QJsonObject canonRolled = AiDrawingStandardProfile::extractCanonicalStampFieldsFromDocx(docxRolled, &err);
+    QCOMPARE(canonRolled, canonV1);
+
+    // 5. Conflict check across incompatible dependency versions
+    AiProfileScaffoldRequest baseV1, baseV2, dep1, dep2;
+    baseV1.packId = QStringLiteral("sdk-base"); baseV1.version = QStringLiteral("1.0.0");
+    baseV2.packId = QStringLiteral("sdk-base"); baseV2.version = QStringLiteral("2.0.0");
+    QVERIFY(AiProfileSdkKit::scaffoldProfilePack(repoRoot, baseV1).ok);
+    QVERIFY(AiProfileSdkKit::scaffoldProfilePack(repoRoot, baseV2).ok);
+
+    dep1.packId = QStringLiteral("addon-a"); dep1.version = QStringLiteral("1.0.0");
+    dep1.dependencies = {{QStringLiteral("sdk-base"), QStringLiteral("^1.0.0")}};
+    dep2.packId = QStringLiteral("addon-b"); dep2.version = QStringLiteral("1.0.0");
+    dep2.dependencies = {{QStringLiteral("sdk-base"), QStringLiteral("^2.0.0")}};
+    QVERIFY(AiProfileSdkKit::scaffoldProfilePack(repoRoot, dep1).ok);
+    QVERIFY(AiProfileSdkKit::scaffoldProfilePack(repoRoot, dep2).ok);
+
+    const AiStandardsUpdateStageResult conflict = AiProfileSdkKit::checkPackConflicts(repoRoot, {
+        {QStringLiteral("addon-a"), QStringLiteral("1.0.0")},
+        {QStringLiteral("addon-b"), QStringLiteral("1.0.0")}
+    });
+    QVERIFY(!conflict.ok);
+    QCOMPARE(conflict.errorCode, AiStandardsPackErrorCode::DependencyConflict);
 }
 
 QTEST_MAIN(tst_AiIntl)
