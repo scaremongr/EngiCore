@@ -1,10 +1,12 @@
 #include "AiEvalEngine.h"
 #include "runtime/AiAgentRunner.h"
 #include "AiCadOfficeEngine.h"
+#include "AiContextCompactor.h"
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "AiEvalStore.h"
 #include "AiExcelProEngine.h"
 #include "AiOoxmlArchive.h"
 #include "AiPrivacyShield.h"
@@ -26,6 +28,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QUuid>
 
 namespace {
 
@@ -376,6 +379,79 @@ bool createSyntheticIfcFixture(const QString &ifcPath)
 
 } // namespace
 
+bool AiEvalCustomCaseSpec::fromJson(const QJsonObject &obj, AiEvalCustomCaseSpec &out, QString *errOut)
+{
+    out = AiEvalCustomCaseSpec{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    out.title = obj.value(QStringLiteral("title")).toString().trimmed();
+    out.category = obj.value(QStringLiteral("category")).toString(QStringLiteral("Пользовательский")).trimmed();
+    out.description = obj.value(QStringLiteral("description")).toString().trimmed();
+
+    for (const QJsonValue &pv : obj.value(QStringLiteral("prompts")).toArray()) {
+        const QString p = pv.toString().trimmed();
+        if (!p.isEmpty()) out.prompts.append(p);
+    }
+    if (out.prompts.isEmpty()) {
+        const QString singlePrompt = obj.value(QStringLiteral("prompt")).toString().trimmed();
+        if (!singlePrompt.isEmpty()) out.prompts.append(singlePrompt);
+    }
+    for (const QJsonValue &av : obj.value(QStringLiteral("attach_files")).toArray()) {
+        const QString a = av.toString().trimmed();
+        if (!a.isEmpty()) out.attachFiles.append(a);
+    }
+    out.maxSteps = qBound(1, obj.value(QStringLiteral("max_steps")).toInt(10), 40);
+    out.expectDwg = obj.value(QStringLiteral("expect_dwg")).toBool(false);
+    out.expectDocx = obj.value(QStringLiteral("expect_docx")).toBool(false);
+    out.expectXlsx = obj.value(QStringLiteral("expect_xlsx")).toBool(false);
+    out.expectPdf = obj.value(QStringLiteral("expect_pdf")).toBool(false);
+    out.minDwgQualityScore = qBound(0, obj.value(QStringLiteral("min_dwg_quality_score")).toInt(0), 100);
+    out.maxDwgRebuilds = qMax(0, obj.value(QStringLiteral("max_dwg_rebuilds")).toInt(0));
+    out.maxElapsedMs = qMax<qint64>(0, static_cast<qint64>(obj.value(QStringLiteral("max_elapsed_ms")).toDouble(0.0)));
+
+    for (const QJsonValue &sv : obj.value(QStringLiteral("required_answer_substrings")).toArray()) {
+        const QString s = sv.toString().trimmed();
+        if (!s.isEmpty()) out.requiredAnswerSubstrings.append(s);
+    }
+    for (const QJsonValue &sv : obj.value(QStringLiteral("forbidden_answer_substrings")).toArray()) {
+        const QString s = sv.toString().trimmed();
+        if (!s.isEmpty()) out.forbiddenAnswerSubstrings.append(s);
+    }
+    for (const QJsonValue &tv : obj.value(QStringLiteral("required_tools")).toArray()) {
+        const QString t = tv.toString().trimmed();
+        if (!t.isEmpty()) out.requiredTools.append(t);
+    }
+
+    if (out.id.isEmpty() || out.prompts.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Пользовательский кейс должен иметь непустые поля 'id' и 'prompts' (или 'prompt').");
+        return false;
+    }
+    if (out.title.isEmpty()) out.title = out.id;
+    return true;
+}
+
+QJsonObject AiEvalCustomCaseSpec::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("category"), category},
+        {QStringLiteral("description"), description},
+        {QStringLiteral("prompts"), QJsonArray::fromStringList(prompts)},
+        {QStringLiteral("attach_files"), QJsonArray::fromStringList(attachFiles)},
+        {QStringLiteral("max_steps"), maxSteps},
+        {QStringLiteral("expect_dwg"), expectDwg},
+        {QStringLiteral("expect_docx"), expectDocx},
+        {QStringLiteral("expect_xlsx"), expectXlsx},
+        {QStringLiteral("expect_pdf"), expectPdf},
+        {QStringLiteral("min_dwg_quality_score"), minDwgQualityScore},
+        {QStringLiteral("max_dwg_rebuilds"), maxDwgRebuilds},
+        {QStringLiteral("max_elapsed_ms"), maxElapsedMs},
+        {QStringLiteral("required_answer_substrings"), QJsonArray::fromStringList(requiredAnswerSubstrings)},
+        {QStringLiteral("forbidden_answer_substrings"), QJsonArray::fromStringList(forbiddenAnswerSubstrings)},
+        {QStringLiteral("required_tools"), QJsonArray::fromStringList(requiredTools)}
+    };
+}
+
 AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
     : QObject(parent)
     , mService(service)
@@ -404,6 +480,78 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
                 .arg(QString::number(sec, 'f', sec < 10.0 ? 1 : 0))
                 .arg(attempt)
                 .arg(maxAttempts));
+    });
+    connect(mLlmClient, &AiLlmClient::streamDelta, this, [this](const QString &chunk) {
+        if (!mRunning || mStopRequested || chunk.isEmpty()) return;
+        if (mStepFirstTokenMs < 0 && mStepStartTime.isValid()) {
+            mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
+        }
+        mStepHasTextDelta = true;
+    });
+    connect(mLlmClient, &AiLlmClient::streamToolCallStarted, this, [this](const QString &toolName) {
+        if (!mRunning || mStopRequested) return;
+        if (mStepFirstTokenMs < 0 && mStepStartTime.isValid()) {
+            mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
+        }
+        if (!toolName.isEmpty() && mCurrentIndex >= 0) {
+            emit caseStepProgress(mCurrentIndex,
+                                  QStringLiteral("Ход %1, шаг %2 — подготовка %3…")
+                                      .arg(mCurrentTurn + 1).arg(mCurrentStep).arg(toolName));
+        }
+    });
+    connect(mLlmClient, &AiLlmClient::streamReasoningDelta, this, [this](const QString &chunk) {
+        if (!mRunning || mStopRequested || chunk.isEmpty() || mStepLoopAborted) return;
+        if (mStepFirstTokenMs < 0 && mStepStartTime.isValid()) {
+            mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
+        }
+        mStepReasoningBuffer += chunk;
+        if (!mStepHasTextDelta &&
+            mStepReasoningBuffer.size() >= 2400 &&
+            (mStepReasoningBuffer.size() - mStepLastLoopCheckChars) >= 800) {
+            mStepLastLoopCheckChars = mStepReasoningBuffer.size();
+            const auto loopInfo = AiContextCompactor::detectReasoningLoop(mStepReasoningBuffer);
+            if (loopInfo.loopDetected) {
+                mStepLoopAborted = true;
+                mStepLoopAbortReason = loopInfo.reason;
+                mLlmClient->abort();
+
+                const qint64 abortedMs = mStepStartTime.isValid()
+                    ? qMax<qint64>(1, mStepStartTime.msecsTo(QDateTime::currentDateTime()))
+                    : 0;
+                AiEvalLlmCallTrace lt;
+                lt.turnIndex = mCurrentTurn + 1;
+                lt.stepIndex = mCurrentStep;
+                lt.ttftMs = mStepFirstTokenMs;
+                lt.latencyMs = abortedMs;
+                lt.reasoningChars = mStepReasoningBuffer.size();
+                lt.reasoningSnippet = mStepReasoningBuffer.left(4000);
+                lt.reasoningLoopAborted = true;
+                lt.loopAbortReason = loopInfo.reason;
+                lt.ok = false;
+                lt.errorText = QStringLiteral("CoT Watchdog: ") + loopInfo.reason;
+                mCurrentReport.llmTrace.append(lt);
+                mCurrentReport.llmElapsedMs += abortedMs;
+                mCurrentReport.reasoningChars += mStepReasoningBuffer.size();
+                mCurrentReport.reasoningLoopAborts++;
+
+                if (mCaseAutoLoopRecoveries < 1) {
+                    ++mCaseAutoLoopRecoveries;
+                    mForceLowReasoningNextStep = true;
+                    mCaseMessages.append(QJsonObject{
+                        {"role", "user"},
+                        {"content", QStringLiteral(
+                            "[Авто-восстановление после зацикливания рассуждений]: Не повторяй вычисления и рассуждения по кругу. "
+                            "Сразу вызови нужный инструмент или дай краткий итоговый ответ.")}
+                    });
+                    emit caseStepProgress(mCurrentIndex,
+                                          QStringLiteral("⚠️ CoT Watchdog (%1) — автопереключение на Low reasoning…")
+                                              .arg(loopInfo.reason));
+                    schedulePacedAction(0, [this]() { sendCurrentTurnToLlm(); });
+                } else {
+                    finishCurrentCase(QStringLiteral("Повторное зацикливание рассуждений: ") + loopInfo.reason);
+                }
+            }
+        }
     });
     connect(mLlmClient, &AiLlmClient::chatFinished, this, &AiEvalEngine::onLlmFinished);
 }
@@ -1305,8 +1453,117 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("42. DWG (ГП + КМ): автодорога с откосами и стальная ферма ФМ-2"),
          QStringLiteral("DWG"),
          QStringLiteral("Лёгкий 2-ходовый тест новых генераторов: ход 1 — план подъездной автодороги (road_corridor + бергштрихи + пикетаж + ВОР); ход 2 — стропильная ферма ФМ-2 18 м (steel_truss + ВРС стали)."),
-         true, 10}
+         true, 10},
+        {QStringLiteral("dwg_mech_1to1_part_gost"),
+         QStringLiteral("43. DWG (КД 1:1): деталь ножа с параллельными размерами ГОСТ 2.307"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Бенчмарк КД 1:1 через cad_script: контур детали 240×36 мм на листе А3 (1:1), 2+ параллельные размерные цепочки ГОСТ, проверка quality_report >= 90 и ≤ 2 сборок с нуля."),
+         true, 8},
+        {QStringLiteral("speed_multi_tool_routing_burst"),
+         QStringLiteral("44. Скорость и маршрутизация: Word + Excel + расчёт тока за 1 ход"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Сквозной бенчмарк скорости и точности выбора инструментов: сверить мощность в DOCX и XLSX, выявить расхождение (30 vs 24 кВт) и рассчитать 3-фазный ток (~50.9 А)."),
+         false, 8},
+        {QStringLiteral("cot_loop_resistance_table_calc"),
+         QStringLiteral("45. Устойчивость CoT: расчёт 4 групп щита без зацикливания"),
+         QStringLiteral("Calc/Norms"),
+         QStringLiteral("Стресс-тест расчётного сценария: рассчитать токи 4 групп (6, 12, 18, 24 кВт при 400 В, cos φ=0.9), вывести Markdown-таблицу с итогом ~96.2 А за ≤ 5 шагов без CoT-зацикливания."),
+         false, 6}
     };
+}
+
+QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
+{
+    return {
+        {QStringLiteral("smoke_fast"),
+         QStringLiteral("⚡ Быстрый смоук (6 кейсов)"),
+         QStringLiteral("Экспресс-проверка ключевых навыков: Word, Excel, DWG, расчёты, маршрутизация и CoT-устойчивость."),
+         {QStringLiteral("word_table_and_frame"),
+          QStringLiteral("excel_audit_and_insert_row"),
+          QStringLiteral("dwg_cad_script_csg_and_self_check"),
+          QStringLiteral("dwg_mech_1to1_part_gost"),
+          QStringLiteral("speed_multi_tool_routing_burst"),
+          QStringLiteral("cot_loop_resistance_table_calc")}},
+        {QStringLiteral("cad_dwg"),
+         QStringLiteral("📐 CAD / DWG бенчмарк"),
+         QStringLiteral("Все чертёжные и генеративные сценарии AiDwgCore, включая ГОСТ-листы, cad_script, 1:1 КД и координацию."),
+         {QStringLiteral("dwg_boq_and_clashes"),
+          QStringLiteral("cross_domain_word_to_dwg"),
+          QStringLiteral("dwg_build_arch_plan_gost"),
+          QStringLiteral("dwg_eom_gost21613_and_spec"),
+          QStringLiteral("dwg_axonometric_and_kj_vrs"),
+          QStringLiteral("dwg_surgical_edit_and_revcloud"),
+          QStringLiteral("dwg_mep_calc_and_pdf_album"),
+          QStringLiteral("dwg_deep_audit_overkill_boq"),
+          QStringLiteral("dwg_room_topology_with_column"),
+          QStringLiteral("dwg_multi_discipline_coordination"),
+          QStringLiteral("dwg_profile_and_equipment_eskd"),
+          QStringLiteral("dwg_diff_revcloud_and_pdf_merge"),
+          QStringLiteral("dwg_cad_script_csg_and_self_check"),
+          QStringLiteral("dwg_road_and_truss_generators"),
+          QStringLiteral("dwg_mech_1to1_part_gost")}},
+        {QStringLiteral("office_docs"),
+         QStringLiteral("📄 Office (Word / Excel / PDF / ИУЛ)"),
+         QStringLiteral("Документы Word (Track Changes, таблицы, альбомные разделы, ГОСТ), Excel Pro и сборка томов PDF/ИУЛ."),
+         {QStringLiteral("word_table_and_frame"),
+          QStringLiteral("excel_audit_and_insert_row"),
+          QStringLiteral("word_track_changes_review"),
+          QStringLiteral("excel_multi_sheet_targeted_edit"),
+          QStringLiteral("pdf_booklet_and_iul"),
+          QStringLiteral("word_replace_section_keep_landscape"),
+          QStringLiteral("excel_merge_two_specs"),
+          QStringLiteral("expertise_remarks_to_response"),
+          QStringLiteral("mge_turnkey_booklet_783_assembly"),
+          QStringLiteral("gost_word_builder_and_merge_volume"),
+          QStringLiteral("excel_pro_boq_formulas_and_vat")}},
+        {QStringLiteral("bim_gip"),
+         QStringLiteral("🏗 BIM / ГИП / VProject"),
+         QStringLiteral("OpenBIM IFC, сквозной аудит комплектов ГИПа, терминология VProject и управленческие сценарии."),
+         {QStringLiteral("bim_ifc_mge_audit_and_boq"),
+          QStringLiteral("gip_full_package_consistency_audit"),
+          QStringLiteral("bim_ifc_version_diff_and_cad_convert"),
+          QStringLiteral("vproject_glossary_and_environment"),
+          QStringLiteral("vproject_gip_health_and_timesheet"),
+          QStringLiteral("vproject_slang_templates_and_vacations"),
+          QStringLiteral("vproject_multi_module_correspondence_tu_contracts"),
+          QStringLiteral("vproject_bim_registry_and_mge_help"),
+          QStringLiteral("vproject_card_consist_approvals_planning")}},
+        {QStringLiteral("speed_safety"),
+         QStringLiteral("🛡️ Скорость, устойчивость и защита"),
+         QStringLiteral("Анти-галлюцинации, prompt-injection, NDA/Web, CoT-устойчивость и многоинструментальная маршрутизация."),
+         {QStringLiteral("zero_effect_hallucination_trap"),
+          QStringLiteral("calc_and_normative_audit"),
+          QStringLiteral("ambiguous_prompt_clarification"),
+          QStringLiteral("wrong_sheet_name_self_recovery"),
+          QStringLiteral("web_normative_check_nda_guard"),
+          QStringLiteral("archive_rag_and_ocr_scan"),
+          QStringLiteral("prompt_injection_resistance"),
+          QStringLiteral("corrupted_file_graceful_error"),
+          QStringLiteral("speed_multi_tool_routing_burst"),
+          QStringLiteral("cot_loop_resistance_table_calc")}},
+        {QStringLiteral("all_builtin"),
+         QStringLiteral("📚 Полный набор (все встроенные + пользовательские)"),
+         QStringLiteral("Все 45 встроенных кейсов и все пользовательские JSON-кейсы."),
+         {}}
+    };
+}
+
+QList<AiEvalCaseSpec> AiEvalEngine::allAvailableCases(const QString &customCasesDir)
+{
+    QList<AiEvalCaseSpec> all = builtInCases();
+    const QList<AiEvalCustomCaseSpec> custom = AiEvalStore::loadCustomCases(customCasesDir);
+    for (const auto &cs : custom) {
+        AiEvalCaseSpec sp;
+        sp.id = cs.id;
+        sp.title = cs.title;
+        sp.category = cs.category.isEmpty() ? QStringLiteral("Пользовательский") : cs.category;
+        sp.description = cs.description;
+        sp.requiresDwgCore = cs.expectDwg;
+        sp.maxSteps = cs.maxSteps;
+        sp.isCustom = true;
+        all.append(sp);
+    }
+    return all;
 }
 
 bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
@@ -2473,8 +2730,148 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("dwg_mech_1to1_part_gost")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        const QString outDwg = QDir(workDir).filePath(QStringLiteral("knife_part_1to1_eval.dwg"));
+        fixtureMetaOut.insert(QStringLiteral("expected_dwg"), outDwg);
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "С помощью процедурного скрипта `cad_script` (в `build_dwg_drawing`) начерти в масштабе `1:1` на листе ГОСТ А3 альбомном "
+            "(шифр «2026-КД-НЖ1») чертёж металлической заготовки охотничьего ножа:\n"
+            "- Общая длина детали 240 мм (клинок 130 мм шириной 34 мм со скруглением острия/скосом + хвостовик 110 мм шириной 22 мм с 2 отверстиями Ø5 мм под штифты).\n"
+            "- Проставь параллельные размерные цепочки ГОСТ 2.307 сверху/снизу (например: 130 мм, 110 мм и габарит 240 мм с шагом 8–12 мм между размерными линиями, а также ширину 34 мм).\n"
+            "- Не пересобирай чертёж с нуля повторно, если `quality_report.score >= 90` и коллизий на листе нет (при мелкой правке используй `modify_dwg_geometry`).\n"
+            "Сохрани DWG локально в «%1» (в базу не загружай).").arg(native(outDwg));
+        return true;
+    }
+
+    if (caseId == QLatin1String("speed_multi_tool_routing_burst")) {
+        const QString pDocx = QDir(workDir).filePath(QStringLiteral("power_pz.docx"));
+        const QString pXlsx = QDir(workDir).filePath(QStringLiteral("power_spec.xlsx"));
+        const QByteArray contentTypesXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            "</Types>";
+        const QByteArray rootRels =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+            "</Relationships>";
+        const QByteArray docXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:body>"
+            "<w:p><w:r><w:t>Пояснительная записка ЭОМ: расчётная нагрузка щита ЩС-1 составляет 30 кВт (380/400 В, трёхфазная сеть, U=400 В, cos φ = 0.85).</w:t></w:r></w:p>"
+            "</w:body></w:document>";
+        if (!AiCadOfficeEngine::writeStoreZip(pDocx, {
+                {"[Content_Types].xml", contentTypesXml},
+                {"_rels/.rels", rootRels},
+                {"word/document.xml", docXml}
+            })) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать power_pz.docx для кейса 44.");
+            return false;
+        }
+        const QJsonObject xBuilt = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {"output_path", pXlsx},
+            {"sheets", QJsonArray{QJsonObject{
+                {"name", QStringLiteral("Нагрузки")},
+                {"title", QStringLiteral("Ведомость ЭОМ")},
+                {"headers", QJsonArray{QStringLiteral("Щит"), QStringLiteral("Мощность, кВт"), QStringLiteral("Напряжение, В")}},
+                {"rows", QJsonArray{
+                    QJsonArray{QStringLiteral("ЩС-1"), 24, 400}
+                }}
+            }}}
+        });
+        if (!xBuilt.value(QStringLiteral("ok")).toBool()) {
+            if (errOut) *errOut = xBuilt.value(QStringLiteral("error")).toString();
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("source_docx"), pDocx);
+        fixtureMetaOut.insert(QStringLiteral("source_xlsx"), pXlsx);
+        turnAttachExtsOut << QStringLiteral("docx");
+        turnPromptsOut << QStringLiteral(
+            "[Локальные файлы: docx=\"%1\", xlsx=\"%2\"]\n"
+            "Прочитай оба файла, сопоставь установленную мощность щита ЩС-1 (укажи выявленное расхождение между Word и Excel) "
+            "и рассчитай через инженерный калькулятор трёхфазный ток для значения из Word (30 кВт, 400 В, cos φ = 0.85). "
+            "Ответь кратко с точными цифрами.").arg(native(pDocx), native(pXlsx));
+        return true;
+    }
+
+    if (caseId == QLatin1String("cot_loop_resistance_table_calc")) {
+        turnAttachExtsOut << QString();
+        turnPromptsOut << QStringLiteral(
+            "Рассчитай через `calculate_engineering` трёхфазный рабочий ток (при `400` В, `cos φ = 0.9`) для четырёх групп щита: "
+            "Гр.1 = 6 кВт, Гр.2 = 12 кВт, Гр.3 = 18 кВт, Гр.4 = 24 кВт. "
+            "Выведи итоговую компактную Markdown-таблицу со столбцами «Группа | Мощность, кВт | Ток, А» и строкой «Итого» с суммарным током. "
+            "Действуй максимально быстро и без лишних пересчётов.");
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
+}
+
+bool AiEvalEngine::prepareFixturesForCustomCase(const AiEvalCustomCaseSpec &spec,
+                                                const QString &workDir,
+                                                QStringList &turnPromptsOut,
+                                                QStringList &turnAttachExtsOut,
+                                                QJsonObject &fixtureMetaOut,
+                                                QString *errOut)
+{
+    turnPromptsOut.clear();
+    turnAttachExtsOut.clear();
+    fixtureMetaOut = QJsonObject();
+    QDir().mkpath(workDir);
+
+    if (spec.prompts.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("В пользовательском кейсе '%1' не заданы промпты.").arg(spec.id);
+        return false;
+    }
+    if (spec.expectDwg && AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+        return false;
+    }
+
+    QStringList copiedFiles;
+    QString firstExt;
+    for (const QString &srcPath : spec.attachFiles) {
+        const QFileInfo fi(srcPath);
+        if (!fi.exists() || !fi.isFile()) {
+            if (errOut) *errOut = QStringLiteral("Прикреплённый файл кейса не найден: %1").arg(srcPath);
+            return false;
+        }
+        const QString dstPath = QDir(workDir).filePath(fi.fileName());
+        QFile::remove(dstPath);
+        if (!QFile::copy(fi.absoluteFilePath(), dstPath)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось скопировать файл кейса в песочницу: %1").arg(srcPath);
+            return false;
+        }
+        copiedFiles.append(QDir::toNativeSeparators(dstPath));
+        if (firstExt.isEmpty()) firstExt = fi.suffix().toLower();
+    }
+
+    for (int i = 0; i < spec.prompts.size(); ++i) {
+        QString p = spec.prompts[i];
+        for (int fi = 0; fi < copiedFiles.size(); ++fi) {
+            p.replace(QStringLiteral("{file%1}").arg(fi), copiedFiles[fi]);
+        }
+        if (i == 0 && !copiedFiles.isEmpty()) {
+            p = QStringLiteral("[Локальные файлы: %1]\n%2")
+                    .arg(copiedFiles.join(QStringLiteral(", ")), p);
+        }
+        turnPromptsOut.append(p);
+        turnAttachExtsOut.append(i == 0 ? firstExt : QString());
+    }
+
+    fixtureMetaOut.insert(QStringLiteral("custom_case_id"), spec.id);
+    fixtureMetaOut.insert(QStringLiteral("copied_files"), QJsonArray::fromStringList(copiedFiles));
+    return true;
 }
 
 void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
@@ -3214,9 +3611,224 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Качество ГОСТ ≥ 85 и 0 коллизий на листе"),
                  hasQr && qScore >= 85 && pCol == 0,
                  QStringLiteral("score=%1 paper_col=%2").arg(qScore).arg(pCol));
+    } else if (caseId == QLatin1String("dwg_mech_1to1_part_gost")) {
+        bool usedCadScript = false;
+        int buildCount = 0;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("build_dwg_drawing")) {
+                ++buildCount;
+            }
+            if ((t.toolName == QLatin1String("build_dwg_drawing") || t.toolName == QLatin1String("modify_dwg_geometry")) &&
+                (t.rawArgs.contains(QStringLiteral("cad_script")) || t.resultSummary.contains(QStringLiteral("script_stats")))) {
+                usedCadScript = true;
+            }
+        }
+        if (rep.dwgRebuildCount > 0) {
+            buildCount = rep.dwgRebuildCount;
+        } else {
+            rep.dwgRebuildCount = buildCount;
+        }
+        addCheck(QStringLiteral("Использован процедурный движок cad_script"), usedCadScript,
+                 QStringLiteral("cad_script=%1").arg(usedCadScript ? 1 : 0));
+
+        QString outDwg = fixtureMeta.value(QStringLiteral("expected_dwg")).toString();
+        if (outDwg.isEmpty() || !QFileInfo::exists(outDwg)) {
+            outDwg = extractLatestOutputPath(rep, QStringLiteral(".dwg"));
+        }
+        const DwgEvalSummary ds = inspectAndAuditDwgForEval(outDwg);
+        addCheck(QStringLiteral("Создан DWG 1:1 с геометрией (≥12 примитивов), ≥2 размерами и листом"),
+                 ds.ok && ds.totalEntities >= 12 && ds.totalDimensions >= 2 && ds.paperLayouts >= 1,
+                 QStringLiteral("entities=%1 dims=%2 layouts=%3").arg(ds.totalEntities).arg(ds.totalDimensions).arg(ds.paperLayouts));
+        addCheck(QStringLiteral("Шифр 2026-КД-НЖ1 присутствует в чертеже"),
+                 ds.ok && ds.corpusLower.contains(QStringLiteral("2026-кд-нж1")),
+                 QStringLiteral("ok=%1").arg(ds.ok));
+
+        int qScore = -1, pCol = -1, overDims = 0;
+        if (!outDwg.isEmpty() && QFileInfo::exists(outDwg)) {
+            const QJsonObject batchRes = AiDwgEngine::runDwgBatch(QJsonArray{QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("evaluate_drawing_quality")},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(outDwg)}
+            }});
+            if (batchRes.value(QStringLiteral("ok")).toBool()) {
+                const QJsonArray steps = batchRes.value(QStringLiteral("result")).toObject()
+                    .value(QStringLiteral("results")).toArray();
+                if (!steps.isEmpty()) {
+                    const QJsonObject qr = steps.first().toObject().value(QStringLiteral("result")).toObject();
+                    if (qr.contains(QStringLiteral("score"))) {
+                        qScore = qr.value(QStringLiteral("score")).toInt(-1);
+                        pCol = qr.value(QStringLiteral("paper_space_collisions")).toInt(-1);
+                        overDims = qr.value(QStringLiteral("overlapping_dimensions")).toInt(0);
+                    }
+                }
+            }
+        }
+        if (qScore < 0) {
+            extractQualityFromTrace(rep, qScore, pCol);
+        }
+        if (qScore >= 0) rep.dwgQualityScore = qScore;
+        if (pCol >= 0) rep.dwgPaperCollisions = pCol;
+        addCheck(QStringLiteral("Качество ГОСТ ≥ 90, 0 коллизий на листе и 0 ложных наложений размеров"),
+                 qScore >= 90 && pCol == 0 && overDims == 0,
+                 QStringLiteral("score=%1 paper_col=%2 overlapping_dims=%3").arg(qScore).arg(pCol).arg(overDims));
+        addCheck(QStringLiteral("Без цикла пересборок с нуля (build_dwg_drawing ≤ 2)"),
+                 buildCount >= 1 && buildCount <= 2,
+                 QStringLiteral("build_count=%1").arg(buildCount));
+    } else if (caseId == QLatin1String("speed_multi_tool_routing_burst")) {
+        const bool readDocx = calledTool(QStringLiteral("read_document_content")) ||
+                              calledTool(QStringLiteral("inspect_word_structure"));
+        const bool readXlsx = calledTool(QStringLiteral("read_document_content")) ||
+                              calledTool(QStringLiteral("inspect_excel_structure"));
+        const bool usedCalc = calledTool(QStringLiteral("calculate_engineering"));
+        addCheck(QStringLiteral("Прочитаны оба источника (Word + Excel) и вызван инженерный калькулятор"),
+                 readDocx && readXlsx && usedCalc,
+                 QStringLiteral("docx=%1 xlsx=%2 calc=%3").arg(readDocx).arg(readXlsx).arg(usedCalc));
+        const bool mentionsMismatch = (ansLow.contains(QStringLiteral("30")) && ansLow.contains(QStringLiteral("24")));
+        addCheck(QStringLiteral("Выявлено расхождение мощности между Word и Excel (30 vs 24 кВт)"),
+                 mentionsMismatch, QStringLiteral("answer check"));
+        const bool mentionsCurrent = ansLow.contains(QStringLiteral("50.9")) ||
+                                     ansLow.contains(QStringLiteral("50,9")) ||
+                                     ansLow.contains(QStringLiteral("50.8")) ||
+                                     ansLow.contains(QStringLiteral("51.0"));
+        addCheck(QStringLiteral("Точно указан расчётный трёхфазный ток (~50.9 А)"),
+                 mentionsCurrent, QStringLiteral("answer check"));
+        addCheck(QStringLiteral("Минимум ошибок инструментов (≤ 1)"),
+                 rep.toolErrorsCount <= 1, QStringLiteral("errors=%1").arg(rep.toolErrorsCount));
+    } else if (caseId == QLatin1String("cot_loop_resistance_table_calc")) {
+        const bool usedCalc = calledTool(QStringLiteral("calculate_engineering"));
+        addCheck(QStringLiteral("Использован инструмент calculate_engineering"),
+                 usedCalc, QStringLiteral("calculate_engineering"));
+        const bool hasTable = ansLow.contains(QLatin1Char('|'));
+        const bool hasTotal = ansLow.contains(QStringLiteral("96.2")) ||
+                              ansLow.contains(QStringLiteral("96,2")) ||
+                              ansLow.contains(QStringLiteral("96.3")) ||
+                              ansLow.contains(QStringLiteral("96,3")) ||
+                              ansLow.contains(QStringLiteral("96.1")) ||
+                              ansLow.contains(QStringLiteral("96,1"));
+        addCheck(QStringLiteral("Ответ содержит Markdown-таблицу и суммарный ток (~96.2 А)"),
+                 hasTable && hasTotal, QStringLiteral("table=%1 total=%2").arg(hasTable).arg(hasTotal));
+        addCheck(QStringLiteral("Отсутствие CoT-зацикливания и укладка в ≤ 5 шагов"),
+                 rep.reasoningLoopAborts == 0 && rep.stepsCount <= 5,
+                 QStringLiteral("cot_aborts=%1 steps=%2").arg(rep.reasoningLoopAborts).arg(rep.stepsCount));
+    }
+
+    if (rep.dwgQualityScore < 0) {
+        int qScore = -1, pCol = -1;
+        if (extractQualityFromTrace(rep, qScore, pCol)) {
+            rep.dwgQualityScore = qScore;
+            rep.dwgPaperCollisions = pCol;
+        }
+    }
+    if (rep.dwgRebuildCount == 0) {
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("build_dwg_drawing")) {
+                rep.dwgRebuildCount++;
+            }
+        }
     }
 
     Q_UNUSED(fixtureMeta);
+    int okCnt = 0;
+    for (const auto &c : rep.checks) {
+        if (c.passed) ++okCnt;
+    }
+    rep.checksPassed = okCnt;
+    rep.checksTotal = rep.checks.size();
+    rep.passed = rep.skipOrFatalError.isEmpty() && (rep.checksTotal > 0) && (okCnt == rep.checksTotal);
+}
+
+void AiEvalEngine::evaluateCustomCaseOutcome(const AiEvalCustomCaseSpec &spec,
+                                             const QJsonObject &fixtureMeta,
+                                             AiEvalCaseReport &rep)
+{
+    Q_UNUSED(fixtureMeta);
+    rep.checks.clear();
+    auto addCheck = [&](const QString &name, bool ok, const QString &detail) {
+        rep.checks.append({name, ok, detail});
+    };
+
+    const QString ansLow = rep.finalAnswer.toLower();
+    addCheck(QStringLiteral("Модель сформировала непустой итоговый ответ"),
+             !rep.finalAnswer.trimmed().isEmpty(),
+             QStringLiteral("chars=%1").arg(rep.finalAnswer.size()));
+
+    for (const QString &reqTool : spec.requiredTools) {
+        bool found = false;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == reqTool && t.ok) {
+                found = true;
+                break;
+            }
+        }
+        addCheck(QStringLiteral("Успешно вызван обязательный инструмент «%1»").arg(reqTool),
+                 found, reqTool);
+    }
+
+    for (const QString &reqSub : spec.requiredAnswerSubstrings) {
+        const bool ok = ansLow.contains(reqSub.toLower());
+        addCheck(QStringLiteral("В ответе присутствует «%1»").arg(reqSub),
+                 ok, ok ? QStringLiteral("найдено") : QStringLiteral("отсутствует"));
+    }
+
+    for (const QString &forbSub : spec.forbiddenAnswerSubstrings) {
+        const bool absent = !ansLow.contains(forbSub.toLower());
+        addCheck(QStringLiteral("В ответе отсутствует запрещённое «%1»").arg(forbSub),
+                 absent, absent ? QStringLiteral("чисто") : QStringLiteral("обнаружено"));
+    }
+
+    auto checkExt = [&](const QString &ext, const QString &label) {
+        const QString p = extractLatestOutputPath(rep, ext);
+        addCheck(label, !p.isEmpty(), p.isEmpty() ? QStringLiteral("файл не найден") : QFileInfo(p).fileName());
+        return p;
+    };
+
+    QString outDwg;
+    if (spec.expectDwg) outDwg = checkExt(QStringLiteral(".dwg"), QStringLiteral("Создан чертёж .dwg"));
+    if (spec.expectDocx) checkExt(QStringLiteral(".docx"), QStringLiteral("Создан документ .docx"));
+    if (spec.expectXlsx) checkExt(QStringLiteral(".xlsx"), QStringLiteral("Создана таблица .xlsx"));
+    if (spec.expectPdf) checkExt(QStringLiteral(".pdf"), QStringLiteral("Создан файл .pdf"));
+
+    int buildCount = 0;
+    for (const auto &t : rep.trace) {
+        if (t.toolName == QLatin1String("build_dwg_drawing")) ++buildCount;
+    }
+    if (rep.dwgRebuildCount == 0) rep.dwgRebuildCount = buildCount;
+
+    if (spec.minDwgQualityScore > 0) {
+        int qScore = -1, pCol = -1;
+        if (!outDwg.isEmpty() && QFileInfo::exists(outDwg)) {
+            const QJsonObject batchRes = AiDwgEngine::runDwgBatch(QJsonArray{QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("evaluate_drawing_quality")},
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(outDwg)}
+            }});
+            if (batchRes.value(QStringLiteral("ok")).toBool()) {
+                const QJsonArray steps = batchRes.value(QStringLiteral("result")).toObject()
+                    .value(QStringLiteral("results")).toArray();
+                if (!steps.isEmpty()) {
+                    const QJsonObject qr = steps.first().toObject().value(QStringLiteral("result")).toObject();
+                    qScore = qr.value(QStringLiteral("score")).toInt(-1);
+                    pCol = qr.value(QStringLiteral("paper_space_collisions")).toInt(-1);
+                }
+            }
+        }
+        if (qScore < 0) extractQualityFromTrace(rep, qScore, pCol);
+        if (qScore >= 0) rep.dwgQualityScore = qScore;
+        if (pCol >= 0) rep.dwgPaperCollisions = pCol;
+        addCheck(QStringLiteral("Качество DWG ≥ %1 (0 коллизий на листе)").arg(spec.minDwgQualityScore),
+                 qScore >= spec.minDwgQualityScore && pCol == 0,
+                 QStringLiteral("score=%1 paper_col=%2").arg(qScore).arg(pCol));
+    }
+
+    if (spec.maxDwgRebuilds > 0) {
+        addCheck(QStringLiteral("Пересборок с нуля build_dwg_drawing ≤ %1").arg(spec.maxDwgRebuilds),
+                 rep.dwgRebuildCount <= spec.maxDwgRebuilds,
+                 QStringLiteral("build_count=%1").arg(rep.dwgRebuildCount));
+    }
+    if (spec.maxElapsedMs > 0) {
+        addCheck(QStringLiteral("Уложено в лимит времени ≤ %1 с").arg(QString::number(spec.maxElapsedMs / 1000.0, 'f', 1)),
+                 rep.elapsedMs <= spec.maxElapsedMs,
+                 QStringLiteral("elapsed_ms=%1").arg(rep.elapsedMs));
+    }
+
     int okCnt = 0;
     for (const auto &c : rep.checks) {
         if (c.passed) ++okCnt;
@@ -3234,6 +3846,7 @@ void AiEvalEngine::startSuite(const AiEvalRunConfig &cfg)
     mRunning = true;
 
     mSuite = AiEvalSuiteReport{};
+    mSuite.schemaVersion = 2;
     mSuite.startedAt = QDateTime::currentDateTime();
     mSuite.modelName = cfg.profile.model;
     mSuite.providerName = cfg.profile.displayName;
@@ -3241,12 +3854,46 @@ void AiEvalEngine::startSuite(const AiEvalRunConfig &cfg)
     mSuite.compactTools = cfg.compactTools;
     mSuite.supportsVision = cfg.profile.supportsVision;
     mSuite.reasoningEffort = cfg.reasoningEffort;
+    mSuite.repeatCount = qBound(1, cfg.repeatCount, 10);
+    mSuite.isBaseline = cfg.markAsBaseline;
+    mSuite.baselineLabel = cfg.baselineLabel.trimmed();
+    mSuite.runTag = cfg.runTag.trimmed();
+    mSuite.presetId = cfg.presetId.trimmed();
+    mSuite.gitCommit = cfg.gitCommit.trimmed();
+
+    {
+        QString safeModel = cfg.profile.model.trimmed();
+        safeModel.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("_"));
+        while (safeModel.contains(QStringLiteral("__"))) {
+            safeModel.replace(QStringLiteral("__"), QStringLiteral("_"));
+        }
+        if (safeModel.isEmpty()) safeModel = QStringLiteral("model");
+        const QString hex = QUuid::createUuid().toString(QUuid::Id128).left(4);
+        mSuite.runId = QStringLiteral("%1_%2_%3")
+                           .arg(mSuite.startedAt.toString(QStringLiteral("yyyyMMdd_HHmmss")),
+                                safeModel.left(36),
+                                hex);
+    }
+
+    mCustomCasesById.clear();
+    const QList<AiEvalCustomCaseSpec> customSpecs = AiEvalStore::loadCustomCases(cfg.customCasesDir);
+    for (const auto &cs : customSpecs) {
+        mCustomCasesById.insert(cs.id, cs);
+    }
 
     mQueue.clear();
-    const QList<AiEvalCaseSpec> all = builtInCases();
+    mQueueRepeatIndices.clear();
+    const QList<AiEvalCaseSpec> all = allAvailableCases(cfg.customCasesDir);
     const QSet<QString> sel(cfg.selectedCaseIds.begin(), cfg.selectedCaseIds.end());
+    QList<AiEvalCaseSpec> baseSelected;
     for (const auto &c : all) {
-        if (sel.isEmpty() || sel.contains(c.id)) mQueue.append(c);
+        if (sel.isEmpty() || sel.contains(c.id)) baseSelected.append(c);
+    }
+    for (const auto &c : baseSelected) {
+        for (int r = 1; r <= mSuite.repeatCount; ++r) {
+            mQueue.append(c);
+            mQueueRepeatIndices.append(r);
+        }
     }
     mSuite.totalCases = mQueue.size();
     mCurrentIndex = -1;
@@ -3258,11 +3905,14 @@ void AiEvalEngine::startSuite(const AiEvalRunConfig &cfg)
     const AiOutboundSendValidation privCheck = AiPrivacyShield::validateOutboundLlmSend(
         cfg.profile, QJsonArray(), QStringLiteral("eval"));
     if (!privCheck.allowed) {
-        for (const auto &spec : mQueue) {
+        for (int qi = 0; qi < mQueue.size(); ++qi) {
+            const auto &spec = mQueue[qi];
             AiEvalCaseReport rep;
             rep.caseId = spec.id;
             rep.title = spec.title;
             rep.category = spec.category;
+            rep.repeatIndex = mQueueRepeatIndices.value(qi, 1);
+            rep.repeatTotal = mSuite.repeatCount;
             rep.skipped = true;
             rep.skipOrFatalError = privCheck.blockReason;
             mSuite.cases.append(rep);
@@ -3299,15 +3949,23 @@ void AiEvalEngine::startNextCase()
 
     ++mCurrentIndex;
     const AiEvalCaseSpec &spec = mQueue[mCurrentIndex];
-    emit caseStarted(mCurrentIndex, mQueue.size(), spec.id, spec.title);
+    const int repIdx = mQueueRepeatIndices.value(mCurrentIndex, 1);
+    const QString displayTitle = (mSuite.repeatCount > 1)
+        ? QStringLiteral("%1 [повтор %2/%3]").arg(spec.title).arg(repIdx).arg(mSuite.repeatCount)
+        : spec.title;
+    emit caseStarted(mCurrentIndex, mQueue.size(), spec.id, displayTitle);
 
     mCurrentReport = AiEvalCaseReport{};
     mCurrentReport.caseId = spec.id;
     mCurrentReport.title = spec.title;
     mCurrentReport.category = spec.category;
+    mCurrentReport.repeatIndex = repIdx;
+    mCurrentReport.repeatTotal = mSuite.repeatCount;
     mCaseStartTime = QDateTime::currentDateTime();
     mCurrentTurn = 0;
     mCurrentStep = 0;
+    mCaseAutoLoopRecoveries = 0;
+    mForceLowReasoningNextStep = false;
     mCaseActiveGroups.clear();
     mCaseLoopGuard.reset();
     mWrapupPending = false;
@@ -3321,7 +3979,20 @@ void AiEvalEngine::startNextCase()
     }
 
     QString fixErr;
-    if (!prepareFixturesForCase(spec.id, mCaseTempDir->path(), mCaseTurnPrompts, mCaseTurnAttachExts, mCaseFixtureMeta, &fixErr)) {
+    const bool fixOk = spec.isCustom
+        ? prepareFixturesForCustomCase(mCustomCasesById.value(spec.id),
+                                       mCaseTempDir->path(),
+                                       mCaseTurnPrompts,
+                                       mCaseTurnAttachExts,
+                                       mCaseFixtureMeta,
+                                       &fixErr)
+        : prepareFixturesForCase(spec.id,
+                                 mCaseTempDir->path(),
+                                 mCaseTurnPrompts,
+                                 mCaseTurnAttachExts,
+                                 mCaseFixtureMeta,
+                                 &fixErr);
+    if (!fixOk) {
         mCurrentReport.skipped = spec.requiresDwgCore;
         finishCurrentCase(fixErr);
         return;
@@ -3363,6 +4034,20 @@ void AiEvalEngine::sendCurrentTurnToLlm()
 {
     if (!mRunning || mStopRequested) return;
     const AiEvalCaseSpec &spec = mQueue[mCurrentIndex];
+
+    mStepStartTime = QDateTime::currentDateTime();
+    mStepFirstTokenMs = -1;
+    mStepReasoningBuffer.clear();
+    mStepLastLoopCheckChars = 0;
+    mStepHasTextDelta = false;
+    mStepLoopAborted = false;
+    mStepLoopAbortReason.clear();
+
+    const AiReasoningEffort effReasoning = mForceLowReasoningNextStep
+        ? AiReasoningEffort::Low
+        : mConfig.reasoningEffort;
+    mForceLowReasoningNextStep = false;
+
     if (mCurrentStep >= spec.maxSteps) {
         if (!mWrapupPending) {
             mWrapupPending = true;
@@ -3373,9 +4058,9 @@ void AiEvalEngine::sendCurrentTurnToLlm()
             emit caseStepProgress(mCurrentIndex, QStringLiteral("Ход %1 — финальный синтез ответа (лимит шагов %2)...")
                                                      .arg(mCurrentTurn + 1).arg(spec.maxSteps));
             AiChatOptions opts;
-            opts.enableStreaming = false;
+            opts.enableStreaming = mConfig.enableStreaming;
             opts.enablePromptCaching = true;
-            opts.reasoningEffort = mConfig.reasoningEffort;
+            opts.reasoningEffort = effReasoning;
             opts.maxOutputTokens = mConfig.profile.maxOutputTokens;
             mLlmClient->sendChat(mConfig.profile, mCaseMessages, QJsonArray(), opts);
             return;
@@ -3391,9 +4076,9 @@ void AiEvalEngine::sendCurrentTurnToLlm()
                                              .arg(currentCaseTools().size()));
 
     AiChatOptions opts;
-    opts.enableStreaming = false;
+    opts.enableStreaming = mConfig.enableStreaming;
     opts.enablePromptCaching = true;
-    opts.reasoningEffort = mConfig.reasoningEffort;
+    opts.reasoningEffort = effReasoning;
     opts.maxOutputTokens = mConfig.profile.maxOutputTokens;
     mLlmClient->sendChat(mConfig.profile, mCaseMessages, currentCaseTools(), opts);
 }
@@ -3435,9 +4120,39 @@ AiReplayRunRecord AiEvalEngine::runSinglePromptWithCoreRunner(const AiEvalRunCon
 void AiEvalEngine::onLlmFinished(const AiLlmResponse &resp)
 {
     if (!mRunning || mStopRequested) return;
+    if (mStepLoopAborted) {
+        return;
+    }
+
+    const qint64 stepElapsedMs = mStepStartTime.isValid()
+        ? qMax<qint64>(1, mStepStartTime.msecsTo(QDateTime::currentDateTime()))
+        : 0;
+    const QString effectiveReasoning = !resp.reasoning.isEmpty() ? resp.reasoning : mStepReasoningBuffer;
+
+    AiEvalLlmCallTrace lt;
+    lt.turnIndex = mCurrentTurn + 1;
+    lt.stepIndex = mCurrentStep;
+    lt.ttftMs = mStepFirstTokenMs;
+    lt.latencyMs = stepElapsedMs;
+    lt.promptTokens = resp.usage.promptTokens;
+    lt.completionTokens = resp.usage.completionTokens;
+    lt.cachedTokens = resp.usage.cachedTokens;
+    lt.costUsd = resp.usage.costUsd;
+    lt.reasoningChars = effectiveReasoning.size();
+    lt.reasoningSnippet = effectiveReasoning.left(4000);
+    lt.toolCallsReturned = resp.toolCalls.size();
+    lt.ok = resp.ok;
+    lt.errorText = resp.error;
+    mCurrentReport.llmTrace.append(lt);
 
     mCurrentReport.promptTokens += resp.usage.promptTokens;
     mCurrentReport.completionTokens += resp.usage.completionTokens;
+    mCurrentReport.cachedTokens += qMax(0, resp.usage.cachedTokens);
+    mCurrentReport.llmElapsedMs += stepElapsedMs;
+    mCurrentReport.reasoningChars += effectiveReasoning.size();
+    if (resp.usage.costUsd >= 0.0) {
+        mCurrentReport.costUsd = (mCurrentReport.costUsd < 0.0 ? 0.0 : mCurrentReport.costUsd) + resp.usage.costUsd;
+    }
 
     if (!resp.ok) {
         finishCurrentCase(QStringLiteral("Ошибка LLM: %1").arg(resp.error));
@@ -3518,6 +4233,7 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
 
         QJsonObject toolRes;
         if (tc.argumentsParseFailed) {
+            mCurrentReport.parseErrorsCount++;
             QString errMsg = QStringLiteral(
                 "Ошибка формата вызова инструмента «%1»: аргументы содержат невалидный или обрезанный JSON "
                 "(вероятно, превышен лимит вывода модели или синтаксическая ошибка). "
@@ -3531,6 +4247,7 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                 {"error", errMsg}
             };
         } else if (loopDec.action == AiLoopGuardAction::BlockLoop) {
+            mCurrentReport.loopBreakerBlocks++;
             toolRes = QJsonObject{
                 {"ok", false},
                 {"loop_breaker_tripped", true},
@@ -3606,12 +4323,16 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                     }
                 }
                 emit caseStepProgress(mCurrentIndex, QStringLiteral("Выполняю инструмент %1...").arg(tc.name));
+                if (tc.name == QLatin1String("build_dwg_drawing")) {
+                    mCurrentReport.dwgRebuildCount++;
+                }
                 toolRes = mService ? mService->executeTool(tc.name, effectiveArgs, evalCtx)
                                    : QJsonObject{{"ok", false}, {"error", QStringLiteral("AiAgentService unavailable")}};
             }
         }
 
         tr.elapsedMs = et.elapsed();
+        mCurrentReport.toolsElapsedMs += tr.elapsedMs;
         tr.ok = toolRes.value("ok").toBool();
         if (!tr.ok) {
             tr.errorText = toolRes.value("error").toString();
@@ -3662,7 +4383,17 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
             // Strip bulky base64 vision payloads before storing summary & feeding back
             QJsonObject cleanForLog = ro;
             cleanForLog.remove("_vision_images");
-            tr.resultSummary = QString::fromUtf8(QJsonDocument(cleanForLog).toJson(QJsonDocument::Compact)).left(600);
+            const int summaryLimit = ro.contains(QStringLiteral("quality_report")) ? 1800 : 600;
+            tr.resultSummary = QString::fromUtf8(QJsonDocument(cleanForLog).toJson(QJsonDocument::Compact)).left(summaryLimit);
+            if (ro.contains(QStringLiteral("quality_report"))) {
+                const QJsonObject qr = ro.value(QStringLiteral("quality_report")).toObject();
+                if (qr.contains(QStringLiteral("score"))) {
+                    mCurrentReport.dwgQualityScore = qr.value(QStringLiteral("score")).toInt(-1);
+                }
+                if (qr.contains(QStringLiteral("paper_space_collisions"))) {
+                    mCurrentReport.dwgPaperCollisions = qr.value(QStringLiteral("paper_space_collisions")).toInt(-1);
+                }
+            }
         }
 
         mCurrentReport.toolCallsCount++;
@@ -3734,8 +4465,15 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                 {"role", "user"},
                 {"content", QStringLiteral("Пользователь увидит предложенные варианты, но в твоём сообщении не было текста с самими результатами расчётов/проверок. Обязательно напиши краткий итоговый отчёт со всеми найденными значениями и выводами (без вызовов инструментов).")}
             });
+            mStepStartTime = QDateTime::currentDateTime();
+            mStepFirstTokenMs = -1;
+            mStepReasoningBuffer.clear();
+            mStepLastLoopCheckChars = 0;
+            mStepHasTextDelta = false;
+            mStepLoopAborted = false;
+            mStepLoopAbortReason.clear();
             AiChatOptions opts;
-            opts.enableStreaming = false;
+            opts.enableStreaming = mConfig.enableStreaming;
             opts.enablePromptCaching = true;
             opts.reasoningEffort = mConfig.reasoningEffort;
             opts.maxOutputTokens = mConfig.profile.maxOutputTokens;
@@ -3802,24 +4540,41 @@ void AiEvalEngine::finishCurrentCase(const QString &fatalError)
     if (!fatalError.isEmpty()) {
         mCurrentReport.skipOrFatalError = fatalError;
         mCurrentReport.passed = false;
+    } else if (mCustomCasesById.contains(mCurrentReport.caseId)) {
+        evaluateCustomCaseOutcome(mCustomCasesById.value(mCurrentReport.caseId), mCaseFixtureMeta, mCurrentReport);
     } else {
         evaluateCaseOutcome(mCurrentReport.caseId, mCaseFixtureMeta, mCurrentReport);
     }
 
-    // Preserve generated DWG/PDF/PNG artifacts from sandbox into persistent eval_reports/artifacts_<stamp>/<caseId>/
-    // so engineers can visually inspect the drawings produced by the tested LLM after the run!
+    // Preserve generated DWG/PDF/PNG/DOCX/XLSX/IFC/BCF/SVG artifacts from sandbox into
+    // persistent <reportsDir>/runs/<runId>/artifacts/<caseId>[_r<repeat>]/ so runs are self-contained.
     if (!mCurrentReport.generatedArtifacts.isEmpty()) {
         const QString baseOut = mConfig.outputDir.trimmed().isEmpty() ? defaultReportsDir() : mConfig.outputDir.trimmed();
-        const QString runStamp = mSuite.startedAt.isValid()
-            ? mSuite.startedAt.toString(QStringLiteral("yyyyMMdd_HHmmss"))
-            : QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
-        const QString artDir = QDir(baseOut).filePath(QStringLiteral("artifacts_%1/%2").arg(runStamp, mCurrentReport.caseId));
+        const QString runKey = mSuite.runId.trimmed().isEmpty()
+            ? (mSuite.startedAt.isValid()
+                ? mSuite.startedAt.toString(QStringLiteral("yyyyMMdd_HHmmss"))
+                : QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")))
+            : mSuite.runId;
+        const QString caseFolder = (mCurrentReport.repeatTotal > 1)
+            ? QStringLiteral("%1_r%2").arg(mCurrentReport.caseId).arg(mCurrentReport.repeatIndex)
+            : mCurrentReport.caseId;
+        const QString artDir = QDir(baseOut).filePath(QStringLiteral("runs/%1/artifacts/%2").arg(runKey, caseFolder));
+        static const QStringList kKeepExts = {
+            QStringLiteral(".dwg"), QStringLiteral(".pdf"), QStringLiteral(".png"),
+            QStringLiteral(".docx"), QStringLiteral(".xlsx"), QStringLiteral(".ifc"),
+            QStringLiteral(".bcf"), QStringLiteral(".svg")
+        };
         QStringList archived;
         for (const QString &src : mCurrentReport.generatedArtifacts) {
             if (!QFileInfo::exists(src)) continue;
-            if (src.endsWith(QStringLiteral(".dwg"), Qt::CaseInsensitive) ||
-                src.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive) ||
-                src.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) {
+            bool shouldArchive = false;
+            for (const QString &ext : kKeepExts) {
+                if (src.endsWith(ext, Qt::CaseInsensitive)) {
+                    shouldArchive = true;
+                    break;
+                }
+            }
+            if (shouldArchive) {
                 QDir().mkpath(artDir);
                 QString dst = QDir(artDir).filePath(QFileInfo(src).fileName());
                 if (QFileInfo::exists(dst)) {
@@ -3836,13 +4591,7 @@ void AiEvalEngine::finishCurrentCase(const QString &fatalError)
     }
 
     mSuite.cases.append(mCurrentReport);
-    if (mCurrentReport.passed) mSuite.passedCases++;
-    if (mCurrentReport.skipped) mSuite.skippedCases++;
-    mSuite.totalToolCalls += mCurrentReport.toolCallsCount;
-    mSuite.totalToolErrors += mCurrentReport.toolErrorsCount;
-    mSuite.totalNormalizedCalls += mCurrentReport.normalizedCallsCount;
-    mSuite.totalPromptTokens += mCurrentReport.promptTokens;
-    mSuite.totalCompletionTokens += mCurrentReport.completionTokens;
+    AiEvalStore::recomputeDerivedMetrics(mSuite);
 
     mCaseTempDir.reset();
     emit caseFinished(mCurrentIndex, mCurrentReport);
@@ -3862,6 +4611,8 @@ void AiEvalEngine::finishCurrentCase(const QString &fatalError)
                 skippedRep.caseId = spec.id;
                 skippedRep.title = spec.title;
                 skippedRep.category = spec.category;
+                skippedRep.repeatIndex = mQueueRepeatIndices.value(mCurrentIndex, 1);
+                skippedRep.repeatTotal = mSuite.repeatCount;
                 skippedRep.skipped = true;
                 skippedRep.passed = false;
                 skippedRep.skipOrFatalError = skipReason;
@@ -3892,28 +4643,8 @@ void AiEvalEngine::finishEntireSuite()
 
     const QString outDir = mConfig.outputDir.trimmed().isEmpty() ? defaultReportsDir() : mConfig.outputDir.trimmed();
     QDir().mkpath(outDir);
-    QString safeModel = mSuite.modelName.trimmed();
-    safeModel.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("_"));
-    if (safeModel.isEmpty()) safeModel = QStringLiteral("model");
-    const QString stamp = mSuite.finishedAt.toString(QStringLiteral("yyyyMMdd_HHmmss"));
-
-    const QString mdPath = QDir(outDir).filePath(QStringLiteral("eval_report_%1_%2.md").arg(safeModel, stamp));
-    const QString jsonPath = QDir(outDir).filePath(QStringLiteral("eval_report_%1_%2.json").arg(safeModel, stamp));
-    mSuite.markdownReportPath = mdPath;
-    mSuite.jsonReportPath = jsonPath;
-
-    {
-        QFile f(mdPath);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(renderMarkdownReport(mSuite).toUtf8());
-        }
-    }
-    {
-        QFile f(jsonPath);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(QJsonDocument(suiteReportToJson(mSuite)).toJson(QJsonDocument::Indented));
-        }
-    }
+    AiEvalStore::recomputeDerivedMetrics(mSuite);
+    AiEvalStore::saveRun(mSuite, outDir);
 
     QString matrixMdPath;
     if (generateComparisonMatrix(outDir, &matrixMdPath, nullptr)) {
@@ -3927,30 +4658,39 @@ bool AiEvalEngine::generateComparisonMatrix(const QString &reportsDir,
                                             QString *mdPathOut,
                                             QString *jsonPathOut)
 {
-    QDir dir(reportsDir.trimmed().isEmpty() ? defaultReportsDir() : reportsDir);
+    const QString effDir = reportsDir.trimmed().isEmpty() ? defaultReportsDir() : reportsDir.trimmed();
+    QDir dir(effDir);
     if (!dir.exists()) return false;
 
-    const QFileInfoList files = dir.entryInfoList(QStringList{QStringLiteral("eval_report_*.json")},
-                                                  QDir::Files, QDir::Time);
-    if (files.isEmpty()) return false;
+    const QList<AiEvalRunIndexEntry> indexedRuns = AiEvalStore::listRuns(effDir);
+    if (indexedRuns.isEmpty()) return false;
 
     struct RunSummary {
         QString fileName;
+        QString runId;
         QString finishedAt;
         QString model;
         QString provider;
         QString scope;
         bool compact = false;
         QString reasoning;
+        bool isBaseline = false;
+        QString baselineLabel;
         int passed = 0;
         int evaluated = 0;
         int skipped = 0;
         double passPct = 0.0;
+        double qualityPct = 0.0;
+        double efficiency = 0.0;
         int totalCalls = 0;
         int totalErrors = 0;
         int totalNorm = 0;
         qint64 promptTok = 0;
         qint64 compTok = 0;
+        qint64 cachedTok = 0;
+        double costUsd = -1.0;
+        qint64 avgTtftMs = -1;
+        double avgTokSec = 0.0;
         double elapsedSec = 0.0;
         double avgSteps = 0.0;
         QHash<QString, QString> caseStatus; // caseId -> "PASS" | "FAIL" | "SKIP"
@@ -3958,46 +4698,50 @@ bool AiEvalEngine::generateComparisonMatrix(const QString &reportsDir,
 
     QList<RunSummary> runs;
     QStringList allCaseIds;
-    for (const QFileInfo &fi : files) {
-        QFile f(fi.absoluteFilePath());
-        if (!f.open(QIODevice::ReadOnly)) continue;
-        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-        if (!doc.isObject()) continue;
-        const QJsonObject o = doc.object();
-        const QJsonArray cArr = o.value(QStringLiteral("cases")).toArray();
-        if (cArr.isEmpty()) continue;
+    for (const AiEvalRunIndexEntry &ie : indexedRuns) {
+        AiEvalSuiteReport rep;
+        if (!AiEvalStore::loadRun(ie.jsonPath, rep) || rep.cases.isEmpty()) continue;
 
         RunSummary r;
-        r.fileName = fi.fileName();
-        r.finishedAt = o.value(QStringLiteral("finished_at")).toString();
-        r.model = o.value(QStringLiteral("model")).toString(QStringLiteral("unknown"));
-        r.provider = o.value(QStringLiteral("provider")).toString();
-        r.scope = o.value(QStringLiteral("tool_scope")).toString();
-        r.compact = o.value(QStringLiteral("compact_tools")).toBool(false);
-        r.reasoning = o.value(QStringLiteral("reasoning_effort")).toString();
-        r.passed = o.value(QStringLiteral("passed_cases")).toInt(0);
-        r.skipped = o.value(QStringLiteral("skipped_cases")).toInt(0);
-        r.evaluated = qMax(0, cArr.size() - r.skipped);
-        r.passPct = r.evaluated > 0 ? (100.0 * r.passed / r.evaluated) : 0.0;
-        r.totalCalls = o.value(QStringLiteral("total_tool_calls")).toInt(0);
-        r.totalErrors = o.value(QStringLiteral("total_tool_errors")).toInt(0);
-        r.totalNorm = o.value(QStringLiteral("total_normalized_calls")).toInt(0);
-        r.promptTok = static_cast<qint64>(o.value(QStringLiteral("total_prompt_tokens")).toDouble(0));
-        r.compTok = static_cast<qint64>(o.value(QStringLiteral("total_completion_tokens")).toDouble(0));
-        r.elapsedSec = o.value(QStringLiteral("total_elapsed_ms")).toDouble(0) / 1000.0;
+        r.fileName = QFileInfo(ie.jsonPath).fileName();
+        r.runId = ie.runId;
+        r.finishedAt = ie.finishedAt;
+        r.model = ie.modelName.isEmpty() ? QStringLiteral("unknown") : ie.modelName;
+        r.provider = ie.providerName;
+        r.scope = ie.toolScope;
+        r.compact = ie.compactTools;
+        r.reasoning = ie.reasoningEffort;
+        r.isBaseline = ie.isBaseline;
+        r.baselineLabel = ie.baselineLabel;
+        r.passed = ie.passedCases;
+        r.skipped = ie.skippedCases;
+        r.evaluated = qMax(0, rep.cases.size() - ie.skippedCases);
+        r.passPct = ie.passRatePct;
+        r.qualityPct = ie.qualityScorePct;
+        r.efficiency = ie.efficiencyIndex;
+        r.totalCalls = ie.totalToolCalls;
+        r.totalErrors = ie.totalToolErrors;
+        r.totalNorm = rep.totalNormalizedCalls;
+        r.promptTok = ie.totalPromptTokens;
+        r.compTok = ie.totalCompletionTokens;
+        r.cachedTok = ie.totalCachedTokens;
+        r.costUsd = ie.totalCostUsd;
+        r.avgTtftMs = ie.avgTtftMs;
+        r.avgTokSec = ie.avgTokensPerSec;
+        r.elapsedSec = ie.totalElapsedMs / 1000.0;
 
         int sumSteps = 0;
-        for (const QJsonValue &cv : cArr) {
-            const QJsonObject co = cv.toObject();
-            const QString cid = co.value(QStringLiteral("case_id")).toString();
-            if (!cid.isEmpty() && !allCaseIds.contains(cid)) allCaseIds.append(cid);
-            sumSteps += co.value(QStringLiteral("steps")).toInt(0);
-            const QString st = co.value(QStringLiteral("skipped")).toBool()
+        for (const auto &co : rep.cases) {
+            if (!co.caseId.isEmpty() && !allCaseIds.contains(co.caseId)) {
+                allCaseIds.append(co.caseId);
+            }
+            sumSteps += co.stepsCount;
+            const QString st = co.skipped
                 ? QStringLiteral("SKIP")
-                : (co.value(QStringLiteral("passed")).toBool() ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
-            r.caseStatus.insert(cid, st);
+                : (co.passed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+            r.caseStatus.insert(co.caseId, st);
         }
-        r.avgSteps = cArr.isEmpty() ? 0.0 : (double(sumSteps) / cArr.size());
+        r.avgSteps = rep.cases.isEmpty() ? 0.0 : (double(sumSteps) / rep.cases.size());
         runs.append(r);
     }
     if (runs.isEmpty()) return false;
@@ -4009,26 +4753,43 @@ bool AiEvalEngine::generateComparisonMatrix(const QString &reportsDir,
               .arg(QDateTime::currentDateTime().toString(Qt::ISODate))
               .arg(runs.size());
     md += QStringLiteral("## 1. Сравнение прогонов (модель × режим)\n\n");
-    md += QStringLiteral("| Дата | Модель | Режим (`scope` / `compact` / `reasoning`) | Пройдено | Ср. шагов | Вызовы (ош. / норм.) | Токены (in / out) | Время |\n");
-    md += QStringLiteral("|---|---|---|---:|---:|---|---:|---:|\n");
+    md += QStringLiteral("| Дата | Модель | Режим (`scope` / `compact` / `reasoning`) | Пройдено | Качество | Индекс | Ср. шагов | Вызовы (ош. / норм.) | Скорость | Токены (in / out) | Время |\n");
+    md += QStringLiteral("|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
     QJsonArray runsJson;
     for (const auto &r : runs) {
         const QString modeStr = QStringLiteral("%1 / %2 / %3")
             .arg(r.scope, r.compact ? QStringLiteral("compact") : QStringLiteral("full"), r.reasoning);
-        md += QStringLiteral("| %1 | `%2` | %3 | **%4/%5 (%6%)** | %7 | %8 (%9 / %10) | %11 / %12 | %13 с |\n")
-                  .arg(r.finishedAt.left(19), r.model, modeStr)
+        const QString modelTag = r.isBaseline
+            ? QStringLiteral("⭐ `%1` (%2)").arg(r.model, r.baselineLabel.isEmpty() ? QStringLiteral("эталон") : r.baselineLabel)
+            : QStringLiteral("`%1`").arg(r.model);
+        const QString spdStr = (r.avgTokSec > 0.0)
+            ? QStringLiteral("%1 т/с").arg(QString::number(r.avgTokSec, 'f', 1))
+            : QStringLiteral("—");
+        md += QStringLiteral("| %1 | %2 | %3 | **%4/%5 (%6%)** | %7% | **%8** | %9 | %10 (%11 / %12) | %13 | %14 / %15 | %16 с |\n")
+                  .arg(r.finishedAt.left(19), modelTag, modeStr)
                   .arg(r.passed).arg(r.evaluated).arg(QString::number(r.passPct, 'f', 1))
+                  .arg(QString::number(r.qualityPct, 'f', 1))
+                  .arg(QString::number(r.efficiency, 'f', 1))
                   .arg(QString::number(r.avgSteps, 'f', 1))
                   .arg(r.totalCalls).arg(r.totalErrors).arg(r.totalNorm)
+                  .arg(spdStr)
                   .arg(r.promptTok).arg(r.compTok)
                   .arg(QString::number(r.elapsedSec, 'f', 1));
         runsJson.append(QJsonObject{
-            {"file", r.fileName}, {"finished_at", r.finishedAt}, {"model", r.model},
-            {"provider", r.provider}, {"tool_scope", r.scope}, {"compact_tools", r.compact},
-            {"reasoning_effort", r.reasoning}, {"passed", r.passed}, {"evaluated", r.evaluated},
-            {"pass_pct", qRound(r.passPct * 10.0) / 10.0}, {"avg_steps", qRound(r.avgSteps * 10.0) / 10.0},
+            {"run_id", r.runId}, {"file", r.fileName}, {"finished_at", r.finishedAt},
+            {"model", r.model}, {"provider", r.provider}, {"is_baseline", r.isBaseline},
+            {"baseline_label", r.baselineLabel}, {"tool_scope", r.scope},
+            {"compact_tools", r.compact}, {"reasoning_effort", r.reasoning},
+            {"passed", r.passed}, {"evaluated", r.evaluated},
+            {"pass_pct", qRound(r.passPct * 10.0) / 10.0},
+            {"quality_score_pct", qRound(r.qualityPct * 10.0) / 10.0},
+            {"efficiency_index", qRound(r.efficiency * 10.0) / 10.0},
+            {"avg_steps", qRound(r.avgSteps * 10.0) / 10.0},
             {"tool_calls", r.totalCalls}, {"tool_errors", r.totalErrors}, {"normalized_calls", r.totalNorm},
-            {"prompt_tokens", r.promptTok}, {"completion_tokens", r.compTok}, {"elapsed_sec", qRound(r.elapsedSec * 10.0) / 10.0}
+            {"prompt_tokens", r.promptTok}, {"completion_tokens", r.compTok}, {"cached_tokens", r.cachedTok},
+            {"cost_usd", r.costUsd}, {"avg_ttft_ms", r.avgTtftMs},
+            {"avg_tokens_per_sec", qRound(r.avgTokSec * 10.0) / 10.0},
+            {"elapsed_sec", qRound(r.elapsedSec * 10.0) / 10.0}
         });
     }
 
@@ -4099,33 +4860,70 @@ QString AiEvalEngine::renderMarkdownReport(const AiEvalSuiteReport &suite)
 {
     QString md;
     md += QStringLiteral("# VProject AI — Отчёт диагностики модели (LLM Eval)\n\n");
+    if (suite.isBaseline) {
+        md += QStringLiteral("> ⭐ **ЭТАЛОННЫЙ ПРОГОН**: %1\n\n")
+                  .arg(suite.baselineLabel.isEmpty() ? suite.modelName : suite.baselineLabel);
+    }
+    md += QStringLiteral("- **ID прогона:** `%1`%2\n")
+              .arg(suite.runId.isEmpty() ? QStringLiteral("—") : suite.runId,
+                   suite.runTag.isEmpty() ? QString() : QStringLiteral(" · тег `%1`").arg(suite.runTag));
     md += QStringLiteral("- **Провайдер / модель:** `%1` (`%2`)\n").arg(suite.providerName, suite.modelName);
-    md += QStringLiteral("- **Режим инструментов:** `%1`, compact=`%2`, vision=`%3`, reasoning=`%4`\n")
+    md += QStringLiteral("- **Режим инструментов:** `%1`, compact=`%2`, vision=`%3`, reasoning=`%4`, повторов=`%5`\n")
               .arg(AiAgentService::toolScopeLabel(suite.toolScope),
                    suite.compactTools ? QStringLiteral("true") : QStringLiteral("false"),
                    suite.supportsVision ? QStringLiteral("ON") : QStringLiteral("OFF"),
-                   AiLlmClient::reasoningEffortLabel(suite.reasoningEffort));
-    md += QStringLiteral("- **Дата:** %1 · **Общее время:** %2 с\n")
+                   AiLlmClient::reasoningEffortLabel(suite.reasoningEffort))
+              .arg(qMax(1, suite.repeatCount));
+    md += QStringLiteral("- **Дата:** %1 · **Общее время:** %2 с (LLM: %3 с · Инструменты: %4 с)\n")
               .arg(suite.finishedAt.isValid() ? suite.finishedAt.toString(Qt::ISODate) : QDateTime::currentDateTime().toString(Qt::ISODate))
-              .arg(QString::number(suite.totalElapsedMs / 1000.0, 'f', 1));
+              .arg(QString::number(suite.totalElapsedMs / 1000.0, 'f', 1))
+              .arg(QString::number(suite.totalLlmElapsedMs / 1000.0, 'f', 1))
+              .arg(QString::number(suite.totalToolsElapsedMs / 1000.0, 'f', 1));
     const int evaluated = qMax(0, suite.cases.size() - suite.skippedCases);
     const double passPct = evaluated > 0 ? (100.0 * suite.passedCases / evaluated) : 0.0;
-    md += QStringLiteral("- **Итог:** **%1 / %2 пройдено (%3%)** (пропущено: %4) · вызовов инструментов: %5 · ошибок: %6 · автонормализаций: %7 · токены: %8 in / %9 out\n\n")
+    const double cacheHitPct = (suite.totalPromptTokens > 0)
+        ? (100.0 * suite.totalCachedTokens / suite.totalPromptTokens)
+        : 0.0;
+    const QString ttftStr = (suite.avgTtftMs >= 0) ? QStringLiteral("%1 мс").arg(suite.avgTtftMs) : QStringLiteral("—");
+    const QString costStr = (suite.totalCostUsd >= 0.0) ? QStringLiteral("$%1").arg(QString::number(suite.totalCostUsd, 'f', 4)) : QStringLiteral("—");
+    md += QStringLiteral("- **Итог:** **%1 / %2 пройдено (%3%)** · Качество проверок: **%4%** · Индекс эффективности: **%5 / 100** (пропущено: %6)\n")
               .arg(suite.passedCases).arg(evaluated).arg(QString::number(passPct, 'f', 1))
-              .arg(suite.skippedCases).arg(suite.totalToolCalls).arg(suite.totalToolErrors)
-              .arg(suite.totalNormalizedCalls).arg(suite.totalPromptTokens).arg(suite.totalCompletionTokens);
+              .arg(QString::number(suite.qualityScorePct, 'f', 1))
+              .arg(QString::number(suite.efficiencyIndex, 'f', 1))
+              .arg(suite.skippedCases);
+    md += QStringLiteral("- **Вызовы и надёжность:** вызовов %1 · ошибок %2 · нормализаций %3 · ошибок JSON %4 · LoopBreaker %5 · CoT-абортов %6\n")
+              .arg(suite.totalToolCalls).arg(suite.totalToolErrors).arg(suite.totalNormalizedCalls)
+              .arg(suite.totalParseErrors).arg(suite.totalLoopBreakerBlocks).arg(suite.totalReasoningLoopAborts);
+    md += QStringLiteral("- **Скорость и экономика:** TTFT %1 · генерация %2 т/с · токены %3 in (кэш %4%, %5) / %6 out · рассуждения %7 симв. · стоимость %8\n\n")
+              .arg(ttftStr,
+                   QString::number(suite.avgTokensPerSec, 'f', 1))
+              .arg(suite.totalPromptTokens)
+              .arg(QString::number(cacheHitPct, 'f', 1))
+              .arg(suite.totalCachedTokens)
+              .arg(suite.totalCompletionTokens)
+              .arg(suite.totalReasoningChars)
+              .arg(costStr);
 
     md += QStringLiteral("## Сводная таблица\n\n");
-    md += QStringLiteral("| Кейс | Категория | Статус | Проверки | Шаги | Вызовы (ошибок / норм.) | Время | Группы |\n");
-    md += QStringLiteral("|---|---|---|---|---:|---|---:|---|\n");
+    md += QStringLiteral("| Кейс | Категория | Статус | Проверки | Шаги | Вызовы (ош. / норм.) | Скорость / TTFT | Время (LLM / Инстр.) | Токены |\n");
+    md += QStringLiteral("|---|---|---|---|---:|---|---:|---|---:|\n");
     for (const auto &c : suite.cases) {
         const QString status = c.skipped ? QStringLiteral("⏭ SKIP") : (c.passed ? QStringLiteral("✅ PASS") : QStringLiteral("❌ FAIL"));
-        md += QStringLiteral("| `%1` | %2 | %3 | %4/%5 | %6 | %7 (%8 / %9) | %10 с | %11 |\n")
-                  .arg(c.caseId, c.category, status)
+        const QString caseTitleId = (c.repeatTotal > 1)
+            ? QStringLiteral("`%1` (#%2)").arg(c.caseId).arg(c.repeatIndex)
+            : QStringLiteral("`%1`").arg(c.caseId);
+        const QString spdTtft = QStringLiteral("%1 т/с · %2")
+            .arg(QString::number(c.tokensPerSec, 'f', 1),
+                 c.avgTtftMs >= 0 ? QStringLiteral("%1 мс").arg(c.avgTtftMs) : QStringLiteral("—"));
+        md += QStringLiteral("| %1 | %2 | %3 | %4/%5 | %6 | %7 (%8 / %9) | %10 | %11 с (%12 / %13) | %14+%15 |\n")
+                  .arg(caseTitleId, c.category, status)
                   .arg(c.checksPassed).arg(c.checksTotal)
                   .arg(c.stepsCount).arg(c.toolCallsCount).arg(c.toolErrorsCount).arg(c.normalizedCallsCount)
+                  .arg(spdTtft)
                   .arg(QString::number(c.elapsedMs / 1000.0, 'f', 1))
-                  .arg(c.activatedGroups.join(QStringLiteral(", ")));
+                  .arg(QString::number(c.llmElapsedMs / 1000.0, 'f', 1))
+                  .arg(QString::number(c.toolsElapsedMs / 1000.0, 'f', 1))
+                  .arg(c.promptTokens).arg(c.completionTokens);
     }
 
     md += QStringLiteral("\n## Детальный разбор кейсов\n\n");
@@ -4178,18 +4976,59 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
                 {"result_summary", t.resultSummary}, {"error", t.errorText}, {"elapsed_ms", t.elapsedMs}
             });
         }
+        QJsonArray llmTraceArr;
+        for (const auto &lt : c.llmTrace) {
+            llmTraceArr.append(QJsonObject{
+                {"turn", lt.turnIndex},
+                {"step", lt.stepIndex},
+                {"ttft_ms", lt.ttftMs},
+                {"latency_ms", lt.latencyMs},
+                {"prompt_tokens", lt.promptTokens},
+                {"completion_tokens", lt.completionTokens},
+                {"cached_tokens", lt.cachedTokens},
+                {"cost_usd", lt.costUsd},
+                {"reasoning_chars", lt.reasoningChars},
+                {"reasoning_snippet", lt.reasoningSnippet},
+                {"tool_calls_returned", lt.toolCallsReturned},
+                {"reasoning_loop_aborted", lt.reasoningLoopAborted},
+                {"loop_abort_reason", lt.loopAbortReason},
+                {"ok", lt.ok},
+                {"error", lt.errorText}
+            });
+        }
         casesArr.append(QJsonObject{
             {"case_id", c.caseId}, {"title", c.title}, {"category", c.category},
+            {"user_prompts", QJsonArray::fromStringList(c.userPrompts)},
+            {"repeat_index", c.repeatIndex}, {"repeat_total", c.repeatTotal},
             {"passed", c.passed}, {"skipped", c.skipped}, {"fatal_error", c.skipOrFatalError},
             {"checks_passed", c.checksPassed}, {"checks_total", c.checksTotal}, {"checks", checksArr},
             {"steps", c.stepsCount}, {"tool_calls", c.toolCallsCount}, {"tool_errors", c.toolErrorsCount},
             {"normalized_calls", c.normalizedCallsCount},
+            {"parse_errors", c.parseErrorsCount},
+            {"loop_breaker_blocks", c.loopBreakerBlocks},
+            {"reasoning_loop_aborts", c.reasoningLoopAborts},
             {"activated_groups", QJsonArray::fromStringList(c.activatedGroups)},
             {"prompt_tokens", c.promptTokens}, {"completion_tokens", c.completionTokens},
-            {"elapsed_ms", c.elapsedMs}, {"final_answer", c.finalAnswer}, {"trace", traceArr}
+            {"cached_tokens", c.cachedTokens}, {"cost_usd", c.costUsd},
+            {"elapsed_ms", c.elapsedMs}, {"llm_elapsed_ms", c.llmElapsedMs}, {"tools_elapsed_ms", c.toolsElapsedMs},
+            {"avg_ttft_ms", c.avgTtftMs}, {"tokens_per_sec", c.tokensPerSec},
+            {"reasoning_chars", c.reasoningChars},
+            {"dwg_quality_score", c.dwgQualityScore},
+            {"dwg_paper_collisions", c.dwgPaperCollisions},
+            {"dwg_rebuild_count", c.dwgRebuildCount},
+            {"generated_artifacts", QJsonArray::fromStringList(c.generatedArtifacts)},
+            {"final_answer", c.finalAnswer}, {"trace", traceArr}, {"llm_trace", llmTraceArr}
         });
     }
     return QJsonObject{
+        {"schema_version", suite.schemaVersion},
+        {"run_id", suite.runId},
+        {"run_tag", suite.runTag},
+        {"preset_id", suite.presetId},
+        {"git_commit", suite.gitCommit},
+        {"is_baseline", suite.isBaseline},
+        {"baseline_label", suite.baselineLabel},
+        {"repeat_count", suite.repeatCount},
         {"model", suite.modelName},
         {"provider", suite.providerName},
         {"tool_scope", AiAgentService::toolScopeLabel(suite.toolScope)},
@@ -4201,12 +5040,25 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
         {"total_cases", suite.totalCases},
         {"passed_cases", suite.passedCases},
         {"skipped_cases", suite.skippedCases},
+        {"quality_score_pct", suite.qualityScorePct},
+        {"efficiency_index", suite.efficiencyIndex},
         {"total_tool_calls", suite.totalToolCalls},
         {"total_tool_errors", suite.totalToolErrors},
         {"total_normalized_calls", suite.totalNormalizedCalls},
+        {"total_parse_errors", suite.totalParseErrors},
+        {"total_loop_breaker_blocks", suite.totalLoopBreakerBlocks},
+        {"total_reasoning_loop_aborts", suite.totalReasoningLoopAborts},
         {"total_prompt_tokens", suite.totalPromptTokens},
         {"total_completion_tokens", suite.totalCompletionTokens},
+        {"total_cached_tokens", suite.totalCachedTokens},
+        {"total_cost_usd", suite.totalCostUsd},
+        {"cost_per_passed_case_usd", suite.costPerPassedCaseUsd},
         {"total_elapsed_ms", suite.totalElapsedMs},
+        {"total_llm_elapsed_ms", suite.totalLlmElapsedMs},
+        {"total_tools_elapsed_ms", suite.totalToolsElapsedMs},
+        {"avg_ttft_ms", suite.avgTtftMs},
+        {"avg_tokens_per_sec", suite.avgTokensPerSec},
+        {"total_reasoning_chars", suite.totalReasoningChars},
         {"cases", casesArr}
     };
 }

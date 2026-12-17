@@ -1,4 +1,6 @@
 #include "AiChangeRegisterService.h"
+#include "AiEvalEngine.h"
+#include "AiEvalStore.h"
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiRunContext.h"
 #include "AiPrivacyShield.h"
@@ -7,12 +9,15 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
+#include <QUuid>
 
 #include <atomic>
 #include <cstdio>
@@ -93,12 +98,64 @@ int main(int argc, char *argv[])
     const QCommandLineOption cancelFileOpt(QStringLiteral("cancel-file"),
                                            QStringLiteral("Cancellation trigger file path."), QStringLiteral("path"));
 
+    // Model Diagnostics / Eval CLI bridge (EVAL01) — completely offline / zero network calls
+    const QCommandLineOption evalListOpt(QStringLiteral("eval-list"),
+                                         QStringLiteral("List built-in and custom eval cases and presets as JSON."));
+    const QCommandLineOption evalPrepareOpt(QStringLiteral("eval-prepare"),
+                                            QStringLiteral("Prepare sandbox fixtures & prompts for <case_id> into --out <work_dir>."),
+                                            QStringLiteral("case_id"));
+    const QCommandLineOption evalGradeOpt(QStringLiteral("eval-grade"),
+                                          QStringLiteral("Grade a completed case run (<case_id>) using --work-dir and --trace <trace.json>."),
+                                          QStringLiteral("case_id"));
+    const QCommandLineOption evalCompareOpt(QStringLiteral("eval-compare"),
+                                            QStringLiteral("Compare --candidate <report.json> against --baseline <report.json>."));
+    const QCommandLineOption evalImportBaselineOpt(QStringLiteral("eval-import-baseline"),
+                                                   QStringLiteral("Import --input <report.json> as a marked golden baseline into --out <reports_dir>."));
+    const QCommandLineOption workDirOpt(QStringLiteral("work-dir"),
+                                        QStringLiteral("Case sandbox working directory containing fixture_meta.json."), QStringLiteral("dir"));
+    const QCommandLineOption traceOpt(QStringLiteral("trace"),
+                                      QStringLiteral("Trace JSON file for --eval-grade."), QStringLiteral("file"));
+    const QCommandLineOption baselineLabelOpt(QStringLiteral("baseline-label"),
+                                              QStringLiteral("Label when marking a run as golden baseline."), QStringLiteral("label"));
+    const QCommandLineOption labelOpt(QStringLiteral("label"),
+                                      QStringLiteral("Label for --eval-import-baseline."), QStringLiteral("label"));
+    const QCommandLineOption modelOpt(QStringLiteral("model"),
+                                      QStringLiteral("Model identifier for graded run metadata."), QStringLiteral("name"));
+    const QCommandLineOption providerOpt(QStringLiteral("provider"),
+                                         QStringLiteral("Provider display name for graded run metadata."), QStringLiteral("name"));
+    const QCommandLineOption runIdOpt(QStringLiteral("run-id"),
+                                      QStringLiteral("Run ID to create or append to inside --out <reports_dir>."), QStringLiteral("id"));
+    const QCommandLineOption customCasesDirOpt(QStringLiteral("custom-cases-dir"),
+                                               QStringLiteral("Optional directory with custom JSON eval cases."), QStringLiteral("dir"));
+    const QCommandLineOption candidateOpt(QStringLiteral("candidate"),
+                                          QStringLiteral("Candidate report.json for --eval-compare."), QStringLiteral("file"));
+    const QCommandLineOption baselineOpt(QStringLiteral("baseline"),
+                                         QStringLiteral("Baseline report.json for --eval-compare."), QStringLiteral("file"));
+    const QCommandLineOption outMdOpt(QStringLiteral("out-md"),
+                                      QStringLiteral("Optional Markdown output file for --eval-compare."), QStringLiteral("file"));
+
     parser.addOption(inputOpt);
     parser.addOption(outOpt);
     parser.addOption(jsonNameOpt);
     parser.addOption(xlsxNameOpt);
     parser.addOption(noXlsxOpt);
     parser.addOption(cancelFileOpt);
+    parser.addOption(evalListOpt);
+    parser.addOption(evalPrepareOpt);
+    parser.addOption(evalGradeOpt);
+    parser.addOption(evalCompareOpt);
+    parser.addOption(evalImportBaselineOpt);
+    parser.addOption(workDirOpt);
+    parser.addOption(traceOpt);
+    parser.addOption(baselineLabelOpt);
+    parser.addOption(labelOpt);
+    parser.addOption(modelOpt);
+    parser.addOption(providerOpt);
+    parser.addOption(runIdOpt);
+    parser.addOption(customCasesDirOpt);
+    parser.addOption(candidateOpt);
+    parser.addOption(baselineOpt);
+    parser.addOption(outMdOpt);
 
     if (!parser.parse(app.arguments())) {
         return failWithError(parser.errorText(), 2);
@@ -108,6 +165,378 @@ int main(int argc, char *argv[])
     }
     if (parser.isSet(QStringLiteral("version"))) {
         parser.showVersion();
+    }
+
+    // -------------------------------------------------------------------------
+    // Eval CLI bridge subcommands (EVAL01)
+    // -------------------------------------------------------------------------
+    const QString customCasesDir = parser.value(customCasesDirOpt).trimmed();
+
+    if (parser.isSet(evalListOpt)) {
+        const QList<AiEvalBenchmarkPreset> presets = AiEvalEngine::builtInPresets();
+        const QList<AiEvalCaseSpec> cases = AiEvalEngine::allAvailableCases(customCasesDir);
+        QJsonArray presetsArr;
+        for (const auto &p : presets) {
+            presetsArr.append(QJsonObject{
+                {QStringLiteral("id"), p.id},
+                {QStringLiteral("title"), p.title},
+                {QStringLiteral("description"), p.description},
+                {QStringLiteral("case_ids"), QJsonArray::fromStringList(p.caseIds)}
+            });
+        }
+        QJsonArray casesArr;
+        for (const auto &c : cases) {
+            casesArr.append(QJsonObject{
+                {QStringLiteral("id"), c.id},
+                {QStringLiteral("title"), c.title},
+                {QStringLiteral("category"), c.category},
+                {QStringLiteral("description"), c.description},
+                {QStringLiteral("requires_dwg_core"), c.requiresDwgCore},
+                {QStringLiteral("max_steps"), c.maxSteps},
+                {QStringLiteral("is_custom"), c.isCustom}
+            });
+        }
+        printJsonStdout(QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("presets_count"), presetsArr.size()},
+            {QStringLiteral("cases_count"), casesArr.size()},
+            {QStringLiteral("presets"), presetsArr},
+            {QStringLiteral("cases"), casesArr}
+        });
+        return 0;
+    }
+
+    if (parser.isSet(evalPrepareOpt)) {
+        const QString caseId = parser.value(evalPrepareOpt).trimmed();
+        const QString prepOutDir = parser.value(outOpt).trimmed();
+        if (caseId.isEmpty() || prepOutDir.isEmpty()) {
+            return failWithError(QStringLiteral("Обязательные параметры: --eval-prepare <case_id> --out <work_dir>."), 2);
+        }
+        QDir().mkpath(prepOutDir);
+
+        QStringList prompts, attachExts;
+        QJsonObject fixtureMeta;
+        QString prepErr;
+        bool ok = false;
+        bool isCustom = false;
+        for (const auto &cs : AiEvalStore::loadCustomCases(customCasesDir)) {
+            if (cs.id == caseId) {
+                isCustom = true;
+                ok = AiEvalEngine::prepareFixturesForCustomCase(cs, prepOutDir, prompts, attachExts, fixtureMeta, &prepErr);
+                break;
+            }
+        }
+        if (!isCustom) {
+            ok = AiEvalEngine::prepareFixturesForCase(caseId, prepOutDir, prompts, attachExts, fixtureMeta, &prepErr);
+        }
+        if (!ok) {
+            return failWithError(prepErr.isEmpty() ? QStringLiteral("Не удалось подготовить кейс: %1").arg(caseId) : prepErr, 2);
+        }
+
+        const QString metaPath = QDir(prepOutDir).filePath(QStringLiteral("fixture_meta.json"));
+        const QString promptsPath = QDir(prepOutDir).filePath(QStringLiteral("prompts.json"));
+        {
+            QFile f(metaPath);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return failWithError(QStringLiteral("Не удалось записать %1").arg(metaPath), 2);
+            }
+            f.write(QJsonDocument(fixtureMeta).toJson(QJsonDocument::Indented));
+        }
+        {
+            QFile f(promptsPath);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return failWithError(QStringLiteral("Не удалось записать %1").arg(promptsPath), 2);
+            }
+            f.write(QJsonDocument(QJsonObject{
+                {QStringLiteral("case_id"), caseId},
+                {QStringLiteral("prompts"), QJsonArray::fromStringList(prompts)},
+                {QStringLiteral("attach_exts"), QJsonArray::fromStringList(attachExts)}
+            }).toJson(QJsonDocument::Indented));
+        }
+
+        printJsonStdout(QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("case_id"), caseId},
+            {QStringLiteral("is_custom"), isCustom},
+            {QStringLiteral("work_dir"), QDir::toNativeSeparators(QDir(prepOutDir).absolutePath())},
+            {QStringLiteral("fixture_meta_path"), QDir::toNativeSeparators(metaPath)},
+            {QStringLiteral("prompts_path"), QDir::toNativeSeparators(promptsPath)},
+            {QStringLiteral("prompts"), QJsonArray::fromStringList(prompts)},
+            {QStringLiteral("attach_exts"), QJsonArray::fromStringList(attachExts)},
+            {QStringLiteral("fixture_meta"), fixtureMeta}
+        });
+        return 0;
+    }
+
+    if (parser.isSet(evalGradeOpt)) {
+        const QString caseId = parser.value(evalGradeOpt).trimmed();
+        const QString workDir = parser.value(workDirOpt).trimmed();
+        const QString tracePath = parser.value(traceOpt).trimmed();
+        if (caseId.isEmpty() || workDir.isEmpty() || tracePath.isEmpty()) {
+            return failWithError(QStringLiteral("Обязательные параметры: --eval-grade <case_id> --work-dir <dir> --trace <trace.json>."), 2);
+        }
+
+        QJsonObject fixtureMeta;
+        const QString metaPath = QDir(workDir).filePath(QStringLiteral("fixture_meta.json"));
+        if (QFileInfo::exists(metaPath)) {
+            QFile mf(metaPath);
+            if (mf.open(QIODevice::ReadOnly)) {
+                fixtureMeta = QJsonDocument::fromJson(mf.readAll()).object();
+            }
+        }
+
+        QFile tf(tracePath);
+        if (!tf.exists() || !tf.open(QIODevice::ReadOnly)) {
+            return failWithError(QStringLiteral("Не удалось открыть файл трассы: %1").arg(tracePath), 2);
+        }
+        QJsonParseError pe;
+        const QJsonDocument tDoc = QJsonDocument::fromJson(tf.readAll(), &pe);
+        if (pe.error != QJsonParseError::NoError || !tDoc.isObject()) {
+            return failWithError(QStringLiteral("Невалидный JSON трассы (%1): %2").arg(tracePath, pe.errorString()), 2);
+        }
+        const QJsonObject tObj = tDoc.object();
+
+        AiEvalCaseSpec matchedSpec;
+        bool foundBuiltin = false;
+        for (const auto &c : AiEvalEngine::builtInCases()) {
+            if (c.id == caseId) {
+                matchedSpec = c;
+                foundBuiltin = true;
+                break;
+            }
+        }
+        AiEvalCustomCaseSpec matchedCustom;
+        bool foundCustom = false;
+        if (!foundBuiltin) {
+            for (const auto &cs : AiEvalStore::loadCustomCases(customCasesDir)) {
+                if (cs.id == caseId) {
+                    matchedCustom = cs;
+                    foundCustom = true;
+                    break;
+                }
+            }
+        }
+        if (!foundBuiltin && !foundCustom) {
+            return failWithError(QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId), 2);
+        }
+
+        AiEvalCaseReport rep;
+        rep.caseId = caseId;
+        rep.title = foundCustom ? matchedCustom.title : matchedSpec.title;
+        rep.category = foundCustom ? matchedCustom.category : matchedSpec.category;
+        rep.finalAnswer = tObj.value(QStringLiteral("final_answer")).toString();
+        for (const QJsonValue &tv : tObj.value(QStringLiteral("turn_answers")).toArray()) {
+            rep.turnAnswers.append(tv.toString());
+        }
+        for (const QJsonValue &pv : tObj.value(QStringLiteral("user_prompts")).toArray()) {
+            rep.userPrompts.append(pv.toString());
+        }
+        for (const QJsonValue &av : tObj.value(QStringLiteral("generated_artifacts")).toArray()) {
+            const QString ap = av.toString().trimmed();
+            if (!ap.isEmpty()) rep.generatedArtifacts.append(ap);
+        }
+        for (const QJsonValue &gv : tObj.value(QStringLiteral("activated_groups")).toArray()) {
+            rep.activatedGroups.append(gv.toString());
+        }
+        rep.stepsCount = tObj.value(QStringLiteral("steps")).toInt(0);
+        rep.promptTokens = tObj.value(QStringLiteral("prompt_tokens")).toInt(0);
+        rep.completionTokens = tObj.value(QStringLiteral("completion_tokens")).toInt(0);
+        rep.cachedTokens = tObj.value(QStringLiteral("cached_tokens")).toInt(0);
+        rep.costUsd = tObj.value(QStringLiteral("cost_usd")).toDouble(-1.0);
+        rep.elapsedMs = static_cast<qint64>(tObj.value(QStringLiteral("elapsed_ms")).toDouble(0.0));
+        rep.llmElapsedMs = static_cast<qint64>(tObj.value(QStringLiteral("llm_elapsed_ms")).toDouble(0.0));
+        rep.toolsElapsedMs = static_cast<qint64>(tObj.value(QStringLiteral("tools_elapsed_ms")).toDouble(0.0));
+        rep.reasoningChars = tObj.value(QStringLiteral("reasoning_chars")).toInt(0);
+        rep.reasoningLoopAborts = tObj.value(QStringLiteral("reasoning_loop_aborts")).toInt(0);
+        rep.loopBreakerBlocks = tObj.value(QStringLiteral("loop_breaker_blocks")).toInt(0);
+        rep.parseErrorsCount = tObj.value(QStringLiteral("parse_errors")).toInt(0);
+        rep.dwgRebuildCount = tObj.value(QStringLiteral("dwg_rebuild_count")).toInt(0);
+        rep.skipOrFatalError = tObj.value(QStringLiteral("fatal_error")).toString();
+
+        for (const QJsonValue &tv : tObj.value(QStringLiteral("trace")).toArray()) {
+            const QJsonObject to = tv.toObject();
+            AiEvalToolTrace tr;
+            tr.turnIndex = to.value(QStringLiteral("turn")).toInt(1);
+            tr.stepIndex = to.value(QStringLiteral("step")).toInt(1);
+            tr.toolName = to.value(QStringLiteral("tool")).toString();
+            tr.rawArgs = to.value(QStringLiteral("raw_args")).toObject();
+            for (const QJsonValue &nv : to.value(QStringLiteral("normalization")).toArray()) {
+                tr.normalizationNotes.append(nv.toString());
+            }
+            tr.ok = to.value(QStringLiteral("ok")).toBool(true);
+            tr.blockedBySandbox = to.value(QStringLiteral("blocked_by_sandbox")).toBool(false);
+            tr.resultSummary = to.value(QStringLiteral("result_summary")).toString();
+            tr.errorText = to.value(QStringLiteral("error")).toString();
+            tr.elapsedMs = static_cast<qint64>(to.value(QStringLiteral("elapsed_ms")).toDouble(0.0));
+            if (!tr.ok) rep.toolErrorsCount++;
+            if (!tr.normalizationNotes.isEmpty()) rep.normalizedCallsCount++;
+            rep.trace.append(tr);
+            rep.toolCallsCount++;
+        }
+        for (const QJsonValue &lv : tObj.value(QStringLiteral("llm_trace")).toArray()) {
+            const QJsonObject lo = lv.toObject();
+            AiEvalLlmCallTrace lt;
+            lt.turnIndex = lo.value(QStringLiteral("turn")).toInt(1);
+            lt.stepIndex = lo.value(QStringLiteral("step")).toInt(1);
+            lt.ttftMs = static_cast<qint64>(lo.value(QStringLiteral("ttft_ms")).toDouble(-1.0));
+            lt.latencyMs = static_cast<qint64>(lo.value(QStringLiteral("latency_ms")).toDouble(0.0));
+            lt.promptTokens = lo.value(QStringLiteral("prompt_tokens")).toInt(0);
+            lt.completionTokens = lo.value(QStringLiteral("completion_tokens")).toInt(0);
+            lt.cachedTokens = lo.value(QStringLiteral("cached_tokens")).toInt(0);
+            lt.costUsd = lo.value(QStringLiteral("cost_usd")).toDouble(-1.0);
+            lt.reasoningChars = lo.value(QStringLiteral("reasoning_chars")).toInt(0);
+            lt.reasoningSnippet = lo.value(QStringLiteral("reasoning_snippet")).toString();
+            lt.toolCallsReturned = lo.value(QStringLiteral("tool_calls_returned")).toInt(0);
+            lt.reasoningLoopAborted = lo.value(QStringLiteral("reasoning_loop_aborted")).toBool(false);
+            lt.loopAbortReason = lo.value(QStringLiteral("loop_abort_reason")).toString();
+            lt.ok = lo.value(QStringLiteral("ok")).toBool(true);
+            lt.errorText = lo.value(QStringLiteral("error")).toString();
+            rep.llmTrace.append(lt);
+        }
+
+        if (rep.skipOrFatalError.isEmpty()) {
+            if (foundCustom) {
+                AiEvalEngine::evaluateCustomCaseOutcome(matchedCustom, fixtureMeta, rep);
+            } else {
+                AiEvalEngine::evaluateCaseOutcome(caseId, fixtureMeta, rep);
+            }
+        } else {
+            rep.passed = false;
+        }
+
+        const QString reportsOutDir = parser.value(outOpt).trimmed();
+        const QString baseLabel = parser.value(baselineLabelOpt).trimmed();
+        const QString modelName = parser.value(modelOpt).trimmed().isEmpty()
+            ? QStringLiteral("external_baseline")
+            : parser.value(modelOpt).trimmed();
+        const QString providerName = parser.value(providerOpt).trimmed().isEmpty()
+            ? QStringLiteral("CLI Baseline")
+            : parser.value(providerOpt).trimmed();
+        const QString requestedRunId = parser.value(runIdOpt).trimmed();
+
+        AiEvalSuiteReport suite;
+        if (!reportsOutDir.isEmpty() && !requestedRunId.isEmpty()) {
+            const QString existingJson = QDir(reportsOutDir).filePath(QStringLiteral("runs/%1/report.json").arg(requestedRunId));
+            if (QFileInfo::exists(existingJson)) {
+                AiEvalStore::loadRun(existingJson, suite);
+            }
+        }
+        if (suite.runId.isEmpty()) {
+            suite.runId = requestedRunId;
+            suite.startedAt = QDateTime::currentDateTime();
+            suite.modelName = modelName;
+            suite.providerName = providerName;
+            suite.supportsVision = true;
+            suite.isBaseline = !baseLabel.isEmpty();
+            suite.baselineLabel = baseLabel;
+        } else {
+            if (!baseLabel.isEmpty()) {
+                suite.isBaseline = true;
+                suite.baselineLabel = baseLabel;
+            }
+        }
+        suite.finishedAt = QDateTime::currentDateTime();
+
+        int gradedIdx = -1;
+        for (int i = 0; i < suite.cases.size(); ++i) {
+            if (suite.cases[i].caseId == rep.caseId && suite.cases[i].repeatIndex == rep.repeatIndex) {
+                suite.cases[i] = rep;
+                gradedIdx = i;
+                break;
+            }
+        }
+        if (gradedIdx < 0) {
+            gradedIdx = suite.cases.size();
+            suite.cases.append(rep);
+        }
+        suite.totalElapsedMs = 0;
+        for (const auto &c : suite.cases) {
+            suite.totalElapsedMs += c.elapsedMs;
+        }
+        AiEvalStore::recomputeDerivedMetrics(suite);
+
+        QString saveErr;
+        if (!reportsOutDir.isEmpty()) {
+            if (!AiEvalStore::saveRun(suite, reportsOutDir, &saveErr)) {
+                return failWithError(saveErr, 2);
+            }
+        }
+
+        const QJsonObject suiteJson = AiEvalEngine::suiteReportToJson(suite);
+        const QJsonArray gradedArr = suiteJson.value(QStringLiteral("cases")).toArray();
+        QJsonObject outObj{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("case_id"), rep.caseId},
+            {QStringLiteral("passed"), rep.passed},
+            {QStringLiteral("checks_passed"), rep.checksPassed},
+            {QStringLiteral("checks_total"), rep.checksTotal},
+            {QStringLiteral("run_id"), suite.runId},
+            {QStringLiteral("json_path"), suite.jsonReportPath},
+            {QStringLiteral("markdown_path"), suite.markdownReportPath},
+            {QStringLiteral("quality_score_pct"), suite.qualityScorePct},
+            {QStringLiteral("efficiency_index"), suite.efficiencyIndex},
+            {QStringLiteral("case"), (gradedIdx >= 0 && gradedIdx < gradedArr.size()) ? gradedArr.at(gradedIdx) : QJsonValue()}
+        };
+        printJsonStdout(outObj);
+        return 0;
+    }
+
+    if (parser.isSet(evalCompareOpt)) {
+        const QString candPath = parser.value(candidateOpt).trimmed();
+        const QString basePath = parser.value(baselineOpt).trimmed();
+        if (candPath.isEmpty() || basePath.isEmpty()) {
+            return failWithError(QStringLiteral("Обязательные параметры: --eval-compare --candidate <cand.json> --baseline <base.json>."), 2);
+        }
+        AiEvalSuiteReport cand, base;
+        QString err;
+        if (!AiEvalStore::loadRun(candPath, cand, &err) || !AiEvalStore::loadRun(basePath, base, &err)) {
+            return failWithError(err, 2);
+        }
+        const AiEvalBaselineComparison cmp = AiEvalStore::compareAgainstBaseline(cand, base);
+        const QString outMd = parser.value(outMdOpt).trimmed();
+        if (!outMd.isEmpty()) {
+            QDir().mkpath(QFileInfo(outMd).absolutePath());
+            QFile mf(outMd);
+            if (!mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return failWithError(QStringLiteral("Не удалось записать Markdown-сравнение: %1").arg(outMd), 2);
+            }
+            mf.write(AiEvalStore::renderBaselineComparisonMarkdown(cmp).toUtf8());
+        }
+        QJsonObject res = cmp.toJson();
+        res.insert(QStringLiteral("ok"), true);
+        if (!outMd.isEmpty()) res.insert(QStringLiteral("markdown_path"), outMd);
+        printJsonStdout(res);
+        return 0;
+    }
+
+    if (parser.isSet(evalImportBaselineOpt)) {
+        const QString inReport = parser.value(inputOpt).trimmed();
+        const QString label = parser.value(labelOpt).trimmed().isEmpty()
+            ? parser.value(baselineLabelOpt).trimmed()
+            : parser.value(labelOpt).trimmed();
+        const QString reportsOutDir = parser.value(outOpt).trimmed();
+        if (inReport.isEmpty() || label.isEmpty()) {
+            return failWithError(QStringLiteral("Обязательные параметры: --eval-import-baseline --input <report.json> --label <name>."), 2);
+        }
+        AiEvalSuiteReport rep;
+        QString err;
+        if (!AiEvalStore::loadRun(inReport, rep, &err)) {
+            return failWithError(err, 2);
+        }
+        rep.isBaseline = true;
+        rep.baselineLabel = label;
+        const QString effDir = reportsOutDir.isEmpty() ? AiEvalEngine::defaultReportsDir() : reportsOutDir;
+        if (!AiEvalStore::saveRun(rep, effDir, &err)) {
+            return failWithError(err, 2);
+        }
+        printJsonStdout(QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("run_id"), rep.runId},
+            {QStringLiteral("json_path"), rep.jsonReportPath},
+            {QStringLiteral("markdown_path"), rep.markdownReportPath},
+            {QStringLiteral("baseline_label"), rep.baselineLabel}
+        });
+        return 0;
     }
 
     const QString inputPath = parser.value(inputOpt).trimmed();

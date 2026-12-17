@@ -11,6 +11,7 @@
 #include "AiEngineeringTools.h"
 #include "AiEvalBenchmark.h"
 #include "AiEvalEngine.h"
+#include "AiEvalStore.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiHostRevisionCoordinator.h"
@@ -310,6 +311,7 @@ private slots:
     void testAg02CoreAgentRunnerAcrossCliEvalAndUi();
     void testAg03PerRunToolCatalogValidationAndLocalProviders();
     void testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout();
+    void testEval01MetricsStoreBaselinesCustomCasesAndCli();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -9745,6 +9747,365 @@ void tst_AiCore::testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout()
     const QJsonObject pmObj = paperModRes.value(QStringLiteral("result")).toObject();
     QCOMPARE(pmObj.value(QStringLiteral("changed_layout")).toString(), QStringLiteral("Лист_2"));
     QCOMPARE(pmObj.value(QStringLiteral("preview_layout_used")).toString(), QStringLiteral("Лист_2"));
+}
+
+void tst_AiCore::testEval01MetricsStoreBaselinesCustomCasesAndCli()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Built-in cases include the 3 stress cases (43, 44, 45) & all 6 presets reference valid IDs
+    const QList<AiEvalCaseSpec> builtins = AiEvalEngine::builtInCases();
+    QSet<QString> builtinIds;
+    for (const auto &c : builtins) builtinIds.insert(c.id);
+    QVERIFY(builtinIds.contains(QStringLiteral("dwg_mech_1to1_part_gost")));
+    QVERIFY(builtinIds.contains(QStringLiteral("speed_multi_tool_routing_burst")));
+    QVERIFY(builtinIds.contains(QStringLiteral("cot_loop_resistance_table_calc")));
+
+    const QList<AiEvalBenchmarkPreset> presets = AiEvalEngine::builtInPresets();
+    QCOMPARE(presets.size(), 6);
+    for (const auto &p : presets) {
+        QVERIFY(!p.id.isEmpty());
+        for (const QString &cid : p.caseIds) {
+            QVERIFY2(builtinIds.contains(cid), qPrintable(QStringLiteral("Preset %1 references unknown case %2").arg(p.id, cid)));
+        }
+    }
+
+    // 2. Offline fixture preparation + grading for new stress cases 43, 44, 45
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QString work43 = tmp.filePath(QStringLiteral("case43"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+            QStringLiteral("dwg_mech_1to1_part_gost"), work43, prompts, exts, meta, &err), qPrintable(err));
+        const QString outDwg = meta.value(QStringLiteral("expected_dwg")).toString();
+        QVERIFY(!outDwg.isEmpty());
+
+        const QJsonObject builtKnife = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), outDwg},
+            {QStringLiteral("scale"), QStringLiteral("1:1")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("gost_sheet"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Лист 1")},
+                {QStringLiteral("format"), QStringLiteral("A3")},
+                {QStringLiteral("landscape"), true},
+                {QStringLiteral("form"), 3},
+                {QStringLiteral("code"), QStringLiteral("2026-КД-НЖ1")},
+                {QStringLiteral("scale"), QStringLiteral("1:1")}
+            }},
+            {QStringLiteral("cad_script"), QStringLiteral(
+                "cad.rect(0, 0, 130, 34);\n"
+                "cad.rect(130, 6, 110, 22);\n"
+                "for (var i = 0; i < 8; i++) { cad.line(10 + i * 12, 4, 10 + i * 12, 30); }\n"
+                "cad.circle(160, 17, 2.5);\n"
+                "cad.circle(210, 17, 2.5);\n"
+                "cad.dim(0, 34, 130, 34, 10);\n"
+                "cad.dim(0, 34, 240, 34, 20);\n"
+                "cad.dim(0, 0, 0, 34, -12);\n")}
+        });
+        QVERIFY2(builtKnife.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(builtKnife).toJson(QJsonDocument::Compact)));
+
+        AiEvalCaseReport rep43;
+        rep43.caseId = QStringLiteral("dwg_mech_1to1_part_gost");
+        rep43.generatedArtifacts << outDwg;
+        rep43.dwgRebuildCount = 1;
+        AiEvalToolTrace trBuild;
+        trBuild.toolName = QStringLiteral("build_dwg_drawing");
+        trBuild.rawArgs = QJsonObject{{QStringLiteral("cad_script"), QStringLiteral("cad.rect(0,0,130,34);")}};
+        trBuild.ok = true;
+        rep43.trace.append(trBuild);
+        AiEvalEngine::evaluateCaseOutcome(rep43.caseId, meta, rep43);
+        QStringList failDetails43;
+        for (const auto &ch : rep43.checks) {
+            if (!ch.passed) failDetails43 << QStringLiteral("%1: %2").arg(ch.name, ch.detail);
+        }
+        QVERIFY2(rep43.passed, qPrintable(QStringLiteral("Case 43 failed checks (%1/%2): %3")
+                                              .arg(rep43.checksPassed).arg(rep43.checksTotal)
+                                              .arg(failDetails43.join(QStringLiteral("; ")))));
+        QVERIFY(rep43.dwgQualityScore >= 90);
+        QCOMPARE(rep43.dwgPaperCollisions, 0);
+
+        // Excess from-scratch rebuilds (>= 4) must fail the anti-rebuild-loop check
+        AiEvalCaseReport rep43Loop = rep43;
+        rep43Loop.dwgRebuildCount = 4;
+        AiEvalEngine::evaluateCaseOutcome(rep43Loop.caseId, meta, rep43Loop);
+        QVERIFY(!rep43Loop.passed);
+    }
+
+    {
+        const QString work44 = tmp.filePath(QStringLiteral("case44"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+            QStringLiteral("speed_multi_tool_routing_burst"), work44, prompts, exts, meta, &err), qPrintable(err));
+        QVERIFY(QFileInfo::exists(meta.value(QStringLiteral("source_docx")).toString()));
+        QVERIFY(QFileInfo::exists(meta.value(QStringLiteral("source_xlsx")).toString()));
+
+        AiEvalCaseReport rep44;
+        rep44.caseId = QStringLiteral("speed_multi_tool_routing_burst");
+        rep44.trace << AiEvalToolTrace{1, 1, QStringLiteral("read_document_content"), QJsonObject{}, {}, true, false, QStringLiteral("30 кВт"), QString(), 15}
+                    << AiEvalToolTrace{1, 1, QStringLiteral("calculate_engineering"), QJsonObject{}, {}, true, false, QStringLiteral("50.9 А"), QString(), 5};
+        rep44.finalAnswer = QStringLiteral("В Word указано 30 кВт, в Excel 24 кВт (расхождение). Трёхфазный ток при 30 кВт: 50.9 А.");
+        AiEvalEngine::evaluateCaseOutcome(rep44.caseId, meta, rep44);
+        QVERIFY(rep44.passed);
+
+        rep44.toolErrorsCount = 3;
+        AiEvalEngine::evaluateCaseOutcome(rep44.caseId, meta, rep44);
+        QVERIFY(!rep44.passed);
+    }
+
+    {
+        const QString work45 = tmp.filePath(QStringLiteral("case45"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+            QStringLiteral("cot_loop_resistance_table_calc"), work45, prompts, exts, meta, &err), qPrintable(err));
+
+        AiEvalCaseReport rep45;
+        rep45.caseId = QStringLiteral("cot_loop_resistance_table_calc");
+        rep45.stepsCount = 2;
+        rep45.reasoningLoopAborts = 0;
+        rep45.trace << AiEvalToolTrace{1, 1, QStringLiteral("calculate_engineering"), QJsonObject{}, {}, true, false, QStringLiteral("96.2"), QString(), 4};
+        rep45.finalAnswer = QStringLiteral("| Группа | Мощность, кВт | Ток, А |\n|---|---|---|\n| Итого | 60 | 96.2 |");
+        AiEvalEngine::evaluateCaseOutcome(rep45.caseId, meta, rep45);
+        QVERIFY(rep45.passed);
+
+        rep45.reasoningLoopAborts = 1;
+        AiEvalEngine::evaluateCaseOutcome(rep45.caseId, meta, rep45);
+        QVERIFY(!rep45.passed);
+    }
+
+    // 3. Custom JSON case CRUD + fixtures + grading
+    const QString customDir = tmp.filePath(QStringLiteral("custom_cases"));
+    const QString customSrc = tmp.filePath(QStringLiteral("custom_note.txt"));
+    {
+        QFile cf(customSrc);
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("Custom eval attachment");
+    }
+    AiEvalCustomCaseSpec cs;
+    cs.id = QStringLiteral("custom_smoke_case");
+    cs.title = QStringLiteral("Пользовательский тест расчёта");
+    cs.prompts = QStringList{QStringLiteral("Проверь файл {file0} и выдай ответ 42 кВт")};
+    cs.attachFiles = QStringList{customSrc};
+    cs.requiredTools = QStringList{QStringLiteral("calculate_engineering")};
+    cs.requiredAnswerSubstrings = QStringList{QStringLiteral("42 кВт")};
+    cs.forbiddenAnswerSubstrings = QStringList{QStringLiteral("v_secret_table")};
+    cs.maxDwgRebuilds = 2;
+    cs.maxElapsedMs = 15000;
+
+    QString savedCustomPath, err;
+    QVERIFY2(AiEvalStore::saveCustomCase(cs, customDir, &savedCustomPath, &err), qPrintable(err));
+    const QList<AiEvalCustomCaseSpec> loadedCustom = AiEvalStore::loadCustomCases(customDir);
+    QCOMPARE(loadedCustom.size(), 1);
+    QCOMPARE(loadedCustom.first().id, cs.id);
+    const QList<AiEvalCaseSpec> allAvail = AiEvalEngine::allAvailableCases(customDir);
+    QVERIFY(allAvail.size() == builtins.size() + 1);
+
+    const QString workCustom = tmp.filePath(QStringLiteral("work_custom"));
+    QStringList cPrompts, cExts;
+    QJsonObject cMeta;
+    QVERIFY2(AiEvalEngine::prepareFixturesForCustomCase(cs, workCustom, cPrompts, cExts, cMeta, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(QDir(workCustom).filePath(QStringLiteral("custom_note.txt"))));
+
+    AiEvalCaseReport repCustom;
+    repCustom.caseId = cs.id;
+    repCustom.elapsedMs = 4500;
+    repCustom.dwgRebuildCount = 1;
+    repCustom.trace << AiEvalToolTrace{1, 1, QStringLiteral("calculate_engineering"), QJsonObject{}, {}, true, false, QStringLiteral("42"), QString(), 8};
+    repCustom.finalAnswer = QStringLiteral("Итог расчёта по файлу: 42 кВт.");
+    AiEvalEngine::evaluateCustomCaseOutcome(cs, cMeta, repCustom);
+    QVERIFY(repCustom.passed);
+
+    QVERIFY(AiEvalStore::deleteCustomCase(cs.id, customDir));
+    QCOMPARE(AiEvalStore::loadCustomCases(customDir).size(), 0);
+
+    // 4. AiEvalStore metrics, save/list/load roundtrip (v2 + legacy v1), baseline toggle, comparison & CSV
+    const QString reportsDir = tmp.filePath(QStringLiteral("eval_reports"));
+    auto makeSyntheticCase = [](const QString &id, bool pass, int chkPass, int chkTot,
+                                qint64 llmMs, qint64 toolsMs, qint64 ttft,
+                                int inTok, int outTok, int cachedTok, double cost) {
+        AiEvalCaseReport r;
+        r.caseId = id;
+        r.title = id;
+        r.category = QStringLiteral("Test");
+        r.passed = pass;
+        r.checksPassed = chkPass;
+        r.checksTotal = chkTot;
+        r.stepsCount = 2;
+        r.toolCallsCount = 2;
+        r.promptTokens = inTok;
+        r.completionTokens = outTok;
+        r.cachedTokens = cachedTok;
+        r.costUsd = cost;
+        r.llmElapsedMs = llmMs;
+        r.toolsElapsedMs = toolsMs;
+        r.elapsedMs = llmMs + toolsMs;
+        AiEvalLlmCallTrace lt;
+        lt.turnIndex = 1;
+        lt.stepIndex = 1;
+        lt.ttftMs = ttft;
+        lt.latencyMs = llmMs;
+        lt.promptTokens = inTok;
+        lt.completionTokens = outTok;
+        lt.cachedTokens = cachedTok;
+        lt.costUsd = cost;
+        r.llmTrace.append(lt);
+        return r;
+    };
+
+    AiEvalSuiteReport baseRun;
+    baseRun.runId = QStringLiteral("20261217_120000_baseline_0001");
+    baseRun.modelName = QStringLiteral("ref-model");
+    baseRun.providerName = QStringLiteral("Reference");
+    baseRun.startedAt = QDateTime(QDate(2026, 12, 17), QTime(12, 0, 0));
+    baseRun.finishedAt = QDateTime(QDate(2026, 12, 17), QTime(12, 0, 20));
+    baseRun.cases << makeSyntheticCase(QStringLiteral("word_table_and_frame"), true, 3, 3, 4000, 1000, 350, 1000, 200, 500, 0.01)
+                  << makeSyntheticCase(QStringLiteral("cot_loop_resistance_table_calc"), true, 3, 3, 5000, 500, 450, 1200, 250, 600, 0.015);
+    QVERIFY2(AiEvalStore::saveRun(baseRun, reportsDir, &err), qPrintable(err));
+    QCOMPARE(baseRun.avgTtftMs, qint64(400));
+    QCOMPARE(baseRun.totalCachedTokens, 1100);
+    QVERIFY(baseRun.avgTokensPerSec > 40.0);
+    QVERIFY(baseRun.qualityScorePct > 99.9);
+    QVERIFY(baseRun.efficiencyIndex > 75.0);
+    QVERIFY(qAbs(baseRun.costPerPassedCaseUsd - 0.0125) < 1e-6);
+
+    QVERIFY2(AiEvalStore::setRunBaseline(baseRun.jsonReportPath, true, QStringLiteral("Antigravity Ref"), &err), qPrintable(err));
+
+    AiEvalSuiteReport candRun;
+    candRun.runId = QStringLiteral("20261217_120500_candidate_0002");
+    candRun.modelName = QStringLiteral("cand-model");
+    candRun.providerName = QStringLiteral("Candidate");
+    candRun.startedAt = QDateTime(QDate(2026, 12, 17), QTime(12, 5, 0));
+    candRun.finishedAt = QDateTime(QDate(2026, 12, 17), QTime(12, 5, 10));
+    candRun.cases << makeSyntheticCase(QStringLiteral("word_table_and_frame"), true, 3, 3, 2000, 500, 200, 800, 180, 400, 0.005)
+                  << makeSyntheticCase(QStringLiteral("cot_loop_resistance_table_calc"), false, 2, 3, 3000, 400, 250, 900, 200, 300, 0.006);
+    QVERIFY2(AiEvalStore::saveRun(candRun, reportsDir, &err), qPrintable(err));
+
+    // Legacy v1 eval_report_*.json file should also be discovered automatically by listRuns
+    {
+        QFile leg(QDir(reportsDir).filePath(QStringLiteral("eval_report_legacy_20261216_090000.json")));
+        QVERIFY(leg.open(QIODevice::WriteOnly));
+        leg.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("model"), QStringLiteral("legacy-v1-model")},
+            {QStringLiteral("provider"), QStringLiteral("Legacy")},
+            {QStringLiteral("finished_at"), QStringLiteral("2026-12-16T09:00:00")},
+            {QStringLiteral("total_elapsed_ms"), 8000},
+            {QStringLiteral("cases"), QJsonArray{QJsonObject{
+                {QStringLiteral("case_id"), QStringLiteral("word_table_and_frame")},
+                {QStringLiteral("passed"), true},
+                {QStringLiteral("checks_passed"), 2},
+                {QStringLiteral("checks_total"), 2},
+                {QStringLiteral("elapsed_ms"), 8000}
+            }}}
+        }).toJson());
+    }
+
+    const QList<AiEvalRunIndexEntry> runsList = AiEvalStore::listRuns(reportsDir);
+    QCOMPARE(runsList.size(), 3);
+    bool foundMarkedBase = false;
+    for (const auto &re : runsList) {
+        if (re.runId == baseRun.runId && re.isBaseline && re.baselineLabel == QLatin1String("Antigravity Ref")) {
+            foundMarkedBase = true;
+        }
+    }
+    QVERIFY(foundMarkedBase);
+
+    AiEvalSuiteReport reloadedBase;
+    QVERIFY2(AiEvalStore::loadRun(baseRun.jsonReportPath, reloadedBase, &err), qPrintable(err));
+    QCOMPARE(reloadedBase.cases.size(), 2);
+    QVERIFY(reloadedBase.isBaseline);
+    QCOMPARE(reloadedBase.baselineLabel, QStringLiteral("Antigravity Ref"));
+
+    const AiEvalBaselineComparison cmp = AiEvalStore::compareAgainstBaseline(candRun, reloadedBase);
+    QCOMPARE(cmp.commonCasesCount, 2);
+    QCOMPARE(cmp.regressionsCount, 1);
+    QCOMPARE(cmp.improvementsCount, 0);
+    QVERIFY(cmp.speedRatioVsBaseline > 1.5);
+    const QString cmpMd = AiEvalStore::renderBaselineComparisonMarkdown(cmp);
+    QVERIFY(cmpMd.contains(QStringLiteral("РЕГРЕСС")));
+    const QString csv = AiEvalStore::exportRunsCsv(runsList);
+    QVERIFY(csv.contains(QStringLiteral("run_id,finished_at,is_baseline")));
+    QVERIFY(csv.contains(QStringLiteral("Antigravity Ref")));
+
+    // 5. AiCoreCheck CLI eval bridge end-to-end
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    if (QFileInfo::exists(cliExe)) {
+        auto runCli = [&](const QStringList &args, QJsonObject &outJson) -> bool {
+            QProcess proc;
+            proc.start(cliExe, args);
+            if (!proc.waitForFinished(30000)) return false;
+            if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) return false;
+            const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput().trimmed());
+            if (!doc.isObject()) return false;
+            outJson = doc.object();
+            return outJson.value(QStringLiteral("ok")).toBool(false);
+        };
+
+        QJsonObject listJson;
+        QVERIFY(runCli({QStringLiteral("--eval-list")}, listJson));
+        QVERIFY(listJson.value(QStringLiteral("cases_count")).toInt() >= 45);
+        QVERIFY(listJson.value(QStringLiteral("presets_count")).toInt() >= 6);
+
+        const QString cliWork = tmp.filePath(QStringLiteral("cli_work"));
+        QJsonObject prepJson;
+        QVERIFY(runCli({
+            QStringLiteral("--eval-prepare"), QStringLiteral("cot_loop_resistance_table_calc"),
+            QStringLiteral("--out"), cliWork
+        }, prepJson));
+        QVERIFY(QFileInfo::exists(QDir(cliWork).filePath(QStringLiteral("fixture_meta.json"))));
+        QVERIFY(QFileInfo::exists(QDir(cliWork).filePath(QStringLiteral("prompts.json"))));
+
+        const QString cliTrace = tmp.filePath(QStringLiteral("cli_trace.json"));
+        {
+            QFile tf(cliTrace);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write(QJsonDocument(QJsonObject{
+                {QStringLiteral("steps"), 2},
+                {QStringLiteral("prompt_tokens"), 650},
+                {QStringLiteral("completion_tokens"), 140},
+                {QStringLiteral("elapsed_ms"), 3200},
+                {QStringLiteral("final_answer"), QStringLiteral("| Группа | Мощность, кВт | Ток, А |\n|---|---|---|\n| Итого | 60 | 96.2 |")},
+                {QStringLiteral("trace"), QJsonArray{QJsonObject{
+                    {QStringLiteral("turn"), 1},
+                    {QStringLiteral("step"), 1},
+                    {QStringLiteral("tool"), QStringLiteral("calculate_engineering")},
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("elapsed_ms"), 6}
+                }}}
+            }).toJson());
+        }
+
+        const QString cliReportsDir = tmp.filePath(QStringLiteral("cli_reports"));
+        QJsonObject gradeJson;
+        QVERIFY(runCli({
+            QStringLiteral("--eval-grade"), QStringLiteral("cot_loop_resistance_table_calc"),
+            QStringLiteral("--work-dir"), cliWork,
+            QStringLiteral("--trace"), cliTrace,
+            QStringLiteral("--out"), cliReportsDir,
+            QStringLiteral("--baseline-label"), QStringLiteral("Antigravity Ref"),
+            QStringLiteral("--model"), QStringLiteral("antigravity"),
+            QStringLiteral("--run-id"), QStringLiteral("ref_cli_1")
+        }, gradeJson));
+        QCOMPARE(gradeJson.value(QStringLiteral("passed")).toBool(), true);
+        const QString cliBaseReportJson = gradeJson.value(QStringLiteral("json_path")).toString();
+        QVERIFY(QFileInfo::exists(cliBaseReportJson));
+
+        const QString cmpMdOut = tmp.filePath(QStringLiteral("cli_cmp.md"));
+        QJsonObject cmpJson;
+        QVERIFY(runCli({
+            QStringLiteral("--eval-compare"),
+            QStringLiteral("--candidate"), candRun.jsonReportPath,
+            QStringLiteral("--baseline"), cliBaseReportJson,
+            QStringLiteral("--out-md"), cmpMdOut
+        }, cmpJson));
+        QCOMPARE(cmpJson.value(QStringLiteral("common_cases_count")).toInt(), 1);
+        QVERIFY(QFileInfo::exists(cmpMdOut));
+    }
 }
 
 QTEST_MAIN(tst_AiCore)
