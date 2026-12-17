@@ -196,7 +196,7 @@ namespace AiDwgCore.Tests
             check(rejected && cancelled && EntitySnaps.Intersections(index, XY.Zero, 1e6, maxPairs: 1).Truncated,
                 "Invalid or incomplete query went unreported");
 
-            var report = TopologyEngine.DetectClashes(new JObject { ["file_path"] = path, ["clearance_mm"] = .3,
+            var report = TopologyEngine.DetectClashes(new JObject { ["file_path"] = path, ["clearance_mm"] = .25,
                 ["layers_a"] = new JArray(first.Name), ["layers_b"] = new JArray(second.Name) });
             var hits = (JArray)report["clashes"];
             check(hits.Count == 4 && (int)report["hard_clashes_count"] == 3 &&
@@ -213,7 +213,7 @@ namespace AiDwgCore.Tests
             var merged = ProjectCoordinator.CoordinateDrawings(new JObject
             {
                 ["drawings"] = new JArray(Part(path, first.Name), Part(copy, second.Name)),
-                ["clearance_mm"] = .6, ["render_composite_png"] = false, ["render_top_clashes"] = 0, ["output_dir"] = root
+                ["clearance_mm"] = .5, ["render_composite_png"] = false, ["render_top_clashes"] = 0, ["output_dir"] = root
             });
             check((int)merged["total_clashes"] == 4 && (int)merged["hard_clashes"] == 3 &&
                 !merged["parser_warnings"].Any(w => w.ToString().Contains("Коллизии")),
@@ -235,6 +235,8 @@ namespace AiDwgCore.Tests
                     check(clash && !hard && Abs(distance - expected) < 1e-8 &&
                         !CurveIntersections2D.TryClash(first, second, expected - 1e-7, out _, out _, out _),
                         $"{name}: gap {distance:R}, expected {expected:R}");
+                    check(CurveIntersections2D.TryClash(first, second, expected, out _, out var actual, out bool contact)
+                        && !contact && Abs(actual - expected) < 1e-8, $"{name}: exact clearance excluded ({actual:R})");
                 }
             }
             Gap(Oval(5, 2), Oval(1, 1), 1, "Nested circle");

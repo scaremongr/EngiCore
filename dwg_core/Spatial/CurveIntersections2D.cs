@@ -320,6 +320,7 @@ namespace AiDwgCore.Spatial
             out XY point, out double distance, out bool hard, List<string> warnings = null)
         {
             var best = new Separation { Distance = double.PositiveInfinity };
+            bool boundaryHit = false;
             var piecesA = a.ClashPieces();
             var piecesB = b.ClashPieces();
             for (int i = 0; i < piecesA.Length; i++)
@@ -359,12 +360,16 @@ namespace AiDwgCore.Spatial
                     if (clearance <= 0) continue;
                     if (first.IsArc && second.IsArc && (first.Frame.HasValue || second.Frame.HasValue))
                     {
-                        if (!best.IncludeConics(first, second, clearance))
+                        var pair = new Separation { Distance = double.PositiveInfinity };
+                        double tolerance = ConicTolerance(first, second);
+                        if (!pair.IncludeConics(first, second, clearance + tolerance, tolerance))
                         {
                             const string warning = "Коллизии: достигнут предел уточнения зазора между дугами. Возможен пропуск нарушения зазора.";
                             if (warnings == null) throw new InvalidOperationException(warning);
                             if (!warnings.Contains(warning)) warnings.Add(warning);
                         }
+                        if (pair.Distance <= clearance + tolerance) boundaryHit = true;
+                        if (pair.Distance < best.Distance) best = pair;
                     }
                     else if (first.Frame.HasValue) best.IncludeEllipse(first, second.Simple);
                     else if (second.Frame.HasValue) best.IncludeEllipse(second, first.Simple);
@@ -374,7 +379,19 @@ namespace AiDwgCore.Spatial
             point = best.Midpoint;
             distance = best.Distance;
             hard = false;
-            return distance <= clearance;
+            return boundaryHit || distance <= clearance;
+        }
+
+        // Apply the same uncertainty to the inclusive clearance threshold and to
+        // subdivision. This can never turn a clearance violation into a hard contact.
+        private static double ConicTolerance(VisibleCurve2D a, VisibleCurve2D b)
+        {
+            double Scale(VisibleCurve2D arc)
+            {
+                var f = arc.ArcFrame;
+                return Max(Abs(f.Dx), Abs(f.Dy)) + arc.ParameterScale / Abs(arc.Sweep);
+            }
+            return 1e-10 + Roundoff * Max(Scale(a), Scale(b));
         }
 
         private struct Separation
@@ -395,7 +412,7 @@ namespace AiDwgCore.Spatial
                 Test(p, other.Frame.HasValue ? CurveProjection2D.ClosestOnEllipse(other, p) : other.Simple.Closest(p));
             }
 
-            internal bool IncludeConics(VisibleCurve2D a, VisibleCurve2D b, double clearance)
+            internal bool IncludeConics(VisibleCurve2D a, VisibleCurve2D b, double clearance, double tolerance)
             {
                 // Keep circle projections cheap. Otherwise split the arc with the smaller error bound.
                 if (!a.Frame.HasValue || b.Frame.HasValue &&
@@ -405,10 +422,10 @@ namespace AiDwgCore.Spatial
                 Project(b.A, a);
                 if (!b.Full) Project(b.B, a);
                 int remaining = 8192;
-                return Refine(a, b, clearance, ref remaining);
+                return Refine(a, b, clearance, tolerance, ref remaining);
             }
 
-            private bool Refine(VisibleCurve2D a, VisibleCurve2D b, double clearance, ref int remaining)
+            private bool Refine(VisibleCurve2D a, VisibleCurve2D b, double clearance, double tolerance, ref int remaining)
             {
                 // The linear interpolation error on [t,t+h] is <= max |p''| h²/8.
                 // Only the lower bound uses a chord. Every accepted witness lies on both true curves.
@@ -417,7 +434,7 @@ namespace AiDwgCore.Spatial
                 if (remaining-- <= 0 || half == 0) return false;
                 double t = a.Start + half;
                 Project(a.AtAngle(t), b);
-                if (Distance <= 1e-10) return true;
+                if (Distance <= tolerance) return true;
                 if (Abs(a.Sweep) <= PI / 2)
                 {
                     var chord = new CurvePiece2D(a.A, a.B);
@@ -430,11 +447,11 @@ namespace AiDwgCore.Spatial
                         else bound.Include(b.Simple, chord);
                         lower = bound.Distance - error;
                     }
-                    if (lower > clearance || lower >= Distance - 1e-10) return true;
+                    if (lower > clearance || lower >= Distance - tolerance) return true;
                     if (error <= 1e-12 || t == a.Start || t == a.Start + a.Sweep) return false;
                 }
-                return Refine(a.SubArc(a.Start, half), b, clearance, ref remaining) &&
-                    Refine(a.SubArc(t, half), b, clearance, ref remaining);
+                return Refine(a.SubArc(a.Start, half), b, clearance, tolerance, ref remaining) &&
+                    Refine(a.SubArc(t, half), b, clearance, tolerance, ref remaining);
             }
 
             internal void IncludeEllipse(VisibleCurve2D arc, CurvePiece2D line)
