@@ -7,6 +7,8 @@ using System.Linq;
 using Newtonsoft.Json.Linq;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.Outline;
+using UglyToad.PdfPig.Outline.Destinations;
 using UglyToad.PdfPig.Writer;
 
 namespace AiDwgCore.Rendering
@@ -32,6 +34,7 @@ namespace AiDwgCore.Rendering
 
             string title = (req.Value<string>("title") ?? "Сшитый PDF-том").Trim();
             int fallbackDpi = Math.Max(72, Math.Min(300, req.Value<int?>("dpi") ?? 150));
+            bool addBookmarks = req.Value<bool?>("add_bookmarks") ?? true;
 
             var builder = new UglyToad.PdfPig.Writer.PdfDocumentBuilder();
             builder.DocumentInformation.Title = title;
@@ -39,6 +42,9 @@ namespace AiDwgCore.Rendering
 
             int totalPagesWritten = 0;
             var mergedSources = new JArray();
+            var pagesMeta = new JArray();
+            var bookmarkNodes = new List<BookmarkNode>();
+            var distinctSizes = new HashSet<string>();
 
             for (int i = 0; i < sources.Count; i++)
             {
@@ -65,45 +71,74 @@ namespace AiDwgCore.Rendering
                 if (string.IsNullOrEmpty(srcPath) || !File.Exists(srcPath))
                     throw new FileNotFoundException($"Источник #{i + 1} не найден.", srcPath);
 
+                int sourceStartPage = totalPagesWritten + 1;
+                int addedFromSource = 0;
                 string ext = (Path.GetExtension(srcPath) ?? "").ToLowerInvariant();
                 if (ext == ".pdf")
                 {
                     using (var srcDoc = PdfDocument.Open(srcPath))
                     {
                         var pageNums = ParsePageRangeOneBased(pageRange, srcDoc.NumberOfPages);
-                        int added = 0;
                         foreach (int pg in pageNums)
                         {
+                            var srcPage = srcDoc.GetPage(pg);
+                            double wMm = Math.Round(srcPage.Width * 25.4 / 72.0, 1);
+                            double hMm = Math.Round(srcPage.Height * 25.4 / 72.0, 1);
+                            distinctSizes.Add($"{Math.Round(wMm)}x{Math.Round(hMm)}");
+
                             builder.AddPage(srcDoc, pg);
-                            added++;
+                            addedFromSource++;
                             totalPagesWritten++;
+
+                            pagesMeta.Add(new JObject
+                            {
+                                ["page"] = totalPagesWritten,
+                                ["width_mm"] = wMm,
+                                ["height_mm"] = hMm,
+                                ["orientation"] = wMm >= hMm ? "landscape" : "portrait",
+                                ["source"] = label,
+                                ["source_page"] = pg
+                            });
                         }
                         mergedSources.Add(new JObject
                         {
                             ["source"] = label,
                             ["type"] = "pdf",
                             ["lossless_vector"] = true,
-                            ["pages_added"] = added
+                            ["pages_added"] = addedFromSource
                         });
                     }
                 }
                 else
                 {
                     // Embed raster image (PNG/JPEG/BMP/TIFF) as PDF page(s)
-                    int added = AddRasterImagePages(builder, srcPath, fallbackDpi);
-                    totalPagesWritten += added;
+                    addedFromSource = AddRasterImagePages(builder, srcPath, label, fallbackDpi, pagesMeta, distinctSizes, ref totalPagesWritten);
                     mergedSources.Add(new JObject
                     {
                         ["source"] = label,
                         ["type"] = "image",
                         ["lossless_vector"] = false,
-                        ["pages_added"] = added
+                        ["pages_added"] = addedFromSource
                     });
+                }
+
+                if (addBookmarks && addedFromSource > 0)
+                {
+                    bookmarkNodes.Add(new DocumentBookmarkNode(
+                        label,
+                        0,
+                        new ExplicitDestination(sourceStartPage, ExplicitDestinationType.FitPage, ExplicitDestinationCoordinates.Empty),
+                        Array.Empty<BookmarkNode>()));
                 }
             }
 
             if (totalPagesWritten == 0)
                 throw new InvalidOperationException("Не удалось добавить ни одной страницы в итоговый PDF.");
+
+            if (addBookmarks && bookmarkNodes.Count > 0)
+            {
+                builder.Bookmarks = new Bookmarks(bookmarkNodes);
+            }
 
             string fullOut = Path.GetFullPath(outPath);
             string outDir = Path.GetDirectoryName(fullOut);
@@ -131,12 +166,23 @@ namespace AiDwgCore.Rendering
                 ["size_bytes"] = fi.Length,
                 ["size_mb"] = Math.Round(fi.Length / (1024.0 * 1024.0), 2),
                 ["lossless_vector"] = true,
+                ["has_pdf_bookmarks"] = addBookmarks && bookmarkNodes.Count > 0,
+                ["bookmarks_count"] = addBookmarks ? bookmarkNodes.Count : 0,
+                ["heterogeneous_sizes"] = distinctSizes.Count > 1,
+                ["pages"] = pagesMeta,
                 ["sources_merged"] = mergedSources.Count,
                 ["sources"] = mergedSources
             };
         }
 
-        private static int AddRasterImagePages(UglyToad.PdfPig.Writer.PdfDocumentBuilder builder, string imagePath, int fallbackDpi)
+        private static int AddRasterImagePages(
+            UglyToad.PdfPig.Writer.PdfDocumentBuilder builder,
+            string imagePath,
+            string label,
+            int fallbackDpi,
+            JArray pagesMeta,
+            HashSet<string> distinctSizes,
+            ref int totalPagesWritten)
         {
             int pagesAdded = 0;
             using (var img = Image.FromFile(imagePath))
@@ -210,6 +256,20 @@ namespace AiDwgCore.Rendering
                     var page = builder.AddPage(wPt, hPt);
                     page.AddJpeg(jpegBytes, new PdfRectangle(offX, offY, offX + drawW, offY + drawH));
                     pagesAdded++;
+                    totalPagesWritten++;
+
+                    double wMm = landscape ? 297.0 : 210.0;
+                    double hMm = landscape ? 210.0 : 297.0;
+                    distinctSizes.Add($"{Math.Round(wMm)}x{Math.Round(hMm)}");
+                    pagesMeta.Add(new JObject
+                    {
+                        ["page"] = totalPagesWritten,
+                        ["width_mm"] = wMm,
+                        ["height_mm"] = hMm,
+                        ["orientation"] = landscape ? "landscape" : "portrait",
+                        ["source"] = label,
+                        ["source_page"] = frame + 1
+                    });
                 }
             }
             return pagesAdded;

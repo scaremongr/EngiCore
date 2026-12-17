@@ -4166,17 +4166,30 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         return makeError(QStringLiteral("Укажите drawings[] (plot_id или file_path) либо project_id (+ section) для публикации альбома DWG в PDF."));
     }
 
-    const QString outDir = tempDir + QStringLiteral("album_%1").arg(uid);
+    QString outDir = args.value(QStringLiteral("output_dir")).toString().trimmed();
+    if (outDir.isEmpty()) {
+        outDir = tempDir + QStringLiteral("album_%1").arg(uid);
+    }
     QDir().mkpath(outDir);
+
+    const QString outputMode = args.value(QStringLiteral("output_mode")).toString(QStringLiteral("merged")).trimmed().toLower();
     QString outPdf = args.value(QStringLiteral("output_pdf")).toString().trimmed();
     if (outPdf.isEmpty()) outPdf = args.value(QStringLiteral("output_path")).toString().trimmed();
-    if (outPdf.isEmpty()) outPdf = outDir + QStringLiteral("/album_%1.pdf").arg(uid);
+    if (outPdf.isEmpty() && outputMode != QLatin1String("per_layout")) {
+        outPdf = outDir + QStringLiteral("/album_%1.pdf").arg(uid);
+    }
     const QString contactPng = outDir + QStringLiteral("/album_contact.png");
 
     QJsonObject req = args;
     req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
     req.insert(QStringLiteral("drawings"), resolvedDrawings);
-    req.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(outPdf));
+    req.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
+    if (!outPdf.isEmpty()) {
+        req.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(outPdf));
+    } else {
+        req.remove(QStringLiteral("output_pdf"));
+        req.remove(QStringLiteral("output_path"));
+    }
     req.insert(QStringLiteral("contact_sheet_png"), QDir::toNativeSeparators(contactPng));
 
     const QJsonObject resp = runDwgCore(req, 150000);

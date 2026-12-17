@@ -715,14 +715,19 @@ namespace AiDwgCore
                     }
                 }
 
-                layoutsJson.Add(new JObject
+                var layEntry = new JObject
                 {
                     ["name"] = lay.Name,
                     ["is_paper_space"] = lay.IsPaperSpace,
+                    ["tab_order"] = lay.LayoutObj?.TabOrder ?? (lay.IsPaperSpace ? 1 : 0),
                     ["entity_count"] = layEntities,
                     ["block_count"] = layBlocks,
                     ["text_count"] = layTexts
-                });
+                };
+                var plotInfo = DwgRenderer.DescribeLayoutPlotSettings(lay);
+                if (plotInfo != null)
+                    layEntry["plot_settings"] = plotInfo;
+                layoutsJson.Add(layEntry);
             }
 
             // Layers summary

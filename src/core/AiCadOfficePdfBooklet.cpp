@@ -352,6 +352,7 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
             {"sources", sources},
             {"title", title},
             {"dpi", dpi},
+            {"add_bookmarks", args.value(QStringLiteral("add_bookmarks")).toBool(true)},
             {"output_path", QDir::toNativeSeparators(outPath)}
         };
         const QJsonObject losslessRes = AiDwgEngine::mergePdfLossless(losslessReq);

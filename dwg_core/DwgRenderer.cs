@@ -8,6 +8,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using ACadSharp;
 using ACadSharp.Entities;
+using ACadSharp.Objects;
 using ACadSharp.Tables;
 using AiDwgCore.Core;
 using AiDwgCore.Rendering;
@@ -68,11 +69,26 @@ namespace AiDwgCore
                 else if (ps == "color")
                     _monochromePlotActive = false;
             }
+            public PlotStyleScope(bool monochrome, bool respectPlotFlag = true)
+            {
+                _prev = _monochromePlotActive;
+                _prevPlotFlag = _respectPlotFlag;
+                _respectPlotFlag = respectPlotFlag;
+                _monochromePlotActive = monochrome;
+            }
             public void Dispose()
             {
                 _monochromePlotActive = _prev;
                 _respectPlotFlag = _prevPlotFlag;
             }
+        }
+
+        internal static bool IsMonochromeStyleSheet(string styleSheet)
+        {
+            if (string.IsNullOrWhiteSpace(styleSheet)) return false;
+            string s = styleSheet.Trim().ToLowerInvariant();
+            return s.Contains("monochrome") || s.Contains("grayscale") || s.Contains("greyscale") ||
+                   s.Contains("black") || s == "bw.ctb" || s.Contains("_bw");
         }
 
         public static JObject Render(JObject req)
@@ -462,6 +478,23 @@ namespace AiDwgCore
             var outputDir = (req.Value<string>("output_dir") ?? "").Trim();
             var paperFormatSpec = (req.Value<string>("paper_format") ?? "").Trim();
             double scaleDenom = GostStandards.ParseScaleDenominator(req.Value<string>("scale"), 0.0);
+            bool respectPlotSettings = req.Value<bool?>("respect_plot_settings") ?? true;
+            string outputMode = (req.Value<string>("output_mode") ?? "merged").Trim().ToLowerInvariant();
+            if (outputMode != "merged" && outputMode != "per_layout" && outputMode != "both")
+                throw new ArgumentException($"Неподдерживаемый output_mode '{outputMode}'. Укажите 'merged', 'per_layout' или 'both'.");
+            bool wantMerged = outputMode == "merged" || outputMode == "both";
+            bool wantPerLayout = outputMode == "per_layout" || outputMode == "both";
+            string explicitPlotStyle = (req.Value<string>("plot_style") ?? "").Trim().ToLowerInvariant();
+
+            var requestedLayoutsList = new List<string>();
+            if (req["layouts"] is JArray layArr)
+            {
+                foreach (var lv in layArr)
+                {
+                    string ln = (lv?.ToString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(ln)) requestedLayoutsList.Add(ln);
+                }
+            }
 
             bool wantPdf = format == "pdf" || format == "both";
             bool wantSvg = format == "svg" || format == "both";
@@ -476,7 +509,18 @@ namespace AiDwgCore
             var allLayouts = DwgHelpers.GetLayouts(doc);
 
             List<LayoutSlice> targets;
-            if (!string.IsNullOrEmpty(requestedLayout))
+            if (requestedLayoutsList.Count > 0)
+            {
+                targets = new List<LayoutSlice>();
+                foreach (string reqLn in requestedLayoutsList)
+                {
+                    var found = allLayouts.FirstOrDefault(l => l.Name.Equals(reqLn, StringComparison.OrdinalIgnoreCase));
+                    if (found == null)
+                        throw new ArgumentException($"Лист '{reqLn}' не найден в чертеже.");
+                    if (!targets.Contains(found)) targets.Add(found);
+                }
+            }
+            else if (!string.IsNullOrEmpty(requestedLayout))
             {
                 var found = allLayouts.FirstOrDefault(l => l.Name.Equals(requestedLayout, StringComparison.OrdinalIgnoreCase));
                 if (found == null)
@@ -507,25 +551,63 @@ namespace AiDwgCore
 
             string pdfOutPath = null;
             var svgFiles = new JArray();
+            var pagePdfs = new JArray();
             var pagesMeta = new JArray();
 
-            PdfDocumentBuilder pdfBuilder = wantPdf ? new PdfDocumentBuilder() : null;
+            PdfDocumentBuilder pdfBuilder = (wantPdf && wantMerged) ? new PdfDocumentBuilder() : null;
 
             int pageIdx = 0;
             foreach (var lay in targets)
             {
                 pageIdx++;
                 var bounds = CollectLayoutBounds(doc, lay);
-                ResolveExportPageSizeAndBounds(lay, bounds, paperFormatSpec, scaleDenom,
-                    out Box2D exportView, out PaperSizeMm pageMm, out double unitsPerMm);
+                ResolveExportPageSizeAndBounds(lay, bounds, paperFormatSpec, scaleDenom, respectPlotSettings,
+                    out Box2D exportView, out PaperSizeMm pageMm, out double unitsPerMm, out string plotSource);
+
+                bool useMono = explicitPlotStyle == "monochrome" || explicitPlotStyle == "gost_bw" ||
+                               explicitPlotStyle == "bw" || explicitPlotStyle == "black_white"
+                    ? true
+                    : (explicitPlotStyle == "color"
+                        ? false
+                        : (respectPlotSettings && IsMonochromeStyleSheet(lay.LayoutObj?.StyleSheet)));
 
                 int drawnPdf = 0;
-                if (pdfBuilder != null)
+                string perLayoutPdfPath = null;
+                using (new PlotStyleScope(useMono, respectPlotFlag: true))
                 {
-                    using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                    if (pdfBuilder != null)
                     {
-                        RenderLayoutToCanvas(doc, lay, pdfCanvas, exportView, null, null, ref drawnPdf);
-                        pdfBuilder.AddPage(lay.Name, pageMm.WidthMm, pageMm.HeightMm, pdfCanvas.BuildContentBytes());
+                        using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                        {
+                            RenderLayoutToCanvas(doc, lay, pdfCanvas, exportView, null, null, ref drawnPdf);
+                            pdfBuilder.AddPage(lay.Name, pageMm.WidthMm, pageMm.HeightMm, pdfCanvas.BuildContentBytes());
+                        }
+                    }
+
+                    if (wantPdf && wantPerLayout)
+                    {
+                        perLayoutPdfPath = Path.Combine(outputDir, $"{baseSlug}_{pageIdx:00}_{SanitizeFileName(lay.Name, $"sheet_{pageIdx}")}.pdf");
+                        var singleBuilder = new PdfDocumentBuilder { DocumentTitle = lay.Name };
+                        int singleDrawn = 0;
+                        using (var singleCanvas = new PdfVectorCanvas(singleBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                        {
+                            RenderLayoutToCanvas(doc, lay, singleCanvas, exportView, null, null, ref singleDrawn);
+                            singleBuilder.AddPage(lay.Name, pageMm.WidthMm, pageMm.HeightMm, singleCanvas.BuildContentBytes());
+                        }
+                        singleBuilder.Save(perLayoutPdfPath);
+                        drawnPdf = Math.Max(drawnPdf, singleDrawn);
+                        pagePdfs.Add(new JObject
+                        {
+                            ["file_path"] = perLayoutPdfPath,
+                            ["file_name"] = Path.GetFileName(perLayoutPdfPath),
+                            ["layout"] = lay.Name,
+                            ["format"] = pageMm.FormatName,
+                            ["width_mm"] = Math.Round(pageMm.WidthMm, 1),
+                            ["height_mm"] = Math.Round(pageMm.HeightMm, 1),
+                            ["plot_source"] = plotSource,
+                            ["monochrome"] = useMono,
+                            ["size_bytes"] = new FileInfo(perLayoutPdfPath).Length
+                        });
                     }
                 }
 
@@ -539,6 +621,7 @@ namespace AiDwgCore
                             ? $"{baseSlug}.svg"
                             : $"{baseSlug}_{pageIdx}_{SanitizeFileName(lay.Name, "sheet")}.svg");
 
+                    using (new PlotStyleScope(useMono, respectPlotFlag: true))
                     using (var svgCanvas = new SvgVectorCanvas(exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
                     {
                         RenderLayoutToCanvas(doc, lay, svgCanvas, exportView, null, null, ref drawnSvg);
@@ -555,7 +638,10 @@ namespace AiDwgCore
                     ["format"] = pageMm.FormatName,
                     ["width_mm"] = Math.Round(pageMm.WidthMm, 1),
                     ["height_mm"] = Math.Round(pageMm.HeightMm, 1),
+                    ["plot_source"] = plotSource,
+                    ["monochrome"] = useMono,
                     ["entities_drawn"] = Math.Max(drawnPdf, drawnSvg),
+                    ["pdf_path"] = perLayoutPdfPath,
                     ["svg_path"] = svgOut
                 });
             }
@@ -572,8 +658,11 @@ namespace AiDwgCore
             {
                 ["engine"] = "AiDwgCore Standalone Vector Exporter (PDF 1.4 / SVG 1.1)",
                 ["format"] = format,
-                ["output_path"] = pdfOutPath ?? (svgFiles.Count > 0 ? svgFiles[0].ToString() : ""),
+                ["output_mode"] = outputMode,
+                ["output_path"] = pdfOutPath ?? (pagePdfs.Count > 0 ? pagePdfs[0].Value<string>("file_path") : (svgFiles.Count > 0 ? svgFiles[0].ToString() : "")),
                 ["pdf_path"] = pdfOutPath,
+                ["output_dir"] = Path.GetFullPath(outputDir),
+                ["page_pdfs"] = pagePdfs,
                 ["svg_paths"] = svgFiles,
                 ["page_count"] = pagesMeta.Count,
                 ["pages"] = pagesMeta,
@@ -781,6 +870,188 @@ namespace AiDwgCore
             return bounds.Inflate(w * padRatio, h * padRatio);
         }
 
+        internal static JObject DescribeLayoutPlotSettings(LayoutSlice lay)
+        {
+            if (lay?.LayoutObj == null) return null;
+            TryResolvePlotSettings(lay, Box2D.Empty, out _, out _, out _, out _, out JObject info);
+            return info;
+        }
+
+        internal static bool TryResolvePlotSettings(
+            LayoutSlice lay,
+            Box2D rawBounds,
+            out Box2D exportView,
+            out PaperSizeMm pageMm,
+            out double unitsPerMm,
+            out string plotSource,
+            out JObject plotInfo)
+        {
+            exportView = default;
+            pageMm = default;
+            unitsPerMm = 1.0;
+            plotSource = "fallback_bounds";
+            plotInfo = null;
+
+            var ps = lay?.LayoutObj;
+            if (ps == null) return false;
+
+            double unitFactor = ps.PaperUnits == PlotPaperUnits.Inches ? 25.4 : 1.0;
+            double rawWmm = Math.Round(ps.PaperWidth * unitFactor, 2);
+            double rawHmm = Math.Round(ps.PaperHeight * unitFactor, 2);
+            bool swapped = ps.PaperRotation == PlotRotation.Degrees90 || ps.PaperRotation == PlotRotation.Degrees270;
+            double effW = swapped ? rawHmm : rawWmm;
+            double effH = swapped ? rawWmm : rawHmm;
+
+            double winMinX = Math.Min(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
+            double winMaxX = Math.Max(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
+            double winMinY = Math.Min(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
+            double winMaxY = Math.Max(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
+            var winBox = new Box2D(winMinX, winMinY, winMaxX, winMaxY);
+            bool hasValidWindow = winBox.IsValid && winBox.Width > 1.0 && winBox.Height > 1.0;
+
+            bool validPaperDims = lay.IsPaperSpace &&
+                                  ps.PaperUnits != PlotPaperUnits.Pixels &&
+                                  effW >= 50.0 && effW <= 5000.0 &&
+                                  effH >= 50.0 && effH <= 5000.0;
+
+            string styleSheet = (ps.StyleSheet ?? "").Trim();
+            string paperSizeName = (ps.PaperSize ?? "").Trim();
+            string sysPrinter = (ps.SystemPrinterName ?? "").Trim();
+
+            plotInfo = new JObject
+            {
+                ["tab_order"] = ps.TabOrder,
+                ["paper_size"] = paperSizeName,
+                ["paper_units"] = ps.PaperUnits.ToString(),
+                ["paper_width_mm"] = rawWmm,
+                ["paper_height_mm"] = rawHmm,
+                ["rotation"] = ps.PaperRotation.ToString(),
+                ["effective_width_mm"] = effW,
+                ["effective_height_mm"] = effH,
+                ["plot_type"] = ps.PlotType.ToString(),
+                ["style_sheet"] = styleSheet,
+                ["monochrome_stylesheet"] = IsMonochromeStyleSheet(styleSheet),
+                ["system_printer"] = sysPrinter,
+                ["scale_numerator"] = ps.NumeratorScale,
+                ["scale_denominator"] = ps.DenominatorScale,
+                ["has_valid_setup"] = false
+            };
+            if (ps.PlotType == PlotType.Window && hasValidWindow)
+            {
+                plotInfo["window_bounds"] = new JArray(
+                    Math.Round(winBox.MinX, 2), Math.Round(winBox.MinY, 2),
+                    Math.Round(winBox.MaxX, 2), Math.Round(winBox.MaxY, 2));
+            }
+
+            if (!validPaperDims) return false;
+
+            string matchedFmt = MatchClosestGostPaper(effW, effH).FormatName;
+            if (string.IsNullOrEmpty(matchedFmt)) matchedFmt = "Custom";
+            pageMm = new PaperSizeMm
+            {
+                FormatName = matchedFmt,
+                WidthMm = effW,
+                HeightMm = effH,
+                IsLandscape = effW >= effH
+            };
+
+            if (ps.PlotType == PlotType.Window && hasValidWindow)
+            {
+                exportView = winBox;
+                unitsPerMm = Math.Max(1e-6, Math.Max(winBox.Width / effW, winBox.Height / effH));
+                plotSource = "plot_settings_window";
+                plotInfo["has_valid_setup"] = true;
+                return true;
+            }
+
+            if (ps.PlotType == PlotType.DrawingExtents)
+            {
+                exportView = rawBounds.IsValid
+                    ? rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015)
+                    : new Box2D(0, 0, effW, effH);
+                unitsPerMm = Math.Max(1e-6, Math.Max(exportView.Width / effW, exportView.Height / effH));
+                plotSource = "plot_settings_extents";
+                plotInfo["has_valid_setup"] = true;
+                return true;
+            }
+
+            if (ps.PlotType == PlotType.DrawingLimits)
+            {
+                double limW = ps.MaxLimits.X - ps.MinLimits.X;
+                double limH = ps.MaxLimits.Y - ps.MinLimits.Y;
+                var limBox = new Box2D(ps.MinLimits.X, ps.MinLimits.Y, ps.MaxLimits.X, ps.MaxLimits.Y);
+                if (limW > 10.0 && limH > 10.0 && (!rawBounds.IsValid || BoxesOverlapOrClose(limBox, rawBounds)))
+                    exportView = limBox;
+                else
+                    exportView = rawBounds.IsValid
+                        ? rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015)
+                        : new Box2D(0, 0, effW, effH);
+                unitsPerMm = Math.Max(1e-6, Math.Max(exportView.Width / effW, exportView.Height / effH));
+                plotSource = "plot_settings_limits";
+                plotInfo["has_valid_setup"] = true;
+                return true;
+            }
+
+            // PlotType.LayoutInformation (and fallback for View/LastScreenDisplay when configured)
+            bool looksLikeUnconfiguredDefaultA4 =
+                Math.Abs(effW - 210.0) < 1.5 && Math.Abs(effH - 297.0) < 1.5 &&
+                string.IsNullOrEmpty(paperSizeName) &&
+                string.IsNullOrEmpty(sysPrinter) &&
+                rawBounds.IsValid &&
+                (rawBounds.Width > effW * 1.25 || rawBounds.Height > effH * 1.25);
+
+            if (looksLikeUnconfiguredDefaultA4)
+                return false;
+
+            double scaleUnitsPerMm = (ps.NumeratorScale > 1e-6 && ps.DenominatorScale > 1e-6 && ps.ScaledFit != ScaledType.ScaledToFit)
+                ? (ps.DenominatorScale / ps.NumeratorScale)
+                : 1.0;
+            unitsPerMm = Math.Max(1e-6, scaleUnitsPerMm);
+
+            double originX = -ps.PlotOriginX * unitFactor;
+            double originY = -ps.PlotOriginY * unitFactor;
+            var paperBox = new Box2D(originX, originY, originX + effW * unitsPerMm, originY + effH * unitsPerMm);
+
+            if (rawBounds.IsValid &&
+                Math.Abs(rawBounds.Width - effW * unitsPerMm) <= effW * unitsPerMm * 0.05 &&
+                Math.Abs(rawBounds.Height - effH * unitsPerMm) <= effH * unitsPerMm * 0.05)
+            {
+                exportView = new Box2D(
+                    rawBounds.Center.X - effW * unitsPerMm * 0.5,
+                    rawBounds.Center.Y - effH * unitsPerMm * 0.5,
+                    rawBounds.Center.X + effW * unitsPerMm * 0.5,
+                    rawBounds.Center.Y + effH * unitsPerMm * 0.5);
+            }
+            else if (rawBounds.IsValid &&
+                     rawBounds.MinX >= paperBox.MinX - 15.0 * unitsPerMm &&
+                     rawBounds.MaxX <= paperBox.MaxX + 15.0 * unitsPerMm &&
+                     rawBounds.MinY >= paperBox.MinY - 15.0 * unitsPerMm &&
+                     rawBounds.MaxY <= paperBox.MaxY + 15.0 * unitsPerMm)
+            {
+                exportView = paperBox;
+            }
+            else if (rawBounds.IsValid)
+            {
+                exportView = rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015);
+            }
+            else
+            {
+                exportView = paperBox;
+            }
+
+            plotSource = "plot_settings_layout";
+            plotInfo["has_valid_setup"] = true;
+            return true;
+        }
+
+        private static bool BoxesOverlapOrClose(Box2D a, Box2D b)
+        {
+            if (!a.IsValid || !b.IsValid) return false;
+            double tol = Math.Max(10.0, Math.Max(a.Width, a.Height) * 0.1);
+            return a.MaxX + tol >= b.MinX && b.MaxX + tol >= a.MinX &&
+                   a.MaxY + tol >= b.MinY && b.MaxY + tol >= a.MinY;
+        }
+
         internal static void ResolveExportPageSizeAndBounds(
             LayoutSlice lay,
             Box2D rawBounds,
@@ -790,10 +1061,34 @@ namespace AiDwgCore
             out PaperSizeMm pageMm,
             out double unitsPerMm)
         {
+            ResolveExportPageSizeAndBounds(lay, rawBounds, paperFormatSpec, scaleDenom, true,
+                out exportView, out pageMm, out unitsPerMm, out _);
+        }
+
+        internal static void ResolveExportPageSizeAndBounds(
+            LayoutSlice lay,
+            Box2D rawBounds,
+            string paperFormatSpec,
+            double scaleDenom,
+            bool respectPlotSettings,
+            out Box2D exportView,
+            out PaperSizeMm pageMm,
+            out double unitsPerMm,
+            out string plotSource)
+        {
+            if (lay != null && lay.IsPaperSpace && respectPlotSettings &&
+                string.IsNullOrEmpty(paperFormatSpec) && scaleDenom <= 1e-6)
+            {
+                if (TryResolvePlotSettings(lay, rawBounds, out exportView, out pageMm, out unitsPerMm, out plotSource, out _))
+                    return;
+            }
+
+            plotSource = !string.IsNullOrEmpty(paperFormatSpec) ? "explicit_paper_format" : "fallback_bounds";
+
             if (!rawBounds.IsValid)
                 rawBounds = new Box2D(0, 0, 420, 297);
 
-            if (lay.IsPaperSpace)
+            if (lay != null && lay.IsPaperSpace)
             {
                 unitsPerMm = 1.0;
                 if (!string.IsNullOrEmpty(paperFormatSpec))

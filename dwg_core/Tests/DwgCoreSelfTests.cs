@@ -8,7 +8,9 @@ using ACadSharp;
 using ACadSharp.Blocks;
 using ACadSharp.Entities;
 using ACadSharp.IO;
+using ACadSharp.Objects;
 using ACadSharp.Tables;
+using UglyToad.PdfPig;
 using AiDwgCore.Audit;
 using AiDwgCore.Builder;
 using AiDwgCore.Builder.Macros;
@@ -4088,6 +4090,230 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                     $"1:1 parallel dimensions spaced 1.5mm apart must trigger overlap: {qrOverlap}");
 
                 passed.Add("mech_parallel_dimensions_no_false_overlap");
+            }
+
+            // Test: PLOT01-PLOT04 Multi-Layout DWG PlotSettings -> per_layout PDFs -> lossless heterogeneous stitch with bookmarks
+            {
+                string plotDwg = Path.Combine(dir, "plot04_multilayout.dwg");
+                string perLayoutDir = Path.Combine(dir, "plot04_pages");
+                string bothDir = Path.Combine(dir, "plot04_both");
+                string stitchedPdf = Path.Combine(dir, "plot04_stitched.pdf");
+                var pDoc = new CadDocument();
+                pDoc.Header.Version = ACadVersion.AC1027;
+                pDoc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+
+                void AddRectToBlock(BlockRecord blk, double x0, double y0, double x1, double y1, short colorIdx = 1)
+                {
+                    var pl = new LwPolyline { IsClosed = true, Color = new ACadSharp.Color(colorIdx) };
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(x0, y0)));
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(x1, y0)));
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(x1, y1)));
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(x0, y1)));
+                    blk.Entities.Add(pl);
+                    blk.Entities.Add(new Line(new XYZ(x0, y0, 0), new XYZ(x1, y1, 0)) { Color = new ACadSharp.Color(colorIdx) });
+                }
+
+                // 1) Sheet_A3_Win: A3 landscape via PaperRotation.Degrees90 + PlotType.Window + monochrome.ctb
+                var layA3 = new Layout("Sheet_A3_Win", "*Paper_Space10")
+                {
+                    TabOrder = 1,
+                    PaperWidth = 297.0,
+                    PaperHeight = 420.0,
+                    PaperUnits = PlotPaperUnits.Millimeters,
+                    PaperRotation = PlotRotation.Degrees90,
+                    PlotType = PlotType.Window,
+                    WindowLowerLeftX = 500.0,
+                    WindowLowerLeftY = 300.0,
+                    WindowUpperLeftX = 920.0,
+                    WindowUpperLeftY = 597.0,
+                    StyleSheet = "monochrome.ctb",
+                    PaperSize = "ISO_full_bleed_A3_(420.00_x_297.00_MM)"
+                };
+                pDoc.Layouts.Add(layA3);
+                layA3.UpdatePaperViewport();
+                AddRectToBlock(layA3.AssociatedBlock, 500.0, 300.0, 920.0, 597.0, colorIdx: 1);
+                // Far-away decoy entity outside the PlotType.Window area
+                AddRectToBlock(layA3.AssociatedBlock, 2500.0, 2500.0, 2800.0, 2800.0, colorIdx: 3);
+
+                // 2) Sheet_A4_Port: A4 portrait via PlotType.LayoutInformation
+                var layA4 = new Layout("Sheet_A4_Port", "*Paper_Space11")
+                {
+                    TabOrder = 2,
+                    PaperWidth = 210.0,
+                    PaperHeight = 297.0,
+                    PaperUnits = PlotPaperUnits.Millimeters,
+                    PaperRotation = PlotRotation.NoRotation,
+                    PlotType = PlotType.LayoutInformation,
+                    PaperSize = "ISO_A4_(210.00_x_297.00_MM)"
+                };
+                pDoc.Layouts.Add(layA4);
+                layA4.UpdatePaperViewport();
+                AddRectToBlock(layA4.AssociatedBlock, 0.0, 0.0, 210.0, 297.0, colorIdx: 5);
+
+                // 3) Sheet_A2_Land: A2 landscape via PaperRotation.Degrees90 + PlotType.LayoutInformation
+                var layA2 = new Layout("Sheet_A2_Land", "*Paper_Space12")
+                {
+                    TabOrder = 3,
+                    PaperWidth = 420.0,
+                    PaperHeight = 594.0,
+                    PaperUnits = PlotPaperUnits.Millimeters,
+                    PaperRotation = PlotRotation.Degrees90,
+                    PlotType = PlotType.LayoutInformation,
+                    PaperSize = "ISO_A2_(594.00_x_420.00_MM)"
+                };
+                pDoc.Layouts.Add(layA2);
+                layA2.UpdatePaperViewport();
+                AddRectToBlock(layA2.AssociatedBlock, 0.0, 0.0, 594.0, 420.0, colorIdx: 4);
+
+                // 4) Empty_Unused: 0 entities -> should be skipped by default
+                var layEmpty = new Layout("Empty_Unused", "*Paper_Space13")
+                {
+                    TabOrder = 4,
+                    PaperWidth = 210.0,
+                    PaperHeight = 297.0,
+                    PaperUnits = PlotPaperUnits.Millimeters,
+                    PlotType = PlotType.LayoutInformation
+                };
+                pDoc.Layouts.Add(layEmpty);
+                layEmpty.UpdatePaperViewport();
+
+                DwgHelpers.SaveDocument(pDoc, plotDwg);
+
+                // Verify inspect_dwg reports plot_settings & tab_order for each configured layout
+                var inspPlot = DwgInspector.Inspect(new JObject { ["file_path"] = plotDwg });
+                var inspLayouts = inspPlot["layouts"] as JArray;
+                Assert(inspLayouts != null, "PLOT01 inspect_dwg missing layouts[]");
+                var inspA3 = inspLayouts.OfType<JObject>().FirstOrDefault(l => l.Value<string>("name") == "Sheet_A3_Win");
+                var inspA4 = inspLayouts.OfType<JObject>().FirstOrDefault(l => l.Value<string>("name") == "Sheet_A4_Port");
+                var inspA2 = inspLayouts.OfType<JObject>().FirstOrDefault(l => l.Value<string>("name") == "Sheet_A2_Land");
+                Assert(inspA3 != null && inspA4 != null && inspA2 != null, $"PLOT01 missing expected layouts in inspect_dwg: {inspLayouts}");
+                var psA3 = inspA3["plot_settings"] as JObject;
+                Assert(psA3 != null &&
+                       psA3.Value<bool>("has_valid_setup") &&
+                       Math.Abs(psA3.Value<double>("effective_width_mm") - 420.0) < 1.0 &&
+                       Math.Abs(psA3.Value<double>("effective_height_mm") - 297.0) < 1.0 &&
+                       psA3.Value<bool>("monochrome_stylesheet") &&
+                       psA3.Value<string>("plot_type") == "Window",
+                    $"PLOT01 Sheet_A3_Win plot_settings mismatch: {psA3}");
+
+                // Verify output_mode="per_layout" exports 3 separate PDFs matching PlotSettings (skips Empty_Unused)
+                var perLayRes = AlbumPublisher.PublishAlbum(new JObject
+                {
+                    ["drawings"] = new JArray { new JObject { ["file_path"] = plotDwg } },
+                    ["output_mode"] = "per_layout",
+                    ["output_dir"] = perLayoutDir,
+                    ["render_contact_sheet"] = false
+                });
+                Assert(perLayRes.Value<string>("output_mode") == "per_layout" &&
+                       string.IsNullOrEmpty(perLayRes.Value<string>("output_pdf")),
+                    $"PLOT02 per_layout expected empty output_pdf: {perLayRes}");
+                var pagePdfs = perLayRes["page_pdfs"] as JArray;
+                Assert(pagePdfs != null && pagePdfs.Count == 3, $"PLOT02 expected 3 per-layout PDFs, got {perLayRes}");
+                Assert(pagePdfs[0].Value<string>("layout") == "Sheet_A3_Win" &&
+                       pagePdfs[0].Value<string>("plot_source") == "plot_settings_window" &&
+                       pagePdfs[0].Value<bool>("monochrome"),
+                    $"PLOT02 Sheet_A3_Win export metadata mismatch: {pagePdfs[0]}");
+                Assert(pagePdfs[1].Value<string>("layout") == "Sheet_A4_Port" &&
+                       pagePdfs[1].Value<string>("plot_source") == "plot_settings_layout",
+                    $"PLOT02 Sheet_A4_Port export metadata mismatch: {pagePdfs[1]}");
+                Assert(pagePdfs[2].Value<string>("layout") == "Sheet_A2_Land" &&
+                       pagePdfs[2].Value<string>("plot_source") == "plot_settings_layout",
+                    $"PLOT02 Sheet_A2_Land export metadata mismatch: {pagePdfs[2]}");
+
+                void AssertPdfPageMm(string pdfFile, int expectedPages, double[] expectedW, double[] expectedH, string tag)
+                {
+                    Assert(File.Exists(pdfFile), $"{tag}: PDF missing at {pdfFile}");
+                    using (var rd = PdfDocument.Open(pdfFile))
+                    {
+                        Assert(rd.NumberOfPages == expectedPages, $"{tag}: expected {expectedPages} pages, got {rd.NumberOfPages}");
+                        for (int pi = 0; pi < expectedPages; pi++)
+                        {
+                            var pg = rd.GetPage(pi + 1);
+                            double wMm = pg.Width * 25.4 / 72.0;
+                            double hMm = pg.Height * 25.4 / 72.0;
+                            Assert(Math.Abs(wMm - expectedW[pi]) <= 2.0 && Math.Abs(hMm - expectedH[pi]) <= 2.0,
+                                $"{tag} p{pi + 1}: expected {expectedW[pi]}x{expectedH[pi]} mm, got {wMm:F1}x{hMm:F1} mm");
+                        }
+                    }
+                }
+
+                string pdfA3 = pagePdfs[0].Value<string>("file_path");
+                string pdfA4 = pagePdfs[1].Value<string>("file_path");
+                string pdfA2 = pagePdfs[2].Value<string>("file_path");
+                AssertPdfPageMm(pdfA3, 1, new[] { 420.0 }, new[] { 297.0 }, "PLOT02_A3_Win");
+                AssertPdfPageMm(pdfA4, 1, new[] { 210.0 }, new[] { 297.0 }, "PLOT02_A4_Port");
+                AssertPdfPageMm(pdfA2, 1, new[] { 594.0 }, new[] { 420.0 }, "PLOT02_A2_Land");
+
+                // Verify lossless merge in custom order [A4, A2, A3] preserves all heterogeneous page sizes & bookmarks
+                var stitchRes = PdfMerger.MergePdf(new JObject
+                {
+                    ["output_path"] = stitchedPdf,
+                    ["title"] = "Комплект по листам",
+                    ["sources"] = new JArray
+                    {
+                        new JObject { ["file_path"] = pdfA4, ["label"] = "Лист А4 книжный" },
+                        new JObject { ["file_path"] = pdfA2, ["label"] = "Лист А2 альбомный" },
+                        new JObject { ["file_path"] = pdfA3, ["label"] = "Лист А3 окно" }
+                    }
+                });
+                Assert(stitchRes.Value<int>("total_pages") == 3 &&
+                       stitchRes.Value<bool>("heterogeneous_sizes") &&
+                       stitchRes.Value<bool>("has_pdf_bookmarks") &&
+                       stitchRes.Value<int>("bookmarks_count") == 3 &&
+                       (stitchRes["pages"] as JArray)?.Count == 3,
+                    $"PLOT03 merge_pdf result mismatch: {stitchRes}");
+                AssertPdfPageMm(stitchedPdf, 3, new[] { 210.0, 594.0, 420.0 }, new[] { 297.0, 420.0, 297.0 }, "PLOT03_Stitched");
+                using (var stitchedRd = PdfDocument.Open(stitchedPdf))
+                {
+                    Assert(stitchedRd.TryGetBookmarks(out var bm) && bm.Roots.Count == 3,
+                        "PLOT03 stitched PDF missing 3 top-level bookmarks");
+                }
+
+                // Verify output_mode="both" with explicit layouts subset ["Sheet_A3_Win", "Sheet_A2_Land"]
+                string bothPdf = Path.Combine(bothDir, "plot04_both_album.pdf");
+                var bothRes = AlbumPublisher.PublishAlbum(new JObject
+                {
+                    ["drawings"] = new JArray { new JObject { ["file_path"] = plotDwg } },
+                    ["output_mode"] = "both",
+                    ["output_dir"] = bothDir,
+                    ["output_pdf"] = bothPdf,
+                    ["layouts"] = new JArray { "Sheet_A3_Win", "Sheet_A2_Land" },
+                    ["render_contact_sheet"] = false
+                });
+                Assert(bothRes.Value<string>("output_mode") == "both" &&
+                       File.Exists(bothPdf) &&
+                       (bothRes["page_pdfs"] as JArray)?.Count == 2 &&
+                       bothRes.Value<int>("total_pages") == 2,
+                    $"PLOT02 both mode mismatch: {bothRes}");
+                AssertPdfPageMm(bothPdf, 2, new[] { 420.0, 594.0 }, new[] { 297.0, 420.0 }, "PLOT02_Both_Merged");
+
+                // Negative validation checks: invalid output_mode & non-existent layout
+                bool caughtModeErr = false;
+                try
+                {
+                    AlbumPublisher.PublishAlbum(new JObject
+                    {
+                        ["drawings"] = new JArray { plotDwg },
+                        ["output_mode"] = "invalid_mode"
+                    });
+                }
+                catch (ArgumentException) { caughtModeErr = true; }
+                Assert(caughtModeErr, "PLOT02 expected ArgumentException on invalid output_mode");
+
+                bool caughtLayErr = false;
+                try
+                {
+                    AlbumPublisher.PublishAlbum(new JObject
+                    {
+                        ["drawings"] = new JArray { plotDwg },
+                        ["output_mode"] = "per_layout",
+                        ["layouts"] = new JArray { "NonExistentLayout" }
+                    });
+                }
+                catch (ArgumentException) { caughtLayErr = true; }
+                Assert(caughtLayErr, "PLOT02 expected ArgumentException on missing layout filter");
+
+                passed.Add("plot01_04_multilayout_plot_settings_pdf_and_stitch");
             }
 
             swTotal.Stop();
