@@ -140,6 +140,15 @@ public:
     std::shared_ptr<AiAgentRunner> coreAgentRunner() const { return mActiveCoreRunner; }
     AiAgentTelemetryBar *agentTelemetryBar() const { return mAgentTelemetryBar; }
 
+    static bool resolveAttachedLocalOutputPath(const QString &requestedPath,
+                                               const QStringList &attachedFolders,
+                                               QString *resolvedPathOut,
+                                               QString *errorOut = nullptr);
+    static bool executeLocalFileSaveAction(const QString &sourceDraftPath,
+                                           const QString &targetPath,
+                                           const QStringList &attachedFolders,
+                                           QString *errorOut = nullptr);
+
 signals:
     void statusChanged(const QString &sessionId);
     void sessionPersisted(const QString &sessionId);
@@ -279,6 +288,12 @@ private:
                                         const QStringList &extraSupersedeKeys = QStringList());
     void flushTurnFinalVisualsIfAny();
     AiStagedAction upsertStagedUploadAction(AiStagedAction act, const QString &sourceDraftPath = QString());
+    bool tryStageLocalFolderSaveAction(const QString &sourceToolName,
+                                         const QJsonObject &origArgs,
+                                         const QString &draftOutPath,
+                                         const QString &srcDraftPath,
+                                         QJsonObject &resultEnvelope,
+                                         bool &wasStaged);
     static QString makeCleanStagedFilePath(const QString &rawPath, const QJsonObject &uploadArgs);
     static void extractToolVisualsAndFiles(const QString &toolName,
                                            const QJsonObject &resObj,

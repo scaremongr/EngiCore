@@ -427,6 +427,20 @@ function Test-AiCoreConfiguration {
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_eng" -Executable $engProgram -LogPath $engLog -RequiredSlots $engSlots
 
+    $twinSlots = @(
+        'testSync01LoadResolveAndValidatePilotExample',
+        'testSync01ValidatorDefectsAllSixRules',
+        'testSync01DoorSwingConflicts',
+        'testSync02SemanticDiffAxisBShiftAndStaleArtifacts',
+        'testSync02CheckProjectSyncAndCascadePlan',
+        'testSync03And04SheetOverridesAndCompactDigest',
+        'testSync05UniversalNonAecTwin',
+        'testAgentServiceTwinToolsEndToEnd'
+    )
+    $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
+    $twinProgram = Join-Path $build 'bin\Release\AiCoreTwinTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_twin" -Executable $twinProgram -LogPath $twinLog -RequiredSlots $twinSlots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1
@@ -446,7 +460,8 @@ function Test-AiCoreConfiguration {
             'testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi',
             'testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi',
             'testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi',
-            'testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi'
+            'testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi',
+            'testAttachedLocalFolderSaveResolutionAndExecution'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

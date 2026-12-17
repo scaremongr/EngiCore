@@ -3577,6 +3577,12 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
         return target;
     }
 
+    if (toolName == "save_local_file") {
+        const QString srcFile = QFileInfo(args.value("file_path").toString()).fileName();
+        const QString targetPath = QDir::toNativeSeparators(args.value("target_path").toString());
+        return tr("Сохранить файл «%1» в прикреплённую папку: %2").arg(srcFile, targetPath);
+    }
+
     if (toolName == "load_document_file") {
         const QString fname = QFileInfo(args.value("file_path").toString()).fileName();
         if (plotId > 0) {
@@ -4474,6 +4480,12 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
             .arg(formatPlotLabel(plotId), verInfo.isEmpty() ? tr("новая версия") : verInfo);
     }
 
+    if (toolName == "save_local_file") {
+        const QString srcFile = QFileInfo(args.value("file_path").toString()).fileName();
+        const QString targetPath = QDir::toNativeSeparators(args.value("target_path").toString());
+        return tr("Сохранить файл «%1» в прикреплённую папку: %2").arg(srcFile, targetPath);
+    }
+
     if (toolName == "load_document_file") {
         const QString file = QFileInfo(args.value("file_path").toString()).fileName();
         const int plotId = args.value("plot_id").toInt(0);
@@ -4780,7 +4792,260 @@ void stripAllDbUploadArgs(QJsonObject &args, bool keepInputProjectId)
     args.insert(QStringLiteral("_no_db_upload"), true);
 }
 
+QString canonicalizePathResolvingMissingSuffix(const QString &rawPath)
+{
+    const QString cleaned = QDir::cleanPath(QFileInfo(rawPath).absoluteFilePath());
+    if (cleaned.isEmpty()) {
+        return {};
+    }
+    QStringList missingTail;
+    QString probe = cleaned;
+    while (!probe.isEmpty()) {
+        const QFileInfo fi(probe);
+        if (fi.exists()) {
+            QString canon = QDir::cleanPath(fi.canonicalFilePath());
+            if (canon.isEmpty()) {
+                canon = QDir::cleanPath(fi.absoluteFilePath());
+            }
+            for (int i = missingTail.size() - 1; i >= 0; --i) {
+                canon = QDir::cleanPath(canon + QLatin1Char('/') + missingTail.at(i));
+            }
+            return canon;
+        }
+        const QString leaf = fi.fileName();
+        const QString parent = QDir::cleanPath(fi.path());
+        if (leaf.isEmpty() || parent == probe) {
+            break;
+        }
+        missingTail.append(leaf);
+        probe = parent;
+    }
+    return cleaned;
+}
+
+QString extractRequestedLocalOutputPath(const QJsonObject &origArgs,
+                                        bool isEditorTool,
+                                        const QStringList &attachedFolders)
+{
+    static const char *const kOutKeys[] = {
+        "output_path", "output_dwg", "output_pdf", "output_svg",
+        "output_annotated_dwg", "annotate_output_path", "output_xlsx",
+        "export_report_docx", "export_report_xlsx", "target_path"
+    };
+    for (const char *k : kOutKeys) {
+        const QString val = origArgs.value(QLatin1String(k)).toString().trimmed();
+        if (!val.isEmpty() && !isPathInsideTempSandbox(val)) {
+            return val;
+        }
+    }
+    if (isEditorTool && !attachedFolders.isEmpty()) {
+        const QString filePath = origArgs.value(QStringLiteral("file_path")).toString().trimmed();
+        if (!filePath.isEmpty() && !isPathInsideTempSandbox(filePath)) {
+            QString dummyResolved;
+            if (AiChatSessionPane::resolveAttachedLocalOutputPath(filePath, attachedFolders, &dummyResolved)) {
+                return filePath;
+            }
+        }
+    }
+    return {};
+}
+
+bool resolveRelativeAttachedOutputArgs(QJsonObject &args,
+                                       const QStringList &attachedFolders,
+                                       QString *errorOut)
+{
+    if (attachedFolders.isEmpty()) {
+        return true;
+    }
+    static const char *const kOutKeys[] = {
+        "output_path", "output_dwg", "output_pdf", "output_svg",
+        "output_annotated_dwg", "annotate_output_path", "output_xlsx",
+        "export_report_docx", "export_report_xlsx", "target_path"
+    };
+    for (const char *k : kOutKeys) {
+        const QString key = QLatin1String(k);
+        const QString val = args.value(key).toString().trimmed();
+        if (val.isEmpty() || !QDir::isRelativePath(val)) {
+            continue;
+        }
+        QString resolved;
+        if (!AiChatSessionPane::resolveAttachedLocalOutputPath(val, attachedFolders, &resolved, errorOut)) {
+            return false;
+        }
+        QDir().mkpath(QFileInfo(resolved).absolutePath());
+        args.insert(key, resolved);
+    }
+    return true;
+}
+
 } // namespace
+
+bool AiChatSessionPane::resolveAttachedLocalOutputPath(const QString &requestedPath,
+                                                       const QStringList &attachedFolders,
+                                                       QString *resolvedPathOut,
+                                                       QString *errorOut)
+{
+    const QString req = requestedPath.trimmed();
+    if (req.isEmpty()) {
+        if (errorOut) *errorOut = tr("Не указан путь сохранения файла.");
+        return false;
+    }
+    if (attachedFolders.isEmpty()) {
+        if (errorOut) *errorOut = tr("Нет прикреплённых локальных папок для сохранения файла.");
+        return false;
+    }
+
+    const QString candidateRaw = QDir::isRelativePath(req)
+        ? QDir(attachedFolders.first().trimmed()).filePath(req)
+        : req;
+    const QString targetCanon = canonicalizePathResolvingMissingSuffix(candidateRaw);
+    if (targetCanon.isEmpty()) {
+        if (errorOut) *errorOut = tr("Некорректный путь сохранения: %1").arg(requestedPath);
+        return false;
+    }
+
+    for (const QString &folder : attachedFolders) {
+        const QString rootTrim = folder.trimmed();
+        if (rootTrim.isEmpty()) {
+            continue;
+        }
+        const QString rootCanon = canonicalizePathResolvingMissingSuffix(rootTrim);
+        if (rootCanon.isEmpty()) {
+            continue;
+        }
+        const QString prefix = rootCanon.endsWith(QLatin1Char('/'))
+            ? rootCanon
+            : (rootCanon + QLatin1Char('/'));
+        if (targetCanon.startsWith(prefix, Qt::CaseInsensitive) && targetCanon.size() > prefix.size()) {
+            if (resolvedPathOut) {
+                *resolvedPathOut = targetCanon;
+            }
+            return true;
+        }
+    }
+
+    if (errorOut) {
+        *errorOut = tr("Целевой путь '%1' выходит за пределы прикреплённых папок.").arg(requestedPath);
+    }
+    return false;
+}
+
+bool AiChatSessionPane::executeLocalFileSaveAction(const QString &sourceDraftPath,
+                                                   const QString &targetPath,
+                                                   const QStringList &attachedFolders,
+                                                   QString *errorOut)
+{
+    const QFileInfo srcFi(sourceDraftPath.trimmed());
+    if (!srcFi.exists() || !srcFi.isFile()) {
+        if (errorOut) {
+            *errorOut = tr("Файл черновика не найден на диске: %1").arg(sourceDraftPath);
+        }
+        return false;
+    }
+
+    QString safeTarget;
+    if (!resolveAttachedLocalOutputPath(targetPath, attachedFolders, &safeTarget, errorOut)) {
+        return false;
+    }
+
+    const QString srcCanon = canonicalizePathResolvingMissingSuffix(srcFi.absoluteFilePath());
+    if (!srcCanon.isEmpty() && srcCanon.compare(safeTarget, Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+
+    const QString parentDir = QFileInfo(safeTarget).absolutePath();
+    if (!QDir().mkpath(parentDir)) {
+        if (errorOut) {
+            *errorOut = tr("Не удалось создать целевой каталог: %1").arg(parentDir);
+        }
+        return false;
+    }
+
+    const QString tmpTarget = safeTarget + QStringLiteral(".aicore_tmp_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    if (!QFile::copy(srcFi.absoluteFilePath(), tmpTarget)) {
+        if (errorOut) {
+            *errorOut = tr("Не удалось скопировать черновик '%1' во временный файл '%2'.").arg(sourceDraftPath, tmpTarget);
+        }
+        return false;
+    }
+    if (QFile::exists(safeTarget) && !QFile::remove(safeTarget)) {
+        QFile::remove(tmpTarget);
+        if (errorOut) {
+            *errorOut = tr("Не удалось перезаписать существующий файл (возможно, он открыт в другой программе): %1").arg(safeTarget);
+        }
+        return false;
+    }
+    if (!QFile::rename(tmpTarget, safeTarget)) {
+        QFile::remove(tmpTarget);
+        if (errorOut) {
+            *errorOut = tr("Не удалось завершить сохранение файла '%1'.").arg(safeTarget);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolName,
+                                                      const QJsonObject &origArgs,
+                                                      const QString &draftOutPath,
+                                                      const QString &srcDraftPath,
+                                                      QJsonObject &resultEnvelope,
+                                                      bool &wasStaged)
+{
+    if (draftOutPath.trimmed().isEmpty() || mAttachedLocalFolders.isEmpty()) {
+        return false;
+    }
+    const bool isEditorTool = planModeFileEditorTools().contains(sourceToolName);
+    const QString requestedOut = extractRequestedLocalOutputPath(origArgs, isEditorTool, mAttachedLocalFolders);
+    if (requestedOut.isEmpty()) {
+        return false;
+    }
+
+    QString resolvedTarget;
+    QString pathErr;
+    if (!resolveAttachedLocalOutputPath(requestedOut, mAttachedLocalFolders, &resolvedTarget, &pathErr)) {
+        QJsonObject rObj = resultEnvelope.value(QStringLiteral("result")).toObject();
+        rObj.insert(QStringLiteral("staged_for_review"), false);
+        rObj.insert(QStringLiteral("local_save_error"), pathErr);
+        rObj.insert(QStringLiteral("note"), tr("Файл сохранён во временной песочнице, но не поставлен в план сохранения: %1").arg(pathErr));
+        resultEnvelope.insert(QStringLiteral("result"), rObj);
+        return false;
+    }
+
+    AiStagedAction act;
+    act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    act.toolName = QStringLiteral("save_local_file");
+    act.arguments = QJsonObject{
+        {QStringLiteral("file_path"), draftOutPath},
+        {QStringLiteral("target_path"), resolvedTarget}
+    };
+    act.previewFilePath = draftOutPath;
+    {
+        QList<AiChatImageItem> cImgs;
+        QList<AiChatFileCard> cFiles;
+        const QJsonObject resObj = resultEnvelope.value(QStringLiteral("result")).toObject();
+        extractToolVisualsAndFiles(sourceToolName, resObj,
+                                   resObj.value(QStringLiteral("_vision_images")).toArray(),
+                                   sessionMediaDir(), cImgs, cFiles);
+        for (const auto &im : cImgs) {
+            act.companionImages.append({im.filePath, im.caption});
+        }
+    }
+    act.summary = describeAction(act.toolName, act.arguments);
+    act = upsertStagedUploadAction(act, srcDraftPath);
+    wasStaged = true;
+
+    QJsonObject rObj = resultEnvelope.value(QStringLiteral("result")).toObject();
+    rObj.insert(QStringLiteral("staged_for_review"), true);
+    rObj.insert(QStringLiteral("staged_id"), act.id);
+    rObj.insert(QStringLiteral("staged_file_path"), draftOutPath);
+    rObj.insert(QStringLiteral("staged_target_path"), resolvedTarget);
+    rObj.insert(QStringLiteral("db_modified"), false);
+    rObj.insert(QStringLiteral("note"),
+                tr("Черновик подготовлен и проверен. Сохранение в прикреплённую локальную папку (%1) поставлено в План на утверждение.").arg(resolvedTarget));
+    resultEnvelope.insert(QStringLiteral("result"), rObj);
+    return true;
+}
 
 QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const AiToolExecutionContext &accessCtx)
 {
@@ -4871,6 +5136,9 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             rObj.insert("db_modified", false);
             rObj.insert("note", "Отредактированный файл сохранён локально для проверки. Загрузка в Базу проектов обновлена в очереди ревью.");
             editRes.insert("result", rObj);
+        } else if (!noEffective && !outPath.isEmpty()) {
+            bool stagedTmp = false;
+            tryStageLocalFolderSaveAction(tc.name, tc.arguments, outPath, srcDraftPath, editRes, stagedTmp);
         }
         return editRes;
     }
@@ -4950,6 +5218,9 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             rObj.insert("db_modified", false);
             rObj.insert("note", "Файл создан локально в черновике. Загрузка в проект поставлена в план на ревью.");
             genRes.insert("result", rObj);
+        } else if (!outPath.isEmpty()) {
+            bool stagedTmp = false;
+            tryStageLocalFolderSaveAction(tc.name, tc.arguments, outPath, QString(), genRes, stagedTmp);
         }
         return genRes;
     }
@@ -5276,6 +5547,26 @@ void AiChatSessionPane::processNextStagedAction()
     const AiToolExecutionContext approvedCtx = AiToolExecutionContext::makeApprovedPlanAction(
         mAttachedLocalFolders,
         mPrivacyConfig.allowedPolicy != AiAllowedCloudPolicy::LocalOnly);
+
+    if (act.toolName == QLatin1String("save_local_file")) {
+        const QString srcPath = act.arguments.value(QStringLiteral("file_path")).toString();
+        const QString targetPath = act.arguments.value(QStringLiteral("target_path")).toString();
+        QString saveErr;
+        const bool ok = executeLocalFileSaveAction(srcPath, targetPath, mAttachedLocalFolders, &saveErr);
+        QJsonObject res;
+        res.insert(QStringLiteral("ok"), ok);
+        if (ok) {
+            res.insert(QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("saved"), true},
+                {QStringLiteral("source_path"), srcPath},
+                {QStringLiteral("target_path"), targetPath}
+            });
+        } else {
+            res.insert(QStringLiteral("error"), saveErr);
+        }
+        finishStagedActionStep(idx, act, res);
+        return;
+    }
 
     // Run heavy background-safe tools off the GUI thread so the application stays responsive!
     if (AiAgentService::isHeavyBackgroundTool(act.toolName)) {
@@ -7854,8 +8145,27 @@ QString AiChatSessionPane::makeCleanStagedFilePath(const QString &rawPath, const
 
 AiStagedAction AiChatSessionPane::upsertStagedUploadAction(AiStagedAction act, const QString &sourceDraftPath)
 {
-    const int dupIdx = AiTranscriptRenderer::stagedUploadSupersedeIndex(
-        mStagedActions, act, sourceDraftPath, mCurrentTurnStagedActionIds);
+    int dupIdx = -1;
+    if (act.toolName == QLatin1String("save_local_file")) {
+        const QString newTarget = QDir::cleanPath(act.arguments.value(QStringLiteral("target_path")).toString().trimmed());
+        const QString srcClean = QDir::cleanPath(sourceDraftPath.trimmed());
+        for (int i = 0; i < mStagedActions.size(); ++i) {
+            const AiStagedAction &existing = mStagedActions.at(i);
+            if (existing.toolName != QLatin1String("save_local_file")) {
+                continue;
+            }
+            const QString exTarget = QDir::cleanPath(existing.arguments.value(QStringLiteral("target_path")).toString().trimmed());
+            const QString exSrc = QDir::cleanPath(existing.arguments.value(QStringLiteral("file_path")).toString().trimmed());
+            if ((!newTarget.isEmpty() && exTarget.compare(newTarget, Qt::CaseInsensitive) == 0) ||
+                (!srcClean.isEmpty() && exSrc.compare(srcClean, Qt::CaseInsensitive) == 0)) {
+                dupIdx = i;
+                break;
+            }
+        }
+    } else {
+        dupIdx = AiTranscriptRenderer::stagedUploadSupersedeIndex(
+            mStagedActions, act, sourceDraftPath, mCurrentTurnStagedActionIds);
+    }
     if (dupIdx >= 0 && dupIdx < mStagedActions.size()) {
         act.id = mStagedActions.at(dupIdx).id;
         act.selected = mStagedActions.at(dupIdx).selected;
@@ -8615,11 +8925,12 @@ void AiChatSessionPane::onSendClicked()
         if (!newFolderCtxLines.isEmpty()) {
             displayText += QStringLiteral("\n\n📁 Папки: ") + displayFolders.join(QStringLiteral(", "));
             llmContent = QStringLiteral(
-                "[Контекст — прикреплённые пользователем локальные папки с документами (доступ только для чтения строго внутри указанных папок):\n%1\n"
+                "[Контекст — прикреплённые пользователем локальные папки с документами (операции чтения и записи разрешены строго внутри указанных папок):\n%1\n"
                 "Сначала вызови list_attached_folder(folder_path=...) для получения точного списка всех file_path и подпапок. "
                 "Затем обработай нужные файлы профильными инструментами (read_document_content, inspect_dwg, edit_word_document, edit_excel_document, build_dwg_drawing, merge_pdf_files и др.). "
-                "Чтобы загрузить результаты в Базу проектов, сначала уточни дерево разделов через list_document_tree_types(project_id) и используй load_document_file / create_document_version "
-                "(в Режиме плана исходники в папке не перезаписываются, а загрузки аккуратно собираются на утверждение инженеру).]\n\n%2")
+                "Чтобы сохранить результат в прикреплённую папку, укажи относительный путь от папки (например, `01_AR/AR_01_Plan_1F.dwg`) или полный путь внутри неё в output_path: "
+                "в Режиме плана изменения сначала собираются в черновик и ставятся на утверждение пользователю, а в Автономном режиме записываются сразу. "
+                "Чтобы загрузить результаты в Базу проектов, сначала уточни дерево разделов через list_document_tree_types(project_id) и используй load_document_file / create_document_version.]\n\n%2")
                 .arg(newFolderCtxLines.join(QStringLiteral("\n")), llmContent);
         } else if (!existingFolderCtxLines.isEmpty()) {
             llmContent = QStringLiteral(
@@ -10033,7 +10344,15 @@ void AiChatSessionPane::runNextPendingToolCall()
         static_cast<int>(mExecutionMode),
         mAttachedLocalFolders,
         mPrivacyConfig.allowedPolicy != AiAllowedCloudPolicy::LocalOnly);
-    const AiToolAccessDecision accessDec = mService->evaluateToolAccess(tc.name, tc.arguments, chatCtx);
+    QJsonObject effectiveCallArgs = tc.arguments;
+    if (mExecutionMode != AiExecutionMode::PlanStaging && !mAttachedLocalFolders.isEmpty()) {
+        QString relPathErr;
+        if (!resolveRelativeAttachedOutputArgs(effectiveCallArgs, mAttachedLocalFolders, &relPathErr)) {
+            finishSingleToolCall(tc, QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), relPathErr}}, false, false);
+            return;
+        }
+    }
+    const AiToolAccessDecision accessDec = mService->evaluateToolAccess(tc.name, effectiveCallArgs, chatCtx);
     if (!accessDec.allowed) {
         finishSingleToolCall(tc, AiToolAccessPolicy::makeDeniedResponse(accessDec), false, false);
         return;
@@ -10518,6 +10837,8 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                             rObj.insert("note", "Отредактированный файл сохранён локально для проверки. Загрузка в Базу проектов обновлена в очереди ревью.");
                             finalRes.insert("result", rObj);
                         }
+                    } else if (!noEffective && !outPath.isEmpty()) {
+                        guard->tryStageLocalFolderSaveAction(tc.name, tc.arguments, outPath, srcDraftPath, finalRes, wasStaged);
                     }
                 } else if (planFileGenerator && finalRes.value("ok").toBool()) {
                     const int targetProjectId = tc.arguments.contains("upload_project_id")
@@ -10593,6 +10914,8 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                             rObj.insert("note", "Файл создан локально в черновике. Загрузка в проект поставлена в план на ревью.");
                             finalRes.insert("result", rObj);
                         }
+                    } else if (!outPath.isEmpty()) {
+                        guard->tryStageLocalFolderSaveAction(tc.name, tc.arguments, outPath, QString(), finalRes, wasStaged);
                     }
                 }
 

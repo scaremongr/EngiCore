@@ -89,6 +89,7 @@ private slots:
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
     void testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi();
+    void testAttachedLocalFolderSaveResolutionAndExecution();
     void testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspector();
     void testSettingsEmptyProfilesKeyboardAndCliTemplates();
 };
@@ -1208,6 +1209,70 @@ void tst_AiDrawingUi::testSettingsEmptyProfilesKeyboardAndCliTemplates()
     QVERIFY(privLbl);
     QVERIFY(privLbl->text().contains(QStringLiteral("Нет профиля")));
     Q_UNUSED(settingsSpy);
+}
+
+void tst_AiDrawingUi::testAttachedLocalFolderSaveResolutionAndExecution()
+{
+    QTemporaryDir attachedDir;
+    QTemporaryDir outsideDir;
+    QVERIFY(attachedDir.isValid());
+    QVERIFY(outsideDir.isValid());
+
+    const QStringList attached{attachedDir.path()};
+    QString resolved;
+    QString err;
+
+    // 1. Relative path inside attached folder resolves cleanly inside first attached folder
+    QVERIFY2(AiChatSessionPane::resolveAttachedLocalOutputPath(
+                 QStringLiteral("01_AR/AR_01_Plan_1F.dwg"), attached, &resolved, &err),
+             qPrintable(err));
+    const QString expectedPrefix = QDir::cleanPath(QFileInfo(attachedDir.path()).canonicalFilePath()) + QLatin1Char('/');
+    QVERIFY(resolved.startsWith(expectedPrefix, Qt::CaseInsensitive));
+    QVERIFY(resolved.endsWith(QStringLiteral("/01_AR/AR_01_Plan_1F.dwg"), Qt::CaseInsensitive));
+
+    // 2. Path traversal and external paths are strictly rejected
+    QString dummy;
+    QVERIFY(!AiChatSessionPane::resolveAttachedLocalOutputPath(QStringLiteral("../escape.dwg"), attached, &dummy, &err));
+    QVERIFY(!err.isEmpty());
+    QVERIFY(!AiChatSessionPane::resolveAttachedLocalOutputPath(
+        QDir(outsideDir.path()).filePath(QStringLiteral("external.dwg")), attached, &dummy, &err));
+    QVERIFY(!AiChatSessionPane::resolveAttachedLocalOutputPath(QString(), attached, &dummy, &err));
+    QVERIFY(!AiChatSessionPane::resolveAttachedLocalOutputPath(QStringLiteral("01_AR/file.dwg"), QStringList(), &dummy, &err));
+
+    // 3. Atomic save creates missing subdirectory, writes draft v1, then overwrites with draft v2
+    const QString draftV1 = QDir(outsideDir.path()).filePath(QStringLiteral("draft_v1.dwg"));
+    const QString draftV2 = QDir(outsideDir.path()).filePath(QStringLiteral("draft_v2.dwg"));
+    {
+        QFile f1(draftV1);
+        QVERIFY(f1.open(QIODevice::WriteOnly));
+        f1.write("DWG_DRAFT_V1");
+    }
+    {
+        QFile f2(draftV2);
+        QVERIFY(f2.open(QIODevice::WriteOnly));
+        f2.write("DWG_DRAFT_V2_UPDATED");
+    }
+
+    QVERIFY2(AiChatSessionPane::executeLocalFileSaveAction(draftV1, resolved, attached, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(resolved));
+    {
+        QFile fRead(resolved);
+        QVERIFY(fRead.open(QIODevice::ReadOnly));
+        QCOMPARE(fRead.readAll(), QByteArray("DWG_DRAFT_V1"));
+    }
+
+    QVERIFY2(AiChatSessionPane::executeLocalFileSaveAction(draftV2, resolved, attached, &err), qPrintable(err));
+    {
+        QFile fRead(resolved);
+        QVERIFY(fRead.open(QIODevice::ReadOnly));
+        QCOMPARE(fRead.readAll(), QByteArray("DWG_DRAFT_V2_UPDATED"));
+    }
+
+    // 4. Rejects missing draft source or target outside attached folder
+    QVERIFY(!AiChatSessionPane::executeLocalFileSaveAction(
+        QDir(outsideDir.path()).filePath(QStringLiteral("missing.dwg")), resolved, attached, &err));
+    QVERIFY(!AiChatSessionPane::executeLocalFileSaveAction(
+        draftV1, QDir(outsideDir.path()).filePath(QStringLiteral("escape.dwg")), attached, &err));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
