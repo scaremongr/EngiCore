@@ -314,6 +314,7 @@ private slots:
     void testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout();
     void testEval01MetricsStoreBaselinesCustomCasesAndCli();
     void testCliSubscriptionBackendAndMcp();
+    void testPlot01To04MultiLayoutPlotSettingsPdfAndStitch();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -9048,7 +9049,6 @@ void tst_AiCore::testAg02CoreAgentRunnerAcrossCliEvalAndUi()
         }
         {
             AiRecordedTurn t;
-            t.responseId = QStringLiteral("ag02_t2");
             t.response.ok = true;
             AiToolCall tc;
             tc.id = QStringLiteral("call_2");
@@ -10493,6 +10493,177 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         const QString callText = callRes.value(QStringLiteral("content")).toArray().first().toObject().value(QStringLiteral("text")).toString();
         QVERIFY(callText.contains(QStringLiteral("registered_tools_count")));
     }
+}
+
+void tst_AiCore::testPlot01To04MultiLayoutPlotSettingsPdfAndStitch()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString workDir = tmp.filePath(QStringLiteral("work"));
+    const QString outsideDir = tmp.filePath(QStringLiteral("outside"));
+    const QString pagesDir = workDir + QStringLiteral("/pages");
+    const QString bothDir = workDir + QStringLiteral("/both");
+    QVERIFY(QDir().mkpath(workDir));
+    QVERIFY(QDir().mkpath(outsideDir));
+
+    // 1. Build a 3-sheet multi-layout DWG (A3 landscape, A4 portrait, A2 landscape)
+    const QString multiDwg = workDir + QStringLiteral("/multi_sheets.dwg");
+    const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), multiDwg},
+        {QStringLiteral("scale"), QStringLiteral("1:50")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("cad_script"), QStringLiteral(
+            "cad.rect(0, 0, 12000, 8000);\n"
+            "cad.line(0, 0, 12000, 8000);\n"
+            "cad.circle(6000, 4000, 1200);")},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Sheet_A3")},
+                {QStringLiteral("format"), QStringLiteral("A3")},
+                {QStringLiteral("landscape"), true},
+                {QStringLiteral("form"), 3},
+                {QStringLiteral("code"), QStringLiteral("PLOT-01")}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Sheet_A4")},
+                {QStringLiteral("format"), QStringLiteral("A4")},
+                {QStringLiteral("landscape"), false},
+                {QStringLiteral("form"), 5},
+                {QStringLiteral("code"), QStringLiteral("PLOT-02")}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Sheet_A2")},
+                {QStringLiteral("format"), QStringLiteral("A2")},
+                {QStringLiteral("landscape"), true},
+                {QStringLiteral("form"), 6},
+                {QStringLiteral("code"), QStringLiteral("PLOT-03")}
+            }
+        }}
+    });
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(built).toJson(QJsonDocument::Compact)));
+    QVERIFY(QFileInfo::exists(multiDwg));
+
+    AiAgentService svc;
+    AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("programmatic"));
+    trustedCtx.trustedAllowedFolders = {workDir};
+    const AiRunContext runCtx = AiRunContext::create(QStringLiteral("programmatic"), trustedCtx);
+
+    // 2. inspect_dwg exposes tab_order and plot_settings per layout
+    const QJsonObject insp = svc.executeTool(QStringLiteral("inspect_dwg"), QJsonObject{
+        {QStringLiteral("file_path"), multiDwg}
+    }, runCtx);
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(), qPrintable(insp.value(QStringLiteral("error")).toString()));
+    const QJsonArray layouts = insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("layouts")).toArray();
+    QHash<QString, QJsonObject> psByName;
+    for (const QJsonValue &lv : layouts) {
+        const QJsonObject lo = lv.toObject();
+        psByName.insert(lo.value(QStringLiteral("name")).toString(), lo.value(QStringLiteral("plot_settings")).toObject());
+    }
+    QVERIFY(psByName.contains(QStringLiteral("Sheet_A3")));
+    QVERIFY(psByName.contains(QStringLiteral("Sheet_A4")));
+    QVERIFY(psByName.contains(QStringLiteral("Sheet_A2")));
+    QCOMPARE(qRound(psByName.value(QStringLiteral("Sheet_A3")).value(QStringLiteral("effective_width_mm")).toDouble()), 420);
+    QCOMPARE(qRound(psByName.value(QStringLiteral("Sheet_A4")).value(QStringLiteral("effective_height_mm")).toDouble()), 297);
+    QCOMPARE(qRound(psByName.value(QStringLiteral("Sheet_A2")).value(QStringLiteral("effective_width_mm")).toDouble()), 594);
+
+    // 3. publish_dwg_album(output_mode="per_layout") writes 3 individual PDFs into pagesDir
+    const QJsonObject perRes = svc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+        {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), multiDwg}}}},
+        {QStringLiteral("output_mode"), QStringLiteral("per_layout")},
+        {QStringLiteral("output_dir"), pagesDir},
+        {QStringLiteral("render_contact_sheet"), false}
+    }, runCtx);
+    QVERIFY2(perRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(perRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject perObj = perRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(perObj.value(QStringLiteral("output_mode")).toString(), QStringLiteral("per_layout"));
+    QVERIFY(perObj.value(QStringLiteral("output_pdf")).toString().isEmpty());
+    const QJsonArray pagePdfs = perObj.value(QStringLiteral("page_pdfs")).toArray();
+    QCOMPARE(pagePdfs.size(), 3);
+    for (const QJsonValue &pv : pagePdfs) {
+        const QString p = pv.toObject().value(QStringLiteral("file_path")).toString();
+        QVERIFY2(QFileInfo::exists(p) && QFileInfo(p).size() > 500, qPrintable(p));
+    }
+
+    // 4. Stitch the 3 per-layout PDFs in reverse order via merge_pdf_files
+    const QString stitchedPdf = workDir + QStringLiteral("/stitched_reverse.pdf");
+    const QJsonObject mergeRes = svc.executeTool(QStringLiteral("merge_pdf_files"), QJsonObject{
+        {QStringLiteral("output_path"), stitchedPdf},
+        {QStringLiteral("title"), QStringLiteral("Сшитый том по листам")},
+        {QStringLiteral("sources"), QJsonArray{
+            QJsonObject{{QStringLiteral("file_path"), pagePdfs.at(2).toObject().value(QStringLiteral("file_path")).toString()},
+                        {QStringLiteral("label"), QStringLiteral("Лист А2")}},
+            QJsonObject{{QStringLiteral("file_path"), pagePdfs.at(1).toObject().value(QStringLiteral("file_path")).toString()},
+                        {QStringLiteral("label"), QStringLiteral("Лист А4")}},
+            QJsonObject{{QStringLiteral("file_path"), pagePdfs.at(0).toObject().value(QStringLiteral("file_path")).toString()},
+                        {QStringLiteral("label"), QStringLiteral("Лист А3")}}
+        }}
+    }, runCtx);
+    QVERIFY2(mergeRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(mergeRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject mObj = mergeRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(QFileInfo::exists(stitchedPdf));
+    QCOMPARE(mObj.value(QStringLiteral("total_pages")).toInt(), 3);
+    QCOMPARE(mObj.value(QStringLiteral("heterogeneous_sizes")).toBool(), true);
+    QCOMPARE(mObj.value(QStringLiteral("has_pdf_bookmarks")).toBool(), true);
+    const QJsonArray mergedPages = mObj.value(QStringLiteral("pages")).toArray();
+    QCOMPARE(mergedPages.size(), 3);
+    QCOMPARE(qRound(mergedPages.at(0).toObject().value(QStringLiteral("width_mm")).toDouble()), 594);
+    QCOMPARE(qRound(mergedPages.at(1).toObject().value(QStringLiteral("width_mm")).toDouble()), 210);
+    QCOMPARE(qRound(mergedPages.at(2).toObject().value(QStringLiteral("width_mm")).toDouble()), 420);
+
+    // 5. output_mode="both" with layouts subset writes 2 single PDFs + 1 merged 2-page PDF
+    const QString bothPdf = bothDir + QStringLiteral("/subset_album.pdf");
+    const QJsonObject bothRes = svc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+        {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), multiDwg}}}},
+        {QStringLiteral("output_mode"), QStringLiteral("both")},
+        {QStringLiteral("output_dir"), bothDir},
+        {QStringLiteral("output_pdf"), bothPdf},
+        {QStringLiteral("layouts"), QJsonArray{QStringLiteral("Sheet_A3"), QStringLiteral("Sheet_A4")}},
+        {QStringLiteral("render_contact_sheet"), false}
+    }, runCtx);
+    QVERIFY2(bothRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(bothRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject bothObj = bothRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(bothObj.value(QStringLiteral("page_pdfs")).toArray().size(), 2);
+    QCOMPARE(bothObj.value(QStringLiteral("total_pages")).toInt(), 2);
+    QVERIFY(QFileInfo::exists(bothPdf));
+
+    // 6. Error & boundary / cancellation checks
+    AiRunContext boundCtx = AiRunContext::create(
+        QStringLiteral("interactive_chat"),
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("interactive_chat")));
+    boundCtx.accessContext.isTrustedCaller = false;
+    boundCtx.accessContext.fileBoundary.enforceBoundaries = true;
+    boundCtx.accessContext.fileBoundary.allowedReadRoots = {workDir};
+    boundCtx.accessContext.fileBoundary.allowedWriteRoots = {workDir};
+
+    const QJsonObject deniedOut = svc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+        {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), multiDwg}}}},
+        {QStringLiteral("output_mode"), QStringLiteral("per_layout")},
+        {QStringLiteral("output_dir"), outsideDir}
+    }, boundCtx);
+    QCOMPARE(deniedOut.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(deniedOut.value(QStringLiteral("denied")).toBool());
+
+    const QJsonObject missingLay = svc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+        {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), multiDwg}}}},
+        {QStringLiteral("output_mode"), QStringLiteral("per_layout")},
+        {QStringLiteral("output_dir"), pagesDir},
+        {QStringLiteral("layouts"), QJsonArray{QStringLiteral("DoesNotExist")}}
+    }, runCtx);
+    QCOMPARE(missingLay.value(QStringLiteral("ok")).toBool(), false);
+
+    const QString cancelPdf = workDir + QStringLiteral("/cancelled_merge.pdf");
+    AiRunContext cancelRun = AiRunContext::create(QStringLiteral("programmatic"), trustedCtx);
+    cancelRun.cancel();
+    const QJsonObject cancelledMerge = svc.executeTool(QStringLiteral("merge_pdf_files"), QJsonObject{
+        {QStringLiteral("output_path"), cancelPdf},
+        {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), pagePdfs.at(0).toObject().value(QStringLiteral("file_path")).toString()}}}}
+    }, cancelRun);
+    QCOMPARE(cancelledMerge.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(!QFileInfo::exists(cancelPdf));
 }
 
 QTEST_MAIN(tst_AiCore)

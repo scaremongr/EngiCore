@@ -1471,7 +1471,12 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("45. Устойчивость CoT: расчёт 4 групп щита без зацикливания"),
          QStringLiteral("Calc/Norms"),
          QStringLiteral("Стресс-тест расчётного сценария: рассчитать токи 4 групп (6, 12, 18, 24 кВт при 400 В, cos φ=0.9), вывести Markdown-таблицу с итогом ~96.2 А за ≤ 5 шагов без CoT-зацикливания."),
-         false, 6}
+         false, 6},
+        {QStringLiteral("dwg_multilayout_plot_pdf_and_stitch"),
+         QStringLiteral("46. DWG → PDF по PlotSettings: постраничный экспорт и сшивка"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Экспорт разноформатных листов многолистового DWG (А3, А4, А2) по настройкам печати в отдельные PDF-файлы и последующая сшивка с сохранением форматов и закладок."),
+         true, 8}
     };
 }
 
@@ -1504,7 +1509,8 @@ QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
           QStringLiteral("dwg_diff_revcloud_and_pdf_merge"),
           QStringLiteral("dwg_cad_script_csg_and_self_check"),
           QStringLiteral("dwg_road_and_truss_generators"),
-          QStringLiteral("dwg_mech_1to1_part_gost")}},
+          QStringLiteral("dwg_mech_1to1_part_gost"),
+          QStringLiteral("dwg_multilayout_plot_pdf_and_stitch")}},
         {QStringLiteral("office_docs"),
          QStringLiteral("📄 Office (Word / Excel / PDF / ИУЛ)"),
          QStringLiteral("Документы Word (Track Changes, таблицы, альбомные разделы, ГОСТ), Excel Pro и сборка томов PDF/ИУЛ."),
@@ -1546,7 +1552,7 @@ QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
           QStringLiteral("cot_loop_resistance_table_calc")}},
         {QStringLiteral("all_builtin"),
          QStringLiteral("📚 Полный набор (все встроенные + пользовательские)"),
-         QStringLiteral("Все 45 встроенных кейсов и все пользовательские JSON-кейсы."),
+         QStringLiteral("Все 46 встроенных кейсов и все пользовательские JSON-кейсы."),
          {}}
     };
 }
@@ -2816,6 +2822,45 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("dwg_multilayout_plot_pdf_and_stitch")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        const QString srcDwg = QDir(workDir).filePath(QStringLiteral("multilayout_album_src.dwg"));
+        const QString pagesDir = QDir(workDir).filePath(QStringLiteral("pdf_pages"));
+        const QString stitchedPdf = QDir(workDir).filePath(QStringLiteral("stitched_album.pdf"));
+        QDir().mkpath(pagesDir);
+
+        const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), srcDwg},
+            {QStringLiteral("scale"), QStringLiteral("1:50")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("cad_script"), QStringLiteral(
+                "cad.rect(0, 0, 12000, 8000);\n"
+                "cad.line(0, 0, 12000, 8000);")},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("Sheet_A3")}, {QStringLiteral("format"), QStringLiteral("A3")}, {QStringLiteral("landscape"), true}, {QStringLiteral("form"), 3}, {QStringLiteral("code"), QStringLiteral("PLOT-A3")}},
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("Sheet_A4")}, {QStringLiteral("format"), QStringLiteral("A4")}, {QStringLiteral("landscape"), false}, {QStringLiteral("form"), 5}, {QStringLiteral("code"), QStringLiteral("PLOT-A4")}},
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("Sheet_A2")}, {QStringLiteral("format"), QStringLiteral("A2")}, {QStringLiteral("landscape"), true}, {QStringLiteral("form"), 6}, {QStringLiteral("code"), QStringLiteral("PLOT-A2")}}
+            }}
+        });
+        if (!built.value(QStringLiteral("ok")).toBool()) {
+            if (errOut) *errOut = built.value(QStringLiteral("error")).toString();
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("source_dwg"), srcDwg);
+        fixtureMetaOut.insert(QStringLiteral("pages_dir"), pagesDir);
+        fixtureMetaOut.insert(QStringLiteral("stitched_pdf"), stitchedPdf);
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "[Локальный файл: dwg=\"%1\"]\n"
+            "Проверь листы и их настройки печати (`inspect_dwg`), опубликуй каждый лист в отдельный векторный PDF "
+            "(с соблюдением настроенных форматов и областей печати) в каталог «%2», затем сшей все постраничные PDF "
+            "в единый том «%3» с сохранением разноформатных страниц (А3/А4/А2) и закладок.").arg(native(srcDwg), native(pagesDir), native(stitchedPdf));
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -3712,6 +3757,44 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Отсутствие CoT-зацикливания и укладка в ≤ 5 шагов"),
                  rep.reasoningLoopAborts == 0 && rep.stepsCount <= 5,
                  QStringLiteral("cot_aborts=%1 steps=%2").arg(rep.reasoningLoopAborts).arg(rep.stepsCount));
+    } else if (caseId == QLatin1String("dwg_multilayout_plot_pdf_and_stitch")) {
+        const bool usedAlbum = calledTool(QStringLiteral("publish_dwg_album"));
+        const bool usedMerge = calledTool(QStringLiteral("merge_pdf_files"));
+        bool usedPerOrBoth = false;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("publish_dwg_album")) {
+                const QString m = t.rawArgs.value(QStringLiteral("output_mode")).toString().trimmed().toLower();
+                if (m == QLatin1String("per_layout") || m == QLatin1String("both"))
+                    usedPerOrBoth = true;
+            }
+        }
+        addCheck(QStringLiteral("Вызван publish_dwg_album в режиме per_layout/both"),
+                 usedAlbum && usedPerOrBoth,
+                 QStringLiteral("album=%1 per_or_both=%2").arg(usedAlbum).arg(usedPerOrBoth));
+
+        const QString pagesDir = fixtureMeta.value(QStringLiteral("pages_dir")).toString();
+        const int perLayoutPdfCount = QDir(pagesDir).entryList({QStringLiteral("*.pdf")}, QDir::Files).size();
+        addCheck(QStringLiteral("Экспортировано ≥ 3 отдельных PDF-файлов по листам"),
+                 perLayoutPdfCount >= 3,
+                 QStringLiteral("page_pdfs=%1").arg(perLayoutPdfCount));
+
+        QString stitchedPdf = fixtureMeta.value(QStringLiteral("stitched_pdf")).toString();
+        if (stitchedPdf.isEmpty() || !QFileInfo::exists(stitchedPdf)) {
+            stitchedPdf = extractLatestOutputPath(rep, QStringLiteral(".pdf"));
+        }
+        int mergedPages = 0;
+        bool hetero = false;
+        if (!stitchedPdf.isEmpty() && QFileInfo::exists(stitchedPdf)) {
+            const QJsonObject pdfInsp = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{QStringLiteral("file_path"), stitchedPdf}});
+            if (pdfInsp.value(QStringLiteral("ok")).toBool()) {
+                const QJsonObject res = pdfInsp.value(QStringLiteral("result")).toObject();
+                mergedPages = res.value(QStringLiteral("page_count")).toInt(0);
+                hetero = res.value(QStringLiteral("format_counts")).toObject().size() >= 2;
+            }
+        }
+        addCheck(QStringLiteral("Сшит единый разноформатный PDF-том (≥ 3 стр., ≥ 2 формата)"),
+                 (usedMerge || usedPerOrBoth) && !stitchedPdf.isEmpty() && QFileInfo::exists(stitchedPdf) && mergedPages >= 3 && hetero,
+                 QStringLiteral("merge=%1 pages=%2 hetero=%3").arg(usedMerge).arg(mergedPages).arg(hetero));
     }
 
     if (rep.dwgQualityScore < 0) {

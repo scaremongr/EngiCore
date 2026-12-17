@@ -46,6 +46,10 @@ namespace AiDwgCore.Rendering
             public double WidthMm;
             public double HeightMm;
             public double A4Equivalent;
+            public string PlotSource;
+            public string StyleSheet;
+            public bool Monochrome;
+            public string PagePdfPath;
             public string Note;
             public Bitmap Thumb;
         }
@@ -56,6 +60,34 @@ namespace AiDwgCore.Rendering
             if (rawItems == null || rawItems.Count == 0)
                 throw new ArgumentException("Укажите непустой массив drawings или files для publish_dwg_album.");
 
+            string outputMode = (req.Value<string>("output_mode") ?? "merged").Trim().ToLowerInvariant();
+            if (outputMode != "merged" && outputMode != "per_layout" && outputMode != "both")
+                throw new ArgumentException($"Неподдерживаемый output_mode '{outputMode}'. Укажите 'merged', 'per_layout' или 'both'.");
+            bool wantMerged = outputMode == "merged" || outputMode == "both";
+            bool wantPerLayout = outputMode == "per_layout" || outputMode == "both";
+            bool respectPlotSettings = req.Value<bool?>("respect_plot_settings") ?? true;
+            bool skipEmptyLayouts = req.Value<bool?>("skip_empty_layouts") ?? true;
+            string explicitPlotStyle = (req.Value<string>("plot_style") ?? "").Trim().ToLowerInvariant();
+
+            var requestedLayoutsList = new List<string>();
+            if (req["layouts"] is JArray layArr)
+            {
+                foreach (var lv in layArr)
+                {
+                    string ln = (lv?.ToString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(ln)) requestedLayoutsList.Add(ln);
+                }
+            }
+            var excludeLayoutsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (req["exclude_layouts"] is JArray exArr)
+            {
+                foreach (var ev in exArr)
+                {
+                    string ln = (ev?.ToString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(ln)) excludeLayoutsSet.Add(ln);
+                }
+            }
+
             string outPdf = (req.Value<string>("output_pdf") ?? req.Value<string>("output_path") ?? "").Trim();
             string outDir = (req.Value<string>("output_dir") ?? "").Trim();
             if (string.IsNullOrEmpty(outDir))
@@ -63,14 +95,19 @@ namespace AiDwgCore.Rendering
                     ? (Path.GetDirectoryName(Path.GetFullPath(outPdf)) ?? Path.GetTempPath())
                     : Path.GetTempPath();
             Directory.CreateDirectory(outDir);
-            if (string.IsNullOrEmpty(outPdf))
+            if (wantMerged && string.IsNullOrEmpty(outPdf))
                 outPdf = Path.Combine(outDir, $"album_{DateTime.Now:yyyyMMdd_HHmmss_fff}.pdf");
+            if (!wantMerged)
+                outPdf = "";
 
-            bool includeSheetList = req.Value<bool?>("include_sheet_list") ?? true;
+            bool includeSheetList = wantMerged && (req.Value<bool?>("include_sheet_list") ?? (outputMode == "merged"));
             bool renderContactSheet = req.Value<bool?>("render_contact_sheet") ?? true;
             string contactPng = (req.Value<string>("contact_sheet_png") ?? "").Trim();
             if (renderContactSheet && string.IsNullOrEmpty(contactPng))
-                contactPng = Path.Combine(outDir, Path.GetFileNameWithoutExtension(outPdf) + "_contact.png");
+            {
+                string contactBase = !string.IsNullOrEmpty(outPdf) ? Path.GetFileNameWithoutExtension(outPdf) : "album";
+                contactPng = Path.Combine(outDir, contactBase + "_contact.png");
+            }
 
             string albumTitle = (req.Value<string>("album_title") ?? req.Value<string>("title") ?? "Альбом рабочих чертежей").Trim();
             string albumCode = (req.Value<string>("code") ?? "").Trim();
@@ -84,9 +121,13 @@ namespace AiDwgCore.Rendering
 
             var warnings = new List<string>();
             var entries = new List<SheetEntry>();
+            var pagePdfsJson = new JArray();
+            var usedSingleNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var renderedPagesData = new List<(string title, double wMm, double hMm, byte[] pdfBytes)>();
 
-            var pdfBuilder = new PdfDocumentBuilder { DocumentTitle = string.IsNullOrEmpty(albumCode) ? albumTitle : $"{albumCode} — {albumTitle}" };
+            var pdfBuilder = wantMerged
+                ? new PdfDocumentBuilder { DocumentTitle = string.IsNullOrEmpty(albumCode) ? albumTitle : $"{albumCode} — {albumTitle}" }
+                : null;
 
             // First pass: load all drawings, extract metadata, and render each target sheet into PDF content bytes + thumbnail
             int autoSheetSeq = includeSheetList ? 2 : 1;
@@ -138,18 +179,35 @@ namespace AiDwgCore.Rendering
                     if (!string.IsNullOrEmpty(reqLayout))
                     {
                         var fnd = allLayouts.FirstOrDefault(l => l.Name.Equals(reqLayout, StringComparison.OrdinalIgnoreCase));
-                        targets = fnd != null ? new List<LayoutSlice> { fnd } : DwgRenderer.SelectTargetLayouts(allLayouts, "", 1);
+                        if (fnd == null)
+                            throw new ArgumentException($"Лист '{reqLayout}' не найден в файле '{Path.GetFileName(fPath)}'.");
+                        targets = new List<LayoutSlice> { fnd };
+                    }
+                    else if (requestedLayoutsList.Count > 0)
+                    {
+                        targets = new List<LayoutSlice>();
+                        foreach (string reqLn in requestedLayoutsList)
+                        {
+                            var fnd = allLayouts.FirstOrDefault(l => l.Name.Equals(reqLn, StringComparison.OrdinalIgnoreCase));
+                            if (fnd != null && !targets.Contains(fnd))
+                                targets.Add(fnd);
+                        }
                     }
                     else
                     {
                         var paperSheets = allLayouts
-                            .Where(l => l.IsPaperSpace && l.Block.Entities.Count(e => e != null && !(e is Viewport vp && vp.RepresentsPaper)) >= 2)
+                            .Where(l => l.IsPaperSpace &&
+                                        !excludeLayoutsSet.Contains(l.Name) &&
+                                        (!skipEmptyLayouts || l.Block.Entities.Count(e => e != null && !(e is Viewport vp && vp.RepresentsPaper)) >= 2))
                             .ToList();
                         targets = paperSheets.Count > 0 ? paperSheets : DwgRenderer.SelectTargetLayouts(allLayouts, "", 1);
                     }
 
                     foreach (var lay in targets)
                     {
+                        if (excludeLayoutsSet.Contains(lay.Name) && string.IsNullOrEmpty(reqLayout))
+                            continue;
+
                         var stampInfo = ExtractStampMetadata(lay);
                         string code = !string.IsNullOrEmpty(overCode) ? overCode : (!string.IsNullOrEmpty(stampInfo.code) ? stampInfo.code : albumCode);
                         string sheet = !string.IsNullOrEmpty(overSheet) ? overSheet : (!string.IsNullOrEmpty(stampInfo.sheet) ? stampInfo.sheet : autoSheetSeq.ToString(CultureInfo.InvariantCulture));
@@ -158,32 +216,91 @@ namespace AiDwgCore.Rendering
                         if (string.IsNullOrEmpty(albumCode) && !string.IsNullOrEmpty(code)) albumCode = code;
 
                         var bounds = DwgRenderer.CollectLayoutBounds(doc, lay);
-                        DwgRenderer.ResolveExportPageSizeAndBounds(lay, bounds, reqPaper, reqScale,
-                            out Box2D exportView, out PaperSizeMm pageMm, out double unitsPerMm);
+                        DwgRenderer.ResolveExportPageSizeAndBounds(lay, bounds, reqPaper, reqScale, respectPlotSettings,
+                            out Box2D exportView, out PaperSizeMm pageMm, out double unitsPerMm, out string plotSource);
 
-                        int drawn = 0;
-                        byte[] contentBytes;
-                        using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                        string styleSheet = (lay.LayoutObj?.StyleSheet ?? "").Trim();
+                        bool useMono = explicitPlotStyle == "monochrome" || explicitPlotStyle == "gost_bw" ||
+                                       explicitPlotStyle == "bw" || explicitPlotStyle == "black_white"
+                            ? true
+                            : (explicitPlotStyle == "color"
+                                ? false
+                                : (respectPlotSettings && DwgRenderer.IsMonochromeStyleSheet(styleSheet)));
+
+                        string fmtLbl = DetectGostFormatLabel(pageMm.WidthMm, pageMm.HeightMm, out double a4Eq);
+                        string bookmarkTitle = $"Лист {sheet} — {title} ({fmtLbl})";
+                        string pagePdfPath = "";
+
+                        using (new DwgRenderer.PlotStyleScope(useMono, respectPlotFlag: true))
                         {
-                            DwgRenderer.RenderLayoutToCanvas(doc, lay, pdfCanvas, exportView, null, null, ref drawn);
-                            if (!string.IsNullOrEmpty(watermark))
-                                pdfCanvas.DrawProductionStamp(watermark, watermarkSub, watermarkRed);
-                            contentBytes = pdfCanvas.BuildContentBytes();
+                            if (pdfBuilder != null)
+                            {
+                                int drawn = 0;
+                                byte[] contentBytes;
+                                using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                                {
+                                    DwgRenderer.RenderLayoutToCanvas(doc, lay, pdfCanvas, exportView, null, null, ref drawn);
+                                    if (!string.IsNullOrEmpty(watermark))
+                                        pdfCanvas.DrawProductionStamp(watermark, watermarkSub, watermarkRed);
+                                    contentBytes = pdfCanvas.BuildContentBytes();
+                                }
+                                renderedPagesData.Add((bookmarkTitle, pageMm.WidthMm, pageMm.HeightMm, contentBytes));
+                            }
+
+                            if (wantPerLayout)
+                            {
+                                string safeLay = DwgRenderer.SanitizeFileName(lay.Name, $"layout_{entries.Count + 1}");
+                                string baseFileName = $"{entries.Count + 1:00}_{safeLay}";
+                                string candidateName = baseFileName + ".pdf";
+                                int dup = 2;
+                                while (!usedSingleNames.Add(candidateName))
+                                {
+                                    candidateName = $"{baseFileName}_{dup++}.pdf";
+                                }
+                                pagePdfPath = Path.Combine(outDir, candidateName);
+                                var singleBuilder = new PdfDocumentBuilder { DocumentTitle = bookmarkTitle };
+                                int singleDrawn = 0;
+                                using (var singleCanvas = new PdfVectorCanvas(singleBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                                {
+                                    DwgRenderer.RenderLayoutToCanvas(doc, lay, singleCanvas, exportView, null, null, ref singleDrawn);
+                                    if (!string.IsNullOrEmpty(watermark))
+                                        singleCanvas.DrawProductionStamp(watermark, watermarkSub, watermarkRed);
+                                    singleBuilder.AddPage(bookmarkTitle, pageMm.WidthMm, pageMm.HeightMm, singleCanvas.BuildContentBytes());
+                                }
+                                singleBuilder.Save(pagePdfPath);
+                                pagePdfsJson.Add(new JObject
+                                {
+                                    ["file_path"] = Path.GetFullPath(pagePdfPath),
+                                    ["file_name"] = candidateName,
+                                    ["layout"] = lay.Name,
+                                    ["sheet"] = sheet,
+                                    ["title"] = title,
+                                    ["format"] = fmtLbl,
+                                    ["width_mm"] = Math.Round(pageMm.WidthMm, 1),
+                                    ["height_mm"] = Math.Round(pageMm.HeightMm, 1),
+                                    ["plot_source"] = plotSource,
+                                    ["style_sheet"] = styleSheet,
+                                    ["monochrome"] = useMono,
+                                    ["size_bytes"] = new FileInfo(pagePdfPath).Length,
+                                    ["source_file"] = fPath
+                                });
+                            }
                         }
 
                         Bitmap thumb = null;
                         if (renderContactSheet && entries.Count < 16)
                         {
-                            thumb = RenderThumbnailBitmap(doc, lay, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm);
+                            using (new DwgRenderer.PlotStyleScope(useMono, respectPlotFlag: true))
+                                thumb = RenderThumbnailBitmap(doc, lay, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm);
                         }
 
-                        string fmtLbl = DetectGostFormatLabel(pageMm.WidthMm, pageMm.HeightMm, out double a4Eq);
-                        string bookmarkTitle = $"Лист {sheet} — {title} ({fmtLbl})";
+                        int sheetPageIdx = wantMerged
+                            ? (renderedPagesData.Count + (includeSheetList ? 1 : 0))
+                            : (entries.Count + 1);
 
-                        renderedPagesData.Add((bookmarkTitle, pageMm.WidthMm, pageMm.HeightMm, contentBytes));
                         entries.Add(new SheetEntry
                         {
-                            PageIndex = renderedPagesData.Count + (includeSheetList ? 1 : 0),
+                            PageIndex = sheetPageIdx,
                             SourcePath = fPath,
                             LayoutName = lay.Name,
                             SheetNum = sheet,
@@ -194,6 +311,10 @@ namespace AiDwgCore.Rendering
                             WidthMm = Math.Round(pageMm.WidthMm, 1),
                             HeightMm = Math.Round(pageMm.HeightMm, 1),
                             A4Equivalent = a4Eq,
+                            PlotSource = plotSource,
+                            StyleSheet = styleSheet,
+                            Monochrome = useMono,
+                            PagePdfPath = pagePdfPath,
                             Note = string.IsNullOrEmpty(overNote) ? fmtLbl : overNote,
                             Thumb = thumb
                         });
@@ -203,7 +324,11 @@ namespace AiDwgCore.Rendering
             }
 
             if (entries.Count == 0)
+            {
+                if (requestedLayoutsList.Count > 0)
+                    throw new ArgumentException($"Запрошенные листы ({string.Join(", ", requestedLayoutsList)}) не найдены ни в одном из файлов DWG.");
                 throw new InvalidOperationException("Не удалось обработать ни одного листа DWG для публикации альбома.");
+            }
 
             // Optional Page 1..K: GOST R 21.101-2020 Form 1 "Ведомость рабочих чертежей основного комплекта"
             // Automatically paginates onto Form 6 continuation pages when > 24 rows so it NEVER crashes into the stamp!
@@ -286,11 +411,13 @@ namespace AiDwgCore.Rendering
                 }
             }
 
-            // Append all drawing pages in order
-            foreach (var pg in renderedPagesData)
-                pdfBuilder.AddPage(pg.title, pg.wMm, pg.hMm, pg.pdfBytes);
-
-            pdfBuilder.Save(outPdf);
+            // Append all drawing pages in order & save merged album PDF if requested
+            if (pdfBuilder != null)
+            {
+                foreach (var pg in renderedPagesData)
+                    pdfBuilder.AddPage(pg.title, pg.wMm, pg.hMm, pg.pdfBytes);
+                pdfBuilder.Save(outPdf);
+            }
 
             // Combine all sheets (including optional sheet list page)
             var allSheets = new List<SheetEntry>();
@@ -320,7 +447,7 @@ namespace AiDwgCore.Rendering
                 if (!string.IsNullOrEmpty(s.SheetNum) && !seenNums.Add(s.SheetNum))
                     duplicateNums.Add(s.SheetNum);
 
-                sheetsJson.Add(new JObject
+                var shObj = new JObject
                 {
                     ["pdf_page"] = s.PageIndex,
                     ["sheet"] = s.SheetNum,
@@ -331,22 +458,36 @@ namespace AiDwgCore.Rendering
                     ["width_mm"] = s.WidthMm,
                     ["height_mm"] = s.HeightMm,
                     ["a4_equivalent"] = s.A4Equivalent,
+                    ["plot_source"] = s.PlotSource ?? "",
+                    ["style_sheet"] = s.StyleSheet ?? "",
+                    ["monochrome"] = s.Monochrome,
                     ["source_file"] = s.SourcePath
-                });
+                };
+                if (!string.IsNullOrEmpty(s.PagePdfPath))
+                    shObj["page_pdf_path"] = Path.GetFullPath(s.PagePdfPath);
+                sheetsJson.Add(shObj);
             }
+
+            long mergedSize = wantMerged && !string.IsNullOrEmpty(outPdf) && File.Exists(outPdf)
+                ? new FileInfo(outPdf).Length
+                : 0;
 
             return new JObject
             {
                 ["engine"] = "AiDwgCore Multi-Sheet Vector PDF Album Publisher",
-                ["output_pdf"] = outPdf,
-                ["pdf_size_bytes"] = new FileInfo(outPdf).Length,
+                ["output_mode"] = outputMode,
+                ["output_dir"] = Path.GetFullPath(outDir),
+                ["output_pdf"] = wantMerged ? Path.GetFullPath(outPdf) : "",
+                ["pdf_size_bytes"] = mergedSize,
+                ["page_pdfs"] = pagePdfsJson,
+                ["page_pdfs_count"] = pagePdfsJson.Count,
                 ["contact_sheet_png"] = savedContactPng,
                 ["album_title"] = albumTitle,
                 ["code"] = albumCode,
                 ["total_pages"] = allSheets.Count,
                 ["drawings_sheets_count"] = entries.Count,
                 ["has_sheet_list_page"] = includeSheetList,
-                ["has_pdf_bookmarks"] = allSheets.Count > 1,
+                ["has_pdf_bookmarks"] = wantMerged && allSheets.Count > 1,
                 ["watermark_applied"] = watermark,
                 ["total_a4_equivalent"] = Math.Round(totalA4, 1),
                 ["format_counts"] = formatCounts,

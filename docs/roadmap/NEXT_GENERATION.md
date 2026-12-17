@@ -69,10 +69,10 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `PLOT01` | Чтение и соблюдение `Layout` / `PlotSettings` в `dwg_core` | — | К работе | `dwg_core/DwgRenderer.cs`, `dwg_core/DwgInspector.cs` |
-| `PLOT02` | Постраничный экспорт (`per_layout` / `merged` / `both`) | `PLOT01` | К работе | `dwg_core/Rendering/AlbumPublisher.cs`, `src/core/AiDwgEngine.cpp`, `AiAgentToolSchemas.cpp` |
-| `PLOT03` | Сшивка страниц/альбомов PDF и сборка томов с закладками | `PLOT02` | К работе | `dwg_core/Rendering/PdfMerger.cs`, `AlbumPublisher.cs`, `AiDwgEngine.cpp` |
-| `PLOT04` | Регрессия и Eval-бенчмарк многолистовой печати и сшивки | `PLOT01–PLOT03` | К работе | `dwg_core/Tests/*`, `tests/tst_AiCore.cpp`, `AiEvalEngine.cpp` |
+| `PLOT01` | Чтение и соблюдение `Layout` / `PlotSettings` в `dwg_core` | — | Готово | `dwg_core/DwgRenderer.cs`, `dwg_core/DwgInspector.cs` |
+| `PLOT02` | Постраничный экспорт (`per_layout` / `merged` / `both`) | `PLOT01` | Готово | `dwg_core/Rendering/AlbumPublisher.cs`, `src/core/AiDwgEngine.cpp`, `AiAgentToolSchemas.cpp` |
+| `PLOT03` | Сшивка страниц/альбомов PDF и сборка томов с закладками | `PLOT02` | Готово | `dwg_core/Rendering/PdfMerger.cs`, `AlbumPublisher.cs`, `AiDwgEngine.cpp` |
+| `PLOT04` | Регрессия и Eval-бенчмарк многолистовой печати и сшивки | `PLOT01–PLOT03` | Готово | `dwg_core/Tests/*`, `tests/tst_AiCore.cpp`, `AiEvalEngine.cpp` |
 
 ### `PLOT01` · Поддержка `PlotSettings` каждого листа DWG
 - **Текущее состояние:** `ResolveExportPageSizeAndBounds` ориентируется на `rawBounds` и `MatchClosestGostPaper`, а не на реальные настройки плоттера внутри `Layout.PlotSettings` (`ACadSharp`).
