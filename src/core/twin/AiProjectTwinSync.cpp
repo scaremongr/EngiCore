@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
+#include <QVector>
 
 #include <algorithm>
 #include <cmath>
@@ -25,11 +26,6 @@ QString normKey(const QString &s)
     return s.trimmed().toLower();
 }
 
-double round3(double v)
-{
-    return std::round(v * 1000.0) / 1000.0;
-}
-
 void appendUniqueStr(QStringList &list, const QString &value)
 {
     if (!value.isEmpty() && !list.contains(value)) {
@@ -37,12 +33,106 @@ void appendUniqueStr(QStringList &list, const QString &value)
     }
 }
 
+bool jsonValuesDiffer(const QJsonValue &a, const QJsonValue &b)
+{
+    if (a.isDouble() && b.isDouble()) {
+        return std::abs(a.toDouble() - b.toDouble()) > kDiffEps;
+    }
+    return a != b;
+}
+
+bool sameDatum(const AiDatumAxis &a, const AiDatumAxis &b)
+{
+    return a.id == b.id &&
+           a.name == b.name &&
+           std::abs(a.coordMm - b.coordMm) <= kDiffEps &&
+           a.meta == b.meta;
+}
+
+bool sameParameter(const AiTwinParameter &a, const AiTwinParameter &b)
+{
+    return !jsonValuesDiffer(a.value, b.value) &&
+           a.unit == b.unit &&
+           a.formula == b.formula &&
+           a.description == b.description;
+}
+
+bool sameNode(const AiTwinNode &a, const AiTwinNode &b)
+{
+    return a.id == b.id &&
+           a.kind == b.kind &&
+           a.parentId == b.parentId &&
+           a.hostId == b.hostId &&
+           a.datumRef == b.datumRef &&
+           a.props == b.props &&
+           a.material == b.material &&
+           a.layer == b.layer;
+}
+
+bool sameConstraint(const AiTwinConstraint &a, const AiTwinConstraint &b)
+{
+    return a.id == b.id &&
+           a.kind == b.kind &&
+           a.sourceId == b.sourceId &&
+           a.targetId == b.targetId &&
+           a.params == b.params;
+}
+
+bool projectMetaDiffer(const AiTwinProjectMeta &a, const AiTwinProjectMeta &b)
+{
+    return a.code != b.code ||
+           a.name != b.name ||
+           a.stage != b.stage ||
+           a.units != b.units ||
+           a.standardsProfile != b.standardsProfile ||
+           a.metrics != b.metrics;
+}
+
+QString stripAxisPrefix(const QString &ref)
+{
+    const QString trimmed = ref.trimmed();
+    const QString low = trimmed.toLower();
+    if (low.startsWith(QLatin1String("x:")) ||
+        low.startsWith(QLatin1String("y:")) ||
+        low.startsWith(QLatin1String("z:"))) {
+        return trimmed.mid(2).trimmed();
+    }
+    return trimmed;
+}
+
+bool datumRefAffected(const QString &datumRef,
+                      const QSet<QString> &changedDatumX,
+                      const QSet<QString> &changedDatumY,
+                      const QSet<QString> &changedDatumZ)
+{
+    const QString raw = datumRef.trimmed();
+    if (raw.isEmpty()) {
+        return false;
+    }
+    const QString low = raw.toLower();
+    if (low.startsWith(QLatin1String("x:"))) {
+        return changedDatumX.contains(normKey(raw.mid(2)));
+    }
+    if (low.startsWith(QLatin1String("y:"))) {
+        return changedDatumY.contains(normKey(raw.mid(2)));
+    }
+    if (low.startsWith(QLatin1String("z:"))) {
+        return changedDatumZ.contains(normKey(raw.mid(2)));
+    }
+    const QString stripped = normKey(stripAxisPrefix(raw));
+    return changedDatumX.contains(stripped) ||
+           changedDatumY.contains(stripped) ||
+           changedDatumZ.contains(stripped);
+}
+
 QList<int> topologicalOrderIndices(const QList<AiTwinArtifact> &artifacts)
 {
     const int n = static_cast<int>(artifacts.size());
     QList<int> order;
     order.reserve(n);
-    if (n == 0) return order;
+    if (n == 0) {
+        return order;
+    }
 
     QHash<QString, int> idxByLowerId;
     for (int i = 0; i < n; ++i) {
@@ -58,9 +148,13 @@ QList<int> topologicalOrderIndices(const QList<AiTwinArtifact> &artifacts)
         QSet<int> seenDeps;
         for (const QString &dep : artifacts[i].dependsOn) {
             const QString dk = normKey(dep);
-            if (!idxByLowerId.contains(dk)) continue;
+            if (!idxByLowerId.contains(dk)) {
+                continue;
+            }
             const int u = idxByLowerId.value(dk);
-            if (u == i || seenDeps.contains(u)) continue;
+            if (u == i || seenDeps.contains(u)) {
+                continue;
+            }
             seenDeps.insert(u);
             adj[u].append(i);
             ++inDegree[i];
@@ -78,7 +172,9 @@ QList<int> topologicalOrderIndices(const QList<AiTwinArtifact> &artifacts)
     while (!ready.empty()) {
         const int u = ready.top();
         ready.pop();
-        if (visited[u]) continue;
+        if (visited[u]) {
+            continue;
+        }
         visited[u] = true;
         order.append(u);
         for (int v : adj[u]) {
@@ -102,34 +198,40 @@ QString cascadeActionForKind(const QString &kind)
     const QString k = normKey(kind);
     if (k == QLatin1String("dwg")) return QStringLiteral("regenerate_dwg_ir_layers");
     if (k == QLatin1String("ifc")) return QStringLiteral("regenerate_ifc");
-    if (k == QLatin1String("xlsx")) return QStringLiteral("recalculate_xlsx_boq");
+    if (k == QLatin1String("step") || k == QLatin1String("stp")) return QStringLiteral("regenerate_step");
+    if (k == QLatin1String("iges") || k == QLatin1String("igs")) return QStringLiteral("regenerate_iges");
+    if (k == QLatin1String("xlsx")) return QStringLiteral("recalculate_xlsx_schedules");
     if (k == QLatin1String("docx")) return QStringLiteral("update_docx_tables");
     if (k == QLatin1String("pdf")) return QStringLiteral("republish_pdf_album");
     return QStringLiteral("regenerate_artifact");
 }
 
-bool anchorUsesChangedAxis(const AiAxisAnchor &anchor,
-                           const QSet<QString> &changedAxisX,
-                           const QSet<QString> &changedAxisY)
-{
-    return changedAxisX.contains(normKey(anchor.axisX)) ||
-           changedAxisY.contains(normKey(anchor.axisY));
-}
-
-bool stringListUsesAnyKey(const QStringList &items, const QSet<QString> &keys)
-{
-    for (const QString &s : items) {
-        if (keys.contains(normKey(s))) return true;
-    }
-    return false;
-}
-
-QString formatAxisCoord(double coordMm)
+QString formatCoord(double coordMm)
 {
     if (std::abs(coordMm - std::round(coordMm)) < 1e-6) {
         return QString::number(static_cast<qint64>(std::llround(coordMm)));
     }
     return QString::number(coordMm, 'f', 1);
+}
+
+QString formatJsonValueCompact(const QJsonValue &val)
+{
+    if (val.isDouble()) {
+        return formatCoord(val.toDouble());
+    }
+    if (val.isBool()) {
+        return val.toBool() ? QStringLiteral("true") : QStringLiteral("false");
+    }
+    if (val.isString()) {
+        return val.toString();
+    }
+    if (val.isArray()) {
+        return QStringLiteral("[%1 items]").arg(val.toArray().size());
+    }
+    if (val.isObject()) {
+        return QStringLiteral("{%1 keys}").arg(val.toObject().size());
+    }
+    return QStringLiteral("null");
 }
 
 QString fitMarkdownToTokenBudget(QString md, int maxTokens, bool &truncatedOut)
@@ -162,38 +264,43 @@ QString fitMarkdownToTokenBudget(QString md, int maxTokens, bool &truncatedOut)
     return cur + QStringLiteral("...");
 }
 
+QString extractTrailingIdAfterColon(const QString &label)
+{
+    const qsizetype idx = label.lastIndexOf(QLatin1Char(':'));
+    return idx >= 0 ? normKey(label.mid(idx + 1)) : normKey(label);
+}
+
 } // namespace
 
-QJsonObject AiAxisDelta::toJson() const
+QJsonObject AiParamDelta::toJson() const
 {
-    return QJsonObject{
+    QJsonObject obj{
+        {QStringLiteral("name"), name},
+        {QStringLiteral("change_kind"), changeKind},
+        {QStringLiteral("from"), fromValue},
+        {QStringLiteral("to"), toValue}
+    };
+    if (!unit.isEmpty()) {
+        obj.insert(QStringLiteral("unit"), unit);
+    }
+    return obj;
+}
+
+QJsonObject AiDatumDelta::toJson() const
+{
+    QJsonObject obj{
         {QStringLiteral("axis"), axis},
+        {QStringLiteral("change_kind"), changeKind},
         {QStringLiteral("from_mm"), fromMm},
         {QStringLiteral("to_mm"), toMm}
     };
-}
-
-QJsonObject AiLevelDelta::toJson() const
-{
-    return QJsonObject{
-        {QStringLiteral("id"), id},
-        {QStringLiteral("change_kind"), changeKind},
-        {QStringLiteral("from_elevation_mm"), fromElevationMm},
-        {QStringLiteral("to_elevation_mm"), toElevationMm},
-        {QStringLiteral("from_clear_height_mm"), fromClearHeightMm},
-        {QStringLiteral("to_clear_height_mm"), toClearHeightMm}
-    };
-}
-
-QJsonObject AiDerivedDelta::toJson() const
-{
-    return QJsonObject{
-        {QStringLiteral("kind"), kind},
-        {QStringLiteral("id"), id},
-        {QStringLiteral("from"), fromValue},
-        {QStringLiteral("to"), toValue},
-        {QStringLiteral("unit"), unit}
-    };
+    if (!fromMeta.isEmpty()) {
+        obj.insert(QStringLiteral("from_meta"), fromMeta);
+    }
+    if (!toMeta.isEmpty()) {
+        obj.insert(QStringLiteral("to_meta"), toMeta);
+    }
+    return obj;
 }
 
 QJsonObject AiStaleArtifactEntry::toJson() const
@@ -209,26 +316,26 @@ QJsonObject AiStaleArtifactEntry::toJson() const
 
 QJsonObject AiTwinDiffReport::toJson() const
 {
-    QJsonArray axArr;
-    for (const AiAxisDelta &d : axesChanged) axArr.append(d.toJson());
-    QJsonArray lvlArr;
-    for (const AiLevelDelta &d : levelsChanged) lvlArr.append(d.toJson());
-    QJsonArray drvArr;
-    for (const AiDerivedDelta &d : derivedDeltas) drvArr.append(d.toJson());
+    QJsonArray pArr;
+    for (const AiParamDelta &d : parametersChanged) pArr.append(d.toJson());
+    QJsonArray dArr;
+    for (const AiDatumDelta &d : datumsChanged) dArr.append(d.toJson());
     QJsonArray stDetArr;
     for (const AiStaleArtifactEntry &s : staleArtifactDetails) stDetArr.append(s.toJson());
 
     QJsonObject obj{
         {QStringLiteral("ok"), ok},
+        {QStringLiteral("domain"), domain},
         {QStringLiteral("has_changes"), hasChanges},
         {QStringLiteral("old_ir_sha256"), oldIrSha256},
         {QStringLiteral("new_ir_sha256"), newIrSha256},
-        {QStringLiteral("axes_changed"), axArr},
-        {QStringLiteral("levels_changed"), lvlArr},
-        {QStringLiteral("elements_added"), QJsonArray::fromStringList(elementsAdded)},
-        {QStringLiteral("elements_removed"), QJsonArray::fromStringList(elementsRemoved)},
-        {QStringLiteral("elements_modified"), QJsonArray::fromStringList(elementsModified)},
-        {QStringLiteral("derived_deltas"), drvArr},
+        {QStringLiteral("parameters_changed"), pArr},
+        {QStringLiteral("datums_changed"), dArr},
+        {QStringLiteral("nodes_added"), QJsonArray::fromStringList(nodesAdded)},
+        {QStringLiteral("nodes_removed"), QJsonArray::fromStringList(nodesRemoved)},
+        {QStringLiteral("nodes_modified"), QJsonArray::fromStringList(nodesModified)},
+        {QStringLiteral("constraints_changed"), QJsonArray::fromStringList(constraintsChanged)},
+        {QStringLiteral("derived_deltas"), derivedDeltas},
         {QStringLiteral("stale_artifacts"), QJsonArray::fromStringList(staleArtifacts)},
         {QStringLiteral("stale_artifact_details"), stDetArr}
     };
@@ -262,6 +369,7 @@ QJsonObject AiProjectSyncReport::toJson() const
     for (const AiArtifactSyncStatus &a : artifacts) artArr.append(a.toJson());
     QJsonObject obj{
         {QStringLiteral("ok"), ok},
+        {QStringLiteral("domain"), domain},
         {QStringLiteral("in_sync"), inSync},
         {QStringLiteral("twin_path"), twinPath},
         {QStringLiteral("project_root_dir"), projectRootDir},
@@ -303,9 +411,10 @@ QJsonObject AiCascadePlan::toJson() const
     return QJsonObject{
         {QStringLiteral("ok"), ok},
         {QStringLiteral("requires_user_approval"), requiresUserApproval},
+        {QStringLiteral("domain"), domain},
         {QStringLiteral("ir_sha256"), irSha256},
         {QStringLiteral("project_root_dir"), projectRootDir},
-        {QStringLiteral("step_count"), steps.size()},
+        {QStringLiteral("step_count"), static_cast<int>(steps.size())},
         {QStringLiteral("steps"), stArr},
         {QStringLiteral("summary"), summary}
     };
@@ -335,13 +444,17 @@ bool AiSheetAnnotationOverride::fromJson(const QJsonObject &obj, AiSheetAnnotati
     item.semanticId = obj.value(QStringLiteral("semantic_id")).toString().trimmed();
     item.layout = obj.value(QStringLiteral("layout")).toString().trimmed();
     if (item.semanticId.isEmpty() || item.layout.isEmpty()) {
-        if (errOut) *errOut = QStringLiteral("Переопределение sheet_overrides должно содержать 'semantic_id' и 'layout'.");
+        if (errOut) {
+            *errOut = QStringLiteral("Переопределение sheet_overrides должно содержать 'semantic_id' и 'layout'.");
+        }
         return false;
     }
     item.offsetDxMm = obj.value(QStringLiteral("offset_dx_mm")).toDouble(0.0);
     item.offsetDyMm = obj.value(QStringLiteral("offset_dy_mm")).toDouble(0.0);
     if (!std::isfinite(item.offsetDxMm) || !std::isfinite(item.offsetDyMm)) {
-        if (errOut) *errOut = QStringLiteral("Смещения offset_dx_mm/offset_dy_mm должны быть конечными числами.");
+        if (errOut) {
+            *errOut = QStringLiteral("Смещения offset_dx_mm/offset_dy_mm должны быть конечными числами.");
+        }
         return false;
     }
     if (obj.contains(QStringLiteral("label_override")) && obj.value(QStringLiteral("label_override")).isString()) {
@@ -402,7 +515,9 @@ bool AiSheetOverrides::fromJson(const QJsonObject &obj, AiSheetOverrides &out, Q
             return false;
         }
         AiSheetAnnotationOverride item;
-        if (!AiSheetAnnotationOverride::fromJson(arr.at(i).toObject(), item, errOut)) return false;
+        if (!AiSheetAnnotationOverride::fromJson(arr.at(i).toObject(), item, errOut)) {
+            return false;
+        }
         res.overrides.append(item);
     }
     out = res;
@@ -483,13 +598,16 @@ const AiSheetAnnotationOverride *AiSheetOverrides::findOverride(const QString &s
     return nullptr;
 }
 
-QStringList AiSheetOverrides::findOrphanedSemanticIds(const AiBuildingIr &ir) const
+QStringList AiSheetOverrides::findOrphanedSemanticIds(const AiProjectTwin &twin) const
 {
     QStringList orphaned;
-    int stairCount = 0;
-    for (const AiBuildingShaft &s : ir.shafts) {
-        if (s.kind == QLatin1String("stair")) ++stairCount;
+    QSet<QString> nodeIdsLower;
+    for (const AiTwinNode &n : twin.nodes) {
+        if (!n.id.trimmed().isEmpty()) {
+            nodeIdsLower.insert(normKey(n.id));
+        }
     }
+    const auto pack = AiTwinDomainRegistry::instance().findPack(twin.domain);
 
     for (const AiSheetAnnotationOverride &item : overrides) {
         const QString sid = item.semanticId.trimmed();
@@ -497,69 +615,48 @@ QStringList AiSheetOverrides::findOrphanedSemanticIds(const AiBuildingIr &ir) co
         bool knownPrefix = false;
         bool validRef = true;
 
-        if (low.startsWith(QLatin1String("dim:axis:"))) {
+        if (low.startsWith(QLatin1String("dim:axis:")) || low.startsWith(QLatin1String("dim:datum:"))) {
             knownPrefix = true;
-            const QString pair = sid.mid(9).trimmed();
+            const qsizetype prefixLen = low.startsWith(QLatin1String("dim:axis:")) ? 9 : 10;
+            const QString pair = sid.mid(prefixLen).trimmed();
             const QStringList parts = pair.split(QLatin1Char('-'), Qt::SkipEmptyParts);
             if (parts.size() != 2) {
                 validRef = false;
             } else {
                 const QString a = parts[0].trimmed();
                 const QString b = parts[1].trimmed();
-                const bool bothX = (ir.grid.findAxisX(a) != nullptr && ir.grid.findAxisX(b) != nullptr);
-                const bool bothY = (ir.grid.findAxisY(a) != nullptr && ir.grid.findAxisY(b) != nullptr);
-                validRef = bothX || bothY;
+                const bool bothX = (twin.datums.findX(a) != nullptr && twin.datums.findX(b) != nullptr);
+                const bool bothY = (twin.datums.findY(a) != nullptr && twin.datums.findY(b) != nullptr);
+                const bool bothZ = (twin.datums.findZ(a) != nullptr && twin.datums.findZ(b) != nullptr);
+                validRef = bothX || bothY || bothZ;
             }
-        } else if (low.startsWith(QLatin1String("axis:x:"))) {
+        } else if (low.startsWith(QLatin1String("axis:x:")) || low.startsWith(QLatin1String("datum:x:"))) {
             knownPrefix = true;
-            validRef = (ir.grid.findAxisX(sid.mid(7)) != nullptr);
-        } else if (low.startsWith(QLatin1String("axis:y:"))) {
+            const qsizetype prefixLen = low.startsWith(QLatin1String("axis:x:")) ? 7 : 8;
+            validRef = (twin.datums.findX(sid.mid(prefixLen)) != nullptr);
+        } else if (low.startsWith(QLatin1String("axis:y:")) || low.startsWith(QLatin1String("datum:y:"))) {
             knownPrefix = true;
-            validRef = (ir.grid.findAxisY(sid.mid(7)) != nullptr);
-        } else if (low.startsWith(QLatin1String("tag:room:")) || low.startsWith(QLatin1String("room:"))) {
+            const qsizetype prefixLen = low.startsWith(QLatin1String("axis:y:")) ? 7 : 8;
+            validRef = (twin.datums.findY(sid.mid(prefixLen)) != nullptr);
+        } else if (low.startsWith(QLatin1String("datum:z:"))) {
             knownPrefix = true;
-            const QString target = low.startsWith(QLatin1String("tag:room:")) ? sid.mid(9).trimmed() : sid.mid(5).trimmed();
-            validRef = false;
-            for (const AiBuildingRoom &r : ir.rooms) {
-                if (r.id.compare(target, Qt::CaseInsensitive) == 0 ||
-                    r.number.compare(target, Qt::CaseInsensitive) == 0) {
-                    validRef = true;
-                    break;
-                }
-            }
-        } else if (low.startsWith(QLatin1String("callout:stair:"))) {
+            validRef = (twin.datums.findZ(sid.mid(8)) != nullptr);
+        } else if (low.startsWith(QLatin1String("node:")) ||
+                   low.startsWith(QLatin1String("tag:node:")) ||
+                   low.startsWith(QLatin1String("callout:part:"))) {
             knownPrefix = true;
-            const QString target = sid.mid(14).trimmed();
-            validRef = false;
-            if (ir.findShaft(target) != nullptr) {
-                validRef = true;
+            QString target;
+            if (low.startsWith(QLatin1String("node:"))) {
+                target = sid.mid(5).trimmed();
+            } else if (low.startsWith(QLatin1String("tag:node:"))) {
+                target = sid.mid(9).trimmed();
             } else {
-                bool numOk = false;
-                const int idx = target.toInt(&numOk);
-                if (numOk && idx >= 1 && idx <= stairCount) {
-                    validRef = true;
-                }
+                target = sid.mid(13).trimmed();
             }
-        } else if (low.startsWith(QLatin1String("shaft:"))) {
+            validRef = nodeIdsLower.contains(normKey(target));
+        } else if (pack && pack->recognizesSemanticPrefix(sid)) {
             knownPrefix = true;
-            validRef = (ir.findShaft(sid.mid(6)) != nullptr);
-        } else if (low.startsWith(QLatin1String("wall:"))) {
-            knownPrefix = true;
-            validRef = (ir.findWall(sid.mid(5)) != nullptr);
-        } else if (low.startsWith(QLatin1String("opening:"))) {
-            knownPrefix = true;
-            const QString target = sid.mid(8).trimmed();
-            validRef = false;
-            for (const AiBuildingOpening &o : ir.openings) {
-                if (o.id.compare(target, Qt::CaseInsensitive) == 0 ||
-                    o.mark.compare(target, Qt::CaseInsensitive) == 0) {
-                    validRef = true;
-                    break;
-                }
-            }
-        } else if (low.startsWith(QLatin1String("panel:"))) {
-            knownPrefix = true;
-            validRef = (ir.findPanel(sid.mid(6)) != nullptr);
+            validRef = pack->hasSemanticTarget(twin, sid);
         }
 
         if (knownPrefix && !validRef) {
@@ -572,399 +669,328 @@ QStringList AiSheetOverrides::findOrphanedSemanticIds(const AiBuildingIr &ir) co
 QJsonObject AiProjectDigest::toJson() const
 {
     return QJsonObject{
+        {QStringLiteral("markdown"), markdown},
+        {QStringLiteral("domain"), domain},
         {QStringLiteral("ir_sha256"), irSha256},
         {QStringLiteral("estimated_tokens"), estimatedTokens},
-        {QStringLiteral("truncated"), truncated},
-        {QStringLiteral("markdown"), markdown}
+        {QStringLiteral("truncated"), truncated}
     };
 }
 
-AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, const AiBuildingIr &newIr)
+AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiProjectTwin &oldTwin, const AiProjectTwin &newTwin)
 {
     AiTwinDiffReport report;
     report.ok = true;
-    report.oldIrSha256 = oldIr.computeModelSha256();
-    report.newIrSha256 = newIr.computeModelSha256();
+    report.domain = !newTwin.domain.isEmpty() ? newTwin.domain : oldTwin.domain;
+    report.oldIrSha256 = oldTwin.computeModelSha256();
+    report.newIrSha256 = newTwin.computeModelSha256();
 
     QSet<QString> changedTokens;
-    QSet<QString> changedAxisXKeys;
-    QSet<QString> changedAxisYKeys;
-    QSet<QString> changedLevelKeys;
-    QSet<QString> changedWallTypeKeys;
-    QSet<QString> changedWallKeys;
+    QSet<QString> changedDatumX;
+    QSet<QString> changedDatumY;
+    QSet<QString> changedDatumZ;
+    QSet<QString> changedParamKeys;
+    QSet<QString> changedEntityIds;
 
-    if (oldIr.project.toJson() != newIr.project.toJson()) {
-        appendUniqueStr(report.elementsModified, QStringLiteral("project"));
+    if (projectMetaDiffer(oldTwin.project, newTwin.project) ||
+        oldTwin.domain != newTwin.domain ||
+        oldTwin.schemaVersion != newTwin.schemaVersion) {
         changedTokens.insert(QStringLiteral("project"));
     }
 
-    auto diffAxes = [&](const QList<AiGridAxis> &oldAxes, const QList<AiGridAxis> &newAxes,
-                        const QString &dirPrefix, QSet<QString> &changedOut) {
-        QHash<QString, AiGridAxis> oldMap;
-        for (const AiGridAxis &a : oldAxes) oldMap.insert(normKey(a.id), a);
-        QHash<QString, AiGridAxis> newMap;
-        for (const AiGridAxis &a : newAxes) newMap.insert(normKey(a.id), a);
+    // 1. Universal parameters
+    {
+        QHash<QString, AiTwinParameter> oldPMap, newPMap;
+        QStringList allKeys;
+        for (auto it = oldTwin.parameters.cbegin(); it != oldTwin.parameters.cend(); ++it) {
+            const QString display = it.value().name.isEmpty() ? it.key() : it.value().name;
+            const QString k = normKey(display);
+            oldPMap.insert(k, it.value());
+            appendUniqueStr(allKeys, k);
+        }
+        for (auto it = newTwin.parameters.cbegin(); it != newTwin.parameters.cend(); ++it) {
+            const QString display = it.value().name.isEmpty() ? it.key() : it.value().name;
+            const QString k = normKey(display);
+            newPMap.insert(k, it.value());
+            appendUniqueStr(allKeys, k);
+        }
+        std::sort(allKeys.begin(), allKeys.end());
 
-        for (const AiGridAxis &a : newAxes) {
-            const QString k = normKey(a.id);
-            if (!oldMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("axis:%1%2").arg(dirPrefix, a.id));
-                changedOut.insert(k);
-                changedTokens.insert(QStringLiteral("grid"));
-                changedTokens.insert(QStringLiteral("%1%2").arg(dirPrefix, k));
-                changedTokens.insert(QStringLiteral("axis:%1%2").arg(dirPrefix, k));
-            } else {
-                const AiGridAxis &oa = oldMap[k];
-                if (std::abs(oa.coordMm - a.coordMm) > kDiffEps) {
-                    report.axesChanged.append(AiAxisDelta{dirPrefix + a.id, oa.coordMm, a.coordMm});
-                    changedOut.insert(k);
-                    changedTokens.insert(QStringLiteral("grid"));
-                    changedTokens.insert(QStringLiteral("%1%2").arg(dirPrefix, k));
-                    changedTokens.insert(QStringLiteral("axis:%1%2").arg(dirPrefix, k));
+        for (const QString &k : allKeys) {
+            const bool inOld = oldPMap.contains(k);
+            const bool inNew = newPMap.contains(k);
+            if (!inOld && inNew) {
+                const AiTwinParameter &np = newPMap[k];
+                const QString name = np.name.isEmpty() ? k : np.name;
+                report.parametersChanged.append(AiParamDelta{
+                    name,
+                    QStringLiteral("added"),
+                    QJsonValue(),
+                    np.value,
+                    np.unit
+                });
+                changedParamKeys.insert(k);
+                changedTokens.insert(QStringLiteral("parameters"));
+                changedTokens.insert(QStringLiteral("param:%1").arg(k));
+            } else if (inOld && !inNew) {
+                const AiTwinParameter &op = oldPMap[k];
+                const QString name = op.name.isEmpty() ? k : op.name;
+                report.parametersChanged.append(AiParamDelta{
+                    name,
+                    QStringLiteral("removed"),
+                    op.value,
+                    QJsonValue(),
+                    op.unit
+                });
+                changedParamKeys.insert(k);
+                changedTokens.insert(QStringLiteral("parameters"));
+                changedTokens.insert(QStringLiteral("param:%1").arg(k));
+            } else if (inOld && inNew) {
+                const AiTwinParameter &op = oldPMap[k];
+                const AiTwinParameter &np = newPMap[k];
+                if (!sameParameter(op, np)) {
+                    const QString name = !np.name.isEmpty() ? np.name : op.name;
+                    report.parametersChanged.append(AiParamDelta{
+                        name,
+                        QStringLiteral("modified"),
+                        op.value,
+                        np.value,
+                        !np.unit.isEmpty() ? np.unit : op.unit
+                    });
+                    changedParamKeys.insert(k);
+                    changedTokens.insert(QStringLiteral("parameters"));
+                    changedTokens.insert(QStringLiteral("param:%1").arg(k));
                 }
             }
         }
-        for (const AiGridAxis &oa : oldAxes) {
-            const QString k = normKey(oa.id);
+    }
+
+    // 2. Universal datums (x / y / z)
+    auto diffDatumFamily = [&](const QString &prefix,
+                               const QList<AiDatumAxis> &oldList,
+                               const QList<AiDatumAxis> &newList,
+                               QSet<QString> &changedIdSet) {
+        QHash<QString, AiDatumAxis> oldMap, newMap;
+        for (const AiDatumAxis &d : oldList) oldMap.insert(normKey(d.id), d);
+        for (const AiDatumAxis &d : newList) newMap.insert(normKey(d.id), d);
+
+        for (const AiDatumAxis &nd : newList) {
+            const QString k = normKey(nd.id);
+            const QString axisLabel = QStringLiteral("%1:%2").arg(prefix, nd.id);
+            if (!oldMap.contains(k)) {
+                report.datumsChanged.append(AiDatumDelta{
+                    axisLabel,
+                    QStringLiteral("added"),
+                    0.0,
+                    nd.coordMm,
+                    QJsonObject(),
+                    nd.meta
+                });
+                changedIdSet.insert(k);
+                changedEntityIds.insert(k);
+                changedTokens.insert(QStringLiteral("datums"));
+                changedTokens.insert(QStringLiteral("datums.%1").arg(prefix));
+                changedTokens.insert(QStringLiteral("datum:%1:%2").arg(prefix, k));
+            } else {
+                const AiDatumAxis &od = oldMap[k];
+                if (!sameDatum(od, nd)) {
+                    report.datumsChanged.append(AiDatumDelta{
+                        axisLabel,
+                        QStringLiteral("modified"),
+                        od.coordMm,
+                        nd.coordMm,
+                        od.meta,
+                        nd.meta
+                    });
+                    changedIdSet.insert(k);
+                    changedEntityIds.insert(k);
+                    changedTokens.insert(QStringLiteral("datums"));
+                    changedTokens.insert(QStringLiteral("datums.%1").arg(prefix));
+                    changedTokens.insert(QStringLiteral("datum:%1:%2").arg(prefix, k));
+                }
+            }
+        }
+        for (const AiDatumAxis &od : oldList) {
+            const QString k = normKey(od.id);
             if (!newMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("axis:%1%2").arg(dirPrefix, oa.id));
-                changedOut.insert(k);
-                changedTokens.insert(QStringLiteral("grid"));
-                changedTokens.insert(QStringLiteral("%1%2").arg(dirPrefix, k));
-                changedTokens.insert(QStringLiteral("axis:%1%2").arg(dirPrefix, k));
+                report.datumsChanged.append(AiDatumDelta{
+                    QStringLiteral("%1:%2").arg(prefix, od.id),
+                    QStringLiteral("removed"),
+                    od.coordMm,
+                    0.0,
+                    od.meta,
+                    QJsonObject()
+                });
+                changedIdSet.insert(k);
+                changedEntityIds.insert(k);
+                changedTokens.insert(QStringLiteral("datums"));
+                changedTokens.insert(QStringLiteral("datums.%1").arg(prefix));
+                changedTokens.insert(QStringLiteral("datum:%1:%2").arg(prefix, k));
             }
         }
     };
-    diffAxes(oldIr.grid.x, newIr.grid.x, QStringLiteral("x:"), changedAxisXKeys);
-    diffAxes(oldIr.grid.y, newIr.grid.y, QStringLiteral("y:"), changedAxisYKeys);
 
+    diffDatumFamily(QStringLiteral("x"), oldTwin.datums.x, newTwin.datums.x, changedDatumX);
+    diffDatumFamily(QStringLiteral("y"), oldTwin.datums.y, newTwin.datums.y, changedDatumY);
+    diffDatumFamily(QStringLiteral("z"), oldTwin.datums.z, newTwin.datums.z, changedDatumZ);
+
+    // 3. Universal nodes
     {
-        QHash<QString, AiBuildingLevel> oldLvlMap, newLvlMap;
-        for (const AiBuildingLevel &l : oldIr.levels) oldLvlMap.insert(normKey(l.id), l);
-        for (const AiBuildingLevel &l : newIr.levels) newLvlMap.insert(normKey(l.id), l);
+        QHash<QString, AiTwinNode> oldNMap, newNMap;
+        for (const AiTwinNode &n : oldTwin.nodes) oldNMap.insert(normKey(n.id), n);
+        for (const AiTwinNode &n : newTwin.nodes) newNMap.insert(normKey(n.id), n);
 
-        for (const AiBuildingLevel &nl : newIr.levels) {
-            const QString k = normKey(nl.id);
-            if (!oldLvlMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("level:%1").arg(nl.id));
-                report.levelsChanged.append(AiLevelDelta{nl.id, 0.0, nl.elevationMm, 0.0, nl.clearHeightMm, QStringLiteral("added")});
-                changedLevelKeys.insert(k);
-                changedTokens.insert(QStringLiteral("levels"));
-                changedTokens.insert(QStringLiteral("level:%1").arg(k));
+        QSet<QString> changedNodeKeys;
+        for (const AiTwinNode &nn : newTwin.nodes) {
+            const QString k = normKey(nn.id);
+            const QString label = QStringLiteral("%1:%2")
+                                      .arg(nn.kind.isEmpty() ? QStringLiteral("node") : nn.kind, nn.id);
+            if (!oldNMap.contains(k)) {
+                appendUniqueStr(report.nodesAdded, label);
+                changedNodeKeys.insert(k);
+                changedEntityIds.insert(k);
+                changedTokens.insert(QStringLiteral("nodes"));
+                changedTokens.insert(QStringLiteral("node:%1").arg(k));
             } else {
-                const AiBuildingLevel &ol = oldLvlMap[k];
-                if (ol.toJson() != nl.toJson()) {
-                    report.levelsChanged.append(AiLevelDelta{
-                        nl.id, ol.elevationMm, nl.elevationMm, ol.clearHeightMm, nl.clearHeightMm, QStringLiteral("modified")
-                    });
-                    changedLevelKeys.insert(k);
-                    changedTokens.insert(QStringLiteral("levels"));
-                    changedTokens.insert(QStringLiteral("level:%1").arg(k));
+                const AiTwinNode &on = oldNMap[k];
+                const bool touchedDatum = datumRefAffected(nn.datumRef, changedDatumX, changedDatumY, changedDatumZ);
+                if (!sameNode(on, nn) || touchedDatum) {
+                    appendUniqueStr(report.nodesModified, label);
+                    changedNodeKeys.insert(k);
+                    changedEntityIds.insert(k);
+                    changedTokens.insert(QStringLiteral("nodes"));
+                    changedTokens.insert(QStringLiteral("node:%1").arg(k));
                 }
             }
         }
-        for (const AiBuildingLevel &ol : oldIr.levels) {
-            const QString k = normKey(ol.id);
-            if (!newLvlMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("level:%1").arg(ol.id));
-                report.levelsChanged.append(AiLevelDelta{ol.id, ol.elevationMm, 0.0, ol.clearHeightMm, 0.0, QStringLiteral("removed")});
-                changedLevelKeys.insert(k);
-                changedTokens.insert(QStringLiteral("levels"));
-                changedTokens.insert(QStringLiteral("level:%1").arg(k));
+        for (const AiTwinNode &on : oldTwin.nodes) {
+            const QString k = normKey(on.id);
+            if (!newNMap.contains(k)) {
+                const QString label = QStringLiteral("%1:%2")
+                                          .arg(on.kind.isEmpty() ? QStringLiteral("node") : on.kind, on.id);
+                appendUniqueStr(report.nodesRemoved, label);
+                changedNodeKeys.insert(k);
+                changedEntityIds.insert(k);
+                changedTokens.insert(QStringLiteral("nodes"));
+                changedTokens.insert(QStringLiteral("node:%1").arg(k));
+            }
+        }
+
+        // Propagate parent/host dependency across universal node tree
+        bool propagated = true;
+        while (propagated) {
+            propagated = false;
+            for (const AiTwinNode &nn : newTwin.nodes) {
+                const QString k = normKey(nn.id);
+                if (changedNodeKeys.contains(k) || !oldNMap.contains(k)) {
+                    continue;
+                }
+                const bool parentChanged = !nn.parentId.trimmed().isEmpty() &&
+                                           changedNodeKeys.contains(normKey(nn.parentId));
+                const bool hostChanged = !nn.hostId.trimmed().isEmpty() &&
+                                         changedNodeKeys.contains(normKey(nn.hostId));
+                if (parentChanged || hostChanged) {
+                    const QString label = QStringLiteral("%1:%2")
+                                              .arg(nn.kind.isEmpty() ? QStringLiteral("node") : nn.kind, nn.id);
+                    appendUniqueStr(report.nodesModified, label);
+                    changedNodeKeys.insert(k);
+                    changedEntityIds.insert(k);
+                    changedTokens.insert(QStringLiteral("nodes"));
+                    changedTokens.insert(QStringLiteral("node:%1").arg(k));
+                    propagated = true;
+                }
             }
         }
     }
 
-    {
-        QHash<QString, AiWallType> oldWtMap, newWtMap;
-        for (const AiWallType &wt : oldIr.wallTypes) oldWtMap.insert(normKey(wt.id), wt);
-        for (const AiWallType &wt : newIr.wallTypes) newWtMap.insert(normKey(wt.id), wt);
-        for (const AiWallType &wt : newIr.wallTypes) {
-            const QString k = normKey(wt.id);
-            if (!oldWtMap.contains(k) || oldWtMap[k].toJson() != wt.toJson()) {
-                changedWallTypeKeys.insert(k);
-                changedTokens.insert(QStringLiteral("wall_types"));
-            }
+    // 4. Delegate domain-specific diff and derived calculations to registered domain pack
+    const auto pack = AiTwinDomainRegistry::instance().findPack(report.domain);
+    if (pack) {
+        QStringList domAdded;
+        QStringList domModified;
+        QStringList domRemoved;
+        pack->collectDomainDiff(oldTwin,
+                                newTwin,
+                                changedDatumX,
+                                changedDatumY,
+                                changedDatumZ,
+                                changedParamKeys,
+                                domAdded,
+                                domModified,
+                                domRemoved,
+                                changedTokens);
+        for (const QString &s : domAdded) {
+            appendUniqueStr(report.nodesAdded, s);
+            changedEntityIds.insert(normKey(s));
+            changedEntityIds.insert(extractTrailingIdAfterColon(s));
         }
-        for (const AiWallType &wt : oldIr.wallTypes) {
-            const QString k = normKey(wt.id);
-            if (!newWtMap.contains(k)) {
-                changedWallTypeKeys.insert(k);
-                changedTokens.insert(QStringLiteral("wall_types"));
-            }
+        for (const QString &s : domModified) {
+            appendUniqueStr(report.nodesModified, s);
+            changedEntityIds.insert(normKey(s));
+            changedEntityIds.insert(extractTrailingIdAfterColon(s));
+        }
+        for (const QString &s : domRemoved) {
+            appendUniqueStr(report.nodesRemoved, s);
+            changedEntityIds.insert(normKey(s));
+            changedEntityIds.insert(extractTrailingIdAfterColon(s));
+        }
+        report.derivedDeltas = pack->computeDerivedDeltas(oldTwin, newTwin);
+    }
+
+    if (oldTwin.domainData != newTwin.domainData) {
+        changedTokens.insert(QStringLiteral("domain_data"));
+        if (!pack) {
+            appendUniqueStr(report.nodesModified, QStringLiteral("domain_data"));
         }
     }
 
+    // 5. Universal constraints (evaluated after domain diff so endpoint modifications are known)
     {
-        QHash<QString, AiBuildingWall> oldWMap, newWMap;
-        for (const AiBuildingWall &w : oldIr.walls) oldWMap.insert(normKey(w.id), w);
-        for (const AiBuildingWall &w : newIr.walls) newWMap.insert(normKey(w.id), w);
+        QHash<QString, AiTwinConstraint> oldCMap, newCMap;
+        for (const AiTwinConstraint &c : oldTwin.constraints) oldCMap.insert(normKey(c.id), c);
+        for (const AiTwinConstraint &c : newTwin.constraints) newCMap.insert(normKey(c.id), c);
 
-        for (const AiBuildingWall &nw : newIr.walls) {
-            const QString k = normKey(nw.id);
-            if (!oldWMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("wall:%1").arg(nw.id));
-                changedWallKeys.insert(k);
-                changedTokens.insert(QStringLiteral("walls"));
-                changedTokens.insert(QStringLiteral("wall:%1").arg(k));
+        for (const AiTwinConstraint &nc : newTwin.constraints) {
+            const QString k = normKey(nc.id);
+            if (!oldCMap.contains(k)) {
+                appendUniqueStr(report.constraintsChanged, nc.id);
+                changedTokens.insert(QStringLiteral("constraints"));
+                changedTokens.insert(QStringLiteral("constraint:%1").arg(k));
             } else {
-                const AiBuildingWall &ow = oldWMap[k];
-                const bool touchedByAxis =
-                    anchorUsesChangedAxis(nw.from, changedAxisXKeys, changedAxisYKeys) ||
-                    anchorUsesChangedAxis(nw.to, changedAxisXKeys, changedAxisYKeys);
-                const bool touchedByRef =
-                    changedLevelKeys.contains(normKey(nw.level)) ||
-                    changedWallTypeKeys.contains(normKey(nw.type));
-                if (ow.toJson() != nw.toJson() || touchedByAxis || touchedByRef) {
-                    appendUniqueStr(report.elementsModified, QStringLiteral("wall:%1").arg(nw.id));
-                    changedWallKeys.insert(k);
-                    changedTokens.insert(QStringLiteral("walls"));
-                    changedTokens.insert(QStringLiteral("wall:%1").arg(k));
-
-                    AiResolvedWall oldRW, newRW;
-                    if (oldIr.resolveWall(ow, oldRW) && newIr.resolveWall(nw, newRW) &&
-                        std::abs(oldRW.lengthMm - newRW.lengthMm) > 1e-2) {
-                        report.derivedDeltas.append(AiDerivedDelta{
-                            QStringLiteral("wall_length"),
-                            QStringLiteral("wall:%1").arg(nw.id),
-                            round3(oldRW.lengthMm),
-                            round3(newRW.lengthMm),
-                            QStringLiteral("mm")
-                        });
-                    }
+                const AiTwinConstraint &oc = oldCMap[k];
+                const bool endpointsTouched = changedEntityIds.contains(normKey(nc.sourceId)) ||
+                                              changedEntityIds.contains(normKey(nc.targetId));
+                if (!sameConstraint(oc, nc) || endpointsTouched) {
+                    appendUniqueStr(report.constraintsChanged, nc.id);
+                    changedTokens.insert(QStringLiteral("constraints"));
+                    changedTokens.insert(QStringLiteral("constraint:%1").arg(k));
                 }
             }
         }
-        for (const AiBuildingWall &ow : oldIr.walls) {
-            const QString k = normKey(ow.id);
-            if (!newWMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("wall:%1").arg(ow.id));
-                changedWallKeys.insert(k);
-                changedTokens.insert(QStringLiteral("walls"));
-                changedTokens.insert(QStringLiteral("wall:%1").arg(k));
+        for (const AiTwinConstraint &oc : oldTwin.constraints) {
+            const QString k = normKey(oc.id);
+            if (!newCMap.contains(k)) {
+                appendUniqueStr(report.constraintsChanged, oc.id);
+                changedTokens.insert(QStringLiteral("constraints"));
+                changedTokens.insert(QStringLiteral("constraint:%1").arg(k));
             }
-        }
-    }
-
-    {
-        QHash<QString, AiBuildingOpening> oldOMap, newOMap;
-        for (const AiBuildingOpening &o : oldIr.openings) oldOMap.insert(normKey(o.id), o);
-        for (const AiBuildingOpening &o : newIr.openings) newOMap.insert(normKey(o.id), o);
-
-        for (const AiBuildingOpening &no : newIr.openings) {
-            const QString k = normKey(no.id);
-            if (!oldOMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("opening:%1").arg(no.id));
-                changedTokens.insert(QStringLiteral("openings"));
-                changedTokens.insert(QStringLiteral("opening:%1").arg(k));
-            } else {
-                const AiBuildingOpening &oo = oldOMap[k];
-                if (oo.toJson() != no.toJson() || changedWallKeys.contains(normKey(no.hostWallId))) {
-                    appendUniqueStr(report.elementsModified, QStringLiteral("opening:%1").arg(no.id));
-                    changedTokens.insert(QStringLiteral("openings"));
-                    changedTokens.insert(QStringLiteral("opening:%1").arg(k));
-                }
-            }
-        }
-        for (const AiBuildingOpening &oo : oldIr.openings) {
-            const QString k = normKey(oo.id);
-            if (!newOMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("opening:%1").arg(oo.id));
-                changedTokens.insert(QStringLiteral("openings"));
-                changedTokens.insert(QStringLiteral("opening:%1").arg(k));
-            }
-        }
-    }
-
-    {
-        QHash<QString, AiBuildingShaft> oldSMap, newSMap;
-        for (const AiBuildingShaft &s : oldIr.shafts) oldSMap.insert(normKey(s.id), s);
-        for (const AiBuildingShaft &s : newIr.shafts) newSMap.insert(normKey(s.id), s);
-
-        for (const AiBuildingShaft &ns : newIr.shafts) {
-            const QString k = normKey(ns.id);
-            if (!oldSMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("shaft:%1").arg(ns.id));
-                changedTokens.insert(QStringLiteral("shafts"));
-                changedTokens.insert(QStringLiteral("shaft:%1").arg(k));
-            } else {
-                const AiBuildingShaft &os = oldSMap[k];
-                const bool touched =
-                    anchorUsesChangedAxis(ns.anchor, changedAxisXKeys, changedAxisYKeys) ||
-                    stringListUsesAnyKey(ns.levels, changedLevelKeys);
-                if (os.toJson() != ns.toJson() || touched) {
-                    appendUniqueStr(report.elementsModified, QStringLiteral("shaft:%1").arg(ns.id));
-                    changedTokens.insert(QStringLiteral("shafts"));
-                    changedTokens.insert(QStringLiteral("shaft:%1").arg(k));
-                }
-            }
-        }
-        for (const AiBuildingShaft &os : oldIr.shafts) {
-            const QString k = normKey(os.id);
-            if (!newSMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("shaft:%1").arg(os.id));
-                changedTokens.insert(QStringLiteral("shafts"));
-                changedTokens.insert(QStringLiteral("shaft:%1").arg(k));
-            }
-        }
-    }
-
-    {
-        QHash<QString, AiBuildingRoom> oldRMap, newRMap;
-        for (const AiBuildingRoom &r : oldIr.rooms) oldRMap.insert(normKey(r.id), r);
-        for (const AiBuildingRoom &r : newIr.rooms) newRMap.insert(normKey(r.id), r);
-
-        for (const AiBuildingRoom &nr : newIr.rooms) {
-            const QString k = normKey(nr.id);
-            if (!oldRMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("room:%1").arg(nr.id));
-                changedTokens.insert(QStringLiteral("rooms"));
-                changedTokens.insert(QStringLiteral("room:%1").arg(k));
-            } else {
-                const AiBuildingRoom &oroom = oldRMap[k];
-                const bool axisTouched = nr.boundsAxes.valid &&
-                    (anchorUsesChangedAxis(nr.boundsAxes.minAnchor, changedAxisXKeys, changedAxisYKeys) ||
-                     anchorUsesChangedAxis(nr.boundsAxes.maxAnchor, changedAxisXKeys, changedAxisYKeys));
-                const bool refTouched = changedLevelKeys.contains(normKey(nr.level)) ||
-                    stringListUsesAnyKey(nr.wallIds, changedWallKeys);
-                bool areaDeltaEmitted = false;
-                if (std::abs(oroom.areaM2 - nr.areaM2) > kDiffEps) {
-                    report.derivedDeltas.append(AiDerivedDelta{
-                        QStringLiteral("room_area"),
-                        QStringLiteral("room:%1").arg(nr.id),
-                        round3(oroom.areaM2),
-                        round3(nr.areaM2),
-                        QStringLiteral("m2")
-                    });
-                    areaDeltaEmitted = true;
-                } else if (nr.boundsAxes.valid) {
-                    AiRectMm oldRect, newRect;
-                    if (oldIr.resolveRoomBounds(oroom, oldRect) && newIr.resolveRoomBounds(nr, newRect) &&
-                        std::abs(oldRect.areaM2() - newRect.areaM2()) > kDiffEps) {
-                        report.derivedDeltas.append(AiDerivedDelta{
-                            QStringLiteral("room_area"),
-                            QStringLiteral("room:%1").arg(nr.id),
-                            round3(oldRect.areaM2()),
-                            round3(newRect.areaM2()),
-                            QStringLiteral("m2")
-                        });
-                        areaDeltaEmitted = true;
-                    }
-                }
-                if (oroom.toJson() != nr.toJson() || axisTouched || refTouched || areaDeltaEmitted) {
-                    appendUniqueStr(report.elementsModified, QStringLiteral("room:%1").arg(nr.id));
-                    changedTokens.insert(QStringLiteral("rooms"));
-                    changedTokens.insert(QStringLiteral("room:%1").arg(k));
-                }
-            }
-        }
-        for (const AiBuildingRoom &oroom : oldIr.rooms) {
-            const QString k = normKey(oroom.id);
-            if (!newRMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("room:%1").arg(oroom.id));
-                changedTokens.insert(QStringLiteral("rooms"));
-                changedTokens.insert(QStringLiteral("room:%1").arg(k));
-            }
-        }
-    }
-
-    const double oldTotalArea = oldIr.totalDeclaredRoomAreaM2();
-    const double newTotalArea = newIr.totalDeclaredRoomAreaM2();
-    if (std::abs(oldTotalArea - newTotalArea) > kDiffEps) {
-        report.derivedDeltas.append(AiDerivedDelta{
-            QStringLiteral("total_area"),
-            QStringLiteral("project:total_area"),
-            round3(oldTotalArea),
-            round3(newTotalArea),
-            QStringLiteral("m2")
-        });
-    }
-
-    if (oldIr.roof.toJson() != newIr.roof.toJson() || oldIr.roof.present != newIr.roof.present) {
-        appendUniqueStr(report.elementsModified, QStringLiteral("roof"));
-        changedTokens.insert(QStringLiteral("roof"));
-    }
-
-    {
-        QHash<QString, AiElectricalPanel> oldPMap, newPMap;
-        for (const AiElectricalPanel &p : oldIr.mep.electricalPanels) oldPMap.insert(normKey(p.id), p);
-        for (const AiElectricalPanel &p : newIr.mep.electricalPanels) newPMap.insert(normKey(p.id), p);
-
-        for (const AiElectricalPanel &np : newIr.mep.electricalPanels) {
-            const QString k = normKey(np.id);
-            if (!oldPMap.contains(k)) {
-                appendUniqueStr(report.elementsAdded, QStringLiteral("panel:%1").arg(np.id));
-                changedTokens.insert(QStringLiteral("mep"));
-                changedTokens.insert(QStringLiteral("panel:%1").arg(k));
-            } else {
-                const AiElectricalPanel &op = oldPMap[k];
-                const bool touched = changedLevelKeys.contains(normKey(np.level)) ||
-                    changedWallKeys.contains(normKey(np.hostWallId));
-                const double oldKw = op.totalInstalledPowerKw();
-                const double newKw = np.totalInstalledPowerKw();
-                if (std::abs(oldKw - newKw) > kDiffEps) {
-                    report.derivedDeltas.append(AiDerivedDelta{
-                        QStringLiteral("panel_power"),
-                        QStringLiteral("panel:%1").arg(np.id),
-                        round3(oldKw),
-                        round3(newKw),
-                        QStringLiteral("kW")
-                    });
-                }
-                if (op.toJson() != np.toJson() || touched) {
-                    appendUniqueStr(report.elementsModified, QStringLiteral("panel:%1").arg(np.id));
-                    changedTokens.insert(QStringLiteral("mep"));
-                    changedTokens.insert(QStringLiteral("panel:%1").arg(k));
-                }
-            }
-        }
-        for (const AiElectricalPanel &op : oldIr.mep.electricalPanels) {
-            const QString k = normKey(op.id);
-            if (!newPMap.contains(k)) {
-                appendUniqueStr(report.elementsRemoved, QStringLiteral("panel:%1").arg(op.id));
-                changedTokens.insert(QStringLiteral("mep"));
-                changedTokens.insert(QStringLiteral("panel:%1").arg(k));
-            }
-        }
-    }
-
-    const double oldTotalKw = oldIr.totalElectricalPowerKw();
-    const double newTotalKw = newIr.totalElectricalPowerKw();
-    if (std::abs(oldTotalKw - newTotalKw) > kDiffEps) {
-        report.derivedDeltas.append(AiDerivedDelta{
-            QStringLiteral("total_electrical_power"),
-            QStringLiteral("mep:total_electrical_power"),
-            round3(oldTotalKw),
-            round3(newTotalKw),
-            QStringLiteral("kW")
-        });
-    }
-
-    if (oldIr.mep.heating.toJson() != newIr.mep.heating.toJson() ||
-        oldIr.mep.heating.present != newIr.mep.heating.present) {
-        appendUniqueStr(report.elementsModified, QStringLiteral("mep:heating"));
-        changedTokens.insert(QStringLiteral("mep"));
-        if (std::abs(oldIr.mep.heating.designHeatLossKw - newIr.mep.heating.designHeatLossKw) > kDiffEps) {
-            report.derivedDeltas.append(AiDerivedDelta{
-                QStringLiteral("heating_load"),
-                QStringLiteral("mep:heating"),
-                round3(oldIr.mep.heating.designHeatLossKw),
-                round3(newIr.mep.heating.designHeatLossKw),
-                QStringLiteral("kW")
-            });
         }
     }
 
     report.hasChanges = (report.oldIrSha256 != report.newIrSha256) ||
-                        !report.axesChanged.isEmpty() ||
-                        !report.levelsChanged.isEmpty() ||
-                        !report.elementsAdded.isEmpty() ||
-                        !report.elementsRemoved.isEmpty() ||
-                        !report.elementsModified.isEmpty();
+                        (oldTwin.domain != newTwin.domain) ||
+                        (oldTwin.schemaVersion != newTwin.schemaVersion) ||
+                        !report.parametersChanged.isEmpty() ||
+                        !report.datumsChanged.isEmpty() ||
+                        !report.nodesAdded.isEmpty() ||
+                        !report.nodesRemoved.isEmpty() ||
+                        !report.nodesModified.isEmpty() ||
+                        !report.constraintsChanged.isEmpty() ||
+                        !report.derivedDeltas.isEmpty();
 
     if (report.hasChanges) {
         changedTokens.insert(QStringLiteral("twin"));
-        const QList<AiTwinArtifact> &artList = !newIr.artifacts.isEmpty() ? newIr.artifacts : oldIr.artifacts;
+        const QList<AiTwinArtifact> &artList = !newTwin.artifacts.isEmpty() ? newTwin.artifacts : oldTwin.artifacts;
         const QList<int> topoOrder = topologicalOrderIndices(artList);
         QSet<QString> staleIds;
 
@@ -1016,7 +1042,7 @@ QString AiProjectTwinSync::computeFileSha256(const QString &filePath, QString *e
 }
 
 QString AiProjectTwinSync::inferProjectRootDir(const QString &twinFilePath,
-                                               const AiBuildingIr &ir,
+                                               const AiProjectTwin &twin,
                                                const QString &explicitRootDir)
 {
     if (!explicitRootDir.trimmed().isEmpty()) {
@@ -1035,10 +1061,10 @@ QString AiProjectTwinSync::inferProjectRootDir(const QString &twinFilePath,
         }
     }
     QDir up = parentDir;
-    if (!ir.artifacts.isEmpty() && up.cdUp()) {
+    if (!twin.artifacts.isEmpty() && up.cdUp()) {
         int hitsParent = 0;
         int hitsUp = 0;
-        for (const AiTwinArtifact &a : ir.artifacts) {
+        for (const AiTwinArtifact &a : twin.artifacts) {
             if (QFileInfo::exists(parentDir.filePath(a.path))) ++hitsParent;
             if (QFileInfo::exists(up.filePath(a.path))) ++hitsUp;
         }
@@ -1075,21 +1101,22 @@ QString AiProjectTwinSync::findProjectTwinInFolder(const QString &folderPath, bo
     return QString();
 }
 
-AiProjectSyncReport AiProjectTwinSync::checkProjectSync(const AiBuildingIr &ir,
+AiProjectSyncReport AiProjectTwinSync::checkProjectSync(const AiProjectTwin &twin,
                                                         const QString &projectRootDir,
                                                         const AiSheetOverrides *overrides)
 {
     AiProjectSyncReport report;
     report.ok = true;
+    report.domain = twin.domain;
     report.projectRootDir = projectRootDir;
-    report.currentIrSha256 = ir.computeModelSha256();
-    report.totalArtifacts = static_cast<int>(ir.artifacts.size());
+    report.currentIrSha256 = twin.computeModelSha256();
+    report.totalArtifacts = static_cast<int>(twin.artifacts.size());
 
-    const QList<int> topoOrder = topologicalOrderIndices(ir.artifacts);
+    const QList<int> topoOrder = topologicalOrderIndices(twin.artifacts);
     QHash<QString, QString> stateByLowerId;
 
     for (int idx : topoOrder) {
-        const AiTwinArtifact &a = ir.artifacts[idx];
+        const AiTwinArtifact &a = twin.artifacts[idx];
         AiArtifactSyncStatus st;
         st.logicalId = a.logicalId;
         st.path = a.path;
@@ -1155,7 +1182,7 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSync(const AiBuildingIr &ir,
 
     if (overrides) {
         report.sheetOverridesCount = static_cast<int>(overrides->overrides.size());
-        report.orphanedOverrides = overrides->findOrphanedSemanticIds(ir);
+        report.orphanedOverrides = overrides->findOrphanedSemanticIds(twin);
     }
 
     report.inSync = (report.staleCount == 0 && report.missingCount == 0);
@@ -1166,9 +1193,9 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSyncFromFile(const QString &t
                                                                 const QString &explicitRootDir,
                                                                 const QString &explicitOverridesPath)
 {
-    AiBuildingIr ir;
+    AiProjectTwin twin;
     QString err;
-    if (!AiBuildingIr::loadFromFile(twinFilePath, ir, &err)) {
+    if (!AiProjectTwin::loadFromFile(twinFilePath, twin, &err)) {
         AiProjectSyncReport fail;
         fail.ok = false;
         fail.error = err;
@@ -1176,7 +1203,7 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSyncFromFile(const QString &t
         return fail;
     }
 
-    const QString rootDir = inferProjectRootDir(twinFilePath, ir, explicitRootDir);
+    const QString rootDir = inferProjectRootDir(twinFilePath, twin, explicitRootDir);
     AiSheetOverrides ov;
     bool hasOverrides = false;
 
@@ -1184,6 +1211,7 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSyncFromFile(const QString &t
         if (!AiSheetOverrides::loadFromFile(explicitOverridesPath, ov, &err)) {
             AiProjectSyncReport fail;
             fail.ok = false;
+            fail.domain = twin.domain;
             fail.error = err;
             fail.twinPath = twinFilePath;
             fail.projectRootDir = rootDir;
@@ -1202,6 +1230,7 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSyncFromFile(const QString &t
                 if (!AiSheetOverrides::loadFromFile(cand, ov, &err)) {
                     AiProjectSyncReport fail;
                     fail.ok = false;
+                    fail.domain = twin.domain;
                     fail.error = err;
                     fail.twinPath = twinFilePath;
                     fail.projectRootDir = rootDir;
@@ -1213,17 +1242,17 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSyncFromFile(const QString &t
         }
     }
 
-    AiProjectSyncReport report = checkProjectSync(ir, rootDir, hasOverrides ? &ov : nullptr);
+    AiProjectSyncReport report = checkProjectSync(twin, rootDir, hasOverrides ? &ov : nullptr);
     report.twinPath = QDir::cleanPath(QFileInfo(twinFilePath).absoluteFilePath());
     return report;
 }
 
-bool AiProjectTwinSync::stampArtifactSynced(AiBuildingIr &ir,
+bool AiProjectTwinSync::stampArtifactSynced(AiProjectTwin &twin,
                                             const QString &logicalId,
                                             const QString &projectRootDir,
                                             QString *errOut)
 {
-    AiTwinArtifact *art = ir.findArtifactMutable(logicalId);
+    AiTwinArtifact *art = twin.findArtifactMutable(logicalId);
     if (!art) {
         if (errOut) *errOut = QStringLiteral("Артефакт '%1' не найден в реестре.").arg(logicalId);
         return false;
@@ -1235,7 +1264,7 @@ bool AiProjectTwinSync::stampArtifactSynced(AiBuildingIr &ir,
     if (fileHash.isEmpty()) {
         return false;
     }
-    art->sourceIrSha256 = ir.computeModelSha256();
+    art->sourceIrSha256 = twin.computeModelSha256();
     art->fileSha256 = fileHash;
     art->status = QStringLiteral("up_to_date");
     return true;
@@ -1246,14 +1275,15 @@ bool AiProjectTwinSync::isIrManagedLayer(const QString &layerName)
     return layerName.trimmed().startsWith(QLatin1String("IR_"), Qt::CaseInsensitive);
 }
 
-AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
+AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiProjectTwin &twin,
                                                   const AiProjectSyncReport &syncReport,
                                                   const AiSheetOverrides *overrides)
 {
     AiCascadePlan plan;
     plan.ok = syncReport.ok;
     plan.requiresUserApproval = true;
-    plan.irSha256 = ir.computeModelSha256();
+    plan.domain = twin.domain;
+    plan.irSha256 = twin.computeModelSha256();
     plan.projectRootDir = syncReport.projectRootDir;
 
     int seq = 0;
@@ -1268,8 +1298,10 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
         step.path = st.path;
         step.kind = st.kind;
         step.action = cascadeActionForKind(st.kind);
-        step.preservesUserLayers = (st.kind == QLatin1String("dwg"));
-        step.appliesSheetOverrides = (st.kind == QLatin1String("dwg") && overrides != nullptr && !overrides->overrides.isEmpty());
+        step.preservesUserLayers = (normKey(st.kind) == QLatin1String("dwg"));
+        step.appliesSheetOverrides = (normKey(st.kind) == QLatin1String("dwg") &&
+                                      overrides != nullptr &&
+                                      !overrides->overrides.isEmpty());
         step.reason = st.reason;
         plan.steps.append(step);
     }
@@ -1278,103 +1310,81 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
         plan.summary = QStringLiteral("Все артефакты актуальны, каскадное обновление не требуется.");
     } else {
         plan.summary = QStringLiteral("Подготовлен план каскадного обновления (%1 шаг.) через AiDraftTransaction с сохранением пользовательских слоёв.")
-                           .arg(plan.steps.size());
+                           .arg(static_cast<int>(plan.steps.size()));
     }
     return plan;
 }
 
-AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiBuildingIr &ir,
+AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiProjectTwin &twin,
                                                          const AiProjectSyncReport *syncReport,
                                                          int maxTokens)
 {
     AiProjectDigest out;
-    out.irSha256 = ir.computeModelSha256();
+    out.domain = twin.domain;
+    out.irSha256 = twin.computeModelSha256();
 
-    auto buildHeaderAndGrid = [&]() -> QString {
+    const auto pack = AiTwinDomainRegistry::instance().findPack(twin.domain);
+
+    auto buildHeaderAndDatums = [&]() -> QString {
         QStringList lines;
-        lines << QStringLiteral("## Project Twin: %1 — %2").arg(ir.project.code, ir.project.name);
-        lines << QStringLiteral("- Стадия: %1 | Профиль: %2 | IR SHA-256: `%3`")
-                     .arg(ir.project.stage, ir.project.standardsProfile, out.irSha256.left(12));
-        const double declArea = ir.totalDeclaredRoomAreaM2();
-        lines << QStringLiteral("- Площадь: %1 м² (помещений: %2) | Сетка X/Y: %3×%4 | Уровней: %5")
-                     .arg(declArea, 0, 'f', 1)
-                     .arg(ir.rooms.size())
-                     .arg(ir.grid.x.size())
-                     .arg(ir.grid.y.size())
-                     .arg(ir.levels.size());
+        const QString title = (!twin.project.code.isEmpty() && !twin.project.name.isEmpty())
+            ? QStringLiteral("%1 — %2").arg(twin.project.code, twin.project.name)
+            : (!twin.project.name.isEmpty() ? twin.project.name : twin.project.code);
+        lines << QStringLiteral("## Project Twin: %1").arg(title.isEmpty() ? QStringLiteral("untitled") : title);
+        lines << QStringLiteral("- Домен: %1 | Стадия: %2 | Профиль: %3 | Ед.: %4 | IR SHA-256: `%5`")
+                     .arg(twin.domain.isEmpty() ? QStringLiteral("generic") : twin.domain,
+                          twin.project.stage.isEmpty() ? QStringLiteral("-") : twin.project.stage,
+                          twin.project.standardsProfile.isEmpty() ? QStringLiteral("-") : twin.project.standardsProfile,
+                          twin.project.units.isEmpty() ? QStringLiteral("mm") : twin.project.units,
+                          out.irSha256.left(12));
 
-        QStringList xParts, yParts;
-        for (const AiGridAxis &ax : ir.grid.x) xParts << QStringLiteral("%1=%2").arg(ax.id, formatAxisCoord(ax.coordMm));
-        for (const AiGridAxis &ax : ir.grid.y) yParts << QStringLiteral("%1=%2").arg(ax.id, formatAxisCoord(ax.coordMm));
-        lines << QStringLiteral("- Оси X (мм): %1").arg(xParts.join(QStringLiteral(", ")));
-        lines << QStringLiteral("- Оси Y (мм): %1").arg(yParts.join(QStringLiteral(", ")));
-
-        QStringList lvlParts;
-        for (const AiBuildingLevel &l : ir.levels) {
-            lvlParts << QStringLiteral("%1(%2: z=%3, h=%4)").arg(l.id, l.name)
-                            .arg(formatAxisCoord(l.elevationMm))
-                            .arg(formatAxisCoord(l.clearHeightMm));
+        QString statsLine = QStringLiteral("- Базовая структура: параметров=%1 | Datums X/Y/Z=%2/%3/%4 | узлов=%5 | ограничений=%6")
+                                .arg(static_cast<int>(twin.parameters.size()))
+                                .arg(static_cast<int>(twin.datums.x.size()))
+                                .arg(static_cast<int>(twin.datums.y.size()))
+                                .arg(static_cast<int>(twin.datums.z.size()))
+                                .arg(static_cast<int>(twin.nodes.size()))
+                                .arg(static_cast<int>(twin.constraints.size()));
+        if (!twin.project.metrics.isEmpty()) {
+            QStringList metricParts;
+            const QStringList keys = twin.project.metrics.keys();
+            for (const QString &mk : keys) {
+                metricParts << QStringLiteral("%1=%2").arg(mk, formatJsonValueCompact(twin.project.metrics.value(mk)));
+            }
+            statsLine += QStringLiteral(" | Метрики: %1").arg(metricParts.join(QStringLiteral(", ")));
         }
-        lines << QStringLiteral("- Уровни: %1").arg(lvlParts.join(QStringLiteral("; ")));
+        lines << statsLine;
+
+        if (!twin.datums.x.isEmpty()) {
+            QStringList xParts;
+            for (const AiDatumAxis &ax : twin.datums.x) {
+                xParts << QStringLiteral("%1=%2").arg(ax.id, formatCoord(ax.coordMm));
+            }
+            lines << QStringLiteral("- Datums X (мм): %1").arg(xParts.join(QStringLiteral(", ")));
+        }
+        if (!twin.datums.y.isEmpty()) {
+            QStringList yParts;
+            for (const AiDatumAxis &ax : twin.datums.y) {
+                yParts << QStringLiteral("%1=%2").arg(ax.id, formatCoord(ax.coordMm));
+            }
+            lines << QStringLiteral("- Datums Y (мм): %1").arg(yParts.join(QStringLiteral(", ")));
+        }
+        if (!twin.datums.z.isEmpty()) {
+            QStringList zParts;
+            for (const AiDatumAxis &ax : twin.datums.z) {
+                if (!ax.name.isEmpty() && ax.name != ax.id) {
+                    zParts << QStringLiteral("%1(%2=%3)").arg(ax.id, ax.name, formatCoord(ax.coordMm));
+                } else {
+                    zParts << QStringLiteral("%1=%2").arg(ax.id, formatCoord(ax.coordMm));
+                }
+            }
+            lines << QStringLiteral("- Datums Z (мм): %1").arg(zParts.join(QStringLiteral("; ")));
+        }
         return lines.join(QLatin1Char('\n'));
     };
 
-    auto buildDetails = [&](bool includeRoomsList, bool includeMepGroups) -> QString {
+    auto buildSyncSection = [&]() -> QString {
         QStringList lines;
-        lines << buildHeaderAndGrid();
-        lines << QStringLiteral("- Конструкции: типов стен=%1, стен=%2, проёмов=%3, шахт=%4")
-                     .arg(ir.wallTypes.size()).arg(ir.walls.size()).arg(ir.openings.size()).arg(ir.shafts.size());
-
-        if (!ir.shafts.isEmpty()) {
-            QStringList shParts;
-            for (const AiBuildingShaft &s : ir.shafts) {
-                AiRectMm r;
-                if (ir.resolveShaftBounds(s, r)) {
-                    shParts << QStringLiteral("%1(%2 [%3]: %4..%5 x %6..%7)")
-                                   .arg(s.id, s.kind, s.levels.join(QLatin1Char(',')))
-                                   .arg(formatAxisCoord(r.minX), formatAxisCoord(r.maxX),
-                                        formatAxisCoord(r.minY), formatAxisCoord(r.maxY));
-                }
-            }
-            if (!shParts.isEmpty()) {
-                lines << QStringLiteral("- Шахты: %1").arg(shParts.join(QStringLiteral("; ")));
-            }
-        }
-
-        if (includeRoomsList && !ir.rooms.isEmpty()) {
-            QStringList rParts;
-            for (const AiBuildingRoom &r : ir.rooms) {
-                rParts << QStringLiteral("%1(%2, %3): %4 м²")
-                              .arg(r.number.isEmpty() ? r.id : r.number, r.name, r.level)
-                              .arg(r.areaM2, 0, 'f', 1);
-            }
-            lines << QStringLiteral("- Помещения: %1").arg(rParts.join(QStringLiteral("; ")));
-        }
-
-        if (ir.roof.present) {
-            lines << QStringLiteral("- Кровля: %1, база %2, конёк %3 мм, уклон %4°")
-                         .arg(ir.roof.type, ir.roof.baseLevel)
-                         .arg(formatAxisCoord(ir.roof.ridgeElevationMm))
-                         .arg(ir.roof.slopeDeg, 0, 'f', 1);
-        }
-
-        if (ir.mep.present) {
-            lines << QStringLiteral("- Инженерия: щитов=%1, ЭОМ Pу=%2 кВт, теплопотери=%3 кВт, котёл=%4 кВт")
-                         .arg(ir.mep.electricalPanels.size())
-                         .arg(ir.totalElectricalPowerKw(), 0, 'f', 1)
-                         .arg(ir.mep.heating.designHeatLossKw, 0, 'f', 1)
-                         .arg(ir.mep.heating.boilerKw, 0, 'f', 1);
-            if (includeMepGroups) {
-                for (const AiElectricalPanel &p : ir.mep.electricalPanels) {
-                    QStringList gParts;
-                    for (const AiElectricalGroup &g : p.groups) {
-                        gParts << QStringLiteral("%1=%2кВт(%3)").arg(g.id).arg(g.powerKw, 0, 'f', 1).arg(g.breaker);
-                    }
-                    lines << QStringLiteral("  - %1 (%2): %3").arg(p.id, p.name, gParts.join(QStringLiteral(", ")));
-                }
-            }
-        }
-
         if (syncReport) {
             lines << QStringLiteral("- Синхронизация: %1 (%2/%3 актуальны, устарело=%4, отсутствует=%5)")
                          .arg(syncReport->inSync ? QStringLiteral("IN_SYNC") : QStringLiteral("OUT_OF_SYNC"))
@@ -1388,18 +1398,90 @@ AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiBuildingIr &ir,
             if (!syncReport->missingArtifacts.isEmpty()) {
                 lines << QStringLiteral("  - Отсутствуют: %1").arg(syncReport->missingArtifacts.join(QStringLiteral(", ")));
             }
-        } else if (!ir.artifacts.isEmpty()) {
+        } else if (!twin.artifacts.isEmpty()) {
             QStringList artParts;
-            for (const AiTwinArtifact &a : ir.artifacts) {
+            for (const AiTwinArtifact &a : twin.artifacts) {
                 artParts << QStringLiteral("%1[%2]").arg(a.path, a.status);
             }
-            lines << QStringLiteral("- Артефакты (%1): %2").arg(ir.artifacts.size()).arg(artParts.join(QStringLiteral(", ")));
+            lines << QStringLiteral("- Артефакты (%1): %2")
+                         .arg(static_cast<int>(twin.artifacts.size()))
+                         .arg(artParts.join(QStringLiteral(", ")));
         }
-
         return lines.join(QLatin1Char('\n'));
     };
 
-    const QString fullMd = buildDetails(true, true);
+    auto buildFullOrMid = [&](bool includeNodesAndConstraints, bool includeDomainBlock) -> QString {
+        QStringList blocks;
+        blocks << buildHeaderAndDatums();
+
+        if (!twin.parameters.isEmpty()) {
+            QStringList pParts;
+            for (auto it = twin.parameters.cbegin(); it != twin.parameters.cend(); ++it) {
+                const QString name = it.value().name.isEmpty() ? it.key() : it.value().name;
+                const QString unitSuffix = it.value().unit.isEmpty() ? QString() : (QStringLiteral(" ") + it.value().unit);
+                pParts << QStringLiteral("%1=%2%3").arg(name, formatJsonValueCompact(it.value().value), unitSuffix);
+            }
+            blocks << QStringLiteral("- Параметры: %1").arg(pParts.join(QStringLiteral(", ")));
+        }
+
+        if (includeNodesAndConstraints) {
+            if (!twin.nodes.isEmpty()) {
+                QStringList nParts;
+                if (twin.nodes.size() <= 16) {
+                    for (const AiTwinNode &n : twin.nodes) {
+                        QString item = n.id;
+                        if (!n.kind.isEmpty()) item += QStringLiteral("[%1]").arg(n.kind);
+                        if (!n.datumRef.isEmpty()) item += QStringLiteral("@%1").arg(n.datumRef);
+                        nParts << item;
+                    }
+                    blocks << QStringLiteral("- Узлы: %1").arg(nParts.join(QStringLiteral("; ")));
+                } else {
+                    QHash<QString, int> byKind;
+                    for (const AiTwinNode &n : twin.nodes) {
+                        const QString k = n.kind.isEmpty() ? QStringLiteral("node") : n.kind;
+                        byKind[k] = byKind.value(k, 0) + 1;
+                    }
+                    QStringList keys = byKind.keys();
+                    std::sort(keys.begin(), keys.end());
+                    for (const QString &k : keys) {
+                        nParts << QStringLiteral("%1=%2").arg(k).arg(byKind.value(k));
+                    }
+                    blocks << QStringLiteral("- Узлы по типам: %1").arg(nParts.join(QStringLiteral(", ")));
+                }
+            }
+            if (!twin.constraints.isEmpty()) {
+                QStringList cParts;
+                for (const AiTwinConstraint &c : twin.constraints) {
+                    cParts << QStringLiteral("%1(%2: %3->%4)").arg(c.id, c.kind, c.sourceId, c.targetId);
+                }
+                blocks << QStringLiteral("- Ограничения: %1").arg(cParts.join(QStringLiteral("; ")));
+            }
+        }
+
+        if (includeDomainBlock) {
+            if (pack) {
+                const QString domainMd = pack->formatDomainDigest(twin).trimmed();
+                if (!domainMd.isEmpty()) {
+                    blocks << domainMd;
+                }
+            } else if (!twin.domainData.isEmpty()) {
+                QStringList dParts;
+                const QStringList keys = twin.domainData.keys();
+                for (const QString &dk : keys) {
+                    dParts << QStringLiteral("%1=%2").arg(dk, formatJsonValueCompact(twin.domainData.value(dk)));
+                }
+                blocks << QStringLiteral("- Доменные данные: %1").arg(dParts.join(QStringLiteral(", ")));
+            }
+        }
+
+        const QString syncSec = buildSyncSection();
+        if (!syncSec.isEmpty()) {
+            blocks << syncSec;
+        }
+        return blocks.join(QLatin1Char('\n'));
+    };
+
+    const QString fullMd = buildFullOrMid(true, true);
     if (AiContextBudgetManager::estimateTextTokens(fullMd) <= maxTokens) {
         out.markdown = fullMd;
         out.estimatedTokens = AiContextBudgetManager::estimateTextTokens(out.markdown);
@@ -1407,7 +1489,7 @@ AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiBuildingIr &ir,
         return out;
     }
 
-    const QString midMd = buildDetails(true, false);
+    const QString midMd = buildFullOrMid(false, true);
     if (AiContextBudgetManager::estimateTextTokens(midMd) <= maxTokens) {
         out.markdown = midMd;
         out.estimatedTokens = AiContextBudgetManager::estimateTextTokens(out.markdown);
@@ -1415,7 +1497,7 @@ AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiBuildingIr &ir,
         return out;
     }
 
-    const QString compactMd = buildDetails(false, false);
+    const QString compactMd = buildFullOrMid(false, false);
     if (AiContextBudgetManager::estimateTextTokens(compactMd) <= maxTokens) {
         out.markdown = compactMd;
         out.estimatedTokens = AiContextBudgetManager::estimateTextTokens(out.markdown);
@@ -1424,7 +1506,7 @@ AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiBuildingIr &ir,
     }
 
     bool trimmed = false;
-    out.markdown = fitMarkdownToTokenBudget(buildHeaderAndGrid(), maxTokens, trimmed);
+    out.markdown = fitMarkdownToTokenBudget(buildHeaderAndDatums(), maxTokens, trimmed);
     out.estimatedTokens = AiContextBudgetManager::estimateTextTokens(out.markdown);
     out.truncated = true;
     return out;
