@@ -1,0 +1,345 @@
+#ifndef AIBUILDINGIR_H
+#define AIBUILDINGIR_H
+
+#include "AiCore_global.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+
+struct AICORE_EXPORT AiPoint2dMm
+{
+    double xMm = 0.0;
+    double yMm = 0.0;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiRectMm
+{
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+
+    bool isValid() const;
+    double widthMm() const;
+    double depthMm() const;
+    double areaM2() const;
+    QJsonArray toJsonArray() const;
+    static bool fromJsonArray(const QJsonArray &arr, AiRectMm &out);
+};
+
+struct AICORE_EXPORT AiProjectMeta
+{
+    QString code;
+    QString name;
+    QString stage;
+    QString units = QStringLiteral("mm");
+    QString standardsProfile = QStringLiteral("RU_GOST");
+    bool hasTotalAreaM2 = false;
+    double totalAreaM2 = 0.0;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiProjectMeta &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiGridAxis
+{
+    QString id;
+    double coordMm = 0.0;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiGridAxis &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingGrid
+{
+    QList<AiGridAxis> x;
+    QList<AiGridAxis> y;
+
+    const AiGridAxis *findAxisX(const QString &id) const;
+    const AiGridAxis *findAxisY(const QString &id) const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingGrid &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiAxisAnchor
+{
+    QString axisX;
+    QString axisY;
+    double dxMm = 0.0;
+    double dyMm = 0.0;
+    bool hasDx = false;
+    bool hasDy = false;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiAxisAnchor &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingLevel
+{
+    QString id;
+    QString name;
+    double elevationMm = 0.0;
+    double slabThicknessMm = 0.0;
+    double clearHeightMm = 0.0;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingLevel &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiWallType
+{
+    QString id;
+    double thicknessMm = 0.0;
+    bool loadBearing = false;
+    QString material;
+    QString layer;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiWallType &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingWall
+{
+    QString id;
+    QString level;
+    QString type;
+    AiAxisAnchor from;
+    AiAxisAnchor to;
+    QString heightToLevel;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingWall &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingOpening
+{
+    QString id;
+    QString mark;
+    QString kind;
+    QString hostWallId;
+    double offsetMm = 0.0;
+    double widthMm = 0.0;
+    double heightMm = 0.0;
+    double sillMm = 0.0;
+    QString swing;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingOpening &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingShaft
+{
+    QString id;
+    QString kind;
+    QStringList levels;
+    AiAxisAnchor anchor;
+    double widthMm = 0.0;
+    double depthMm = 0.0;
+    QJsonObject meta;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingShaft &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiRoomBoundsAxes
+{
+    bool valid = false;
+    AiAxisAnchor minAnchor;
+    AiAxisAnchor maxAnchor;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiRoomBoundsAxes &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingRoom
+{
+    QString id;
+    QString number;
+    QString name;
+    QString level;
+    bool hasBoundsMm = false;
+    AiRectMm boundsMm;
+    AiRoomBoundsAxes boundsAxes;
+    QStringList wallIds;
+    double areaM2 = 0.0;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingRoom &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingRoof
+{
+    bool present = false;
+    QString type;
+    QString baseLevel;
+    double ridgeElevationMm = 0.0;
+    double slopeDeg = 0.0;
+    double overhangMm = 0.0;
+    QString ridgeAxis;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingRoof &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiElectricalGroup
+{
+    QString id;
+    QString name;
+    double powerKw = 0.0;
+    double voltageV = 230.0;
+    QString breaker;
+    QString cable;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiElectricalGroup &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiElectricalPanel
+{
+    QString id;
+    QString name;
+    QString level;
+    QString hostWallId;
+    double offsetMm = 0.0;
+    double voltageV = 400.0;
+    double cosPhi = 0.92;
+    double demandFactor = 0.0;
+    double maxPowerKw = 0.0;
+    QString mainBreaker;
+    QString inputCable;
+    QList<AiElectricalGroup> groups;
+
+    double totalInstalledPowerKw() const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiElectricalPanel &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiHeatingSpec
+{
+    bool present = false;
+    double designHeatLossKw = 0.0;
+    double boilerKw = 0.0;
+    QString boilerRoomId;
+    int radiatorsCount = 0;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingMep
+{
+    bool present = false;
+    QList<AiElectricalPanel> electricalPanels;
+    AiHeatingSpec heating;
+
+    double totalElectricalPowerKw() const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingMep &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiTwinArtifact
+{
+    QString logicalId;
+    QString path;
+    QString kind;
+    QStringList dependsOn;
+    QString sourceIrSha256;
+    QString fileSha256;
+    QString status;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiTwinArtifact &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiResolvedWall
+{
+    QString id;
+    QString level;
+    QString type;
+    double thicknessMm = 0.0;
+    bool loadBearing = false;
+    AiPoint2dMm startMm;
+    AiPoint2dMm endMm;
+    double lengthMm = 0.0;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiIrValidationIssue
+{
+    QString severity; // "error" | "warning"
+    int rule = 0;     // 1..6 from BUILDING_IR_V1.md
+    QString code;
+    QString elementId;
+    QString message;
+    QJsonObject details;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiIrValidationReport
+{
+    bool ok = false;
+    QString irSha256;
+    QList<AiIrValidationIssue> errors;
+    QList<AiIrValidationIssue> warnings;
+    QJsonObject summary;
+
+    QJsonObject toJson() const;
+};
+
+class AICORE_EXPORT AiBuildingIr
+{
+public:
+    static constexpr int kSupportedSchemaVersion = 1;
+
+    int schemaVersion = kSupportedSchemaVersion;
+    AiProjectMeta project;
+    AiBuildingGrid grid;
+    QList<AiBuildingLevel> levels;
+    QList<AiWallType> wallTypes;
+    QList<AiBuildingWall> walls;
+    QList<AiBuildingOpening> openings;
+    QList<AiBuildingShaft> shafts;
+    QList<AiBuildingRoom> rooms;
+    AiBuildingRoof roof;
+    AiBuildingMep mep;
+    QList<AiTwinArtifact> artifacts;
+
+    QJsonObject toJson(bool includeArtifacts = true) const;
+    QByteArray toCanonicalModelJson() const;
+    QString computeModelSha256() const;
+
+    static bool fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *errOut = nullptr);
+    static bool loadFromFile(const QString &filePath, AiBuildingIr &out, QString *errOut = nullptr);
+    bool saveToFile(const QString &filePath, QString *errOut = nullptr) const;
+
+    bool resolveAnchor(const AiAxisAnchor &anchor, AiPoint2dMm &out, QString *errOut = nullptr) const;
+    bool resolveWall(const AiBuildingWall &wall, AiResolvedWall &out, QString *errOut = nullptr) const;
+    bool resolveRoomBounds(const AiBuildingRoom &room, AiRectMm &out, QString *errOut = nullptr) const;
+    bool resolveShaftBounds(const AiBuildingShaft &shaft, AiRectMm &out, QString *errOut = nullptr) const;
+
+    const AiBuildingLevel *findLevel(const QString &id) const;
+    const AiWallType *findWallType(const QString &id) const;
+    const AiBuildingWall *findWall(const QString &id) const;
+    const AiBuildingOpening *findOpening(const QString &id) const;
+    const AiBuildingShaft *findShaft(const QString &id) const;
+    const AiBuildingRoom *findRoom(const QString &id) const;
+    const AiElectricalPanel *findPanel(const QString &id) const;
+    const AiTwinArtifact *findArtifact(const QString &logicalId) const;
+    AiTwinArtifact *findArtifactMutable(const QString &logicalId);
+
+    double totalDeclaredRoomAreaM2() const;
+    double totalComputedRoomAreaM2() const;
+    double totalElectricalPowerKw() const;
+    QJsonObject buildInspectSummary(bool includeResolvedGeometry = true) const;
+
+    AiIrValidationReport validate() const;
+};
+
+#endif // AIBUILDINGIR_H

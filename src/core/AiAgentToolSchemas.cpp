@@ -1341,6 +1341,52 @@ QJsonArray AiAgentService::coreToolDefinitions()
         },
         {"volume_code", "output_dir", "volume_base_name", "entries"}));
 
+    tools.append(makeToolDef(
+        "inspect_project_twin",
+        "Load and inspect a Building IR v1 project_twin.json model (or inline twin_json): resolves AxisAnchor grid coordinates in mm, computes room areas and MEP power totals, and optionally builds a compact (~1-2k token) cross-chat project digest.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Optional local project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
+            {"include_resolved_geometry", propBool("Include resolved wall/shaft/room coordinates in mm (default true).")},
+            {"include_digest", propBool("Include compact project digest for cross-chat memory (default true).")},
+            {"digest_max_tokens", propInt("Maximum estimated tokens for compact project digest (default 1800).")}
+        }));
+
+    tools.append(makeToolDef(
+        "validate_project_twin",
+        "Run deterministic 6-rule Building IR v1 validation on project_twin.json (or inline twin_json): unique case-insensitive IDs, strict axis/level monotonicity (>=2000 mm storey height), host_wall_id/axis/level references, openings within wall bounds without overlaps (min 100 mm pier), through-floor stair & wet_mep shafts, and room area / MEP load consistency.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Optional local project folder containing project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")}
+        }));
+
+    tools.append(makeToolDef(
+        "diff_project_twin",
+        "Compute engineering semantic diff between two Building IR v1 versions (axes_changed, levels_changed, elements_added/removed/modified, derived_deltas for room areas/wall lengths/loads, and topologically ordered stale_artifacts[]).",
+        true, "bim",
+        QJsonObject{
+            {"file_path_old", propString("Local path to older/baseline project_twin.json.")},
+            {"file_path_new", propString("Local path to newer/revised project_twin.json.")},
+            {"old_twin", propObject("Optional inline older Building IR v1 JSON object.")},
+            {"new_twin", propObject("Optional inline newer Building IR v1 JSON object.")}
+        }));
+
+    tools.append(makeToolDef(
+        "check_project_sync",
+        "Check SHA-256 synchronization status of all project artifacts (DWG/IFC/XLSX/DOCX/PDF) against project_twin.json and dependency graph, detect external edits or missing files, validate sheet_overrides.json semantic IDs, and optionally emit a non-destructive cascade update plan.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path provided).")},
+            {"folder_path", propString("Optional project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"overrides_path", propString("Optional path to sheet_overrides.json (auto-detected if omitted).")},
+            {"include_cascade_plan", propBool("Include non-destructive cascade update plan requiring approval (default true).")},
+            {"include_digest", propBool("Include compact project digest reflecting sync state (default false).")}
+        }));
+
         return tools;
     }();
     return s_coreTools;
