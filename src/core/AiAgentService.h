@@ -50,6 +50,8 @@ private:
     QSet<QString> mHighScoreBuiltDwgs;
     QHash<QString, int> mBuildDwgLogicalCounts;
     QHash<QString, int> mHighScoreRebuildsAfterPass;
+    int mTotalBuildDwgCalls = 0;
+    int mSpatialQueriesSinceLastEdit = 0;
 };
 
 enum class AiToolScope {

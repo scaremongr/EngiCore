@@ -4316,6 +4316,82 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("plot01_04_multilayout_plot_settings_pdf_and_stitch");
             }
 
+            // Test: BENCH04 DrawingQualityScorer top_issues[] with handles/bbox & zero false crossings on axis/hatch layers
+            {
+                var docClean = new CadDocument();
+                var axLay = new ACadSharp.Tables.Layer("СПДС_Оси");
+                var wallLay = new ACadSharp.Tables.Layer("АР_Стены");
+                var hatchLay = new ACadSharp.Tables.Layer("АР_Штриховка");
+                var txtLay = new ACadSharp.Tables.Layer("АР_Тексты");
+                docClean.Layers.Add(axLay);
+                docClean.Layers.Add(wallLay);
+                docClean.Layers.Add(hatchLay);
+                docClean.Layers.Add(txtLay);
+
+                // Outer wall box & grid axis running right behind room title + hatch line behind room title
+                docClean.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10000, 0, 0)) { Layer = wallLay });
+                docClean.ModelSpace.Entities.Add(new Line(new XYZ(10000, 0, 0), new XYZ(10000, 8000, 0)) { Layer = wallLay });
+                docClean.ModelSpace.Entities.Add(new Line(new XYZ(10000, 8000, 0), new XYZ(0, 8000, 0)) { Layer = wallLay });
+                docClean.ModelSpace.Entities.Add(new Line(new XYZ(0, 8000, 0), new XYZ(0, 0, 0)) { Layer = wallLay });
+                docClean.ModelSpace.Entities.Add(new Line(new XYZ(4200, -1000, 0), new XYZ(4200, 9000, 0)) { Layer = axLay });
+                docClean.ModelSpace.Entities.Add(new Line(new XYZ(3000, 4000, 0), new XYZ(5500, 4000, 0)) { Layer = hatchLay });
+                docClean.ModelSpace.Entities.Add(new Circle(new XYZ(4200, -1300, 0), 300) { Layer = axLay });
+                docClean.ModelSpace.Entities.Add(new TextEntity { Value = "2", InsertPoint = new XYZ(4120, -1420, 0), Height = 250, Layer = axLay });
+                docClean.ModelSpace.Entities.Add(new TextEntity { Value = "103 Гостиная-кухня", InsertPoint = new XYZ(3400, 3900, 0), Height = 250, Layer = txtLay });
+
+                var qrCleanPlan = DrawingQualityScorer.EvaluateDocument(docClean);
+                Assert(qrCleanPlan.Value<int>("geometry_text_crossings") == 0 && qrCleanPlan.Value<int>("score") >= 90,
+                    $"BENCH04 clean plan with axis/hatch under room label must have 0 false crossings: {qrCleanPlan}");
+
+                // Case B: deliberate overlapping texts + wall crossing text + PaperSpace table crashing stamp -> sorted top_issues[]
+                var docBad = new CadDocument();
+                var wallLayBad = new ACadSharp.Tables.Layer("АР_Стены");
+                var txtLayBad = new ACadSharp.Tables.Layer("АР_Тексты");
+                docBad.Layers.Add(wallLayBad);
+                docBad.Layers.Add(txtLayBad);
+                docBad.ModelSpace.Entities.Add(new Line(new XYZ(0, 100, 0), new XYZ(2000, 100, 0)) { Layer = wallLayBad });
+                docBad.ModelSpace.Entities.Add(new TextEntity { Value = "Пересечение со стеной", InsertPoint = new XYZ(200, 40, 0), Height = 150, Layer = txtLayBad });
+                docBad.ModelSpace.Entities.Add(new TextEntity { Value = "Текст А", InsertPoint = new XYZ(500, 1000, 0), Height = 150, Layer = txtLayBad });
+                docBad.ModelSpace.Entities.Add(new TextEntity { Value = "Текст Б", InsertPoint = new XYZ(520, 1010, 0), Height = 150, Layer = txtLayBad });
+
+                var layP = new ACadSharp.Objects.Layout("Лист 1", "*Paper_Space90")
+                {
+                    TabOrder = 1,
+                    PaperWidth = 420.0,
+                    PaperHeight = 297.0,
+                    MinLimits = new XY(0, 0),
+                    MaxLimits = new XY(420, 297)
+                };
+                docBad.Layouts.Add(layP);
+                layP.UpdatePaperViewport();
+                var stampBlk = new ACadSharp.Tables.BlockRecord("Штамп_Тест");
+                stampBlk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(185, 0, 0)));
+                stampBlk.Entities.Add(new Line(new XYZ(185, 0, 0), new XYZ(185, 55, 0)));
+                stampBlk.Entities.Add(new Line(new XYZ(185, 55, 0), new XYZ(0, 55, 0)));
+                stampBlk.Entities.Add(new Line(new XYZ(0, 55, 0), new XYZ(0, 0, 0)));
+                docBad.BlockRecords.Add(stampBlk);
+                layP.AssociatedBlock.Entities.Add(new Insert(stampBlk) { InsertPoint = new XYZ(230, 5, 0) });
+                var crashTbl = new TableEntity { InsertPoint = new XYZ(250, 45, 0) };
+                crashTbl.Columns.Add(new TableEntity.Column { Width = 60 });
+                crashTbl.Rows.Add(new TableEntity.Row { Height = 20 });
+                layP.AssociatedBlock.Entities.Add(crashTbl);
+
+                var qrBad = DrawingQualityScorer.EvaluateDocument(docBad);
+                var topIssues = qrBad["top_issues"] as JArray;
+                Assert(topIssues != null && topIssues.Count >= 3 && topIssues.Count <= 8,
+                    $"BENCH04 expected 3..8 top_issues, got {qrBad}");
+                var firstIssue = topIssues[0] as JObject;
+                Assert(firstIssue != null &&
+                       firstIssue.Value<string>("severity") == "critical" &&
+                       firstIssue.Value<string>("kind") == "paper_space_collision" &&
+                       (firstIssue["handles"] as JArray)?.Count >= 1 &&
+                       (firstIssue["bbox"] as JArray)?.Count == 4 &&
+                       !string.IsNullOrEmpty(firstIssue.Value<string>("fix_hint")),
+                    $"BENCH04 expected critical paper_space_collision first with handles/bbox/fix_hint: {topIssues}");
+
+                passed.Add("bench04_scorer_top_issues_and_axis_no_false_crossing");
+            }
+
             swTotal.Stop();
             return new JObject
             {

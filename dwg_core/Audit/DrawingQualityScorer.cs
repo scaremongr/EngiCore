@@ -60,6 +60,24 @@ namespace AiDwgCore.Audit
             var oversizedTextSamples = new List<string>();
             var orphanRoomSamples = new List<string>();
             var dimStyleScales = new List<double>();
+            var issues = new List<(int rank, string kind, string severity, string layout, List<string> handles, Box2D bbox, string summary, string fixHint)>();
+
+            void AddIssue(string kind, string severity, string layout, IEnumerable<string> handles, Box2D bbox, string summary, string fixHint)
+            {
+                int rank = severity == "critical" ? 0 : (severity == "high" ? 1 : (severity == "medium" ? 2 : 3));
+                var hList = handles != null
+                    ? handles.Where(h => !string.IsNullOrWhiteSpace(h) && h != "0").Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToList()
+                    : new List<string>();
+                issues.Add((rank, kind, severity, layout ?? "", hList, bbox, summary ?? "", fixHint ?? ""));
+            }
+
+            Box2D UnionBoxes(Box2D a, Box2D b)
+            {
+                var u = Box2D.Empty;
+                if (a.IsValid) u.Include(a);
+                if (b.IsValid) u.Include(b);
+                return u;
+            }
 
             // 1. ModelSpace bounds, texts, block attributes, walls, dimensions, and structural/schematic line obstacles
             var modelBounds = Box2D.Empty;
@@ -124,10 +142,7 @@ namespace AiDwgCore.Audit
                 }
                 else if (ent is Line ln && modelLineSegs.Count <= 8000)
                 {
-                    if (lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        b.IsValid)
+                    if (!IsNonObstacleLayerForTextCrossing(lyr) && b.IsValid)
                     {
                         modelLineSegs.Add((new XY(ln.StartPoint.X, ln.StartPoint.Y), new XY(ln.EndPoint.X, ln.EndPoint.Y), b));
                     }
@@ -135,9 +150,7 @@ namespace AiDwgCore.Audit
                 else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
                 {
                     // Include BOTH open AND closed detail contours (rects, polygons, CSG cutouts, doubleLine)!
-                    if (lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    if (!IsNonObstacleLayerForTextCrossing(lyr) &&
                         modelLineSegs.Count < 8000)
                     {
                         int vc = lwp.Vertices.Count;
@@ -153,8 +166,7 @@ namespace AiDwgCore.Audit
                 }
                 else if (ent is Circle cir && cir.Radius > 1e-3 && modelLineSegs.Count < 8000)
                 {
-                    if (lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0)
+                    if (!IsNonObstacleLayerForTextCrossing(lyr))
                     {
                         const int steps = 24;
                         for (int ci = 0; ci < steps; ci++)
@@ -170,8 +182,7 @@ namespace AiDwgCore.Audit
                 }
                 else if (ent is Arc arc && arc.Radius > 1e-3 && modelLineSegs.Count < 8000)
                 {
-                    if (lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0)
+                    if (!IsNonObstacleLayerForTextCrossing(lyr))
                     {
                         double sweep = arc.EndAngle - arc.StartAngle;
                         while (sweep <= 0) sweep += 2.0 * Math.PI;
@@ -204,7 +215,19 @@ namespace AiDwgCore.Audit
                         int j = hit.Value;
                         if (j <= i) continue;
                         if (modelTexts[i].obb.Intersects(modelTexts[j].obb, Math.Min(modelTexts[i].height, modelTexts[j].height) * 0.05))
+                        {
                             textOverlaps++;
+                            if (textOverlaps <= 12)
+                            {
+                                string s1 = modelTexts[i].text.Length > 20 ? modelTexts[i].text.Substring(0, 19) + "…" : modelTexts[i].text;
+                                string s2 = modelTexts[j].text.Length > 20 ? modelTexts[j].text.Substring(0, 19) + "…" : modelTexts[j].text;
+                                AddIssue("text_overlap", "medium", "Model",
+                                    new[] { modelTexts[i].handle, modelTexts[j].handle },
+                                    UnionBoxes(modelTexts[i].aabb, modelTexts[j].aabb),
+                                    $"Наложение подписей «{s1}» и «{s2}» в ModelSpace",
+                                    "Сместите одну из подписей через modify_dwg_geometry(move) или уменьшите высоту текста.");
+                            }
+                        }
                     }
                 }
             }
@@ -215,7 +238,14 @@ namespace AiDwgCore.Audit
                 foreach (var ab in modelAttrBoxes)
                 {
                     if (BoxesOverlapWithMargin(tb, ab.box, 5.0))
+                    {
                         textOverlaps++;
+                        AddIssue("text_overlap", "high", "Model",
+                            new[] { ab.handle },
+                            UnionBoxes(tb, ab.box),
+                            $"Блок «{ab.label}» (#{ab.handle}) перекрывает таблицу в ModelSpace",
+                            "Сместите таблицу или блок через modify_dwg_geometry(move) либо вынесите таблицу на лист Paper Space.");
+                    }
                 }
             }
 
@@ -227,7 +257,7 @@ namespace AiDwgCore.Audit
                 for (int i = 0; i < Math.Min(modelTexts.Count, 400); i++)
                 {
                     var mt = modelTexts[i];
-                    if (mt.masked) continue; // BackgroundFill intentionally masks underlying linework
+                    if (mt.masked || IsNonObstacleLayerForTextCrossing(mt.layer)) continue; // BackgroundFill or auxiliary axis/dim annotation
                     // Shrink box slightly so touching a baseline/shelf/frame border doesn't trigger a false positive
                     var core = new Box2D(
                         mt.aabb.MinX + mt.height * 0.16,
@@ -251,10 +281,16 @@ namespace AiDwgCore.Audit
                     if (crossed)
                     {
                         geometryTextCrossings++;
+                        string snippet = mt.text.Length > 26 ? mt.text.Substring(0, 25) + "…" : mt.text;
                         if (crossedLabelSamples.Count < 4)
-                        {
-                            string snippet = mt.text.Length > 26 ? mt.text.Substring(0, 25) + "…" : mt.text;
                             crossedLabelSamples.Add($"«{snippet}» (#{mt.handle}, слой {mt.layer})");
+                        if (geometryTextCrossings <= 12)
+                        {
+                            AddIssue("geometry_text_crossing", "medium", "Model",
+                                new[] { mt.handle },
+                                mt.aabb,
+                                $"Подпись «{snippet}» (#{mt.handle}, слой {mt.layer}) перечеркнута геометрией",
+                                "Сместите подпись (modify_dwg_geometry move) или включите background_mask.");
                         }
                     }
                 }
@@ -288,7 +324,22 @@ namespace AiDwgCore.Audit
                         double overlap = Math.Min(aMax, bMax) - Math.Max(aMin, bMin);
                         double minSpan = Math.Min(aSpan, bMax - bMin);
                         if (minSpan > 10.0 && overlap > minSpan * 0.25)
+                        {
                             overlappingDimensions++;
+                            if (overlappingDimensions <= 8)
+                            {
+                                var dimBox = Box2D.Empty;
+                                dimBox.Include(new XY(a.FirstPoint.X, a.FirstPoint.Y));
+                                dimBox.Include(new XY(a.DefinitionPoint.X, a.DefinitionPoint.Y));
+                                dimBox.Include(new XY(b.FirstPoint.X, b.FirstPoint.Y));
+                                dimBox.Include(new XY(b.DefinitionPoint.X, b.DefinitionPoint.Y));
+                                AddIssue("overlapping_dimensions", "medium", "Model",
+                                    new[] { DwgHelpers.FormatHandle(a.Handle), DwgHelpers.FormatHandle(b.Handle) },
+                                    dimBox,
+                                    "Наложение параллельных размерных цепочек в ModelSpace",
+                                    "Разнесите размерные линии на шаг >= 8–10 мм (в бумагах) или удалите дубликат через modify_dwg_geometry.");
+                            }
+                        }
                     }
                 }
             }
@@ -306,6 +357,11 @@ namespace AiDwgCore.Audit
                         orphanRoomTags++;
                         if (orphanRoomSamples.Count < 4)
                             orphanRoomSamples.Add($"«{ab.label}» (#{ab.handle})");
+                        AddIssue("orphan_room_tag", "high", "Model",
+                            new[] { ab.handle },
+                            ab.box,
+                            $"Марка помещения «{ab.label}» (#{ab.handle}) за пределами контура стен",
+                            "Сместите марку внутрь помещения (modify_dwg_geometry move) или проверьте координаты rooms[].");
                     }
                 }
             }
@@ -328,45 +384,80 @@ namespace AiDwgCore.Audit
                     ? new Box2D(19.0, 4.0, lay.LayoutObj.MaxLimits.X - 4.0, lay.LayoutObj.MaxLimits.Y - 4.0)
                     : Box2D.Empty;
 
-                var tableBoxes = new List<Box2D>();
+                var tableBoxes = new List<(Box2D box, string handle)>();
                 foreach (var tbl in paperTables)
                 {
-                    tableOverflows += CountTableCellOverflows(tbl);
+                    int tblOv = CountTableCellOverflows(tbl);
+                    tableOverflows += tblOv;
                     double tw = tbl.Columns.Sum(c => c.Width);
                     double th = tbl.Rows.Sum(r => r.Height);
                     var tb = new Box2D(tbl.InsertPoint.X, tbl.InsertPoint.Y - th, tbl.InsertPoint.X + tw, tbl.InsertPoint.Y);
-                    tableBoxes.Add(tb);
+                    string tblH = DwgHelpers.FormatHandle(tbl.Handle);
+                    tableBoxes.Add((tb, tblH));
+                    if (tblOv > 0)
+                    {
+                        AddIssue("table_overflow", "high", lay.Name, new[] { tblH }, tb,
+                            $"Выход текста за границы в {tblOv} яч. таблицы на листе «{lay.Name}»",
+                            "Увеличьте ширину столбцов col_widths таблицы.");
+                    }
 
                     // Table crashing into Title Block or overflowing outside the sheet frame!
                     foreach (var st in paperStamps)
                     {
                         var sb = GeometryMath2D.ComputeEntityBounds(st, Xform2D.Identity);
                         if (sb.IsValid && BoxesOverlapWithMargin(tb, sb, 1.5))
+                        {
                             paperCollisions++;
+                            AddIssue("paper_space_collision", "critical", lay.Name,
+                                new[] { tblH, DwgHelpers.FormatHandle(st.Handle) },
+                                UnionBoxes(tb, sb),
+                                $"Таблица (#{tblH}) перекрывает штамп на листе «{lay.Name}»",
+                                "Переместите таблицу выше/левее через modify_dwg_geometry(move) или dock='top_right'.");
+                        }
                     }
                     if (sheetInnerFrame.IsValid &&
                         (tb.MinX < sheetInnerFrame.MinX - 1.0 || tb.MaxX > sheetInnerFrame.MaxX + 1.0 ||
                          tb.MinY < sheetInnerFrame.MinY - 1.0 || tb.MaxY > sheetInnerFrame.MaxY + 1.0))
                     {
                         paperCollisions++;
+                        AddIssue("paper_space_collision", "critical", lay.Name,
+                            new[] { tblH },
+                            tb,
+                            $"Таблица (#{tblH}) выходит за внутреннюю рамку листа «{lay.Name}»",
+                            "Сдвиньте таблицу внутрь рамки или увеличьте формат листа.");
                     }
                 }
 
                 // Check Paper Space notes (MText like "Общие указания") vs Tables, Stamps, and Viewports
-                var noteBoxes = new List<Box2D>();
+                var noteBoxes = new List<(Box2D box, string handle)>();
                 foreach (var nm in paperNotes)
                 {
                     string pl = DwgHelpers.GetMTextPlain(nm);
                     double wf = TextMetrics.ExtractMTextWidthFactor(nm);
                     var nb = TextMetrics.ComputeTextObb(pl, new XY(nm.InsertPoint.X, nm.InsertPoint.Y), nm.Height, wf, nm.Rotation, nm.AttachmentPoint, nm.RectangleWidth).ToAabb();
                     if (!nb.IsValid) continue;
-                    noteBoxes.Add(nb);
+                    string nmH = DwgHelpers.FormatHandle(nm.Handle);
+                    noteBoxes.Add((nb, nmH));
                     foreach (var tb in tableBoxes)
-                        if (BoxesOverlapWithMargin(nb, tb, 1.5)) paperCollisions++;
+                        if (BoxesOverlapWithMargin(nb, tb.box, 1.5))
+                        {
+                            paperCollisions++;
+                            AddIssue("paper_space_collision", "high", lay.Name,
+                                new[] { nmH, tb.handle }, UnionBoxes(nb, tb.box),
+                                $"Примечание (#{nmH}) наезжает на таблицу (#{tb.handle}) на листе «{lay.Name}»",
+                                "Сместите текст или таблицу в свободное поле листа.");
+                        }
                     foreach (var st in paperStamps)
                     {
                         var sb = GeometryMath2D.ComputeEntityBounds(st, Xform2D.Identity);
-                        if (sb.IsValid && BoxesOverlapWithMargin(nb, sb, 1.5)) paperCollisions++;
+                        if (sb.IsValid && BoxesOverlapWithMargin(nb, sb, 1.5))
+                        {
+                            paperCollisions++;
+                            AddIssue("paper_space_collision", "critical", lay.Name,
+                                new[] { nmH, DwgHelpers.FormatHandle(st.Handle) }, UnionBoxes(nb, sb),
+                                $"Примечание (#{nmH}) перекрывает штамп на листе «{lay.Name}»",
+                                "Переместите примечание выше основной надписи.");
+                        }
                     }
                 }
 
@@ -376,6 +467,7 @@ namespace AiDwgCore.Audit
                     double vpMinX = vp.Center.X - vpW * 0.5, vpMaxX = vp.Center.X + vpW * 0.5;
                     double vpMinY = vp.Center.Y - vpH * 0.5, vpMaxY = vp.Center.Y + vpH * 0.5;
                     var vpBox = new Box2D(vpMinX, vpMinY, vpMaxX, vpMaxY);
+                    string vpHdl = DwgHelpers.FormatHandle(vp.Handle);
 
                     double scaleDenom = vp.ViewHeight > 1e-4 ? (vp.ViewHeight / vpH) : 1.0;
                     double viewW = vpW * scaleDenom;
@@ -399,14 +491,34 @@ namespace AiDwgCore.Audit
 
                     // Check collisions between this Viewport and Paper Space tables / notes / stamps
                     foreach (var tb in tableBoxes)
-                        if (BoxesOverlapWithMargin(vpBox, tb, 1.5)) paperCollisions++;
+                        if (BoxesOverlapWithMargin(vpBox, tb.box, 1.5))
+                        {
+                            paperCollisions++;
+                            AddIssue("paper_space_collision", "high", lay.Name,
+                                new[] { vpHdl, tb.handle }, UnionBoxes(vpBox, tb.box),
+                                $"Видовой экран (#{vpHdl}) перекрывает таблицу (#{tb.handle}) на листе «{lay.Name}»",
+                                "Уменьшите видовой экран (viewport_rect) или перенесите таблицу (dock='top_right').");
+                        }
                     foreach (var nb in noteBoxes)
-                        if (BoxesOverlapWithMargin(vpBox, nb, 1.5)) paperCollisions++;
+                        if (BoxesOverlapWithMargin(vpBox, nb.box, 1.5))
+                        {
+                            paperCollisions++;
+                            AddIssue("paper_space_collision", "high", lay.Name,
+                                new[] { vpHdl, nb.handle }, UnionBoxes(vpBox, nb.box),
+                                $"Видовой экран (#{vpHdl}) перекрывает примечания (#{nb.handle}) на листе «{lay.Name}»",
+                                "Сдвиньте примечания или подрежьте область видового экрана.");
+                        }
                     foreach (var st in paperStamps)
                     {
                         var sb = GeometryMath2D.ComputeEntityBounds(st, Xform2D.Identity);
                         if (sb.IsValid && BoxesOverlapWithMargin(vpBox, sb, 2.0))
+                        {
                             paperCollisions++;
+                            AddIssue("paper_space_collision", "critical", lay.Name,
+                                new[] { vpHdl, DwgHelpers.FormatHandle(st.Handle) }, UnionBoxes(vpBox, sb),
+                                $"Видовой экран (#{vpHdl}) заходит на штамп на листе «{lay.Name}»",
+                                "Уменьшите высоту видового экрана выше зоны штампа.");
+                        }
                     }
 
                     // Check tiny (< 1.35 mm) AND oversized (> 14.5 mm) text on paper for texts visible inside this Viewport!
@@ -421,14 +533,24 @@ namespace AiDwgCore.Audit
                                 tinyPaperTexts++;
                                 if (tinyTextSamples.Count < 3)
                                     tinyTextSamples.Add($"#{mt.handle} ({paperMm:0.0} мм)");
+                                if (tinyPaperTexts <= 4)
+                                {
+                                    AddIssue("tiny_paper_text", "low", lay.Name, new[] { mt.handle }, mt.aabb,
+                                        $"Мелкий текст #{mt.handle} ({paperMm:0.0} мм на листе «{lay.Name}»)",
+                                        "Увеличьте высоту текста (height) или укрупните масштаб видового экрана.");
+                                }
                             }
                             else if (paperMm > 14.5)
                             {
                                 oversizedPaperTexts++;
+                                string sn = mt.text.Length > 20 ? mt.text.Substring(0, 19) + "…" : mt.text;
                                 if (oversizedTextSamples.Count < 3)
-                                {
-                                    string sn = mt.text.Length > 20 ? mt.text.Substring(0, 19) + "…" : mt.text;
                                     oversizedTextSamples.Add($"«{sn}» (#{mt.handle}, {paperMm:0.0} мм на листе)");
+                                if (oversizedPaperTexts <= 4)
+                                {
+                                    AddIssue("oversized_paper_text", "medium", lay.Name, new[] { mt.handle }, mt.aabb,
+                                        $"Слишком крупный текст «{sn}» (#{mt.handle}, {paperMm:0.0} мм на листе «{lay.Name}»)",
+                                        "Уменьшите высоту текста или согласуйте scale.");
                                 }
                             }
                         }
@@ -452,7 +574,12 @@ namespace AiDwgCore.Audit
                                 {
                                     scaleMismatches++;
                                     reportedStampMismatch = true;
-                                    fixes.Add($"Лист «{lay.Name}»: в штампе указан масштаб {GostStandards.FormatScaleLabel(stampDenom)}, но фактический масштаб ВЭ {GostStandards.FormatScaleLabel(scaleDenom)} — согласуйте scale модели и штампа или проверьте единицы детали (мм 1:1).");
+                                    string fixMsg = $"Лист «{lay.Name}»: в штампе указан масштаб {GostStandards.FormatScaleLabel(stampDenom)}, но фактический масштаб ВЭ {GostStandards.FormatScaleLabel(scaleDenom)} — согласуйте scale модели и штампа или проверьте единицы детали (мм 1:1).";
+                                    fixes.Add(fixMsg);
+                                    AddIssue("scale_mismatch", "high", lay.Name,
+                                        new[] { vpHdl, DwgHelpers.FormatHandle(st.Handle) }, vpBox,
+                                        $"Несовпадение масштаба штампа ({GostStandards.FormatScaleLabel(stampDenom)}) и ВЭ ({GostStandards.FormatScaleLabel(scaleDenom)})",
+                                        fixMsg);
                                     break;
                                 }
                             }
@@ -465,7 +592,12 @@ namespace AiDwgCore.Audit
                             if (ratio > 2.8 || ratio < 0.35)
                             {
                                 scaleMismatches++;
-                                fixes.Add($"Лист «{lay.Name}»: масштаб размеров/аннотаций ({GostStandards.FormatScaleLabel(medDimScale)}) резко не совпадает с масштабом видового экрана ({GostStandards.FormatScaleLabel(scaleDenom)}) — задайте scale='{GostStandards.FormatScaleLabel(scaleDenom)}' (или проверьте единицы координат детали в мм 1:1).");
+                                string fixMsg = $"Лист «{lay.Name}»: масштаб размеров/аннотаций ({GostStandards.FormatScaleLabel(medDimScale)}) резко не совпадает с масштабом видового экрана ({GostStandards.FormatScaleLabel(scaleDenom)}) — задайте scale='{GostStandards.FormatScaleLabel(scaleDenom)}' (или проверьте единицы координат детали в мм 1:1).";
+                                fixes.Add(fixMsg);
+                                AddIssue("scale_mismatch", "high", lay.Name,
+                                    new[] { vpHdl }, vpBox,
+                                    $"Масштаб размеров ({GostStandards.FormatScaleLabel(medDimScale)}) не совпадает с ВЭ ({GostStandards.FormatScaleLabel(scaleDenom)})",
+                                    fixMsg);
                             }
                         }
                     }
@@ -481,12 +613,20 @@ namespace AiDwgCore.Audit
                     if (fillRatio > 0.0 && fillRatio < 0.14)
                     {
                         score -= 18;
-                        fixes.Add($"Лист «{lay.Name}»: чертёж занимает лишь {Math.Round(fillRatio * 100)}% видового экрана (слишком мелко). Проверьте масштаб scale или вынесите крупную таблицу на лист Paper Space (dock='top_right').");
+                        string fixMsg = $"Лист «{lay.Name}»: чертёж занимает лишь {Math.Round(fillRatio * 100)}% видового экрана (слишком мелко). Проверьте масштаб scale или вынесите крупную таблицу на лист Paper Space (dock='top_right').";
+                        fixes.Add(fixMsg);
+                        AddIssue("viewport_underfill", "medium", lay.Name, new[] { vpHdl }, vpBox,
+                            $"Мелкое заполнение ВЭ ({Math.Round(fillRatio * 100)}%) на листе «{lay.Name}»",
+                            fixMsg);
                     }
                     else if (clipped)
                     {
                         score -= 15;
-                        fixes.Add($"Лист «{lay.Name}»: модель частично обрезается границами видового экрана — увеличьте знаменатель scale или используйте формат листа покрупнее.");
+                        string fixMsg = $"Лист «{lay.Name}»: модель частично обрезается границами видового экрана — увеличьте знаменатель scale или используйте формат листа покрупнее.";
+                        fixes.Add(fixMsg);
+                        AddIssue("viewport_clipped", "high", lay.Name, new[] { vpHdl }, vpBox,
+                            $"Модель обрезается видовым экраном на листе «{lay.Name}»",
+                            fixMsg);
                     }
                 }
             }
@@ -543,6 +683,29 @@ namespace AiDwgCore.Audit
             score = Math.Max(0, Math.Min(100, score));
             string grade = score >= 90 ? "A" : (score >= 75 ? "B" : (score >= 55 ? "C" : "D"));
 
+            var topIssuesArr = new JArray();
+            foreach (var iss in issues.OrderBy(i => i.rank).Take(8))
+            {
+                var io = new JObject
+                {
+                    ["kind"] = iss.kind,
+                    ["severity"] = iss.severity,
+                    ["layout"] = iss.layout,
+                    ["handles"] = new JArray(iss.handles),
+                    ["summary"] = iss.summary,
+                    ["fix_hint"] = iss.fixHint
+                };
+                if (iss.bbox.IsValid && !double.IsInfinity(iss.bbox.MinX) && !double.IsNaN(iss.bbox.MinX))
+                {
+                    io["bbox"] = new JArray(
+                        Math.Round(iss.bbox.MinX, 2),
+                        Math.Round(iss.bbox.MinY, 2),
+                        Math.Round(iss.bbox.MaxX, 2),
+                        Math.Round(iss.bbox.MaxY, 2));
+                }
+                topIssuesArr.Add(io);
+            }
+
             return new JObject
             {
                 ["score"] = score,
@@ -557,8 +720,30 @@ namespace AiDwgCore.Audit
                 ["tiny_paper_texts"] = tinyPaperTexts,
                 ["oversized_paper_texts"] = oversizedPaperTexts,
                 ["scale_mismatches"] = scaleMismatches,
+                ["top_issues"] = topIssuesArr,
                 ["actionable_fixes"] = new JArray(fixes)
             };
+        }
+
+        private static bool IsNonObstacleLayerForTextCrossing(string lyr)
+        {
+            if (string.IsNullOrWhiteSpace(lyr)) return false;
+            return lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Оси", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Ось", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("AXIS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("AXES", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("GRID", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Сетк", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Размер", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("DIM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Помещен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("ROOM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Рамк", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("BORDER", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("DEFPOINTS", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static bool SegmentCrossesBoxInterior(XY a, XY b, Box2D box, double minClipLen = 0.0)

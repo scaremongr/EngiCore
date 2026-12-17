@@ -40,6 +40,7 @@ const char *kUniversalGuideUtf8 = R"GUIDE(# Руководство ИИ-Инже
 - `build_dwg_drawing(...)` — построение новых DWG/DXF: процедурный JS-движок `cad_script` с 2D CSG-булевыми операциями (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `parabola`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), ГОСТ/СПДС макросы (`spds_grid`, `plan_elements`, `equipment_view`, `schematic`, `profile`, `road_corridor`, `steel_truss`, `axonometric`, `reinforcement`, `detail_assembly`, `general_data`, `tables`) и листы Paper Space А4–А0 (`gost_sheet` / `auto_sheet`).
 - `modify_dwg_geometry(file_path, operations=[...])` — правка существующего DWG (включая `cad_script` с `cad.query/entityInfo/remove/setProps/clearLayer`, `cleanup_geometry`, `auto_dimension`, `attach_xref`/`bind_xref`).
 - `render_dwg_preview` / `render_dwg_region` (с `show_grid=true`, `show_handles=true`, экспорт PNG/PDF/SVG), `query_dwg_spatial` (`spatial`/`topology`/`clashes`), `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album` (включая постраничный экспорт по `PlotSettings` через `output_mode="per_layout"|"both"` с последующей сшивкой через `merge_pdf_files`), `diff_dwg_drawings` (+ облака изменений), `convert_cad_bim` (`pdf_to_dwg`, `ifc_to_dwg`, `gis_to_dwg`), `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`.
+- Правило итераций DWG: максимум 2 точечные правки через `modify_dwg_geometry` (бери `handles` и `bbox` прямо из `quality_report.top_issues[]` вместо повторного поиска в `query_dwg_spatial`); не создавай пробные копии файла, при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.
 
 ## 4. OPENBIM IFC, PDF / ИУЛ 783/пр, РАСЧЁТЫ И НОРМЫ
 - `audit_ifc_model` / `extract_ifc_boq` / `diff_ifc_models` — входной контроль ЦИМ по МГЭ/СП 333, экспликация помещений и ВОР в Excel, сравнение версий по `GlobalId`.
@@ -77,6 +78,7 @@ You are an autonomous AI engineer, designer, and compliance checker working loca
 - Primary CAD engine is autonomous **AiDwgCore**.
 - `inspect_dwg(file_path)` (+ `mode="block_catalog"`), `audit_dwg(file_path, deep=true)` — layouts, layers, attributes with `handle`, compliance checks.
 - `build_dwg_drawing(...)` (`cad_script`, CSG, parametric macros, sheets), `modify_dwg_geometry(file_path, operations=[...])`, `render_dwg_preview` / `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album` (supports per-layout PlotSettings PDF export via `output_mode="per_layout"|"both"` + stitching via `merge_pdf_files`), `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`.
+- DWG iteration cap: max 2 targeted edits via `modify_dwg_geometry` using `handles`/`bbox` from `quality_report.top_issues[]` (never brute-force `query_dwg_spatial` or create trial DWG copies); if `score >= 85` and `paper_space_collisions == 0`, finish cleanly.
 
 ## 4. OPENBIM IFC, PDF / CALCULATIONS & STANDARDS
 - `audit_ifc_model` / `extract_ifc_boq` / `diff_ifc_models` — BIM validation, room/BOQ extraction, version comparison by `GlobalId`.
@@ -92,7 +94,7 @@ const char *kUniversalCompactGuideUtf8 = R"GUIDE(Ты — автономный �
 1. НЕ придумывай цифры, шифры, даты и содержание файлов — сначала проверяй инструментами.
 2. Экономь шаги и токены: вызывай только нужные для задачи инструменты. Опциональные (`web_search`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`) запускай только по делу.
 3. Если запрос расплывчатый — прочитай файл и уточни задачу через `ask_user_options`, не редактируй вслепую.
-4. Не зацикливайся: если инструмент вернул ошибку или `no_effective_changes`, исправь параметры; если `build_dwg_drawing` вернул `score >= 90` и `paper_space_collisions == 0`, переходи к итогу.
+4. Не зацикливайся: если инструмент вернул ошибку или `no_effective_changes`, исправь параметры; для DWG максимум 2 правки по `quality_report.top_issues[]` (без пересборок и слепых поисков `query_dwg_spatial`); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.
 5. NDA: в `web_search` / `fetch_web_page` отправляй только обезличенные ГОСТ/СП и серийные марки оборудования.
 
 ## ДОСТУПНЫЕ ИНСТРУМЕНТЫ
@@ -112,7 +114,7 @@ Respond concisely in clear engineering English (without exposing internal C++ cl
 1. NEVER invent numbers, codes, dates, or file contents — verify with tools first.
 2. Be economical: call only needed tools; invoke optional tools (`web_search`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`) only when required.
 3. If the task is ambiguous, read the file first and clarify via `ask_user_options` instead of guessing.
-4. Avoid loops: fix arguments on `no_effective_changes` or errors; proceed to summary when `build_dwg_drawing` passes cleanly.
+4. Avoid loops: fix arguments on `no_effective_changes` or errors; cap DWG refinement to 2 targeted edits using `quality_report.top_issues[]` (no trial rebuilds or blind `query_dwg_spatial` loops); finish cleanly when `score >= 85` and `paper_space_collisions == 0`.
 5. NDA: send only anonymized standards and public equipment models to `web_search` / `fetch_web_page`.
 
 ## AVAILABLE TOOLS

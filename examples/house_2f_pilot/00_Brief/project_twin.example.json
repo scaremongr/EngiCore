@@ -1,14 +1,23 @@
 {
   "schema_version": 1,
+  "domain": "aec_building_v1",
   "project": {
     "code": "2026-ИЖС-01",
     "name": "Индивидуальный жилой дом (2 этажа, холодный чердак)",
     "stage": "Р",
     "units": "mm",
     "standards_profile": "RU_GOST",
-    "total_area_m2": 152.3
+    "metrics": {
+      "total_area_m2": 152.3
+    }
   },
-  "grid": {
+  "parameters": {
+    "ext_wall_thickness_mm": { "value": 400, "unit": "mm", "description": "Наружная стена (газобетон + утеплитель)" },
+    "int_bearing_thickness_mm": { "value": 250, "unit": "mm", "description": "Внутренняя несущая стена" },
+    "partition_thickness_mm": { "value": 120, "unit": "mm", "description": "Межкомнатная перегородка" },
+    "roof_slope_deg": { "value": 28.0, "unit": "deg", "description": "Уклон двускатной кровли" }
+  },
+  "datums": {
     "x": [
       { "id": "1", "coord_mm": 0 },
       { "id": "2", "coord_mm": 4200 },
@@ -19,122 +28,133 @@
       { "id": "А", "coord_mm": 0 },
       { "id": "Б", "coord_mm": 4200 },
       { "id": "В", "coord_mm": 9000 }
+    ],
+    "z": [
+      { "id": "L0", "name": "Основание / цоколь", "coord_mm": -450, "meta": { "slab_thickness_mm": 250, "clear_height_mm": 450 } },
+      { "id": "L1", "name": "1-й этаж", "coord_mm": 0, "meta": { "slab_thickness_mm": 200, "clear_height_mm": 2900 } },
+      { "id": "L2", "name": "2-й этаж", "coord_mm": 3100, "meta": { "slab_thickness_mm": 200, "clear_height_mm": 2900 } },
+      { "id": "L3", "name": "Чердак / карниз", "coord_mm": 6200, "meta": { "slab_thickness_mm": 200, "clear_height_mm": 2500 } }
     ]
   },
-  "levels": [
-    { "id": "L0", "name": "Основание / цоколь", "elevation_mm": -450, "slab_thickness_mm": 250, "clear_height_mm": 450 },
-    { "id": "L1", "name": "1-й этаж", "elevation_mm": 0, "slab_thickness_mm": 200, "clear_height_mm": 2900 },
-    { "id": "L2", "name": "2-й этаж", "elevation_mm": 3100, "slab_thickness_mm": 200, "clear_height_mm": 2900 },
-    { "id": "L3", "name": "Чердак / карниз", "elevation_mm": 6200, "slab_thickness_mm": 200, "clear_height_mm": 2500 }
+  "nodes": [
+    { "id": "GRP_BUILDING", "kind": "assembly", "props": { "floors": 2, "footprint_mm": [10200, 9000] } },
+    { "id": "GRP_STAIR", "kind": "core_shaft", "parent_id": "GRP_BUILDING", "props": { "flights": 2, "risers": 18 } },
+    { "id": "GRP_MEP", "kind": "system", "parent_id": "GRP_BUILDING", "props": { "voltage_v": 400, "power_kw": 22.0 } }
   ],
-  "wall_types": [
-    { "id": "WT_EXT_400", "thickness_mm": 400, "load_bearing": true, "material": "Газобетон D400 + утеплитель", "layer": "IR_Стены_Наруж" },
-    { "id": "WT_INT_250", "thickness_mm": 250, "load_bearing": true, "material": "Газобетон D500 250 мм", "layer": "IR_Стены_Несущ" },
-    { "id": "WT_PART_120", "thickness_mm": 120, "load_bearing": false, "material": "Перегородка ГКЛ/блок 120 мм", "layer": "IR_Перегородки" }
+  "constraints": [
+    { "id": "C_STAIR_ALIGN", "kind": "aligned_with", "source_id": "SHAFT_STAIR", "target_id": "GRP_STAIR" },
+    { "id": "C_MEP_WET", "kind": "fits_inside", "source_id": "SHAFT_WET_1", "target_id": "GRP_BUILDING" }
   ],
-  "walls": [
-    { "id": "W1_SOUTH", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "А" } },
-    { "id": "W1_NORTH", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "В" }, "to": { "axis_x": "4", "axis_y": "В" } },
-    { "id": "W1_WEST", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "1", "axis_y": "В" } },
-    { "id": "W1_EAST", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "4", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "В" } },
-    { "id": "W1_AXIS_2", "level": "L1", "type": "WT_INT_250", "from": { "axis_x": "2", "axis_y": "А" }, "to": { "axis_x": "2", "axis_y": "В" } },
-    { "id": "W1_AXIS_B", "level": "L1", "type": "WT_INT_250", "from": { "axis_x": "1", "axis_y": "Б" }, "to": { "axis_x": "4", "axis_y": "Б" } },
-    { "id": "W1_AXIS_3", "level": "L1", "type": "WT_PART_120", "from": { "axis_x": "3", "axis_y": "А" }, "to": { "axis_x": "3", "axis_y": "В" } },
-    { "id": "W1_TAMBUR", "level": "L1", "type": "WT_PART_120", "from": { "axis_x": "2", "axis_y": "А", "dy_mm": 2160 }, "to": { "axis_x": "3", "axis_y": "А", "dy_mm": 2160 } },
-    { "id": "W2_SOUTH", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "А" } },
-    { "id": "W2_NORTH", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "В" }, "to": { "axis_x": "4", "axis_y": "В" } },
-    { "id": "W2_WEST", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "1", "axis_y": "В" } },
-    { "id": "W2_EAST", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "4", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "В" } },
-    { "id": "W2_AXIS_2", "level": "L2", "type": "WT_INT_250", "from": { "axis_x": "2", "axis_y": "А" }, "to": { "axis_x": "2", "axis_y": "В" } },
-    { "id": "W2_AXIS_B_WEST", "level": "L2", "type": "WT_INT_250", "from": { "axis_x": "1", "axis_y": "Б" }, "to": { "axis_x": "2", "axis_y": "Б" } },
-    { "id": "W2_AXIS_B_EAST", "level": "L2", "type": "WT_INT_250", "from": { "axis_x": "3", "axis_y": "Б" }, "to": { "axis_x": "4", "axis_y": "Б" } },
-    { "id": "W2_AXIS_3", "level": "L2", "type": "WT_PART_120", "from": { "axis_x": "3", "axis_y": "А" }, "to": { "axis_x": "3", "axis_y": "В" } }
-  ],
-  "openings": [
-    { "id": "DN_1", "mark": "ДН-1", "kind": "door", "host_wall_id": "W1_SOUTH", "offset_mm": 5200, "width_mm": 1000, "height_mm": 2100, "sill_mm": 0, "swing": "inward" },
-    { "id": "WIN_1_S1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W1_SOUTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_1_S2", "mark": "ОК-1", "kind": "window", "host_wall_id": "W1_SOUTH", "offset_mm": 7800, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_1_N1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W1_NORTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_1_N_STAIR", "mark": "ОК-3", "kind": "window", "host_wall_id": "W1_NORTH", "offset_mm": 5300, "width_mm": 800, "height_mm": 1000, "sill_mm": 2100 },
-    { "id": "WIN_1_W1", "mark": "ОК-2", "kind": "window", "host_wall_id": "W1_WEST", "offset_mm": 1400, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_1_W2", "mark": "ОК-2", "kind": "window", "host_wall_id": "W1_WEST", "offset_mm": 5800, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_1_E_BOILER", "mark": "ОК-3", "kind": "window", "host_wall_id": "W1_EAST", "offset_mm": 5000, "width_mm": 800, "height_mm": 1000, "sill_mm": 1400 },
-    { "id": "WIN_2_S1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W2_SOUTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_2_S2", "mark": "ОК-1", "kind": "window", "host_wall_id": "W2_SOUTH", "offset_mm": 7800, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_2_N1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W2_NORTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_2_W1", "mark": "ОК-2", "kind": "window", "host_wall_id": "W2_WEST", "offset_mm": 1400, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_2_W2", "mark": "ОК-2", "kind": "window", "host_wall_id": "W2_WEST", "offset_mm": 5800, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
-    { "id": "WIN_2_E_BATH", "mark": "ОК-3", "kind": "window", "host_wall_id": "W2_EAST", "offset_mm": 6600, "width_mm": 800, "height_mm": 1000, "sill_mm": 1400 },
-    { "id": "D_102", "mark": "ДВ-1", "kind": "door", "host_wall_id": "W1_AXIS_2", "offset_mm": 2400, "width_mm": 1200, "height_mm": 2100, "sill_mm": 0, "swing": "left" },
-    { "id": "D_106", "mark": "ДВ-1", "kind": "door", "host_wall_id": "W1_AXIS_3", "offset_mm": 2400, "width_mm": 900, "height_mm": 2100, "sill_mm": 0, "swing": "right" }
-  ],
-  "shafts": [
-    {
-      "id": "SHAFT_STAIR",
-      "kind": "stair",
-      "levels": ["L1", "L2"],
-      "anchor": { "axis_x": "2", "axis_y": "Б", "dx_mm": 125, "dy_mm": 125 },
-      "width_mm": 2750,
-      "depth_mm": 4475,
-      "meta": { "flights": 2, "risers": 18, "riser_mm": 172.2, "tread_mm": 280 }
-    },
-    {
-      "id": "SHAFT_WET_1",
-      "kind": "wet_mep",
-      "levels": ["L1", "L2"],
-      "anchor": { "axis_x": "3", "axis_y": "Б", "dx_mm": 60, "dy_mm": 125 },
-      "width_mm": 600,
-      "depth_mm": 600,
-      "meta": { "pipes": ["К1 Ø110", "В1/Т3 Ø32", "ВЕ Ø125"] }
-    }
-  ],
-  "rooms": [
-    { "id": "R101", "number": "101", "name": "Тамбур", "level": "L1", "bounds_mm": [4325, 200, 7140, 2100], "area_m2": 5.3 },
-    { "id": "R102", "number": "102", "name": "Холл 1 эт. + лестница", "level": "L1", "bounds_mm": [4325, 2220, 7075, 8800], "area_m2": 18.1 },
-    { "id": "R103", "number": "103", "name": "Гостиная-кухня", "level": "L1", "bounds_mm": [200, 200, 4075, 8800], "area_m2": 32.6 },
-    { "id": "R104", "number": "104", "name": "Котельная", "level": "L1", "bounds_mm": [7860, 4325, 10000, 6600], "area_m2": 4.9 },
-    { "id": "R105", "number": "105", "name": "Санузел 1 эт.", "level": "L1", "bounds_mm": [7260, 6600, 10000, 8800], "area_m2": 6.8 },
-    { "id": "R106", "number": "106", "name": "Кабинет", "level": "L1", "bounds_mm": [7260, 200, 10000, 4075], "area_m2": 8.3 },
-    { "id": "R201", "number": "201", "name": "Холл 2 эт.", "level": "L2", "bounds_mm": [4325, 3200, 7075, 8800], "area_m2": 14.8 },
-    { "id": "R202", "number": "202", "name": "Спальня 1", "level": "L2", "bounds_mm": [200, 4325, 4075, 8800], "area_m2": 17.3 },
-    { "id": "R203", "number": "203", "name": "Спальня 2", "level": "L2", "bounds_mm": [200, 200, 4075, 4075], "area_m2": 15.0 },
-    { "id": "R204", "number": "204", "name": "Спальня 3", "level": "L2", "bounds_mm": [7260, 200, 10000, 4075], "area_m2": 10.6 },
-    { "id": "R205", "number": "205", "name": "Гардероб", "level": "L2", "bounds_mm": [4325, 200, 7140, 3080], "area_m2": 8.1 },
-    { "id": "R206", "number": "206", "name": "Ванная 2 эт.", "level": "L2", "bounds_mm": [7260, 4325, 10000, 8800], "area_m2": 10.5 }
-  ],
-  "roof": {
-    "type": "gable",
-    "base_level": "L3",
-    "ridge_elevation_mm": 8700,
-    "slope_deg": 28.0,
-    "overhang_mm": 600,
-    "ridge_axis": "x"
-  },
-  "mep": {
-    "electrical_panels": [
+  "domain_data": {
+    "wall_types": [
+      { "id": "WT_EXT_400", "thickness_mm": 400, "load_bearing": true, "material": "Газобетон D400 + утеплитель", "layer": "IR_Стены_Наруж" },
+      { "id": "WT_INT_250", "thickness_mm": 250, "load_bearing": true, "material": "Газобетон D500 250 мм", "layer": "IR_Стены_Несущ" },
+      { "id": "WT_PART_120", "thickness_mm": 120, "load_bearing": false, "material": "Перегородка ГКЛ/блок 120 мм", "layer": "IR_Перегородки" }
+    ],
+    "walls": [
+      { "id": "W1_SOUTH", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "А" } },
+      { "id": "W1_NORTH", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "В" }, "to": { "axis_x": "4", "axis_y": "В" } },
+      { "id": "W1_WEST", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "1", "axis_y": "В" } },
+      { "id": "W1_EAST", "level": "L1", "type": "WT_EXT_400", "from": { "axis_x": "4", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "В" } },
+      { "id": "W1_AXIS_2", "level": "L1", "type": "WT_INT_250", "from": { "axis_x": "2", "axis_y": "А" }, "to": { "axis_x": "2", "axis_y": "В" } },
+      { "id": "W1_AXIS_B", "level": "L1", "type": "WT_INT_250", "from": { "axis_x": "1", "axis_y": "Б" }, "to": { "axis_x": "4", "axis_y": "Б" } },
+      { "id": "W1_AXIS_3", "level": "L1", "type": "WT_PART_120", "from": { "axis_x": "3", "axis_y": "А" }, "to": { "axis_x": "3", "axis_y": "В" } },
+      { "id": "W1_TAMBUR", "level": "L1", "type": "WT_PART_120", "from": { "axis_x": "2", "axis_y": "А", "dy_mm": 2160 }, "to": { "axis_x": "3", "axis_y": "А", "dy_mm": 2160 } },
+      { "id": "W2_SOUTH", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "А" } },
+      { "id": "W2_NORTH", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "В" }, "to": { "axis_x": "4", "axis_y": "В" } },
+      { "id": "W2_WEST", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "1", "axis_y": "А" }, "to": { "axis_x": "1", "axis_y": "В" } },
+      { "id": "W2_EAST", "level": "L2", "type": "WT_EXT_400", "from": { "axis_x": "4", "axis_y": "А" }, "to": { "axis_x": "4", "axis_y": "В" } },
+      { "id": "W2_AXIS_2", "level": "L2", "type": "WT_INT_250", "from": { "axis_x": "2", "axis_y": "А" }, "to": { "axis_x": "2", "axis_y": "В" } },
+      { "id": "W2_AXIS_B_WEST", "level": "L2", "type": "WT_INT_250", "from": { "axis_x": "1", "axis_y": "Б" }, "to": { "axis_x": "2", "axis_y": "Б" } },
+      { "id": "W2_AXIS_B_EAST", "level": "L2", "type": "WT_INT_250", "from": { "axis_x": "3", "axis_y": "Б" }, "to": { "axis_x": "4", "axis_y": "Б" } },
+      { "id": "W2_AXIS_3", "level": "L2", "type": "WT_PART_120", "from": { "axis_x": "3", "axis_y": "А" }, "to": { "axis_x": "3", "axis_y": "В" } }
+    ],
+    "openings": [
+      { "id": "DN_1", "mark": "ДН-1", "kind": "door", "host_wall_id": "W1_SOUTH", "offset_mm": 5200, "width_mm": 1000, "height_mm": 2100, "sill_mm": 0, "swing": "inward" },
+      { "id": "WIN_1_S1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W1_SOUTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_1_S2", "mark": "ОК-1", "kind": "window", "host_wall_id": "W1_SOUTH", "offset_mm": 7800, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_1_N1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W1_NORTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_1_N_STAIR", "mark": "ОК-3", "kind": "window", "host_wall_id": "W1_NORTH", "offset_mm": 5300, "width_mm": 800, "height_mm": 1000, "sill_mm": 2100 },
+      { "id": "WIN_1_W1", "mark": "ОК-2", "kind": "window", "host_wall_id": "W1_WEST", "offset_mm": 1400, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_1_W2", "mark": "ОК-2", "kind": "window", "host_wall_id": "W1_WEST", "offset_mm": 5800, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_1_E_BOILER", "mark": "ОК-3", "kind": "window", "host_wall_id": "W1_EAST", "offset_mm": 5000, "width_mm": 800, "height_mm": 1000, "sill_mm": 1400 },
+      { "id": "WIN_2_S1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W2_SOUTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_2_S2", "mark": "ОК-1", "kind": "window", "host_wall_id": "W2_SOUTH", "offset_mm": 7800, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_2_N1", "mark": "ОК-1", "kind": "window", "host_wall_id": "W2_NORTH", "offset_mm": 1200, "width_mm": 1800, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_2_W1", "mark": "ОК-2", "kind": "window", "host_wall_id": "W2_WEST", "offset_mm": 1400, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_2_W2", "mark": "ОК-2", "kind": "window", "host_wall_id": "W2_WEST", "offset_mm": 5800, "width_mm": 1500, "height_mm": 1500, "sill_mm": 900 },
+      { "id": "WIN_2_E_BATH", "mark": "ОК-3", "kind": "window", "host_wall_id": "W2_EAST", "offset_mm": 6600, "width_mm": 800, "height_mm": 1000, "sill_mm": 1400 },
+      { "id": "D_102", "mark": "ДВ-1", "kind": "door", "host_wall_id": "W1_AXIS_2", "offset_mm": 2400, "width_mm": 1200, "height_mm": 2100, "sill_mm": 0, "swing": "left" },
+      { "id": "D_106", "mark": "ДВ-1", "kind": "door", "host_wall_id": "W1_AXIS_3", "offset_mm": 2400, "width_mm": 900, "height_mm": 2100, "sill_mm": 0, "swing": "right" }
+    ],
+    "shafts": [
       {
-        "id": "SHCH_R1",
-        "name": "ЩР-1",
-        "level": "L1",
-        "host_wall_id": "W1_AXIS_2",
-        "offset_mm": 2350,
-        "voltage_v": 400,
-        "cos_phi": 0.92,
-        "groups": [
-          { "id": "Гр.1", "name": "Освещение 1 эт.", "power_kw": 1.2, "voltage_v": 230, "breaker": "C10", "cable": "ВВГнг(А)-LS 3×1.5" },
-          { "id": "Гр.2", "name": "Освещение 2 эт.", "power_kw": 1.0, "voltage_v": 230, "breaker": "C10", "cable": "ВВГнг(А)-LS 3×1.5" },
-          { "id": "Гр.3", "name": "Розетки жилые комнаты", "power_kw": 3.5, "voltage_v": 230, "breaker": "АВДТ C16/30мА", "cable": "ВВГнг(А)-LS 3×2.5" },
-          { "id": "Гр.4", "name": "Кухня и варочная панель", "power_kw": 7.5, "voltage_v": 400, "breaker": "3P C20", "cable": "ВВГнг(А)-LS 5×4.0" },
-          { "id": "Гр.5", "name": "Котельная и насосы ОВ/ВК", "power_kw": 3.8, "voltage_v": 230, "breaker": "АВДТ C20/30мА", "cable": "ВВГнг(А)-LS 3×2.5" },
-          { "id": "Гр.6", "name": "Санузлы и тёплый пол", "power_kw": 5.0, "voltage_v": 230, "breaker": "АВДТ C16/10мА", "cable": "ВВГнг(А)-LS 3×2.5" }
-        ]
+        "id": "SHAFT_STAIR",
+        "kind": "stair",
+        "levels": ["L1", "L2"],
+        "anchor": { "axis_x": "2", "axis_y": "Б", "dx_mm": 125, "dy_mm": 125 },
+        "width_mm": 2750,
+        "depth_mm": 4475,
+        "meta": { "flights": 2, "risers": 18, "riser_mm": 172.2, "tread_mm": 280 }
+      },
+      {
+        "id": "SHAFT_WET_1",
+        "kind": "wet_mep",
+        "levels": ["L1", "L2"],
+        "anchor": { "axis_x": "3", "axis_y": "Б", "dx_mm": 60, "dy_mm": 125 },
+        "width_mm": 600,
+        "depth_mm": 600,
+        "meta": { "pipes": ["К1 Ø110", "В1/Т3 Ø32", "ВЕ Ø125"] }
       }
     ],
-    "heating": {
-      "design_heat_loss_kw": 14.5,
-      "boiler_kw": 18.0,
-      "boiler_room_id": "R104",
-      "radiators_count": 10
+    "rooms": [
+      { "id": "R101", "number": "101", "name": "Тамбур", "level": "L1", "bounds_mm": [4325, 200, 7140, 2100], "area_m2": 5.3 },
+      { "id": "R102", "number": "102", "name": "Холл 1 эт. + лестница", "level": "L1", "bounds_mm": [4325, 2220, 7075, 8800], "area_m2": 18.1 },
+      { "id": "R103", "number": "103", "name": "Гостиная-кухня", "level": "L1", "bounds_mm": [200, 200, 4075, 8800], "area_m2": 32.6 },
+      { "id": "R104", "number": "104", "name": "Котельная", "level": "L1", "bounds_mm": [7860, 4325, 10000, 6600], "area_m2": 4.9 },
+      { "id": "R105", "number": "105", "name": "Санузел 1 эт.", "level": "L1", "bounds_mm": [7260, 6600, 10000, 8800], "area_m2": 6.8 },
+      { "id": "R106", "number": "106", "name": "Кабинет", "level": "L1", "bounds_mm": [7260, 200, 10000, 4075], "area_m2": 8.3 },
+      { "id": "R201", "number": "201", "name": "Холл 2 эт.", "level": "L2", "bounds_mm": [4325, 3200, 7075, 8800], "area_m2": 14.8 },
+      { "id": "R202", "number": "202", "name": "Спальня 1", "level": "L2", "bounds_mm": [200, 4325, 4075, 8800], "area_m2": 17.3 },
+      { "id": "R203", "number": "203", "name": "Спальня 2", "level": "L2", "bounds_mm": [200, 200, 4075, 4075], "area_m2": 15.0 },
+      { "id": "R204", "number": "204", "name": "Спальня 3", "level": "L2", "bounds_mm": [7260, 200, 10000, 4075], "area_m2": 10.6 },
+      { "id": "R205", "number": "205", "name": "Гардероб", "level": "L2", "bounds_mm": [4325, 200, 7140, 3080], "area_m2": 8.1 },
+      { "id": "R206", "number": "206", "name": "Ванная 2 эт.", "level": "L2", "bounds_mm": [7260, 4325, 10000, 8800], "area_m2": 10.5 }
+    ],
+    "roof": {
+      "type": "gable",
+      "base_level": "L3",
+      "ridge_elevation_mm": 8700,
+      "slope_deg": 28.0,
+      "overhang_mm": 600,
+      "ridge_axis": "x"
+    },
+    "mep": {
+      "electrical_panels": [
+        {
+          "id": "SHCH_R1",
+          "name": "ЩР-1",
+          "level": "L1",
+          "host_wall_id": "W1_AXIS_2",
+          "offset_mm": 2350,
+          "voltage_v": 400,
+          "cos_phi": 0.92,
+          "groups": [
+            { "id": "Гр.1", "name": "Освещение 1 эт.", "power_kw": 1.2, "voltage_v": 230, "breaker": "C10", "cable": "ВВГнг(А)-LS 3×1.5" },
+            { "id": "Гр.2", "name": "Освещение 2 эт.", "power_kw": 1.0, "voltage_v": 230, "breaker": "C10", "cable": "ВВГнг(А)-LS 3×1.5" },
+            { "id": "Гр.3", "name": "Розетки жилые комнаты", "power_kw": 3.5, "voltage_v": 230, "breaker": "АВДТ C16/30мА", "cable": "ВВГнг(А)-LS 3×2.5" },
+            { "id": "Гр.4", "name": "Кухня и варочная панель", "power_kw": 7.5, "voltage_v": 400, "breaker": "3P C20", "cable": "ВВГнг(А)-LS 5×4.0" },
+            { "id": "Гр.5", "name": "Котельная и насосы ОВ/ВК", "power_kw": 3.8, "voltage_v": 230, "breaker": "АВДТ C20/30мА", "cable": "ВВГнг(А)-LS 3×2.5" },
+            { "id": "Гр.6", "name": "Санузлы и тёплый пол", "power_kw": 5.0, "voltage_v": 230, "breaker": "АВДТ C16/10мА", "cable": "ВВГнг(А)-LS 3×2.5" }
+          ]
+        }
+      ],
+      "heating": {
+        "design_heat_loss_kw": 14.5,
+        "boiler_kw": 18.0,
+        "boiler_room_id": "R104",
+        "radiators_count": 10
+      }
     }
   },
   "artifacts": [
