@@ -2193,6 +2193,62 @@ void tst_AiCore::testLoopGuardAndNormalization()
     QVERIFY(normalReasoning.size() >= 4000);
     const auto cleanRes = AiContextCompactor::detectReasoningLoop(normalReasoning);
     QVERIFY2(!cleanRes.loopDetected, qPrintable(cleanRes.reason));
+
+    // Trial DWG rename guard: AR_01_Plan_1F_v1.dwg -> _v2 -> _v3 map to the same normalized key
+    // and stop rebuild loops cleanly after an 86/100 (0 collisions) pass.
+    AiToolLoopGuard trialGuard;
+    const QJsonObject trialV1{
+        {QStringLiteral("output_path"), QStringLiteral("C:/Temp/01_AR/AR_01_Plan_1F_v1.dwg")},
+        {QStringLiteral("code"), QStringLiteral("2026-ИЖС-01-АР")},
+        {QStringLiteral("sheet"), QStringLiteral("1")},
+        {QStringLiteral("cad_script"), QStringLiteral("cad.rect(0,0,1000,1000);")}
+    };
+    QCOMPARE(trialGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), trialV1).action, AiLoopGuardAction::Allow);
+    const QString hint86 = trialGuard.recordResult(
+        QStringLiteral("build_dwg_drawing"),
+        trialV1,
+        QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("output_path"), QStringLiteral("C:/Temp/01_AR/AR_01_Plan_1F_v1.dwg")},
+                {QStringLiteral("quality_report"), QJsonObject{
+                    {QStringLiteral("score"), 86},
+                    {QStringLiteral("paper_space_collisions"), 0},
+                    {QStringLiteral("text_overlaps"), 0},
+                    {QStringLiteral("actionable_fixes"), QJsonArray()}
+                }}
+            }}
+        });
+    QVERIFY(hint86.contains(QStringLiteral("не пересобирай"), Qt::CaseInsensitive));
+
+    QJsonObject trialV2 = trialV1;
+    trialV2.insert(QStringLiteral("output_path"), QStringLiteral("C:/Temp/01_AR/AR_01_Plan_1F_v2.dwg"));
+    QCOMPARE(trialGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), trialV2).action, AiLoopGuardAction::WarnRepeat);
+
+    QJsonObject trialV3 = trialV1;
+    trialV3.insert(QStringLiteral("output_path"), QStringLiteral("C:/Temp/01_AR/AR_01_Plan_1F_v3.dwg"));
+    QCOMPARE(trialGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), trialV3).action, AiLoopGuardAction::BlockLoop);
+
+    // Consecutive spatial query loop guard: #5 WarnRepeat, #7 BlockLoop, resets on modify_dwg_geometry.
+    AiToolLoopGuard spatialGuard;
+    for (int i = 1; i <= 4; ++i) {
+        QJsonObject sq{{QStringLiteral("file_path"), QStringLiteral("C:/Temp/plan.dwg")},
+                       {QStringLiteral("bbox"), QJsonArray{i * 100, 0, i * 100 + 500, 500}}};
+        QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), sq).action, AiLoopGuardAction::Allow);
+    }
+    QJsonObject sq5{{QStringLiteral("file_path"), QStringLiteral("C:/Temp/plan.dwg")},
+                    {QStringLiteral("bbox"), QJsonArray{500, 0, 1000, 500}}};
+    QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), sq5).action, AiLoopGuardAction::WarnRepeat);
+    QJsonObject sq6 = sq5; sq6.insert(QStringLiteral("bbox"), QJsonArray{600, 0, 1100, 500});
+    QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), sq6).action, AiLoopGuardAction::Allow);
+    QJsonObject sq7 = sq5; sq7.insert(QStringLiteral("bbox"), QJsonArray{700, 0, 1200, 500});
+    QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), sq7).action, AiLoopGuardAction::BlockLoop);
+
+    QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("modify_dwg_geometry"),
+             QJsonObject{{QStringLiteral("file_path"), QStringLiteral("C:/Temp/plan.dwg")}}).action,
+             AiLoopGuardAction::Allow);
+    QJsonObject sqAfterEdit = sq5; sqAfterEdit.insert(QStringLiteral("bbox"), QJsonArray{800, 0, 1300, 500});
+    QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), sqAfterEdit).action, AiLoopGuardAction::Allow);
 }
 
 void tst_AiCore::testToolAccessPolicyMatrixAndR17()
