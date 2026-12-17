@@ -59,6 +59,7 @@ namespace AiDwgCore.Rendering
             bool showGrid = req.Value<bool?>("show_grid") ?? false;
             bool includeXrefPickables = req.Value<bool?>("include_xref_pickables") ?? true;
             bool fullExtents = req.Value<bool?>("full_extents") ?? false;
+            HashSet<string> hiddenLayers = ParseHiddenLayers(req);
 
             if (string.IsNullOrEmpty(outputPath))
             {
@@ -124,6 +125,7 @@ namespace AiDwgCore.Rendering
                 var layerCounts = new Dictionary<string, (int count, RgbColor color)>(StringComparer.OrdinalIgnoreCase);
                 var candidates = new List<PickableCandidate>();
                 var snapPoints = maxSnapPoints > 0 ? new List<SnapPointCandidate>() : null;
+                bool snapTraversalCapped = false;
 
                 using (var canvas = new GdiPlusCanvas(imgW, imgH, bounds, marginPx, unitsPerMm))
                 {
@@ -134,7 +136,8 @@ namespace AiDwgCore.Rendering
                     if (showGrid)
                         DwgRenderer.DrawCoordinateGridOverlay(canvas, bounds);
 
-                    DwgRenderer.RenderLayoutToCanvas(doc, targetLay, canvas, bounds, null, null, ref drawnCount);
+                    DwgRenderer.RenderLayoutToCanvas(doc, targetLay, canvas, bounds, null, null, ref drawnCount,
+                        extraHiddenLayers: hiddenLayers);
                     canvas.SavePng(outputPath);
 
                     // Collect interactive metadata using the EXACT same GdiPlusCanvas transform!
@@ -148,7 +151,7 @@ namespace AiDwgCore.Rendering
                             Xform2D.Identity,
                             spaceTag: "P",
                             viewportHandle: "",
-                            vpFrozen: null,
+                            vpFrozen: MergeHiddenLayers(null, hiddenLayers),
                             paperClipRect: Box2D.Empty,
                             includeXrefs: includeXrefPickables,
                             hostDir: Path.GetDirectoryName(path) ?? "",
@@ -156,7 +159,8 @@ namespace AiDwgCore.Rendering
                             layerCounts: layerCounts,
                             sourceBlock: targetLay.Block,
                             snapPoints: snapPoints,
-                            maxSnapPoints: maxSnapPoints);
+                            maxSnapPoints: maxSnapPoints,
+                            snapCappedOut: ref snapTraversalCapped);
 
                         // 2. Active PaperSpace Viewports + ModelSpace entities projected through each Viewport
                         if (doc.ModelSpace?.Entities != null)
@@ -202,6 +206,7 @@ namespace AiDwgCore.Rendering
                                         vp.FrozenLayers.Where(fl => fl != null).Select(fl => fl.Name),
                                         StringComparer.OrdinalIgnoreCase);
                                 }
+                                vpFrozen = MergeHiddenLayers(vpFrozen, hiddenLayers);
 
                                 CollectPickablesForBlock(
                                     doc.ModelSpace.Entities,
@@ -218,7 +223,8 @@ namespace AiDwgCore.Rendering
                                     layerCounts: layerCounts,
                                     sourceBlock: doc.ModelSpace,
                                     snapPoints: snapPoints,
-                                    maxSnapPoints: maxSnapPoints);
+                                    maxSnapPoints: maxSnapPoints,
+                                    snapCappedOut: ref snapTraversalCapped);
                             }
                         }
                     }
@@ -231,7 +237,7 @@ namespace AiDwgCore.Rendering
                             Xform2D.Identity,
                             spaceTag: "M",
                             viewportHandle: "",
-                            vpFrozen: null,
+                            vpFrozen: MergeHiddenLayers(null, hiddenLayers),
                             paperClipRect: Box2D.Empty,
                             includeXrefs: includeXrefPickables,
                             hostDir: Path.GetDirectoryName(path) ?? "",
@@ -239,7 +245,8 @@ namespace AiDwgCore.Rendering
                             layerCounts: layerCounts,
                             sourceBlock: targetLay.Block,
                             snapPoints: snapPoints,
-                            maxSnapPoints: maxSnapPoints);
+                            maxSnapPoints: maxSnapPoints,
+                            snapCappedOut: ref snapTraversalCapped);
                     }
                 }
 
@@ -301,11 +308,18 @@ namespace AiDwgCore.Rendering
                 }
 
                 ResolveUnitsStrings(doc, targetLay.IsPaperSpace, out string unitsCode, out string unitsLabel);
+                int snapTotal = snapPoints?.Count ?? 0;
+                bool snapTruncated = maxSnapPoints > 0 && (snapTotal > maxSnapPoints || snapTraversalCapped);
+                string snapReason = snapTruncated
+                    ? (snapTotal > maxSnapPoints ? "max_snap_points_reached" : "snap_traversal_capped")
+                    : "";
+                string docSha = SnapQueryService.ComputeFileSha256Hex(path);
 
                 return new JObject
                 {
                     ["engine"] = "AiDwgCore Interactive Scene Exporter v1",
                     ["dwg_version"] = doc.Header.Version.ToString(),
+                    ["document_sha256"] = docSha,
                     ["layout"] = targetLay.Name,
                     ["is_paper_space"] = targetLay.IsPaperSpace,
                     ["available_layouts"] = availLayoutsArr,
@@ -336,6 +350,9 @@ namespace AiDwgCore.Rendering
                     ["pickables_returned"] = pickablesArr.Count,
                     ["pickables_truncated"] = truncated,
                     ["pickables"] = pickablesArr,
+                    ["snap_points_total"] = snapTotal,
+                    ["snap_points_truncated"] = snapTruncated,
+                    ["snap_incompleteness_reason"] = snapReason,
                     ["snap_points"] = BuildSnapPointsArray(snapPoints, maxSnapPoints),
                     ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                     ["parser_warnings"] = new JArray(warnings)
@@ -366,6 +383,7 @@ namespace AiDwgCore.Rendering
             double unitsPerMmOverride = req.Value<double?>("units_per_mm") ?? 0.0;
             string imageFormat = (req.Value<string>("image_format") ?? "png").Trim().ToLowerInvariant();
             bool useBmp = imageFormat == "bmp";
+            HashSet<string> hiddenLayers = ParseHiddenLayers(req);
 
             var bbArr = req["world_bbox"] as JArray;
             if (bbArr == null || bbArr.Count < 4)
@@ -454,6 +472,7 @@ namespace AiDwgCore.Rendering
                 var candidates = includePickables ? new List<PickableCandidate>() : null;
                 var layerCounts = includePickables ? new Dictionary<string, (int count, RgbColor color)>(StringComparer.OrdinalIgnoreCase) : null;
                 var snapPoints = includeSnapPoints ? new List<SnapPointCandidate>() : null;
+                bool snapTraversalCapped = false;
 
                 using (var canvas = new GdiPlusCanvas(tileW, tileH, region, marginPx: 0, unitsPerMm: unitsPerMm))
                 {
@@ -472,7 +491,8 @@ namespace AiDwgCore.Rendering
                         DwgRenderer.DrawCoordinateGridOverlay(canvas, exactTileBox);
 
                     var badges = showHandles ? new List<RenderHandleBadge>() : null;
-                    DwgRenderer.RenderLayoutToCanvas(doc, targetLay, canvas, exactTileBox, null, badges, ref drawnCount);
+                    DwgRenderer.RenderLayoutToCanvas(doc, targetLay, canvas, exactTileBox, null, badges, ref drawnCount,
+                        extraHiddenLayers: hiddenLayers);
                     if (badges != null && badges.Count > 0)
                         DwgRenderer.DrawHandleBadgesOverlay(canvas, badges, showAllHandles: true);
                     canvas.SaveImage(outputPath);
@@ -483,11 +503,12 @@ namespace AiDwgCore.Rendering
                         {
                             CollectPickablesForBlock(
                                 targetLay.Block.Entities, doc, canvas, Xform2D.Identity,
-                                spaceTag: "P", viewportHandle: "", vpFrozen: null, paperClipRect: exactTileBox,
+                                spaceTag: "P", viewportHandle: "", vpFrozen: MergeHiddenLayers(null, hiddenLayers), paperClipRect: exactTileBox,
                                 includeXrefs: includeXrefPickables, hostDir: Path.GetDirectoryName(path) ?? "",
                                 candidates: candidates, layerCounts: layerCounts,
                                 sourceBlock: targetLay.Block,
-                                snapPoints: snapPoints, maxSnapPoints: maxSnapPoints);
+                                snapPoints: snapPoints, maxSnapPoints: maxSnapPoints,
+                                snapCappedOut: ref snapTraversalCapped);
 
                             if (doc.ModelSpace?.Entities != null)
                             {
@@ -504,6 +525,7 @@ namespace AiDwgCore.Rendering
                                             vp.FrozenLayers.Where(fl => fl != null).Select(fl => fl.Name),
                                             StringComparer.OrdinalIgnoreCase);
                                     }
+                                    vpFrozen = MergeHiddenLayers(vpFrozen, hiddenLayers);
 
                                     // Intersect viewport clip with zoomed tile box for fast culling
                                     var subClip = new Box2D(
@@ -519,7 +541,8 @@ namespace AiDwgCore.Rendering
                                         includeXrefs: includeXrefPickables, hostDir: Path.GetDirectoryName(path) ?? "",
                                         candidates: candidates, layerCounts: layerCounts,
                                         sourceBlock: doc.ModelSpace,
-                                        snapPoints: snapPoints, maxSnapPoints: maxSnapPoints);
+                                        snapPoints: snapPoints, maxSnapPoints: maxSnapPoints,
+                                        snapCappedOut: ref snapTraversalCapped);
                                 }
                             }
                         }
@@ -527,11 +550,12 @@ namespace AiDwgCore.Rendering
                         {
                             CollectPickablesForBlock(
                                 targetLay.Block.Entities, doc, canvas, Xform2D.Identity,
-                                spaceTag: "M", viewportHandle: "", vpFrozen: null, paperClipRect: exactTileBox,
+                                spaceTag: "M", viewportHandle: "", vpFrozen: MergeHiddenLayers(null, hiddenLayers), paperClipRect: exactTileBox,
                                 includeXrefs: includeXrefPickables, hostDir: Path.GetDirectoryName(path) ?? "",
                                 candidates: candidates, layerCounts: layerCounts,
                                 sourceBlock: targetLay.Block,
-                                snapPoints: snapPoints, maxSnapPoints: maxSnapPoints);
+                                snapPoints: snapPoints, maxSnapPoints: maxSnapPoints,
+                                snapCappedOut: ref snapTraversalCapped);
                         }
                     }
                 }
@@ -571,9 +595,16 @@ namespace AiDwgCore.Rendering
                     }
                 }
 
+                int snapTotal = snapPoints?.Count ?? 0;
+                bool snapTruncated = maxSnapPoints > 0 && (snapTotal > maxSnapPoints || snapTraversalCapped);
+                string snapReason = snapTruncated
+                    ? (snapTotal > maxSnapPoints ? "max_snap_points_reached" : "snap_traversal_capped")
+                    : "";
+
                 return new JObject
                 {
                     ["engine"] = "AiDwgCore Interactive Tile Renderer v1",
+                    ["document_sha256"] = SnapQueryService.ComputeFileSha256Hex(path),
                     ["layout"] = targetLay.Name,
                     ["is_paper_space"] = targetLay.IsPaperSpace,
                     ["image_path"] = outputPath,
@@ -590,6 +621,9 @@ namespace AiDwgCore.Rendering
                     ["pickables_returned"] = pickablesArr.Count,
                     ["pickables_truncated"] = truncated,
                     ["pickables"] = pickablesArr,
+                    ["snap_points_total"] = snapTotal,
+                    ["snap_points_truncated"] = snapTruncated,
+                    ["snap_incompleteness_reason"] = snapReason,
                     ["snap_points"] = BuildSnapPointsArray(snapPoints, maxSnapPoints),
                     ["parser_warnings"] = new JArray(warnings)
                 };
@@ -609,9 +643,10 @@ namespace AiDwgCore.Rendering
             string hostDir,
             List<PickableCandidate> candidates,
             Dictionary<string, (int count, RgbColor color)> layerCounts,
-            BlockRecord sourceBlock = null,
-            List<SnapPointCandidate> snapPoints = null,
-            int maxSnapPoints = 0)
+            BlockRecord sourceBlock,
+            List<SnapPointCandidate> snapPoints,
+            int maxSnapPoints,
+            ref bool snapCappedOut)
         {
             if (entities == null) return;
             var snaps = snapPoints == null || maxSnapPoints <= 0 ? null :
@@ -871,6 +906,8 @@ namespace AiDwgCore.Rendering
                 fallbackEnum?.Dispose();
             }
             snaps?.Expand(entityToCanvasWorld);
+            if (snaps != null && snaps.Capped)
+                snapCappedOut = true;
         }
 
         // One collector per model, sheet or viewport. Coordinates may coincide across views.
@@ -886,6 +923,7 @@ namespace AiDwgCore.Rendering
             private readonly List<Insert> inserts = new List<Insert>();
             private readonly int limit;
             private int remainingVisits;
+            internal bool Capped { get; private set; }
 
             internal SnapCollector(GdiPlusCanvas canvas, Box2D clip, string space, string viewport,
                 HashSet<string> frozen, List<SnapPointCandidate> points, int limit)
@@ -912,10 +950,10 @@ namespace AiDwgCore.Rendering
 
             internal void Add(Entity entity, Xform2D native, Xform2D projection, List<XY> xclip = null)
             {
-                if (points.Count >= limit * 2) return;
+                if (points.Count >= limit * 2) { Capped = true; return; }
                 foreach (var snap in EntitySnaps.Preview(entity))
                 {
-                    if (points.Count >= limit * 2) break;
+                    if (points.Count >= limit * 2) { Capped = true; break; }
                     var cw = projection.Apply(snap.X, snap.Y);
                     if (clip.IsValid && !clip.Contains(cw.X, cw.Y)) continue;
                     var sp = canvas.WorldToScreen(cw);
@@ -948,17 +986,18 @@ namespace AiDwgCore.Rendering
             internal void Expand(Xform2D projection)
             {
                 // Preserve the original top-level selection when its budget is already exhausted.
-                if (points.Count >= limit) return;
+                if (points.Count >= limit) { Capped = true; return; }
                 foreach (var insert in inserts)
                 {
-                    if (remainingVisits <= 0 || points.Count >= limit * 2) break;
+                    if (remainingVisits <= 0 || points.Count >= limit * 2) { Capped = true; break; }
                     Visit(insert, insert.Layer, Xform2D.Identity, projection, 1);
                 }
             }
 
             private void Visit(Insert insert, Layer layer, Xform2D native, Xform2D projection, int depth)
             {
-                if (depth > 7 || insert.Block?.Entities == null || XrefResolver.IsXrefBlock(insert.Block)) return;
+                if (depth > 7) { Capped = true; return; }
+                if (insert.Block?.Entities == null || XrefResolver.IsXrefBlock(insert.Block)) return;
                 var grid = new InsertGrid(insert);
                 var filter = clip.IsValid ? clip : canvas.ViewBounds;
                 var bounds = GeometryMath2D.GetCachedBlockLocalBounds(insert.Block, depth);
@@ -966,7 +1005,7 @@ namespace AiDwgCore.Rendering
                 for (int row = range.firstRow; row < range.endRow; row++)
                 for (int col = range.firstColumn; col < range.endColumn; col++)
                 {
-                    if (--remainingVisits < 0 || points.Count >= limit * 2) return;
+                    if (--remainingVisits < 0 || points.Count >= limit * 2) { Capped = true; return; }
                     var parent = grid.CellParent(projection, row, col);
                     var child = Xform2D.Multiply(parent, grid.First);
                     if (bounds.IsValid && !child.TransformBox(bounds).Intersects(filter)) continue;
@@ -980,7 +1019,7 @@ namespace AiDwgCore.Rendering
                             Add(insert, grid.CellParent(native, row, col), parent);
                         foreach (var ent in DwgRenderer.FilterBlockEntitiesByView(insert.Block, child, filter, out _))
                         {
-                            if (--remainingVisits < 0 || points.Count >= limit * 2) return;
+                            if (--remainingVisits < 0 || points.Count >= limit * 2) { Capped = true; return; }
                             if (ent == null || ent.IsInvisible || ent is Viewport || ent is AttributeDefinition) continue;
                             var effective = ent.Layer == null || ent.Layer.Name == "0" ? layer ?? ent.Layer : ent.Layer;
                             if (!DwgRenderer.IsLayerVisible(effective, frozen)) continue;
@@ -1134,7 +1173,33 @@ namespace AiDwgCore.Rendering
             return "1:1";
         }
 
-        private static void ResolveUnitsStrings(CadDocument doc, bool isPaperSpace, out string code, out string label)
+        private static HashSet<string> ParseHiddenLayers(JObject req)
+        {
+            if (!(req?["hidden_layers"] is JArray arr) || arr.Count == 0)
+                return null;
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in arr)
+            {
+                string s = v?.ToString()?.Trim();
+                if (!string.IsNullOrEmpty(s))
+                    set.Add(s);
+            }
+            return set.Count > 0 ? set : null;
+        }
+
+        private static HashSet<string> MergeHiddenLayers(HashSet<string> vpFrozen, HashSet<string> extraHidden)
+        {
+            if (extraHidden == null || extraHidden.Count == 0)
+                return vpFrozen;
+            if (vpFrozen == null)
+                return new HashSet<string>(extraHidden, StringComparer.OrdinalIgnoreCase);
+            var merged = new HashSet<string>(vpFrozen, StringComparer.OrdinalIgnoreCase);
+            foreach (var h in extraHidden)
+                merged.Add(h);
+            return merged;
+        }
+
+        internal static void ResolveUnitsStrings(CadDocument doc, bool isPaperSpace, out string code, out string label)
         {
             if (isPaperSpace)
             {

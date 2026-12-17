@@ -1,5 +1,6 @@
 #include "AiAgentService.h"
 #include "AiCadOfficeEngine.h"
+#include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiLlmClient.h"
@@ -41,6 +42,7 @@ private slots:
     void testF05ContractCompatibilitySchemasAndLegacyFixtures();
     void testAg01RecordedTransportAndReplayScenarios();
     void testApp05OfficeChatToolsRedlineExcelPdfAndVolume();
+    void testApp06DynamicSnapsF02RevisionXclipAndEllipticIntervals();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -1642,6 +1644,99 @@ void tst_AiTestFixtures::testApp05OfficeChatToolsRedlineExcelPdfAndVolume()
     QVERIFY(QFileInfo::exists(volRes.value(QStringLiteral("volume_pdf_path")).toString()));
     QVERIFY(QFileInfo::exists(volRes.value(QStringLiteral("manifest_json_path")).toString()));
     QVERIFY(volRes.value(QStringLiteral("total_pages")).toInt() >= 2);
+}
+
+void tst_AiTestFixtures::testApp06DynamicSnapsF02RevisionXclipAndEllipticIntervals()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dwgPath = tmp.filePath(QStringLiteral("app06_snaps.dwg"));
+
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+    const QJsonObject built = svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+        {QStringLiteral("output_path"), dwgPath},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("ELL_BLK")},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("center"), QJsonArray{0.0, 0.0}}, {QStringLiteral("radius"), 1.0}}
+                }}
+            }
+        }},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("L_BASE")}, {QStringLiteral("p1"), QJsonArray{0.0, 0.0}}, {QStringLiteral("p2"), QJsonArray{3.0, 4.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("L_CROSS")}, {QStringLiteral("p1"), QJsonArray{1.5, -1.0}}, {QStringLiteral("p2"), QJsonArray{1.5, 2.1}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("insert")}, {QStringLiteral("name"), QStringLiteral("ELL_BLK")}, {QStringLiteral("layer"), QStringLiteral("L_HIDE")}, {QStringLiteral("pos"), QJsonArray{20.0, 0.0}}, {QStringLiteral("x_scale"), 10.0}, {QStringLiteral("y_scale"), 5.0}}
+        }}
+    }, trusted);
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(built).toJson(QJsonDocument::Compact)));
+
+    // 1. query_dwg_spatial mode='snaps' (nearest + perpendicular on (0,0)->(3,4) from (0,5))
+    const QJsonObject snapResp = svc.executeTool(QStringLiteral("query_dwg_spatial"), QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("mode"), QStringLiteral("snaps")},
+        {QStringLiteral("layout"), QStringLiteral("Model")},
+        {QStringLiteral("center"), QJsonArray{0.0, 5.0}},
+        {QStringLiteral("radius"), 3.1},
+        {QStringLiteral("kinds"), QJsonArray{QStringLiteral("nearest"), QStringLiteral("perpendicular")}}
+    }, trusted);
+    QVERIFY2(snapResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(snapResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject sr = snapResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(sr.value(QStringLiteral("complete")).toBool(), true);
+    const QString docSha = sr.value(QStringLiteral("document_sha256")).toString();
+    QCOMPARE(docSha.size(), 64);
+    const QJsonArray cands = sr.value(QStringLiteral("candidates")).toArray();
+    QCOMPARE(cands.size(), 2);
+    const QJsonArray pt0 = cands.first().toObject().value(QStringLiteral("point")).toArray();
+    QVERIFY(qAbs(pt0.at(0).toDouble() - 2.4) < 1e-4 && qAbs(pt0.at(1).toDouble() - 3.2) < 1e-4);
+    QCOMPARE(cands.first().toObject().value(QStringLiteral("locator")).toObject()
+                 .value(QStringLiteral("document_ref")).toObject().value(QStringLiteral("sha256")).toString(),
+             docSha);
+
+    // 2. Stale F02 revision guard rejects mismatched expected_sha256
+    const QJsonObject staleResp = svc.executeTool(QStringLiteral("query_dwg_spatial"), QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("mode"), QStringLiteral("snaps")},
+        {QStringLiteral("center"), QJsonArray{0.0, 5.0}},
+        {QStringLiteral("radius"), 4.0},
+        {QStringLiteral("expected_sha256"), QString(64, QLatin1Char('a'))}
+    }, trusted);
+    QCOMPARE(staleResp.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(staleResp.value(QStringLiteral("error")).toString().contains(QStringLiteral("stale_revision")));
+
+    // 3. Elliptic intervals in query_dwg_spatial
+    const QJsonObject ellResp = svc.executeTool(QStringLiteral("query_dwg_spatial"), QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("types"), QJsonArray{QStringLiteral("CIRCLE")}},
+        {QStringLiteral("center"), QJsonArray{20.0, 0.0}},
+        {QStringLiteral("radius"), 12.0}
+    }, trusted);
+    QVERIFY2(ellResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(ellResp).toJson(QJsonDocument::Compact)));
+    const QJsonArray ellItems = ellResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+    QCOMPARE(ellItems.size(), 1);
+    QVERIFY(!ellItems.first().toObject().value(QStringLiteral("visible_elliptic_intervals")).toArray().isEmpty());
+
+    // 4. Interactive scene honors hidden_layers and emits F05 snap completeness
+    const QJsonObject sceneResp = AiDwgEngine::renderDwgInteractiveScene(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("output_dir"), tmp.filePath(QStringLiteral("scene_out"))},
+        {QStringLiteral("hidden_layers"), QJsonArray{QStringLiteral("L_HIDE")}},
+        {QStringLiteral("max_snap_points"), 2}
+    });
+    QVERIFY2(sceneResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(sceneResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject scObj = sceneResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(scObj.value(QStringLiteral("document_sha256")).toString(), docSha);
+    QCOMPARE(scObj.value(QStringLiteral("snap_points_truncated")).toBool(), true);
+    QVERIFY(scObj.value(QStringLiteral("snap_points_total")).toInt() > 2);
 }
 
 QTEST_MAIN(tst_AiTestFixtures)

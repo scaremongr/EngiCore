@@ -3586,6 +3586,106 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("f05_contract_compatibility");
             }
 
+            // ─── Group 33 (CAD03 / APP06): Public dynamic snaps (nearest/perp/int), F02 revision & scene completeness ────
+            {
+                string snapsDwg = Path.Combine(dir, "cad03_public_snaps_test.dwg");
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = snapsDwg,
+                    ["blocks"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["name"] = "UNIT_CIR",
+                            ["entities"] = new JArray
+                            {
+                                new JObject { ["type"] = "circle", ["center"] = new JArray(0.0, 0.0), ["radius"] = 1.0 }
+                            }
+                        }
+                    },
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "line", ["layer"] = "GEOM_A", ["p1"] = new JArray(0.0, 0.0), ["p2"] = new JArray(3.0, 4.0) },
+                        new JObject { ["type"] = "line", ["layer"] = "GEOM_B", ["p1"] = new JArray(1.5, -1.0), ["p2"] = new JArray(1.5, 2.1) },
+                        new JObject { ["type"] = "insert", ["name"] = "UNIT_CIR", ["layer"] = "ELL_HIDE", ["pos"] = new JArray(20.0, 0.0), ["x_scale"] = 10.0, ["y_scale"] = 5.0 }
+                    }
+                });
+
+                var projRes = SnapQueryService.QuerySnaps(new JObject
+                {
+                    ["file_path"] = snapsDwg,
+                    ["layout"] = "Model",
+                    ["center"] = new JArray(0.0, 5.0),
+                    ["radius"] = 3.1,
+                    ["kinds"] = new JArray("nearest", "perpendicular"),
+                    ["tolerance"] = 1e-6
+                });
+                Assert(projRes.Value<bool>("complete"), $"Expected complete dynamic snap query: {projRes}");
+                string sha = projRes.Value<string>("document_sha256");
+                Assert(!string.IsNullOrEmpty(sha) && sha.Length == 64, "Missing document_sha256");
+                var projCands = projRes["candidates"] as JArray;
+                Assert(projCands != null && projCands.Count == 2, $"Expected 2 projections (near+perp), got {projCands?.Count}");
+                Assert(Math.Abs(projCands[0]["point"][0].Value<double>() - 2.4) < 1e-5 &&
+                       Math.Abs(projCands[0]["point"][1].Value<double>() - 3.2) < 1e-5,
+                    $"Expected foot (2.4, 3.2), got {projCands[0]["point"]}");
+                Assert(projCands[0]["locator"]["document_ref"].Value<string>("sha256") == sha, "Locator document_ref sha256 mismatch");
+
+                var intRes = SnapQueryService.QuerySnaps(new JObject
+                {
+                    ["file_path"] = snapsDwg,
+                    ["layout"] = "Model",
+                    ["center"] = new JArray(2.0, 2.0),
+                    ["radius"] = 2.0,
+                    ["kinds"] = new JArray("intersection")
+                });
+                var intCands = intRes["candidates"] as JArray;
+                Assert(intCands != null && intCands.Count == 1, $"Expected 1 line intersection, got {intCands?.Count}");
+                Assert(intCands[0]["locator_a"] != null && intCands[0]["locator_b"] != null, "Missing locator_a/locator_b on intersection");
+
+                bool staleThrew = false;
+                try
+                {
+                    SnapQueryService.QuerySnaps(new JObject
+                    {
+                        ["file_path"] = snapsDwg,
+                        ["center"] = new JArray(0.0, 0.0),
+                        ["radius"] = 5.0,
+                        ["expected_sha256"] = new string('0', 64)
+                    });
+                }
+                catch (InvalidOperationException ex)
+                {
+                    staleThrew = ex.Message.Contains("stale_revision");
+                }
+                Assert(staleThrew, "Expected stale_revision rejection when expected_sha256 mismatches");
+
+                var ellSpatial = SpatialIndexer.QuerySpatial(new JObject
+                {
+                    ["file_path"] = snapsDwg,
+                    ["types"] = new JArray("CIRCLE"),
+                    ["center"] = new JArray(20.0, 0.0),
+                    ["radius"] = 12.0
+                });
+                var ellItems = ellSpatial["items"] as JArray;
+                Assert(ellItems != null && ellItems.Count == 1 && ellItems[0]["visible_elliptic_intervals"] is JArray ivArr && ivArr.Count >= 1,
+                    $"Expected visible_elliptic_intervals on non-uniform scaled circle: {ellSpatial}");
+
+                var hiddenScene = InteractiveSceneExporter.RenderInteractiveScene(new JObject
+                {
+                    ["file_path"] = snapsDwg,
+                    ["output_dir"] = Path.Combine(dir, "cad03_hidden"),
+                    ["hidden_layers"] = new JArray("ELL_HIDE"),
+                    ["max_snap_points"] = 2
+                });
+                Assert(hiddenScene.Value<bool>("snap_points_truncated") == true, "Expected snap_points_truncated=true when max_snap_points=2");
+                Assert(hiddenScene.Value<int>("snap_points_total") > 2, "Expected snap_points_total > 2");
+                var hidPickables = hiddenScene["pickables"] as JArray;
+                Assert(hidPickables != null && !hidPickables.Any(p => string.Equals(p.Value<string>("l"), "ELL_HIDE", StringComparison.OrdinalIgnoreCase)),
+                    "Hidden layer ELL_HIDE must be excluded from interactive scene pickables");
+
+                passed.Add("cad03_public_snaps_and_completeness");
+            }
+
             swTotal.Stop();
             return new JObject
             {

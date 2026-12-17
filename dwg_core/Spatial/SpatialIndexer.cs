@@ -638,8 +638,39 @@ namespace AiDwgCore.Spatial
                 }
                 if (!string.IsNullOrEmpty(it.XrefName)) jo["xref"] = it.XrefName;
                 if (!string.IsNullOrEmpty(it.BlockPath)) jo["block_path"] = it.BlockPath;
+                if (!string.IsNullOrEmpty(it.InsertPath)) jo["insert_path"] = SnapQueryService.ParseInsertPathArray(it.InsertPath);
                 if (!string.IsNullOrEmpty(it.TextValue)) jo["text"] = it.TextValue;
                 if (refCenter.HasValue) jo["distance"] = Math.Round(dist, 2);
+                VisibleCurve2D[] ellipticPieces = it.HasEllipticPieces
+                    ? it.VisiblePieces
+                    : ((it.Entity is Circle && !it.WorldTransform.PreservesCircles)
+                        ? VisibleCurve2D.Extract(it.Entity, it.WorldTransform)
+                        : null);
+                if (ellipticPieces != null && ellipticPieces.Length > 0)
+                {
+                    var ivArr = new JArray();
+                    for (int pi = 0; pi < ellipticPieces.Length; pi++)
+                    {
+                        var vp = ellipticPieces[pi];
+                        if (!vp.Frame.HasValue) continue;
+                        var f = vp.ArcFrame;
+                        double det = f.M11 * f.M22 - f.M12 * f.M21;
+                        int seg = (it.SourceSegments != null && pi < it.SourceSegments.Length) ? it.SourceSegments[pi] : pi;
+                        ivArr.Add(new JObject
+                        {
+                            ["center"] = new JArray(Math.Round(f.Dx, 9), Math.Round(f.Dy, 9)),
+                            ["axis_u"] = new JArray(Math.Round(f.M11, 9), Math.Round(f.M21, 9)),
+                            ["axis_v"] = new JArray(Math.Round(f.M12, 9), Math.Round(f.M22, 9)),
+                            ["start_angle"] = Math.Round(vp.Start, 9),
+                            ["sweep_angle"] = Math.Round(vp.Sweep, 9),
+                            ["determinant_sign"] = det < 0 ? -1 : (det > 0 ? 1 : 0),
+                            ["segment"] = seg,
+                            ["insert_path"] = SnapQueryService.ParseInsertPathArray(it.InsertPath)
+                        });
+                    }
+                    if (ivArr.Count > 0)
+                        jo["visible_elliptic_intervals"] = ivArr;
+                }
                 outItems.Add(jo);
             }
 
@@ -663,6 +694,7 @@ namespace AiDwgCore.Spatial
             var resultObj = new JObject
             {
                 ["engine"] = "AiDwgCore RTree2D Spatial Engine",
+                ["document_sha256"] = SnapQueryService.ComputeFileSha256Hex(path),
                 ["layout"] = lay.Name,
                 ["query_mode"] = queryMode,
                 ["indexed_total"] = allItems.Count,

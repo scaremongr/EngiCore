@@ -1833,6 +1833,7 @@ QJsonObject AiDwgEngine::renderDwgInteractiveScene(const QJsonObject &args)
         {"full_extents", args.value(QStringLiteral("full_extents")).toBool(false)}
     };
     if (args.contains(QStringLiteral("max_snap_points"))) req.insert(QStringLiteral("max_snap_points"), args.value(QStringLiteral("max_snap_points")));
+    if (args.contains(QStringLiteral("hidden_layers"))) req.insert(QStringLiteral("hidden_layers"), args.value(QStringLiteral("hidden_layers")));
     if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
     if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
@@ -1889,6 +1890,7 @@ QJsonObject AiDwgEngine::renderDwgInteractiveTile(const QJsonObject &args)
     if (args.contains(QStringLiteral("show_handles"))) req.insert(QStringLiteral("show_handles"), args.value(QStringLiteral("show_handles")));
     if (args.contains(QStringLiteral("include_snap_points"))) req.insert(QStringLiteral("include_snap_points"), args.value(QStringLiteral("include_snap_points")));
     if (args.contains(QStringLiteral("max_snap_points"))) req.insert(QStringLiteral("max_snap_points"), args.value(QStringLiteral("max_snap_points")));
+    if (args.contains(QStringLiteral("hidden_layers"))) req.insert(QStringLiteral("hidden_layers"), args.value(QStringLiteral("hidden_layers")));
     if (args.contains(QStringLiteral("image_format"))) req.insert(QStringLiteral("image_format"), args.value(QStringLiteral("image_format")));
     if (args.contains(QStringLiteral("units_per_mm"))) req.insert(QStringLiteral("units_per_mm"), args.value(QStringLiteral("units_per_mm")));
     if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
@@ -3401,6 +3403,9 @@ QJsonObject AiDwgEngine::queryDwgSpatial(const QJsonObject &args)
     }
 
     const QString modeRaw = args.value(QStringLiteral("mode")).toString(QStringLiteral("spatial")).trimmed().toLower();
+    if (modeRaw == QStringLiteral("snaps") || modeRaw == QStringLiteral("query_snaps")) {
+        return queryDwgSnaps(args);
+    }
     QString op = QStringLiteral("query_spatial");
     if (modeRaw == QStringLiteral("topology") || modeRaw == QStringLiteral("extract_topology") ||
         modeRaw == QStringLiteral("rooms") || modeRaw == QStringLiteral("networks")) {
@@ -3413,6 +3418,7 @@ QJsonObject AiDwgEngine::queryDwgSpatial(const QJsonObject &args)
     QJsonObject req = args;
     req.insert(QStringLiteral("op"), op);
     req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+    forwardBoundaryArgsToDwgCore(args, req);
 
     const QJsonObject resp = runDwgCore(req, 75000);
     if (!resp.value(QStringLiteral("ok")).toBool()) {
@@ -3464,6 +3470,41 @@ QJsonObject AiDwgEngine::queryDwgSpatial(const QJsonObject &args)
     }
 
     if (cleanup) QFile::remove(srcPath);
+    return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::queryDwgSnaps(const QJsonObject &args)
+{
+    if (findDwgCoreExe().isEmpty()) {
+        return makeError(QStringLiteral("Не найден модуль AiDwgCore.exe для динамических объектных привязок CAD."));
+    }
+
+    const QString tempDir = defaultTempDir();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+    int plotId = 0;
+    QString srcPath, title, slug, ext, err;
+    bool cleanup = false;
+    if (!downloadSourceDwg(args, tempDir, uid, plotId, srcPath, cleanup, title, slug, ext, err)) {
+        return makeError(err);
+    }
+    auto cleanupGuard = qScopeGuard([&]() {
+        if (cleanup && !srcPath.isEmpty()) QFile::remove(srcPath);
+    });
+
+    QJsonObject req = args;
+    req.insert(QStringLiteral("op"), QStringLiteral("query_snaps"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
+    forwardBoundaryArgsToDwgCore(args, req);
+
+    const QJsonObject resp = runDwgCore(req, 45000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+
+    QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
+    resObj.insert(QStringLiteral("plot_id"), plotId);
+    resObj.insert(QStringLiteral("title"), title);
+    resObj.insert(QStringLiteral("mode"), QStringLiteral("query_snaps"));
     return makeOk(resObj);
 }
 

@@ -16,6 +16,7 @@ class QComboBox;
 class QLabel;
 class QListWidget;
 class QListWidgetItem;
+class QMenu;
 class QPlainTextEdit;
 class QPushButton;
 class QTemporaryDir;
@@ -40,6 +41,23 @@ public:
 
     const AiDrawingMarkupSubmission &submission() const { return mSubmission; }
     const QList<AiDrawingMarkupItem> &annotations() const { return mItems; }
+    const AiDrawingScene &scene() const { return mScene; }
+
+    void setOsnapMode(int modeIndex);
+    int osnapMode() const;
+    void setOsnapSpaceFilter(const QString &spaceCode); // "" (Any), "M", "P"
+    QStringList activeDynamicSnapKinds() const;
+
+    void setHiddenLayers(const QStringList &layerNames, bool reloadNow = true);
+    QStringList hiddenLayers() const { return mHiddenLayers; }
+    int knownLayerCount() const { return mKnownLayers.size(); }
+
+    QString sceneMetaText() const;
+    bool queryDynamicSnapsAtWorldPoint(const QPointF &worldPt,
+                                       double radius,
+                                       const QStringList &kinds = {},
+                                       AiDrawingDynamicSnapResult *outResult = nullptr,
+                                       QString *errOut = nullptr) const;
 
     /// Convenience factory: renders the interactive scene for a local DWG/DXF or VProject `plot_id`
     /// and executes the studio dialog. Returns true if user submitted edits for the AI agent.
@@ -53,6 +71,9 @@ public:
                                AiDrawingMarkupSubmission &outSubmission,
                                QString *outError = nullptr);
 
+signals:
+    void sceneReloadFinished(bool ok);
+
 protected:
     void keyPressEvent(QKeyEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -64,6 +85,8 @@ private slots:
     void onFullExtentsToggled(bool fullExtents);
     void onHoverEntitiesToggled(bool enabled);
     void onOsnapToggled(bool enabled);
+    void onOsnapFilterChanged();
+    void onLayerMenuAboutToShow();
     void onToolButtonClicked(int toolId);
     void onCategoryButtonClicked(int catId);
     void onUndoClicked();
@@ -103,6 +126,8 @@ private:
     void updateInspectorForSelection();
     void updateActionButtonsState();
     void updateSceneMetaLabel();
+    void rebuildLayersMenu();
+    void applyOsnapQueryToCanvas();
     void resetTileState();
     void triggerHdTileFetchIfNeeded();
     void finalizeAndAccept(bool sendImmediately);
@@ -141,6 +166,12 @@ private:
     QToolButton *mFullExtentsBtn = nullptr;
     QToolButton *mHoverBtn = nullptr;
     QToolButton *mOsnapBtn = nullptr;
+    QComboBox *mOsnapModeCombo = nullptr;
+    QComboBox *mOsnapSpaceCombo = nullptr;
+    QToolButton *mLayersBtn = nullptr;
+    QMenu *mLayersMenu = nullptr;
+    QStringList mHiddenLayers;
+    QList<AiDrawingLayerInfo> mKnownLayers;
     QLabel *mZoomLabel = nullptr;
 
     // Top Row 2: Drawing tools & categories

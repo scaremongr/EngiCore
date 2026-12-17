@@ -20,7 +20,7 @@ namespace AiDwgCore.Core
         {
             "inspect", "inspect_block_inserts", "audit", "render", "render_region",
             "render_interactive_scene", "render_interactive_tile", "export_vector",
-            "query_spatial", "extract_topology", "detect_clashes", "audit_deep",
+            "query_spatial", "query_snaps", "extract_topology", "detect_clashes", "audit_deep",
             "diff_drawings", "inspect_ifc", "coordinate_drawings", "analyze_mep_network",
             "extract_block_catalog", "extract_boq_takeoff", "evaluate_drawing_quality",
             "capabilities", "self_test"
@@ -39,7 +39,7 @@ namespace AiDwgCore.Core
         public static readonly string[] Capabilities =
         {
             "ping", "capabilities", "structured_block_inserts",
-            "modify_geometry", "diff_drawings", "batch"
+            "modify_geometry", "diff_drawings", "batch", "dynamic_snaps"
         };
 
         public static JObject BuildCapabilitiesPayload()

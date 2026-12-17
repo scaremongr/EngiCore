@@ -18,6 +18,7 @@
 
 struct AiDrawingPickableGrid;
 struct AiDrawingSnapGrid;
+struct AiDrawingScene;
 struct AiDrawingSceneTile;
 
 struct AICOREUI_EXPORT AiDrawingSnapPoint {
@@ -65,6 +66,43 @@ struct AICOREUI_EXPORT AiDrawingSnapQueryResult {
     QList<int> candidateIndices; // all tied best-scoring indices in deterministic canonical order
 
     bool hasMatch() const { return bestIndex >= 0; }
+};
+
+struct AICOREUI_EXPORT AiDrawingDynamicSnapCandidate {
+    QString kind;
+    bool hasPoint = false;
+    QPointF point;
+    QPointF sourcePoint;
+    double distance = 0.0;
+    bool continuousLocus = false;
+    bool tangent = false;
+    QString documentSha256;
+    QString space;
+    QString layout;
+    QString handle;
+    QString viewportHandle;
+    int segment = -1;
+    QString insertPath;
+    QString peerHandle;
+    int peerSegment = -1;
+    QString peerInsertPath;
+};
+
+struct AICOREUI_EXPORT AiDrawingDynamicSnapResult {
+    bool complete = false;
+    bool truncated = false;
+    int unsupportedCount = 0;
+    int testedPieces = 0;
+    int testedPairs = 0;
+    int closestCount = 0;
+    bool ambiguousClosest = false;
+    QString layout;
+    QString space;
+    QString documentSha256;
+    QList<AiDrawingDynamicSnapCandidate> candidates;
+
+    static AiDrawingDynamicSnapResult fromJson(const QJsonObject &resultObj);
+    bool validateAgainstScene(const AiDrawingScene &scene, QString *errOut = nullptr) const;
 };
 
 struct AICOREUI_EXPORT AiDrawingPickable {
@@ -119,6 +157,7 @@ struct AICOREUI_EXPORT AiDrawingScene {
     int sourcePlotId = 0;
     QString displayTitle;
     QString dwgVersion;
+    QString documentSha256;
     QString layoutName;
     bool isPaperSpace = false;
     QString unitsCode;

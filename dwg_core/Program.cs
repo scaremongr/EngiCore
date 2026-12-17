@@ -162,6 +162,8 @@ namespace AiDwgCore
                 // Milestone 3: Spatial-topological engine
                 case "query_spatial":
                     return SpatialIndexer.QuerySpatial(req);
+                case "query_snaps":
+                    return SnapQueryService.QuerySnaps(req);
                 case "extract_topology":
                     return TopologyEngine.ExtractTopology(req);
                 case "detect_clashes":
