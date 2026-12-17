@@ -1,6 +1,7 @@
 #include "AiEvalDialog.h"
 #include "AiPrivacyShield.h"
 #include "AiSettingsDialog.h"
+#include "AiTranscriptRenderer.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -20,17 +21,22 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMap>
 #include <QMessageBox>
+#include <QPalette>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScrollBar>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTextBrowser>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -64,6 +70,136 @@ QStringList splitNonEmptyItems(const QString &raw)
         }
     }
     return out;
+}
+
+void configureCompactTable(QTableWidget *tbl, const QList<int> &widths, const QStringList &tooltips)
+{
+    if (!tbl) return;
+    tbl->setWordWrap(false);
+    tbl->setTextElideMode(Qt::ElideRight);
+    tbl->setAlternatingRowColors(true);
+    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
+
+    tbl->verticalHeader()->setVisible(false);
+    tbl->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    tbl->verticalHeader()->setDefaultSectionSize(26);
+    tbl->verticalHeader()->setMinimumSectionSize(24);
+
+    tbl->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    tbl->horizontalHeader()->setStretchLastSection(true);
+    tbl->horizontalHeader()->setMinimumSectionSize(32);
+
+    const int cols = tbl->columnCount();
+    for (int c = 0; c < cols; ++c) {
+        if (c < widths.size() && widths[c] > 0) {
+            tbl->setColumnWidth(c, widths[c]);
+        }
+        if (QTableWidgetItem *hi = tbl->horizontalHeaderItem(c)) {
+            if (c < tooltips.size() && !tooltips[c].isEmpty()) {
+                hi->setToolTip(tooltips[c]);
+            }
+        }
+    }
+}
+
+void appendHtmlAndScroll(QTextBrowser *view, const QString &html)
+{
+    if (!view || html.isEmpty()) return;
+    AiTranscriptRenderer::appendCleanHtml(view->document(), html);
+    if (QScrollBar *sb = view->verticalScrollBar()) {
+        sb->setValue(sb->maximum());
+    }
+}
+
+QString renderToolCardHtml(const AiEvalToolTrace &tr, bool dark, bool fullDetails)
+{
+    const QString friendly = AiTranscriptRenderer::friendlyToolName(tr.toolName);
+    const QString bg = tr.ok
+        ? (dark ? QStringLiteral("#102218") : QStringLiteral("#f0fdf4"))
+        : (dark ? QStringLiteral("#2a1215") : QStringLiteral("#fef2f2"));
+    const QString border = tr.ok
+        ? (dark ? QStringLiteral("#1f6f43") : QStringLiteral("#86efac"))
+        : (dark ? QStringLiteral("#8c2d38") : QStringLiteral("#fca5a5"));
+    const QString badgeBg = tr.ok ? QStringLiteral("#16a34a") : QStringLiteral("#dc2626");
+    const QString badgeText = tr.ok ? QStringLiteral("OK") : QStringLiteral("ERR");
+    const QString muted = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    const QString codeBg = dark ? QStringLiteral("#0d1117") : QStringLiteral("#f8fafc");
+    const QString textColor = dark ? QStringLiteral("#e2e8f0") : QStringLiteral("#0f172a");
+
+    const QString argsStr = QString::fromUtf8(
+        QJsonDocument(tr.rawArgs).toJson(fullDetails ? QJsonDocument::Indented : QJsonDocument::Compact));
+    const int argsMax = fullDetails ? 1800 : 280;
+    const QString argsClipped = argsStr.size() > argsMax ? (argsStr.left(argsMax) + QStringLiteral("…")) : argsStr;
+
+    const QString rawOutcome = tr.ok ? tr.resultSummary : tr.errorText;
+    const int outMax = fullDetails ? 1200 : 240;
+    const QString outClipped = rawOutcome.size() > outMax ? (rawOutcome.left(outMax) + QStringLiteral("…")) : rawOutcome;
+
+    QString html = QStringLiteral(
+        "<div style='margin:4px 0; padding:6px 10px; background:%1; border-left:3px solid %2; "
+        "border-radius:6px; color:%3; font-size:9pt;'>"
+        "<div style='margin-bottom:3px;'>"
+        "<span style='background:%4; color:#ffffff; padding:1px 6px; border-radius:4px; "
+        "font-size:8pt; font-weight:700;'>%5</span> "
+        "<b>%6</b> <code style='color:%7;'>%8</code> "
+        "<span style='color:%7; font-size:8pt;'>· Ход %9, шаг %10 · %11 мс</span>"
+        "</div>")
+        .arg(bg, border, textColor, badgeBg, badgeText,
+             friendly.toHtmlEscaped(), muted, tr.toolName.toHtmlEscaped())
+        .arg(tr.turnIndex).arg(tr.stepIndex).arg(tr.elapsedMs);
+
+    if (!tr.normalizationNotes.isEmpty()) {
+        html += QStringLiteral("<div style='color:#d97706; font-size:8pt; margin-bottom:2px;'>"
+                               "⚡ Автонормализация параметров: %1</div>")
+                    .arg(tr.normalizationNotes.join(QStringLiteral(", ")).toHtmlEscaped());
+    }
+    if (!tr.rawArgs.isEmpty()) {
+        html += QStringLiteral("<div style='background:%1; padding:3px 6px; border-radius:4px; "
+                               "font-family:Consolas,monospace; font-size:8pt; margin-bottom:2px; white-space:pre-wrap;'>"
+                               "<b>Параметры:</b> %2</div>")
+                    .arg(codeBg, argsClipped.toHtmlEscaped());
+    }
+    if (!outClipped.trimmed().isEmpty()) {
+        html += QStringLiteral("<div style='font-size:8.5pt; color:%1;'><b>%2:</b> <code>%3</code></div>")
+                    .arg(muted,
+                         tr.ok ? QStringLiteral("Результат") : QStringLiteral("Ошибка"),
+                         outClipped.toHtmlEscaped());
+    }
+    html += QStringLiteral("</div>");
+    return html;
+}
+
+QString renderThinkingCardHtml(const AiEvalLlmCallTrace &lt, bool dark, int previewLimit = 1800)
+{
+    const QString bg = lt.reasoningLoopAborted
+        ? (dark ? QStringLiteral("#311b1b") : QStringLiteral("#fff1f2"))
+        : (dark ? QStringLiteral("#161b26") : QStringLiteral("#f1f5f9"));
+    const QString border = lt.reasoningLoopAborted
+        ? QStringLiteral("#e11d48")
+        : (dark ? QStringLiteral("#475569") : QStringLiteral("#94a3b8"));
+    const QString muted = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#475569");
+    const QString body = lt.reasoningSnippet.trimmed();
+    const QString snippet = body.size() > previewLimit ? (body.left(previewLimit) + QStringLiteral("…")) : body;
+
+    QString html = QStringLiteral(
+        "<div style='margin:4px 0; padding:6px 10px; background:%1; border-left:3px solid %2; "
+        "border-radius:6px; color:%3; font-size:8.5pt;'>"
+        "<div><b>💭 Рассуждения</b> · Ход %4, шаг %5 · %6 симв. · %7 с (TTFT %8)%9</div>")
+        .arg(bg, border, muted)
+        .arg(lt.turnIndex).arg(lt.stepIndex)
+        .arg(lt.reasoningChars)
+        .arg(QString::number(lt.latencyMs / 1000.0, 'f', 1),
+             lt.ttftMs >= 0 ? QStringLiteral("%1 мс").arg(lt.ttftMs) : QStringLiteral("—"),
+             lt.reasoningLoopAborted
+                 ? QStringLiteral(" · <b style='color:#e11d48;'>⛔ CoT Watchdog: %1</b>").arg(lt.loopAbortReason.toHtmlEscaped())
+                 : QString());
+    if (!snippet.isEmpty()) {
+        html += QStringLiteral("<div style='margin-top:3px; white-space:pre-wrap; font-style:italic;'>%1</div>")
+                    .arg(snippet.toHtmlEscaped());
+    }
+    html += QStringLiteral("</div>");
+    return html;
 }
 
 } // namespace
@@ -102,11 +238,14 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mEngine = new AiEvalEngine(mService, this);
     connect(mEngine, &AiEvalEngine::caseStarted, this, &AiEvalDialog::onCaseStarted);
     connect(mEngine, &AiEvalEngine::caseStepProgress, this, &AiEvalDialog::onCaseStepProgress);
+    connect(mEngine, &AiEvalEngine::caseStreamDelta, this, &AiEvalDialog::onCaseStreamDelta);
+    connect(mEngine, &AiEvalEngine::caseToolExecuted, this, &AiEvalDialog::onCaseToolExecuted);
+    connect(mEngine, &AiEvalEngine::caseLlmTurnFinished, this, &AiEvalDialog::onCaseLlmTurnFinished);
     connect(mEngine, &AiEvalEngine::caseFinished, this, &AiEvalDialog::onCaseFinished);
     connect(mEngine, &AiEvalEngine::suiteFinished, this, &AiEvalDialog::onSuiteFinished);
 
     setWindowTitle(tr("Диагностика и бенчмарк модели (AiCore Eval Studio)"));
-    resize(1120, 760);
+    resize(1180, 790);
 
     auto *root = new QVBoxLayout(this);
     root->setSpacing(6);
@@ -154,13 +293,14 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     mCompactCheck = new QCheckBox(tr("Компакт-схемы"), this);
     mCompactCheck->setChecked(mConfig.compactTools);
+    mCompactCheck->setToolTip(tr("Передаёт сжатые описания параметров инструментов (экономит входные токены)"));
     profRow->addWidget(mCompactCheck);
 
     profRow->addWidget(new QLabel(tr("Повторов:"), this));
     mRepeatSpin = new QSpinBox(this);
     mRepeatSpin->setRange(1, 5);
     mRepeatSpin->setValue(qBound(1, mConfig.repeatCount, 5));
-    mRepeatSpin->setToolTip(tr("Число повторов каждого выбранного кейса (для оценки стабильности и разброса времени)"));
+    mRepeatSpin->setToolTip(tr("Число повторов каждого выбранного кейса (для замера стабильности и разброса времени)"));
     profRow->addWidget(mRepeatSpin);
     root->addLayout(profRow);
 
@@ -168,17 +308,22 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     metaRow->setSpacing(8);
     mRunTagEdit = new QLineEdit(this);
     mRunTagEdit->setText(mConfig.runTag);
-    mRunTagEdit->setMaximumWidth(250);
+    mRunTagEdit->setMaximumWidth(240);
     mRunTagEdit->setPlaceholderText(tr("Тег прогона (напр. после OPT01)..."));
     metaRow->addWidget(mRunTagEdit);
 
-    mMarkBaselineCheck = new QCheckBox(tr("⭐ Назначить эталоном"), this);
+    mMarkBaselineCheck = new QCheckBox(tr("⭐ Закрепить как базу"), this);
     mMarkBaselineCheck->setChecked(mConfig.markAsBaseline);
+    mMarkBaselineCheck->setToolTip(tr("Закрепить прогон звёздочкой как базу сравнения A vs B (например, состояние «до правок»)"));
     metaRow->addWidget(mMarkBaselineCheck);
 
     mHeaderLabel = new QLabel(this);
     mHeaderLabel->setWordWrap(true);
     metaRow->addWidget(mHeaderLabel, 1);
+
+    mMetricsHelpBtn = new QPushButton(tr("❓ О метриках"), this);
+    mMetricsHelpBtn->setToolTip(tr("Подробная справка: как считаются Индекс эффективности, Качество, TTFT, Кэш и сравнение A vs B"));
+    metaRow->addWidget(mMetricsHelpBtn);
     root->addLayout(metaRow);
 
     connect(mProfileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
@@ -191,6 +336,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
         mConfig.reasoningEffort = AiLlmClient::reasoningEffortFromInt(mReasoningCombo->currentData().toInt());
         refreshSelectedProfileUi();
     });
+    connect(mMetricsHelpBtn, &QPushButton::clicked, this, &AiEvalDialog::onMetricsHelpClicked);
 
     mTabs = new QTabWidget(this);
     root->addWidget(mTabs, 1);
@@ -240,15 +386,20 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
         tr("Кейс"), tr("▶"), tr("Категория"), tr("Статус"),
         tr("Проверки"), tr("Шаги / Вызовы"), tr("Скорость / TTFT"), tr("Токены / Цена")
     });
-    mTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    mTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mTable->verticalHeader()->setVisible(false);
-    mTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    configureCompactTable(
+        mTable,
+        {360, 34, 110, 105, 76, 155, 160, 130},
+        {
+            tr("Название тест-кейса (двойной клик по выполненному кейсу открывает Инспектор прогона)"),
+            tr("Быстрый запуск только одного этого кейса"),
+            tr("Предметная область / категория теста"),
+            tr("Итог прогона: PASS, FAIL или Пропущен"),
+            tr("Пройдено объективных проверок артефактов/ответа из всех проверок кейса"),
+            tr("Число обращений к LLM, вызовов инструментов (ошибки / автонормализации)"),
+            tr("Общее время кейса · скорость генерации (ток/с) · TTFT (задержка 1-го токена)"),
+            tr("Входные + выходные токены и стоимость в USD (если провайдер отдаёт usage.cost)")
+        });
     mTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    mTable->setColumnWidth(1, 34);
-    for (int c = 2; c < 8; ++c) {
-        mTable->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
-    }
     runSplit->addWidget(mTable);
 
     auto *bottomMonitor = new QWidget(runSplit);
@@ -268,14 +419,26 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     statusKpiRow->addWidget(mLiveKpiLabel, 0);
     monLay->addLayout(statusKpiRow);
 
-    mLogView = new QPlainTextEdit(bottomMonitor);
-    mLogView->setReadOnly(true);
-    mLogView->setMaximumHeight(165);
-    mLogView->setPlaceholderText(tr("Живой журнал шагов, CoT Watchdog, автонормализаций и результатов..."));
-    monLay->addWidget(mLogView, 1);
+    mLiveStreamBanner = new QLabel(bottomMonitor);
+    mLiveStreamBanner->setVisible(false);
+    mLiveStreamBanner->setWordWrap(false);
+    mLiveStreamBanner->setStyleSheet(QStringLiteral(
+        "padding: 3px 8px; border-radius: 4px; background: rgba(59,130,246,0.12); "
+        "color: #2563eb; font-size: 8.5pt;"));
+    monLay->addWidget(mLiveStreamBanner);
+
+    mLiveView = new QTextBrowser(bottomMonitor);
+    mLiveView->setOpenLinks(false);
+    mLiveView->setOpenExternalLinks(false);
+    mLiveView->setMinimumHeight(140);
+    mLiveView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(isDarkTheme(), 9));
+    mLiveView->setHtml(tr("<div style='color:#64748b; padding:4px;'>"
+                          "Во время выполнения кейса здесь в реальном времени отображаются "
+                          "потоковые рассуждения, карточки инструментов и ответы модели.</div>"));
+    monLay->addWidget(mLiveView, 1);
     runSplit->addWidget(bottomMonitor);
     runSplit->setStretchFactor(0, 3);
-    runSplit->setStretchFactor(1, 1);
+    runSplit->setStretchFactor(1, 2);
     runLay->addWidget(runSplit, 1);
 
     auto *btnRow = new QHBoxLayout();
@@ -301,7 +464,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mTabs->addTab(tabRun, tr("▶ Запуск и кейсы"));
 
     // =========================================================================
-    // TAB 2: History & Golden Baseline Comparison
+    // TAB 2: History & Baseline Comparison (A vs B)
     // =========================================================================
     auto *tabHist = new QWidget(this);
     auto *histLay = new QVBoxLayout(tabHist);
@@ -309,14 +472,16 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     auto *histBar = new QHBoxLayout();
     histBar->setSpacing(6);
-    histBar->addWidget(new QLabel(tr("<b>Эталон для сравнения:</b>"), tabHist));
+    histBar->addWidget(new QLabel(tr("<b>База сравнения (A vs B):</b>"), tabHist));
     mBaselineCombo = new QComboBox(tabHist);
     mBaselineCombo->setMinimumWidth(260);
+    mBaselineCombo->setToolTip(tr("Прогон A, относительно которого считаются дельты в таблице ниже"));
     histBar->addWidget(mBaselineCombo, 1);
 
-    mToggleBaselineBtn = new QPushButton(tr("⭐ Назначить эталоном"), tabHist);
+    mToggleBaselineBtn = new QPushButton(tr("⭐ Закрепить базу"), tabHist);
+    mToggleBaselineBtn->setToolTip(tr("Закрепить или открепить звёздочкой выбранный в таблице прогон как базу сравнения"));
     mRefreshHistoryBtn = new QPushButton(tr("↻ Обновить"), tabHist);
-    mImportBaselineBtn = new QPushButton(tr("📥 Импорт эталона…"), tabHist);
+    mImportBaselineBtn = new QPushButton(tr("📥 Импорт прогона…"), tabHist);
     mExportCsvBtn = new QPushButton(tr("📤 Экспорт CSV…"), tabHist);
     mExportCmpMdBtn = new QPushButton(tr("📄 Сравнение (.md)…"), tabHist);
     mInspectRunBtn = new QPushButton(tr("🔍 Открыть в инспекторе"), tabHist);
@@ -332,40 +497,55 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     mHistoryTable = new QTableWidget(0, 11, histSplit);
     mHistoryTable->setHorizontalHeaderLabels({
-        tr("Дата"), tr("Метка / Эталон"), tr("Модель"), tr("Режим"),
+        tr("Дата"), tr("Метка / База"), tr("Модель"), tr("Режим"),
         tr("Пройдено"), tr("Качество"), tr("Индекс"),
         tr("Время (LLM/Инстр.)"), tr("Скорость / TTFT"), tr("Токены / Кэш"), tr("Цена")
     });
-    mHistoryTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    mHistoryTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mHistoryTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mHistoryTable->verticalHeader()->setVisible(false);
-    mHistoryTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-    for (int c = 0; c < 11; ++c) {
-        if (c != 2) mHistoryTable->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
-    }
+    configureCompactTable(
+        mHistoryTable,
+        {135, 135, 220, 125, 100, 76, 68, 145, 135, 140, 72},
+        {
+            tr("Дата и время завершения прогона"),
+            tr("Пользовательский тег прогона или метка закреплённой базы ⭐"),
+            tr("Идентификатор модели"),
+            tr("Настройки: набор инструментов / компакт-схемы / reasoning"),
+            tr("Полностью пройденные кейсы (все проверки OK)"),
+            tr("Средняя доля выполненных проверок по кейсам (0–100%)"),
+            tr("Индекс эффективности (0–100): 60% Качество проверок + 20% Надёжность (меньше ошибок/LoopBreaker/CoT-абортов) + 20% Скорость."),
+            tr("Общее время прогона (отдельно время ответа LLM и время локальных инструментов)"),
+            tr("Средняя скорость генерации (ток/с) и задержка первого токена TTFT (мс)"),
+            tr("Суммарные входные + выходные токены и % попаданий в Prompt Cache"),
+            tr("Суммарная стоимость прогона в USD")
+        });
     histSplit->addWidget(mHistoryTable);
 
     auto *cmpBox = new QWidget(histSplit);
     auto *cmpLay = new QVBoxLayout(cmpBox);
     cmpLay->setContentsMargins(0, 0, 0, 0);
     cmpLay->setSpacing(4);
-    mCompareSummaryLabel = new QLabel(tr("Выберите прогон выше и эталон для сравнения дельт по общим кейсам."), cmpBox);
+    mCompareSummaryLabel = new QLabel(tr("Выберите прогон выше и базу сравнения для анализа дельт по общим кейсам."), cmpBox);
     mCompareSummaryLabel->setWordWrap(true);
     cmpLay->addWidget(mCompareSummaryLabel);
 
     mCompareTable = new QTableWidget(0, 9, cmpBox);
     mCompareTable->setHorizontalHeaderLabels({
-        tr("Кейс"), tr("Категория"), tr("Кандидат"), tr("Эталон"),
-        tr("Δ Итог"), tr("Время (Кан / Эт)"), tr("Скорость"), tr("Шаги (К/Э)"), tr("Токены (К/Э)")
+        tr("Кейс"), tr("Категория"), tr("Выбранный"), tr("База"),
+        tr("Δ Итог"), tr("Время (Выбр / База)"), tr("Скорость"), tr("Шаги (В/Б)"), tr("Токены (В/Б)")
     });
-    mCompareTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    mCompareTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mCompareTable->verticalHeader()->setVisible(false);
-    mCompareTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    for (int c = 1; c < 9; ++c) {
-        mCompareTable->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
-    }
+    configureCompactTable(
+        mCompareTable,
+        {300, 105, 95, 95, 95, 130, 80, 82, 115},
+        {
+            tr("Общий кейс, присутствующий в обоих сравниваемых прогонах"),
+            tr("Категория кейса"),
+            tr("Результат выбранного прогона (% проверок)"),
+            tr("Результат базового прогона (% проверок)"),
+            tr("🔺 Улучшение, 🔻 Регрессия или без изменений"),
+            tr("Сравнение времени выполнения кейса"),
+            tr("Во сколько раз выбранный прогон быстрее (>1.0×) или медленнее (<1.0×) базы"),
+            tr("Сравнение числа LLM-шагов"),
+            tr("Сравнение суммарных токенов по кейсу")
+        });
     cmpLay->addWidget(mCompareTable, 1);
     histSplit->addWidget(cmpBox);
     histSplit->setStretchFactor(0, 3);
@@ -384,9 +564,14 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     auto *inspTop = new QHBoxLayout();
     mInspectorHeaderLabel = new QLabel(tr("Запустите прогон или выберите прогон из вкладки «История»."), tabInsp);
     mInspectorHeaderLabel->setWordWrap(true);
+    mInspectorModeCombo = new QComboBox(tabInsp);
+    mInspectorModeCombo->addItem(tr("💬 Вид диалога"), 0);
+    mInspectorModeCombo->addItem(tr("🛠 Сырой трейс / JSON"), 1);
+    mInspectorModeCombo->setToolTip(tr("Переключение между красивым просмотром диалога с превью и техническим JSON-трейсом"));
     mInspectorOpenMdBtn = new QPushButton(tr("📄 report.md"), tabInsp);
     mInspectorOpenDirBtn = new QPushButton(tr("📂 Папка прогона"), tabInsp);
     inspTop->addWidget(mInspectorHeaderLabel, 1);
+    inspTop->addWidget(mInspectorModeCombo, 0);
     inspTop->addWidget(mInspectorOpenMdBtn);
     inspTop->addWidget(mInspectorOpenDirBtn);
     inspLay->addLayout(inspTop);
@@ -397,10 +582,19 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     inspHSplit->addWidget(mInspectorCaseList);
 
     auto *inspVSplit = new QSplitter(Qt::Vertical, inspHSplit);
-    mInspectorChecksView = new QPlainTextEdit(inspVSplit);
-    mInspectorChecksView->setReadOnly(true);
-    mInspectorTraceView = new QPlainTextEdit(inspVSplit);
-    mInspectorTraceView->setReadOnly(true);
+
+    mInspectorStack = new QStackedWidget(inspVSplit);
+    mInspectorDialogView = new QTextBrowser(mInspectorStack);
+    mInspectorDialogView->setOpenLinks(false);
+    mInspectorDialogView->setOpenExternalLinks(false);
+    mInspectorDialogView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(isDarkTheme(), 9));
+
+    mInspectorRawView = new QPlainTextEdit(mInspectorStack);
+    mInspectorRawView->setReadOnly(true);
+    mInspectorRawView->setFont(QFont(QStringLiteral("Consolas"), 9));
+
+    mInspectorStack->addWidget(mInspectorDialogView);
+    mInspectorStack->addWidget(mInspectorRawView);
 
     auto *artBox = new QWidget(inspVSplit);
     auto *artLay = new QVBoxLayout(artBox);
@@ -413,15 +607,13 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     artHdr->addWidget(mInspectorOpenArtifactBtn);
     artLay->addLayout(artHdr);
     mInspectorArtifactsList = new QListWidget(artBox);
-    mInspectorArtifactsList->setMaximumHeight(110);
+    mInspectorArtifactsList->setMaximumHeight(96);
     artLay->addWidget(mInspectorArtifactsList);
 
-    inspVSplit->addWidget(mInspectorChecksView);
-    inspVSplit->addWidget(mInspectorTraceView);
+    inspVSplit->addWidget(mInspectorStack);
     inspVSplit->addWidget(artBox);
-    inspVSplit->setStretchFactor(0, 2);
-    inspVSplit->setStretchFactor(1, 3);
-    inspVSplit->setStretchFactor(2, 1);
+    inspVSplit->setStretchFactor(0, 5);
+    inspVSplit->setStretchFactor(1, 1);
 
     inspHSplit->addWidget(inspVSplit);
     inspHSplit->setStretchFactor(0, 1);
@@ -492,9 +684,15 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     connect(mExportCmpMdBtn, &QPushButton::clicked, this, &AiEvalDialog::onExportCompareMdClicked);
     connect(mInspectRunBtn, &QPushButton::clicked, this, &AiEvalDialog::onInspectSelectedRunClicked);
 
+    connect(mInspectorModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (mInspectorStack && idx >= 0 && idx < mInspectorStack->count()) {
+            mInspectorStack->setCurrentIndex(idx);
+        }
+    });
     connect(mInspectorCaseList, &QListWidget::currentRowChanged, this, [this](int) {
         onInspectorCaseSelectionChanged();
     });
+    connect(mInspectorDialogView, &QTextBrowser::anchorClicked, this, &AiEvalDialog::onInspectorAnchorClicked);
     connect(mInspectorArtifactsList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) {
         onOpenSelectedArtifact();
     });
@@ -522,6 +720,53 @@ AiEvalDialog::~AiEvalDialog()
     if (mEngine && mEngine->isRunning()) {
         mEngine->stopSuite();
     }
+}
+
+bool AiEvalDialog::isDarkTheme() const
+{
+    return palette().color(QPalette::Window).lightness() < 128;
+}
+
+QString AiEvalDialog::metricsHelpHtml(bool dark)
+{
+    const QString textCol = dark ? QStringLiteral("#e2e8f0") : QStringLiteral("#0f172a");
+    const QString cardBg = dark ? QStringLiteral("#161b26") : QStringLiteral("#f8fafc");
+    const QString borderCol = dark ? QStringLiteral("#334155") : QStringLiteral("#cbd5e1");
+    return QStringLiteral(
+        "<div style='color:%1; font-size:9.5pt; line-height:1.45;'>"
+        "<h2 style='margin-top:0;'>Расшифровка метрик диагностики моделей</h2>"
+        "<div style='background:%2; border:1px solid %3; border-radius:6px; padding:8px 12px; margin-bottom:10px;'>"
+        "<b>Индекс эффективности (0–100)</b> — сводный балл для быстрого сравнения A vs B:<br>"
+        "• <b>60%</b> — <b>Качество проверок</b> (средняя доля пройденных детерминированных проверок по кейсам);<br>"
+        "• <b>20%</b> — <b>Надёжность агента</b> (штраф за ошибки инструментов, ошибки JSON-парсинга, блокировки LoopBreaker ×2 и срабатывания CoT Watchdog ×2);<br>"
+        "• <b>20%</b> — <b>Скорость</b> (<code>20 / (1 + ср. время кейса / 45 с)</code>)."
+        "</div>"
+        "<ul>"
+        "<li><b>Пройдено (PASS):</b> доля кейсов, в которых выполнены <b>все 100%</b> проверок без критических ошибок.</li>"
+        "<li><b>Качество (%):</b> средний % выполненных проверок — показывает прогресс, даже если в сложном кейсе не хватило 1 проверки из 5.</li>"
+        "<li><b>TTFT (мс):</b> Time To First Token — задержка до первого токена/чанка стриминга от модели.</li>"
+        "<li><b>Время (LLM / Инстр.):</b> отдельно суммарное время ожидания сети/модели и время локальной работы наших движков (DWG/Word/Excel/PDF).</li>"
+        "<li><b>Скорость (ток/с):</b> выходная генерация <code>completion_tokens / llm_elapsed_sec</code>.</li>"
+        "<li><b>Токены / Кэш (%):</b> вход + выход и доля переиспользованного провайдером контекста (Prompt Cache Hit %).</li>"
+        "<li><b>База сравнения (A vs B):</b> любой прогон можно закрепить звёздочкой ⭐ (например, состояние «до правок» или другую модель) — таблица дельт показывает регрессии 🔻, улучшения 🔺 и ускорение <code>×</code> только по пересечению общих кейсов.</li>"
+        "</ul>"
+        "</div>")
+        .arg(textCol, cardBg, borderCol);
+}
+
+void AiEvalDialog::onMetricsHelpClicked()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Справка по метрикам Eval Studio"));
+    dlg.resize(650, 500);
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *browser = new QTextBrowser(&dlg);
+    browser->setHtml(metricsHelpHtml(isDarkTheme()));
+    lay->addWidget(browser, 1);
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(btns);
+    dlg.exec();
 }
 
 QString AiEvalDialog::effectiveReportsDir() const
@@ -578,7 +823,7 @@ void AiEvalDialog::reloadCasesTable()
         mTable->setItem(i, 0, titleItem);
 
         auto *runOneBtn = new QPushButton(QStringLiteral("▶"), mTable);
-        runOneBtn->setFixedSize(28, 22);
+        runOneBtn->setFixedSize(24, 20);
         runOneBtn->setToolTip(tr("Запустить только этот кейс (%1)").arg(cs.id));
         const QString cid = cs.id;
         connect(runOneBtn, &QPushButton::clicked, this, [this, cid]() {
@@ -708,7 +953,29 @@ QString AiEvalDialog::comparisonSummaryText() const
 
 QString AiEvalDialog::inspectorTraceText() const
 {
-    return mInspectorTraceView ? mInspectorTraceView->toPlainText() : QString();
+    return mInspectorRawView ? mInspectorRawView->toPlainText() : QString();
+}
+
+QString AiEvalDialog::inspectorDialogHtml() const
+{
+    return mInspectorDialogView ? mInspectorDialogView->toHtml() : QString();
+}
+
+QString AiEvalDialog::liveTranscriptHtml() const
+{
+    return mLiveView ? mLiveView->toHtml() : QString();
+}
+
+QString AiEvalDialog::historyColumnToolTip(int column) const
+{
+    if (!mHistoryTable || column < 0 || column >= mHistoryTable->columnCount()) return QString();
+    QTableWidgetItem *hi = mHistoryTable->horizontalHeaderItem(column);
+    return hi ? hi->toolTip() : QString();
+}
+
+int AiEvalDialog::caseTableRowHeight() const
+{
+    return (mTable && mTable->verticalHeader()) ? mTable->verticalHeader()->defaultSectionSize() : 0;
 }
 
 int AiEvalDialog::pendingBatchCount() const
@@ -999,8 +1266,16 @@ void AiEvalDialog::enqueueBatchConfigs(const QList<AiEvalRunConfig> &batch)
     mBatchQueue = batch;
     mBatchTotal = batch.size();
     mBatchCompleted = 0;
-    mLogView->clear();
-    mLogView->appendPlainText(tr("=== Старт пакета: %1 прогон(ов) ===").arg(mBatchTotal));
+    if (mLiveView) {
+        mLiveView->clear();
+        mLiveView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(isDarkTheme(), 9));
+        appendHtmlAndScroll(
+            mLiveView,
+            QStringLiteral("<div style='font-weight:700; color:#2563eb; margin:2px 0 6px 0;'>"
+                           "=== Старт пакета: %1 прогон(ов) ===</div>")
+                .arg(mBatchTotal));
+    }
+    if (mLiveStreamBanner) mLiveStreamBanner->setVisible(false);
     startNextBatchItem();
 }
 
@@ -1018,10 +1293,16 @@ void AiEvalDialog::startNextBatchItem()
     mProgress->setValue(0);
     mLiveKpiLabel->clear();
 
-    mLogView->appendPlainText(tr("--- Запуск %1/%2: модель %3 (reasoning=%4, повторов=%5) ---")
-                                  .arg(mBatchCompleted + 1).arg(mBatchTotal)
-                                  .arg(cfg.profile.model, AiLlmClient::reasoningEffortLabel(cfg.reasoningEffort))
-                                  .arg(qMax(1, cfg.repeatCount)));
+    appendHtmlAndScroll(
+        mLiveView,
+        QStringLiteral("<div style='padding:4px 8px; margin:4px 0; border-radius:4px; "
+                       "background:%1; font-size:9pt;'><b>Запуск %2/%3:</b> модель <code>%4</code> "
+                       "· reasoning=<code>%5</code> · повторов=%6</div>")
+            .arg(isDarkTheme() ? QStringLiteral("#1e293b") : QStringLiteral("#eff6ff"))
+            .arg(mBatchCompleted + 1).arg(mBatchTotal)
+            .arg(cfg.profile.model.toHtmlEscaped(),
+                 AiLlmClient::reasoningEffortLabel(cfg.reasoningEffort).toHtmlEscaped())
+            .arg(qMax(1, cfg.repeatCount)));
     mEngine->startSuite(cfg);
     updateActionButtons();
 }
@@ -1030,6 +1311,7 @@ void AiEvalDialog::onStopClicked()
 {
     mStopRequested = true;
     mBatchQueue.clear();
+    if (mLiveStreamBanner) mLiveStreamBanner->setVisible(false);
     mStatusLabel->setText(tr("Остановка диагностики..."));
     mEngine->stopSuite();
     updateActionButtons();
@@ -1037,13 +1319,24 @@ void AiEvalDialog::onStopClicked()
 
 void AiEvalDialog::onCaseStarted(int index, int total, const QString &caseId, const QString &title)
 {
+    mLiveReasoningTail.clear();
+    mLiveTextTail.clear();
+    if (mLiveStreamBanner) mLiveStreamBanner->setVisible(false);
+
     const int row = mCaseIdToRow.value(caseId, -1);
     if (row >= 0) {
         mTable->item(row, 3)->setText(tr("⏳ Выполняется..."));
         mTable->selectRow(row);
     }
     mStatusLabel->setText(tr("Кейс %1/%2: %3").arg(index + 1).arg(total).arg(title));
-    mLogView->appendPlainText(tr("[%1/%2] Старт: %3").arg(index + 1).arg(total).arg(title));
+    appendHtmlAndScroll(
+        mLiveView,
+        QStringLiteral("<div style='margin-top:8px; padding:5px 10px; border-left:3px solid #3b82f6; "
+                       "background:%1; border-radius:4px;'><b>🚀 [%2/%3] %4</b> "
+                       "<span style='color:#64748b; font-size:8.5pt;'>(%5)</span></div>")
+            .arg(isDarkTheme() ? QStringLiteral("#162033") : QStringLiteral("#f1f5f9"))
+            .arg(index + 1).arg(total)
+            .arg(title.toHtmlEscaped(), caseId.toHtmlEscaped()));
 }
 
 void AiEvalDialog::onCaseStepProgress(int index, const QString &statusLine)
@@ -1052,8 +1345,64 @@ void AiEvalDialog::onCaseStepProgress(int index, const QString &statusLine)
     mStatusLabel->setText(statusLine);
 }
 
+void AiEvalDialog::onCaseStreamDelta(int index, const QString &chunk, bool isReasoning)
+{
+    Q_UNUSED(index);
+    if (!mLiveStreamBanner || chunk.isEmpty()) return;
+    if (isReasoning) {
+        mLiveReasoningTail += chunk;
+        const QString tail = mLiveReasoningTail.right(110).simplified();
+        mLiveStreamBanner->setText(tr("💭 Размышляет (%1 симв.): …%2")
+                                       .arg(mLiveReasoningTail.size()).arg(tail));
+    } else {
+        mLiveTextTail += chunk;
+        const QString tail = mLiveTextTail.right(110).simplified();
+        mLiveStreamBanner->setText(tr("✍️ Отвечает (%1 симв.): %2")
+                                       .arg(mLiveTextTail.size()).arg(tail));
+    }
+    if (!mLiveStreamBanner->isVisible()) {
+        mLiveStreamBanner->setVisible(true);
+    }
+}
+
+void AiEvalDialog::onCaseToolExecuted(int index, const AiEvalToolTrace &toolTrace)
+{
+    Q_UNUSED(index);
+    appendHtmlAndScroll(mLiveView, renderToolCardHtml(toolTrace, isDarkTheme(), /*fullDetails=*/false));
+}
+
+void AiEvalDialog::onCaseLlmTurnFinished(int index, const AiEvalLlmCallTrace &llmTrace, const QString &assistantText)
+{
+    Q_UNUSED(index);
+    if (mLiveStreamBanner) mLiveStreamBanner->setVisible(false);
+    mLiveReasoningTail.clear();
+    mLiveTextTail.clear();
+
+    const bool dark = isDarkTheme();
+    if (llmTrace.reasoningChars > 0) {
+        appendHtmlAndScroll(mLiveView, renderThinkingCardHtml(llmTrace, dark, 700));
+    }
+    if (!assistantText.trimmed().isEmpty()) {
+        const QString mdHtml = AiTranscriptRenderer::formatMarkdownToHtml(assistantText, dark);
+        appendHtmlAndScroll(
+            mLiveView,
+            QStringLiteral("<div style='margin:4px 0; padding:6px 10px; border-left:3px solid #6366f1; "
+                           "background:%1; border-radius:6px;'>"
+                           "<div style='font-size:8pt; color:#64748b; margin-bottom:2px;'>"
+                           "<b>🤖 Ответ модели</b> (шаг %2 · TTFT %3)</div>%4</div>")
+                .arg(dark ? QStringLiteral("#151924") : QStringLiteral("#ffffff"))
+                .arg(llmTrace.stepIndex)
+                .arg(llmTrace.ttftMs >= 0 ? QStringLiteral("%1 мс").arg(llmTrace.ttftMs) : QStringLiteral("—"),
+                     mdHtml));
+    }
+}
+
 void AiEvalDialog::onCaseFinished(int index, const AiEvalCaseReport &rep)
 {
+    if (mLiveStreamBanner) mLiveStreamBanner->setVisible(false);
+    mLiveReasoningTail.clear();
+    mLiveTextTail.clear();
+
     mProgress->setValue(index + 1);
     const int row = mCaseIdToRow.value(rep.caseId, -1);
     const QString statusStr = rep.skipped ? tr("⏭ Пропущен") : (rep.passed ? tr("✅ PASS") : tr("❌ FAIL"));
@@ -1073,28 +1422,38 @@ void AiEvalDialog::onCaseFinished(int index, const AiEvalCaseReport &rep)
                                           .arg(rep.promptTokens).arg(rep.completionTokens).arg(costPart));
     }
 
-    QString line = tr("  → %1 [%2/%3] (%4, LLM %5 / инстр %6, вызовов=%7, ошибок=%8)")
-                       .arg(statusStr).arg(rep.checksPassed).arg(rep.checksTotal)
-                       .arg(formatDurationSec(rep.elapsedMs),
-                            formatDurationSec(rep.llmElapsedMs),
-                            formatDurationSec(rep.toolsElapsedMs))
-                       .arg(rep.toolCallsCount).arg(rep.toolErrorsCount);
+    const QString badgeCol = rep.skipped ? QStringLiteral("#64748b") : (rep.passed ? QStringLiteral("#16a34a") : QStringLiteral("#dc2626"));
+    QString summaryHtml = QStringLiteral(
+        "<div style='margin:4px 0 8px 0; padding:5px 10px; border-radius:5px; "
+        "border:1px solid %1; font-size:9pt;'>"
+        "<b style='color:%1;'>%2</b> [%3/%4] · %5 (LLM %6 / инстр. %7) · вызовов: %8, ошибок: %9")
+        .arg(badgeCol, statusStr)
+        .arg(rep.checksPassed).arg(rep.checksTotal)
+        .arg(formatDurationSec(rep.elapsedMs),
+             formatDurationSec(rep.llmElapsedMs),
+             formatDurationSec(rep.toolsElapsedMs))
+        .arg(rep.toolCallsCount).arg(rep.toolErrorsCount);
     if (rep.reasoningLoopAborts > 0 || rep.loopBreakerBlocks > 0) {
-        line += tr(" · CoT-абортов:%1 LoopBlock:%2").arg(rep.reasoningLoopAborts).arg(rep.loopBreakerBlocks);
+        summaryHtml += tr(" · CoT-абортов:%1 LoopBlock:%2").arg(rep.reasoningLoopAborts).arg(rep.loopBreakerBlocks);
     }
-    if (!rep.skipOrFatalError.isEmpty()) line += QStringLiteral(" · ") + rep.skipOrFatalError;
-    mLogView->appendPlainText(line);
+    if (!rep.skipOrFatalError.isEmpty()) {
+        summaryHtml += QStringLiteral(" · <span style='color:#dc2626;'>%1</span>").arg(rep.skipOrFatalError.toHtmlEscaped());
+    }
     for (const auto &chk : rep.checks) {
         if (!chk.passed) {
-            mLogView->appendPlainText(QStringLiteral("      ❌ %1 (%2)").arg(chk.name, chk.detail));
+            summaryHtml += QStringLiteral("<br><span style='color:#dc2626; font-size:8.5pt;'>❌ %1 (%2)</span>")
+                               .arg(chk.name.toHtmlEscaped(), chk.detail.toHtmlEscaped());
         }
     }
+    summaryHtml += QStringLiteral("</div>");
+    appendHtmlAndScroll(mLiveView, summaryHtml);
 }
 
 void AiEvalDialog::onSuiteFinished(const AiEvalSuiteReport &suite)
 {
     mLastSuite = suite;
     ++mBatchCompleted;
+    if (mLiveStreamBanner) mLiveStreamBanner->setVisible(false);
 
     const int evalCnt = qMax(0, suite.cases.size() - suite.skippedCases);
     const double pct = evalCnt > 0 ? (100.0 * suite.passedCases / evalCnt) : 0.0;
@@ -1108,13 +1467,19 @@ void AiEvalDialog::onSuiteFinished(const AiEvalSuiteReport &suite)
                                .arg(QString::number(suite.efficiencyIndex, 'f', 1))
                                .arg(QString::number(suite.avgTokensPerSec, 'f', 1))
                                .arg(formatDurationSec(suite.totalElapsedMs)));
-    mLogView->appendPlainText(tr("=== Завершено (%1/%2): пройдено %3/%4 (%5%), качество %6%, индекс %7, время %8 ===")
-                                  .arg(mBatchCompleted).arg(qMax(1, mBatchTotal))
-                                  .arg(suite.passedCases).arg(evalCnt)
-                                  .arg(QString::number(pct, 'f', 1))
-                                  .arg(QString::number(suite.qualityScorePct, 'f', 1))
-                                  .arg(QString::number(suite.efficiencyIndex, 'f', 1))
-                                  .arg(formatDurationSec(suite.totalElapsedMs)));
+    appendHtmlAndScroll(
+        mLiveView,
+        QStringLiteral("<div style='margin:6px 0; padding:6px 10px; border-radius:6px; "
+                       "background:%1; border:1px solid #3b82f6; font-weight:600;'>"
+                       "=== Завершено (%2/%3): пройдено %4/%5 (%6%), качество %7%, индекс %8/100, время %9 ==="
+                       "</div>")
+            .arg(isDarkTheme() ? QStringLiteral("#172554") : QStringLiteral("#eff6ff"))
+            .arg(mBatchCompleted).arg(qMax(1, mBatchTotal))
+            .arg(suite.passedCases).arg(evalCnt)
+            .arg(QString::number(pct, 'f', 1),
+                 QString::number(suite.qualityScorePct, 'f', 1),
+                 QString::number(suite.efficiencyIndex, 'f', 1),
+                 formatDurationSec(suite.totalElapsedMs)));
 
     reloadHistory();
     populateInspector(suite);
@@ -1277,15 +1642,23 @@ void AiEvalDialog::reloadHistory()
             const auto &e = mHistoryEntries[i];
             const int evalCnt = qMax(0, e.totalCases - e.skippedCases);
             const QString markStr = e.isBaseline
-                ? (QStringLiteral("⭐ ") + (e.baselineLabel.isEmpty() ? tr("Эталон") : e.baselineLabel))
+                ? (QStringLiteral("⭐ ") + (e.baselineLabel.isEmpty() ? tr("База") : e.baselineLabel))
                 : (e.runTag.isEmpty() ? QStringLiteral("—") : e.runTag);
 
             auto *dtItem = new QTableWidgetItem(e.finishedAt.left(19));
             dtItem->setData(Qt::UserRole, e.jsonPath);
             dtItem->setData(Qt::UserRole + 1, e.runId);
+            dtItem->setToolTip(e.runId);
             mHistoryTable->setItem(i, 0, dtItem);
-            mHistoryTable->setItem(i, 1, new QTableWidgetItem(markStr));
-            mHistoryTable->setItem(i, 2, new QTableWidgetItem(e.modelName));
+
+            auto *markItem = new QTableWidgetItem(markStr);
+            markItem->setToolTip(markStr);
+            mHistoryTable->setItem(i, 1, markItem);
+
+            auto *modelItem = new QTableWidgetItem(e.modelName);
+            modelItem->setToolTip(QStringLiteral("%1 (%2)").arg(e.modelName, e.providerName));
+            mHistoryTable->setItem(i, 2, modelItem);
+
             mHistoryTable->setItem(i, 3, new QTableWidgetItem(QStringLiteral("%1/%2/%3")
                                                                  .arg(e.toolScope,
                                                                       e.compactTools ? QStringLiteral("cmp") : QStringLiteral("full"),
@@ -1355,7 +1728,7 @@ void AiEvalDialog::refreshComparisonView()
     }
     const int baseIdx = mBaselineCombo ? mBaselineCombo->currentIndex() : -1;
     if (baseIdx < 0 || baseIdx >= mHistoryEntries.size()) {
-        mCompareSummaryLabel->setText(tr("Выберите эталонный прогон в списке выше."));
+        mCompareSummaryLabel->setText(tr("Выберите базу сравнения в списке выше."));
         updateActionButtons();
         return;
     }
@@ -1363,7 +1736,7 @@ void AiEvalDialog::refreshComparisonView()
     const auto &candEntry = mHistoryEntries[mHistoryTable->currentRow()];
     const auto &baseEntry = mHistoryEntries[baseIdx];
     if (mToggleBaselineBtn) {
-        mToggleBaselineBtn->setText(candEntry.isBaseline ? tr("☆ Снять эталон") : tr("⭐ Назначить эталоном"));
+        mToggleBaselineBtn->setText(candEntry.isBaseline ? tr("☆ Снять закрепление") : tr("⭐ Закрепить базу"));
     }
 
     AiEvalSuiteReport candRep, baseRep;
@@ -1379,7 +1752,7 @@ void AiEvalDialog::refreshComparisonView()
     mHasLastComparison = true;
 
     mCompareSummaryLabel->setText(
-        tr("<b>Сравнение:</b> <code>%1</code> vs ⭐ <b>%2</b> · Общих кейсов: <b>%3</b> · "
+        tr("<b>Сравнение A vs B:</b> <code>%1</code> vs ⭐ <b>%2</b> · Общих кейсов: <b>%3</b> · "
            "Pass Δ: <b>%4</b> · Качество Δ: <b>%5</b> · Индекс Δ: <b>%6</b> · Скорость: <b>%7×</b> · "
            "Улучшений: <b>+%8</b> · Регрессий: <b>-%9</b>")
             .arg(mLastComparison.candidateModel.toHtmlEscaped(),
@@ -1399,7 +1772,9 @@ void AiEvalDialog::refreshComparisonView()
             ? tr("🔻 РЕГРЕСС")
             : (d.isImprovement ? tr("🔺 УЛУЧШ.") : (d.candidatePassed ? tr("✅ ОК") : tr("❌ FAIL")));
 
-        mCompareTable->setItem(i, 0, new QTableWidgetItem(d.title.isEmpty() ? d.caseId : d.title));
+        auto *caseItem = new QTableWidgetItem(d.title.isEmpty() ? d.caseId : d.title);
+        caseItem->setToolTip(d.caseId);
+        mCompareTable->setItem(i, 0, caseItem);
         mCompareTable->setItem(i, 1, new QTableWidgetItem(d.category));
         mCompareTable->setItem(i, 2, new QTableWidgetItem(QStringLiteral("%1 (%2%)")
                                                               .arg(d.candidatePassed ? tr("PASS") : tr("FAIL"))
@@ -1430,8 +1805,8 @@ void AiEvalDialog::onToggleBaselineClicked()
         bool ok = false;
         label = QInputDialog::getText(
             this,
-            tr("Название эталона"),
-            tr("Метка для эталонного прогона (например, «Antigravity эталон» или «GPT эталон»):"),
+            tr("Метка базы сравнения"),
+            tr("Название для закреплённой базы (например, «До OPT01» или «Claude 3.7 база»):"),
             QLineEdit::Normal,
             e.baselineLabel.isEmpty() ? e.modelName : e.baselineLabel,
             &ok).trimmed();
@@ -1441,7 +1816,7 @@ void AiEvalDialog::onToggleBaselineClicked()
 
     QString err;
     if (!AiEvalStore::setRunBaseline(e.jsonPath, newFlag, label, &err)) {
-        QMessageBox::warning(this, tr("Ошибка обновления эталона"), err);
+        QMessageBox::warning(this, tr("Ошибка обновления базы"), err);
         return;
     }
     reloadHistory();
@@ -1450,7 +1825,7 @@ void AiEvalDialog::onToggleBaselineClicked()
 void AiEvalDialog::onImportBaselineClicked()
 {
     const QString path = QFileDialog::getOpenFileName(
-        this, tr("Импортировать JSON-отчёт как эталон"), effectiveReportsDir(), tr("JSON отчёты (*.json)"));
+        this, tr("Импортировать JSON-отчёт в историю (как базу ⭐)"), effectiveReportsDir(), tr("JSON отчёты (*.json)"));
     if (path.isEmpty()) return;
 
     AiEvalSuiteReport rep;
@@ -1462,8 +1837,8 @@ void AiEvalDialog::onImportBaselineClicked()
     bool ok = false;
     const QString label = QInputDialog::getText(
         this,
-        tr("Метка эталона"),
-        tr("Укажите понятную метку для импортируемого эталона:"),
+        tr("Метка импортированного прогона"),
+        tr("Укажите понятную метку для сравнения A vs B:"),
         QLineEdit::Normal,
         rep.baselineLabel.isEmpty() ? rep.modelName : rep.baselineLabel,
         &ok).trimmed();
@@ -1471,7 +1846,7 @@ void AiEvalDialog::onImportBaselineClicked()
     rep.isBaseline = true;
     rep.baselineLabel = label.isEmpty() ? rep.modelName : label;
     if (!AiEvalStore::saveRun(rep, effectiveReportsDir(), &err)) {
-        QMessageBox::warning(this, tr("Ошибка импорта эталона"), err);
+        QMessageBox::warning(this, tr("Ошибка импорта прогона"), err);
         return;
     }
     reloadHistory();
@@ -1498,7 +1873,7 @@ void AiEvalDialog::onExportCompareMdClicked()
 {
     if (!mHasLastComparison) return;
     const QString path = QFileDialog::getSaveFileName(
-        this, tr("Сохранить сравнение с эталоном (.md)"),
+        this, tr("Сохранить сравнение A vs B (.md)"),
         QDir(effectiveReportsDir()).filePath(QStringLiteral("baseline_comparison.md")),
         tr("Markdown (*.md)"));
     if (path.isEmpty()) return;
@@ -1575,81 +1950,218 @@ void AiEvalDialog::populateInspector(const AiEvalSuiteReport &suite, const QStri
 
 void AiEvalDialog::onInspectorCaseSelectionChanged()
 {
-    if (!mInspectorChecksView || !mInspectorTraceView || !mInspectorArtifactsList) return;
-    mInspectorChecksView->clear();
-    mInspectorTraceView->clear();
+    if (!mInspectorDialogView || !mInspectorRawView || !mInspectorArtifactsList) return;
+    mInspectorDialogView->clear();
+    mInspectorRawView->clear();
     mInspectorArtifactsList->clear();
 
     if (!mInspectorCaseList || !mInspectorCaseList->currentItem()) return;
     const int idx = mInspectorCaseList->currentItem()->data(Qt::UserRole).toInt();
     if (idx < 0 || idx >= mInspectedSuite.cases.size()) return;
     const auto &c = mInspectedSuite.cases[idx];
+    const bool dark = isDarkTheme();
 
-    QStringList chkLines;
-    chkLines << QStringLiteral("%1 (%2) — %3 | %4/%5 проверок")
+    // 1. Build structured plain-text view (for "Сырой трейс / JSON" & tests)
+    QStringList rawLines;
+    rawLines << QStringLiteral("%1 (%2) — %3 | %4/%5 проверок")
                     .arg(c.title, c.caseId,
                          c.skipped ? QStringLiteral("SKIP") : (c.passed ? QStringLiteral("PASS") : QStringLiteral("FAIL")))
                     .arg(c.checksPassed).arg(c.checksTotal);
-    chkLines << QStringLiteral("Время: %1 (LLM: %2, Инструменты: %3) | TTFT: %4 | Скорость: %5 т/с")
+    rawLines << QStringLiteral("Время: %1 (LLM: %2, Инструменты: %3) | TTFT: %4 | Скорость: %5 т/с")
                     .arg(formatDurationSec(c.elapsedMs),
                          formatDurationSec(c.llmElapsedMs),
                          formatDurationSec(c.toolsElapsedMs),
                          c.avgTtftMs >= 0 ? QStringLiteral("%1 мс").arg(c.avgTtftMs) : QStringLiteral("—"),
                          QString::number(c.tokensPerSec, 'f', 1));
-    chkLines << QStringLiteral("Токены: in=%1 (cached=%2) / out=%3 | Рассуждения: %4 симв. | CoT-абортов=%5 | LoopBlock=%6 | DWG=%7 (кол:%8, сборок:%9)")
+    rawLines << QStringLiteral("Токены: in=%1 (cached=%2) / out=%3 | Рассуждения: %4 симв. | CoT-абортов=%5 | LoopBlock=%6 | DWG=%7 (кол:%8, сборок:%9)")
                     .arg(c.promptTokens).arg(c.cachedTokens).arg(c.completionTokens)
                     .arg(c.reasoningChars).arg(c.reasoningLoopAborts).arg(c.loopBreakerBlocks)
                     .arg(c.dwgQualityScore).arg(c.dwgPaperCollisions).arg(c.dwgRebuildCount);
     if (!c.skipOrFatalError.isEmpty()) {
-        chkLines << QStringLiteral("Ошибка/причина: %1").arg(c.skipOrFatalError);
+        rawLines << QStringLiteral("Ошибка/причина: %1").arg(c.skipOrFatalError);
     }
-    chkLines << QString();
+    rawLines << QString();
     for (const auto &chk : c.checks) {
-        chkLines << QStringLiteral("%1 %2 — %3")
+        rawLines << QStringLiteral("%1 %2 — %3")
                         .arg(chk.passed ? QStringLiteral("✅") : QStringLiteral("❌"), chk.name, chk.detail);
     }
-    mInspectorChecksView->setPlainText(chkLines.join(QLatin1Char('\n')));
-
-    QStringList trLines;
+    rawLines << QString();
     if (!c.llmTrace.isEmpty()) {
-        trLines << QStringLiteral("=== Шаги LLM (%1) ===").arg(c.llmTrace.size());
+        rawLines << QStringLiteral("=== Шаги LLM (%1) ===").arg(c.llmTrace.size());
         for (const auto &lt : c.llmTrace) {
-            trLines << QStringLiteral("[Ход %1 / Шаг %2] %3 · latency=%4 мс · TTFT=%5 мс · tok=%6/%7 (cache=%8) · tools=%9%10")
-                           .arg(lt.turnIndex).arg(lt.stepIndex)
-                           .arg(lt.ok ? QStringLiteral("OK") : QStringLiteral("ERR"))
-                           .arg(lt.latencyMs).arg(lt.ttftMs)
-                           .arg(lt.promptTokens).arg(lt.completionTokens).arg(lt.cachedTokens)
-                           .arg(lt.toolCallsReturned)
-                           .arg(lt.reasoningLoopAborted ? QStringLiteral(" · CoT-ABORT: %1").arg(lt.loopAbortReason) : QString());
+            rawLines << QStringLiteral("[Ход %1 / Шаг %2] %3 · latency=%4 мс · TTFT=%5 мс · tok=%6/%7 (cache=%8) · tools=%9%10")
+                            .arg(lt.turnIndex).arg(lt.stepIndex)
+                            .arg(lt.ok ? QStringLiteral("OK") : QStringLiteral("ERR"))
+                            .arg(lt.latencyMs).arg(lt.ttftMs)
+                            .arg(lt.promptTokens).arg(lt.completionTokens).arg(lt.cachedTokens)
+                            .arg(lt.toolCallsReturned)
+                            .arg(lt.reasoningLoopAborted ? QStringLiteral(" · CoT-ABORT: %1").arg(lt.loopAbortReason) : QString());
             if (!lt.reasoningSnippet.trimmed().isEmpty()) {
-                trLines << QStringLiteral("  [Thinking %1 симв.]: %2").arg(lt.reasoningChars).arg(lt.reasoningSnippet.trimmed());
+                rawLines << QStringLiteral("  [Thinking %1 симв.]: %2").arg(lt.reasoningChars).arg(lt.reasoningSnippet.trimmed());
             }
             if (!lt.errorText.isEmpty()) {
-                trLines << QStringLiteral("  [Ошибка]: %1").arg(lt.errorText);
+                rawLines << QStringLiteral("  [Ошибка]: %1").arg(lt.errorText);
             }
         }
-        trLines << QString();
+        rawLines << QString();
     }
-    trLines << QStringLiteral("=== Вызовы инструментов (%1) ===").arg(c.trace.size());
+    rawLines << QStringLiteral("=== Вызовы инструментов (%1) ===").arg(c.trace.size());
     for (const auto &t : c.trace) {
-        const QString argsCompact = QString::fromUtf8(QJsonDocument(t.rawArgs).toJson(QJsonDocument::Compact));
+        const QString argsPretty = QString::fromUtf8(QJsonDocument(t.rawArgs).toJson(QJsonDocument::Indented));
         const QString norm = t.normalizationNotes.isEmpty()
             ? QString()
             : QStringLiteral(" [нормализовано: %1]").arg(t.normalizationNotes.join(QStringLiteral(", ")));
-        trLines << QStringLiteral("[Ход %1 / Шаг %2] %3(%4)%5 → %6 (%7 мс)")
-                       .arg(t.turnIndex).arg(t.stepIndex)
-                       .arg(t.toolName, argsCompact, norm, t.ok ? QStringLiteral("OK") : QStringLiteral("ERR"))
-                       .arg(t.elapsedMs);
-        trLines << QStringLiteral("  → %1").arg((t.ok ? t.resultSummary : t.errorText).left(420));
+        rawLines << QStringLiteral("[Ход %1 / Шаг %2] %3%4 → %5 (%6 мс)")
+                        .arg(t.turnIndex).arg(t.stepIndex)
+                        .arg(t.toolName, norm, t.ok ? QStringLiteral("OK") : QStringLiteral("ERR"))
+                        .arg(t.elapsedMs);
+        rawLines << QStringLiteral("  Args: ") + argsPretty;
+        rawLines << QStringLiteral("  Result: ") + (t.ok ? t.resultSummary : t.errorText);
     }
     if (!c.finalAnswer.isEmpty()) {
-        trLines << QString() << QStringLiteral("=== Финальный ответ модели ===") << c.finalAnswer;
+        rawLines << QString() << QStringLiteral("=== Финальный ответ модели ===") << c.finalAnswer;
     }
-    mInspectorTraceView->setPlainText(trLines.join(QLatin1Char('\n')));
+    mInspectorRawView->setPlainText(rawLines.join(QLatin1Char('\n')));
 
-    for (const QString &ap : c.generatedArtifacts) {
+    // 2. Build rich formatted HTML Dialog View via AiTranscriptRenderer
+    mInspectorDialogView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(dark, 9));
+    const QString cardBg = dark ? QStringLiteral("#161b26") : QStringLiteral("#f8fafc");
+    const QString borderCol = dark ? QStringLiteral("#334155") : QStringLiteral("#cbd5e1");
+    const QString statusCol = c.skipped ? QStringLiteral("#64748b") : (c.passed ? QStringLiteral("#16a34a") : QStringLiteral("#dc2626"));
+    const QString statusBadge = c.skipped ? QStringLiteral("⏭ SKIP") : (c.passed ? QStringLiteral("✅ PASS") : QStringLiteral("❌ FAIL"));
+
+    QString html;
+    html += QStringLiteral(
+        "<div style='padding:8px 12px; background:%1; border:1px solid %2; border-radius:6px; margin-bottom:8px;'>"
+        "<div style='font-size:10pt; margin-bottom:4px;'>"
+        "<span style='background:%3; color:#fff; padding:1px 7px; border-radius:4px; font-weight:700;'>%4</span> "
+        "<b>%5</b> <code style='color:#64748b;'>(%6)</code></div>"
+        "<div style='font-size:8.5pt;'>"
+        "<b>Проверки:</b> %7/%8 · <b>Время:</b> %9 (LLM %10 / инстр. %11) · <b>TTFT:</b> %12 · <b>Скорость:</b> %13 т/с<br>"
+        "<b>Токены:</b> %14 in (кэш %15) / %16 out · <b>Рассуждения:</b> %17 симв. · "
+        "<b>CoT-абортов:</b> %18 · <b>LoopBlock:</b> %19 · <b>DWG:</b> %20 (кол:%21, сборок:%22)"
+        "</div>")
+        .arg(cardBg, borderCol, statusCol, statusBadge,
+             (c.title.isEmpty() ? c.caseId : c.title).toHtmlEscaped(),
+             c.caseId.toHtmlEscaped())
+        .arg(c.checksPassed).arg(c.checksTotal)
+        .arg(formatDurationSec(c.elapsedMs), formatDurationSec(c.llmElapsedMs), formatDurationSec(c.toolsElapsedMs),
+             c.avgTtftMs >= 0 ? QStringLiteral("%1 мс").arg(c.avgTtftMs) : QStringLiteral("—"),
+             QString::number(c.tokensPerSec, 'f', 1))
+        .arg(c.promptTokens).arg(c.cachedTokens).arg(c.completionTokens)
+        .arg(c.reasoningChars).arg(c.reasoningLoopAborts).arg(c.loopBreakerBlocks)
+        .arg(c.dwgQualityScore).arg(c.dwgPaperCollisions).arg(c.dwgRebuildCount);
+    if (!c.skipOrFatalError.isEmpty()) {
+        html += QStringLiteral("<div style='color:#dc2626; margin-top:4px;'><b>Причина/ошибка:</b> %1</div>")
+                    .arg(c.skipOrFatalError.toHtmlEscaped());
+    }
+    html += QStringLiteral("</div>");
+
+    if (!c.checks.isEmpty()) {
+        html += QStringLiteral("<table style='width:100%%; border-collapse:collapse; font-size:8.5pt; margin-bottom:8px;'>");
+        for (const auto &chk : c.checks) {
+            const QString rowBg = chk.passed
+                ? (dark ? QStringLiteral("#0f2318") : QStringLiteral("#f0fdf4"))
+                : (dark ? QStringLiteral("#2a1215") : QStringLiteral("#fef2f2"));
+            html += QStringLiteral(
+                "<tr style='background:%1;'>"
+                "<td style='padding:3px 6px; border:1px solid %2; width:22px; text-align:center;'>%3</td>"
+                "<td style='padding:3px 6px; border:1px solid %2;'><b>%4</b></td>"
+                "<td style='padding:3px 6px; border:1px solid %2; color:#64748b;'>%5</td>"
+                "</tr>")
+                .arg(rowBg, borderCol,
+                     chk.passed ? QStringLiteral("✅") : QStringLiteral("❌"),
+                     chk.name.toHtmlEscaped(),
+                     chk.detail.toHtmlEscaped());
+        }
+        html += QStringLiteral("</table>");
+    }
+
+    for (int pi = 0; pi < c.userPrompts.size(); ++pi) {
+        const QString &up = c.userPrompts[pi].trimmed();
+        if (up.isEmpty()) continue;
+        html += QStringLiteral(
+            "<div style='margin:4px 0; padding:6px 10px; border-left:3px solid #0284c7; "
+            "background:%1; border-radius:6px; font-size:9pt;'>"
+            "<div style='font-size:8pt; color:#0284c7; font-weight:700;'>👤 Задание (ход %2)</div>"
+            "<div style='white-space:pre-wrap;'>%3</div></div>")
+            .arg(dark ? QStringLiteral("#0f2133") : QStringLiteral("#f0f9ff"))
+            .arg(pi + 1)
+            .arg(up.toHtmlEscaped());
+    }
+
+    // Group LLM steps & tool calls chronologically by (turnIndex, stepIndex)
+    QMap<QPair<int, int>, QList<AiEvalLlmCallTrace>> llmByStep;
+    QMap<QPair<int, int>, QList<AiEvalToolTrace>> toolsByStep;
+    for (const auto &lt : c.llmTrace) {
+        llmByStep[{lt.turnIndex, lt.stepIndex}].append(lt);
+    }
+    for (const auto &t : c.trace) {
+        toolsByStep[{t.turnIndex, t.stepIndex}].append(t);
+    }
+    QList<QPair<int, int>> allKeys = llmByStep.keys();
+    for (const auto &k : toolsByStep.keys()) {
+        if (!allKeys.contains(k)) allKeys.append(k);
+    }
+    std::sort(allKeys.begin(), allKeys.end());
+    for (const auto &k : allKeys) {
+        for (const auto &lt : llmByStep.value(k)) {
+            if (lt.reasoningChars > 0 || lt.reasoningLoopAborted || !lt.ok) {
+                html += renderThinkingCardHtml(lt, dark, 2000);
+            }
+        }
+        for (const auto &t : toolsByStep.value(k)) {
+            html += renderToolCardHtml(t, dark, /*fullDetails=*/true);
+        }
+    }
+
+    if (!c.finalAnswer.trimmed().isEmpty()) {
+        html += QStringLiteral(
+            "<div style='margin:6px 0; padding:8px 12px; border-left:3px solid #6366f1; "
+            "background:%1; border-radius:6px;'>"
+            "<div style='font-size:8.5pt; color:#6366f1; font-weight:700; margin-bottom:4px;'>🤖 Финальный ответ модели</div>%2</div>")
+            .arg(dark ? QStringLiteral("#151924") : QStringLiteral("#ffffff"),
+                 AiTranscriptRenderer::formatMarkdownToHtml(c.finalAnswer, dark));
+    }
+
+    // Inline image thumbnails + clickable artifact links
+    QStringList thumbCards;
+    for (int ai = 0; ai < c.generatedArtifacts.size(); ++ai) {
+        const QString &ap = c.generatedArtifacts[ai];
         auto *item = new QListWidgetItem(QDir::toNativeSeparators(ap), mInspectorArtifactsList);
         item->setData(Qt::UserRole, ap);
+
+        if (ap.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive) && QFileInfo::exists(ap)) {
+            const QString dataUri = AiTranscriptRenderer::makeThumbnailDataUri(ap, 260, 180);
+            if (!dataUri.isEmpty()) {
+                thumbCards << QStringLiteral(
+                    "<a href='eval-artifact://%1' style='text-decoration:none;'>"
+                    "<img src='%2' style='border:1px solid %3; border-radius:4px; margin:3px;'/></a>")
+                    .arg(ai).arg(dataUri, borderCol);
+            }
+        }
+    }
+    if (!thumbCards.isEmpty()) {
+        html += QStringLiteral("<div style='margin-top:6px;'><b>Превью изображений (клик открывает файл):</b><br>%1</div>")
+                    .arg(thumbCards.join(QString()));
+    }
+
+    mInspectorDialogView->setHtml(html);
+}
+
+void AiEvalDialog::onInspectorAnchorClicked(const QUrl &url)
+{
+    if (url.scheme() == QLatin1String("eval-artifact")) {
+        bool ok = false;
+        const int ai = url.host().isEmpty()
+            ? url.path().mid(1).toInt(&ok)
+            : url.host().toInt(&ok);
+        if (ok && mInspectorArtifactsList && ai >= 0 && ai < mInspectorArtifactsList->count()) {
+            const QString p = mInspectorArtifactsList->item(ai)->data(Qt::UserRole).toString();
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(p));
+            }
+        }
     }
 }
 

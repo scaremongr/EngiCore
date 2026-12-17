@@ -487,6 +487,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
             mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
         }
         mStepHasTextDelta = true;
+        emit caseStreamDelta(mCurrentIndex, chunk, false);
     });
     connect(mLlmClient, &AiLlmClient::streamToolCallStarted, this, [this](const QString &toolName) {
         if (!mRunning || mStopRequested) return;
@@ -505,6 +506,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
             mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
         }
         mStepReasoningBuffer += chunk;
+        emit caseStreamDelta(mCurrentIndex, chunk, true);
         if (!mStepHasTextDelta &&
             mStepReasoningBuffer.size() >= 2400 &&
             (mStepReasoningBuffer.size() - mStepLastLoopCheckChars) >= 800) {
@@ -533,6 +535,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
                 mCurrentReport.llmElapsedMs += abortedMs;
                 mCurrentReport.reasoningChars += mStepReasoningBuffer.size();
                 mCurrentReport.reasoningLoopAborts++;
+                emit caseLlmTurnFinished(mCurrentIndex, lt, QString());
 
                 if (mCaseAutoLoopRecoveries < 1) {
                     ++mCaseAutoLoopRecoveries;
@@ -4153,6 +4156,7 @@ void AiEvalEngine::onLlmFinished(const AiLlmResponse &resp)
     if (resp.usage.costUsd >= 0.0) {
         mCurrentReport.costUsd = (mCurrentReport.costUsd < 0.0 ? 0.0 : mCurrentReport.costUsd) + resp.usage.costUsd;
     }
+    emit caseLlmTurnFinished(mCurrentIndex, lt, resp.content);
 
     if (!resp.ok) {
         finishCurrentCase(QStringLiteral("Ошибка LLM: %1").arg(resp.error));
@@ -4398,6 +4402,7 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
 
         mCurrentReport.toolCallsCount++;
         mCurrentReport.trace.append(tr);
+        emit caseToolExecuted(mCurrentIndex, tr);
 
         const QString postLoopHint = (loopDec.action == AiLoopGuardAction::BlockLoop)
             ? QString()

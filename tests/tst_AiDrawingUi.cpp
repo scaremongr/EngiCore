@@ -1037,11 +1037,23 @@ void tst_AiDrawingUi::testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspect
     QVERIFY(inspTrace.contains(QStringLiteral("calculate_engineering")));
     QVERIFY(inspTrace.contains(QStringLiteral("Готовый ответ для word_table_and_frame")));
 
+    // EVAL03 checks: compact rows, Efficiency Index header tooltip, metrics help HTML & formatted inspector HTML
+    QVERIFY(dlg.caseTableRowHeight() <= 28);
+    QVERIFY(dlg.historyColumnToolTip(6).contains(QStringLiteral("60%")));
+    const QString helpHtml = AiEvalDialog::metricsHelpHtml(false);
+    QVERIFY(helpHtml.contains(QStringLiteral("Индекс")) && helpHtml.contains(QStringLiteral("TTFT")));
+    const QString inspHtml = dlg.inspectorDialogHtml();
+    QVERIFY(inspHtml.contains(QStringLiteral("<table")) &&
+            inspHtml.contains(QStringLiteral("Ref CoT step A")) &&
+            inspHtml.contains(QStringLiteral("calculate_engineering")) &&
+            inspHtml.contains(QStringLiteral("Готовый ответ для word_table_and_frame")));
+
     // 5. Offline single-case run + sequential A/B batch execution under LocalPilot (zero network)
     const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
     dlg.startSingleCaseById(QStringLiteral("cot_loop_resistance_table_calc"));
     QTRY_COMPARE_WITH_TIMEOUT(dlg.pendingBatchCount(), 0, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(dlg.historyRunCount(), 3, 5000);
+    QVERIFY(dlg.liveTranscriptHtml().contains(QStringLiteral("Запуск 1/1")));
 
     AiEvalRunConfig b1 = initCfg;
     b1.selectedCaseIds = {QStringLiteral("cot_loop_resistance_table_calc")};
