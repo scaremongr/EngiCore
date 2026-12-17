@@ -4,6 +4,7 @@
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiDwgEngine.h"
+#include "AiKnowledgeBrowserWidget.h"
 #include "AiLlmClient.h"
 #include "AiPlanReviewDialog.h"
 #include "AiSchedulerManager.h"
@@ -67,6 +68,7 @@ private slots:
     void testApp01SecurityAuditWidgetAndMarkdownReportUi();
     void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
     void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
+    void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -677,6 +679,54 @@ void tst_AiDrawingUi::testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi
                      &schedDlg, [&](const QString &rid) { resumedSignalRunId = rid; });
     QVERIFY2(schedDlg.triggerResumeCheckpoint(QStringLiteral("ui_cp_1"), &err), qPrintable(err));
     QCOMPARE(resumedSignalRunId, QStringLiteral("ui_cp_1"));
+}
+
+void tst_AiDrawingUi::testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QString dbPath = tmp.filePath(QStringLiteral("ui_kb.sqlite"));
+    AiKnowledgeBrowserWidget browser(dbPath);
+    browser.setProjectId(42);
+    QVERIFY(browser.storageStatusText().contains(QStringLiteral("TTL")));
+
+    AiVersionedKnowledgeEntry v1;
+    v1.entryId = QStringLiteral("kzh_concrete");
+    v1.projectId = QStringLiteral("42");
+    v1.title = QStringLiteral("Класс бетона КЖ-1");
+    v1.marks = QStringLiteral("КЖ-1");
+    v1.content = QStringLiteral("Принят бетон класса B25 по ГОСТ");
+    v1.confirmed = true;
+    int assignedVer = 0;
+    QVERIFY2(browser.addOrUpdateEntry(v1, &assignedVer, &err), qPrintable(err));
+    QCOMPARE(assignedVer, 1);
+
+    AiVersionedKnowledgeEntry v2 = v1;
+    v2.content = QStringLiteral("Повышен бетон до B30 по замечанию МГЭ");
+    QVERIFY2(browser.addOrUpdateEntry(v2, &assignedVer, &err), qPrintable(err));
+    QCOMPARE(assignedVer, 2);
+
+    // Other project entry must stay strictly isolated from project 42 searches
+    AiVersionedKnowledgeEntry otherProj;
+    otherProj.entryId = QStringLiteral("other_entry");
+    otherProj.projectId = QStringLiteral("99");
+    otherProj.title = QStringLiteral("Чужой проект бетон");
+    otherProj.content = QStringLiteral("Чужой бетон B40");
+    otherProj.confirmed = true;
+    AiProjectKnowledgeIndex directIdx(dbPath);
+    QVERIFY2(directIdx.upsertEntry(otherProj, &assignedVer, &err), qPrintable(err));
+
+    browser.setSearchQuery(QStringLiteral("бетон"));
+    QCOMPARE(browser.hitRowCount(), 1);
+    QCOMPARE(browser.historyRowCount(), 2);
+    QVERIFY(browser.previewText().contains(QStringLiteral("B30")));
+    QVERIFY(!browser.previewText().contains(QStringLiteral("B40")));
+
+    // Rollback to v1 restores v1 content in UI preview immediately
+    QVERIFY2(browser.rollbackSelectedOrVersion(QStringLiteral("kzh_concrete"), 1, &err), qPrintable(err));
+    QVERIFY(browser.previewText().contains(QStringLiteral("B25")));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

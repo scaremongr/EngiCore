@@ -3,6 +3,7 @@
 #include "AiHostBridge.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "AiSessionStore.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
@@ -54,6 +55,7 @@ private slots:
     void testSec10ProviderQualificationAdminGateRiskMatrixAndMidSessionRevocation();
     void testSec11SecondOsPortabilityDrillsFallbackAndSiemIntegration();
     void testApp01SecurityAuditCenterLiveDlpMappingsMarkdownAndSiemExport();
+    void testApp04ClassifiedSessionStoreDpapiMigrationAndTtlPurge();
 };
 
 void tst_AiSecurity::testSec01UnifiedPolicyMatrixConflictAndLinkFormulaGuards()
@@ -1418,6 +1420,105 @@ void tst_AiSecurity::testApp01SecurityAuditCenterLiveDlpMappingsMarkdownAndSiemE
     const QByteArray cefData = siemCefFile.readAll();
     QVERIFY(cefData.contains("CEF:0|AiCore|SecurityDecisionGate|1.0|"));
     QVERIFY(!cefData.contains(secretInn.toUtf8()));
+}
+
+void tst_AiSecurity::testApp04ClassifiedSessionStoreDpapiMigrationAndTtlPurge()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    struct StorageReset {
+        int oldDays = AiSessionStore::defaultRetentionDays();
+        ~StorageReset()
+        {
+            AiSessionStore::setLocalStorageRootOverride(QString());
+            AiSessionStore::setDefaultRetentionDays(oldDays);
+        }
+    } resetGuard;
+
+    AiSessionStore::setLocalStorageRootOverride(tmp.path());
+    AiSessionStore::setDefaultRetentionDays(5);
+
+    const QString secretText = QStringLiteral("Конфиденциальный шифр ТЭЦ-999-SECRET");
+    const QJsonObject payload{
+        {QStringLiteral("id"), QStringLiteral("sess_app04_1")},
+        {QStringLiteral("project_id"), 42},
+        {QStringLiteral("title"), QStringLiteral("Тест APP04")},
+        {QStringLiteral("user_message_count"), 1},
+        {QStringLiteral("messages"), QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                                          {QStringLiteral("content"), secretText}}}}
+    };
+
+    QVERIFY(AiSessionStore::saveSession(QStringLiteral("sess_app04_1"), payload, 42));
+    // Must not exist as plaintext JSON in sessionsDir()
+    QCOMPARE(QFileInfo::exists(AiSessionStore::sessionsDir() + QStringLiteral("/sess_app04_1.json")), false);
+
+    // Must exist encrypted in classifiedSessionsDir(), with zero plaintext leak on disk
+    const QString encryptedPath =
+        AiSessionStore::classifiedSessionsDir() + QStringLiteral("/sessions/sess_app04_1/history/transcript.dat");
+    QVERIFY(QFileInfo::exists(encryptedPath));
+    QFile encF(encryptedPath);
+    QVERIFY(encF.open(QIODevice::ReadOnly));
+    const QByteArray diskBytes = encF.readAll();
+    QVERIFY(!diskBytes.contains(secretText.toUtf8()));
+
+    // Keystore wraps session key with DPAPI on Windows
+#ifdef Q_OS_WIN
+    const QString keyPath = AiSessionStore::classifiedSessionsDir() + QStringLiteral("/keystore/session_key_sess_app04_1.key");
+    QVERIFY(QFileInfo::exists(keyPath));
+    QFile kf(keyPath);
+    QVERIFY(kf.open(QIODevice::ReadOnly));
+    QVERIFY(kf.readAll().contains("dpapi:v1:"));
+#endif
+
+    // Decryption via loadSession recovers exact payload
+    QJsonObject loaded;
+    QVERIFY(AiSessionStore::loadSession(QStringLiteral("sess_app04_1"), loaded));
+    QCOMPARE(loaded.value(QStringLiteral("messages")).toArray().at(0).toObject().value(QStringLiteral("content")).toString(),
+             secretText);
+
+    // Project knowledge local save syncs to FTS5 & supports rollback
+    QVERIFY(AiSessionStore::saveProjectKnowledge(42, QStringLiteral("Версия знания v1 про насосы")));
+    QVERIFY(AiSessionStore::saveProjectKnowledge(42, QStringLiteral("Версия знания v2 про турбины")));
+    QCOMPARE(AiSessionStore::loadProjectKnowledge(42).contentMd, QStringLiteral("Версия знания v2 про турбины"));
+    QString err;
+    QVERIFY2(AiSessionStore::rollbackProjectKnowledge(42, QStringLiteral("project_42_main"), 1, &err), qPrintable(err));
+    QCOMPARE(AiSessionStore::loadProjectKnowledge(42).contentMd, QStringLiteral("Версия знания v1 про насосы"));
+
+    // Legacy plaintext sessions migrate resumably (interrupted after 1 item, then finished)
+    auto writeLegacy = [](const QString &sid, const QString &txt) {
+        QFile f(AiSessionStore::sessionsDir() + QLatin1Char('/') + sid + QStringLiteral(".json"));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QJsonObject p{
+            {QStringLiteral("id"), sid},
+            {QStringLiteral("title"), sid},
+            {QStringLiteral("messages"), QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                                              {QStringLiteral("content"), txt}}}}
+        };
+        f.write(QJsonDocument(p).toJson(QJsonDocument::Compact));
+    };
+    writeLegacy(QStringLiteral("leg_a"), QStringLiteral("Legacy Alpha"));
+    writeLegacy(QStringLiteral("leg_b"), QStringLiteral("Legacy Beta"));
+
+    const AiMigrationReport r1 = AiSessionStore::migrateLegacySessionsToClassified(/*failAfterItems=*/1);
+    QCOMPARE(r1.completed, false);
+    QCOMPARE(r1.migratedCount, 1);
+    QCOMPARE(r1.remainingCount, 1);
+
+    const AiMigrationReport r2 = AiSessionStore::migrateLegacySessionsToClassified(-1);
+    QCOMPARE(r2.completed, true);
+    QCOMPARE(r2.resumedFromCheckpoint, true);
+    QCOMPARE(r2.migratedCount, 1);
+
+    QJsonObject legBLoaded;
+    QVERIFY(AiSessionStore::loadSession(QStringLiteral("leg_b"), legBLoaded));
+    QCOMPARE(legBLoaded.value(QStringLiteral("messages")).toArray().at(0).toObject().value(QStringLiteral("content")).toString(),
+             QStringLiteral("Legacy Beta"));
+
+    // Purging past TTL cleans expired classified artifacts & sessions
+    const qint64 futureMs = QDateTime::currentMSecsSinceEpoch() + 10LL * 24LL * 3600LL * 1000LL;
+    const AiPurgeReport purgeRep = AiSessionStore::purgeExpiredClassifiedSessions(futureMs);
+    QVERIFY(purgeRep.removedArtifacts >= 3);
+    QVERIFY(purgeRep.removedSessions >= 3);
 }
 
 QTEST_MAIN(tst_AiSecurity)
