@@ -139,9 +139,21 @@ namespace AiDwgCore.Builder
             return false;
         }
 
+        internal static void CopyTraits(Entity template, Entity created)
+        {
+            if (template == null || created == null) return;
+            created.Layer = template.Layer;
+            created.Color = template.Color;
+            created.LineWeight = template.LineWeight;
+            created.LineType = template.LineType;
+            created.LineTypeScale = template.LineTypeScale;
+        }
+
         internal static Entity ToEntity(CurvePiece2D piece, Entity template = null)
         {
-            double z = template is Line ln ? ln.StartPoint.Z : (template is Circle cir ? cir.Center.Z : 0.0);
+            double z = template is Line ln ? ln.StartPoint.Z
+                : (template is Circle cir ? cir.Center.Z
+                : (template is LwPolyline lp ? lp.Elevation : 0.0));
             Entity created;
             if (!piece.IsArc)
             {
@@ -163,14 +175,7 @@ namespace AiDwgCore.Builder
                     EndAngle = NormalizeAngle(end)
                 };
             }
-            if (template != null)
-            {
-                created.Layer = template.Layer;
-                created.Color = template.Color;
-                created.LineWeight = template.LineWeight;
-                created.LineType = template.LineType;
-                created.LineTypeScale = template.LineTypeScale;
-            }
+            CopyTraits(template, created);
             return created;
         }
 
@@ -756,6 +761,373 @@ namespace AiDwgCore.Builder
             double t = (qx * dyB - qy * dxB) / det;
             intersection = new XY(a1.X + t * dxA, a1.Y + t * dyA);
             return Finite(intersection);
+        }
+
+        // ==================== CAD07 POLYLINE SUPPORT (WITH BULGE) ====================
+
+        internal readonly struct PolylineEditResult
+        {
+            internal readonly bool Success;
+            internal readonly LwPolyline Polyline;
+            internal readonly string Error;
+
+            internal PolylineEditResult(bool success, LwPolyline polyline, string error)
+            {
+                Success = success;
+                Polyline = polyline;
+                Error = error;
+            }
+        }
+
+        internal static double PieceParameter(CurvePiece2D piece, XY pt)
+        {
+            if (!piece.IsArc)
+                return Clamp(GeometryMath2D.SegmentParameter(pt, piece.A, piece.B), 0.0, 1.0);
+
+            double angle = Atan2(pt.Y - piece.Center.Y, pt.X - piece.Center.X);
+            double delta = ((angle - piece.Start) * Sign(piece.Sweep)) % CurvePiece2D.Turn;
+            if (delta < 0) delta += CurvePiece2D.Turn;
+            double u = delta / Abs(piece.Sweep);
+            if (u > 1.0)
+            {
+                // Snap slight floating overshoot past endpoint vs wrap past start
+                double distA = GeometryMath2D.Distance(pt, piece.A);
+                double distB = GeometryMath2D.Distance(pt, piece.B);
+                return distA < distB ? 0.0 : 1.0;
+            }
+            return Clamp(u, 0.0, 1.0);
+        }
+
+        internal static CurvePiece2D SubPiece(CurvePiece2D piece, double u0, double u1)
+        {
+            if (!piece.IsArc)
+            {
+                var p0 = u0 <= 0.0 ? piece.A : new XY(piece.A.X + u0 * (piece.B.X - piece.A.X), piece.A.Y + u0 * (piece.B.Y - piece.A.Y));
+                var p1 = u1 >= 1.0 ? piece.B : new XY(piece.A.X + u1 * (piece.B.X - piece.A.X), piece.A.Y + u1 * (piece.B.Y - piece.A.Y));
+                return new CurvePiece2D(p0, p1);
+            }
+            return new CurvePiece2D(piece.Center, piece.Radius, piece.Start + u0 * piece.Sweep, (u1 - u0) * piece.Sweep);
+        }
+
+        internal static double PieceBulge(CurvePiece2D piece)
+        {
+            if (!piece.IsArc) return 0.0;
+            return Tan(piece.Sweep * 0.25);
+        }
+
+        internal static LwPolyline BuildLwPolyline(IReadOnlyList<CurvePiece2D> rawPieces, bool closed, Entity template = null)
+        {
+            var pieces = new List<CurvePiece2D>();
+            foreach (var p in rawPieces)
+            {
+                if (p.Length <= 1e-9) continue;
+                if (p.IsArc && Abs(p.Sweep) >= CurvePiece2D.Turn - 1e-3)
+                {
+                    pieces.Add(SubPiece(p, 0.0, 0.5));
+                    pieces.Add(SubPiece(p, 0.5, 1.0));
+                }
+                else
+                {
+                    pieces.Add(p);
+                }
+            }
+
+            var res = new LwPolyline
+            {
+                IsClosed = closed,
+                Elevation = template is LwPolyline lp ? lp.Elevation : 0.0
+            };
+            CopyTraits(template, res);
+
+            if (pieces.Count == 0) return res;
+            for (int i = 0; i < pieces.Count; i++)
+                res.Vertices.Add(new LwPolyline.Vertex(pieces[i].A) { Bulge = PieceBulge(pieces[i]) });
+            if (!closed)
+                res.Vertices.Add(new LwPolyline.Vertex(pieces[pieces.Count - 1].B) { Bulge = 0.0 });
+            return res;
+        }
+
+        private static List<CurvePiece2D> ExtractCutters(IReadOnlyList<Entity> entities)
+        {
+            var list = new List<CurvePiece2D>();
+            if (entities == null) return list;
+            foreach (var ent in entities)
+            {
+                var pieces = CurvePiece2D.Extract(ent, Xform2D.Identity);
+                if (pieces != null) list.AddRange(pieces);
+            }
+            return list;
+        }
+
+        internal static PolylineEditResult TrimPolyline(LwPolyline poly, IReadOnlyList<Entity> cutters, XY keepPoint, double tolerance = 1e-6)
+        {
+            if (poly == null || poly.Vertices == null || poly.Vertices.Count < 2)
+                return new PolylineEditResult(false, null, "Вырожденная полилиния для trim.");
+            if (!Finite(keepPoint) || !(tolerance >= 0) || double.IsInfinity(tolerance))
+                return new PolylineEditResult(false, null, "Некорректная точка выбора или допуск trim.");
+            var cutterPieces = ExtractCutters(cutters);
+            if (cutterPieces.Count == 0)
+                return new PolylineEditResult(false, null, "Требуется хотя бы одна корректная режущая кривая для trim.");
+
+            var segs = CurvePiece2D.Extract(poly, Xform2D.Identity);
+            if (segs == null || segs.Length == 0)
+                return new PolylineEditResult(false, null, "Не удалось извлечь сегменты полилинии.");
+
+            int nSeg = segs.Length;
+            var cuts = new List<double>();
+            bool sawOverlap = false;
+
+            for (int si = 0; si < nSeg; si++)
+            {
+                var seg = segs[si];
+                if (seg.Length <= tolerance) continue;
+                double paramTol = tolerance / seg.Length;
+                foreach (var cutter in cutterPieces)
+                {
+                    var contacts = CurveIntersections2D.Find(seg, cutter, tolerance);
+                    if (contacts.Overlap) sawOverlap = true;
+                    for (int k = 0; k < contacts.Count; k++)
+                    {
+                        var pt = contacts.PointAt(k);
+                        double u = PieceParameter(seg, pt);
+                        double globalT = si + u;
+                        if (poly.IsClosed)
+                        {
+                            if (globalT >= nSeg - paramTol) globalT = 0.0;
+                            cuts.Add(globalT);
+                        }
+                        else
+                        {
+                            if (globalT > paramTol && globalT < nSeg - paramTol)
+                                cuts.Add(globalT);
+                        }
+                    }
+                }
+            }
+
+            cuts.Sort();
+            var distinct = new List<double>();
+            foreach (double t in cuts)
+            {
+                if (distinct.Count == 0) { distinct.Add(t); continue; }
+                int idx = Min(nSeg - 1, Math.Max(0, (int)Floor(t)));
+                double segLen = Math.Max(1e-6, segs[idx].Length);
+                if (t - distinct[distinct.Count - 1] > tolerance / segLen)
+                    distinct.Add(t);
+            }
+            if (poly.IsClosed && distinct.Count > 1)
+            {
+                double segLen = Math.Max(1e-6, segs[0].Length);
+                if ((nSeg - distinct[distinct.Count - 1] + distinct[0]) <= tolerance / segLen)
+                    distinct.RemoveAt(distinct.Count - 1);
+            }
+
+            if (poly.IsClosed ? distinct.Count < 2 : distinct.Count < 1)
+                return new PolylineEditResult(false, null,
+                    sawOverlap
+                        ? "Невозможно выполнить trim полилинии: режущая кривая совпадает с сегментом без достаточных пересечений."
+                        : "Не найдено достаточного числа пересечений для trim полилинии.");
+
+            List<CurvePiece2D> ExtractRange(double tStart, double tEnd)
+            {
+                var list = new List<CurvePiece2D>();
+                double cur = tStart;
+                while (cur < tEnd - 1e-12)
+                {
+                    int rawIdx = (int)Floor(cur + 1e-12);
+                    int si = ((rawIdx % nSeg) + nSeg) % nSeg;
+                    double u0 = cur - rawIdx;
+                    double segEnd = rawIdx + 1.0;
+                    double nextT = Min(tEnd, segEnd);
+                    double u1 = nextT - rawIdx;
+                    if (u1 - u0 > 1e-10)
+                    {
+                        var sp = SubPiece(segs[si], u0, u1);
+                        if (sp.Length > tolerance) list.Add(sp);
+                    }
+                    cur = segEnd;
+                }
+                return list;
+            }
+
+            var spans = new List<List<CurvePiece2D>>();
+            if (poly.IsClosed)
+            {
+                for (int i = 0; i < distinct.Count; i++)
+                {
+                    double t0 = distinct[i];
+                    double t1 = i + 1 < distinct.Count ? distinct[i + 1] : distinct[0] + nSeg;
+                    var sp = ExtractRange(t0, t1);
+                    if (sp.Count > 0) spans.Add(sp);
+                }
+            }
+            else
+            {
+                double prev = 0.0;
+                foreach (double t in distinct)
+                {
+                    var sp = ExtractRange(prev, t);
+                    if (sp.Count > 0) spans.Add(sp);
+                    prev = t;
+                }
+                var tail = ExtractRange(prev, nSeg);
+                if (tail.Count > 0) spans.Add(tail);
+            }
+
+            if (spans.Count == 0)
+                return new PolylineEditResult(false, null, "После trim не осталось допустимых участков полилинии.");
+
+            double bestDist = double.PositiveInfinity;
+            var dists = new double[spans.Count];
+            for (int i = 0; i < spans.Count; i++)
+            {
+                double d = double.PositiveInfinity;
+                foreach (var pc in spans[i])
+                    d = Min(d, GeometryMath2D.Distance(keepPoint, pc.Closest(keepPoint)));
+                dists[i] = d;
+                if (d < bestDist) bestDist = d;
+            }
+
+            int bestIdx = -1;
+            int ties = 0;
+            for (int i = 0; i < spans.Count; i++)
+            {
+                if (dists[i] <= bestDist + tolerance) { bestIdx = i; ties++; }
+            }
+            if (ties != 1)
+                return new PolylineEditResult(false, null, "Неоднозначная точка выбора сохраняемого участка полилинии при trim.");
+
+            return new PolylineEditResult(true, BuildLwPolyline(spans[bestIdx], closed: false, poly), null);
+        }
+
+        internal static PolylineEditResult ExtendPolyline(LwPolyline poly, IReadOnlyList<Entity> boundaries, XY extendEndPoint, double tolerance = 1e-6)
+        {
+            if (poly == null || poly.Vertices == null || poly.Vertices.Count < 2)
+                return new PolylineEditResult(false, null, "Вырожденная полилиния для extend.");
+            if (poly.IsClosed)
+                return new PolylineEditResult(false, null, "Замкнутая полилиния не может быть удлинена через extend.");
+            if (!Finite(extendEndPoint) || !(tolerance >= 0) || double.IsInfinity(tolerance))
+                return new PolylineEditResult(false, null, "Некорректная точка выбора стороны или допуск extend.");
+
+            var boundaryPieces = ExtractCutters(boundaries);
+            if (boundaryPieces.Count == 0)
+                return new PolylineEditResult(false, null, "Требуется хотя бы одна корректная ограничивающая кривая для extend.");
+
+            var segs = CurvePiece2D.Extract(poly, Xform2D.Identity);
+            if (segs == null || segs.Length == 0)
+                return new PolylineEditResult(false, null, "Не удалось извлечь сегменты полилинии.");
+
+            var firstStart = segs[0].A;
+            var lastEnd = segs[segs.Length - 1].B;
+            double dStart = GeometryMath2D.Distance(extendEndPoint, firstStart);
+            double dEnd = GeometryMath2D.Distance(extendEndPoint, lastEnd);
+            if (Abs(dStart - dEnd) <= tolerance)
+                return new PolylineEditResult(false, null, "Неоднозначный выбор удлиняемого конца полилинии.");
+
+            bool extendFirst = dStart < dEnd;
+            int targetIdx = extendFirst ? 0 : segs.Length - 1;
+            var anchor = extendFirst ? segs[0].A : segs[segs.Length - 1].B;
+            var ext = Extend(segs[targetIdx], boundaryPieces, anchor, tolerance);
+            if (!ext.Success)
+                return new PolylineEditResult(false, null, ext.Error);
+
+            var updated = new CurvePiece2D[segs.Length];
+            Array.Copy(segs, updated, segs.Length);
+            updated[targetIdx] = ext.Piece;
+            return new PolylineEditResult(true, BuildLwPolyline(updated, closed: false, poly), null);
+        }
+
+        internal static PolylineEditResult FilletPolylineVertex(LwPolyline poly, int vertexIndex, double radius, double tolerance = 1e-6)
+        {
+            if (poly == null || poly.Vertices == null || poly.Vertices.Count < 3)
+                return new PolylineEditResult(false, null, "Полилиния должна содержать не менее 3 вершин для fillet.");
+            int nVerts = poly.Vertices.Count;
+            if (poly.IsClosed ? (vertexIndex < 0 || vertexIndex >= nVerts) : (vertexIndex <= 0 || vertexIndex >= nVerts - 1))
+                return new PolylineEditResult(false, null, "Некорректный индекс вершины полилинии для fillet.");
+
+            var segs = CurvePiece2D.Extract(poly, Xform2D.Identity);
+            if (segs == null || segs.Length < 2)
+                return new PolylineEditResult(false, null, "Не удалось извлечь сегменты полилинии.");
+            int nSeg = segs.Length;
+            int inIdx = (vertexIndex - 1 + nSeg) % nSeg;
+            int outIdx = vertexIndex % nSeg;
+
+            var segIn = segs[inIdx];
+            var segOut = segs[outIdx];
+            var fillet = Fillet(segIn, segOut, radius, segIn.A, segOut.B, tolerance);
+            if (!fillet.Success)
+                return new PolylineEditResult(false, null, fillet.Error);
+
+            return new PolylineEditResult(true, SpliceCornerPieces(segs, inIdx, outIdx, poly.IsClosed, fillet.First, fillet.FilletArc, fillet.Second, poly), null);
+        }
+
+        internal static PolylineEditResult ChamferPolylineVertex(LwPolyline poly, int vertexIndex, double dist1, double dist2, double tolerance = 1e-6)
+        {
+            if (poly == null || poly.Vertices == null || poly.Vertices.Count < 3)
+                return new PolylineEditResult(false, null, "Полилиния должна содержать не менее 3 вершин для chamfer.");
+            int nVerts = poly.Vertices.Count;
+            if (poly.IsClosed ? (vertexIndex < 0 || vertexIndex >= nVerts) : (vertexIndex <= 0 || vertexIndex >= nVerts - 1))
+                return new PolylineEditResult(false, null, "Некорректный индекс вершины полилинии для chamfer.");
+
+            var segs = CurvePiece2D.Extract(poly, Xform2D.Identity);
+            if (segs == null || segs.Length < 2)
+                return new PolylineEditResult(false, null, "Не удалось извлечь сегменты полилинии.");
+            int nSeg = segs.Length;
+            int inIdx = (vertexIndex - 1 + nSeg) % nSeg;
+            int outIdx = vertexIndex % nSeg;
+
+            var segIn = segs[inIdx];
+            var segOut = segs[outIdx];
+            var ch = Chamfer(segIn, segOut, dist1, dist2, segIn.A, segOut.B, tolerance);
+            if (!ch.Success)
+                return new PolylineEditResult(false, null, ch.Error);
+
+            return new PolylineEditResult(true, SpliceCornerPieces(segs, inIdx, outIdx, poly.IsClosed, ch.First, ch.ChamferLine, ch.Second, poly), null);
+        }
+
+        private static CurvePiece2D OrientPiece(CurvePiece2D piece, XY expectedStart)
+        {
+            if (GeometryMath2D.Distance(piece.A, expectedStart) <= GeometryMath2D.Distance(piece.B, expectedStart))
+                return piece;
+            return piece.IsArc
+                ? new CurvePiece2D(piece.Center, piece.Radius, piece.Start + piece.Sweep, -piece.Sweep)
+                : new CurvePiece2D(piece.B, piece.A);
+        }
+
+        private static LwPolyline SpliceCornerPieces(
+            CurvePiece2D[] segs,
+            int inIdx,
+            int outIdx,
+            bool closed,
+            CurvePiece2D first,
+            CurvePiece2D? bridge,
+            CurvePiece2D second,
+            LwPolyline template)
+        {
+            first = OrientPiece(first, segs[inIdx].A);
+            if (bridge.HasValue)
+                bridge = OrientPiece(bridge.Value, first.B);
+            second = OrientPiece(second, bridge.HasValue ? bridge.Value.B : first.B);
+
+            var resultPieces = new List<CurvePiece2D>(segs.Length + 1);
+            int nSeg = segs.Length;
+            if (inIdx < outIdx)
+            {
+                for (int i = 0; i < inIdx; i++) resultPieces.Add(segs[i]);
+                resultPieces.Add(first);
+                if (bridge.HasValue) resultPieces.Add(bridge.Value);
+                resultPieces.Add(second);
+                for (int i = outIdx + 1; i < nSeg; i++) resultPieces.Add(segs[i]);
+            }
+            else
+            {
+                // Wrapped vertex 0 on closed polyline (inIdx == nSeg - 1, outIdx == 0)
+                resultPieces.Add(second);
+                for (int i = outIdx + 1; i < inIdx; i++) resultPieces.Add(segs[i]);
+                resultPieces.Add(first);
+                if (bridge.HasValue) resultPieces.Add(bridge.Value);
+            }
+            return BuildLwPolyline(resultPieces, closed, template);
         }
     }
 }

@@ -58,6 +58,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad07_fillet_chamfer_analytic");
             CurveEditingTests.CheckRoundtrip(dir, Assert);
             passed.Add("cad07_curve_edit_dwg_roundtrip");
+            CurveEditingTests.CheckPolylineEdits(dir, Assert);
+            passed.Add("cad07_polyline_curve_edits");
+            PolylineEditingTests.CheckBreakJoinAndVertexBulge(dir, Assert);
+            passed.Add("cad08_break_join_vertex_bulge");
+            PolylineEditingTests.CheckAlignExplodeContoursAndProvenance(dir, Assert);
+            passed.Add("cad08_align_explode_contours_provenance");
             CadSceneTests.CheckUnits(dir, Assert);
             passed.Add("cad02_model_paper_and_origin");
             CadSceneTests.CheckUnitsAutoDimsAndLayout(dir, Assert);
