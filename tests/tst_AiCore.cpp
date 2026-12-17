@@ -3,6 +3,7 @@
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
 #include "AiChangeRegisterService.h"
+#include "AiCliSubscriptionBackend.h"
 #include "AiContextCompactor.h"
 #include "AiCronSchedule.h"
 #include "AiDeliverableEngine.h"
@@ -312,6 +313,7 @@ private slots:
     void testAg03PerRunToolCatalogValidationAndLocalProviders();
     void testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout();
     void testEval01MetricsStoreBaselinesCustomCasesAndCli();
+    void testCliSubscriptionBackendAndMcp();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -10105,6 +10107,312 @@ void tst_AiCore::testEval01MetricsStoreBaselinesCustomCasesAndCli()
         }, cmpJson));
         QCOMPARE(cmpJson.value(QStringLiteral("common_cases_count")).toInt(), 1);
         QVERIFY(QFileInfo::exists(cmpMdOut));
+    }
+}
+
+void tst_AiCore::testCliSubscriptionBackendAndMcp()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Provider enum, metadata, presets, and PrivacyShield tier classification
+    QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::ClaudeCli));
+    QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::CodexCli));
+    QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::GeminiCli));
+    QVERIFY(!AiLlmClient::isCliSubscriptionProvider(AiProviderType::OpenAI));
+    QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::ClaudeCli)), AiProviderType::ClaudeCli);
+    QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::CodexCli)), AiProviderType::CodexCli);
+    QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::GeminiCli)), AiProviderType::GeminiCli);
+    QVERIFY(AiLlmClient::providerTypeName(AiProviderType::ClaudeCli).contains(QStringLiteral("Claude Code CLI")));
+    QVERIFY(!AiLlmClient::cliInstallHint(AiProviderType::CodexCli).isEmpty());
+    QVERIFY(!AiLlmClient::defaultCliModels(AiProviderType::GeminiCli).isEmpty());
+
+    QSet<QString> presetIds;
+    for (const auto &pr : AiLlmClient::builtInPresets()) {
+        presetIds.insert(pr.id);
+    }
+    QVERIFY(presetIds.contains(QStringLiteral("claude_cli")));
+    QVERIFY(presetIds.contains(QStringLiteral("codex_cli")));
+    QVERIFY(presetIds.contains(QStringLiteral("gemini_cli")));
+
+    AiProviderProfile claudeProf;
+    claudeProf.id = QStringLiteral("claude_cli_test");
+    claudeProf.displayName = QStringLiteral("Claude CLI Test");
+    claudeProf.provider = AiProviderType::ClaudeCli;
+    claudeProf.model = QStringLiteral("sonnet");
+    claudeProf.baseUrl = tmp.filePath(QStringLiteral("mock_claude.cmd"));
+
+    // Even with a local filesystem path in baseUrl, CLI subscriptions MUST classify as ForeignCloud!
+    QCOMPARE(AiPrivacyShield::classifyProviderTier(claudeProf), AiProviderTrustTier::ForeignCloud);
+
+    // LocalPilot must hard-block CLI subscriptions without spawning any process
+    {
+        const AiScopedRuntimeProfile pilotGuard(AiRuntimeProfile::LocalPilot);
+        AiLlmClient blockedClient;
+        bool finished = false;
+        AiLlmResponse blockedResp;
+        QObject::connect(&blockedClient, &AiLlmClient::chatFinished, &blockedClient, [&](const AiLlmResponse &r) {
+            blockedResp = r;
+            finished = true;
+        });
+        blockedClient.sendChat(claudeProf, QJsonArray{QJsonObject{{"role", "user"}, {"content", "ping"}}}, QJsonArray{});
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 2000);
+        QVERIFY(!blockedResp.ok);
+        QVERIFY(blockedResp.error.contains(QStringLiteral("LocalPilot"), Qt::CaseInsensitive) ||
+                blockedResp.error.contains(QStringLiteral("Локальн"), Qt::CaseInsensitive));
+    }
+
+    // 2. Prompt serialization & image stripping + NDJSON stream & <tool_call> parsing
+    const QJsonArray msgsWithImage{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("You are CAD engineer.")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), QStringLiteral("Inspect drawing.")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")}, {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), QStringLiteral("data:image/jpeg;base64,AAAA")}}}}
+        }}}
+    };
+    const QJsonArray sampleTools{
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("function")},
+            {QStringLiteral("function"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("get_context")},
+                {QStringLiteral("description"), QStringLiteral("Return AiCore context")},
+                {QStringLiteral("parameters"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}}}
+            }}
+        }
+    };
+    const QString cliPrompt = AiCliSubscriptionBackend::buildPromptForCli(msgsWithImage, sampleTools, false);
+    QVERIFY(cliPrompt.contains(QStringLiteral("You are CAD engineer.")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("get_context")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("<tool_call>")));
+    QVERIFY(!cliPrompt.contains(QStringLiteral("data:image/jpeg;base64,AAAA")));
+
+    // Claude stream-json accumulator
+    {
+        AiCliSubscriptionBackend::StreamAccumulator acc;
+        acc.provider = AiProviderType::ClaudeCli;
+        acc.suppressToolCallStream = true;
+        const auto d1 = acc.feedStdoutLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Check ctx\"}}}\n");
+        QCOMPARE(d1.reasoningDelta, QStringLiteral("Check ctx"));
+        const auto d2 = acc.feedStdoutLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Calling tool. \"}}}\n");
+        QCOMPARE(d2.textDelta, QStringLiteral("Calling tool. "));
+        const auto d3 = acc.feedStdoutLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"<tool_call>{\\\"name\\\":\\\"get_context\\\",\\\"arguments\\\":{}}</tool_call>\"}}}\n");
+        QVERIFY(!d3.textDelta.contains(QStringLiteral("<tool_call>")));
+        acc.feedStdoutLine("{\"type\":\"result\",\"subtype\":\"success\",\"total_cost_usd\":0.012,\"usage\":{\"input_tokens\":50,\"output_tokens\":25,\"cache_read_input_tokens\":10}}\n");
+        const AiLlmResponse resp = acc.finalizeResponse(0, QString(), QStringLiteral("claude.exe"));
+        QVERIFY(resp.ok);
+        QCOMPARE(resp.reasoning, QStringLiteral("Check ctx"));
+        QCOMPARE(resp.content, QStringLiteral("Calling tool."));
+        QCOMPARE(resp.toolCalls.size(), 1);
+        QCOMPARE(resp.toolCalls[0].name, QStringLiteral("get_context"));
+        QCOMPARE(resp.usage.promptTokens, 50);
+        QCOMPARE(resp.usage.completionTokens, 25);
+        QCOMPARE(resp.usage.cachedTokens, 10);
+        QVERIFY(qAbs(resp.usage.costUsd - 0.012) < 1e-6);
+        QCOMPARE(resp.rawAssistantMessage.value(QStringLiteral("tool_calls")).toArray().size(), 1);
+    }
+
+    // Codex & Gemini NDJSON accumulators
+    {
+        AiCliSubscriptionBackend::StreamAccumulator codexAcc;
+        codexAcc.provider = AiProviderType::CodexCli;
+        codexAcc.feedStdoutLine("{\"type\":\"item.delta\",\"item\":{\"type\":\"agent_message\"},\"delta\":{\"text\":\"Codex answer\"}}\n");
+        codexAcc.feedStdoutLine("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"cached_input_tokens\":20,\"output_tokens\":15}}\n");
+        const AiLlmResponse resp = codexAcc.finalizeResponse(0, QString(), QStringLiteral("codex.exe"));
+        QVERIFY(resp.ok);
+        QCOMPARE(resp.content, QStringLiteral("Codex answer"));
+        QCOMPARE(resp.usage.cachedTokens, 20);
+        QCOMPARE(resp.usage.totalTokens, 95);
+    }
+    {
+        AiCliSubscriptionBackend::StreamAccumulator gemAcc;
+        gemAcc.provider = AiProviderType::GeminiCli;
+        gemAcc.feedStdoutLine("{\"type\":\"thought\",\"content\":\"Thinking...\"}\n");
+        gemAcc.feedStdoutLine("{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Gemini OK\",\"delta\":true}\n");
+        gemAcc.feedStdoutLine("{\"type\":\"result\",\"status\":\"success\",\"stats\":{\"input_tokens\":30,\"output_tokens\":10,\"total_tokens\":40}}\n");
+        const AiLlmResponse resp = gemAcc.finalizeResponse(0, QString(), QStringLiteral("gemini.exe"));
+        QVERIFY(resp.ok);
+        QCOMPARE(resp.reasoning, QStringLiteral("Thinking..."));
+        QCOMPARE(resp.content, QStringLiteral("Gemini OK"));
+        QCOMPARE(resp.usage.totalTokens, 40);
+    }
+
+    // 3. Synthetic .cmd mock scripts roundtrip with AiLlmClient (testConnection, sendChat + streaming + tool_call, fetchModels, abort)
+#ifdef Q_OS_WIN
+    const QString mockClaudeCmd = tmp.filePath(QStringLiteral("mock_claude.cmd"));
+    {
+        QFile f(mockClaudeCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write("@echo off\r\n"
+                "echo {\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK \"}}}\r\n"
+                "echo {\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"from mock CLI\"}}}\r\n"
+                "echo {\"type\":\"result\",\"subtype\":\"success\",\"usage\":{\"input_tokens\":12,\"output_tokens\":8}}\r\n");
+    }
+
+    const QString mockToolCmd = tmp.filePath(QStringLiteral("mock_codex_tool.cmd"));
+    {
+        QFile f(mockToolCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write("@echo off\r\n"
+                "findstr /R \".*\" >nul\r\n"
+                "echo {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Looking up context <tool_call>{\\\"name\\\":\\\"get_context\\\",\\\"arguments\\\":{}}</tool_call>\"}}\r\n"
+                "echo {\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":22,\"output_tokens\":11}}\r\n");
+    }
+
+    const QString mockSlowCmd = tmp.filePath(QStringLiteral("mock_slow.cmd"));
+    {
+        QFile f(mockSlowCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write("@echo off\r\n"
+                "powershell -NoProfile -Command \"Start-Sleep -Seconds 20\"\r\n");
+    }
+
+    AiLlmClient client;
+    {
+        // Missing executable error
+        AiProviderProfile missingProf = claudeProf;
+        missingProf.baseUrl = tmp.filePath(QStringLiteral("does_not_exist_cli.cmd"));
+        bool testDone = false;
+        bool testOk = true;
+        QString testMsg;
+        auto cMissing = QObject::connect(&client, &AiLlmClient::testFinished, &client, [&](bool ok, const QString &msg) {
+            testOk = ok;
+            testMsg = msg;
+            testDone = true;
+        });
+        client.testConnection(missingProf);
+        QTRY_VERIFY_WITH_TIMEOUT(testDone, 5000);
+        QObject::disconnect(cMissing);
+        QVERIFY(!testOk);
+        QVERIFY(testMsg.contains(QStringLiteral("не найден"), Qt::CaseInsensitive) ||
+                testMsg.contains(QStringLiteral("npm install"), Qt::CaseInsensitive));
+    }
+
+    {
+        // Working mock testConnection + fetchModels
+        claudeProf.baseUrl = mockClaudeCmd;
+        bool testDone = false;
+        bool testOk = false;
+        QString testMsg;
+        auto c1 = QObject::connect(&client, &AiLlmClient::testFinished, &client, [&](bool ok, const QString &msg) {
+            testOk = ok;
+            testMsg = msg;
+            testDone = true;
+        });
+        client.testConnection(claudeProf);
+        QTRY_VERIFY_WITH_TIMEOUT(testDone, 10000);
+        QObject::disconnect(c1);
+        QVERIFY2(testOk, qPrintable(testMsg));
+        QVERIFY(testMsg.contains(QStringLiteral("OK")));
+
+        bool modelsDone = false;
+        QList<AiModelInfo> fetchedModels;
+        auto c2 = QObject::connect(&client, &AiLlmClient::modelsFetched, &client, [&](bool ok, const QList<AiModelInfo> &models, const QString &) {
+            if (ok) fetchedModels = models;
+            modelsDone = true;
+        });
+        client.fetchModels(claudeProf);
+        QTRY_VERIFY_WITH_TIMEOUT(modelsDone, 3000);
+        QObject::disconnect(c2);
+        QVERIFY(!fetchedModels.isEmpty());
+    }
+
+    {
+        // Streaming sendChat + usage
+        QString streamed;
+        bool chatDone = false;
+        AiLlmResponse chatResp;
+        auto cDelta = QObject::connect(&client, &AiLlmClient::streamDelta, &client, [&](const QString &d) {
+            streamed += d;
+        });
+        auto cFin = QObject::connect(&client, &AiLlmClient::chatFinished, &client, [&](const AiLlmResponse &r) {
+            chatResp = r;
+            chatDone = true;
+        });
+        AiChatOptions opts;
+        opts.enableStreaming = true;
+        client.sendChat(claudeProf, QJsonArray{QJsonObject{{"role", "user"}, {"content", "Hello"}}}, QJsonArray{}, opts);
+        QTRY_VERIFY_WITH_TIMEOUT(chatDone, 10000);
+        QObject::disconnect(cDelta);
+        QObject::disconnect(cFin);
+        QVERIFY2(chatResp.ok, qPrintable(chatResp.error));
+        QCOMPARE(chatResp.content, QStringLiteral("OK from mock CLI"));
+        QCOMPARE(streamed, QStringLiteral("OK from mock CLI"));
+        QCOMPARE(chatResp.usage.promptTokens, 12);
+        QCOMPARE(chatResp.usage.completionTokens, 8);
+    }
+
+    {
+        // Tool call emission via Codex mock script
+        AiProviderProfile codexProf = claudeProf;
+        codexProf.provider = AiProviderType::CodexCli;
+        codexProf.baseUrl = mockToolCmd;
+        bool chatDone = false;
+        AiLlmResponse chatResp;
+        auto cFin = QObject::connect(&client, &AiLlmClient::chatFinished, &client, [&](const AiLlmResponse &r) {
+            chatResp = r;
+            chatDone = true;
+        });
+        client.sendChat(codexProf, QJsonArray{QJsonObject{{"role", "user"}, {"content", "Ctx?"}}}, sampleTools);
+        QTRY_VERIFY_WITH_TIMEOUT(chatDone, 10000);
+        QObject::disconnect(cFin);
+        QVERIFY2(chatResp.ok, qPrintable(chatResp.error));
+        QCOMPARE(chatResp.toolCalls.size(), 1);
+        QCOMPARE(chatResp.toolCalls[0].name, QStringLiteral("get_context"));
+        QCOMPARE(chatResp.content, QStringLiteral("Looking up context"));
+    }
+
+    {
+        // Cancellation via abort()
+        AiProviderProfile slowProf = claudeProf;
+        slowProf.baseUrl = mockSlowCmd;
+        bool spuriousDone = false;
+        auto cFin = QObject::connect(&client, &AiLlmClient::chatFinished, &client, [&](const AiLlmResponse &) {
+            spuriousDone = true;
+        });
+        client.sendChat(slowProf, QJsonArray{QJsonObject{{"role", "user"}, {"content", "Slow"}}}, QJsonArray{});
+        QVERIFY(client.isBusy());
+        QTest::qWait(150);
+        client.abort();
+        QVERIFY(!client.isBusy());
+        QTest::qWait(150);
+        QVERIFY(!spuriousDone);
+        QObject::disconnect(cFin);
+    }
+#endif
+
+    // 4. AiCoreCheck.exe --mcp stdio JSON-RPC 2.0 server test
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    if (QFileInfo::exists(cliExe)) {
+        QProcess mcp;
+        mcp.start(cliExe, {QStringLiteral("--mcp")});
+        QVERIFY(mcp.waitForStarted(5000));
+
+        mcp.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n"
+                  "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+                  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+                  "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_context\",\"arguments\":{}}}\n");
+        mcp.closeWriteChannel();
+        QVERIFY(mcp.waitForFinished(15000));
+        QCOMPARE(mcp.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(mcp.exitCode(), 0);
+
+        const QList<QByteArray> lines = mcp.readAllStandardOutput().trimmed().split('\n');
+        QCOMPARE(lines.size(), 3);
+        const QJsonObject rInit = QJsonDocument::fromJson(lines[0]).object();
+        QCOMPARE(rInit.value(QStringLiteral("id")).toInt(), 1);
+        QCOMPARE(rInit.value(QStringLiteral("result")).toObject().value(QStringLiteral("serverInfo")).toObject().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("aicore"));
+
+        const QJsonObject rList = QJsonDocument::fromJson(lines[1]).object();
+        QCOMPARE(rList.value(QStringLiteral("id")).toInt(), 2);
+        QVERIFY(rList.value(QStringLiteral("result")).toObject().value(QStringLiteral("tools")).toArray().size() >= 10);
+
+        const QJsonObject rCall = QJsonDocument::fromJson(lines[2]).object();
+        QCOMPARE(rCall.value(QStringLiteral("id")).toInt(), 3);
+        const QJsonObject callRes = rCall.value(QStringLiteral("result")).toObject();
+        QCOMPARE(callRes.value(QStringLiteral("isError")).toBool(), false);
+        const QString callText = callRes.value(QStringLiteral("content")).toArray().first().toObject().value(QStringLiteral("text")).toString();
+        QVERIFY(callText.contains(QStringLiteral("registered_tools_count")));
     }
 }
 

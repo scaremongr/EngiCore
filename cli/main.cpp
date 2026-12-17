@@ -1,8 +1,10 @@
+#include "AiAgentService.h"
 #include "AiChangeRegisterService.h"
 #include "AiEvalEngine.h"
 #include "AiEvalStore.h"
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiRunContext.h"
+#include "security/AiChannelAuthzGuard.h"
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
 
@@ -21,12 +23,15 @@
 
 #include <atomic>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #endif
 
@@ -61,6 +66,194 @@ int failWithError(const QString &msg, int code = 2)
         {QStringLiteral("error"), msg}
     });
     return code;
+}
+
+int runMcpStdioServer()
+{
+#ifdef Q_OS_WIN
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    AiAgentService service;
+    bool useContentLengthFraming = false;
+
+    auto writeResponse = [&](const QJsonObject &respObj) {
+        const QByteArray payload = QJsonDocument(respObj).toJson(QJsonDocument::Compact);
+        if (useContentLengthFraming) {
+            const QByteArray hdr = QByteArray("Content-Length: ") + QByteArray::number(payload.size()) + QByteArray("\r\n\r\n");
+            std::fwrite(hdr.constData(), 1, static_cast<size_t>(hdr.size()), stdout);
+            std::fwrite(payload.constData(), 1, static_cast<size_t>(payload.size()), stdout);
+        } else {
+            std::fwrite(payload.constData(), 1, static_cast<size_t>(payload.size()), stdout);
+            std::fwrite("\n", 1, 1, stdout);
+        }
+        std::fflush(stdout);
+    };
+
+    auto readLineRaw = [](QByteArray &outLine) -> bool {
+        outLine.clear();
+        int ch = 0;
+        while ((ch = std::fgetc(stdin)) != EOF) {
+            if (ch == '\n') {
+                if (outLine.endsWith('\r')) outLine.chop(1);
+                return true;
+            }
+            outLine.append(static_cast<char>(ch));
+        }
+        return !outLine.isEmpty();
+    };
+
+    auto readExactBytes = [](int n, QByteArray &out) -> bool {
+        out.clear();
+        out.reserve(n);
+        while (out.size() < n) {
+            const int ch = std::fgetc(stdin);
+            if (ch == EOF) return false;
+            out.append(static_cast<char>(ch));
+        }
+        return true;
+    };
+
+    QByteArray line;
+    while (!gCancelFlag.load(std::memory_order_acquire) && readLineRaw(line)) {
+        const QByteArray trimmed = line.trimmed();
+        if (trimmed.isEmpty()) {
+            continue;
+        }
+
+        QByteArray msgBytes;
+        if (trimmed.toLower().startsWith("content-length:")) {
+            useContentLengthFraming = true;
+            bool okLen = false;
+            const int contentLen = trimmed.mid(15).trimmed().toInt(&okLen);
+            QByteArray hdrLine;
+            while (readLineRaw(hdrLine)) {
+                if (hdrLine.trimmed().isEmpty()) break;
+            }
+            if (!okLen || contentLen <= 0 || contentLen > 32 * 1024 * 1024) {
+                continue;
+            }
+            if (!readExactBytes(contentLen, msgBytes)) {
+                break;
+            }
+        } else {
+            msgBytes = trimmed;
+        }
+
+        QJsonParseError perr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(msgBytes, &perr);
+        if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), QJsonValue::Null},
+                {QStringLiteral("error"), QJsonObject{
+                    {QStringLiteral("code"), -32700},
+                    {QStringLiteral("message"), QStringLiteral("Parse error")}
+                }}
+            });
+            continue;
+        }
+
+        const QJsonObject req = doc.object();
+        const QJsonValue idVal = req.value(QStringLiteral("id"));
+        const bool isNotification = !req.contains(QStringLiteral("id")) || idVal.isNull();
+        const QString method = req.value(QStringLiteral("method")).toString();
+        const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+
+        if (method == QLatin1String("notifications/initialized") || method.startsWith(QLatin1String("notifications/"))) {
+            continue;
+        }
+        if (isNotification && method.isEmpty()) {
+            continue;
+        }
+
+        if (method == QLatin1String("initialize")) {
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("protocolVersion"), QStringLiteral("2024-11-05")},
+                    {QStringLiteral("capabilities"), QJsonObject{
+                        {QStringLiteral("tools"), QJsonObject{}}
+                    }},
+                    {QStringLiteral("serverInfo"), QJsonObject{
+                        {QStringLiteral("name"), QStringLiteral("aicore")},
+                        {QStringLiteral("version"), QCoreApplication::applicationVersion()}
+                    }}
+                }}
+            });
+            continue;
+        }
+
+        if (method == QLatin1String("ping")) {
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("result"), QJsonObject{}}
+            });
+            continue;
+        }
+
+        if (method == QLatin1String("tools/list")) {
+            QJsonArray mcpTools;
+            const QJsonArray defs = service.toolDefinitions();
+            for (const QJsonValue &v : defs) {
+                const QJsonObject d = v.toObject();
+                QJsonObject schema = d.value(QStringLiteral("inputSchema")).toObject();
+                if (!schema.contains(QStringLiteral("type"))) {
+                    schema.insert(QStringLiteral("type"), QStringLiteral("object"));
+                }
+                mcpTools.append(QJsonObject{
+                    {QStringLiteral("name"), d.value(QStringLiteral("name")).toString()},
+                    {QStringLiteral("description"), d.value(QStringLiteral("description")).toString()},
+                    {QStringLiteral("inputSchema"), schema}
+                });
+            }
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("tools"), mcpTools}
+                }}
+            });
+            continue;
+        }
+
+        if (method == QLatin1String("tools/call")) {
+            const QString toolName = params.value(QStringLiteral("name")).toString().trimmed();
+            const QJsonObject rawArgs = params.value(QStringLiteral("arguments")).toObject();
+            const QJsonObject safeArgs = AiChannelAuthzGuard::stripUntrustedClientEscalationFields(rawArgs);
+            const QJsonObject resObj = service.executeTool(toolName, safeArgs);
+            const bool ok = resObj.value(QStringLiteral("ok")).toBool(false);
+            const QString txt = QString::fromUtf8(QJsonDocument(resObj).toJson(QJsonDocument::Compact));
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("content"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("type"), QStringLiteral("text")},
+                            {QStringLiteral("text"), txt}
+                        }
+                    }},
+                    {QStringLiteral("isError"), !ok}
+                }}
+            });
+            continue;
+        }
+
+        if (!isNotification) {
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("error"), QJsonObject{
+                    {QStringLiteral("code"), -32601},
+                    {QStringLiteral("message"), QStringLiteral("Method not found: %1").arg(method)}
+                }}
+            });
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -133,6 +326,8 @@ int main(int argc, char *argv[])
                                          QStringLiteral("Baseline report.json for --eval-compare."), QStringLiteral("file"));
     const QCommandLineOption outMdOpt(QStringLiteral("out-md"),
                                       QStringLiteral("Optional Markdown output file for --eval-compare."), QStringLiteral("file"));
+    const QCommandLineOption mcpOpt(QStringLiteral("mcp"),
+                                    QStringLiteral("Run stdio Model Context Protocol (MCP) server exposing AiCore tools."));
 
     parser.addOption(inputOpt);
     parser.addOption(outOpt);
@@ -156,6 +351,7 @@ int main(int argc, char *argv[])
     parser.addOption(candidateOpt);
     parser.addOption(baselineOpt);
     parser.addOption(outMdOpt);
+    parser.addOption(mcpOpt);
 
     if (!parser.parse(app.arguments())) {
         return failWithError(parser.errorText(), 2);
@@ -165,6 +361,9 @@ int main(int argc, char *argv[])
     }
     if (parser.isSet(QStringLiteral("version"))) {
         parser.showVersion();
+    }
+    if (parser.isSet(mcpOpt)) {
+        return runMcpStdioServer();
     }
 
     // -------------------------------------------------------------------------

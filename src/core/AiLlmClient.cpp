@@ -1,15 +1,18 @@
 #include "AiLlmClient.h"
+#include "AiCliSubscriptionBackend.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
 
 #include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QLocale>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
@@ -582,6 +585,13 @@ void AiLlmClient::abort()
         mCancelHandle->cancel();
         mCancelHandle.reset();
     }
+    if (mActiveCliProcess) {
+        QProcess *proc = mActiveCliProcess.data();
+        mActiveCliProcess.clear();
+        disconnect(proc, nullptr, this, nullptr);
+        AiCliSubscriptionBackend::terminateProcessTree(proc);
+        proc->deleteLater();
+    }
     mBusy = false;
 }
 
@@ -598,16 +608,39 @@ QString AiLlmClient::providerTypeName(AiProviderType type)
     case AiProviderType::GoogleGemini:    return QStringLiteral("Google Gemini");
     case AiProviderType::OpenRouter:      return QStringLiteral("OpenRouter (все модели)");
     case AiProviderType::CustomOpenAi:    return QStringLiteral("Свой OpenAI-совместимый сервер");
+    case AiProviderType::ClaudeCli:       return QStringLiteral("Claude Code CLI (подписка Pro/Max)");
+    case AiProviderType::CodexCli:        return QStringLiteral("OpenAI Codex CLI (подписка ChatGPT Plus/Pro)");
+    case AiProviderType::GeminiCli:       return QStringLiteral("Gemini CLI (подписка Google / AI Pro)");
     }
     return QStringLiteral("Custom");
 }
 
 AiProviderType AiLlmClient::providerTypeFromInt(int value)
 {
-    if (value < 0 || value > static_cast<int>(AiProviderType::CustomOpenAi)) {
+    if (value < 0 || value > static_cast<int>(AiProviderType::GeminiCli)) {
         return AiProviderType::Ollama;
     }
     return static_cast<AiProviderType>(value);
+}
+
+bool AiLlmClient::isCliSubscriptionProvider(AiProviderType type)
+{
+    return AiCliSubscriptionBackend::isCliProvider(type);
+}
+
+QString AiLlmClient::resolveCliExecutable(AiProviderType type, const QString &customPath)
+{
+    return AiCliSubscriptionBackend::resolveExecutable(type, customPath);
+}
+
+QString AiLlmClient::cliInstallHint(AiProviderType type)
+{
+    return AiCliSubscriptionBackend::cliInstallHint(type);
+}
+
+QList<AiModelInfo> AiLlmClient::defaultCliModels(AiProviderType type)
+{
+    return AiCliSubscriptionBackend::defaultModels(type);
 }
 
 QString AiLlmClient::reasoningEffortLabel(AiReasoningEffort effort)
@@ -855,6 +888,9 @@ QString AiLlmClient::formatHttpErrorForUser(int statusCode,
 
 bool AiLlmClient::guessModelSupportsVision(const QString &modelId, AiProviderType provider)
 {
+    if (isCliSubscriptionProvider(provider)) {
+        return false;
+    }
     const QString m = modelId.trimmed().toLower();
     if (m.isEmpty()) {
         return provider == AiProviderType::AnthropicClaude ||
@@ -925,8 +961,11 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
 
     switch (provider) {
     case AiProviderType::GoogleGemini:
+    case AiProviderType::GeminiCli:
         return 1000000;
     case AiProviderType::AnthropicClaude:
+    case AiProviderType::ClaudeCli:
+    case AiProviderType::CodexCli:
         return 200000;
     case AiProviderType::OpenAI:
     case AiProviderType::OpenRouter:
@@ -1006,6 +1045,18 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
         AiProviderProfile{
             "moonshot_kimi", "Moonshot Kimi (Китай, прямой)", AiProviderType::CustomOpenAi,
             "https://api.moonshot.cn/v1", "", "kimi-k2.5", "", false, 0.2, true
+        },
+        AiProviderProfile{
+            "claude_cli", "Claude Code CLI (подписка Pro/Max)", AiProviderType::ClaudeCli,
+            "", "", "sonnet", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "codex_cli", "OpenAI Codex CLI (подписка ChatGPT Plus/Pro)", AiProviderType::CodexCli,
+            "", "", "gpt-5", "", false, 0.2, false
+        },
+        AiProviderProfile{
+            "gemini_cli", "Gemini CLI (подписка Google / AI Pro)", AiProviderType::GeminiCli,
+            "", "", "gemini-2.5-pro", "", false, 0.2, false
         }
     };
 }
@@ -1149,6 +1200,10 @@ void AiLlmClient::sendChat(const AiProviderProfile &profile,
         sendAnthropic(profile, openAiMessages, openAiTools, false, options);
         return;
     }
+    if (isCliSubscriptionProvider(profile.provider)) {
+        sendCliSubscription(profile, openAiMessages, openAiTools, false, options);
+        return;
+    }
     sendOpenAiCompatible(profile, openAiMessages, openAiTools, QString(), false, options);
 }
 
@@ -1183,6 +1238,10 @@ void AiLlmClient::testConnection(const AiProviderProfile &profile)
         sendAnthropic(profile, pingMsgs, noTools, true);
         return;
     }
+    if (isCliSubscriptionProvider(profile.provider)) {
+        sendCliSubscription(profile, pingMsgs, noTools, true, AiChatOptions{});
+        return;
+    }
     sendOpenAiCompatible(profile, pingMsgs, noTools, QString(), true);
 }
 
@@ -1195,6 +1254,16 @@ void AiLlmClient::fetchModels(const AiProviderProfile &profile)
         QStringLiteral("fetch_models"));
     if (!boundary.allowed) {
         emit modelsFetched(false, {}, boundary.blockReason);
+        return;
+    }
+
+    if (isCliSubscriptionProvider(profile.provider)) {
+        const quint64 gen = mRequestGen;
+        const QList<AiModelInfo> models = defaultCliModels(profile.provider);
+        QTimer::singleShot(0, this, [this, gen, models]() {
+            if (gen != mRequestGen) return;
+            emit modelsFetched(true, models, QString());
+        });
         return;
     }
 
@@ -2664,4 +2733,152 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
     if (!openAiToolCalls.isEmpty()) normMsg.insert("tool_calls", openAiToolCalls);
     res.rawAssistantMessage = normMsg;
     return res;
+}
+
+void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
+                                      const QJsonArray &messages,
+                                      const QJsonArray &tools,
+                                      bool isTest,
+                                      const AiChatOptions &options)
+{
+    const quint64 gen = mRequestGen;
+    const QString exePath = resolveCliExecutable(profile.provider, profile.baseUrl);
+    if (exePath.isEmpty()) {
+        const QString err = AiCliSubscriptionBackend::formatCliError(
+            profile.provider, QString(), -1, QString(), QString());
+        QTimer::singleShot(0, this, [this, gen, isTest, err]() {
+            if (gen != mRequestGen) return;
+            if (isTest) {
+                emit testFinished(false, err);
+            } else {
+                emit chatFinished(AiLlmResponse{false, err, {}, {}, {}, {}});
+            }
+        });
+        return;
+    }
+
+    const QStringList args = AiCliSubscriptionBackend::buildArguments(profile, isTest);
+    const QByteArray promptBytes = AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest).toUtf8();
+
+    struct CliRunState {
+        AiCliSubscriptionBackend::StreamAccumulator acc;
+        QByteArray stdoutPending;
+        QByteArray stderrBuf;
+        bool completed = false;
+    };
+    auto state = std::make_shared<CliRunState>();
+    state->acc.provider = profile.provider;
+    state->acc.suppressToolCallStream = !isTest && !tools.isEmpty();
+
+    auto *proc = new QProcess(this);
+    mActiveCliProcess = proc;
+    mBusy = true;
+
+    auto *timeoutTimer = new QTimer(proc);
+    timeoutTimer->setSingleShot(true);
+    connect(timeoutTimer, &QTimer::timeout, this, [this, proc, state, timeoutTimer, gen, isTest]() {
+        Q_UNUSED(timeoutTimer);
+        if (state->completed) return;
+        state->completed = true;
+        disconnect(proc, nullptr, this, nullptr);
+        AiCliSubscriptionBackend::terminateProcessTree(proc);
+        if (mActiveCliProcess == proc) mActiveCliProcess.clear();
+        mBusy = false;
+        proc->deleteLater();
+        if (gen != mRequestGen) return;
+        const QString msg = QStringLiteral("Превышено время ожидания ответа от CLI.");
+        if (isTest) {
+            emit testFinished(false, msg);
+        } else {
+            emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+        }
+    });
+
+    connect(proc, &QProcess::started, this, [proc, promptBytes]() {
+        proc->write(promptBytes);
+        proc->closeWriteChannel();
+    });
+
+    connect(proc, &QProcess::readyReadStandardError, this, [proc, state]() {
+        state->stderrBuf.append(proc->readAllStandardError());
+    });
+
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc, state, gen, isTest, options]() {
+        if (gen != mRequestGen || state->completed) return;
+        state->stdoutPending.append(proc->readAllStandardOutput());
+        while (true) {
+            const int nl = state->stdoutPending.indexOf('\n');
+            if (nl < 0) break;
+            const QByteArray line = state->stdoutPending.left(nl + 1);
+            state->stdoutPending.remove(0, nl + 1);
+            const auto d = state->acc.feedStdoutLine(line);
+            if (!isTest && options.enableStreaming) {
+                if (!d.reasoningDelta.isEmpty()) emit streamReasoningDelta(d.reasoningDelta);
+                if (!d.textDelta.isEmpty()) emit streamDelta(d.textDelta);
+            }
+        }
+    });
+
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, state, timeoutTimer, gen, isTest, profile, exePath](QProcess::ProcessError perr) {
+        if (perr != QProcess::FailedToStart || state->completed) return;
+        state->completed = true;
+        timeoutTimer->stop();
+        if (mActiveCliProcess == proc) mActiveCliProcess.clear();
+        mBusy = false;
+        const QString msg = AiCliSubscriptionBackend::formatCliError(
+            profile.provider, exePath, -1, proc->errorString(), QString());
+        proc->deleteLater();
+        if (gen != mRequestGen) return;
+        if (isTest) {
+            emit testFinished(false, msg);
+        } else {
+            emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+        }
+    });
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, state, timeoutTimer, gen, isTest, options, profile, exePath](int exitCode, QProcess::ExitStatus) {
+        if (state->completed) return;
+        state->completed = true;
+        timeoutTimer->stop();
+        state->stdoutPending.append(proc->readAllStandardOutput());
+        state->stderrBuf.append(proc->readAllStandardError());
+        while (!state->stdoutPending.isEmpty()) {
+            const int nl = state->stdoutPending.indexOf('\n');
+            const QByteArray line = (nl >= 0) ? state->stdoutPending.left(nl + 1) : state->stdoutPending;
+            if (nl >= 0) state->stdoutPending.remove(0, nl + 1);
+            else state->stdoutPending.clear();
+            const auto d = state->acc.feedStdoutLine(line);
+            if (!isTest && options.enableStreaming) {
+                if (!d.reasoningDelta.isEmpty()) emit streamReasoningDelta(d.reasoningDelta);
+                if (!d.textDelta.isEmpty()) emit streamDelta(d.textDelta);
+            }
+        }
+        if (mActiveCliProcess == proc) mActiveCliProcess.clear();
+        mBusy = false;
+        proc->deleteLater();
+        if (gen != mRequestGen) return;
+
+        const QString stdErrStr = QString::fromUtf8(state->stderrBuf).trimmed();
+        const AiLlmResponse resp = state->acc.finalizeResponse(exitCode, stdErrStr, exePath);
+        if (isTest) {
+            if (resp.ok) {
+                emit testFinished(true, QStringLiteral("CLI %1 (%2) отвечает:\n%3")
+                                            .arg(QFileInfo(exePath).fileName(),
+                                                 profile.model.isEmpty() ? QStringLiteral("auto") : profile.model,
+                                                 resp.content.left(200)));
+            } else {
+                emit testFinished(false, resp.error);
+            }
+            return;
+        }
+        for (const auto &tc : resp.toolCalls) {
+            emit streamToolCallStarted(tc.name);
+        }
+        emit chatFinished(resp);
+    });
+
+    timeoutTimer->start(isTest ? 35000 : 300000);
+    AiCliSubscriptionBackend::startCliProcess(proc, exePath, args);
 }
