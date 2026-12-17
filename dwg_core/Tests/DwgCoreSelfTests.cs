@@ -64,6 +64,12 @@ namespace AiDwgCore.Tests
             passed.Add("cad08_break_join_vertex_bulge");
             PolylineEditingTests.CheckAlignExplodeContoursAndProvenance(dir, Assert);
             passed.Add("cad08_align_explode_contours_provenance");
+            CadScriptBenchmarkTests.CheckBenchmarkAndLimits(dir, Assert);
+            passed.Add("cad09_cad10_script_benchmark_and_limits");
+            Cad11And12Tests.CheckParametricSymbolsAndTables(dir, Assert);
+            passed.Add("cad11_parametric_symbols_and_tables");
+            Cad11And12Tests.CheckLayoutDensitiesOrientationsAndOverlaps(dir, Assert);
+            passed.Add("cad12_layout_density_orientations_and_overlaps");
             CadSceneTests.CheckUnits(dir, Assert);
             passed.Add("cad02_model_paper_and_origin");
             CadSceneTests.CheckUnitsAutoDimsAndLayout(dir, Assert);

@@ -105,6 +105,7 @@
     <Compile Include="Builder\DwgGeometryModifier.cs" />
     <Compile Include="Builder\CurveEditing2D.cs" />
     <Compile Include="Builder\PolylineEditing2D.cs" />
+    <Compile Include="Builder\ParametricSymbolEngine.cs" />
     <Compile Include="Builder\XrefManager.cs" />
     <Compile Include="Builder\BlockLibraryImporter.cs" />
     <Compile Include="Builder\AutoDimensionEngine.cs" />
@@ -135,6 +136,8 @@
     <Compile Include="Tests\Cad05TitleBlockAndDiffTests.cs" />
     <Compile Include="Tests\DwgEditSessionTests.cs" />
     <Compile Include="Tests\PolylineEditingTests.cs" />
+    <Compile Include="Tests\CadScriptBenchmarkTests.cs" />
+    <Compile Include="Tests\Cad11And12Tests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>
