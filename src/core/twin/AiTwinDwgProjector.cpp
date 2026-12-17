@@ -43,6 +43,27 @@ AiRectMm wallBodyAabb(const AiResolvedWall &rw)
     };
 }
 
+AiPoint2dMm rectCenter(const AiRectMm &r)
+{
+    return AiPoint2dMm{(r.minX + r.maxX) * 0.5, (r.minY + r.maxY) * 0.5};
+}
+
+void includeRect(AiRectMm &acc, bool &hasAcc, const AiRectMm &r)
+{
+    if (!r.isValid()) {
+        return;
+    }
+    if (!hasAcc) {
+        acc = r;
+        hasAcc = true;
+        return;
+    }
+    acc.minX = std::min(acc.minX, r.minX);
+    acc.minY = std::min(acc.minY, r.minY);
+    acc.maxX = std::max(acc.maxX, r.maxX);
+    acc.maxY = std::max(acc.maxY, r.maxY);
+}
+
 AiRectMm inflateBox(const AiRectMm &r, double padMm)
 {
     return AiRectMm{
@@ -114,14 +135,16 @@ AiRectMm subtractObstaclesPickLargest(const AiRectMm &roomBox,
     if (pieces.isEmpty()) {
         return roomBox;
     }
-    const AiPoint2dMm origCenter = roomBox.center();
+    const AiPoint2dMm origCenter = rectCenter(roomBox);
     auto bestIt = std::max_element(pieces.begin(), pieces.end(), [&](const AiRectMm &a, const AiRectMm &b) {
         const double areaDiff = a.areaM2() - b.areaM2();
         if (std::abs(areaDiff) > 0.05) {
             return a.areaM2() < b.areaM2();
         }
-        const double dA = std::hypot(a.center().xMm - origCenter.xMm, a.center().yMm - origCenter.yMm);
-        const double dB = std::hypot(b.center().xMm - origCenter.xMm, b.center().yMm - origCenter.yMm);
+        const AiPoint2dMm ca = rectCenter(a);
+        const AiPoint2dMm cb = rectCenter(b);
+        const double dA = std::hypot(ca.xMm - origCenter.xMm, ca.yMm - origCenter.yMm);
+        const double dB = std::hypot(cb.xMm - origCenter.xMm, cb.yMm - origCenter.yMm);
         return dA > dB;
     });
     return *bestIt;
@@ -292,7 +315,7 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
         ann.text = nKind.isEmpty() ? bel.id : QStringLiteral("%1 (%2)").arg(bel.id, nKind);
         ann.style = QStringLiteral("text");
         ann.layer = QStringLiteral("IR_Аннотации");
-        ann.preferredPosMm = rect.center();
+        ann.preferredPosMm = rectCenter(rect);
         ann.confinementBoundsMm = rect;
         ann.hasConfinement = true;
         ann.textHeightPaperMm = 2.2;
@@ -343,7 +366,7 @@ double doorSwingSideFactor(const QString &swingRaw)
 
 QString AiTwinDwgProjector::domainId() const
 {
-    return AiTwinDomainIds::kAecBuildingV1;
+    return QStringLiteral("aec_building_v1");
 }
 
 bool AiTwinDwgProjector::project(const AiBuildingIr &ir,
@@ -454,6 +477,7 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
     QHash<QString, AiResolvedWall> resolvedWallsByLowerId;
     QList<AiResolvedWall> levelWalls;
     AiRectMm buildingWallBounds;
+    bool hasBuildingWallBounds = false;
     QList<AiRectMm> obstacleRects;
 
     for (const AiBuildingWall &w : ir.walls) {
@@ -472,8 +496,7 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
 
         const AiRectMm wb = wallBodyAabb(rw);
         if (wb.isValid()) {
-            buildingWallBounds.expand(AiPoint2dMm{wb.minX, wb.minY});
-            buildingWallBounds.expand(AiPoint2dMm{wb.maxX, wb.maxY});
+            includeRect(buildingWallBounds, hasBuildingWallBounds, wb);
             obstacleRects.append(wb);
         }
 
@@ -564,8 +587,7 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
             return false;
         }
         obstacleRects.append(shRect);
-        buildingWallBounds.expand(AiPoint2dMm{shRect.minX, shRect.minY});
-        buildingWallBounds.expand(AiPoint2dMm{shRect.maxX, shRect.maxY});
+        includeRect(buildingWallBounds, hasBuildingWallBounds, shRect);
 
         AiLayoutSpecialElement2d sp;
         sp.id = sh.id;
@@ -626,7 +648,7 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
         tag.text = r.name.trimmed().isEmpty() ? r.id : r.name.trimmed();
         tag.style = QStringLiteral("room_tag");
         tag.layer = QStringLiteral("IR_Помещения");
-        tag.preferredPosMm = clearRect.center();
+        tag.preferredPosMm = rectCenter(clearRect);
         tag.textHeightPaperMm = 2.5;
         tag.confinementBoundsMm = insetBox(clearRect, 150.0, 450.0);
         tag.hasConfinement = tag.confinementBoundsMm.isValid();
@@ -657,8 +679,8 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
 
     // 7. Opening marks (only for openings with a non-empty mark)
     if (opts.includeOpeningMarks) {
-        const AiPoint2dMm bldgCenter = buildingWallBounds.isValid()
-            ? buildingWallBounds.center()
+        const AiPoint2dMm bldgCenter = (hasBuildingWallBounds && buildingWallBounds.isValid())
+            ? rectCenter(buildingWallBounds)
             : AiPoint2dMm{spanX * 0.5, spanY * 0.5};
 
         for (const AiBuildingOpening &o : ir.openings) {

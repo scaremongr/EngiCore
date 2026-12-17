@@ -1146,7 +1146,8 @@ void tst_AiTwin::testSync05AecProjectorAndBuildDwgFromTwin()
     const QString outDwg = QDir(tmp.path()).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
 
     AiAgentService svc;
-    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot();
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
     const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
 
     // Schema registration and ReadOnly access denial check
