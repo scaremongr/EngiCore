@@ -90,6 +90,7 @@ private slots:
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
     void testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi();
     void testAttachedLocalFolderSaveResolutionAndExecution();
+    void testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup();
     void testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspector();
     void testSettingsEmptyProfilesKeyboardAndCliTemplates();
 };
@@ -1273,6 +1274,109 @@ void tst_AiDrawingUi::testAttachedLocalFolderSaveResolutionAndExecution()
         QDir(outsideDir.path()).filePath(QStringLiteral("missing.dwg")), resolved, attached, &err));
     QVERIFY(!AiChatSessionPane::executeLocalFileSaveAction(
         draftV1, QDir(outsideDir.path()).filePath(QStringLiteral("escape.dwg")), attached, &err));
+}
+
+void tst_AiDrawingUi::testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup()
+{
+    QTemporaryDir folderDir;
+    QVERIFY(folderDir.isValid());
+    {
+        QFile f(QDir(folderDir.path()).filePath(QStringLiteral("brief.md")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("# Brief\n");
+    }
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging, QString(), nullptr);
+    pane.resize(900, 700);
+    pane.show();
+
+    // 1. Collapsible attachment bar
+    pane.attachLocalFolders(QStringList{folderDir.path()});
+    auto *attachBar = pane.mAttachBar;
+    auto *bodyWidget = pane.findChild<QWidget *>(QStringLiteral("aiAttachBodyWidget"));
+    auto *collapseBtn = pane.findChild<QToolButton *>(QStringLiteral("aiAttachCollapseBtn"));
+    QVERIFY(attachBar && bodyWidget && collapseBtn);
+    QVERIFY(!attachBar->isHidden());
+    QVERIFY(!bodyWidget->isHidden());
+    QCOMPARE(pane.mAttachBarCollapsed, false);
+
+    QTest::mouseClick(collapseBtn, Qt::LeftButton);
+    QCOMPARE(pane.mAttachBarCollapsed, true);
+    QVERIFY(bodyWidget->isHidden());
+    QVERIFY(pane.mAttachActionsBtn->isHidden());
+
+    QTest::mouseClick(collapseBtn, Qt::LeftButton);
+    QCOMPARE(pane.mAttachBarCollapsed, false);
+    QVERIFY(!bodyWidget->isHidden());
+    QVERIFY(!pane.mAttachActionsBtn->isHidden());
+
+    // 2. Plan Review bar stays hidden while mBusy == true and appears with local-save wording once idle
+    pane.setBusy(true);
+    AiStagedAction stagedAct;
+    stagedAct.id = QStringLiteral("act1");
+    stagedAct.toolName = QStringLiteral("save_local_file");
+    stagedAct.arguments = QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("C:/Temp/aicore_ai/draft_final.dwg")},
+        {QStringLiteral("target_path"), QDir(folderDir.path()).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"))}
+    };
+    stagedAct.summary = QStringLiteral("Сохранить план 1 этажа");
+    pane.upsertStagedUploadAction(stagedAct, QStringLiteral("C:/Temp/aicore_ai/draft_v1.dwg"));
+    QVERIFY(pane.mStagingBar->isHidden());
+
+    pane.setBusy(false);
+    QVERIFY(!pane.mStagingBar->isHidden());
+    QVERIFY(pane.mStagingLabel->text().contains(QStringLiteral("в прикреплённую папку")));
+
+    // 3. Final preview deduplication across iterative rebuild/edit chain for same local target
+    const QString targetKeyAr1 = QStringLiteral("local:%1")
+        .arg(QDir::cleanPath(QDir(folderDir.path()).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"))).toLower());
+    const QString targetKeyAr2 = QStringLiteral("local:%1")
+        .arg(QDir::cleanPath(QDir(folderDir.path()).filePath(QStringLiteral("01_AR/AR_02_Plan_2F.dwg"))).toLower());
+
+    // Step A: initial build of AR_01 -> draft_1
+    pane.recordTurnFinalVisualsAndFiles(
+        QStringLiteral("build_dwg_drawing"),
+        {AiChatImageItem{QStringLiteral("C:/Temp/v1_sheet.png"), QStringLiteral("v1"), QStringLiteral("build_dwg_drawing"),
+                         targetKeyAr1, false, QStringLiteral("C:/Temp/aicore_ai/draft_v1.dwg"), QString(), 0}},
+        {AiChatFileCard{QStringLiteral("C:/Temp/aicore_ai/draft_v1.dwg"), QStringLiteral("AR_01 v1"), QStringLiteral("dwg"), 100, targetKeyAr1}},
+        QString(),
+        {targetKeyAr1});
+
+    // Step B: modify AR_01 draft_v1 -> draft_v2 (targetKey inherited from srcInputPath)
+    pane.recordTurnFinalVisualsAndFiles(
+        QStringLiteral("modify_dwg_geometry"),
+        {AiChatImageItem{QStringLiteral("C:/Temp/v2_sheet.png"), QStringLiteral("v2"), QStringLiteral("modify_dwg_geometry"),
+                         QString(), false, QStringLiteral("C:/Temp/aicore_ai/draft_v2.dwg"), QString(), 0}},
+        {AiChatFileCard{QStringLiteral("C:/Temp/aicore_ai/draft_v2.dwg"), QStringLiteral("AR_01 v2"), QStringLiteral("dwg"), 120, QString()}},
+        QStringLiteral("C:/Temp/aicore_ai/draft_v1.dwg"),
+        {});
+
+    // Step C: final clean build of AR_01 -> draft_final (matches active staged save_local_file)
+    pane.recordTurnFinalVisualsAndFiles(
+        QStringLiteral("build_dwg_drawing"),
+        {AiChatImageItem{QStringLiteral("C:/Temp/final_sheet.png"), QStringLiteral("final"), QStringLiteral("build_dwg_drawing"),
+                         targetKeyAr1, false, QStringLiteral("C:/Temp/aicore_ai/draft_final.dwg"), QString(), 0}},
+        {AiChatFileCard{QStringLiteral("C:/Temp/aicore_ai/draft_final.dwg"), QStringLiteral("AR_01 final"), QStringLiteral("dwg"), 150, targetKeyAr1}},
+        QString(),
+        {targetKeyAr1});
+
+    // Distinct second drawing AR_02 must NOT be wiped out
+    pane.recordTurnFinalVisualsAndFiles(
+        QStringLiteral("build_dwg_drawing"),
+        {AiChatImageItem{QStringLiteral("C:/Temp/ar2_sheet.png"), QStringLiteral("AR2"), QStringLiteral("build_dwg_drawing"),
+                         targetKeyAr2, false, QStringLiteral("C:/Temp/aicore_ai/ar2.dwg"), QString(), 0}},
+        {AiChatFileCard{QStringLiteral("C:/Temp/aicore_ai/ar2.dwg"), QStringLiteral("AR_02"), QStringLiteral("dwg"), 140, targetKeyAr2}},
+        QString(),
+        {targetKeyAr2});
+
+    QCOMPARE(pane.mTurnFinalFiles.size(), 2);
+    QCOMPARE(pane.mTurnFinalImages.size(), 2);
+    QCOMPARE(pane.mTurnFinalFiles[0].filePath, QStringLiteral("C:/Temp/aicore_ai/draft_final.dwg"));
+    QCOMPARE(pane.mTurnFinalFiles[1].filePath, QStringLiteral("C:/Temp/aicore_ai/ar2.dwg"));
+    QCOMPARE(pane.mTurnFinalImages[0].filePath, QStringLiteral("C:/Temp/final_sheet.png"));
+    QCOMPARE(pane.mTurnFinalImages[1].filePath, QStringLiteral("C:/Temp/ar2_sheet.png"));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

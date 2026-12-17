@@ -461,7 +461,8 @@ function Test-AiCoreConfiguration {
             'testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi',
             'testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi',
             'testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi',
-            'testAttachedLocalFolderSaveResolutionAndExecution'
+            'testAttachedLocalFolderSaveResolutionAndExecution',
+            'testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'
