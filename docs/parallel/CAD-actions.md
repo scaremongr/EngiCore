@@ -170,3 +170,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\dwg_core\Tests\Test-Ge
 | NURBS с весами | GeometryMath2D.EvaluateDeBoor2D учитывает веса | BuildSpline строит узлы по контрольным точкам, веса не задаёт | Spline аппроксимируется, требуется оценка ошибки |
 | Динамический блок | B01 адресует вставки, семантика параметров не проверена | Проверить анонимное определение и параметры | ? |
 | Аннотативный объект | ? | Проверить сохранение списка масштабов | Сопоставить вид на двух листах |
+
+## Готовые внутренние движки C# для возможного подключения к C++/JSON
+
+По состоянию после закрытия платформенных заявок № 1–9 в `main` (`3c3b693`, `35e574b`) внутри `dwg_core` реализованы и проверены self-test'ами автономные модули C#, готовые при необходимости к выводу через публичные JSON-операции интегратором C++ (`AiDwgEngine` / `AiAgentToolSchemas`):
+
+1. **CAD04 (`DwgEditSession.cs`)** — атомарные сессии правки с проверкой `BaseSha256`, `Undo`/`Redo`, выгрузкой предпросмотра и публикацией копии; может быть привязана к многошаговой сессии агента поверх `F04` (`DraftTransaction`).
+2. **CAD07/CAD08 (`CurveEditing2D.cs`, `PolylineEditing2D.cs`)** — аналитические `Trim`/`Extend`/`Fillet`/`Chamfer` (включая `LwPolyline` с `bulge`), `Break`, `Join`, редактирование вершин/бульжей, `Align`, `ExplodeInsert` (с флагом согласия `allowSemanticLoss`), булевы операции по handle и отслеживание затронутых размеров; можно вывести как новые `action` в `modify_dwg_geometry` после согласования схемы и `AiContractValidator`.
+3. **CAD16 (`Dwg3DBoundaryInspector.cs`)** — строгая диагностика 3D-геометрии (`NonZeroZCount`, `TiltedNormalCount`, `Polyline3D`, `Face3D`, `Mesh`, ACIS, прокси) и флага `SafeFor2DMutation`; может добавляться в `inspect_dwg` или preflight перед `modify_dwg_geometry`.

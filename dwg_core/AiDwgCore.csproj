@@ -56,6 +56,7 @@
     <Compile Include="DwgEditor.cs" />
     <Compile Include="Core\DocumentSessionCache.cs" />
     <Compile Include="Core\DwgEditSession.cs" />
+    <Compile Include="Core\Dwg3DBoundaryInspector.cs" />
     <Compile Include="Core\DwgInsertContract.cs" />
     <Compile Include="Core\DwgServerHost.cs" />
     <Compile Include="Core\FileBoundaryGuard.cs" />
@@ -138,6 +139,9 @@
     <Compile Include="Tests\PolylineEditingTests.cs" />
     <Compile Include="Tests\CadScriptBenchmarkTests.cs" />
     <Compile Include="Tests\Cad11And12Tests.cs" />
+    <Compile Include="Tests\RenderParityTests.cs" />
+    <Compile Include="Tests\Cad14BoqLoopTests.cs" />
+    <Compile Include="Tests\Cad3DBoundaryTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>
