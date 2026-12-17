@@ -1,5 +1,6 @@
 #include "AiBimEngine.h"
 #include "AiExcelProEngine.h"
+#include "engineering/AiIfcModelIndex.h"
 
 #include <QDate>
 #include <QDir>
@@ -605,33 +606,59 @@ bool extractPlacementOriginMeters(const ParsedIfcModel &m, int placementRef, dou
 {
     xM = yM = zM = 0.0;
     if (placementRef <= 0) return false;
+
+    auto readVec = [&](int refId, double scale, const AiVec3d &def, bool *okOut) -> AiVec3d {
+        if (okOut) *okOut = false;
+        const auto it = m.entities.constFind(refId);
+        if (it == m.entities.cend() || it->args.isEmpty()) return def;
+        QString coords = it->args.at(0).trimmed();
+        if (coords.startsWith(QLatin1Char('(')) && coords.endsWith(QLatin1Char(')'))) {
+            coords = coords.mid(1, coords.size() - 2);
+        }
+        const QStringList nums = coords.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        if (nums.size() < 2) return def;
+        if (okOut) *okOut = true;
+        return AiVec3d{
+            parseStepDouble(nums.at(0)) * scale,
+            parseStepDouble(nums.at(1)) * scale,
+            nums.size() >= 3 ? parseStepDouble(nums.at(2)) * scale : 0.0
+        };
+    };
+
+    AiMat4d world = AiMat4d::identity();
+    QSet<int> visited;
     int cur = placementRef;
-    int guard = 0;
     bool any = false;
-    while (cur > 0 && guard++ < 12) {
+    while (cur > 0 && !visited.contains(cur) && visited.size() < 32) {
+        visited.insert(cur);
         const auto pIt = m.entities.constFind(cur);
         if (pIt == m.entities.cend() || pIt->type != QLatin1String("IFCLOCALPLACEMENT") || pIt->args.size() < 2) break;
         const int parentRef = parseStepRef(pIt->args.at(0));
         const int axisRef = parseStepRef(pIt->args.at(1));
         const auto aIt = m.entities.constFind(axisRef);
-        if (aIt != m.entities.cend() && aIt->args.size() >= 1) {
-            const int ptRef = parseStepRef(aIt->args.at(0));
-            const auto ptIt = m.entities.constFind(ptRef);
-            if (ptIt != m.entities.cend() && !ptIt->args.isEmpty()) {
-                QString coords = ptIt->args.at(0).trimmed();
-                if (coords.startsWith(QLatin1Char('(')) && coords.endsWith(QLatin1Char(')'))) {
-                    coords = coords.mid(1, coords.size() - 2);
-                }
-                const QStringList nums = coords.split(QLatin1Char(','), Qt::SkipEmptyParts);
-                if (nums.size() >= 2) {
-                    xM += parseStepDouble(nums.at(0)) * m.lengthToMeters;
-                    yM += parseStepDouble(nums.at(1)) * m.lengthToMeters;
-                    if (nums.size() >= 3) zM += parseStepDouble(nums.at(2)) * m.lengthToMeters;
-                    any = true;
-                }
-            }
+        if (aIt != m.entities.cend() && !aIt->args.isEmpty()) {
+            bool okPt = false;
+            const AiVec3d orig = readVec(parseStepRef(aIt->args.at(0)), m.lengthToMeters, {0.0, 0.0, 0.0}, &okPt);
+            bool hasZ = false;
+            const AiVec3d zVec = (aIt->args.size() >= 2)
+                ? readVec(parseStepRef(aIt->args.at(1)), 1.0, {0.0, 0.0, 1.0}, &hasZ)
+                : AiVec3d{0.0, 0.0, 1.0};
+            bool hasX = false;
+            const AiVec3d xVec = (aIt->args.size() >= 3)
+                ? readVec(parseStepRef(aIt->args.at(2)), 1.0, {1.0, 0.0, 0.0}, &hasX)
+                : AiVec3d{1.0, 0.0, 0.0};
+            const AiMat4d local = AiMat4d::fromAxis2Placement3D(orig, zVec, xVec, hasZ, hasX);
+            // Walking bottom-up: world = localParent * childWorld
+            world = AiMat4d::multiply(local, world);
+            if (okPt) any = true;
         }
         cur = parentRef;
+    }
+    if (any) {
+        const AiVec3d o = world.origin();
+        xM = o.x;
+        yM = o.y;
+        zM = o.z;
     }
     return any;
 }
