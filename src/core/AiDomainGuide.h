@@ -26,6 +26,12 @@ public:
     /// Returns a specific section of the guide by topic keyword
     /// (e.g. "consist", "techspecs", "approvals", "plots", "tasks", "word", "dwg", "upload", or "all").
     static QString guideByTopic(const QString &topic);
+
+    /// Language-decoupled overloads (INT05): "ru" or "en" while exposing the exact same tool names and safety rules.
+    static QString builtInGuideForLanguage(const QString &language);
+    static QString loadFullGuideForLanguage(const QString &language, QString *sourcePathOut = nullptr);
+    static QString loadCompactGuideForLanguage(const QString &language);
+    static QString guideByTopicForLanguage(const QString &topic, const QString &language);
 };
 
 #endif // AIDOMAINGUIDE_H

@@ -361,6 +361,7 @@ namespace AiDwgCore.Core
                     ["canonical_id"] = "",
                     ["dimension"] = "unknown",
                     ["candidate_ids"] = new JArray("mm", "cm", "m", "in", "ft"),
+                    ["message_code"] = MessageCatalog.CadErrorAmbiguousUnit,
                     ["error"] = "Единица измерения не задана; требуется уточнение."
                 };
             }
@@ -378,6 +379,7 @@ namespace AiDwgCore.Core
                         ["canonical_id"] = "",
                         ["dimension"] = "unknown",
                         ["candidate_ids"] = new JArray(cands),
+                        ["message_code"] = MessageCatalog.CadErrorAmbiguousUnit,
                         ["error"] = $"Неоднозначное обозначение единицы '{raw?.Trim()}'; уточните профиль или выберите из: {string.Join(", ", cands)}."
                     };
                 }
@@ -390,6 +392,7 @@ namespace AiDwgCore.Core
                         ["clarification_required"] = false,
                         ["canonical_id"] = defOut.CanonicalId,
                         ["dimension"] = defOut.Dimension,
+                        ["message_code"] = MessageCatalog.CadOk,
                         ["candidate_ids"] = new JArray(cands)
                     };
                 }
@@ -404,6 +407,7 @@ namespace AiDwgCore.Core
                     ["clarification_required"] = false,
                     ["canonical_id"] = defOut.CanonicalId,
                     ["dimension"] = defOut.Dimension,
+                    ["message_code"] = MessageCatalog.CadOk,
                     ["candidate_ids"] = new JArray()
                 };
             }
@@ -416,6 +420,7 @@ namespace AiDwgCore.Core
                 ["canonical_id"] = "",
                 ["dimension"] = "unknown",
                 ["candidate_ids"] = new JArray(),
+                ["message_code"] = MessageCatalog.CadErrorUnknownUnit,
                 ["error"] = $"Неизвестная единица измерения: '{raw?.Trim()}'."
             };
         }
@@ -521,7 +526,8 @@ namespace AiDwgCore.Core
                     ["meters"] = meters,
                     ["value"] = meters / rtDef.ToBase,
                     ["to_canonical_id"] = rtDef.CanonicalId,
-                    ["dimension"] = "length"
+                    ["dimension"] = "length",
+                    ["message_code"] = MessageCatalog.CadUnitConverted
                 };
             }
 
@@ -546,6 +552,7 @@ namespace AiDwgCore.Core
                     ["ambiguous"] = false,
                     ["clarification_required"] = false,
                     ["dimension"] = rfDef.Dimension,
+                    ["message_code"] = MessageCatalog.CadErrorIncompatibleDimension,
                     ["error"] = $"Несовместимые размерности: '{rfDef.CanonicalId}' ({rfDef.Dimension}) → '{rtDef2.CanonicalId}' ({rtDef2.Dimension})."
                 };
             }
@@ -556,6 +563,7 @@ namespace AiDwgCore.Core
                 return new JObject
                 {
                     ["ok"] = false,
+                    ["message_code"] = MessageCatalog.CadErrorAbsoluteZeroViolation,
                     ["error"] = $"Абсолютная температура ниже 0 K недопустима ({baseSi} K)."
                 };
             }
@@ -568,7 +576,8 @@ namespace AiDwgCore.Core
                 ["value"] = resultVal,
                 ["from_canonical_id"] = rfDef.CanonicalId,
                 ["to_canonical_id"] = rtDef2.CanonicalId,
-                ["dimension"] = rfDef.Dimension
+                ["dimension"] = rfDef.Dimension,
+                ["message_code"] = MessageCatalog.CadUnitConverted
             };
         }
     }

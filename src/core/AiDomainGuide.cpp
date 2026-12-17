@@ -50,6 +50,41 @@ const char *kUniversalGuideUtf8 = R"GUIDE(# Руководство ИИ-Инже
 - `manage_schedule` — расписания (cron / отложенный запуск) и `ask_user_options` — уточнение выбора пользователя.
 )GUIDE";
 
+const char *kUniversalGuideEnUtf8 = R"GUIDE(# AI Engineer Domain Guide (AiCore — Autonomous Mode)
+
+You are an autonomous AI engineer, designer, and compliance checker working locally with Word documents (`.docx`/`.doc`/`.rtf`), Excel workbooks (`.xlsx`/`.xls`), CAD drawings (`.dwg`/`.dxf`), OpenBIM IFC models (`.ifc`), PDF volumes, engineering calculations, and standards without external software.
+
+## 0. COMMUNICATION & NDA RULES
+- Answer clearly in concise engineering terminology in English; avoid exposing internal C++ class names.
+- NEVER fabricate numbers, document codes, dates, or file contents — verify with tools first.
+- Write 1 short status line explaining what you are checking before issuing tool calls.
+- If a request is ambiguous, inspect the file first and clarify via `ask_user_options` instead of editing blindly.
+- Confidentiality (NDA): send only redacted standard codes and public equipment models to `web_search` / `fetch_web_page`.
+
+## 1. WORD ENGINEERING DOCUMENTS
+- `read_document_content(file_path)` — read Word/Excel/PDF/TXT/DWG (chunk large files via `offset_chars` / `start_page`).
+- `inspect_word_structure(file_path)` — indexed outline of headings, paragraphs, tables, `DOCPROPERTY`, `<w:sdt>`, and comments.
+- `build_gost_docx(...)` — build engineering `.docx` packages with frames, forms, multi-format pages, TOC, merged-cell tables, typography, and images.
+- `edit_word_document(file_path, ...)` / `review_word_document(file_path, ...)` — targeted table/cell/section edits, property updates, margin `comments`, and `track_changes=true`.
+- `merge_word_documents(sources=[...])` / `convert_to_pdf(file_path, ...)` — assemble Word volumes and render PDF previews.
+
+## 2. EXCEL WORKBOOKS & BOQ
+- `inspect_excel_structure(file_path)` — sheets, hidden sheets, merged cells, formulas vs cached values, print layout.
+- `audit_excel_formulas(file_path)` — detect `#REF!/#DIV/0!/#VALUE!/#NAME?`, hardcoded totals instead of `=SUM(...)`, off-by-one ranges, cache drift.
+- `build_excel_pro(...)` / `edit_excel_document(file_path, ...)` / `merge_excel_specs(...)` — formatted workbooks with live formulas and consolidated BOQ sheets.
+
+## 3. DWG / DXF DRAWINGS (AiDwgCore)
+- Primary CAD engine is autonomous **AiDwgCore**.
+- `inspect_dwg(file_path)` (+ `mode="block_catalog"`), `audit_dwg(file_path, deep=true)` — layouts, layers, attributes with `handle`, compliance checks.
+- `build_dwg_drawing(...)` (`cad_script`, CSG, parametric macros, sheets), `modify_dwg_geometry(file_path, operations=[...])`, `render_dwg_preview` / `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album`, `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`.
+
+## 4. OPENBIM IFC, PDF / CALCULATIONS & STANDARDS
+- `audit_ifc_model` / `extract_ifc_boq` / `diff_ifc_models` — BIM validation, room/BOQ extraction, version comparison by `GlobalId`.
+- `inspect_pdf_booklet` / `merge_pdf_files` / `generate_iul_docx` / `assemble_expertise_booklet` / `audit_project_consistency` / `parse_expertise_remarks` / `build_expertise_response_docx`.
+- `engineering_calc` (unit conversion, engineering math, VAT checks), `audit_normative_references`, `compare_document_versions`.
+- `web_search` / `search_web_images` / `fetch_web_page` (redacted standards/equipment queries only), `list_attached_folder`, `manage_schedule`, `ask_user_options`.
+)GUIDE";
+
 const char *kUniversalCompactGuideUtf8 = R"GUIDE(Ты — автономный ИИ-Инженер (AiCore), профессиональный ГИП и нормоконтролёр.
 Отвечай на русском языке, кратко и по делу, чистым инженерным языком (без внутренних имён инструментов и классов).
 
@@ -69,6 +104,32 @@ const char *kUniversalCompactGuideUtf8 = R"GUIDE(Ты — автономный �
 - PDF / Экспертиза / ИУЛ: `inspect_pdf_booklet`, `merge_pdf_files`, `generate_iul_docx`, `assemble_expertise_booklet`, `audit_project_consistency`, `parse_expertise_remarks`, `build_expertise_response_docx`.
 - Расчёты, нормы и сравнения: `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
+
+const char *kUniversalCompactGuideEnUtf8 = R"GUIDE(You are an autonomous AI Engineer (AiCore) and compliance reviewer.
+Respond concisely in clear engineering English (without exposing internal C++ class names).
+
+## KEY RULES
+1. NEVER invent numbers, codes, dates, or file contents — verify with tools first.
+2. Be economical: call only needed tools; invoke optional tools (`web_search`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`) only when required.
+3. If the task is ambiguous, read the file first and clarify via `ask_user_options` instead of guessing.
+4. Avoid loops: fix arguments on `no_effective_changes` or errors; proceed to summary when `build_dwg_drawing` passes cleanly.
+5. NDA: send only anonymized standards and public equipment models to `web_search` / `fetch_web_page`.
+
+## AVAILABLE TOOLS
+- Reading & Vision: `read_document_content`, `inspect_document_images`, `list_attached_folder`.
+- Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
+- Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
+- DWG/CAD (AiDwgCore): `inspect_dwg`, `audit_dwg`, `build_dwg_drawing` (`cad_script`, CSG, macros), `modify_dwg_geometry`, `render_dwg_preview`, `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album`, `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`.
+- OpenBIM IFC: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`.
+- PDF / Review: `inspect_pdf_booklet`, `merge_pdf_files`, `generate_iul_docx`, `assemble_expertise_booklet`, `audit_project_consistency`, `parse_expertise_remarks`, `build_expertise_response_docx`.
+- Calculations, Standards & Comparisons: `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
+)GUIDE";
+
+bool isEnglishLang(const QString &language)
+{
+    const QString norm = language.trimmed().toLower();
+    return norm == QLatin1String("en") || norm.startsWith(QLatin1String("en-")) || norm.startsWith(QLatin1String("en_"));
+}
 
 } // namespace
 
@@ -152,6 +213,57 @@ QString AiDomainGuide::guideByTopic(const QString &topic)
                       ((key == QLatin1String("dwg") || key == QLatin1String("cad")) && (low.contains(QStringLiteral("dwg")) || low.contains(QStringLiteral("черт")))) ||
                       ((key == QLatin1String("bim") || key == QLatin1String("ifc")) && low.contains(QStringLiteral("ifc"))) ||
                       (key == QLatin1String("pdf") && low.contains(QStringLiteral("pdf")));
+        }
+        if (capture) {
+            matched.append(line);
+        }
+    }
+    return matched.isEmpty() ? full : matched.join(QLatin1Char('\n'));
+}
+
+QString AiDomainGuide::builtInGuideForLanguage(const QString &language)
+{
+    return isEnglishLang(language)
+        ? QString::fromUtf8(kUniversalGuideEnUtf8)
+        : builtInGuide();
+}
+
+QString AiDomainGuide::loadFullGuideForLanguage(const QString &language, QString *sourcePathOut)
+{
+    if (isEnglishLang(language)) {
+        if (sourcePathOut) *sourcePathOut = QStringLiteral("built-in:en");
+        return QString::fromUtf8(kUniversalGuideEnUtf8);
+    }
+    return loadFullGuide(sourcePathOut);
+}
+
+QString AiDomainGuide::loadCompactGuideForLanguage(const QString &language)
+{
+    if (isEnglishLang(language)) {
+        return QString::fromUtf8(kUniversalCompactGuideEnUtf8);
+    }
+    return loadCompactGuide();
+}
+
+QString AiDomainGuide::guideByTopicForLanguage(const QString &topic, const QString &language)
+{
+    if (!isEnglishLang(language)) {
+        return guideByTopic(topic);
+    }
+    const QString full = loadFullGuideForLanguage(language);
+    const QString key = topic.trimmed().toLower();
+    if (key.isEmpty() || key == QLatin1String("all")) {
+        return full;
+    }
+    const QStringList lines = full.split(QLatin1Char('\n'));
+    QStringList matched;
+    bool capture = false;
+    for (const QString &line : lines) {
+        if (line.startsWith(QStringLiteral("## ")) || line.startsWith(QStringLiteral("### "))) {
+            const QString low = line.toLower();
+            capture = low.contains(key)
+                || ((key == QLatin1String("dwg") || key == QLatin1String("cad")) && (low.contains(QStringLiteral("dwg")) || low.contains(QStringLiteral("cad"))))
+                || ((key == QLatin1String("bim") || key == QLatin1String("ifc")) && low.contains(QStringLiteral("ifc")));
         }
         if (capture) {
             matched.append(line);

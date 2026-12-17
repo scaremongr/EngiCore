@@ -3874,6 +3874,57 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("int04_gost_profile_and_org_switch");
             }
 
+            // ─── Group 36 (INT05): C# canonical message codes contract ────
+            {
+                var okRes = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = 10.0,
+                    ["from_unit"] = "m",
+                    ["to_unit"] = "mm"
+                });
+                Assert(okRes.Value<bool>("ok") && okRes.Value<string>("message_code") == MessageCatalog.CadUnitConverted,
+                    $"INT05 expected {MessageCatalog.CadUnitConverted}: {okRes}");
+
+                var ambRes = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = 5.0,
+                    ["from_unit"] = "hp",
+                    ["to_unit"] = "W",
+                    ["profile"] = "strict"
+                });
+                Assert(!ambRes.Value<bool>("ok") && ambRes.Value<string>("message_code") == MessageCatalog.CadErrorAmbiguousUnit,
+                    $"INT05 expected {MessageCatalog.CadErrorAmbiguousUnit}: {ambRes}");
+
+                var unkRes = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = 1.0,
+                    ["from_unit"] = "zorgon",
+                    ["to_unit"] = "m"
+                });
+                Assert(!unkRes.Value<bool>("ok") && unkRes.Value<string>("message_code") == MessageCatalog.CadErrorUnknownUnit,
+                    $"INT05 expected {MessageCatalog.CadErrorUnknownUnit}: {unkRes}");
+
+                var dimRes = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = 1.0,
+                    ["from_unit"] = "m",
+                    ["to_unit"] = "kg"
+                });
+                Assert(!dimRes.Value<bool>("ok") && dimRes.Value<string>("message_code") == MessageCatalog.CadErrorIncompatibleDimension,
+                    $"INT05 expected {MessageCatalog.CadErrorIncompatibleDimension}: {dimRes}");
+
+                var azRes = UnitCatalog.HandleRequest(new JObject
+                {
+                    ["value"] = -300.0,
+                    ["from_unit"] = "degC",
+                    ["to_unit"] = "K"
+                });
+                Assert(!azRes.Value<bool>("ok") && azRes.Value<string>("message_code") == MessageCatalog.CadErrorAbsoluteZeroViolation,
+                    $"INT05 expected {MessageCatalog.CadErrorAbsoluteZeroViolation}: {azRes}");
+
+                passed.Add("int05_message_codes_contract");
+            }
+
             swTotal.Stop();
             return new JObject
             {
