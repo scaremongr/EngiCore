@@ -266,6 +266,9 @@ public:
 signals:
     void caseStarted(int index, int total, const QString &caseId, const QString &title);
     void caseStepProgress(int index, const QString &statusLine);
+    void caseStreamDelta(int index, const QString &textChunk, bool isReasoning);
+    void caseToolExecuted(int index, const AiEvalToolTrace &toolTrace);
+    void caseLlmTurnFinished(int index, const AiEvalLlmCallTrace &llmTrace, const QString &assistantText);
     void caseFinished(int index, const AiEvalCaseReport &report);
     void suiteFinished(const AiEvalSuiteReport &suite);
 
@@ -321,5 +324,8 @@ private:
     bool mUseCoreAgentRunner = false;
     std::shared_ptr<IAiModelTransport> mCustomTransport;
 };
+
+Q_DECLARE_METATYPE(AiEvalToolTrace)
+Q_DECLARE_METATYPE(AiEvalLlmCallTrace)
 
 #endif // AIEVALENGINE_H
