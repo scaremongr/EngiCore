@@ -187,16 +187,17 @@ bool AiContractValidator::validateWriteActionRequest(const QString &toolName,
             QStringLiteral("cleanup_geometry"), QStringLiteral("add_revision_clouds"),
             QStringLiteral("auto_dimension"), QStringLiteral("auto_sheet")
         };
-        auto checkOneOpAction = [&](const QString &rawAct) -> bool {
+        auto checkOneOpAction = [&](const QString &rawAct, int opIndex) -> bool {
+            const QString prefix = (opIndex >= 0) ? QStringLiteral("operations[%1]: ").arg(opIndex) : QString();
             const QString act = rawAct.trimmed().toLower();
             if (act.isEmpty()) {
-                if (errOut) *errOut = QStringLiteral("В modify_geometry отсутствует обязательное поле action.");
+                if (errOut) *errOut = prefix + QStringLiteral("В modify_geometry отсутствует обязательное поле action.");
                 return false;
             }
             if (!allowedDwgModifyActions().contains(act)) {
                 if (errOut) {
-                    *errOut = QStringLiteral("Несовместимое действие записи '%1' для инструмента '%2'.")
-                                  .arg(rawAct, tClean);
+                    *errOut = prefix + QStringLiteral("Несовместимое действие записи '%1' для инструмента '%2'.")
+                                           .arg(rawAct, tClean);
                 }
                 return false;
             }
@@ -221,12 +222,13 @@ bool AiContractValidator::validateWriteActionRequest(const QString &toolName,
                 if (errOut) *errOut = QStringLiteral("Поле operations для modify_geometry должно быть массивом.");
                 return false;
             }
-            for (const QJsonValue &ov : args.value(QStringLiteral("operations")).toArray()) {
-                const QJsonObject oo = ov.toObject();
+            const QJsonArray opsArr = args.value(QStringLiteral("operations")).toArray();
+            for (int opIndex = 0; opIndex < opsArr.size(); ++opIndex) {
+                const QJsonObject oo = opsArr.at(opIndex).toObject();
                 const QString a = !oo.value(QStringLiteral("action")).toString().trimmed().isEmpty()
                     ? oo.value(QStringLiteral("action")).toString()
                     : oo.value(QStringLiteral("op")).toString();
-                if (!checkOneOpAction(a)) {
+                if (!checkOneOpAction(a, opIndex)) {
                     return false;
                 }
             }

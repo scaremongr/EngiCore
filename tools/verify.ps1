@@ -323,7 +323,8 @@ function Test-AiCoreConfiguration {
         'testF04DraftTransactionDwgXlsxAndCrashRecovery',
         'testF05CppCSharpProtocolNegotiationAndRefClient',
         'testAg02CoreAgentRunnerAcrossCliEvalAndUi',
-        'testAg03PerRunToolCatalogValidationAndLocalProviders'
+        'testAg03PerRunToolCatalogValidationAndLocalProviders',
+        'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'

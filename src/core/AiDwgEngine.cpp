@@ -896,6 +896,10 @@ QString AiDwgEngine::findAcCoreConsole(const QString &overridePath)
         return QDir::toNativeSeparators(overridePath.trimmed());
     }
     const QString envPath = qEnvironmentVariable("AUTOCAD_CORE_CONSOLE").trimmed();
+    if (envPath.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0 ||
+        envPath.compare(QLatin1String("disabled"), Qt::CaseInsensitive) == 0) {
+        return {};
+    }
     if (!envPath.isEmpty() && QFileInfo::exists(envPath)) {
         return QDir::toNativeSeparators(envPath);
     }
@@ -2535,6 +2539,41 @@ QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
 
 QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
 {
+    const QString modeStr = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+    const bool explicitEmptyOnly = (modeStr == QLatin1String("empty_layers") || modeStr == QLatin1String("standalone"));
+    const bool forceAutoCad = args.value(QStringLiteral("use_autocad")).toBool(false) ||
+                              (modeStr == QLatin1String("full_autocad"));
+
+    QStringList requestedAcadFlags;
+    for (const char *flagName : {"audit", "purge_regapps", "purge_all", "reset_scales"}) {
+        const QString key = QLatin1String(flagName);
+        if (args.contains(key) && args.value(key).toBool(false)) {
+            requestedAcadFlags.append(key);
+        }
+    }
+    if (explicitEmptyOnly && !requestedAcadFlags.isEmpty()) {
+        return makeError(QStringLiteral(
+            "Режим mode='%1' автономного ядра AiDwgCore не поддерживает флаги AutoCAD (%2). "
+            "Уберите эти флаги для автономной очистки пустых слоёв или задайте mode='full_autocad'.")
+                             .arg(modeStr, requestedAcadFlags.join(QStringLiteral(", "))));
+    }
+
+    const bool purgeEmptyLayers = args.value(QStringLiteral("purge_empty_layers")).toBool(true);
+    const bool requiresAutoCad = forceAutoCad || !requestedAcadFlags.isEmpty();
+    if (!requiresAutoCad && !purgeEmptyLayers) {
+        return makeError(QStringLiteral("Не выбрана ни одна операция очистки для audit_purge_dwg."));
+    }
+    if (requiresAutoCad && findAcCoreConsole().isEmpty()) {
+        const QString flagDesc = requestedAcadFlags.isEmpty()
+            ? QStringLiteral("use_autocad/full_autocad")
+            : requestedAcadFlags.join(QStringLiteral(", "));
+        return makeError(QStringLiteral(
+            "Запрошенные операции AutoCAD (%1) не поддерживаются автономным ядром AiDwgCore, "
+            "а AutoCAD Core Console не найден. Для автономной очистки пустых слоёв используйте "
+            "mode='empty_layers' (purge_empty_layers=true) без флагов audit/purge_regapps/purge_all/reset_scales.")
+                             .arg(flagDesc));
+    }
+
     const QString tempDir = defaultTempDir();
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
     int plotId = 0;
@@ -2562,8 +2601,7 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
     const QString stagePath = outputTarget.stagingPath();
 
     QJsonObject finalResult;
-    const bool forceAutoCad = args.value("use_autocad").toBool(false);
-    bool needsAutoCad = forceAutoCad || findDwgCoreExe().isEmpty();
+    bool needsAutoCad = requiresAutoCad || findDwgCoreExe().isEmpty();
 
     if (!needsAutoCad) {
         // Primary engine: standalone AiDwgCore layer purge & cleanup
@@ -2573,7 +2611,7 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
             {"output_path", QDir::toNativeSeparators(stagePath)},
             {"overwrite_existing", false},
             {"allow_proxy_save", args.value("allow_proxy_save").toBool(false)},
-            {"purge_empty_layers", true},
+            {"purge_empty_layers", purgeEmptyLayers},
             {"force_bylayer", false}
         };
         forwardBoundaryArgsToDwgCore(args, purgeReq);
@@ -2584,6 +2622,8 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
                 needsAutoCad = true;
             } else {
                 finalResult = r;
+                finalResult.insert(QStringLiteral("mode"), QStringLiteral("empty_layers_only"));
+                finalResult.insert(QStringLiteral("engine"), QStringLiteral("AiDwgCore (empty_layers_only)"));
                 finalResult.insert("original_size_bytes", origSize);
                 finalResult.insert("edited", true);
             }
@@ -2601,18 +2641,24 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
             return makeError(QStringLiteral(
                 "Чертёж содержит прокси-объекты, а AutoCAD на ПК не установлен — полная очистка AUDIT/PURGE для прокси требует AutoCAD."));
         }
+        const bool defaultAllFlags = forceAutoCad || requestedAcadFlags.isEmpty();
         QString lisp = QStringLiteral("(setvar \"CMDECHO\" 0)\n");
-        if (args.value("audit").toBool(true)) {
+        QJsonArray executedFlags;
+        if (args.value("audit").toBool(defaultAllFlags)) {
             lisp += QStringLiteral("(command \"_AUDIT\" \"_Y\")\n");
+            executedFlags.append(QStringLiteral("audit"));
         }
-        if (args.value("purge_regapps").toBool(true)) {
+        if (args.value("purge_regapps").toBool(defaultAllFlags)) {
             lisp += QStringLiteral("(command \"_-PURGE\" \"_R\" \"*\" \"_N\")\n");
+            executedFlags.append(QStringLiteral("purge_regapps"));
         }
-        if (args.value("purge_all").toBool(true)) {
+        if (args.value("purge_all").toBool(defaultAllFlags)) {
             lisp += QStringLiteral("(command \"_-PURGE\" \"_A\" \"*\" \"_N\")\n(command \"_-PURGE\" \"_A\" \"*\" \"_N\")\n");
+            executedFlags.append(QStringLiteral("purge_all"));
         }
-        if (args.value("reset_scales").toBool(true)) {
+        if (args.value("reset_scales").toBool(defaultAllFlags)) {
             lisp += QStringLiteral("(command \"_-SCALELISTEDIT\" \"_R\" \"_Y\" \"_E\")\n");
+            executedFlags.append(QStringLiteral("reset_scales"));
         }
 
         QString acLog, acErr;
@@ -2620,7 +2666,9 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
             return makeError(acErr);
         }
         finalResult = QJsonObject{
-            {"engine", QStringLiteral("AutoCAD Core Console (proxy fallback: AUDIT + PURGE + SCALELISTEDIT)")},
+            {"engine", QStringLiteral("AutoCAD Core Console (AUDIT + PURGE + SCALELISTEDIT)")},
+            {"mode", QStringLiteral("full_autocad")},
+            {"executed_flags", executedFlags},
             {"original_size_bytes", origSize},
             {"edited", true}
         };
@@ -2892,6 +2940,13 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
 
 QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
 {
+    QJsonArray operations = args.value(QStringLiteral("operations")).toArray();
+    const QString inlineScript = args.value(QStringLiteral("cad_script")).toString().trimmed();
+    if (!operations.isEmpty() && !inlineScript.isEmpty()) {
+        return makeError(QStringLiteral(
+            "Укажите либо operations, либо cad_script. Для последовательного исполнения используйте run_script внутри operations."));
+    }
+
     // Shortcut routing: allow cleanup_geometry or add_revision_clouds via modify_dwg_geometry
     const QString topAction = args.value(QStringLiteral("action")).toString().trimmed().toLower();
     if (topAction == QStringLiteral("cleanup") || topAction == QStringLiteral("cleanup_geometry") ||
@@ -2920,8 +2975,6 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         return autoDimensionDwg(adArgs);
     }
 
-    QJsonArray operations = args.value(QStringLiteral("operations")).toArray();
-    const QString inlineScript = args.value(QStringLiteral("cad_script")).toString().trimmed();
     if (operations.isEmpty() && !inlineScript.isEmpty()) {
         operations.append(QJsonObject{
             {QStringLiteral("action"), QStringLiteral("run_script")},
@@ -3001,6 +3054,10 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
 
     finalResult.insert(QStringLiteral("plot_id"), plotId);
     finalResult.insert(QStringLiteral("title"), title);
+    if (!finalResult.value(QStringLiteral("builder_warnings")).toArray().isEmpty()) {
+        finalResult.insert(QStringLiteral("complete"), false);
+        finalResult.insert(QStringLiteral("partial_execution"), true);
+    }
 
     // Do NOT stage/upload/preview an unchanged DWG when 0 actual geometric changes were applied!
     if (finalResult.value(QStringLiteral("no_effective_changes")).toBool(false) ||
@@ -3018,6 +3075,25 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     if (AiToolCancellation::isCancelled()) {
         outputTarget.discard();
         return makeError(QStringLiteral("Операция остановлена пользователем."));
+    }
+
+    QString resolvedPreviewLayout = args.value(QStringLiteral("preview_layout")).toString().trimmed();
+    if (resolvedPreviewLayout.isEmpty()) {
+        resolvedPreviewLayout = finalResult.value(QStringLiteral("changed_layout")).toString().trimmed();
+    }
+    if (resolvedPreviewLayout.isEmpty()) {
+        QSet<QString> opLayouts;
+        for (const QJsonValue &ov : operations) {
+            const QString ol = ov.toObject().value(QStringLiteral("layout")).toString().trimmed();
+            if (!ol.isEmpty()) opLayouts.insert(ol);
+        }
+        if (opLayouts.size() == 1) {
+            resolvedPreviewLayout = *opLayouts.constBegin();
+        } else if (!args.value(QStringLiteral("layout")).toString().trimmed().isEmpty()) {
+            resolvedPreviewLayout = args.value(QStringLiteral("layout")).toString().trimmed();
+        } else {
+            resolvedPreviewLayout = QStringLiteral("Model");
+        }
     }
 
     QString visDir;
@@ -3045,7 +3121,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             QJsonObject regReq{
                 {QStringLiteral("op"), QStringLiteral("render_region")},
                 {QStringLiteral("file_path"), QDir::toNativeSeparators(stagePath)},
-                {QStringLiteral("layout"), args.value(QStringLiteral("preview_layout")).toString(QStringLiteral("Model"))},
+                {QStringLiteral("layout"), resolvedPreviewLayout},
                 {QStringLiteral("output_path"), QDir::toNativeSeparators(regPng)},
                 {QStringLiteral("show_grid"), args.value(QStringLiteral("preview_show_grid")).toBool(true)},
                 {QStringLiteral("show_handles"), args.value(QStringLiteral("preview_show_handles")).toBool(true)},
@@ -3061,6 +3137,10 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             const QJsonObject renResp = runDwgCore(regReq, 45000);
             if (renResp.value(QStringLiteral("ok")).toBool()) {
                 const QJsonObject rr = renResp.value(QStringLiteral("result")).toObject();
+                finalResult.insert(QStringLiteral("preview_layout_used"), rr.value(QStringLiteral("layout")).toString(resolvedPreviewLayout));
+                finalResult.insert(QStringLiteral("render_complete"), rr.value(QStringLiteral("complete")).toBool(true));
+                finalResult.insert(QStringLiteral("render_limit_reached"), rr.value(QStringLiteral("limit_reached")).toBool(false));
+                finalResult.insert(QStringLiteral("render_skipped_count"), rr.value(QStringLiteral("skipped_count")).toInt(0));
                 const QString imgPath = rr.value(QStringLiteral("image_path")).toString();
                 if (!imgPath.isEmpty()) {
                     finalResult.insert(QStringLiteral("preview_region_image_path"), imgPath);
@@ -3093,7 +3173,11 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             const QJsonObject renResp = runDwgCore(renReq, 45000);
             QJsonArray visionImages;
             if (renResp.value(QStringLiteral("ok")).toBool()) {
-                const QJsonArray renImages = renResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                const QJsonObject renRoot = renResp.value(QStringLiteral("result")).toObject();
+                finalResult.insert(QStringLiteral("render_complete"), renRoot.value(QStringLiteral("complete")).toBool(true));
+                finalResult.insert(QStringLiteral("render_limit_reached"), renRoot.value(QStringLiteral("limit_reached")).toBool(false));
+                finalResult.insert(QStringLiteral("render_skipped_count"), renRoot.value(QStringLiteral("skipped_count")).toInt(0));
+                const QJsonArray renImages = renRoot.value(QStringLiteral("images")).toArray();
                 if (!renImages.isEmpty()) {
                     finalResult.insert(QStringLiteral("rendered_images"), renImages);
                 }
@@ -3110,8 +3194,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                 }
             }
 
-            // Auto-render a zoomed HD crop around `changed_bbox` with grid + highlighted changes so Vision LLM
-            // immediately inspects localized edits on huge masterplans without spending an extra round-trip!
+            // Auto-render a zoomed HD crop around `changed_bbox` matching `resolvedPreviewLayout`
+            // (so PaperSpace edits render PaperSpace instead of being hardcoded to Model!)
             const QJsonArray cb = finalResult.value(QStringLiteral("changed_bbox")).toArray();
             if (cb.size() >= 4 && !AiToolCancellation::isCancelled()) {
                 const double x1 = cb.at(0).toDouble(), y1 = cb.at(1).toDouble();
@@ -3124,7 +3208,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                     QJsonObject zReq{
                         {QStringLiteral("op"), QStringLiteral("render_region")},
                         {QStringLiteral("file_path"), QDir::toNativeSeparators(stagePath)},
-                        {QStringLiteral("layout"), QStringLiteral("Model")},
+                        {QStringLiteral("layout"), resolvedPreviewLayout},
                         {QStringLiteral("output_path"), QDir::toNativeSeparators(autoCropPng)},
                         {QStringLiteral("bbox"), QJsonArray{qMin(x1, x2) - pad, qMin(y1, y2) - pad, qMax(x1, x2) + pad, qMax(y1, y2) + pad}},
                         {QStringLiteral("show_grid"), true},
@@ -3137,7 +3221,9 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                     if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
                     const QJsonObject zResp = runDwgCore(zReq, 30000);
                     if (zResp.value(QStringLiteral("ok")).toBool()) {
-                        const QString zImgPath = zResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("image_path")).toString();
+                        const QJsonObject zRes = zResp.value(QStringLiteral("result")).toObject();
+                        finalResult.insert(QStringLiteral("preview_layout_used"), zRes.value(QStringLiteral("layout")).toString(resolvedPreviewLayout));
+                        const QString zImgPath = zRes.value(QStringLiteral("image_path")).toString();
                         if (!zImgPath.isEmpty()) {
                             finalResult.insert(QStringLiteral("changed_zone_preview_path"), zImgPath);
                             const QString zDataUrl = encodeFileToJpegDataUrl(zImgPath, 1500, 88);

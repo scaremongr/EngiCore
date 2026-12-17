@@ -1230,14 +1230,32 @@ namespace AiDwgCore.Builder
             {
                 if (changedHandlesArr.Count < 100) changedHandlesArr.Add(DwgHelpers.FormatHandle(ch));
             }
-            if (doc.ModelSpace?.Entities != null && changedHandleSet.Count > 0)
+            string changedLayoutName = null;
+            bool multipleChangedLayouts = false;
+            void RecordChangedLayout(BlockRecord blk)
             {
-                foreach (var e in doc.ModelSpace.Entities)
+                if (blk == null) return;
+                string layName = blk == doc.ModelSpace
+                    ? "Model"
+                    : layouts.FirstOrDefault(l => l.Block == blk)?.Name;
+                if (string.IsNullOrEmpty(layName)) return;
+                if (changedLayoutName == null) changedLayoutName = layName;
+                else if (!string.Equals(changedLayoutName, layName, StringComparison.OrdinalIgnoreCase))
+                    multipleChangedLayouts = true;
+            }
+            if (changedHandleSet.Count > 0)
+            {
+                foreach (var lay in layouts)
                 {
-                    if (e != null && changedHandleSet.Contains(e.Handle))
+                    if (lay?.Block?.Entities == null) continue;
+                    foreach (var e in lay.Block.Entities)
                     {
-                        var eb = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity);
-                        if (eb.IsValid) changedBBox.Include(eb);
+                        if (e != null && changedHandleSet.Contains(e.Handle))
+                        {
+                            RecordChangedLayout(lay.Block);
+                            var eb = GeometryMath2D.ComputeEntityBounds(e, Xform2D.Identity);
+                            if (eb.IsValid) changedBBox.Include(eb);
+                        }
                     }
                 }
             }
@@ -1251,6 +1269,7 @@ namespace AiDwgCore.Builder
             {
                 ["saved"] = true,
                 ["no_effective_changes"] = false,
+                ["complete"] = builderWarnings.Count == 0,
                 ["engine"] = "AiDwgCore Geometry Modifier v2 (ACadSharp)",
                 ["output_path"] = outPath,
                 ["has_proxies"] = proxies.HasProxies,
@@ -1265,6 +1284,8 @@ namespace AiDwgCore.Builder
                 ["quality_report"] = qualityReport,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            if (!multipleChangedLayouts && !string.IsNullOrEmpty(changedLayoutName))
+                resObj["changed_layout"] = changedLayoutName;
             if (changedBBox.IsValid)
             {
                 resObj["changed_bbox"] = new JArray(
