@@ -453,3 +453,36 @@ Cad — 70 групп. В сохранённой копии восемь элл�
   - Реализован `Dwg3DBoundaryInspector.Inspect` с классификацией возвышений `Z` (`NonZeroZCount`), наклонённых систем координат (`TiltedNormalCount`), `Polyline3D`, `Face3D`, сетей (`Mesh`/`PolyfaceMesh`/`PolygonMesh`), ACIS-объектов (`Solid3D`/`CadBody`/`Region`/`Surface`) и прокси (`DwgHelpers.DetectProxies`), а также вычислением `SafeFor2DMutation` и `RefusalReasons`.
   - Матрица 3D-границы (`cad16_3d_boundary_matrix`): чтение, сохранение и точное сохранение `Z` после roundtrip проверены на `Line`, `LwPolyline` (`Elevation`), `Polyline3D`, `Face3D` и наклонном `Circle` (`Normal = (0,1,0)`); неподдерживаемые 3D-объекты/UCS/прокси блокируют 2D-мутацию (`SafeFor2DMutation = false`) без молчаливого сплющивания `Z=0`.
 - Прогон `verify.ps1 -Mode Cad`: **95 групп CAD без ошибок и пропусков**.
+
+## Итоговая верификация ветки `feature/cad` (`febb531` + `main` `c7e9b8d`)
+
+- Полный прогон `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"` выполнен за **265,0 с**:
+  - `cad_groups_passed`: **95** (включая все новые группы CAD01–CAD16);
+  - `desktop_ctest`: 5/5 (`56 + 17 + 13 + 15 + 11 = 112` QTest);
+  - `headless_ctest`: 4/4 (`52 + 17 + 13 + 15 = 97` QTest);
+  - `qtest_passed`: **209**, `qtest_failed`: **0**, `qtest_skipped`: **0**, `qtest_blacklisted`: **0**;
+  - `mandatory_checked`: **195**, `mandatory_missing`: **0**.
+- Серверные сценарии PowerShell после финальной сборки `febb531`:
+  - `Test-GeometryExamples.ps1` — 19 примеров с повторным открытием и проверками отказа;
+  - `Test-SpatialNeighbors.ps1` — 10 000 линий, 11 запросов за 560 мс, порядок и хеш стабильны;
+  - `Test-SpatialOccurrences.ps1` — 37 запросов за 586 мс (включая отказ по лимиту), ≤ 5 записей на ячейку, хеши сохранены;
+  - `Test-EllipticSearch.ps1 -Stress` — 1426 запросов за 898 мс, 6 входных хешей сохранены.
+
+### Сводная матрица `CAD01–CAD16` на стороне ядра CAD (`dwg_core`)
+
+| Карточка | Ядро C# (`dwg_core`) | Внешние / платформенные зависимости и оговорки приёмки |
+|---|---|---|
+| CAD01 | Готово (`3c3b693` + `0727c40`): префлайт, отклонение самопересекающихся `clip`/`stretch`, аудит/очистка слоёв, `operations`/`cad_script` конфликт | Очередь расширения типов формата (`Ray`, `XLine`, `MLine`, ассоциативные штриховки, динамические/аннотативные объекты) и внешняя проверка AutoCAD на реальных образцах заказчика |
+| CAD02 | Готово (`34d6a7c`): единично-зависимые `AutoDimensionEngine`, `AnnotationLayoutSolver`, `GostStandards`, `GostSheetGenerator` (`cad02_units_dims_and_layout`) | Платформенная карточка `INT01` (общий словарь единиц и интерактивный запрос выбора единицы при `$INSUNITS == Unitless` в C++/UI) |
+| CAD03 | Готово (`35e574b` + `fe1dc83` + `b42207f`): динамические привязки `SnapQueryService` (`KeyPoints`, `Projections`, `Intersections`, `F02`/`F05`, эллиптические середины, самопересечения полилиний) | Полная приёмка зависит от `CAD02`/`INT01` |
+| CAD04 | Готово в `dwg_core` (`01a3c4a`): `DwgEditSession` (фиксация ревизии, прокси-защита, журнал, предпросмотр, `Undo`/`Redo`, отмена `CancellationToken`) | Публичная привязка сессионного API к C++/SDK (`SDK04`), по желанию интегратора |
+| CAD05 | Готово в `dwg_core` (`6e15099`): `DwgDiffer` (точность дуг/`bulge`/`Ellipse`/`Spline`/`Insert`, счётчик перенумерации handle `renumbered_handles_count`) и проверка листа в `DwgEditor.EditAttributes` + `cad05_d02_title_block_roundtrip` | Показ diff-просмотра по листам штампа в `Plan Review` (C++/UI) |
+| CAD06 | Готово (`35e574b` + ранее): `DwgRenderer` палитра, `ByLayer`/`ByBlock`, PNG/SVG/PDF, индекс меток и флаги неполноты | Синхронный прогон сохранён в `cad06_*` и `cad13_*` |
+| CAD07 | Готово в `dwg_core` (`2134379` + `54542eb`): аналитические `Trim`, `Extend`, `Fillet`, `Chamfer` для отрезков, дуг, окружностей и `LwPolyline` с `bulge` | Вывод как отдельных `action` в `modify_dwg_geometry` / CLI через `CAD-actions.md` |
+| CAD08 | Готово в `dwg_core` (`54542eb`): `PolylineEditing2D` (`Break`, `Join`, вершины/`bulge`, `Align`, `ExplodeInsert`, булевы контуры по handle, карта происхождения, `FindAffectedDimensions`) | Публичные маршруты C++/JSON через интегратора |
+| CAD09–CAD10 | Готово (`0fc60ec`): бенчмарк, диагностика строк, лимиты `IsSandboxLimit`, `cad.geom.*`; штатно сохранён бесключевой `CadScriptInterpreter` + декларативные `operations` | Внешний isolated host / Jint не требуется в текущем бесключевом профиле |
+| CAD11–CAD12 | Готово в `dwg_core` (`0fc60ec`): `ParametricSymbolEngine`, `GostTableGenerator.UpsertTable` / `UpdateTableCell`, `AnnotationLayoutSolver.ResolveOverlapsDetailed`, 2 плотности и 2 ориентации | Зависимость `INT04` и интеграция профилей заказчика |
+| CAD13 | Готово в `dwg_core` (`febb531`): паритет PNG (светлый/тёмный фон), SVG и PDF (`UglyToad.PdfPig`), `VPFreeze`, поворот видовых экранов и лимиты | Кросс-ОС рендер без GDI+ (см. CAD15) и зависимость `INT05` |
+| CAD14 | Готово в `dwg_core` (`febb531`): 10 вариаций ведомостей, цикл критики/коррекции ≤ 3 итераций и блокировка автовыпуска (`cad14_boq_generation_and_critique_loop`) | Связь с платформенными пайплайнами `AG10` и `B03` |
+| CAD15 | Инвентаризация завершена в `CAD.md`: графика изолирована за `ICanvas2D`, протокол stdin/JSON независим | Замена `GdiPlusCanvas` на SkiaSharp, целевой TFM `.NET 8` и выбор совместимого процесса в C++ (`SDK08`) |
+| CAD16 | Готово в `dwg_core` (`febb531`): `Dwg3DBoundaryInspector` (матрица Z/UCS/`Polyline3D`/`Face3D`/мешей/ACIS/прокси, сохранение Z при roundtrip, политика `SafeFor2DMutation`) | Платформенная оценка 3D (`ENG04`) и отдельные лицензии 3D-библиотек при переходе к 3D-редактору |
