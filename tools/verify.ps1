@@ -466,7 +466,8 @@ function Test-AiCoreConfiguration {
             'testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup',
             'testUi01AgentFirstMainWindowAndToolMenus',
             'testUi02ContextualChatArtifactLinksAndDispatch',
-            'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics'
+            'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics',
+            'testSync04FolderAttachProjectTwinAutoDigest'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

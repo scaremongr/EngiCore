@@ -22,6 +22,7 @@
 #include "AiWebTools.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiSecurityAuditCenter.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -1847,10 +1848,26 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
             const QJsonObject sum = AiAgentService::inspectAttachedFolderSummary(norm, 6);
             const int cnt = sum.value(QStringLiteral("total_files")).toInt(0);
             const bool capped = sum.value(QStringLiteral("scan_capped")).toBool(false);
-            addedDescs.append(QStringLiteral("<b>📁 %1</b> (%2%3 файлов)")
+            QString twinDesc;
+            QString twinPath;
+            bool twinInSync = false;
+            QString twinStatus;
+            QString twinErr;
+            const QString twinBlock = buildAttachedFolderTwinDigestBlock(
+                norm, 1600, &twinPath, &twinInSync, &twinStatus, nullptr, &twinErr);
+            if (!twinBlock.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(norm, twinStatus);
+                twinDesc = QStringLiteral(" · 🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
+            } else if (!twinErr.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(norm, tr("Ошибка чтения: %1").arg(twinErr));
+                twinDesc = QStringLiteral(" · ⚠️ Project Twin: ошибка чтения");
+            } else {
+                mAttachedFolderTwinStatus.remove(norm);
+            }
+            addedDescs.append(QStringLiteral("<b>📁 %1</b> (%2%3 файлов)%4")
                                   .arg(fi.fileName().toHtmlEscaped())
                                   .arg(cnt)
-                                  .arg(capped ? QStringLiteral("+") : QString()));
+                                  .arg(capped ? QStringLiteral("+") : QString(), twinDesc));
             added++;
         }
     }
@@ -2052,15 +2069,20 @@ void AiChatSessionPane::updateAttachmentsBar()
         for (auto it = extObj.constBegin(); it != extObj.constEnd(); ++it) {
             extParts << QStringLiteral("%1: %2").arg(it.key().toUpper()).arg(it.value().toInt());
         }
+        const QString twinStatus = mAttachedFolderTwinStatus.value(dirPath);
+        const QString twinTipLine = twinStatus.isEmpty()
+            ? QString()
+            : QStringLiteral("<br>🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
         const QString tip = QStringLiteral(
-            "<div><b>📁 %1</b> (%2%3 файлов)<br><code>%4</code>%5<br>"
-            "<span style='color:#16a34a;'>🛡 Доступ ИИ: только чтение внутри этой папки</span><br>"
+            "<div><b>📁 %1</b> (%2%3 файлов)<br><code>%4</code>%5%6<br>"
+            "<span style='color:#16a34a;'>🛡 Доступ ИИ: только чтение и staging внутри папки</span><br>"
             "<span style='color:#2563eb;'>📂 Нажмите — открыть папку в Проводнике</span></div>")
             .arg(dfi.fileName().toHtmlEscaped())
             .arg(fileCnt)
             .arg(capped ? QStringLiteral("+") : QString())
             .arg(QDir::toNativeSeparators(dirPath).toHtmlEscaped())
-            .arg(extParts.isEmpty() ? QString() : QStringLiteral("<br>Состав: %1").arg(extParts.mid(0, 8).join(QStringLiteral(" · ")).toHtmlEscaped()));
+            .arg(extParts.isEmpty() ? QString() : QStringLiteral("<br>Состав: %1").arg(extParts.mid(0, 8).join(QStringLiteral(" · ")).toHtmlEscaped()),
+                 twinTipLine);
 
         QFrame *chip = makeChipCapsule(
             QStringLiteral("📁 %1 (%2%3)").arg(shortName).arg(fileCnt).arg(capped ? QStringLiteral("+") : QString()),
@@ -2070,6 +2092,8 @@ void AiChatSessionPane::updateAttachmentsBar()
             [this, dirPath]() {
                 mAttachedLocalFolders.removeAll(dirPath);
                 mAnnouncedAttachedFolders.remove(dirPath);
+                mInjectedFolderTwinSig.remove(dirPath);
+                mAttachedFolderTwinStatus.remove(dirPath);
                 mSessionDirty = true;
                 updateAttachmentsBar();
             });
@@ -2266,6 +2290,8 @@ void AiChatSessionPane::onClearAttachedDocsClicked()
     mAnnouncedAttachedPlots.clear();
     mAnnouncedAttachedFiles.clear();
     mAnnouncedAttachedFolders.clear();
+    mInjectedFolderTwinSig.clear();
+    mAttachedFolderTwinStatus.clear();
     mAttachBarCollapsed = false;
     updateAttachmentsBar();
 }
@@ -2894,6 +2920,9 @@ void AiChatSessionPane::expandToolGroupsForTurn(const QString &userText)
         for (auto it = extObj.constBegin(); it != extObj.constEnd(); ++it) {
             const QString e = it.key().trimmed().toLower();
             if (!e.isEmpty() && !e.startsWith('(')) exts.append(e);
+        }
+        if (!AiProjectTwinSync::findProjectTwinInFolder(dp, false).isEmpty()) {
+            mActiveToolGroups.insert(QStringLiteral("bim"));
         }
     }
     {
@@ -5089,6 +5118,78 @@ bool AiChatSessionPane::executeLocalFileSaveAction(const QString &sourceDraftPat
     return true;
 }
 
+QString AiChatSessionPane::buildAttachedFolderTwinDigestBlock(const QString &folderPath,
+                                                              int maxTokens,
+                                                              QString *twinPathOut,
+                                                              bool *inSyncOut,
+                                                              QString *statusBadgeOut,
+                                                              QString *irSha256Out,
+                                                              QString *errorOut)
+{
+    if (twinPathOut) twinPathOut->clear();
+    if (inSyncOut) *inSyncOut = false;
+    if (statusBadgeOut) statusBadgeOut->clear();
+    if (irSha256Out) irSha256Out->clear();
+    if (errorOut) errorOut->clear();
+
+    const QString cleanFolder = QDir::cleanPath(folderPath.trimmed());
+    if (cleanFolder.isEmpty()) {
+        return QString();
+    }
+
+    const QString twinPath = AiProjectTwinSync::findProjectTwinInFolder(cleanFolder, false);
+    if (twinPath.isEmpty()) {
+        return QString();
+    }
+    if (twinPathOut) *twinPathOut = twinPath;
+
+    AiBuildingIr ir;
+    QString err;
+    if (!AiBuildingIr::loadFromFile(twinPath, ir, &err)) {
+        if (errorOut) {
+            *errorOut = err.isEmpty() ? QStringLiteral("Не удалось прочитать project_twin.json.") : err;
+        }
+        return QString();
+    }
+
+    const QString explicitRoot = (QFileInfo(cleanFolder).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) != 0)
+        ? cleanFolder
+        : QString();
+    const AiProjectSyncReport syncReport = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, explicitRoot);
+    const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(
+        ir,
+        syncReport.ok ? &syncReport : nullptr,
+        qBound(128, maxTokens, 2200));
+
+    QString badge;
+    if (syncReport.ok) {
+        if (inSyncOut) *inSyncOut = syncReport.inSync;
+        badge = syncReport.inSync
+            ? QStringLiteral("IN_SYNC (%1/%2 актуальны)")
+                  .arg(syncReport.upToDateCount)
+                  .arg(syncReport.totalArtifacts)
+            : QStringLiteral("OUT_OF_SYNC (%1/%2 актуальны, устарело=%3, отсутствует=%4)")
+                  .arg(syncReport.upToDateCount)
+                  .arg(syncReport.totalArtifacts)
+                  .arg(syncReport.staleCount)
+                  .arg(syncReport.missingCount);
+    } else {
+        badge = QStringLiteral("SYNC_CHECK_ERROR: %1").arg(syncReport.error);
+    }
+
+    if (statusBadgeOut) *statusBadgeOut = badge;
+    if (irSha256Out) *irSha256Out = digest.irSha256;
+
+    const QString relTwin = QDir(cleanFolder).relativeFilePath(twinPath);
+    const QString shownPath = relTwin.isEmpty() ? QDir::toNativeSeparators(twinPath) : QDir::fromNativeSeparators(relTwin);
+    return QStringLiteral(
+        "[Автоматически обнаружен Project Twin (`%1`, check_project_sync=%2, ~%3 токенов):\n%4\n"
+        "Опирайся на эти параметры модели напрямую; при изменении или детальной сверке используй inspect_project_twin / validate_project_twin / check_project_sync.]")
+        .arg(shownPath, badge)
+        .arg(digest.estimatedTokens)
+        .arg(digest.markdown);
+}
+
 bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolName,
                                                       const QJsonObject &origArgs,
                                                       const QString &draftOutPath,
@@ -5860,6 +5961,8 @@ void AiChatSessionPane::resetConversation()
     mAnnouncedAttachedPlots.clear();
     mAnnouncedAttachedFiles.clear();
     mAnnouncedAttachedFolders.clear();
+    mInjectedFolderTwinSig.clear();
+    mAttachedFolderTwinStatus.clear();
     mReadToolCache.clear();
     mPausedAtStepLimit = false;
     mStreamThinkingCommitted = false;
@@ -6440,6 +6543,8 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     }
     mAttachedLocalFolders.clear();
     mAnnouncedAttachedFolders.clear();
+    mInjectedFolderTwinSig.clear();
+    mAttachedFolderTwinStatus.clear();
     for (const QJsonValue &v : payload.value("attached_local_folders").toArray()) {
         const QString dp = v.toString().trimmed();
         if (!dp.isEmpty() && QFileInfo(dp).isDir()) {
@@ -9342,6 +9447,7 @@ void AiChatSessionPane::onSendClicked()
         QStringList newFolderCtxLines;
         QStringList existingFolderCtxLines;
         QStringList displayFolders;
+        QStringList twinDigestBlocks;
         for (const QString &dp : mAttachedLocalFolders) {
             const QFileInfo dfi(dp);
             const QString nativePath = QDir::toNativeSeparators(dp);
@@ -9367,13 +9473,45 @@ void AiChatSessionPane::onSendClicked()
                              .arg(sampleList.join(QStringLiteral("; ")),
                                   totalFiles > sampleList.size() ? QStringLiteral(" …") : QString());
             }
-            if (!mAnnouncedAttachedFolders.contains(dp)) {
+            const bool alreadyAnnounced = mAnnouncedAttachedFolders.contains(dp);
+            QString twinPath;
+            bool twinInSync = false;
+            QString twinStatus;
+            QString twinSha;
+            QString twinErr;
+            const QString twinBlock = buildAttachedFolderTwinDigestBlock(
+                dp, 1600, &twinPath, &twinInSync, &twinStatus, &twinSha, &twinErr);
+            bool injectedForThisFolder = false;
+            if (!twinBlock.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(dp, twinStatus);
+                const QString sig = twinSha + QLatin1Char('|') + twinStatus;
+                if (!alreadyAnnounced || mInjectedFolderTwinSig.value(dp) != sig) {
+                    twinDigestBlocks << twinBlock;
+                    mInjectedFolderTwinSig.insert(dp, sig);
+                    injectedForThisFolder = true;
+                }
+            } else if (!twinErr.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(dp, tr("Ошибка чтения: %1").arg(twinErr));
+                if (!alreadyAnnounced) {
+                    twinDigestBlocks << QStringLiteral("[Примечание — в папке \"%1\" найден `project_twin.json`, но не удалось прочитать его (%2).]")
+                                            .arg(dfi.fileName(), twinErr);
+                }
+            }
+
+            if (!alreadyAnnounced) {
                 mAnnouncedAttachedFolders.insert(dp);
                 newFolderCtxLines << entry;
             } else {
-                existingFolderCtxLines << QStringLiteral("\"%1\" (%2)").arg(dfi.fileName(), nativePath);
+                QString existingEntry = QStringLiteral("\"%1\" (%2)").arg(dfi.fileName(), nativePath);
+                if (!twinBlock.isEmpty() && !twinStatus.isEmpty() && !injectedForThisFolder) {
+                    existingEntry += QStringLiteral(" [Project Twin: %1]").arg(twinStatus);
+                }
+                existingFolderCtxLines << existingEntry;
             }
             displayFolders << QStringLiteral("📁 `%1` (%2%3)").arg(dfi.fileName()).arg(totalFiles).arg(capped ? QStringLiteral("+") : QString());
+        }
+        if (!twinDigestBlocks.isEmpty()) {
+            llmContent = twinDigestBlocks.join(QStringLiteral("\n\n")) + QStringLiteral("\n\n") + llmContent;
         }
         if (!newFolderCtxLines.isEmpty()) {
             displayText += QStringLiteral("\n\n📁 Папки: ") + displayFolders.join(QStringLiteral(", "));
