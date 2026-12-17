@@ -1,6 +1,8 @@
 #include "AiChatSessionPane.h"
 #include "runtime/AiAgentRunner.h"
+#include "runtime/AiContextBudgetManager.h"
 #include "AiAgentService.h"
+#include "AiAgentTelemetryBar.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
 #include "AiContextCompactor.h"
@@ -90,6 +92,108 @@
 #include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
+
+/// Live IAiModelTransport bridge for Core AiAgentRunner preserving APP01 egress gate,
+/// DLP masking/unmasking, token telemetry, and AiSecurityAuditCenter logging.
+class AiProtectedChatTransport final : public IAiModelTransport
+{
+public:
+    explicit AiProtectedChatTransport(AiChatSessionPane *pane)
+        : mPane(pane)
+    {}
+
+    bool isOffline() const override { return false; }
+
+    void sendRequest(const AiModelRequest &req,
+                     StreamTextFn onStreamDelta,
+                     FinishedFn onFinished) override
+    {
+        if (!mPane || !mPane->mLlmClient) {
+            AiLlmResponse errResp;
+            errResp.ok = false;
+            errResp.error = QStringLiteral("AiLlmClient не подключён к AiProtectedChatTransport.");
+            if (onFinished) onFinished(QString(), errResp);
+            return;
+        }
+
+        AiChatOptions opts = req.options;
+        QJsonArray outboundMsgs;
+        bool usedMask = false;
+        if (!mPane->prepareProtectedOutbound(QStringLiteral("chat"),
+                                             req.profile,
+                                             req.messages,
+                                             req.turnIndex,
+                                             outboundMsgs,
+                                             opts,
+                                             &usedMask,
+                                             /*showBlockInChat=*/true)) {
+            AiLlmResponse blockedResp;
+            blockedResp.ok = false;
+            blockedResp.error = QStringLiteral("Исходящий запрос отклонён политикой безопасности.");
+            if (onFinished) onFinished(QStringLiteral("blocked_") + req.requestId, blockedResp);
+            return;
+        }
+
+        mPane->mCoreRunnerOwnsLiveClient = true;
+        mPane->mCurrentRequestMasked = usedMask;
+
+        QPointer<AiChatSessionPane> paneGuard(mPane);
+        QMetaObject::Connection deltaConn;
+        if (onStreamDelta) {
+            deltaConn = QObject::connect(
+                mPane->mLlmClient, &AiLlmClient::streamDelta, mPane.data(),
+                [paneGuard, onStreamDelta](const QString &chunk) {
+                    if (!paneGuard || !paneGuard->mCoreRunnerOwnsLiveClient) return;
+                    onStreamDelta(chunk);
+                });
+        }
+
+        auto finishConn = std::make_shared<QMetaObject::Connection>();
+        *finishConn = QObject::connect(
+            mPane->mLlmClient, &AiLlmClient::chatFinished, mPane.data(),
+            [paneGuard, finishConn, deltaConn, onFinished, usedMask, reqId = req.requestId](const AiLlmResponse &resp) {
+                QObject::disconnect(deltaConn);
+                QObject::disconnect(*finishConn);
+                AiLlmResponse effective = resp;
+                if (paneGuard) {
+                    paneGuard->mCoreRunnerOwnsLiveClient = false;
+                    if (resp.usage.promptTokens > 0 || resp.usage.completionTokens > 0) {
+                        if (resp.usage.promptTokens > 0) {
+                            paneGuard->mLastPromptTokens = resp.usage.promptTokens;
+                            paneGuard->mMsgCountAtLastPrompt = paneGuard->mMessages.size();
+                        }
+                        paneGuard->mSessionPromptTokens += resp.usage.promptTokens;
+                        paneGuard->mSessionCompletionTokens += resp.usage.completionTokens;
+                        paneGuard->mSessionCachedTokens += resp.usage.cachedTokens;
+                        if (resp.usage.costUsd >= 0.0) {
+                            paneGuard->mSessionCostUsd += resp.usage.costUsd;
+                            paneGuard->mHasCostInfo = true;
+                        }
+                    }
+                    effective = paneGuard->unmaskResponseIfNeeded(resp, usedMask);
+                }
+                const QString rid = QStringLiteral("live_") + (reqId.isEmpty()
+                    ? QUuid::createUuid().toString(QUuid::Id128).left(12)
+                    : reqId);
+                if (onFinished) onFinished(rid, effective);
+            });
+
+        mPane->mLlmClient->sendChat(req.profile, outboundMsgs, req.tools, opts);
+    }
+
+    void cancel() override
+    {
+        if (mPane) {
+            mPane->mCoreRunnerOwnsLiveClient = false;
+            if (mPane->mLlmClient) {
+                mPane->mLlmClient->abort();
+            }
+        }
+    }
+
+private:
+    QPointer<AiChatSessionPane> mPane;
+};
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -1109,6 +1213,9 @@ void AiChatSessionPane::applyThemeAndFont()
     if (mActivityProgress) {
         mActivityProgress->setDarkTheme(dark);
     }
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->applyTheme(dark);
+    }
 
     if (mStagingBar) {
         if (dark) {
@@ -1431,6 +1538,11 @@ void AiChatSessionPane::setupUi()
 
     mActivityBar->setVisible(false);
     root->addWidget(mActivityBar);
+
+    mAgentTelemetryBar = new AiAgentTelemetryBar(container);
+    connect(mAgentTelemetryBar, &AiAgentTelemetryBar::compactRequested,
+            this, &AiChatSessionPane::onCompactConversationClicked);
+    root->addWidget(mAgentTelemetryBar);
 
     mSpinnerTimer = new QTimer(this);
     mSpinnerTimer->setInterval(120);
@@ -5252,6 +5364,11 @@ void AiChatSessionPane::resetConversation()
     mInjectedKnowledgeProjects.clear();
     mActiveToolGroups.clear();
     mDlpVault.clear();
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->resetForNewSession();
+    }
+    mActiveCoreRunner.reset();
+    mCoreRunnerOwnsLiveClient = false;
     mSessionInvolvedProjectIds.clear();
     mSessionHasConfidentialRecord = false;
     mLastReportedDlpUniqueCount = 0;
@@ -5647,6 +5764,11 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     if (mCompactClient) mCompactClient->abort();
     if (mBgKbClient) mBgKbClient->abort();
     mDlpVault.clear();
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->resetForNewSession();
+    }
+    mActiveCoreRunner.reset();
+    mCoreRunnerOwnsLiveClient = false;
     mSessionInvolvedProjectIds.clear();
     mSessionHasConfidentialRecord = false;
     mLastReportedDlpUniqueCount = 0;
@@ -6689,6 +6811,12 @@ QList<AiQuickChoice> AiChatSessionPane::extractQuickChoices(const QString &assis
 void AiChatSessionPane::onClearClicked()
 {
     cancelActiveToolWorker();
+    if (mActiveCoreRunner && !AiAgentRunner::isTerminalState(mActiveCoreRunner->state())) {
+        mIgnoreNextRunnerCancelNote = true;
+        mActiveCoreRunner->cancel(mActiveCoreRunner->stateVersion());
+        mIgnoreNextRunnerCancelNote = false;
+    }
+    mCoreRunnerOwnsLiveClient = false;
     mLlmClient->abort();
     if (mStreamRenderTimer) mStreamRenderTimer->stop();
     mStreamingBuffer.clear();
@@ -6769,6 +6897,12 @@ void AiChatSessionPane::cancelActiveToolWorker()
 void AiChatSessionPane::onStopClicked()
 {
     cancelActiveToolWorker();
+    if (mActiveCoreRunner && !AiAgentRunner::isTerminalState(mActiveCoreRunner->state())) {
+        mIgnoreNextRunnerCancelNote = true;
+        mActiveCoreRunner->cancel(mActiveCoreRunner->stateVersion());
+        mIgnoreNextRunnerCancelNote = false;
+    }
+    mCoreRunnerOwnsLiveClient = false;
     mLlmClient->abort();
     if (mCompactClient) mCompactClient->abort();
     mPendingCompactSplitIndex = -1;
@@ -8267,6 +8401,15 @@ void AiChatSessionPane::onSendClicked()
     mInputEdit->clear();
     hideQuickChoices();
 
+    if (mUseCoreAgentRunner && mActiveCoreRunner &&
+        mActiveCoreRunner->state() == AiAgentRunState::WaitingInput) {
+        appendUserOrAssistantMessage(tr("Инженер"), true, text);
+        setBusy(true);
+        setBusyPhase(tr("Передача ответа в AiAgentRunner…"));
+        mActiveCoreRunner->answer(mActiveCoreRunner->stateVersion(), text);
+        return;
+    }
+
     // If agent paused on step limit and user simply typed "продолжай / дальше / continue",
     // seamlessly resume the exact pending tool calls without dropping context or re-announcing attachments!
     if (mPausedAtStepLimit && !mPendingToolCalls.isEmpty() && mService) {
@@ -8995,10 +9138,15 @@ void AiChatSessionPane::sendChatCompletionRequest()
     const QJsonArray tools = activeToolsForCurrentTurn();
     if (mUseCoreAgentRunner) {
         QString lastUserPrompt;
+        bool lastUserIsArray = false;
         for (int i = mMessages.size() - 1; i >= 0; --i) {
             const QJsonObject mo = mMessages.at(i).toObject();
             if (mo.value(QStringLiteral("role")).toString() == QLatin1String("user")) {
-                lastUserPrompt = mo.value(QStringLiteral("content")).toString();
+                if (mo.value(QStringLiteral("content")).isArray()) {
+                    lastUserIsArray = true;
+                } else {
+                    lastUserPrompt = mo.value(QStringLiteral("content")).toString();
+                }
                 break;
             }
         }
@@ -9018,29 +9166,212 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         AiAgentRunnerConfig rCfg;
         rCfg.profile = profile;
-        rCfg.systemPrompt = mSystemPrompt;
+        rCfg.systemPrompt = effectiveSystemPrompt();
         rCfg.toolScope = mToolScope;
         rCfg.compactTools = mEconomyMode;
-        rCfg.reasoningEffort = mReasoningEffort;
+        rCfg.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : mReasoningEffort;
+        rCfg.contextWindowTokens = ctxWindow;
+        rCfg.autoCompactContext = true;
+        rCfg.maxSteps = mMaxAgentSteps;
+        rCfg.enableParallelReads = true;
+        rCfg.enableStreaming = mEnableStreaming;
+        rCfg.enablePromptCaching = mEnablePromptCaching;
+        rCfg.maxOutputTokens = profile.maxOutputTokens;
+        if (mMessages.size() > 2 || lastUserIsArray) {
+            rCfg.initialMessages = mMessages;
+        }
+        for (const QString &lf : mAttachedLocalFiles) {
+            const QString ext = QFileInfo(lf).suffix().toLower();
+            if (!ext.isEmpty()) rCfg.attachedExtensions << ext;
+        }
 
         AiAgentRunnerDeps rDeps;
         rDeps.toolService = mService;
-        rDeps.transport = mCustomCoreTransport ? mCustomCoreTransport : std::make_shared<AiLiveLlmTransport>(mLlmClient);
+        rDeps.transport = mCustomCoreTransport
+            ? mCustomCoreTransport
+            : std::make_shared<AiProtectedChatTransport>(this);
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
         QPointer<AiChatSessionPane> selfGuard(this);
         mActiveCoreRunner->addObserver(weakLife, [selfGuard](const AiAgentEvent &ev) {
             if (!selfGuard) return;
-            if (ev.kind == QLatin1String("completed")) {
+
+            if (ev.kind == QLatin1String("state_changed")) {
+                const QString st = AiAgentRunner::stateToString(ev.state);
+                QString label = st;
+                if (ev.state == AiAgentRunState::Planning) label = tr("Планирование");
+                else if (ev.state == AiAgentRunState::RequestingModel) label = tr("Запрос к модели");
+                else if (ev.state == AiAgentRunState::ValidatingCalls) label = tr("Проверка вызовов");
+                else if (ev.state == AiAgentRunState::Executing) label = tr("Выполнение");
+                else if (ev.state == AiAgentRunState::Checking) label = tr("Анализ");
+                else if (ev.state == AiAgentRunState::WaitingApproval) label = tr("Согласование");
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateRunnerState(label, true);
+                }
+            } else if (ev.kind == QLatin1String("context_budget_updated")) {
+                if (selfGuard->mAgentTelemetryBar) {
+                    AiMeasuredContextBudget b;
+                    b.systemPromptBytes = static_cast<qint64>(ev.payload.value(QStringLiteral("system_prompt_bytes")).toDouble());
+                    b.systemPromptTokens = ev.payload.value(QStringLiteral("system_prompt_tokens")).toInt();
+                    b.toolSchemasBytes = static_cast<qint64>(ev.payload.value(QStringLiteral("tool_schemas_bytes")).toDouble());
+                    b.toolSchemasCount = ev.payload.value(QStringLiteral("tool_schemas_count")).toInt();
+                    b.toolSchemasTokens = ev.payload.value(QStringLiteral("tool_schemas_tokens")).toInt();
+                    b.messagesBytes = static_cast<qint64>(ev.payload.value(QStringLiteral("messages_bytes")).toDouble());
+                    b.messagesCount = ev.payload.value(QStringLiteral("messages_count")).toInt();
+                    b.messagesTokens = ev.payload.value(QStringLiteral("messages_tokens")).toInt();
+                    b.totalBytes = static_cast<qint64>(ev.payload.value(QStringLiteral("total_bytes")).toDouble());
+                    b.totalTokens = ev.payload.value(QStringLiteral("total_tokens")).toInt();
+                    b.contextWindowTokens = ev.payload.value(QStringLiteral("context_window_tokens")).toInt(128000);
+                    b.utilizationPercent = ev.payload.value(QStringLiteral("utilization_percent")).toInt();
+                    selfGuard->mAgentTelemetryBar->updateContextBudget(b);
+                }
+            } else if (ev.kind == QLatin1String("context_compacted")) {
+                const int beforeTok = ev.payload.value(QStringLiteral("tokens_before")).toInt();
+                const int afterTok = ev.payload.value(QStringLiteral("tokens_after")).toInt();
+                const int removedMsgs = ev.payload.value(QStringLiteral("removed_messages")).toInt();
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->recordCompaction(beforeTok, afterTok, removedMsgs);
+                }
+                selfGuard->appendSystemNote(
+                    tr("🧹 Автосжатие контекста (AiContextBudgetManager): %1 → %2 ток. (свёрнуто %3 сообщ., ID/хендлы/пары tool_calls сохранены).")
+                        .arg(beforeTok)
+                        .arg(afterTok)
+                        .arg(removedMsgs));
+            } else if (ev.kind == QLatin1String("plan_updated")) {
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateDependencyPlan(ev.payload);
+                }
+            } else if (ev.kind == QLatin1String("plan_replanned")) {
+                const QString targetKey = ev.payload.value(QStringLiteral("target_key")).toString();
+                QStringList invalidated;
+                for (const QJsonValue &iv : ev.payload.value(QStringLiteral("invalidated_steps")).toArray()) {
+                    invalidated << iv.toString();
+                }
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateDependencyPlan(
+                        ev.payload.value(QStringLiteral("plan")).toObject(), targetKey, invalidated);
+                }
+                if (!invalidated.isEmpty()) {
+                    selfGuard->appendSystemNote(
+                        tr("↻ Селективное перепланирование DAG по цели <code>%1</code>: сброшено шагов — %2.")
+                            .arg(targetKey.toHtmlEscaped())
+                            .arg(invalidated.size()));
+                }
+            } else if (ev.kind == QLatin1String("parallel_batch_started")) {
+                const int sz = ev.payload.value(QStringLiteral("batch_size")).toInt();
+                const int mc = ev.payload.value(QStringLiteral("max_concurrency")).toInt();
+                const int cad = ev.payload.value(QStringLiteral("cad_tasks")).toInt();
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateParallelBatchStarted(sz, mc, cad);
+                }
+                selfGuard->setBusyPhase(tr("⚡ Параллельное чтение: %1 док. (до %2 потоков)…").arg(sz).arg(mc));
+            } else if (ev.kind == QLatin1String("parallel_batch_completed")) {
+                const int sz = ev.payload.value(QStringLiteral("batch_size")).toInt();
+                const int okCnt = ev.payload.value(QStringLiteral("succeeded")).toInt();
+                const int failCnt = ev.payload.value(QStringLiteral("failed")).toInt();
+                const int thr = ev.payload.value(QStringLiteral("distinct_worker_threads")).toInt();
+                const qint64 dur = static_cast<qint64>(ev.payload.value(QStringLiteral("max_duration_ms")).toDouble());
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateParallelBatchCompleted(sz, okCnt, failCnt, thr, dur);
+                }
+            } else if (ev.kind == QLatin1String("specialist_started")) {
+                const QString role = ev.payload.value(QStringLiteral("role")).toString();
+                const QString preview = ev.payload.value(QStringLiteral("prompt_preview")).toString();
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateSpecialistStarted(role, preview);
+                }
+                selfGuard->setBusyPhase(tr("🎓 Консультация специалиста (%1)…").arg(role));
+            } else if (ev.kind == QLatin1String("specialist_completed")) {
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateSpecialistCompleted(ev.payload);
+                }
+            } else if (ev.kind == QLatin1String("stream_delta")) {
+                const QString chunk = ev.payload.value(QStringLiteral("chunk")).toString();
+                if (!chunk.isEmpty() && selfGuard->mBusy) {
+                    selfGuard->mStreamingBuffer += chunk;
+                    if (selfGuard->mActivityThinkingLabel && selfGuard->mActivityThinkingLabel->isVisible()) {
+                        selfGuard->mActivityThinkingLabel->setVisible(false);
+                    }
+                    const QString typingPhase = tr("Печатает ответ...");
+                    if (selfGuard->mBusyPhase != typingPhase) {
+                        selfGuard->setBusyPhase(typingPhase);
+                    }
+                    selfGuard->scheduleStreamingPreviewRender();
+                }
+            } else if (ev.kind == QLatin1String("tool_executed")) {
+                const QString tName = ev.payload.value(QStringLiteral("tool")).toString();
+                selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
+            } else if (ev.kind == QLatin1String("waiting_input")) {
+                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
+                selfGuard->removeStreamingPreviewTail();
+                selfGuard->mStreamingBuffer.clear();
+                selfGuard->setBusy(false);
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateRunnerState(tr("Ждёт ответ"), true);
+                }
+                const QString question = ev.payload.value(QStringLiteral("question")).toString();
+                QList<AiQuickChoice> choices;
+                for (const QJsonValue &ov : ev.payload.value(QStringLiteral("options")).toArray()) {
+                    const QString opt = ov.toString().trimmed();
+                    if (!opt.isEmpty()) {
+                        choices.append(AiQuickChoice{opt, opt});
+                    }
+                }
+                if (!question.isEmpty()) {
+                    selfGuard->appendSystemNote(QStringLiteral("❓ ") + question.toHtmlEscaped());
+                }
+                if (!choices.isEmpty()) {
+                    selfGuard->showQuickChoices(choices, question.isEmpty() ? tr("Выберите вариант:") : question, false);
+                }
+            } else if (ev.kind == QLatin1String("completed")) {
+                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
+                selfGuard->removeStreamingPreviewTail();
+                selfGuard->mStreamingBuffer.clear();
+                selfGuard->mStreamingReasoningBuffer.clear();
+                selfGuard->mStreamThinkingCommitted = false;
+                selfGuard->mStreamThinkingEntryIdx = -1;
+                if (selfGuard->mActiveCoreRunner && !selfGuard->mActiveCoreRunner->messages().isEmpty()) {
+                    selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                }
                 const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
                 if (!answerText.isEmpty()) {
-                    selfGuard->appendUserOrAssistantMessage(tr("AI-Инженер"), false, answerText);
+                    selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
+                    const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText);
+                    if (!choices.isEmpty()) {
+                        selfGuard->showQuickChoices(choices, tr("Возможные следующие шаги:"), true);
+                    }
+                }
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateRunnerState(tr("Готов"), true);
                 }
                 selfGuard->setBusy(false);
-            } else if (ev.kind == QLatin1String("failed") || ev.kind == QLatin1String("cancelled")) {
-                selfGuard->appendSystemNote(ev.payload.value(QStringLiteral("error")).toString().toHtmlEscaped(), true);
+                selfGuard->refreshContextBudgetIndicator();
+            } else if (ev.kind == QLatin1String("failed") ||
+                       ev.kind == QLatin1String("cancelled") ||
+                       ev.kind == QLatin1String("budget_exhausted") ||
+                       ev.kind == QLatin1String("policy_blocked")) {
+                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
+                selfGuard->removeStreamingPreviewTail();
+                selfGuard->mStreamingBuffer.clear();
+                selfGuard->mStreamingReasoningBuffer.clear();
+                selfGuard->mStreamThinkingCommitted = false;
+                selfGuard->mStreamThinkingEntryIdx = -1;
+                if (selfGuard->mAgentTelemetryBar) {
+                    selfGuard->mAgentTelemetryBar->updateRunnerState(
+                        ev.kind == QLatin1String("cancelled") ? tr("Отменён") : tr("Ошибка"), true);
+                }
+                const QString errMsg = ev.payload.value(QStringLiteral("error")).toString().trimmed();
+                if (!(ev.kind == QLatin1String("cancelled") && selfGuard->mIgnoreNextRunnerCancelNote)) {
+                    const QString displayErr = errMsg.isEmpty()
+                        ? (ev.kind == QLatin1String("cancelled")
+                               ? tr("Выполнение агента отменено.")
+                               : tr("Выполнение остановлено (%1).").arg(ev.kind))
+                        : errMsg;
+                    selfGuard->appendSystemNote(displayErr.toHtmlEscaped(), ev.kind != QLatin1String("cancelled"));
+                }
                 selfGuard->setBusy(false);
+                selfGuard->refreshContextBudgetIndicator();
             }
         });
         mActiveCoreRunner->start(0, lastUserPrompt);
@@ -9132,6 +9463,7 @@ void AiChatSessionPane::scheduleStreamingPreviewRender()
 
 void AiChatSessionPane::onLlmStreamDelta(const QString &textChunk)
 {
+    if (mCoreRunnerOwnsLiveClient) return;
     if (!mBusy || textChunk.isEmpty()) return;
     mStreamingBuffer += textChunk;
     if (mActivityThinkingLabel && mActivityThinkingLabel->isVisible()) {
@@ -9304,6 +9636,9 @@ void AiChatSessionPane::flushStreamingPreview()
 
 void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
 {
+    if (mCoreRunnerOwnsLiveClient) {
+        return;
+    }
     if (!mBusy) {
         return;
     }
@@ -10899,8 +11234,22 @@ void AiChatSessionPane::applyStatusLabelStyle(int contextPercent)
     }
 }
 
+void AiChatSessionPane::refreshContextBudgetIndicator()
+{
+    if (!mAgentTelemetryBar) {
+        return;
+    }
+    const auto profile = currentProfile();
+    const int ctxWindow = AiLlmClient::effectiveContextWindow(profile);
+    const QJsonArray tools = activeToolsForCurrentTurn();
+    const AiMeasuredContextBudget budget =
+        AiContextBudgetManager::measureBudget(effectiveSystemPrompt(), tools, mMessages, ctxWindow);
+    mAgentTelemetryBar->updateContextBudget(budget);
+}
+
 void AiChatSessionPane::updateIdleStatusLabel()
 {
+    refreshContextBudgetIndicator();
     if (!mStatusLabel || mBusy) return;
     const auto profile = currentProfile();
     const int ctxWindow = AiLlmClient::effectiveContextWindow(profile);

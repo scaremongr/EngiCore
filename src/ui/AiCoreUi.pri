@@ -11,6 +11,7 @@ INCLUDEPATH += $$PWD $$PWD/../core
 
 HEADERS += \
     $$PWD/AiCoreUi_global.h \
+    $$PWD/AiAgentTelemetryBar.h \
     $$PWD/AiChangeRegisterWidget.h \
     $$PWD/AiChatDockWidget.h \
     $$PWD/AiChatSessionPane.h \
@@ -28,6 +29,7 @@ HEADERS += \
     $$PWD/AiTranscriptRenderer.h
 
 SOURCES += \
+    $$PWD/AiAgentTelemetryBar.cpp \
     $$PWD/AiChangeRegisterWidget.cpp \
     $$PWD/AiChatDockWidget.cpp \
     $$PWD/AiChatSessionPane.cpp \

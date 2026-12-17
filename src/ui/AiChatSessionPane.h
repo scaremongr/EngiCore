@@ -40,6 +40,7 @@ class QTimer;
 class QVBoxLayout;
 class AiAgentRunner;
 class AiAgentService;
+class AiAgentTelemetryBar;
 class AiBridgeServer;
 class AiElidedStripLabel;
 class AiSlimActivityProgress;
@@ -135,6 +136,7 @@ public:
     bool useCoreAgentRunner() const { return mUseCoreAgentRunner; }
     void setCoreRunnerTransport(std::shared_ptr<IAiModelTransport> transport) { mCustomCoreTransport = std::move(transport); }
     std::shared_ptr<AiAgentRunner> coreAgentRunner() const { return mActiveCoreRunner; }
+    AiAgentTelemetryBar *agentTelemetryBar() const { return mAgentTelemetryBar; }
 
 signals:
     void statusChanged(const QString &sessionId);
@@ -555,9 +557,14 @@ private:
     QSet<int> mPlanApplySucceededSet;
     QList<AiExecutedPlanOutcome> mPlanApplyOutcomes;
 
-    // AG02 Core AiAgentRunner integration + lifetime token for safe observer detachment on close
+    // AG02 / APP02 Core AiAgentRunner integration + live orchestration telemetry bar
+    friend class AiProtectedChatTransport;
+    void refreshContextBudgetIndicator();
+    AiAgentTelemetryBar *mAgentTelemetryBar = nullptr;
     std::shared_ptr<int> mRunnerObserverLifetime = std::make_shared<int>(1);
-    bool mUseCoreAgentRunner = false;
+    bool mUseCoreAgentRunner = true;
+    bool mCoreRunnerOwnsLiveClient = false;
+    bool mIgnoreNextRunnerCancelNote = false;
     std::shared_ptr<IAiModelTransport> mCustomCoreTransport;
     std::shared_ptr<AiAgentRunner> mActiveCoreRunner;
 };

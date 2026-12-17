@@ -1,7 +1,15 @@
+#include "AiAgentService.h"
+#include "AiAgentTelemetryBar.h"
+#include "AiChatSessionPane.h"
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiDwgEngine.h"
+#include "AiLlmClient.h"
 #include "AiSecurityAuditWidget.h"
+#include "AiTestFixtures.h"
+#include "runtime/AiAgentRunner.h"
+#include "runtime/AiModelTransport.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "security/AiSecurityAuditCenter.h"
 
 #include <QDir>
@@ -52,6 +60,7 @@ private slots:
     void testCad03FindNearestSnapPointSpaceFilterAndAmbiguousCandidates();
     void testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation();
     void testApp01SecurityAuditWidgetAndMarkdownReportUi();
+    void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -437,6 +446,134 @@ void tst_AiDrawingUi::testApp01SecurityAuditWidgetAndMarkdownReportUi()
     QVERIFY(widget.exportSiemToPath(siemFile, false));
     QVERIFY(QFile::exists(mdFile));
     QVERIFY(QFile::exists(siemFile));
+}
+
+void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+    const QString docxPath = tmp.filePath(QStringLiteral("ui_app02.docx"));
+    const QString xlsxPath = tmp.filePath(QStringLiteral("ui_app02.xlsx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+        docxPath, QStringLiteral("UI APP02"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Текст пояснительной записки")}}},
+        &err), qPrintable(err));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(
+        xlsxPath, QStringLiteral("Spec"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Кол-во")},
+        QJsonArray{QJsonArray{QStringLiteral("QF1"), 4}},
+        &err), qPrintable(err));
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    // APP02: Core AiAgentRunner must be active by default
+    QCOMPARE(pane->useCoreAgentRunner(), true);
+
+    AiAgentTelemetryBar *bar = pane->agentTelemetryBar();
+    QVERIFY(bar != nullptr);
+    QVERIFY(bar->contextBudgetText().contains(QStringLiteral("%")));
+    QVERIFY(bar->runnerStateText().contains(QStringLiteral("Core Runner")));
+    QCOMPARE(bar->isDetailsExpanded(), false);
+    bar->setDetailsExpanded(true);
+    QCOMPARE(bar->isDetailsExpanded(), true);
+    QVERIFY(bar->detailsSummaryText().contains(QStringLiteral("[Контекст]")));
+
+    // Multi-turn UI test: Turn 1 (2 parallel reads) -> Turn 2 (WaitingInput) -> Answer -> Completed
+    AiRecordedTurn tParallel;
+    tParallel.responseId = QStringLiteral("ui_app02_1");
+    tParallel.response.ok = true;
+    tParallel.response.toolCalls = {
+        AiToolCall{QStringLiteral("u_doc"), QStringLiteral("inspect_word_structure"),
+                   QJsonObject{{QStringLiteral("file_path"), docxPath}}, false, QString()},
+        AiToolCall{QStringLiteral("u_xls"), QStringLiteral("inspect_excel_structure"),
+                   QJsonObject{{QStringLiteral("file_path"), xlsxPath}}, false, QString()}
+    };
+    tParallel.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                       {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn tAsk;
+    tAsk.responseId = QStringLiteral("ui_app02_2");
+    tAsk.response.ok = true;
+    tAsk.response.toolCalls = {
+        AiToolCall{QStringLiteral("u_ask"), QStringLiteral("ask_user_options"),
+                   QJsonObject{{QStringLiteral("question"), QStringLiteral("Сохранить итог?")},
+                               {QStringLiteral("options"), QJsonArray{QStringLiteral("Да"), QStringLiteral("Отмена")}}},
+                   false, QString()}
+    };
+    tAsk.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                  {QStringLiteral("content"), QString()}};
+
+    AiRecordedTurn tDone;
+    tDone.responseId = QStringLiteral("ui_app02_3");
+    tDone.response.ok = true;
+    tDone.response.content = QStringLiteral("Готово по результатам параллельного анализа.");
+    tDone.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                   {QStringLiteral("content"), tDone.response.content}};
+
+    pane->setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(
+        QList<AiRecordedTurn>{tParallel, tAsk, tDone}));
+    pane->submitPromptText(QStringLiteral("Проверь оба документа"), true);
+
+    std::shared_ptr<AiAgentRunner> runner = pane->coreAgentRunner();
+    QVERIFY(runner != nullptr);
+    QCOMPARE(runner->state(), AiAgentRunState::WaitingInput);
+    QCOMPARE(bar->parallelBatchCount(), 1);
+    QVERIFY(bar->parallelText().contains(QStringLiteral("2")));
+    QVERIFY(bar->runnerStateText().contains(QStringLiteral("Ждёт ответ")));
+
+    // Answering via chat input seamlessly resumes AiAgentRunner::answer()
+    pane->submitPromptText(QStringLiteral("Да"), true);
+    QCOMPARE(runner->state(), AiAgentRunState::Completed);
+    QCOMPARE(runner->toolTrace().size(), 2);
+
+    // Exercise live DAG plan, selective replan, and specialist telemetry updates in UI
+    AiPlanStep s1;
+    s1.stepId = QStringLiteral("step_doc");
+    s1.title = QStringLiteral("Проверка DOCX");
+    s1.targetKey = QStringLiteral("doc_branch");
+    AiPlanStep s2;
+    s2.stepId = QStringLiteral("step_xls");
+    s2.title = QStringLiteral("Проверка XLSX");
+    s2.targetKey = QStringLiteral("xls_branch");
+    runner->setDependencyPlanSteps({s1, s2});
+    runner->markDependencyStepDone(QStringLiteral("step_doc"), QStringLiteral("ОК"));
+    runner->markDependencyStepDone(QStringLiteral("step_xls"), QStringLiteral("ОК"));
+    QCOMPARE(bar->dagPlanText(), QStringLiteral("🗺️ План DAG: 2/2"));
+
+    runner->replanDependencyTarget(QStringLiteral("doc_branch"));
+    QCOMPARE(bar->replanCount(), 1);
+    QVERIFY(bar->dagPlanText().contains(QStringLiteral("1/2")));
+    QVERIFY(bar->dagPlanText().contains(QStringLiteral("↻1")));
+
+    AiSpecialistTaskRequest specReq;
+    specReq.role = AiSpecialistRole::VerificationAuditor;
+    specReq.prompt = QStringLiteral("Быстрый аудит");
+    AiRecordedTurn specReply;
+    specReply.responseId = QStringLiteral("ui_spec_1");
+    specReply.response.ok = true;
+    specReply.response.content = QStringLiteral("{\"summary\":\"UI специалист ОК\",\"findings_count\":2,\"proposed_actions\":[]}");
+    specReply.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                       {QStringLiteral("content"), specReply.response.content}};
+    const AiSpecialistProposal specProp = runner->delegateToSpecialist(
+        specReq, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{specReply}));
+    QCOMPARE(specProp.findingsCount, 2);
+    QCOMPARE(bar->specialistCallCount(), 1);
+    QVERIFY(bar->specialistText().contains(QStringLiteral("находок: 2")));
+    QVERIFY(bar->detailsSummaryText().contains(QStringLiteral("UI специалист ОК")));
+
+    // Cancel active WaitingInput run via onStopClicked
+    pane->setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{tAsk}));
+    pane->submitPromptText(QStringLiteral("Новый запрос для отмены"), true);
+    QVERIFY(pane->coreAgentRunner() != runner);
+    QCOMPARE(pane->coreAgentRunner()->state(), AiAgentRunState::WaitingInput);
+    QVERIFY(QMetaObject::invokeMethod(pane, "onStopClicked", Qt::DirectConnection));
+    QCOMPARE(pane->coreAgentRunner()->state(), AiAgentRunState::Cancelled);
+    QVERIFY(bar->runnerStateText().contains(QStringLiteral("Отменён")));
+
+    delete pane;
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

@@ -246,6 +246,7 @@ endif()
 if(AICORE_BUILD_UI)
     set(AICORE_UI_HEADERS
         src/ui/AiCoreUi_global.h
+        src/ui/AiAgentTelemetryBar.h
         src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
         src/ui/AiChatSessionPane.h
@@ -264,6 +265,7 @@ if(AICORE_BUILD_UI)
     )
 
     set(AICORE_UI_SOURCES
+        src/ui/AiAgentTelemetryBar.cpp
         src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp
         src/ui/AiChatSessionPane.cpp
