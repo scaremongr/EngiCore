@@ -9,6 +9,7 @@
 #include "intl/AiProfileSeparationGuard.h"
 #include "intl/AiRegionalRuleProvider.h"
 #include "intl/AiStandardsPackManager.h"
+#include "intl/AiSymbolTemplateCatalog.h"
 #include "intl/AiUnitCatalog.h"
 #include "security/AiUnifiedPolicyEngine.h"
 
@@ -34,6 +35,7 @@ private slots:
     void testInt04GostSpdsProfileAliasesDwgAndDocxOrgSwitching();
     void testInt05LocalizationQtCsharpCodesBilingualRoutingNumbersAndOcr();
     void testInt06NeutralRulesPluggableRussianProviderAndProfileIsolation();
+    void testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -831,6 +833,120 @@ void tst_AiIntl::testInt06NeutralRulesPluggableRussianProviderAndProfileIsolatio
     });
     QVERIFY2(iulRes.value(QStringLiteral("ok")).toBool(), qPrintable(iulRes.value(QStringLiteral("error")).toString()));
     QVERIFY(QFileInfo::exists(iulDocx));
+}
+
+void tst_AiIntl::testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback()
+{
+    AiLocalSymbolTemplateProvider provA(QStringLiteral("gost.symbols"));
+    AiLocalSymbolTemplateProvider provB(QStringLiteral("ashrae.symbols"));
+
+    // Symbol A authored in mm, Symbol B authored in inches (same physical anchor equivalence!)
+    AiSymbolDescriptor symA;
+    symA.symbolId = QStringLiteral("sym_gost_diffuser_round");
+    symA.role = QStringLiteral("hvac.supply_diffuser");
+    symA.version = QStringLiteral("1.0.0");
+    symA.unitId = QStringLiteral("mm");
+    symA.anchorPoint = QPointF(254.0, 0.0); // 0.254 m
+    symA.blockName = QStringLiteral("GOST_DIFF_R");
+    symA.graphicsTag = QStringLiteral("circle_cross_gost");
+    symA.licenseTerms = QStringLiteral("MIT-Internal");
+    QVERIFY(provA.registerSymbol(symA));
+
+    AiSymbolDescriptor symB;
+    symB.symbolId = QStringLiteral("sym_ashrae_diffuser_square");
+    symB.role = QStringLiteral("hvac.supply_diffuser");
+    symB.version = QStringLiteral("1.0.0");
+    symB.unitId = QStringLiteral("in");
+    symB.anchorPoint = QPointF(10.0, 0.0); // 10 in = 0.254 m exact parity!
+    symB.blockName = QStringLiteral("ASHRAE_DIFF_SQ");
+    symB.graphicsTag = QStringLiteral("square_cross_ashrae");
+    symB.licenseTerms = QStringLiteral("BSD-2-Partner");
+    QVERIFY(provB.registerSymbol(symB));
+
+    const QVector<AiSymbolPlacement> placements = {
+        {QStringLiteral("p1"), QStringLiteral("hvac.supply_diffuser"), QString(), QPointF(2.0, 3.0), 0.0, {}, true},
+        {QStringLiteral("p2"), QStringLiteral("hvac.supply_diffuser"), QString(), QPointF(5.0, 3.0), 0.0, {}, true},
+        {QStringLiteral("p3"), QStringLiteral("hvac.supply_diffuser"), QString(), QPointF(8.0, 3.0), 0.0, {}, true}
+    };
+
+    QVector<AiSymbolResolveResult> resA, resB;
+    for (const AiSymbolPlacement& pl : placements) {
+        resA.append(AiSymbolCatalogResolver::resolvePlacement(provA, pl));
+        resB.append(AiSymbolCatalogResolver::resolvePlacement(provB, pl));
+        QVERIFY(resA.last().ok && resB.last().ok);
+        QVERIFY(resA.last().symbol.blockName != resB.last().symbol.blockName);
+        QVERIFY(resA.last().symbol.graphicsTag != resB.last().symbol.graphicsTag);
+        // Physical world anchor matches across mm vs in authoring
+        QVERIFY(std::abs(resA.last().resolvedWorldAnchorMeters.x() - resB.last().resolvedWorldAnchorMeters.x()) < 1e-6);
+        QVERIFY(std::abs(resA.last().resolvedWorldAnchorMeters.y() - resB.last().resolvedWorldAnchorMeters.y()) < 1e-6);
+    }
+
+    const QMap<QString, int> boqA = AiSymbolCatalogResolver::extractRoleBoq(resA);
+    const QMap<QString, int> boqB = AiSymbolCatalogResolver::extractRoleBoq(resB);
+    QCOMPARE(boqA.value(QStringLiteral("hvac.supply_diffuser")), 3);
+    QCOMPARE(boqB.value(QStringLiteral("hvac.supply_diffuser")), 3);
+
+    // Missing mandatory block MUST NOT silently substitute sym_gost_diffuser_round
+    AiSymbolPlacement missingPl;
+    missingPl.placementId = QStringLiteral("p_fire");
+    missingPl.role = QStringLiteral("hvac.supply_diffuser");
+    missingPl.preferredSymbolId = QStringLiteral("sym_gost_diffuser_fire");
+    missingPl.mandatory = true;
+    const AiSymbolResolveResult missingRes = AiSymbolCatalogResolver::resolvePlacement(provA, missingPl);
+    QVERIFY(!missingRes.ok);
+    QCOMPARE(missingRes.errorCode, QStringLiteral("missing_mandatory_symbol"));
+    QVERIFY(!missingRes.silentFallbackUsed);
+
+    // Template asset import validation: DXF, DOCX succeed; invalid magic, semver, unit, license fail
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dxfPath = QDir(tmp.path()).filePath(QStringLiteral("valid_tpl.dxf"));
+    QFile df(dxfPath);
+    QVERIFY(df.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    df.write("0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n");
+    df.close();
+
+    AiSymbolDescriptor tplMeta = symA;
+    tplMeta.symbolId = QStringLiteral("tpl_dxf_1");
+    const AiTemplateImportResult okDxf = provA.importTemplateAsset(dxfPath, tplMeta);
+    QVERIFY2(okDxf.ok, qPrintable(okDxf.errorMessage));
+    QCOMPARE(okDxf.detectedFormat, QStringLiteral("dxf"));
+
+    const QString docxPath = QDir(tmp.path()).filePath(QStringLiteral("valid_tpl.docx"));
+    const QJsonObject builtDocx = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), docxPath},
+        {QStringLiteral("code"), QStringLiteral("TPL-1")},
+        {QStringLiteral("intro_text"), QStringLiteral("Template validation stub")}
+    });
+    QVERIFY(builtDocx.value(QStringLiteral("ok")).toBool());
+    AiSymbolDescriptor docxMeta = symA;
+    docxMeta.symbolId = QStringLiteral("tpl_docx_1");
+    const AiTemplateImportResult okDocx = provA.importTemplateAsset(docxPath, docxMeta);
+    QVERIFY2(okDocx.ok, qPrintable(okDocx.errorMessage));
+    QCOMPARE(okDocx.detectedFormat, QStringLiteral("docx"));
+
+    // Corrupted DWT magic header -> invalid_asset_format
+    const QString badDwt = QDir(tmp.path()).filePath(QStringLiteral("bad_tpl.dwt"));
+    QFile bf(badDwt);
+    QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    bf.write("NOT_A_DWG_MAGIC");
+    bf.close();
+    AiSymbolDescriptor dwtMeta = symA;
+    dwtMeta.symbolId = QStringLiteral("tpl_dwt_bad");
+    const AiTemplateImportResult failMagic = provA.importTemplateAsset(badDwt, dwtMeta);
+    QVERIFY(!failMagic.ok);
+    QCOMPARE(failMagic.errorCode, QStringLiteral("invalid_asset_format"));
+
+    // Invalid semver / ambiguous unit / missing license
+    AiSymbolDescriptor badUnitMeta = symA;
+    badUnitMeta.symbolId = QStringLiteral("bad_unit_sym");
+    badUnitMeta.unitId = QStringLiteral("oz"); // ambiguous mass, not Length
+    QVERIFY(!provA.registerSymbol(badUnitMeta));
+
+    AiSymbolDescriptor badLicMeta = symA;
+    badLicMeta.symbolId = QStringLiteral("bad_lic_sym");
+    badLicMeta.licenseTerms = QStringLiteral("restricted_prohibited");
+    QVERIFY(!provA.registerSymbol(badLicMeta));
 }
 
 QTEST_MAIN(tst_AiIntl)

@@ -86,6 +86,7 @@ set(AICORE_CORE_HEADERS
     src/core/intl/AiProfileSeparationGuard.h
     src/core/intl/AiRegionalRuleProvider.h
     src/core/intl/AiStandardsPackManager.h
+    src/core/intl/AiSymbolTemplateCatalog.h
     src/core/intl/AiUnitCatalog.h
     src/core/runtime/AiAgentRunner.h
     src/core/runtime/AiContextBudgetManager.h
@@ -170,6 +171,7 @@ set(AICORE_CORE_SOURCES
     src/core/intl/AiProfileSeparationGuard.cpp
     src/core/intl/AiRegionalRuleProvider.cpp
     src/core/intl/AiStandardsPackManager.cpp
+    src/core/intl/AiSymbolTemplateCatalog.cpp
     src/core/intl/AiUnitCatalog.cpp
     src/core/runtime/AiAgentRunner.cpp
     src/core/runtime/AiContextBudgetManager.cpp

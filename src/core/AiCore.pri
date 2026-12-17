@@ -54,6 +54,7 @@ HEADERS += \
     $$PWD/intl/AiProfileSeparationGuard.h \
     $$PWD/intl/AiRegionalRuleProvider.h \
     $$PWD/intl/AiStandardsPackManager.h \
+    $$PWD/intl/AiSymbolTemplateCatalog.h \
     $$PWD/intl/AiUnitCatalog.h \
     $$PWD/runtime/AiAgentRunner.h \
     $$PWD/runtime/AiContextBudgetManager.h \
@@ -137,6 +138,7 @@ SOURCES += \
     $$PWD/intl/AiProfileSeparationGuard.cpp \
     $$PWD/intl/AiRegionalRuleProvider.cpp \
     $$PWD/intl/AiStandardsPackManager.cpp \
+    $$PWD/intl/AiSymbolTemplateCatalog.cpp \
     $$PWD/intl/AiUnitCatalog.cpp \
     $$PWD/runtime/AiAgentRunner.cpp \
     $$PWD/runtime/AiContextBudgetManager.cpp \
