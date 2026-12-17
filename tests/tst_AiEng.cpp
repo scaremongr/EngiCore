@@ -2,11 +2,13 @@
 #include "AiDwgEngine.h"
 #include "AiTestFixtures.h"
 #include "engineering/AiIfcModelIndex.h"
+#include "engineering/AiIfcRevisionDiffer.h"
 
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -19,6 +21,7 @@ class tst_AiEng : public QObject
 private slots:
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
+    void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -217,6 +220,191 @@ void tst_AiEng::testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMet
     QVERIFY(!cancelledIdx.isOk());
     QVERIFY(cancelledIdx.diagnostics().cancelled);
     QCOMPARE(cancelledIdx.diagnostics().errorCode, QStringLiteral("cancelled"));
+}
+
+void tst_AiEng::testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto writeRevFile = [&](const QString& name, const QByteArray& content) -> QString {
+        const QString path = QDir(tmp.path()).filePath(name);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return {};
+        }
+        f.write(content);
+        return path;
+    };
+
+    const QString basePath = QDir(tmp.path()).filePath(QStringLiteral("eng03_base.ifc"));
+    QString ioErr;
+    QVERIFY2(AiIfcSyntheticCorpus::writeSyntheticIfc4(basePath, &ioErr), qPrintable(ioErr));
+
+    QFile baseFile(basePath);
+    QVERIFY(baseFile.open(QIODevice::ReadOnly));
+    QString renumberedText = QString::fromUtf8(baseFile.readAll());
+    renumberedText.replace(QRegularExpression(QStringLiteral("#(\\d+)")),
+                           QStringLiteral("#9\\1"));
+    const QString renumPath = writeRevFile(QStringLiteral("eng03_renumbered.ifc"), renumberedText.toUtf8());
+    QVERIFY(!renumPath.isEmpty());
+
+    AiIfcLoadOptions optOld;
+    optOld.fileId = QStringLiteral("f-eng03");
+    optOld.revisionId = QStringLiteral("rev-1");
+    const AiIfcModelIndex baseIdx = AiIfcModelIndex::loadFromFile(basePath, optOld);
+    QVERIFY2(baseIdx.isOk(), qPrintable(baseIdx.diagnostics().errorMessage));
+
+    AiIfcLoadOptions optRenum;
+    optRenum.fileId = QStringLiteral("f-eng03");
+    optRenum.revisionId = QStringLiteral("rev-1-renum");
+    const AiIfcModelIndex renumIdx = AiIfcModelIndex::loadFromFile(renumPath, optRenum);
+    QVERIFY2(renumIdx.isOk(), qPrintable(renumIdx.diagnostics().errorMessage));
+
+    // 1. Pure STEP #id renumbering produces ZERO semantic changes
+    const AiIfcDiffReport renumDiff = AiIfcRevisionDiffer::compare(baseIdx, renumIdx);
+    QVERIFY2(renumDiff.ok, qPrintable(renumDiff.errorMessage));
+    QCOMPARE(renumDiff.entries.size(), 0);
+    QCOMPARE(renumDiff.addedCount, 0);
+    QCOMPARE(renumDiff.removedCount, 0);
+    QCOMPARE(renumDiff.movedCount, 0);
+    QVERIFY(renumDiff.matchedCount >= 3);
+    QCOMPARE(renumDiff.unchangedCount, renumDiff.matchedCount);
+    QCOMPARE(renumDiff.stepRenumberedCount, renumDiff.matchedCount);
+
+    // 2. Semantic revision diff across GlobalId with added, removed, moved, storey/type/prop/qty changes
+    const QByteArray rev1Ifc =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('DiffRev1'),'2;1');\n"
+        "FILE_NAME('rev1.ifc','2026-01-01',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('0000000000000000000500',$,'P',$,$,$,$,$,#2);\n"
+        "#2=IFCUNITASSIGNMENT((#3));\n"
+        "#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#12=IFCLOCALPLACEMENT($,#11);\n"
+        "#13=IFCBUILDING('0000000000000000000501',$,'B',$,$,#12,$,$,.ELEMENT.,$,$,$);\n"
+        "#14=IFCBUILDINGSTOREY('0000000000000000000502',$,'L1',$,$,#12,$,$,.ELEMENT.,0.);\n"
+        "#15=IFCBUILDINGSTOREY('0000000000000000000503',$,'L2',$,$,#12,$,$,.ELEMENT.,3.5);\n"
+        "#16=IFCCARTESIANPOINT((2.,0.,0.));\n"
+        "#17=IFCAXIS2PLACEMENT3D(#16,$,$);\n"
+        "#18=IFCLOCALPLACEMENT(#12,#17);\n"
+        "#19=IFCWALLTYPE('0000000000000000000504',$,'Wall-150',$,$,$,$,$,$,.STANDARD.);\n"
+        "#20=IFCWALLTYPE('0000000000000000000505',$,'Wall-250',$,$,$,$,$,$,.STANDARD.);\n"
+        "#30=IFCWALL('GID_MOVE_0000000000001',$,'MovedWall',$,'Wall-150',#18,$,$,.STANDARD.);\n"
+        "#31=IFCWALL('GID_REM_00000000000002',$,'RemovedWall',$,'Wall-150',#12,$,$,.STANDARD.);\n"
+        "#32=IFCWALL('GID_META_0000000000003',$,'MetaWall',$,'Wall-150',#12,$,$,.STANDARD.);\n"
+        "#40=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000510',$,$,$,(#30,#31,#32),#14);\n"
+        "#41=IFCRELDEFINESBYTYPE('0000000000000000000511',$,$,$,(#30,#31,#32),#19);\n"
+        "#42=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI 60'),$);\n"
+        "#43=IFCPROPERTYSET('0000000000000000000512',$,'Pset_WallCommon',$,(#42));\n"
+        "#44=IFCRELDEFINESBYPROPERTIES('0000000000000000000513',$,$,$,(#32),#43);\n"
+        "#45=IFCQUANTITYVOLUME('NetVolume',$,$,1.500,$);\n"
+        "#46=IFCELEMENTQUANTITY('0000000000000000000514',$,'BaseQuantities',$,$,(#45));\n"
+        "#47=IFCRELDEFINESBYPROPERTIES('0000000000000000000515',$,$,$,(#32),#46);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n";
+
+    const QByteArray rev2Ifc =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('DiffRev2'),'2;1');\n"
+        "FILE_NAME('rev2.ifc','2026-01-02',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('0000000000000000000500',$,'P',$,$,$,$,$,#2);\n"
+        "#2=IFCUNITASSIGNMENT((#3));\n"
+        "#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#12=IFCLOCALPLACEMENT($,#11);\n"
+        "#13=IFCBUILDING('0000000000000000000501',$,'B',$,$,#12,$,$,.ELEMENT.,$,$,$);\n"
+        "#14=IFCBUILDINGSTOREY('0000000000000000000502',$,'L1',$,$,#12,$,$,.ELEMENT.,0.);\n"
+        "#15=IFCBUILDINGSTOREY('0000000000000000000503',$,'L2',$,$,#12,$,$,.ELEMENT.,3.5);\n"
+        "#116=IFCCARTESIANPOINT((3.25,0.,0.));\n" // Moved by +1.25 m
+        "#117=IFCAXIS2PLACEMENT3D(#116,$,$);\n"
+        "#118=IFCLOCALPLACEMENT(#12,#117);\n"
+        "#19=IFCWALLTYPE('0000000000000000000504',$,'Wall-150',$,$,$,$,$,$,.STANDARD.);\n"
+        "#20=IFCWALLTYPE('0000000000000000000505',$,'Wall-250',$,$,$,$,$,$,.STANDARD.);\n"
+        "#130=IFCWALL('GID_MOVE_0000000000001',$,'MovedWall',$,'Wall-150',#118,$,$,.STANDARD.);\n"
+        "#132=IFCWALL('GID_META_0000000000003',$,'MetaWall',$,'Wall-250',#12,$,$,.STANDARD.);\n"
+        "#133=IFCWALL('GID_ADD_00000000000004',$,'AddedWall',$,'Wall-250',#12,$,$,.STANDARD.);\n"
+        "#134=IFCCOLUMN('GID_DUP_00000000000005',$,'DupA',$,$,#12,$,$,.COLUMN.);\n"
+        "#135=IFCCOLUMN('GID_DUP_00000000000005',$,'DupB',$,$,#12,$,$,.COLUMN.);\n"
+        "#40=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000510',$,$,$,(#130,#133),#14);\n"
+        "#41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000516',$,$,$,(#132),#15);\n" // Storey L1->L2
+        "#42=IFCRELDEFINESBYTYPE('0000000000000000000511',$,$,$,(#130),#19);\n"
+        "#43=IFCRELDEFINESBYTYPE('0000000000000000000517',$,$,$,(#132,#133),#20);\n"       // Type Wall-150->Wall-250
+        "#44=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI 90'),$);\n"                 // EI 60->EI 90
+        "#45=IFCPROPERTYSET('0000000000000000000512',$,'Pset_WallCommon',$,(#44));\n"
+        "#46=IFCRELDEFINESBYPROPERTIES('0000000000000000000513',$,$,$,(#132),#45);\n"
+        "#47=IFCQUANTITYVOLUME('NetVolume',$,$,2.750,$);\n"                                 // 1.500->2.750
+        "#48=IFCELEMENTQUANTITY('0000000000000000000514',$,'BaseQuantities',$,$,(#47));\n"
+        "#49=IFCRELDEFINESBYPROPERTIES('0000000000000000000515',$,$,$,(#132),#48);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n";
+
+    const QString rev1Path = writeRevFile(QStringLiteral("eng03_r1.ifc"), rev1Ifc);
+    const QString rev2Path = writeRevFile(QStringLiteral("eng03_r2.ifc"), rev2Ifc);
+    QVERIFY(!rev1Path.isEmpty() && !rev2Path.isEmpty());
+
+    AiIfcLoadOptions r1Opts{QStringLiteral("file-1"), QStringLiteral("r1")};
+    AiIfcLoadOptions r2Opts{QStringLiteral("file-1"), QStringLiteral("r2")};
+    const AiIfcModelIndex idx1 = AiIfcModelIndex::loadFromFile(rev1Path, r1Opts);
+    const AiIfcModelIndex idx2 = AiIfcModelIndex::loadFromFile(rev2Path, r2Opts);
+    QVERIFY2(idx1.isOk() && idx2.isOk(), qPrintable(idx1.diagnostics().errorMessage + idx2.diagnostics().errorMessage));
+
+    const AiIfcDiffReport diff = AiIfcRevisionDiffer::compare(idx1, idx2);
+    QVERIFY2(diff.ok, qPrintable(diff.errorMessage));
+    QCOMPARE(diff.addedCount, 1);
+    QCOMPARE(diff.removedCount, 1);
+    QCOMPARE(diff.movedCount, 1);
+    QCOMPARE(diff.storeyChangedCount, 1);
+    QCOMPARE(diff.typeChangedCount, 1);
+    QCOMPARE(diff.propertyChangedCount, 1);
+    QCOMPARE(diff.quantityChangedCount, 1);
+
+    const AiIfcDiffEntry* movedEntry = nullptr;
+    const AiIfcDiffEntry* metaEntry = nullptr;
+    for (const AiIfcDiffEntry& e : diff.entries) {
+        if (e.globalId == QStringLiteral("GID_MOVE_0000000000001")) {
+            movedEntry = &e;
+        } else if (e.globalId == QStringLiteral("GID_META_0000000000003")) {
+            metaEntry = &e;
+        }
+    }
+    QVERIFY(movedEntry != nullptr);
+    QVERIFY(movedEntry->changeKinds.contains(AiIfcDiffChangeKind::Moved));
+    QVERIFY(std::abs(movedEntry->moveDistanceMeters - 1.25) < 1e-6);
+    QVERIFY(movedEntry->hasOldAddress && movedEntry->hasNewAddress);
+    QCOMPARE(movedEntry->oldAddress.fileId, QStringLiteral("file-1"));
+    QCOMPARE(movedEntry->oldAddress.revisionId, QStringLiteral("r1"));
+    QCOMPARE(movedEntry->oldAddress.stepId, 30);
+    QCOMPARE(movedEntry->newAddress.revisionId, QStringLiteral("r2"));
+    QCOMPARE(movedEntry->newAddress.stepId, 130);
+
+    QVERIFY(metaEntry != nullptr);
+    QVERIFY(metaEntry->changeKinds.contains(AiIfcDiffChangeKind::StoreyChanged));
+    QVERIFY(metaEntry->changeKinds.contains(AiIfcDiffChangeKind::TypeChanged));
+    QVERIFY(metaEntry->changeKinds.contains(AiIfcDiffChangeKind::PropertyChanged));
+    QVERIFY(metaEntry->changeKinds.contains(AiIfcDiffChangeKind::QuantityChanged));
+    QCOMPARE(metaEntry->oldStorey, QStringLiteral("L1"));
+    QCOMPARE(metaEntry->newStorey, QStringLiteral("L2"));
+    QCOMPARE(metaEntry->oldType, QStringLiteral("Wall-150"));
+    QCOMPARE(metaEntry->newType, QStringLiteral("Wall-250"));
+
+    // 3. Duplicate GlobalId warning records all conflicting STEP IDs without overwrite
+    bool foundDupWarn = false;
+    for (const AiIfcIdentityWarning& w : diff.identityWarnings) {
+        if (w.code == QStringLiteral("duplicate_global_id") &&
+            w.globalId == QStringLiteral("GID_DUP_00000000000005")) {
+            foundDupWarn = true;
+            QVERIFY(w.stepIds.contains(134));
+            QVERIFY(w.stepIds.contains(135));
+        }
+    }
+    QVERIFY(foundDupWarn);
+
+    // 4. Unloaded/invalid revision returns ok=false
+    const AiIfcModelIndex emptyIdx;
+    const AiIfcDiffReport invalidDiff = AiIfcRevisionDiffer::compare(emptyIdx, idx2);
+    QVERIFY(!invalidDiff.ok);
+    QVERIFY(!invalidDiff.errorMessage.isEmpty());
 }
 
 QTEST_MAIN(tst_AiEng)
