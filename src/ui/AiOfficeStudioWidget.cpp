@@ -139,6 +139,9 @@ bool AiOfficeStudioWidget::inspectWordFile(const QString &docxPath, QString *err
     lines << QString();
     lines << QStringLiteral("--- Извлечённый текст ---");
     lines << model.mainBody.plainText().left(4000);
+    if (mWordOldEdit) {
+        mWordOldEdit->setText(docxPath);
+    }
     if (mWordSummaryView) {
         mWordSummaryView->setPlainText(lines.join(QLatin1Char('\n')));
     }
@@ -289,6 +292,9 @@ bool AiOfficeStudioWidget::evaluateExcelFile(const QString &xlsxPath,
             mExcelTable->setItem(r, 3, new QTableWidgetItem(c.hadCachedValue ? c.cachedValue : QStringLiteral("—")));
             mExcelTable->setItem(r, 4, new QTableWidgetItem(c.staleCache ? tr("%1 (уст. кэш)").arg(c.status) : c.status));
         }
+    }
+    if (mExcelPathEdit) {
+        mExcelPathEdit->setText(xlsxPath);
     }
     if (mExcelStatusLabel) {
         mExcelStatusLabel->setText(

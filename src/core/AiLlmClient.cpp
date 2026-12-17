@@ -2781,19 +2781,32 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
     mActiveCliProcess = proc;
     mBusy = true;
 
+    const int timeoutMs = isTest ? 35000 : 300000;
     auto *timeoutTimer = new QTimer(proc);
     timeoutTimer->setSingleShot(true);
-    connect(timeoutTimer, &QTimer::timeout, this, [this, proc, state, timeoutTimer, gen, isTest]() {
+    connect(timeoutTimer, &QTimer::timeout, this,
+            [this, proc, state, timeoutTimer, gen, isTest, profile, exePath, timeoutMs]() {
         Q_UNUSED(timeoutTimer);
         if (state->completed) return;
         state->completed = true;
         disconnect(proc, nullptr, this, nullptr);
+        state->stdoutPending.append(proc->readAllStandardOutput());
+        state->stderrBuf.append(proc->readAllStandardError());
+        const bool receivedAnyOutput =
+            !state->acc.rawStdout.trimmed().isEmpty() ||
+            !state->stdoutPending.trimmed().isEmpty() ||
+            !state->stderrBuf.trimmed().isEmpty();
+        const QString stdErrTail = QString::fromUtf8(state->stderrBuf).trimmed().right(800);
+        const QString rawOutCombined = state->acc.rawStdout + QString::fromUtf8(state->stdoutPending);
+        const QString stdOutTail = rawOutCombined.trimmed().right(800);
         AiCliSubscriptionBackend::terminateProcessTree(proc);
         if (mActiveCliProcess == proc) mActiveCliProcess.clear();
         mBusy = false;
         proc->deleteLater();
         if (gen != mRequestGen) return;
-        const QString msg = QStringLiteral("Превышено время ожидания ответа от CLI.");
+        const QString msg = AiCliSubscriptionBackend::formatCliTimeoutError(
+            profile.provider, exePath, profile.model, timeoutMs, isTest,
+            receivedAnyOutput, stdErrTail, stdOutTail);
         if (isTest) {
             emit testFinished(false, msg);
         } else {
@@ -2886,6 +2899,6 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         emit chatFinished(resp);
     });
 
-    timeoutTimer->start(isTest ? 35000 : 300000);
+    timeoutTimer->start(timeoutMs);
     AiCliSubscriptionBackend::startCliProcess(proc, exePath, args);
 }

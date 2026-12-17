@@ -16,12 +16,41 @@
 class AICORE_EXPORT AiCliSubscriptionBackend
 {
 public:
+    struct AICORE_EXPORT CliModelDiscoveryResult {
+        QList<AiModelInfo> models;
+        int discoveredCount = 0;
+        QStringList sourcePaths;
+    };
+
+    struct AICORE_EXPORT TerminalLoginSpec {
+        bool ok = false;
+        QString program;
+        QStringList arguments;
+        QString displayCommand;
+        QString error;
+        bool cliFound = false;
+    };
+
     static bool isCliProvider(AiProviderType type);
     static QString executableBaseName(AiProviderType type);
     static QString resolveExecutable(AiProviderType type, const QString &customPath = QString());
     static QString cliInstallHint(AiProviderType type);
-    static QList<AiModelInfo> loadCodexModelsCache(const QString &overrideCachePath = QString());
+    static QString loginCommandHint(AiProviderType type);
+    static QList<AiModelInfo> loadCodexModelsCache(const QString &overrideCachePath = QString(),
+                                                   QStringList *sourcePathsOut = nullptr);
+    static QList<AiModelInfo> loadClaudeModelsCache(const QString &overrideConfigPath = QString(),
+                                                    QStringList *sourcePathsOut = nullptr);
+    static QList<AiModelInfo> loadGeminiModelsCache(const QString &overrideConfigPath = QString(),
+                                                    QStringList *sourcePathsOut = nullptr);
+    static CliModelDiscoveryResult discoverModels(AiProviderType type,
+                                                  const QString &overrideConfigPath = QString());
     static QList<AiModelInfo> defaultModels(AiProviderType type);
+    static TerminalLoginSpec buildTerminalLoginSpec(AiProviderType type,
+                                                    const QString &customPath = QString());
+    static bool launchTerminalLogin(AiProviderType type,
+                                    const QString &customPath = QString(),
+                                    QString *launchedCommandOut = nullptr,
+                                    QString *errorOut = nullptr);
 
     static QStringList buildArguments(const AiProviderProfile &profile,
                                       bool isTest,
@@ -35,6 +64,14 @@ public:
                                   int exitCode,
                                   const QString &stdErr,
                                   const QString &stdOut);
+    static QString formatCliTimeoutError(AiProviderType type,
+                                         const QString &exePath,
+                                         const QString &model,
+                                         int timeoutMs,
+                                         bool isTest,
+                                         bool receivedAnyOutput,
+                                         const QString &stdErrTail = QString(),
+                                         const QString &stdOutTail = QString());
 
     struct AICORE_EXPORT StreamAccumulator {
         AiProviderType provider = AiProviderType::ClaudeCli;

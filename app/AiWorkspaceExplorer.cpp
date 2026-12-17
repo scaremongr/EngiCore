@@ -3,17 +3,22 @@
 #include <QButtonGroup>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemModel>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QProcess>
 #include <QPushButton>
+#include <QSet>
 #include <QStandardPaths>
 #include <QToolButton>
 #include <QTreeView>
@@ -42,6 +47,17 @@ bool isExcelExt(const QString &ext) { return ext == QLatin1String("xlsx") || ext
 bool isPdfExt(const QString &ext) { return ext == QLatin1String("pdf"); }
 bool isIfcExt(const QString &ext) { return ext == QLatin1String("ifc"); }
 bool isMdExt(const QString &ext) { return ext == QLatin1String("md") || ext == QLatin1String("markdown"); }
+
+QString iconForExt(const QString &ext)
+{
+    if (isCadExt(ext)) return QStringLiteral("📐");
+    if (isWordExt(ext)) return QStringLiteral("📄");
+    if (isExcelExt(ext)) return QStringLiteral("📊");
+    if (isPdfExt(ext)) return QStringLiteral("📕");
+    if (isIfcExt(ext)) return QStringLiteral("🏗");
+    if (isMdExt(ext)) return QStringLiteral("📝");
+    return QStringLiteral("📎");
+}
 
 } // namespace
 
@@ -164,6 +180,53 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
             this, &AiWorkspaceExplorer::onSelectionChanged);
 
     rootLay->addWidget(mTreeView, 1);
+
+    // Compact attached files & generated session results panel (hidden when empty)
+    mSessionFilesPanel = new QFrame(this);
+    mSessionFilesPanel->setObjectName(QStringLiteral("wsSessionFilesPanel"));
+    mSessionFilesPanel->setFrameShape(QFrame::StyledPanel);
+    mSessionFilesPanel->setVisible(false);
+    auto *sessLay = new QVBoxLayout(mSessionFilesPanel);
+    sessLay->setContentsMargins(6, 5, 6, 5);
+    sessLay->setSpacing(4);
+
+    mSessionFilesTitle = new QLabel(tr("Файлы и результаты сессии"), mSessionFilesPanel);
+    mSessionFilesTitle->setObjectName(QStringLiteral("wsSessionFilesTitle"));
+    sessLay->addWidget(mSessionFilesTitle);
+
+    mSessionFilesList = new QListWidget(mSessionFilesPanel);
+    mSessionFilesList->setObjectName(QStringLiteral("wsSessionFilesList"));
+    mSessionFilesList->setSelectionMode(QAbstractItemView::SingleSelection);
+    mSessionFilesList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    mSessionFilesList->setTextElideMode(Qt::ElideMiddle);
+    mSessionFilesList->setMaximumHeight(136);
+    mSessionFilesList->setContextMenuPolicy(Qt::CustomContextMenu);
+    mSessionFilesList->viewport()->installEventFilter(this);
+
+    connect(mSessionFilesList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        if (mIgnoreNextSessionClick) {
+            mIgnoreNextSessionClick = false;
+            return;
+        }
+        const QString path = item->data(Qt::UserRole).toString();
+        emitOpenSessionArtifactOnce(path, false);
+    });
+    connect(mSessionFilesList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        const QString path = item->data(Qt::UserRole).toString();
+        emitOpenSessionArtifactOnce(path, true);
+    });
+    connect(mSessionFilesList, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        const QString path = item->data(Qt::UserRole).toString();
+        emitOpenSessionArtifactOnce(path, true);
+    });
+    connect(mSessionFilesList, &QListWidget::customContextMenuRequested,
+            this, &AiWorkspaceExplorer::onSessionListContextMenu);
+    sessLay->addWidget(mSessionFilesList);
+
+    rootLay->addWidget(mSessionFilesPanel, 0);
 
     // Bottom quick-action strip for selected files/folders
     auto *actRow1 = new QHBoxLayout();
@@ -642,6 +705,115 @@ void AiWorkspaceExplorer::openWithSystemApp(const QString &path)
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
+bool AiWorkspaceExplorer::eventFilter(QObject *watched, QEvent *event)
+{
+    if (mSessionFilesList && watched == mSessionFilesList->viewport() &&
+        event->type() == QEvent::MouseButtonPress) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        mIgnoreNextSessionClick = (me->button() == Qt::RightButton);
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void AiWorkspaceExplorer::emitOpenSessionArtifactOnce(const QString &path, bool fromDoubleOrActivate)
+{
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return;
+    if (fromDoubleOrActivate &&
+        mLastOpenedSessionArtifactTimer.isValid() &&
+        mLastOpenedSessionArtifactTimer.elapsed() < 500 &&
+        mLastOpenedSessionArtifactPath.compare(trimmed, Qt::CaseInsensitive) == 0) {
+        return;
+    }
+    mLastOpenedSessionArtifactPath = trimmed;
+    mLastOpenedSessionArtifactTimer.restart();
+    emit openSessionArtifactRequested(trimmed);
+}
+
+void AiWorkspaceExplorer::setSessionFiles(const QStringList &attachedFiles,
+                                          const QList<QPair<QString, QString>> &generatedFiles)
+{
+    mSessionAttachedFiles = attachedFiles;
+    mSessionGeneratedFiles = generatedFiles;
+    if (!mSessionFilesList || !mSessionFilesPanel) return;
+
+    mSessionFilesList->clear();
+    QSet<QString> seenPaths;
+
+    for (const auto &gen : generatedFiles) {
+        const QString raw = gen.first.trimmed();
+        if (raw.isEmpty()) continue;
+        const QFileInfo fi(raw);
+        if (!fi.exists() || !fi.isFile()) continue;
+        const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
+        const QString normKey = absPath.toLower();
+        if (seenPaths.contains(normKey)) continue;
+        seenPaths.insert(normKey);
+
+        const QString ext = fi.suffix().trimmed().toLower();
+        const QString label = gen.second.trimmed().isEmpty() ? fi.fileName() : gen.second.trimmed();
+        auto *item = new QListWidgetItem(
+            QStringLiteral("✨ %1 %2 [результат]").arg(iconForExt(ext), label),
+            mSessionFilesList);
+        item->setData(Qt::UserRole, absPath);
+        item->setToolTip(QDir::toNativeSeparators(absPath));
+    }
+
+    for (const QString &att : attachedFiles) {
+        const QString raw = att.trimmed();
+        if (raw.isEmpty()) continue;
+        const QFileInfo fi(raw);
+        if (!fi.exists() || !fi.isFile()) continue;
+        const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
+        const QString normKey = absPath.toLower();
+        if (seenPaths.contains(normKey)) continue;
+        seenPaths.insert(normKey);
+
+        const QString ext = fi.suffix().trimmed().toLower();
+        auto *item = new QListWidgetItem(
+            QStringLiteral("%1 %2 [в чате]").arg(iconForExt(ext), fi.fileName()),
+            mSessionFilesList);
+        item->setData(Qt::UserRole, absPath);
+        item->setToolTip(QDir::toNativeSeparators(absPath));
+    }
+
+    const int count = mSessionFilesList->count();
+    if (mSessionFilesTitle) {
+        mSessionFilesTitle->setText(tr("Файлы и результаты сессии (%1)").arg(count));
+    }
+    mSessionFilesPanel->setVisible(count > 0);
+}
+
+int AiWorkspaceExplorer::sessionFilesCount() const
+{
+    return mSessionFilesList ? mSessionFilesList->count() : 0;
+}
+
+void AiWorkspaceExplorer::onSessionListContextMenu(const QPoint &pos)
+{
+    if (!mSessionFilesList) return;
+    QListWidgetItem *item = mSessionFilesList->itemAt(pos);
+    if (!item) return;
+    mSessionFilesList->setCurrentItem(item);
+    const QString path = item->data(Qt::UserRole).toString().trimmed();
+    if (path.isEmpty()) return;
+
+    const QString ext = extLowerOf(path);
+    QMenu menu(this);
+    menu.addAction(tr("Открыть"), this, [this, path]() {
+        emit openSessionArtifactRequested(path);
+    });
+    if (isCadExt(ext)) {
+        menu.addAction(tr("✏️ Открыть в CAD-студии разметки…"), this, [this, path]() {
+            emit openDrawingMarkupRequested(path);
+        });
+    }
+    menu.addAction(tr("📁 Показать в папке"), this, [this, path]() {
+        emit revealSessionArtifactRequested(path);
+    });
+    menu.exec(mSessionFilesList->viewport()->mapToGlobal(pos));
+}
+
 void AiWorkspaceExplorer::applyTheme(bool dark)
 {
     mDark = dark;
@@ -658,6 +830,11 @@ void AiWorkspaceExplorer::applyTheme(bool dark)
         "#AiWorkspaceExplorer { background-color: %1; border-right: 1px solid %3; }"
         "#wsTitle { font-weight: 600; font-size: 10pt; color: %4; }"
         "#wsPathLabel { color: %5; font-size: 8.5pt; padding: 1px 2px; }"
+        "#wsSessionFilesPanel { background-color: %2; border: 1px solid %3; border-radius: 6px; }"
+        "#wsSessionFilesTitle { font-weight: 600; font-size: 8.5pt; color: %4; }"
+        "QListWidget#wsSessionFilesList { background-color: transparent; color: %4; border: none; outline: 0; font-size: 8.5pt; }"
+        "QListWidget#wsSessionFilesList::item { padding: 3px 4px; border-radius: 4px; }"
+        "QListWidget#wsSessionFilesList::item:selected { background-color: %6; color: #ffffff; }"
         "QLineEdit { background-color: %2; color: %4; border: 1px solid %3; border-radius: 5px; padding: 4px 8px; }"
         "QLineEdit:focus { border-color: %6; }"
         "QTreeView { background-color: %2; color: %4; border: 1px solid %3; border-radius: 6px; outline: 0; }"
