@@ -7,6 +7,7 @@
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
+#include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiSpatialClashEngine.h"
 
 #include <QDir>
@@ -31,6 +32,7 @@ private slots:
     void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
     void testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck();
     void testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch();
+    void testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -920,6 +922,55 @@ void tst_AiEng::testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoord
     QVERIFY(fCrs != nullptr);
     QCOMPARE(fCrs->kind, AiSpatialClashKind::CoordinateSystemMismatch);
     QVERIFY(!fCrs->isConfirmedClash);
+}
+
+void tst_AiEng::testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown()
+{
+    const QList<AiMepSourceSegment> crossingSegs{
+        AiMepSourceSegment{QStringLiteral("SEG-H"), QStringLiteral("H_10"), QStringLiteral("CABLE"), AiVec3d{0.0, 5.0, 0.0}, AiVec3d{10.0, 5.0, 0.0}},
+        AiMepSourceSegment{QStringLiteral("SEG-V"), QStringLiteral("H_11"), QStringLiteral("CABLE"), AiVec3d{5.0, 0.0, 0.0}, AiVec3d{5.0, 10.0, 0.0}}
+    };
+    AiMepExtractOptions opts;
+    opts.designReserveFactor = 1.15;
+    opts.lengthRoundingDecimals = 2;
+
+    // 1. Crossing lines WITHOUT connector must NOT merge into 1 component
+    const AiMepGraphResult noConn = AiMepGraphExtractor::extract(crossingSegs, {}, opts);
+    QVERIFY2(noConn.ok, qPrintable(noConn.errorMessage));
+    QCOMPARE(noConn.components.size(), 2);
+    QCOMPARE(noConn.unlinkedCrossingCount, 1);
+
+    // 2. Same crossing WITH explicit CrossFitting connector MUST merge into 1 component
+    const QList<AiMepExplicitConnector> conns{
+        AiMepExplicitConnector{QStringLiteral("CONN-X1"), QStringLiteral("H_CONN"), AiMepConnectorKind::CrossFitting, AiVec3d{5.0, 5.0, 0.0}, QStringLiteral("CABLE")}
+    };
+    const AiMepGraphResult withConn = AiMepGraphExtractor::extract(crossingSegs, conns, opts);
+    QVERIFY2(withConn.ok, qPrintable(withConn.errorMessage));
+    QCOMPARE(withConn.components.size(), 1);
+    QCOMPARE(withConn.unlinkedCrossingCount, 0);
+    const AiMepGraphComponent& merged = withConn.components.first();
+    QVERIFY(merged.highlightHandles.contains(QStringLiteral("H_10")));
+    QVERIFY(merged.highlightHandles.contains(QStringLiteral("H_11")));
+    QVERIFY(merged.highlightHandles.contains(QStringLiteral("H_CONN")));
+    QVERIFY(std::abs(merged.rawSourceLengthM - 20.0) < 1e-6);
+    QVERIFY(std::abs(merged.designAdjustedLengthM - 23.0) < 1e-6);
+    QCOMPARE(merged.roundedDesignLengthM, 23.0);
+
+    // 3. Double-line duct wall pair collapsed to single length with both handles retained
+    const QList<AiMepSourceSegment> dblSegs{
+        AiMepSourceSegment{QStringLiteral("DUCT-A"), QStringLiteral("H_W1"), QStringLiteral("HVAC"), AiVec3d{0.0, 0.0, 0.0}, AiVec3d{12.34, 0.0, 0.0}, 0.4, true, QStringLiteral("PAIR-1")},
+        AiMepSourceSegment{QStringLiteral("DUCT-B"), QStringLiteral("H_W2"), QStringLiteral("HVAC"), AiVec3d{0.0, 0.4, 0.0}, AiVec3d{12.34, 0.4, 0.0}, 0.4, true, QStringLiteral("PAIR-1")}
+    };
+    const AiMepGraphResult dblRes = AiMepGraphExtractor::extract(dblSegs, {}, opts);
+    QVERIFY(dblRes.ok);
+    QCOMPARE(dblRes.collapsedDoubleLinePairs, 1);
+    QCOMPARE(dblRes.components.size(), 1);
+    const AiMepGraphComponent& dc = dblRes.components.first();
+    QVERIFY(std::abs(dc.rawSourceLengthM - 12.34) < 1e-6);
+    QVERIFY(std::abs(dc.designAdjustedLengthM - (12.34 * 1.15)) < 1e-6); // 14.191
+    QCOMPARE(dc.roundedDesignLengthM, 14.19);
+    QVERIFY(dc.highlightHandles.contains(QStringLiteral("H_W1")));
+    QVERIFY(dc.highlightHandles.contains(QStringLiteral("H_W2")));
 }
 
 QTEST_MAIN(tst_AiEng)
