@@ -12,6 +12,7 @@
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -23,6 +24,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -42,6 +44,9 @@
 
 bool AiSettingsDialog::isProfileReadyForChat(const AiProviderProfile &profile)
 {
+    if (AiLlmClient::isCliSubscriptionProvider(profile.provider)) {
+        return true;
+    }
     if (profile.provider == AiProviderType::Ollama || profile.provider == AiProviderType::LmStudioOrVllm) {
         return !profile.baseUrl.trimmed().isEmpty();
     }
@@ -191,6 +196,7 @@ QList<AiProviderProfile> AiSettingsDialog::loadProfilesFromSettings(QSettings &s
     };
 
     QList<AiProviderProfile> profiles;
+    const bool initialized = s.value("profilesInitialized", false).toBool();
     const QStringList savedOrder = s.value("profileOrder").toStringList();
     if (!savedOrder.isEmpty()) {
         QSet<QString> seen;
@@ -206,17 +212,30 @@ QList<AiProviderProfile> AiSettingsDialog::loadProfilesFromSettings(QSettings &s
             }
             profiles.append(p);
         }
-    }
-
-    if (profiles.isEmpty()) {
-        // Legacy first-time migration: preserve all built-in presets and their saved keys/models
-        profiles = presets;
-        for (auto &p : profiles) {
+    } else if (!initialized) {
+        // Legacy pre-profileOrder migration: import only profiles that already have saved user keys/custom config
+        for (const auto &pr : presets) {
+            if (!s.childGroups().contains(QStringLiteral("profile_") + pr.id)) {
+                continue;
+            }
+            AiProviderProfile p = pr;
             readProfileFields(p);
+            const bool hasUserKey = !p.apiKey.trimmed().isEmpty();
+            const bool hasCustomModel = !p.model.trimmed().isEmpty() && p.model.trimmed() != pr.model.trimmed();
+            const bool hasCustomUrl = !p.baseUrl.trimmed().isEmpty() && p.baseUrl.trimmed() != pr.baseUrl.trimmed();
+            if (hasUserKey || hasCustomModel || hasCustomUrl) {
+                profiles.append(p);
+            }
         }
     }
 
     // Resolve active & helper indices by stable profile ID first, falling back to legacy integer index
+    if (profiles.isEmpty()) {
+        activeIndexOut = -1;
+        helperIndexOut = -1;
+        return profiles;
+    }
+
     activeIndexOut = -1;
     const QString activeId = s.value("activeProfileId").toString().trimmed();
     if (!activeId.isEmpty()) {
@@ -269,8 +288,9 @@ void AiSettingsDialog::saveProfilesToSettings(QSettings &s,
         s.setValue("maxOutputTokens", p.maxOutputTokens);
         s.endGroup();
     }
+    s.setValue("profilesInitialized", true);
     s.setValue("profileOrder", order);
-    const int safeActive = profiles.isEmpty() ? 0 : qBound(0, activeIndex, profiles.size() - 1);
+    const int safeActive = profiles.isEmpty() ? -1 : qBound(0, activeIndex, profiles.size() - 1);
     const int safeHelper = (helperIndex >= 0 && helperIndex < profiles.size()) ? helperIndex : -1;
     s.setValue("activeProfileIndex", safeActive);
     s.setValue("helperProfileIndex", safeHelper);
@@ -461,10 +481,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     , mData(initial)
 {
     if (mData.profiles.isEmpty()) {
-        mData.profiles = AiLlmClient::builtInPresets();
-        mData.activeProfileIndex = 0;
+        mData.activeProfileIndex = -1;
+        mData.helperProfileIndex = -1;
+        mEditedIdx = -1;
+    } else {
+        mData.activeProfileIndex = qBound(0, mData.activeProfileIndex, mData.profiles.size() - 1);
+        mEditedIdx = qBound(0, mData.activeProfileIndex, mData.profiles.size() - 1);
     }
-    mData.activeProfileIndex = qBound(0, mData.activeProfileIndex, mData.profiles.size() - 1);
 
     setWindowTitle(tr("Настройки ИИ-Инженера"));
     resize(880, 650);
@@ -498,13 +521,20 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     listGroupLay->addWidget(listHeaderLabel, 0);
 
     auto *profilesList = new QListWidget(leftCol);
+    mProfilesList = profilesList;
+    profilesList->setObjectName(QStringLiteral("aiSettingsProfilesList"));
     profilesList->setAlternatingRowColors(false);
     profilesList->setUniformItemSizes(false);
     profilesList->setWordWrap(false);
     profilesList->setSpacing(2);
     profilesList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     profilesList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    profilesList->setToolTip(tr("Клик — редактировать профиль; двойной клик — сделать профилем по умолчанию"));
+    profilesList->setContextMenuPolicy(Qt::CustomContextMenu);
+    profilesList->installEventFilter(this);
+    profilesList->setToolTip(tr(
+        "Клик / ↑↓ — выбрать профиль; двойной клик или Пробел — сделать активным;\n"
+        "Insert / Ctrl+N — добавить; F2 — переименовать; Ctrl+D — дублировать;\n"
+        "Alt+↑ / Alt+↓ — переместить выше/ниже; Del — удалить"));
     listGroupLay->addWidget(profilesList, 1);
 
     // Row 1 under list: + Добавить | ⧉ Копия
@@ -513,12 +543,14 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     profTopBtns->setSpacing(4);
 
     auto *addProfileBtn = new QPushButton(tr("+ Добавить"), leftCol);
-    addProfileBtn->setToolTip(tr("Создать новый профиль из шаблона провайдера (ключ того же провайдера подставится автоматически)"));
+    addProfileBtn->setObjectName(QStringLiteral("aiSettingsAddProfileBtn"));
+    addProfileBtn->setToolTip(tr("Создать новый профиль (подписка CLI, локальный сервер или API) · Insert"));
     auto *addProfileMenu = new QMenu(addProfileBtn);
     addProfileBtn->setMenu(addProfileMenu);
 
     auto *dupProfileBtn = new QPushButton(tr("⧉ Копия"), leftCol);
-    dupProfileBtn->setToolTip(tr("Дублировать выбранный профиль вместе с URL и API-ключом (удобно для нескольких моделей OpenRouter)"));
+    dupProfileBtn->setObjectName(QStringLiteral("aiSettingsDupProfileBtn"));
+    dupProfileBtn->setToolTip(tr("Дублировать выбранный профиль (Ctrl+D)"));
 
     profTopBtns->addWidget(addProfileBtn, 1);
     profTopBtns->addWidget(dupProfileBtn, 1);
@@ -530,20 +562,24 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     profBottomBtns->setSpacing(4);
 
     auto *setActiveBtn = new QPushButton(tr("★ Активный"), leftCol);
+    setActiveBtn->setObjectName(QStringLiteral("aiSettingsSetActiveBtn"));
     setActiveBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    setActiveBtn->setToolTip(tr("Назначить выбранный профиль активным по умолчанию"));
+    setActiveBtn->setToolTip(tr("Назначить выбранный профиль активным по умолчанию (Пробел)"));
 
     auto *moveUpBtn = new QPushButton(QStringLiteral("↑"), leftCol);
+    moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
     moveUpBtn->setFixedWidth(28);
-    moveUpBtn->setToolTip(tr("Переместить профиль выше"));
+    moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
 
     auto *moveDownBtn = new QPushButton(QStringLiteral("↓"), leftCol);
+    moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
     moveDownBtn->setFixedWidth(28);
-    moveDownBtn->setToolTip(tr("Переместить профиль ниже"));
+    moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
 
     auto *delProfileBtn = new QPushButton(QStringLiteral("🗑"), leftCol);
+    delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
     delProfileBtn->setFixedWidth(30);
-    delProfileBtn->setToolTip(tr("Удалить выбранный профиль"));
+    delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
 
     profBottomBtns->addWidget(setActiveBtn, 1);
     profBottomBtns->addWidget(moveUpBtn, 0);
@@ -558,6 +594,20 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     rightCol->setContentsMargins(0, 0, 0, 0);
     rightCol->setSpacing(8);
 
+    auto *emptyStateLabel = new QLabel(
+        tr("<b>Список профилей пуст.</b> Нажмите «<b>+ Добавить</b>» слева (или клавишу <b>Insert</b>), "
+           "чтобы подключить <b>подписку через CLI</b> (Claude Code, OpenAI Codex, Gemini CLI), "
+           "<b>локальный сервер</b> (Ollama, LM Studio / vLLM) или <b>облачный API</b>."),
+        modelsTab);
+    emptyStateLabel->setObjectName(QStringLiteral("aiSettingsEmptyStateLabel"));
+    emptyStateLabel->setWordWrap(true);
+    emptyStateLabel->setFrameShape(QFrame::StyledPanel);
+    emptyStateLabel->setMargin(10);
+    emptyStateLabel->setStyleSheet(QStringLiteral(
+        "QLabel#aiSettingsEmptyStateLabel { background-color: #f8fafc; color: #334155; border: 1px dashed #94a3b8; border-radius: 6px; }"));
+    emptyStateLabel->setVisible(mData.profiles.isEmpty());
+    rightCol->addWidget(emptyStateLabel, 0);
+
     // Group 1: Connection & Model
     auto *connGroup = new QGroupBox(tr("Подключение и модель"), modelsTab);
     connGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
@@ -570,28 +620,56 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     form->setRowWrapPolicy(QFormLayout::DontWrapRows);
 
     auto *profileNameEdit = new QLineEdit(connGroup);
-    profileNameEdit->setPlaceholderText(tr("Например: OpenRouter · DeepSeek V3.2"));
+    profileNameEdit->setObjectName(QStringLiteral("aiSettingsProfileNameEdit"));
+    profileNameEdit->setPlaceholderText(tr("Например: Claude Code CLI · Sonnet"));
     profileNameEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
     auto *providerTypeCombo = new QComboBox(connGroup);
+    providerTypeCombo->setObjectName(QStringLiteral("aiSettingsProviderCombo"));
     providerTypeCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     providerTypeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     providerTypeCombo->setMinimumContentsLength(12);
-    for (int pt = static_cast<int>(AiProviderType::Ollama); pt <= static_cast<int>(AiProviderType::CustomOpenAi); ++pt) {
+    for (int pt = static_cast<int>(AiProviderType::Ollama); pt <= static_cast<int>(AiProviderType::GeminiCli); ++pt) {
         const auto t = static_cast<AiProviderType>(pt);
         providerTypeCombo->addItem(AiLlmClient::providerTypeName(t), pt);
     }
 
-    auto *urlEdit = new QLineEdit(connGroup);
+    auto *urlLabel = new QLabel(tr("Адрес сервера (URL):"), connGroup);
+    auto *urlRowWidget = new QWidget(connGroup);
+    auto *urlRow = new QHBoxLayout(urlRowWidget);
+    urlRow->setContentsMargins(0, 0, 0, 0);
+    urlRow->setSpacing(4);
+    auto *urlEdit = new QLineEdit(urlRowWidget);
+    urlEdit->setObjectName(QStringLiteral("aiSettingsUrlEdit"));
     urlEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *urlBrowseBtn = new QToolButton(urlRowWidget);
+    urlBrowseBtn->setObjectName(QStringLiteral("aiSettingsCliBrowseBtn"));
+    urlBrowseBtn->setText(QStringLiteral("…"));
+    urlBrowseBtn->setFixedSize(26, 24);
+    urlBrowseBtn->setToolTip(tr("Выбрать исполняемый файл CLI (*.exe, *.cmd, *.bat)"));
+    urlBrowseBtn->setVisible(false);
+    connect(urlBrowseBtn, &QToolButton::clicked, this, [this, urlEdit]() {
+        const QString chosen = QFileDialog::getOpenFileName(
+            this,
+            tr("Выберите исполняемый файл CLI"),
+            urlEdit->text().trimmed(),
+            tr("Исполняемые файлы (*.exe *.cmd *.bat);;Все файлы (*)"));
+        if (!chosen.isEmpty()) {
+            urlEdit->setText(chosen);
+        }
+    });
+    urlRow->addWidget(urlEdit, 1);
+    urlRow->addWidget(urlBrowseBtn, 0);
 
-    auto *keyRow = new QHBoxLayout();
+    auto *keyRowWidget = new QWidget(connGroup);
+    keyRowWidget->setObjectName(QStringLiteral("aiSettingsKeyRowWidget"));
+    auto *keyRow = new QHBoxLayout(keyRowWidget);
     keyRow->setContentsMargins(0, 0, 0, 0);
     keyRow->setSpacing(4);
-    auto *keyEdit = new QLineEdit(connGroup);
+    auto *keyEdit = new QLineEdit(keyRowWidget);
     keyEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     keyEdit->setEchoMode(QLineEdit::Password);
-    auto *revealKeyBtn = new QToolButton(connGroup);
+    auto *revealKeyBtn = new QToolButton(keyRowWidget);
     revealKeyBtn->setText(QStringLiteral("👁"));
     revealKeyBtn->setCheckable(true);
     revealKeyBtn->setFixedSize(26, 24);
@@ -622,8 +700,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     form->addRow(tr("Название профиля:"), profileNameEdit);
     form->addRow(tr("Тип провайдера:"), providerTypeCombo);
-    form->addRow(tr("Адрес сервера (URL):"), urlEdit);
-    form->addRow(tr("API-ключ:"), keyRow);
+    form->addRow(urlLabel, urlRowWidget);
+    form->addRow(tr("API-ключ:"), keyRowWidget);
     form->addRow(tr("Модель:"), modelRow);
     form->addRow(extraLabel, extraEdit);
     rightCol->addWidget(connGroup, 0);
@@ -1383,23 +1461,37 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                   isActive ? tr("\n★ Активный профиль по умолчанию") : QString()));
     };
 
-    auto rebuildProfilesList = [this, profilesList, refreshProfileListItem, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn, rebuildHelperCombo](int selectIdx) {
+    auto rebuildProfilesList = [this, profilesList, refreshProfileListItem,
+                                emptyStateLabel, connGroup, paramsGroup, infoFrame,
+                                testBtn, refreshModelsBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn,
+                                rebuildHelperCombo](int selectIdx) {
         profilesList->blockSignals(true);
         profilesList->clear();
         for (int i = 0; i < mData.profiles.size(); ++i) {
             profilesList->addItem(QString());
             refreshProfileListItem(i);
         }
-        const int clamped = qBound(0, selectIdx, qMax(0, mData.profiles.size() - 1));
-        if (clamped < profilesList->count()) {
+        const bool hasProfiles = !mData.profiles.isEmpty();
+        const int clamped = hasProfiles ? qBound(0, selectIdx, mData.profiles.size() - 1) : -1;
+        if (clamped >= 0 && clamped < profilesList->count()) {
             profilesList->setCurrentRow(clamped);
         }
         profilesList->blockSignals(false);
-        delProfileBtn->setEnabled(mData.profiles.size() > 1);
-        moveUpBtn->setEnabled(clamped > 0);
-        moveDownBtn->setEnabled(clamped + 1 < mData.profiles.size());
-        setActiveBtn->setEnabled(clamped != mData.activeProfileIndex);
-        setActiveBtn->setText(clamped == mData.activeProfileIndex ? tr("★ Активный") : tr("☆ Сделать активным"));
+        emptyStateLabel->setVisible(!hasProfiles);
+        connGroup->setEnabled(hasProfiles);
+        paramsGroup->setEnabled(hasProfiles);
+        infoFrame->setEnabled(hasProfiles);
+        testBtn->setEnabled(hasProfiles);
+        refreshModelsBtn->setEnabled(hasProfiles);
+        dupProfileBtn->setEnabled(hasProfiles);
+        delProfileBtn->setEnabled(hasProfiles);
+        moveUpBtn->setEnabled(hasProfiles && clamped > 0);
+        moveDownBtn->setEnabled(hasProfiles && clamped + 1 < mData.profiles.size());
+        setActiveBtn->setEnabled(hasProfiles && clamped != mData.activeProfileIndex);
+        setActiveBtn->setText((hasProfiles && clamped == mData.activeProfileIndex) ? tr("★ Активный") : tr("☆ Сделать активным"));
+        if (mEvalBtn) {
+            mEvalBtn->setEnabled(hasProfiles);
+        }
         rebuildHelperCombo();
     };
 
@@ -1569,13 +1661,55 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         refreshProfileListItem(mEditedIdx);
     };
 
-    auto loadFieldsFromEdited = [this, form, profileNameEdit, providerTypeCombo, urlEdit, keyEdit, modelCombo, extraEdit, extraLabel,
+    auto loadFieldsFromEdited = [this, form, profileNameEdit, providerTypeCombo, urlLabel, urlEdit, urlBrowseBtn,
+                                 keyRowWidget, keyEdit, modelCombo, refreshModelsBtn, extraEdit, extraLabel,
                                  tempSpin, syncTempComboFromSpin, updateAutoCtxItemLabel, setCtxUiFromTokens, setMaxOutUiFromTokens,
-                                 sslIgnoreCheck, visionCheck, hintLabel, updateTierBanner,
-                                 moveUpBtn, moveDownBtn, setActiveBtn](int idx) {
-        if (idx < 0 || idx >= mData.profiles.size()) return;
+                                 sslIgnoreCheck, visionCheck, tierBanner, hintLabel, updateTierBanner,
+                                 emptyStateLabel, connGroup, paramsGroup, infoFrame,
+                                 testBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn](int idx) {
+        if (idx < 0 || idx >= mData.profiles.size()) {
+            mEditedIdx = -1;
+            profileNameEdit->blockSignals(true);
+            profileNameEdit->clear();
+            profileNameEdit->blockSignals(false);
+            urlEdit->blockSignals(true);
+            urlEdit->clear();
+            urlEdit->blockSignals(false);
+            keyEdit->blockSignals(true);
+            keyEdit->clear();
+            keyEdit->blockSignals(false);
+            extraEdit->clear();
+            modelCombo->blockSignals(true);
+            modelCombo->clear();
+            modelCombo->blockSignals(false);
+            tierBanner->clear();
+            hintLabel->clear();
+            emptyStateLabel->setVisible(true);
+            connGroup->setEnabled(false);
+            paramsGroup->setEnabled(false);
+            infoFrame->setEnabled(false);
+            testBtn->setEnabled(false);
+            refreshModelsBtn->setEnabled(false);
+            dupProfileBtn->setEnabled(false);
+            delProfileBtn->setEnabled(false);
+            moveUpBtn->setEnabled(false);
+            moveDownBtn->setEnabled(false);
+            setActiveBtn->setEnabled(false);
+            setActiveBtn->setText(tr("★ Активный"));
+            return;
+        }
+        emptyStateLabel->setVisible(false);
+        connGroup->setEnabled(true);
+        paramsGroup->setEnabled(true);
+        infoFrame->setEnabled(true);
+        testBtn->setEnabled(true);
+        refreshModelsBtn->setEnabled(true);
+        dupProfileBtn->setEnabled(true);
+        delProfileBtn->setEnabled(true);
+
         mEditedIdx = idx;
         const auto &p = mData.profiles[idx];
+        const bool isCli = AiLlmClient::isCliSubscriptionProvider(p.provider);
 
         profileNameEdit->blockSignals(true);
         profileNameEdit->setText(p.displayName);
@@ -1589,6 +1723,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         urlEdit->blockSignals(true);
         urlEdit->setText(p.baseUrl);
         urlEdit->blockSignals(false);
+        urlLabel->setText(isCli ? tr("Путь к CLI:") : tr("Адрес сервера (URL):"));
+        urlBrowseBtn->setVisible(isCli);
+        form->setRowVisible(keyRowWidget, !isCli);
+        sslIgnoreCheck->setVisible(!isCli);
+        refreshModelsBtn->setToolTip(isCli
+            ? tr("Загрузить рекомендуемый список моделей CLI")
+            : tr("Загрузить актуальный каталог моделей с сервера провайдера (/models)"));
 
         keyEdit->blockSignals(true);
         keyEdit->setText(p.apiKey);
@@ -1610,12 +1751,32 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         setActiveBtn->setEnabled(idx != mData.activeProfileIndex);
         setActiveBtn->setText(idx == mData.activeProfileIndex ? tr("★ Активный") : tr("☆ Сделать активным"));
 
-        const bool showExtraRow = (p.provider == AiProviderType::GigaChat || p.provider == AiProviderType::YandexGpt);
+        const bool showExtraRow = isCli || (p.provider == AiProviderType::GigaChat || p.provider == AiProviderType::YandexGpt);
         form->setRowVisible(extraEdit, showExtraRow);
 
         QStringList suggestedModels;
         switch (p.provider) {
+        case AiProviderType::ClaudeCli:
+        case AiProviderType::CodexCli:
+        case AiProviderType::GeminiCli: {
+            for (const auto &mi : AiLlmClient::defaultCliModels(p.provider)) {
+                suggestedModels.append(mi.id);
+            }
+            const QString exeName = (p.provider == AiProviderType::ClaudeCli) ? QStringLiteral("claude")
+                                  : (p.provider == AiProviderType::CodexCli) ? QStringLiteral("codex")
+                                                                             : QStringLiteral("gemini");
+            urlEdit->setPlaceholderText(tr("Пусто = автопоиск в PATH (%1)").arg(exeName));
+            extraLabel->setText(tr("Доп. флаги CLI:"));
+            extraEdit->setPlaceholderText(tr("Опционально (например, --max-turns 1)"));
+            const QString detected = AiLlmClient::resolveCliExecutable(p.provider, p.baseUrl);
+            const QString statusLine = detected.isEmpty()
+                ? tr("CLI «%1» пока не найден в PATH или по указанному пути.").arg(exeName)
+                : tr("Найден CLI: %1").arg(detected);
+            hintLabel->setText(statusLine + QLatin1Char('\n') + AiLlmClient::cliInstallHint(p.provider));
+            break;
+        }
         case AiProviderType::GigaChat:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"GigaChat-2-Max", "GigaChat-2-Pro", "GigaChat-2", "GigaChat-3.5-Reasoning"};
             extraLabel->setText(tr("Scope (GigaChat):"));
             extraEdit->setPlaceholderText("GIGACHAT_API_PERS / GIGACHAT_API_B2B / GIGACHAT_API_CORP");
@@ -1623,6 +1784,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("GigaChat (РФ): OAuth2-токен получается автоматически. Для экономии токенов включите «⚡ Экономия»."));
             break;
         case AiProviderType::YandexGpt:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"yandexgpt/latest", "yandexgpt-lite/latest", "qwen3-235b-a22b-fp8"};
             extraLabel->setText(tr("Folder ID (Яндекс):"));
             extraEdit->setPlaceholderText("b1gxxxxxxxxxxxxxxx");
@@ -1630,6 +1792,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("YandexGPT / AI Studio (РФ): укажите Folder ID и API Key. Для окна 32K рекомендуется «⚡ Экономия»."));
             break;
         case AiProviderType::Ollama:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"qwen3:14b", "qwen3:32b", "qwen2.5-coder:32b", "deepseek-r1:14b"};
             extraLabel->setText(tr("Доп. параметр:"));
             extraEdit->setPlaceholderText(tr("Не требуется"));
@@ -1637,6 +1800,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("Ollama (локально, NDA-safe): нажмите «Обновить» для загрузки установленных моделей."));
             break;
         case AiProviderType::OpenRouter:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {
                 "anthropic/claude-sonnet-4.5",
                 "anthropic/claude-opus-4.5",
@@ -1651,6 +1815,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("OpenRouter: нажмите «Обновить» для загрузки каталога. Нажмите «⧉» слева, чтобы создать ещё один профиль OpenRouter с другой моделью и тем же ключом."));
             break;
         case AiProviderType::DeepSeek:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"deepseek-chat", "deepseek-reasoner"};
             extraLabel->setText(tr("Доп. параметр:"));
             extraEdit->setPlaceholderText(tr("Не требуется"));
@@ -1658,6 +1823,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("DeepSeek API (Китай, прямой): поддерживаются управление рассуждениями и автоматический prefix-кэш."));
             break;
         case AiProviderType::AnthropicClaude:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"claude-sonnet-4-5", "claude-opus-4-5"};
             extraLabel->setText(tr("Доп. параметр:"));
             extraEdit->setPlaceholderText(tr("Не требуется"));
@@ -1665,6 +1831,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("Нативный Anthropic Messages API."));
             break;
         case AiProviderType::OpenAI:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"gpt-5", "gpt-5-mini", "o4-mini", "gpt-4.1"};
             extraLabel->setText(tr("Доп. параметр:"));
             extraEdit->setPlaceholderText(tr("Не требуется"));
@@ -1672,6 +1839,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("OpenAI Chat Completions API."));
             break;
         case AiProviderType::GoogleGemini:
+            urlEdit->setPlaceholderText(QString());
             suggestedModels = {"gemini-2.5-pro", "gemini-2.5-flash"};
             extraLabel->setText(tr("Доп. параметр:"));
             extraEdit->setPlaceholderText(tr("Не требуется"));
@@ -1679,6 +1847,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             hintLabel->setText(tr("Google Gemini (OpenAI-совместимый endpoint)."));
             break;
         default:
+            urlEdit->setPlaceholderText(QString());
             if (p.id.startsWith(QLatin1String("qwen_china")) || p.baseUrl.contains("dashscope", Qt::CaseInsensitive)) {
                 suggestedModels = {"qwen-plus", "qwen3-max", "qwen3.5-plus", "qwen-vl-max", "qwen-turbo"};
                 keyEdit->setPlaceholderText("sk-...");
@@ -1723,20 +1892,48 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     rebuildProfilesList(mEditedIdx);
     loadFieldsFromEdited(mEditedIdx);
 
-    // Populate "+ Добавить" template menu from builtInPresets()
-    for (const auto &tmpl : AiLlmClient::builtInPresets()) {
-        const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(tmpl);
-        QAction *act = addProfileMenu->addAction(AiPrivacyShield::tierBadge(tier) + QLatin1Char(' ') + tmpl.displayName);
-        connect(act, &QAction::triggered, this, [this, tmpl, saveFieldsToEdited, rebuildProfilesList, loadFieldsFromEdited, profileNameEdit]() {
-            saveFieldsToEdited();
-            const AiProviderProfile np = createProfileFromTemplate(tmpl, mData.profiles);
-            mData.profiles.append(np);
-            const int newIdx = mData.profiles.size() - 1;
-            rebuildProfilesList(newIdx);
-            loadFieldsFromEdited(newIdx);
-            profileNameEdit->setFocus();
-            profileNameEdit->selectAll();
-        });
+    // Populate "+ Добавить" grouped template menu from builtInPresets()
+    {
+        const QList<AiProviderProfile> allPresets = AiLlmClient::builtInPresets();
+        QList<AiProviderProfile> cliPresets, localPresets, cloudPresets;
+        for (const auto &tmpl : allPresets) {
+            if (AiLlmClient::isCliSubscriptionProvider(tmpl.provider)) {
+                cliPresets.append(tmpl);
+            } else if (tmpl.provider == AiProviderType::Ollama || tmpl.provider == AiProviderType::LmStudioOrVllm) {
+                localPresets.append(tmpl);
+            } else {
+                cloudPresets.append(tmpl);
+            }
+        }
+        auto addGroup = [&](const QString &title, const QList<AiProviderProfile> &group) {
+            if (group.isEmpty()) return;
+            addProfileMenu->addSection(title);
+            for (const auto &tmpl : group) {
+                const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(tmpl);
+                const QString badge = AiLlmClient::isCliSubscriptionProvider(tmpl.provider)
+                    ? QStringLiteral("💻")
+                    : AiPrivacyShield::tierBadge(tier);
+                QAction *act = addProfileMenu->addAction(badge + QLatin1Char(' ') + tmpl.displayName);
+                act->setData(tmpl.id);
+                connect(act, &QAction::triggered, this, [this, tmpl, saveFieldsToEdited, rebuildProfilesList, loadFieldsFromEdited, profileNameEdit]() {
+                    saveFieldsToEdited();
+                    const bool wasEmpty = mData.profiles.isEmpty();
+                    const AiProviderProfile np = createProfileFromTemplate(tmpl, mData.profiles);
+                    mData.profiles.append(np);
+                    const int newIdx = mData.profiles.size() - 1;
+                    if (wasEmpty || mData.activeProfileIndex < 0) {
+                        mData.activeProfileIndex = newIdx;
+                    }
+                    rebuildProfilesList(newIdx);
+                    loadFieldsFromEdited(newIdx);
+                    profileNameEdit->setFocus();
+                    profileNameEdit->selectAll();
+                });
+            }
+        };
+        addGroup(tr("Подписки через CLI (без API-ключа)"), cliPresets);
+        addGroup(tr("Локальные серверы (NDA-safe)"), localPresets);
+        addGroup(tr("Облачные API (по ключу)"), cloudPresets);
     }
 
     connect(dupProfileBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, rebuildProfilesList, loadFieldsFromEdited, profileNameEdit]() {
@@ -1754,10 +1951,18 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     connect(delProfileBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, rebuildProfilesList, loadFieldsFromEdited]() {
-        if (mData.profiles.size() <= 1 || mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
+        if (mData.profiles.isEmpty() || mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
         saveFieldsToEdited();
         const int rem = mEditedIdx;
         mData.profiles.removeAt(rem);
+        if (mData.profiles.isEmpty()) {
+            mData.activeProfileIndex = -1;
+            mData.helperProfileIndex = -1;
+            mEditedIdx = -1;
+            rebuildProfilesList(-1);
+            loadFieldsFromEdited(-1);
+            return;
+        }
         if (mData.activeProfileIndex == rem) {
             mData.activeProfileIndex = qBound(0, rem, mData.profiles.size() - 1);
         } else if (mData.activeProfileIndex > rem) {
@@ -1817,6 +2022,80 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     connect(profilesList, &QListWidget::itemDoubleClicked, this, [markEditedAsActive](QListWidgetItem *) {
         markEditedAsActive();
     });
+
+    mOnDeleteProfile = [delProfileBtn, profilesList]() {
+        if (delProfileBtn->isEnabled()) {
+            delProfileBtn->click();
+            profilesList->setFocus();
+        }
+    };
+    mOnDuplicateProfile = [dupProfileBtn]() {
+        if (dupProfileBtn->isEnabled()) {
+            dupProfileBtn->click();
+        }
+    };
+    mOnMoveProfileUp = [moveUpBtn, profilesList]() {
+        if (moveUpBtn->isEnabled()) {
+            moveUpBtn->click();
+            profilesList->setFocus();
+        }
+    };
+    mOnMoveProfileDown = [moveDownBtn, profilesList]() {
+        if (moveDownBtn->isEnabled()) {
+            moveDownBtn->click();
+            profilesList->setFocus();
+        }
+    };
+    mOnAddProfileMenu = [addProfileBtn]() {
+        if (addProfileBtn && addProfileBtn->menu()) {
+            addProfileBtn->menu()->popup(addProfileBtn->mapToGlobal(QPoint(0, addProfileBtn->height())));
+        }
+    };
+    mOnRenameProfile = [this, profileNameEdit]() {
+        if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
+            profileNameEdit->setFocus();
+            profileNameEdit->selectAll();
+        }
+    };
+    mOnActivateProfile = [markEditedAsActive, profilesList]() {
+        markEditedAsActive();
+        profilesList->setFocus();
+    };
+    mOnProfileContextMenu = [this, profilesList, addProfileBtn, markEditedAsActive, dupProfileBtn, moveUpBtn, moveDownBtn, delProfileBtn, profileNameEdit](const QPoint &pos) {
+        QMenu ctx(profilesList);
+        QAction *aAdd = ctx.addAction(tr("+ Добавить профиль… (Insert)"));
+        connect(aAdd, &QAction::triggered, this, [addProfileBtn]() {
+            if (addProfileBtn && addProfileBtn->menu()) {
+                addProfileBtn->menu()->popup(addProfileBtn->mapToGlobal(QPoint(0, addProfileBtn->height())));
+            }
+        });
+        if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
+            ctx.addSeparator();
+            QAction *aAct = ctx.addAction(tr("★ Сделать активным (Пробел)"));
+            aAct->setEnabled(mEditedIdx != mData.activeProfileIndex);
+            connect(aAct, &QAction::triggered, this, markEditedAsActive);
+            QAction *aRen = ctx.addAction(tr("✏ Переименовать (F2)"));
+            connect(aRen, &QAction::triggered, this, [profileNameEdit]() {
+                profileNameEdit->setFocus();
+                profileNameEdit->selectAll();
+            });
+            QAction *aDup = ctx.addAction(tr("⧉ Дублировать (Ctrl+D)"));
+            connect(aDup, &QAction::triggered, dupProfileBtn, &QPushButton::click);
+            QAction *aUp = ctx.addAction(tr("↑ Переместить выше (Alt+↑)"));
+            aUp->setEnabled(moveUpBtn->isEnabled());
+            connect(aUp, &QAction::triggered, moveUpBtn, &QPushButton::click);
+            QAction *aDown = ctx.addAction(tr("↓ Переместить ниже (Alt+↓)"));
+            aDown->setEnabled(moveDownBtn->isEnabled());
+            connect(aDown, &QAction::triggered, moveDownBtn, &QPushButton::click);
+            ctx.addSeparator();
+            QAction *aDel = ctx.addAction(tr("🗑 Удалить (Del)"));
+            connect(aDel, &QAction::triggered, delProfileBtn, &QPushButton::click);
+        }
+        ctx.exec(profilesList->viewport()->mapToGlobal(pos));
+    };
+    connect(profilesList, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        if (mOnProfileContextMenu) mOnProfileContextMenu(pos);
+    });
     connect(profilesList, &QListWidget::currentRowChanged, this, [saveFieldsToEdited, loadFieldsFromEdited](int newRow) {
         if (newRow < 0) return;
         saveFieldsToEdited();
@@ -1847,7 +2126,16 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             if (pr.provider == newProv && newDefUrl.isEmpty()) newDefUrl = pr.baseUrl;
         }
         const QString curUrl = urlEdit->text().trimmed();
-        if (curUrl.isEmpty() || (!oldDefUrl.isEmpty() && curUrl.compare(oldDefUrl, Qt::CaseInsensitive) == 0)) {
+        if (AiLlmClient::isCliSubscriptionProvider(newProv)) {
+            if (curUrl.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
+                curUrl.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)) {
+                mData.profiles[mEditedIdx].baseUrl.clear();
+            }
+            const auto cliModels = AiLlmClient::defaultCliModels(newProv);
+            if (!cliModels.isEmpty()) {
+                mData.profiles[mEditedIdx].model = cliModels.first().id;
+            }
+        } else if (curUrl.isEmpty() || (!oldDefUrl.isEmpty() && curUrl.compare(oldDefUrl, Qt::CaseInsensitive) == 0)) {
             mData.profiles[mEditedIdx].baseUrl = newDefUrl;
         }
         loadFieldsFromEdited(mEditedIdx);
@@ -1971,7 +2259,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                proxyModeCombo, proxyHostEdit, proxyUserEdit, proxyPassEdit, proxyBypassEdit,
                                webGroup, webProviderCombo, webKeyEdit, webUrlEdit, webDomainsEdit, webSslCheck, promptEdit]() {
         saveFieldsToEdited();
-        mData.activeProfileIndex = qBound(0, mData.activeProfileIndex, qMax(0, mData.profiles.size() - 1));
+        if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) {
+            mData.activeProfileIndex = -1;
+        } else {
+            mData.activeProfileIndex = qBound(0, mData.activeProfileIndex, mData.profiles.size() - 1);
+        }
         const QString helperId = helperCombo->currentData().toString();
         mData.helperProfileIndex = -1;
         if (!helperId.isEmpty()) {
@@ -2139,6 +2431,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     auto *evalBtn = new QPushButton(tr("🧪 Диагностика модели (Eval)..."), this);
+    mEvalBtn = evalBtn;
+    evalBtn->setEnabled(!mData.profiles.isEmpty());
     evalBtn->setToolTip(tr("Запустить встроенные инженерные автотесты прямо на выделенном профиле модели (все текущие правки профиля подхватятся сразу; профиль можно также переключить внутри окна тестов)."));
     connect(evalBtn, &QPushButton::clicked, this, [this, collectAllUiToData]() {
         collectAllUiToData();
@@ -2174,4 +2468,44 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     bottomRow->addStretch(1);
     bottomRow->addWidget(buttons, 0);
     rootLayout->addLayout(bottomRow, 0);
+}
+
+bool AiSettingsDialog::eventFilter(QObject *obj, QEvent *ev)
+{
+    if (obj == mProfilesList && ev->type() == QEvent::KeyPress) {
+        auto *ke = static_cast<QKeyEvent *>(ev);
+        const Qt::KeyboardModifiers mods = ke->modifiers();
+        const int key = ke->key();
+
+        if ((mods & (Qt::AltModifier | Qt::ControlModifier)) && key == Qt::Key_Up) {
+            if (mOnMoveProfileUp) mOnMoveProfileUp();
+            return true;
+        }
+        if ((mods & (Qt::AltModifier | Qt::ControlModifier)) && key == Qt::Key_Down) {
+            if (mOnMoveProfileDown) mOnMoveProfileDown();
+            return true;
+        }
+        if (mods == Qt::NoModifier && (key == Qt::Key_Delete || key == Qt::Key_Backspace)) {
+            if (mOnDeleteProfile) mOnDeleteProfile();
+            return true;
+        }
+        if ((mods == Qt::NoModifier && key == Qt::Key_Insert) ||
+            ((mods & Qt::ControlModifier) && key == Qt::Key_N)) {
+            if (mOnAddProfileMenu) mOnAddProfileMenu();
+            return true;
+        }
+        if (mods == Qt::NoModifier && key == Qt::Key_F2) {
+            if (mOnRenameProfile) mOnRenameProfile();
+            return true;
+        }
+        if ((mods & Qt::ControlModifier) && key == Qt::Key_D) {
+            if (mOnDuplicateProfile) mOnDuplicateProfile();
+            return true;
+        }
+        if (mods == Qt::NoModifier && key == Qt::Key_Space) {
+            if (mOnActivateProfile) mOnActivateProfile();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(obj, ev);
 }

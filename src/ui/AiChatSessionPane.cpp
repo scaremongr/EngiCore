@@ -772,9 +772,14 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
     });
 
     // Initialize from shared settings owned by AiChatDockWidget
-    mProfiles = sharedSettings.profiles.isEmpty() ? AiLlmClient::builtInPresets() : sharedSettings.profiles;
-    mActiveProfileIndex = qBound(0, sharedSettings.activeProfileIndex, mProfiles.size() - 1);
-    mActiveProfileId = mProfiles[mActiveProfileIndex].id;
+    mProfiles = sharedSettings.profiles;
+    if (mProfiles.isEmpty()) {
+        mActiveProfileIndex = -1;
+        mActiveProfileId.clear();
+    } else {
+        mActiveProfileIndex = qBound(0, sharedSettings.activeProfileIndex, mProfiles.size() - 1);
+        mActiveProfileId = mProfiles[mActiveProfileIndex].id;
+    }
     mHelperProfileIndex = sharedSettings.helperProfileIndex;
     mChatFontPointSize = qBound(7, sharedSettings.chatFontPointSize, 18);
     mMaxAgentSteps = qBound(5, sharedSettings.maxAgentSteps, 100);
@@ -2517,7 +2522,18 @@ void AiChatSessionPane::saveSettings()
 void AiChatSessionPane::refreshProfileComboLabels()
 {
     if (!mProfileCombo) return;
-    if (mProfiles.isEmpty()) mProfiles = AiLlmClient::builtInPresets();
+    if (mProfiles.isEmpty()) {
+        mActiveProfileIndex = -1;
+        mActiveProfileId.clear();
+        mProfileCombo->blockSignals(true);
+        mProfileCombo->clear();
+        mProfileCombo->addItem(tr("➕ Нет профилей — открыть Настройки…"), QStringLiteral("__manage_profiles__"));
+        mProfileCombo->setCurrentIndex(0);
+        mProfileCombo->setToolTip(tr("Список «Мои профили» пуст. Нажмите, чтобы открыть Настройки и добавить модель или CLI-подписку."));
+        mProfileCombo->blockSignals(false);
+        updatePrivacyBadge();
+        return;
+    }
 
     // Re-resolve active index by stable mActiveProfileId first
     if (!mActiveProfileId.isEmpty()) {
@@ -2588,6 +2604,22 @@ void AiChatSessionPane::updatePrivacyBadge()
             "Активен принудительный локальный профиль пилота (LocalPilot).\n"
             "Сетевые запросы, веб-поиск, MCP-мост, авторасписания и внешние модели отключены.\n"
             "Доступны локальное чтение документов, сверка и расчёт ведомостей без ключей ИИ."));
+        return;
+    }
+    if (mProfiles.isEmpty()) {
+        mPrivacyStatusLabel->setText(QStringLiteral("⚙️ Нет профиля"));
+        mPrivacyStatusLabel->setToolTip(tr(
+            "Список «Мои профили» пуст.\n"
+            "Откройте Настройки → «+ Добавить», чтобы подключить API-модель, локальный сервер или CLI-подписку."));
+        const bool dark = isDarkTheme();
+        const QString bg = dark ? QStringLiteral("#232933") : QStringLiteral("#f1f5f9");
+        const QString fg = dark ? QStringLiteral("#cbd5e1") : QStringLiteral("#475569");
+        const QString bd = dark ? QStringLiteral("#475569") : QStringLiteral("#cbd5e1");
+        mLastPrivacyBadgeThemeKey = (dark ? 10 : 0) + 99;
+        mPrivacyStatusLabel->setStyleSheet(QStringLiteral(
+            "QLabel#aiPrivacyStatusLabel { background-color: %1; color: %2; border: 1px solid %3; "
+            "border-radius: 4px; padding: 0px 6px; }")
+            .arg(bg, fg, bd));
         return;
     }
     const auto p = currentProfile();
@@ -2661,6 +2693,9 @@ void AiChatSessionPane::updatePrivacyBadge()
 
 AiProviderProfile AiChatSessionPane::currentProfile() const
 {
+    if (mProfiles.isEmpty()) {
+        return AiProviderProfile{};
+    }
     if (mActiveProfileIndex >= 0 && mActiveProfileIndex < mProfiles.size()) {
         return mProfiles.at(mActiveProfileIndex);
     }
@@ -8397,6 +8432,13 @@ void AiChatSessionPane::onSendClicked()
     if (text.isEmpty()) {
         return;
     }
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        appendSystemNote(tr(
+            "Не добавлено ни одного профиля модели. Откройте <b>Настройки → «+ Добавить»</b>, чтобы подключить "
+            "подписку CLI (Claude Code, OpenAI Codex, Gemini), локальный сервер или облачный API."));
+        emit settingsRequested(0);
+        return;
+    }
 
     mInputEdit->clear();
     hideQuickChoices();
@@ -11774,8 +11816,11 @@ void AiChatSessionPane::applySharedSettings(const AiSettingsData &shared,
                                             bool hasCustomSystemPrompt,
                                             bool syncProfileToGlobal)
 {
-    mProfiles = shared.profiles.isEmpty() ? AiLlmClient::builtInPresets() : shared.profiles;
-    if (syncProfileToGlobal) {
+    mProfiles = shared.profiles;
+    if (mProfiles.isEmpty()) {
+        mActiveProfileIndex = -1;
+        mActiveProfileId.clear();
+    } else if (syncProfileToGlobal) {
         mActiveProfileIndex = qBound(0, shared.activeProfileIndex, mProfiles.size() - 1);
         mActiveProfileId = mProfiles[mActiveProfileIndex].id;
     } else {

@@ -15,6 +15,7 @@
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
 #include "AiSecurityAuditWidget.h"
+#include "AiSettingsDialog.h"
 #include "AiTestFixtures.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "runtime/AiAgentRunner.h"
@@ -23,12 +24,19 @@
 #include "runtime/AiSpecialistDelegator.h"
 #include "security/AiSecurityAuditCenter.h"
 
+#include <QComboBox>
 #include <QDir>
 #include <QFrame>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QPushButton>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QSignalSpy>
@@ -80,6 +88,7 @@ private slots:
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
     void testApp06DrawingStudioSnapModesLayersAndDynamicSnapsUi();
     void testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspector();
+    void testSettingsEmptyProfilesKeyboardAndCliTemplates();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -1069,6 +1078,122 @@ void tst_AiDrawingUi::testEval02DiagnosticsStudioUiTabsHistoryBaselineAndInspect
     dlg.enqueueBatchConfigs({b1, b2});
     QTRY_COMPARE_WITH_TIMEOUT(dlg.pendingBatchCount(), 0, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(dlg.historyRunCount(), 5, 5000);
+}
+
+void tst_AiDrawingUi::testSettingsEmptyProfilesKeyboardAndCliTemplates()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Fresh QSettings starts with 0 profiles (not 10+ auto-populated presets), and roundtrips 0 profiles cleanly
+    {
+        QSettings freshSettings(tmp.filePath(QStringLiteral("fresh.ini")), QSettings::IniFormat);
+        int activeIdx = 99;
+        int helperIdx = 99;
+        const QList<AiProviderProfile> loaded = AiSettingsDialog::loadProfilesFromSettings(freshSettings, activeIdx, helperIdx);
+        QCOMPARE(loaded.size(), 0);
+        QCOMPARE(activeIdx, -1);
+        QCOMPARE(helperIdx, -1);
+
+        AiSettingsDialog::saveProfilesToSettings(freshSettings, {}, -1, -1);
+        freshSettings.sync();
+        int activeIdx2 = 99;
+        int helperIdx2 = 99;
+        const QList<AiProviderProfile> reloaded = AiSettingsDialog::loadProfilesFromSettings(freshSettings, activeIdx2, helperIdx2);
+        QCOMPARE(reloaded.size(), 0);
+        QCOMPARE(activeIdx2, -1);
+        QCOMPARE(helperIdx2, -1);
+    }
+
+    // 2. Open AiSettingsDialog with 0 profiles: list is empty, empty banner visible, CLI templates available
+    AiSettingsData emptyData;
+    AiSettingsDialog dlg(emptyData);
+    dlg.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+
+    auto *list = dlg.findChild<QListWidget *>(QStringLiteral("aiSettingsProfilesList"));
+    auto *emptyLbl = dlg.findChild<QLabel *>(QStringLiteral("aiSettingsEmptyStateLabel"));
+    auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsAddProfileBtn"));
+    auto *keyRowWidget = dlg.findChild<QWidget *>(QStringLiteral("aiSettingsKeyRowWidget"));
+    auto *nameEdit = dlg.findChild<QLineEdit *>(QStringLiteral("aiSettingsProfileNameEdit"));
+    QVERIFY(list && emptyLbl && addBtn && keyRowWidget && nameEdit);
+    QVERIFY(list->count() == 0);
+    QVERIFY(emptyLbl->isVisible());
+
+    QMenu *addMenu = addBtn->menu();
+    QVERIFY(addMenu);
+    QAction *claudeAct = nullptr;
+    QAction *codexAct = nullptr;
+    QAction *geminiAct = nullptr;
+    for (QAction *a : addMenu->actions()) {
+        const QString id = a->data().toString();
+        if (id == QLatin1String("claude_cli")) claudeAct = a;
+        else if (id == QLatin1String("codex_cli")) codexAct = a;
+        else if (id == QLatin1String("gemini_cli")) geminiAct = a;
+    }
+    QVERIFY(claudeAct && codexAct && geminiAct);
+
+    // Add Claude CLI & Codex CLI
+    claudeAct->trigger();
+    QCOMPARE(list->count(), 1);
+    QVERIFY(!emptyLbl->isVisible());
+    QVERIFY(!keyRowWidget->isVisible()); // CLI providers hide API key row
+
+    codexAct->trigger();
+    QCOMPARE(list->count(), 2);
+    QVERIFY(AiSettingsDialog::isProfileReadyForChat(dlg.resultData().profiles.at(0)));
+    QVERIFY(AiSettingsDialog::isProfileReadyForChat(dlg.resultData().profiles.at(1)));
+
+    // 3. Keyboard editing on profiles list: Alt+Up reorder, Down, Ctrl+D duplicate, F2 rename focus, Space activate, Delete down to 0
+    list->setFocus();
+    list->setCurrentRow(1); // Codex CLI
+    QTest::keyClick(list, Qt::Key_Up, Qt::AltModifier);
+    QCOMPARE(list->currentRow(), 0);
+    QCOMPARE(dlg.resultData().profiles.at(0).provider, AiProviderType::CodexCli);
+
+    QTest::keyClick(list, Qt::Key_Down, Qt::AltModifier);
+    QCOMPARE(list->currentRow(), 1);
+    QCOMPARE(dlg.resultData().profiles.at(0).provider, AiProviderType::ClaudeCli);
+
+    QTest::keyClick(list, Qt::Key_D, Qt::ControlModifier);
+    QCOMPARE(list->count(), 3);
+
+    list->setCurrentRow(2);
+    list->setFocus();
+    QTest::keyClick(list, Qt::Key_Space);
+    QCOMPARE(dlg.resultData().activeProfileIndex, 2);
+
+    list->setFocus();
+    QTest::keyClick(list, Qt::Key_F2);
+    QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(nameEdit));
+
+    list->setFocus();
+    QTest::keyClick(list, Qt::Key_Delete);
+    QCOMPARE(list->count(), 2);
+    QTest::keyClick(list, Qt::Key_Delete);
+    QCOMPARE(list->count(), 1);
+    QTest::keyClick(list, Qt::Key_Delete);
+    QCOMPARE(list->count(), 0);
+    QVERIFY(emptyLbl->isVisible());
+    QVERIFY(dlg.resultData().profiles.isEmpty());
+
+    // 4. AiChatSessionPane starts safely with 0 profiles without crashing or injecting unused presets
+    AiAgentService svc;
+    AiChatSessionPane pane(&svc, nullptr, emptyData, false, AiExecutionMode::PlanStaging, QString(), nullptr);
+    QSignalSpy settingsSpy(&pane, &AiChatSessionPane::settingsRequested);
+    const auto combos = pane.findChildren<QComboBox *>();
+    bool foundEmptyItem = false;
+    for (QComboBox *cb : combos) {
+        if (cb->count() == 1 && cb->itemData(0).toString() == QLatin1String("__manage_profiles__")) {
+            foundEmptyItem = true;
+            break;
+        }
+    }
+    QVERIFY(foundEmptyItem);
+    auto *privLbl = pane.findChild<QLabel *>(QStringLiteral("aiPrivacyStatusLabel"));
+    QVERIFY(privLbl);
+    QVERIFY(privLbl->text().contains(QStringLiteral("Нет профиля")));
+    Q_UNUSED(settingsSpy);
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

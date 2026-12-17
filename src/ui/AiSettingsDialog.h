@@ -10,6 +10,12 @@
 #include <QDialog>
 #include <QList>
 #include <QString>
+#include <functional>
+
+class QEvent;
+class QListWidget;
+class QPoint;
+class QPushButton;
 
 struct AiSettingsData {
     QList<AiProviderProfile> profiles;
@@ -64,9 +70,22 @@ public:
                                        int activeIndex,
                                        int helperIndex);
 
+protected:
+    bool eventFilter(QObject *obj, QEvent *ev) override;
+
 private:
     AiSettingsData mData;
     int mEditedIdx = 0;
+    QListWidget *mProfilesList = nullptr;
+    QPushButton *mEvalBtn = nullptr;
+    std::function<void()> mOnDeleteProfile;
+    std::function<void()> mOnDuplicateProfile;
+    std::function<void()> mOnMoveProfileUp;
+    std::function<void()> mOnMoveProfileDown;
+    std::function<void()> mOnAddProfileMenu;
+    std::function<void()> mOnRenameProfile;
+    std::function<void()> mOnActivateProfile;
+    std::function<void(const QPoint &)> mOnProfileContextMenu;
 };
 
 #endif // AISETTINGSDIALOG_H

@@ -2086,6 +2086,11 @@ QString AiPrivacyShield::unprotectSecret(const QString &storedValue)
 AiProviderTrustTier AiPrivacyShield::classifyEndpointUrl(const QString &baseUrl,
                                                          AiProviderType providerHint)
 {
+    // Subscription CLIs always send prompts to foreign cloud providers regardless of local executable path in baseUrl.
+    if (AiLlmClient::isCliSubscriptionProvider(providerHint)) {
+        return AiProviderTrustTier::ForeignCloud;
+    }
+
     const QString trimmed = baseUrl.trimmed();
     QString host;
     if (!trimmed.isEmpty()) {

@@ -218,7 +218,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
         mService = new AiAgentService(this);
         mOwnService = true;
     }
-    if (mAvailableProfiles.isEmpty()) {
+    if (mAvailableProfiles.isEmpty() && (!mConfig.profile.id.isEmpty() || !mConfig.profile.model.isEmpty())) {
         mAvailableProfiles.append(mConfig.profile);
     }
     int selectedProfIdx = -1;
@@ -232,8 +232,12 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
             }
         }
     }
-    if (selectedProfIdx < 0) selectedProfIdx = 0;
-    mConfig.profile = mAvailableProfiles[selectedProfIdx];
+    if (!mAvailableProfiles.isEmpty()) {
+        if (selectedProfIdx < 0) selectedProfIdx = 0;
+        mConfig.profile = mAvailableProfiles[selectedProfIdx];
+    } else {
+        mConfig.profile = AiProviderProfile{};
+    }
 
     mEngine = new AiEvalEngine(mService, this);
     connect(mEngine, &AiEvalEngine::caseStarted, this, &AiEvalDialog::onCaseStarted);
@@ -259,16 +263,20 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mProfileCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     mProfileCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     mProfileCombo->setMinimumContentsLength(16);
-    for (int i = 0; i < mAvailableProfiles.size(); ++i) {
-        const auto &p = mAvailableProfiles[i];
-        const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
-        const bool ready = AiSettingsDialog::isProfileReadyForChat(p);
-        const QString vis = p.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ");
-        const QString modPart = p.model.trimmed().isEmpty() ? QString() : QStringLiteral(" [%1]").arg(p.model.trimmed());
-        const QString warnPart = ready ? QString() : tr(" (нет ключа)");
-        mProfileCombo->addItem(AiPrivacyShield::tierBadge(tier) + QLatin1Char(' ') + vis + p.displayName + modPart + warnPart, i);
+    if (mAvailableProfiles.isEmpty()) {
+        mProfileCombo->addItem(tr("Нет настроенных профилей (добавьте в Настройках)"), -1);
+    } else {
+        for (int i = 0; i < mAvailableProfiles.size(); ++i) {
+            const auto &p = mAvailableProfiles[i];
+            const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
+            const bool ready = AiSettingsDialog::isProfileReadyForChat(p);
+            const QString vis = p.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ");
+            const QString modPart = p.model.trimmed().isEmpty() ? QString() : QStringLiteral(" [%1]").arg(p.model.trimmed());
+            const QString warnPart = ready ? QString() : tr(" (нет ключа)");
+            mProfileCombo->addItem(AiPrivacyShield::tierBadge(tier) + QLatin1Char(' ') + vis + p.displayName + modPart + warnPart, i);
+        }
+        mProfileCombo->setCurrentIndex(selectedProfIdx);
     }
-    mProfileCombo->setCurrentIndex(selectedProfIdx);
     profRow->addWidget(mProfileCombo, 1);
 
     profRow->addWidget(new QLabel(tr("Рассуждения:"), this));

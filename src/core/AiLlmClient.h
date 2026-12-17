@@ -7,15 +7,17 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
 #include <atomic>
 #include <functional>
 #include <memory>
 
+class QProcess;
 class QTimer;
 
-/// Supported LLM provider backends (Russian on-prem/cloud + international + local).
+/// Supported LLM provider backends (Russian on-prem/cloud + international + local + CLI subscriptions).
 enum class AiProviderType {
     Ollama = 0,
     LmStudioOrVllm,
@@ -26,7 +28,10 @@ enum class AiProviderType {
     AnthropicClaude,
     GoogleGemini,
     OpenRouter,
-    CustomOpenAi
+    CustomOpenAi,
+    ClaudeCli,
+    CodexCli,
+    GeminiCli
 };
 
 enum class AiReasoningEffort {
@@ -122,6 +127,10 @@ public:
     static QList<AiProviderProfile> builtInPresets();
     static QString providerTypeName(AiProviderType type);
     static AiProviderType providerTypeFromInt(int value);
+    static bool isCliSubscriptionProvider(AiProviderType type);
+    static QString resolveCliExecutable(AiProviderType type, const QString &customPath = QString());
+    static QString cliInstallHint(AiProviderType type);
+    static QList<AiModelInfo> defaultCliModels(AiProviderType type);
     static QString reasoningEffortLabel(AiReasoningEffort effort);
     static AiReasoningEffort reasoningEffortFromInt(int value);
     static bool isUnsupportedReasoningError(const QString &errorText);
@@ -221,6 +230,11 @@ private:
                        const QJsonArray &tools,
                        bool isTest = false,
                        const AiChatOptions &options = AiChatOptions{});
+    void sendCliSubscription(const AiProviderProfile &profile,
+                             const QJsonArray &messages,
+                             const QJsonArray &tools,
+                             bool isTest = false,
+                             const AiChatOptions &options = AiChatOptions{});
     void ensureGigaChatTokenThenRun(const AiProviderProfile &profile,
                                     std::function<void(const QString &token)> onToken,
                                     std::function<void(const QString &err)> onError);
@@ -228,6 +242,7 @@ private:
     static QList<AiModelInfo> parseModelsInfo(const QByteArray &raw, AiProviderType provider);
 
     std::shared_ptr<CancelHandle> mCancelHandle;
+    QPointer<QProcess> mActiveCliProcess;
     QTimer *mRetryTimer = nullptr;
     std::shared_ptr<PendingHttpRequest> mPendingRetryReq;
     int mPendingRetryAttempt = 0;
