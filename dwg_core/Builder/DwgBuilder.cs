@@ -158,7 +158,15 @@ namespace AiDwgCore.Builder
                                     ?? (req["sheets"] as JArray)?.OfType<JObject>().FirstOrDefault()?.Value<string>("name")
                                     ?? ((req["gost_sheet"] != null || req["sheet"] != null || req["sheets"] != null || (req.Value<bool?>("auto_sheet") ?? false)) ? "Лист 1" : "");
 
-            // 3. Top-level high-level GOST/SPDS generators in ModelSpace
+            // 3. Top-level high-level GOST/SPDS & Universal Layer 1 generators in ModelSpace
+            if (req["layout_scene"] is JObject layoutSceneObj)
+            {
+                createdModelEntities += UniversalLayout2dRenderer.Generate(
+                    doc, doc.ModelSpace, layoutSceneObj, modelScale,
+                    !string.IsNullOrEmpty(firstSheetName) ? deferredPaperTables : null,
+                    firstSheetName).Count;
+            }
+
             if (req["spds_grid"] is JObject gridObj || (req["grid"] is JObject g2 && (gridObj = g2) != null))
             {
                 createdModelEntities += SpdsGridGenerator.Generate(doc, doc.ModelSpace, gridObj, modelScale, xAxesMap, yAxesMap).Count;
