@@ -271,8 +271,16 @@ function Test-AiCoreConfiguration {
         Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
     }
 
-    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath '' -Action {
-        Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
+    $ctestLastLog = Join-Path $logs "${prefix}_ctest_last.log"
+    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath $ctestLastLog -Action {
+        try {
+            Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
+        } finally {
+            $lastTestSrc = Join-Path $build 'Testing\Temporary\LastTest.log'
+            if (Test-Path -LiteralPath $lastTestSrc) {
+                Copy-Item -LiteralPath $lastTestSrc -Destination $ctestLastLog -Force
+            }
+        }
     }
 
     $coreSlots = @(
