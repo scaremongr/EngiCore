@@ -319,6 +319,9 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");
         list << makeDesc("extract_ifc_boq", "bim", E::ReadInput, false, true, "Extract IFC BOQ (optional XLSX export)");
         list << makeDesc("diff_ifc_models", "bim", E::ReadInput, false, true, "Compare two IFC models");
+        list << makeDesc("build_ifc_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Build OpenBIM IFC4 STEP model from project_twin.json");
+        list << makeDesc("slice_ifc_to_dwg", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Slice 3D IFC plans, sections, and facades to 2D DWG");
+        list << makeDesc("render_ifc_views", "bim", E::ReadInput | E::CreateTempFile, false, true, "Render headless multi-view PNGs from 3D IFC");
         list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect Building IR v1 project_twin.json and compact digest");
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
@@ -627,6 +630,14 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
 
     if (toolName == QLatin1String("extract_ifc_boq")) {
         if (hasNonEmptyStr(normalizedArgs, "output_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("render_ifc_views")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_dir") ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         }

@@ -301,7 +301,9 @@ bool isKnownNonProductIfcClass(const QString& cls)
         || cls == QLatin1String("IFCORGANIZATION")
         || cls == QLatin1String("IFCPERSONANDORGANIZATION")
         || cls == QLatin1String("IFCAPPLICATION")
-        || cls == QLatin1String("IFCELEMENTQUANTITY");
+        || cls == QLatin1String("IFCELEMENTQUANTITY")
+        || cls == QLatin1String("IFCCLASSIFICATION")
+        || cls == QLatin1String("IFCCLASSIFICATIONREFERENCE");
 }
 
 } // namespace

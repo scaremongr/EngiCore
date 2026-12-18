@@ -646,6 +646,9 @@ void AiWorkspaceExplorer::onTreeContextMenu(const QPoint &pos)
                     tr("Проведи аудит формул и итогов в прикреплённом Excel-файле (audit_excel_formulas)."));
             });
         } else if (isIfcExt(ext)) {
+            menu.addAction(tr("🧊 Открыть в 3D-просмотрщике IFC…"), this, [this, f]() {
+                emit openIfc3dViewerRequested(f);
+            });
             menu.addAction(tr("🏗 Входной контроль IFC (МГЭ / СП 333)"), this, [this, files]() {
                 emit runPromptWithFilesRequested(
                     files,

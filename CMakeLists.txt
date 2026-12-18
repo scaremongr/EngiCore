@@ -86,6 +86,9 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiBcfIssueExporter.h
     src/core/engineering/AiCalcRegistry.h
     src/core/engineering/AiCrossSourceLinker.h
+    src/core/engineering/AiIfc2dSlicer.h
+    src/core/engineering/AiIfc3dSceneRenderer.h
+    src/core/engineering/AiIfcBuilder.h
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
     src/core/engineering/AiIfcRevisionDiffer.h
@@ -192,6 +195,9 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiBcfIssueExporter.cpp
     src/core/engineering/AiCalcRegistry.cpp
     src/core/engineering/AiCrossSourceLinker.cpp
+    src/core/engineering/AiIfc2dSlicer.cpp
+    src/core/engineering/AiIfc3dSceneRenderer.cpp
+    src/core/engineering/AiIfcBuilder.cpp
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
@@ -310,6 +316,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiDrawingMarkupDialog.h
         src/ui/AiDrawingMarkupModel.h
         src/ui/AiEvalDialog.h
+        src/ui/AiIfc3dViewerWidget.h
         src/ui/AiImageViewerDialog.h
         src/ui/AiKnowledgeBrowserWidget.h
         src/ui/AiMarkdownViewer.h
@@ -331,6 +338,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiDrawingMarkupDialog.cpp
         src/ui/AiDrawingMarkupModel.cpp
         src/ui/AiEvalDialog.cpp
+        src/ui/AiIfc3dViewerWidget.cpp
         src/ui/AiImageViewerDialog.cpp
         src/ui/AiKnowledgeBrowserWidget.cpp
         src/ui/AiMarkdownViewer.cpp

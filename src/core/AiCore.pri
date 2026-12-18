@@ -54,6 +54,9 @@ HEADERS += \
     $$PWD/engineering/AiBcfIssueExporter.h \
     $$PWD/engineering/AiCalcRegistry.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
+    $$PWD/engineering/AiIfc2dSlicer.h \
+    $$PWD/engineering/AiIfc3dSceneRenderer.h \
+    $$PWD/engineering/AiIfcBuilder.h \
     $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
@@ -159,6 +162,9 @@ SOURCES += \
     $$PWD/engineering/AiBcfIssueExporter.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \
+    $$PWD/engineering/AiIfc2dSlicer.cpp \
+    $$PWD/engineering/AiIfc3dSceneRenderer.cpp \
+    $$PWD/engineering/AiIfcBuilder.cpp \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \

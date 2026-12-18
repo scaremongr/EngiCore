@@ -1,0 +1,1182 @@
+#include "engineering/AiIfcBuilder.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QLocale>
+#include <QSaveFile>
+#include <QSet>
+#include <QStringList>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+constexpr double kMinExtentMm = 10.0;
+constexpr double kEps = 1e-6;
+
+QString fmtNum(double v)
+{
+    if (!std::isfinite(v) || std::abs(v) < 1e-6) {
+        return QStringLiteral("0.");
+    }
+    QString s = QLocale::c().toString(v, 'f', 3);
+    while (s.contains(QLatin1Char('.')) && s.endsWith(QLatin1Char('0'))) {
+        s.chop(1);
+    }
+    return s;
+}
+
+QString normKey(const QString &s)
+{
+    return s.trimmed().toLower();
+}
+
+QString stepStr(const QString &text)
+{
+    return QLatin1Char('\'') + AiIfcBuilder::encodeStepString(text) + QLatin1Char('\'');
+}
+
+QString joinRefs(const QList<int> &ids)
+{
+    if (ids.isEmpty()) {
+        return QStringLiteral("$");
+    }
+    QStringList parts;
+    parts.reserve(ids.size());
+    for (int id : ids) {
+        parts.append(QStringLiteral("#%1").arg(id));
+    }
+    return QLatin1Char('(') + parts.join(QLatin1Char(',')) + QLatin1Char(')');
+}
+
+class StepWriter
+{
+public:
+    explicit StepWriter(const QString &seedPrefix)
+        : m_seedPrefix(seedPrefix)
+    {
+    }
+
+    int add(const QString &entityName, const QString &argsBody)
+    {
+        const int id = m_nextId++;
+        m_lines.append(QStringLiteral("#%1=%2(%3);").arg(id).arg(entityName, argsBody));
+        return id;
+    }
+
+    QString nextGuid(const QString &salt)
+    {
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const QString cand = AiIfcBuilder::deterministicGlobalId(
+                QStringLiteral("%1|%2|%3|%4").arg(m_seedPrefix, salt).arg(++m_guidSeq).arg(attempt));
+            if (!m_usedGuids.contains(cand)) {
+                m_usedGuids.insert(cand);
+                return cand;
+            }
+        }
+        return AiIfcBuilder::deterministicGlobalId(QStringLiteral("%1|fallback|%2").arg(m_seedPrefix).arg(++m_guidSeq));
+    }
+
+    int addPoint3d(double x, double y, double z)
+    {
+        return add(QStringLiteral("IFCCARTESIANPOINT"),
+                   QStringLiteral("(%1,%2,%3)").arg(fmtNum(x), fmtNum(y), fmtNum(z)));
+    }
+
+    int addPoint2d(double x, double y)
+    {
+        return add(QStringLiteral("IFCCARTESIANPOINT"),
+                   QStringLiteral("(%1,%2)").arg(fmtNum(x), fmtNum(y)));
+    }
+
+    int addDir3d(double x, double y, double z)
+    {
+        return add(QStringLiteral("IFCDIRECTION"),
+                   QStringLiteral("(%1,%2,%3)").arg(fmtNum(x), fmtNum(y), fmtNum(z)));
+    }
+
+    int addAxis2Placement3d(double x, double y, double z,
+                            bool customZ = false, double zx = 0.0, double zy = 0.0, double zz = 1.0,
+                            bool customX = false, double xx = 1.0, double xy = 0.0, double xz = 0.0)
+    {
+        const int ptId = addPoint3d(x, y, z);
+        const QString zRef = customZ ? QStringLiteral("#%1").arg(addDir3d(zx, zy, zz)) : QStringLiteral("$");
+        const QString xRef = customX ? QStringLiteral("#%1").arg(addDir3d(xx, xy, xz)) : QStringLiteral("$");
+        return add(QStringLiteral("IFCAXIS2PLACEMENT3D"),
+                   QStringLiteral("#%1,%2,%3").arg(ptId).arg(zRef, xRef));
+    }
+
+    int addLocalPlacement(int parentPlacementId, int axis3dId)
+    {
+        const QString parentStr = parentPlacementId > 0
+            ? QStringLiteral("#%1").arg(parentPlacementId)
+            : QStringLiteral("$");
+        return add(QStringLiteral("IFCLOCALPLACEMENT"),
+                   QStringLiteral("%1,#%2").arg(parentStr).arg(axis3dId));
+    }
+
+    int addBoxProductShape(int bodySubCtxId,
+                           double minX, double minY, double minZ,
+                           double maxX, double maxY, double maxZ)
+    {
+        const double sx = std::max(kMinExtentMm, maxX - minX);
+        const double sy = std::max(kMinExtentMm, maxY - minY);
+        const double sz = std::max(kMinExtentMm, maxZ - minZ);
+        const double cx = (minX + maxX) * 0.5;
+        const double cy = (minY + maxY) * 0.5;
+
+        const int p2d = addPoint2d(cx, cy);
+        const int ax2d = add(QStringLiteral("IFCAXIS2PLACEMENT2D"), QStringLiteral("#%1,$").arg(p2d));
+        const int rect = add(QStringLiteral("IFCRECTANGLEPROFILEDEF"),
+                             QStringLiteral(".AREA.,$,#%1,%2,%3").arg(ax2d).arg(fmtNum(sx), fmtNum(sy)));
+        const int ax3d = addAxis2Placement3d(0.0, 0.0, minZ, true, 0.0, 0.0, 1.0, true, 1.0, 0.0, 0.0);
+        const int zDir = addDir3d(0.0, 0.0, 1.0);
+        const int solid = add(QStringLiteral("IFCEXTRUDEDAREASOLID"),
+                              QStringLiteral("#%1,#%2,#%3,%4").arg(rect).arg(ax3d).arg(zDir).arg(fmtNum(sz)));
+        const int shapeRep = add(QStringLiteral("IFCSHAPEREPRESENTATION"),
+                                 QStringLiteral("#%1,'Body','SweptSolid',(#%2)").arg(bodySubCtxId).arg(solid));
+        return add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"), QStringLiteral("$,$,(#%1)").arg(shapeRep));
+    }
+
+    int addBoolProp(const QString &name, bool val)
+    {
+        return add(QStringLiteral("IFCPROPERTYSINGLEVALUE"),
+                   QStringLiteral("%1,$,IFCBOOLEAN(%2),$")
+                       .arg(stepStr(name), val ? QStringLiteral(".T.") : QStringLiteral(".F.")));
+    }
+
+    int addLabelProp(const QString &name, const QString &val)
+    {
+        return add(QStringLiteral("IFCPROPERTYSINGLEVALUE"),
+                   QStringLiteral("%1,$,IFCLABEL(%2),$").arg(stepStr(name), stepStr(val)));
+    }
+
+    int addRealProp(const QString &name, double val)
+    {
+        return add(QStringLiteral("IFCPROPERTYSINGLEVALUE"),
+                   QStringLiteral("%1,$,IFCREAL(%2),$").arg(stepStr(name), fmtNum(val)));
+    }
+
+    void attachPropertySet(int ownerHistoryId, int elemId, const QString &psetName, const QList<int> &propIds, const QString &salt)
+    {
+        if (propIds.isEmpty() || elemId <= 0) {
+            return;
+        }
+        const int psetId = add(QStringLiteral("IFCPROPERTYSET"),
+                               QStringLiteral("%1,#%2,%3,$,%4")
+                                   .arg(stepStr(nextGuid(QStringLiteral("pset_") + salt)))
+                                   .arg(ownerHistoryId)
+                                   .arg(stepStr(psetName), joinRefs(propIds)));
+        add(QStringLiteral("IFCRELDEFINESBYPROPERTIES"),
+            QStringLiteral("%1,#%2,$,$,(#%3),#%4")
+                .arg(stepStr(nextGuid(QStringLiteral("reldef_") + salt)))
+                .arg(ownerHistoryId)
+                .arg(elemId)
+                .arg(psetId));
+    }
+
+    int addQtyLengthM(const QString &name, double valM)
+    {
+        return add(QStringLiteral("IFCQUANTITYLENGTH"),
+                   QStringLiteral("%1,$,$,%2,$").arg(stepStr(name), fmtNum(std::max(0.001, valM))));
+    }
+
+    int addQtyAreaM2(const QString &name, double valM2)
+    {
+        return add(QStringLiteral("IFCQUANTITYAREA"),
+                   QStringLiteral("%1,$,$,%2,$").arg(stepStr(name), fmtNum(std::max(0.001, valM2))));
+    }
+
+    int addQtyVolumeM3(const QString &name, double valM3)
+    {
+        return add(QStringLiteral("IFCQUANTITYVOLUME"),
+                   QStringLiteral("%1,$,$,%2,$").arg(stepStr(name), fmtNum(std::max(0.001, valM3))));
+    }
+
+    void attachQuantities(int ownerHistoryId, int elemId, const QString &qtoName, const QList<int> &qtyIds, const QString &salt)
+    {
+        if (qtyIds.isEmpty() || elemId <= 0) {
+            return;
+        }
+        const int qtoId = add(QStringLiteral("IFCELEMENTQUANTITY"),
+                              QStringLiteral("%1,#%2,%3,$,$,%4")
+                                  .arg(stepStr(nextGuid(QStringLiteral("qto_") + salt)))
+                                  .arg(ownerHistoryId)
+                                  .arg(stepStr(qtoName), joinRefs(qtyIds)));
+        add(QStringLiteral("IFCRELDEFINESBYPROPERTIES"),
+            QStringLiteral("%1,#%2,$,$,(#%3),#%4")
+                .arg(stepStr(nextGuid(QStringLiteral("relqto_") + salt)))
+                .arg(ownerHistoryId)
+                .arg(elemId)
+                .arg(qtoId));
+    }
+
+    int entityCount() const { return m_lines.size(); }
+    const QStringList &lines() const { return m_lines; }
+
+private:
+    QString m_seedPrefix;
+    int m_nextId = 1;
+    int m_guidSeq = 0;
+    QStringList m_lines;
+    QSet<QString> m_usedGuids;
+};
+
+struct FootPrintBoxMm
+{
+    bool valid = false;
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+
+    void include(double x, double y)
+    {
+        if (!valid) {
+            minX = maxX = x;
+            minY = maxY = y;
+            valid = true;
+        } else {
+            minX = std::min(minX, x);
+            minY = std::min(minY, y);
+            maxX = std::max(maxX, x);
+            maxY = std::max(maxY, y);
+        }
+    }
+
+    void includeRect(const AiRectMm &r)
+    {
+        if (!r.isValid()) return;
+        include(r.minX, r.minY);
+        include(r.maxX, r.maxY);
+    }
+};
+
+bool isExteriorWallHeuristic(const AiWallType *wt, const AiResolvedWall &rw, const FootPrintBoxMm &globalFp)
+{
+    if (wt && wt->layer.contains(QStringLiteral("Наруж"), Qt::CaseInsensitive)) {
+        return true;
+    }
+    if (rw.thicknessMm >= 280.0) {
+        return true;
+    }
+    if (globalFp.valid) {
+        const double tol = std::max(150.0, rw.thicknessMm);
+        const bool onXEdge = (std::abs(rw.startMm.xMm - globalFp.minX) <= tol && std::abs(rw.endMm.xMm - globalFp.minX) <= tol) ||
+                             (std::abs(rw.startMm.xMm - globalFp.maxX) <= tol && std::abs(rw.endMm.xMm - globalFp.maxX) <= tol);
+        const bool onYEdge = (std::abs(rw.startMm.yMm - globalFp.minY) <= tol && std::abs(rw.endMm.yMm - globalFp.minY) <= tol) ||
+                             (std::abs(rw.startMm.yMm - globalFp.maxY) <= tol && std::abs(rw.endMm.yMm - globalFp.maxY) <= tol);
+        if (onXEdge || onYEdge) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+QJsonObject AiIfcBuildResult::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("error"), error},
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(outputPath)},
+        {QStringLiteral("schema"), schema},
+        {QStringLiteral("ir_sha256"), irSha256},
+        {QStringLiteral("ifc_sha256"), ifcSha256},
+        {QStringLiteral("step_entity_count"), stepEntityCount},
+        {QStringLiteral("storey_count"), storeyCount},
+        {QStringLiteral("wall_count"), wallCount},
+        {QStringLiteral("slab_count"), slabCount},
+        {QStringLiteral("opening_void_count"), openingVoidCount},
+        {QStringLiteral("window_count"), windowCount},
+        {QStringLiteral("door_count"), doorCount},
+        {QStringLiteral("stair_count"), stairCount},
+        {QStringLiteral("roof_count"), roofCount},
+        {QStringLiteral("space_count"), spaceCount},
+        {QStringLiteral("mep_count"), mepCount},
+        {QStringLiteral("proxy_count"), proxyCount},
+        {QStringLiteral("total_element_count"), totalElementCount}
+    };
+}
+
+QString AiIfcBuilder::encodeStepString(const QString &text)
+{
+    if (text.isEmpty()) {
+        return {};
+    }
+    QString out;
+    out.reserve(text.size() * 2);
+    const int n = text.size();
+    int i = 0;
+    while (i < n) {
+        const QChar ch = text.at(i);
+        const ushort u = ch.unicode();
+        if (u == '\'') {
+            out.append(QStringLiteral("''"));
+            ++i;
+        } else if (u == '\\') {
+            out.append(QStringLiteral("\\\\"));
+            ++i;
+        } else if (u >= 32 && u <= 126) {
+            out.append(ch);
+            ++i;
+        } else {
+            out.append(QStringLiteral("\\X2\\"));
+            while (i < n) {
+                const ushort cu = text.at(i).unicode();
+                if (cu >= 32 && cu <= 126) {
+                    break;
+                }
+                out.append(QStringLiteral("%1").arg(cu, 4, 16, QLatin1Char('0')).toUpper());
+                ++i;
+            }
+            out.append(QStringLiteral("\\X0\\"));
+        }
+    }
+    return out;
+}
+
+QString AiIfcBuilder::deterministicGlobalId(const QString &seed)
+{
+    static const char kB64[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+    const QByteArray digest = QCryptographicHash::hash(seed.toUtf8(), QCryptographicHash::Sha256);
+    const unsigned char *b = reinterpret_cast<const unsigned char *>(digest.constData());
+
+    QString gid(22, QLatin1Char('0'));
+    const unsigned int top2 = static_cast<unsigned int>(b[0]) & 0x03U;
+    gid[0] = QLatin1Char(kB64[top2]);
+    int bitPos = 2;
+    for (int grp = 1; grp < 22; ++grp) {
+        unsigned int chunk = 0;
+        for (int k = 0; k < 6; ++k) {
+            const int byteIdx = (bitPos >> 3) & 15;
+            const int bitInByte = 7 - (bitPos & 7);
+            const unsigned int bit = (b[byteIdx] >> bitInByte) & 1U;
+            chunk = (chunk << 1) | bit;
+            ++bitPos;
+        }
+        gid[grp] = QLatin1Char(kB64[chunk & 63U]);
+    }
+    return gid;
+}
+
+bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
+                                       const AiIfcBuildOptions &opts,
+                                       AiIfcBuildResult &out)
+{
+    out = AiIfcBuildResult{};
+
+    const QString outPath = opts.outputPath.trimmed();
+    if (outPath.isEmpty()) {
+        out.error = QStringLiteral("Не указан путь output_path для экспорта IFC-модели.");
+        return false;
+    }
+
+    const QString schemaUp = opts.schema.trimmed().isEmpty()
+        ? QStringLiteral("IFC4")
+        : opts.schema.trimmed().toUpper();
+    if (schemaUp != QLatin1String("IFC4") && schemaUp != QLatin1String("IFC2X3")) {
+        out.error = QStringLiteral("Неподдерживаемая схема IFC «%1» (допустимы IFC4 и IFC2X3).").arg(opts.schema);
+        return false;
+    }
+
+    if (opts.failOnValidationErrors) {
+        const AiIrValidationReport val = ir.validate();
+        if (!val.ok) {
+            QStringList errs;
+            for (int i = 0; i < std::min<int>(val.errors.size(), 4); ++i) {
+                errs.append(val.errors.at(i).message);
+            }
+            out.error = QStringLiteral("Модель project_twin.json содержит ошибки валидации (%1): %2")
+                            .arg(val.errors.size())
+                            .arg(errs.join(QStringLiteral("; ")));
+            return false;
+        }
+    }
+
+    QList<AiBuildingLevel> levels = ir.levels;
+    if (levels.isEmpty()) {
+        if (ir.nodes.isEmpty()) {
+            out.error = QStringLiteral("В цифровой модели отсутствуют этажи (levels) и элементы для экспорта в IFC.");
+            return false;
+        }
+        AiBuildingLevel defLv;
+        defLv.id = QStringLiteral("L1");
+        defLv.name = QStringLiteral("Уровень 1");
+        defLv.elevationMm = 0.0;
+        defLv.slabThicknessMm = 200.0;
+        defLv.clearHeightMm = 3000.0;
+        levels.append(defLv);
+    }
+    std::sort(levels.begin(), levels.end(), [](const AiBuildingLevel &a, const AiBuildingLevel &b) {
+        return a.elevationMm < b.elevationMm;
+    });
+
+    const QString irSha = ir.computeModelSha256();
+    out.irSha256 = irSha;
+    out.schema = schemaUp;
+    out.outputPath = QDir::cleanPath(QFileInfo(outPath).absoluteFilePath());
+
+    StepWriter sw(irSha + QLatin1Char('|') + schemaUp);
+
+    // 1. Person / Organization / Application / OwnerHistory
+    const QString author = opts.author.trimmed().isEmpty() ? QStringLiteral("AiCore") : opts.author.trimmed();
+    const QString org = opts.organization.trimmed().isEmpty() ? QStringLiteral("EngiCore") : opts.organization.trimmed();
+    const int personId = sw.add(QStringLiteral("IFCPERSON"), QStringLiteral("$,%1,$,$,$,$,$,$").arg(stepStr(author)));
+    const int orgId = sw.add(QStringLiteral("IFCORGANIZATION"), QStringLiteral("$,%1,$,$,$").arg(stepStr(org)));
+    const int pOrgId = sw.add(QStringLiteral("IFCPERSONANDORGANIZATION"), QStringLiteral("#%1,#%2,$").arg(personId).arg(orgId));
+    const int appId = sw.add(QStringLiteral("IFCAPPLICATION"),
+                             QStringLiteral("#%1,'1.0','AiCore IfcBuilder','AiCore'").arg(orgId));
+    const int ownerHistId = sw.add(QStringLiteral("IFCOWNERHISTORY"),
+                                   QStringLiteral("#%1,#%2,$,.NOCHANGE.,$,$,$,1767225600").arg(pOrgId).arg(appId));
+
+    // 2. Units (SI millimetres, m2, m3, radians) + 3D Geometric Context
+    const int lenUnitId = sw.add(QStringLiteral("IFCSIUNIT"), QStringLiteral("*,.LENGTHUNIT.,.MILLI.,.METRE."));
+    const int areaUnitId = sw.add(QStringLiteral("IFCSIUNIT"), QStringLiteral("*,.AREAUNIT.,$,.SQUARE_METRE."));
+    const int volUnitId = sw.add(QStringLiteral("IFCSIUNIT"), QStringLiteral("*,.VOLUMEUNIT.,$,.CUBIC_METRE."));
+    const int angUnitId = sw.add(QStringLiteral("IFCSIUNIT"), QStringLiteral("*,.PLANEANGLEUNIT.,$,.RADIAN."));
+    const int unitAssignId = sw.add(QStringLiteral("IFCUNITASSIGNMENT"),
+                                    QStringLiteral("(#%1,#%2,#%3,#%4)").arg(lenUnitId).arg(areaUnitId).arg(volUnitId).arg(angUnitId));
+
+    const int worldAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+    const int geomCtxId = sw.add(QStringLiteral("IFCGEOMETRICREPRESENTATIONCONTEXT"),
+                                 QStringLiteral("$,'Model',3,1.E-05,#%1,$").arg(worldAxId));
+    const int bodySubCtxId = sw.add(QStringLiteral("IFCGEOMETRICREPRESENTATIONSUBCONTEXT"),
+                                    QStringLiteral("'Body','Model',*,*,*,*,#%1,$,.MODEL_VIEW.,$").arg(geomCtxId));
+
+    // 3. Spatial hierarchy: IfcProject -> IfcSite -> IfcBuilding -> IfcBuildingStorey
+    QString projTitle = ir.project.name.trimmed();
+    if (!ir.project.code.trimmed().isEmpty() &&
+        !projTitle.contains(ir.project.code.trimmed(), Qt::CaseInsensitive)) {
+        projTitle = projTitle.isEmpty()
+            ? ir.project.code.trimmed()
+            : QStringLiteral("%1 %2").arg(ir.project.code.trimmed(), projTitle);
+    }
+    if (projTitle.isEmpty()) {
+        projTitle = QStringLiteral("AiCore Project");
+    }
+    const QString bldgTitle = ir.project.name.trimmed().isEmpty()
+        ? (ir.project.code.trimmed().isEmpty() ? QStringLiteral("Building") : ir.project.code.trimmed())
+        : ir.project.name.trimmed();
+
+    const int projectId = sw.add(QStringLiteral("IFCPROJECT"),
+                                 QStringLiteral("%1,#%2,%3,$,$,$,$,(#%4),#%5")
+                                     .arg(stepStr(sw.nextGuid(QStringLiteral("project"))))
+                                     .arg(ownerHistId)
+                                     .arg(stepStr(projTitle))
+                                     .arg(geomCtxId)
+                                     .arg(unitAssignId));
+
+    const int sitePlaceId = sw.addLocalPlacement(0, sw.addAxis2Placement3d(0.0, 0.0, 0.0));
+    const int siteId = sw.add(QStringLiteral("IFCSITE"),
+                              QStringLiteral("%1,#%2,'Site',$,$,#%3,$,$,.ELEMENT.,$,$,$,$,$")
+                                  .arg(stepStr(sw.nextGuid(QStringLiteral("site"))))
+                                  .arg(ownerHistId)
+                                  .arg(sitePlaceId));
+
+    const int bldgPlaceId = sw.addLocalPlacement(sitePlaceId, sw.addAxis2Placement3d(0.0, 0.0, 0.0));
+    const int bldgId = sw.add(QStringLiteral("IFCBUILDING"),
+                              QStringLiteral("%1,#%2,%3,$,$,#%4,$,$,.ELEMENT.,$,$,$")
+                                  .arg(stepStr(sw.nextGuid(QStringLiteral("building"))))
+                                  .arg(ownerHistId)
+                                  .arg(stepStr(bldgTitle))
+                                  .arg(bldgPlaceId));
+
+    struct LevelCtx
+    {
+        AiBuildingLevel level;
+        int storeyId = 0;
+        int placementId = 0;
+        double topZMm = 3000.0;
+        double wallHeightMm = 2800.0;
+        bool hasWalls = false;
+        QList<int> containedElemIds;
+        QList<int> spaceIds;
+        FootPrintBoxMm footprint;
+    };
+    QList<LevelCtx> levelCtxs;
+    QHash<QString, int> levelKeyToIdx;
+    for (int i = 0; i < levels.size(); ++i) {
+        const AiBuildingLevel &lv = levels.at(i);
+        const double clearH = std::max(2400.0, lv.clearHeightMm > 100.0 ? lv.clearHeightMm : 3000.0);
+        double topZ = lv.elevationMm + clearH;
+        double wallH = clearH;
+        if (i + 1 < levels.size()) {
+            const AiBuildingLevel &nextLv = levels.at(i + 1);
+            if (nextLv.elevationMm > lv.elevationMm + 200.0) {
+                topZ = nextLv.elevationMm;
+                const double nextSlab = nextLv.slabThicknessMm > 10.0 ? nextLv.slabThicknessMm : 200.0;
+                wallH = std::max(1800.0, nextLv.elevationMm - nextSlab - lv.elevationMm);
+            }
+        }
+
+        const int stAxId = sw.addAxis2Placement3d(0.0, 0.0, lv.elevationMm);
+        const int stPlaceId = sw.addLocalPlacement(bldgPlaceId, stAxId);
+        const QString stName = lv.name.trimmed().isEmpty() ? lv.id : lv.name.trimmed();
+        const int stId = sw.add(QStringLiteral("IFCBUILDINGSTOREY"),
+                                QStringLiteral("%1,#%2,%3,$,$,#%4,$,%5,.ELEMENT.,%6")
+                                    .arg(stepStr(sw.nextGuid(QStringLiteral("storey_") + lv.id)))
+                                    .arg(ownerHistId)
+                                    .arg(stepStr(stName))
+                                    .arg(stPlaceId)
+                                    .arg(stepStr(stName))
+                                    .arg(fmtNum(lv.elevationMm)));
+
+        LevelCtx ctx;
+        ctx.level = lv;
+        ctx.storeyId = stId;
+        ctx.placementId = stPlaceId;
+        ctx.topZMm = topZ;
+        ctx.wallHeightMm = wallH;
+        levelCtxs.append(ctx);
+        levelKeyToIdx.insert(normKey(lv.id), i);
+        levelKeyToIdx.insert(normKey(stName), i);
+    }
+
+    QList<int> storeyIds;
+    storeyIds.reserve(levelCtxs.size());
+    for (const LevelCtx &lc : levelCtxs) {
+        storeyIds.append(lc.storeyId);
+    }
+    sw.add(QStringLiteral("IFCRELAGGREGATES"),
+           QStringLiteral("%1,#%2,$,$,#%3,(#%4)")
+               .arg(stepStr(sw.nextGuid(QStringLiteral("agg_proj_site"))))
+               .arg(ownerHistId).arg(projectId).arg(siteId));
+    sw.add(QStringLiteral("IFCRELAGGREGATES"),
+           QStringLiteral("%1,#%2,$,$,#%3,(#%4)")
+               .arg(stepStr(sw.nextGuid(QStringLiteral("agg_site_bldg"))))
+               .arg(ownerHistId).arg(siteId).arg(bldgId));
+    sw.add(QStringLiteral("IFCRELAGGREGATES"),
+           QStringLiteral("%1,#%2,$,$,#%3,%4")
+               .arg(stepStr(sw.nextGuid(QStringLiteral("agg_bldg_storeys"))))
+               .arg(ownerHistId).arg(bldgId).arg(joinRefs(storeyIds)));
+
+    // 4. Resolve walls and global footprint
+    FootPrintBoxMm globalFootprint;
+    for (const AiGridAxis &ax : ir.grid.x) {
+        for (const AiGridAxis &ay : ir.grid.y) {
+            globalFootprint.include(ax.coordMm, ay.coordMm);
+        }
+    }
+
+    struct BuiltWallInfo
+    {
+        AiBuildingWall raw;
+        AiResolvedWall resolved;
+        int levelIdx = 0;
+        int wallStepId = 0;
+        int placementId = 0;
+        double heightMm = 2800.0;
+    };
+    QList<BuiltWallInfo> builtWalls;
+    QHash<QString, int> wallKeyToBuiltIdx;
+    QList<int> allClassifiedIds;
+
+    // 5. Walls
+    for (const AiBuildingWall &w : ir.walls) {
+        AiResolvedWall rw;
+        QString wErr;
+        if (!ir.resolveWall(w, rw, &wErr)) {
+            out.error = wErr.isEmpty()
+                ? QStringLiteral("Ошибка геометрической привязки стены '%1'.").arg(w.id)
+                : wErr;
+            return false;
+        }
+        if (rw.lengthMm <= kEps) {
+            continue;
+        }
+
+        const int lvlIdx = levelKeyToIdx.value(normKey(rw.level), 0);
+        LevelCtx &lvl = levelCtxs[lvlIdx];
+        lvl.hasWalls = true;
+
+        double wallHeightMm = lvl.wallHeightMm;
+        if (!w.heightToLevel.trimmed().isEmpty()) {
+            const int hiIdx = levelKeyToIdx.value(normKey(w.heightToLevel), -1);
+            if (hiIdx >= 0 && levelCtxs.at(hiIdx).level.elevationMm > lvl.level.elevationMm + 100.0) {
+                const double nextSlab = levelCtxs.at(hiIdx).level.slabThicknessMm > 10.0
+                    ? levelCtxs.at(hiIdx).level.slabThicknessMm
+                    : 200.0;
+                wallHeightMm = std::max(1800.0, levelCtxs.at(hiIdx).level.elevationMm - nextSlab - lvl.level.elevationMm);
+            }
+        }
+
+        const double ux = (rw.endMm.xMm - rw.startMm.xMm) / rw.lengthMm;
+        const double uy = (rw.endMm.yMm - rw.startMm.yMm) / rw.lengthMm;
+        const double thickMm = std::max(50.0, rw.thicknessMm);
+        const double halfT = thickMm * 0.5;
+        const double nx = -uy * halfT;
+        const double ny = ux * halfT;
+        lvl.footprint.include(rw.startMm.xMm + nx, rw.startMm.yMm + ny);
+        lvl.footprint.include(rw.startMm.xMm - nx, rw.startMm.yMm - ny);
+        lvl.footprint.include(rw.endMm.xMm + nx, rw.endMm.yMm + ny);
+        lvl.footprint.include(rw.endMm.xMm - nx, rw.endMm.yMm - ny);
+        globalFootprint.include(rw.startMm.xMm, rw.startMm.yMm);
+        globalFootprint.include(rw.endMm.xMm, rw.endMm.yMm);
+
+        const int wAxId = sw.addAxis2Placement3d(rw.startMm.xMm, rw.startMm.yMm, 0.0,
+                                                 true, 0.0, 0.0, 1.0,
+                                                 true, ux, uy, 0.0);
+        const int wPlaceId = sw.addLocalPlacement(lvl.placementId, wAxId);
+        const int wShapeId = sw.addBoxProductShape(bodySubCtxId, 0.0, -halfT, 0.0, rw.lengthMm, halfT, wallHeightMm);
+
+        const AiWallType *wt = ir.findWallType(rw.type);
+        const QString wtDesc = (wt && !wt->material.trimmed().isEmpty())
+            ? wt->material.trimmed()
+            : (rw.type.trimmed().isEmpty() ? QStringLiteral("Wall") : rw.type.trimmed());
+        const QString wName = QStringLiteral("Стена %1").arg(rw.id);
+
+        const int wStepId = sw.add(QStringLiteral("IFCWALL"),
+                                   QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7")
+                                       .arg(stepStr(sw.nextGuid(QStringLiteral("wall_") + rw.id)))
+                                       .arg(ownerHistId)
+                                       .arg(stepStr(wName), stepStr(wtDesc))
+                                       .arg(wPlaceId)
+                                       .arg(wShapeId)
+                                       .arg(stepStr(rw.id)));
+
+        const bool isExt = isExteriorWallHeuristic(wt, rw, globalFootprint);
+        const QString fireRating = rw.loadBearing ? QStringLiteral("REI 90") : (isExt ? QStringLiteral("REI 60") : QStringLiteral("EI 45"));
+        const QList<int> wProps = {
+            sw.addLabelProp(QStringLiteral("Reference"), wtDesc),
+            sw.addBoolProp(QStringLiteral("LoadBearing"), rw.loadBearing),
+            sw.addBoolProp(QStringLiteral("IsExternal"), isExt),
+            sw.addLabelProp(QStringLiteral("FireRating"), fireRating)
+        };
+        sw.attachPropertySet(ownerHistId, wStepId, QStringLiteral("Pset_WallCommon"), wProps, QStringLiteral("wall_") + rw.id);
+
+        const double lenM = rw.lengthMm * 0.001;
+        const double hM = wallHeightMm * 0.001;
+        const double thM = thickMm * 0.001;
+        sw.attachQuantities(ownerHistId, wStepId, QStringLiteral("BaseQuantities"),
+                            {sw.addQtyLengthM(QStringLiteral("Length"), lenM),
+                             sw.addQtyAreaM2(QStringLiteral("NetSideArea"), lenM * hM),
+                             sw.addQtyVolumeM3(QStringLiteral("NetVolume"), lenM * hM * thM)},
+                            QStringLiteral("wall_") + rw.id);
+
+        lvl.containedElemIds.append(wStepId);
+        allClassifiedIds.append(wStepId);
+        out.wallCount++;
+
+        BuiltWallInfo bwi;
+        bwi.raw = w;
+        bwi.resolved = rw;
+        bwi.levelIdx = lvlIdx;
+        bwi.wallStepId = wStepId;
+        bwi.placementId = wPlaceId;
+        bwi.heightMm = wallHeightMm;
+        wallKeyToBuiltIdx.insert(normKey(rw.id), builtWalls.size());
+        builtWalls.append(bwi);
+    }
+
+    // 6. Openings -> IFCOPENINGELEMENT (void) + IFCWINDOW / IFCDOOR (fill + contained)
+    if (opts.includeOpenings) {
+        for (const AiBuildingOpening &op : ir.openings) {
+            const int bwIdx = wallKeyToBuiltIdx.value(normKey(op.hostWallId), -1);
+            if (bwIdx < 0) {
+                continue;
+            }
+            const BuiltWallInfo &bw = builtWalls.at(bwIdx);
+            LevelCtx &lvl = levelCtxs[bw.levelIdx];
+            const double halfT = std::max(50.0, bw.resolved.thicknessMm) * 0.5;
+            const double opW = std::max(150.0, op.widthMm);
+            const double opSill = std::max(0.0, op.sillMm);
+            const double opH = std::min(std::max(300.0, op.heightMm), std::max(400.0, bw.heightMm - opSill));
+            const double opX0 = std::max(0.0, op.offsetMm);
+            const double opX1 = std::min(bw.resolved.lengthMm, opX0 + opW);
+            if (opX1 - opX0 < 120.0) {
+                continue;
+            }
+
+            // Opening void (local to host wall)
+            const int ovAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int ovPlaceId = sw.addLocalPlacement(bw.placementId, ovAxId);
+            const int ovShapeId = sw.addBoxProductShape(bodySubCtxId, opX0, -halfT - 10.0, opSill, opX1, halfT + 10.0, opSill + opH);
+            const QString ovTag = op.mark.trimmed().isEmpty() ? op.id : op.mark.trimmed();
+            const int ovStepId = sw.add(QStringLiteral("IFCOPENINGELEMENT"),
+                                        QStringLiteral("%1,#%2,%3,$,$,#%4,#%5,%6")
+                                            .arg(stepStr(sw.nextGuid(QStringLiteral("open_") + op.id)))
+                                            .arg(ownerHistId)
+                                            .arg(stepStr(QStringLiteral("Проём %1").arg(ovTag)))
+                                            .arg(ovPlaceId)
+                                            .arg(ovShapeId)
+                                            .arg(stepStr(op.id)));
+            sw.add(QStringLiteral("IFCRELVOIDSELEMENT"),
+                   QStringLiteral("%1,#%2,$,$,#%3,#%4")
+                       .arg(stepStr(sw.nextGuid(QStringLiteral("relvoid_") + op.id)))
+                       .arg(ownerHistId)
+                       .arg(bw.wallStepId)
+                       .arg(ovStepId));
+            out.openingVoidCount++;
+
+            // Filling Window or Door
+            const bool isWindow = (op.kind.trimmed().compare(QLatin1String("window"), Qt::CaseInsensitive) == 0);
+            const QString clsName = isWindow ? QStringLiteral("IFCWINDOW") : QStringLiteral("IFCDOOR");
+            const double fillHalfT = std::min(halfT, isWindow ? 45.0 : 50.0);
+            const int fillAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int fillPlaceId = sw.addLocalPlacement(bw.placementId, fillAxId);
+            const int fillShapeId = sw.addBoxProductShape(bodySubCtxId, opX0, -fillHalfT, opSill, opX1, fillHalfT, opSill + opH);
+            const QString elemDispName = isWindow
+                ? QStringLiteral("Окно %1").arg(ovTag)
+                : QStringLiteral("Дверь %1").arg(ovTag);
+            const QString objType = QStringLiteral("%1 %2x%3").arg(ovTag).arg(qRound(opX1 - opX0)).arg(qRound(opH));
+
+            const int fillStepId = sw.add(clsName,
+                                          QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7,%8,%9")
+                                              .arg(stepStr(sw.nextGuid(QStringLiteral("fill_") + op.id)))
+                                              .arg(ownerHistId)
+                                              .arg(stepStr(elemDispName), stepStr(objType))
+                                              .arg(fillPlaceId)
+                                              .arg(fillShapeId)
+                                              .arg(stepStr(ovTag), fmtNum(opH), fmtNum(opX1 - opX0)));
+            sw.add(QStringLiteral("IFCRELFILLSELEMENT"),
+                   QStringLiteral("%1,#%2,$,$,#%3,#%4")
+                       .arg(stepStr(sw.nextGuid(QStringLiteral("relfill_") + op.id)))
+                       .arg(ownerHistId)
+                       .arg(ovStepId)
+                       .arg(fillStepId));
+
+            const QString psetName = isWindow ? QStringLiteral("Pset_WindowCommon") : QStringLiteral("Pset_DoorCommon");
+            const bool fillExt = isExteriorWallHeuristic(ir.findWallType(bw.resolved.type), bw.resolved, globalFootprint);
+            sw.attachPropertySet(ownerHistId, fillStepId, psetName,
+                                 {sw.addLabelProp(QStringLiteral("Reference"), ovTag),
+                                  sw.addBoolProp(QStringLiteral("IsExternal"), fillExt),
+                                  sw.addLabelProp(QStringLiteral("FireRating"), isWindow ? QStringLiteral("E 30") : QStringLiteral("EI 30"))},
+                                 QStringLiteral("fill_") + op.id);
+            const double areaM2 = ((opX1 - opX0) * 0.001) * (opH * 0.001);
+            sw.attachQuantities(ownerHistId, fillStepId, QStringLiteral("BaseQuantities"),
+                                {sw.addQtyAreaM2(QStringLiteral("Area"), areaM2),
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), areaM2 * (fillHalfT * 0.002))},
+                                QStringLiteral("fill_") + op.id);
+
+            lvl.containedElemIds.append(fillStepId);
+            allClassifiedIds.append(fillStepId);
+            if (isWindow) out.windowCount++;
+            else out.doorCount++;
+        }
+    }
+
+    // 7. Rooms (IfcSpace) aggregated under each storey
+    if (opts.includeSpaces) {
+        for (const AiBuildingRoom &rm : ir.rooms) {
+            AiRectMm rBox;
+            if (!ir.resolveRoomBounds(rm, rBox, nullptr) || !rBox.isValid()) {
+                continue;
+            }
+            const int lvlIdx = levelKeyToIdx.value(normKey(rm.level), 0);
+            LevelCtx &lvl = levelCtxs[lvlIdx];
+            lvl.footprint.includeRect(rBox);
+            globalFootprint.includeRect(rBox);
+
+            const double clearH = lvl.level.clearHeightMm > 200.0 ? lvl.level.clearHeightMm : lvl.wallHeightMm;
+            const int spAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int spPlaceId = sw.addLocalPlacement(lvl.placementId, spAxId);
+            const int spShapeId = sw.addBoxProductShape(bodySubCtxId, rBox.minX, rBox.minY, 0.0, rBox.maxX, rBox.maxY, clearH);
+            const QString rmNum = rm.number.trimmed().isEmpty() ? rm.id : rm.number.trimmed();
+            const QString rmLongName = rm.name.trimmed().isEmpty() ? rmNum : rm.name.trimmed();
+
+            const int spId = sw.add(QStringLiteral("IFCSPACE"),
+                                    QStringLiteral("%1,#%2,%3,$,$,#%4,#%5,%6,.ELEMENT.,.INTERNAL.,$")
+                                        .arg(stepStr(sw.nextGuid(QStringLiteral("space_") + rm.id)))
+                                        .arg(ownerHistId)
+                                        .arg(stepStr(rmNum))
+                                        .arg(spPlaceId)
+                                        .arg(spShapeId)
+                                        .arg(stepStr(rmLongName)));
+
+            const double areaM2 = (rm.areaM2 > 0.01) ? rm.areaM2 : rBox.areaM2();
+            const double volM3 = areaM2 * (clearH * 0.001);
+            sw.attachQuantities(ownerHistId, spId, QStringLiteral("BaseQuantities"),
+                                {sw.addQtyAreaM2(QStringLiteral("NetFloorArea"), areaM2),
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), volM3)},
+                                QStringLiteral("space_") + rm.id);
+            sw.attachPropertySet(ownerHistId, spId, QStringLiteral("Pset_SpaceCommon"),
+                                 {sw.addLabelProp(QStringLiteral("Reference"), rmNum),
+                                  sw.addBoolProp(QStringLiteral("IsExternal"), false)},
+                                 QStringLiteral("space_") + rm.id);
+
+            lvl.spaceIds.append(spId);
+            out.spaceCount++;
+        }
+    }
+
+    // 8. Stairs / Shafts
+    for (const AiBuildingShaft &sh : ir.shafts) {
+        AiRectMm shBox;
+        if (!ir.resolveShaftBounds(sh, shBox, nullptr) || !shBox.isValid()) {
+            continue;
+        }
+        globalFootprint.includeRect(shBox);
+        const QStringList shLevels = sh.levels.isEmpty() ? QStringList{levelCtxs.first().level.id} : sh.levels;
+        const bool isStair = (sh.kind.trimmed().compare(QLatin1String("stair"), Qt::CaseInsensitive) == 0);
+
+        for (int li = 0; li < shLevels.size(); ++li) {
+            const int lvlIdx = levelKeyToIdx.value(normKey(shLevels.at(li)), -1);
+            if (lvlIdx < 0) continue;
+            // For a multi-storey stair shaft, only stop below upper floor unless single storey
+            if (isStair && shLevels.size() >= 2 && li == shLevels.size() - 1) {
+                continue;
+            }
+            LevelCtx &lvl = levelCtxs[lvlIdx];
+            lvl.footprint.includeRect(shBox);
+            const double flightH = lvl.wallHeightMm;
+            const QString salt = QStringLiteral("%1_%2").arg(sh.id, lvl.level.id);
+
+            const int shAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int shPlaceId = sw.addLocalPlacement(lvl.placementId, shAxId);
+            const int shShapeId = sw.addBoxProductShape(bodySubCtxId, shBox.minX, shBox.minY, 0.0, shBox.maxX, shBox.maxY, flightH);
+
+            if (isStair) {
+                const int stElemId = sw.add(QStringLiteral("IFCSTAIR"),
+                                            QStringLiteral("%1,#%2,%3,$,'Stair',#%4,#%5,%6,.STRAIGHT_RUN_STAIR.")
+                                                .arg(stepStr(sw.nextGuid(QStringLiteral("stair_") + salt)))
+                                                .arg(ownerHistId)
+                                                .arg(stepStr(QStringLiteral("Лестница %1").arg(sh.id)))
+                                                .arg(shPlaceId)
+                                                .arg(shShapeId)
+                                                .arg(stepStr(sh.id)));
+                sw.attachPropertySet(ownerHistId, stElemId, QStringLiteral("Pset_StairCommon"),
+                                     {sw.addLabelProp(QStringLiteral("Reference"), sh.id),
+                                      sw.addBoolProp(QStringLiteral("LoadBearing"), true),
+                                      sw.addBoolProp(QStringLiteral("IsExternal"), false),
+                                      sw.addLabelProp(QStringLiteral("FireRating"), QStringLiteral("R 60"))},
+                                     QStringLiteral("stair_") + salt);
+                sw.attachQuantities(ownerHistId, stElemId, QStringLiteral("BaseQuantities"),
+                                    {sw.addQtyAreaM2(QStringLiteral("NetArea"), shBox.areaM2()),
+                                     sw.addQtyVolumeM3(QStringLiteral("NetVolume"), shBox.areaM2() * (flightH * 0.001) * 0.4)},
+                                    QStringLiteral("stair_") + salt);
+                lvl.containedElemIds.append(stElemId);
+                allClassifiedIds.append(stElemId);
+                out.stairCount++;
+            } else {
+                const int flowId = sw.add(QStringLiteral("IFCFLOWSEGMENT"),
+                                          QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7")
+                                              .arg(stepStr(sw.nextGuid(QStringLiteral("shaft_") + salt)))
+                                              .arg(ownerHistId)
+                                              .arg(stepStr(QStringLiteral("Шахта %1").arg(sh.id)),
+                                                   stepStr(sh.kind.isEmpty() ? QStringLiteral("Shaft") : sh.kind))
+                                              .arg(shPlaceId)
+                                              .arg(shShapeId)
+                                              .arg(stepStr(sh.id)));
+                sw.attachPropertySet(ownerHistId, flowId, QStringLiteral("Pset_FlowSegmentCommon"),
+                                     {sw.addLabelProp(QStringLiteral("Reference"), sh.kind.isEmpty() ? sh.id : sh.kind),
+                                      sw.addLabelProp(QStringLiteral("FireRating"), QStringLiteral("EI 45"))},
+                                     QStringLiteral("shaft_") + salt);
+                sw.attachQuantities(ownerHistId, flowId, QStringLiteral("BaseQuantities"),
+                                    {sw.addQtyLengthM(QStringLiteral("Length"), flightH * 0.001),
+                                     sw.addQtyVolumeM3(QStringLiteral("NetVolume"), shBox.areaM2() * (flightH * 0.001))},
+                                    QStringLiteral("shaft_") + salt);
+                lvl.containedElemIds.append(flowId);
+                allClassifiedIds.append(flowId);
+                out.mepCount++;
+            }
+        }
+    }
+
+    // 9. MEP Electrical Panels (using IFCDISTRIBUTIONELEMENT for 100% C++/C# inspect parity)
+    if (opts.includeMep) {
+        for (const AiElectricalPanel &panel : ir.mep.electricalPanels) {
+            int lvlIdx = levelKeyToIdx.value(normKey(panel.level), -1);
+            double px = 500.0;
+            double py = 500.0;
+            double ux = 1.0;
+            double uy = 0.0;
+
+            const int bwIdx = wallKeyToBuiltIdx.value(normKey(panel.hostWallId), -1);
+            if (bwIdx >= 0) {
+                const BuiltWallInfo &bw = builtWalls.at(bwIdx);
+                if (lvlIdx < 0) lvlIdx = bw.levelIdx;
+                ux = (bw.resolved.endMm.xMm - bw.resolved.startMm.xMm) / bw.resolved.lengthMm;
+                uy = (bw.resolved.endMm.yMm - bw.resolved.startMm.yMm) / bw.resolved.lengthMm;
+                const double dist = std::clamp(panel.offsetMm, 300.0, std::max(300.0, bw.resolved.lengthMm - 300.0));
+                const double nx = -uy;
+                const double ny = ux;
+                const double offsetPerp = (bw.resolved.thicknessMm * 0.5) + 90.0;
+                px = bw.resolved.startMm.xMm + ux * dist + nx * offsetPerp;
+                py = bw.resolved.startMm.yMm + uy * dist + ny * offsetPerp;
+            }
+            if (lvlIdx < 0) lvlIdx = 0;
+            LevelCtx &lvl = levelCtxs[lvlIdx];
+
+            const int pAxId = sw.addAxis2Placement3d(px, py, 0.0,
+                                                     true, 0.0, 0.0, 1.0,
+                                                     true, ux, uy, 0.0);
+            const int pPlaceId = sw.addLocalPlacement(lvl.placementId, pAxId);
+            const int pShapeId = sw.addBoxProductShape(bodySubCtxId, -250.0, -90.0, 1100.0, 250.0, 90.0, 1750.0);
+            const QString pLabel = panel.name.trimmed().isEmpty() ? panel.id : panel.name.trimmed();
+
+            const int mepId = sw.add(QStringLiteral("IFCDISTRIBUTIONELEMENT"),
+                                     QStringLiteral("%1,#%2,%3,$,'ElectricalPanel',#%4,#%5,%6")
+                                         .arg(stepStr(sw.nextGuid(QStringLiteral("mep_") + panel.id)))
+                                         .arg(ownerHistId)
+                                         .arg(stepStr(QStringLiteral("Щит %1").arg(pLabel)))
+                                         .arg(pPlaceId)
+                                         .arg(pShapeId)
+                                         .arg(stepStr(panel.id)));
+            sw.attachPropertySet(ownerHistId, mepId, QStringLiteral("Pset_ElectricalPanel"),
+                                 {sw.addLabelProp(QStringLiteral("Reference"), pLabel),
+                                  sw.addBoolProp(QStringLiteral("IsExternal"), false),
+                                  sw.addRealProp(QStringLiteral("VoltageV"), panel.voltageV),
+                                  sw.addRealProp(QStringLiteral("InstalledPowerKw"), panel.totalInstalledPowerKw()),
+                                  sw.addLabelProp(QStringLiteral("MainBreaker"), panel.mainBreaker.isEmpty() ? QStringLiteral("C32") : panel.mainBreaker)},
+                                 QStringLiteral("mep_") + panel.id);
+            sw.attachQuantities(ownerHistId, mepId, QStringLiteral("BaseQuantities"),
+                                {sw.addQtyVolumeM3(QStringLiteral("NetVolume"), 0.5 * 0.18 * 0.65)},
+                                QStringLiteral("mep_") + panel.id);
+            lvl.containedElemIds.append(mepId);
+            allClassifiedIds.append(mepId);
+            out.mepCount++;
+        }
+    }
+
+    // 10. Generic non-AEC nodes fallback (e.g. generic_v1 twins without walls)
+    if (ir.walls.isEmpty() && !ir.nodes.isEmpty()) {
+        double cursorX = 0.0;
+        for (int i = 0; i < ir.nodes.size(); ++i) {
+            const QJsonObject node = ir.nodes.at(i).toObject();
+            const QString nid = node.value(QStringLiteral("id")).toString().trimmed();
+            const QString effId = nid.isEmpty() ? QStringLiteral("NODE_%1").arg(i + 1) : nid;
+            const QString nKind = node.value(QStringLiteral("kind")).toString().trimmed();
+            const QJsonObject props = node.value(QStringLiteral("props")).toObject();
+
+            AiRectMm rect;
+            const QJsonArray bArr = props.value(QStringLiteral("bounds_mm")).toArray();
+            const QJsonArray fpArr = props.value(QStringLiteral("footprint_mm")).toArray();
+            if (bArr.size() >= 4) {
+                rect = AiRectMm{
+                    std::min(bArr.at(0).toDouble(), bArr.at(2).toDouble()),
+                    std::min(bArr.at(1).toDouble(), bArr.at(3).toDouble()),
+                    std::max(bArr.at(0).toDouble(), bArr.at(2).toDouble()),
+                    std::max(bArr.at(1).toDouble(), bArr.at(3).toDouble())
+                };
+            } else if (fpArr.size() >= 2 && fpArr.at(0).toDouble() > 1.0 && fpArr.at(1).toDouble() > 1.0) {
+                const double w = fpArr.at(0).toDouble();
+                const double d = fpArr.at(1).toDouble();
+                rect = AiRectMm{cursorX, 0.0, cursorX + w, d};
+                cursorX += w + 500.0;
+            } else {
+                double w = props.value(QStringLiteral("width_mm")).toDouble(1200.0);
+                double d = props.value(QStringLiteral("depth_mm")).toDouble(800.0);
+                if (w <= 1.0) w = 1200.0;
+                if (d <= 1.0) d = 800.0;
+                rect = AiRectMm{cursorX, 0.0, cursorX + w, d};
+                cursorX += w + 500.0;
+            }
+            const double h = std::max(200.0, props.value(QStringLiteral("height_mm")).toDouble(1000.0));
+            const QString nLevel = props.value(QStringLiteral("level")).toString();
+            const int lvlIdx = levelKeyToIdx.value(normKey(nLevel), 0);
+            LevelCtx &lvl = levelCtxs[lvlIdx];
+            lvl.footprint.includeRect(rect);
+            globalFootprint.includeRect(rect);
+
+            const int nAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int nPlaceId = sw.addLocalPlacement(lvl.placementId, nAxId);
+            const int nShapeId = sw.addBoxProductShape(bodySubCtxId, rect.minX, rect.minY, 0.0, rect.maxX, rect.maxY, h);
+            const QString disp = nKind.isEmpty() ? effId : QStringLiteral("%1 (%2)").arg(effId, nKind);
+
+            const int pxId = sw.add(QStringLiteral("IFCBUILDINGELEMENTPROXY"),
+                                    QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7,.ELEMENT.")
+                                        .arg(stepStr(sw.nextGuid(QStringLiteral("proxy_") + effId)))
+                                        .arg(ownerHistId)
+                                        .arg(stepStr(disp), stepStr(nKind.isEmpty() ? QStringLiteral("Component") : nKind))
+                                        .arg(nPlaceId)
+                                        .arg(nShapeId)
+                                        .arg(stepStr(effId)));
+            sw.attachPropertySet(ownerHistId, pxId, QStringLiteral("Pset_BuildingElementProxyCommon"),
+                                 {sw.addLabelProp(QStringLiteral("Reference"), disp),
+                                  sw.addBoolProp(QStringLiteral("IsExternal"), false)},
+                                 QStringLiteral("proxy_") + effId);
+            sw.attachQuantities(ownerHistId, pxId, QStringLiteral("BaseQuantities"),
+                                {sw.addQtyAreaM2(QStringLiteral("NetArea"), rect.areaM2()),
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), rect.areaM2() * (h * 0.001))},
+                                QStringLiteral("proxy_") + effId);
+            lvl.containedElemIds.append(pxId);
+            allClassifiedIds.append(pxId);
+            out.proxyCount++;
+        }
+    }
+
+    // 11. Structural Floor Slabs (per storey with footprint or walls) and Roof
+    if (opts.includeSlabsAndRoof) {
+        if (!globalFootprint.valid) {
+            globalFootprint.include(0.0, 0.0);
+            globalFootprint.include(6000.0, 6000.0);
+        }
+        FootPrintBoxMm carryFp = globalFootprint;
+        for (int i = 0; i < levelCtxs.size(); ++i) {
+            LevelCtx &lvl = levelCtxs[i];
+            const FootPrintBoxMm fp = lvl.footprint.valid ? lvl.footprint : carryFp;
+            carryFp = fp;
+            if (!lvl.hasWalls && lvl.spaceIds.isEmpty() && !ir.roof.present) {
+                continue;
+            }
+            const double slabT = std::max(150.0, lvl.level.slabThicknessMm > 10.0 ? lvl.level.slabThicknessMm : 200.0);
+            const int slAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int slPlaceId = sw.addLocalPlacement(lvl.placementId, slAxId);
+            const int slShapeId = sw.addBoxProductShape(bodySubCtxId,
+                                                        fp.minX - 100.0, fp.minY - 100.0, -slabT,
+                                                        fp.maxX + 100.0, fp.maxY + 100.0, 0.0);
+            const QString sTitle = QStringLiteral("Плита перекрытия %1").arg(lvl.level.id);
+            const int slabId = sw.add(QStringLiteral("IFCSLAB"),
+                                      QStringLiteral("%1,#%2,%3,$,'FloorSlab',#%4,#%5,%6,.FLOOR.")
+                                          .arg(stepStr(sw.nextGuid(QStringLiteral("slab_") + lvl.level.id)))
+                                          .arg(ownerHistId)
+                                          .arg(stepStr(sTitle))
+                                          .arg(slPlaceId)
+                                          .arg(slShapeId)
+                                          .arg(stepStr(QStringLiteral("SLAB-%1").arg(lvl.level.id))));
+            sw.attachPropertySet(ownerHistId, slabId, QStringLiteral("Pset_SlabCommon"),
+                                 {sw.addLabelProp(QStringLiteral("Reference"), QStringLiteral("Monolith %1mm").arg(qRound(slabT))),
+                                  sw.addBoolProp(QStringLiteral("LoadBearing"), true),
+                                  sw.addBoolProp(QStringLiteral("IsExternal"), i == 0),
+                                  sw.addLabelProp(QStringLiteral("FireRating"), QStringLiteral("REI 90"))},
+                                 QStringLiteral("slab_") + lvl.level.id);
+            const double spanX = (fp.maxX - fp.minX + 200.0) * 0.001;
+            const double spanY = (fp.maxY - fp.minY + 200.0) * 0.001;
+            sw.attachQuantities(ownerHistId, slabId, QStringLiteral("BaseQuantities"),
+                                {sw.addQtyAreaM2(QStringLiteral("NetArea"), spanX * spanY),
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), spanX * spanY * (slabT * 0.001))},
+                                QStringLiteral("slab_") + lvl.level.id);
+            lvl.containedElemIds.append(slabId);
+            allClassifiedIds.append(slabId);
+            out.slabCount++;
+        }
+
+        if (ir.roof.present && !levelCtxs.isEmpty()) {
+            int roofLvlIdx = levelKeyToIdx.value(normKey(ir.roof.baseLevel), levelCtxs.size() - 1);
+            if (roofLvlIdx < 0 || roofLvlIdx >= levelCtxs.size()) {
+                roofLvlIdx = levelCtxs.size() - 1;
+            }
+            LevelCtx &rLvl = levelCtxs[roofLvlIdx];
+            const FootPrintBoxMm fp = rLvl.footprint.valid ? rLvl.footprint : globalFootprint;
+            const double oh = std::max(0.0, ir.roof.overhangMm);
+            const double relEavesZ = rLvl.hasWalls ? (rLvl.topZMm - rLvl.level.elevationMm) : 0.0;
+            const double zEavesWorld = rLvl.level.elevationMm + relEavesZ;
+            const double zRidgeWorld = (ir.roof.ridgeElevationMm > zEavesWorld + 150.0)
+                ? ir.roof.ridgeElevationMm
+                : (zEavesWorld + 1600.0);
+            const double roofH = std::max(250.0, zRidgeWorld - zEavesWorld);
+
+            const int rfAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int rfPlaceId = sw.addLocalPlacement(rLvl.placementId, rfAxId);
+            const int rfShapeId = sw.addBoxProductShape(bodySubCtxId,
+                                                        fp.minX - oh, fp.minY - oh, relEavesZ,
+                                                        fp.maxX + oh, fp.maxY + oh, relEavesZ + roofH);
+            const QString rfType = ir.roof.type.trimmed().isEmpty() ? QStringLiteral("Gable") : ir.roof.type.trimmed();
+            const int roofId = sw.add(QStringLiteral("IFCROOF"),
+                                      QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,'ROOF-1',.GABLE_ROOF.")
+                                          .arg(stepStr(sw.nextGuid(QStringLiteral("roof"))))
+                                          .arg(ownerHistId)
+                                          .arg(stepStr(QStringLiteral("Крыша (%1)").arg(rfType)), stepStr(rfType))
+                                          .arg(rfPlaceId)
+                                          .arg(rfShapeId));
+            sw.attachPropertySet(ownerHistId, roofId, QStringLiteral("Pset_RoofCommon"),
+                                 {sw.addLabelProp(QStringLiteral("Reference"), rfType),
+                                  sw.addBoolProp(QStringLiteral("LoadBearing"), true),
+                                  sw.addBoolProp(QStringLiteral("IsExternal"), true),
+                                  sw.addLabelProp(QStringLiteral("FireRating"), QStringLiteral("RE 30")),
+                                  sw.addRealProp(QStringLiteral("SlopeDeg"), ir.roof.slopeDeg),
+                                  sw.addLabelProp(QStringLiteral("RidgeAxis"), ir.roof.ridgeAxis.isEmpty() ? QStringLiteral("x") : ir.roof.ridgeAxis)},
+                                 QStringLiteral("roof"));
+            const double spanX = (fp.maxX - fp.minX + 2.0 * oh) * 0.001;
+            const double spanY = (fp.maxY - fp.minY + 2.0 * oh) * 0.001;
+            sw.attachQuantities(ownerHistId, roofId, QStringLiteral("BaseQuantities"),
+                                {sw.addQtyAreaM2(QStringLiteral("NetArea"), spanX * spanY),
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), spanX * spanY * (roofH * 0.001) * 0.5)},
+                                QStringLiteral("roof"));
+            rLvl.containedElemIds.append(roofId);
+            allClassifiedIds.append(roofId);
+            out.roofCount++;
+        }
+    }
+
+    // 12. Containment (IfcRelContainedInSpatialStructure) + Space Aggregation (IfcRelAggregates)
+    for (const LevelCtx &lvl : levelCtxs) {
+        if (!lvl.spaceIds.isEmpty()) {
+            sw.add(QStringLiteral("IFCRELAGGREGATES"),
+                   QStringLiteral("%1,#%2,$,$,#%3,%4")
+                       .arg(stepStr(sw.nextGuid(QStringLiteral("agg_spaces_") + lvl.level.id)))
+                       .arg(ownerHistId)
+                       .arg(lvl.storeyId)
+                       .arg(joinRefs(lvl.spaceIds)));
+        }
+        if (!lvl.containedElemIds.isEmpty()) {
+            sw.add(QStringLiteral("IFCRELCONTAINEDINSPATIALSTRUCTURE"),
+                   QStringLiteral("%1,#%2,$,$,%3,#%4")
+                       .arg(stepStr(sw.nextGuid(QStringLiteral("contain_") + lvl.level.id)))
+                       .arg(ownerHistId)
+                       .arg(joinRefs(lvl.containedElemIds))
+                       .arg(lvl.storeyId));
+        }
+    }
+
+    // 13. KSI Classification assignment covering every element
+    if (!allClassifiedIds.isEmpty()) {
+        const int clsId = sw.add(QStringLiteral("IFCCLASSIFICATION"),
+                                 QStringLiteral("'FAUFCC','1.0',$,'KSI',$,$,$"));
+        const int clsRefId = sw.add(QStringLiteral("IFCCLASSIFICATIONREFERENCE"),
+                                    QStringLiteral("'https://ksi.faufcc.ru','KSI-AR-01','Architectural and MEP Elements',#%1,$,$").arg(clsId));
+        sw.add(QStringLiteral("IFCRELASSOCIATESCLASSIFICATION"),
+               QStringLiteral("%1,#%2,$,$,%3,#%4")
+                   .arg(stepStr(sw.nextGuid(QStringLiteral("relcls_ksi"))))
+                   .arg(ownerHistId)
+                   .arg(joinRefs(allClassifiedIds))
+                   .arg(clsRefId));
+    }
+
+    // 14. Assemble STEP text & write atomically
+    QStringList doc;
+    doc << QStringLiteral("ISO-10303-21;");
+    doc << QStringLiteral("HEADER;");
+    doc << QStringLiteral("FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');");
+    doc << QStringLiteral("FILE_NAME(%1,'2026-01-01T00:00:00',(%2),(%3),'AiCore IfcBuilder','AiCore 1.0','');")
+               .arg(stepStr(QFileInfo(out.outputPath).fileName()), stepStr(author), stepStr(org));
+    doc << QStringLiteral("FILE_SCHEMA((%1));").arg(stepStr(schemaUp));
+    doc << QStringLiteral("ENDSEC;");
+    doc << QStringLiteral("DATA;");
+    doc << sw.lines();
+    doc << QStringLiteral("ENDSEC;");
+    doc << QStringLiteral("END-ISO-10303-21;");
+
+    const QByteArray payload = (doc.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    QDir().mkpath(QFileInfo(out.outputPath).absolutePath());
+    QSaveFile sf(out.outputPath);
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        out.error = QStringLiteral("Не удалось открыть файл IFC для записи '%1': %2")
+                        .arg(out.outputPath, sf.errorString());
+        return false;
+    }
+    if (sf.write(payload) != payload.size() || !sf.commit()) {
+        out.error = QStringLiteral("Ошибка записи IFC файла '%1': %2")
+                        .arg(out.outputPath, sf.errorString());
+        return false;
+    }
+
+    out.stepEntityCount = sw.entityCount();
+    out.storeyCount = levelCtxs.size();
+    out.totalElementCount = allClassifiedIds.size();
+    out.ifcSha256 = QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
+    out.ok = true;
+    return true;
+}
+
+bool AiIfcBuilder::buildFromTwinFile(const QString &twinFilePath,
+                                     const AiIfcBuildOptions &opts,
+                                     AiIfcBuildResult &out)
+{
+    out = AiIfcBuildResult{};
+    AiBuildingIr ir;
+    QString err;
+    if (!AiBuildingIr::loadFromFile(twinFilePath, ir, &err)) {
+        out.error = err.isEmpty()
+            ? QStringLiteral("Не удалось загрузить project_twin.json из '%1'.").arg(twinFilePath)
+            : err;
+        return false;
+    }
+    return buildFromBuildingIr(ir, opts, out);
+}

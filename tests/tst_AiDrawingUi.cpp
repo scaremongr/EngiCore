@@ -10,6 +10,7 @@
 #include "AiEvalDialog.h"
 #include "AiEvalStore.h"
 #include "AiHostBridge.h"
+#include "AiIfc3dViewerWidget.h"
 #include "AiKnowledgeBrowserWidget.h"
 #include <QScopeGuard>
 #include "AiLlmClient.h"
@@ -26,6 +27,7 @@
 #include "AiTranscriptRenderer.h"
 #include "AiWorkspaceExplorer.h"
 #include "artifacts/AiDraftTransaction.h"
+#include "engineering/AiIfcBuilder.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
@@ -116,6 +118,7 @@ private slots:
     void testSync03ApplyPlanReviewSingleBatchStagingAndApproval();
     void testGlob01ChatSessionPaneLayeredPromptAndHostAddendum();
     void testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent();
+    void testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -2475,6 +2478,139 @@ void tst_AiDrawingUi::testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent
 
     dlg.clearDiffOverlay();
     QVERIFY(!dlg.diffOverlay().valid);
+}
+
+void tst_AiDrawingUi::testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // Build a 2-storey IFC4 house via AiIfcBuilder (BIM3D01)
+    AiBuildingIr ir;
+    ir.schemaVersion = 1;
+    ir.domain = QStringLiteral("aec_building_v1");
+    ir.project.code = QStringLiteral("UI-BIM3D-01");
+    ir.project.name = QStringLiteral("Тестовый дом 3D");
+    ir.project.hasTotalAreaM2 = true;
+    ir.project.totalAreaM2 = 48.0;
+    ir.grid.x = {AiGridAxis{QStringLiteral("1"), 0.0}, AiGridAxis{QStringLiteral("2"), 6000.0}};
+    ir.grid.y = {AiGridAxis{QStringLiteral("А"), 0.0}, AiGridAxis{QStringLiteral("Б"), 4000.0}};
+    ir.levels = {
+        AiBuildingLevel{QStringLiteral("L1"), QStringLiteral("Этаж 1"), 0.0, 200.0, 3000.0},
+        AiBuildingLevel{QStringLiteral("L2"), QStringLiteral("Этаж 2"), 3000.0, 200.0, 2800.0}
+    };
+    ir.wallTypes = {AiWallType{QStringLiteral("WT1"), 300.0, true, QStringLiteral("Кирпич"), QStringLiteral("IR_Стены_Наруж")}};
+    auto anc = [](const QString &ax, const QString &ay) {
+        AiAxisAnchor a;
+        a.axisX = ax;
+        a.axisY = ay;
+        return a;
+    };
+    ir.walls = {
+        AiBuildingWall{QStringLiteral("W1S"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("А")), QString()},
+        AiBuildingWall{QStringLiteral("W1N"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W2S"), QStringLiteral("L2"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("А")), QString()},
+        AiBuildingWall{QStringLiteral("W2N"), QStringLiteral("L2"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()}
+    };
+    ir.openings = {
+        AiBuildingOpening{QStringLiteral("WIN1"), QStringLiteral("ОК-1"), QStringLiteral("window"), QStringLiteral("W1S"), 1500.0, 1500.0, 1400.0, 900.0, QString()}
+    };
+    AiBuildingRoom rm;
+    rm.id = QStringLiteral("RM101");
+    rm.number = QStringLiteral("101");
+    rm.name = QStringLiteral("Зал");
+    rm.level = QStringLiteral("L1");
+    rm.boundsAxes.valid = true;
+    rm.boundsAxes.minAnchor = anc(QStringLiteral("1"), QStringLiteral("А"));
+    rm.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
+    rm.areaM2 = 24.0;
+    ir.rooms.append(rm);
+    ir.roof.present = true;
+    ir.roof.type = QStringLiteral("gable");
+    ir.roof.baseLevel = QStringLiteral("L2");
+    ir.roof.ridgeElevationMm = 7200.0;
+    ir.roof.overhangMm = 400.0;
+
+    const QString ifcPath = tmp.filePath(QStringLiteral("ui_house.ifc"));
+    AiIfcBuildOptions buildOpts;
+    buildOpts.outputPath = ifcPath;
+    AiIfcBuildResult buildRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(ir, buildOpts, buildRes), qPrintable(buildRes.error));
+
+    IAiHostBridge *prevHost = AiHostRegistry::hasCustomHost() ? AiHostRegistry::host() : nullptr;
+    struct HostRestoreGuard {
+        IAiHostBridge *prev = nullptr;
+        ~HostRestoreGuard() { AiHostRegistry::setHost(prev); }
+    } hostGuard{prevHost};
+    AiStandaloneHostBridge::install();
+
+    AiStandaloneMainWindow win;
+    QAction *viewerAct = win.findChild<QAction *>(QStringLiteral("aiActionIfc3dViewer"));
+    QVERIFY2(viewerAct != nullptr, "Tools menu must include aiActionIfc3dViewer");
+
+    AiIfc3dViewerWidget *viewer = win.openIfc3dViewerTool(ifcPath);
+    QVERIFY(viewer != nullptr);
+    QVERIFY(win.ifc3dViewerDialog() != nullptr);
+    QVERIFY(viewer->isLoaded());
+    QCOMPARE(viewer->currentFilePath(), QDir::cleanPath(QFileInfo(ifcPath).absoluteFilePath()));
+
+    const QImage isoImg = viewer->renderedImage();
+    QVERIFY(!isoImg.isNull());
+
+    // Camera preset transitions update projection
+    viewer->setCameraPreset(QStringLiteral("top"));
+    QCOMPARE(viewer->camera().preset, QStringLiteral("top"));
+    const QImage topImg = viewer->renderedImage();
+    QVERIFY(topImg != isoImg);
+
+    viewer->setCameraPreset(QStringLiteral("iso_ne"));
+    QCOMPARE(viewer->camera().preset, QStringLiteral("iso_ne"));
+
+    // Storey visibility toggle
+    const QStringList allStoreys = viewer->visibleStoreys();
+    QCOMPARE(allStoreys.size(), 2);
+    const QImage allStoreysImg = viewer->renderedImage();
+    viewer->setStoreyVisible(allStoreys.last(), false);
+    QCOMPARE(viewer->visibleStoreys().size(), 1);
+    QVERIFY(viewer->renderedImage() != allStoreysImg);
+    viewer->setStoreyVisible(allStoreys.last(), true);
+    QCOMPARE(viewer->visibleStoreys().size(), 2);
+
+    // Z section cut
+    QVERIFY(!viewer->isClipZEnabled());
+    viewer->setClipZEnabled(true);
+    viewer->setClipZMaxMeters(1.4);
+    QVERIFY(viewer->isClipZEnabled());
+    QVERIFY(qAbs(viewer->clipZMaxMeters() - 1.4) < 0.05);
+    const QImage secImg = viewer->renderedImage();
+    QVERIFY(secImg != allStoreysImg);
+    viewer->setClipZEnabled(false);
+
+    // Interactive click hit-test picks element and updates inspector
+    AiIfc3dHitResult picked;
+    const QImage cur = viewer->renderedImage();
+    for (int y = cur.height() / 4; y < (cur.height() * 3) / 4 && !picked.hit; y += 20) {
+        for (int x = cur.width() / 4; x < (cur.width() * 3) / 4 && !picked.hit; x += 20) {
+            picked = viewer->pickAtViewportPoint(QPoint(x, y));
+        }
+    }
+    QVERIFY(picked.hit);
+    QVERIFY(!viewer->selectedGlobalId().isEmpty());
+    QPlainTextEdit *insp = viewer->findChild<QPlainTextEdit *>(QStringLiteral("aiIfcInspectorText"));
+    QVERIFY(insp != nullptr);
+    QVERIFY(insp->toPlainText().contains(QStringLiteral("GlobalId:")));
+
+    // Export current PNG view
+    const QString pngOut = tmp.filePath(QStringLiteral("viewer_shot.png"));
+    QString ioErr;
+    QVERIFY2(viewer->exportCurrentViewPng(pngOut, &ioErr), qPrintable(ioErr));
+    QImage reloadedPng(pngOut);
+    QVERIFY(!reloadedPng.isNull());
+
+    // Error guard: nonexistent file does not crash and reports error
+    QString loadErr;
+    QCOMPARE(viewer->loadIfcFile(tmp.filePath(QStringLiteral("missing_viewer.ifc")), &loadErr), false);
+    QVERIFY(!loadErr.isEmpty());
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

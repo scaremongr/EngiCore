@@ -1088,6 +1088,66 @@ QJsonArray AiAgentService::coreToolDefinitions()
         }));
 
     tools.append(makeToolDef(
+        "build_ifc_from_twin",
+        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter (BIM3D01): compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal/FireRating), KSI classification, and optional MGE entrance audit.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Inline Building IR v1 JSON object.")},
+            {"output_path", propString("Output .ifc path (auto-generated in temp dir if omitted).")},
+            {"schema", propEnum("OpenBIM STEP schema version (default 'IFC4').", {"IFC4", "IFC2X3"})},
+            {"fail_on_validation_errors", propBool("Abort export if Building IR validation reports errors (default true).")},
+            {"run_audit", propBool("Run MGE audit_ifc_model immediately on generated .ifc (default true).")},
+            {"include_spaces", propBool("Include IfcSpace room solids & BaseQuantities (default true).")},
+            {"include_slabs_and_roof", propBool("Include floor slabs and roof solids (default true).")},
+            {"include_mep", propBool("Include MEP panels/shafts (default true).")},
+            {"include_openings", propBool("Include opening voids and window/door fills (default true).")}
+        }));
+
+    tools.append(makeToolDef(
+        "slice_ifc_to_dwg",
+        "Pure-C++20 BIM3D02 slicer: slices any valid OpenBIM .ifc model into deterministic 2D floor plans (per storey at +1.2 m), vertical section(s), and 4 orthogonal facades (south/north/west/east) on IR_* layers and builds a multi-sheet or single-sheet DWG via AiDwgEngine.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to .ifc model.")},
+            {"output_path", propString("Output .dwg path (auto-generated if omitted).")},
+            {"views", propStringArray("Views to slice ('plan', 'section', 'facade_south', 'facade_north', 'facade_west', 'facade_east'; defaults to all 6).")},
+            {"storey", propString("Storey name for plan slicing (or 'ALL' to slice every storey).")},
+            {"plan_cut_height_m", propNumber("Horizontal cut height above storey elevation in meters (default 1.2).")},
+            {"section_axis", propEnum("Section cut plane axis ('y' or 'x'; default 'y').", {"y", "x"})},
+            {"section_cut_m", propNumber("Optional explicit section cut coordinate in meters.")},
+            {"section_name", propString("Section designation label (default '1-1').")},
+            {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_GENERIC', 'ASME_Y14'; default 'RU_GOST').")},
+            {"layout_mode", propEnum("Sheet arrangement mode (default 'multi_sheet').", {"multi_sheet", "single_sheet"})},
+            {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
+            {"scale", propNumber("Optional scale denominator (e.g. 50 or 100).")},
+            {"project_code", propString("Optional title block code.")},
+            {"project_name", propString("Optional project name.")},
+            {"stage", propString("Optional stage (e.g. 'П' or 'РД').")},
+            {"also_render_preview", propBool("Render sheet PNG preview via AiDwgCore (default true).")}
+        },
+        {"file_path"}));
+
+    tools.append(makeToolDef(
+        "render_ifc_views",
+        "Pure-C++20 + QtGui headless 3D OpenBIM renderer (BIM3D03): renders multi-angle PNG views (isometric, Z-section cut, 4 facades) of any .ifc file without OpenGL/GPU for Vision inspection.",
+        true, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to .ifc model.")},
+            {"output_dir", propString("Directory for output PNGs (auto-generated in temp dir if omitted).")},
+            {"views", propStringArray("Views to render ('iso_sw', 'iso_ne', 'top', 'section_z', 'section_x', 'section_y', 'south', 'north', 'west', 'east'; default 6 views).")},
+            {"width", propInt("Output PNG width in pixels (default 1024, range 240..2560).")},
+            {"height", propInt("Output PNG height in pixels (default 768, range 180..2048).")},
+            {"clip_z_m", propNumber("Optional explicit horizontal Z section cut elevation in meters.")},
+            {"hidden_storeys", propStringArray("Optional list of storey names to hide.")},
+            {"show_spaces", propBool("Render translucent IfcSpace boxes (default false).")},
+            {"show_roof", propBool("Render IfcRoof elements (default true).")},
+            {"dark_background", propBool("Use dark slate background (default false).")}
+        },
+        {"file_path"}));
+
+    tools.append(makeToolDef(
         "inspect_excel_structure",
         "Inspect full OOXML structure of an Excel (.xlsx/.xls) workbook: all sheets (including hidden), merged cells, print setup (A4/A3, orientation, fitToWidth, repeating Print_Titles), formulas vs cached values, formula errors, and row previews.",
         true, "office",

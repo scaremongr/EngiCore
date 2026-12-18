@@ -46,6 +46,7 @@ signals:
     void attachFoldersRequested(const QStringList &folderPaths);
     void runPromptWithFilesRequested(const QStringList &filePaths, const QString &prompt);
     void openDrawingMarkupRequested(const QString &dwgPath);
+    void openIfc3dViewerRequested(const QString &ifcPath);
     void openMarkdownRequested(const QString &mdPath);
     void addToPreviousRevisionRequested(const QStringList &filePaths);
     void addToCurrentRevisionRequested(const QStringList &filePaths);

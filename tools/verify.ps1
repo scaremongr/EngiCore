@@ -421,7 +421,10 @@ function Test-AiCoreConfiguration {
         'testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown',
         'testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol',
         'testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks',
-        'testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip'
+        'testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip',
+        'testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip',
+        'testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg',
+        'testBim3d03Ifc3dHeadlessMultiViewVisionRenderer'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'
@@ -474,7 +477,8 @@ function Test-AiCoreConfiguration {
             'testSync04FolderAttachProjectTwinAutoDigest',
             'testSync03ApplyPlanReviewSingleBatchStagingAndApproval',
             'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum',
-            'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent'
+            'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent',
+            'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

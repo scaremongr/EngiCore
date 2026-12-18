@@ -225,6 +225,8 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         {QStringLiteral("bim"), {
             QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"),
             QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
+            QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
+            QStringLiteral("render_ifc_views"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
             QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
@@ -233,7 +235,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         }},
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
-            QStringLiteral("project_2d_elevations_and_sections"),
+            QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("propagate_project_changes"),
             QStringLiteral("modify_dwg_geometry"),
             QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
@@ -367,7 +369,10 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("audit_project_consistency"),
         QStringLiteral("audit_ifc_model"),
         QStringLiteral("extract_ifc_boq"),
-        QStringLiteral("diff_ifc_models")
+        QStringLiteral("diff_ifc_models"),
+        QStringLiteral("build_ifc_from_twin"),
+        QStringLiteral("slice_ifc_to_dwg"),
+        QStringLiteral("render_ifc_views")
     };
     return kHeavyTools;
 }
@@ -2184,6 +2189,9 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("audit_ifc_model") ||
             toolName == QLatin1String("extract_ifc_boq") ||
             toolName == QLatin1String("diff_ifc_models") ||
+            toolName == QLatin1String("build_ifc_from_twin") ||
+            toolName == QLatin1String("slice_ifc_to_dwg") ||
+            toolName == QLatin1String("render_ifc_views") ||
             toolName == QLatin1String("edit_word_document") ||
             toolName == QLatin1String("review_word_document") ||
             toolName == QLatin1String("convert_to_pdf") ||
@@ -2473,6 +2481,9 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("audit_ifc_model")) return AiBimEngine::auditIfcModel(workerArgs);
     if (toolName == QStringLiteral("extract_ifc_boq")) return AiBimEngine::extractIfcBoq(workerArgs);
     if (toolName == QStringLiteral("diff_ifc_models")) return AiBimEngine::diffIfcModels(workerArgs);
+    if (toolName == QStringLiteral("build_ifc_from_twin")) return AiBimEngine::buildIfcFromTwin(workerArgs);
+    if (toolName == QStringLiteral("slice_ifc_to_dwg")) return AiBimEngine::sliceIfcToDwg(workerArgs);
+    if (toolName == QStringLiteral("render_ifc_views")) return AiBimEngine::renderIfcViews(workerArgs);
     return makeError(QStringLiteral("Tool '%1' is not supported in background worker.").arg(toolName));
 }
 

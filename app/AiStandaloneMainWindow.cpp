@@ -7,6 +7,7 @@
 #include "AiChangeRegisterWidget.h"
 #include "AiChatDockWidget.h"
 #include "AiDwgEngine.h"
+#include "AiIfc3dViewerWidget.h"
 #include "AiKnowledgeBrowserWidget.h"
 #include "AiMarkdownViewer.h"
 #include "AiOfficeStudioWidget.h"
@@ -155,6 +156,10 @@ void AiStandaloneMainWindow::setupCentralLayout()
             this, [this](const QString &dwgPath) {
         if (mChatDock) mChatDock->openDrawingMarkupForFile(dwgPath);
     });
+    connect(mExplorer, &AiWorkspaceExplorer::openIfc3dViewerRequested,
+            this, [this](const QString &ifcPath) {
+        openIfc3dViewerTool(ifcPath);
+    });
     connect(mExplorer, &AiWorkspaceExplorer::openMarkdownRequested,
             this, &AiStandaloneMainWindow::onOpenMarkdownFile);
     connect(mExplorer, &AiWorkspaceExplorer::rootFolderChanged,
@@ -268,6 +273,27 @@ AiOfficeStudioWidget *AiStandaloneMainWindow::openOfficeStudioTool(int initialTa
     return mOfficeStudioWidget;
 }
 
+AiIfc3dViewerWidget *AiStandaloneMainWindow::openIfc3dViewerTool(const QString &ifcPath)
+{
+    if (!mIfc3dViewerDialog) {
+        mIfc3dViewerWidget = new AiIfc3dViewerWidget();
+        mIfc3dViewerWidget->applyTheme(AiStandaloneHostBridge::instance().isEffectiveDarkTheme());
+        mIfc3dViewerDialog = createToolDialog(
+            QStringLiteral("aiIfc3dViewerDialog"),
+            tr("🧊 3D-просмотрщик IFC (OpenBIM)"),
+            mIfc3dViewerWidget,
+            QSize(1120, 740));
+    }
+    if (mIfc3dViewerWidget && !ifcPath.trimmed().isEmpty()) {
+        mIfc3dViewerWidget->loadIfcFile(ifcPath.trimmed());
+    }
+    if (mIfc3dViewerDialog->isMinimized()) mIfc3dViewerDialog->showNormal();
+    mIfc3dViewerDialog->show();
+    mIfc3dViewerDialog->raise();
+    mIfc3dViewerDialog->activateWindow();
+    return mIfc3dViewerWidget;
+}
+
 void AiStandaloneMainWindow::setupMenus()
 {
     // ── Файл ────────────────────────────────────────────────────────────────
@@ -323,6 +349,11 @@ void AiStandaloneMainWindow::setupMenus()
         openOfficeStudioTool(3);
     });
     volumeAct->setObjectName(QStringLiteral("aiActionVolumeAssembler"));
+
+    QAction *ifc3dAct = toolsMenu->addAction(tr("🧊 3D-просмотрщик IFC (BIM)…"), this, [this]() {
+        openIfc3dViewerTool();
+    });
+    ifc3dAct->setObjectName(QStringLiteral("aiActionIfc3dViewer"));
 
     toolsMenu->addSeparator();
 
@@ -520,6 +551,9 @@ void AiStandaloneMainWindow::applyTheme()
     const bool dark = AiStandaloneHostBridge::instance().isEffectiveDarkTheme();
     if (mExplorer) {
         mExplorer->applyTheme(dark);
+    }
+    if (mIfc3dViewerWidget) {
+        mIfc3dViewerWidget->applyTheme(dark);
     }
 }
 
@@ -725,7 +759,8 @@ void AiStandaloneMainWindow::closeEvent(QCloseEvent *event)
     for (QDialog *dlg : {mChangeRegisterDialog.data(),
                          mSecurityAuditDialog.data(),
                          mKnowledgeBrowserDialog.data(),
-                         mOfficeStudioDialog.data()}) {
+                         mOfficeStudioDialog.data(),
+                         mIfc3dViewerDialog.data()}) {
         if (dlg) dlg->close();
     }
     if (mScheduler) mScheduler->stop();
