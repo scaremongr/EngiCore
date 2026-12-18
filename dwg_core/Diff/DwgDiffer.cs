@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using ACadSharp;
@@ -10,7 +8,7 @@ using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
-using SysColor = System.Drawing.Color;
+using SkiaSharp;
 
 namespace AiDwgCore.Diff
 {
@@ -891,7 +889,7 @@ namespace AiDwgCore.Diff
             var orangeColor = new RgbColor(234, 88, 12);
             var greenColor = new RgbColor(22, 163, 74);
 
-            using (var canvas = new GdiPlusCanvas(imgW, imgH, bounds, 42, unitsPerMm))
+            using (var canvas = new SkiaCanvas(imgW, imgH, bounds, 42, unitsPerMm))
             {
                 double ltNew = Math.Max(1e-6, comp.DocNew.Header.LineTypeScale);
                 double ltOld = Math.Max(1e-6, comp.DocOld.Header.LineTypeScale);
@@ -926,12 +924,14 @@ namespace AiDwgCore.Diff
                     addEnts, canvas, Xform2D.Identity, null, null, bounds, ltNew, null, null, 0, ref drawn, greenColor);
 
                 // 6. Numbered change cluster highlight boxes + badges
-                var g = canvas.RawGraphics;
-                using (var zonePen = new Pen(SysColor.FromArgb(200, 185, 28, 28), 2.0f) { DashPattern = new[] { 6f, 4f } })
-                using (var badgeFill = new SolidBrush(SysColor.FromArgb(230, 185, 28, 28)))
-                using (var badgeFont = new Font("Segoe UI", 9.5f, FontStyle.Bold))
-                using (var whiteBrush = new SolidBrush(SysColor.White))
+                var g = canvas.RawCanvas;
+                using (var dash = SKPathEffect.CreateDash(new[] { 6f, 4f }, 0f))
+                using (var zonePen = new SKPaint { Color = new SKColor(185, 28, 28, 200), StrokeWidth = 2.0f, Style = SKPaintStyle.Stroke, PathEffect = dash, IsAntialias = true })
+                using (var badgeFill = new SKPaint { Color = new SKColor(185, 28, 28, 230), Style = SKPaintStyle.Fill, IsAntialias = true })
+                using (var badgeFont = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: false), 12.5f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+                using (var whiteBrush = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true })
                 {
+                    float bh = SkiaCanvas.MeasureTextHeight(badgeFont) + 2f;
                     foreach (var cl in comp.Clusters.Take(30))
                     {
                         var pad = Math.Max(bounds.Width, bounds.Height) * 0.012;
@@ -943,15 +943,14 @@ namespace AiDwgCore.Diff
                         float rw = Math.Max(14f, Math.Abs(pBR.X - pTL.X));
                         float rh = Math.Max(14f, Math.Abs(pBR.Y - pTL.Y));
 
-                        g.DrawRectangle(zonePen, rx, ry, rw, rh);
+                        g.DrawRect(SKRect.Create(rx, ry, rw, rh), zonePen);
 
                         string lbl = $"#{cl.Index}";
-                        var sz = g.MeasureString(lbl, badgeFont);
-                        float bw = sz.Width + 8, bh = sz.Height + 2;
-                        float bx = Math.Max(4, rx);
-                        float by = Math.Max(4, ry - bh - 2);
-                        g.FillRectangle(badgeFill, bx, by, bw, bh);
-                        g.DrawString(lbl, badgeFont, whiteBrush, bx + 4, by + 1);
+                        float bw = badgeFont.MeasureText(lbl) + 8f;
+                        float bx = Math.Max(4f, rx);
+                        float by = Math.Max(4f, ry - bh - 2f);
+                        g.DrawRect(SKRect.Create(bx, by, bw, bh), badgeFill);
+                        SkiaCanvas.DrawTextTopLeft(g, lbl, badgeFont, whiteBrush, bx + 4f, by + 1f);
                     }
                 }
 
@@ -965,36 +964,38 @@ namespace AiDwgCore.Diff
             }
         }
 
-        private static void DrawDiffLegend(Graphics g, int imgW, int added, int deleted, int modified, int zones)
+        private static void DrawDiffLegend(SKCanvas g, int imgW, int added, int deleted, int modified, int zones)
         {
-            using (var bg = new SolidBrush(SysColor.FromArgb(235, 250, 251, 253)))
-            using (var border = new Pen(SysColor.FromArgb(200, 148, 163, 184), 1f))
-            using (var font = new Font("Segoe UI", 9.5f, FontStyle.Bold))
-            using (var txtBrush = new SolidBrush(SysColor.FromArgb(30, 41, 59)))
+            using (var bg = new SKPaint { Color = new SKColor(250, 251, 253, 235), Style = SKPaintStyle.Fill })
+            using (var border = new SKPaint { Color = new SKColor(148, 163, 184, 200), StrokeWidth = 1f, Style = SKPaintStyle.Stroke })
+            using (var font = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: false), 12.5f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+            using (var txtBrush = new SKPaint { Color = new SKColor(30, 41, 59), Style = SKPaintStyle.Fill, IsAntialias = true })
+            using (var swatchPaint = new SKPaint { Style = SKPaintStyle.Fill })
             {
                 string title = $"VISUAL DIFF  |  Зон изм.: {zones}   ";
                 float x = 14, y = 10;
                 float barW = Math.Min(imgW - 28, 760);
-                g.FillRectangle(bg, x, y, barW, 28);
-                g.DrawRectangle(border, x, y, barW, 28);
+                var barRect = SKRect.Create(x, y, barW, 28);
+                g.DrawRect(barRect, bg);
+                g.DrawRect(barRect, border);
 
                 float cx = x + 10;
-                g.DrawString(title, font, txtBrush, cx, y + 5);
-                cx += g.MeasureString(title, font).Width + 4;
+                SkiaCanvas.DrawTextTopLeft(g, title, font, txtBrush, cx, y + 6);
+                cx += font.MeasureText(title) + 4;
 
-                void Swatch(SysColor col, string text)
+                void Swatch(SKColor col, string text)
                 {
-                    using (var sb = new SolidBrush(col))
-                        g.FillRectangle(sb, cx, y + 8, 12, 12);
+                    swatchPaint.Color = col;
+                    g.DrawRect(SKRect.Create(cx, y + 8, 12, 12), swatchPaint);
                     cx += 16;
-                    g.DrawString(text, font, txtBrush, cx, y + 5);
-                    cx += g.MeasureString(text, font).Width + 14;
+                    SkiaCanvas.DrawTextTopLeft(g, text, font, txtBrush, cx, y + 6);
+                    cx += font.MeasureText(text) + 14;
                 }
 
-                Swatch(SysColor.FromArgb(22, 163, 74), $"+{added} добавлено");
-                Swatch(SysColor.FromArgb(220, 38, 38), $"-{deleted} удалено");
-                Swatch(SysColor.FromArgb(234, 88, 12), $"~{modified} изменено");
-                Swatch(SysColor.FromArgb(180, 188, 198), "без изм.");
+                Swatch(new SKColor(22, 163, 74), $"+{added} добавлено");
+                Swatch(new SKColor(220, 38, 38), $"-{deleted} удалено");
+                Swatch(new SKColor(234, 88, 12), $"~{modified} изменено");
+                Swatch(new SKColor(180, 188, 198), "без изм.");
             }
         }
 

@@ -1,22 +1,18 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Types.Units;
-using GdiColor = System.Drawing.Color;
 using AiDwgCore.Builder;
 using AiDwgCore.Builder.Macros;
 using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
+using SkiaSharp;
 
 namespace AiDwgCore.Rendering
 {
@@ -51,7 +47,7 @@ namespace AiDwgCore.Rendering
             public bool Monochrome;
             public string PagePdfPath;
             public string Note;
-            public Bitmap Thumb;
+            public SKBitmap Thumb;
         }
 
         public static JObject PublishAlbum(JObject req)
@@ -287,7 +283,7 @@ namespace AiDwgCore.Rendering
                             }
                         }
 
-                        Bitmap thumb = null;
+                        SKBitmap thumb = null;
                         if (renderContactSheet && entries.Count < 16)
                         {
                             using (new DwgRenderer.PlotStyleScope(useMono, respectPlotFlag: true))
@@ -388,7 +384,7 @@ namespace AiDwgCore.Rendering
 
                     if (rpi == 0)
                     {
-                        Bitmap regThumb = renderContactSheet
+                        SKBitmap regThumb = renderContactSheet
                             ? RenderThumbnailBitmap(regDoc, regLay, regBounds, 210.0, 297.0, 1.0)
                             : null;
                         registerEntry = new SheetEntry
@@ -587,7 +583,7 @@ namespace AiDwgCore.Rendering
             return $"Кратный ({Math.Round(wMm)}x{Math.Round(hMm)})";
         }
 
-        private static Bitmap RenderThumbnailBitmap(
+        private static SKBitmap RenderThumbnailBitmap(
             CadDocument doc, LayoutSlice lay, Box2D viewBox, double wMm, double hMm, double unitsPerMm)
         {
             int maxDim = 680;
@@ -596,10 +592,10 @@ namespace AiDwgCore.Rendering
             int imgH = aspect >= 1.0 ? Math.Max(220, (int)Math.Round(maxDim / aspect)) : maxDim;
 
             int drawn = 0;
-            using (var canvas = new GdiPlusCanvas(imgW, imgH, viewBox, marginPx: 8, unitsPerMm: unitsPerMm))
+            using (var canvas = new SkiaCanvas(imgW, imgH, viewBox, marginPx: 8, unitsPerMm: unitsPerMm))
             {
                 DwgRenderer.RenderLayoutToCanvas(doc, lay, canvas, viewBox, null, null, ref drawn);
-                return (Bitmap)canvas.RawBitmap.Clone();
+                return canvas.RawBitmap.Copy();
             }
         }
 
@@ -614,29 +610,30 @@ namespace AiDwgCore.Rendering
             int totalW = pad + cols * (cellW + pad);
             int totalH = headerH + pad + rows * (cellH + labelH + pad);
 
-            using (var bmp = new Bitmap(totalW, totalH, PixelFormat.Format32bppArgb))
-            using (var g = Graphics.FromImage(bmp))
+            using (var bmp = new SKBitmap(new SKImageInfo(totalW, totalH, SKColorType.Rgba8888, SKAlphaType.Premul)))
+            using (var g = new SKCanvas(bmp))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                g.Clear(GdiColor.FromArgb(245, 247, 250));
+                g.Clear(new SKColor(245, 247, 250));
 
-                using (var hdrBrush = new SolidBrush(GdiColor.FromArgb(28, 39, 56)))
-                using (var hdrFont = new Font("Segoe UI", 14f, FontStyle.Bold))
-                using (var subFont = new Font("Segoe UI", 10f, FontStyle.Regular))
-                using (var cardBg = new SolidBrush(GdiColor.White))
-                using (var borderPen = new Pen(GdiColor.FromArgb(190, 200, 214), 1.2f))
-                using (var badgeBg = new SolidBrush(GdiColor.FromArgb(37, 99, 235)))
-                using (var whiteBrush = new SolidBrush(GdiColor.White))
-                using (var txtBrush = new SolidBrush(GdiColor.FromArgb(30, 41, 59)))
-                using (var lblFont = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+                var sansBold = SkiaCanvas.ResolveUiTypeface(bold: true, mono: false);
+                var sansReg = SkiaCanvas.ResolveUiTypeface(bold: false, mono: false);
+                var sampling = new SKSamplingOptions(SKCubicResampler.CatmullRom);
+
+                using (var hdrBrush = new SKPaint { Color = new SKColor(28, 39, 56), Style = SKPaintStyle.Fill })
+                using (var hdrFont = new SKFont(sansBold, 18.5f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+                using (var subFont = new SKFont(sansReg, 13.0f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+                using (var cardBg = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill })
+                using (var borderPen = new SKPaint { Color = new SKColor(190, 200, 214), StrokeWidth = 1.2f, Style = SKPaintStyle.Stroke, IsAntialias = true })
+                using (var badgeBg = new SKPaint { Color = new SKColor(37, 99, 235), Style = SKPaintStyle.Fill, IsAntialias = true })
+                using (var whiteBrush = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true })
+                using (var txtBrush = new SKPaint { Color = new SKColor(30, 41, 59), Style = SKPaintStyle.Fill, IsAntialias = true })
+                using (var lblFont = new SKFont(sansBold, 12.5f) { Subpixel = true, Edging = SKFontEdging.Antialias })
                 {
-                    g.FillRectangle(hdrBrush, 0, 0, totalW, headerH);
+                    g.DrawRect(SKRect.Create(0, 0, totalW, headerH), hdrBrush);
                     string hdrText = string.IsNullOrEmpty(code)
                         ? $"АЛЬБОМ ЧЕРТЕЖЕЙ: {title} ({sheets.Count} л.)"
                         : $"АЛЬБОМ {code} — {title} ({sheets.Count} л.)";
-                    g.DrawString(hdrText, hdrFont, whiteBrush, pad, 15);
+                    SkiaCanvas.DrawTextTopLeft(g, hdrText, hdrFont, whiteBrush, pad, 16);
 
                     for (int i = 0; i < thumbs.Count; i++)
                     {
@@ -646,8 +643,9 @@ namespace AiDwgCore.Rendering
                         int x = pad + c * (cellW + pad);
                         int y = headerH + pad + r * (cellH + labelH + pad);
 
-                        g.FillRectangle(cardBg, x, y, cellW, cellH + labelH);
-                        g.DrawRectangle(borderPen, x, y, cellW, cellH + labelH);
+                        var cardRect = SKRect.Create(x, y, cellW, cellH + labelH);
+                        g.DrawRect(cardRect, cardBg);
+                        g.DrawRect(cardRect, borderPen);
 
                         // Fit thumbnail proportionally inside cellW x cellH with padding
                         int innerPad = 10;
@@ -658,23 +656,34 @@ namespace AiDwgCore.Rendering
                         int dx = x + (cellW - dw) / 2;
                         int dy = y + (cellH - dh) / 2;
 
-                        g.DrawImage(s.Thumb, dx, dy, dw, dh);
-                        g.DrawRectangle(borderPen, dx, dy, dw, dh);
+                        var imgRect = SKRect.Create(dx, dy, dw, dh);
+                        using (var thumbImg = SKImage.FromBitmap(s.Thumb))
+                        {
+                            g.DrawImage(thumbImg, imgRect, sampling);
+                        }
+                        g.DrawRect(imgRect, borderPen);
 
                         // Format pill badge
-                        g.FillRectangle(badgeBg, x + 8, y + cellH + 9, 44, 22);
-                        g.DrawString(s.FormatLabel, subFont, whiteBrush, x + 16, y + cellH + 11);
+                        g.DrawRect(SKRect.Create(x + 8, y + cellH + 9, 44, 22), badgeBg);
+                        SkiaCanvas.DrawTextTopLeft(g, s.FormatLabel, subFont, whiteBrush, x + 16, y + cellH + 12);
 
                         // Sheet title
                         string cap = $"Стр.{s.PageIndex} (Л.{s.SheetNum}) — {s.Title}";
                         if (cap.Length > 48) cap = cap.Substring(0, 45) + "...";
-                        g.DrawString(cap, lblFont, txtBrush, x + 60, y + cellH + 11);
+                        SkiaCanvas.DrawTextTopLeft(g, cap, lblFont, txtBrush, x + 60, y + cellH + 12);
                     }
                 }
 
                 var dir = Path.GetDirectoryName(Path.GetFullPath(outPng));
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                bmp.Save(outPng, ImageFormat.Png);
+                using (var outImg = SKImage.FromBitmap(bmp))
+                using (var pngData = outImg.Encode(SKEncodedImageFormat.Png, 100))
+                using (var fs = File.Open(outPng, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    if (pngData == null)
+                        throw new InvalidOperationException($"Skia failed to encode contact sheet PNG: {outPng}");
+                    pngData.SaveTo(fs);
+                }
             }
         }
     }

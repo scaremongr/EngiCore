@@ -127,7 +127,7 @@ namespace AiDwgCore.Rendering
                 var snapPoints = maxSnapPoints > 0 ? new List<SnapPointCandidate>() : null;
                 bool snapTraversalCapped = false;
 
-                using (var canvas = new GdiPlusCanvas(imgW, imgH, bounds, marginPx, unitsPerMm))
+                using (var canvas = new SkiaCanvas(imgW, imgH, bounds, marginPx, unitsPerMm))
                 {
                     scale = canvas.PixelsPerWorldUnit;
                     offsetX = canvas.OffsetX;
@@ -140,7 +140,7 @@ namespace AiDwgCore.Rendering
                         extraHiddenLayers: hiddenLayers);
                     canvas.SavePng(outputPath);
 
-                    // Collect interactive metadata using the EXACT same GdiPlusCanvas transform!
+                    // Collect interactive metadata using the EXACT same SkiaCanvas transform!
                     if (targetLay.IsPaperSpace)
                     {
                         // 1. PaperSpace direct entities (stamps, frames, sheet notes, tables, dims)
@@ -474,7 +474,7 @@ namespace AiDwgCore.Rendering
                 var snapPoints = includeSnapPoints ? new List<SnapPointCandidate>() : null;
                 bool snapTraversalCapped = false;
 
-                using (var canvas = new GdiPlusCanvas(tileW, tileH, region, marginPx: 0, unitsPerMm: unitsPerMm))
+                using (var canvas = new SkiaCanvas(tileW, tileH, region, marginPx: 0, unitsPerMm: unitsPerMm))
                 {
                     scale = canvas.PixelsPerWorldUnit;
                     offsetX = canvas.OffsetX;
@@ -633,7 +633,7 @@ namespace AiDwgCore.Rendering
         private static void CollectPickablesForBlock(
             IEnumerable<Entity> entities,
             CadDocument hostDoc,
-            GdiPlusCanvas canvas,
+            SkiaCanvas canvas,
             Xform2D entityToCanvasWorld,
             string spaceTag,
             string viewportHandle,
@@ -926,7 +926,7 @@ namespace AiDwgCore.Rendering
         // One collector per model, sheet or viewport. Coordinates may coincide across views.
         private sealed class SnapCollector
         {
-            private readonly GdiPlusCanvas canvas;
+            private readonly SkiaCanvas canvas;
             private readonly Box2D clip;
             private readonly string space, viewport;
             private readonly HashSet<string> frozen;
@@ -938,7 +938,7 @@ namespace AiDwgCore.Rendering
             private int remainingVisits;
             internal bool Capped { get; private set; }
 
-            internal SnapCollector(GdiPlusCanvas canvas, Box2D clip, string space, string viewport,
+            internal SnapCollector(SkiaCanvas canvas, Box2D clip, string space, string viewport,
                 HashSet<string> frozen, List<SnapPointCandidate> points, int limit)
             {
                 this.canvas = canvas;
@@ -1130,7 +1130,7 @@ namespace AiDwgCore.Rendering
             return raw.Length > 140 ? raw.Substring(0, 137) + "..." : raw;
         }
 
-        private static (double minX, double minY, double maxX, double maxY) ProjectBoxToPixels(Box2D worldBox, GdiPlusCanvas canvas)
+        private static (double minX, double minY, double maxX, double maxY) ProjectBoxToPixels(Box2D worldBox, SkiaCanvas canvas)
         {
             var p1 = canvas.WorldToScreen(worldBox.MinX, worldBox.MaxY);
             var p2 = canvas.WorldToScreen(worldBox.MaxX, worldBox.MinY);

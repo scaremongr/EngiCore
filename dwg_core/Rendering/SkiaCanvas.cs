@@ -1,41 +1,43 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Drawing.Text;
 using System.IO;
+using System.Runtime.InteropServices;
 using ACadSharp.Entities;
 using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
-using SysColor = System.Drawing.Color;
+using SkiaSharp;
 
 namespace AiDwgCore.Rendering
 {
-    internal sealed class GdiPlusCanvas : ICanvas2D
+    internal sealed class SkiaCanvas : ICanvas2D
     {
-        private readonly Bitmap _bitmap;
-        private readonly Graphics _g;
+        private readonly SKBitmap _bitmap;
+        private readonly SKCanvas _canvas;
         private readonly Box2D _viewBounds;
         private readonly double _scale; // pixels per world unit
         private readonly double _offsetX;
         private readonly double _offsetY;
         private readonly double _unitsPerMm;
-        private readonly Stack<GraphicsState> _clipStack = new Stack<GraphicsState>();
-        private readonly Dictionary<int, Font> _fontCache = new Dictionary<int, Font>();
-        private readonly Dictionary<long, Pen> _solidPenCache = new Dictionary<long, Pen>(64);
-        private readonly Dictionary<int, SolidBrush> _solidBrushCache = new Dictionary<int, SolidBrush>(32);
+        private int _clipDepth;
+        private readonly Dictionary<int, SKFont> _fontCache = new Dictionary<int, SKFont>();
+        private readonly Dictionary<long, SKPaint> _solidStrokePaintCache = new Dictionary<long, SKPaint>(64);
+        private readonly Dictionary<int, SKPaint> _solidFillPaintCache = new Dictionary<int, SKPaint>(32);
+
+        private static readonly Lazy<SKTypeface> CachedGostTypeface = new Lazy<SKTypeface>(LoadGostTypeface);
+        private static readonly Lazy<SKTypeface> CachedUiSansRegular = new Lazy<SKTypeface>(() => LoadUiTypeface(bold: false, mono: false));
+        private static readonly Lazy<SKTypeface> CachedUiSansBold = new Lazy<SKTypeface>(() => LoadUiTypeface(bold: true, mono: false));
+        private static readonly Lazy<SKTypeface> CachedUiMonoBold = new Lazy<SKTypeface>(() => LoadUiTypeface(bold: true, mono: true));
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
         public int ImageWidth => _bitmap.Width;
         public int ImageHeight => _bitmap.Height;
-        public Bitmap RawBitmap => _bitmap;
-        public Graphics RawGraphics => _g;
+        public SKBitmap RawBitmap => _bitmap;
+        public SKCanvas RawCanvas => _canvas;
         internal bool HasDarkBackground { get; }
 
-        public GdiPlusCanvas(int imgW, int imgH, Box2D viewBounds, int marginPx = 28, double unitsPerMm = 1.0, SysColor? bgColor = null)
+        public SkiaCanvas(int imgW, int imgH, Box2D viewBounds, int marginPx = 28, double unitsPerMm = 1.0, RgbColor? bgColor = null)
         {
             _viewBounds = viewBounds;
             _unitsPerMm = unitsPerMm > 1e-6 ? unitsPerMm : 1.0;
@@ -48,24 +50,38 @@ namespace AiDwgCore.Rendering
             _offsetX = marginPx + ((imgW - 2.0 * marginPx) - worldW * _scale) * 0.5;
             _offsetY = marginPx + ((imgH - 2.0 * marginPx) - worldH * _scale) * 0.5;
 
-            _bitmap = new Bitmap(imgW, imgH, PixelFormat.Format24bppRgb);
-            _g = Graphics.FromImage(_bitmap);
-            _g.SmoothingMode = SmoothingMode.HighQuality;
-            _g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            _g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            var background = bgColor ?? SysColor.White;
-            HasDarkBackground = background.GetBrightness() < 0.5f;
-            _g.Clear(background);
+            _bitmap = new SKBitmap(new SKImageInfo(imgW, imgH, SKColorType.Rgba8888, SKAlphaType.Premul));
+            _canvas = new SKCanvas(_bitmap);
+            var background = bgColor ?? RgbColor.White;
+            HasDarkBackground = GetBrightness(background) < 0.5f;
+            _canvas.Clear(ToSk(background));
         }
 
-        public PointF WorldToScreen(double wx, double wy)
+        internal static float GetBrightness(RgbColor c)
+        {
+            float r = c.R / 255f;
+            float g = c.G / 255f;
+            float b = c.B / 255f;
+            float max = Math.Max(r, Math.Max(g, b));
+            float min = Math.Min(r, Math.Min(g, b));
+            return (max + min) * 0.5f;
+        }
+
+        internal static float GetBrightness(SKColor c)
+        {
+            return GetBrightness(new RgbColor(c.Red, c.Green, c.Blue, c.Alpha));
+        }
+
+        internal static SKColor ToSk(RgbColor c) => new SKColor(c.R, c.G, c.B, c.A);
+
+        public SKPoint WorldToScreen(double wx, double wy)
         {
             float sx = (float)(_offsetX + (wx - _viewBounds.MinX) * _scale);
             float sy = (float)(_offsetY + (_viewBounds.MaxY - wy) * _scale);
-            return new PointF(sx, sy);
+            return new SKPoint(sx, sy);
         }
 
-        public PointF WorldToScreen(XY pt) => WorldToScreen(pt.X, pt.Y);
+        public SKPoint WorldToScreen(XY pt) => WorldToScreen(pt.X, pt.Y);
 
         public double PixelsPerWorldUnit => _scale;
         public double OffsetX => _offsetX;
@@ -76,7 +92,8 @@ namespace AiDwgCore.Rendering
 
         public void PushClipRect(Box2D worldClipRect)
         {
-            _clipStack.Push(_g.Save());
+            _canvas.Save();
+            _clipDepth++;
             if (worldClipRect.IsValid)
             {
                 var tl = WorldToScreen(worldClipRect.MinX, worldClipRect.MaxY);
@@ -85,30 +102,34 @@ namespace AiDwgCore.Rendering
                 float y = Math.Min(tl.Y, br.Y);
                 float w = Math.Max(1f, Math.Abs(br.X - tl.X));
                 float h = Math.Max(1f, Math.Abs(br.Y - tl.Y));
-                _g.SetClip(new RectangleF(x, y, w, h), CombineMode.Intersect);
+                _canvas.ClipRect(SKRect.Create(x, y, w, h), SKClipOperation.Intersect, antialias: true);
             }
         }
 
         public void PushClipPolygon(IList<XY> worldPolygon)
         {
-            _clipStack.Push(_g.Save());
+            _canvas.Save();
+            _clipDepth++;
             if (worldPolygon != null && worldPolygon.Count >= 3)
             {
-                var pts = new PointF[worldPolygon.Count];
+                var pts = new SKPoint[worldPolygon.Count];
                 for (int i = 0; i < worldPolygon.Count; i++)
                     pts[i] = WorldToScreen(worldPolygon[i].X, worldPolygon[i].Y);
-                using (var gp = new GraphicsPath())
+                using (var path = new SKPath())
                 {
-                    gp.AddPolygon(pts);
-                    _g.SetClip(gp, CombineMode.Intersect);
+                    path.AddPoly(pts, close: true);
+                    _canvas.ClipPath(path, SKClipOperation.Intersect, antialias: true);
                 }
             }
         }
 
         public void PopClip()
         {
-            if (_clipStack.Count > 0)
-                _g.Restore(_clipStack.Pop());
+            if (_clipDepth > 0)
+            {
+                _canvas.Restore();
+                _clipDepth--;
+            }
         }
 
         public void DrawRasterImage(
@@ -121,34 +142,58 @@ namespace AiDwgCore.Rendering
             if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath)) return;
             try
             {
-                using (var img = Image.FromFile(imagePath))
+                using (var img = SKImage.FromEncodedData(imagePath))
                 {
+                    if (img == null || img.Width <= 0 || img.Height <= 0) return;
+
                     var pTL = WorldToScreen(worldTopLeft.X, worldTopLeft.Y);
                     var pTR = WorldToScreen(worldTopRight.X, worldTopRight.Y);
                     var pBL = WorldToScreen(worldOriginBL.X, worldOriginBL.Y);
-                    var dest = new[] { pTL, pTR, pBL };
 
+                    double w = img.Width;
+                    double h = img.Height;
+                    double dx1 = pTR.X - pTL.X;
+                    double dy1 = pTR.Y - pTL.Y;
+                    double dx2 = pBL.X - pTL.X;
+                    double dy2 = pBL.Y - pTL.Y;
+
+                    var matrix = new SKMatrix(
+                        (float)(dx1 / w), (float)(dx2 / h), pTL.X,
+                        (float)(dy1 / w), (float)(dy2 / h), pTL.Y,
+                        0f, 0f, 1f);
+
+                    var sampling = new SKSamplingOptions(SKCubicResampler.CatmullRom);
                     float f = (float)Math.Max(0.0, Math.Min(0.9, fade));
-                    if (f > 0.01f)
+
+                    _canvas.Save();
+                    try
                     {
-                        using (var attrs = new ImageAttributes())
+                        _canvas.Concat(matrix);
+                        var srcRect = new SKRect(0, 0, img.Width, img.Height);
+                        if (f > 0.01f)
                         {
                             float k = 1.0f - f;
-                            var cm = new ColorMatrix(new[]
+                            var cm = new float[]
                             {
-                                new[] { k, 0, 0, 0, 0 },
-                                new[] { 0, k, 0, 0, 0 },
-                                new[] { 0, 0, k, 0, 0 },
-                                new[] { 0, 0, 0, 1f, 0 },
-                                new[] { f, f, f, 0, 1f }
-                            });
-                            attrs.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-                            _g.DrawImage(img, dest, new Rectangle(0, 0, img.Width, img.Height), GraphicsUnit.Pixel, attrs);
+                                k, 0, 0, 0, f,
+                                0, k, 0, 0, f,
+                                0, 0, k, 0, f,
+                                0, 0, 0, 1f, 0
+                            };
+                            using (var cf = SKColorFilter.CreateColorMatrix(cm))
+                            using (var paint = new SKPaint { ColorFilter = cf, IsAntialias = true })
+                            {
+                                _canvas.DrawImage(img, srcRect, srcRect, sampling, paint);
+                            }
+                        }
+                        else
+                        {
+                            _canvas.DrawImage(img, srcRect, srcRect, sampling);
                         }
                     }
-                    else
+                    finally
                     {
-                        _g.DrawImage(img, dest);
+                        _canvas.Restore();
                     }
                 }
             }
@@ -157,41 +202,46 @@ namespace AiDwgCore.Rendering
 
         private float ComputeStrokePx(double lineWeightMm)
         {
-            // Scale mm lineweight gently with zoom so lines look natural both at full-sheet and zoom-in
             double mmPx = (_scale * _unitsPerMm);
             double naturalPx = lineWeightMm * Math.Max(2.2, Math.Min(7.5, mmPx));
             return (float)Math.Max(0.85, Math.Min(6.0, naturalPx));
         }
 
-        private static SysColor ToSys(RgbColor c) => SysColor.FromArgb(c.A, c.R, c.G, c.B);
-
-        private Pen GetCachedSolidPen(RgbColor color, float strokePx)
+        private SKPaint GetCachedSolidStrokePaint(RgbColor color, float strokePx)
         {
             int argb = (color.A << 24) | (color.R << 16) | (color.G << 8) | color.B;
             int wq = Math.Max(1, (int)Math.Round(strokePx * 20.0f));
             long key = ((long)argb << 20) | (uint)wq;
-            if (!_solidPenCache.TryGetValue(key, out var pen))
+            if (!_solidStrokePaintCache.TryGetValue(key, out var paint))
             {
-                pen = new Pen(ToSys(color), wq / 20.0f)
+                paint = new SKPaint
                 {
-                    LineJoin = LineJoin.Round,
-                    StartCap = LineCap.Round,
-                    EndCap = LineCap.Round
+                    Color = ToSk(color),
+                    StrokeWidth = wq / 20.0f,
+                    Style = SKPaintStyle.Stroke,
+                    StrokeJoin = SKStrokeJoin.Round,
+                    StrokeCap = SKStrokeCap.Round,
+                    IsAntialias = true
                 };
-                _solidPenCache[key] = pen;
+                _solidStrokePaintCache[key] = paint;
             }
-            return pen;
+            return paint;
         }
 
-        private SolidBrush GetCachedSolidBrush(RgbColor color)
+        private SKPaint GetCachedSolidFillPaint(RgbColor color)
         {
             int argb = (color.A << 24) | (color.R << 16) | (color.G << 8) | color.B;
-            if (!_solidBrushCache.TryGetValue(argb, out var brush))
+            if (!_solidFillPaintCache.TryGetValue(argb, out var paint))
             {
-                brush = new SolidBrush(ToSys(color));
-                _solidBrushCache[argb] = brush;
+                paint = new SKPaint
+                {
+                    Color = ToSk(color),
+                    Style = SKPaintStyle.Fill,
+                    IsAntialias = true
+                };
+                _solidFillPaintCache[argb] = paint;
             }
-            return brush;
+            return paint;
         }
 
         public void DrawPolyline(
@@ -211,7 +261,7 @@ namespace AiDwgCore.Rendering
             double clipPad = Math.Max(400.0, Math.Max(imgW, imgH) * 0.5);
             double cMinX = -clipPad, cMinY = -clipPad, cMaxX = imgW + clipPad, cMaxY = imgH + clipPad;
 
-            // Zero-allocation fast path for 2-point lines (~80% of all CAD geometry & hatches!)
+            // Fast path for 2-point segments
             if (ptCount == 2)
             {
                 var p0 = worldPoints[0];
@@ -224,7 +274,6 @@ namespace AiDwgCore.Rendering
                     double.IsNaN(x1) || double.IsInfinity(x1) || double.IsNaN(y1) || double.IsInfinity(y1))
                     return;
 
-                // Trivial screen-bounds rejection (skip GDI+ completely for off-screen segments!)
                 if ((x0 < -4.0 && x1 < -4.0) || (x0 > imgW + 4.0 && x1 > imgW + 4.0) ||
                     (y0 < -4.0 && y1 < -4.0) || (y0 > imgH + 4.0 && y1 > imgH + 4.0))
                     return;
@@ -238,13 +287,14 @@ namespace AiDwgCore.Rendering
                 float strokePx2 = ComputeStrokePx(lineWeightMm);
                 if (!hasDash)
                 {
-                    _g.DrawLine(GetCachedSolidPen(color, strokePx2), (float)x0, (float)y0, (float)x1, (float)y1);
+                    _canvas.DrawLine((float)x0, (float)y0, (float)x1, (float)y1, GetCachedSolidStrokePaint(color, strokePx2));
                 }
                 else
                 {
-                    using (var pen = CreateDashedPen(color, strokePx2, dashPatternWorld))
+                    using (var dashHolder = CreateDashedPaint(color, strokePx2, dashPatternWorld, out var dashEffect))
+                    using (dashEffect)
                     {
-                        _g.DrawLine(pen, (float)x0, (float)y0, (float)x1, (float)y1);
+                        _canvas.DrawLine((float)x0, (float)y0, (float)x1, (float)y1, dashHolder);
                     }
                 }
                 return;
@@ -276,20 +326,23 @@ namespace AiDwgCore.Rendering
                 return;
 
             float strokePx = ComputeStrokePx(lineWeightMm);
-            Pen solidPen = !hasDash ? GetCachedSolidPen(color, strokePx) : null;
-            Pen tempDashPen = hasDash ? CreateDashedPen(color, strokePx, dashPatternWorld) : null;
+            SKPaint solidPaint = !hasDash ? GetCachedSolidStrokePaint(color, strokePx) : null;
+            SKPathEffect tempDashEffect = null;
+            SKPaint tempDashPaint = hasDash ? CreateDashedPaint(color, strokePx, dashPatternWorld, out tempDashEffect) : null;
             try
             {
-                Pen activePen = solidPen ?? tempDashPen;
+                SKPaint activePaint = solidPaint ?? tempDashPaint;
                 if (!anyOverflow)
                 {
-                    var pts = new PointF[ptCount];
-                    for (int i = 0; i < ptCount; i++)
-                        pts[i] = new PointF((float)rawX[i], (float)rawY[i]);
-                    if (closed && pts.Length >= 3)
-                        _g.DrawPolygon(activePen, pts);
-                    else
-                        _g.DrawLines(activePen, pts);
+                    using (var path = new SKPath())
+                    {
+                        path.MoveTo((float)rawX[0], (float)rawY[0]);
+                        for (int i = 1; i < ptCount; i++)
+                            path.LineTo((float)rawX[i], (float)rawY[i]);
+                        if (closed && ptCount >= 3)
+                            path.Close();
+                        _canvas.DrawPath(path, activePaint);
+                    }
                 }
                 else
                 {
@@ -300,39 +353,49 @@ namespace AiDwgCore.Rendering
                         double x0 = rawX[i], y0 = rawY[i], x1 = rawX[j], y1 = rawY[j];
                         if (ClipSegment2D(ref x0, ref y0, ref x1, ref y1, cMinX, cMinY, cMaxX, cMaxY))
                         {
-                            _g.DrawLine(activePen, (float)x0, (float)y0, (float)x1, (float)y1);
+                            _canvas.DrawLine((float)x0, (float)y0, (float)x1, (float)y1, activePaint);
                         }
                     }
                 }
             }
             finally
             {
-                tempDashPen?.Dispose();
+                tempDashPaint?.Dispose();
+                tempDashEffect?.Dispose();
             }
         }
 
-        private Pen CreateDashedPen(RgbColor color, float strokePx, double[] dashPatternWorld)
+        private SKPaint CreateDashedPaint(RgbColor color, float strokePx, double[] dashPatternWorld, out SKPathEffect dashEffect)
         {
-            var pen = new Pen(ToSys(color), strokePx)
+            dashEffect = null;
+            var paint = new SKPaint
             {
-                LineJoin = LineJoin.Round,
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round
+                Color = ToSk(color),
+                StrokeWidth = strokePx,
+                Style = SKPaintStyle.Stroke,
+                StrokeJoin = SKStrokeJoin.Round,
+                StrokeCap = SKStrokeCap.Round,
+                IsAntialias = true
             };
-            var dashUnits = new float[dashPatternWorld.Length];
-            float totalPx = 0f;
-            for (int i = 0; i < dashPatternWorld.Length; i++)
+
+            int evenCount = dashPatternWorld.Length - (dashPatternWorld.Length % 2);
+            if (evenCount >= 2)
             {
-                float px = (float)(Math.Abs(dashPatternWorld[i]) * _scale);
-                totalPx += px;
-                dashUnits[i] = Math.Max(0.8f, px / Math.Max(0.8f, strokePx));
+                var intervals = new float[evenCount];
+                float totalPx = 0f;
+                for (int i = 0; i < evenCount; i++)
+                {
+                    float px = (float)Math.Max(Math.Max(0.8f, strokePx * 0.8f), Math.Abs(dashPatternWorld[i]) * _scale);
+                    totalPx += px;
+                    intervals[i] = px;
+                }
+                if (totalPx >= 4.0f)
+                {
+                    dashEffect = SKPathEffect.CreateDash(intervals, 0f);
+                    paint.PathEffect = dashEffect;
+                }
             }
-            if (totalPx >= 4.0f)
-            {
-                try { pen.DashPattern = dashUnits; }
-                catch { }
-            }
-            return pen;
+            return paint;
         }
 
         private static int OutCode(double x, double y, double minX, double minY, double maxX, double maxY)
@@ -393,11 +456,11 @@ namespace AiDwgCore.Rendering
         {
             if (outerWorldRing == null || outerWorldRing.Count < 3) return;
 
-            using (var gp = new GraphicsPath(FillMode.Alternate))
+            using (var path = new SKPath { FillType = SKPathFillType.EvenOdd })
             {
                 var outerPts = ToScreenArray(outerWorldRing);
                 if (outerPts == null || outerPts.Length < 3) return;
-                gp.AddPolygon(outerPts);
+                path.AddPoly(outerPts, close: true);
 
                 if (innerHolesWorld != null)
                 {
@@ -405,18 +468,17 @@ namespace AiDwgCore.Rendering
                     {
                         var hPts = ToScreenArray(hole);
                         if (hPts != null && hPts.Length >= 3)
-                            gp.AddPolygon(hPts);
+                            path.AddPoly(hPts, close: true);
                     }
                 }
 
-                _g.FillPath(GetCachedSolidBrush(fillColor), gp);
+                _canvas.DrawPath(path, GetCachedSolidFillPaint(fillColor));
             }
         }
 
-        private PointF[] ToScreenArray(IList<XY> ring)
+        private SKPoint[] ToScreenArray(IList<XY> ring)
         {
             if (ring == null || ring.Count < 3) return null;
-            // Convert in double precision first, early-reject off-screen polygons, then clip via Sutherland-Hodgman!
             var poly = new List<(double x, double y)>(ring.Count);
             bool needsClip = false;
             double minBound = -12000.0;
@@ -445,9 +507,9 @@ namespace AiDwgCore.Rendering
                 poly = ClipPolygonToRect(poly, -2000.0, -2000.0, _bitmap.Width + 2000.0, _bitmap.Height + 2000.0);
                 if (poly.Count < 3) return null;
             }
-            var arr = new PointF[poly.Count];
+            var arr = new SKPoint[poly.Count];
             for (int i = 0; i < poly.Count; i++)
-                arr[i] = new PointF((float)poly[i].x, (float)poly[i].y);
+                arr[i] = new SKPoint((float)poly[i].x, (float)poly[i].y);
             return arr;
         }
 
@@ -471,7 +533,7 @@ namespace AiDwgCore.Rendering
                 (double x, double y) Intersect((double x, double y) a, (double x, double y) b)
                 {
                     double dx = b.x - a.x, dy = b.y - a.y;
-                    double t = 0.0;
+                    double t;
                     switch (edge)
                     {
                         case 0: t = Math.Abs(dx) > 1e-12 ? (minX - a.x) / dx : 0.0; return (minX, a.y + t * dy);
@@ -518,106 +580,93 @@ namespace AiDwgCore.Rendering
         {
             if (string.IsNullOrWhiteSpace(text)) return;
             double pxCap = worldCapHeight * _scale;
-            if (pxCap < 0.85) return; // skip truly sub-pixel text only
+            if (pxCap < 0.85) return;
 
-            // Use exact geometric TrueType em-size (NEVER artificially blow up small table/stamp text!)
             float emPx = (float)Math.Max(1.2, Math.Min(160.0, pxCap * TextMetrics.CapToEmRatio));
             var anchorScreen = WorldToScreen(worldAnchor);
             if (Math.Abs(anchorScreen.X) > 50000 || Math.Abs(anchorScreen.Y) > 50000) return;
 
             string display = text.Length > 8000 ? text.Substring(0, 8000) + "…" : text;
             var lines = display.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-            float angleDegScreen = (float)(-rotationRad * 180.0 / Math.PI); // screen Y is inverted
+            float angleDegScreen = (float)(-rotationRad * 180.0 / Math.PI);
 
-            var state = _g.Save();
+            _canvas.Save();
             try
             {
-                _g.TranslateTransform(anchorScreen.X, anchorScreen.Y);
+                _canvas.Translate(anchorScreen.X, anchorScreen.Y);
                 if (Math.Abs(angleDegScreen) > 0.1f)
-                    _g.RotateTransform(angleDegScreen);
+                    _canvas.RotateDegrees(angleDegScreen);
 
                 float wf = (float)Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
                 if (Math.Abs(wf - 1.0f) > 0.02f)
-                    _g.ScaleTransform(wf, 1.0f);
+                    _canvas.Scale(wf, 1.0f);
 
                 var font = GetCachedGostFont(emPx);
-                using (var sf = new StringFormat(StringFormat.GenericTypographic))
-                using (var brush = new SolidBrush(ToSys(color)))
+                var paint = GetCachedSolidFillPaint(color);
+
+                float lineStepPx = (float)(pxCap * TextMetrics.DefaultLineSpacing);
+                float totalBlockCapH = (float)(pxCap + Math.Max(0, lines.Length - 1) * lineStepPx);
+
+                float capTop0;
+                if (attachment == AttachmentPointType.TopLeft ||
+                    attachment == AttachmentPointType.TopCenter ||
+                    attachment == AttachmentPointType.TopRight)
+                    capTop0 = 0f;
+                else if (attachment == AttachmentPointType.MiddleLeft ||
+                         attachment == AttachmentPointType.MiddleCenter ||
+                         attachment == AttachmentPointType.MiddleRight)
+                    capTop0 = -totalBlockCapH * 0.5f;
+                else
+                    capTop0 = -totalBlockCapH;
+
+                bool isCenter = attachment == AttachmentPointType.TopCenter ||
+                                attachment == AttachmentPointType.MiddleCenter ||
+                                attachment == AttachmentPointType.BottomCenter;
+                bool isRight = attachment == AttachmentPointType.TopRight ||
+                               attachment == AttachmentPointType.MiddleRight ||
+                               attachment == AttachmentPointType.BottomRight;
+
+                var lineWidths = new float[lines.Length];
+                float maxLineW = 0f;
+                for (int li = 0; li < lines.Length; li++)
                 {
-                    sf.FormatFlags |= StringFormatFlags.NoClip | StringFormatFlags.MeasureTrailingSpaces;
-
-                    // Compute exact distance from DrawString top (y=0) to cap-height top using FontFamily metrics
-                    int emDesign = Math.Max(1, font.FontFamily.GetEmHeight(font.Style));
-                    int ascentDesign = font.FontFamily.GetCellAscent(font.Style);
-                    float baselineOffsetPx = emPx * (ascentDesign / (float)emDesign);
-                    float capTopOffsetPx = baselineOffsetPx - (float)pxCap;
-
-                    float lineStepPx = (float)(pxCap * TextMetrics.DefaultLineSpacing);
-                    float totalBlockCapH = (float)(pxCap + Math.Max(0, lines.Length - 1) * lineStepPx);
-
-                    float capTop0;
-                    if (attachment == AttachmentPointType.TopLeft ||
-                        attachment == AttachmentPointType.TopCenter ||
-                        attachment == AttachmentPointType.TopRight)
-                        capTop0 = 0f;
-                    else if (attachment == AttachmentPointType.MiddleLeft ||
-                             attachment == AttachmentPointType.MiddleCenter ||
-                             attachment == AttachmentPointType.MiddleRight)
-                        capTop0 = -totalBlockCapH * 0.5f;
-                    else
-                        capTop0 = -totalBlockCapH;
-
-                    bool isCenter = attachment == AttachmentPointType.TopCenter ||
-                                    attachment == AttachmentPointType.MiddleCenter ||
-                                    attachment == AttachmentPointType.BottomCenter;
-                    bool isRight = attachment == AttachmentPointType.TopRight ||
-                                   attachment == AttachmentPointType.MiddleRight ||
-                                   attachment == AttachmentPointType.BottomRight;
-
-                    var lineWidths = new float[lines.Length];
-                    float maxLineW = 0f;
-                    for (int li = 0; li < lines.Length; li++)
+                    if (!string.IsNullOrEmpty(lines[li]))
                     {
-                        if (!string.IsNullOrEmpty(lines[li]))
-                        {
-                            SizeF lsz = _g.MeasureString(lines[li], font, 100000, sf);
-                            lineWidths[li] = lsz.Width;
-                            if (lsz.Width > maxLineW) maxLineW = lsz.Width;
-                        }
+                        float lw = font.MeasureText(lines[li]);
+                        lineWidths[li] = lw;
+                        if (lw > maxLineW) maxLineW = lw;
                     }
+                }
 
-                    if (backgroundMask && maxLineW > 0.5f)
-                    {
-                        float maskX = isCenter ? -maxLineW * 0.5f : (isRight ? -maxLineW : 0f);
-                        using (var maskBrush = new SolidBrush(SysColor.FromArgb(235, 255, 255, 255)))
-                        {
-                            _g.FillRectangle(maskBrush, maskX - 1.5f, capTop0 - 1.2f, maxLineW + 3.0f, totalBlockCapH + 2.4f);
-                        }
-                    }
+                if (backgroundMask && maxLineW > 0.5f)
+                {
+                    float maskX = isCenter ? -maxLineW * 0.5f : (isRight ? -maxLineW : 0f);
+                    var maskPaint = GetCachedSolidFillPaint(new RgbColor(255, 255, 255, 235));
+                    _canvas.DrawRect(SKRect.Create(maskX - 1.5f, capTop0 - 1.2f, maxLineW + 3.0f, totalBlockCapH + 2.4f), maskPaint);
+                }
 
-                    for (int li = 0; li < lines.Length; li++)
-                    {
-                        string ln = lines[li];
-                        if (string.IsNullOrWhiteSpace(ln)) continue;
-                        float lw = lineWidths[li];
-                        float dx = isCenter ? -lw * 0.5f : (isRight ? -lw : 0f);
-                        float lineCapTop = capTop0 + li * lineStepPx;
-                        float drawY = lineCapTop - capTopOffsetPx;
-                        _g.DrawString(ln, font, brush, dx, drawY, sf);
-                    }
+                for (int li = 0; li < lines.Length; li++)
+                {
+                    string ln = lines[li];
+                    if (string.IsNullOrWhiteSpace(ln)) continue;
+                    float lw = lineWidths[li];
+                    float dx = isCenter ? -lw * 0.5f : (isRight ? -lw : 0f);
+                    float lineCapTop = capTop0 + li * lineStepPx;
+                    float baselineY = lineCapTop + (float)pxCap;
+                    _canvas.DrawText(ln, dx, baselineY, SKTextAlign.Left, font, paint);
                 }
             }
             finally
             {
-                _g.Restore(state);
+                _canvas.Restore();
             }
         }
 
         /// <summary>
-        /// Computes the exact world-space bounding box that GDI+ DrawText renders at the given scale
-        /// (pxPerWorldUnit) so self-tests can verify zero cell-grid overflow in actual GDI+ pixels!
+        /// Computes the exact world-space bounding box that Skia DrawText renders at the given scale
+        /// (pxPerWorldUnit) so self-tests verify zero cell-grid overflow in actual raster pixels.
         /// </summary>
-        internal static Box2D MeasureGdiTextWorldBox(
+        internal static Box2D MeasureTextWorldBox(
             string text,
             XY worldAnchor,
             double worldCapHeight,
@@ -634,19 +683,13 @@ namespace AiDwgCore.Rendering
             float wf = (float)Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
 
-            using (var bmp = new Bitmap(8, 8, PixelFormat.Format24bppRgb))
-            using (var g = Graphics.FromImage(bmp))
             using (var font = CreateGostFont(emPx))
-            using (var sf = new StringFormat(StringFormat.GenericTypographic))
             {
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                sf.FormatFlags |= StringFormatFlags.NoClip | StringFormatFlags.MeasureTrailingSpaces;
-
                 float maxLineW = 0f;
                 foreach (var ln in lines)
                 {
                     if (string.IsNullOrWhiteSpace(ln)) continue;
-                    float w = g.MeasureString(ln, font, 100000, sf).Width * wf;
+                    float w = font.MeasureText(ln) * wf;
                     if (w > maxLineW) maxLineW = w;
                 }
 
@@ -678,7 +721,7 @@ namespace AiDwgCore.Rendering
             }
         }
 
-        private Font GetCachedGostFont(float emPx)
+        private SKFont GetCachedGostFont(float emPx)
         {
             int key = Math.Max(4, (int)Math.Round(emPx * 4.0f));
             if (!_fontCache.TryGetValue(key, out var font))
@@ -689,40 +732,193 @@ namespace AiDwgCore.Rendering
             return font;
         }
 
-        private static Font CreateGostFont(float emPx)
+        private static SKFont CreateGostFont(float emPx)
+        {
+            return new SKFont(CachedGostTypeface.Value, emPx)
+            {
+                Subpixel = true,
+                Edging = SKFontEdging.Antialias
+            };
+        }
+
+        internal static SKTypeface ResolveGostTypeface() => CachedGostTypeface.Value;
+
+        internal static SKTypeface ResolveUiTypeface(bool bold, bool mono)
+        {
+            if (mono) return CachedUiMonoBold.Value;
+            return bold ? CachedUiSansBold.Value : CachedUiSansRegular.Value;
+        }
+
+        internal static void DrawTextTopLeft(SKCanvas canvas, string text, SKFont font, SKPaint paint, float x, float topY)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            float baselineY = topY - font.Metrics.Ascent;
+            canvas.DrawText(text, x, baselineY, SKTextAlign.Left, font, paint);
+        }
+
+        internal static float MeasureTextHeight(SKFont font)
+        {
+            var m = font.Metrics;
+            return Math.Max(font.Size, m.Descent - m.Ascent);
+        }
+
+        private static SKTypeface TryMatchFamily(string family, SKFontStyle style)
         {
             try
             {
-                var f = new Font("ISOCPEUR", emPx, FontStyle.Italic, GraphicsUnit.Pixel);
-                if (f.Name.IndexOf("ISOCPEUR", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return f;
-                f.Dispose();
+                var tf = SKTypeface.FromFamilyName(family, style);
+                if (tf != null &&
+                    tf.FamilyName != null &&
+                    tf.FamilyName.IndexOf(family, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    tf.ContainsGlyph('A') &&
+                    tf.ContainsGlyph('\u0410'))
+                {
+                    return tf;
+                }
+                tf?.Dispose();
             }
             catch { }
+            return null;
+        }
 
+        private static SKTypeface TryLoadFontFile(string path)
+        {
             try
             {
-                var f = new Font("GOST Common", emPx, FontStyle.Italic, GraphicsUnit.Pixel);
-                if (f.Name.IndexOf("GOST", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return f;
-                f.Dispose();
+                if (!File.Exists(path)) return null;
+                var tf = SKTypeface.FromFile(path);
+                if (tf != null && tf.ContainsGlyph('A') && tf.ContainsGlyph('\u0410'))
+                    return tf;
+                tf?.Dispose();
             }
             catch { }
+            return null;
+        }
 
-            return new Font("Arial", emPx, FontStyle.Regular, GraphicsUnit.Pixel);
+        private static SKTypeface LoadGostTypeface()
+        {
+            return TryMatchFamily("ISOCPEUR", SKFontStyle.Italic)
+                ?? TryMatchFamily("GOST Common", SKFontStyle.Italic)
+                ?? TryMatchFamily("Arial", SKFontStyle.Normal)
+                ?? TryMatchFamily("Liberation Sans", SKFontStyle.Normal)
+                ?? TryLoadFontFile("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+                ?? TryMatchFamily("DejaVu Sans", SKFontStyle.Normal)
+                ?? TryLoadFontFile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+                ?? TryLoadFontFile("/usr/share/fonts/truetype/freefont/FreeSans.ttf")
+                ?? SKTypeface.Default;
+        }
+
+        private static SKTypeface LoadUiTypeface(bool bold, bool mono)
+        {
+            var style = bold ? SKFontStyle.Bold : SKFontStyle.Normal;
+            if (mono)
+            {
+                return TryMatchFamily("Consolas", style)
+                    ?? TryMatchFamily("Liberation Mono", style)
+                    ?? TryLoadFontFile(bold
+                        ? "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf"
+                        : "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf")
+                    ?? TryMatchFamily("DejaVu Sans Mono", style)
+                    ?? TryLoadFontFile(bold
+                        ? "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+                        : "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+                    ?? TryLoadFontFile("/usr/share/fonts/truetype/freefont/FreeMono.ttf")
+                    ?? SKTypeface.Default;
+            }
+
+            return TryMatchFamily("Segoe UI", style)
+                ?? TryMatchFamily("Arial", style)
+                ?? TryMatchFamily("Liberation Sans", style)
+                ?? TryLoadFontFile(bold
+                    ? "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+                    : "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+                ?? TryMatchFamily("DejaVu Sans", style)
+                ?? TryLoadFontFile(bold
+                    ? "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+                    : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+                ?? TryLoadFontFile("/usr/share/fonts/truetype/freefont/FreeSans.ttf")
+                ?? SKTypeface.Default;
         }
 
         public void SavePng(string outputPath)
         {
-            _bitmap.Save(outputPath, ImageFormat.Png);
+            if (string.IsNullOrWhiteSpace(outputPath)) return;
+            var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            using (var img = SKImage.FromBitmap(_bitmap))
+            using (var data = img.Encode(SKEncodedImageFormat.Png, 100))
+            using (var fs = File.Open(outputPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                if (data == null)
+                    throw new InvalidOperationException($"Skia failed to encode PNG: {outputPath}");
+                data.SaveTo(fs);
+            }
         }
 
         public void SaveImage(string outputPath)
         {
             if (outputPath != null && outputPath.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase))
-                _bitmap.Save(outputPath, ImageFormat.Bmp);
+                SaveBmp(outputPath);
             else
-                _bitmap.Save(outputPath, ImageFormat.Png);
+                SavePng(outputPath);
+        }
+
+        private void SaveBmp(string outputPath)
+        {
+            if (string.IsNullOrWhiteSpace(outputPath)) return;
+            var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            int width = _bitmap.Width;
+            int height = _bitmap.Height;
+            int rowStride = (width * 3 + 3) & ~3;
+            int pixelDataSize = rowStride * height;
+            int fileSize = 54 + pixelDataSize;
+
+            var rgbaBytes = new byte[width * height * 4];
+            Marshal.Copy(_bitmap.GetPixels(), rgbaBytes, 0, rgbaBytes.Length);
+
+            var bmpData = new byte[fileSize];
+            // BITMAPFILEHEADER (14 bytes)
+            bmpData[0] = (byte)'B';
+            bmpData[1] = (byte)'M';
+            WriteInt32LE(bmpData, 2, fileSize);
+            WriteInt32LE(bmpData, 10, 54);
+            // BITMAPINFOHEADER (40 bytes)
+            WriteInt32LE(bmpData, 14, 40);
+            WriteInt32LE(bmpData, 18, width);
+            WriteInt32LE(bmpData, 22, height);
+            bmpData[26] = 1; // planes = 1
+            bmpData[28] = 24; // 24 bpp
+            WriteInt32LE(bmpData, 34, pixelDataSize);
+            WriteInt32LE(bmpData, 38, 3780); // ~96 DPI
+            WriteInt32LE(bmpData, 42, 3780);
+
+            // Bottom-up BGR rows
+            int srcStride = width * 4;
+            for (int y = 0; y < height; y++)
+            {
+                int srcRow = (height - 1 - y) * srcStride;
+                int dstRow = 54 + y * rowStride;
+                for (int x = 0; x < width; x++)
+                {
+                    int s = srcRow + x * 4;
+                    int d = dstRow + x * 3;
+                    bmpData[d] = rgbaBytes[s + 2];     // B
+                    bmpData[d + 1] = rgbaBytes[s + 1]; // G
+                    bmpData[d + 2] = rgbaBytes[s];     // R
+                }
+            }
+
+            File.WriteAllBytes(outputPath, bmpData);
+        }
+
+        private static void WriteInt32LE(byte[] buf, int offset, int value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((value >> 24) & 0xFF);
         }
 
         public void Dispose()
@@ -730,13 +926,13 @@ namespace AiDwgCore.Rendering
             foreach (var f in _fontCache.Values)
                 try { f?.Dispose(); } catch { }
             _fontCache.Clear();
-            foreach (var pen in _solidPenCache.Values)
-                try { pen?.Dispose(); } catch { }
-            _solidPenCache.Clear();
-            foreach (var b in _solidBrushCache.Values)
-                try { b?.Dispose(); } catch { }
-            _solidBrushCache.Clear();
-            _g?.Dispose();
+            foreach (var p in _solidStrokePaintCache.Values)
+                try { p?.Dispose(); } catch { }
+            _solidStrokePaintCache.Clear();
+            foreach (var p in _solidFillPaintCache.Values)
+                try { p?.Dispose(); } catch { }
+            _solidFillPaintCache.Clear();
+            _canvas?.Dispose();
             _bitmap?.Dispose();
         }
     }
