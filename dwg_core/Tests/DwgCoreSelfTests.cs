@@ -4528,6 +4528,131 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("sync05_core_universal_layout2d");
             }
 
+            // 33. CADX01-2D: Universal 2D quality invariants (text crossing, interior dims, unclosed hatch, 90-deg clearance arc, off-center viewport)
+            {
+                // (a) Clean drawing -> all 5 invariants == 0 and score >= 90
+                string cleanDwg = Path.Combine(dir, "cadx01_clean.dwg");
+                var cleanReq = new JObject
+                {
+                    ["output_path"] = cleanDwg,
+                    ["scale"] = "1:50",
+                    ["cad_script"] = @"
+cad.layer('АР_Стены', 7, 0.50);
+cad.setLayer('АР_Стены');
+cad.rect(0, 0, 10000, 8000);
+cad.line(0, 4000, 10000, 4000);
+cad.layer('IR_Штриховка', 8, 0.15);
+cad.setLayer('IR_Штриховка');
+cad.rect(200, 200, 1600, 1600, { hatch: 'ANSI31', hatch_scale: 50 });
+cad.layer('IR_Двери', 4, 0.25);
+cad.setLayer('IR_Двери');
+cad.arc(2000, 4000, 900, 0, 90);
+cad.layer('IR_Размеры', 8, 0.18);
+cad.setLayer('IR_Размеры');
+cad.dim(0, 0, 10000, 0, -900);
+cad.layer('IR_Помещения', 7, 0.25);
+cad.setLayer('IR_Помещения');
+cad.text(5000, 2000, 'Пом. 101', 250, { align: 'center' });
+",
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A2",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "CADX01-CLEAN"
+                    }
+                };
+                var cleanBuild = DwgBuilder.BuildDrawing(cleanReq);
+                Assert(File.Exists(cleanDwg), "cadx01_clean.dwg was not created");
+                var cleanQr = DrawingQualityScorer.EvaluateFile(new JObject { ["file_path"] = cleanDwg });
+                Assert(cleanQr.Value<int>("score") >= 90, $"CADX01 clean score too low: {cleanQr}");
+                Assert(cleanQr.Value<int>("geometry_text_crossings") == 0, $"CADX01 clean text crossings: {cleanQr}");
+                Assert(cleanQr.Value<int>("interior_dimension_chains") == 0, $"CADX01 clean interior dims: {cleanQr}");
+                Assert(cleanQr.Value<int>("unclosed_hatches") == 0, $"CADX01 clean unclosed hatches: {cleanQr}");
+                Assert(cleanQr.Value<int>("clearance_arc_conflicts") == 0, $"CADX01 clean clearance conflicts: {cleanQr}");
+                Assert(cleanQr.Value<int>("off_center_viewports") == 0, $"CADX01 clean off-center viewports: {cleanQr}");
+
+                // (b) Defective drawing injecting ALL 5 invariants + off-center Paper Space viewport
+                string badDwg = Path.Combine(dir, "cadx01_defective.dwg");
+                var badBuild = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = badDwg,
+                    ["scale"] = "1:50",
+                    ["cad_script"] = @"
+cad.layer('АР_Стены', 7, 0.50);
+cad.setLayer('АР_Стены');
+cad.rect(0, 0, 10000, 8000);
+cad.line(3400, 4000, 3400, 5200);
+cad.line(4000, 2000, 6000, 2000);
+cad.layer('IR_Двери', 4, 0.25);
+cad.setLayer('IR_Двери');
+cad.arc(3000, 4000, 900, 0, 90);
+cad.arc(3500, 4000, 850, 90, 180);
+cad.layer('0', 7, 0.25);
+cad.setLayer('0');
+cad.text(5000, 2000, 'CROSSED_TEXT', 250, { align: 'center' });
+cad.layer('IR_Размеры', 8, 0.18);
+cad.setLayer('IR_Размеры');
+cad.dim(1500, 3500, 5500, 3500, 150);
+",
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A2",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "CADX01-BAD"
+                    }
+                });
+                Assert(File.Exists(badDwg), "cadx01_defective.dwg was not created");
+
+                // Add an explicit unclosed Hatch and shift the Paper Space Viewport off-center using ACadSharp
+                var badDoc = DwgHelpers.LoadDocumentFromDisk(badDwg, null);
+                var openHatch = new Hatch { Pattern = new HatchPattern("ANSI31"), Layer = GostStandards.EnsureLayer(badDoc, "IR_Штриховка", 8, 0.15) };
+                var openPath = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External | BoundaryPathFlags.Polyline };
+                var openPl = new Hatch.BoundaryPath.Polyline { IsClosed = false };
+                openPl.Vertices.Add(new XYZ(500, 500, 0));
+                openPl.Vertices.Add(new XYZ(1500, 500, 0));
+                openPl.Vertices.Add(new XYZ(1500, 1500, 0));
+                openPath.Edges.Add(openPl);
+                openHatch.Paths.Add(openPath);
+                badDoc.ModelSpace.Entities.Add(openHatch);
+
+                foreach (var lay in DwgHelpers.GetLayouts(badDoc).Where(l => l.IsPaperSpace))
+                {
+                    foreach (var vp in lay.Block.Entities.OfType<Viewport>().Where(v => !v.RepresentsPaper && v.Width > 5))
+                    {
+                        double vpAspect = vp.Width / Math.Max(1.0, vp.Height);
+                        vp.ViewHeight = Math.Max(vp.ViewHeight, 14000.0);
+                        double effViewW = vp.ViewHeight * vpAspect;
+                        vp.ViewCenter = new XY(vp.ViewCenter.X + effViewW * 0.34, vp.ViewCenter.Y);
+                    }
+                }
+                DwgWriter.Write(badDwg, badDoc);
+
+                var badQr = DrawingQualityScorer.EvaluateFile(new JObject { ["file_path"] = badDwg });
+                Assert(badQr.Value<int>("geometry_text_crossings") >= 1, $"CADX01 expected geometry_text_crossings >= 1: {badQr}");
+                Assert(badQr.Value<int>("interior_dimension_chains") >= 1, $"CADX01 expected interior_dimension_chains >= 1: {badQr}");
+                Assert(badQr.Value<int>("unclosed_hatches") >= 1, $"CADX01 expected unclosed_hatches >= 1: {badQr}");
+                Assert(badQr.Value<int>("clearance_arc_conflicts") >= 1, $"CADX01 expected clearance_arc_conflicts >= 1: {badQr}");
+                Assert(badQr.Value<int>("off_center_viewports") >= 1, $"CADX01 expected off_center_viewports >= 1: {badQr}");
+                Assert(badQr.Value<int>("score") <= 65, $"CADX01 expected degraded score <= 65: {badQr}");
+
+                // (c) Error path: missing file throws FileNotFoundException
+                bool missingThrew = false;
+                try
+                {
+                    DrawingQualityScorer.EvaluateFile(new JObject { ["file_path"] = Path.Combine(dir, "does_not_exist_cadx01.dwg") });
+                }
+                catch (FileNotFoundException)
+                {
+                    missingThrew = true;
+                }
+                Assert(missingThrew, "CADX01 expected FileNotFoundException on missing file");
+                passed.Add("cadx01_universal_2d_quality_invariants");
+            }
+
             swTotal.Stop();
             return new JObject
             {
