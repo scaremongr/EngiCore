@@ -3487,6 +3487,11 @@ AiIfc3dViewerWidget *AiChatSessionPane::openEmbeddedIfc3dViewerDialog(const QStr
     return mEmbeddedIfcViewer;
 }
 
+AiIfc3dViewerWidget *AiChatSessionPane::embeddedIfc3dViewer() const
+{
+    return mEmbeddedIfcViewer;
+}
+
 QString AiChatSessionPane::currentProjectTwinSummary(bool *hasTwinOut,
                                                      bool *inSyncOut,
                                                      QString *tooltipOut,
