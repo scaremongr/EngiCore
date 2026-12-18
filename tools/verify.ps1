@@ -402,7 +402,8 @@ function Test-AiCoreConfiguration {
         'testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback',
         'testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest',
         'testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip',
-        'testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility'
+        'testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility',
+        'testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge'
     )
     $intlLog = Join-Path $logs "${BuildDir}_intl.txt"
     $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
@@ -469,7 +470,8 @@ function Test-AiCoreConfiguration {
             'testUi02ContextualChatArtifactLinksAndDispatch',
             'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics',
             'testSync04FolderAttachProjectTwinAutoDigest',
-            'testSync03ApplyPlanReviewSingleBatchStagingAndApproval'
+            'testSync03ApplyPlanReviewSingleBatchStagingAndApproval',
+            'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'
@@ -600,7 +602,7 @@ try {
         if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
             throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers', 'glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"

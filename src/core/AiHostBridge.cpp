@@ -275,6 +275,27 @@ QString IAiHostBridge::hostGuideByTopic(const QString &topic) const
     return {};
 }
 
+QString IAiHostBridge::activeStandardsProfileId() const
+{
+    return QStringLiteral("RU_GOST");
+}
+
+QString IAiHostBridge::activeLocaleLanguage() const
+{
+    return QStringLiteral("ru");
+}
+
+QString IAiHostBridge::hostSystemPromptAddendum() const
+{
+    return {};
+}
+
+QSet<QString> IAiHostBridge::hiddenToolNamesForProfile(const QString &standardsProfileId) const
+{
+    Q_UNUSED(standardsProfileId);
+    return {};
+}
+
 bool IAiHostBridge::isRemoteSessionStorageAvailable() const
 {
     return false;
@@ -426,6 +447,7 @@ void AiHostRegistry::setHost(IAiHostBridge *host)
 {
     QMutexLocker lk(&registryMutex());
     gExplicitHost = host;
+    gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
 }
 
 void AiHostRegistry::registerDefaultHostFactory(AiHostFactoryFn factory)
@@ -433,6 +455,7 @@ void AiHostRegistry::registerDefaultHostFactory(AiHostFactoryFn factory)
     QMutexLocker lk(&registryMutex());
     gDefaultHostFactory = factory;
     gFactoryHostInstance = nullptr;
+    gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
 }
 
 IAiHostBridge *AiHostRegistry::host()

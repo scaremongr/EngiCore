@@ -4757,6 +4757,161 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 passed.Add("sync03_ir_layer_merge_preserves_user_layers");
             }
 
+            {
+                // GLOB03 & GLOB04: ISO 5457 / ISO 7200, ASME Y14.1 Imperial, ANSI/ARCH paper sizes, and neutral quality scoring & audit
+                Assert(GostStandards.FormatImperialArchitectural(150.5) == "12'-6 1/2\"", "Imperial 150.5\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(120.0) == "10'-0\"", "Imperial 120.0\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(6.25) == "6 1/4\"", "Imperial 6.25\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(0.5) == "1/2\"", "Imperial 0.5\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(0.0) == "0\"", "Imperial 0.0\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(-6.25) == "-6 1/4\"", "Imperial -6.25\" formatting mismatch");
+                Assert(GostStandards.FormatImperialDecimalInches(2.375, 3) == "2.375\"", "Decimal inch 2.375\" mismatch");
+
+                var ansiB = GostStandards.ResolvePaperSize("ANSI_B", true);
+                Assert(Math.Abs(ansiB.WidthMm - 431.8) < 0.2 && Math.Abs(ansiB.HeightMm - 279.4) < 0.2, $"ANSI_B mismatch: {ansiB.WidthMm}x{ansiB.HeightMm}");
+                var archD = GostStandards.ResolvePaperSize("ARCH_D", true);
+                Assert(Math.Abs(archD.WidthMm - 914.4) < 0.2 && Math.Abs(archD.HeightMm - 609.6) < 0.2, $"ARCH_D mismatch: {archD.WidthMm}x{archD.HeightMm}");
+
+                string isoDwg = Path.Combine(dir, "glob03_iso5457.dwg");
+                var isoRes = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = isoDwg,
+                    ["standard_profile"] = "ISO_5457",
+                    ["scale"] = "1:50",
+                    ["code"] = "ISO-2026-01",
+                    ["name"] = "Pump Skid Base",
+                    ["project_name"] = "Nordic Plant",
+                    ["organization"] = "EuroEng GmbH",
+                    ["developer"] = "M. Weber",
+                    ["checker"] = "K. Brandt",
+                    ["gip"] = "H. Becker",
+                    ["stage"] = "IFC",
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "rect", ["x"] = 0, ["y"] = 0, ["width"] = 4500, ["height"] = 2500, ["layer"] = "WALLS" },
+                        new JObject { ["type"] = "dimension", ["kind"] = "linear", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(2500.5, 0), ["offset"] = -600 },
+                        new JObject { ["type"] = "text", ["pos"] = new JArray(400, 1200), ["text"] = "Ref: ISO 5457-1999 & ASME Y14.1-2020", ["height"] = 180, ["layer"] = "ANNOTATIONS" }
+                    },
+                    ["sheet"] = new JObject
+                    {
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["scale"] = "1:50",
+                        ["notes"] = new JArray("All dimensions in millimeters", "Tolerances per ISO 2768-m")
+                    }
+                });
+                Assert(isoRes.Value<bool>("created"), "ISO 5457 build_drawing failed");
+                Assert(string.Equals(isoRes["standard_profile"]?.Value<string>("standard_family"), "ISO_5457", StringComparison.Ordinal),
+                    "ISO build result missing standard_family=ISO_5457");
+                Assert(string.Equals(isoRes["sheets_created"]?.First?.ToString(), "Sheet 1", StringComparison.Ordinal),
+                    $"Expected ISO sheet name 'Sheet 1', got '{isoRes["sheets_created"]}'");
+
+                var isoLoaded = DwgHelpers.LoadDocument(isoDwg, new List<string>());
+                var isoPs = isoLoaded.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name == "Sheet 1");
+                Assert(isoPs != null, "ISO Sheet 1 Paper Space layout missing");
+                var isoStamp = isoPs.AssociatedBlock.Entities.OfType<Insert>()
+                    .FirstOrDefault(ins => (ins.Block?.Name ?? "").StartsWith("ISO7200_TitleBlock_", StringComparison.OrdinalIgnoreCase));
+                Assert(isoStamp != null, "ISO7200_TitleBlock insert missing on Sheet 1");
+                Assert(string.Equals(isoStamp.Attributes.FirstOrDefault(a => a.Tag == "DOC_NO")?.Value, "ISO-2026-01", StringComparison.Ordinal), "ISO DOC_NO attribute mismatch");
+                Assert(isoPs.AssociatedBlock.Entities.OfType<TextEntity>().Any(t => t.Value == "NOTES:"), "ISO neutral NOTES: header missing");
+                Assert(isoPs.AssociatedBlock.Entities.OfType<TextEntity>().Any(t => t.Value == "A" && t.InsertPoint.X < 20.0), "ISO zone grid row label 'A' missing outside left margin");
+
+                var isoDim = isoLoaded.ModelSpace.Entities.OfType<Dimension>().FirstOrDefault();
+                Assert(isoDim?.Block != null, "ISO dimension block missing");
+                string isoDimTxt = isoDim.Block.Entities.OfType<MText>().FirstOrDefault()?.Value ?? "";
+                Assert(isoDimTxt.Contains(".") && !isoDimTxt.Contains(","), $"ISO dimension should use dot decimal separator, got '{isoDimTxt}'");
+                Assert(isoDim.Block.Entities.OfType<Solid>().Count() >= 2, "ISO dimension should draw closed arrowheads (Solid)");
+
+                var isoQr = Audit.DrawingQualityScorer.EvaluateDocument(isoLoaded);
+                Assert((isoQr.Value<int?>("score") ?? 0) >= 85 && (isoQr.Value<int?>("paper_space_collisions") ?? 9) == 0 && (isoQr.Value<int?>("scale_mismatches") ?? 9) == 0,
+                    $"ISO quality gate unexpected penalty: {isoQr}");
+
+                var isoAudit = DwgAuditor.Audit(new JObject
+                {
+                    ["file_path"] = isoDwg,
+                    ["standard_profile"] = "ISO_5457",
+                    ["expected_code"] = "ISO-2026-01",
+                    ["expected_sheet"] = "1"
+                });
+                var norms = isoAudit["referenced_norms"]?.Select(t => t.ToString()).ToList() ?? new List<string>();
+                Assert(norms.Any(n => n.IndexOf("ISO 5457", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                       norms.Any(n => n.IndexOf("ASME Y14.1", StringComparison.OrdinalIgnoreCase) >= 0),
+                    $"Neutral NormRefRegex failed to extract ISO/ASME norms: [{string.Join(", ", norms)}]");
+                Assert((isoAudit.Value<int?>("error_count") ?? 9) == 0, $"ISO DwgAuditor reported unexpected errors: {isoAudit}");
+
+                // ASME Y14.1 Architectural Imperial on ANSI B (17" x 11")
+                string asmeDwg = Path.Combine(dir, "glob04_asme_imperial.dwg");
+                var asmeRes = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = asmeDwg,
+                    ["standard_profile"] = new JObject { ["standard_family"] = "ASME_Y14", ["unit_system"] = "imperial_arch" },
+                    ["scale"] = "1:48",
+                    ["code"] = "A-101",
+                    ["name"] = "Steel Bay Frame",
+                    ["organization"] = "Acme Structural Corp",
+                    ["also_export_pdf"] = true,
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "rect", ["x"] = 0, ["y"] = 0, ["width"] = 150.5, ["height"] = 120.0, ["layer"] = "WALL" },
+                        new JObject { ["type"] = "dimension", ["kind"] = "linear", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(150.5, 0), ["offset"] = -24 }
+                    },
+                    ["sheet"] = new JObject
+                    {
+                        ["format"] = "ANSI_B",
+                        ["landscape"] = true,
+                        ["scale"] = "1:48"
+                    }
+                });
+                Assert(asmeRes.Value<bool>("created"), "ASME Y14 build_drawing failed");
+                Assert(string.Equals(asmeRes["standard_profile"]?.Value<string>("unit_system"), "imperial_arch", StringComparison.Ordinal),
+                    "ASME build missing unit_system=imperial_arch");
+                string asmePdf = asmeRes.Value<string>("pdf_path") ?? "";
+                Assert(!string.IsNullOrEmpty(asmePdf) && File.Exists(asmePdf), "ASME ANSI_B vector PDF export missing");
+                using (var pdfDoc = PdfDocument.Open(asmePdf))
+                {
+                    var pg = pdfDoc.GetPage(1);
+                    double pgWmm = pg.Width * 25.4 / 72.0;
+                    double pgHmm = pg.Height * 25.4 / 72.0;
+                    Assert(Math.Abs(pgWmm - 431.8) < 2.0 && Math.Abs(pgHmm - 279.4) < 2.0,
+                        $"ASME ANSI_B PDF page dimensions mismatch: {pgWmm:0.1}x{pgHmm:0.1} mm");
+                }
+
+                var asmeLoaded = DwgHelpers.LoadDocument(asmeDwg, new List<string>());
+                Assert(asmeLoaded.Header.InsUnits == ACadSharp.Types.Units.UnitsType.Inches, "ASME imperial drawing should default InsUnits to Inches");
+                var asmePs = asmeLoaded.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name == "Sheet 1");
+                Assert(asmePs != null, "ASME Sheet 1 missing");
+                var asmeStamp = asmePs.AssociatedBlock.Entities.OfType<Insert>()
+                    .FirstOrDefault(ins => (ins.Block?.Name ?? "").StartsWith("ASME_Y14_TitleBlock_", StringComparison.OrdinalIgnoreCase));
+                Assert(asmeStamp != null, "ASME_Y14_TitleBlock insert missing");
+                Assert(string.Equals(asmeStamp.Attributes.FirstOrDefault(a => a.Tag == "DWG_NO")?.Value, "A-101", StringComparison.Ordinal), "ASME DWG_NO mismatch");
+                Assert(string.Equals(asmeStamp.Attributes.FirstOrDefault(a => a.Tag == "SIZE")?.Value, "B", StringComparison.Ordinal), "ASME SIZE attribute mismatch");
+
+                var asmeDim = asmeLoaded.ModelSpace.Entities.OfType<Dimension>().FirstOrDefault();
+                string asmeDimTxt = asmeDim?.Block?.Entities?.OfType<MText>().FirstOrDefault()?.Value ?? "";
+                Assert(string.Equals(asmeDimTxt, "12'-6 1/2\"", StringComparison.Ordinal), $"Expected imperial dim \"12'-6 1/2\\\"\", got '{asmeDimTxt}'");
+
+                var asmeQr = Audit.DrawingQualityScorer.EvaluateDocument(asmeLoaded);
+                Assert((asmeQr.Value<int?>("score") ?? 0) >= 85 && (asmeQr.Value<int?>("paper_space_collisions") ?? 9) == 0 && (asmeQr.Value<int?>("scale_mismatches") ?? 9) == 0,
+                    $"ASME imperial quality gate unexpected penalty: {asmeQr}");
+
+                // Error boundary case: unknown standard_profile rejects cleanly
+                bool badProfileThrew = false;
+                try
+                {
+                    Builder.DwgBuilder.BuildDrawing(new JObject
+                    {
+                        ["output_path"] = Path.Combine(dir, "bad_profile.dwg"),
+                        ["standard_profile"] = "UNKNOWN_STD_999"
+                    });
+                }
+                catch (ArgumentException)
+                {
+                    badProfileThrew = true;
+                }
+                Assert(badProfileThrew, "Expected ArgumentException for unknown standard_profile 'UNKNOWN_STD_999'");
+                passed.Add("glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer");
+            }
+
             swTotal.Stop();
             return new JObject
             {

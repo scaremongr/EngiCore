@@ -5,6 +5,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Objects;
+using ACadSharp.Tables;
 using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
@@ -24,8 +25,32 @@ namespace AiDwgCore.Audit
     /// </summary>
     internal static class DrawingQualityScorer
     {
+        private static DrawingStandardProfile InferProfileForLayout(BlockRecord block, DrawingStandardProfile explicitProfile)
+        {
+            if (explicitProfile != null)
+                return explicitProfile;
+            if (block?.Entities != null)
+            {
+                foreach (var ins in block.Entities.OfType<Insert>())
+                {
+                    string bn = ins.Block?.Name ?? "";
+                    if (bn.IndexOf("ISO7200", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return DrawingStandardProfile.CreateIso5457Default();
+                    if (bn.IndexOf("ASME_Y14", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return DrawingStandardProfile.CreateAsmeY14Default();
+                    if (bn.IndexOf("UNIV_Title", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return DrawingStandardProfile.CreateUniversalDefault();
+                }
+            }
+            return DrawingStandardProfile.CreateGostSpdsDefault();
+        }
+
         public static JObject EvaluateFile(JObject req)
         {
+            DrawingStandardProfile profile = null;
+            if (req["standard_profile"] != null && req["standard_profile"].Type != JTokenType.Null)
+                profile = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: true);
+
             string filePath = (req.Value<string>("file_path") ?? "").Trim();
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
                 throw new FileNotFoundException("Файл DWG не найден.", filePath);
@@ -34,17 +59,18 @@ namespace AiDwgCore.Audit
             using (XrefResolver.BeginScope(filePath, req))
             {
                 var doc = DwgHelpers.LoadDocument(filePath, warnings);
-                var rep = EvaluateDocument(doc);
+                var rep = EvaluateDocument(doc, profile);
                 rep["parser_warnings"] = new JArray(warnings);
                 return rep;
             }
         }
 
-        public static JObject EvaluateDocument(CadDocument doc)
+        public static JObject EvaluateDocument(CadDocument doc, DrawingStandardProfile profile = null)
         {
             int score = 100;
             var fixes = new List<string>();
             var vpReports = new JArray();
+            double modelMmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
 
             int tableOverflows = 0;
             int paperCollisions = 0;
@@ -101,9 +127,7 @@ namespace AiDwgCore.Audit
 
                 string lyr = ent.Layer?.Name ?? "0";
                 string hStr = DwgHelpers.FormatHandle(ent.Handle);
-                if (b.IsValid && (lyr.IndexOf("Стен", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                  lyr.IndexOf("WALL", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                  lyr.IndexOf("Перегород", StringComparison.OrdinalIgnoreCase) >= 0))
+                if (b.IsValid && DrawingStandardProfile.IsWallLayer(lyr))
                 {
                     wallEnvelope.Include(b);
                 }
@@ -544,19 +568,24 @@ namespace AiDwgCore.Audit
             // 2. Paper Space sheets: Viewport framing, Paper Space table/notes/stamp/border collisions, & accurate tiny text
             foreach (var lay in DwgHelpers.GetLayouts(doc).Where(l => l.IsPaperSpace))
             {
+                var layProfile = InferProfileForLayout(lay.Block, profile);
                 var ents = lay.Block.Entities.Where(e => e != null && !e.IsInvisible).ToList();
                 var vps = ents.OfType<Viewport>().Where(v => !v.RepresentsPaper && v.Width > 5 && v.Height > 5).ToList();
                 var paperTables = ents.OfType<TableEntity>().ToList();
                 var paperStamps = ents.OfType<Insert>()
-                    .Where(ins => (ins.Block?.Name ?? "").IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0)
+                    .Where(ins => DrawingStandardProfile.IsTitleBlockName(ins.Block?.Name))
                     .ToList();
                 var paperNotes = ents.OfType<MText>()
                     .Where(m => !string.IsNullOrWhiteSpace(DwgHelpers.GetMTextPlain(m)))
                     .ToList();
 
-                // Estimate sheet inner frame bounds from layout limits (Left=20, Right=5, Top=5, Bot=5)
+                // Estimate sheet inner frame bounds from layout limits and active profile margins
                 var sheetInnerFrame = (lay.LayoutObj?.MaxLimits.X > 100 && lay.LayoutObj?.MaxLimits.Y > 100)
-                    ? new Box2D(19.0, 4.0, lay.LayoutObj.MaxLimits.X - 4.0, lay.LayoutObj.MaxLimits.Y - 4.0)
+                    ? new Box2D(
+                        Math.Max(0.0, layProfile.MarginLeftMm - 1.0),
+                        Math.Max(0.0, layProfile.MarginBottomMm - 1.0),
+                        lay.LayoutObj.MaxLimits.X - Math.Max(0.0, layProfile.MarginRightMm - 1.0),
+                        lay.LayoutObj.MaxLimits.Y - Math.Max(0.0, layProfile.MarginTopMm - 1.0))
                     : Box2D.Empty;
 
                 var tableBoxes = new List<(Box2D box, string handle)>();
@@ -732,28 +761,29 @@ namespace AiDwgCore.Audit
                     }
 
                     // Check scale consistency on single-main-viewport sheets:
-                    // (a) explicit title-block МАСШТАБ attribute vs actual Viewport scale;
+                    // (a) explicit title-block МАСШТАБ/SCALE attribute vs actual Viewport scale;
                     // (b) ModelSpace Dimension annotation scale vs actual Viewport scale (> 2.8x mismatch = unit/scale blunder!)
-                    if (vps.Count == 1 && scaleDenom > 0.05)
+                    double trueScaleDenom = scaleDenom * modelMmPerUnit;
+                    if (vps.Count == 1 && trueScaleDenom > 0.05)
                     {
                         bool reportedStampMismatch = false;
                         foreach (var st in paperStamps)
                         {
                             var scAtt = st.Attributes?.FirstOrDefault(a =>
-                                a != null && string.Equals(a.Tag, "МАСШТАБ", StringComparison.OrdinalIgnoreCase) &&
+                                a != null && DrawingStandardProfile.IsScaleAttributeTag(a.Tag) &&
                                 !string.IsNullOrWhiteSpace(a.Value));
                             if (scAtt != null)
                             {
                                 double stampDenom = GostStandards.ParseScaleDenominator(scAtt.Value, 0.0);
-                                if (stampDenom > 0.05 && Math.Abs(scaleDenom - stampDenom) / Math.Max(scaleDenom, stampDenom) > 0.15)
+                                if (stampDenom > 0.05 && Math.Abs(trueScaleDenom - stampDenom) / Math.Max(trueScaleDenom, stampDenom) > 0.15)
                                 {
                                     scaleMismatches++;
                                     reportedStampMismatch = true;
-                                    string fixMsg = $"Лист «{lay.Name}»: в штампе указан масштаб {GostStandards.FormatScaleLabel(stampDenom)}, но фактический масштаб ВЭ {GostStandards.FormatScaleLabel(scaleDenom)} — согласуйте scale модели и штампа или проверьте единицы детали (мм 1:1).";
+                                    string fixMsg = $"Лист «{lay.Name}»: в штампе указан масштаб {GostStandards.FormatScaleLabel(stampDenom)}, но фактический масштаб ВЭ {GostStandards.FormatScaleLabel(trueScaleDenom)} — согласуйте scale модели и штампа или проверьте единицы детали (мм 1:1).";
                                     fixes.Add(fixMsg);
                                     AddIssue("scale_mismatch", "high", lay.Name,
                                         new[] { vpHdl, DwgHelpers.FormatHandle(st.Handle) }, vpBox,
-                                        $"Несовпадение масштаба штампа ({GostStandards.FormatScaleLabel(stampDenom)}) и ВЭ ({GostStandards.FormatScaleLabel(scaleDenom)})",
+                                        $"Несовпадение масштаба штампа ({GostStandards.FormatScaleLabel(stampDenom)}) и ВЭ ({GostStandards.FormatScaleLabel(trueScaleDenom)})",
                                         fixMsg);
                                     break;
                                 }
@@ -767,11 +797,11 @@ namespace AiDwgCore.Audit
                             if (ratio > 2.8 || ratio < 0.35)
                             {
                                 scaleMismatches++;
-                                string fixMsg = $"Лист «{lay.Name}»: масштаб размеров/аннотаций ({GostStandards.FormatScaleLabel(medDimScale)}) резко не совпадает с масштабом видового экрана ({GostStandards.FormatScaleLabel(scaleDenom)}) — задайте scale='{GostStandards.FormatScaleLabel(scaleDenom)}' (или проверьте единицы координат детали в мм 1:1).";
+                                string fixMsg = $"Лист «{lay.Name}»: масштаб размеров/аннотаций ({GostStandards.FormatScaleLabel(medDimScale * modelMmPerUnit)}) резко не совпадает с масштабом видового экрана ({GostStandards.FormatScaleLabel(trueScaleDenom)}) — задайте scale='{GostStandards.FormatScaleLabel(trueScaleDenom)}' (или проверьте единицы координат детали в мм 1:1).";
                                 fixes.Add(fixMsg);
                                 AddIssue("scale_mismatch", "high", lay.Name,
                                     new[] { vpHdl }, vpBox,
-                                    $"Масштаб размеров ({GostStandards.FormatScaleLabel(medDimScale)}) не совпадает с ВЭ ({GostStandards.FormatScaleLabel(scaleDenom)})",
+                                    $"Масштаб размеров ({GostStandards.FormatScaleLabel(medDimScale * modelMmPerUnit)}) не совпадает с ВЭ ({GostStandards.FormatScaleLabel(trueScaleDenom)})",
                                     fixMsg);
                             }
                         }
@@ -780,7 +810,7 @@ namespace AiDwgCore.Audit
                     vpReports.Add(new JObject
                     {
                         ["layout"] = lay.Name,
-                        ["scale"] = GostStandards.FormatScaleLabel(scaleDenom),
+                        ["scale"] = GostStandards.FormatScaleLabel(trueScaleDenom),
                         ["fill_ratio"] = Math.Round(fillRatio, 2),
                         ["clipped"] = clipped
                     });
@@ -883,7 +913,7 @@ namespace AiDwgCore.Audit
             {
                 score -= Math.Min(15, oversizedPaperTexts * 4);
                 string oStr = oversizedTextSamples.Count > 0 ? $" ({string.Join(", ", oversizedTextSamples)})" : "";
-                fixes.Add($"Найдено {oversizedPaperTexts} гигантских подписей крупнее 14.5 мм на листе{oStr} (норма ГОСТ 2.5–7 мм) — уменьшите height или согласуйте scale.");
+                fixes.Add($"Найдено {oversizedPaperTexts} гигантских подписей крупнее 14.5 мм на листе{oStr} (норма 2.5–7 мм) — уменьшите height или согласуйте scale.");
             }
             if (scaleMismatches > 0)
             {
@@ -942,21 +972,17 @@ namespace AiDwgCore.Audit
         private static bool IsNonObstacleLayerForTextCrossing(string lyr)
         {
             if (string.IsNullOrWhiteSpace(lyr)) return false;
-            return lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            return DrawingStandardProfile.IsLeaderOrCalloutLayer(lyr) ||
+                   DrawingStandardProfile.IsAxisLayer(lyr) ||
+                   DrawingStandardProfile.IsStampOrFrameLayer(lyr) ||
+                   lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Оси", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Ось", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("AXIS", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("AXES", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("GRID", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Сетк", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Размер", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("DIM", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Помещен", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("ROOM", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Рамк", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("BORDER", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("DEFPOINTS", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
@@ -1036,18 +1062,15 @@ namespace AiDwgCore.Audit
         private static bool IsAuxLayerSkippedForClearanceArc(string lyr)
         {
             if (string.IsNullOrWhiteSpace(lyr)) return false;
-            return lyr.IndexOf("Оси", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            return DrawingStandardProfile.IsAxisLayer(lyr) ||
+                   DrawingStandardProfile.IsStampOrFrameLayer(lyr) ||
                    lyr.IndexOf("Ось", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("AXIS", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("AXES", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("GRID", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Сетк", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Размер", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("DIM", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Рамк", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("BORDER", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("DEFPOINTS", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Облак", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Помещен", StringComparison.OrdinalIgnoreCase) >= 0 ||

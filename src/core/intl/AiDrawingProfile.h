@@ -31,7 +31,16 @@ struct AICORE_EXPORT AiDrawingStandardProfile
     QString docxDefaultTemplatePath;
     bool docxIncludeGostFrame = true;
 
+    QString standardFamily = QStringLiteral("RU_GOST");
+    QString projectionAngle = QStringLiteral("first_angle");
+    QString unitSystem = QStringLiteral("metric_mm");
+    QString titleBlockStyle = QStringLiteral("gost_form3");
+
     static AiDrawingStandardProfile gostSpdsDefault();
+    static AiDrawingStandardProfile iso5457Default();
+    static AiDrawingStandardProfile asmeY14Default(bool architecturalImperial = false);
+    static AiDrawingStandardProfile universalDefault();
+    static AiDrawingStandardProfile forStandardId(const QString& id, bool* recognizedOut = nullptr);
     static bool fromJson(const QJsonObject& obj, AiDrawingStandardProfile& out, QString* errOut = nullptr);
     QJsonObject toJson() const;
 

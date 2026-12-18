@@ -935,7 +935,7 @@ namespace AiDwgCore.Builder
         public static Dimension BuildDimension(CadDocument doc, JObject spec, double effScale)
         {
             string kind = (spec.Value<string>("kind") ?? spec.Value<string>("dim_type") ?? "linear").Trim().ToLowerInvariant();
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, effScale);
+            var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
             string textOv = spec.Value<string>("text_override") ?? spec.Value<string>("text");
             string prefix = spec.Value<string>("prefix") ?? "";
             string suffix = spec.Value<string>("suffix") ?? "";
@@ -1101,7 +1101,7 @@ namespace AiDwgCore.Builder
             dim.LineSpacingFactor = 1.0;
             dim.HorizontalDirection = 0.0;
 
-            var style = dim.Style ?? GostStandards.EnsureGostDimStyle(doc, effScale);
+            var style = dim.Style ?? GostStandards.ResolveActiveDimStyle(doc, effScale);
             dim.Style = style;
 
             double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
@@ -1115,18 +1115,46 @@ namespace AiDwgCore.Builder
             double extExo = (style?.ExtensionLineOffset ?? 1.5) * styleScale;
             double extExe = (style?.ExtensionLineExtension ?? 2.0) * styleScale;
 
-            var lyr = overrideLayer ?? dim.Layer ?? GostStandards.EnsureLayer(doc, "СПДС_Размеры", 8, 0.18);
+            string styleName = style?.Name ?? "";
+            bool isAsmeArch = styleName.StartsWith("ASME_ARCH_", StringComparison.OrdinalIgnoreCase);
+            bool isAsmeDec = styleName.StartsWith("ASME_DEC_", StringComparison.OrdinalIgnoreCase);
+            bool isIsoOrUniv = styleName.StartsWith("ISO_5457_", StringComparison.OrdinalIgnoreCase) ||
+                               styleName.StartsWith("UNIV_", StringComparison.OrdinalIgnoreCase);
+            bool useArrows = isAsmeArch || isAsmeDec || isIsoOrUniv;
+
+            string defDimLayer = useArrows ? "DIMENSIONS" : "СПДС_Размеры";
+            var lyr = overrideLayer ?? dim.Layer ?? GostStandards.EnsureLayer(doc, defDimLayer, 8, 0.18);
             var ts = style?.Style ?? GostStandards.EnsureGostTextStyle(doc);
 
             string FormatVal(double val)
             {
                 string fmt;
-                if (mmPerUnit >= 500.0)
-                    fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
-                else if (mmPerUnit > 2.0)
-                    fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                if (isAsmeArch)
+                {
+                    fmt = GostStandards.FormatImperialArchitectural(val * mmPerUnit / 25.4);
+                }
+                else if (isAsmeDec)
+                {
+                    fmt = GostStandards.FormatImperialDecimalInches(val * mmPerUnit / 25.4, 3);
+                }
+                else if (isIsoOrUniv)
+                {
+                    if (mmPerUnit >= 500.0)
+                        fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+                    else if (mmPerUnit > 2.0)
+                        fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                    else
+                        fmt = Math.Round(val, 1).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+                }
                 else
-                    fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                {
+                    if (mmPerUnit >= 500.0)
+                        fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    else if (mmPerUnit > 2.0)
+                        fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    else
+                        fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                }
                 if (!string.IsNullOrWhiteSpace(dim.Text) && dim.Text != "<>")
                     return DwgHelpers.CleanMText(dim.Text).Replace("<>", fmt);
                 return fmt;
@@ -1214,9 +1242,10 @@ namespace AiDwgCore.Builder
                 XY d1 = new XY(p1.X + norm.X * d1Off, p1.Y + norm.Y * d1Off);
                 XY d2 = new XY(p2.X + norm.X * d2Off, p2.Y + norm.Y * d2Off);
 
-                // Dimension line with GOST overhang
-                AddLine(new XY(d1.X - dir.X * extExe, d1.Y - dir.Y * extExe),
-                        new XY(d2.X + dir.X * extExe, d2.Y + dir.Y * extExe), 0.18);
+                // Dimension line with GOST overhang (or flush for arrows)
+                double dimOverhang = useArrows ? 0.0 : extExe;
+                AddLine(new XY(d1.X - dir.X * dimOverhang, d1.Y - dir.Y * dimOverhang),
+                        new XY(d2.X + dir.X * dimOverhang, d2.Y + dir.Y * dimOverhang), 0.18);
 
                 // Extension lines
                 double s1 = Math.Sign(d1Off) == 0 ? 1 : Math.Sign(d1Off);
@@ -1226,10 +1255,26 @@ namespace AiDwgCore.Builder
                 AddLine(new XY(p2.X + norm.X * s2 * Math.Min(Math.Abs(d2Off), extExo), p2.Y + norm.Y * s2 * Math.Min(Math.Abs(d2Off), extExo)),
                         new XY(d2.X + norm.X * s2 * extExe, d2.Y + norm.Y * s2 * extExe), 0.15);
 
-                AddTick(d1, angle);
-                AddTick(d2, angle);
-
                 double meas = GeometryMath2D.Distance(d1, d2);
+                if (useArrows)
+                {
+                    if (meas >= tickSz * 2.4)
+                    {
+                        AddArrow(d1, d2, tickSz);
+                        AddArrow(d2, d1, tickSz);
+                    }
+                    else
+                    {
+                        AddArrow(d1, new XY(d1.X - (d2.X - d1.X), d1.Y - (d2.Y - d1.Y)), tickSz);
+                        AddArrow(d2, new XY(d2.X - (d1.X - d2.X), d2.Y - (d1.Y - d2.Y)), tickSz);
+                    }
+                }
+                else
+                {
+                    AddTick(d1, angle);
+                    AddTick(d2, angle);
+                }
+
                 string label = FormatVal(meas > 1e-6 ? meas : dim.Measurement);
 
                 double txtAngle = angle;
@@ -1337,7 +1382,7 @@ namespace AiDwgCore.Builder
             double ny = Math.Cos(rotRad);
             // Common reference line passing through pts[0] + normal * offset
             XYZ chainLineRef = new XYZ(pts[0].X + nx * offset, pts[0].Y + ny * offset, 0);
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, effScale);
+            var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
 
             for (int i = 0; i < pts.Count - 1; i++)
             {
@@ -1388,7 +1433,7 @@ namespace AiDwgCore.Builder
             double stepGap = ToDouble(spec["step_gap"], 7.0 * effScale) * Math.Sign(baseOffset == 0 ? 1 : baseOffset);
 
             double nx = -Math.Sin(rotRad), ny = Math.Cos(rotRad);
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, effScale);
+            var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
 
             for (int i = 1; i < pts.Count; i++)
             {

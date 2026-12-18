@@ -880,19 +880,76 @@ QJsonObject execPropagateProjectChangesTool(const QJsonObject &arguments)
 
 } // namespace
 
+QSet<QString> AiAgentService::toolsExcludedForStandardsProfile(const QString &standardsProfileId)
+{
+    const QString norm = AiDomainGuide::normalizeStandardsProfileId(standardsProfileId);
+    if (norm == QLatin1String("RU_GOST")) {
+        return {};
+    }
+    return {
+        QStringLiteral("generate_iul_docx"),
+        QStringLiteral("assemble_expertise_booklet"),
+        QStringLiteral("parse_expertise_remarks"),
+        QStringLiteral("build_expertise_response_docx")
+    };
+}
+
+bool AiAgentService::isToolVisibleForProfile(const QString &toolName, const QString &standardsProfileId)
+{
+    if (toolName == QLatin1String("enable_tool_group")) {
+        return true;
+    }
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString rawProfile = standardsProfileId.trimmed().isEmpty()
+        ? (host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST"))
+        : standardsProfileId;
+    const QString norm = AiDomainGuide::normalizeStandardsProfileId(rawProfile);
+    if (toolsExcludedForStandardsProfile(norm).contains(toolName)) {
+        return false;
+    }
+    if (host && host->hiddenToolNamesForProfile(norm).contains(toolName)) {
+        return false;
+    }
+    return true;
+}
+
 QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope) const
+{
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString rawProfile = host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST");
+    return openAiToolDefinitionsForProfile(compact, rawProfile, scope);
+}
+
+QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
+                                                           const QString &standardsProfileId,
+                                                           AiToolScope scope) const
 {
     Q_UNUSED(scope);
     const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
     const bool useGlobalCache = mExtraProviders.isEmpty();
 
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString rawProfile = standardsProfileId.trimmed().isEmpty()
+        ? (host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST"))
+        : standardsProfileId;
+    const QString normProfile = AiDomainGuide::normalizeStandardsProfileId(rawProfile);
+
+    QSet<QString> hiddenTools = toolsExcludedForStandardsProfile(normProfile);
+    if (host) {
+        hiddenTools.unite(host->hiddenToolNamesForProfile(normProfile));
+    }
+    QStringList sortedHidden = hiddenTools.values();
+    std::sort(sortedHidden.begin(), sortedHidden.end());
+    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
+        + normProfile + QLatin1Char('|') + sortedHidden.join(QLatin1Char(','));
+
     static QMutex sAllDefsMutex;
     static quint64 sAllDefsGen = 0;
-    static QHash<bool, QJsonArray> sAllDefsCache;
+    static QHash<QString, QJsonArray> sAllDefsCache;
     if (useGlobalCache) {
         QMutexLocker lk(&sAllDefsMutex);
         if (sAllDefsGen == globalGen) {
-            auto it = sAllDefsCache.constFind(compact);
+            auto it = sAllDefsCache.constFind(cacheKey);
             if (it != sAllDefsCache.constEnd()) {
                 return it.value();
             }
@@ -905,6 +962,7 @@ QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (name == QLatin1String("enable_tool_group")) continue;
+        if (hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
         fn.insert("name", name);
@@ -925,7 +983,8 @@ QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope
             sAllDefsCache.clear();
             sAllDefsGen = globalGen;
         }
-        sAllDefsCache.insert(compact, out);
+        if (sAllDefsCache.size() > 64) sAllDefsCache.clear();
+        sAllDefsCache.insert(cacheKey, out);
     }
     return out;
 }
@@ -1068,9 +1127,21 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
     const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
     const bool useGlobalCache = mExtraProviders.isEmpty();
 
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString normProfile = AiDomainGuide::normalizeStandardsProfileId(
+        host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST"));
+    QSet<QString> hiddenTools = toolsExcludedForStandardsProfile(normProfile);
+    if (host) {
+        hiddenTools.unite(host->hiddenToolNamesForProfile(normProfile));
+    }
+    QStringList sortedHidden = hiddenTools.values();
+    std::sort(sortedHidden.begin(), sortedHidden.end());
+
     QStringList sortedGroups = activeGroups.values();
     std::sort(sortedGroups.begin(), sortedGroups.end());
-    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|")) + sortedGroups.join(QLatin1Char(','));
+    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
+        + normProfile + QLatin1Char('|') + sortedHidden.join(QLatin1Char(','))
+        + QLatin1Char('|') + sortedGroups.join(QLatin1Char(','));
 
     static QMutex sGroupDefsMutex;
     static quint64 sGroupDefsGen = 0;
@@ -1101,6 +1172,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (!allowed.contains(name)) continue;
+        if (name != QLatin1String("enable_tool_group") && hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
         fn.insert("name", name);

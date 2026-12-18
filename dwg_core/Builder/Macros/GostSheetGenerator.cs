@@ -34,8 +34,12 @@ namespace AiDwgCore.Builder.Macros
         {
             if (doc == null || spec == null) return null;
 
-            string layoutName = (spec.Value<string>("name") ?? spec.Value<string>("layout") ?? $"Лист {sheetSequenceIndex}").Trim();
-            string formatSpec = spec.Value<string>("format") ?? spec.Value<string>("paper_format") ?? "A3";
+            var profile = DrawingStandardProfile.ResolveFromToken(spec["standard_profile"], strictString: true);
+            string defaultPrefix = string.IsNullOrWhiteSpace(profile.DefaultSheetNamePrefix)
+                ? "Лист"
+                : profile.DefaultSheetNamePrefix;
+            string layoutName = (spec.Value<string>("name") ?? spec.Value<string>("layout") ?? $"{defaultPrefix} {sheetSequenceIndex}").Trim();
+            string formatSpec = spec.Value<string>("format") ?? spec.Value<string>("paper_format") ?? profile.DefaultPaperFormat ?? "A3";
             bool? landOv = null;
             if (spec["landscape"] != null)
                 landOv = spec.Value<bool>("landscape");
@@ -56,9 +60,6 @@ namespace AiDwgCore.Builder.Macros
             ConfigureLayoutPageSetup(layout, paper);
 
             var pBlock = layout.AssociatedBlock;
-            var profile = spec["standard_profile"] is JObject profObj
-                ? DrawingStandardProfile.FromJson(profObj)
-                : DrawingStandardProfile.CreateGostSpdsDefault();
 
             bool preserveUserLayers = spec.Value<bool?>("preserve_user_layers") ?? false;
             var toClear = pBlock.Entities.Where(e =>
@@ -66,16 +67,11 @@ namespace AiDwgCore.Builder.Macros
                 if (e is Viewport vp && vp.RepresentsPaper) return false;
                 if (!preserveUserLayers) return true;
                 if (e is Viewport || e is TableEntity) return true;
-                if (e is Insert ins)
-                {
-                    string bn = ins.Block?.Name ?? "";
-                    if (bn.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        bn.IndexOf("Stamp", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        bn.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
-                        return true;
-                }
+                if (e is Insert ins && DrawingStandardProfile.IsTitleBlockName(ins.Block?.Name))
+                    return true;
                 string elyr = (e.Layer?.Name ?? "").Trim();
                 if (elyr.StartsWith("IR_", StringComparison.OrdinalIgnoreCase) ||
+                    DrawingStandardProfile.IsStampOrFrameLayer(elyr) ||
                     elyr.StartsWith("ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
                     elyr.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) ||
                     elyr.StartsWith("SPDS_", StringComparison.OrdinalIgnoreCase) ||
@@ -103,40 +99,80 @@ namespace AiDwgCore.Builder.Macros
             // 1. Outer paper cut boundary (thin 0.2 mm)
             pBlock.Entities.Add(MakeRect(0, 0, W, H, lyrThin, 0.18));
 
-            // 2. Inner GOST R 21.101-2020 frame (default left=20 mm, right/top/bottom=5 mm, thick 0.6 mm)
+            // 2. Inner drawing frame (left/right/top/bottom margins from active profile)
             double LeftM = profile.MarginLeftMm, RightM = profile.MarginRightMm, TopM = profile.MarginTopMm, BotM = profile.MarginBottomMm;
             double innerW = W - LeftM - RightM;
             double innerH = H - TopM - BotM;
             pBlock.Entities.Add(MakeRect(LeftM, BotM, innerW, innerH, lyrThick, 0.60));
 
+            // 2b. Optional ISO 5457 / ASME Y14.1 zone reference grid strictly outside inner frame
+            if (spec.Value<bool?>("include_zone_grid") ?? profile.IncludeZoneGrid)
+            {
+                DrawZoneReferenceGrid(pBlock, W, H, LeftM, RightM, TopM, BotM, lyrThin, textStyle);
+            }
+
             // 3. Left-margin archive table (GOST R 21.101-2020 Form 3/5 side block: 12 x 145 mm at bottom-left)
-            if ((spec.Value<bool?>("include_side_stamp") ?? true) && H >= 165.0)
+            if ((spec.Value<bool?>("include_side_stamp") ?? profile.IncludeSideArchiveStamp) && H >= 165.0)
             {
                 DrawLeftSideArchiveBlock(pBlock, LeftM, BotM, lyrThick, lyrThin, textStyle);
             }
 
-            // 4. Main attributed GOST Title Block (Form 3, 4, 5, or 6) at bottom-right (W - RightM - 185, BotM)
-            double stampW = 185.0;
-            double stampH = formNum == 4 ? 130.0 : (formNum == 5 ? 40.0 : (formNum == 6 ? 15.0 : 55.0));
+            // 4. Main attributed Title Block anchored at bottom-right (W - RightM - stampW, BotM)
+            string tbStyle = (profile.TitleBlockStyle ?? "gost_form3").Trim().ToLowerInvariant();
+            double stampW;
+            double stampH;
+            BlockRecord stampBlock;
+            if (tbStyle == "iso_7200" || tbStyle == "universal")
+            {
+                stampW = 180.0;
+                stampH = 36.0;
+                stampBlock = EnsureIso7200TitleBlockDefinition(doc, profile);
+            }
+            else if (tbStyle == "asme_y14_1")
+            {
+                stampW = 178.0;
+                stampH = 44.0;
+                stampBlock = EnsureAsmeY14TitleBlockDefinition(doc, profile);
+            }
+            else
+            {
+                stampW = 185.0;
+                stampH = formNum == 4 ? 130.0 : (formNum == 5 ? 40.0 : (formNum == 6 ? 15.0 : 55.0));
+                stampBlock = EnsureGostTitleBlockDefinition(
+                    doc, formNum, profile.TitleBlockNamePrefix, profile.StampThickLayer, profile.StampThinLayer);
+            }
+
             double stampX = W - RightM - stampW;
             double stampY = BotM;
-
-            var stampBlock = EnsureGostTitleBlockDefinition(
-                doc, formNum, profile.TitleBlockNamePrefix, profile.StampThickLayer, profile.StampThinLayer);
             var stampValues = profile.ResolveStampValues(spec, sheetSequenceIndex, out _);
+            if (!stampValues.ContainsKey("SCALE") || string.IsNullOrWhiteSpace(stampValues["SCALE"]))
+            {
+                string vpScaleSpec = (spec["viewports"] as JArray)?.OfType<JObject>().FirstOrDefault()?.Value<string>("scale")
+                                     ?? spec.Value<string>("scale");
+                double resolvedSc = !string.IsNullOrWhiteSpace(vpScaleSpec)
+                    ? GostStandards.ParseScaleDenominator(vpScaleSpec, defaultModelScale)
+                    : defaultModelScale;
+                if (stampBlock.Entities.OfType<AttributeDefinition>().Any(ad => ad.Tag.Equals("SCALE", StringComparison.OrdinalIgnoreCase)))
+                    stampValues["SCALE"] = GostStandards.FormatScaleLabel(resolvedSc);
+            }
+            if (tbStyle == "asme_y14_1" && (!stampValues.ContainsKey("SIZE") || string.IsNullOrWhiteSpace(stampValues["SIZE"])))
+            {
+                stampValues["SIZE"] = paper.FormatName.Replace("ANSI_", "").Replace("ARCH_", "");
+            }
+
             var stampIns = GostSymbols.CreateBlockInsert(
                 stampBlock,
                 new XYZ(stampX, stampY, 0),
                 lyrThick,
                 1.0, 1.0, 0.0,
                 stampValues);
-            FitStampAttributesToCells(stampIns, formNum);
+            FitStampAttributesToCells(stampIns, formNum, profile);
             pBlock.Entities.Add(stampIns);
 
-            // 5. Format designation caption under bottom-right corner ("Формат А3")
+            // 5. Format designation caption under bottom-right corner
             string fmtCaption = profile.TranslateFormatCyrillicA
                 ? paper.FormatName.Replace('A', 'А')
-                : paper.FormatName;
+                : paper.FormatName.Replace("_", " ");
             pBlock.Entities.Add(new TextEntity(profile.FormatCaptionPrefix + fmtCaption)
             {
                 InsertPoint = new XYZ(W - RightM - 2.0, 1.4, 0),
@@ -333,7 +369,10 @@ namespace AiDwgCore.Builder.Macros
                         }
                     }
 
-                    pBlock.Entities.Add(new TextEntity("Общие указания")
+                    string notesHdr = profile.StandardFamily.Equals("RU_GOST", StringComparison.OrdinalIgnoreCase)
+                        ? "Общие указания"
+                        : "NOTES:";
+                    pBlock.Entities.Add(new TextEntity(notesHdr)
                     {
                         InsertPoint = new XYZ(notesX + notesColW * 0.5, notesTopY + 1.5, 0),
                         AlignmentPoint = new XYZ(notesX + notesColW * 0.5, notesTopY + 1.5, 0),
@@ -506,6 +545,15 @@ namespace AiDwgCore.Builder.Macros
 
                         layout.AddViewport(CreateConfiguredViewport(
                             lyrVp, (vpLeft + vpRight) * 0.5, (vpBot + vpTop) * 0.5, vpW, vpH, modelBox.Center, scaleDenom, mmPerUnit));
+                        if (spec["scale"] == null && stampIns?.Attributes != null)
+                        {
+                            var scAtt = stampIns.Attributes.FirstOrDefault(a => DrawingStandardProfile.IsScaleAttributeTag(a.Tag));
+                            if (scAtt != null)
+                            {
+                                scAtt.Value = GostStandards.FormatScaleLabel(scaleDenom);
+                                FitStampAttributesToCells(stampIns, formNum, profile);
+                            }
+                        }
                     }
                 }
             }
@@ -1166,6 +1214,307 @@ namespace AiDwgCore.Builder.Macros
             return blk;
         }
 
+        private static BlockRecord EnsureIso7200TitleBlockDefinition(
+            CadDocument doc,
+            DrawingStandardProfile profile)
+        {
+            string blkPrefix = string.IsNullOrWhiteSpace(profile?.TitleBlockNamePrefix)
+                ? "ISO7200_TitleBlock_"
+                : profile.TitleBlockNamePrefix;
+            string blkName = $"{blkPrefix}{(profile?.TitleBlockStyle == "universal" ? "UNIV" : "180x36")}";
+            var existing = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) return existing;
+
+            var blk = new BlockRecord(blkName);
+            var lyrThick = GostStandards.EnsureLayer(doc, profile?.StampThickLayer ?? "ISO_TitleBlock", 7, 0.50);
+            var lyrThin = GostStandards.EnsureLayer(doc, profile?.StampThinLayer ?? "ISO_TitleBlock_Thin", 7, 0.20);
+            var ts = GostStandards.EnsureGostTextStyle(doc);
+
+            void HLine(double x1, double x2, double y, bool thick = true) =>
+                blk.Entities.Add(new Line(new XYZ(x1, y, 0), new XYZ(x2, y, 0)) { Layer = thick ? lyrThick : lyrThin });
+            void VLine(double x, double y1, double y2, bool thick = true) =>
+                blk.Entities.Add(new Line(new XYZ(x, y1, 0), new XYZ(x, y2, 0)) { Layer = thick ? lyrThick : lyrThin });
+            void Label(string txt, double x, double y, double h = 1.6) =>
+                blk.Entities.Add(new TextEntity(txt)
+                {
+                    InsertPoint = new XYZ(x, y, 0),
+                    AlignmentPoint = new XYZ(x, y, 0),
+                    Height = h,
+                    WidthFactor = 0.80,
+                    HorizontalAlignment = TextHorizontalAlignment.Left,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThin
+                });
+            void Attr(string tag, string def, double x, double y, double h, bool center = true) =>
+                blk.Entities.Add(new AttributeDefinition
+                {
+                    Tag = tag,
+                    Prompt = tag,
+                    Value = def,
+                    InsertPoint = new XYZ(x, y, 0),
+                    AlignmentPoint = new XYZ(x, y, 0),
+                    Height = h,
+                    WidthFactor = 0.85,
+                    HorizontalAlignment = center ? TextHorizontalAlignment.Center : TextHorizontalAlignment.Left,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThick
+                });
+
+            // 180 x 36 mm ISO 7200 layout
+            blk.Entities.Add(MakeRect(0, 0, 180, 36, lyrThick, 0.50));
+            VLine(36, 0, 36, true);
+            VLine(132, 0, 36, true);
+            HLine(0, 180, 18, true);
+            HLine(132, 180, 27, false);
+            HLine(36, 180, 9, false);
+            VLine(84, 0, 9, false);
+            VLine(156, 9, 27, false);
+            VLine(148, 0, 9, false);
+            VLine(162, 0, 9, false);
+            VLine(171, 0, 9, false);
+
+            Label("LEGAL OWNER", 1.5, 34.0);
+            Label("TITLE", 37.5, 34.0);
+            Label("PROJECT", 37.5, 16.2);
+            Label("BUILDING", 37.5, 7.3);
+            Label("STAGE", 85.5, 7.3);
+            Label("DOC. NO.", 133.5, 34.0);
+            Label("DRAWN", 133.5, 25.0);
+            Label("CHECKED", 157.5, 25.0);
+            Label("APPROVED", 133.5, 16.0);
+            Label("DATE", 157.5, 16.0);
+            Label("SCALE", 133.2, 7.3);
+            Label("REV", 149.2, 7.3);
+            Label("SHEET", 163.0, 7.3);
+            Label("OF", 172.5, 7.3);
+
+            // ISO 5456-2 First-Angle Projection symbol in [0..36, 0..18]
+            // Truncated cone on left (x=7..15) + concentric circles on right (cx=24, cy=8.5)
+            blk.Entities.Add(new Line(new XYZ(7.0, 4.5, 0), new XYZ(7.0, 12.5, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(15.0, 6.5, 0), new XYZ(15.0, 10.5, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(7.0, 12.5, 0), new XYZ(15.0, 10.5, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(7.0, 4.5, 0), new XYZ(15.0, 6.5, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Circle(new XYZ(24.0, 8.5, 0), 2.0) { Layer = lyrThin });
+            blk.Entities.Add(new Circle(new XYZ(24.0, 8.5, 0), 4.0) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(5.0, 8.5, 0), new XYZ(30.0, 8.5, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(24.0, 3.0, 0), new XYZ(24.0, 14.0, 0)) { Layer = lyrThin });
+            if ((profile?.ProjectionAngle ?? "first_angle") == "first_angle")
+                Label("FIRST ANGLE", 6.0, 15.8, 1.45);
+
+            Attr("LEGAL_OWNER", "", 18.0, 25.0, 2.4, true);
+            Attr("TITLE", "", 84.0, 25.5, 2.8, true);
+            Attr("PROJECT", "", 84.0, 11.8, 2.3, true);
+            Attr("BUILDING", "", 60.0, 3.2, 2.1, true);
+            Attr("STAGE", "", 108.0, 3.2, 2.1, true);
+            Attr("DOC_NO", "", 156.0, 30.0, 2.5, true);
+            Attr("DRAWN_BY", "", 144.0, 20.8, 2.0, true);
+            Attr("CHECKED_BY", "", 168.0, 20.8, 2.0, true);
+            Attr("APPROVED_BY", "", 144.0, 11.8, 2.0, true);
+            Attr("DATE", "", 168.0, 11.8, 2.0, true);
+            Attr("SCALE", "", 140.0, 3.2, 2.0, true);
+            Attr("REV", "A", 155.0, 3.2, 2.0, true);
+            Attr("SHEET", "1", 166.5, 3.2, 2.0, true);
+            Attr("SHEETS", "1", 175.5, 3.2, 2.0, true);
+
+            doc.BlockRecords.Add(blk);
+            return blk;
+        }
+
+        private static BlockRecord EnsureAsmeY14TitleBlockDefinition(
+            CadDocument doc,
+            DrawingStandardProfile profile)
+        {
+            string blkPrefix = string.IsNullOrWhiteSpace(profile?.TitleBlockNamePrefix)
+                ? "ASME_Y14_TitleBlock_"
+                : profile.TitleBlockNamePrefix;
+            string blkName = $"{blkPrefix}178x44";
+            var existing = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) return existing;
+
+            var blk = new BlockRecord(blkName);
+            var lyrThick = GostStandards.EnsureLayer(doc, profile?.StampThickLayer ?? "ASME_TitleBlock", 7, 0.50);
+            var lyrThin = GostStandards.EnsureLayer(doc, profile?.StampThinLayer ?? "ASME_TitleBlock_Thin", 7, 0.20);
+            var ts = GostStandards.EnsureGostTextStyle(doc);
+
+            void HLine(double x1, double x2, double y, bool thick = true) =>
+                blk.Entities.Add(new Line(new XYZ(x1, y, 0), new XYZ(x2, y, 0)) { Layer = thick ? lyrThick : lyrThin });
+            void VLine(double x, double y1, double y2, bool thick = true) =>
+                blk.Entities.Add(new Line(new XYZ(x, y1, 0), new XYZ(x, y2, 0)) { Layer = thick ? lyrThick : lyrThin });
+            void Label(string txt, double x, double y, double h = 1.6) =>
+                blk.Entities.Add(new TextEntity(txt)
+                {
+                    InsertPoint = new XYZ(x, y, 0),
+                    AlignmentPoint = new XYZ(x, y, 0),
+                    Height = h,
+                    WidthFactor = 0.80,
+                    HorizontalAlignment = TextHorizontalAlignment.Left,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThin
+                });
+            void Attr(string tag, string def, double x, double y, double h, bool center = true) =>
+                blk.Entities.Add(new AttributeDefinition
+                {
+                    Tag = tag,
+                    Prompt = tag,
+                    Value = def,
+                    InsertPoint = new XYZ(x, y, 0),
+                    AlignmentPoint = new XYZ(x, y, 0),
+                    Height = h,
+                    WidthFactor = 0.85,
+                    HorizontalAlignment = center ? TextHorizontalAlignment.Center : TextHorizontalAlignment.Left,
+                    VerticalAlignment = TextVerticalAlignmentType.Middle,
+                    Style = ts,
+                    Layer = lyrThick
+                });
+
+            // 178 x 44 mm ASME Y14.1 layout
+            blk.Entities.Add(MakeRect(0, 0, 178, 44, lyrThick, 0.50));
+            VLine(66, 0, 44, true);
+            HLine(0, 66, 22, true);
+            HLine(0, 66, 33, false);
+            VLine(33, 22, 44, false);
+            VLine(40, 0, 22, false);
+            HLine(40, 66, 11, false);
+
+            VLine(122, 30, 44, false);
+            HLine(66, 178, 30, true);
+            HLine(66, 178, 12, true);
+            VLine(82, 0, 12, false);
+            VLine(138, 0, 12, false);
+            VLine(152, 0, 12, false);
+            VLine(166, 0, 12, false);
+            VLine(172, 0, 8, false);
+
+            Label("DRAWN", 1.5, 42.2);
+            Label("CHECKED", 34.5, 42.2);
+            Label("APPROVED", 1.5, 31.2);
+            Label("DATE", 34.5, 31.2);
+            Label("THIRD ANGLE PROJECTION", 2.0, 19.6, 1.45);
+            Label("STAGE", 41.5, 20.2);
+            Label("BUILDING", 41.5, 9.2);
+
+            Label("COMPANY", 67.5, 42.2);
+            Label("PROJECT", 123.5, 42.2);
+            Label("TITLE", 67.5, 28.2);
+            Label("SIZE", 67.2, 10.2);
+            Label("DWG. NO.", 83.5, 10.2);
+            Label("REV", 139.2, 10.2);
+            Label("SCALE", 153.2, 10.2);
+            Label("SHEET", 167.2, 10.2);
+
+            // ASME Y14.3 Third-Angle Projection symbol in [0..40, 0..22]:
+            // Concentric circles on left (cx=11, cy=9), truncated cone on right (x=21..30) narrow end facing left
+            blk.Entities.Add(new Circle(new XYZ(11.0, 9.0, 0), 2.0) { Layer = lyrThin });
+            blk.Entities.Add(new Circle(new XYZ(11.0, 9.0, 0), 4.0) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(21.0, 7.0, 0), new XYZ(21.0, 11.0, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(30.0, 5.0, 0), new XYZ(30.0, 13.0, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(21.0, 11.0, 0), new XYZ(30.0, 13.0, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(21.0, 7.0, 0), new XYZ(30.0, 5.0, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(5.5, 9.0, 0), new XYZ(32.5, 9.0, 0)) { Layer = lyrThin });
+            blk.Entities.Add(new Line(new XYZ(11.0, 3.5, 0), new XYZ(11.0, 14.5, 0)) { Layer = lyrThin });
+
+            Attr("DRAWN_BY", "", 16.5, 36.8, 2.0, true);
+            Attr("CHECKED_BY", "", 49.5, 36.8, 2.0, true);
+            Attr("APPROVED_BY", "", 16.5, 25.8, 2.0, true);
+            Attr("DATE", "", 49.5, 25.8, 2.0, true);
+            Attr("STAGE", "", 53.0, 14.8, 2.0, true);
+            Attr("BUILDING", "", 53.0, 4.2, 2.0, true);
+
+            Attr("COMPANY", "", 94.0, 35.5, 2.5, true);
+            Attr("PROJECT", "", 150.0, 35.5, 2.4, true);
+            Attr("TITLE", "", 122.0, 19.5, 2.8, true);
+            Attr("SIZE", "B", 74.0, 4.2, 2.6, true);
+            Attr("DWG_NO", "", 110.0, 4.2, 2.6, true);
+            Attr("REV", "0", 145.0, 4.2, 2.2, true);
+            Attr("SCALE", "", 159.0, 4.2, 2.0, true);
+            Attr("SHEET", "1", 169.0, 4.0, 2.0, true);
+            Attr("SHEETS", "1", 175.0, 4.0, 2.0, true);
+
+            doc.BlockRecords.Add(blk);
+            return blk;
+        }
+
+        private static void DrawZoneReferenceGrid(
+            BlockRecord pBlock,
+            double W, double H,
+            double leftM, double rightM, double topM, double botM,
+            Layer lyrThin, TextStyle ts)
+        {
+            double x0 = leftM;
+            double x1 = W - rightM;
+            double y0 = botM;
+            double y1 = H - topM;
+            double innerW = x1 - x0;
+            double innerH = y1 - y0;
+            if (innerW < 100.0 || innerH < 100.0) return;
+
+            double band = Math.Min(5.0, Math.Min(leftM - 1.0, Math.Min(rightM - 1.0, Math.Min(topM - 1.0, botM - 1.0))));
+            if (band < 2.5) return;
+
+            // Outer reference grid border strictly outside inner frame
+            pBlock.Entities.Add(MakeRect(x0 - band, y0 - band, innerW + 2.0 * band, innerH + 2.0 * band, lyrThin, 0.20));
+
+            int nCols = innerW >= 700.0 ? 12 : (innerW >= 480.0 ? 8 : (innerW >= 340.0 ? 6 : 4));
+            double colW = innerW / nCols;
+            for (int c = 0; c < nCols; c++)
+            {
+                if (c > 0)
+                {
+                    double vx = x0 + c * colW;
+                    pBlock.Entities.Add(new Line(new XYZ(vx, y1, 0), new XYZ(vx, y1 + band, 0)) { Layer = lyrThin });
+                    pBlock.Entities.Add(new Line(new XYZ(vx, y0 - band, 0), new XYZ(vx, y0, 0)) { Layer = lyrThin });
+                }
+                string colLbl = (nCols - c).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                double cx = x0 + (c + 0.5) * colW;
+                foreach (double cy in new[] { y1 + band * 0.5, y0 - band * 0.5 })
+                {
+                    pBlock.Entities.Add(new TextEntity(colLbl)
+                    {
+                        InsertPoint = new XYZ(cx, cy, 0),
+                        AlignmentPoint = new XYZ(cx, cy, 0),
+                        Height = Math.Min(2.4, band * 0.52),
+                        WidthFactor = 0.85,
+                        HorizontalAlignment = TextHorizontalAlignment.Center,
+                        VerticalAlignment = TextVerticalAlignmentType.Middle,
+                        Style = ts,
+                        Layer = lyrThin
+                    });
+                }
+            }
+
+            string[] rowLetters = { "A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M" };
+            int nRows = Math.Min(rowLetters.Length, innerH >= 500.0 ? 8 : (innerH >= 320.0 ? 6 : 4));
+            double rowH = innerH / nRows;
+            for (int r = 0; r < nRows; r++)
+            {
+                if (r > 0)
+                {
+                    double hy = y0 + r * rowH;
+                    pBlock.Entities.Add(new Line(new XYZ(x0 - band, hy, 0), new XYZ(x0, hy, 0)) { Layer = lyrThin });
+                    pBlock.Entities.Add(new Line(new XYZ(x1, hy, 0), new XYZ(x1 + band, hy, 0)) { Layer = lyrThin });
+                }
+                string rowLbl = rowLetters[nRows - 1 - r];
+                double ry = y0 + (r + 0.5) * rowH;
+                foreach (double rx in new[] { x0 - band * 0.5, x1 + band * 0.5 })
+                {
+                    pBlock.Entities.Add(new TextEntity(rowLbl)
+                    {
+                        InsertPoint = new XYZ(rx, ry, 0),
+                        AlignmentPoint = new XYZ(rx, ry, 0),
+                        Height = Math.Min(2.4, band * 0.52),
+                        WidthFactor = 0.85,
+                        HorizontalAlignment = TextHorizontalAlignment.Center,
+                        VerticalAlignment = TextVerticalAlignmentType.Middle,
+                        Style = ts,
+                        Layer = lyrThin
+                    });
+                }
+            }
+        }
+
         private static void DrawLeftSideArchiveBlock(
             BlockRecord pBlock, double leftFrameX, double botFrameY,
             Layer lyrThick, Layer lyrThin, TextStyle ts)
@@ -1207,14 +1556,12 @@ namespace AiDwgCore.Builder.Macros
         }
 
         /// <summary>
-        /// Fits every dynamic stamp attribute strictly inside its GOST Form 3/4/5/6 cell rectangle
-        /// (with safe horizontal & vertical padding). Wraps long titles into 2–3 lines inside tall cells
-        /// (ОБЪЕКТ, ЗДАНИЕ, НАИМ, ОРГАНИЗАЦИЯ) and scales down height / widthFactor for narrow cells
-        /// (ДАТА, РАЗРАБ, ЛИСТ, СТАДИЯ) so NO attribute ever crosses a title-block grid line!
+        /// Fits every dynamic stamp attribute strictly inside its title block cell rectangle.
         /// </summary>
-        private static void FitStampAttributesToCells(Insert stampIns, int formNum)
+        private static void FitStampAttributesToCells(Insert stampIns, int formNum, DrawingStandardProfile profile = null)
         {
             if (stampIns?.Attributes == null) return;
+            string tbStyle = (profile?.TitleBlockStyle ?? "gost_form3").Trim().ToLowerInvariant();
             foreach (var att in stampIns.Attributes)
             {
                 if (att == null || string.IsNullOrWhiteSpace(att.Value)) continue;
@@ -1224,7 +1571,30 @@ namespace AiDwgCore.Builder.Macros
                 bool allowMultiline = false;
                 bool isLeftAligned = att.HorizontalAlignment == TextHorizontalAlignment.Left;
 
-                if (formNum == 6)
+                if (tbStyle == "iso_7200" || tbStyle == "universal")
+                {
+                    if (tag == "LEGAL_OWNER") { cellW = 36.0; cellH = 14.0; allowMultiline = true; }
+                    else if (tag == "TITLE") { cellW = 96.0; cellH = 14.0; allowMultiline = true; }
+                    else if (tag == "PROJECT") { cellW = 96.0; cellH = 6.5; }
+                    else if (tag == "BUILDING" || tag == "STAGE") { cellW = 48.0; cellH = 6.5; }
+                    else if (tag == "DOC_NO") { cellW = 48.0; cellH = 6.5; }
+                    else if (tag == "DRAWN_BY" || tag == "CHECKED_BY" || tag == "APPROVED_BY" || tag == "DATE") { cellW = 24.0; cellH = 6.5; }
+                    else if (tag == "SCALE") { cellW = 16.0; cellH = 6.5; }
+                    else if (tag == "REV") { cellW = 14.0; cellH = 6.5; }
+                    else if (tag == "SHEET" || tag == "SHEETS") { cellW = 9.0; cellH = 6.5; }
+                }
+                else if (tbStyle == "asme_y14_1")
+                {
+                    if (tag == "COMPANY" || tag == "PROJECT") { cellW = 56.0; cellH = 11.0; allowMultiline = true; }
+                    else if (tag == "TITLE") { cellW = 112.0; cellH = 14.0; allowMultiline = true; }
+                    else if (tag == "DWG_NO") { cellW = 56.0; cellH = 8.5; }
+                    else if (tag == "SIZE") { cellW = 16.0; cellH = 8.5; }
+                    else if (tag == "REV" || tag == "SCALE") { cellW = 14.0; cellH = 8.5; }
+                    else if (tag == "SHEET" || tag == "SHEETS") { cellW = 6.0; cellH = 7.5; }
+                    else if (tag == "DRAWN_BY" || tag == "CHECKED_BY" || tag == "APPROVED_BY" || tag == "DATE") { cellW = 33.0; cellH = 8.0; }
+                    else if (tag == "STAGE" || tag == "BUILDING") { cellW = 26.0; cellH = 8.0; }
+                }
+                else if (formNum == 6)
                 {
                     if (tag == "ШИФР") { cellW = 110.0; cellH = 15.0; }
                     else if (tag == "ЛИСТ") { cellW = 10.0; cellH = 8.0; }

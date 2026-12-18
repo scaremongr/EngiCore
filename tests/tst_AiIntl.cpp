@@ -1,8 +1,11 @@
+#include "AiAgentService.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "AiHostBridge.h"
 #include "AiTestFixtures.h"
+#include "AiToolAccessPolicy.h"
 #include "AiWebTools.h"
 #include "intl/AiComplexScriptEngine.h"
 #include "intl/AiDrawingProfile.h"
@@ -22,6 +25,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -42,6 +46,7 @@ private slots:
     void testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest();
     void testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip();
     void testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility();
+    void testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -1201,6 +1206,185 @@ void tst_AiIntl::testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibili
     });
     QVERIFY(!conflict.ok);
     QCOMPARE(conflict.errorCode, AiStandardsPackErrorCode::DependencyConflict);
+}
+
+void tst_AiIntl::testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge()
+{
+    struct MockGlobHost final : public IAiHostBridge {
+        QString profile = QStringLiteral("RU_GOST");
+        QString lang = QStringLiteral("ru");
+        QString addendum;
+        QSet<QString> hidden;
+        QString activeStandardsProfileId() const override { return profile; }
+        QString activeLocaleLanguage() const override { return lang; }
+        QString hostSystemPromptAddendum() const override { return addendum; }
+        QSet<QString> hiddenToolNamesForProfile(const QString &standardsProfileId) const override
+        {
+            Q_UNUSED(standardsProfileId);
+            return hidden;
+        }
+    };
+
+    auto extractToolNames = [](const QJsonArray &openAiTools) -> QSet<QString> {
+        QSet<QString> names;
+        for (const QJsonValue &v : openAiTools) {
+            const QString n = v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
+            if (!n.isEmpty()) names.insert(n);
+        }
+        return names;
+    };
+
+    // 1. GLOB01: Neutral Core layer has NO VProject / 783/pr; standards layer varies by profile
+    const QString coreEn = AiDomainGuide::coreSystemPromptLayer(false, QStringLiteral("en"));
+    const QString coreRu = AiDomainGuide::coreSystemPromptLayer(false, QStringLiteral("ru"));
+    QVERIFY(!coreEn.contains(QStringLiteral("VProject"), Qt::CaseInsensitive));
+    QVERIFY(!coreRu.contains(QStringLiteral("VProject"), Qt::CaseInsensitive));
+    QVERIFY(!coreEn.contains(QStringLiteral("783/"), Qt::CaseInsensitive));
+    QVERIFY(!coreRu.contains(QStringLiteral("783/"), Qt::CaseInsensitive));
+
+    const QString layerIso = AiDomainGuide::standardsSystemPromptLayer(QStringLiteral("ISO_5457"), false, QStringLiteral("en"));
+    const QString layerAsme = AiDomainGuide::standardsSystemPromptLayer(QStringLiteral("ASME_Y14"), false, QStringLiteral("en"));
+    const QString layerGost = AiDomainGuide::standardsSystemPromptLayer(QStringLiteral("RU_GOST"), false, QStringLiteral("en"));
+    const QString layerUniv = AiDomainGuide::standardsSystemPromptLayer(QStringLiteral("UNIVERSAL"), false, QStringLiteral("en"));
+    QVERIFY(layerIso.contains(QStringLiteral("ISO 5457")));
+    QVERIFY(layerAsme.contains(QStringLiteral("ASME Y14")));
+    QVERIFY(layerGost.contains(QStringLiteral("RU_GOST")));
+    QVERIFY(layerUniv.contains(QStringLiteral("Universal")));
+
+    bool rec = false;
+    QCOMPARE(AiDomainGuide::normalizeStandardsProfileId(QStringLiteral("iso-5457"), &rec), QStringLiteral("ISO_5457"));
+    QVERIFY(rec);
+    QCOMPARE(AiDomainGuide::normalizeStandardsProfileId(QStringLiteral("UNKNOWN_X"), &rec), QStringLiteral("RU_GOST"));
+    QVERIFY(!rec);
+
+    IAiHostBridge *prevHost = AiHostRegistry::host();
+    MockGlobHost mockHost;
+    mockHost.profile = QStringLiteral("ISO_5457");
+    mockHost.lang = QStringLiteral("en");
+    mockHost.addendum = QStringLiteral("CUSTOM_HOST_ADDENDUM_GLOB01");
+    mockHost.hidden = {QStringLiteral("check_web_norms")};
+    AiHostRegistry::setHost(&mockHost);
+    auto restoreHost = qScopeGuard([prevHost]() {
+        AiHostRegistry::setHost(prevHost);
+    });
+
+    const QString assembled = AiDomainGuide::assembleLayeredSystemPrompt(false);
+    QVERIFY(assembled.contains(QStringLiteral("ISO 5457")));
+    QVERIFY(assembled.contains(QStringLiteral("CUSTOM_HOST_ADDENDUM_GLOB01")));
+    QVERIFY(AiDomainGuide::builtInGuide().contains(QStringLiteral("CUSTOM_HOST_ADDENDUM_GLOB01")));
+
+    // 2. GLOB02: Tool filtering excludes RU-only expertise/IUL tools & host-hidden tools outside RU_GOST,
+    //    while keeping toolDefinitions() and coreToolDescriptors() unfiltered, and neutralizes schema descriptions.
+    AiAgentService svc;
+    const QSet<QString> isoNames = extractToolNames(svc.openAiToolDefinitions(false));
+    QVERIFY(isoNames.contains(QStringLiteral("build_dwg_drawing")));
+    QVERIFY(!isoNames.contains(QStringLiteral("generate_iul_docx")));
+    QVERIFY(!isoNames.contains(QStringLiteral("assemble_expertise_booklet")));
+    QVERIFY(!isoNames.contains(QStringLiteral("parse_expertise_remarks")));
+    QVERIFY(!isoNames.contains(QStringLiteral("build_expertise_response_docx")));
+    QVERIFY(!isoNames.contains(QStringLiteral("check_web_norms")));
+
+    const QSet<QString> isoGroupNames = extractToolNames(
+        svc.openAiToolDefinitionsForGroups(false, {QStringLiteral("expertise_pdf")}));
+    QVERIFY(!isoGroupNames.contains(QStringLiteral("generate_iul_docx")));
+    QVERIFY(!isoGroupNames.contains(QStringLiteral("assemble_expertise_booklet")));
+
+    const QSet<QString> gostNames = extractToolNames(
+        svc.openAiToolDefinitionsForProfile(false, QStringLiteral("RU_GOST")));
+    QVERIFY(gostNames.contains(QStringLiteral("generate_iul_docx")));
+    QVERIFY(gostNames.contains(QStringLiteral("assemble_expertise_booklet")));
+    QVERIFY(gostNames.contains(QStringLiteral("parse_expertise_remarks")));
+    QVERIFY(gostNames.contains(QStringLiteral("build_expertise_response_docx")));
+    QVERIFY(!gostNames.contains(QStringLiteral("check_web_norms")));
+
+    // Raw definitions and access descriptor table remain intact
+    bool rawHasIul = false;
+    for (const QJsonValue &v : svc.toolDefinitions()) {
+        if (v.toObject().value(QStringLiteral("name")).toString() == QLatin1String("generate_iul_docx")) {
+            rawHasIul = true;
+            break;
+        }
+    }
+    QVERIFY(rawHasIul);
+    bool policyHasIul = false;
+    for (const AiToolDescriptor &td : AiToolAccessPolicy::coreToolDescriptors()) {
+        if (td.name == QLatin1String("generate_iul_docx")) {
+            policyHasIul = true;
+            break;
+        }
+    }
+    QVERIFY(policyHasIul);
+
+    // Zero hardcoded VProject wording inside core tool schema descriptions
+    for (const QJsonValue &v : AiAgentService::coreToolDefinitions()) {
+        const QString serialized = QString::fromUtf8(QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact));
+        QVERIFY2(!serialized.contains(QStringLiteral("VProject"), Qt::CaseSensitive),
+                 qPrintable(serialized));
+    }
+
+    // 3. GLOB03-05: AiDrawingStandardProfile factories, roundtrip, and AiDwgEngine bridge
+    const AiDrawingStandardProfile isoProf = AiDrawingStandardProfile::iso5457Default();
+    QCOMPARE(isoProf.standardFamily, QStringLiteral("ISO_5457"));
+    QCOMPARE(isoProf.projectionAngle, QStringLiteral("first_angle"));
+    QCOMPARE(isoProf.marginRightMm, 10.0);
+    QVERIFY(!isoProf.docxIncludeGostFrame);
+
+    const AiDrawingStandardProfile asmeProf = AiDrawingStandardProfile::asmeY14Default(true);
+    QCOMPARE(asmeProf.standardFamily, QStringLiteral("ASME_Y14"));
+    QCOMPARE(asmeProf.projectionAngle, QStringLiteral("third_angle"));
+    QCOMPARE(asmeProf.unitSystem, QStringLiteral("imperial_arch"));
+    QCOMPARE(asmeProf.marginLeftMm, 12.7);
+    QVERIFY(asmeProf.paperFormats.contains(QStringLiteral("ANSI_B")));
+
+    AiDrawingStandardProfile parsedAsme;
+    QString parseErr;
+    QVERIFY2(AiDrawingStandardProfile::fromJson(asmeProf.toJson(), parsedAsme, &parseErr), qPrintable(parseErr));
+    QCOMPARE(parsedAsme.standardFamily, QStringLiteral("ASME_Y14"));
+    QCOMPARE(parsedAsme.unitSystem, QStringLiteral("imperial_arch"));
+    QCOMPARE(parsedAsme.projectionAngle, QStringLiteral("third_angle"));
+
+    bool recInvalid = true;
+    AiDrawingStandardProfile::forStandardId(QStringLiteral("UNKNOWN_STD_77"), &recInvalid);
+    QVERIFY(!recInvalid);
+
+    // Error case: unknown standard_profile rejected by AiDwgEngine
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    const QJsonObject badRes = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("bad_std.dwg"))},
+        {QStringLiteral("standard_profile"), QStringLiteral("BAD_PROFILE_XYZ")},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("from"), QJsonArray{0, 0}}, {QStringLiteral("to"), QJsonArray{1000, 0}}}
+        }}
+    });
+    QVERIFY(!badRes.value(QStringLiteral("ok")).toBool());
+
+    // Success case: neutral 'sheet' + ISO_5457 profile propagated end-to-end
+    const QString isoDwgPath = QDir(tmp.path()).filePath(QStringLiteral("bridge_iso5457.dwg"));
+    const QJsonObject isoBuild = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), isoDwgPath},
+        {QStringLiteral("standard_profile"), QStringLiteral("ISO_5457")},
+        {QStringLiteral("scale"), QStringLiteral("1:50")},
+        {QStringLiteral("code"), QStringLiteral("BR-5457")},
+        {QStringLiteral("name"), QStringLiteral("Frame Sample")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("rect")}, {QStringLiteral("x"), 0}, {QStringLiteral("y"), 0}, {QStringLiteral("width"), 3000}, {QStringLiteral("height"), 2000}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("dimension")}, {QStringLiteral("kind"), QStringLiteral("linear")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{3000, 0}}, {QStringLiteral("offset"), -500}}
+        }},
+        {QStringLiteral("sheet"), QJsonObject{
+            {QStringLiteral("format"), QStringLiteral("A3")},
+            {QStringLiteral("landscape"), true}
+        }}
+    });
+    QVERIFY2(isoBuild.value(QStringLiteral("ok")).toBool(),
+             qPrintable(isoBuild.value(QStringLiteral("error")).toString()));
+    const QJsonObject isoBuildRes = isoBuild.value(QStringLiteral("result")).toObject();
+    QCOMPARE(isoBuildRes.value(QStringLiteral("standard_profile")).toObject().value(QStringLiteral("standard_family")).toString(),
+             QStringLiteral("ISO_5457"));
 }
 
 QTEST_MAIN(tst_AiIntl)
