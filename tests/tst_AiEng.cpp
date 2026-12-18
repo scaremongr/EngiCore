@@ -51,6 +51,7 @@ private slots:
     void testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip();
     void testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg();
     void testBim3d03Ifc3dHeadlessMultiViewVisionRenderer();
+    void testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -1712,6 +1713,273 @@ void tst_AiEng::testBim3d03Ifc3dHeadlessMultiViewVisionRenderer()
     const QJsonObject clampedView = clamped.value(QStringLiteral("result")).toObject().value(QStringLiteral("views")).toArray().first().toObject();
     QCOMPARE(clampedView.value(QStringLiteral("width")).toInt(), 240);
     QCOMPARE(clampedView.value(QStringLiteral("height")).toInt(), 180);
+}
+
+void tst_AiEng::testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural()
+{
+    // 1. Procedure catalog & preliminary boundary metadata
+    const QList<AiCalcProcedureMeta> catalog = AiCalcRegistry::listProcedures();
+    QSet<QString> procIds;
+    bool foundStructMeta = false;
+    for (const AiCalcProcedureMeta& m : catalog) {
+        procIds.insert(m.id);
+        if (m.id == QStringLiteral("preliminary_structural_sizing")) {
+            foundStructMeta = true;
+            QVERIFY(m.isPreliminary);
+            QVERIFY(m.applicabilityDisclaimer.contains(QStringLiteral("предварительный подбор; требует проверки конструктором/МКЭ")));
+            QVERIFY(!m.methodologySource.isEmpty());
+        }
+    }
+    QVERIFY(procIds.contains(QStringLiteral("heat_loss_radiators")));
+    QVERIFY(procIds.contains(QStringLiteral("electrical_groups_load_drop")));
+    QVERIFY(procIds.contains(QStringLiteral("hydraulic_pipe_sizing")));
+    QVERIFY(foundStructMeta);
+
+    // 2. heat_loss_radiators: success (envelope array + infiltration + radiator sizing) + error/edge cases
+    const QJsonArray envelopes = {
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Exterior Wall")}, {QStringLiteral("area_m2"), 28.0}, {QStringLiteral("R_m2kw"), 3.2}},
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Window")}, {QStringLiteral("area_m2"), 6.0}, {QStringLiteral("U_w_m2k"), 1.3}},
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Floor")}, {QStringLiteral("area_m2"), 36.0}, {QStringLiteral("R_m2kw"), 2.8}, {QStringLiteral("n_factor"), 0.6}}
+    };
+    const AiCalcResult heatOk = AiCalcRegistry::execute(
+        QStringLiteral("heat_loss_radiators"),
+        QJsonObject{
+            {QStringLiteral("envelope_items"), envelopes},
+            {QStringLiteral("room_area_m2"), 36.0},
+            {QStringLiteral("room_volume_m3"), 108.0},
+            {QStringLiteral("air_changes_h"), 0.5},
+            {QStringLiteral("t_inside_c"), 20.0},
+            {QStringLiteral("t_outside_c"), -26.0},
+            {QStringLiteral("t_supply_c"), 75.0},
+            {QStringLiteral("t_return_c"), 55.0}
+        },
+        QStringLiteral("gost_32144_2013"));
+    QVERIFY(heatOk.ok);
+    QCOMPARE(heatOk.status, AiCalcStatus::Ok);
+    QVERIFY(!heatOk.isPreliminary);
+    QVERIFY(heatOk.methodologySource.contains(QStringLiteral("СП 50.13330")));
+    QVERIFY(heatOk.outputs.value(QStringLiteral("transmission_loss_w")) > 1000.0);
+    QVERIFY(heatOk.outputs.value(QStringLiteral("infiltration_loss_w")) > 500.0);
+    QVERIFY(heatOk.outputs.value(QStringLiteral("total_heat_loss_w")) > heatOk.outputs.value(QStringLiteral("transmission_loss_w")));
+    QVERIFY(heatOk.outputs.value(QStringLiteral("sections_required")) >= 10.0);
+    QVERIFY(heatOk.outputs.value(QStringLiteral("installed_power_w")) >= heatOk.outputs.value(QStringLiteral("total_heat_loss_w")) - 1.0);
+    QCOMPARE(heatOk.details.value(QStringLiteral("envelopes")).toArray().size(), 3);
+
+    // Alias + low-temperature warning edge case
+    const AiCalcResult heatLowTemp = AiCalcRegistry::execute(
+        QStringLiteral("heat_loss"),
+        QJsonObject{
+            {QStringLiteral("wall_area_m2"), 20.0},
+            {QStringLiteral("R_wall"), 1.0},
+            {QStringLiteral("room_area_m2"), 12.0},
+            {QStringLiteral("t_inside_c"), 20.0},
+            {QStringLiteral("t_outside_c"), -25.0},
+            {QStringLiteral("t_supply_c"), 42.0},
+            {QStringLiteral("t_return_c"), 36.0}
+        });
+    QVERIFY(heatLowTemp.ok);
+    QCOMPARE(heatLowTemp.procedureId, QStringLiteral("heat_loss_radiators"));
+    QVERIFY(!heatLowTemp.warnings.isEmpty());
+
+    const AiCalcResult heatMissing = AiCalcRegistry::execute(
+        QStringLiteral("heat_loss_radiators"),
+        QJsonObject{{QStringLiteral("wall_area_m2"), 20.0}, {QStringLiteral("R_wall"), 3.0}});
+    QVERIFY(!heatMissing.ok);
+    QCOMPARE(heatMissing.status, AiCalcStatus::IncompleteInputs);
+    QVERIFY(heatMissing.outputs.isEmpty());
+
+    const AiCalcResult heatContra = AiCalcRegistry::execute(
+        QStringLiteral("heat_loss_radiators"),
+        QJsonObject{
+            {QStringLiteral("wall_area_m2"), 20.0},
+            {QStringLiteral("R_wall"), 2.0},
+            {QStringLiteral("U_wall"), 2.0},
+            {QStringLiteral("t_outside_c"), -20.0}
+        });
+    QVERIFY(!heatContra.ok);
+    QCOMPARE(heatContra.status, AiCalcStatus::ContradictoryInputs);
+
+    // 3. electrical_groups_load_drop: multi-group panel + feeder + error/overload cases
+    const QJsonArray panelGroups = {
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Gr1_Lighting")}, {QStringLiteral("P_kw"), 1.8}, {QStringLiteral("L_m"), 32.0}, {QStringLiteral("S_mm2"), 1.5}, {QStringLiteral("phases"), 1}, {QStringLiteral("kd"), 0.9}},
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Gr2_Sockets")}, {QStringLiteral("P_kw"), 3.5}, {QStringLiteral("L_m"), 28.0}, {QStringLiteral("S_mm2"), 2.5}, {QStringLiteral("phases"), 1}, {QStringLiteral("kd"), 0.8}},
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Gr3_HVAC")}, {QStringLiteral("P_kw"), 12.0}, {QStringLiteral("L_m"), 40.0}, {QStringLiteral("S_mm2"), 6.0}, {QStringLiteral("phases"), 3}, {QStringLiteral("kd"), 0.85}}
+    };
+    const AiCalcResult eomOk = AiCalcRegistry::execute(
+        QStringLiteral("eom_groups"),
+        QJsonObject{
+            {QStringLiteral("groups"), panelGroups},
+            {QStringLiteral("panel_simultaneity"), 0.85},
+            {QStringLiteral("feeder_L_m"), 25.0},
+            {QStringLiteral("feeder_S_mm2"), 16.0}
+        },
+        QStringLiteral("gost_32144_2013"));
+    QVERIFY(eomOk.ok);
+    QCOMPARE(eomOk.procedureId, QStringLiteral("electrical_groups_load_drop"));
+    QCOMPARE(eomOk.outputs.value(QStringLiteral("group_count")), 3.0);
+    QVERIFY(eomOk.outputs.value(QStringLiteral("P_installed_kw")) > eomOk.outputs.value(QStringLiteral("P_calc_kw")));
+    QVERIFY(eomOk.outputs.value(QStringLiteral("total_worst_dU_percent")) > eomOk.outputs.value(QStringLiteral("max_group_dU_percent")));
+    QVERIFY(eomOk.outputs.value(QStringLiteral("recommended_main_mcb_a")) >= 20.0);
+    QCOMPARE(eomOk.details.value(QStringLiteral("groups")).toArray().size(), 3);
+
+    const AiCalcResult eomOverload = AiCalcRegistry::execute(
+        QStringLiteral("electrical_groups_load_drop"),
+        QJsonObject{
+            {QStringLiteral("groups"), QJsonArray{
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("Gr_Overloaded")}, {QStringLiteral("P_kw"), 5.5}, {QStringLiteral("L_m"), 90.0}, {QStringLiteral("S_mm2"), 1.5}, {QStringLiteral("phases"), 1}}
+            }}
+        });
+    QVERIFY(eomOverload.ok);
+    QVERIFY(!eomOverload.warnings.isEmpty());
+    QVERIFY(!eomOverload.details.value(QStringLiteral("groups")).toArray().first().toObject().value(QStringLiteral("drop_ok")).toBool());
+
+    const AiCalcResult eomEmpty = AiCalcRegistry::execute(
+        QStringLiteral("electrical_groups_load_drop"),
+        QJsonObject{{QStringLiteral("groups"), QJsonArray{}}});
+    QVERIFY(!eomEmpty.ok);
+    QCOMPARE(eomEmpty.status, AiCalcStatus::OutOfDomain);
+
+    // 4. hydraulic_pipe_sizing: Q_ls vs Q_kw+delta_t sizing + contradictory/out-of-domain guards
+    const AiCalcResult hydThermalOk = AiCalcRegistry::execute(
+        QStringLiteral("hydraulic_pipe_sizing"),
+        QJsonObject{
+            {QStringLiteral("Q_kw"), 40.0},
+            {QStringLiteral("delta_t_k"), 20.0},
+            {QStringLiteral("L_m"), 42.0},
+            {QStringLiteral("system_kind"), QStringLiteral("heating")},
+            {QStringLiteral("pipe_material"), QStringLiteral("steel")}
+        });
+    QVERIFY(hydThermalOk.ok);
+    QVERIFY(hydThermalOk.methodologySource.contains(QStringLiteral("СП 30.13330")));
+    QVERIFY(hydThermalOk.outputs.value(QStringLiteral("selected_dn_mm")) >= 20.0);
+    QVERIFY(hydThermalOk.outputs.value(QStringLiteral("velocity_ms")) <= 1.2);
+    QVERIFY(hydThermalOk.outputs.value(QStringLiteral("unit_head_loss_pa_m")) <= 250.0);
+    QVERIFY(hydThermalOk.outputs.value(QStringLiteral("total_head_loss_kpa")) > 0.0);
+
+    const AiCalcResult hydMissingDt = AiCalcRegistry::execute(
+        QStringLiteral("pipe_sizing"),
+        QJsonObject{{QStringLiteral("Q_kw"), 40.0}, {QStringLiteral("L_m"), 25.0}});
+    QVERIFY(!hydMissingDt.ok);
+    QCOMPARE(hydMissingDt.status, AiCalcStatus::IncompleteInputs);
+
+    const AiCalcResult hydContraFlow = AiCalcRegistry::execute(
+        QStringLiteral("hydraulic_pipe_sizing"),
+        QJsonObject{{QStringLiteral("Q_ls"), 2.0}, {QStringLiteral("Q_m3h"), 2.0}, {QStringLiteral("L_m"), 25.0}});
+    QVERIFY(!hydContraFlow.ok);
+    QCOMPARE(hydContraFlow.status, AiCalcStatus::ContradictoryInputs);
+
+    const AiCalcResult hydHugeFlow = AiCalcRegistry::execute(
+        QStringLiteral("hydraulic_pipe_sizing"),
+        QJsonObject{{QStringLiteral("Q_ls"), 2500.0}, {QStringLiteral("L_m"), 50.0}});
+    QVERIFY(!hydHugeFlow.ok);
+    QCOMPARE(hydHugeFlow.status, AiCalcStatus::OutOfDomain);
+
+    // 5. preliminary_structural_sizing: beam, rafter, foundation + mandatory disclaimer & guards
+    const QString kExpectedDisclaimer = QStringLiteral("предварительный подбор; требует проверки конструктором/МКЭ");
+
+    const AiCalcResult beamOk = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 6.0}, {QStringLiteral("q_kn_m"), 18.0}, {QStringLiteral("beam_material"), QStringLiteral("steel")}});
+    QVERIFY(beamOk.ok);
+    QVERIFY(beamOk.isPreliminary);
+    QCOMPARE(beamOk.applicabilityDisclaimer, kExpectedDisclaimer);
+    QVERIFY(beamOk.warnings.contains(kExpectedDisclaimer));
+    QCOMPARE(beamOk.outputs.value(QStringLiteral("M_max_knm")), 81.0);
+    QVERIFY(beamOk.outputs.value(QStringLiteral("strength_utilization")) <= 1.0);
+    QVERIFY(beamOk.outputs.value(QStringLiteral("deflection_utilization")) <= 1.0);
+    QVERIFY(!beamOk.details.value(QStringLiteral("profile_designation")).toString().isEmpty());
+
+    const AiCalcResult rafterOk = AiCalcRegistry::execute(
+        QStringLiteral("rafter_sizing"),
+        QJsonObject{
+            {QStringLiteral("span_m"), 4.2},
+            {QStringLiteral("roof_slope_deg"), 32.0},
+            {QStringLiteral("snow_load_kpa"), 2.1},
+            {QStringLiteral("rafter_spacing_m"), 0.6}
+        });
+    QVERIFY(rafterOk.ok);
+    QVERIFY(rafterOk.isPreliminary);
+    QCOMPARE(rafterOk.applicabilityDisclaimer, kExpectedDisclaimer);
+    QVERIFY(rafterOk.outputs.value(QStringLiteral("section_height_mm")) >= 150.0);
+
+    const AiCalcResult foundOk = AiCalcRegistry::execute(
+        QStringLiteral("foundation_sizing"),
+        QJsonObject{{QStringLiteral("soil_R_kpa"), 220.0}, {QStringLiteral("linear_load_kn_m"), 140.0}, {QStringLiteral("foundation_depth_m"), 1.5}});
+    QVERIFY(foundOk.ok);
+    QVERIFY(foundOk.isPreliminary);
+    QCOMPARE(foundOk.applicabilityDisclaimer, kExpectedDisclaimer);
+    QVERIFY(foundOk.outputs.value(QStringLiteral("selected_width_m")) >= foundOk.outputs.value(QStringLiteral("required_width_m")));
+    QVERIFY(foundOk.outputs.value(QStringLiteral("pressure_utilization")) <= 1.0);
+
+    const AiCalcResult structContra = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("element_type"), QStringLiteral("rafter")}, {QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}});
+    QVERIFY(!structContra.ok);
+    QCOMPARE(structContra.status, AiCalcStatus::ContradictoryInputs);
+
+    const AiCalcResult weakSoil = AiCalcRegistry::execute(
+        QStringLiteral("foundation_sizing"),
+        QJsonObject{{QStringLiteral("soil_R_kpa"), 25.0}, {QStringLiteral("linear_load_kn_m"), 100.0}, {QStringLiteral("foundation_depth_m"), 1.5}});
+    QVERIFY(!weakSoil.ok);
+    QCOMPARE(weakSoil.status, AiCalcStatus::OutOfDomain);
+    QVERIFY(weakSoil.isPreliminary);
+    QCOMPARE(weakSoil.applicabilityDisclaimer, kExpectedDisclaimer);
+
+    // 6. Agent tool schemas, access policy & AiAgentService::executeTool roundtrip
+    QVERIFY(AiToolAccessPolicy::hasCoreDescriptor(QStringLiteral("run_engineering_calc")));
+    QVERIFY(AiToolAccessPolicy::descriptorForTool(QStringLiteral("run_engineering_calc")).readOnlyByDefault);
+
+    bool schemaHasRunCalc = false;
+    for (const QJsonValue& tv : AiAgentService::coreToolDefinitions()) {
+        if (tv.toObject().value(QStringLiteral("name")).toString() == QLatin1String("run_engineering_calc")) {
+            schemaHasRunCalc = true;
+            break;
+        }
+    }
+    QVERIFY(schemaHasRunCalc);
+
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    const QJsonObject toolList = svc.executeTool(
+        QStringLiteral("run_engineering_calc"),
+        QJsonObject{{QStringLiteral("action"), QStringLiteral("list_procedures")}},
+        roCtx);
+    QVERIFY(toolList.value(QStringLiteral("ok")).toBool());
+    QVERIFY(toolList.value(QStringLiteral("result")).toObject().value(QStringLiteral("procedures")).toArray().size() >= 8);
+
+    const QJsonObject toolExec = svc.executeTool(
+        QStringLiteral("run_engineering_calc"),
+        QJsonObject{
+            {QStringLiteral("procedure"), QStringLiteral("preliminary_structural_sizing")},
+            {QStringLiteral("inputs"), QJsonObject{
+                {QStringLiteral("element_type"), QStringLiteral("beam")},
+                {QStringLiteral("span_m"), 5.0},
+                {QStringLiteral("q_kn_m"), 12.0}
+            }}
+        },
+        roCtx);
+    QVERIFY(toolExec.value(QStringLiteral("ok")).toBool());
+    const QJsonObject toolExecRes = toolExec.value(QStringLiteral("result")).toObject();
+    QVERIFY(toolExecRes.value(QStringLiteral("is_preliminary")).toBool());
+    QCOMPARE(toolExecRes.value(QStringLiteral("applicability_disclaimer")).toString(), kExpectedDisclaimer);
+
+    const QJsonObject legacyAlias = svc.executeTool(
+        QStringLiteral("engineering_calc"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("registry")},
+            {QStringLiteral("procedure"), QStringLiteral("hydraulic_pipe_sizing")},
+            {QStringLiteral("inputs"), QJsonObject{{QStringLiteral("Q_ls"), 1.5}, {QStringLiteral("L_m"), 30.0}}}
+        },
+        roCtx);
+    QVERIFY(legacyAlias.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject toolErr = svc.executeTool(
+        QStringLiteral("run_engineering_calc"),
+        QJsonObject{{QStringLiteral("procedure"), QStringLiteral("heat_loss_radiators")}, {QStringLiteral("inputs"), QJsonObject{}}},
+        roCtx);
+    QVERIFY(!toolErr.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(toolErr.value(QStringLiteral("result")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("incomplete_inputs"));
 }
 
 QTEST_MAIN(tst_AiEng)
