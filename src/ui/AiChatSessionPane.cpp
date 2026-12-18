@@ -8339,7 +8339,7 @@ void AiChatSessionPane::handleReasoningLoopAbort(const QString &loopReason, bool
             {"content", isHardCapOnly
                 ? QStringLiteral(
                     "[Переход к действию после длительного планирования]: Твои расчёты и план выше сохранены. "
-                    "Сразу выполни нужный вызов инструмента (например, build_dwg_drawing / modify_dwg_geometry с cad_script) или выдай готовый ответ, не пересчитывая заново.")
+                    "Сразу вызови нужный инструмент или выдай готовый ответ, не пересчитывая заново.")
                 : QStringLiteral(
                     "[Авто-восстановление после зацикливания рассуждений]: Не повторяй анализ заново и не перепроверяй по кругу. "
                     "Опирайся на уже найденные выше выводы и сразу переходи к действию — вызови нужный инструмент или выдай готовый ответ (кратко и по делу).")}
@@ -8365,18 +8365,24 @@ void AiChatSessionPane::handleReasoningLoopAbort(const QString &loopReason, bool
         return;
     }
 
-    // Already auto-recovered once this turn — stop cleanly so we never burn tokens in an outer retry loop
+    // Already auto-recovered once this turn — pause cleanly with resumable links so the user never hits a dead end
+    mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mPausedOnError = true;
     setBusy(false);
     appendSystemNote(
         isHardCapOnly
             ? tr("⏱️ Модель повторно упёрлась в лимит длины рассуждений (%1) — авто-остановка. "
-                 "Расчёты (%2 симв.) сохранены в контексте; напишите «продолжай» или снизьте глубину рассуждений («Мысли» → «Низкие» / «Выкл»).")
+                 "Расчёты (%2 симв.) сохранены в контексте; напишите «продолжай» или снизьте глубину рассуждений («Мысли» → «Низкие» / «Выкл»)."
+                 "<br><a href=\"vproject-ai://retry-last\"><b>▶ Продолжить выполнение</b></a> · "
+                 "<a href=\"vproject-ai://retry-last?low-reasoning=1\"><b>⚡ Продолжить с короткими рассуждениями</b></a>")
                   .arg(loopReason.toHtmlEscaped())
                   .arg(savedChars)
             : tr("⚠️ Модель повторно зациклилась в рассуждениях (%1) — авто-остановка. "
                  "Полезная часть выводов до цикла (%2 симв.) сохранена в контексте; "
-                 "напишите, как продолжить, или снизьте глубину рассуждений («Мысли» → «Низкие» / «Выкл»).")
+                 "напишите, как продолжить, или снизьте глубину рассуждений («Мысли» → «Низкие» / «Выкл»)."
+                 "<br><a href=\"vproject-ai://retry-last\"><b>▶ Продолжить выполнение</b></a> · "
+                 "<a href=\"vproject-ai://retry-last?low-reasoning=1\"><b>⚡ Продолжить с короткими рассуждениями</b></a>")
                   .arg(loopReason.toHtmlEscaped())
                   .arg(savedChars),
         true);
@@ -9963,6 +9969,7 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
             }
         } else if (url.host() == "retry-last") {
             if (!mBusy && mService && !mMessages.isEmpty()) {
+                const bool forceLowReasoning = url.query().contains(QLatin1String("low-reasoning=1"));
                 mPausedOnError = false;
                 mPausedAtStepLimit = false;
                 mAgentStepCount = 0;
@@ -9971,17 +9978,26 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mTurnToolLoopReason.clear();
                 mConsecutiveSameToolFailures = 0;
                 mOverflowRetryPending = false;
+                mAutoLoopRecoveryCount = 0;
+                mLastLoopCheckChars = 0;
+                mForceLowReasoningNextStep = forceLowReasoning;
                 mBatchFileReadsExecuted = 0;
                 mTurnFileReadsExecuted = 0;
                 mBatchBulkGuardNotified = false;
-                if (mMessages.last().toObject().value(QStringLiteral("role")).toString() == QLatin1String("assistant")) {
+                sanitizeMessageHistory(/*wasStepLimitPause=*/true);
+                if (!mMessages.isEmpty() &&
+                    mMessages.last().toObject().value(QStringLiteral("role")).toString() == QLatin1String("assistant")) {
                     mMessages.append(QJsonObject{
                         {QStringLiteral("role"), QStringLiteral("user")},
-                        {QStringLiteral("content"), QStringLiteral("Продолжай выполнение задачи с того места, где остановился. Не пересоздавай уже готовые валидные файлы — заверши оставшиеся разделы и итоговый отчёт.")}
+                        {QStringLiteral("content"), forceLowReasoning
+                            ? QStringLiteral("Продолжай выполнение задачи с того места, где остановился, опираясь на уже сохранённые выводы. Не начинай анализ заново — сразу вызови нужный инструмент или выдай готовый результат.")
+                            : QStringLiteral("Продолжай выполнение задачи с того места, где остановился. Не пересоздавай уже готовые валидные файлы и не начинай анализ заново — заверши оставшиеся шаги и итоговый отчёт.")}
                     });
                 }
                 setBusy(true);
-                appendSystemNote(tr("▶ Возобновляю выполнение задачи…"));
+                appendSystemNote(forceLowReasoning
+                    ? tr("▶ Возобновляю выполнение задачи (короткие рассуждения)…")
+                    : tr("▶ Возобновляю выполнение задачи…"));
                 sendChatCompletionRequest();
             }
         }

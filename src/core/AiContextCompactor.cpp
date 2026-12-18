@@ -598,6 +598,48 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
         return info;
     }
 
+    auto cycleSliceSimilarity = [](const QString &a, const QString &b) -> double {
+        const QString sa = a.simplified();
+        const QString sb = b.simplified();
+        if (sa.isEmpty() || sb.isEmpty()) {
+            return 0.0;
+        }
+        if (sa == sb) {
+            return 1.0;
+        }
+        const int minLen = qMin(sa.size(), sb.size());
+        const int kWin = (minLen < 16) ? 4 : 8;
+        const int kStep = (kWin == 8) ? 4 : 2;
+
+        auto buildShingles = [kWin, kStep](const QString &s) -> QSet<QString> {
+            QSet<QString> out;
+            if (s.size() < kWin) {
+                out.insert(s);
+                return out;
+            }
+            out.reserve((s.size() - kWin) / kStep + 2);
+            for (int i = 0; i + kWin <= s.size(); i += kStep) {
+                out.insert(s.mid(i, kWin));
+            }
+            return out;
+        };
+
+        const QSet<QString> setA = buildShingles(sa);
+        const QSet<QString> setB = buildShingles(sb);
+        if (setA.isEmpty() || setB.isEmpty()) {
+            return 0.0;
+        }
+        const QSet<QString> &smaller = (setA.size() <= setB.size()) ? setA : setB;
+        const QSet<QString> &larger = (setA.size() <= setB.size()) ? setB : setA;
+        int intersectCount = 0;
+        for (const QString &sh : smaller) {
+            if (larger.contains(sh)) {
+                ++intersectCount;
+            }
+        }
+        return (2.0 * double(intersectCount)) / double(setA.size() + setB.size());
+    };
+
     // Rule A: Fast backward tail-anchor period check (catches exact & near-exact cyclic loops in microseconds)
     {
         const int winLen = qMin(12000, reasoning.size());
@@ -624,15 +666,20 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                 const int d0 = hits[0] - hits[1];
                 const int d1 = hits[1] - hits[2];
                 if (d0 >= 28 && d0 <= 2800 && std::abs(d1 - d0) <= qMax(36, d0 / 4)) {
-                    info.loopDetected = true;
-                    info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
-                    info.loopStartHint = baseOffset + hits.last();
-                    return info;
+                    const double sim01 = cycleSliceSimilarity(tail.mid(hits[1], d0), tail.mid(hits[2], d1));
+                    if (sim01 >= 0.80) {
+                        info.loopDetected = true;
+                        info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
+                        info.loopStartHint = baseOffset + hits.last();
+                        return info;
+                    }
                 }
             }
             if (hits.size() >= 4) {
-                // Check if spacings are periodic OR dense enough to prove cyclic repetition
+                // Check if spacings are periodic OR dense enough AND cycle bodies actually repeat
                 const int d0 = hits[0] - hits[1];
+                const int d1 = hits[1] - hits[2];
+                const int d2 = hits[2] - hits[3];
                 if (d0 >= 24 && d0 <= 2800) {
                     int matchingSpacings = 0;
                     for (int k = 1; k + 1 < hits.size(); ++k) {
@@ -641,8 +688,10 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                             ++matchingSpacings;
                         }
                     }
-                    // Either >= 3 periodic intervals (4+ identical cycle reps), OR >= 5 occurrences of the exact 42-char anchor in last 12K
-                    if (matchingSpacings >= 2 || hits.size() >= 5) {
+                    const double sim01 = cycleSliceSimilarity(tail.mid(hits[1], d0), tail.mid(hits[2], d1));
+                    const double sim12 = cycleSliceSimilarity(tail.mid(hits[2], d1), tail.mid(hits[3], d2));
+                    if ((matchingSpacings >= 2 && qMax(sim01, sim12) >= 0.78) ||
+                        (hits.size() >= 5 && sim01 >= 0.78 && sim12 >= 0.78)) {
                         info.loopDetected = true;
                         info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
                         info.loopStartHint = baseOffset + hits.last();
@@ -664,6 +713,12 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
         QHash<QString, int> firstPos;
         QString prevKey;
         int consecutive = 0;
+        int recentTotalChars = 0;
+        int recentDupChars = 0;
+        int bestCnt = 0;
+        int bestRecentCnt = 0;
+        int bestKeyLen = 0;
+        int bestFirstPos = 0;
 
         const int recentBoundary = qMax(0, tail.size() - 4500);
         auto processSegment = [&](int start, int end) -> bool {
@@ -672,8 +727,13 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
             if (key.size() < 35) return false;
             const int cnt = ++totalCount[key];
             if (cnt == 1) firstPos.insert(key, start);
+            int recCnt = recentCount.value(key, 0);
             if (start >= recentBoundary) {
-                ++recentCount[key];
+                recCnt = ++recentCount[key];
+                recentTotalChars += key.size();
+                if (cnt >= 2) {
+                    recentDupChars += key.size();
+                }
             }
             if (key == prevKey) {
                 ++consecutive;
@@ -687,11 +747,13 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                 prevKey = key;
                 consecutive = 1;
             }
-            if (key.size() >= 45 && cnt >= 4 && recentCount.value(key, 0) >= 2) {
-                info.loopDetected = true;
-                info.reason = QStringLiteral("многократный повтор блока рассуждений (%1 раз)").arg(cnt);
-                info.loopStartHint = baseOffset + firstPos.value(key, start);
-                return true;
+            if (key.size() >= 45 && cnt >= 4 && recCnt >= 2) {
+                if (cnt > bestCnt || (cnt == bestCnt && key.size() > bestKeyLen)) {
+                    bestCnt = cnt;
+                    bestRecentCnt = recCnt;
+                    bestKeyLen = key.size();
+                    bestFirstPos = firstPos.value(key, start);
+                }
             }
             return false;
         };
@@ -717,6 +779,18 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
         }
         if (segStart < n) {
             if (processSegment(segStart, n)) return info;
+        }
+        if (bestCnt >= 4) {
+            const double recentDupRatio = (recentTotalChars > 0)
+                ? (double(recentDupChars) / double(recentTotalChars))
+                : 0.0;
+            if ((recentTotalChars >= 1200 && recentDupRatio >= 0.50) ||
+                (bestKeyLen >= 110 && bestCnt >= 5 && bestRecentCnt >= 3)) {
+                info.loopDetected = true;
+                info.reason = QStringLiteral("многократный повтор блока рассуждений (%1 раз)").arg(bestCnt);
+                info.loopStartHint = baseOffset + bestFirstPos;
+                return info;
+            }
         }
     }
 

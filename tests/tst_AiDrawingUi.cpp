@@ -128,6 +128,7 @@ private slots:
     void testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi();
     void testBench03EvalDialogCadHardPresetAndAbUi();
     void testPlanModeSaveProjectTwinDraftRedirect();
+    void testReasoningLoopAbortResumableLinksAndRetryState();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3343,6 +3344,42 @@ void tst_AiDrawingUi::testPlanModeSaveProjectTwinDraftRedirect()
                                .value(QStringLiteral("output_path")).toString();
     QVERIFY(!dwgOut.isEmpty() && QFileInfo::exists(dwgOut));
     QVERIFY(!QFileInfo::exists(QDir(projectRoot).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"))));
+}
+
+void tst_AiDrawingUi::testReasoningLoopAbortResumableLinksAndRetryState()
+{
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+
+    pane.mMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), QStringLiteral("Подготовь модель и комплект документации.")}
+    });
+    pane.mBusy = true;
+    pane.mAutoLoopRecoveryCount = 1;
+    pane.mStreamingReasoningBuffer = QStringLiteral("Шаг 1: расчёт параметров.\nШаг 2: проверка геометрии.\n");
+
+    pane.handleReasoningLoopAbort(QStringLiteral("многократный повтор блока рассуждений (4 раз)"), false);
+
+    QVERIFY(!pane.mBusy);
+    QVERIFY(pane.mPausedOnError);
+    QCOMPARE(pane.mAutoLoopRecoveryCount, 0);
+    QVERIFY(!pane.mTranscript.isEmpty());
+
+    QString lastSystemHtml;
+    for (int i = pane.mTranscript.size() - 1; i >= 0; --i) {
+        if (pane.mTranscript[i].kind == AiTranscriptEntry::Kind::SystemNote) {
+            lastSystemHtml = pane.mTranscript[i].rawText;
+            break;
+        }
+    }
+    QVERIFY2(lastSystemHtml.contains(QStringLiteral("vproject-ai://retry-last")),
+             qPrintable(lastSystemHtml));
+    QVERIFY2(lastSystemHtml.contains(QStringLiteral("vproject-ai://retry-last?low-reasoning=1")),
+             qPrintable(lastSystemHtml));
+    QCOMPARE(pane.mMessages.last().toObject().value(QStringLiteral("role")).toString(),
+             QStringLiteral("assistant"));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
