@@ -210,6 +210,8 @@ namespace AiDwgCore
                     return AutoDimensionEngine.AutoDimensionDrawing(req);
                 case "evaluate_drawing_quality":
                     return DrawingQualityScorer.EvaluateFile(req);
+                case "extract_twin_from_dwg":
+                    return Spatial.TwinDwgExtractor.ExtractFromFile(req);
                 case "merge_pdf":
                     return PdfMerger.MergePdf(req);
 

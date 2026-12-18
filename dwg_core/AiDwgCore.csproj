@@ -84,6 +84,7 @@
     <Compile Include="Spatial\ProjectCoordinator.cs" />
     <Compile Include="Spatial\MepNetworkAnalyzer.cs" />
     <Compile Include="Spatial\BoqTakeoffEngine.cs" />
+    <Compile Include="Spatial\TwinDwgExtractor.cs" />
     <Compile Include="Audit\DwgDeepAuditor.cs" />
     <Compile Include="Audit\DwgGeometryCleaner.cs" />
     <Compile Include="Audit\DrawingQualityScorer.cs" />
@@ -114,6 +115,7 @@
     <Compile Include="Builder\XrefManager.cs" />
     <Compile Include="Builder\BlockLibraryImporter.cs" />
     <Compile Include="Builder\AutoDimensionEngine.cs" />
+    <Compile Include="Builder\UniversalLayout2dRenderer.cs" />
     <Compile Include="Builder\Macros\GostTableGenerator.cs" />
     <Compile Include="Builder\Macros\SpdsGridGenerator.cs" />
     <Compile Include="Builder\Macros\GostSheetGenerator.cs" />

@@ -22,6 +22,7 @@
 #include "AiWebTools.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiSecurityAuditCenter.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -1847,10 +1848,26 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
             const QJsonObject sum = AiAgentService::inspectAttachedFolderSummary(norm, 6);
             const int cnt = sum.value(QStringLiteral("total_files")).toInt(0);
             const bool capped = sum.value(QStringLiteral("scan_capped")).toBool(false);
-            addedDescs.append(QStringLiteral("<b>📁 %1</b> (%2%3 файлов)")
+            QString twinDesc;
+            QString twinPath;
+            bool twinInSync = false;
+            QString twinStatus;
+            QString twinErr;
+            const QString twinBlock = buildAttachedFolderTwinDigestBlock(
+                norm, 1600, &twinPath, &twinInSync, &twinStatus, nullptr, &twinErr);
+            if (!twinBlock.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(norm, twinStatus);
+                twinDesc = QStringLiteral(" · 🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
+            } else if (!twinErr.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(norm, tr("Ошибка чтения: %1").arg(twinErr));
+                twinDesc = QStringLiteral(" · ⚠️ Project Twin: ошибка чтения");
+            } else {
+                mAttachedFolderTwinStatus.remove(norm);
+            }
+            addedDescs.append(QStringLiteral("<b>📁 %1</b> (%2%3 файлов)%4")
                                   .arg(fi.fileName().toHtmlEscaped())
                                   .arg(cnt)
-                                  .arg(capped ? QStringLiteral("+") : QString()));
+                                  .arg(capped ? QStringLiteral("+") : QString(), twinDesc));
             added++;
         }
     }
@@ -2052,15 +2069,20 @@ void AiChatSessionPane::updateAttachmentsBar()
         for (auto it = extObj.constBegin(); it != extObj.constEnd(); ++it) {
             extParts << QStringLiteral("%1: %2").arg(it.key().toUpper()).arg(it.value().toInt());
         }
+        const QString twinStatus = mAttachedFolderTwinStatus.value(dirPath);
+        const QString twinTipLine = twinStatus.isEmpty()
+            ? QString()
+            : QStringLiteral("<br>🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
         const QString tip = QStringLiteral(
-            "<div><b>📁 %1</b> (%2%3 файлов)<br><code>%4</code>%5<br>"
-            "<span style='color:#16a34a;'>🛡 Доступ ИИ: только чтение внутри этой папки</span><br>"
+            "<div><b>📁 %1</b> (%2%3 файлов)<br><code>%4</code>%5%6<br>"
+            "<span style='color:#16a34a;'>🛡 Доступ ИИ: только чтение и staging внутри папки</span><br>"
             "<span style='color:#2563eb;'>📂 Нажмите — открыть папку в Проводнике</span></div>")
             .arg(dfi.fileName().toHtmlEscaped())
             .arg(fileCnt)
             .arg(capped ? QStringLiteral("+") : QString())
             .arg(QDir::toNativeSeparators(dirPath).toHtmlEscaped())
-            .arg(extParts.isEmpty() ? QString() : QStringLiteral("<br>Состав: %1").arg(extParts.mid(0, 8).join(QStringLiteral(" · ")).toHtmlEscaped()));
+            .arg(extParts.isEmpty() ? QString() : QStringLiteral("<br>Состав: %1").arg(extParts.mid(0, 8).join(QStringLiteral(" · ")).toHtmlEscaped()),
+                 twinTipLine);
 
         QFrame *chip = makeChipCapsule(
             QStringLiteral("📁 %1 (%2%3)").arg(shortName).arg(fileCnt).arg(capped ? QStringLiteral("+") : QString()),
@@ -2070,6 +2092,8 @@ void AiChatSessionPane::updateAttachmentsBar()
             [this, dirPath]() {
                 mAttachedLocalFolders.removeAll(dirPath);
                 mAnnouncedAttachedFolders.remove(dirPath);
+                mInjectedFolderTwinSig.remove(dirPath);
+                mAttachedFolderTwinStatus.remove(dirPath);
                 mSessionDirty = true;
                 updateAttachmentsBar();
             });
@@ -2266,6 +2290,8 @@ void AiChatSessionPane::onClearAttachedDocsClicked()
     mAnnouncedAttachedPlots.clear();
     mAnnouncedAttachedFiles.clear();
     mAnnouncedAttachedFolders.clear();
+    mInjectedFolderTwinSig.clear();
+    mAttachedFolderTwinStatus.clear();
     mAttachBarCollapsed = false;
     updateAttachmentsBar();
 }
@@ -2894,6 +2920,9 @@ void AiChatSessionPane::expandToolGroupsForTurn(const QString &userText)
         for (auto it = extObj.constBegin(); it != extObj.constEnd(); ++it) {
             const QString e = it.key().trimmed().toLower();
             if (!e.isEmpty() && !e.startsWith('(')) exts.append(e);
+        }
+        if (!AiProjectTwinSync::findProjectTwinInFolder(dp, false).isEmpty()) {
+            mActiveToolGroups.insert(QStringLiteral("bim"));
         }
     }
     {
@@ -3783,6 +3812,8 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
     }
 
     if (toolName == "create_dwg_drawing" || toolName == "build_dwg_drawing" ||
+        toolName == "build_dwg_from_twin" ||
+        toolName == "project_2d_elevations_and_sections" ||
         toolName == "build_gost_docx" || toolName == "build_gost_xlsx" ||
         toolName == "build_excel_pro" || toolName == "generate_iul_docx" ||
         toolName == "assemble_expertise_booklet" || toolName == "build_expertise_response_docx") {
@@ -4317,7 +4348,8 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
             .arg(resObj.value("rooms_count").toInt(0));
     }
 
-    if (toolName == "build_dwg_drawing") {
+    if (toolName == "build_dwg_drawing" || toolName == "build_dwg_from_twin" ||
+        toolName == "project_2d_elevations_and_sections") {
         return tr("объектов: %1, листов ГОСТ: %2")
             .arg(resObj.value("model_entities_count").toInt(0))
             .arg(resObj.value("sheets_created").toArray().size());
@@ -4524,6 +4556,26 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
             .arg(resObj.value("added_count").toInt(0))
             .arg(resObj.value("deleted_count").toInt(0))
             .arg(resObj.value("modified_count").toInt(0));
+    }
+
+    if (toolName == "build_ifc_from_twin") {
+        return tr("IFC4: элементов %1, этажей %2, помещений %3")
+            .arg(resObj.value("total_element_count").toInt(0))
+            .arg(resObj.value("storey_count").toInt(0))
+            .arg(resObj.value("space_count").toInt(0));
+    }
+
+    if (toolName == "slice_ifc_to_dwg") {
+        return tr("2D-нарезка: планов %1, разрезов %2, фасадов %3")
+            .arg(resObj.value("sliced_plans_count").toInt(0))
+            .arg(resObj.value("sliced_sections_count").toInt(0))
+            .arg(resObj.value("sliced_facades_count").toInt(0));
+    }
+
+    if (toolName == "render_ifc_views") {
+        return tr("3D-рендеров: %1 (элементов: %2)")
+            .arg(resObj.value("rendered_count").toInt(0))
+            .arg(resObj.value("element_count").toInt(0));
     }
 
     if (toolName == "audit_bim_registry") {
@@ -4811,6 +4863,14 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
     if (toolName == "open_plot_in_editor") {
         return tr("Открыть %1 на редактирование (блокировка в Базе проектов)").arg(formatPlotLabel(args.value("plot_id").toInt()));
     }
+    if (toolName == "propagate_project_changes") {
+        const QJsonArray arts = args.value(QStringLiteral("_staged_artifacts")).toArray();
+        if (!arts.isEmpty()) {
+            return tr("Каскадное обновление проекта (%1 артефакт., слои не-IR_* сохраняются)")
+                .arg(arts.size());
+        }
+        return tr("Каскадное обновление проекта (%1)").arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+    }
     return friendlyToolName(toolName);
 }
 
@@ -4832,7 +4892,9 @@ const QStringList &planModeFileEditorTools()
 const QStringList &planModeHeavyFileGeneratorTools()
 {
     static const QStringList kList = {
-        QStringLiteral("build_dwg_drawing"), QStringLiteral("convert_cad_bim"),
+        QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("convert_cad_bim"),
+        QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
@@ -5089,6 +5151,78 @@ bool AiChatSessionPane::executeLocalFileSaveAction(const QString &sourceDraftPat
     return true;
 }
 
+QString AiChatSessionPane::buildAttachedFolderTwinDigestBlock(const QString &folderPath,
+                                                              int maxTokens,
+                                                              QString *twinPathOut,
+                                                              bool *inSyncOut,
+                                                              QString *statusBadgeOut,
+                                                              QString *irSha256Out,
+                                                              QString *errorOut)
+{
+    if (twinPathOut) twinPathOut->clear();
+    if (inSyncOut) *inSyncOut = false;
+    if (statusBadgeOut) statusBadgeOut->clear();
+    if (irSha256Out) irSha256Out->clear();
+    if (errorOut) errorOut->clear();
+
+    const QString cleanFolder = QDir::cleanPath(folderPath.trimmed());
+    if (cleanFolder.isEmpty()) {
+        return QString();
+    }
+
+    const QString twinPath = AiProjectTwinSync::findProjectTwinInFolder(cleanFolder, false);
+    if (twinPath.isEmpty()) {
+        return QString();
+    }
+    if (twinPathOut) *twinPathOut = twinPath;
+
+    AiBuildingIr ir;
+    QString err;
+    if (!AiBuildingIr::loadFromFile(twinPath, ir, &err)) {
+        if (errorOut) {
+            *errorOut = err.isEmpty() ? QStringLiteral("Не удалось прочитать project_twin.json.") : err;
+        }
+        return QString();
+    }
+
+    const QString explicitRoot = (QFileInfo(cleanFolder).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) != 0)
+        ? cleanFolder
+        : QString();
+    const AiProjectSyncReport syncReport = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, explicitRoot);
+    const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(
+        ir,
+        syncReport.ok ? &syncReport : nullptr,
+        qBound(128, maxTokens, 2200));
+
+    QString badge;
+    if (syncReport.ok) {
+        if (inSyncOut) *inSyncOut = syncReport.inSync;
+        badge = syncReport.inSync
+            ? QStringLiteral("IN_SYNC (%1/%2 актуальны)")
+                  .arg(syncReport.upToDateCount)
+                  .arg(syncReport.totalArtifacts)
+            : QStringLiteral("OUT_OF_SYNC (%1/%2 актуальны, устарело=%3, отсутствует=%4)")
+                  .arg(syncReport.upToDateCount)
+                  .arg(syncReport.totalArtifacts)
+                  .arg(syncReport.staleCount)
+                  .arg(syncReport.missingCount);
+    } else {
+        badge = QStringLiteral("SYNC_CHECK_ERROR: %1").arg(syncReport.error);
+    }
+
+    if (statusBadgeOut) *statusBadgeOut = badge;
+    if (irSha256Out) *irSha256Out = digest.irSha256;
+
+    const QString relTwin = QDir(cleanFolder).relativeFilePath(twinPath);
+    const QString shownPath = relTwin.isEmpty() ? QDir::toNativeSeparators(twinPath) : QDir::fromNativeSeparators(relTwin);
+    return QStringLiteral(
+        "[Автоматически обнаружен Project Twin (`%1`, check_project_sync=%2, ~%3 токенов):\n%4\n"
+        "Опирайся на эти параметры модели напрямую; при изменении или детальной сверке используй inspect_project_twin / validate_project_twin / check_project_sync.]")
+        .arg(shownPath, badge)
+        .arg(digest.estimatedTokens)
+        .arg(digest.markdown);
+}
+
 bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolName,
                                                       const QJsonObject &origArgs,
                                                       const QString &draftOutPath,
@@ -5156,6 +5290,102 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
     if (tc.name == "open_ui_view" ||
         (tc.name == "open_plot_in_editor" && tc.arguments.value("mode").toString("view").toLower() != "edit")) {
         return mService->executeTool(tc.name, tc.arguments, accessCtx);
+    }
+
+    if (tc.name == QLatin1String("propagate_project_changes") &&
+        !tc.arguments.value(QStringLiteral("dry_run")).toBool(false)) {
+        QJsonObject stageArgs = tc.arguments;
+        stageArgs.insert(QStringLiteral("stage_only"), true);
+        stageArgs.insert(QStringLiteral("apply"), false);
+        stageArgs.insert(QStringLiteral("dry_run"), false);
+
+        AiToolExecutionContext draftCtx = accessCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
+        draftCtx.allowTempFiles = true;
+        draftCtx.allowManagedLocalCad = true;
+        QJsonObject stageRes = mService->executeTool(tc.name, stageArgs, draftCtx);
+        if (!stageRes.value(QStringLiteral("ok")).toBool(false)) {
+            return stageRes;
+        }
+
+        QJsonObject rObj = stageRes.value(QStringLiteral("result")).toObject();
+        const int stagedCnt = rObj.value(QStringLiteral("staged_count")).toInt(0);
+        if (stagedCnt <= 0) {
+            rObj.insert(QStringLiteral("staged_for_review"), false);
+            rObj.insert(QStringLiteral("db_modified"), false);
+            rObj.insert(QStringLiteral("note"), tr("Устаревшие артефакты для каскадного обновления не обнаружены."));
+            stageRes.insert(QStringLiteral("result"), rObj);
+            return stageRes;
+        }
+
+        QJsonArray compactArts;
+        QString firstPreviewPath;
+        for (const QJsonValue &sv : rObj.value(QStringLiteral("steps")).toArray()) {
+            const QJsonObject so = sv.toObject();
+            compactArts.append(QJsonObject{
+                {QStringLiteral("logical_id"), so.value(QStringLiteral("logical_id")).toString()},
+                {QStringLiteral("path"), so.value(QStringLiteral("path")).toString()},
+                {QStringLiteral("action"), so.value(QStringLiteral("action")).toString()},
+                {QStringLiteral("status"), so.value(QStringLiteral("status")).toString()}
+            });
+            if (firstPreviewPath.isEmpty()) {
+                const QString sp = so.value(QStringLiteral("staging_path")).toString().trimmed();
+                if (!sp.isEmpty()) firstPreviewPath = sp;
+            }
+        }
+
+        const QString canonTwinPath = rObj.value(QStringLiteral("twin_path")).toString().trimmed().isEmpty()
+            ? tc.arguments.value(QStringLiteral("file_path")).toString().trimmed()
+            : rObj.value(QStringLiteral("twin_path")).toString().trimmed();
+
+        QJsonObject applyArgs = tc.arguments;
+        applyArgs.insert(QStringLiteral("file_path"), canonTwinPath);
+        if (!rObj.value(QStringLiteral("project_root")).toString().trimmed().isEmpty() &&
+            applyArgs.value(QStringLiteral("project_root")).toString().trimmed().isEmpty()) {
+            applyArgs.insert(QStringLiteral("project_root"), rObj.value(QStringLiteral("project_root")).toString());
+        }
+        applyArgs.insert(QStringLiteral("apply"), true);
+        applyArgs.insert(QStringLiteral("stage_only"), false);
+        applyArgs.insert(QStringLiteral("dry_run"), false);
+        applyArgs.insert(QStringLiteral("_staged_artifacts"), compactArts);
+        applyArgs.insert(QStringLiteral("_cascade_summary"),
+                         rObj.value(QStringLiteral("cascade_plan")).toObject().value(QStringLiteral("summary")).toString());
+
+        AiStagedAction act;
+        act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+        act.toolName = QStringLiteral("propagate_project_changes");
+        act.arguments = applyArgs;
+        act.previewFilePath = firstPreviewPath;
+        act.summary = describeAction(act.toolName, act.arguments);
+
+        int existingIdx = -1;
+        for (int i = 0; i < mStagedActions.size(); ++i) {
+            if (mStagedActions.at(i).toolName == QLatin1String("propagate_project_changes") &&
+                QDir::cleanPath(mStagedActions.at(i).arguments.value(QStringLiteral("file_path")).toString())
+                    .compare(QDir::cleanPath(canonTwinPath), Qt::CaseInsensitive) == 0) {
+                existingIdx = i;
+                break;
+            }
+        }
+        if (existingIdx >= 0) {
+            act.id = mStagedActions.at(existingIdx).id;
+            mStagedActions[existingIdx] = act;
+        } else {
+            mStagedActions.append(act);
+        }
+        updateStagingBar();
+
+        appendSystemNote(tr("<b>Подготовлен пакет каскадного обновления (%1 артефакт., не-IR_* слои сохраняются):</b> ждёт утверждения в Плане.")
+                             .arg(stagedCnt));
+
+        rObj.insert(QStringLiteral("staged_for_review"), true);
+        rObj.insert(QStringLiteral("staged_id"), act.id);
+        rObj.insert(QStringLiteral("batch_steps_count"), stagedCnt);
+        rObj.insert(QStringLiteral("db_modified"), false);
+        rObj.insert(QStringLiteral("note"), tr("Черновики каскада подготовлены через AiDraftTransaction и поставлены единым пакетом в План на ревью."));
+        stageRes.insert(QStringLiteral("result"), rObj);
+        return stageRes;
     }
 
     if (planModeFileEditorTools().contains(tc.name)) {
@@ -5770,6 +6000,9 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
         if (act.toolName == QLatin1String("load_document_file")) {
             const int appliedPid = act.arguments.value(QStringLiteral("plot_id")).toInt(0);
             if (appliedPid > 0) mActiveDwgDraftByPlotId.remove(appliedPid);
+        } else if (act.toolName == QLatin1String("propagate_project_changes")) {
+            mInjectedFolderTwinSig.clear();
+            mAttachedFolderTwinStatus.clear();
         }
         out.resultObj = res.value("result").toObject();
         const int savedPlotId = out.resultObj.value("new_plot_id").toInt(
@@ -5860,6 +6093,8 @@ void AiChatSessionPane::resetConversation()
     mAnnouncedAttachedPlots.clear();
     mAnnouncedAttachedFiles.clear();
     mAnnouncedAttachedFolders.clear();
+    mInjectedFolderTwinSig.clear();
+    mAttachedFolderTwinStatus.clear();
     mReadToolCache.clear();
     mPausedAtStepLimit = false;
     mStreamThinkingCommitted = false;
@@ -6440,6 +6675,8 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     }
     mAttachedLocalFolders.clear();
     mAnnouncedAttachedFolders.clear();
+    mInjectedFolderTwinSig.clear();
+    mAttachedFolderTwinStatus.clear();
     for (const QJsonValue &v : payload.value("attached_local_folders").toArray()) {
         const QString dp = v.toString().trimmed();
         if (!dp.isEmpty() && QFileInfo(dp).isDir()) {
@@ -9342,6 +9579,7 @@ void AiChatSessionPane::onSendClicked()
         QStringList newFolderCtxLines;
         QStringList existingFolderCtxLines;
         QStringList displayFolders;
+        QStringList twinDigestBlocks;
         for (const QString &dp : mAttachedLocalFolders) {
             const QFileInfo dfi(dp);
             const QString nativePath = QDir::toNativeSeparators(dp);
@@ -9367,13 +9605,45 @@ void AiChatSessionPane::onSendClicked()
                              .arg(sampleList.join(QStringLiteral("; ")),
                                   totalFiles > sampleList.size() ? QStringLiteral(" …") : QString());
             }
-            if (!mAnnouncedAttachedFolders.contains(dp)) {
+            const bool alreadyAnnounced = mAnnouncedAttachedFolders.contains(dp);
+            QString twinPath;
+            bool twinInSync = false;
+            QString twinStatus;
+            QString twinSha;
+            QString twinErr;
+            const QString twinBlock = buildAttachedFolderTwinDigestBlock(
+                dp, 1600, &twinPath, &twinInSync, &twinStatus, &twinSha, &twinErr);
+            bool injectedForThisFolder = false;
+            if (!twinBlock.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(dp, twinStatus);
+                const QString sig = twinSha + QLatin1Char('|') + twinStatus;
+                if (!alreadyAnnounced || mInjectedFolderTwinSig.value(dp) != sig) {
+                    twinDigestBlocks << twinBlock;
+                    mInjectedFolderTwinSig.insert(dp, sig);
+                    injectedForThisFolder = true;
+                }
+            } else if (!twinErr.isEmpty()) {
+                mAttachedFolderTwinStatus.insert(dp, tr("Ошибка чтения: %1").arg(twinErr));
+                if (!alreadyAnnounced) {
+                    twinDigestBlocks << QStringLiteral("[Примечание — в папке \"%1\" найден `project_twin.json`, но не удалось прочитать его (%2).]")
+                                            .arg(dfi.fileName(), twinErr);
+                }
+            }
+
+            if (!alreadyAnnounced) {
                 mAnnouncedAttachedFolders.insert(dp);
                 newFolderCtxLines << entry;
             } else {
-                existingFolderCtxLines << QStringLiteral("\"%1\" (%2)").arg(dfi.fileName(), nativePath);
+                QString existingEntry = QStringLiteral("\"%1\" (%2)").arg(dfi.fileName(), nativePath);
+                if (!twinBlock.isEmpty() && !twinStatus.isEmpty() && !injectedForThisFolder) {
+                    existingEntry += QStringLiteral(" [Project Twin: %1]").arg(twinStatus);
+                }
+                existingFolderCtxLines << existingEntry;
             }
             displayFolders << QStringLiteral("📁 `%1` (%2%3)").arg(dfi.fileName()).arg(totalFiles).arg(capped ? QStringLiteral("+") : QString());
+        }
+        if (!twinDigestBlocks.isEmpty()) {
+            llmContent = twinDigestBlocks.join(QStringLiteral("\n\n")) + QStringLiteral("\n\n") + llmContent;
         }
         if (!newFolderCtxLines.isEmpty()) {
             displayText += QStringLiteral("\n\n📁 Папки: ") + displayFolders.join(QStringLiteral(", "));
@@ -11180,6 +11450,8 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
     // In interactive chat, ALWAYS render DWG previews for the human engineer even if a text-only LLM
     // explicitly passed also_render_preview=false to skip Vision self-check!
     if (!isAutoBgKb && (tc.name == QLatin1String("build_dwg_drawing") ||
+                        tc.name == QLatin1String("build_dwg_from_twin") ||
+                        tc.name == QLatin1String("project_2d_elevations_and_sections") ||
                         tc.name == QLatin1String("modify_dwg_geometry") ||
                         tc.name == QLatin1String("convert_pdf_to_dwg") ||
                         tc.name == QLatin1String("convert_ifc_to_dwg") ||
@@ -11566,6 +11838,7 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
             QStringLiteral("audit_ifc_model"),
             QStringLiteral("extract_ifc_boq"),
             QStringLiteral("diff_ifc_models"),
+            QStringLiteral("render_ifc_views"),
             QStringLiteral("audit_bim_registry"),
             QStringLiteral("run_readonly_sql")
         };

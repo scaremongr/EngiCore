@@ -300,6 +300,26 @@ void AiDrawingMarkupDialog::setupUi()
     mLayersBtn->setMenu(mLayersMenu);
     row1->addWidget(mLayersBtn);
 
+    mCompareDiffBtn = new QToolButton(this);
+    mCompareDiffBtn->setText(tr("⚖ Сравнить DWG…"));
+    mCompareDiffBtn->setToolTip(tr("Наложить визуальный Diff относительно предыдущей ревизии DWG"));
+    connect(mCompareDiffBtn, &QToolButton::clicked, this, &AiDrawingMarkupDialog::onCompareDiffClicked);
+    row1->addWidget(mCompareDiffBtn);
+
+    mPinDiffZonesBtn = new QToolButton(this);
+    mPinDiffZonesBtn->setText(tr("📌 Зоны diff"));
+    mPinDiffZonesBtn->setVisible(false);
+    mPinDiffZonesBtn->setToolTip(tr("Преобразовать зоны изменений Diff в пометки для ИИ-агента"));
+    connect(mPinDiffZonesBtn, &QToolButton::clicked, this, &AiDrawingMarkupDialog::onPinDiffZonesClicked);
+    row1->addWidget(mPinDiffZonesBtn);
+
+    mClearDiffBtn = new QToolButton(this);
+    mClearDiffBtn->setText(tr("✕ Diff"));
+    mClearDiffBtn->setVisible(false);
+    mClearDiffBtn->setToolTip(tr("Скрыть наложение Diff"));
+    connect(mClearDiffBtn, &QToolButton::clicked, this, &AiDrawingMarkupDialog::onClearDiffClicked);
+    row1->addWidget(mClearDiffBtn);
+
     mFullExtentsBtn = new QToolButton(this);
     mFullExtentsBtn->setText(tr("⊞ Все выбросы"));
     mFullExtentsBtn->setCheckable(true);
@@ -483,6 +503,12 @@ void AiDrawingMarkupDialog::setupUi()
     mInsertMeasureBtn->setToolTip(tr("Вставить результат замера линейкой в текущий комментарий"));
     connect(mInsertMeasureBtn, &QPushButton::clicked, this, &AiDrawingMarkupDialog::onInsertMeasurementClicked);
     statusBar->addWidget(mInsertMeasureBtn);
+
+    mPinMeasureBtn = new QPushButton(tr("📌 В правку"), leftBox);
+    mPinMeasureBtn->setVisible(false);
+    mPinMeasureBtn->setToolTip(tr("Закрепить последний замер как пометку для ИИ-агента"));
+    connect(mPinMeasureBtn, &QPushButton::clicked, this, &AiDrawingMarkupDialog::onPinMeasurementClicked);
+    statusBar->addWidget(mPinMeasureBtn);
 
     mSceneMetaLabel = new QLabel(leftBox);
     mSceneMetaLabel->setFont(sf);
@@ -779,6 +805,9 @@ void AiDrawingMarkupDialog::updateSceneMetaLabel()
     if (mScene.hasProxies) {
         meta += tr(" · ⚠ прокси: %1").arg(mScene.proxyCount);
     }
+    if (mDiffOverlay.valid) {
+        meta += tr(" · ⚖ Diff: %1").arg(mDiffOverlay.summaryText());
+    }
     mSceneMetaLabel->setText(meta);
 }
 
@@ -1041,6 +1070,15 @@ void AiDrawingMarkupDialog::reloadScene(const QString &layoutName, bool monochro
             }
 
             self->loadSceneIntoUi(nextScene, resetView);
+            if (self->mDiffOverlay.valid && sameLayout) {
+                for (auto &z : self->mDiffOverlay.zones) {
+                    if (!z.worldBounds.isNull()) {
+                        nextScene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
+                    }
+                }
+                if (self->mCanvas) self->mCanvas->setDiffOverlay(self->mDiffOverlay);
+                self->updateSceneMetaLabel();
+            }
             if (!resetView && sameLayout && self->mCanvas &&
                 preservedWorldView.width() > 1e-6 && preservedWorldView.height() > 1e-6) {
                 const QPointF pTL = nextScene.canvasWorldToPixel(QPointF(preservedWorldView.left(), preservedWorldView.bottom()));
@@ -1216,16 +1254,57 @@ void AiDrawingMarkupDialog::rebuildLayersMenu()
     connect(showAllAct, &QAction::triggered, this, [this]() {
         setHiddenLayers(QStringList(), true);
     });
-    mLayersMenu->addSeparator();
 
     QSet<QString> hiddenLower;
     for (const QString &h : mHiddenLayers) hiddenLower.insert(h.toLower());
 
+    QAction *invertAct = mLayersMenu->addAction(tr("Инвертировать слои"));
+    connect(invertAct, &QAction::triggered, this, [this]() {
+        QSet<QString> curHidden;
+        for (const QString &h : mHiddenLayers) curHidden.insert(h.toLower());
+        QStringList nextHidden;
+        for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+            if (!curHidden.contains(lay.name.toLower())) {
+                nextHidden.append(lay.name);
+            }
+        }
+        setHiddenLayers(nextHidden, true);
+    });
+
+    int xrefCount = 0;
+    bool allXrefsHidden = true;
     for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+        if (lay.name.contains(QLatin1Char('|'))) {
+            ++xrefCount;
+            if (!hiddenLower.contains(lay.name.toLower())) {
+                allXrefsHidden = false;
+            }
+        }
+    }
+    QAction *xrefToggleAct = mLayersMenu->addAction(
+        (xrefCount > 0 && allXrefsHidden) ? tr("Показать XRef-подложки") : tr("Скрыть XRef-подложки"));
+    xrefToggleAct->setEnabled(xrefCount > 0);
+    connect(xrefToggleAct, &QAction::triggered, this, [this, allXrefsHidden]() {
+        setXrefLayersHidden(!allXrefsHidden, true);
+    });
+
+    QMenu *isolateMenu = mLayersMenu->addMenu(tr("Изолировать слой"));
+    mLayersMenu->addSeparator();
+
+    auto makeSwatchIcon = [](const QString &colorHex) {
+        QPixmap pm(10, 10);
+        QColor c(colorHex);
+        if (!c.isValid()) c = QColor(QStringLiteral("#64748b"));
+        pm.fill(c);
+        return QIcon(pm);
+    };
+
+    for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+        const QIcon swIcon = makeSwatchIcon(lay.colorHex);
         const QString title = lay.name.contains(QLatin1Char('|'))
             ? tr("%1 (%2 · XRef)").arg(lay.name).arg(lay.entityCount)
             : tr("%1 (%2)").arg(lay.name).arg(lay.entityCount);
-        QAction *act = mLayersMenu->addAction(title);
+        QAction *act = mLayersMenu->addAction(swIcon, title);
         act->setCheckable(true);
         const bool isVisible = !hiddenLower.contains(lay.name.toLower());
         act->setChecked(isVisible);
@@ -1240,6 +1319,11 @@ void AiDrawingMarkupDialog::rebuildLayersMenu()
                 next.append(layerName);
             }
             setHiddenLayers(next, true);
+        });
+
+        QAction *isoAct = isolateMenu->addAction(swIcon, lay.name);
+        connect(isoAct, &QAction::triggered, this, [this, layerName]() {
+            isolateLayer(layerName, true);
         });
     }
     if (mLayersBtn) {
@@ -1267,6 +1351,65 @@ void AiDrawingMarkupDialog::setHiddenLayers(const QStringList &layerNames, bool 
     if (reloadNow && !mScene.sourceFilePath.isEmpty() && QFileInfo::exists(mScene.sourceFilePath)) {
         reloadScene(mScene.layoutName, mMonochrome, mShowGrid, false);
     }
+}
+
+QStringList AiDrawingMarkupDialog::visibleLayers() const
+{
+    QSet<QString> hiddenLower;
+    for (const QString &h : mHiddenLayers) hiddenLower.insert(h.toLower());
+    QStringList out;
+    for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+        if (!hiddenLower.contains(lay.name.toLower())) {
+            out.append(lay.name);
+        }
+    }
+    return out;
+}
+
+bool AiDrawingMarkupDialog::isolateLayer(const QString &layerName, bool reloadNow)
+{
+    const QString target = layerName.trimmed();
+    if (target.isEmpty()) return false;
+    bool found = false;
+    QStringList toHide;
+    for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+        if (lay.name.compare(target, Qt::CaseInsensitive) == 0) {
+            found = true;
+        } else {
+            toHide.append(lay.name);
+        }
+    }
+    if (!found) return false;
+    setHiddenLayers(toHide, reloadNow);
+    return true;
+}
+
+int AiDrawingMarkupDialog::setXrefLayersHidden(bool hide, bool reloadNow)
+{
+    QStringList matched;
+    for (const AiDrawingLayerInfo &lay : mKnownLayers) {
+        if (lay.name.contains(QLatin1Char('|'))) {
+            matched.append(lay.name);
+        }
+    }
+    if (matched.isEmpty()) return 0;
+
+    QStringList next = mHiddenLayers;
+    if (hide) {
+        for (const QString &xn : matched) {
+            if (!next.contains(xn, Qt::CaseInsensitive)) {
+                next.append(xn);
+            }
+        }
+    } else {
+        for (int i = next.size() - 1; i >= 0; --i) {
+            if (matched.contains(next.at(i), Qt::CaseInsensitive)) {
+                next.removeAt(i);
+            }
+        }
+    }
+    setHiddenLayers(next, reloadNow);
+    return matched.size();
 }
 
 QString AiDrawingMarkupDialog::sceneMetaText() const
@@ -1431,12 +1574,15 @@ void AiDrawingMarkupDialog::onCanvasZoomChanged(double scale)
 
 void AiDrawingMarkupDialog::onCanvasMeasurementUpdated(const QString &measureText)
 {
-    if (!mInsertMeasureBtn) return;
-    if (measureText.trimmed().isEmpty()) {
-        mInsertMeasureBtn->setVisible(false);
-    } else {
-        mInsertMeasureBtn->setText(tr("📏 Вставить: %1").arg(measureText));
-        mInsertMeasureBtn->setVisible(true);
+    const bool hasMeas = !measureText.trimmed().isEmpty();
+    if (mInsertMeasureBtn) {
+        mInsertMeasureBtn->setVisible(hasMeas);
+        if (hasMeas) {
+            mInsertMeasureBtn->setText(tr("📏 Вставить: %1").arg(measureText));
+        }
+    }
+    if (mPinMeasureBtn) {
+        mPinMeasureBtn->setVisible(hasMeas);
     }
 }
 
@@ -1454,6 +1600,282 @@ void AiDrawingMarkupDialog::onInsertMeasurementClicked()
         mGeneralNoteEdit->setPlainText(cur.isEmpty() ? m : (cur + QStringLiteral(" ") + m));
         mGeneralNoteEdit->setFocus();
     }
+}
+
+void AiDrawingMarkupDialog::onPinMeasurementClicked()
+{
+    pinLastMeasurementToAgent();
+}
+
+QList<AiDrawingMeasurement> AiDrawingMarkupDialog::measurements() const
+{
+    return mCanvas ? mCanvas->measurements() : QList<AiDrawingMeasurement>{};
+}
+
+bool AiDrawingMarkupDialog::measureWorldSpan(const QPointF &worldStart,
+                                             const QPointF &worldEnd,
+                                             AiDrawingMeasurement *outMeasurement)
+{
+    if (!mCanvas || !mCanvas->setRulerWorldPoints(worldStart, worldEnd)) {
+        return false;
+    }
+    if (outMeasurement) {
+        *outMeasurement = mCanvas->lastMeasurement();
+    }
+    return true;
+}
+
+bool AiDrawingMarkupDialog::pinLastMeasurementToAgent(const QString &comment, AiDrawingMarkupItem::Category cat)
+{
+    if (!mCanvas || !mScene.valid) return false;
+    const AiDrawingMeasurement meas = mCanvas->lastMeasurement();
+    if (!meas.valid) return false;
+
+    AiDrawingMarkupItem item;
+    item.id = mNextItemId++;
+    item.shape = AiDrawingMarkupItem::ShapeKind::CalloutArrow;
+    item.category = cat;
+    item.pixelAnchor = meas.endImg;
+    item.pixelTarget = meas.startImg;
+    const QString summary = meas.formattedSummary();
+    item.comment = comment.trimmed().isEmpty()
+        ? tr("Проверить размер: %1").arg(summary)
+        : QStringLiteral("%1 (%2)").arg(comment.trimmed(), summary);
+
+    AiDrawingMarkupExporter::resolveCadContext(mScene, item, false);
+    item.worldAnchor = meas.endWorld;
+    item.worldTarget = meas.startWorld;
+    if (!meas.space.isEmpty()) item.space = meas.space;
+    if (!meas.viewportHandle.isEmpty()) item.viewportHandle = meas.viewportHandle;
+
+    pushUndoSnapshot();
+    mItems.append(item);
+    syncUiFromItems(mItems.size() - 1, false);
+    return true;
+}
+
+void AiDrawingMarkupDialog::onCompareDiffClicked()
+{
+    const QString initialDir = !mScene.sourceFilePath.isEmpty()
+        ? QFileInfo(mScene.sourceFilePath).absolutePath()
+        : QString();
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        tr("Выберите базовую ревизию DWG/DXF для сравнения"),
+        initialDir,
+        tr("Чертежи DWG/DXF (*.dwg *.dxf);;Все файлы (*.*)"));
+    if (path.trimmed().isEmpty()) return;
+
+    QString err;
+    if (!loadDiffAgainstFile(path, &err) && !err.isEmpty()) {
+        QMessageBox::warning(this, tr("Ошибка сравнения DWG"), err);
+    }
+}
+
+void AiDrawingMarkupDialog::onPinDiffZonesClicked()
+{
+    convertDiffZonesToAnnotations();
+}
+
+void AiDrawingMarkupDialog::onClearDiffClicked()
+{
+    clearDiffOverlay();
+}
+
+bool AiDrawingMarkupDialog::loadDiffAgainstFile(const QString &otherDwgPath, QString *errOut)
+{
+    if (!mScene.valid || mScene.sourceFilePath.isEmpty() || !QFileInfo::exists(mScene.sourceFilePath)) {
+        if (errOut) *errOut = tr("Исходный файл чертежа недоступен для сравнения.");
+        return false;
+    }
+    const QString trimmedOther = otherDwgPath.trimmed();
+    const QString otherAbs = QFileInfo(trimmedOther).absoluteFilePath();
+    if (trimmedOther.isEmpty() || !QFileInfo::exists(otherAbs)) {
+        if (errOut) *errOut = tr("Файл для сравнения не найден: %1").arg(otherDwgPath);
+        return false;
+    }
+
+    const QString outDir = (mSceneTempDir && mSceneTempDir->isValid())
+        ? mSceneTempDir->path()
+        : (mMediaOutputDir.trimmed().isEmpty() ? QDir::tempPath() : mMediaOutputDir);
+    QDir().mkpath(outDir);
+
+    QJsonObject args{
+        {QStringLiteral("file_old"), QDir::toNativeSeparators(otherAbs)},
+        {QStringLiteral("file_new"), QDir::toNativeSeparators(QFileInfo(mScene.sourceFilePath).absoluteFilePath())},
+        {QStringLiteral("layout"), mScene.isPaperSpace ? mScene.layoutName : QStringLiteral("Model")},
+        {QStringLiteral("render_diff_png"), true},
+        {QStringLiteral("output_png"), QDir::toNativeSeparators(QDir(outDir).filePath(QStringLiteral("studio_diff.png")))}
+    };
+    const QJsonObject resp = AiDwgEngine::diffDwgDrawings(args);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        if (errOut) *errOut = resp.value(QStringLiteral("error")).toString();
+        return false;
+    }
+
+    const AiDrawingDiffOverlay ov = AiDrawingDiffOverlay::fromDiffJson(
+        resp.value(QStringLiteral("result")).toObject(),
+        mScene,
+        otherAbs,
+        mScene.sourceFilePath);
+    if (!ov.valid) {
+        if (errOut) *errOut = tr("Не удалось разобрать отчёт сравнения DWG.");
+        return false;
+    }
+
+    mDiffOverlay = ov;
+    mExtraRenderArgs.insert(QStringLiteral("diff_summary"), mDiffOverlay.summaryText());
+    if (mCanvas) {
+        mCanvas->setDiffOverlay(mDiffOverlay);
+        mCanvas->setDiffOverlayVisible(true);
+    }
+    if (mPinDiffZonesBtn) mPinDiffZonesBtn->setVisible(!mDiffOverlay.zones.isEmpty());
+    if (mClearDiffBtn) mClearDiffBtn->setVisible(true);
+    updateSceneMetaLabel();
+    return true;
+}
+
+void AiDrawingMarkupDialog::clearDiffOverlay()
+{
+    mDiffOverlay = AiDrawingDiffOverlay{};
+    mExtraRenderArgs.remove(QStringLiteral("diff_summary"));
+    if (mCanvas) mCanvas->clearDiffOverlay();
+    if (mPinDiffZonesBtn) mPinDiffZonesBtn->setVisible(false);
+    if (mClearDiffBtn) mClearDiffBtn->setVisible(false);
+    updateSceneMetaLabel();
+}
+
+int AiDrawingMarkupDialog::convertDiffZonesToAnnotations(const QString &prefix)
+{
+    if (!mScene.valid || !mDiffOverlay.valid || mDiffOverlay.zones.isEmpty()) return 0;
+    const QString pfx = prefix.trimmed();
+    pushUndoSnapshot();
+    int created = 0;
+    for (const AiDrawingDiffZone &z : mDiffOverlay.zones) {
+        AiDrawingMarkupItem item;
+        item.id = mNextItemId++;
+        item.shape = AiDrawingMarkupItem::ShapeKind::RectBox;
+        item.category = (z.deletedCount > 0 && z.addedCount == 0 && z.modifiedCount == 0)
+            ? AiDrawingMarkupItem::Category::Delete
+            : (z.addedCount > 0 && z.deletedCount == 0 && z.modifiedCount == 0
+                   ? AiDrawingMarkupItem::Category::Add
+                   : AiDrawingMarkupItem::Category::Modify);
+
+        QRectF pxR = z.pixelBounds.normalized();
+        if (pxR.isNull() && !z.worldBounds.isNull()) {
+            mScene.mapNativeModelRectToPixel(z.worldBounds, pxR);
+        }
+        if (pxR.width() < 12.0) pxR.adjust(-6.0, 0.0, 6.0, 0.0);
+        if (pxR.height() < 12.0) pxR.adjust(0.0, -6.0, 0.0, 6.0);
+        item.pixelRect = pxR;
+
+        QString desc = QStringLiteral("Зона #Δ%1: %2").arg(z.zoneId).arg(z.summary);
+        if (!pfx.isEmpty()) desc = pfx + QStringLiteral(" ") + desc;
+        if (!z.sampleDetails.isEmpty()) {
+            const QStringList samp = z.sampleDetails.mid(0, 3);
+            desc += QStringLiteral(" — ") + samp.join(QStringLiteral("; "));
+        }
+        item.comment = desc;
+
+        AiDrawingMarkupExporter::resolveCadContext(mScene, item, false);
+        if (!z.worldBounds.isNull()) item.worldBounds = z.worldBounds;
+        mItems.append(item);
+        ++created;
+    }
+    if (created > 0) {
+        syncUiFromItems(mItems.size() - 1, false);
+    }
+    return created;
+}
+
+bool AiDrawingMarkupDialog::pinWorldPointToAgent(const QPointF &worldPt,
+                                                 const QString &comment,
+                                                 AiDrawingMarkupItem::Category cat)
+{
+    if (!mScene.valid) return false;
+    QPointF px;
+    if (!mScene.mapNativeModelPointToPixel(worldPt, px)) return false;
+
+    AiDrawingMarkupItem item;
+    item.id = mNextItemId++;
+    item.shape = AiDrawingMarkupItem::ShapeKind::CalloutArrow;
+    item.category = cat;
+    item.pixelAnchor = px;
+    item.pixelTarget = px + QPointF(24.0, -24.0);
+    item.comment = comment.trimmed().isEmpty()
+        ? QStringLiteral("Точка [%1, %2]").arg(mScene.formatCoord(worldPt.x()), mScene.formatCoord(worldPt.y()))
+        : comment.trimmed();
+
+    AiDrawingMarkupExporter::resolveCadContext(mScene, item, false);
+    item.worldAnchor = worldPt;
+
+    pushUndoSnapshot();
+    mItems.append(item);
+    syncUiFromItems(mItems.size() - 1, false);
+    return true;
+}
+
+bool AiDrawingMarkupDialog::pinPickableEntityToAgent(const QString &handleOrIndex,
+                                                     const QString &comment,
+                                                     AiDrawingMarkupItem::Category cat)
+{
+    const QString rawKey = handleOrIndex.trimmed();
+    if (!mScene.valid || rawKey.isEmpty() || mScene.pickables.isEmpty()) return false;
+
+    const QString hdlKey = rawKey.startsWith(QLatin1Char('#')) ? rawKey.mid(1).trimmed() : rawKey;
+    int matchIdx = -1;
+    for (int i = 0; i < mScene.pickables.size(); ++i) {
+        if (mScene.pickables.at(i).handle.compare(hdlKey, Qt::CaseInsensitive) == 0) {
+            matchIdx = i;
+            break;
+        }
+    }
+    if (matchIdx < 0) {
+        bool okInt = false;
+        const int idx = rawKey.toInt(&okInt);
+        if (okInt && idx >= 0 && idx < mScene.pickables.size()) {
+            matchIdx = idx;
+        }
+    }
+    if (matchIdx < 0) return false;
+
+    const AiDrawingPickable &pk = mScene.pickables.at(matchIdx);
+    AiDrawingMarkupItem item;
+    item.id = mNextItemId++;
+    item.shape = AiDrawingMarkupItem::ShapeKind::EntityPick;
+    item.category = cat;
+    item.matchedEntities.append(AiDrawingMatchedEntity{pk, true});
+    item.pixelRect = pk.pixelBounds;
+    item.comment = comment.trimmed().isEmpty()
+        ? QStringLiteral("Объект #%1 (%2)").arg(pk.handle, pk.shortTitle())
+        : comment.trimmed();
+
+    AiDrawingMarkupExporter::resolveCadContext(mScene, item, true);
+    pushUndoSnapshot();
+    mItems.append(item);
+    syncUiFromItems(mItems.size() - 1, false);
+    return true;
+}
+
+AiDrawingMarkupSubmission AiDrawingMarkupDialog::buildSubmissionPreview(bool includeVisionImages) const
+{
+    const QString outDir = !mMediaOutputDir.trimmed().isEmpty()
+        ? mMediaOutputDir
+        : ((mSceneTempDir && mSceneTempDir->isValid()) ? mSceneTempDir->path() : QDir::tempPath());
+    const QString genNote = mGeneralNoteEdit ? mGeneralNoteEdit->toPlainText() : QString();
+    const bool normCheck = mNormCheckAfterChk ? mNormCheckAfterChk->isChecked() : false;
+    const QString plotStyle = mMonochrome ? QStringLiteral("monochrome") : QStringLiteral("color");
+
+    return AiDrawingMarkupExporter::buildSubmission(
+        mScene,
+        mItems,
+        genNote,
+        normCheck,
+        includeVisionImages,
+        includeVisionImages,
+        outDir,
+        plotStyle,
+        mExtraRenderArgs);
 }
 
 void AiDrawingMarkupDialog::syncUiFromItems(int selectRow, bool focusComment)

@@ -19,6 +19,7 @@ class AiAgentService;
 class AiBridgeServer;
 class AiChangeRegisterWidget;
 class AiChatDockWidget;
+class AiIfc3dViewerWidget;
 class AiKnowledgeBrowserWidget;
 class AiOfficeStudioWidget;
 class AiSchedulerManager;
@@ -46,11 +47,13 @@ public:
     AiSecurityAuditWidget *openSecurityAuditTool();
     AiKnowledgeBrowserWidget *openKnowledgeBrowserTool();
     AiOfficeStudioWidget *openOfficeStudioTool(int initialTab = 0);
+    AiIfc3dViewerWidget *openIfc3dViewerTool(const QString &ifcPath = QString());
 
     QDialog *changeRegisterDialog() const { return mChangeRegisterDialog; }
     QDialog *securityAuditDialog() const { return mSecurityAuditDialog; }
     QDialog *knowledgeBrowserDialog() const { return mKnowledgeBrowserDialog; }
     QDialog *officeStudioDialog() const { return mOfficeStudioDialog; }
+    QDialog *ifc3dViewerDialog() const { return mIfc3dViewerDialog; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -91,11 +94,13 @@ private:
     AiSecurityAuditWidget *mSecurityAuditWidget = nullptr;
     AiKnowledgeBrowserWidget *mKnowledgeBrowserWidget = nullptr;
     AiOfficeStudioWidget *mOfficeStudioWidget = nullptr;
+    AiIfc3dViewerWidget *mIfc3dViewerWidget = nullptr;
 
     QPointer<QDialog> mChangeRegisterDialog;
     QPointer<QDialog> mSecurityAuditDialog;
     QPointer<QDialog> mKnowledgeBrowserDialog;
     QPointer<QDialog> mOfficeStudioDialog;
+    QPointer<QDialog> mIfc3dViewerDialog;
 
     QAction *mToggleExplorerAct = nullptr;
     QActionGroup *mThemeGroup = nullptr;

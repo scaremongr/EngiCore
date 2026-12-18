@@ -167,11 +167,15 @@ namespace AiDwgCore.Builder
             BlockRecord targetBlock,
             JObject spec,
             double modelScale = 100.0,
-            List<string> warnings = null)
+            List<string> warnings = null,
+            DrawingStandardProfile profile = null)
         {
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
+            DrawingStandardProfile effProfile = spec["standard_profile"] != null
+                ? DrawingStandardProfile.ResolveFromToken(spec["standard_profile"])
+                : profile;
             string type = (spec.Value<string>("type") ?? "").Trim().ToLowerInvariant();
             bool isPaper = targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase) ||
                            (doc.Layouts != null && doc.Layouts.Any(l => l.IsPaperSpace && l.AssociatedBlock == targetBlock));
@@ -473,8 +477,55 @@ namespace AiDwgCore.Builder
                 case "block":
                 case "symbol":
                 {
-                    var ins = BuildInsert(doc, spec, effScale, warnings);
+                    var ins = BuildInsert(doc, spec, effScale, warnings, effProfile);
                     if (ins != null) Emit(ins);
+                    break;
+                }
+
+                case "parametric_symbol":
+                {
+                    string role = (spec.Value<string>("role") ?? spec.Value<string>("symbol") ?? spec.Value<string>("block") ?? "").Trim();
+                    if (string.IsNullOrEmpty(role))
+                    {
+                        warnings?.Add("parametric_symbol пропущен: укажите role или symbol.");
+                        break;
+                    }
+                    var origin = ParseXY(spec["pos"] ?? spec["position"] ?? spec["point"]);
+                    double pScale = spec["scale"] != null ? ToDouble(spec["scale"], effScale) : effScale;
+                    double pSx = spec["x_scale"] != null ? ToDouble(spec["x_scale"], 0.0) : 0.0;
+                    double pSy = spec["y_scale"] != null ? ToDouble(spec["y_scale"], 0.0) : 0.0;
+                    double pRot = ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0);
+                    string pLayer = spec.Value<string>("layer");
+                    Dictionary<string, string> pAttrs = null;
+                    if (spec["attributes"] is JObject pAttrObj)
+                    {
+                        pAttrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var prop in pAttrObj.Properties())
+                            pAttrs[prop.Name] = prop.Value?.ToString() ?? "";
+                    }
+                    if (GostSymbols.EnsureProfileSymbolBlock(doc, role, effProfile) != null)
+                    {
+                        var ins = ParametricSymbolEngine.CreateStandardSymbol(
+                            doc, targetBlock, role, effProfile, origin, pScale, pSx, pSy, pRot, pLayer, pAttrs);
+                        if (ins != null) created.Add(ins);
+                    }
+                    else
+                    {
+                        double pw = ToDouble(spec["width"], 0.0);
+                        double ph = ToDouble(spec["height"], 0.0);
+                        double pf = ToDouble(spec["flange"], 0.0);
+                        if (pw > 1e-4 && ph > 1e-4)
+                        {
+                            var inst = ParametricSymbolEngine.CreateEquipmentUnit(doc, targetBlock, role, origin, pw, ph, pf, pScale);
+                            if (inst?.BlockInsert != null) created.Add(inst.BlockInsert);
+                            if (inst?.WidthDimension != null) created.Add(inst.WidthDimension);
+                            if (inst?.HeightDimension != null) created.Add(inst.HeightDimension);
+                        }
+                        else
+                        {
+                            warnings?.Add($"Неизвестный параметрический символ '{role}' без габаритов width/height.");
+                        }
+                    }
                     break;
                 }
 
@@ -498,7 +549,7 @@ namespace AiDwgCore.Builder
                 {
                     var pos = ParseXYZ(spec["pos"] ?? spec["point"]);
                     string val = (spec.Value<string>("value") ?? spec.Value<string>("level") ?? spec.Value<string>("text") ?? "+0,000").Trim();
-                    var blk = GostSymbols.EnsureSymbolBlock(doc, "SPDS_LEVEL_MARK");
+                    var blk = GostSymbols.EnsureProfileSymbolBlock(doc, "LEVEL_MARK", effProfile);
                     if (blk != null)
                     {
                         var lyr = GostStandards.EnsureLayer(doc, spec.Value<string>("layer") ?? "СПДС_Отметки", 7, 0.25);
@@ -935,7 +986,7 @@ namespace AiDwgCore.Builder
         public static Dimension BuildDimension(CadDocument doc, JObject spec, double effScale)
         {
             string kind = (spec.Value<string>("kind") ?? spec.Value<string>("dim_type") ?? "linear").Trim().ToLowerInvariant();
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, effScale);
+            var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
             string textOv = spec.Value<string>("text_override") ?? spec.Value<string>("text");
             string prefix = spec.Value<string>("prefix") ?? "";
             string suffix = spec.Value<string>("suffix") ?? "";
@@ -1101,7 +1152,7 @@ namespace AiDwgCore.Builder
             dim.LineSpacingFactor = 1.0;
             dim.HorizontalDirection = 0.0;
 
-            var style = dim.Style ?? GostStandards.EnsureGostDimStyle(doc, effScale);
+            var style = dim.Style ?? GostStandards.ResolveActiveDimStyle(doc, effScale);
             dim.Style = style;
 
             double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
@@ -1115,18 +1166,46 @@ namespace AiDwgCore.Builder
             double extExo = (style?.ExtensionLineOffset ?? 1.5) * styleScale;
             double extExe = (style?.ExtensionLineExtension ?? 2.0) * styleScale;
 
-            var lyr = overrideLayer ?? dim.Layer ?? GostStandards.EnsureLayer(doc, "СПДС_Размеры", 8, 0.18);
+            string styleName = style?.Name ?? "";
+            bool isAsmeArch = styleName.StartsWith("ASME_ARCH_", StringComparison.OrdinalIgnoreCase);
+            bool isAsmeDec = styleName.StartsWith("ASME_DEC_", StringComparison.OrdinalIgnoreCase);
+            bool isIsoOrUniv = styleName.StartsWith("ISO_5457_", StringComparison.OrdinalIgnoreCase) ||
+                               styleName.StartsWith("UNIV_", StringComparison.OrdinalIgnoreCase);
+            bool useArrows = isAsmeArch || isAsmeDec || isIsoOrUniv;
+
+            string defDimLayer = useArrows ? "DIMENSIONS" : "СПДС_Размеры";
+            var lyr = overrideLayer ?? dim.Layer ?? GostStandards.EnsureLayer(doc, defDimLayer, 8, 0.18);
             var ts = style?.Style ?? GostStandards.EnsureGostTextStyle(doc);
 
             string FormatVal(double val)
             {
                 string fmt;
-                if (mmPerUnit >= 500.0)
-                    fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
-                else if (mmPerUnit > 2.0)
-                    fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                if (isAsmeArch)
+                {
+                    fmt = GostStandards.FormatImperialArchitectural(val * mmPerUnit / 25.4);
+                }
+                else if (isAsmeDec)
+                {
+                    fmt = GostStandards.FormatImperialDecimalInches(val * mmPerUnit / 25.4, 3);
+                }
+                else if (isIsoOrUniv)
+                {
+                    if (mmPerUnit >= 500.0)
+                        fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+                    else if (mmPerUnit > 2.0)
+                        fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                    else
+                        fmt = Math.Round(val, 1).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+                }
                 else
-                    fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                {
+                    if (mmPerUnit >= 500.0)
+                        fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    else if (mmPerUnit > 2.0)
+                        fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    else
+                        fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                }
                 if (!string.IsNullOrWhiteSpace(dim.Text) && dim.Text != "<>")
                     return DwgHelpers.CleanMText(dim.Text).Replace("<>", fmt);
                 return fmt;
@@ -1214,9 +1293,10 @@ namespace AiDwgCore.Builder
                 XY d1 = new XY(p1.X + norm.X * d1Off, p1.Y + norm.Y * d1Off);
                 XY d2 = new XY(p2.X + norm.X * d2Off, p2.Y + norm.Y * d2Off);
 
-                // Dimension line with GOST overhang
-                AddLine(new XY(d1.X - dir.X * extExe, d1.Y - dir.Y * extExe),
-                        new XY(d2.X + dir.X * extExe, d2.Y + dir.Y * extExe), 0.18);
+                // Dimension line with GOST overhang (or flush for arrows)
+                double dimOverhang = useArrows ? 0.0 : extExe;
+                AddLine(new XY(d1.X - dir.X * dimOverhang, d1.Y - dir.Y * dimOverhang),
+                        new XY(d2.X + dir.X * dimOverhang, d2.Y + dir.Y * dimOverhang), 0.18);
 
                 // Extension lines
                 double s1 = Math.Sign(d1Off) == 0 ? 1 : Math.Sign(d1Off);
@@ -1226,10 +1306,26 @@ namespace AiDwgCore.Builder
                 AddLine(new XY(p2.X + norm.X * s2 * Math.Min(Math.Abs(d2Off), extExo), p2.Y + norm.Y * s2 * Math.Min(Math.Abs(d2Off), extExo)),
                         new XY(d2.X + norm.X * s2 * extExe, d2.Y + norm.Y * s2 * extExe), 0.15);
 
-                AddTick(d1, angle);
-                AddTick(d2, angle);
-
                 double meas = GeometryMath2D.Distance(d1, d2);
+                if (useArrows)
+                {
+                    if (meas >= tickSz * 2.4)
+                    {
+                        AddArrow(d1, d2, tickSz);
+                        AddArrow(d2, d1, tickSz);
+                    }
+                    else
+                    {
+                        AddArrow(d1, new XY(d1.X - (d2.X - d1.X), d1.Y - (d2.Y - d1.Y)), tickSz);
+                        AddArrow(d2, new XY(d2.X - (d1.X - d2.X), d2.Y - (d1.Y - d2.Y)), tickSz);
+                    }
+                }
+                else
+                {
+                    AddTick(d1, angle);
+                    AddTick(d2, angle);
+                }
+
                 string label = FormatVal(meas > 1e-6 ? meas : dim.Measurement);
 
                 double txtAngle = angle;
@@ -1337,7 +1433,7 @@ namespace AiDwgCore.Builder
             double ny = Math.Cos(rotRad);
             // Common reference line passing through pts[0] + normal * offset
             XYZ chainLineRef = new XYZ(pts[0].X + nx * offset, pts[0].Y + ny * offset, 0);
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, effScale);
+            var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
 
             for (int i = 0; i < pts.Count - 1; i++)
             {
@@ -1388,7 +1484,7 @@ namespace AiDwgCore.Builder
             double stepGap = ToDouble(spec["step_gap"], 7.0 * effScale) * Math.Sign(baseOffset == 0 ? 1 : baseOffset);
 
             double nx = -Math.Sin(rotRad), ny = Math.Cos(rotRad);
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, effScale);
+            var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
 
             for (int i = 1; i < pts.Count; i++)
             {
@@ -1575,13 +1671,21 @@ namespace AiDwgCore.Builder
             return blk;
         }
 
-        public static Insert BuildInsert(CadDocument doc, JObject spec, double effScale, List<string> warnings = null)
+        public static Insert BuildInsert(
+            CadDocument doc,
+            JObject spec,
+            double effScale,
+            List<string> warnings = null,
+            DrawingStandardProfile profile = null)
         {
             string blockName = (spec.Value<string>("block") ?? spec.Value<string>("symbol") ?? spec.Value<string>("name") ?? "").Trim();
             if (string.IsNullOrEmpty(blockName)) return null;
 
+            DrawingStandardProfile effProfile = spec["standard_profile"] != null
+                ? DrawingStandardProfile.ResolveFromToken(spec["standard_profile"])
+                : profile;
             var blk = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(blockName, StringComparison.OrdinalIgnoreCase))
-                      ?? GostSymbols.EnsureSymbolBlock(doc, blockName);
+                      ?? GostSymbols.EnsureProfileSymbolBlock(doc, blockName, effProfile);
             if (blk == null)
             {
                 // Soft fallback instead of aborting the entire drawing on 1 unknown symbol typo!

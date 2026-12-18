@@ -1,8 +1,13 @@
 #include "AiAgentService.h"
+#include "AiDwgEngine.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
+#include "runtime/AiRunContext.h"
 #include "twin/AiBuildingIr.h"
+#include "twin/AiLayout2dEngine.h"
 #include "twin/AiProjectTwinSync.h"
+#include "twin/AiTwinDwgProjector.h"
+#include "twin/AiTwinDwgExtractor.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -28,7 +33,12 @@ private slots:
     void testSync02CheckProjectSyncAndCascadePlan();
     void testSync03And04SheetOverridesAndCompactDigest();
     void testSync05UniversalNonAecTwin();
+    void testSync05CoreUniversalLayout2dEngine();
+    void testSync05AecProjectorAndBuildDwgFromTwin();
+    void testSync06ExtractTwinFromDwgAndCrossSheetSync();
+    void testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions();
     void testAgentServiceTwinToolsEndToEnd();
+    void testCadx02Project2dElevationsAndSectionsFromTwin();
 };
 
 namespace {
@@ -800,6 +810,1052 @@ void tst_AiTwin::testSync05UniversalNonAecTwin()
     const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(mutated, &syncRep, 2000);
     QVERIFY(digest.markdown.contains(QStringLiteral("mech_assembly_v1")));
     QVERIFY(digest.markdown.contains(QStringLiteral("SHAFT_IN")));
+}
+
+void tst_AiTwin::testSync05CoreUniversalLayout2dEngine()
+{
+    // 1. Success path + DWG roundtrip: industry-neutral mechanical frame through all 6 Layer 1 components
+    AiLayout2dScene scene;
+    scene.datumGrid.xAxes = {
+        {QStringLiteral("A"), 0.0, QStringLiteral("A")},
+        {QStringLiteral("B"), 3200.0, QStringLiteral("B")},
+        {QStringLiteral("C"), 6400.0, QStringLiteral("C")}
+    };
+    scene.datumGrid.yAxes = {
+        {QStringLiteral("1"), 0.0, QStringLiteral("1")},
+        {QStringLiteral("2"), 4000.0, QStringLiteral("2")}
+    };
+    scene.datumGrid.layer = QStringLiteral("IR_Оси");
+
+    AiBoundaryElement2d south;
+    south.id = QStringLiteral("FRAME_SOUTH");
+    south.kind = QStringLiteral("segment");
+    south.layer = QStringLiteral("IR_Контуры");
+    south.thicknessMm = 200.0;
+    south.hatchPattern = QStringLiteral("ANSI31");
+    south.startMm = {0.0, 0.0};
+    south.endMm = {6400.0, 0.0};
+    south.cutouts = {
+        {QStringLiteral("HATCH_1"), QStringLiteral("door"), 1400.0, 900.0, QStringLiteral("Л-1"), QStringLiteral("inward"), {}}
+    };
+
+    AiBoundaryElement2d north;
+    north.id = QStringLiteral("FRAME_NORTH");
+    north.kind = QStringLiteral("segment");
+    north.layer = QStringLiteral("IR_Контуры");
+    north.thicknessMm = 200.0;
+    north.startMm = {0.0, 4000.0};
+    north.endMm = {6400.0, 4000.0};
+
+    AiBoundaryElement2d west;
+    west.id = QStringLiteral("FRAME_WEST");
+    west.kind = QStringLiteral("segment");
+    west.layer = QStringLiteral("IR_Контуры");
+    west.thicknessMm = 200.0;
+    west.startMm = {0.0, 0.0};
+    west.endMm = {0.0, 4000.0};
+
+    AiBoundaryElement2d east;
+    east.id = QStringLiteral("FRAME_EAST");
+    east.kind = QStringLiteral("segment");
+    east.layer = QStringLiteral("IR_Контуры");
+    east.thicknessMm = 200.0;
+    east.startMm = {6400.0, 0.0};
+    east.endMm = {6400.0, 4000.0};
+
+    AiBoundaryElement2d centerRib;
+    centerRib.id = QStringLiteral("RIB_MID");
+    centerRib.kind = QStringLiteral("segment");
+    centerRib.layer = QStringLiteral("IR_Контуры");
+    centerRib.thicknessMm = 140.0;
+    centerRib.startMm = {3200.0, 0.0};
+    centerRib.endMm = {3200.0, 4000.0};
+
+    scene.boundaries = {south, north, west, east, centerRib};
+
+    // Service hatch clearance arc swinging cleanly into clear left bay (+Y) without hitting RIB_MID
+    AiClearanceEnvelope2d doorClearance;
+    doorClearance.id = QStringLiteral("CLR_HATCH_1");
+    doorClearance.ownerId = QStringLiteral("HATCH_1");
+    doorClearance.hostBoundaryId = QStringLiteral("FRAME_SOUTH");
+    doorClearance.kind = QStringLiteral("arc_sweep");
+    doorClearance.layer = QStringLiteral("IR_Зазоры");
+    doorClearance.pivotMm = {1400.0, 100.0};
+    doorClearance.radiusMm = 900.0;
+    doorClearance.startAngleDeg = 0.0;
+    doorClearance.sweepAngleDeg = 90.0;
+    doorClearance.leafAngleDeg = 90.0;
+
+    AiClearanceEnvelope2d serviceZone;
+    serviceZone.id = QStringLiteral("CLR_SERV_RIGHT");
+    serviceZone.ownerId = QStringLiteral("PUMP_B");
+    serviceZone.kind = QStringLiteral("rect_zone");
+    serviceZone.layer = QStringLiteral("IR_Зазоры");
+    serviceZone.rectMm = {4200.0, 1400.0, 5600.0, 2600.0};
+    scene.clearances = {doorClearance, serviceZone};
+
+    // Two bottom dimension tiers + one left dimension chain (intentionally seeded with same tier to test auto-tiering!)
+    scene.dimensionChains = {
+        {QStringLiteral("DIM_X_STEPS"), QStringLiteral("horizontal"), QStringLiteral("bottom"), 1, {0.0, 3200.0, 6400.0}, QStringLiteral("IR_Размеры"), 0.0, 0.0},
+        {QStringLiteral("DIM_X_ALL"), QStringLiteral("horizontal"), QStringLiteral("bottom"), 1, {0.0, 6400.0}, QStringLiteral("IR_Размеры"), 0.0, 0.0},
+        {QStringLiteral("DIM_Y_ALL"), QStringLiteral("vertical"), QStringLiteral("left"), 1, {0.0, 4000.0}, QStringLiteral("IR_Размеры"), 0.0, 0.0}
+    };
+
+    // Two intentionally colliding annotations -> AnnotationPlacer must resolve overlap without leaving bounds
+    AiAnnotationItem2d annA;
+    annA.id = QStringLiteral("callout:unit:A1");
+    annA.text = QStringLiteral("Блок насосный БН-1");
+    annA.style = QStringLiteral("callout");
+    annA.layer = QStringLiteral("IR_Аннотации");
+    annA.preferredPosMm = {4800.0, 3100.0};
+    annA.useLeaderIfMoved = true;
+
+    AiAnnotationItem2d annB;
+    annB.id = QStringLiteral("callout:unit:A2");
+    annB.text = QStringLiteral("Датчик давления ДД-2");
+    annB.style = QStringLiteral("callout");
+    annB.layer = QStringLiteral("IR_Аннотации");
+    annB.preferredPosMm = {4800.0, 3100.0};
+    annB.useLeaderIfMoved = true;
+
+    AiAnnotationItem2d annWallHit;
+    annWallHit.id = QStringLiteral("callout:rib:R1");
+    annWallHit.text = QStringLiteral("Ребро Р-1");
+    annWallHit.style = QStringLiteral("text");
+    annWallHit.layer = QStringLiteral("IR_Аннотации");
+    annWallHit.preferredPosMm = {3200.0, 2000.0}; // sits right on RIB_MID!
+
+    scene.annotations = {annA, annB, annWallHit};
+
+    AiSheetTable2d specTbl;
+    specTbl.title = QStringLiteral("Ведомость узлов");
+    specTbl.headers = {QStringLiteral("Поз."), QStringLiteral("Элемент"), QStringLiteral("Кол.")};
+    specTbl.colWidthsMm = {16.0, 52.0, 16.0};
+    specTbl.rows = {
+        {QStringLiteral("1"), QStringLiteral("Рама опорная"), QStringLiteral("1")},
+        {QStringLiteral("2"), QStringLiteral("Люк ревизии Л-1"), QStringLiteral("1")}
+    };
+    scene.sheetTables = {specTbl};
+
+    scene.sheet.preferredFormat = QStringLiteral("AUTO");
+    scene.sheet.sheetCode = QStringLiteral("SYNC05-CORE-01");
+    scene.sheet.drawingTitle = QStringLiteral("Рама технологическая (Слой 1)");
+
+    QString err;
+    QVERIFY2(AiLayout2dEngine::compose(scene, nullptr, &err), qPrintable(err));
+    QVERIFY(scene.clearanceClashes.isEmpty());
+    QVERIFY(scene.contentBoundsMm.isValid());
+    QVERIFY(scene.boundaries[0].resolvedPolygonsMm.size() == 2); // split around HATCH_1 cutout!
+
+    // Dimension chains must stay strictly outside contentBoundsMm and in distinct non-overlapping tiers
+    QCOMPARE(scene.dimensionChains[0].tier, 1);
+    QCOMPARE(scene.dimensionChains[1].tier, 2);
+    QVERIFY(scene.dimensionChains[0].resolvedOffsetCoordMm < scene.contentBoundsMm.minY);
+    QVERIFY(scene.dimensionChains[1].resolvedOffsetCoordMm < scene.dimensionChains[0].resolvedOffsetCoordMm - 10.0);
+    QVERIFY(scene.dimensionChains[2].resolvedOffsetCoordMm < scene.contentBoundsMm.minX);
+
+    // AnnotationPlacer moved colliding labels away from each other and RIB_MID
+    QVERIFY(scene.movedAnnotationsCount >= 2);
+    QCOMPARE(scene.unresolvedAnnotationsCount, 0);
+    QVERIFY(std::hypot(scene.annotations[1].placedPosMm.xMm - scene.annotations[0].placedPosMm.xMm,
+                       scene.annotations[1].placedPosMm.yMm - scene.annotations[0].placedPosMm.yMm) > 50.0);
+    QVERIFY(std::abs(scene.annotations[2].placedPosMm.xMm - 3200.0) > 80.0 ||
+            std::abs(scene.annotations[2].placedPosMm.yMm - 2000.0) > 80.0);
+
+    // SheetComposer chose non-overlapping viewport and valid standard scale
+    QVERIFY(scene.sheet.resolvedScaleDenom > 0.0);
+    QVERIFY(scene.sheet.viewportPaperRectMm.isValid());
+    QVERIFY(scene.sheet.viewportPaperRectMm.maxX <= scene.sheet.titleBlockPaperRectMm.minX + 1.0 ||
+            scene.sheet.viewportPaperRectMm.minY >= scene.sheet.titleBlockPaperRectMm.maxY - 1.0);
+
+    // Roundtrip to DWG via AiDwgEngine + DrawingQualityScorer gate
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString outDwg = QDir(tmp.path()).filePath(QStringLiteral("sync05_core_roundtrip.dwg"));
+    const QJsonObject buildRes = AiDwgEngine::buildDwgDrawing(scene.toDwgBuilderRequestJson(outDwg, false));
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject resultObj = buildRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(QFileInfo::exists(outDwg));
+    const QJsonObject qr = resultObj.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(qr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(qr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(qr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+    QCOMPARE(qr.value(QStringLiteral("overlapping_dimensions")).toInt(-1), 0);
+    QCOMPARE(qr.value(QStringLiteral("geometry_text_crossings")).toInt(-1), 0);
+
+    // 2. Error input cases
+    {
+        AiLayout2dScene emptyScene;
+        QString e;
+        QVERIFY(!AiLayout2dEngine::compose(emptyScene, nullptr, &e));
+        QVERIFY(!e.isEmpty());
+    }
+    {
+        AiLayout2dScene badGrid = scene;
+        badGrid.datumGrid.xAxes = {
+            {QStringLiteral("A"), 2000.0, QStringLiteral("A")},
+            {QStringLiteral("B"), 1000.0, QStringLiteral("B")}
+        };
+        QString e;
+        QVERIFY(!AiLayout2dEngine::compose(badGrid, nullptr, &e));
+        QVERIFY(!e.isEmpty());
+    }
+    {
+        AiLayout2dScene badClearance = scene;
+        badClearance.clearances[0].radiusMm = -100.0;
+        QString e;
+        QVERIFY(!AiLayout2dEngine::compose(badClearance, nullptr, &e));
+        QVERIFY(!e.isEmpty());
+    }
+
+    // 3. Edge cases:
+    // (a) ClearanceEnvelope clash detection (arc vs boundary AND arc vs arc)
+    {
+        AiLayout2dScene clashScene = scene;
+        // Move hatch pivot next to RIB_MID so it swings straight into RIB_MID
+        clashScene.clearances[0].pivotMm = {2800.0, 100.0};
+        clashScene.clearances[0].radiusMm = 900.0;
+        AiClearanceEnvelope2d collidingArc = clashScene.clearances[0];
+        collidingArc.id = QStringLiteral("CLR_HATCH_2");
+        collidingArc.ownerId = QStringLiteral("HATCH_2");
+        collidingArc.pivotMm = {2950.0, 100.0};
+        clashScene.clearances.append(collidingArc);
+
+        QVERIFY2(AiLayout2dEngine::compose(clashScene, nullptr, &err), qPrintable(err));
+        bool sawOverlap = false;
+        bool sawBoundary = false;
+        for (const AiClearanceClash2d &c : clashScene.clearanceClashes) {
+            if (c.kind == QLatin1String("envelope_overlap")) sawOverlap = true;
+            if (c.kind == QLatin1String("envelope_vs_boundary")) sawBoundary = true;
+        }
+        QVERIFY(sawOverlap);
+        QVERIFY(sawBoundary);
+    }
+
+    // (b) Giant 120m x 80m factory boundary -> SheetComposer scales up cleanly without clipping
+    {
+        AiLayout2dScene bigScene;
+        AiBoundaryElement2d bigRect;
+        bigRect.id = QStringLiteral("YARD");
+        bigRect.kind = QStringLiteral("rect");
+        bigRect.boundsMm = {0.0, 0.0, 120000.0, 80000.0};
+        bigScene.boundaries = {bigRect};
+        bigScene.sheet.preferredFormat = QStringLiteral("AUTO");
+        QVERIFY2(AiLayout2dEngine::compose(bigScene, nullptr, &err), qPrintable(err));
+        QVERIFY(bigScene.sheet.resolvedScaleDenom >= 100.0);
+        QVERIFY((bigScene.totalBoundsMm.widthMm() / bigScene.sheet.resolvedScaleDenom) <=
+                bigScene.sheet.viewportPaperRectMm.widthMm() + 1.0);
+    }
+
+    // (c) AiSheetOverrides shifts, relabels, and hides semantic annotations
+    {
+        AiLayout2dScene ovScene = scene;
+        AiSheetOverrides ov;
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("callout:unit:A1"), QStringLiteral("Лист 1"),
+            250.0, -150.0, true, QStringLiteral("Насос БН-1 (перенос)"), false, QString()
+        });
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("callout:unit:A2"), QStringLiteral("Лист 1"),
+            0.0, 0.0, false, QString(), true, QString()
+        });
+        QVERIFY2(AiLayout2dEngine::compose(ovScene, &ov, &err), qPrintable(err));
+        QCOMPARE(ovScene.annotations[0].text, QStringLiteral("Насос БН-1 (перенос)"));
+        QCOMPARE(ovScene.annotations[1].hidden, true);
+        const QJsonArray emittedAnns = ovScene.toLayoutSceneJson().value(QStringLiteral("annotations")).toArray();
+        QCOMPARE(emittedAnns.size(), 2); // hidden A2 omitted!
+    }
+}
+
+void tst_AiTwin::testSync05AecProjectorAndBuildDwgFromTwin()
+{
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY2(!exPath.isEmpty(), "examples/house_2f_pilot/00_Brief/project_twin.example.json not found");
+
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    const AiIrValidationReport val = ir.validate();
+    QVERIFY2(val.ok, qPrintable(QJsonDocument(val.toJson()).toJson(QJsonDocument::Compact)));
+
+    // 1. Success: Layer 2 projection for L1 and L2 (0 door clashes, strictly exterior dims, IR_* layers, stair clear)
+    for (const QString &lvl : {QStringLiteral("L1"), QStringLiteral("L2")}) {
+        AiTwinProjectionOptions opts;
+        opts.levelId = lvl;
+        opts.discipline = QStringLiteral("AR");
+        opts.sheetFormat = QStringLiteral("A2");
+        opts.landscape = true;
+
+        AiLayout2dScene scene;
+        QVERIFY2(AiTwinDwgProjector::projectPlan(ir, opts, scene, nullptr, &err), qPrintable(err));
+        QVERIFY2(scene.clearanceClashes.isEmpty(),
+                 qPrintable(QStringLiteral("Unexpected clearance clashes on %1: %2")
+                                .arg(lvl).arg(scene.clearanceClashes.size())));
+        QVERIFY(!scene.boundaries.isEmpty());
+        QVERIFY(scene.sheet.viewportPaperRectMm.isValid());
+
+        // Verify ALL semantic elements use IR_* layers
+        QVERIFY(scene.datumGrid.layer.startsWith(QLatin1String("IR_")));
+        for (const AiBoundaryElement2d &b : scene.boundaries) {
+            QVERIFY2(b.layer.startsWith(QLatin1String("IR_")), qPrintable(b.layer));
+        }
+        for (const AiClearanceEnvelope2d &c : scene.clearances) {
+            QVERIFY2(c.layer.startsWith(QLatin1String("IR_")), qPrintable(c.layer));
+        }
+        for (const AiDimensionChain2d &dc : scene.dimensionChains) {
+            QVERIFY2(dc.layer.startsWith(QLatin1String("IR_")), qPrintable(dc.layer));
+            // Strictly exterior dimension chains (never inside contentBoundsMm!)
+            if (dc.side == QLatin1String("bottom")) {
+                QVERIFY2(dc.resolvedOffsetCoordMm < scene.contentBoundsMm.minY - 10.0,
+                         qPrintable(QStringLiteral("Internal bottom dim chain on %1").arg(lvl)));
+            } else if (dc.side == QLatin1String("top")) {
+                QVERIFY(dc.resolvedOffsetCoordMm > scene.contentBoundsMm.maxY + 10.0);
+            } else if (dc.side == QLatin1String("left")) {
+                QVERIFY2(dc.resolvedOffsetCoordMm < scene.contentBoundsMm.minX - 10.0,
+                         qPrintable(QStringLiteral("Internal left dim chain on %1").arg(lvl)));
+            } else if (dc.side == QLatin1String("right")) {
+                QVERIFY(dc.resolvedOffsetCoordMm > scene.contentBoundsMm.maxX + 10.0);
+            }
+        }
+
+        if (lvl == QLatin1String("L1")) {
+            QCOMPARE(scene.clearances.size(), 3); // DN_1, D_102, D_106
+            bool verifiedR102OutsideStair = false;
+            for (const AiAnnotationItem2d &a : scene.annotations) {
+                QVERIFY2(a.layer.startsWith(QLatin1String("IR_")), qPrintable(a.layer));
+                if (a.id == QLatin1String("room_tag:R102")) {
+                    // Must NOT sit inside SHAFT_STAIR [4325..7075, 4325..8800]
+                    QVERIFY2(a.placedPosMm.yMm < 4325.0,
+                             qPrintable(QStringLiteral("R102 tag placed inside stair shaft y=%1").arg(a.placedPosMm.yMm)));
+                    verifiedR102OutsideStair = true;
+                }
+            }
+            QVERIFY(verifiedR102OutsideStair);
+
+            bool foundStairWithEmptyMark = false;
+            for (const AiLayoutSpecialElement2d &sp : scene.specialElements) {
+                QVERIFY(sp.layer.startsWith(QLatin1String("IR_")));
+                if (sp.id == QLatin1String("SHAFT_STAIR")) {
+                    QVERIFY(sp.props.value(QStringLiteral("mark")).toString().isEmpty());
+                    foundStairWithEmptyMark = true;
+                }
+            }
+            QVERIFY(foundStairWithEmptyMark);
+        }
+    }
+
+    // 2. End-to-end tool build_dwg_from_twin -> real DWG + quality_report gate
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString outDwg = QDir(tmp.path()).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    // Schema registration and ReadOnly access denial check
+    bool foundSchema = false;
+    for (const QJsonValue &v : svc.openAiToolDefinitions(false)) {
+        const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+        if (fn.value(QStringLiteral("name")).toString() == QLatin1String("build_dwg_from_twin")) {
+            foundSchema = true;
+            break;
+        }
+    }
+    QVERIFY(foundSchema);
+    QVERIFY(!svc.isReadOnlyTool(QStringLiteral("build_dwg_from_twin")));
+
+    const QJsonObject deniedResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{{QStringLiteral("file_path"), exPath}, {QStringLiteral("output_path"), outDwg}},
+        roCtx);
+    QVERIFY(!deniedResp.value(QStringLiteral("ok")).toBool(true));
+
+    // Success build on L1
+    const QJsonObject okResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), exPath},
+            {QStringLiteral("level"), QStringLiteral("L1")},
+            {QStringLiteral("discipline"), QStringLiteral("AR")},
+            {QStringLiteral("sheet_format"), QStringLiteral("A2")},
+            {QStringLiteral("landscape"), true},
+            {QStringLiteral("sheet_code"), QStringLiteral("2026-ИЖС-01-АР")},
+            {QStringLiteral("title"), QStringLiteral("План 1-го этажа на отм. 0.000")},
+            {QStringLiteral("output_path"), outDwg},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(okResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(okResp).toJson(QJsonDocument::Compact))));
+    QVERIFY2(QFileInfo::exists(outDwg) && QFileInfo(outDwg).size() > 2048, "Generated AR_01_Plan_1F.dwg missing");
+
+    const QJsonObject resObj = okResp.value(QStringLiteral("result")).toObject();
+    const QJsonObject tp = resObj.value(QStringLiteral("twin_projection")).toObject();
+    QCOMPARE(tp.value(QStringLiteral("level")).toString(), QStringLiteral("L1"));
+    QCOMPARE(tp.value(QStringLiteral("clearance_clashes_count")).toInt(-1), 0);
+
+    const QJsonObject qr = resObj.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(qr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(qr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(qr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+    QCOMPARE(qr.value(QStringLiteral("overlapping_dimensions")).toInt(-1), 0);
+
+    // 3. Error cases: unknown level, invalid twin validation failure, and strict door clash abort
+    {
+        const QJsonObject badLevel = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), exPath},
+                {QStringLiteral("level"), QStringLiteral("L99")},
+                {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("bad_lvl.dwg"))},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY(!badLevel.value(QStringLiteral("ok")).toBool(true));
+
+        AiBuildingIr brokenIr = ir;
+        brokenIr.openings[0].offsetMm = 999999.0; // out of wall bounds -> Rule 4 error
+        const QJsonObject badTwin = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("twin_json"), brokenIr.toJson(true)},
+                {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("bad_twin.dwg"))},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY(!badTwin.value(QStringLiteral("ok")).toBool(true));
+        QVERIFY(!badTwin.value(QStringLiteral("validation")).toObject().value(QStringLiteral("ok")).toBool(true));
+
+        AiBuildingIr clashIr = ir;
+        for (AiBuildingOpening &o : clashIr.openings) {
+            if (o.id == QLatin1String("D_102")) {
+                o.swing = QStringLiteral("right");
+                o.widthMm = 1700.0;
+            } else if (o.id == QLatin1String("D_106")) {
+                o.swing = QStringLiteral("left");
+                o.widthMm = 1700.0;
+            }
+        }
+        const QJsonObject clashResp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("twin_json"), clashIr.toJson(true)},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("fail_on_clearance_clash"), true},
+                {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("clash.dwg"))},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY(!clashResp.value(QStringLiteral("ok")).toBool(true));
+        QVERIFY(!clashResp.value(QStringLiteral("clearance_clashes")).toArray().isEmpty());
+    }
+
+    // 4. Boundary / edge cases: sheet_overrides.json + non-AEC fallback projection
+    {
+        const QString ovPath = QDir(tmp.path()).filePath(QStringLiteral("sheet_overrides.json"));
+        AiSheetOverrides ov;
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("room_tag:R101"), QStringLiteral("Лист 1"),
+            120.0, 80.0, true, QString(), false, QString()
+        });
+        ov.upsertOverride(AiSheetAnnotationOverride{
+            QStringLiteral("opening_mark:WIN_1_S1"), QStringLiteral("Лист 1"),
+            0.0, 0.0, false, QString(), true, QString()
+        });
+        QVERIFY2(ov.saveToFile(ovPath, &err), qPrintable(err));
+
+        const QString ovDwg = QDir(tmp.path()).filePath(QStringLiteral("AR_01_Overrides.dwg"));
+        const QJsonObject ovResp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), exPath},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("overrides_path"), ovPath},
+                {QStringLiteral("output_path"), ovDwg},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY2(ovResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(ovResp).toJson(QJsonDocument::Compact))));
+        QCOMPARE(ovResp.value(QStringLiteral("result")).toObject()
+                     .value(QStringLiteral("twin_projection")).toObject()
+                     .value(QStringLiteral("overrides_applied")).toBool(false),
+                 true);
+
+        // Non-AEC twin projection fallback
+        AiBuildingIr mechIr;
+        QVERIFY2(AiBuildingIr::fromJson(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+            {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("MECH-1")}, {QStringLiteral("name"), QStringLiteral("Frame")}}},
+            {QStringLiteral("datums"), QJsonObject{
+                {QStringLiteral("x"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("X0")}, {QStringLiteral("coord_mm"), 0.0}}, QJsonObject{{QStringLiteral("id"), QStringLiteral("X1")}, {QStringLiteral("coord_mm"), 2000.0}}}},
+                {QStringLiteral("y"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("Y0")}, {QStringLiteral("coord_mm"), 0.0}}, QJsonObject{{QStringLiteral("id"), QStringLiteral("Y1")}, {QStringLiteral("coord_mm"), 1200.0}}}}
+            }},
+            {QStringLiteral("nodes"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("BASE")}, {QStringLiteral("kind"), QStringLiteral("plate")}, {QStringLiteral("props"), QJsonObject{{QStringLiteral("bounds_mm"), QJsonArray{0.0, 0.0, 2000.0, 1200.0}}}}}}}
+        }, mechIr, &err), qPrintable(err));
+        AiLayout2dScene mechScene;
+        QVERIFY2(AiTwinDwgProjector::projectPlan(mechIr, AiTwinProjectionOptions{}, mechScene, nullptr, &err), qPrintable(err));
+        QCOMPARE(mechScene.boundaries.size(), 1);
+        QVERIFY(mechScene.clearances.isEmpty());
+    }
+}
+
+void tst_AiTwin::testSync06ExtractTwinFromDwgAndCrossSheetSync()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    // 1. Generate two multi-sheet architectural DWGs from pilot twin
+    const QString dwg1 = QDir(tmp.path()).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    const QString dwg2 = QDir(tmp.path()).filePath(QStringLiteral("01_AR/AR_02_Plan_2F.dwg"));
+    QVERIFY(QDir(tmp.path()).mkpath(QStringLiteral("01_AR")));
+
+    for (const auto &spec : QList<QPair<QString, QString>>{
+             {QStringLiteral("L1"), dwg1},
+             {QStringLiteral("L2"), dwg2}}) {
+        const QJsonObject buildResp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), exPath},
+                {QStringLiteral("level"), spec.first},
+                {QStringLiteral("output_path"), spec.second},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY2(buildResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(buildResp).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(spec.second));
+    }
+
+    // 2. Success: extract_twin_from_dwg merges both sheets into valid project_twin.json with in_sync=true
+    const QString outTwin = QDir(tmp.path()).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    const QJsonObject extResp = svc.executeTool(
+        QStringLiteral("extract_twin_from_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_paths"), QJsonArray{dwg1, dwg2}},
+            {QStringLiteral("output_path"), outTwin},
+            {QStringLiteral("project_root"), tmp.path()},
+            {QStringLiteral("project_id"), QStringLiteral("SYNC06-HOUSE-2F")}
+        },
+        pilotCtx);
+    QVERIFY2(extResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(extResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(outTwin));
+
+    AiBuildingIr extractedIr;
+    QVERIFY2(AiBuildingIr::loadFromFile(outTwin, extractedIr, &err), qPrintable(err));
+    const AiIrValidationReport valRep = extractedIr.validate();
+    QVERIFY2(valRep.ok,
+             qPrintable(QString::fromUtf8(QJsonDocument(valRep.toJson()).toJson(QJsonDocument::Compact))));
+    QCOMPARE(extractedIr.effectiveDomain(), QStringLiteral("aec_building_v1"));
+    QVERIFY2(extractedIr.grid.x.size() >= 2, qPrintable(QString::number(extractedIr.grid.x.size())));
+    QVERIFY2(extractedIr.grid.y.size() >= 2, qPrintable(QString::number(extractedIr.grid.y.size())));
+    QVERIFY(extractedIr.levels.size() >= 2);
+    QVERIFY2(extractedIr.rooms.size() >= 2, qPrintable(QString::number(extractedIr.rooms.size())));
+    QCOMPARE(extractedIr.artifacts.size(), 2);
+
+    const AiProjectSyncReport syncInit = AiProjectTwinSync::checkProjectSyncFromFile(outTwin, tmp.path());
+    QVERIFY2(syncInit.ok, qPrintable(syncInit.error));
+    QVERIFY(syncInit.inSync);
+    QCOMPARE(syncInit.totalArtifacts, 2);
+    QCOMPARE(syncInit.upToDateCount, 2);
+    QCOMPARE(syncInit.staleCount, 0);
+    QCOMPARE(syncInit.missingCount, 0);
+
+    // 3. Cross-sheet drift detection: overwrite second DWG -> checkProjectSync flags out-of-sync
+    {
+        QFile f2(dwg2);
+        QVERIFY(f2.open(QIODevice::WriteOnly | QIODevice::Append));
+        f2.write("SYNC06_MODIFIED_SHEET");
+    }
+    const AiProjectSyncReport syncModified = AiProjectTwinSync::checkProjectSyncFromFile(outTwin, tmp.path());
+    QVERIFY(syncModified.ok);
+    QVERIFY(!syncModified.inSync);
+    QCOMPARE(syncModified.upToDateCount, 1);
+
+    // Also test cross-sheet axis coordinate drift warning in AiTwinDwgExtractor::mergeExtractedPayloads
+    {
+        const QJsonObject pA{
+            {QStringLiteral("file_sha256"), QString(64, QLatin1Char('a'))},
+            {QStringLiteral("project_meta"), QJsonObject{{QStringLiteral("code"), QStringLiteral("DRIFT-1")}}},
+            {QStringLiteral("datums"), QJsonObject{
+                {QStringLiteral("x"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 6000.0}}
+                }},
+                {QStringLiteral("y"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 6000.0}}
+                }}
+            }}
+        };
+        QJsonObject pB = pA;
+        pB.insert(QStringLiteral("file_sha256"), QString(64, QLatin1Char('b')));
+        pB.insert(QStringLiteral("datums"), QJsonObject{
+            {QStringLiteral("x"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 250.0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 6000.0}}
+            }},
+            {QStringLiteral("y"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0.0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 6000.0}}
+            }}
+        });
+        const AiTwinDwgExtractionResult driftRes = AiTwinDwgExtractor::mergeExtractedPayloads(
+            {pA, pB},
+            {QStringLiteral("AR_1F.dwg"), QStringLiteral("AR_2F.dwg")});
+        QVERIFY2(driftRes.ok, qPrintable(driftRes.error));
+        QVERIFY(!driftRes.warnings.isEmpty());
+    }
+
+    // 4. Error & Access Policy cases
+    const QJsonObject emptyArgsErr = svc.executeTool(QStringLiteral("extract_twin_from_dwg"), QJsonObject{}, pilotCtx);
+    QCOMPARE(emptyArgsErr.value(QStringLiteral("ok")).toBool(true), false);
+
+    const QJsonObject missingFileErr = svc.executeTool(
+        QStringLiteral("extract_twin_from_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(tmp.path()).filePath(QStringLiteral("does_not_exist_sync06.dwg"))}},
+        pilotCtx);
+    QCOMPARE(missingFileErr.value(QStringLiteral("ok")).toBool(true), false);
+
+    const QString roOut = QDir(tmp.path()).filePath(QStringLiteral("ro_denied_twin.json"));
+    const QJsonObject roExportDenied = svc.executeTool(
+        QStringLiteral("extract_twin_from_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), dwg1},
+            {QStringLiteral("output_path"), roOut}
+        },
+        roCtx);
+    QCOMPARE(roExportDenied.value(QStringLiteral("ok")).toBool(true), false);
+    QCOMPARE(roExportDenied.value(QStringLiteral("denial_code")).toString(), QStringLiteral("local_export_forbidden"));
+    QVERIFY(!QFileInfo::exists(roOut));
+
+    const QJsonObject roInMemoryOk = svc.executeTool(
+        QStringLiteral("extract_twin_from_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), dwg1}},
+        roCtx);
+    QVERIFY2(roInMemoryOk.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(roInMemoryOk).toJson(QJsonDocument::Compact))));
+    QVERIFY(!roInMemoryOk.value(QStringLiteral("result")).toObject()
+                 .value(QStringLiteral("twin_json")).toObject().isEmpty());
+
+    // 5. Edge case: bare minimal DWG (no grid axes, rooms, stamps, or tables)
+    const QString bareDwg = QDir(tmp.path()).filePath(QStringLiteral("sync06_bare_edge.dwg"));
+    const QJsonObject bareBuilt = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), bareDwg},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("cad_script"), QStringLiteral("cad.line(0, 0, 500, 0);")}
+    });
+    QVERIFY2(bareBuilt.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(bareBuilt).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject bareExtResp = svc.executeTool(
+        QStringLiteral("extract_twin_from_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), bareDwg}},
+        pilotCtx);
+    QVERIFY2(bareExtResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(bareExtResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject bareTwinJson = bareExtResp.value(QStringLiteral("result")).toObject()
+        .value(QStringLiteral("twin_json")).toObject();
+    AiBuildingIr bareIr;
+    QVERIFY2(AiBuildingIr::fromJson(bareTwinJson, bareIr, &err), qPrintable(err));
+    QVERIFY(bareIr.validate().ok);
+    QCOMPARE(bareIr.effectiveDomain(), QStringLiteral("generic"));
+    QCOMPARE(bareIr.artifacts.size(), 1);
+    QCOMPARE(bareIr.artifacts.first().fileSha256.size(), 64);
+}
+
+void tst_AiTwin::testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    QVERIFY(ir.artifacts.size() >= 3);
+
+    QString ar1Id, ar1Rel, boqId, boqRel, pzId, pzRel;
+    for (const AiTwinArtifact &a : ir.artifacts) {
+        if (ar1Id.isEmpty() && a.kind == QLatin1String("dwg") && a.path.contains(QLatin1String("1F"))) {
+            ar1Id = a.logicalId;
+            ar1Rel = a.path;
+        } else if (boqId.isEmpty() && a.kind == QLatin1String("xlsx")) {
+            boqId = a.logicalId;
+            boqRel = a.path;
+        } else if (pzId.isEmpty() && a.kind == QLatin1String("docx")) {
+            pzId = a.logicalId;
+            pzRel = a.path;
+        }
+    }
+    QVERIFY(!ar1Id.isEmpty() && !boqId.isEmpty() && !pzId.isEmpty());
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    const QString ar1Path = QDir(root).filePath(ar1Rel);
+    const QString boqPath = QDir(root).filePath(boqRel);
+    const QString pzPath = QDir(root).filePath(pzRel);
+    QVERIFY(QDir().mkpath(QFileInfo(twinPath).absolutePath()));
+    QVERIFY(QDir().mkpath(QFileInfo(ar1Path).absolutePath()));
+    QVERIFY(QDir().mkpath(QFileInfo(boqPath).absolutePath()));
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    // 1. Build initial AR_01 DWG from twin and add engineer custom non-IR_* layer content
+    const QString ar1Raw = QDir(root).filePath(QStringLiteral("01_AR/AR_01_raw.dwg"));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+    const QJsonObject initBuilt = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("level"), QStringLiteral("L1")},
+            {QStringLiteral("output_path"), ar1Raw},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(initBuilt.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(initBuilt).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject addUserLayerRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+        {QStringLiteral("file_path"), ar1Raw},
+        {QStringLiteral("output_path"), ar1Path},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("cad_script"), QStringLiteral(
+            "cad.layer('USER_CUSTOM_NOTES', 3, 0.25);"
+            "cad.setLayer('USER_CUSTOM_NOTES');"
+            "cad.line(100, 100, 900, 100);"
+            "cad.text(250, 250, 'MANUAL_ENGINEER_NOTE', 150);")}
+    });
+    QVERIFY2(addUserLayerRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(addUserLayerRes).toJson(QJsonDocument::Compact))));
+    QFile::remove(ar1Raw);
+
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, ar1Id, root, &err), qPrintable(err));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    // 2. Shift exterior axis В outward (+300 mm, keeping SHAFT_STAIR clear) -> twin diverges from AR_01 + BOQ + PZ
+    bool shifted = false;
+    for (AiGridAxis &ay : ir.grid.y) {
+        if (ay.id == QStringLiteral("В")) {
+            ay.coordMm = 9300.0;
+            shifted = true;
+            break;
+        }
+    }
+    QVERIFY(shifted);
+    QVERIFY2(ir.validate().ok, qPrintable(QString::fromUtf8(QJsonDocument(ir.validate().toJson()).toJson(QJsonDocument::Compact))));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    const QString preDwgSha = AiProjectTwinSync::computeFileSha256(ar1Path, &err);
+    QVERIFY(!preDwgSha.isEmpty());
+
+    // 3. Dry-run plans cascade without touching disk
+    const QJsonObject dryRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("dry_run"), true}
+        },
+        pilotCtx);
+    QVERIFY2(dryRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(dryRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject dryObj = dryRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(dryObj.value(QStringLiteral("mode")).toString(), QStringLiteral("dry_run"));
+    QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Path), preDwgSha);
+
+    // ReadOnly permits dry_run, forbids apply=true
+    const QJsonObject roDryOk = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{{QStringLiteral("file_path"), twinPath}, {QStringLiteral("dry_run"), true}},
+        roCtx);
+    QVERIFY2(roDryOk.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(roDryOk).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject roApplyDeny = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{{QStringLiteral("file_path"), twinPath}, {QStringLiteral("apply"), true}},
+        roCtx);
+    QCOMPARE(roApplyDeny.value(QStringLiteral("ok")).toBool(true), false);
+    QCOMPARE(roApplyDeny.value(QStringLiteral("denial_code")).toString(), QStringLiteral("local_export_forbidden"));
+    QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Path), preDwgSha);
+
+    // 4. Cancelled AiRunContext stops cascade cleanly without touching files
+    {
+        AiRunContext cancelCtx = AiRunContext::create(QStringLiteral("local_pilot"), pilotCtx);
+        cancelCtx.cancel();
+        AiCascadeExecutionOptions cOpts;
+        cOpts.applyChanges = true;
+        cOpts.filterLogicalIds = QStringList{ar1Id};
+        const AiCascadeExecutionReport cRep = AiProjectTwinSync::propagateProjectChanges(twinPath, cancelCtx, cOpts);
+        QCOMPARE(cRep.ok, false);
+        QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Path), preDwgSha);
+    }
+
+    // 5. Success apply: regenerates AR_01 (preserving USER_CUSTOM_NOTES), BOQ XLSX, PZ DOCX via AiDraftTransaction
+    const QJsonObject applyRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{ar1Id, boqId, pzId}},
+            {QStringLiteral("apply"), true}
+        },
+        pilotCtx);
+    QVERIFY2(applyRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(applyRes).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject appObj = applyRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(appObj.value(QStringLiteral("mode")).toString(), QStringLiteral("applied"));
+    QCOMPARE(appObj.value(QStringLiteral("applied_count")).toInt(), 3);
+    QCOMPARE(appObj.value(QStringLiteral("failed_count")).toInt(), 0);
+    QCOMPARE(appObj.value(QStringLiteral("twin_updated")).toBool(), true);
+    QVERIFY(QFileInfo::exists(ar1Path));
+    QVERIFY(QFileInfo::exists(boqPath));
+    QVERIFY(QFileInfo::exists(pzPath));
+    QVERIFY(AiProjectTwinSync::computeFileSha256(ar1Path) != preDwgSha);
+
+    const QJsonArray stepArr = appObj.value(QStringLiteral("steps")).toArray();
+    QCOMPARE(stepArr.size(), 3);
+    QJsonObject dwgStep;
+    for (const QJsonValue &sv : stepArr) {
+        const QJsonObject so = sv.toObject();
+        QCOMPARE(so.value(QStringLiteral("status")).toString(), QStringLiteral("applied"));
+        QVERIFY(!so.value(QStringLiteral("transaction_id")).toString().isEmpty());
+        QVERIFY(QFileInfo::exists(so.value(QStringLiteral("journal_path")).toString()));
+        if (so.value(QStringLiteral("logical_id")).toString() == ar1Id) {
+            dwgStep = so;
+        }
+    }
+    QCOMPARE(dwgStep.value(QStringLiteral("ir_merge_applied")).toBool(), true);
+    QVERIFY(dwgStep.value(QStringLiteral("removed_ir_entities")).toInt() >= 1);
+    QVERIFY(dwgStep.value(QStringLiteral("preserved_user_entities")).toInt() >= 2);
+    QStringList preservedLayers;
+    for (const QJsonValue &lv : dwgStep.value(QStringLiteral("preserved_user_layers")).toArray()) {
+        preservedLayers.append(lv.toString().toUpper());
+    }
+    QVERIFY(preservedLayers.contains(QStringLiteral("USER_CUSTOM_NOTES")));
+
+    // Inspect updated DWG directly: non-IR_* layer & manual engineer note MUST remain intact
+    const QJsonObject inspRes = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), ar1Path},
+        {QStringLiteral("include_text_samples"), true}
+    });
+    QVERIFY2(inspRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(inspRes).toJson(QJsonDocument::Compact))));
+    const QByteArray inspBytes = QJsonDocument(inspRes).toJson(QJsonDocument::Compact);
+    QVERIFY(inspBytes.contains("USER_CUSTOM_NOTES"));
+    QVERIFY(inspBytes.contains("MANUAL_ENGINEER_NOTE"));
+
+    // After selective subset propagation: ar1Id is up_to_date; boqId & pzId are stamped with matching disk SHA-256
+    // (reporting stale_dependency only for sibling DWG dependencies omitted from the logical_ids filter).
+    const AiProjectSyncReport afterSync = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, root);
+    QVERIFY2(afterSync.ok, qPrintable(afterSync.error));
+    for (const AiArtifactSyncStatus &st : afterSync.artifacts) {
+        if (st.logicalId == ar1Id) {
+            QCOMPARE(st.state, QStringLiteral("up_to_date"));
+        } else if (st.logicalId == boqId || st.logicalId == pzId) {
+            QVERIFY(!st.actualFileSha256.isEmpty());
+            QCOMPARE(st.actualFileSha256, st.recordedFileSha256);
+            QCOMPARE(st.recordedSourceIrSha256, afterSync.currentIrSha256);
+            QCOMPARE(st.state, QStringLiteral("stale_dependency"));
+        }
+    }
+
+    // 6. Edge case: re-running propagate_project_changes on already up-to-date artifact is a clean no-op
+    const QJsonObject noopRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{ar1Id}},
+            {QStringLiteral("apply"), true}
+        },
+        pilotCtx);
+    QVERIFY2(noopRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(noopRes).toJson(QJsonDocument::Compact))));
+    QCOMPARE(noopRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("applied_count")).toInt(-1), 0);
+
+    // 7. Error cases: unknown logical_id & missing twin file
+    const QJsonObject badIdRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{QStringLiteral("unknown_art_999")}},
+            {QStringLiteral("dry_run"), true}
+        },
+        pilotCtx);
+    QCOMPARE(badIdRes.value(QStringLiteral("ok")).toBool(true), false);
+
+    const QJsonObject missingTwinRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("missing_twin.json"))}},
+        pilotCtx);
+    QCOMPARE(missingTwinRes.value(QStringLiteral("ok")).toBool(true), false);
+}
+
+void tst_AiTwin::testCadx02Project2dElevationsAndSectionsFromTwin()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString twinPath = QDir(tmp.path()).filePath(QStringLiteral("project_twin.json"));
+    QVERIFY(QFile::copy(exPath, twinPath));
+
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Success (multi_sheet, RU_GOST): 1 section + 4 facades on 5 sheets with high quality score
+    const QString multiDwg = QDir(tmp.path()).filePath(QStringLiteral("pilot_sec_fac_multi.dwg"));
+    const QJsonObject multiResp = svc.executeTool(
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("output_path"), multiDwg},
+            {QStringLiteral("layout_mode"), QStringLiteral("multi_sheet")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(multiResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(multiResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(multiDwg));
+
+    const QJsonObject multiRes = multiResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(multiRes.value(QStringLiteral("sheets_created")).toArray().size(), 5);
+    QCOMPARE(multiRes.value(QStringLiteral("twin_projection")).toObject().value(QStringLiteral("views_count")).toInt(-1), 5);
+    const QJsonObject multiQr = multiRes.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(multiQr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(multiQr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(multiQr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+
+    const QJsonObject multiInsp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), multiDwg}
+    });
+    QVERIFY2(multiInsp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(multiInsp.value(QStringLiteral("error")).toString()));
+    const QByteArray multiBytes = QJsonDocument(multiInsp).toJson(QJsonDocument::Compact);
+    QVERIFY(multiBytes.contains("SPDS_LEVEL_MARK"));
+    QVERIFY(multiBytes.contains("AR_WINDOW_ELEV"));
+    QVERIFY(multiBytes.contains("AR_DOOR_ELEV"));
+
+    // 2. Success (single_sheet + ISO_5457 profile)
+    const QString twinIsoPath = QDir(tmp.path()).filePath(QStringLiteral("project_twin_iso.json"));
+    {
+        QFile f(twinPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+        QVERIFY(doc.isObject());
+        QJsonObject rootObj = doc.object();
+        QJsonObject proj = rootObj.value(QStringLiteral("project")).toObject();
+        proj.insert(QStringLiteral("standards_profile"), QStringLiteral("ISO_5457"));
+        rootObj.insert(QStringLiteral("project"), proj);
+        QVERIFY(writeTextFile(twinIsoPath, QJsonDocument(rootObj).toJson(QJsonDocument::Indented)));
+    }
+
+    const QString isoSingleDwg = QDir(tmp.path()).filePath(QStringLiteral("pilot_sec_fac_iso_single.dwg"));
+    const QJsonObject isoResp = svc.executeTool(
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinIsoPath},
+            {QStringLiteral("output_path"), isoSingleDwg},
+            {QStringLiteral("layout_mode"), QStringLiteral("single_sheet")},
+            {QStringLiteral("sheet_format"), QStringLiteral("A1")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(isoResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(isoResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(isoSingleDwg));
+    QCOMPARE(isoResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets_created")).toArray().size(), 1);
+
+    const QJsonObject isoInsp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), isoSingleDwg}
+    });
+    QVERIFY(isoInsp.value(QStringLiteral("ok")).toBool(false));
+    const QByteArray isoBytes = QJsonDocument(isoInsp).toJson(QJsonDocument::Compact);
+    QVERIFY(isoBytes.contains("ISO_LEVEL_MARK"));
+    QVERIFY(isoBytes.contains("ISO_AXIS_BUBBLE"));
+
+    // 3. Success via build_dwg_from_twin with view_kind="section" and view_kind="facade_south"
+    const QString secOnlyDwg = QDir(tmp.path()).filePath(QStringLiteral("twin_sec_only.dwg"));
+    const QJsonObject secOnlyResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("view_kind"), QStringLiteral("section")},
+            {QStringLiteral("output_path"), secOnlyDwg},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(secOnlyResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(secOnlyResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(secOnlyDwg));
+
+    const QString facSouthDwg = QDir(tmp.path()).filePath(QStringLiteral("twin_fac_south.dwg"));
+    const QJsonObject facSouthResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("view_kind"), QStringLiteral("facade_south")},
+            {QStringLiteral("output_path"), facSouthDwg},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(facSouthResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(facSouthResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(facSouthDwg));
+
+    // 4. Error & edge cases: bad layout_mode, bad section_axis, bad view_kind, missing twin file
+    QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
+                             QJsonObject{{QStringLiteral("file_path"), twinPath},
+                                         {QStringLiteral("layout_mode"), QStringLiteral("bad_layout_mode")},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_mode.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
+                             QJsonObject{{QStringLiteral("file_path"), twinPath},
+                                         {QStringLiteral("section_axis"), QStringLiteral("z")},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_axis.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(svc.executeTool(QStringLiteral("build_dwg_from_twin"),
+                             QJsonObject{{QStringLiteral("file_path"), twinPath},
+                                         {QStringLiteral("view_kind"), QStringLiteral("axonometric_invalid")},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_vk.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
+                             QJsonObject{{QStringLiteral("file_path"), QDir(tmp.path()).filePath(QStringLiteral("no_such_twin.json"))},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_missing.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
 }
 
 QTEST_MAIN(tst_AiTwin)

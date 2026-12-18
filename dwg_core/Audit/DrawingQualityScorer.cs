@@ -5,6 +5,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Objects;
+using ACadSharp.Tables;
 using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
@@ -24,8 +25,32 @@ namespace AiDwgCore.Audit
     /// </summary>
     internal static class DrawingQualityScorer
     {
+        private static DrawingStandardProfile InferProfileForLayout(BlockRecord block, DrawingStandardProfile explicitProfile)
+        {
+            if (explicitProfile != null)
+                return explicitProfile;
+            if (block?.Entities != null)
+            {
+                foreach (var ins in block.Entities.OfType<Insert>())
+                {
+                    string bn = ins.Block?.Name ?? "";
+                    if (bn.IndexOf("ISO7200", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return DrawingStandardProfile.CreateIso5457Default();
+                    if (bn.IndexOf("ASME_Y14", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return DrawingStandardProfile.CreateAsmeY14Default();
+                    if (bn.IndexOf("UNIV_Title", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return DrawingStandardProfile.CreateUniversalDefault();
+                }
+            }
+            return DrawingStandardProfile.CreateGostSpdsDefault();
+        }
+
         public static JObject EvaluateFile(JObject req)
         {
+            DrawingStandardProfile profile = null;
+            if (req["standard_profile"] != null && req["standard_profile"].Type != JTokenType.Null)
+                profile = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: true);
+
             string filePath = (req.Value<string>("file_path") ?? "").Trim();
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
                 throw new FileNotFoundException("Файл DWG не найден.", filePath);
@@ -34,17 +59,18 @@ namespace AiDwgCore.Audit
             using (XrefResolver.BeginScope(filePath, req))
             {
                 var doc = DwgHelpers.LoadDocument(filePath, warnings);
-                var rep = EvaluateDocument(doc);
+                var rep = EvaluateDocument(doc, profile);
                 rep["parser_warnings"] = new JArray(warnings);
                 return rep;
             }
         }
 
-        public static JObject EvaluateDocument(CadDocument doc)
+        public static JObject EvaluateDocument(CadDocument doc, DrawingStandardProfile profile = null)
         {
             int score = 100;
             var fixes = new List<string>();
             var vpReports = new JArray();
+            double modelMmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
 
             int tableOverflows = 0;
             int paperCollisions = 0;
@@ -55,6 +81,10 @@ namespace AiDwgCore.Audit
             int geometryTextCrossings = 0;
             int overlappingDimensions = 0;
             int orphanRoomTags = 0;
+            int interiorDimChains = 0;
+            int unclosedHatches = 0;
+            int clearanceArcConflicts = 0;
+            int offCenterViewports = 0;
             var crossedLabelSamples = new List<string>();
             var tinyTextSamples = new List<string>();
             var oversizedTextSamples = new List<string>();
@@ -79,12 +109,14 @@ namespace AiDwgCore.Audit
                 return u;
             }
 
-            // 1. ModelSpace bounds, texts, block attributes, walls, dimensions, and structural/schematic line obstacles
+            // 1. ModelSpace bounds, texts, block attributes, walls, dimensions, hatches, clearance arcs, and line obstacles
             var modelBounds = Box2D.Empty;
             var wallEnvelope = Box2D.Empty;
+            var wallBoxes = new List<Box2D>();
             var modelTexts = new List<(Obb2D obb, Box2D aabb, double height, string text, string layer, string handle, bool masked)>();
             var modelAttrBoxes = new List<(Box2D box, string ownerBlock, XY insertPt, string label, string handle)>();
-            var modelLineSegs = new List<(XY a, XY b, Box2D box)>();
+            var modelLineSegs = new List<(XY a, XY b, Box2D box, string layer, string handle)>();
+            var clearanceArcs = new List<(XY center, double radius, double startRad, double sweepRad, Box2D box, string layer, string handle)>();
             var modelTables = new List<Box2D>();
             var linearDims = new List<DimensionLinear>();
 
@@ -96,11 +128,10 @@ namespace AiDwgCore.Audit
 
                 string lyr = ent.Layer?.Name ?? "0";
                 string hStr = DwgHelpers.FormatHandle(ent.Handle);
-                if (b.IsValid && (lyr.IndexOf("Стен", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                  lyr.IndexOf("WALL", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                  lyr.IndexOf("Перегород", StringComparison.OrdinalIgnoreCase) >= 0))
+                if (b.IsValid && DrawingStandardProfile.IsWallLayer(lyr))
                 {
                     wallEnvelope.Include(b);
+                    wallBoxes.Add(b);
                 }
 
                 if (ent is TextEntity te && !string.IsNullOrWhiteSpace(te.Value))
@@ -131,6 +162,20 @@ namespace AiDwgCore.Audit
                     double ds = dAny.Style?.ScaleFactor ?? 0.0;
                     if (ds > 1e-4) dimStyleScales.Add(ds);
                 }
+                else if (ent is Hatch hatch)
+                {
+                    if (!IsHatchClosed(hatch, out string hatchReason))
+                    {
+                        unclosedHatches++;
+                        if (unclosedHatches <= 8)
+                        {
+                            AddIssue("unclosed_hatch", "high", "Model",
+                                new[] { hStr }, b,
+                                $"Незамкнутая штриховка (#{hStr}, слой {lyr}): {hatchReason}",
+                                "Замкните граничный контур штриховки (IsClosed=true или стык вершин <= 2 мм).");
+                        }
+                    }
+                }
                 else if (ent is Insert ins)
                 {
                     string bn = ins.Block?.Name ?? "";
@@ -139,12 +184,46 @@ namespace AiDwgCore.Audit
                         string lbl = string.Join(" ", ins.Attributes.Where(a => !string.IsNullOrWhiteSpace(a?.Value)).Select(a => a.Value.Trim()).Take(2));
                         modelAttrBoxes.Add((b, bn, new XY(ins.InsertPoint.X, ins.InsertPoint.Y), lbl, hStr));
                     }
+                    if (ins.Block?.Entities != null && Math.Abs(ins.XScale) > 1e-4 && Math.Abs(ins.YScale) > 1e-4)
+                    {
+                        double ratio = Math.Abs(ins.XScale) / Math.Abs(ins.YScale);
+                        if (ratio >= 0.8 && ratio <= 1.25)
+                        {
+                            var xf = Xform2D.FromInsert(ins);
+                            double scaleMag = (Math.Abs(ins.XScale) + Math.Abs(ins.YScale)) * 0.5;
+                            foreach (var blkEnt in ins.Block.Entities)
+                            {
+                                if (blkEnt is Arc bArc && bArc.Radius > 1e-3 && !bArc.IsInvisible)
+                                {
+                                    string effLyr = (bArc.Layer == null || string.Equals(bArc.Layer.Name, "0", StringComparison.Ordinal))
+                                        ? lyr
+                                        : bArc.Layer.Name;
+                                    if (IsAuxLayerSkippedForClearanceArc(effLyr)) continue;
+                                    double effR = bArc.Radius * scaleMag;
+                                    double bSweep = bArc.EndAngle - bArc.StartAngle;
+                                    while (bSweep <= 0) bSweep += 2.0 * Math.PI;
+                                    if (!IsClearanceCandidateArc(effR, bSweep)) continue;
+                                    var wCenter = xf.Apply(bArc.Center.X, bArc.Center.Y);
+                                    double bMid = bArc.StartAngle + bSweep * 0.5;
+                                    var wStart = xf.Apply(bArc.Center.X + bArc.Radius * Math.Cos(bArc.StartAngle), bArc.Center.Y + bArc.Radius * Math.Sin(bArc.StartAngle));
+                                    var wMid = xf.Apply(bArc.Center.X + bArc.Radius * Math.Cos(bMid), bArc.Center.Y + bArc.Radius * Math.Sin(bMid));
+                                    var wEnd = xf.Apply(bArc.Center.X + bArc.Radius * Math.Cos(bArc.EndAngle), bArc.Center.Y + bArc.Radius * Math.Sin(bArc.EndAngle));
+                                    ComputeCcwArcFromThreePoints(wCenter, wStart, wMid, wEnd, out double wStartRad, out double wSweepRad);
+                                    if (IsClearanceCandidateArc(effR, wSweepRad))
+                                    {
+                                        var arcBox = new Box2D(wCenter.X - effR, wCenter.Y - effR, wCenter.X + effR, wCenter.Y + effR);
+                                        clearanceArcs.Add((wCenter, effR, wStartRad, wSweepRad, arcBox, effLyr, hStr));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 else if (ent is Line ln && modelLineSegs.Count <= 8000)
                 {
                     if (!IsNonObstacleLayerForTextCrossing(lyr) && b.IsValid)
                     {
-                        modelLineSegs.Add((new XY(ln.StartPoint.X, ln.StartPoint.Y), new XY(ln.EndPoint.X, ln.EndPoint.Y), b));
+                        modelLineSegs.Add((new XY(ln.StartPoint.X, ln.StartPoint.Y), new XY(ln.EndPoint.X, ln.EndPoint.Y), b, lyr, hStr));
                     }
                 }
                 else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
@@ -160,7 +239,30 @@ namespace AiDwgCore.Audit
                             var pa = lwp.Vertices[vi].Location;
                             var pb = lwp.Vertices[(vi + 1) % vc].Location;
                             var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
-                            if (sb.IsValid) modelLineSegs.Add((pa, pb, sb));
+                            if (sb.IsValid) modelLineSegs.Add((pa, pb, sb, lyr, hStr));
+                        }
+                    }
+                }
+                else if (ent is Arc arc && arc.Radius > 1e-3)
+                {
+                    double sweep = arc.EndAngle - arc.StartAngle;
+                    while (sweep <= 0) sweep += 2.0 * Math.PI;
+                    if (IsClearanceCandidateArc(arc.Radius, sweep) && !IsAuxLayerSkippedForClearanceArc(lyr))
+                    {
+                        var acBox = b.IsValid ? b : new Box2D(arc.Center.X - arc.Radius, arc.Center.Y - arc.Radius, arc.Center.X + arc.Radius, arc.Center.Y + arc.Radius);
+                        clearanceArcs.Add((new XY(arc.Center.X, arc.Center.Y), arc.Radius, Wrap0To2Pi(arc.StartAngle), sweep, acBox, lyr, hStr));
+                    }
+                    if (modelLineSegs.Count < 8000 && !IsNonObstacleLayerForTextCrossing(lyr))
+                    {
+                        int steps = Math.Max(4, Math.Min(18, (int)Math.Ceiling(sweep / (Math.PI / 9.0))));
+                        for (int ai = 0; ai < steps; ai++)
+                        {
+                            double a0 = arc.StartAngle + sweep * ((double)ai / steps);
+                            double a1 = arc.StartAngle + sweep * ((double)(ai + 1) / steps);
+                            var pa = new XY(arc.Center.X + arc.Radius * Math.Cos(a0), arc.Center.Y + arc.Radius * Math.Sin(a0));
+                            var pb = new XY(arc.Center.X + arc.Radius * Math.Cos(a1), arc.Center.Y + arc.Radius * Math.Sin(a1));
+                            var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
+                            modelLineSegs.Add((pa, pb, sb, lyr, hStr));
                         }
                     }
                 }
@@ -176,25 +278,7 @@ namespace AiDwgCore.Audit
                             var pa = new XY(cir.Center.X + cir.Radius * Math.Cos(a0), cir.Center.Y + cir.Radius * Math.Sin(a0));
                             var pb = new XY(cir.Center.X + cir.Radius * Math.Cos(a1), cir.Center.Y + cir.Radius * Math.Sin(a1));
                             var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
-                            modelLineSegs.Add((pa, pb, sb));
-                        }
-                    }
-                }
-                else if (ent is Arc arc && arc.Radius > 1e-3 && modelLineSegs.Count < 8000)
-                {
-                    if (!IsNonObstacleLayerForTextCrossing(lyr))
-                    {
-                        double sweep = arc.EndAngle - arc.StartAngle;
-                        while (sweep <= 0) sweep += 2.0 * Math.PI;
-                        int steps = Math.Max(4, Math.Min(18, (int)Math.Ceiling(sweep / (Math.PI / 9.0))));
-                        for (int ai = 0; ai < steps; ai++)
-                        {
-                            double a0 = arc.StartAngle + sweep * ((double)ai / steps);
-                            double a1 = arc.StartAngle + sweep * ((double)(ai + 1) / steps);
-                            var pa = new XY(arc.Center.X + arc.Radius * Math.Cos(a0), arc.Center.Y + arc.Radius * Math.Sin(a0));
-                            var pb = new XY(arc.Center.X + arc.Radius * Math.Cos(a1), arc.Center.Y + arc.Radius * Math.Sin(a1));
-                            var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
-                            modelLineSegs.Add((pa, pb, sb));
+                            modelLineSegs.Add((pa, pb, sb, lyr, hStr));
                         }
                     }
                 }
@@ -366,22 +450,168 @@ namespace AiDwgCore.Audit
                 }
             }
 
-            // 2. Paper Space sheets: Viewport framing, Paper Space table/notes/stamp/border collisions, & accurate tiny text
-            foreach (var lay in DwgHelpers.GetLayouts(doc).Where(l => l.IsPaperSpace))
+            // Check interior dimension chains placed strictly inside a dense contour/wall envelope when exterior space is available
+            var rawClusters = new List<Box2D>();
+            if (wallBoxes.Count > 0)
+                rawClusters.AddRange(wallBoxes);
+            else if (modelLineSegs.Count >= 8)
+                rawClusters.AddRange(modelLineSegs.Select(s => s.box));
+
+            var solidEnvs = new List<Box2D>();
+            foreach (var rc in rawClusters)
             {
+                if (!rc.IsValid) continue;
+                Box2D merged = rc;
+                bool changed;
+                do
+                {
+                    changed = false;
+                    var padded = merged.Inflate(4500.0);
+                    for (int ci = solidEnvs.Count - 1; ci >= 0; ci--)
+                    {
+                        if (padded.Intersects(solidEnvs[ci]))
+                        {
+                            merged.Include(solidEnvs[ci]);
+                            solidEnvs.RemoveAt(ci);
+                            changed = true;
+                        }
+                    }
+                } while (changed);
+                solidEnvs.Add(merged);
+            }
+            solidEnvs = solidEnvs.Where(se => se.IsValid && se.Width > 800.0 && se.Height > 800.0).ToList();
+
+            if (solidEnvs.Count > 0 && linearDims.Count > 0 && linearDims.Count <= 400)
+            {
+                foreach (var d in linearDims)
+                {
+                    bool isHoriz = Math.Abs(Math.Sin(d.Rotation)) < 0.5;
+                    double dMin = isHoriz ? Math.Min(d.FirstPoint.X, d.SecondPoint.X) : Math.Min(d.FirstPoint.Y, d.SecondPoint.Y);
+                    double dMax = isHoriz ? Math.Max(d.FirstPoint.X, d.SecondPoint.X) : Math.Max(d.FirstPoint.Y, d.SecondPoint.Y);
+                    if (dMax - dMin < 100.0) continue;
+                    var dimMid = isHoriz
+                        ? new XY((d.FirstPoint.X + d.SecondPoint.X) * 0.5, d.DefinitionPoint.Y)
+                        : new XY(d.DefinitionPoint.X, (d.FirstPoint.Y + d.SecondPoint.Y) * 0.5);
+
+                    foreach (var solidEnv in solidEnvs)
+                    {
+                        double insetX = Math.Min(350.0, solidEnv.Width * 0.14);
+                        double insetY = Math.Min(350.0, solidEnv.Height * 0.14);
+                        var innerZone = new Box2D(
+                            solidEnv.MinX + insetX, solidEnv.MinY + insetY,
+                            solidEnv.MaxX - insetX, solidEnv.MaxY - insetY);
+                        if (!innerZone.IsValid || innerZone.Width <= 400.0 || innerZone.Height <= 400.0)
+                            continue;
+                        bool spanInside = isHoriz
+                            ? (dMin >= solidEnv.MinX - 50.0 && dMax <= solidEnv.MaxX + 50.0)
+                            : (dMin >= solidEnv.MinY - 50.0 && dMax <= solidEnv.MaxY + 50.0);
+                        if (spanInside && innerZone.Contains(dimMid.X, dimMid.Y))
+                        {
+                            interiorDimChains++;
+                            if (interiorDimChains <= 8)
+                            {
+                                string dHdl = DwgHelpers.FormatHandle(d.Handle);
+                                var dBox = Box2D.Empty;
+                                dBox.Include(new XY(d.FirstPoint.X, d.FirstPoint.Y));
+                                dBox.Include(new XY(d.SecondPoint.X, d.SecondPoint.Y));
+                                dBox.Include(new XY(d.DefinitionPoint.X, d.DefinitionPoint.Y));
+                                AddIssue("interior_dimension_chain", "medium", "Model",
+                                    new[] { dHdl }, dBox,
+                                    $"Внутренняя размерная цепочка (#{dHdl}) внутри плотного контура",
+                                    "Вынесите размерную цепь ярусами за внешний габарит контура/осей.");
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Check 90-degree clearance/door swing arcs (R=400..1500 mm) vs solid segments and pairwise overlaps
+            if (clearanceArcs.Count > 0)
+            {
+                if (modelLineSegs.Count > 0 && modelLineSegs.Count <= 8000)
+                {
+                    var clearanceSegTree = RTree2D<int>.BuildFrom(
+                        modelLineSegs.Select((s, idx) => new RTreeEntry<int>(s.box, idx)).ToList());
+                    foreach (var ca in clearanceArcs)
+                    {
+                        bool hitSeg = false;
+                        Box2D hitBox = ca.box;
+                        string hitHdl = "";
+                        foreach (var hit in clearanceSegTree.Query(ca.box.Inflate(10.0)))
+                        {
+                            var seg = modelLineSegs[hit.Value];
+                            if (IsDoorOrClearanceLayer(seg.layer)) continue;
+                            if (ca.handle != "0" && seg.handle == ca.handle) continue;
+                            if (SegmentEntersArcSectorInterior(seg.a, seg.b, ca.center, ca.radius, ca.startRad, ca.sweepRad))
+                            {
+                                hitSeg = true;
+                                hitBox = UnionBoxes(ca.box, seg.box);
+                                hitHdl = seg.handle;
+                                break;
+                            }
+                        }
+                        if (hitSeg)
+                        {
+                            clearanceArcConflicts++;
+                            if (clearanceArcConflicts <= 8)
+                            {
+                                AddIssue("clearance_arc_conflict", "high", "Model",
+                                    new[] { ca.handle, hitHdl }, hitBox,
+                                    $"Зона открывания/зазора (R={Math.Round(ca.radius)} мм, #{ca.handle}) пересекает стену/препятствие",
+                                    "Измените направление/ширину открывания двери или сместите препятствие.");
+                            }
+                        }
+                    }
+                }
+
+                for (int i = 0; i < clearanceArcs.Count; i++)
+                {
+                    for (int j = i + 1; j < clearanceArcs.Count; j++)
+                    {
+                        var a = clearanceArcs[i];
+                        var bArc = clearanceArcs[j];
+                        if (!a.box.Intersects(bArc.box)) continue;
+                        if (a.handle != "0" && a.handle == bArc.handle) continue;
+                        if (ArcSectorsOverlapInterior(a.center, a.radius, a.startRad, a.sweepRad,
+                                                      bArc.center, bArc.radius, bArc.startRad, bArc.sweepRad))
+                        {
+                            clearanceArcConflicts++;
+                            if (clearanceArcConflicts <= 8)
+                            {
+                                AddIssue("clearance_arc_conflict", "high", "Model",
+                                    new[] { a.handle, bArc.handle }, UnionBoxes(a.box, bArc.box),
+                                    $"Пересечение дуговых зон открывания (#{a.handle} и #{bArc.handle})",
+                                    "Разнесите полотна или измените сторону открывания одной из дверей.");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Paper Space sheets: Viewport framing, Paper Space table/notes/stamp/border collisions, & accurate tiny text
+            var allPaperLayouts = DwgHelpers.GetLayouts(doc).Where(l => l.IsPaperSpace).ToList();
+            int totalPaperViewports = allPaperLayouts.Sum(l => l.Block.Entities.OfType<Viewport>().Count(v => !v.RepresentsPaper && v.Width > 5 && v.Height > 5));
+            foreach (var lay in allPaperLayouts)
+            {
+                var layProfile = InferProfileForLayout(lay.Block, profile);
                 var ents = lay.Block.Entities.Where(e => e != null && !e.IsInvisible).ToList();
                 var vps = ents.OfType<Viewport>().Where(v => !v.RepresentsPaper && v.Width > 5 && v.Height > 5).ToList();
                 var paperTables = ents.OfType<TableEntity>().ToList();
                 var paperStamps = ents.OfType<Insert>()
-                    .Where(ins => (ins.Block?.Name ?? "").IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0)
+                    .Where(ins => DrawingStandardProfile.IsTitleBlockName(ins.Block?.Name))
                     .ToList();
                 var paperNotes = ents.OfType<MText>()
                     .Where(m => !string.IsNullOrWhiteSpace(DwgHelpers.GetMTextPlain(m)))
                     .ToList();
 
-                // Estimate sheet inner frame bounds from layout limits (Left=20, Right=5, Top=5, Bot=5)
+                // Estimate sheet inner frame bounds from layout limits and active profile margins
                 var sheetInnerFrame = (lay.LayoutObj?.MaxLimits.X > 100 && lay.LayoutObj?.MaxLimits.Y > 100)
-                    ? new Box2D(19.0, 4.0, lay.LayoutObj.MaxLimits.X - 4.0, lay.LayoutObj.MaxLimits.Y - 4.0)
+                    ? new Box2D(
+                        Math.Max(0.0, layProfile.MarginLeftMm - 1.0),
+                        Math.Max(0.0, layProfile.MarginBottomMm - 1.0),
+                        lay.LayoutObj.MaxLimits.X - Math.Max(0.0, layProfile.MarginRightMm - 1.0),
+                        lay.LayoutObj.MaxLimits.Y - Math.Max(0.0, layProfile.MarginTopMm - 1.0))
                     : Box2D.Empty;
 
                 var tableBoxes = new List<(Box2D box, string handle)>();
@@ -485,7 +715,7 @@ namespace AiDwgCore.Audit
                         double visibleW = ix / viewW;
                         double visibleH = iy / viewH;
                         fillRatio = Math.Max(visibleW, visibleH);
-                        if (vps.Count == 1 && (modelBounds.Width > viewW * 1.05 || modelBounds.Height > viewH * 1.05))
+                        if (totalPaperViewports == 1 && (modelBounds.Width > viewW * 1.05 || modelBounds.Height > viewH * 1.05))
                             clipped = true;
                     }
 
@@ -557,28 +787,29 @@ namespace AiDwgCore.Audit
                     }
 
                     // Check scale consistency on single-main-viewport sheets:
-                    // (a) explicit title-block МАСШТАБ attribute vs actual Viewport scale;
+                    // (a) explicit title-block МАСШТАБ/SCALE attribute vs actual Viewport scale;
                     // (b) ModelSpace Dimension annotation scale vs actual Viewport scale (> 2.8x mismatch = unit/scale blunder!)
-                    if (vps.Count == 1 && scaleDenom > 0.05)
+                    double trueScaleDenom = scaleDenom * modelMmPerUnit;
+                    if (vps.Count == 1 && trueScaleDenom > 0.05)
                     {
                         bool reportedStampMismatch = false;
                         foreach (var st in paperStamps)
                         {
                             var scAtt = st.Attributes?.FirstOrDefault(a =>
-                                a != null && string.Equals(a.Tag, "МАСШТАБ", StringComparison.OrdinalIgnoreCase) &&
+                                a != null && DrawingStandardProfile.IsScaleAttributeTag(a.Tag) &&
                                 !string.IsNullOrWhiteSpace(a.Value));
                             if (scAtt != null)
                             {
                                 double stampDenom = GostStandards.ParseScaleDenominator(scAtt.Value, 0.0);
-                                if (stampDenom > 0.05 && Math.Abs(scaleDenom - stampDenom) / Math.Max(scaleDenom, stampDenom) > 0.15)
+                                if (stampDenom > 0.05 && Math.Abs(trueScaleDenom - stampDenom) / Math.Max(trueScaleDenom, stampDenom) > 0.15)
                                 {
                                     scaleMismatches++;
                                     reportedStampMismatch = true;
-                                    string fixMsg = $"Лист «{lay.Name}»: в штампе указан масштаб {GostStandards.FormatScaleLabel(stampDenom)}, но фактический масштаб ВЭ {GostStandards.FormatScaleLabel(scaleDenom)} — согласуйте scale модели и штампа или проверьте единицы детали (мм 1:1).";
+                                    string fixMsg = $"Лист «{lay.Name}»: в штампе указан масштаб {GostStandards.FormatScaleLabel(stampDenom)}, но фактический масштаб ВЭ {GostStandards.FormatScaleLabel(trueScaleDenom)} — согласуйте scale модели и штампа или проверьте единицы детали (мм 1:1).";
                                     fixes.Add(fixMsg);
                                     AddIssue("scale_mismatch", "high", lay.Name,
                                         new[] { vpHdl, DwgHelpers.FormatHandle(st.Handle) }, vpBox,
-                                        $"Несовпадение масштаба штампа ({GostStandards.FormatScaleLabel(stampDenom)}) и ВЭ ({GostStandards.FormatScaleLabel(scaleDenom)})",
+                                        $"Несовпадение масштаба штампа ({GostStandards.FormatScaleLabel(stampDenom)}) и ВЭ ({GostStandards.FormatScaleLabel(trueScaleDenom)})",
                                         fixMsg);
                                     break;
                                 }
@@ -592,11 +823,11 @@ namespace AiDwgCore.Audit
                             if (ratio > 2.8 || ratio < 0.35)
                             {
                                 scaleMismatches++;
-                                string fixMsg = $"Лист «{lay.Name}»: масштаб размеров/аннотаций ({GostStandards.FormatScaleLabel(medDimScale)}) резко не совпадает с масштабом видового экрана ({GostStandards.FormatScaleLabel(scaleDenom)}) — задайте scale='{GostStandards.FormatScaleLabel(scaleDenom)}' (или проверьте единицы координат детали в мм 1:1).";
+                                string fixMsg = $"Лист «{lay.Name}»: масштаб размеров/аннотаций ({GostStandards.FormatScaleLabel(medDimScale * modelMmPerUnit)}) резко не совпадает с масштабом видового экрана ({GostStandards.FormatScaleLabel(trueScaleDenom)}) — задайте scale='{GostStandards.FormatScaleLabel(trueScaleDenom)}' (или проверьте единицы координат детали в мм 1:1).";
                                 fixes.Add(fixMsg);
                                 AddIssue("scale_mismatch", "high", lay.Name,
                                     new[] { vpHdl }, vpBox,
-                                    $"Масштаб размеров ({GostStandards.FormatScaleLabel(medDimScale)}) не совпадает с ВЭ ({GostStandards.FormatScaleLabel(scaleDenom)})",
+                                    $"Масштаб размеров ({GostStandards.FormatScaleLabel(medDimScale * modelMmPerUnit)}) не совпадает с ВЭ ({GostStandards.FormatScaleLabel(trueScaleDenom)})",
                                     fixMsg);
                             }
                         }
@@ -605,7 +836,7 @@ namespace AiDwgCore.Audit
                     vpReports.Add(new JObject
                     {
                         ["layout"] = lay.Name,
-                        ["scale"] = GostStandards.FormatScaleLabel(scaleDenom),
+                        ["scale"] = GostStandards.FormatScaleLabel(trueScaleDenom),
                         ["fill_ratio"] = Math.Round(fillRatio, 2),
                         ["clipped"] = clipped
                     });
@@ -627,6 +858,22 @@ namespace AiDwgCore.Audit
                         AddIssue("viewport_clipped", "high", lay.Name, new[] { vpHdl }, vpBox,
                             $"Модель обрезается видовым экраном на листе «{lay.Name}»",
                             fixMsg);
+                    }
+
+                    if (totalPaperViewports == 1 && !clipped && fillRatio >= 0.14 &&
+                        modelBounds.IsValid && vpModelBox.IsValid && viewW > 1e-4 && viewH > 1e-4)
+                    {
+                        double relDx = Math.Abs(modelBounds.Center.X - vpModelBox.Center.X) / viewW;
+                        double relDy = Math.Abs(modelBounds.Center.Y - vpModelBox.Center.Y) / viewH;
+                        if (relDx > 0.25 || relDy > 0.25)
+                        {
+                            offCenterViewports++;
+                            string fixMsg = $"Лист «{lay.Name}»: вид существенно смещён от центра видового экрана (Δx={Math.Round(relDx * 100)}%, Δy={Math.Round(relDy * 100)}%) — отцентрируйте ViewCenter на модели.";
+                            fixes.Add(fixMsg);
+                            AddIssue("off_center_viewport", "medium", lay.Name, new[] { vpHdl }, vpBox,
+                                $"Смещение вида к краю рамки на листе «{lay.Name}»",
+                                fixMsg);
+                        }
                     }
                 }
             }
@@ -657,6 +904,25 @@ namespace AiDwgCore.Audit
                 score -= Math.Min(20, overlappingDimensions * 5);
                 fixes.Add($"Найдено {overlappingDimensions} накладывающихся размерных цепочек — уберите дублирующиеся размеры или отключите auto_dimension при наличии spds_grid.");
             }
+            if (interiorDimChains > 0)
+            {
+                score -= Math.Min(18, interiorDimChains * 5);
+                fixes.Add($"Найдено {interiorDimChains} размерных цепочек внутри плотного контура — вынесите их ярусами за внешний габарит.");
+            }
+            if (unclosedHatches > 0)
+            {
+                score -= Math.Min(25, unclosedHatches * 10);
+                fixes.Add($"Найдено {unclosedHatches} незамкнутых штриховок в ModelSpace — замкните граничные полилинии/цепочки (IsClosed=true).");
+            }
+            if (clearanceArcConflicts > 0)
+            {
+                score -= Math.Min(30, clearanceArcConflicts * 12);
+                fixes.Add($"Найдено {clearanceArcConflicts} пересечений дуг открывания/зазоров со стенами или другими дверями — проверьте направление swing.");
+            }
+            if (offCenterViewports > 0)
+            {
+                score -= Math.Min(16, offCenterViewports * 8);
+            }
             if (orphanRoomTags > 0)
             {
                 score -= Math.Min(25, orphanRoomTags * 10);
@@ -673,7 +939,7 @@ namespace AiDwgCore.Audit
             {
                 score -= Math.Min(15, oversizedPaperTexts * 4);
                 string oStr = oversizedTextSamples.Count > 0 ? $" ({string.Join(", ", oversizedTextSamples)})" : "";
-                fixes.Add($"Найдено {oversizedPaperTexts} гигантских подписей крупнее 14.5 мм на листе{oStr} (норма ГОСТ 2.5–7 мм) — уменьшите height или согласуйте scale.");
+                fixes.Add($"Найдено {oversizedPaperTexts} гигантских подписей крупнее 14.5 мм на листе{oStr} (норма 2.5–7 мм) — уменьшите height или согласуйте scale.");
             }
             if (scaleMismatches > 0)
             {
@@ -716,6 +982,10 @@ namespace AiDwgCore.Audit
                 ["text_overlaps"] = textOverlaps,
                 ["geometry_text_crossings"] = geometryTextCrossings,
                 ["overlapping_dimensions"] = overlappingDimensions,
+                ["interior_dimension_chains"] = interiorDimChains,
+                ["unclosed_hatches"] = unclosedHatches,
+                ["clearance_arc_conflicts"] = clearanceArcConflicts,
+                ["off_center_viewports"] = offCenterViewports,
                 ["orphan_room_tags"] = orphanRoomTags,
                 ["tiny_paper_texts"] = tinyPaperTexts,
                 ["oversized_paper_texts"] = oversizedPaperTexts,
@@ -728,21 +998,17 @@ namespace AiDwgCore.Audit
         private static bool IsNonObstacleLayerForTextCrossing(string lyr)
         {
             if (string.IsNullOrWhiteSpace(lyr)) return false;
-            return lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            return DrawingStandardProfile.IsLeaderOrCalloutLayer(lyr) ||
+                   DrawingStandardProfile.IsAxisLayer(lyr) ||
+                   DrawingStandardProfile.IsStampOrFrameLayer(lyr) ||
+                   lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Оси", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Ось", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("AXIS", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("AXES", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("GRID", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Сетк", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Размер", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("DIM", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("Помещен", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("ROOM", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("Рамк", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   lyr.IndexOf("BORDER", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    lyr.IndexOf("DEFPOINTS", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
@@ -817,6 +1083,241 @@ namespace AiDwgCore.Audit
                 }
             }
             return overflows;
+        }
+
+        private static bool IsAuxLayerSkippedForClearanceArc(string lyr)
+        {
+            if (string.IsNullOrWhiteSpace(lyr)) return false;
+            return DrawingStandardProfile.IsAxisLayer(lyr) ||
+                   DrawingStandardProfile.IsStampOrFrameLayer(lyr) ||
+                   lyr.IndexOf("Ось", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("AXES", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Сетк", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Размер", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("DIM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("DEFPOINTS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Облак", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Помещен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("ROOM", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsDoorOrClearanceLayer(string lyr)
+        {
+            if (string.IsNullOrWhiteSpace(lyr)) return false;
+            return lyr.IndexOf("Двер", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("DOOR", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Зазор", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("CLEAR", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("Окн", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   lyr.IndexOf("WINDOW", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsClearanceCandidateArc(double radius, double sweepRad)
+        {
+            return radius >= 400.0 && radius <= 1500.0 &&
+                   sweepRad >= (60.0 * Math.PI / 180.0) &&
+                   sweepRad <= (120.0 * Math.PI / 180.0);
+        }
+
+        private static double Wrap0To2Pi(double rad)
+        {
+            double twoPi = 2.0 * Math.PI;
+            double a = rad % twoPi;
+            if (a < 0.0) a += twoPi;
+            return a;
+        }
+
+        private static void ComputeCcwArcFromThreePoints(
+            XY center, XY pStart, XY pMid, XY pEnd,
+            out double startRad, out double sweepRad)
+        {
+            double a0 = Wrap0To2Pi(Math.Atan2(pStart.Y - center.Y, pStart.X - center.X));
+            double am = Wrap0To2Pi(Math.Atan2(pMid.Y - center.Y, pMid.X - center.X));
+            double a1 = Wrap0To2Pi(Math.Atan2(pEnd.Y - center.Y, pEnd.X - center.X));
+            double ccwEnd = Wrap0To2Pi(a1 - a0);
+            double ccwMid = Wrap0To2Pi(am - a0);
+            if (ccwMid <= ccwEnd + 1e-4)
+            {
+                startRad = a0;
+                sweepRad = ccwEnd;
+            }
+            else
+            {
+                startRad = a1;
+                sweepRad = Wrap0To2Pi(a0 - a1);
+            }
+        }
+
+        private static bool PointInArcSectorInterior(XY p, XY center, double radius, double startRad, double sweepRad)
+        {
+            double dx = p.X - center.X, dy = p.Y - center.Y;
+            double r = Math.Sqrt(dx * dx + dy * dy);
+            if (r < 85.0 || r > radius - 45.0) return false;
+            double rel = Wrap0To2Pi(Math.Atan2(dy, dx) - startRad);
+            double angPad = Math.Min(sweepRad * 0.2, 8.0 * Math.PI / 180.0);
+            return rel >= angPad && rel <= sweepRad - angPad;
+        }
+
+        private static bool SegmentEntersArcSectorInterior(XY a, XY b, XY center, double radius, double startRad, double sweepRad)
+        {
+            double len = GeometryMath2D.Distance(a, b);
+            if (len < 20.0) return false;
+            int steps = Math.Max(6, Math.Min(32, (int)Math.Ceiling(len / 35.0)));
+            for (int i = 1; i < steps; i++)
+            {
+                double t = (double)i / steps;
+                var pt = new XY(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+                if (PointInArcSectorInterior(pt, center, radius, startRad, sweepRad))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool ArcSectorsOverlapInterior(
+            XY cA, double rA, double sA, double swA,
+            XY cB, double rB, double sB, double swB)
+        {
+            double[] rFracs = new[] { 0.30, 0.52, 0.72, 0.88 };
+            double[] aFracs = new[] { 0.16, 0.38, 0.62, 0.84 };
+            int hits = 0;
+            for (int ri = 0; ri < rFracs.Length; ri++)
+            {
+                double rr = rA * rFracs[ri];
+                for (int ai = 0; ai < aFracs.Length; ai++)
+                {
+                    double ang = sA + swA * aFracs[ai];
+                    var pt = new XY(cA.X + rr * Math.Cos(ang), cA.Y + rr * Math.Sin(ang));
+                    if (PointInArcSectorInterior(pt, cB, rB, sB, swB))
+                    {
+                        hits++;
+                        if (hits >= 2) return true;
+                    }
+                }
+            }
+            hits = 0;
+            for (int ri = 0; ri < rFracs.Length; ri++)
+            {
+                double rr = rB * rFracs[ri];
+                for (int ai = 0; ai < aFracs.Length; ai++)
+                {
+                    double ang = sB + swB * aFracs[ai];
+                    var pt = new XY(cB.X + rr * Math.Cos(ang), cB.Y + rr * Math.Sin(ang));
+                    if (PointInArcSectorInterior(pt, cA, rA, sA, swA))
+                    {
+                        hits++;
+                        if (hits >= 2) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsHatchClosed(Hatch hatch, out string reason)
+        {
+            reason = "";
+            if (hatch == null || hatch.Paths == null || hatch.Paths.Count == 0)
+            {
+                reason = "отсутствуют контуры границы";
+                return false;
+            }
+            foreach (var bp in hatch.Paths)
+            {
+                if (bp == null || bp.Edges == null || bp.Edges.Count == 0)
+                {
+                    reason = "пустой граничный контур";
+                    return false;
+                }
+                if (bp.Edges.Count == 1 && bp.Edges[0] is Hatch.BoundaryPath.Polyline plEdge)
+                {
+                    if (plEdge.Vertices == null || plEdge.Vertices.Count < 3)
+                    {
+                        reason = "менее 3 вершин полилинии";
+                        return false;
+                    }
+                    if (!plEdge.IsClosed)
+                    {
+                        var p0 = new XY(plEdge.Vertices[0].X, plEdge.Vertices[0].Y);
+                        var pLast = new XY(plEdge.Vertices[plEdge.Vertices.Count - 1].X, plEdge.Vertices[plEdge.Vertices.Count - 1].Y);
+                        if (GeometryMath2D.Distance(p0, pLast) > 2.0)
+                        {
+                            reason = $"разрыв полилинии границы ({Math.Round(GeometryMath2D.Distance(p0, pLast), 1)} мм)";
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+
+                var openEndpoints = new List<XY>();
+                int openSegCount = 0;
+                bool hasUnknownEdge = false;
+                foreach (var edge in bp.Edges)
+                {
+                    if (edge is Hatch.BoundaryPath.Line ln)
+                    {
+                        openEndpoints.Add(ln.Start);
+                        openEndpoints.Add(ln.End);
+                        openSegCount++;
+                    }
+                    else if (edge is Hatch.BoundaryPath.Arc arc)
+                    {
+                        double sw = Math.Abs(arc.EndAngle - arc.StartAngle);
+                        if (sw >= 2.0 * Math.PI - 0.05) continue;
+                        var pts = GeometryMath2D.SampleArc(arc.Center, arc.Radius, arc.StartAngle, arc.EndAngle, arc.CounterClockWise, 16);
+                        if (pts != null && pts.Count >= 2)
+                        {
+                            openEndpoints.Add(pts[0]);
+                            openEndpoints.Add(pts[pts.Count - 1]);
+                            openSegCount++;
+                        }
+                    }
+                    else if (edge is Hatch.BoundaryPath.Polyline pl && pl.Vertices != null && pl.Vertices.Count >= 2)
+                    {
+                        if (!pl.IsClosed)
+                        {
+                            var p0 = new XY(pl.Vertices[0].X, pl.Vertices[0].Y);
+                            var pLast = new XY(pl.Vertices[pl.Vertices.Count - 1].X, pl.Vertices[pl.Vertices.Count - 1].Y);
+                            if (GeometryMath2D.Distance(p0, pLast) > 2.0)
+                            {
+                                openEndpoints.Add(p0);
+                                openEndpoints.Add(pLast);
+                                openSegCount++;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        hasUnknownEdge = true;
+                    }
+                }
+
+                if (hasUnknownEdge) continue;
+                if (openSegCount == 1)
+                {
+                    reason = "одиночный незамкнутый сегмент границы";
+                    return false;
+                }
+                for (int i = 0; i < openEndpoints.Count; i++)
+                {
+                    bool matched = false;
+                    for (int j = 0; j < openEndpoints.Count; j++)
+                    {
+                        if (i == j) continue;
+                        if (GeometryMath2D.Distance(openEndpoints[i], openEndpoints[j]) <= 2.5)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched)
+                    {
+                        reason = "разрыв цепочки рёбер границы > 2.5 мм";
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
     }
 }

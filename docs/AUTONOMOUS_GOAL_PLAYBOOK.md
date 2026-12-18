@@ -6,7 +6,7 @@
 
 ## 1. Как работает конвейер последовательных задач
 
-В одном длинном автономном прогоне агент **не делает всё в одну кучу**, а идёт строго по таблице очереди ниже — **одна карточка за шаг**:
+В одном длинном автономном прогоне агент **не делает всё в одну кучу**, а идёт строго по таблице очереди ниже (`GOAL_QUEUE`) — **одна карточка за шаг**:
 
 1. Берёт первую невыполненную карточку `[ ]` с закрытыми зависимостями и переводит её в `[~]`.
 2. Реализует код и регрессионные тесты строго в границах карточки (`CMakeLists.txt`, `src/core/AiCore.pri`, `src/ui/AiCoreUi.pri`, `dwg_core/AiDwgCore.csproj`, `tools/verify.ps1`).
@@ -18,7 +18,7 @@
      ```
      (полный прогон C# + C++ Desktop + Headless занимает ~3–4 минуты). При падении чинит и повторяет до `0 failed, 0 skipped`.
    - **На облачном агенте (Linux + GitHub Actions)**: локально на Linux доступны лишь статические проверки / чтение кода (Qt 6.10 MSVC + `.NET Framework 4.8` собираются только на Windows-раннере GitHub). Поэтому агент:
-     1) Делает атомарный коммит по карточке в ветку `goal/<stream>` (или `feat/<stream>` — в `.github/workflows/ci-windows.yml` push-триггер включён на `main`, `feat/**` и `goal/**`) и пушит (`git push origin <branch>`).
+     1) Делает атомарный коммит по карточке в ветку `goal/<stream>` (например `goal/wave2-orch-bench` — в `.github/workflows/ci-windows.yml` push-триггер включён на `main`, `feat/**` и `goal/**`) и пушит (`git push origin <branch>`).
      2) Если в окружении агента настроен `gh` CLI (`gh run list` / `gh run watch --exit-status`), он **дожидается результата Windows CI** в реальном времени; при падении скачивает упавший шаг (`gh run view <id> --log-failed`), исправляет ошибку, коммитит и пушит снова.
      3) Когда CI зелёный (или на Windows прошёл `verify.ps1 -Mode All`), отмечает карточку `[x]` с хэшем коммита и **без остановки переходит к следующей карточке**.
 5. **Правило предохранителя (Circuit Breaker)**:
@@ -28,50 +28,66 @@
 
 ---
 
-## 2. Последовательная очередь `/goal` (`GOAL_QUEUE`)
+## 2. Последовательная очередь `/goal` — Волна 2 (`GOAL_QUEUE`)
 
 Правило чтения для агента: выполняй сверху вниз. Статус `[x]` — готово, `[~]` — в работе, `[ ]` — свободно, `[!]` — заблокировано.
 
 | Порядок | ID | Статус | Зависимости | Задача и критерий приёмки (DoD) | Основные файлы |
 |---:|---|---|---|---|---|
-| 1 | `INT-P1` | `[x]` | — | Влита облачная ветка `origin/feat/p1-agent-ui` (`c8f0fb7`: `UI01–UI03` — Agent-First окно, `AiWorkspaceExplorer`, доработки `AiCliSubscriptionBackend`, контекстные артефакты) поверх `main` с сохранением сворачиваемой панели прикреплений, отложенного ревью плана, дедупликации превью и сохранения в прикреплённые папки. Прогон `-Mode All` зелёный. | `app/*`, `src/ui/*`, `src/core/AiCliSubscriptionBackend.*`, `tests/tst_AiDrawingUi.cpp`, `tools/verify.ps1` |
-| 2 | `SYNC04-UI` | `[ ]` | `SYNC01` | Автоматически искать `project_twin.json` при прикреплении папки в `AiChatSessionPane` (`AiProjectTwinSync::findProjectTwinInFolder` + `generateProjectDigest`) и добавлять компактный дайджест (~1–2k токенов) + статус `check_project_sync` в контекст чата. Добавить тест в `tst_AiDrawingUi.cpp` и слот в `tools/verify.ps1`. | `src/ui/AiChatSessionPane.cpp`, `src/core/twin/AiProjectTwinSync.*`, `tests/tst_AiDrawingUi.cpp` |
-| 3 | `SYNC05-CORE` | `[ ]` | `SYNC01–02` | Реализовать **Слой 1 — универсальный движок 2D-компоновки** (отраслево-нейтральный): `DatumGrid` (сетки осей/уровней/баз), `BoundaryElement` (контуры, толщины, штриховки), `ClearanceEnvelope` (общие зоны зазора/открывания), `DimensionChain` (вынос размерных цепей наружу ярусами без наложений), `AnnotationPlacer` (раскладка марок/выносок без пересечения с геометрией) и `SheetComposer` (автомасштаб и центрирование на листе над штампом). Покрыть тестами в `AiCoreTwinTests` и/или `AiDwgCore` self-test. | `src/core/twin/`, `dwg_core/Builder/`, `tests/tst_AiTwin.cpp` |
-| 4 | `SYNC05-AEC` | `[ ]` | `SYNC05-CORE` | Реализовать **Слой 2 — доменный проектор `aec_building_v1`** (детерминированная генерация 2D-плана DWG из валидированного `project_twin.json` поверх Слоя 1) и подключить инструмент `build_dwg_from_twin` (или режим в `AiAgentService`). Обновить промт №1 в `examples/house_2f_pilot/00_Brief/01_prompts_playbook.md`, чтобы пилот дома строился через `project_twin.json` → `validate_project_twin` → `build_dwg_from_twin` (и добавить регрессионный тест без пересечений дверей и внутренних размерных цепей на плане). | `src/core/twin/`, `src/core/AiAgentService.cpp`, `dwg_core/Builder/`, `examples/house_2f_pilot/00_Brief/01_prompts_playbook.md` |
-| 5 | `CADX01-2D` | `[ ]` | — | Для сценария точечного редактирования существующих чужих DWG (без `project_twin.json`): добавить в `DrawingQualityScorer` (`dwg_core`) универсальные 2D-инварианты — пересечение текстовых аннотаций с геометрией, размерные цепи внутри плотного контура при наличии свободного места снаружи, незамкнутые штриховки, пересечение дуговых зон открывания/зазоров (`ARC` 90° радиусом 400–1500 мм) со стенами/линиями, смещение вида к краю рамки листа. Покрыть `dwg_core` self-test + C++ тестом. | `dwg_core/`, `src/core/AiDwgEngine.cpp`, `tests/tst_AiCore.cpp` |
-| 6 | `SYNC06` | `[ ]` | `SYNC02` | Обратный мост `extract_twin_from_dwg`: извлечение сетки осей (`datums`), замкнутых контуров/помещений, вставок блоков и таблиц из существующего DWG в частичный `project_twin.json` для увязки нескольких готовых листов через `check_project_sync`. Покрыть тестами в `tst_AiTwin.cpp`. | `dwg_core/`, `src/core/twin/`, `src/core/AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
-| 7 | `SYNC03-APPLY` | `[ ]` | `SYNC02`, `SYNC05-AEC` | Завершить UI/DWG-хуки `SYNC03`: инструмент `propagate_project_changes` на базе `buildCascadePlan` с сохранением пользовательских слоёв (не-`IR_*`) через `AiDraftTransaction` и единым пакетом действий в Plan Review. | `src/core/twin/AiProjectTwinSync.*`, `src/core/artifacts/AiDraftTransaction.*`, `src/ui/AiChatSessionPane.cpp` |
-| 8 | `GLOB01–GLOB05` | `[ ]` | — | Слоёный системный промпт, фильтрация инструментов по профилю стандарта/хоста (`RU_GOST`, `ISO`, `ASME`), форматы листов ISO 5457 / ASME Y14 в `dwg_core`. (См. `docs/roadmap/NEXT_GENERATION.md`). | `src/core/`, `src/core/intl/`, `dwg_core/Builder/` |
-| 9 | `CADX02–CADX04` | `[ ]` | `SYNC05-AEC`, `INT-P1` | Полуавтоматическая генерация 2D-разрезов и 4 фасадов по `project_twin.json` + полировка интерактивного редактора чертежей в GUI. | `dwg_core/Builder/`, `src/ui/AiDrawingScene.*`, `src/ui/AiDrawingMarkupDialog.*` |
-| 10 | `BIM3D01–BIM3D03` | `[ ]` | `SYNC01`, `ENG01–04` | Чистый C++20 `IfcBuilder` (экспорт `project_twin.json` в валидный IFC4), 2D-нарезка планов/разрезов из IFC и встроенный 3D-просмотрщик. | `src/core/AiBimEngine.*`, `src/core/engineering/`, `src/ui/` |
+| 1 | `UI04-3D-TWIN` | `[ ]` | `BIM3D03`, `SYNC04-UI` | Видимая интеграция 3D/Twin в Agent-First GUI `AiEngineer`: открытие `.ifc` файлов из проводника и карточек чата во встроенном `AiIfc3dViewerWidget` (с переключением этажей и изометрией), индикатор/кнопка статуса `Project Twin` и «Проверить синхронизацию» для прикреплённой папки, а также сохранение фильтров и визуальное A/B-сравнение PNG-рендеров в `AiEvalDialog` (`UI04`). Покрыть тестом в `tests/tst_AiDrawingUi.cpp` и слотом в `tools/verify.ps1`. | `app/AiStandaloneMainWindow.*`, `app/AiWorkspaceExplorer.*`, `src/ui/AiChatSessionPane.*`, `src/ui/AiIfc3dViewerWidget.*`, `src/ui/AiEvalDialog.*`, `tests/tst_AiDrawingUi.cpp`, `tools/verify.ps1` |
+| 2 | `PILOT-E2E` | `[ ]` | `SYNC05-AEC`, `BIM3D01–BIM3D03`, `CADX02` | Полный сквозной сценарий пилота двухэтажного дома (`examples/house_2f_pilot/`): привести все 6 шагов в `examples/house_2f_pilot/00_Brief/01_prompts_playbook.md` к актуальному конвейеру (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `slice_ifc_to_2d`, `propagate_project_changes`, `publish_dwg_album`) + добавить детерминированный E2E-тест в `tests/tst_AiTwin.cpp` (`project_twin.example.json` → AR1/AR2 DWG + Разрез/Фасад DWG + IFC4 + 3D PNG + `audit_ifc_model` + `DrawingQualityScorer >= 85` + `0` `door_swing_conflict` + `check_project_sync` `IN_SYNC`). | `examples/house_2f_pilot/00_Brief/01_prompts_playbook.md`, `tests/tst_AiTwin.cpp`, `tools/verify.ps1` |
+| 3 | `SYNC05-MECH` | `[ ]` | `SYNC05-CORE` | Второй реальный отраслевой проектор **`mech_assembly_v1`** поверх универсального `AiLayout2dEngine` / `UniversalLayout2dRenderer`: детерминированная генерация 2D-чертежа сборочного узла/детали по ЕСКД/ISO/ASME (главный вид + вид сбоку/разрез, осевые линии, цепочки размеров, зоны зазоров `ClearanceEnvelope` и таблица спецификации), подтверждающая универсальность ядра. Покрыть тестами в `tests/tst_AiTwin.cpp` + `dwg_core/Tests/DwgCoreSelfTests.cs` + `tools/verify.ps1`. | `src/core/twin/AiTwinDwgProjector.*`, `src/core/twin/AiLayout2dEngine.*`, `dwg_core/Builder/`, `tests/tst_AiTwin.cpp`, `tools/verify.ps1` |
+| 4 | `ORCH01` | `[ ]` | `ENG05`, `ENG09` | Детерминированные инженерные расчётчики в `AiCalcRegistry` + инструменты агента: расчёт теплопотерь ограждений и мощности радиаторов, нагрузок и падения напряжения ЭОМ по группам, гидравлический подбор диаметров ОВ/ВК и предварительный подбор сечений балок/стропил/фундамента с явной маркировкой границ применимости *(«предварительный подбор; требует проверки конструктором/МКЭ»)* и ссылкой на норматив. Покрыть тестами в `tests/tst_AiEng.cpp` + `tools/verify.ps1`. | `src/core/engineering/AiCalcRegistry.*`, `src/core/AiAgentToolSchemas.cpp`, `src/core/AiAgentService.cpp`, `tests/tst_AiEng.cpp`, `tools/verify.ps1` |
+| 5 | `ORCH02` | `[ ]` | `SYNC01–04`, `AG11`, `ORCH01` | Режим «Проектная команда» в `AiSpecialistDelegator` + кнопка/сценарий запуска из `AiChatSessionPane`: ГИП-оркестратор декомпозирует задачу поверх общего `project_twin.json` и запускает изолированные короткие контексты субагентов дисциплин (`АР`, `КР`, `ЭОМ/ОВ/ВК`, `Нормоконтролёр`) с финальной сборкой результата. Покрыть тестами в `tests/tst_AiAgent.cpp` / `tests/tst_AiDrawingUi.cpp` + `tools/verify.ps1`. | `src/core/runtime/AiSpecialistDelegator.*`, `src/core/AiAgentService.*`, `src/ui/AiChatSessionPane.*`, `tests/tst_AiAgent.cpp`, `tools/verify.ps1` |
+| 6 | `BENCH01–BENCH03` | `[ ]` | `SYNC05-MECH`, `CADX01-2D` | Добавить в `AiEvalEngine` и UI Диагностики сложные CAD-бенчмарки: многовидовой сборочный узел `dwg_complex_assembly_multiview` (`BENCH01`), многолистовую хирургическую правку `dwg_complex_multilayout_surgical_edit` (`BENCH02`) и пресет `cad_hard` (`BENCH03`) для A/B-сравнения моделей и CLI-подписок. Покрыть тестами в `tests/tst_AiCore.cpp` + `src/ui/AiEvalDialog.*` + `tools/verify.ps1`. | `src/core/AiEvalEngine.*`, `src/ui/AiEvalDialog.*`, `tests/tst_AiCore.cpp`, `tools/verify.ps1` |
+| 7 | `ORCH03` | `[ ]` | `ORCH02`, `BENCH03`, `PILOT-E2E` | Сквозной эталонный бенчмарк `BENCH_HOUSE` («Вертикальный срез двухэтажного дома») в `AiEvalEngine`: объективная оценка комплекта (DWG + IFC + XLSX + DOCX + PDF + sync, 0 `door_swing_conflict`, `DrawingQualityScorer >= 85`). Покрыть тестами в `tests/tst_AiCore.cpp` + `tools/verify.ps1`. | `src/core/AiEvalEngine.*`, `examples/house_2f_pilot/`, `tests/tst_AiCore.cpp`, `tools/verify.ps1` |
+| 8 | `BIM3D04` | `[ ]` | `SYNC05-MECH`, `GLOB03` | Опциональный адаптер машиностроительного 3D (`STEP`/`IGES`) через внешний headless FreeCAD/OpenCASCADE CLI при наличии в системе — без обязательных тяжёлых C++-зависимостей, с честной диагностикой и чистым отказом при отсутствии адаптера. Покрыть mock-адаптером в `tests/tst_AiEng.cpp` + `tools/verify.ps1`. | `src/core/AiCadOfficeEngine.*`, `src/core/AiAgentToolSchemas.cpp`, `tests/tst_AiEng.cpp`, `tools/verify.ps1` |
+
+---
+
+## Архив: Волна 1 (завершена в `origin/goal/p6-p9-queue` `84e301d` и влита в `main`)
+
+| Порядок | ID | Статус | Коммит ветки | Что выполнено |
+|---:|---|---|---|---|
+| 1 | `INT-P1` | `[x]` | `5d10bac` | Влитие `origin/feat/p1-agent-ui` (`UI01–UI03`), разрешение конфликтов в `AiChatSessionPane.*` и `tst_AiDrawingUi.cpp`. |
+| 2 | `SYNC04-UI` | `[x]` | `f2b3b6a` | Авто-инжект компактного дайджеста `project_twin.json` и статуса синхронизации при прикреплении папки. |
+| 3 | `SYNC05-CORE` | `[x]` | `22b7689` | Универсальный Слой 1 (`AiLayout2dEngine`, `UniversalLayout2dRenderer`: `DatumGrid`, `BoundaryElement`, `ClearanceEnvelope`, `DimensionChain`, `AnnotationPlacer`, `SheetComposer`). |
+| 4 | `SYNC05-AEC` | `[x]` | `c994304` | Доменный проектор `aec_building_v1` (`AiTwinDwgProjector`) и инструмент `build_dwg_from_twin`. |
+| 5 | `CADX01-2D` | `[x]` | `1d3f899` | Универсальные 2D-инварианты в `DrawingQualityScorer` и `AiDwgEngine` (наезд текста, размеры, дуги зазоров/дверей, штриховки, лист). |
+| 6 | `SYNC06` | `[x]` | `35b10ec` | Обратный мост `extract_twin_from_dwg` (`TwinDwgExtractor` + `AiTwinDwgExtractor`) для унаследованных DWG. |
+| 7 | `SYNC03-APPLY` | `[x]` | `d61bd6f` | `propagate_project_changes` на базе `buildCascadePlan` со слиянием `IR_*`, сохранением пользовательских слоёв через `AiDraftTransaction` и пакетным Plan Review. |
+| 8 | `GLOB01–GLOB05` | `[x]` | `9f70259` | Слоёный системный промпт (`AiDomainGuide`), фильтрация инструментов по профилю, профили ISO 5457 / ASME Y14 в `dwg_core` и `HOST_INTEGRATION_C01.md`. |
+| 9 | `CADX02–CADX04` | `[x]` | `19f7f8f` | Генератор 2D-разрезов/фасадов, каталог блоков ГОСТ/ISO/ASME и полировка интерактивного редактора чертежей `AiDrawingMarkupDialog`. |
+| 10 | `BIM3D01–BIM3D03` | `[x]` | `7e1bbe7` | Чистый C++20 `AiIfcBuilder` (IFC4), 2D-слайсер `AiIfc2dSlicer`, мультиракурсный Vision-рендер `AiIfc3dSceneRenderer` и виджет `AiIfc3dViewerWidget`. |
 
 ---
 
 ## 3. Где лучше запускать `/goal` и почему
 
-1. **Для C++/Qt/C# задач (очередь выше) лучше запускать `/goal` локально на этой Windows-машине** (например, перед сном):
-   - Локальный `verify.ps1 -Mode All` проходит за 3–4 минуты и даёт полный лог MSVC/Qt/CTest прямо в контекст агента без ожидания облачной очереди и без необходимости настраивать доступ облачного агента к GitHub Actions API.
-   - Каждый успешный шаг коммитится и пушится в `main` — утром можно сразу открыть свежий `AiEngineer.exe` или посмотреть историю коммитов и отчёт в `docs/AUTONOMOUS_GOAL_PLAYBOOK.md`.
-2. **Облачный агент в GitHub полезен для**:
-   - Изолированных задач без завязки на локальный GUI (`SYNC05-CORE`, `CADX01-2D`, `GLOB01–GLOB05`) в ветке `goal/<name>`, где каждый push автоматически проверяется workflow `EngiCore Windows CI` (`.github/workflows/ci-windows.yml`).
-   - Главное правило при облачной работе: если облачный агент не видит статус GitHub Actions сам (нет `gh` CLI в его песочнице), ставьте ему **1–2 карточки за запуск** в отдельной ветке `goal/<id>`, чтобы не наслоить 5 коммитов поверх первой сломанной сборки. А если `gh` CLI подключён — он может крутить цикл «код → commit → push → `gh run watch` → фикс или переход к следующей карточке» вплоть до конца очереди.
+1. **Для C++/Qt/C# задач (очередь выше) быстрее всего запускать `/goal` локально на этой Windows-машине**:
+   - Локальный `verify.ps1 -Mode All` проходит за 3–4 минуты и даёт полный лог MSVC/Qt/CTest прямо в контекст агента без ожидания облачной очереди.
+   - Каждый успешный шаг коммитится и пушится в `main` — утром можно сразу открыть свежий `AiEngineer.exe`.
+2. **В облачном агенте Antigravity (`goal/wave2-orch-bench`)**:
+   - Используйте ветку **`goal/wave2-orch-bench`** (на `goal/**` в `.github/workflows/ci-windows.yml` автоматически запускается полный `EngiCore Windows CI`).
+   - Как показал успешный ночной прогон Волны 1 (`10/10` карточек с зелёным Windows CI), цикл `commit → push → gh run watch --exit-status → gh run view --log-failed → фикс` отрабатывает полностью автономно, но занимает больше времени из-за ожиданий раннера (~10–15 мин на пуш).
 
 ---
 
-## 4. Готовый промт для запуска `/goal`
+## 4. Готовый промт для запуска `/goal` (Волна 2)
 
-Скопируйте и отправьте после вызова `/goal`:
+Выберите `/goal` из меню слеш-команд (`/` -> `goal`) в новом чистом чате и вставьте этот текст:
 
 ```text
-Работай строго в автономном последовательном режиме по документу docs/AUTONOMOUS_GOAL_PLAYBOOK.md (раздел GOAL_QUEUE) и AGENTS.md.
+Работай строго в автономном последовательном режиме по документу docs/AUTONOMOUS_GOAL_PLAYBOOK.md (раздел «Волна 2 — GOAL_QUEUE») и AGENTS.md.
+В облачной среде работай в ветке goal/wave2-orch-bench (от origin/main) и не мержи в main без зелёного Windows CI.
 
 Алгоритм на каждую карточку очереди сверху вниз (начиная с первой [ ] с выполненными зависимостями):
 1. Переведи карточку в [~] в docs/AUTONOMOUS_GOAL_PLAYBOOK.md.
-2. Реализуй изменения в строгих границах карточки, обнови CMakeLists.txt / *.pri / *.csproj и добавь регрессионные тесты (успех, ошибка входа, граничный случай) + слоты в tools/verify.ps1.
-3. Проверь отсутствие блокирующих процессов AiEngineer.exe/AiDwgCore.exe, затем выполни полную проверку:
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"
-   (Если ты работаешь в облачной Linux-среде с gh CLI — запушь ветку goal/... и дождись результата через gh run watch --exit-status; в main не мержи при красном CI.)
-4. При ошибке исправь и перепроверь (не более 3 попыток на одну проблему; если за 3 попытки не исправлено — пометь карточку [!] BLOCKED с причиной и переходи к следующей независимой карточке или остановись с отчётом).
-5. При 100% прохождении (0 failed, 0 skipped): проверь git diff --check, обнови статус карточки на [x] с коротким хэшем, сделай отдельный коммит с ID карточки и запушь в origin.
-6. Не останавливайся между карточками — сразу бери следующую [ ] из GOAL_QUEUE, пока не закончится очередь или не упрёшься в [!] BLOCKED. В конце дай сводку по всем выполненным карточкам, коммитам и результатам проверок.
+2. Реализуй изменения в строгих границах карточки, обнови CMakeLists.txt / *.pri / *.csproj и добавь регрессионные тесты (успех, ошибка входа, граничный случай) + обязательные слоты в tools/verify.ps1.
+3. Проверь гигиену (git diff --check) и отсутствие незавершённых процессов AiEngineer.exe/AiDwgCore.exe, затем выполни полную проверку:
+   - На Windows: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"
+   - На облачном агенте Linux: запушь ветку goal/wave2-orch-bench и дождись результата EngiCore Windows CI через gh run watch --exit-status (при падении читай gh run view <id> --log-failed и чини).
+4. Не более 3 попыток на одну и ту же ошибку; если за 3 попытки не исправлено — пометь карточку [!] BLOCKED с причиной и переходи к следующей независимой карточке или остановись с отчётом.
+5. При 100% прохождении (0 failed, 0 skipped): обнови статус карточки на [x] с коротким хэшем коммита, закоммить и запушь в origin/goal/wave2-orch-bench (или origin/main при локальном зелёном -Mode All).
+6. Не останавливайся между карточками — сразу бери следующую [ ] из GOAL_QUEUE, пока не завершится вся Волна 2. В конце выдай полную сводку по карточкам, коммитам и результатам проверок.
 ```

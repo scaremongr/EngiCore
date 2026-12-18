@@ -86,6 +86,9 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiBcfIssueExporter.h
     src/core/engineering/AiCalcRegistry.h
     src/core/engineering/AiCrossSourceLinker.h
+    src/core/engineering/AiIfc2dSlicer.h
+    src/core/engineering/AiIfc3dSceneRenderer.h
+    src/core/engineering/AiIfcBuilder.h
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
     src/core/engineering/AiIfcRevisionDiffer.h
@@ -129,7 +132,10 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiUnifiedPolicyEngine.h
     src/core/security/AiVisionPrivacyGate.h
     src/core/twin/AiBuildingIr.h
+    src/core/twin/AiLayout2dEngine.h
     src/core/twin/AiTwinDomainPack.h
+    src/core/twin/AiTwinDwgProjector.h
+    src/core/twin/AiTwinDwgExtractor.h
     src/core/twin/AiProjectTwinSync.h
     src/core/AiOoxmlArchive.h
     src/core/AiPackageSnapshot.h
@@ -189,6 +195,9 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiBcfIssueExporter.cpp
     src/core/engineering/AiCalcRegistry.cpp
     src/core/engineering/AiCrossSourceLinker.cpp
+    src/core/engineering/AiIfc2dSlicer.cpp
+    src/core/engineering/AiIfc3dSceneRenderer.cpp
+    src/core/engineering/AiIfcBuilder.cpp
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
@@ -232,7 +241,10 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiUnifiedPolicyEngine.cpp
     src/core/security/AiVisionPrivacyGate.cpp
     src/core/twin/AiBuildingIr.cpp
+    src/core/twin/AiLayout2dEngine.cpp
     src/core/twin/AiTwinDomainPack.cpp
+    src/core/twin/AiTwinDwgProjector.cpp
+    src/core/twin/AiTwinDwgExtractor.cpp
     src/core/twin/AiProjectTwinSync.cpp
     src/core/AiOoxmlArchive.cpp
     src/core/AiPackageSnapshot.cpp
@@ -304,6 +316,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiDrawingMarkupDialog.h
         src/ui/AiDrawingMarkupModel.h
         src/ui/AiEvalDialog.h
+        src/ui/AiIfc3dViewerWidget.h
         src/ui/AiImageViewerDialog.h
         src/ui/AiKnowledgeBrowserWidget.h
         src/ui/AiMarkdownViewer.h
@@ -325,6 +338,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiDrawingMarkupDialog.cpp
         src/ui/AiDrawingMarkupModel.cpp
         src/ui/AiEvalDialog.cpp
+        src/ui/AiIfc3dViewerWidget.cpp
         src/ui/AiImageViewerDialog.cpp
         src/ui/AiKnowledgeBrowserWidget.cpp
         src/ui/AiMarkdownViewer.cpp
@@ -437,7 +451,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests)
+    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt)
 
     add_executable(AiCoreContractTests
         tests/tst_AiTestFixtures.cpp
@@ -448,7 +462,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests)
+    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests -v1 -o -,txt)
 
     add_executable(AiCoreAgentTests
         tests/tst_AiAgentRuntime.cpp
@@ -459,7 +473,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests)
+    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests -v1 -o -,txt)
 
     add_executable(AiCoreSecurityTests
         tests/tst_AiSecurity.cpp
@@ -474,7 +488,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests)
+    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests -v1 -o -,txt)
 
     add_executable(AiCoreIntlTests
         tests/tst_AiIntl.cpp
@@ -485,7 +499,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreIntlTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests)
+    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests -v1 -o -,txt)
 
     add_executable(AiCoreEngTests
         tests/tst_AiEng.cpp
@@ -496,7 +510,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreEngTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests)
+    add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests -v1 -o -,txt)
 
     add_executable(AiCoreTwinTests
         tests/tst_AiTwin.cpp
@@ -507,7 +521,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreTwinTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests)
+    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests -v1 -o -,txt)
 
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests
@@ -527,6 +541,6 @@ if(AICORE_BUILD_TESTS)
         if(MSVC)
             target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8)
         endif()
-        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests)
+        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt)
     endif()
 endif()

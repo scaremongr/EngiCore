@@ -169,6 +169,65 @@ struct AICORE_EXPORT AiProjectDigest
     QJsonObject toJson() const;
 };
 
+struct AiRunContext;
+
+struct AICORE_EXPORT AiCascadeStepExecution
+{
+    int order = 0;
+    QString logicalId;
+    QString path;
+    QString resolvedPath;
+    QString kind;
+    QString action;
+    QString status; // "planned", "staged", "applied", "skipped", "failed"
+    bool preservesUserLayers = false;
+    bool irMergeApplied = false;
+    int removedIrEntities = 0;
+    int preservedUserEntities = 0;
+    QStringList preservedUserLayers;
+    QString stagingPath;
+    QString journalPath;
+    QString transactionId;
+    QString artifactSha256;
+    QString error;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiCascadeExecutionOptions
+{
+    QString projectRootDir;
+    QString overridesPath;
+    QStringList filterLogicalIds;
+    bool dryRun = false;
+    bool stageOnly = false;
+    bool applyChanges = false;
+    QString approver = QStringLiteral("engineer");
+    QString approvalPurpose = QStringLiteral("SYNC03 cascade propagation");
+    QString tempDir;
+    QString journalDir;
+    bool renderPreviews = false;
+};
+
+struct AICORE_EXPORT AiCascadeExecutionReport
+{
+    bool ok = false;
+    QString error;
+    QString mode; // "dry_run", "staged", "applied"
+    QString twinPath;
+    QString projectRootDir;
+    QString irSha256;
+    bool twinUpdated = false;
+    AiCascadePlan plan;
+    QList<AiCascadeStepExecution> steps;
+    int appliedCount = 0;
+    int stagedCount = 0;
+    int skippedCount = 0;
+    int failedCount = 0;
+
+    QJsonObject toJson() const;
+};
+
 class AICORE_EXPORT AiProjectTwinSync
 {
 public:
@@ -196,6 +255,11 @@ public:
     static AiCascadePlan buildCascadePlan(const AiBuildingIr &ir,
                                           const AiProjectSyncReport &syncReport,
                                           const AiSheetOverrides *overrides = nullptr);
+
+    static AiCascadeExecutionReport propagateProjectChanges(
+        const QString &twinFilePath,
+        const AiRunContext &runCtx,
+        const AiCascadeExecutionOptions &opts = AiCascadeExecutionOptions());
 
     static AiProjectDigest generateProjectDigest(const AiBuildingIr &ir,
                                                  const AiProjectSyncReport *syncReport = nullptr,

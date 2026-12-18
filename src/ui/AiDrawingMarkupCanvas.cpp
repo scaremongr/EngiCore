@@ -65,14 +65,40 @@ void AiDrawingMarkupCanvas::setDarkTheme(bool dark)
 
 bool AiDrawingMarkupCanvas::setScene(const AiDrawingScene &scene, bool resetView)
 {
+    const bool sameLayoutReload = !resetView && mScene.valid && scene.valid &&
+                                  mScene.layoutName.compare(scene.layoutName, Qt::CaseInsensitive) == 0;
     mScene = scene;
     mHoveredPickableIdx = -1;
     mHoveredAnnotationIdx = -1;
     mActiveSnapIdx = -1;
     mActiveSnapCandidates.clear();
     mDrawing = false;
-    mHasRuler = false;
-    mLastMeasureText.clear();
+    if (!sameLayoutReload) {
+        mHasRuler = false;
+        mLastMeasureText.clear();
+        mLastMeasurement = AiDrawingMeasurement{};
+        mMeasurements.clear();
+    } else {
+        for (auto &m : mMeasurements) {
+            if (m.valid && m.space != QLatin1String("P")) {
+                mScene.mapNativeModelPointToPixel(m.startWorld, m.startImg);
+                mScene.mapNativeModelPointToPixel(m.endWorld, m.endImg);
+            }
+        }
+        if (mHasRuler && mLastMeasurement.valid && mLastMeasurement.space != QLatin1String("P")) {
+            mScene.mapNativeModelPointToPixel(mLastMeasurement.startWorld, mRulerStartImg);
+            mScene.mapNativeModelPointToPixel(mLastMeasurement.endWorld, mRulerEndImg);
+            mLastMeasurement.startImg = mRulerStartImg;
+            mLastMeasurement.endImg = mRulerEndImg;
+        }
+    }
+    if (mDiffOverlay.valid && mScene.valid) {
+        for (auto &z : mDiffOverlay.zones) {
+            if (!z.worldBounds.isNull()) {
+                mScene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
+            }
+        }
+    }
     clearHiResTile();
 
     QImage img(scene.imagePath);
@@ -422,8 +448,105 @@ void AiDrawingMarkupCanvas::clearRuler()
 {
     mHasRuler = false;
     mLastMeasureText.clear();
+    mLastMeasurement = AiDrawingMeasurement{};
     emit measurementUpdated(QString());
     update();
+}
+
+bool AiDrawingMarkupCanvas::setRulerWorldPoints(const QPointF &worldStart, const QPointF &worldEnd)
+{
+    if (!mScene.valid) return false;
+    const double dx = worldEnd.x() - worldStart.x();
+    const double dy = worldEnd.y() - worldStart.y();
+    const double dist = std::hypot(dx, dy);
+    if (dist < 1e-6) return false;
+
+    QPointF pxStart, pxEnd;
+    if (!mScene.mapNativeModelPointToPixel(worldStart, pxStart) ||
+        !mScene.mapNativeModelPointToPixel(worldEnd, pxEnd)) {
+        return false;
+    }
+
+    QPointF wDummy;
+    QString sp, vpHdl, vpSc;
+    mScene.mapPixelPointToNativeWorld(pxStart, wDummy, sp, vpHdl, vpSc);
+
+    constexpr double kRadToDeg = 57.2957795130823208768;
+    double ang = std::atan2(dy, dx) * kRadToDeg;
+    if (ang < 0.0) ang += 360.0;
+    if (ang >= 359.95 || ang < 0.05) ang = 0.0;
+
+    AiDrawingMeasurement meas;
+    meas.valid = true;
+    meas.startImg = pxStart;
+    meas.endImg = pxEnd;
+    meas.startWorld = worldStart;
+    meas.endWorld = worldEnd;
+    meas.distanceWorld = dist;
+    meas.dxWorld = dx;
+    meas.dyWorld = dy;
+    meas.angleDeg = ang;
+    meas.space = sp.isEmpty() ? QStringLiteral("M") : sp;
+    meas.viewportHandle = vpHdl;
+    meas.unitsLabel = mScene.unitsLabel.isEmpty() ? QStringLiteral("мм") : mScene.unitsLabel;
+
+    mHasRuler = true;
+    mRulerStartImg = pxStart;
+    mRulerEndImg = pxEnd;
+    mLastMeasurement = meas;
+    mLastMeasureText = meas.formattedSummary();
+    mMeasurements.append(meas);
+    while (mMeasurements.size() > 50) {
+        mMeasurements.removeFirst();
+    }
+
+    emit measurementUpdated(mLastMeasureText);
+    emit measurementRecorded(meas);
+    update();
+    return true;
+}
+
+void AiDrawingMarkupCanvas::clearMeasurements()
+{
+    mMeasurements.clear();
+    mLastMeasurement = AiDrawingMeasurement{};
+    clearRuler();
+}
+
+void AiDrawingMarkupCanvas::setDiffOverlay(const AiDrawingDiffOverlay &overlay)
+{
+    mDiffOverlay = overlay;
+    if (mDiffOverlay.valid && mScene.valid) {
+        for (auto &z : mDiffOverlay.zones) {
+            if (!z.worldBounds.isNull() && z.pixelBounds.isNull()) {
+                mScene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
+            }
+        }
+    }
+    update();
+}
+
+void AiDrawingMarkupCanvas::clearDiffOverlay()
+{
+    mDiffOverlay = AiDrawingDiffOverlay{};
+    update();
+}
+
+void AiDrawingMarkupCanvas::setDiffOverlayVisible(bool visible)
+{
+    if (mShowDiffOverlay != visible) {
+        mShowDiffOverlay = visible;
+        update();
+    }
+}
+
+void AiDrawingMarkupCanvas::setDiffOverlayOpacity(double opacity)
+{
+    const double clamped = qBound(0.05, opacity, 1.0);
+    if (std::abs(mDiffOpacity - clamped) > 1e-4) {
+        mDiffOpacity = clamped;
+        update();
+    }
 }
 
 QPointF AiDrawingMarkupCanvas::widgetToImage(const QPointF &wPos) const
@@ -709,6 +832,11 @@ void AiDrawingMarkupCanvas::paintEvent(QPaintEvent *)
             p.setBrush(Qt::NoBrush);
             p.drawRect(vp.pixelBounds);
         }
+    }
+
+    // Visual Diff change zones overlay (CADX04)
+    if (mShowDiffOverlay && mDiffOverlay.valid && !mDiffOverlay.zones.isEmpty()) {
+        drawDiffOverlay(p);
     }
 
     // Live hovered CAD entity highlight (cyan glow + dashed box)
@@ -1019,6 +1147,23 @@ void AiDrawingMarkupCanvas::drawRulerOverlay(QPainter &p)
     const QColor col(QStringLiteral("#059669"));
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
+
+    // Draw earlier measurement history with subtle dashed lines
+    for (const auto &hm : mMeasurements) {
+        if (!hm.valid) continue;
+        if (mHasRuler &&
+            std::hypot(hm.startImg.x() - mRulerStartImg.x(), hm.startImg.y() - mRulerStartImg.y()) < 0.5 &&
+            std::hypot(hm.endImg.x() - mRulerEndImg.x(), hm.endImg.y() - mRulerEndImg.y()) < 0.5) {
+            continue;
+        }
+        p.setPen(QPen(QColor(5, 150, 105, 140), 1.5 * invS, Qt::DashLine, Qt::RoundCap));
+        p.drawLine(hm.startImg, hm.endImg);
+        p.setBrush(QColor(5, 150, 105, 160));
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(hm.startImg, 3.0 * invS, 3.0 * invS);
+        p.drawEllipse(hm.endImg, 3.0 * invS, 3.0 * invS);
+    }
+
     p.setPen(QPen(QColor(255, 255, 255, 220), 4.4 * invS, Qt::SolidLine, Qt::RoundCap));
     p.drawLine(mRulerStartImg, mRulerEndImg);
     p.setPen(QPen(col, 2.2 * invS, Qt::DashDotLine, Qt::RoundCap));
@@ -1028,6 +1173,7 @@ void AiDrawingMarkupCanvas::drawRulerOverlay(QPainter &p)
     p.drawEllipse(mRulerStartImg, 4.5 * invS, 4.5 * invS);
     p.drawEllipse(mRulerEndImg, 4.5 * invS, 4.5 * invS);
 
+    QString lbl;
     QPointF w1, w2; QString s1, v1, sc1, s2, v2, sc2;
     if (mScene.mapPixelPointToNativeWorld(mRulerStartImg, w1, s1, v1, sc1) &&
         mScene.mapPixelPointToNativeWorld(mRulerEndImg, w2, s2, v2, sc2)) {
@@ -1040,11 +1186,23 @@ void AiDrawingMarkupCanvas::drawRulerOverlay(QPainter &p)
         const double dx = w2.x() - w1.x();
         const double dy = w2.y() - w1.y();
         const double dist = std::hypot(dx, dy);
-        const QString lbl = QStringLiteral("L = %1 %2  (ΔX=%3, ΔY=%4)")
-                                .arg(fmtMeasureVal(dist, dist),
-                                     mScene.unitsLabel,
-                                     fmtMeasureVal(dx, dist),
-                                     fmtMeasureVal(dy, dist));
+        constexpr double kRadToDeg = 57.2957795130823208768;
+        double ang = std::atan2(dy, dx) * kRadToDeg;
+        if (ang < 0.0) ang += 360.0;
+        if (ang >= 359.95 || ang < 0.05) ang = 0.0;
+        AiDrawingMeasurement tmp;
+        tmp.valid = true;
+        tmp.distanceWorld = dist;
+        tmp.dxWorld = dx;
+        tmp.dyWorld = dy;
+        tmp.angleDeg = ang;
+        tmp.unitsLabel = mScene.unitsLabel;
+        lbl = tmp.formattedSummary();
+    } else if (!mLastMeasureText.isEmpty()) {
+        lbl = mLastMeasureText;
+    }
+
+    if (!lbl.isEmpty()) {
         const QPointF mid = (mRulerStartImg + mRulerEndImg) * 0.5;
         constexpr double kBasePx = 22.0;
         const double s = (12.0 * invS) / kBasePx;
@@ -1061,6 +1219,60 @@ void AiDrawingMarkupCanvas::drawRulerOverlay(QPainter &p)
         p.setPen(QPen(col, 2.0));
         p.setBrush(QColor(255, 255, 255, 242));
         p.drawRoundedRect(pill, 6.0, 6.0);
+        p.setPen(col.darker(135));
+        p.drawText(pill, Qt::AlignCenter, lbl);
+        p.restore();
+    }
+    p.restore();
+}
+
+void AiDrawingMarkupCanvas::drawDiffOverlay(QPainter &p)
+{
+    if (!mDiffOverlay.valid || !mShowDiffOverlay) return;
+    const double invS = 1.0 / qMax(0.01, mScale);
+    const int alphaStroke = qBound(30, int(std::round(mDiffOpacity * 255.0)), 255);
+    const int alphaFill = qBound(12, int(std::round(mDiffOpacity * 55.0)), 140);
+
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    for (const auto &z : mDiffOverlay.zones) {
+        if (z.pixelBounds.isNull()) continue;
+        QRectF r = z.pixelBounds.normalized();
+        if (r.width() < 10.0 * invS) r.adjust(-5.0 * invS, 0.0, 5.0 * invS, 0.0);
+        if (r.height() < 10.0 * invS) r.adjust(0.0, -5.0 * invS, 0.0, 5.0 * invS);
+
+        QColor col(QStringLiteral("#d97706")); // amber for mixed/modified
+        if (z.deletedCount > 0 && z.addedCount == 0 && z.modifiedCount == 0) {
+            col = QColor(QStringLiteral("#dc2626")); // red for pure delete
+        } else if (z.addedCount > 0 && z.deletedCount == 0 && z.modifiedCount == 0) {
+            col = QColor(QStringLiteral("#16a34a")); // green for pure add
+        }
+
+        QColor stroke = col;
+        stroke.setAlpha(alphaStroke);
+        QColor fill = col;
+        fill.setAlpha(alphaFill);
+
+        p.setPen(QPen(stroke, 2.2 * invS, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(fill);
+        p.drawRect(r);
+
+        const QString lbl = QStringLiteral("#Δ%1").arg(z.zoneId);
+        constexpr double kBasePx = 20.0;
+        const double s = (11.0 * invS) / kBasePx;
+        p.save();
+        p.translate(r.topLeft() + QPointF(2.0 * invS, -18.0 * invS));
+        p.scale(s, s);
+        QFont f = p.font();
+        f.setBold(true);
+        f.setPixelSize(int(kBasePx));
+        p.setFont(f);
+        const QFontMetricsF fm(f);
+        const QRectF tr = fm.boundingRect(lbl);
+        const QRectF pill(0.0, 0.0, tr.width() + 18.0, tr.height() + 8.0);
+        p.setPen(QPen(stroke, 1.8));
+        p.setBrush(QColor(255, 255, 255, qMin(245, alphaStroke + 30)));
+        p.drawRoundedRect(pill, 5.0, 5.0);
         p.setPen(col.darker(135));
         p.drawText(pill, Qt::AlignCenter, lbl);
         p.restore();
@@ -1454,12 +1666,39 @@ void AiDrawingMarkupCanvas::finishActiveDraft(const QPointF &imgEndPos)
             const double dx = w2.x() - w1.x();
             const double dy = w2.y() - w1.y();
             const double dist = std::hypot(dx, dy);
-            mLastMeasureText = QStringLiteral("%1 %2 (ΔX=%3, ΔY=%4)")
-                                   .arg(fmtMeasureVal(dist, dist),
-                                        mScene.unitsLabel,
-                                        fmtMeasureVal(dx, dist),
-                                        fmtMeasureVal(dy, dist));
-            emit measurementUpdated(mLastMeasureText);
+            if (dist >= 1e-6) {
+                constexpr double kRadToDeg = 57.2957795130823208768;
+                double ang = std::atan2(dy, dx) * kRadToDeg;
+                if (ang < 0.0) ang += 360.0;
+                if (ang >= 359.95 || ang < 0.05) ang = 0.0;
+
+                AiDrawingMeasurement meas;
+                meas.valid = true;
+                meas.startImg = mRulerStartImg;
+                meas.endImg = mRulerEndImg;
+                meas.startWorld = w1;
+                meas.endWorld = w2;
+                meas.distanceWorld = dist;
+                meas.dxWorld = dx;
+                meas.dyWorld = dy;
+                meas.angleDeg = ang;
+                meas.space = s1.isEmpty() ? QStringLiteral("M") : s1;
+                meas.viewportHandle = v1;
+                meas.unitsLabel = mScene.unitsLabel.isEmpty() ? QStringLiteral("мм") : mScene.unitsLabel;
+
+                mLastMeasurement = meas;
+                mLastMeasureText = meas.formattedSummary();
+                mMeasurements.append(meas);
+                while (mMeasurements.size() > 50) {
+                    mMeasurements.removeFirst();
+                }
+                emit measurementUpdated(mLastMeasureText);
+                emit measurementRecorded(meas);
+            } else {
+                mLastMeasureText.clear();
+                mLastMeasurement = AiDrawingMeasurement{};
+                emit measurementUpdated(QString());
+            }
         }
         return;
     }

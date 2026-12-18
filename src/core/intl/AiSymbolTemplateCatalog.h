@@ -24,6 +24,7 @@ struct AICORE_EXPORT AiSymbolDescriptor
     bool redistributionAllowed = false;
     QString assetPath;
     QString assetFormat = QStringLiteral("procedural");
+    QString standardProfile;
     QJsonObject parameters;
 
     QJsonObject toJson() const;
@@ -85,6 +86,8 @@ public:
     bool registerSymbol(const AiSymbolDescriptor& symbol, QString* errorCodeOut = nullptr, QString* errorMessageOut = nullptr);
     AiTemplateImportResult importTemplateAsset(const QString& filePath, const AiSymbolDescriptor& meta);
 
+    static AiLocalSymbolTemplateProvider createBuiltInCatalogForProfile(const QString& standardsProfileId);
+
 private:
     QString m_providerId;
     QVector<AiSymbolDescriptor> m_symbols;
@@ -95,6 +98,13 @@ class AICORE_EXPORT AiSymbolCatalogResolver
 public:
     static AiSymbolResolveResult resolvePlacement(const IAiSymbolTemplateProvider& provider,
                                                   const AiSymbolPlacement& placement);
+
+    static AiSymbolResolveResult resolveForProfile(const QString& standardsProfileId,
+                                                   const AiSymbolPlacement& placement);
+
+    static QJsonObject toDwgInsertSpec(const AiSymbolResolveResult& resolved,
+                                       double scaleDenom = 100.0,
+                                       const QString& layer = QString());
 
     static QMap<QString, int> extractRoleBoq(const QVector<AiSymbolResolveResult>& resolved);
 };

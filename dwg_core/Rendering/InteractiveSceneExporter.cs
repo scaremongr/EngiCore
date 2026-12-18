@@ -778,7 +778,12 @@ namespace AiDwgCore.Rendering
                             var ov = XrefResolver.FindHostXrefLayerOverride(hostDoc, rec.BlockName, xLayer.Name);
                             if (ov != null) xLayer = ov;
                         }
+                        string rawXLayerName = xLayer?.Name ?? "0";
+                        string xLayerFull = rawXLayerName.Contains("|")
+                            ? rawXLayerName
+                            : (rec.BlockName + "|" + rawXLayerName);
                         if (!DwgRenderer.IsLayerVisible(xLayer, vpFrozen)) continue;
+                        if (vpFrozen != null && vpFrozen.Contains(xLayerFull)) continue;
 
                         Box2D xLocal = xCachedLocal.IsValid
                             ? xCachedLocal
@@ -804,9 +809,17 @@ namespace AiDwgCore.Rendering
                         if (pxSpan < 1.5 && !(xEnt is TextEntity || xEnt is MText || xEnt is Insert))
                             continue;
 
+                        if (layerCounts != null)
+                        {
+                            var xCol = DwgRenderer.ResolveEntityColor(xEnt, xLayer, canvas: canvas);
+                            if (layerCounts.TryGetValue(xLayerFull, out var xlc))
+                                layerCounts[xLayerFull] = (xlc.count + 1, xlc.color);
+                            else
+                                layerCounts[xLayerFull] = (1, xCol);
+                        }
+
                         if (candidates != null)
                         {
-                            string xLayerFull = rec.BlockName + "|" + (xLayer?.Name ?? "0");
                             string xType = SpatialIndexer.NormalizeEntityType(xEnt);
                             string xBlock = (xEnt is Insert xIns) ? (xIns.Block?.Name ?? "") : "";
                             string xText = ExtractShortText(xEnt);
