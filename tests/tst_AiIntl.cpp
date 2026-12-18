@@ -1396,7 +1396,7 @@ void tst_AiIntl::testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge()
     // 1. Built-in catalogs and profile symbol resolution across RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL
     AiSymbolPlacement lmPlace;
     lmPlace.role = QStringLiteral("level_mark");
-    lmPlace.worldAnchorMeters = QPointF(1.0, 2.0);
+    lmPlace.worldPositionMeters = QPointF(1.0, 2.0);
 
     const AiSymbolResolveResult gostLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("RU_GOST"), lmPlace);
     QVERIFY2(gostLm.ok, qPrintable(gostLm.errorMessage));
@@ -1404,7 +1404,7 @@ void tst_AiIntl::testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge()
     QCOMPARE(gostLm.symbol.unitId, QStringLiteral("mm"));
 
     AiSymbolPlacement lmIsoPlace = lmPlace;
-    lmIsoPlace.worldAnchorMeters = QPointF(4.0, 2.0);
+    lmIsoPlace.worldPositionMeters = QPointF(4.0, 2.0);
     const AiSymbolResolveResult isoLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ISO_5457"), lmIsoPlace);
     QVERIFY2(isoLm.ok, qPrintable(isoLm.errorMessage));
     QCOMPARE(isoLm.symbol.blockName, QStringLiteral("ISO_LEVEL_MARK"));
@@ -1416,7 +1416,7 @@ void tst_AiIntl::testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge()
     QCOMPARE(univLm.symbol.unitId, QStringLiteral("mm"));
 
     AiSymbolPlacement lmAsmePlace = lmPlace;
-    lmAsmePlace.worldAnchorMeters = QPointF(7.0, 2.0);
+    lmAsmePlace.worldPositionMeters = QPointF(7.0, 2.0);
     const AiSymbolResolveResult asmeLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ASME_Y14"), lmAsmePlace);
     QVERIFY2(asmeLm.ok, qPrintable(asmeLm.errorMessage));
     QCOMPARE(asmeLm.symbol.blockName, QStringLiteral("ASME_LEVEL_MARK"));
@@ -1424,7 +1424,7 @@ void tst_AiIntl::testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge()
 
     AiSymbolPlacement axAsmePlace;
     axAsmePlace.role = QStringLiteral("axis_bubble");
-    axAsmePlace.worldAnchorMeters = QPointF(10.0, 2.0);
+    axAsmePlace.worldPositionMeters = QPointF(10.0, 2.0);
     const AiSymbolResolveResult asmeAx = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ASME_Y14"), axAsmePlace);
     QVERIFY2(asmeAx.ok, qPrintable(asmeAx.errorMessage));
     QCOMPARE(asmeAx.symbol.blockName, QStringLiteral("ASME_AXIS_BUBBLE"));
@@ -1439,7 +1439,7 @@ void tst_AiIntl::testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge()
     // 2. Error case: unknown symbol role rejects cleanly (no silent substitution)
     AiSymbolPlacement badPlace;
     badPlace.role = QStringLiteral("nonexistent_symbol_role_999");
-    badPlace.worldAnchorMeters = QPointF(0.0, 0.0);
+    badPlace.worldPositionMeters = QPointF(0.0, 0.0);
     const AiSymbolResolveResult badRes = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ISO_5457"), badPlace);
     QVERIFY(!badRes.ok);
     QVERIFY(AiSymbolCatalogResolver::toDwgInsertSpec(badRes).isEmpty());
