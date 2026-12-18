@@ -217,22 +217,6 @@ namespace AiDwgCore.Audit
                         }
                     }
                 }
-                else if (ent is Circle cir && cir.Radius > 1e-3 && modelLineSegs.Count < 8000)
-                {
-                    if (!IsNonObstacleLayerForTextCrossing(lyr))
-                    {
-                        const int steps = 24;
-                        for (int ci = 0; ci < steps; ci++)
-                        {
-                            double a0 = 2.0 * Math.PI * ci / steps;
-                            double a1 = 2.0 * Math.PI * ((ci + 1) % steps) / steps;
-                            var pa = new XY(cir.Center.X + cir.Radius * Math.Cos(a0), cir.Center.Y + cir.Radius * Math.Sin(a0));
-                            var pb = new XY(cir.Center.X + cir.Radius * Math.Cos(a1), cir.Center.Y + cir.Radius * Math.Sin(a1));
-                            var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
-                            modelLineSegs.Add((pa, pb, sb, lyr, hStr));
-                        }
-                    }
-                }
                 else if (ent is Arc arc && arc.Radius > 1e-3)
                 {
                     double sweep = arc.EndAngle - arc.StartAngle;
@@ -251,6 +235,22 @@ namespace AiDwgCore.Audit
                             double a1 = arc.StartAngle + sweep * ((double)(ai + 1) / steps);
                             var pa = new XY(arc.Center.X + arc.Radius * Math.Cos(a0), arc.Center.Y + arc.Radius * Math.Sin(a0));
                             var pb = new XY(arc.Center.X + arc.Radius * Math.Cos(a1), arc.Center.Y + arc.Radius * Math.Sin(a1));
+                            var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
+                            modelLineSegs.Add((pa, pb, sb, lyr, hStr));
+                        }
+                    }
+                }
+                else if (ent is Circle cir && cir.Radius > 1e-3 && modelLineSegs.Count < 8000)
+                {
+                    if (!IsNonObstacleLayerForTextCrossing(lyr))
+                    {
+                        const int steps = 24;
+                        for (int ci = 0; ci < steps; ci++)
+                        {
+                            double a0 = 2.0 * Math.PI * ci / steps;
+                            double a1 = 2.0 * Math.PI * ((ci + 1) % steps) / steps;
+                            var pa = new XY(cir.Center.X + cir.Radius * Math.Cos(a0), cir.Center.Y + cir.Radius * Math.Sin(a0));
+                            var pb = new XY(cir.Center.X + cir.Radius * Math.Cos(a1), cir.Center.Y + cir.Radius * Math.Sin(a1));
                             var sb = Box2D.Empty; sb.Include(pa); sb.Include(pb);
                             modelLineSegs.Add((pa, pb, sb, lyr, hStr));
                         }

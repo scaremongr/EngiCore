@@ -10779,13 +10779,14 @@ void tst_AiCore::testCadx01Universal2dQualityInvariants()
     const QJsonObject badBuilt = AiDwgEngine::buildDwgDrawing(QJsonObject{
         {QStringLiteral("output_path"), badDwg},
         {QStringLiteral("scale"), QStringLiteral("1:50")},
+        {QStringLiteral("auto_resolve_overlaps"), false},
         {QStringLiteral("also_render_preview"), false},
         {QStringLiteral("cad_script"), QStringLiteral(
             "cad.layer('АР_Стены', 7, 0.50);"
             "cad.setLayer('АР_Стены');"
             "cad.rect(0, 0, 10000, 8000);"
             "cad.line(3400, 4000, 3400, 5200);"
-            "cad.line(4000, 2000, 6000, 2000);"
+            "cad.line(3500, 2000, 6500, 2000);"
             "cad.layer('IR_Двери', 4, 0.25);"
             "cad.setLayer('IR_Двери');"
             "cad.arc(3000, 4000, 900, 0, 90);"

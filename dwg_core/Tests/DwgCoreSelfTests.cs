@@ -4579,12 +4579,13 @@ cad.text(5000, 2000, 'Пом. 101', 250, { align: 'center' });
                 {
                     ["output_path"] = badDwg,
                     ["scale"] = "1:50",
+                    ["auto_resolve_overlaps"] = false,
                     ["cad_script"] = @"
 cad.layer('АР_Стены', 7, 0.50);
 cad.setLayer('АР_Стены');
 cad.rect(0, 0, 10000, 8000);
 cad.line(3400, 4000, 3400, 5200);
-cad.line(4000, 2000, 6000, 2000);
+cad.line(3500, 2000, 6500, 2000);
 cad.layer('IR_Двери', 4, 0.25);
 cad.setLayer('IR_Двери');
 cad.arc(3000, 4000, 900, 0, 90);
