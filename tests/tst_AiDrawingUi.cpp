@@ -2525,6 +2525,16 @@ void tst_AiDrawingUi::testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAn
     rm.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
     rm.areaM2 = 24.0;
     ir.rooms.append(rm);
+    AiBuildingRoom rm2;
+    rm2.id = QStringLiteral("RM201");
+    rm2.number = QStringLiteral("201");
+    rm2.name = QStringLiteral("Спальня");
+    rm2.level = QStringLiteral("L2");
+    rm2.boundsAxes.valid = true;
+    rm2.boundsAxes.minAnchor = anc(QStringLiteral("1"), QStringLiteral("А"));
+    rm2.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
+    rm2.areaM2 = 24.0;
+    ir.rooms.append(rm2);
     ir.roof.present = true;
     ir.roof.type = QStringLiteral("gable");
     ir.roof.baseLevel = QStringLiteral("L2");
