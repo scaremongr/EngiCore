@@ -17,7 +17,7 @@ if (-not $SummaryPath) {
     $SummaryPath = Join-Path $logs 'summary.json'
 }
 $oldEnv = @{}
-foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
+foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','QT_ASSUME_STDERR_HAS_CONSOLE','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
     $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -271,18 +271,6 @@ function Test-AiCoreConfiguration {
         Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
     }
 
-    $ctestLastLog = Join-Path $logs "${prefix}_ctest_last.log"
-    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath $ctestLastLog -Action {
-        try {
-            Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
-        } finally {
-            $lastTestSrc = Join-Path $build 'Testing\Temporary\LastTest.log'
-            if (Test-Path -LiteralPath $lastTestSrc) {
-                Copy-Item -LiteralPath $lastTestSrc -Destination $ctestLastLog -Force
-            }
-        }
-    }
-
     $coreSlots = @(
         'testStandaloneIdentityAndUniversalTools',
         'testCustomHostBridgeAndToolProviderPlugin',
@@ -481,7 +469,7 @@ function Test-AiCoreConfiguration {
             'testUi02ContextualChatArtifactLinksAndDispatch',
             'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics',
             'testSync04FolderAttachProjectTwinAutoDigest',
-        'testSync03ApplyPlanReviewSingleBatchStagingAndApproval'
+            'testSync03ApplyPlanReviewSingleBatchStagingAndApproval'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'
@@ -497,6 +485,18 @@ function Test-AiCoreConfiguration {
             $proc = Start-Process -FilePath $appExe -ArgumentList @('--local-pilot', '--smoke-test') -Wait -PassThru
             if ($proc.ExitCode -ne 0) {
                 throw "AiEngineer --local-pilot --smoke-test failed with exit code $($proc.ExitCode)"
+            }
+        }
+    }
+
+    $ctestLastLog = Join-Path $logs "${prefix}_ctest_last.log"
+    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath $ctestLastLog -Action {
+        try {
+            Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
+        } finally {
+            $lastTestSrc = Join-Path $build 'Testing\Temporary\LastTest.log'
+            if (Test-Path -LiteralPath $lastTestSrc) {
+                Copy-Item -LiteralPath $lastTestSrc -Destination $ctestLastLog -Force
             }
         }
     }
@@ -617,6 +617,7 @@ try {
         $env:PATH = "$QtRoot\bin;$env:PATH"
         $env:QT_PLUGIN_PATH = Join-Path $QtRoot 'plugins'
         $env:QT_QPA_PLATFORM = 'offscreen'
+        $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
         if ($Mode -in 'Desktop','All') { Test-AiCoreConfiguration 'build_cmake' 'ON' }
         if ($Mode -in 'Headless','All') { Test-AiCoreConfiguration 'build_headless' 'OFF' }
     }

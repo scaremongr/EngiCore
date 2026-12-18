@@ -1603,7 +1603,7 @@ void tst_AiTwin::testSync03ApplyPropagateChangesPreservesUserLayersAndTransactio
 
     // 4. Cancelled AiRunContext stops cascade cleanly without touching files
     {
-        AiRunContext cancelCtx = AiRunContext::create(QStringLiteral("cancel_test"), pilotCtx);
+        AiRunContext cancelCtx = AiRunContext::create(QStringLiteral("local_pilot"), pilotCtx);
         cancelCtx.cancel();
         AiCascadeExecutionOptions cOpts;
         cOpts.applyChanges = true;

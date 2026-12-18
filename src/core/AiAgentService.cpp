@@ -856,8 +856,11 @@ QJsonObject execPropagateProjectChangesTool(const QJsonObject &arguments)
     opts.renderPreviews = arguments.value(QStringLiteral("also_render_preview")).toBool(false);
 
     const AiRunContext *scoped = AiScopedRunContext::current();
+    const QString fallbackChannel = opts.stageOnly
+        ? QStringLiteral("plan_review")
+        : (opts.applyChanges ? QStringLiteral("plan_apply") : QStringLiteral("local_pilot"));
     const AiRunContext fallbackCtx = AiRunContext::create(
-        QStringLiteral("agent_tool"),
+        fallbackChannel,
         AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true));
     const AiRunContext &runCtx = scoped ? *scoped : fallbackCtx;
 
