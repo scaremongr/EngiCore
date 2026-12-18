@@ -1941,8 +1941,7 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
                 report.failedCount++;
                 continue;
             }
-            QJsonObject dwgArgs = scene.toDwgBuilderRequest(tx.stagingPath());
-            dwgArgs.insert(QStringLiteral("also_render_preview"), opts.renderPreviews);
+            QJsonObject dwgArgs = scene.toDwgBuilderRequestJson(tx.stagingPath(), opts.renderPreviews);
             if (QFileInfo::exists(ex.resolvedPath)) {
                 dwgArgs.insert(QStringLiteral("template_path"), QDir::toNativeSeparators(ex.resolvedPath));
                 dwgArgs.insert(QStringLiteral("replace_ir_layers_only"), true);
@@ -2042,6 +2041,8 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
             report.failedCount++;
             continue;
         }
+
+        QDir().mkpath(QFileInfo(ex.resolvedPath).absolutePath());
 
         AiPublishReceipt receipt;
         if (!tx.commitLocal(0, receipt)) {
