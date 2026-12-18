@@ -331,7 +331,8 @@ function Test-AiCoreConfiguration {
         'testAg03PerRunToolCatalogValidationAndLocalProviders',
         'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout',
         'testCadx01Universal2dQualityInvariants',
-        'testBench01To03CadHardMultiviewSurgicalEditAndPresets'
+        'testBench01To03CadHardMultiviewSurgicalEditAndPresets',
+        'testOrch03BenchHouseVerticalSliceEvalAndScoring'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
