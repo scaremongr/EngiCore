@@ -25,6 +25,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  cad-linux-net8:
+    name: Linux .NET 8 CAD Self-Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Linux font & Skia dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1 fonts-liberation fonts-dejavu-core jq
+
+      - name: Build dwg_core (.NET 8) and run all self-tests
+        run: |
+          set -euo pipefail
+          dotnet build dwg_core/AiDwgCore.csproj -c Release -f net8.0 -p:Platform=x64 -p:TargetFrameworks=net8.0 --nologo
+          mkdir -p artifacts/verify/dwg_linux
+          ./dwg_core/bin/Release/net8.0/AiDwgCore --self-test --out-dir artifacts/verify/dwg_linux > artifacts/verify/dwg_linux.json
+          jq -e '.ok == true and .result.all_passed == true and (.result.tests_passed_count >= 109) and ((.result.tests | index("port01_crossplatform_skia_paths_encodings")) != null)' artifacts/verify/dwg_linux.json
+
+      - name: Verify offline NuGet cache build (.NET 8)
+        run: |
+          set -euo pipefail
+          dotnet restore dwg_core/AiDwgCore.csproj --source "$HOME/.nuget/packages" --force -p:Platform=x64 -p:TargetFrameworks=net8.0
+          dotnet build dwg_core/AiDwgCore.csproj -c Release -f net8.0 -p:Platform=x64 -p:TargetFrameworks=net8.0 --no-restore --no-incremental --nologo
+
+      - name: Upload Linux CAD verify artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-cad-linux-artifacts
+          path: artifacts/verify/dwg_linux.json
+          if-no-files-found: ignore
+
   hygiene-and-cad:
     name: Hygiene & C# CAD Self-Test
     runs-on: windows-latest
@@ -52,13 +91,38 @@ jobs:
             throw "Tracked files > 5 MB detected: $($oversized -join '; ')"
           }
 
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: Setup MSBuild (.NET Framework 4.8)
         uses: microsoft/setup-msbuild@v2
 
-      - name: Restore NuGet & verify CAD (verify.ps1 -Mode Cad)
+      - name: Restore NuGet & verify CAD (.NET 8 via verify.ps1 -Mode Cad)
         shell: powershell
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode Cad
+
+      - name: Verify offline NuGet PackageSource (.NET 8)
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode Cad -PackageSource "$env:USERPROFILE\.nuget\packages"
+
+      - name: Verify net48 MSBuild fallback & self-test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msbuild = (Get-Command msbuild.exe).Source
+          & $msbuild dwg_core\AiDwgCore.csproj /restore /t:Build /p:Configuration=Release /p:Platform=x64 /p:TargetFrameworks=net48 /p:AiDwgCoreDeployDir= /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw "net48 MSBuild fallback failed with $LASTEXITCODE" }
+          New-Item -Path artifacts\verify\dwg_net48 -ItemType Directory -Force | Out-Null
+          .\dwg_core\bin\Release\net48\AiDwgCore.exe --self-test --out-dir artifacts\verify\dwg_net48 | Set-Content -LiteralPath artifacts\verify\dwg_net48.json -Encoding UTF8
+          if ($LASTEXITCODE -ne 0) { throw "net48 AiDwgCore self-test failed with $LASTEXITCODE" }
+          $r48 = Get-Content -LiteralPath artifacts\verify\dwg_net48.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $r48.ok -or -not $r48.result.all_passed -or ($r48.result.tests -notcontains 'port01_crossplatform_skia_paths_encodings')) {
+            throw "Invalid net48 self-test output"
+          }
 
       - name: Upload CAD verify artifacts
         if: always()
@@ -68,16 +132,22 @@ jobs:
           path: |
             artifacts/verify/summary.json
             artifacts/verify/dwg.json
+            artifacts/verify/dwg_net48.json
           if-no-files-found: ignore
 
   full-qt-all:
     name: Full C++ / Qt 6.10 & CAD Verification
-    needs: hygiene-and-cad
+    needs: [hygiene-and-cad, cad-linux-net8]
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'Cad'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
 
       - name: Setup MSBuild (.NET Framework 4.8)
         uses: microsoft/setup-msbuild@v2

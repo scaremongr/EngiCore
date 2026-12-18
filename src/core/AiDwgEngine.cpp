@@ -894,33 +894,57 @@ QString AiDwgEngine::findDwgCoreExe()
         return QDir::toNativeSeparators(envOverride);
     }
 
+#ifdef Q_OS_WIN
+    const QString binName = QStringLiteral("AiDwgCore.exe");
+#else
+    const QString binName = QStringLiteral("AiDwgCore");
+#endif
+
     QStringList candidates;
     const QString appDir = QCoreApplication::applicationDirPath();
     if (!appDir.isEmpty()) {
-        candidates << (appDir + QStringLiteral("/AiDwgCore/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../AiDwgCore/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Release/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Debug/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Release/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Debug/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Release/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Debug/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Release/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Debug/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/x64/Release/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/x64/Debug/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/Release/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/Debug/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/AiDwgCore/") + binName);
+        candidates << (appDir + QStringLiteral("/") + binName);
+        candidates << (appDir + QStringLiteral("/../AiDwgCore/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Release/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Release/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Release/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Release/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Release/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Debug/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Debug/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/x64/Debug/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Release/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Debug/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Debug/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../dwg_core/bin/Debug/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Release/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Release/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Release/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Release/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Release/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Debug/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Debug/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/x64/Debug/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Release/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Debug/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Debug/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../dwg_core/bin/Debug/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/Release/net8.0/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/Release/net48/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/x64/Release/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/x64/Debug/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/Release/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../ai_core/dwg_core/bin/Debug/") + binName);
     }
     candidates << AiHostRegistry::host()->additionalDwgCoreSearchPaths();
     if (!appDir.isEmpty()) {
 #ifdef _DEBUG
-        candidates << (appDir + QStringLiteral("/../../../BUILDSd/bin64/exe/AiDwgCore/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../BUILDS/bin64/exe/AiDwgCore/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/../../../BUILDSd/bin64/exe/AiDwgCore/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../BUILDS/bin64/exe/AiDwgCore/") + binName);
 #else
-        candidates << (appDir + QStringLiteral("/../../../BUILDS/bin64/exe/AiDwgCore/AiDwgCore.exe"));
-        candidates << (appDir + QStringLiteral("/../../../BUILDSd/bin64/exe/AiDwgCore/AiDwgCore.exe"));
+        candidates << (appDir + QStringLiteral("/../../../BUILDS/bin64/exe/AiDwgCore/") + binName);
+        candidates << (appDir + QStringLiteral("/../../../BUILDSd/bin64/exe/AiDwgCore/") + binName);
 #endif
     }
 

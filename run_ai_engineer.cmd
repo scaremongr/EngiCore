@@ -103,6 +103,8 @@ rem --- 3. Auto-locate AiDwgCore.exe if not already configured ---
 if not defined AICORE_DWG_CORE (
     for %%C in (
         "%EXE_DIR%AiDwgCore\AiDwgCore.exe"
+        "%ROOT%\dwg_core\bin\Release\net8.0\AiDwgCore.exe"
+        "%ROOT%\dwg_core\bin\Release\net48\AiDwgCore.exe"
         "%ROOT%\dwg_core\bin\x64\Release\AiDwgCore.exe"
         "%ROOT%\dwg_core\bin\x64\Debug\AiDwgCore.exe"
         "%ROOT%\dwg_core\bin\Release\AiDwgCore.exe"

@@ -44,6 +44,8 @@ $versions = [ordered]@{
     git_dirty = $false
     os = [Environment]::OSVersion.VersionString
     powershell = $PSVersionTable.PSVersion.ToString()
+    dotnet = ''
+    cad_tfm = ''
     msbuild = ''
     cmake = ''
     qt_root = $QtRoot
@@ -77,6 +79,12 @@ function Collect-ToolchainVersions {
     if ($cmVerRaw) {
         $firstLine = ($cmVerRaw -split "`r?`n")[0].Trim()
         $versions.cmake = $firstLine
+    }
+    if ($script:ResolvedDotNetExe -and (Test-Path -LiteralPath $script:ResolvedDotNetExe)) {
+        $dnVer = Get-SafeCommandLine $script:ResolvedDotNetExe @('--version')
+        if ($dnVer) {
+            $versions.dotnet = $dnVer
+        }
     }
     if ($MSBuildPath -and (Test-Path -LiteralPath $MSBuildPath)) {
         $msvRaw = Get-SafeCommandLine $MSBuildPath @('-version', '-nologo')
@@ -524,6 +532,29 @@ function Resolve-VsWherePath {
     return ''
 }
 
+function Resolve-DotNet8Exe {
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in @('dotnet.exe', 'dotnet')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -and -not $candidates.Contains($cmd.Source)) {
+            $candidates.Add($cmd.Source) | Out-Null
+        }
+    }
+    $progDotnet = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\dotnet.exe'
+    if ($progDotnet -and (Test-Path -LiteralPath $progDotnet) -and -not $candidates.Contains($progDotnet)) {
+        $candidates.Add($progDotnet) | Out-Null
+    }
+    foreach ($cand in $candidates) {
+        if (-not $cand -or -not (Test-Path -LiteralPath $cand)) { continue }
+        $sdks = Get-SafeCommandLine $cand @('--list-sdks')
+        $runtimes = Get-SafeCommandLine $cand @('--list-runtimes')
+        if (($sdks -match '(?m)^([89]|[1-9]\d)\.') -and ($runtimes -match '(?m)^Microsoft\.NETCore\.App\s+8\.')) {
+            return $cand
+        }
+    }
+    return ''
+}
+
 function Resolve-MSBuildExe {
     param([string]$ExplicitPath, [string]$VsWhere)
     if ($ExplicitPath -and (Test-Path -LiteralPath $ExplicitPath)) { return $ExplicitPath }
@@ -567,6 +598,7 @@ function Resolve-CMakeGeneratorName {
 }
 
 $script:ResolvedCMakeGenerator = 'Visual Studio 17 2022'
+$script:ResolvedDotNetExe = ''
 
 Push-Location -LiteralPath $root
 try {
@@ -576,21 +608,49 @@ try {
         New-Item -Path $summaryDir -ItemType Directory -Force | Out-Null
     }
 
+    $explicitMSBuildPath = $MSBuildPath
     $vsWherePath = Resolve-VsWherePath
     $MSBuildPath = Resolve-MSBuildExe -ExplicitPath $MSBuildPath -VsWhere $vsWherePath
-    if (!$MSBuildPath -or !(Test-Path -LiteralPath $MSBuildPath)) { throw 'MSBuild.exe not found.' }
+    $script:ResolvedDotNetExe = Resolve-DotNet8Exe
+    $useDotNet8 = (-not [string]::IsNullOrWhiteSpace($script:ResolvedDotNetExe)) -and [string]::IsNullOrWhiteSpace($explicitMSBuildPath)
+    if (-not $useDotNet8 -and (!$MSBuildPath -or !(Test-Path -LiteralPath $MSBuildPath))) {
+        throw 'Neither .NET 8 SDK/Runtime nor MSBuild.exe (.NET 4.8) found.'
+    }
     $script:ResolvedCMakeGenerator = Resolve-CMakeGeneratorName -ExplicitGenerator $CMakeGenerator -VsWhere $vsWherePath
 
     Collect-ToolchainVersions
 
-    Invoke-TimedStep -StepName 'cad_build' -LogPath '' -Action {
-        $options = @('dwg_core\AiDwgCore.csproj', '/restore', '/t:Build', '/p:Configuration=Release',
-                     '/p:Platform=x64', '/p:AiDwgCoreDeployDir=', '/verbosity:minimal')
-        if ($PackageSource) { $options += "/p:RestoreSources=$PackageSource" }
-        Invoke-AiCoreCheck $MSBuildPath $options
+    if ($useDotNet8) {
+        $versions.cad_tfm = 'net8.0'
+        Invoke-TimedStep -StepName 'cad_build' -LogPath '' -Action {
+            if ($PackageSource) {
+                Invoke-AiCoreCheck $script:ResolvedDotNetExe @(
+                    'restore', 'dwg_core\AiDwgCore.csproj', '--source', $PackageSource, '--force',
+                    '-p:Platform=x64', '-p:TargetFrameworks=net8.0'
+                )
+                Invoke-AiCoreCheck $script:ResolvedDotNetExe @(
+                    'build', 'dwg_core\AiDwgCore.csproj', '-c', 'Release', '-f', 'net8.0',
+                    '-p:Platform=x64', '-p:TargetFrameworks=net8.0', '-p:AiDwgCoreDeployDir=', '--no-restore', '-v', 'minimal', '--nologo'
+                )
+            } else {
+                Invoke-AiCoreCheck $script:ResolvedDotNetExe @(
+                    'build', 'dwg_core\AiDwgCore.csproj', '-c', 'Release', '-f', 'net8.0',
+                    '-p:Platform=x64', '-p:TargetFrameworks=net8.0', '-p:AiDwgCoreDeployDir=', '-v', 'minimal', '--nologo'
+                )
+            }
+        }
+        $env:AICORE_DWG_CORE = Join-Path $root 'dwg_core\bin\Release\net8.0\AiDwgCore.exe'
+    } else {
+        $versions.cad_tfm = 'net48'
+        Invoke-TimedStep -StepName 'cad_build' -LogPath '' -Action {
+            $options = @('dwg_core\AiDwgCore.csproj', '/restore', '/t:Build', '/p:Configuration=Release',
+                         '/p:Platform=x64', '/p:TargetFrameworks=net48', '/p:AiDwgCoreDeployDir=', '/verbosity:minimal')
+            if ($PackageSource) { $options += "/p:RestoreSources=$PackageSource" }
+            Invoke-AiCoreCheck $MSBuildPath $options
+        }
+        $env:AICORE_DWG_CORE = Join-Path $root 'dwg_core\bin\Release\net48\AiDwgCore.exe'
     }
 
-    $env:AICORE_DWG_CORE = Join-Path $root 'dwg_core\bin\Release\AiDwgCore.exe'
     $cadLog = Join-Path $logs 'dwg.json'
     $samples = Join-Path $logs 'dwg'
     $env:AICORE_VERIFY_DWG_DIR = $samples
@@ -609,7 +669,7 @@ try {
         if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
             throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers', 'glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers', 'glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer', 'port01_crossplatform_skia_paths_encodings')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"
@@ -701,6 +761,8 @@ try {
             git_branch = $versions.git_branch
             git_dirty = $versions.git_dirty
             os = $versions.os
+            dotnet = $versions.dotnet
+            cad_tfm = $versions.cad_tfm
             msbuild = $versions.msbuild
             cmake = $versions.cmake
             qt_version = $versions.qt_version

@@ -33,7 +33,7 @@ namespace AiDwgCore.Tests
             var view = new Box2D(95, 95, 145, 145);
             var highlight = new HashSet<ulong> { Convert.ToUInt64(expected[4], 16) };
             var badges = new List<RenderHandleBadge>();
-            using (var canvas = new GdiPlusCanvas(320, 320, view))
+            using (var canvas = new SkiaCanvas(320, 320, view))
             {
                 void Draw()
                 {

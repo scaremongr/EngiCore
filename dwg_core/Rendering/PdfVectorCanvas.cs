@@ -9,6 +9,7 @@ using ACadSharp.Entities;
 using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
+using SkiaSharp;
 
 namespace AiDwgCore.Rendering
 {
@@ -27,33 +28,114 @@ namespace AiDwgCore.Rendering
         public ushort[] GlyphAdvances;
         private readonly Dictionary<int, ushort> _charToGid = new Dictionary<int, ushort>();
 
+        private static bool IsAcceptableFont(TrueTypeFontData parsed)
+        {
+            return parsed != null &&
+                   parsed._charToGid.Count > 50 &&
+                   parsed.GetGlyphId('A') != 0 &&
+                   parsed.GetGlyphId('\u0410') != 0;
+        }
+
+        private static void AddDirIfExists(List<string> dirs, string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                if (Directory.Exists(path) && !dirs.Contains(path, StringComparer.OrdinalIgnoreCase))
+                    dirs.Add(path);
+            }
+            catch { }
+        }
+
+        private static TrueTypeFontData TryParseFontFile(string fullPath)
+        {
+            try
+            {
+                if (!File.Exists(fullPath)) return null;
+                var bytes = File.ReadAllBytes(fullPath);
+                var parsed = Parse(bytes, Path.GetFileNameWithoutExtension(fullPath));
+                return IsAcceptableFont(parsed) ? parsed : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public static TrueTypeFontData TryLoadSystemFont()
         {
-            string fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+            var dirs = new List<string>();
+            try { AddDirIfExists(dirs, Environment.GetFolderPath(Environment.SpecialFolder.Fonts)); } catch { }
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/liberation");
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/dejavu");
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/freefont");
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/noto");
+            AddDirIfExists(dirs, "/usr/share/fonts");
+            AddDirIfExists(dirs, "/usr/local/share/fonts");
+            AddDirIfExists(dirs, "/System/Library/Fonts/Supplemental");
+            AddDirIfExists(dirs, "/Library/Fonts");
+
             string[] candidates =
             {
                 "isocpeur.ttf",
                 "ISOCPEUR.TTF",
                 "arial.ttf",
                 "ARIAL.TTF",
+                "LiberationSans-Regular.ttf",
+                "DejaVuSans.ttf",
+                "FreeSans.ttf",
+                "NotoSans-Regular.ttf",
                 "calibri.ttf",
                 "segoeui.ttf",
                 "tahoma.ttf"
             };
 
-            foreach (var fn in candidates)
+            foreach (var dir in dirs)
             {
-                try
+                foreach (var fn in candidates)
                 {
-                    string full = Path.Combine(fontsDir, fn);
-                    if (!File.Exists(full)) continue;
-                    var bytes = File.ReadAllBytes(full);
-                    var parsed = Parse(bytes, Path.GetFileNameWithoutExtension(fn));
-                    if (parsed != null && parsed._charToGid.Count > 50)
+                    var parsed = TryParseFontFile(Path.Combine(dir, fn));
+                    if (parsed != null)
                         return parsed;
                 }
-                catch { }
             }
+
+            // Fallback: bounded scan of .ttf files in font directories (skipping Emoji/Symbol/Math fonts)
+            foreach (var dir in dirs)
+            {
+                var found = ScanTtfRecursive(dir, 0, 3);
+                if (found != null)
+                    return found;
+            }
+            return null;
+        }
+
+        private static TrueTypeFontData ScanTtfRecursive(string dir, int depth, int maxDepth)
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir, "*.ttf"))
+                {
+                    string name = Path.GetFileName(file) ?? "";
+                    if (name.IndexOf("emoji", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("symbol", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("math", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+                    var parsed = TryParseFontFile(file);
+                    if (parsed != null)
+                        return parsed;
+                }
+                if (depth < maxDepth)
+                {
+                    foreach (var sub in Directory.EnumerateDirectories(dir))
+                    {
+                        var parsed = ScanTtfRecursive(sub, depth + 1, maxDepth);
+                        if (parsed != null)
+                            return parsed;
+                    }
+                }
+            }
+            catch { }
             return null;
         }
 
@@ -255,64 +337,52 @@ namespace AiDwgCore.Rendering
 
             try
             {
-                using (var src = System.Drawing.Image.FromFile(imagePath))
+                using (var src = SKBitmap.Decode(imagePath))
                 {
+                    if (src == null || src.Width <= 0 || src.Height <= 0) return null;
                     int maxDim = 2400;
                     double scale = Math.Min(1.0, (double)maxDim / Math.Max(1, Math.Max(src.Width, src.Height)));
                     int w = Math.Max(1, (int)Math.Round(src.Width * scale));
                     int h = Math.Max(1, (int)Math.Round(src.Height * scale));
-                    using (var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
-                    using (var g = System.Drawing.Graphics.FromImage(bmp))
+                    using (var bmp = new SKBitmap(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Opaque)))
+                    using (var canvas = new SKCanvas(bmp))
+                    using (var srcImg = SKImage.FromBitmap(src))
                     {
-                        g.Clear(System.Drawing.Color.White);
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        canvas.Clear(SKColors.White);
+                        var sampling = new SKSamplingOptions(SKCubicResampler.CatmullRom);
                         float f = (float)Math.Max(0.0, Math.Min(0.9, fade));
                         if (f > 0.01f)
                         {
-                            using (var attrs = new System.Drawing.Imaging.ImageAttributes())
+                            float k = 1.0f - f;
+                            var cm = new float[]
                             {
-                                float k = 1.0f - f;
-                                var cm = new System.Drawing.Imaging.ColorMatrix(new[]
-                                {
-                                    new[] { k, 0, 0, 0, 0 },
-                                    new[] { 0, k, 0, 0, 0 },
-                                    new[] { 0, 0, k, 0, 0 },
-                                    new[] { 0, 0, 0, 1f, 0 },
-                                    new[] { f, f, f, 0, 1f }
-                                });
-                                attrs.SetColorMatrix(cm);
-                                g.DrawImage(src, new System.Drawing.Rectangle(0, 0, w, h), 0, 0, src.Width, src.Height, System.Drawing.GraphicsUnit.Pixel, attrs);
+                                k, 0, 0, 0, f,
+                                0, k, 0, 0, f,
+                                0, 0, k, 0, f,
+                                0, 0, 0, 1f, 0
+                            };
+                            using (var cf = SKColorFilter.CreateColorMatrix(cm))
+                            using (var paint = new SKPaint { ColorFilter = cf })
+                            {
+                                canvas.DrawImage(srcImg, new SKRect(0, 0, w, h), sampling, paint);
                             }
                         }
                         else
                         {
-                            g.DrawImage(src, 0, 0, w, h);
+                            canvas.DrawImage(srcImg, new SKRect(0, 0, w, h), sampling);
                         }
 
-                        using (var ms = new MemoryStream())
+                        using (var outImg = SKImage.FromBitmap(bmp))
+                        using (var data = outImg.Encode(SKEncodedImageFormat.Jpeg, 85))
                         {
-                            var jpegCodec = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                                .FirstOrDefault(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid);
-                            if (jpegCodec != null)
-                            {
-                                using (var ep = new System.Drawing.Imaging.EncoderParameters(1))
-                                {
-                                    ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
-                                    bmp.Save(ms, jpegCodec, ep);
-                                }
-                            }
-                            else
-                            {
-                                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
-                            }
-
+                            if (data == null) return null;
                             string tag = $"Im{_imageResources.Count + 1}";
                             _imageResources[cacheKey] = new PdfImageEntry
                             {
                                 ResourceTag = tag,
                                 WidthPx = w,
                                 HeightPx = h,
-                                JpegBytes = ms.ToArray()
+                                JpegBytes = data.ToArray()
                             };
                             return tag;
                         }
@@ -927,7 +997,7 @@ namespace AiDwgCore.Rendering
                     _stream.AppendLine($"{F(m0.X)} {F(m0.Y)} m {F(m1.X)} {F(m1.Y)} l {F(m2.X)} {F(m2.Y)} l {F(m3.X)} {F(m3.Y)} l h f");
                 }
 
-                // Keep font slant consistent with GdiPlusCanvas & SvgVectorCanvas: upright when Arial fallback,
+                // Keep font slant consistent with SkiaCanvas & SvgVectorCanvas: upright when Arial fallback,
                 // natural ISOCPEUR glyphs when ISOCPEUR TTF is embedded.
                 double shear = 0.0;
 

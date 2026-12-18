@@ -28,7 +28,7 @@ namespace AiDwgCore.Rendering
 
     /// <summary>
     /// Unified 2D drawing target operating in Y-up world/sheet coordinates.
-    /// Implemented by GdiPlusCanvas (PNG/JPEG), SvgVectorCanvas (SVG 1.1), and PdfVectorCanvas (PDF 1.4).
+    /// Implemented by SkiaCanvas (PNG/BMP), SvgVectorCanvas (SVG 1.1), and PdfVectorCanvas (PDF 1.4).
     /// </summary>
     internal interface ICanvas2D : IDisposable
     {
