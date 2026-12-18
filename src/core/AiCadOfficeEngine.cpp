@@ -7402,6 +7402,74 @@ QByteArray freecadMech3dBridgePython()
     );
 }
 
+#ifdef Q_OS_WIN
+void killMech3dProcessTreeRecursive(DWORD parentPid, DWORD selfPid, int depth = 0)
+{
+    if (parentPid == 0 || parentPid == selfPid || depth > 16) {
+        return;
+    }
+    QList<DWORD> children;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ParentProcessID == parentPid &&
+                    pe.th32ProcessID != parentPid &&
+                    pe.th32ProcessID != 0 &&
+                    pe.th32ProcessID != selfPid) {
+                    children.append(pe.th32ProcessID);
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    for (DWORD childPid : children) {
+        killMech3dProcessTreeRecursive(childPid, selfPid, depth + 1);
+    }
+    HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, parentPid);
+    if (hProc) {
+        TerminateProcess(hProc, 1);
+        WaitForSingleObject(hProc, 500);
+        CloseHandle(hProc);
+    }
+}
+
+void terminateAndWaitMech3dJob(HANDLE hJob, qint64 rootPid)
+{
+    const DWORD selfPid = GetCurrentProcessId();
+    QList<HANDLE> waitHandles;
+    if (hJob) {
+        alignas(JOBOBJECT_BASIC_PROCESS_ID_LIST) BYTE buf[4096]{};
+        auto *pidList = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>(buf);
+        DWORD retLen = 0;
+        if (QueryInformationJobObject(hJob, JobObjectBasicProcessIdList, buf, sizeof(buf), &retLen)) {
+            for (DWORD i = 0; i < pidList->NumberOfProcessIdsInList; ++i) {
+                const DWORD pid = static_cast<DWORD>(pidList->ProcessIdList[i]);
+                if (pid != 0 && pid != selfPid) {
+                    HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+                    if (hp) {
+                        waitHandles.append(hp);
+                    }
+                }
+            }
+        }
+    }
+    if (rootPid > 0) {
+        killMech3dProcessTreeRecursive(static_cast<DWORD>(rootPid), selfPid);
+    }
+    if (hJob) {
+        TerminateJobObject(hJob, 1);
+    }
+    for (HANDLE hp : waitHandles) {
+        TerminateProcess(hp, 1);
+        WaitForSingleObject(hp, 500);
+        CloseHandle(hp);
+    }
+}
+#endif
+
 } // namespace
 
 QJsonObject AiMechanical3dAdapterInfo::toJson() const
@@ -7733,15 +7801,42 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
         };
     }
 
+#ifdef Q_OS_WIN
+    const qint64 rootPid = proc.processId();
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (rootPid > 0) {
+            HANDLE hRootProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(rootPid));
+            if (hRootProc) {
+                AssignProcessToJobObject(hJob, hRootProc);
+                CloseHandle(hRootProc);
+            }
+        }
+    }
+    const auto cleanupJob = qScopeGuard([hJob]() {
+        if (hJob) {
+            terminateAndWaitMech3dJob(hJob, 0);
+            CloseHandle(hJob);
+        }
+    });
+#endif
+
     const int timeoutMs = qBound(250, args.value(QStringLiteral("timeout_ms")).toInt(60000), 300000);
     const AiProcWaitResult waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
     const qint64 elapsedMs = timer.elapsed();
 
     if (waitRes == AiProcWaitResult::TimedOut || waitRes == AiProcWaitResult::Cancelled) {
+#ifdef Q_OS_WIN
+        terminateAndWaitMech3dJob(hJob, rootPid);
+#endif
         if (proc.state() != QProcess::NotRunning) {
             proc.kill();
             proc.waitForFinished(2000);
         }
+        proc.close();
         const bool isTimeout = (waitRes == AiProcWaitResult::TimedOut);
         return QJsonObject{
             {QStringLiteral("ok"), false},
