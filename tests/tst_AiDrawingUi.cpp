@@ -111,6 +111,7 @@ private slots:
     void testUi02ContextualChatArtifactLinksAndDispatch();
     void testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics();
     void testSync04FolderAttachProjectTwinAutoDigest();
+    void testSync03ApplyPlanReviewSingleBatchStagingAndApproval();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -2131,6 +2132,131 @@ void tst_AiDrawingUi::testSync04FolderAttachProjectTwinAutoDigest()
     pane.onClearAttachedDocsClicked();
     QVERIFY(pane.mInjectedFolderTwinSig.isEmpty());
     QVERIFY(pane.mAttachedFolderTwinStatus.isEmpty());
+}
+
+void tst_AiDrawingUi::testSync03ApplyPlanReviewSingleBatchStagingAndApproval()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("00_Brief")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("01_AR")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("04_Docs")));
+
+    const QJsonObject twinObj{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("SYNC03-UI-01")},
+            {QStringLiteral("name"), QStringLiteral("Каскад Plan Review")}
+        }},
+        {QStringLiteral("datums"), QJsonObject{
+            {QStringLiteral("x"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0.0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 6000.0}}
+            }},
+            {QStringLiteral("y"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0.0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 4500.0}}
+            }},
+            {QStringLiteral("z"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("name"), QStringLiteral("Этаж 1")}, {QStringLiteral("coord_mm"), 0.0}}
+            }}
+        }},
+        {QStringLiteral("domain_data"), QJsonObject{
+            {QStringLiteral("wall_types"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("WT_EXT")}, {QStringLiteral("thickness_mm"), 380.0},
+                            {QStringLiteral("material"), QStringLiteral("Кирпич")}, {QStringLiteral("load_bearing"), true},
+                            {QStringLiteral("layer"), QStringLiteral("IR_Стены_Наруж")}}
+            }},
+            {QStringLiteral("walls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W_SOUTH")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
+                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}}
+            }},
+            {QStringLiteral("openings"), QJsonArray{}},
+            {QStringLiteral("rooms"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("R101")}, {QStringLiteral("number"), QStringLiteral("101")},
+                            {QStringLiteral("name"), QStringLiteral("Зал")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 5800, 4300}}, {QStringLiteral("area_m2"), 22.9}}
+            }}
+        }},
+        {QStringLiteral("artifacts"), QJsonArray{
+            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_plan_1f")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg")},
+                        {QStringLiteral("kind"), QStringLiteral("dwg")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin")}}},
+            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("boq_xlsx")}, {QStringLiteral("path"), QStringLiteral("04_Docs/BOQ.xlsx")},
+                        {QStringLiteral("kind"), QStringLiteral("xlsx")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin"), QStringLiteral("ar_plan_1f")}}}
+        }}
+    };
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::fromJson(twinObj, ir, &err), qPrintable(err));
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    const QString ar1Path = QDir(root).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    const QString boqPath = QDir(root).filePath(QStringLiteral("04_Docs/BOQ.xlsx"));
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    pane.attachLocalFolders(QStringList{root});
+
+    const AiToolExecutionContext planCtx = AiToolExecutionContext::makeInteractiveChat(0, QStringList{root}, false);
+    AiToolCall tc;
+    tc.id = QStringLiteral("sync03_ui_batch_1");
+    tc.name = QStringLiteral("propagate_project_changes");
+    tc.arguments = QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("apply"), true}
+    };
+
+    // 1. In PlanStaging, handleToolInPlanMode builds staging drafts WITHOUT writing final targets
+    const QJsonObject staged1 = pane.handleToolInPlanMode(tc, planCtx);
+    QVERIFY2(staged1.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(staged1).toJson(QJsonDocument::Compact))));
+    const QJsonObject sr1 = staged1.value(QStringLiteral("result")).toObject();
+    QCOMPARE(sr1.value(QStringLiteral("staged_for_review")).toBool(false), true);
+    QCOMPARE(sr1.value(QStringLiteral("db_modified")).toBool(true), false);
+    QCOMPARE(sr1.value(QStringLiteral("batch_steps_count")).toInt(), 2);
+    QVERIFY(!QFileInfo::exists(ar1Path));
+    QVERIFY(!QFileInfo::exists(boqPath));
+    QCOMPARE(pane.mStagedActions.size(), 1);
+    QCOMPARE(pane.mStagedActions.first().toolName, QStringLiteral("propagate_project_changes"));
+
+    // 2. Repeated staging for the same twin deduplicates into 1 unified batch action
+    tc.id = QStringLiteral("sync03_ui_batch_2");
+    const QJsonObject staged2 = pane.handleToolInPlanMode(tc, planCtx);
+    QVERIFY(staged2.value(QStringLiteral("ok")).toBool(false));
+    QCOMPARE(pane.mStagedActions.size(), 1);
+
+    // 3. Plan Review diff rows show AiDraftTransaction & non-IR_* layer preservation
+    const QList<AiDiffRow> diffRows = AiPlanReviewDialog::buildDiffRows(pane.mStagedActions.first());
+    QVERIFY(diffRows.size() >= 4);
+    QString diffJoined;
+    for (const AiDiffRow &dr : diffRows) {
+        diffJoined += dr.field + QLatin1Char(' ') + dr.oldValue + QLatin1Char(' ') + dr.newValue + QLatin1Char('\n');
+    }
+    QVERIFY(diffJoined.contains(QStringLiteral("AiDraftTransaction")));
+    QVERIFY(diffJoined.contains(QStringLiteral("IR_*")));
+
+    // 4. Approving & applying the single Plan Review batch commits files atomically & syncs project_twin.json
+    pane.applyStagedActions({0});
+    QTRY_VERIFY_WITH_TIMEOUT(!pane.isApplyingPlan(), 45000);
+    QCOMPARE(pane.mPlanApplyFail, 0);
+    QCOMPARE(pane.mPlanApplyOk, 1);
+    QVERIFY(pane.mStagedActions.isEmpty());
+    QVERIFY(QFileInfo::exists(ar1Path));
+    QVERIFY(QFileInfo::exists(boqPath));
+
+    const AiProjectSyncReport afterSync = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, root);
+    QVERIFY2(afterSync.ok, qPrintable(afterSync.error));
+    QVERIFY(afterSync.inSync);
+    QCOMPARE(afterSync.upToDateCount, 2);
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

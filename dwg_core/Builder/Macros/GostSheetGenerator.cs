@@ -56,14 +56,40 @@ namespace AiDwgCore.Builder.Macros
             ConfigureLayoutPageSetup(layout, paper);
 
             var pBlock = layout.AssociatedBlock;
-            // Clear any leftover non-paper-viewport entities when reusing an empty layout or when overwrite_layout=true
-            var toClear = pBlock.Entities.Where(e => !(e is Viewport vp && vp.RepresentsPaper)).ToList();
-            foreach (var old in toClear)
-                pBlock.Entities.Remove(old);
-
             var profile = spec["standard_profile"] is JObject profObj
                 ? DrawingStandardProfile.FromJson(profObj)
                 : DrawingStandardProfile.CreateGostSpdsDefault();
+
+            bool preserveUserLayers = spec.Value<bool?>("preserve_user_layers") ?? false;
+            var toClear = pBlock.Entities.Where(e =>
+            {
+                if (e is Viewport vp && vp.RepresentsPaper) return false;
+                if (!preserveUserLayers) return true;
+                if (e is Viewport || e is TableEntity) return true;
+                if (e is Insert ins)
+                {
+                    string bn = ins.Block?.Name ?? "";
+                    if (bn.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        bn.IndexOf("Stamp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        bn.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+                string elyr = (e.Layer?.Name ?? "").Trim();
+                if (elyr.StartsWith("IR_", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.StartsWith("ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.StartsWith("SPDS_", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.StartsWith("СПДС_", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.Equals("Видовые_Экраны", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.Equals("VIEWPORT", StringComparison.OrdinalIgnoreCase) ||
+                    elyr.Equals(profile.StampThickLayer, StringComparison.OrdinalIgnoreCase) ||
+                    elyr.Equals(profile.StampThinLayer, StringComparison.OrdinalIgnoreCase) ||
+                    elyr.Equals(profile.ViewportLayer, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return false;
+            }).ToList();
+            foreach (var old in toClear)
+                pBlock.Entities.Remove(old);
 
             var lyrThick = GostStandards.EnsureLayer(doc, profile.StampThickLayer, 7, 0.60);
             var lyrThin = GostStandards.EnsureLayer(doc, profile.StampThinLayer, 7, 0.20);

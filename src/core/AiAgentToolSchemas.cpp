@@ -1430,6 +1430,22 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"discipline", propString("Optional discipline hint (AR, KR, EOM, OV, VK, MEP).")}
         }));
 
+    tools.append(makeToolDef(
+        "propagate_project_changes",
+        "SYNC03 cascade propagator built on buildCascadePlan: regenerates stale/missing deliverables from validated project_twin.json via AiDraftTransaction with non-destructive IR_* DWG layer merge (preserving custom non-IR_* user layers).",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Path to project_twin.json.")},
+            {"folder_path", propString("Optional project folder path (auto-locates project_twin.json).")},
+            {"project_root", propString("Optional project root folder overriding auto-detected root.")},
+            {"overrides_path", propString("Optional path to sheet_overrides.json.")},
+            {"logical_ids", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional subset of artifact logical_id values to update."}}},
+            {"dry_run", propBool("Plan cascade steps without writing files to disk.")},
+            {"stage_only", propBool("Build drafts in temp sandbox via AiDraftTransaction without overwriting final deliverables (used by Plan Review).")},
+            {"apply", propBool("Approve and commit AiDraftTransaction deliverables atomically to disk and stamp artifacts in project_twin.json.")},
+            {"also_render_preview", propBool("Render sheet PNG previews for updated DWG artifacts (default false).")}
+        }));
+
         return tools;
     }();
     return s_coreTools;

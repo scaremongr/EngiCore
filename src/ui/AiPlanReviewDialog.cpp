@@ -148,6 +148,34 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
         return rows;
     }
 
+    if (tool == QLatin1String("propagate_project_changes")) {
+        addRow(QStringLiteral("Project Twin"),
+               QStringLiteral("Устаревшие артефакты"),
+               a.value(QStringLiteral("file_path")).toString(),
+               AiDiffRow::Kind::Info);
+        addRow(QStringLiteral("Механизм выпуска"),
+               QStringLiteral("Черновик в песочнице"),
+               QStringLiteral("AiDraftTransaction (атомарная замена)"),
+               AiDiffRow::Kind::Added);
+        addRow(QStringLiteral("Пользовательские слои"),
+               QStringLiteral("Существующие DWG"),
+               QStringLiteral("Слои не-IR_* сохраняются без потерь"),
+               AiDiffRow::Kind::Info);
+        const QJsonArray stagedArts = a.value(QStringLiteral("_staged_artifacts")).toArray();
+        for (const QJsonValue &av : stagedArts) {
+            const QJsonObject ao = av.toObject();
+            const QString lid = ao.value(QStringLiteral("logical_id")).toString();
+            const QString rel = ao.value(QStringLiteral("path")).toString();
+            const QString act = ao.value(QStringLiteral("action")).toString();
+            const QString status = ao.value(QStringLiteral("status")).toString();
+            addRow(QStringLiteral("Артефакт · %1").arg(lid),
+                   act.isEmpty() ? status : act,
+                   rel,
+                   status == QLatin1String("skipped") ? AiDiffRow::Kind::Info : AiDiffRow::Kind::Changed);
+        }
+        return rows;
+    }
+
     // 2. Plot metadata (single & batch)
     if (tool == "update_plot_metadata" || tool == "batch_update_plots_metadata") {
         QJsonArray items;
