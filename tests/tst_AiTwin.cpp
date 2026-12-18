@@ -1556,16 +1556,17 @@ void tst_AiTwin::testSync03ApplyPropagateChangesPreservesUserLayersAndTransactio
     QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, ar1Id, root, &err), qPrintable(err));
     QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
 
-    // 2. Shift axis Б -> twin diverges from AR_01 + BOQ + PZ
+    // 2. Shift exterior axis В outward (+300 mm, keeping SHAFT_STAIR clear) -> twin diverges from AR_01 + BOQ + PZ
     bool shifted = false;
     for (AiGridAxis &ay : ir.grid.y) {
-        if (ay.id == QStringLiteral("Б")) {
-            ay.coordMm = 4500.0;
+        if (ay.id == QStringLiteral("В")) {
+            ay.coordMm = 9300.0;
             shifted = true;
             break;
         }
     }
     QVERIFY(shifted);
+    QVERIFY2(ir.validate().ok, qPrintable(QString::fromUtf8(QJsonDocument(ir.validate().toJson()).toJson(QJsonDocument::Compact))));
     QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
 
     const QString preDwgSha = AiProjectTwinSync::computeFileSha256(ar1Path, &err);
