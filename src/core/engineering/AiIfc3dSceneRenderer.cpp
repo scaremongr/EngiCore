@@ -19,18 +19,69 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+enum class ShapeKind3d
+{
+    Box,
+    GableRoofX,
+    GableRoofY
+};
+
 struct Box3m
 {
     double x0 = 0.0, y0 = 0.0, z0 = 0.0;
     double x1 = 0.0, y1 = 0.0, z1 = 0.0;
+    double unclippedZ0 = 0.0;
+    double unclippedZ1 = 0.0;
     int elemIndex = -1;
     QColor baseColor;
+    ShapeKind3d shapeKind = ShapeKind3d::Box;
     bool clippedTop = false;
     bool clippedEast = false;
     bool clippedNorth = false;
     bool selected = false;
     bool translucent = false;
 };
+
+ShapeKind3d detectRoofShapeKind(const AiIfc3dElementSummary &el)
+{
+    if (el.ifcClass != QLatin1String("IFCROOF")) {
+        return ShapeKind3d::Box;
+    }
+    const double h = el.worldBounds.max.z - el.worldBounds.min.z;
+    if (h < 0.35) {
+        return ShapeKind3d::Box;
+    }
+
+    QString refText = el.name.toLower();
+    QString ridgeAxis;
+    for (auto it = el.properties.constBegin(); it != el.properties.constEnd(); ++it) {
+        const QString kl = it.key().toLower();
+        if (kl == QLatin1String("reference") || kl.endsWith(QLatin1String(".reference"))) {
+            refText += QLatin1Char(' ') + it.value().toLower();
+        } else if (kl == QLatin1String("ridgeaxis") || kl.endsWith(QLatin1String(".ridgeaxis"))) {
+            ridgeAxis = it.value().trimmed().toLower();
+        }
+    }
+    if (refText.contains(QLatin1String("flat")) || refText.contains(QStringLiteral("плоск"))) {
+        return ShapeKind3d::Box;
+    }
+    if (ridgeAxis == QLatin1String("y")) {
+        return ShapeKind3d::GableRoofY;
+    }
+    if (ridgeAxis == QLatin1String("x")) {
+        return ShapeKind3d::GableRoofX;
+    }
+    const double dx = el.worldBounds.max.x - el.worldBounds.min.x;
+    const double dy = el.worldBounds.max.y - el.worldBounds.min.y;
+    return (dx >= dy) ? ShapeKind3d::GableRoofX : ShapeKind3d::GableRoofY;
+}
+
+AiVec3d vecNormalize3(const AiVec3d &v)
+{
+    const double len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len <= 1e-12) return {0.0, 0.0, 1.0};
+    return {v.x / len, v.y / len, v.z / len};
+}
 
 struct ProjFace
 {
@@ -84,7 +135,8 @@ QList<Box3m> subdivideWallForOpenings(const AiIfc3dElementSummary &el, int elemI
     const QColor col = colorForIfcClass(el.ifcClass, translucent);
     const AiAabb3d &b = el.worldBounds;
     Box3m full{b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z,
-               elemIndex, col, false, false, false, selected, translucent};
+               b.min.z, b.max.z, elemIndex, col, detectRoofShapeKind(el),
+               false, false, false, selected, translucent};
 
     if (el.openingVoids.isEmpty() ||
         (!el.ifcClass.startsWith(QLatin1String("IFCWALL")) && el.ifcClass != QLatin1String("IFCCURTAINWALL"))) {
@@ -467,7 +519,120 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
     std::vector<ProjFace> faces;
     faces.reserve(static_cast<size_t>(boxes.size()) * 4);
 
+    auto emitFace = [&](const Box3m &bx, const std::vector<AiVec3d> &pts, const AiVec3d &rawNormal,
+                        const QColor &customColor, bool isCutFace) {
+        const AiVec3d n = vecNormalize3(rawNormal);
+        const double eyeDot = vecDot3(n, vEye);
+        if (eyeDot <= -1e-5) {
+            return;
+        }
+        QPolygonF poly;
+        poly.reserve(static_cast<int>(pts.size()));
+        double sumVz = 0.0;
+        for (const AiVec3d &pt : pts) {
+            double vz = 0.0;
+            poly.append(projectPt(pt, vz));
+            sumVz += vz;
+        }
+        const double avgVz = pts.empty() ? 0.0 : (sumVz / static_cast<double>(pts.size()));
+
+        QColor baseCol = isCutFace ? QColor(51, 65, 85) : customColor;
+        if (bx.selected) {
+            baseCol = QColor(249, 115, 22, bx.translucent ? 190 : 255);
+        }
+
+        const double diff = std::max(0.0, vecDot3(n, lightDir));
+        const double shade = isCutFace ? 0.95 : (0.58 + 0.42 * diff);
+        const int rCol = qBound(0, static_cast<int>(std::round(baseCol.red() * shade)), 255);
+        const int gCol = qBound(0, static_cast<int>(std::round(baseCol.green() * shade)), 255);
+        const int bCol = qBound(0, static_cast<int>(std::round(baseCol.blue() * shade)), 255);
+
+        ProjFace pf;
+        pf.poly = std::move(poly);
+        pf.avgVz = avgVz;
+        pf.elemIndex = bx.elemIndex;
+        pf.fillColor = QColor(rCol, gCol, bCol, baseCol.alpha());
+        pf.edgeColor = bx.selected
+            ? QColor(154, 52, 18)
+            : (opts.darkBackground ? QColor(15, 23, 42, 190) : QColor(51, 65, 85, 165));
+        pf.edgeWidth = bx.selected ? 2.2 : (opts.showWireframeEdges ? 0.9 : 0.0);
+        faces.push_back(std::move(pf));
+    };
+
+    const QColor gableWallColor(214, 219, 226);
+
     for (const Box3m &bx : boxes) {
+        if (bx.shapeKind == ShapeKind3d::GableRoofX) {
+            const double midY = 0.5 * (bx.y0 + bx.y1);
+            const double fullH = std::max(1e-4, bx.unclippedZ1 - bx.unclippedZ0);
+            const double halfSpan = std::max(1e-4, midY - bx.y0);
+            const bool isTopClip = bx.clippedTop && bx.z1 < bx.unclippedZ1 - 1e-4;
+            if (!isTopClip) {
+                emitFace(bx, {{bx.x0, bx.y0, bx.z0}, {bx.x1, bx.y0, bx.z0}, {bx.x1, midY, bx.z1}, {bx.x0, midY, bx.z1}},
+                         {0.0, -(bx.z1 - bx.z0), halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x1, bx.y1, bx.z0}, {bx.x0, bx.y1, bx.z0}, {bx.x0, midY, bx.z1}, {bx.x1, midY, bx.z1}},
+                         {0.0, (bx.z1 - bx.z0), halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x0, bx.y0, bx.z0}, {bx.x0, midY, bx.z1}},
+                         {-1.0, 0.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x1, bx.y0, bx.z0}, {bx.x1, bx.y1, bx.z0}, {bx.x1, midY, bx.z1}},
+                         {1.0, 0.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x1, bx.y1, bx.z0}, {bx.x1, bx.y0, bx.z0}, {bx.x0, bx.y0, bx.z0}},
+                         {0.0, 0.0, -1.0}, bx.baseColor, false);
+            } else {
+                const double t = qBound(0.0, (bx.z1 - bx.unclippedZ0) / fullH, 1.0);
+                const double yS = bx.y0 + t * halfSpan;
+                const double yN = bx.y1 - t * halfSpan;
+                emitFace(bx, {{bx.x0, bx.y0, bx.z0}, {bx.x1, bx.y0, bx.z0}, {bx.x1, yS, bx.z1}, {bx.x0, yS, bx.z1}},
+                         {0.0, -fullH, halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x1, bx.y1, bx.z0}, {bx.x0, bx.y1, bx.z0}, {bx.x0, yN, bx.z1}, {bx.x1, yN, bx.z1}},
+                         {0.0, fullH, halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x0, bx.y0, bx.z0}, {bx.x0, yS, bx.z1}, {bx.x0, yN, bx.z1}},
+                         {-1.0, 0.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x1, bx.y0, bx.z0}, {bx.x1, bx.y1, bx.z0}, {bx.x1, yN, bx.z1}, {bx.x1, yS, bx.z1}},
+                         {1.0, 0.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x0, yS, bx.z1}, {bx.x1, yS, bx.z1}, {bx.x1, yN, bx.z1}, {bx.x0, yN, bx.z1}},
+                         {0.0, 0.0, 1.0}, bx.baseColor, true);
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x1, bx.y1, bx.z0}, {bx.x1, bx.y0, bx.z0}, {bx.x0, bx.y0, bx.z0}},
+                         {0.0, 0.0, -1.0}, bx.baseColor, false);
+            }
+            continue;
+        }
+        if (bx.shapeKind == ShapeKind3d::GableRoofY) {
+            const double midX = 0.5 * (bx.x0 + bx.x1);
+            const double fullH = std::max(1e-4, bx.unclippedZ1 - bx.unclippedZ0);
+            const double halfSpan = std::max(1e-4, midX - bx.x0);
+            const bool isTopClip = bx.clippedTop && bx.z1 < bx.unclippedZ1 - 1e-4;
+            if (!isTopClip) {
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x0, bx.y0, bx.z0}, {midX, bx.y0, bx.z1}, {midX, bx.y1, bx.z1}},
+                         {-(bx.z1 - bx.z0), 0.0, halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x1, bx.y0, bx.z0}, {bx.x1, bx.y1, bx.z0}, {midX, bx.y1, bx.z1}, {midX, bx.y0, bx.z1}},
+                         {(bx.z1 - bx.z0), 0.0, halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x0, bx.y0, bx.z0}, {bx.x1, bx.y0, bx.z0}, {midX, bx.y0, bx.z1}},
+                         {0.0, -1.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x1, bx.y1, bx.z0}, {bx.x0, bx.y1, bx.z0}, {midX, bx.y1, bx.z1}},
+                         {0.0, 1.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x1, bx.y1, bx.z0}, {bx.x1, bx.y0, bx.z0}, {bx.x0, bx.y0, bx.z0}},
+                         {0.0, 0.0, -1.0}, bx.baseColor, false);
+            } else {
+                const double t = qBound(0.0, (bx.z1 - bx.unclippedZ0) / fullH, 1.0);
+                const double xW = bx.x0 + t * halfSpan;
+                const double xE = bx.x1 - t * halfSpan;
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x0, bx.y0, bx.z0}, {xW, bx.y0, bx.z1}, {xW, bx.y1, bx.z1}},
+                         {-fullH, 0.0, halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x1, bx.y0, bx.z0}, {bx.x1, bx.y1, bx.z0}, {xE, bx.y1, bx.z1}, {xE, bx.y0, bx.z1}},
+                         {fullH, 0.0, halfSpan}, bx.baseColor, false);
+                emitFace(bx, {{bx.x0, bx.y0, bx.z0}, {bx.x1, bx.y0, bx.z0}, {xE, bx.y0, bx.z1}, {xW, bx.y0, bx.z1}},
+                         {0.0, -1.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{bx.x1, bx.y1, bx.z0}, {bx.x0, bx.y1, bx.z0}, {xW, bx.y1, bx.z1}, {xE, bx.y1, bx.z1}},
+                         {0.0, 1.0, 0.0}, gableWallColor, false);
+                emitFace(bx, {{xW, bx.y0, bx.z1}, {xE, bx.y0, bx.z1}, {xE, bx.y1, bx.z1}, {xW, bx.y1, bx.z1}},
+                         {0.0, 0.0, 1.0}, bx.baseColor, true);
+                emitFace(bx, {{bx.x0, bx.y1, bx.z0}, {bx.x1, bx.y1, bx.z0}, {bx.x1, bx.y0, bx.z0}, {bx.x0, bx.y0, bx.z0}},
+                         {0.0, 0.0, -1.0}, bx.baseColor, false);
+            }
+            continue;
+        }
+
         const AiVec3d v[8] = {
             {bx.x0, bx.y0, bx.z0}, {bx.x1, bx.y0, bx.z0},
             {bx.x1, bx.y1, bx.z0}, {bx.x0, bx.y1, bx.z0},
@@ -476,47 +641,11 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
         };
 
         for (int fi = 0; fi < 6; ++fi) {
-            const AiVec3d &n = kNormals[fi];
-            const double eyeDot = vecDot3(n, vEye);
-            if (eyeDot <= -1e-5) {
-                continue;
-            }
-
-            QPolygonF poly;
-            poly.reserve(4);
-            double sumVz = 0.0;
-            for (int k = 0; k < 4; ++k) {
-                double vz = 0.0;
-                poly.append(projectPt(v[kFaces[fi][k]], vz));
-                sumVz += vz;
-            }
-            const double avgVz = sumVz * 0.25;
-
             const bool isCutFace = (fi == 1 && bx.clippedTop) ||
                                    (fi == 5 && bx.clippedEast) ||
                                    (fi == 3 && bx.clippedNorth);
-
-            QColor baseCol = isCutFace ? QColor(51, 65, 85) : bx.baseColor;
-            if (bx.selected) {
-                baseCol = QColor(249, 115, 22, bx.translucent ? 190 : 255);
-            }
-
-            const double diff = std::max(0.0, vecDot3(n, lightDir));
-            const double shade = isCutFace ? 0.95 : (0.58 + 0.42 * diff);
-            const int rCol = qBound(0, static_cast<int>(std::round(baseCol.red() * shade)), 255);
-            const int gCol = qBound(0, static_cast<int>(std::round(baseCol.green() * shade)), 255);
-            const int bCol = qBound(0, static_cast<int>(std::round(baseCol.blue() * shade)), 255);
-
-            ProjFace pf;
-            pf.poly = std::move(poly);
-            pf.avgVz = avgVz;
-            pf.elemIndex = bx.elemIndex;
-            pf.fillColor = QColor(rCol, gCol, bCol, baseCol.alpha());
-            pf.edgeColor = bx.selected
-                ? QColor(154, 52, 18)
-                : (opts.darkBackground ? QColor(15, 23, 42, 190) : QColor(51, 65, 85, 165));
-            pf.edgeWidth = bx.selected ? 2.2 : (opts.showWireframeEdges ? 0.9 : 0.0);
-            faces.push_back(std::move(pf));
+            emitFace(bx, {v[kFaces[fi][0]], v[kFaces[fi][1]], v[kFaces[fi][2]], v[kFaces[fi][3]]},
+                     kNormals[fi], bx.baseColor, isCutFace);
         }
     }
 

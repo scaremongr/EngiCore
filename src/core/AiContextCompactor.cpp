@@ -561,6 +561,35 @@ bool AiContextCompactor::isContextOverflowError(const QString &errorText)
            low.contains(QStringLiteral("max_tokens")) && low.contains(QStringLiteral("exceed"));
 }
 
+bool AiContextCompactor::looksLikeLeakedReasoning(const QString &summaryText)
+{
+    const QString head = summaryText.trimmed().left(240).toLower();
+    if (head.isEmpty()) {
+        return true;
+    }
+    static const char *const kLeakMarkers[] = {
+        "we need produce",
+        "we need to produce",
+        "we need to summarize",
+        "we need to compress",
+        "let's parse",
+        "let's analyze",
+        "let's summarize",
+        "let's review",
+        "okay, let's",
+        "first, let's",
+        "i need to summarize",
+        "the user wants",
+        "<think>"
+    };
+    for (const char *m : kLeakMarkers) {
+        if (head.contains(QLatin1String(m))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(const QString &reasoning, int maxSafeChars)
 {
     ReasoningLoopInfo info;

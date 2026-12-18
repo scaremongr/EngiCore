@@ -127,6 +127,7 @@ private slots:
     void testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison();
     void testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi();
     void testBench03EvalDialogCadHardPresetAndAbUi();
+    void testPlanModeSaveProjectTwinDraftRedirect();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3262,6 +3263,86 @@ void tst_AiDrawingUi::testBench03EvalDialogCadHardPresetAndAbUi()
         dlg2.applyPresetById(QStringLiteral("unknown_preset_xyz"));
         QCOMPARE(dlg2.checkedCaseCount(), 0);
     }
+}
+
+void tst_AiDrawingUi::testPlanModeSaveProjectTwinDraftRedirect()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projectRoot = tmp.filePath(QStringLiteral("empty_house_proj"));
+    QVERIFY(QDir().mkpath(projectRoot));
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    pane.attachLocalPaths({projectRoot});
+
+    // 1. Fetch valid minimal schema JSON via read-only get_schema=true in Plan Mode
+    AiToolExecutionContext planCtx = AiToolExecutionContext::makeInteractiveChat(
+        static_cast<int>(AiExecutionMode::PlanStaging), {projectRoot}, false);
+    planCtx.forceNoDbUpload = true;
+    planCtx.forceSandboxTempOnly = true;
+
+    AiToolCall schemaTc;
+    schemaTc.id = QStringLiteral("tc_schema");
+    schemaTc.name = QStringLiteral("save_project_twin");
+    schemaTc.arguments = QJsonObject{{QStringLiteral("get_schema"), true}};
+    const QJsonObject schemaRes = pane.handleToolInPlanMode(schemaTc, planCtx);
+    QVERIFY2(schemaRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(schemaRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject minTwin = schemaRes.value(QStringLiteral("result")).toObject()
+                                    .value(QStringLiteral("minimal_example")).toObject();
+    QVERIFY(!minTwin.isEmpty());
+
+    // 2. Call save_project_twin in Plan Mode -> writes temp draft, stages save_local_file, leaves target folder untouched!
+    AiToolCall saveTc;
+    saveTc.id = QStringLiteral("tc_save");
+    saveTc.name = QStringLiteral("save_project_twin");
+    saveTc.arguments = QJsonObject{
+        {QStringLiteral("twin_json"), minTwin},
+        {QStringLiteral("output_path"), QStringLiteral("00_Brief/project_twin.json")},
+        {QStringLiteral("project_root"), projectRoot}
+    };
+    const QJsonObject saveRes = pane.handleToolInPlanMode(saveTc, planCtx);
+    QVERIFY2(saveRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(saveRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject savePayload = saveRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(savePayload.value(QStringLiteral("staged_for_review")).toBool(false));
+    const QString draftPath = savePayload.value(QStringLiteral("draft_file_path")).toString();
+    QVERIFY(!draftPath.isEmpty() && QFileInfo::exists(draftPath));
+    QVERIFY(!QFileInfo::exists(QDir(projectRoot).filePath(QStringLiteral("00_Brief/project_twin.json"))));
+    QCOMPARE(pane.mStagedActions.size(), 1);
+    QCOMPARE(pane.mStagedActions.first().toolName, QStringLiteral("save_local_file"));
+
+    // 3. resolveActiveTwinDraftForArgs transparently resolves the draft for downstream twin tools
+    const QString resolved = pane.resolveActiveTwinDraftForArgs(QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("00_Brief/project_twin.json")},
+        {QStringLiteral("project_root"), projectRoot}
+    });
+    QCOMPARE(QDir::cleanPath(resolved), QDir::cleanPath(draftPath));
+
+    // 4. Subsequent build_dwg_from_twin in Plan Mode uses the active temp draft and produces a valid DWG draft!
+    AiToolCall dwgTc;
+    dwgTc.id = QStringLiteral("tc_dwg");
+    dwgTc.name = QStringLiteral("build_dwg_from_twin");
+    dwgTc.arguments = QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("00_Brief/project_twin.json")},
+        {QStringLiteral("project_root"), projectRoot},
+        {QStringLiteral("level"), QStringLiteral("L1")},
+        {QStringLiteral("discipline"), QStringLiteral("AR")},
+        {QStringLiteral("output_path"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg")},
+        {QStringLiteral("also_render_preview"), false}
+    };
+    const QJsonObject dwgRes = pane.handleToolInPlanMode(dwgTc, planCtx);
+    QVERIFY2(dwgRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(dwgRes).toJson(QJsonDocument::Compact))));
+    const QString dwgOut = dwgRes.value(QStringLiteral("result")).toObject()
+                               .value(QStringLiteral("output_path")).toString();
+    QVERIFY(!dwgOut.isEmpty() && QFileInfo::exists(dwgOut));
+    QVERIFY(!QFileInfo::exists(QDir(projectRoot).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"))));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

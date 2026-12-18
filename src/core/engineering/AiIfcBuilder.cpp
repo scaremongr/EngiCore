@@ -142,6 +142,44 @@ public:
         return add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"), QStringLiteral("$,$,(#%1)").arg(shapeRep));
     }
 
+    int addGableRoofProductShape(int bodySubCtxId,
+                                 double minX, double minY,
+                                 double maxX, double maxY,
+                                 double relEavesZ, double roofH,
+                                 const QString &ridgeAxis)
+    {
+        const double sx = std::max(kMinExtentMm, maxX - minX);
+        const double sy = std::max(kMinExtentMm, maxY - minY);
+        const double sh = std::max(kMinExtentMm, roofH);
+        const bool ridgeAlongY = (ridgeAxis.trimmed().compare(QLatin1String("y"), Qt::CaseInsensitive) == 0);
+
+        int p0 = 0, p1 = 0, p2 = 0, ax3d = 0;
+        double depth = sx;
+        if (!ridgeAlongY) {
+            // Ridge along X: cross-section triangle in YZ plane, Z_loc = +X, X_loc = +Y => Y_loc = +Z
+            p0 = addPoint2d(minY, 0.0);
+            p1 = addPoint2d(maxY, 0.0);
+            p2 = addPoint2d((minY + maxY) * 0.5, sh);
+            ax3d = addAxis2Placement3d(minX, 0.0, relEavesZ, true, 1.0, 0.0, 0.0, true, 0.0, 1.0, 0.0);
+            depth = sx;
+        } else {
+            // Ridge along Y: cross-section triangle in XZ plane, Z_loc = +Y, X_loc = -X => Y_loc = +Z
+            p0 = addPoint2d(-maxX, 0.0);
+            p1 = addPoint2d(-minX, 0.0);
+            p2 = addPoint2d(-(minX + maxX) * 0.5, sh);
+            ax3d = addAxis2Placement3d(0.0, minY, relEavesZ, true, 0.0, 1.0, 0.0, true, -1.0, 0.0, 0.0);
+            depth = sy;
+        }
+        const int poly = add(QStringLiteral("IFCPOLYLINE"), QStringLiteral("(#%1,#%2,#%3,#%1)").arg(p0).arg(p1).arg(p2));
+        const int prof = add(QStringLiteral("IFCARBITRARYCLOSEDPROFILEDEF"), QStringLiteral(".AREA.,$,#%1").arg(poly));
+        const int zDir = addDir3d(0.0, 0.0, 1.0);
+        const int solid = add(QStringLiteral("IFCEXTRUDEDAREASOLID"),
+                              QStringLiteral("#%1,#%2,#%3,%4").arg(prof).arg(ax3d).arg(zDir).arg(fmtNum(depth)));
+        const int shapeRep = add(QStringLiteral("IFCSHAPEREPRESENTATION"),
+                                 QStringLiteral("#%1,'Body','SweptSolid',(#%2)").arg(bodySubCtxId).arg(solid));
+        return add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"), QStringLiteral("$,$,(#%1)").arg(shapeRep));
+    }
+
     int addBoolProp(const QString &name, bool val)
     {
         return add(QStringLiteral("IFCPROPERTYSINGLEVALUE"),
@@ -1062,19 +1100,31 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
                 : (zEavesWorld + 1600.0);
             const double roofH = std::max(250.0, zRidgeWorld - zEavesWorld);
 
+            const QString rfType = ir.roof.type.trimmed().isEmpty() ? QStringLiteral("Gable") : ir.roof.type.trimmed();
+            const QString rfTypeLower = rfType.toLower();
+            const bool isFlatRoof = (rfTypeLower == QLatin1String("flat"));
+            const QString ifcRoofEnum = isFlatRoof
+                ? QStringLiteral(".FLAT_ROOF.")
+                : (rfTypeLower == QLatin1String("hip") ? QStringLiteral(".HIP_ROOF.") : QStringLiteral(".GABLE_ROOF."));
+
             const int rfAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
             const int rfPlaceId = sw.addLocalPlacement(rLvl.placementId, rfAxId);
-            const int rfShapeId = sw.addBoxProductShape(bodySubCtxId,
-                                                        fp.minX - oh, fp.minY - oh, relEavesZ,
-                                                        fp.maxX + oh, fp.maxY + oh, relEavesZ + roofH);
-            const QString rfType = ir.roof.type.trimmed().isEmpty() ? QStringLiteral("Gable") : ir.roof.type.trimmed();
+            const int rfShapeId = isFlatRoof
+                ? sw.addBoxProductShape(bodySubCtxId,
+                                        fp.minX - oh, fp.minY - oh, relEavesZ,
+                                        fp.maxX + oh, fp.maxY + oh, relEavesZ + roofH)
+                : sw.addGableRoofProductShape(bodySubCtxId,
+                                              fp.minX - oh, fp.minY - oh,
+                                              fp.maxX + oh, fp.maxY + oh,
+                                              relEavesZ, roofH, ir.roof.ridgeAxis);
             const int roofId = sw.add(QStringLiteral("IFCROOF"),
-                                      QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,'ROOF-1',.GABLE_ROOF.")
+                                      QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,'ROOF-1',%7")
                                           .arg(stepStr(sw.nextGuid(QStringLiteral("roof"))))
                                           .arg(ownerHistId)
                                           .arg(stepStr(QStringLiteral("Крыша (%1)").arg(rfType)), stepStr(rfType))
                                           .arg(rfPlaceId)
-                                          .arg(rfShapeId));
+                                          .arg(rfShapeId)
+                                          .arg(ifcRoofEnum));
             sw.attachPropertySet(ownerHistId, roofId, QStringLiteral("Pset_RoofCommon"),
                                  {sw.addLabelProp(QStringLiteral("Reference"), rfType),
                                   sw.addBoolProp(QStringLiteral("LoadBearing"), true),

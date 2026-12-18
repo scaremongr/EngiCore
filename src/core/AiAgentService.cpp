@@ -2335,7 +2335,7 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
                 .arg(normalizedArgs.value(QStringLiteral("output_path")).toString(logicalKey).trimmed());
             return dec;
         }
-        if (buildCount >= 4 || mTotalBuildDwgCalls >= 5) {
+        if (buildCount >= 4 || mTotalBuildDwgCalls >= 16) {
             dec.action = AiLoopGuardAction::BlockLoop;
             dec.repeatCount = qMax(buildCount, mTotalBuildDwgCalls);
             dec.hint = QStringLiteral(
@@ -2344,12 +2344,13 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
                 .arg(dec.repeatCount);
             return dec;
         }
-        if (mTotalBuildDwgCalls == 4) {
+        if (mTotalBuildDwgCalls == 12) {
             dec.action = AiLoopGuardAction::WarnRepeat;
             dec.repeatCount = mTotalBuildDwgCalls;
             dec.hint = QStringLiteral(
-                "⚠️ Внимание: уже 4-й вызов build_dwg_drawing в одном задании. "
-                "Не создавай дополнительные пробные версии DWG — правь существующий файл через modify_dwg_geometry.");
+                "⚠️ Внимание: уже %1-й вызов build_dwg_drawing (по этому листу: %2). "
+                "Не создавай дополнительные пробные версии DWG — правь существующий файл через modify_dwg_geometry.")
+                .arg(mTotalBuildDwgCalls).arg(buildCount);
             return dec;
         }
     } else if (toolName == QLatin1String("modify_dwg_geometry")) {

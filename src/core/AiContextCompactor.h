@@ -74,6 +74,9 @@ public:
     /// Detects provider error messages indicating context window overflow.
     static bool isContextOverflowError(const QString &errorText);
 
+    /// Detects leaked English/XML chain-of-thought meta-commentary returned instead of a real compaction summary.
+    static bool looksLikeLeakedReasoning(const QString &summaryText);
+
     struct ReasoningLoopInfo {
         bool loopDetected = false;
         bool isHardCapOnly = false;
