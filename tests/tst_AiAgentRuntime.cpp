@@ -24,12 +24,14 @@
 #include "runtime/AiRunContext.h"
 #include "runtime/AiSpecialistDelegator.h"
 #include "runtime/AiToolCatalog.h"
+#include "twin/AiBuildingIr.h"
 
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
