@@ -1163,6 +1163,23 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {"file_path"}));
 
     tools.append(makeToolDef(
+        "inspect_step_iges",
+        "Optional external FreeCAD / OpenCASCADE CLI adapter (BIM3D04): detects availability and inspects or converts mechanical CAD 3D files (.step, .stp, .iges, .igs) without bundling heavy OpenCASCADE C++ dependencies. Heavy OpenBIM .ifc files must use audit_ifc_model / slice_ifc_to_dwg / render_ifc_views.",
+        false, "bim",
+        QJsonObject{
+            {"mode", propEnum("Operation mode: capabilities (detect external FreeCAD/OpenCASCADE CLI), inspect (default, read assembly/part stats & bbox), convert_to_ifc, convert_to_stl, convert_to_obj, convert_to_dxf, or render_preview.",
+                              {QStringLiteral("capabilities"), QStringLiteral("inspect"), QStringLiteral("convert_to_ifc"),
+                               QStringLiteral("convert_to_stl"), QStringLiteral("convert_to_obj"), QStringLiteral("convert_to_dxf"),
+                               QStringLiteral("render_preview")})},
+            {"file_path", propString("Local path to STEP (.step, .stp) or IGES (.iges, .igs) file (required for all modes except capabilities).")},
+            {"output_path", propString("Optional target path for converted output (.ifc, .stl, .obj, .dxf) or preview (.png). Auto-generated in temp dir if omitted.")},
+            {"adapter_cli_path", propString("Optional override path or command for FreeCADCmd / OpenCASCADE CLI executable (pass '__none__' to disable lookup cleanly).")},
+            {"skip_system_discovery", propBool("Skip system PATH and standard FreeCAD installation scan; only use explicit adapter_cli_path or AICORE_MECH3D_CLI env var (default false).")},
+            {"standards_profile", propString("Engineering standards profile tag passed to adapter (default 'RU_GOST').")},
+            {"timeout_ms", propInt("CLI process execution timeout in milliseconds (default 60000, range 250..300000).")}
+        }));
+
+    tools.append(makeToolDef(
         "inspect_excel_structure",
         "Inspect full OOXML structure of an Excel (.xlsx/.xls) workbook: all sheets (including hidden), merged cells, print setup (A4/A3, orientation, fitToWidth, repeating Print_Titles), formulas vs cached values, formula errors, and row previews.",
         true, "office",

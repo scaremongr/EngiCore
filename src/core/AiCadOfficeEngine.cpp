@@ -19,6 +19,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QDomDocument>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -34,6 +35,7 @@
 #include <QPdfWriter>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSemaphore>
 #include <QSet>
 #include <QSharedPointer>
@@ -7263,3 +7265,581 @@ QJsonObject AiCadOfficeEngine::createDocumentNewVersion(int plotId,
         plotId, filePath, versionIntOverride, versionExtOverride, comment, reason);
 }
 
+namespace {
+
+QString classifyMech3dBackendKind(const QString &exePath)
+{
+    const QString fnLow = QFileInfo(exePath).fileName().toLower();
+    if (fnLow.contains(QLatin1String("freecad"))) {
+        return QStringLiteral("freecad_cli");
+    }
+    if (fnLow.contains(QLatin1String("occt")) ||
+        fnLow.contains(QLatin1String("opencascade")) ||
+        fnLow.contains(QLatin1String("drawexe"))) {
+        return QStringLiteral("occt_cli");
+    }
+    return QStringLiteral("custom_cli");
+}
+
+QString resolveMech3dExecutableCandidate(const QString &rawCandidate)
+{
+    const QString trimmed = rawCandidate.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    const QFileInfo fi(trimmed);
+    if (fi.exists() && fi.isFile()) {
+        return fi.absoluteFilePath();
+    }
+    if (!trimmed.contains(QLatin1Char('/')) && !trimmed.contains(QLatin1Char('\\'))) {
+        const QString found = QStandardPaths::findExecutable(trimmed);
+        if (!found.isEmpty()) {
+            return QFileInfo(found).absoluteFilePath();
+        }
+    }
+    return {};
+}
+
+bool sniffMech3dHeader(const QString &filePath,
+                        const QString &extLower,
+                        bool &isIfcStepOut,
+                        QString &headerFormatOut)
+{
+    isIfcStepOut = false;
+    headerFormatOut = (extLower == QLatin1String("iges") || extLower == QLatin1String("igs"))
+        ? QStringLiteral("iges")
+        : QStringLiteral("step_generic");
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray headBytes = f.read(4096);
+    const QString upper = QString::fromLatin1(headBytes).toUpper();
+
+    if (extLower == QLatin1String("step") || extLower == QLatin1String("stp")) {
+        if (upper.contains(QLatin1String("FILE_SCHEMA")) && upper.contains(QLatin1String("IFC"))) {
+            isIfcStepOut = true;
+            return true;
+        }
+        if (upper.contains(QLatin1String("AP242"))) {
+            headerFormatOut = QStringLiteral("step_ap242");
+        } else if (upper.contains(QLatin1String("AUTOMOTIVE_DESIGN")) || upper.contains(QLatin1String("AP214"))) {
+            headerFormatOut = QStringLiteral("step_ap214");
+        } else if (upper.contains(QLatin1String("CONFIG_CONTROL_DESIGN")) || upper.contains(QLatin1String("AP203"))) {
+            headerFormatOut = QStringLiteral("step_ap203");
+        } else {
+            headerFormatOut = QStringLiteral("step_generic");
+        }
+        return true;
+    }
+
+    if (extLower == QLatin1String("iges") || extLower == QLatin1String("igs")) {
+        if (upper.contains(QLatin1String("5.3"))) {
+            headerFormatOut = QStringLiteral("iges_5_3");
+        } else {
+            headerFormatOut = QStringLiteral("iges");
+        }
+        return true;
+    }
+
+    return true;
+}
+
+QByteArray freecadMech3dBridgePython()
+{
+    return QByteArray(
+        "import json, os, sys\n"
+        "req_path = os.environ.get('AICORE_MECH3D_REQUEST', '')\n"
+        "res_path = os.environ.get('AICORE_MECH3D_RESULT', '')\n"
+        "def write_res(obj):\n"
+        "    if res_path:\n"
+        "        with open(res_path, 'w', encoding='utf-8') as f:\n"
+        "            json.dump(obj, f, ensure_ascii=False)\n"
+        "    else:\n"
+        "        print(json.dumps(obj, ensure_ascii=False))\n"
+        "try:\n"
+        "    with open(req_path, 'r', encoding='utf-8') as rf:\n"
+        "        req = json.load(rf)\n"
+        "    inp = req.get('input_path', '')\n"
+        "    out = req.get('output_path', '')\n"
+        "    mode = req.get('mode', 'inspect')\n"
+        "    import FreeCAD\n"
+        "    import Part\n"
+        "    shape = Part.read(inp)\n"
+        "    bb = shape.BoundBox\n"
+        "    solids = list(getattr(shape, 'Solids', []))\n"
+        "    faces = list(getattr(shape, 'Faces', []))\n"
+        "    doc = FreeCAD.newDocument('MechInspect')\n"
+        "    feat = doc.addObject('Part::Feature', 'ImportedModel')\n"
+        "    feat.Shape = shape\n"
+        "    if mode == 'convert_to_stl' and out:\n"
+        "        import Mesh\n"
+        "        Mesh.export([feat], out)\n"
+        "    elif mode == 'convert_to_obj' and out:\n"
+        "        import Mesh\n"
+        "        Mesh.export([feat], out)\n"
+        "    elif mode == 'convert_to_ifc' and out:\n"
+        "        import importIFC\n"
+        "        importIFC.export([feat], out)\n"
+        "    elif mode == 'convert_to_dxf' and out:\n"
+        "        import importDXF\n"
+        "        importDXF.export([feat], out)\n"
+        "    write_res({\n"
+        "        'ok': True,\n"
+        "        'schema': req.get('detected_header_format', 'step_generic').upper(),\n"
+        "        'solids_count': len(solids),\n"
+        "        'faces_count': len(faces),\n"
+        "        'parts_count': max(1, len(solids)),\n"
+        "        'bbox_mm': [round(bb.XLength, 3), round(bb.YLength, 3), round(bb.ZLength, 3)],\n"
+        "        'volume_mm3': round(float(getattr(shape, 'Volume', 0.0)), 3),\n"
+        "        'surface_area_mm2': round(float(getattr(shape, 'Area', 0.0)), 3),\n"
+        "        'parts': ['ImportedModel']\n"
+        "    })\n"
+        "except Exception as exc:\n"
+        "    write_res({'ok': False, 'error': str(exc)})\n"
+        "    sys.exit(1)\n"
+    );
+}
+
+} // namespace
+
+QJsonObject AiMechanical3dAdapterInfo::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("available"), available},
+        {QStringLiteral("backend_kind"), backendKind},
+        {QStringLiteral("executable_path"), executablePath},
+        {QStringLiteral("source"), source},
+        {QStringLiteral("searched_locations"), QJsonArray::fromStringList(searchedLocations)},
+        {QStringLiteral("diagnostic"), diagnostic}
+    };
+}
+
+AiMechanical3dAdapterInfo AiCadOfficeEngine::detectMechanical3dCliAdapter(const QString &overridePath,
+                                                                          bool skipSystemDiscovery)
+{
+    AiMechanical3dAdapterInfo info;
+    const QString ov = overridePath.trimmed();
+    auto isDisabledToken = [](const QString &s) -> bool {
+        return s.compare(QLatin1String("__none__"), Qt::CaseInsensitive) == 0 ||
+               s.compare(QLatin1String("disabled"), Qt::CaseInsensitive) == 0;
+    };
+
+    if (!ov.isEmpty()) {
+        info.source = QStringLiteral("override");
+        info.searchedLocations.append(QStringLiteral("override:%1").arg(ov));
+        if (isDisabledToken(ov)) {
+            info.diagnostic = QStringLiteral("Внешний CLI-адаптер FreeCAD/OpenCASCADE отключён параметром override ('%1').").arg(ov);
+            return info;
+        }
+        const QString resolved = resolveMech3dExecutableCandidate(ov);
+        if (!resolved.isEmpty()) {
+            info.available = true;
+            info.executablePath = resolved;
+            info.backendKind = classifyMech3dBackendKind(resolved);
+            info.diagnostic = QStringLiteral("Обнаружен внешний STEP/IGES CLI-адаптер (override): %1").arg(QDir::toNativeSeparators(resolved));
+            return info;
+        }
+        info.diagnostic = QStringLiteral("Указанный CLI-адаптер FreeCAD/OpenCASCADE не найден по пути: %1").arg(QDir::toNativeSeparators(ov));
+        return info;
+    }
+
+    for (const char *envVar : {"AICORE_MECH3D_CLI", "AICORE_FREECAD_CMD"}) {
+        const QString envVal = qEnvironmentVariable(envVar).trimmed();
+        if (envVal.isEmpty()) continue;
+        info.source = QStringLiteral("env");
+        info.searchedLocations.append(QStringLiteral("%1=%2").arg(QString::fromLatin1(envVar), envVal));
+        if (isDisabledToken(envVal)) {
+            info.diagnostic = QStringLiteral("Внешний CLI-адаптер отключён переменной %1='%2'.").arg(QString::fromLatin1(envVar), envVal);
+            return info;
+        }
+        const QString resolved = resolveMech3dExecutableCandidate(envVal);
+        if (!resolved.isEmpty()) {
+            info.available = true;
+            info.executablePath = resolved;
+            info.backendKind = classifyMech3dBackendKind(resolved);
+            info.diagnostic = QStringLiteral("Обнаружен внешний STEP/IGES CLI-адаптер (%1): %2")
+                                  .arg(QString::fromLatin1(envVar), QDir::toNativeSeparators(resolved));
+            return info;
+        }
+        info.diagnostic = QStringLiteral("CLI-адаптер из %1 не найден: %2")
+                              .arg(QString::fromLatin1(envVar), QDir::toNativeSeparators(envVal));
+        return info;
+    }
+
+    if (!skipSystemDiscovery) {
+#ifdef Q_OS_WIN
+        const QStringList pathNames = {
+            QStringLiteral("FreeCADCmd.exe"),
+            QStringLiteral("freecadcmd.exe"),
+            QStringLiteral("occt_cli.exe"),
+            QStringLiteral("DRAWEXE.exe")
+        };
+#else
+        const QStringList pathNames = {
+            QStringLiteral("freecadcmd"),
+            QStringLiteral("FreeCADCmd"),
+            QStringLiteral("occt_cli"),
+            QStringLiteral("DRAWEXE")
+        };
+#endif
+        for (const QString &name : pathNames) {
+            info.searchedLocations.append(QStringLiteral("PATH:%1").arg(name));
+            const QString found = QStandardPaths::findExecutable(name);
+            if (!found.isEmpty()) {
+                info.available = true;
+                info.source = QStringLiteral("path");
+                info.executablePath = QFileInfo(found).absoluteFilePath();
+                info.backendKind = classifyMech3dBackendKind(info.executablePath);
+                info.diagnostic = QStringLiteral("Обнаружен системный STEP/IGES CLI-адаптер (PATH): %1")
+                                      .arg(QDir::toNativeSeparators(info.executablePath));
+                return info;
+            }
+        }
+
+#ifdef Q_OS_WIN
+        for (const QString &pfRoot : {qEnvironmentVariable("ProgramFiles", QStringLiteral("C:/Program Files")),
+                                      qEnvironmentVariable("ProgramFiles(x86)", QStringLiteral("C:/Program Files (x86)"))}) {
+            if (pfRoot.isEmpty() || !QDir(pfRoot).exists()) continue;
+            const QStringList fcDirs = QDir(pfRoot).entryList({QStringLiteral("FreeCAD*")}, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::Reversed);
+            for (const QString &fcDir : fcDirs) {
+                const QString cand = QDir(pfRoot).filePath(fcDir + QStringLiteral("/bin/FreeCADCmd.exe"));
+                info.searchedLocations.append(QDir::toNativeSeparators(cand));
+                if (QFileInfo::exists(cand) && QFileInfo(cand).isFile()) {
+                    info.available = true;
+                    info.source = QStringLiteral("standard_install");
+                    info.executablePath = QFileInfo(cand).absoluteFilePath();
+                    info.backendKind = QStringLiteral("freecad_cli");
+                    info.diagnostic = QStringLiteral("Обнаружен FreeCADCmd: %1").arg(QDir::toNativeSeparators(info.executablePath));
+                    return info;
+                }
+            }
+        }
+#endif
+    }
+
+    info.available = false;
+    info.backendKind = QStringLiteral("none");
+    info.source = QStringLiteral("none");
+    info.diagnostic = QStringLiteral(
+        "Опциональный внешний headless CLI-адаптер FreeCAD / OpenCASCADE (FreeCADCmd, occt_cli, DRAWEXE) не найден в системе. "
+        "Тяжёлые C++-зависимости OpenCASCADE не вшиты в AiCore: установите FreeCADCmd в PATH или укажите путь в AICORE_MECH3D_CLI / AICORE_FREECAD_CMD.");
+    return info;
+}
+
+QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
+{
+    QString mode = args.value(QStringLiteral("mode")).toString(QStringLiteral("inspect")).trimmed().toLower();
+    if (mode.isEmpty()) mode = QStringLiteral("inspect");
+
+    static const QSet<QString> kSupportedModes = {
+        QStringLiteral("capabilities"),
+        QStringLiteral("inspect"),
+        QStringLiteral("convert_to_ifc"),
+        QStringLiteral("convert_to_stl"),
+        QStringLiteral("convert_to_obj"),
+        QStringLiteral("convert_to_dxf"),
+        QStringLiteral("render_preview")
+    };
+    if (!kSupportedModes.contains(mode)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("unsupported_mode")},
+            {QStringLiteral("error"), QStringLiteral("Неподдерживаемый режим inspect_step_iges: '%1'.").arg(mode)}
+        };
+    }
+
+    const QString overrideCli = args.value(QStringLiteral("adapter_cli_path")).toString().trimmed();
+    const bool skipDiscovery = args.value(QStringLiteral("skip_system_discovery")).toBool(false);
+    const AiMechanical3dAdapterInfo adapter = detectMechanical3dCliAdapter(overrideCli, skipDiscovery);
+
+    if (mode == QLatin1String("capabilities")) {
+        return makeOk(adapter.toJson());
+    }
+
+    if (AiToolCancellation::isCancelled()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("cancelled")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Операция STEP/IGES остановлена пользователем.")}
+        };
+    }
+
+    const QString rawPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    const QFileInfo fi(rawPath);
+    if (rawPath.isEmpty() || !fi.exists() || !fi.isFile()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("missing_source")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Файл STEP/IGES не найден: %1").arg(rawPath)}
+        };
+    }
+
+    const QString absInputPath = fi.absoluteFilePath();
+    const QString extLow = fi.suffix().toLower();
+    if (extLow == QLatin1String("ifc")) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("use_native_ifc_engine")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Файлы OpenBIM .ifc обрабатываются встроенным C++-движком (audit_ifc_model, slice_ifc_to_dwg, render_ifc_views) без внешнего FreeCAD/OpenCASCADE.")}
+        };
+    }
+    if (extLow != QLatin1String("step") && extLow != QLatin1String("stp") &&
+        extLow != QLatin1String("iges") && extLow != QLatin1String("igs")) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("unsupported_format")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Ожидается файл STEP (.step/.stp) или IGES (.iges/.igs); получено '.%1'.").arg(extLow)}
+        };
+    }
+
+    bool isIfcStep = false;
+    QString headerFormat;
+    sniffMech3dHeader(absInputPath, extLow, isIfcStep, headerFormat);
+    if (isIfcStep) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("use_native_ifc_engine")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Файл содержит схему FILE_SCHEMA(('IFC...')) — используйте встроенные OpenBIM-инструменты вместо STEP/IGES адаптера.")}
+        };
+    }
+
+    if (!adapter.available) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_unavailable")},
+            {QStringLiteral("adapter_available"), false},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("detected_header_format"), headerFormat},
+            {QStringLiteral("error"), adapter.diagnostic}
+        };
+    }
+
+    QString outputPath;
+    if (mode != QLatin1String("inspect")) {
+        outputPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (outputPath.isEmpty()) {
+            QString outExt = QStringLiteral("stl");
+            if (mode == QLatin1String("convert_to_ifc")) outExt = QStringLiteral("ifc");
+            else if (mode == QLatin1String("convert_to_obj")) outExt = QStringLiteral("obj");
+            else if (mode == QLatin1String("convert_to_dxf")) outExt = QStringLiteral("dxf");
+            else if (mode == QLatin1String("render_preview")) outExt = QStringLiteral("png");
+            const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+            outputPath = defaultTempDir() + QStringLiteral("mech3d_%1.%2").arg(uid, outExt);
+        }
+        const QFileInfo outFi(outputPath);
+        QDir().mkpath(outFi.absolutePath());
+        outputPath = outFi.absoluteFilePath();
+    }
+
+    const QString workUid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    const QString workDir = QDir(defaultTempDir()).filePath(QStringLiteral("mech3d_work_%1").arg(workUid));
+    QDir().mkpath(workDir);
+    const auto cleanupWork = qScopeGuard([workDir]() {
+        QDir(workDir).removeRecursively();
+    });
+
+    const QString reqJsonPath = QDir(workDir).filePath(QStringLiteral("request.json"));
+    const QString resJsonPath = QDir(workDir).filePath(QStringLiteral("result.json"));
+    const QString stdProfile = args.value(QStringLiteral("standards_profile")).toString(QStringLiteral("RU_GOST")).trimmed();
+
+    QJsonObject reqObj{
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("input_path"), QDir::toNativeSeparators(absInputPath)},
+        {QStringLiteral("detected_header_format"), headerFormat},
+        {QStringLiteral("standards_profile"), stdProfile},
+        {QStringLiteral("result_json_path"), QDir::toNativeSeparators(resJsonPath)}
+    };
+    if (!outputPath.isEmpty()) {
+        reqObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outputPath));
+    }
+    {
+        QFile rf(reqJsonPath);
+        if (!rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось создать временный request.json для STEP/IGES CLI-адаптера."));
+        }
+        rf.write(QJsonDocument(reqObj).toJson(QJsonDocument::Compact));
+        rf.close();
+    }
+
+    QProcess proc;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("AICORE_MECH3D_REQUEST"), QDir::toNativeSeparators(reqJsonPath));
+    env.insert(QStringLiteral("AICORE_MECH3D_RESULT"), QDir::toNativeSeparators(resJsonPath));
+    env.insert(QStringLiteral("AICORE_MECH3D_INPUT"), QDir::toNativeSeparators(absInputPath));
+    env.insert(QStringLiteral("AICORE_MECH3D_MODE"), mode);
+    if (!outputPath.isEmpty()) {
+        env.insert(QStringLiteral("AICORE_MECH3D_OUTPUT"), QDir::toNativeSeparators(outputPath));
+    } else {
+        env.remove(QStringLiteral("AICORE_MECH3D_OUTPUT"));
+    }
+    proc.setProcessEnvironment(env);
+    proc.setWorkingDirectory(workDir);
+
+    QString program = adapter.executablePath;
+    QStringList procArgs;
+    if (adapter.backendKind == QLatin1String("freecad_cli")) {
+        const QString pyPath = QDir(workDir).filePath(QStringLiteral("run_freecad_mech3d.py"));
+        QFile pf(pyPath);
+        if (!pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось записать FreeCAD Python bridge script."));
+        }
+        pf.write(freecadMech3dBridgePython());
+        pf.close();
+        procArgs << QDir::toNativeSeparators(pyPath);
+    } else {
+#ifdef Q_OS_WIN
+        if (adapter.executablePath.endsWith(QLatin1String(".cmd"), Qt::CaseInsensitive) ||
+            adapter.executablePath.endsWith(QLatin1String(".bat"), Qt::CaseInsensitive)) {
+            program = QStringLiteral("cmd.exe");
+            procArgs << QStringLiteral("/d")
+                     << QStringLiteral("/c")
+                     << QStringLiteral("call")
+                     << QDir::toNativeSeparators(adapter.executablePath)
+                     << QStringLiteral("--request") << QDir::toNativeSeparators(reqJsonPath)
+                     << QStringLiteral("--result") << QDir::toNativeSeparators(resJsonPath);
+        } else {
+            procArgs << QStringLiteral("--request") << QDir::toNativeSeparators(reqJsonPath)
+                     << QStringLiteral("--result") << QDir::toNativeSeparators(resJsonPath);
+        }
+#else
+        if (adapter.executablePath.endsWith(QLatin1String(".sh"), Qt::CaseInsensitive)) {
+            program = QStringLiteral("/bin/sh");
+            procArgs << adapter.executablePath
+                     << QStringLiteral("--request") << reqJsonPath
+                     << QStringLiteral("--result") << resJsonPath;
+        } else {
+            procArgs << QStringLiteral("--request") << reqJsonPath
+                     << QStringLiteral("--result") << resJsonPath;
+        }
+#endif
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    proc.start(program, procArgs);
+    if (!proc.waitForStarted(5000)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_start_failed")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Не удалось запустить внешний CLI STEP/IGES (%1): %2").arg(program, proc.errorString())}
+        };
+    }
+
+    const int timeoutMs = qBound(250, args.value(QStringLiteral("timeout_ms")).toInt(60000), 300000);
+    const AiProcWaitResult waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    const qint64 elapsedMs = timer.elapsed();
+
+    if (waitRes == AiProcWaitResult::TimedOut || waitRes == AiProcWaitResult::Cancelled) {
+        if (proc.state() != QProcess::NotRunning) {
+            proc.kill();
+            proc.waitForFinished(2000);
+        }
+        const bool isTimeout = (waitRes == AiProcWaitResult::TimedOut);
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), isTimeout ? QStringLiteral("timeout") : QStringLiteral("cancelled")},
+            {QStringLiteral("process_terminated"), true},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), isTimeout
+                ? QStringLiteral("Внешний CLI-адаптер STEP/IGES превысил таймаут %1 мс и был остановлен.").arg(timeoutMs)
+                : QStringLiteral("Операция STEP/IGES отменена пользователем.")}
+        };
+    }
+
+    const QByteArray stdoutBytes = proc.readAllStandardOutput();
+    const QByteArray stderrBytes = proc.readAllStandardError();
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_failed")},
+            {QStringLiteral("exit_code"), proc.exitCode()},
+            {QStringLiteral("stderr_tail"), QString::fromUtf8(stderrBytes).trimmed().left(1000)},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Внешний CLI-адаптер STEP/IGES завершился с кодом %1.").arg(proc.exitCode())}
+        };
+    }
+
+    QByteArray resultBytes;
+    if (QFileInfo::exists(resJsonPath)) {
+        QFile rf(resJsonPath);
+        if (rf.open(QIODevice::ReadOnly)) {
+            resultBytes = rf.readAll().trimmed();
+        }
+    }
+    if (resultBytes.isEmpty()) {
+        resultBytes = stdoutBytes.trimmed();
+    }
+
+    QJsonParseError parseErr{};
+    const QJsonDocument doc = QJsonDocument::fromJson(resultBytes, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("invalid_adapter_output")},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Внешний CLI-адаптер вернул некорректный JSON (%1).").arg(parseErr.errorString())}
+        };
+    }
+
+    const QJsonObject adapterObj = doc.object();
+    if (adapterObj.contains(QStringLiteral("ok")) && !adapterObj.value(QStringLiteral("ok")).toBool(true)) {
+        const QString adErr = adapterObj.value(QStringLiteral("error")).toString().trimmed();
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_reported_error")},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), adErr.isEmpty() ? QStringLiteral("CLI-адаптер сообщил об ошибке обработки STEP/IGES.") : adErr}
+        };
+    }
+
+    if (mode != QLatin1String("inspect")) {
+        const QFileInfo outCheck(outputPath);
+        if (!outCheck.exists() || outCheck.size() <= 0) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error_code"), QStringLiteral("missing_output")},
+                {QStringLiteral("output_path"), outputPath},
+                {QStringLiteral("elapsed_ms"), elapsedMs},
+                {QStringLiteral("adapter"), adapter.toJson()},
+                {QStringLiteral("error"), QStringLiteral("CLI-адаптер завершился без ошибки, но целевой файл не создан: %1").arg(outputPath)}
+            };
+        }
+    }
+
+    QJsonObject resOut{
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("file_path"), absInputPath},
+        {QStringLiteral("detected_header_format"), headerFormat},
+        {QStringLiteral("elapsed_ms"), elapsedMs},
+        {QStringLiteral("adapter"), adapter.toJson()},
+        {QStringLiteral("model"), adapterObj}
+    };
+    if (!outputPath.isEmpty()) {
+        resOut.insert(QStringLiteral("output_path"), outputPath);
+    }
+    for (const QString &k : {QStringLiteral("schema"),
+                             QStringLiteral("solids_count"),
+                             QStringLiteral("parts_count"),
+                             QStringLiteral("faces_count"),
+                             QStringLiteral("bbox_mm"),
+                             QStringLiteral("volume_mm3"),
+                             QStringLiteral("surface_area_mm2"),
+                             QStringLiteral("parts")}) {
+        if (adapterObj.contains(k)) {
+            resOut.insert(k, adapterObj.value(k));
+        }
+    }
+    return makeOk(resOut);
+}

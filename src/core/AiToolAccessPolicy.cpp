@@ -323,6 +323,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("build_ifc_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Build OpenBIM IFC4 STEP model from project_twin.json");
         list << makeDesc("slice_ifc_to_dwg", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Slice 3D IFC plans, sections, and facades to 2D DWG");
         list << makeDesc("render_ifc_views", "bim", E::ReadInput | E::CreateTempFile, false, true, "Render headless multi-view PNGs from 3D IFC");
+        list << makeDesc("inspect_step_iges", "bim", E::ReadInput | E::CreateTempFile | E::ExternalProcess, false, false, "Inspect or convert 3D STEP/IGES files via optional external FreeCAD/OpenCASCADE CLI");
         list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect Building IR v1 project_twin.json and compact digest");
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
@@ -642,6 +643,18 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         if (hasNonEmptyStr(normalizedArgs, "output_dir") ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("inspect_step_iges")) {
+        const QString mode = normalizedArgs.value(QStringLiteral("mode")).toString(QStringLiteral("inspect")).trimmed().toLower();
+        if (mode == QLatin1String("capabilities")) {
+            return AiToolEffect::None;
+        }
+        if ((!mode.isEmpty() && mode != QLatin1String("inspect")) ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
         }
         return eff;
     }
