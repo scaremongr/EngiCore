@@ -3514,7 +3514,8 @@ QString AiChatSessionPane::currentProjectTwinSummary(bool *hasTwinOut,
         if (st.isEmpty()) continue;
         anyTwin = true;
         if (firstTwinFolder.isEmpty()) firstTwinFolder = dirPath;
-        const bool isErr = st.startsWith(QLatin1String("Ошибка")) || st.startsWith(QLatin1String("SYNC_CHECK_ERROR"));
+        const bool isErr = st.startsWith(QStringLiteral("Ошибка"), Qt::CaseInsensitive) ||
+                           st.startsWith(QLatin1String("SYNC_CHECK_ERROR"), Qt::CaseInsensitive);
         const bool ok = !isErr && mAttachedFolderTwinInSync.value(dirPath, st.startsWith(QLatin1String("IN_SYNC")));
         if (isErr) anyError = true;
         if (!ok) allInSync = false;
