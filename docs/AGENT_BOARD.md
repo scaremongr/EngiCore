@@ -13,7 +13,7 @@
 | P6 · Building IR & Sync | `main` (слито `84e301d`) | Карточки `SYNC01–SYNC06` (кроме `SYNC05-MECH`): 2-слойный Twin, `AiLayout2dEngine`, проектор `aec_building_v1`, `extract_twin_from_dwg`, `propagate_project_changes`, дайджест в чате. | **Влито в `main`** *(`SYNC05-MECH` в Волне 2)* |
 | P7 · Next-Gen 2D CAD | `main` (слито `84e301d`) | Карточки `CADX01–CADX04`: 2D-инварианты `DrawingQualityScorer`, проектор разрезов/фасадов, каталог блоков ГОСТ/ISO/ASME, полировка GUI-редактора. | **Влито в `main`** |
 | P8 · 3D OpenBIM | `main` (слито `84e301d`) | Карточки `BIM3D01–BIM3D03`: чистый C++20 `IfcBuilder` (IFC4), 2D-слайсер (`IFC → DWG`), Vision-рендер и `AiIfc3dViewerWidget`. `BIM3D04` (STEP) — в Волне 2. | **Влито (`BIM3D01–03`)**; `BIM3D04` в Волне 2 |
-| P9 & Wave 2 `/goal` | `goal/wave2-orch-bench` | Волна 2: `UI04-3D-TWIN`, `PILOT-E2E`, `SYNC05-MECH`, `ORCH01`, `ORCH02`, `BENCH01–03`, `ORCH03`, `BIM3D04` (см. [AUTONOMOUS_GOAL_PLAYBOOK.md](AUTONOMOUS_GOAL_PLAYBOOK.md)). | **Готово к запуску `/goal`** |
+| P9 & Wave 2 `/goal` | `goal/wave2-orch-bench` | Волна 2: `PORT01` (.NET 8 + SkiaSharp для `dwg_core`), `UI04-3D-TWIN`, `PILOT-E2E`, `SYNC05-MECH`, `ORCH01`, `ORCH02`, `BENCH01–03`, `ORCH03`, `BIM3D04` (см. [AUTONOMOUS_GOAL_PLAYBOOK.md](AUTONOMOUS_GOAL_PLAYBOOK.md)). | **Готово к запуску `/goal`** |
 | *Архив:* CAD / Planning | `feature/cad`, `docs/platform-roadmap` | Завершены и влиты в `main`. | Завершён |
 
 ## Рекомендуемая параллельность для `EngiCore` (2–3 агента на волну)
