@@ -95,7 +95,25 @@ namespace AiDwgCore.Builder
                     double thk = PrimitiveBuilder.ToDouble(b["thickness_mm"], 200.0);
                     short col = bLayerName.IndexOf("Перегород", StringComparison.OrdinalIgnoreCase) >= 0 ? (short)3 : (short)7;
                     double lw = thk > 160.0 ? 0.50 : 0.35;
-                    var bLayer = GostStandards.EnsureLayer(doc, bLayerName, col, lw);
+                    string bLtype = "Continuous";
+                    bool hasExplicitLw = false;
+                    if (b["meta"] is JObject bMeta)
+                    {
+                        if (bMeta["lineweight_mm"] != null)
+                        {
+                            lw = PrimitiveBuilder.ToDouble(bMeta["lineweight_mm"], lw);
+                            hasExplicitLw = true;
+                        }
+                        if (bMeta["color"] != null)
+                        {
+                            int cVal = bMeta.Value<int?>("color") ?? col;
+                            col = (short)Math.Max(1, Math.Min(255, cVal));
+                        }
+                        string ltMeta = (bMeta.Value<string>("linetype") ?? "").Trim();
+                        if (!string.IsNullOrEmpty(ltMeta))
+                            bLtype = ltMeta;
+                    }
+                    var bLayer = GostStandards.EnsureLayer(doc, bLayerName, col, lw, bLtype);
 
                     string hatchPat = (b.Value<string>("hatch_pattern") ?? "").Trim();
                     string hatchLayerName = (b.Value<string>("hatch_layer") ?? "IR_Штриховка").Trim();
@@ -159,6 +177,10 @@ namespace AiDwgCore.Builder
                     foreach (var pts in polys)
                     {
                         var poly = new LwPolyline { IsClosed = true, Layer = bLayer };
+                        if (hasExplicitLw)
+                            poly.LineWeight = GostStandards.MillimetersToLineWeight(lw);
+                        if (!bLtype.Equals("Continuous", StringComparison.OrdinalIgnoreCase))
+                            poly.LineTypeScale = Math.Max(0.25, scale * 0.55);
                         foreach (var pt in pts)
                             poly.Vertices.Add(new LwPolyline.Vertex(pt));
                         Emit(poly);
@@ -349,6 +371,232 @@ namespace AiDwgCore.Builder
                             if (spBox.IsValid) contentEnv.Include(spBox);
                         }
                     }
+                    else if (spKind == "circle")
+                    {
+                        var c = props["center"] != null
+                            ? PrimitiveBuilder.ParseXY(props["center"])
+                            : (spBox.IsValid ? spBox.Center : new XY(0, 0));
+                        double rad = PrimitiveBuilder.ToDouble(props["radius_mm"], 0.0);
+                        if (rad > 0.1)
+                        {
+                            double lw = PrimitiveBuilder.ToDouble(props["lineweight_mm"], 0.35);
+                            short col = (short)Math.Max(1, Math.Min(255, props.Value<int?>("color") ?? 7));
+                            string lt = (props.Value<string>("linetype") ?? "Continuous").Trim();
+                            var cirLyr = GostStandards.EnsureLayer(doc, spLayerName, col, lw, lt);
+                            var cir = new Circle
+                            {
+                                Center = new XYZ(c.X, c.Y, 0),
+                                Radius = rad,
+                                Layer = cirLyr,
+                                LineWeight = GostStandards.MillimetersToLineWeight(lw)
+                            };
+                            if (!lt.Equals("Continuous", StringComparison.OrdinalIgnoreCase))
+                                cir.LineTypeScale = Math.Max(0.25, scale * 0.55);
+                            Emit(cir);
+
+                            double ov = PrimitiveBuilder.ToDouble(props["center_overshoot_mm"], 3.0 * scale);
+                            if (props.Value<bool?>("center_mark") ?? false)
+                            {
+                                var lyrAx = GostStandards.EnsureLayer(doc, "IR_Осевые", 1, 0.18, "CENTER");
+                                double ltSc = Math.Max(0.25, scale * 0.55);
+                                double arm = rad + Math.Max(1.0, ov);
+                                Emit(new Line(new XYZ(c.X - arm, c.Y, 0), new XYZ(c.X + arm, c.Y, 0))
+                                {
+                                    Layer = lyrAx,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.18),
+                                    LineTypeScale = ltSc
+                                });
+                                Emit(new Line(new XYZ(c.X, c.Y - arm, 0), new XYZ(c.X, c.Y + arm, 0))
+                                {
+                                    Layer = lyrAx,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.18),
+                                    LineTypeScale = ltSc
+                                });
+                            }
+                            contentEnv.Include(new Box2D(c.X - rad, c.Y - rad, c.X + rad, c.Y + rad));
+                        }
+                    }
+                    else if (spKind == "centerline")
+                    {
+                        var p0 = props["start"] != null ? PrimitiveBuilder.ParseXY(props["start"]) : new XY(0, 0);
+                        var p1 = props["end"] != null ? PrimitiveBuilder.ParseXY(props["end"]) : new XY(0, 0);
+                        double len = GeometryMath2D.Distance(p0, p1);
+                        if (len > 0.5)
+                        {
+                            double ux = (p1.X - p0.X) / len;
+                            double uy = (p1.Y - p0.Y) / len;
+                            double ov = PrimitiveBuilder.ToDouble(props["overshoot_mm"], 4.0 * scale);
+                            double lw = PrimitiveBuilder.ToDouble(props["lineweight_mm"], 0.18);
+                            short col = (short)Math.Max(1, Math.Min(255, props.Value<int?>("color") ?? 1));
+                            string cLayerName = (sp.Value<string>("layer") ?? "IR_Осевые").Trim();
+                            var lyrAx = GostStandards.EnsureLayer(doc, cLayerName, col, lw, "CENTER");
+                            var sPt = new XY(p0.X - ux * ov, p0.Y - uy * ov);
+                            var ePt = new XY(p1.X + ux * ov, p1.Y + uy * ov);
+                            Emit(new Line(new XYZ(sPt.X, sPt.Y, 0), new XYZ(ePt.X, ePt.Y, 0))
+                            {
+                                Layer = lyrAx,
+                                LineWeight = GostStandards.MillimetersToLineWeight(lw),
+                                LineTypeScale = Math.Max(0.25, scale * 0.55)
+                            });
+                            contentEnv.Include(sPt);
+                            contentEnv.Include(ePt);
+                        }
+                    }
+                    else if (spKind == "section_cut")
+                    {
+                        var p0 = props["start"] != null ? PrimitiveBuilder.ParseXY(props["start"]) : new XY(0, 0);
+                        var p1 = props["end"] != null ? PrimitiveBuilder.ParseXY(props["end"]) : new XY(0, 0);
+                        double cutLen = GeometryMath2D.Distance(p0, p1);
+                        if (cutLen > 1.0)
+                        {
+                            double ux = (p1.X - p0.X) / cutLen;
+                            double uy = (p1.Y - p0.Y) / cutLen;
+                            string dirStr = (props.Value<string>("direction") ?? "left").Trim().ToLowerInvariant();
+                            double dx = -1.0, dy = 0.0;
+                            if (dirStr == "right") { dx = 1.0; dy = 0.0; }
+                            else if (dirStr == "up" || dirStr == "top") { dx = 0.0; dy = 1.0; }
+                            else if (dirStr == "down" || dirStr == "bottom") { dx = 0.0; dy = -1.0; }
+                            if (Math.Abs(dx * ux + dy * uy) > 0.7)
+                            {
+                                dx = -uy;
+                                dy = ux;
+                            }
+                            double px = -dy, py = dx; // perpendicular to arrow shaft (parallel to cut line)
+
+                            string secLabel = (props.Value<string>("label") ?? "А").Trim();
+                            double thPaper = PrimitiveBuilder.ToDouble(props["text_height_paper_mm"], 3.5);
+                            double textH = Math.Max(2.5, thPaper) * scale;
+                            var lyrCut = GostStandards.EnsureLayer(doc, spLayerName, 7, 0.70, "Continuous");
+                            var lyrAnn = GostStandards.EnsureLayer(doc, "IR_Аннотации", 7, 0.25, "Continuous");
+
+                            double strokeOut = 5.5 * scale;
+                            double strokeIn = 2.0 * scale;
+                            double arrowLen = 6.0 * scale;
+                            double headLen = 2.2 * scale;
+                            double cos20 = 0.9396926;
+                            double sin20 = 0.3420201;
+
+                            // Two end cutting strokes (GOST 2.305 / ISO 128)
+                            var sOut = new XY(p0.X - ux * strokeOut, p0.Y - uy * strokeOut);
+                            var sIn = new XY(p0.X + ux * strokeIn, p0.Y + uy * strokeIn);
+                            var eIn = new XY(p1.X - ux * strokeIn, p1.Y - uy * strokeIn);
+                            var eOut = new XY(p1.X + ux * strokeOut, p1.Y + uy * strokeOut);
+                            Emit(new Line(new XYZ(sOut.X, sOut.Y, 0), new XYZ(sIn.X, sIn.Y, 0))
+                            {
+                                Layer = lyrCut,
+                                LineWeight = GostStandards.MillimetersToLineWeight(0.70)
+                            });
+                            Emit(new Line(new XYZ(eIn.X, eIn.Y, 0), new XYZ(eOut.X, eOut.Y, 0))
+                            {
+                                Layer = lyrCut,
+                                LineWeight = GostStandards.MillimetersToLineWeight(0.70)
+                            });
+
+                            // Perpendicular viewing arrows + labels
+                            var ends = new[] { (tip: new XY(p0.X - ux * (1.8 * scale), p0.Y - uy * (1.8 * scale)), outU: -1.0),
+                                               (tip: new XY(p1.X + ux * (1.8 * scale), p1.Y + uy * (1.8 * scale)), outU: 1.0) };
+                            for (int ei = 0; ei < ends.Length; ei++)
+                            {
+                                var tip = ends[ei].tip;
+                                double outSign = ends[ei].outU;
+                                var tail = new XY(tip.X - dx * arrowLen, tip.Y - dy * arrowLen);
+                                Emit(new Line(new XYZ(tail.X, tail.Y, 0), new XYZ(tip.X, tip.Y, 0))
+                                {
+                                    Layer = lyrAnn,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.25)
+                                });
+                                Emit(new Line(
+                                    new XYZ(tip.X, tip.Y, 0),
+                                    new XYZ(tip.X - dx * (headLen * cos20) + px * (headLen * sin20),
+                                            tip.Y - dy * (headLen * cos20) + py * (headLen * sin20), 0))
+                                {
+                                    Layer = lyrAnn,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.25)
+                                });
+                                Emit(new Line(
+                                    new XYZ(tip.X, tip.Y, 0),
+                                    new XYZ(tip.X - dx * (headLen * cos20) - px * (headLen * sin20),
+                                            tip.Y - dy * (headLen * cos20) - py * (headLen * sin20), 0))
+                                {
+                                    Layer = lyrAnn,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.25)
+                                });
+                                if (!string.IsNullOrEmpty(secLabel))
+                                {
+                                    var lblPos = new XY(
+                                        tail.X + ux * (outSign * 3.8 * scale) - dx * (textH * 0.85),
+                                        tail.Y + uy * (outSign * 3.8 * scale) - dy * (textH * 0.85));
+                                    Emit(new MText
+                                    {
+                                        Value = secLabel,
+                                        InsertPoint = new XYZ(lblPos.X, lblPos.Y, 0),
+                                        Height = textH,
+                                        AttachmentPoint = AttachmentPointType.MiddleCenter,
+                                        BackgroundFillFlags = BackgroundFillFlags.UseDrawingWindowColor,
+                                        BackgroundScale = 1.15,
+                                        Style = textStyle,
+                                        Layer = lyrAnn
+                                    });
+                                    contentEnv.Include(lblPos);
+                                }
+                            }
+                            contentEnv.Include(sOut);
+                            contentEnv.Include(eOut);
+                        }
+                    }
+                    else if (spKind == "pos_leader")
+                    {
+                        if (props["target"] != null && props["shelf"] != null)
+                        {
+                            var tgt = PrimitiveBuilder.ParseXY(props["target"]);
+                            var shelf = PrimitiveBuilder.ParseXY(props["shelf"]);
+                            double shelfDir = PrimitiveBuilder.ToDouble(props["shelf_dir"], 1.0) >= 0.0 ? 1.0 : -1.0;
+                            double shelfLen = PrimitiveBuilder.ToDouble(props["shelf_length_mm"], 7.5 * scale);
+                            double thPaper = Math.Max(2.2, PrimitiveBuilder.ToDouble(props["text_height_paper_mm"], 3.0));
+                            double textH = thPaper * scale;
+                            string posText = (props.Value<string>("pos") ?? "").Trim();
+                            string lyrName = string.IsNullOrWhiteSpace(spLayerName) ? "IR_Выноски" : spLayerName;
+                            var lyrLead = GostStandards.EnsureLayer(doc, lyrName, 7, 0.18, "Continuous");
+
+                            Emit(new Circle
+                            {
+                                Center = new XYZ(tgt.X, tgt.Y, 0),
+                                Radius = Math.Max(0.4, 0.55 * scale),
+                                Layer = lyrLead,
+                                LineWeight = GostStandards.MillimetersToLineWeight(0.25)
+                            });
+                            Emit(new Line(new XYZ(tgt.X, tgt.Y, 0), new XYZ(shelf.X, shelf.Y, 0))
+                            {
+                                Layer = lyrLead,
+                                LineWeight = GostStandards.MillimetersToLineWeight(0.18)
+                            });
+                            var shelfEnd = new XY(shelf.X + shelfDir * shelfLen, shelf.Y);
+                            Emit(new Line(new XYZ(shelf.X, shelf.Y, 0), new XYZ(shelfEnd.X, shelfEnd.Y, 0))
+                            {
+                                Layer = lyrLead,
+                                LineWeight = GostStandards.MillimetersToLineWeight(0.18)
+                            });
+
+                            if (!string.IsNullOrEmpty(posText))
+                            {
+                                var textPos = new XY((shelf.X + shelfEnd.X) * 0.5, shelf.Y + textH * 0.90);
+                                Emit(new MText
+                                {
+                                    Value = posText,
+                                    InsertPoint = new XYZ(textPos.X, textPos.Y, 0),
+                                    Height = textH,
+                                    AttachmentPoint = AttachmentPointType.MiddleCenter,
+                                    BackgroundFillFlags = BackgroundFillFlags.UseDrawingWindowColor,
+                                    BackgroundScale = 1.15,
+                                    Style = textStyle,
+                                    Layer = lyrLead
+                                });
+                                contentEnv.Include(new XY(textPos.X, textPos.Y + textH * 0.6));
+                            }
+                            contentEnv.Include(tgt);
+                            contentEnv.Include(shelfEnd);
+                        }
+                    }
                 }
             }
 
@@ -364,7 +612,8 @@ namespace AiDwgCore.Builder
                         var r = ParseRectBox(cl["rect_mm"]);
                         if (!r.IsValid) continue;
                         var lyrZone = GostStandards.EnsureLayer(doc, clLayerName, 3, 0.18, "DASHED");
-                        var poly = new LwPolyline { IsClosed = true, Layer = lyrZone, LineTypeScale = scale };
+                        double ltSc = scale >= 10.0 ? scale : Math.Max(0.25, scale * 0.55);
+                        var poly = new LwPolyline { IsClosed = true, Layer = lyrZone, LineTypeScale = ltSc };
                         poly.Vertices.Add(new LwPolyline.Vertex(new XY(r.MinX, r.MinY)));
                         poly.Vertices.Add(new LwPolyline.Vertex(new XY(r.MaxX, r.MinY)));
                         poly.Vertices.Add(new LwPolyline.Vertex(new XY(r.MaxX, r.MaxY)));
@@ -405,7 +654,7 @@ namespace AiDwgCore.Builder
                 }
             }
 
-            // 4. DatumGrid (axis lines & SPDS_AXIS_BUBBLE inserts cleanly outside dimension chains)
+            // 4. DatumGrid (axis lines & optional SPDS_AXIS_BUBBLE inserts cleanly outside dimension chains)
             if (scene["datum_grid"] is JObject dg)
             {
                 var xList = ParseDatumList(dg["x_axes"]);
@@ -413,10 +662,11 @@ namespace AiDwgCore.Builder
                 if (xList.Count > 0 || yList.Count > 0)
                 {
                     string dgLayerName = (dg.Value<string>("layer") ?? "IR_Оси").Trim();
+                    bool showBubbles = dg.Value<bool?>("show_bubbles") ?? true;
                     bool bothSides = dg.Value<bool?>("bubbles_both_sides") ?? false;
                     double bubbleR = Math.Max(2.0, PrimitiveBuilder.ToDouble(dg["bubble_radius_paper_mm"], 5.0)) * scale;
                     var lyrAxes = GostStandards.EnsureLayer(doc, dgLayerName, 1, 0.18, "CENTER");
-                    var bubbleBlk = GostSymbols.EnsureProfileSymbolBlock(doc, "SPDS_AXIS_BUBBLE", effProfile);
+                    var bubbleBlk = showBubbles ? GostSymbols.EnsureProfileSymbolBlock(doc, "SPDS_AXIS_BUBBLE", effProfile) : null;
 
                     double gridMinX = xList.Count > 0 ? xList.Min(a => a.coord) : (contentEnv.IsValid ? contentEnv.MinX : 0.0);
                     double gridMaxX = xList.Count > 0 ? xList.Max(a => a.coord) : (contentEnv.IsValid ? contentEnv.MaxX : 4000.0);
@@ -429,23 +679,33 @@ namespace AiDwgCore.Builder
                     double geomMaxY = contentEnv.IsValid ? Math.Max(contentEnv.MaxY, gridMaxY) : gridMaxY;
 
                     double pad = 8.0 * scale;
-                    double yBotEnd = hasBottomDim ? Math.Min(dimMinBottomY - pad, geomMinY - 14.0 * scale) : (geomMinY - 14.0 * scale);
-                    double yTopEnd = bothSides
-                        ? (hasTopDim ? Math.Max(dimMaxTopY + pad, geomMaxY + 14.0 * scale) : (geomMaxY + 14.0 * scale))
-                        : (geomMaxY + 6.0 * scale);
-                    double xLeftEnd = hasLeftDim ? Math.Min(dimMinLeftX - pad, geomMinX - 14.0 * scale) : (geomMinX - 14.0 * scale);
-                    double xRightEnd = bothSides
-                        ? (hasRightDim ? Math.Max(dimMaxRightX + pad, geomMaxX + 14.0 * scale) : (geomMaxX + 14.0 * scale))
-                        : (geomMaxX + 6.0 * scale);
+                    double plainExt = 4.0 * scale;
+                    double yBotEnd = showBubbles
+                        ? (hasBottomDim ? Math.Min(dimMinBottomY - pad, geomMinY - 14.0 * scale) : (geomMinY - 14.0 * scale))
+                        : (geomMinY - plainExt);
+                    double yTopEnd = showBubbles
+                        ? (bothSides
+                            ? (hasTopDim ? Math.Max(dimMaxTopY + pad, geomMaxY + 14.0 * scale) : (geomMaxY + 14.0 * scale))
+                            : (geomMaxY + 6.0 * scale))
+                        : (geomMaxY + plainExt);
+                    double xLeftEnd = showBubbles
+                        ? (hasLeftDim ? Math.Min(dimMinLeftX - pad, geomMinX - 14.0 * scale) : (geomMinX - 14.0 * scale))
+                        : (geomMinX - plainExt);
+                    double xRightEnd = showBubbles
+                        ? (bothSides
+                            ? (hasRightDim ? Math.Max(dimMaxRightX + pad, geomMaxX + 14.0 * scale) : (geomMaxX + 14.0 * scale))
+                            : (geomMaxX + 6.0 * scale))
+                        : (geomMaxX + plainExt);
+                    double axLtScale = showBubbles ? scale : Math.Max(0.25, scale * 0.55);
 
                     foreach (var ax in xList)
                     {
                         Emit(new Line(new XYZ(ax.coord, yBotEnd, 0), new XYZ(ax.coord, yTopEnd, 0))
                         {
                             Layer = lyrAxes,
-                            LineTypeScale = scale
+                            LineTypeScale = axLtScale
                         });
-                        if (bubbleBlk != null)
+                        if (showBubbles && bubbleBlk != null)
                         {
                             Emit(GostSymbols.CreateBlockInsert(
                                 bubbleBlk, new XYZ(ax.coord, yBotEnd - bubbleR, 0), lyrAxes, scale, scale, 0.0,
@@ -464,9 +724,9 @@ namespace AiDwgCore.Builder
                         Emit(new Line(new XYZ(xLeftEnd, ay.coord, 0), new XYZ(xRightEnd, ay.coord, 0))
                         {
                             Layer = lyrAxes,
-                            LineTypeScale = scale
+                            LineTypeScale = axLtScale
                         });
-                        if (bubbleBlk != null)
+                        if (showBubbles && bubbleBlk != null)
                         {
                             Emit(GostSymbols.CreateBlockInsert(
                                 bubbleBlk, new XYZ(xLeftEnd - bubbleR, ay.coord, 0), lyrAxes, scale, scale, 0.0,

@@ -967,10 +967,10 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "engineering_calc",
-        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, or engineering formula calculation (do NOT call on general search/overview questions!). Supports 4 modes: 'expression', 'convert' (Гкал/ч↔МВт↔кВт, МПа↔бар↔атм↔м вод.ст., м3/ч↔л/с, мм/м/га/т/кг/C/K), 'table_sum' (verify specification/BOQ totals, weights, VAT), and 'formula' (three_phase_current, single_phase_current, voltage_drop, pipe_flow, pipe_volume, heat_power, steel_pipe_weight, concrete_volume).",
+        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, or normative engineering calculation (do NOT call on general search/overview questions!). Supports modes: 'expression', 'convert', 'table_sum', 'formula', 'registry', and 'list_procedures'. Supports ORCH01 normative calculators: heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7), hydraulic_pipe_sizing (СП 30/60.13330), and preliminary_structural_sizing (балка/стропило/фундамент — предварительный подбор; требует проверки конструктором/МКЭ).",
         true, "engineering",
         QJsonObject{
-            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' (auto-detected if omitted).")},
+            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' | 'registry' | 'list_procedures' (auto-detected if omitted).")},
             {"expression", propString("Math expression for mode='expression', e.g. 'sqrt(3) * 380 * 42.5 * 0.85 / 1000'.")},
             {"expressions", propArray("Batch array of math expressions to evaluate at once.")},
             {"value", propNumber("Numeric value for mode='convert'.")},
@@ -982,9 +982,24 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"vat_included", propBool("True if prices in items already include VAT (default false).")},
             {"expected_total", propNumber("Claimed grand total to verify against computed total.")},
             {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
-            {"formula", propString("Formula name for mode='formula': three_phase_current | single_phase_current | voltage_drop | pipe_flow | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
+            {"formula", propString("Formula/procedure name: three_phase_current | single_phase_current | voltage_drop | pipe_flow | heat_loss_radiators | electrical_groups_load_drop | hydraulic_pipe_sizing | preliminary_structural_sizing | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
+            {"procedure", propString("Registry procedure ID for mode='registry' (or run_engineering_calc alias).")},
+            {"inputs", propObject("Structured inputs object for registry procedures (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
+            {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
             {"precision", propInt("Rounding decimals (default 6).")}
+        }));
+
+    tools.append(makeToolDef(
+        "run_engineering_calc",
+        "Deterministic normative C++ calculation registry (AiCalcRegistry): executes heat_loss_radiators (СП 50/60.13330 теплопотери ограждений и подбор радиаторов), electrical_groups_load_drop (СП 256/ПУЭ-7 нагрузки и потери напряжения ЭОМ по группам), hydraulic_pipe_sizing (СП 30/60.13330 подбор диаметров трубопроводов ОВ/ВК и потерь напора), preliminary_structural_sizing (СП 16/64/22 предварительный подбор балок/стропил/фундаментов с обязательной маркировкой границ применимости «предварительный подбор; требует проверки конструктором/МКЭ»), or lists available procedures.",
+        true, "engineering",
+        QJsonObject{
+            {"action", propString("Action: 'execute' (default) or 'list_procedures'.")},
+            {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
+            {"calc_profile", propString("Normative profile: 'gost_32144_2013' (default) | 'pue_legacy_380' | 'nec_us_480'.")},
+            {"inputs", propObject("Procedure input parameters matching procedure meta (required_inputs / optional_inputs).")},
+            {"input_sources", propObject("Optional source provenance map per input key, e.g. {L_m: 'model_extracted'}.") }
         }));
 
     tools.append(makeToolDef(
@@ -1146,6 +1161,23 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"dark_background", propBool("Use dark slate background (default false).")}
         },
         {"file_path"}));
+
+    tools.append(makeToolDef(
+        "inspect_step_iges",
+        "Optional external FreeCAD / OpenCASCADE CLI adapter (BIM3D04): detects availability and inspects or converts mechanical CAD 3D files (.step, .stp, .iges, .igs) without bundling heavy OpenCASCADE C++ dependencies. Heavy OpenBIM .ifc files must use audit_ifc_model / slice_ifc_to_dwg / render_ifc_views.",
+        false, "bim",
+        QJsonObject{
+            {"mode", propEnum("Operation mode: capabilities (detect external FreeCAD/OpenCASCADE CLI), inspect (default, read assembly/part stats & bbox), convert_to_ifc, convert_to_stl, convert_to_obj, convert_to_dxf, or render_preview.",
+                              {QStringLiteral("capabilities"), QStringLiteral("inspect"), QStringLiteral("convert_to_ifc"),
+                               QStringLiteral("convert_to_stl"), QStringLiteral("convert_to_obj"), QStringLiteral("convert_to_dxf"),
+                               QStringLiteral("render_preview")})},
+            {"file_path", propString("Local path to STEP (.step, .stp) or IGES (.iges, .igs) file (required for all modes except capabilities).")},
+            {"output_path", propString("Optional target path for converted output (.ifc, .stl, .obj, .dxf) or preview (.png). Auto-generated in temp dir if omitted.")},
+            {"adapter_cli_path", propString("Optional override path or command for FreeCADCmd / OpenCASCADE CLI executable (pass '__none__' to disable lookup cleanly).")},
+            {"skip_system_discovery", propBool("Skip system PATH and standard FreeCAD installation scan; only use explicit adapter_cli_path or AICORE_MECH3D_CLI env var (default false).")},
+            {"standards_profile", propString("Engineering standards profile tag passed to adapter (default 'RU_GOST').")},
+            {"timeout_ms", propInt("CLI process execution timeout in milliseconds (default 60000, range 250..300000).")}
+        }));
 
     tools.append(makeToolDef(
         "inspect_excel_structure",
@@ -1533,6 +1565,20 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"apply", propBool("Approve and commit AiDraftTransaction deliverables atomically to disk and stamp artifacts in project_twin.json.")},
             {"also_render_preview", propBool("Render sheet PNG previews for updated DWG artifacts (default false).")}
         }));
+
+    tools.append(makeToolDef(
+        "plan_project_team",
+        "ORCH02 Project Team GIP planner over project_twin.json: validates Building IR v1, checks sync status, builds a compact shared project digest, and decomposes an engineering task into isolated read-only sub-agent tasks for disciplines AR, KR, MEP (EOM/OV/VK), and NormController.",
+        true, "bim",
+        QJsonObject{
+            {"user_goal", propString("Engineering task or audit goal for the GIP multi-discipline team (required).")},
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json is provided).")},
+            {"folder_path", propString("Project folder path containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
+            {"disciplines", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional discipline subset: ['AR','KR','MEP','NORM'] (defaults to all 4)."}}},
+            {"digest_max_tokens", propInt("Token cap for compact shared project digest (default 1200).")}
+        },
+        {"user_goal"}));
 
         return tools;
     }();

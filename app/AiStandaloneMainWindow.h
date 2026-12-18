@@ -54,6 +54,7 @@ public:
     QDialog *knowledgeBrowserDialog() const { return mKnowledgeBrowserDialog; }
     QDialog *officeStudioDialog() const { return mOfficeStudioDialog; }
     QDialog *ifc3dViewerDialog() const { return mIfc3dViewerDialog; }
+    QPushButton *twinStatusButton() const { return mTwinStatusBtn; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -68,6 +69,7 @@ private slots:
     void onShowDwgCapabilities();
     void onCopyMcpPipeInfo();
     void onShowAbout();
+    void onCheckProjectTwinSyncClicked();
     void updateStatusBarIndicators();
     void applyTheme();
 
@@ -105,11 +107,16 @@ private:
     QAction *mToggleExplorerAct = nullptr;
     QActionGroup *mThemeGroup = nullptr;
 
+    QPushButton *mTwinStatusBtn = nullptr;
     QPushButton *mToolsStatusBtn = nullptr;
     QPushButton *mSecurityStatusBtn = nullptr;
     QPushButton *mDwgStatusBtn = nullptr;
     QPushButton *mMcpStatusBtn = nullptr;
     QPushButton *mSchedStatusBtn = nullptr;
+    bool mChatHasTwinStatus = false;
+    bool mChatTwinInSync = false;
+    QString mChatTwinSummary;
+    QString mChatTwinTooltip;
     quint64 mLastAuditGeneration = 0;
     QTimer *mStatusRefreshTimer = nullptr;
 };

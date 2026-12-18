@@ -16,13 +16,18 @@ if (-not $OutDir) {
 }
 
 $binSrc = Join-Path (Join-Path $root $BuildDir) 'bin\Release'
-$dwgSrc = Join-Path $root 'dwg_core\bin\Release'
+$dwgCandidates = @(
+    (Join-Path $root 'dwg_core\bin\Release\net8.0'),
+    (Join-Path $root 'dwg_core\bin\Release\net48'),
+    (Join-Path $root 'dwg_core\bin\Release')
+)
+$dwgSrc = $dwgCandidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'AiDwgCore.exe') } | Select-Object -First 1
 
 if (!(Test-Path -LiteralPath (Join-Path $binSrc 'AiCoreCheck.exe'))) {
     throw "AiCoreCheck.exe not found in $binSrc. Run tools\verify.ps1 first."
 }
-if (!(Test-Path -LiteralPath (Join-Path $dwgSrc 'AiDwgCore.exe'))) {
-    throw "AiDwgCore.exe not found in $dwgSrc. Run tools\verify.ps1 first."
+if (-not $dwgSrc) {
+    throw "AiDwgCore.exe not found in dwg_core\bin\Release\{net8.0,net48}. Run tools\verify.ps1 first."
 }
 $hasGuiExe = Test-Path -LiteralPath (Join-Path $binSrc 'AiEngineer.exe')
 if ($IncludeGui -and -not $hasGuiExe) {

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using ACadSharp;
@@ -12,7 +11,7 @@ using AiDwgCore.Core;
 using AiDwgCore.Rendering;
 using CSMath;
 using Newtonsoft.Json.Linq;
-using SysColor = System.Drawing.Color;
+using SkiaSharp;
 
 namespace AiDwgCore.Spatial
 {
@@ -429,7 +428,7 @@ namespace AiDwgCore.Spatial
             double unitsPerMm = Math.Max(1.0, Math.Max(bounds.Width, bounds.Height) / 420.0);
             int drawn = 0;
 
-            using (var canvas = new GdiPlusCanvas(imgW, imgH, bounds, 46, unitsPerMm))
+            using (var canvas = new SkiaCanvas(imgW, imgH, bounds, 46, unitsPerMm))
             {
                 // Draw underlays first (AR/GP), then structural (KR/KJ), then MEP networks on top!
                 var ordered = disciplines.OrderByDescending(d => d.IsUnderlay).ToList();
@@ -452,26 +451,26 @@ namespace AiDwgCore.Spatial
                 }
 
                 // Draw bold crimson clash circles & numbered callout badges
-                var g = canvas.RawGraphics;
-                using (var ringPen = new Pen(SysColor.FromArgb(230, 220, 38, 38), isZoom ? 3.2f : 2.4f))
-                using (var haloFill = new SolidBrush(SysColor.FromArgb(42, 239, 68, 68)))
-                using (var badgeFill = new SolidBrush(SysColor.FromArgb(235, 185, 28, 28)))
-                using (var badgeFont = new Font("Segoe UI", isZoom ? 10.5f : 9.0f, FontStyle.Bold))
-                using (var whiteBrush = new SolidBrush(SysColor.White))
+                var g = canvas.RawCanvas;
+                using (var ringPen = new SKPaint { Color = new SKColor(220, 38, 38, 230), StrokeWidth = isZoom ? 3.2f : 2.4f, Style = SKPaintStyle.Stroke, IsAntialias = true })
+                using (var haloFill = new SKPaint { Color = new SKColor(239, 68, 68, 42), Style = SKPaintStyle.Fill, IsAntialias = true })
+                using (var badgeFill = new SKPaint { Color = new SKColor(185, 28, 28, 235), Style = SKPaintStyle.Fill, IsAntialias = true })
+                using (var badgeFont = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: false), isZoom ? 14.0f : 12.0f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+                using (var whiteBrush = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true })
                 {
                     float rad = isZoom ? 28f : 16f;
-                    var placedBadges = new List<RectangleF>();
+                    float bh = SkiaCanvas.MeasureTextHeight(badgeFont) + 2f;
+                    var placedBadges = new List<SKRect>();
                     foreach (var c in clashes.Take(40))
                     {
                         var sp = canvas.WorldToScreen(c.Point.X, c.Point.Y);
-                        g.FillEllipse(haloFill, sp.X - rad, sp.Y - rad, rad * 2, rad * 2);
-                        g.DrawEllipse(ringPen, sp.X - rad, sp.Y - rad, rad * 2, rad * 2);
-                        g.DrawLine(ringPen, sp.X - rad * 0.45f, sp.Y, sp.X + rad * 0.45f, sp.Y);
-                        g.DrawLine(ringPen, sp.X, sp.Y - rad * 0.45f, sp.X, sp.Y + rad * 0.45f);
+                        g.DrawCircle(sp.X, sp.Y, rad, haloFill);
+                        g.DrawCircle(sp.X, sp.Y, rad, ringPen);
+                        g.DrawLine(sp.X - rad * 0.45f, sp.Y, sp.X + rad * 0.45f, sp.Y, ringPen);
+                        g.DrawLine(sp.X, sp.Y - rad * 0.45f, sp.X, sp.Y + rad * 0.45f, ringPen);
 
                         string lbl = $"#{c.Id}";
-                        var sz = g.MeasureString(lbl, badgeFont);
-                        float bw = sz.Width + 6f, bh = sz.Height + 1f;
+                        float bw = badgeFont.MeasureText(lbl) + 6f;
                         // Try 6 radial offsets so adjacent clash badges (#1/#5, #16/#17) NEVER overlap!
                         var offsets = new[]
                         {
@@ -485,16 +484,16 @@ namespace AiDwgCore.Spatial
                         float bx = sp.X + offsets[0].Item1, by = sp.Y + offsets[0].Item2;
                         foreach (var (ox, oy) in offsets)
                         {
-                            var cand = new RectangleF(sp.X + ox, sp.Y + oy, bw, bh);
+                            var cand = SKRect.Create(sp.X + ox, sp.Y + oy, bw, bh);
                             if (!placedBadges.Any(pb => pb.IntersectsWith(cand)))
                             {
-                                bx = cand.X; by = cand.Y;
+                                bx = cand.Left; by = cand.Top;
                                 break;
                             }
                         }
-                        placedBadges.Add(new RectangleF(bx, by, bw, bh));
-                        g.FillRectangle(badgeFill, bx, by, bw, bh);
-                        g.DrawString(lbl, badgeFont, whiteBrush, bx + 3, by);
+                        placedBadges.Add(SKRect.Create(bx, by, bw, bh));
+                        g.DrawRect(SKRect.Create(bx, by, bw, bh), badgeFill);
+                        SkiaCanvas.DrawTextTopLeft(g, lbl, badgeFont, whiteBrush, bx + 3f, by + 1f);
                     }
                 }
 
@@ -504,34 +503,36 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        private static void DrawCoordLegend(Graphics g, int imgW, List<LoadedDiscipline> discs, int clashCount, string titleOverride)
+        private static void DrawCoordLegend(SKCanvas g, int imgW, List<LoadedDiscipline> discs, int clashCount, string titleOverride)
         {
-            using (var bg = new SolidBrush(SysColor.FromArgb(238, 248, 250, 252)))
-            using (var border = new Pen(SysColor.FromArgb(190, 148, 163, 184), 1f))
-            using (var font = new Font("Segoe UI", 9.0f, FontStyle.Bold))
-            using (var txtBrush = new SolidBrush(SysColor.FromArgb(30, 41, 59)))
+            using (var bg = new SKPaint { Color = new SKColor(248, 250, 252, 238), Style = SKPaintStyle.Fill })
+            using (var border = new SKPaint { Color = new SKColor(148, 163, 184, 190), StrokeWidth = 1f, Style = SKPaintStyle.Stroke })
+            using (var font = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: false), 12.0f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+            using (var txtBrush = new SKPaint { Color = new SKColor(30, 41, 59), Style = SKPaintStyle.Fill, IsAntialias = true })
+            using (var swatchPaint = new SKPaint { Style = SKPaintStyle.Fill })
             {
                 float x = 14, y = 10;
                 float barW = Math.Min(imgW - 28, 960);
-                g.FillRectangle(bg, x, y, barW, 28);
-                g.DrawRectangle(border, x, y, barW, 28);
+                var barRect = SKRect.Create(x, y, barW, 28);
+                g.DrawRect(barRect, bg);
+                g.DrawRect(barRect, border);
 
                 float cx = x + 10;
                 string head = !string.IsNullOrEmpty(titleOverride)
                     ? titleOverride
                     : $"СВОДНЫЙ ПЛАН КООРДИНАЦИИ  |  Коллизий: {clashCount}   ";
-                g.DrawString(head, font, txtBrush, cx, y + 5);
+                SkiaCanvas.DrawTextTopLeft(g, head, font, txtBrush, cx, y + 6);
                 if (!string.IsNullOrEmpty(titleOverride)) return;
 
-                cx += g.MeasureString(head, font).Width + 4;
+                cx += font.MeasureText(head) + 4;
                 foreach (var d in discs)
                 {
                     if (cx > x + barW - 85) break;
-                    using (var sb = new SolidBrush(SysColor.FromArgb(d.Color.R, d.Color.G, d.Color.B)))
-                        g.FillRectangle(sb, cx, y + 8, 12, 12);
+                    swatchPaint.Color = new SKColor(d.Color.R, d.Color.G, d.Color.B);
+                    g.DrawRect(SKRect.Create(cx, y + 8, 12, 12), swatchPaint);
                     cx += 16;
-                    g.DrawString(d.Name, font, txtBrush, cx, y + 5);
-                    cx += g.MeasureString(d.Name, font).Width + 14;
+                    SkiaCanvas.DrawTextTopLeft(g, d.Name, font, txtBrush, cx, y + 6);
+                    cx += font.MeasureText(d.Name) + 14;
                 }
             }
         }

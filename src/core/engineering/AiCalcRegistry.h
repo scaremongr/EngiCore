@@ -56,6 +56,8 @@ struct AICORE_EXPORT AiCalcProcedureMeta
     QStringList requiredInputs;
     QStringList optionalInputs;
     QString applicabilityNotes;
+    bool isPreliminary = false;
+    QString applicabilityDisclaimer;
 
     QJsonObject toJson() const;
 };
@@ -72,6 +74,9 @@ struct AICORE_EXPORT AiCalcResult
     QList<AiCalcInputValue> resolvedInputs;
     QMap<QString, double> outputs;
     QMap<QString, QString> outputUnits;
+    QJsonObject details;
+    bool isPreliminary = false;
+    QString applicabilityDisclaimer;
     QStringList missingInputs;
     QStringList warnings;
     QString errorMessage;

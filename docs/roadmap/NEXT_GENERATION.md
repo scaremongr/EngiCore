@@ -45,7 +45,7 @@
 | `UI01` | Главный экран `AiEngineer` только для работы с агентом | — | Готово | `app/AiStandaloneMainWindow.*`, `app/AiWorkspaceExplorer.*`, `src/ui/AiChatDockWidget.*` |
 | `UI02` | Контекстный просмотр артефактов из карточек чата | `UI01` | Готово | `src/ui/AiChatSessionPane.*`, `src/ui/AiTranscriptRenderer.*`, `src/ui/AiOfficeStudioWidget.cpp` |
 | `UI03` | Полировка UX подписок CLI (автопоиск, кэш моделей, вход) | — | Готово | `src/core/AiCliSubscriptionBackend.*`, `src/core/AiLlmClient.cpp`, `src/ui/AiSettingsDialog.cpp` |
-| `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + 3D/Twin интеграция в GUI (`UI04-3D-TWIN`) | `BENCH03` | К работе *(Волна 2)* | `src/ui/AiEvalDialog.*`, `src/ui/AiIfc3dViewerWidget.*` |
+| `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + 3D/Twin интеграция в GUI (`UI04-3D-TWIN`) | `BENCH03` | **Готово (`main`, `15cd1ae`)** | `src/ui/AiEvalDialog.*`, `src/ui/AiIfc3dViewerWidget.*` |
 
 ### `UI01` · Очистка главного окна `AiEngineer` (Agent-First)
 - **Проблема:** сейчас в центре окна `AiStandaloneMainWindow` закреплены 5 вкладок (`Чат`, `Ведомость изменений`, `Аудит безопасности`, `База знаний`, `Office-студия`), из-за чего интерфейс перегружен ручными инструментами вместо агентного взаимодействия.
@@ -133,10 +133,10 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `BENCH01` | Сложный многовидовой машиностроительный / сборочный DWG-бенчмарк | — | К работе | `src/core/AiEvalEngine.cpp`, `dwg_core` (тестовые проверки) |
-| `BENCH02` | Сложный многолистовой бенчмарк хирургической правки DWG | — | К работе | `src/core/AiEvalEngine.cpp` |
-| `BENCH03` | Пресет `cad_hard` в `AiEvalEngine` и UI Диагностики | `BENCH01–BENCH02` | К работе | `src/core/AiEvalEngine.cpp`, `src/ui/AiEvalDialog.cpp` |
-| `BENCH04` | Трейс-анализ моделей (Codex / Claude / Gemini) и оптимизация схем/движка | `BENCH03` | К работе | `AiAgentToolSchemas.cpp`, `AiDwgEngine.cpp`, `dwg_core/*` |
+| `BENCH01` | Сложный многовидовой машиностроительный / сборочный DWG-бенчмарк | — | **Готово (`main`, `3a13618`)** | `src/core/AiEvalEngine.cpp`, `tests/tst_AiCore.cpp` |
+| `BENCH02` | Сложный многолистовой бенчмарк хирургической правки DWG | — | **Готово (`main`, `3a13618`)** | `src/core/AiEvalEngine.cpp`, `tests/tst_AiCore.cpp` |
+| `BENCH03` | Пресет `cad_hard` в `AiEvalEngine` и UI Диагностики | `BENCH01–BENCH02` | **Готово (`main`, `3a13618`)** | `src/core/AiEvalEngine.cpp`, `src/ui/AiEvalDialog.cpp` |
+| `BENCH04` | Трейс-анализ моделей (Codex / Claude / Gemini) и оптимизация схем/движка | `BENCH03` | **Готово (`main`, `0ea3dad`)** | `AiAgentToolSchemas.cpp`, `AiDwgEngine.cpp`, `dwg_core/*` |
 
 ### `BENCH01` · Сложный кейс построения чертежа (`dwg_complex_assembly_multiview`)
 - **Задача:** вместо простого контура «ножа» — построение комплексного инженерного узла/детали (главный вид + вид сбоку/разрез + выносной узел с допуском посадки, резьбовыми отверстиями/фасками, цепочками параллельных размеров, техническими требованиями, таблицей спецификации и основной надписью).

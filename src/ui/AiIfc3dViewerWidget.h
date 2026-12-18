@@ -12,6 +12,7 @@
 #include <QWidget>
 
 class QCheckBox;
+class QComboBox;
 class QGroupBox;
 class QLabel;
 class QPlainTextEdit;
@@ -39,6 +40,8 @@ public:
     AiIfc3dCamera camera() const;
 
     void setStoreyVisible(const QString &storeyName, bool visible);
+    bool selectStoreySolo(const QString &storeyName);
+    QString activeSoloStorey() const;
     QStringList visibleStoreys() const;
 
     void setShowSpaces(bool show);
@@ -70,6 +73,7 @@ private slots:
 
 private:
     void rebuildStoreyCheckboxes();
+    void syncStoreySelectorCombo();
     void refreshRender();
     void updateInspectorFromHit(const AiIfc3dHitResult &hit);
     void updateInspectorSummary();
@@ -85,12 +89,14 @@ private:
     QWidget *m_canvas = nullptr;
     QPushButton *m_openBtn = nullptr;
     QPushButton *m_presetIsoBtn = nullptr;
+    QComboBox *m_isoPresetCombo = nullptr;
     QPushButton *m_presetTopBtn = nullptr;
     QPushButton *m_presetSouthBtn = nullptr;
     QPushButton *m_presetNorthBtn = nullptr;
     QPushButton *m_presetWestBtn = nullptr;
     QPushButton *m_presetEastBtn = nullptr;
     QPushButton *m_resetBtn = nullptr;
+    QComboBox *m_storeySelectorCombo = nullptr;
     QPushButton *m_exportPngBtn = nullptr;
     QPushButton *m_sliceDwgBtn = nullptr;
 

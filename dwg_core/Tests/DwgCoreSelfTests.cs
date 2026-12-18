@@ -21,6 +21,7 @@ using AiDwgCore.Diff;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
+using SkiaSharp;
 
 namespace AiDwgCore.Tests
 {
@@ -33,9 +34,11 @@ namespace AiDwgCore.Tests
     {
         public static JObject RunAll(string outputDir = null)
         {
+            Program.EnsureEncodingsRegistered();
+
             string dir = string.IsNullOrWhiteSpace(outputDir)
                 ? Path.Combine(Path.GetTempPath(), "aidwgcore_selftest_" + Guid.NewGuid().ToString("N").Substring(0, 8))
-                : outputDir;
+                : Path.GetFullPath(outputDir);
             Directory.CreateDirectory(dir);
 
             var swTotal = Stopwatch.StartNew();
@@ -4915,6 +4918,12 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             CheckCadx02Cadx03ProfileSymbolsAndMultiView(dir, Assert);
             passed.Add("cadx02_cadx03_profile_symbols_and_multiview_sections_facades");
 
+            CheckPort01CrossPlatformSkiaPathsEncodings(dir, Assert);
+            passed.Add("port01_crossplatform_skia_paths_encodings");
+
+            CheckSync05MechAssemblyRenderer(dir, Assert);
+            passed.Add("sync05_mech_assembly_layout2d");
+
             swTotal.Stop();
             return new JObject
             {
@@ -5003,7 +5012,7 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 // Check 1: CAD-space TextMetrics bbox strictly inside cell
                 var cadBox = TextMetrics.ComputeTextObb(plain, anchor, mt.Height, wf, mt.Rotation, mt.AttachmentPoint, mt.RectangleWidth).ToAabb();
                 // Check 2: Actual GDI+ rendered pixel bbox at standard A3 sheet scale (3.8 px/mm) strictly inside cell
-                var gdiBox = GdiPlusCanvas.MeasureGdiTextWorldBox(plain, anchor, mt.Height, mt.Rotation, mt.AttachmentPoint, wf, 3.8);
+                var gdiBox = SkiaCanvas.MeasureTextWorldBox(plain, anchor, mt.Height, mt.Rotation, mt.AttachmentPoint, wf, 3.8);
 
                 const double minMargin = 0.25; // strictly inside grid lines (no border contact!)
                 Check(cadBox.MinX >= cell.rect.MinX + minMargin && cadBox.MaxX <= cell.rect.MaxX - minMargin &&
@@ -5078,7 +5087,7 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                     out XY anchor, out AttachmentPointType align,
                     out double h, out double wf, out double rot);
                 var cadBox = TextMetrics.ComputeTextObb(att.Value, anchor, h, wf, rot, align).ToAabb();
-                var gdiBox = GdiPlusCanvas.MeasureGdiTextWorldBox(att.Value, anchor, h, rot, align, wf, 3.8);
+                var gdiBox = SkiaCanvas.MeasureTextWorldBox(att.Value, anchor, h, rot, align, wf, 3.8);
 
                 const double minMargin = 0.2;
                 Check(cadBox.MinX >= worldCell.MinX + minMargin && cadBox.MaxX <= worldCell.MaxX - minMargin &&
@@ -5101,7 +5110,7 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                     te, Xform2D.Identity,
                     out XY anchor, out AttachmentPointType align,
                     out double h, out double wf, out double rot);
-                var gdiBox = GdiPlusCanvas.MeasureGdiTextWorldBox(te.Value, anchor, h, rot, align, wf, 3.8);
+                var gdiBox = SkiaCanvas.MeasureTextWorldBox(te.Value, anchor, h, rot, align, wf, 3.8);
                 foreach (var ln in gridLines)
                 {
                     // Check if grid line cuts through the interior of text bbox (shrink by 0.05 mm to allow exact edge)
@@ -5292,6 +5301,500 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             var qr = DrawingQualityScorer.EvaluateDocument(loaded);
             Assert((qr.Value<int?>("score") ?? 0) >= 85 && (qr.Value<int?>("paper_space_collisions") ?? 9) == 0,
                 $"CADX02-03 multi-view quality gate failed: {qr}");
+        }
+
+        private static void CheckPort01CrossPlatformSkiaPathsEncodings(string rootDir, Action<bool, string> Assert)
+        {
+            string workDir = Directory.CreateDirectory(
+                Path.Combine(rootDir, "port01_" + Guid.NewGuid().ToString("N").Substring(0, 8))).FullName;
+
+            // 1. Success: SkiaCanvas PNG & BMP encoding + dark/light background + Cyrillic text measurement
+            var box = new Box2D(0, 0, 200, 100);
+            string pngPath = Path.Combine(workDir, "skia_test.png");
+            string bmpPath = Path.Combine(workDir, "skia_test.bmp");
+            using (var lightCanvas = new SkiaCanvas(400, 200, box, 10, 1.0, RgbColor.White))
+            {
+                lightCanvas.DrawPolyline(new[] { new XY(10, 10), new XY(190, 90) }, false, new RgbColor(20, 60, 180), 0.5);
+                lightCanvas.DrawText("ПЛАН ЭТАЖА ГОСТ", new XY(20, 50), 8.0, 0.0, RgbColor.Black, AttachmentPointType.BottomLeft);
+                lightCanvas.SavePng(pngPath);
+                lightCanvas.SaveImage(bmpPath);
+            }
+            using (var darkCanvas = new SkiaCanvas(120, 80, box, 4, 1.0, new RgbColor(0, 0, 0)))
+            {
+                var corner = darkCanvas.RawBitmap.GetPixel(2, 2);
+                Assert(SkiaCanvas.GetBrightness(corner) < 0.1f, $"Skia dark background expected <0.1 brightness, got {corner}");
+            }
+
+            byte[] pngHdr = File.ReadAllBytes(pngPath);
+            Assert(pngHdr.Length > 100 && pngHdr[0] == 0x89 && pngHdr[1] == 0x50 && pngHdr[2] == 0x4E && pngHdr[3] == 0x47,
+                "SkiaCanvas.SavePng did not produce valid PNG signature");
+            byte[] bmpHdr = File.ReadAllBytes(bmpPath);
+            Assert(bmpHdr.Length > 54 && bmpHdr[0] == (byte)'B' && bmpHdr[1] == (byte)'M',
+                "SkiaCanvas.SaveImage(.bmp) did not produce valid BMP signature");
+            using (var decodedPng = SKBitmap.Decode(pngPath))
+            {
+                Assert(decodedPng != null && decodedPng.Width == 400 && decodedPng.Height == 200,
+                    "SKBitmap.Decode failed on SkiaCanvas PNG output");
+            }
+
+            var measured = SkiaCanvas.MeasureTextWorldBox("ГОСТ Р 21.101-2020", new XY(10, 20), 5.0, 0.0, AttachmentPointType.BottomLeft, 0.85, 3.8);
+            Assert(measured.IsValid && measured.Width > 10.0 && measured.Height >= 4.5,
+                $"SkiaCanvas.MeasureTextWorldBox invalid bounds: {measured}");
+
+            // 2. Success: TrueType system font discovery + Cyrillic Vector PDF export + PdfPig verification + PdfMerger raster PNG embedding
+            var sysFont = TrueTypeFontData.TryLoadSystemFont();
+            Assert(sysFont != null && sysFont.GetGlyphId('A') != 0 && sysFont.GetGlyphId('\u0410') != 0,
+                "TrueTypeFontData.TryLoadSystemFont failed to resolve a TrueType font with Latin + Cyrillic glyphs");
+
+            string cyrDir = Directory.CreateDirectory(Path.Combine(workDir, "чертеж тест 01")).FullName;
+            string cyrDwg = Path.Combine(cyrDir, "план этажа.dwg");
+            string cyrPdfDir = Path.Combine(cyrDir, "pdf out");
+            var cyrDoc = new CadDocument();
+            cyrDoc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(150, 0, 0)));
+            cyrDoc.ModelSpace.Entities.Add(new MText("ПЛАН ЭТАЖА ГОСТ") { InsertPoint = new XYZ(10, 20, 0), Height = 6.0 });
+            DwgHelpers.SaveDocument(cyrDoc, cyrDwg, overwriteExisting: false);
+
+            var vecRes = DwgRenderer.ExportVector(new JObject
+            {
+                ["file_path"] = cyrDwg,
+                ["format"] = "pdf",
+                ["layout"] = "Model",
+                ["output_dir"] = cyrPdfDir
+            });
+            string vecPdf = vecRes.Value<string>("pdf_path");
+            Assert(!string.IsNullOrEmpty(vecPdf) && File.Exists(vecPdf), $"Vector PDF missing for Cyrillic path: {vecRes}");
+            using (var pdf = PdfDocument.Open(vecPdf))
+            {
+                string pdfTxt = pdf.GetPage(1).Text ?? "";
+                Assert(pdfTxt.Contains("ПЛАН") && pdfTxt.Contains("ГОСТ"),
+                    $"Cyrillic text missing in exported PDF text layer: '{pdfTxt}'");
+            }
+
+            string mergedPdf = Path.Combine(cyrDir, "merged_raster.pdf");
+            var mergeRes = PdfMerger.MergePdf(new JObject
+            {
+                ["sources"] = new JArray(pngPath),
+                ["output_path"] = mergedPdf,
+                ["title"] = "PORT01 Skia Raster Merge"
+            });
+            Assert(mergeRes.Value<int>("total_pages") == 1 && File.Exists(mergedPdf),
+                $"PdfMerger failed to embed Skia PNG: {mergeRes}");
+            using (var mPdf = PdfDocument.Open(mergedPdf))
+            {
+                Assert(mPdf.NumberOfPages == 1, $"Expected 1 page in merged raster PDF, got {mPdf.NumberOfPages}");
+            }
+
+            // 3. Error inputs: corrupt image and missing file to PdfMerger, plus UNC/network path rejection
+            string corruptPng = Path.Combine(workDir, "corrupt_image.png");
+            File.WriteAllText(corruptPng, "NOT_A_REAL_PNG_FILE_PAYLOAD", Encoding.UTF8);
+            bool corruptThrew = false;
+            try
+            {
+                PdfMerger.MergePdf(new JObject
+                {
+                    ["sources"] = new JArray(corruptPng),
+                    ["output_path"] = Path.Combine(workDir, "should_fail_corrupt.pdf")
+                });
+            }
+            catch (InvalidDataException)
+            {
+                corruptThrew = true;
+            }
+            Assert(corruptThrew, "PdfMerger must throw InvalidDataException on corrupt raster image");
+
+            bool missingThrew = false;
+            try
+            {
+                PdfMerger.MergePdf(new JObject
+                {
+                    ["sources"] = new JArray(Path.Combine(workDir, "missing_input_image.png")),
+                    ["output_path"] = Path.Combine(workDir, "should_fail_missing.pdf")
+                });
+            }
+            catch (FileNotFoundException)
+            {
+                missingThrew = true;
+            }
+            Assert(missingThrew, "PdfMerger must throw FileNotFoundException on missing input file");
+
+            Assert(FileBoundaryGuard.IsNetworkOrUncPath(@"\\server\share\a.dwg"), "UNC backslash path must be rejected");
+            Assert(FileBoundaryGuard.IsNetworkOrUncPath(@"//server/share/a.dwg"), "UNC forward-slash path must be rejected");
+            Assert(FileBoundaryGuard.IsNetworkOrUncPath("file://remote/share/a.dwg"), "Remote file:// URI must be rejected");
+
+            // 4. Edge cases: cross-platform FileBoundaryGuard with spaces/Cyrillic paths + Windows-1251 CodePages registration
+            string outsideDir = Directory.CreateDirectory(Path.Combine(workDir, "внешняя папка")).FullName;
+            string outsideFile = Path.Combine(outsideDir, "чужой план.dwg");
+            File.WriteAllText(outsideFile, "stub", Encoding.UTF8);
+
+            var guard = FileBoundaryGuard.FromRequest(new JObject
+            {
+                ["_block_network_paths"] = true,
+                ["_allowed_read_roots"] = new JArray(cyrDir)
+            });
+            Assert(guard.IsReadAllowed(cyrDwg, cyrDir, out string allowErr),
+                $"Expected Cyrillic+spaces path inside allowed root to pass, reason={allowErr}");
+            Assert(!guard.IsReadAllowed(outsideFile, cyrDir, out _),
+                "Expected path outside allowed root to be blocked by FileBoundaryGuard");
+
+            var cp1251 = Encoding.GetEncoding(1251);
+            string codePageSample = "ГОСТ Р 21.101-2020";
+            string roundtrip1251 = cp1251.GetString(cp1251.GetBytes(codePageSample));
+            Assert(string.Equals(roundtrip1251, codePageSample, StringComparison.Ordinal),
+                $"CodePage 1251 roundtrip mismatch: '{roundtrip1251}' != '{codePageSample}'");
+        }
+
+        private static void CheckSync05MechAssemblyRenderer(string dir, Action<bool, string> Assert)
+        {
+            string workDir = Directory.CreateDirectory(Path.Combine(dir, "sync05_mech")).FullName;
+
+            JObject BuildMechLayoutScene(string stdProfile, string sheetName, string secLetter, string tblTitle, string[] headers)
+            {
+                return new JObject
+                {
+                    ["scale_denom"] = 5.0,
+                    ["sheet_name"] = sheetName,
+                    ["standard_profile"] = stdProfile,
+                    ["datum_grid"] = new JObject
+                    {
+                        ["layer"] = "IR_Оси",
+                        ["show_bubbles"] = false,
+                        ["x_axes"] = new JArray
+                        {
+                            new JObject { ["id"] = "CLX", ["coord_mm"] = 120.0, ["label"] = "CLX" }
+                        },
+                        ["y_axes"] = new JArray
+                        {
+                            new JObject { ["id"] = "CLY", ["coord_mm"] = 80.0, ["label"] = "CLY" }
+                        }
+                    },
+                    ["boundary_elements"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["id"] = "front_HSG",
+                            ["kind"] = "rect",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["bounds_mm"] = new JArray { 0.0, 0.0, 240.0, 160.0 },
+                            ["meta"] = new JObject { ["lineweight_mm"] = 0.50 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "front_SHAFT",
+                            ["kind"] = "rect",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["bounds_mm"] = new JArray { -25.0, 56.0, 265.0, 104.0 },
+                            ["meta"] = new JObject { ["lineweight_mm"] = 0.50 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "sec_top_HSG",
+                            ["kind"] = "rect",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["hatch_pattern"] = "ANSI31",
+                            ["hatch_layer"] = "IR_Мех_Штриховка",
+                            ["bounds_mm"] = new JArray { 360.0, 112.0, 500.0, 160.0 },
+                            ["meta"] = new JObject { ["lineweight_mm"] = 0.50 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "sec_bot_HSG",
+                            ["kind"] = "rect",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["hatch_pattern"] = "ANSI31",
+                            ["hatch_layer"] = "IR_Мех_Штриховка",
+                            ["bounds_mm"] = new JArray { 360.0, 0.0, 500.0, 48.0 },
+                            ["meta"] = new JObject { ["lineweight_mm"] = 0.50 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "sec_outer_HSG",
+                            ["kind"] = "rect",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["bounds_mm"] = new JArray { 360.0, 0.0, 500.0, 160.0 },
+                            ["meta"] = new JObject { ["lineweight_mm"] = 0.50 }
+                        }
+                    },
+                    ["special_elements"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["id"] = "side_bore",
+                            ["kind"] = "circle",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["bounds_mm"] = new JArray { 398.0, 48.0, 462.0, 112.0 },
+                            ["props"] = new JObject
+                            {
+                                ["center"] = new JArray { 430.0, 80.0 },
+                                ["radius_mm"] = 32.0,
+                                ["linetype"] = "Continuous",
+                                ["lineweight_mm"] = 0.50,
+                                ["color"] = 7,
+                                ["center_mark"] = true,
+                                ["center_overshoot_mm"] = 12.0
+                            }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "side_bcd",
+                            ["kind"] = "circle",
+                            ["layer"] = "IR_Осевые",
+                            ["bounds_mm"] = new JArray { 382.0, 32.0, 478.0, 128.0 },
+                            ["props"] = new JObject
+                            {
+                                ["center"] = new JArray { 430.0, 80.0 },
+                                ["radius_mm"] = 48.0,
+                                ["linetype"] = "CENTER",
+                                ["lineweight_mm"] = 0.18,
+                                ["color"] = 1,
+                                ["center_mark"] = false
+                            }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "cl_front_h",
+                            ["kind"] = "centerline",
+                            ["layer"] = "IR_Осевые",
+                            ["props"] = new JObject
+                            {
+                                ["start"] = new JArray { -25.0, 80.0 },
+                                ["end"] = new JArray { 265.0, 80.0 },
+                                ["overshoot_mm"] = 20.0
+                            }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "cut_A",
+                            ["kind"] = "section_cut",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["props"] = new JObject
+                            {
+                                ["start"] = new JArray { 120.0, -8.0 },
+                                ["end"] = new JArray { 120.0, 170.0 },
+                                ["label"] = secLetter,
+                                ["direction"] = stdProfile.StartsWith("ASME", StringComparison.OrdinalIgnoreCase) ? "right" : "left"
+                            }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "pos_1",
+                            ["kind"] = "pos_leader",
+                            ["layer"] = "IR_Выноски",
+                            ["props"] = new JObject
+                            {
+                                ["target"] = new JArray { 55.0, 125.0 },
+                                ["shelf"] = new JArray { 50.0, 230.0 },
+                                ["pos"] = "1",
+                                ["shelf_dir"] = 1.0
+                            }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "pos_2",
+                            ["kind"] = "pos_leader",
+                            ["layer"] = "IR_Выноски",
+                            ["props"] = new JObject
+                            {
+                                ["target"] = new JArray { 195.0, 80.0 },
+                                ["shelf"] = new JArray { 180.0, 230.0 },
+                                ["pos"] = "2",
+                                ["shelf_dir"] = 1.0
+                            }
+                        },
+                        // Degenerate negative cases that renderer must ignore safely without throwing
+                        new JObject
+                        {
+                            ["id"] = "deg_zero_circle",
+                            ["kind"] = "circle",
+                            ["layer"] = "IR_Мех_Контуры",
+                            ["props"] = new JObject { ["center"] = new JArray { 0.0, 0.0 }, ["radius_mm"] = 0.0 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "deg_zero_centerline",
+                            ["kind"] = "centerline",
+                            ["layer"] = "IR_Осевые",
+                            ["props"] = new JObject { ["start"] = new JArray { 10.0, 10.0 }, ["end"] = new JArray { 10.0, 10.0 } }
+                        }
+                    },
+                    ["clearance_envelopes"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["id"] = "srv_zone_right",
+                            ["kind"] = "rect_zone",
+                            ["layer"] = "IR_Зазоры",
+                            ["rect_mm"] = new JArray { 268.0, 20.0, 310.0, 140.0 }
+                        }
+                    },
+                    ["dimension_chains"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["id"] = "dim_bx1",
+                            ["orientation"] = "horizontal",
+                            ["side"] = "bottom",
+                            ["tier"] = 1,
+                            ["resolved_offset_coord_mm"] = -60.0,
+                            ["anchor_coord_mm"] = 0.0,
+                            ["stations_mm"] = new JArray { -25.0, 0.0, 240.0, 265.0 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "dim_bx2",
+                            ["orientation"] = "horizontal",
+                            ["side"] = "bottom",
+                            ["tier"] = 2,
+                            ["resolved_offset_coord_mm"] = -102.5,
+                            ["anchor_coord_mm"] = 0.0,
+                            ["stations_mm"] = new JArray { -25.0, 265.0 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "dim_ly",
+                            ["orientation"] = "vertical",
+                            ["side"] = "left",
+                            ["tier"] = 1,
+                            ["resolved_offset_coord_mm"] = -85.0,
+                            ["anchor_coord_mm"] = -25.0,
+                            ["stations_mm"] = new JArray { 0.0, 56.0, 104.0, 160.0 }
+                        },
+                        new JObject
+                        {
+                            ["id"] = "dim_ry",
+                            ["orientation"] = "vertical",
+                            ["side"] = "right",
+                            ["tier"] = 1,
+                            ["resolved_offset_coord_mm"] = 560.0,
+                            ["anchor_coord_mm"] = 500.0,
+                            ["stations_mm"] = new JArray { 0.0, 48.0, 112.0, 160.0 }
+                        }
+                    },
+                    ["annotations"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["id"] = "ttl_front",
+                            ["text"] = stdProfile == "RU_GOST" ? "Главный вид" : (stdProfile == "ASME_Y14" ? "FRONT VIEW" : "Front View"),
+                            ["style"] = "text",
+                            ["layer"] = "IR_Аннотации",
+                            ["placed_pos_mm"] = new JArray { 120.0, 290.0 },
+                            ["preferred_pos_mm"] = new JArray { 120.0, 290.0 },
+                            ["text_height_paper_mm"] = 3.2,
+                            ["meta"] = new JObject { ["background_mask"] = true }
+                        }
+                    },
+                    ["tables"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["title"] = tblTitle,
+                            ["layout"] = sheetName,
+                            ["dock"] = "top_right",
+                            ["headers"] = new JArray(headers),
+                            ["col_widths"] = new JArray { 12.0, 44.0, 12.0, 26.0 },
+                            ["rows"] = new JArray
+                            {
+                                new JArray { "1", "Housing HSG-1", "1", "S235" },
+                                new JArray { "2", "Drive Shaft", "1", "Steel 45" }
+                            }
+                        }
+                    },
+                    ["content_bounds_mm"] = new JArray { -25.0, 0.0, 500.0, 160.0 },
+                    ["total_bounds_mm"] = new JArray { -95.0, -110.0, 570.0, 305.0 }
+                };
+            }
+
+            // 1. RU_GOST (ESKD) full assembly layout_scene
+            string eskDwg = Path.Combine(workDir, "mech_eskd.dwg");
+            var eskRes = Builder.DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = eskDwg,
+                ["units"] = "mm",
+                ["scale"] = "1:5",
+                ["standard_profile"] = "RU_GOST",
+                ["auto_resolve_overlaps"] = false,
+                ["also_render_preview"] = false,
+                ["layout_scene"] = BuildMechLayoutScene("RU_GOST", "Лист 1", "А", "Спецификация", new[] { "Поз.", "Наименование", "Кол.", "Материал" }),
+                ["gost_sheet"] = new JObject
+                {
+                    ["name"] = "Лист 1",
+                    ["format"] = "A3",
+                    ["landscape"] = true,
+                    ["form"] = 3,
+                    ["scale"] = "1:5",
+                    ["standard_profile"] = "RU_GOST",
+                    ["code"] = "МЕХ-01-СБ",
+                    ["drawing_title"] = "Сборочный чертёж"
+                }
+            });
+            Assert(eskRes.Value<bool>("created") && File.Exists(eskDwg), $"ESKD mech build failed: {eskRes}");
+            var eskDoc = DwgHelpers.LoadDocument(eskDwg, new List<string>());
+            Assert(eskDoc.ModelSpace.Entities.OfType<Circle>().Count() >= 2, "Expected >= 2 circles in ESKD mech ModelSpace");
+            Assert(eskDoc.ModelSpace.Entities.OfType<Hatch>().Count() >= 2, "Expected >= 2 cross-section hatches in ESKD mech ModelSpace");
+            Assert(eskDoc.ModelSpace.Entities.OfType<DimensionLinear>().Count() >= 6, "Expected >= 6 dimensions in ESKD mech ModelSpace");
+            bool hasSpdsBubble = eskDoc.ModelSpace.Entities.OfType<Insert>()
+                .Any(ins => (ins.Block?.Name ?? "").IndexOf("AXIS_BUBBLE", StringComparison.OrdinalIgnoreCase) >= 0);
+            Assert(!hasSpdsBubble, "Expected zero SPDS_AXIS_BUBBLE inserts when datum_grid.show_bubbles=false");
+            bool hasCenterLine = eskDoc.ModelSpace.Entities.OfType<Line>()
+                .Any(ln => (ln.Layer?.LineType?.Name ?? ln.LineType?.Name ?? "").Equals("CENTER", StringComparison.OrdinalIgnoreCase));
+            Assert(hasCenterLine, "Expected CENTER linetype axis lines in ESKD mech ModelSpace");
+            bool hasSectionMText = eskDoc.ModelSpace.Entities.OfType<MText>()
+                .Any(mt => string.Equals((DwgHelpers.GetMTextPlain(mt) ?? "").Trim(), "А", StringComparison.Ordinal));
+            Assert(hasSectionMText, "Expected section label 'А' in ESKD mech ModelSpace");
+
+            var eskLay = eskDoc.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name == "Лист 1");
+            Assert(eskLay != null, "ESKD Лист 1 layout missing");
+            Assert(eskLay.AssociatedBlock.Entities.OfType<TableEntity>().Any(), "Docked ESKD BOM TableEntity missing in Paper Space");
+
+            var eskQr = eskRes["quality_report"] as JObject ?? DrawingQualityScorer.EvaluateDocument(eskDoc);
+            Assert((eskQr.Value<int?>("score") ?? 0) >= 88 &&
+                   (eskQr.Value<int?>("paper_space_collisions") ?? 9) == 0 &&
+                   (eskQr.Value<int?>("overlapping_dimensions") ?? 9) == 0 &&
+                   (eskQr.Value<int?>("geometry_text_crossings") ?? 9) == 0 &&
+                   (eskQr.Value<int?>("table_cell_overflows") ?? 9) == 0 &&
+                   (eskQr.Value<int?>("scale_mismatches") ?? 9) == 0,
+                $"ESKD mech quality gate failed: {eskQr}");
+
+            // 2. ISO_5457 and ASME_Y14 profile builds
+            foreach (var cfg in new[]
+            {
+                (prof: "ISO_5457", fmt: "A3", fname: "mech_iso.dwg", title: "Assembly Drawing", tbl: "Parts List", hdr: new[] { "Item", "Description", "Qty", "Material" }),
+                (prof: "ASME_Y14", fmt: "ANSI_B", fname: "mech_asme.dwg", title: "ASSEMBLY DRAWING", tbl: "BILL OF MATERIALS", hdr: new[] { "ITEM", "DESCRIPTION", "QTY", "MATERIAL" })
+            })
+            {
+                string outP = Path.Combine(workDir, cfg.fname);
+                var res = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = outP,
+                    ["units"] = "mm",
+                    ["scale"] = "1:5",
+                    ["standard_profile"] = cfg.prof,
+                    ["auto_resolve_overlaps"] = false,
+                    ["also_render_preview"] = false,
+                    ["layout_scene"] = BuildMechLayoutScene(cfg.prof, "Sheet 1", "A", cfg.tbl, cfg.hdr),
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Sheet 1",
+                        ["format"] = cfg.fmt,
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["scale"] = "1:5",
+                        ["standard_profile"] = cfg.prof,
+                        ["code"] = "MECH-ASM-01",
+                        ["drawing_title"] = cfg.title
+                    }
+                });
+                Assert(res.Value<bool>("created") && File.Exists(outP), $"{cfg.prof} mech build failed: {res}");
+                var qr = res["quality_report"] as JObject;
+                Assert(qr != null &&
+                       (qr.Value<int?>("score") ?? 0) >= 85 &&
+                       (qr.Value<int?>("paper_space_collisions") ?? 9) == 0 &&
+                       (qr.Value<int?>("overlapping_dimensions") ?? 9) == 0 &&
+                       (qr.Value<int?>("geometry_text_crossings") ?? 9) == 0 &&
+                       (qr.Value<int?>("table_cell_overflows") ?? 9) == 0 &&
+                       (qr.Value<int?>("scale_mismatches") ?? 9) == 0,
+                    $"{cfg.prof} mech quality gate failed: {qr}");
+            }
         }
 
         private static string EncodeStepUnicode(string text)
