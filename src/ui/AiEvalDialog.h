@@ -50,6 +50,10 @@ public:
     void setSearchFilter(const QString &text);
     QString searchFilter() const;
     QString activePresetId() const;
+    QStringList availablePresetIds() const;
+    QStringList checkedCaseIds() const;
+    QList<AiEvalRunConfig> buildAbBatchConfigsForProfiles(const QStringList &profileIds = QStringList(),
+                                                          const QString &presetIdOverride = QString()) const;
     bool inspectRunByJsonPath(const QString &jsonPath);
     bool deleteRunByJsonPath(const QString &jsonPath, QString *errOut = nullptr);
     bool selectBaselineByRunId(const QString &runId);
@@ -143,6 +147,7 @@ private:
 
     // Tab 1: Launch & Cases
     QComboBox *mPresetCombo = nullptr;
+    QPushButton *mCadHardPresetBtn = nullptr;
     QComboBox *mCategoryFilterCombo = nullptr;
     QLineEdit *mSearchEdit = nullptr;
     QPushButton *mSelectAllBtn = nullptr;

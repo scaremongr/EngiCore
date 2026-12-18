@@ -398,10 +398,12 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
             const auto &p = mAvailableProfiles[i];
             const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
             const bool ready = AiSettingsDialog::isProfileReadyForChat(p);
+            const bool isCli = AiLlmClient::isCliSubscriptionProvider(p.provider);
             const QString vis = p.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ");
+            const QString cliTag = isCli ? QStringLiteral("[CLI] ") : QString();
             const QString modPart = p.model.trimmed().isEmpty() ? QString() : QStringLiteral(" [%1]").arg(p.model.trimmed());
-            const QString warnPart = ready ? QString() : tr(" (нет ключа)");
-            mProfileCombo->addItem(AiPrivacyShield::tierBadge(tier) + QLatin1Char(' ') + vis + p.displayName + modPart + warnPart, i);
+            const QString warnPart = ready ? QString() : (isCli ? tr(" (CLI не настроен)") : tr(" (нет ключа)"));
+            mProfileCombo->addItem(AiPrivacyShield::tierBadge(tier) + QLatin1Char(' ') + vis + cliTag + p.displayName + modPart + warnPart, i);
         }
         mProfileCombo->setCurrentIndex(selectedProfIdx);
     }
@@ -495,6 +497,11 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     const int allPresetIdx = mPresetCombo->findData(QStringLiteral("all_builtin"));
     if (allPresetIdx >= 0) mPresetCombo->setCurrentIndex(allPresetIdx);
     filterRow->addWidget(mPresetCombo);
+
+    mCadHardPresetBtn = new QPushButton(tr("🏆 CAD Hard"), tabRun);
+    mCadHardPresetBtn->setObjectName(QStringLiteral("aiEvalCadHardBtn"));
+    mCadHardPresetBtn->setToolTip(tr("Выбрать сложный CAD-бенчмарк (BENCH01–BENCH03 · cad_hard) для A/B-сравнения моделей и CLI-подписок"));
+    filterRow->addWidget(mCadHardPresetBtn);
 
     mCategoryFilterCombo = new QComboBox(tabRun);
     mCategoryFilterCombo->addItem(tr("Все категории"), QString());
@@ -798,6 +805,11 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
         applyPresetById(mPresetCombo->currentData().toString());
         saveFilterState();
     });
+    if (mCadHardPresetBtn) {
+        connect(mCadHardPresetBtn, &QPushButton::clicked, this, [this]() {
+            applyPresetById(QStringLiteral("cad_hard"));
+        });
+    }
     connect(mCategoryFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         applyCaseTableFilters();
         saveFilterState();
@@ -1128,6 +1140,87 @@ QString AiEvalDialog::activePresetId() const
     return mPresetCombo ? mPresetCombo->currentData().toString() : QString();
 }
 
+QStringList AiEvalDialog::availablePresetIds() const
+{
+    QStringList out;
+    if (!mPresetCombo) return out;
+    for (int i = 0; i < mPresetCombo->count(); ++i) {
+        const QString id = mPresetCombo->itemData(i).toString().trimmed();
+        if (!id.isEmpty()) out.append(id);
+    }
+    return out;
+}
+
+QStringList AiEvalDialog::checkedCaseIds() const
+{
+    QStringList out;
+    if (!mTable) return out;
+    for (int r = 0; r < mTable->rowCount(); ++r) {
+        const auto *it = mTable->item(r, 0);
+        if (it && it->checkState() == Qt::Checked) {
+            const QString cid = it->data(Qt::UserRole).toString();
+            if (!cid.isEmpty()) out.append(cid);
+        }
+    }
+    return out;
+}
+
+QList<AiEvalRunConfig> AiEvalDialog::buildAbBatchConfigsForProfiles(const QStringList &profileIds,
+                                                                    const QString &presetIdOverride) const
+{
+    QList<AiEvalRunConfig> batch;
+    const QString ov = presetIdOverride.trimmed();
+    const QString effPreset = ov.isEmpty() ? activePresetId() : ov;
+    QStringList selectedIds;
+
+    if (!ov.isEmpty()) {
+        bool foundPreset = false;
+        for (const auto &pr : AiEvalEngine::builtInPresets()) {
+            if (pr.id == ov) {
+                foundPreset = true;
+                if (!pr.caseIds.isEmpty()) {
+                    selectedIds = pr.caseIds;
+                } else {
+                    for (const auto &sp : mAllCaseSpecs) {
+                        selectedIds.append(sp.id);
+                    }
+                    if (selectedIds.isEmpty()) {
+                        for (const auto &sp : AiEvalEngine::builtInCases()) {
+                            selectedIds.append(sp.id);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if (!foundPreset) return batch;
+    } else {
+        selectedIds = checkedCaseIds();
+    }
+
+    if (selectedIds.isEmpty()) return batch;
+
+    const AiEvalRunConfig baseCfg = buildConfigFromUi(selectedIds, effPreset);
+    for (const auto &p : mAvailableProfiles) {
+        if (!profileIds.isEmpty() && !profileIds.contains(p.id)) {
+            continue;
+        }
+        if (!AiSettingsDialog::isProfileReadyForChat(p)) {
+            continue;
+        }
+        AiEvalRunConfig c = baseCfg;
+        c.profile = p;
+        c.markAsBaseline = false;
+        c.presetId = effPreset;
+        const bool isCli = AiLlmClient::isCliSubscriptionProvider(p.provider);
+        c.runTag = isCli
+            ? QStringLiteral("A/B [CLI] %1").arg(p.displayName)
+            : QStringLiteral("A/B %1").arg(p.displayName);
+        batch.append(c);
+    }
+    return batch;
+}
+
 void AiEvalDialog::saveFilterState() const
 {
     if (mRestoringFilters) return;
@@ -1302,6 +1395,7 @@ void AiEvalDialog::updateActionButtons()
     if (mRunTagEdit) mRunTagEdit->setEnabled(!running);
     if (mMarkBaselineCheck) mMarkBaselineCheck->setEnabled(!running);
     if (mPresetCombo) mPresetCombo->setEnabled(!running);
+    if (mCadHardPresetBtn) mCadHardPresetBtn->setEnabled(!running);
     mSelectAllBtn->setEnabled(!running);
     mSelectNoneBtn->setEnabled(!running);
     if (mNewCustomCaseBtn) mNewCustomCaseBtn->setEnabled(!running);
@@ -1441,14 +1535,22 @@ void AiEvalDialog::onAbBatchClicked()
         return;
     }
 
+    const QString curPreset = activePresetId();
     QDialog dlg(this);
     dlg.setWindowTitle(tr("Пакетный A/B прогон (%1 кейсов)").arg(selected.size()));
-    dlg.resize(460, 360);
+    dlg.resize(480, 380);
     auto *lay = new QVBoxLayout(&dlg);
 
+    auto *presetHint = new QLabel(
+        curPreset == QLatin1String("cad_hard")
+            ? tr("<b>Пресет:</b> <code>cad_hard</code> (BENCH01–BENCH03 · сложный CAD A/B моделей и CLI-подписок)")
+            : tr("<b>Пресет:</b> <code>%1</code> · выбрано кейсов: %2").arg(curPreset.isEmpty() ? QStringLiteral("custom") : curPreset.toHtmlEscaped()).arg(selected.size()),
+        &dlg);
+    presetHint->setWordWrap(true);
+    lay->addWidget(presetHint);
+
     auto *rbReasoning = new QRadioButton(tr("Сравнить режимы рассуждений на текущей модели (%1)").arg(mConfig.profile.model), &dlg);
-    auto *rbProfiles = new QRadioButton(tr("Сравнить несколько настроенных профилей моделей"), &dlg);
-    rbReasoning->setChecked(true);
+    auto *rbProfiles = new QRadioButton(tr("Сравнить профили моделей и CLI-подписки"), &dlg);
     lay->addWidget(rbReasoning);
 
     auto *rWidget = new QWidget(&dlg);
@@ -1468,17 +1570,26 @@ void AiEvalDialog::onAbBatchClicked()
 
     lay->addWidget(rbProfiles);
     auto *profList = new QListWidget(&dlg);
-    profList->setEnabled(false);
+    int readyProfilesCount = 0;
     for (int i = 0; i < mAvailableProfiles.size(); ++i) {
         const auto &p = mAvailableProfiles[i];
         const bool ready = AiSettingsDialog::isProfileReadyForChat(p);
-        auto *item = new QListWidgetItem(QStringLiteral("%1 [%2]%3")
-                                             .arg(p.displayName, p.model, ready ? QString() : tr(" (нет ключа)")),
+        const bool isCli = AiLlmClient::isCliSubscriptionProvider(p.provider);
+        if (ready) ++readyProfilesCount;
+        const QString cliPrefix = isCli ? QStringLiteral("[CLI] ") : QString();
+        const QString warnPart = ready ? QString() : (isCli ? tr(" (CLI не настроен)") : tr(" (нет ключа)"));
+        auto *item = new QListWidgetItem(QStringLiteral("%1%2 [%3]%4")
+                                             .arg(cliPrefix, p.displayName, p.model, warnPart),
                                          profList);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(ready ? Qt::Checked : Qt::Unchecked);
         item->setData(Qt::UserRole, i);
     }
+    const bool preferProfilesAb = (curPreset == QLatin1String("cad_hard") && readyProfilesCount >= 2);
+    rbReasoning->setChecked(!preferProfilesAb);
+    rbProfiles->setChecked(preferProfilesAb);
+    rWidget->setEnabled(!preferProfilesAb);
+    profList->setEnabled(preferProfilesAb);
     lay->addWidget(profList, 1);
 
     connect(rbReasoning, &QRadioButton::toggled, &dlg, [rWidget, profList](bool on) {
@@ -1529,7 +1640,10 @@ void AiEvalDialog::onAbBatchClicked()
             AiEvalRunConfig c = baseCfg;
             c.profile = p;
             c.markAsBaseline = false;
-            c.runTag = QStringLiteral("A/B %1").arg(p.displayName);
+            const bool isCli = AiLlmClient::isCliSubscriptionProvider(p.provider);
+            c.runTag = isCli
+                ? QStringLiteral("A/B [CLI] %1").arg(p.displayName)
+                : QStringLiteral("A/B %1").arg(p.displayName);
             batch.append(c);
         }
     }

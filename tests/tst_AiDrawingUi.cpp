@@ -126,6 +126,7 @@ private slots:
     void testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi();
     void testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison();
     void testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi();
+    void testBench03EvalDialogCadHardPresetAndAbUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3176,6 +3177,91 @@ void tst_AiDrawingUi::testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi()
 
     delete emptyPane;
     delete pane;
+}
+
+void tst_AiDrawingUi::testBench03EvalDialogCadHardPresetAndAbUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString reportsDir = tmp.filePath(QStringLiteral("eval_reports"));
+    const QString customCasesDir = tmp.filePath(QStringLiteral("custom_cases"));
+    QVERIFY(QDir().mkpath(reportsDir));
+    QVERIFY(QDir().mkpath(customCasesDir));
+
+    AiProviderProfile apiProf;
+    apiProf.id = QStringLiteral("bench03_api_ollama");
+    apiProf.displayName = QStringLiteral("Qwen Local API");
+    apiProf.provider = AiProviderType::Ollama;
+    apiProf.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+    apiProf.model = QStringLiteral("qwen2.5:32b");
+
+    AiProviderProfile cliProf;
+    cliProf.id = QStringLiteral("bench03_cli_claude");
+    cliProf.displayName = QStringLiteral("Claude Subscription");
+    cliProf.provider = AiProviderType::ClaudeCli;
+    cliProf.model = QStringLiteral("claude-sonnet-4-5");
+
+    AiProviderProfile unreadyProf;
+    unreadyProf.id = QStringLiteral("bench03_unready_openai");
+    unreadyProf.displayName = QStringLiteral("OpenAI NoKey");
+    unreadyProf.provider = AiProviderType::OpenAI;
+    unreadyProf.model = QStringLiteral("gpt-4o");
+    unreadyProf.apiKey.clear();
+
+    AiEvalRunConfig cfg;
+    cfg.profile = apiProf;
+    cfg.outputDir = reportsDir;
+    cfg.customCasesDir = customCasesDir;
+
+    AiAgentService svc;
+    {
+        AiEvalDialog dlg(&svc, cfg, nullptr, {apiProf, cliProf, unreadyProf}, 0);
+
+        const QStringList presetIds = dlg.availablePresetIds();
+        QVERIFY(presetIds.contains(QStringLiteral("cad_hard")));
+        QVERIFY(presetIds.contains(QStringLiteral("cad_dwg")));
+
+        auto *cadHardBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiEvalCadHardBtn"));
+        QVERIFY(cadHardBtn != nullptr);
+        cadHardBtn->click();
+
+        QCOMPARE(dlg.activePresetId(), QStringLiteral("cad_hard"));
+        const QStringList checked = dlg.checkedCaseIds();
+        QCOMPARE(checked.size(), 6);
+        QVERIFY(checked.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+        QVERIFY(checked.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+        QCOMPARE(dlg.checkedCaseCount(), 6);
+
+        // Build A/B configs across models & CLI subscriptions, skipping unready profiles
+        const QList<AiEvalRunConfig> batch = dlg.buildAbBatchConfigsForProfiles({}, QStringLiteral("cad_hard"));
+        QCOMPARE(batch.size(), 2);
+        QCOMPARE(batch.at(0).profile.id, apiProf.id);
+        QCOMPARE(batch.at(1).profile.id, cliProf.id);
+        for (const AiEvalRunConfig &bc : batch) {
+            QCOMPARE(bc.presetId, QStringLiteral("cad_hard"));
+            QCOMPARE(bc.selectedCaseIds.size(), 6);
+            QVERIFY(bc.selectedCaseIds.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+            QVERIFY(bc.selectedCaseIds.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+            QCOMPARE(bc.markAsBaseline, false);
+        }
+        QVERIFY(!batch.at(0).runTag.contains(QStringLiteral("[CLI]")));
+        QVERIFY(batch.at(1).runTag.contains(QStringLiteral("[CLI]")));
+
+        // Error / edge cases
+        QVERIFY(dlg.buildAbBatchConfigsForProfiles({QStringLiteral("nonexistent_profile")}, QStringLiteral("cad_hard")).isEmpty());
+        QVERIFY(dlg.buildAbBatchConfigsForProfiles({}, QStringLiteral("nonexistent_preset")).isEmpty());
+    }
+
+    // Saved preset state ("cad_hard") restores cleanly on reopen
+    {
+        AiEvalDialog dlg2(&svc, cfg, nullptr, {apiProf, cliProf, unreadyProf}, 0);
+        QCOMPARE(dlg2.activePresetId(), QStringLiteral("cad_hard"));
+        QCOMPARE(dlg2.checkedCaseCount(), 6);
+
+        // Unknown preset ID safely leaves zero checked cases without crashing
+        dlg2.applyPresetById(QStringLiteral("unknown_preset_xyz"));
+        QCOMPARE(dlg2.checkedCaseCount(), 0);
+    }
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
