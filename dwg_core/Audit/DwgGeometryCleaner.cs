@@ -406,8 +406,7 @@ namespace AiDwgCore.Audit
             {
                 if (ent == null || ent.IsInvisible) continue;
                 string layer = ent.Layer?.Name ?? "0";
-                if (layer.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    layer.IndexOf("Таблиц", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (Core.DrawingStandardProfile.IsStampOrFrameLayer(layer))
                     continue;
 
                 if (ent is Line ln)

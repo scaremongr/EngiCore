@@ -1144,7 +1144,11 @@ namespace AiDwgCore
 
         private static PaperSizeMm MatchClosestGostPaper(double wMm, double hMm)
         {
-            string[] formats = { "A4", "A3", "A2", "A1", "A0", "A4x3", "A4x4", "A3x3", "A3x4", "A2x3" };
+            string[] formats = {
+                "A4", "A3", "A2", "A1", "A0", "A4x3", "A4x4", "A3x3", "A3x4", "A2x3",
+                "ANSI_A", "ANSI_B", "ANSI_C", "ANSI_D", "ANSI_E",
+                "ARCH_A", "ARCH_B", "ARCH_C", "ARCH_D", "ARCH_E"
+            };
             PaperSizeMm best = GostStandards.ResolvePaperSize("A3", wMm >= hMm);
             double bestErr = double.PositiveInfinity;
 

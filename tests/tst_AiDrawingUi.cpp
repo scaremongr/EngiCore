@@ -9,7 +9,9 @@
 #include "AiDwgEngine.h"
 #include "AiEvalDialog.h"
 #include "AiEvalStore.h"
+#include "AiHostBridge.h"
 #include "AiKnowledgeBrowserWidget.h"
+#include <QScopeGuard>
 #include "AiLlmClient.h"
 #include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
@@ -112,6 +114,7 @@ private slots:
     void testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics();
     void testSync04FolderAttachProjectTwinAutoDigest();
     void testSync03ApplyPlanReviewSingleBatchStagingAndApproval();
+    void testGlob01ChatSessionPaneLayeredPromptAndHostAddendum();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -2257,6 +2260,60 @@ void tst_AiDrawingUi::testSync03ApplyPlanReviewSingleBatchStagingAndApproval()
     QVERIFY2(afterSync.ok, qPrintable(afterSync.error));
     QVERIFY(afterSync.inSync);
     QCOMPARE(afterSync.upToDateCount, 2);
+}
+
+void tst_AiDrawingUi::testGlob01ChatSessionPaneLayeredPromptAndHostAddendum()
+{
+    struct MockUiGlobHost final : public IAiHostBridge {
+        QString activeStandardsProfileId() const override { return QStringLiteral("ISO_5457"); }
+        QString activeLocaleLanguage() const override { return QStringLiteral("en"); }
+        QString hostSystemPromptAddendum() const override { return QStringLiteral("HOST_CANARY_ADDENDUM_99"); }
+        QSet<QString> hiddenToolNamesForProfile(const QString &) const override
+        {
+            return {QStringLiteral("check_web_norms")};
+        }
+    };
+
+    IAiHostBridge *prevHost = AiHostRegistry::host();
+    MockUiGlobHost mockHost;
+    AiHostRegistry::setHost(&mockHost);
+    auto restoreHost = qScopeGuard([prevHost]() {
+        AiHostRegistry::setHost(prevHost);
+    });
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+
+    const QString sysPrompt = pane.effectiveSystemPrompt();
+    QVERIFY2(sysPrompt.contains(QStringLiteral("ISO 5457")), qPrintable(sysPrompt.left(400)));
+    QVERIFY(sysPrompt.contains(QStringLiteral("HOST_CANARY_ADDENDUM_99")));
+    QVERIFY(!sysPrompt.contains(QStringLiteral("VProject"), Qt::CaseInsensitive));
+    QVERIFY(!sysPrompt.contains(QStringLiteral("783/"), Qt::CaseInsensitive));
+
+    auto collectNames = [](const QJsonArray &tools) {
+        QSet<QString> out;
+        for (const QJsonValue &v : tools) {
+            const QString n = v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
+            if (!n.isEmpty()) out.insert(n);
+        }
+        return out;
+    };
+
+    const QSet<QString> paneToolNames = collectNames(pane.activeToolsForCurrentTurn());
+    QVERIFY(!paneToolNames.contains(QStringLiteral("generate_iul_docx")));
+    QVERIFY(!paneToolNames.contains(QStringLiteral("check_web_norms")));
+
+    const QSet<QString> allToolNames = collectNames(svc.openAiToolDefinitions(false));
+    QVERIFY(allToolNames.contains(QStringLiteral("build_dwg_drawing")));
+    QVERIFY(!allToolNames.contains(QStringLiteral("generate_iul_docx")));
+    QVERIFY(!allToolNames.contains(QStringLiteral("check_web_norms")));
+
+    // Boundary case: explicit custom user prompt overrides layered host prompt
+    AiSettingsData customSettings;
+    customSettings.systemPrompt = QStringLiteral("CUSTOM_OVERRIDE_42");
+    AiChatSessionPane customPane(&svc, nullptr, customSettings, true, AiExecutionMode::PlanStaging);
+    QCOMPARE(customPane.effectiveSystemPrompt(), QStringLiteral("CUSTOM_OVERRIDE_42"));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

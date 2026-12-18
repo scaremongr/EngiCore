@@ -1,5 +1,6 @@
 #include "AiDwgEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiDomainGuide.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
@@ -43,6 +44,48 @@
 #include <functional>
 
 namespace {
+
+bool resolveAndApplyStandardProfile(const QJsonObject &args, QJsonObject &req, QString *errOut)
+{
+    if (args.contains(QStringLiteral("standard_profile"))) {
+        const QJsonValue val = args.value(QStringLiteral("standard_profile"));
+        if (!val.isNull() && !val.isUndefined()) {
+            if (val.isObject()) {
+                req.insert(QStringLiteral("standard_profile"), val.toObject());
+                return true;
+            }
+            if (!val.isString()) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Неверный тип параметра standard_profile: ожидается строка (RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL) или JSON-объект профиля.");
+                }
+                return false;
+            }
+            const QString raw = val.toString().trimmed();
+            if (!raw.isEmpty()) {
+                bool recognized = false;
+                const QString norm = AiDomainGuide::normalizeStandardsProfileId(raw, &recognized);
+                if (!recognized) {
+                    if (errOut) {
+                        *errOut = QStringLiteral("Неизвестный профиль стандарта (standard_profile): '%1'. Допустимые значения: RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL.")
+                                      .arg(raw);
+                    }
+                    return false;
+                }
+                req.insert(QStringLiteral("standard_profile"), norm);
+                return true;
+            }
+        }
+    }
+
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString hostProfile = host
+        ? AiDomainGuide::normalizeStandardsProfileId(host->activeStandardsProfileId())
+        : QStringLiteral("RU_GOST");
+    if (hostProfile != QLatin1String("RU_GOST")) {
+        req.insert(QStringLiteral("standard_profile"), hostProfile);
+    }
+    return true;
+}
 
 struct CachedPreviewEntry {
     QJsonObject response;
@@ -1534,6 +1577,11 @@ QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
         {"expected_stage", expectedStage},
         {"expected_name", expectedName}
     };
+    QString profileErr;
+    if (!resolveAndApplyStandardProfile(args, req, &profileErr)) {
+        if (cleanup) QFile::remove(srcPath);
+        return makeError(profileErr);
+    }
     if (args.contains("gap_tolerance")) req.insert("gap_tolerance", args.value("gap_tolerance"));
     if (args.contains("overkill_tolerance")) req.insert("overkill_tolerance", args.value("overkill_tolerance"));
     if (args.contains("min_paper_text_mm")) req.insert("min_paper_text_mm", args.value("min_paper_text_mm"));
@@ -1570,6 +1618,10 @@ QJsonObject AiDwgEngine::evaluateDrawingQuality(const QString &dwgPath, const QJ
         {QStringLiteral("op"), QStringLiteral("evaluate_drawing_quality")},
         {QStringLiteral("file_path"), QDir::toNativeSeparators(fi.absoluteFilePath())}
     };
+    QString profileErr;
+    if (!resolveAndApplyStandardProfile(extraArgs, req, &profileErr)) {
+        return makeError(profileErr);
+    }
     forwardBoundaryArgsToDwgCore(extraArgs, req);
     return runDwgCore(req, 60000);
 }
@@ -2814,6 +2866,10 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         if (rawSlug.isEmpty()) rawSlug = args.value("name").toString().trimmed();
         if (rawSlug.isEmpty()) rawSlug = args.value("gost_sheet").toObject().value("code").toString().trimmed();
         if (rawSlug.isEmpty()) rawSlug = args.value("gost_sheet").toObject().value("name").toString().trimmed();
+        if (rawSlug.isEmpty() && args.value("sheet").isObject()) rawSlug = args.value("sheet").toObject().value("code").toString().trimmed();
+        if (rawSlug.isEmpty() && args.value("sheet").isObject()) rawSlug = args.value("sheet").toObject().value("name").toString().trimmed();
+        if (rawSlug.isEmpty()) rawSlug = args.value("sheet_spec").toObject().value("code").toString().trimmed();
+        if (rawSlug.isEmpty()) rawSlug = args.value("sheet_spec").toObject().value("name").toString().trimmed();
         const QString slug = sanitizeDwgSlug(rawSlug, QStringLiteral("Чертеж"));
         QString ext = args.value("format").toString().trimmed().toLower();
         if (ext != QStringLiteral("dxf")) ext = QStringLiteral("dwg");
@@ -2858,13 +2914,24 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         req.insert(QStringLiteral("library_path"), QDir::toNativeSeparators(libPath));
     }
 
-    // Auto-enrich gost_sheet with top-level VProject card fields if gost_sheet is requested or present
+    QString profileErr;
+    if (!resolveAndApplyStandardProfile(args, req, &profileErr)) {
+        if (!downloadedTpl.isEmpty()) QFile::remove(downloadedTpl);
+        if (!downloadedLib.isEmpty()) QFile::remove(downloadedLib);
+        return makeError(profileErr);
+    }
+
+    // Auto-enrich sheet / gost_sheet with top-level document card fields when requested
     const bool wantGostSheet = args.contains(QStringLiteral("gost_sheet")) ||
+                               args.value(QStringLiteral("sheet")).isObject() ||
                                args.contains(QStringLiteral("sheet_spec")) ||
                                args.value(QStringLiteral("include_gost_sheet")).toBool(false) ||
                                !args.value(QStringLiteral("paper_format")).toString().trimmed().isEmpty();
     if (wantGostSheet && !args.contains(QStringLiteral("sheets"))) {
         QJsonObject gs = args.value(QStringLiteral("gost_sheet")).toObject();
+        if (gs.isEmpty() && args.value(QStringLiteral("sheet")).isObject()) {
+            gs = args.value(QStringLiteral("sheet")).toObject();
+        }
         if (gs.isEmpty()) gs = args.value(QStringLiteral("sheet_spec")).toObject();
         auto propagate = [&](const QString &dstKey, const QString &srcKey) {
             if (gs.value(dstKey).toString().trimmed().isEmpty() && !args.value(srcKey).toString().trimmed().isEmpty()) {
@@ -2874,6 +2941,7 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         propagate(QStringLiteral("format"), QStringLiteral("paper_format"));
         propagate(QStringLiteral("code"), QStringLiteral("code"));
         propagate(QStringLiteral("sheet"), QStringLiteral("sheet"));
+        propagate(QStringLiteral("sheet"), QStringLiteral("sheet_num"));
         propagate(QStringLiteral("stage"), QStringLiteral("stage"));
         propagate(QStringLiteral("building_name"), QStringLiteral("name_top"));
         propagate(QStringLiteral("drawing_title"), QStringLiteral("name"));
@@ -2881,6 +2949,9 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         propagate(QStringLiteral("project_name"), QStringLiteral("project_name"));
         propagate(QStringLiteral("organization"), QStringLiteral("organization"));
         propagate(QStringLiteral("gip"), QStringLiteral("gip"));
+        if (!gs.contains(QStringLiteral("standard_profile")) && req.contains(QStringLiteral("standard_profile"))) {
+            gs.insert(QStringLiteral("standard_profile"), req.value(QStringLiteral("standard_profile")));
+        }
         req.insert(QStringLiteral("gost_sheet"), gs);
     }
 

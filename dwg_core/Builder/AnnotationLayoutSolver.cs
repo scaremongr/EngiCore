@@ -81,9 +81,8 @@ namespace AiDwgCore.Builder
             {
                 if (ent == null || ent.IsInvisible) continue;
                 string lyr = ent.Layer?.Name ?? "0";
-                bool isCalloutLayer = lyr.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                      lyr.IndexOf("Расчёт", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                      lyr.IndexOf("Leader", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool isCalloutLayer = Core.DrawingStandardProfile.IsLeaderOrCalloutLayer(lyr) ||
+                                      lyr.IndexOf("Расчёт", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (isCalloutLayer && ent is Line ln && Math.Abs(ln.StartPoint.Y - ln.EndPoint.Y) < 1e-3 * unitsPerMm &&
                     Math.Abs(ln.EndPoint.X - ln.StartPoint.X) > 1.0 * unitsPerMm)
                 {
@@ -102,8 +101,7 @@ namespace AiDwgCore.Builder
             {
                 if (ent == null || ent.IsInvisible) continue;
                 string layerName = ent.Layer?.Name ?? "0";
-                bool isStampOrTable = layerName.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                      layerName.IndexOf("Таблиц", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool isStampOrTable = Core.DrawingStandardProfile.IsStampOrFrameLayer(layerName);
 
                 if (ent is TextEntity te)
                 {
@@ -224,7 +222,8 @@ namespace AiDwgCore.Builder
                 else if (ent is Line obsLn && !isStampOrTable && lineSegs.Count < 3000)
                 {
                     if (layerName.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        layerName.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        layerName.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        !Core.DrawingStandardProfile.IsLeaderOrCalloutLayer(layerName) &&
                         !shelfLines.Contains(obsLn))
                     {
                         var pa = new XY(obsLn.StartPoint.X, obsLn.StartPoint.Y);
@@ -240,7 +239,8 @@ namespace AiDwgCore.Builder
                 else if (ent is LwPolyline obsPl && !isStampOrTable && obsPl.Vertices != null && obsPl.Vertices.Count >= 2 && lineSegs.Count < 6000)
                 {
                     if (layerName.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        layerName.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        layerName.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        !Core.DrawingStandardProfile.IsLeaderOrCalloutLayer(layerName) &&
                         !leaderLegs.Contains(obsPl))
                     {
                         int vc = obsPl.Vertices.Count;
@@ -261,7 +261,8 @@ namespace AiDwgCore.Builder
                 else if (ent is Circle obsCir && !isStampOrTable && obsCir.Radius > 1e-3 * unitsPerMm && lineSegs.Count < 6000)
                 {
                     if (layerName.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        layerName.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0)
+                        layerName.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        !Core.DrawingStandardProfile.IsLeaderOrCalloutLayer(layerName))
                     {
                         const int steps = 24;
                         for (int ci = 0; ci < steps && lineSegs.Count < 6000; ci++)
@@ -279,7 +280,8 @@ namespace AiDwgCore.Builder
                 else if (ent is Arc obsArc && !isStampOrTable && obsArc.Radius > 1e-3 * unitsPerMm && lineSegs.Count < 6000)
                 {
                     if (layerName.IndexOf("Штрих", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        layerName.IndexOf("Выноск", StringComparison.OrdinalIgnoreCase) < 0)
+                        layerName.IndexOf("HATCH", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        !Core.DrawingStandardProfile.IsLeaderOrCalloutLayer(layerName))
                     {
                         double sweep = obsArc.EndAngle - obsArc.StartAngle;
                         while (sweep <= 0) sweep += 2.0 * Math.PI;

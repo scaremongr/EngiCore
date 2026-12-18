@@ -23,6 +23,8 @@ namespace AiDwgCore.Builder
     {
         public static JObject BuildDrawing(JObject req)
         {
+            var activeProfile = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: true);
+
             string outPath = (req.Value<string>("output_path") ?? "").Trim();
             if (string.IsNullOrEmpty(outPath))
                 outPath = Path.Combine(Path.GetTempPath(), $"ai_built_{Guid.NewGuid():N}.dwg");
@@ -93,13 +95,12 @@ namespace AiDwgCore.Builder
                             if (pe is Insert peIns)
                             {
                                 string bn = peIns.Block?.Name ?? "";
-                                if (bn.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    bn.IndexOf("Stamp", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    bn.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
+                                if (DrawingStandardProfile.IsTitleBlockName(bn))
                                     continue;
                             }
                             string pLyr = (pe.Layer?.Name ?? "0").Trim();
                             if (!pLyr.StartsWith("IR_", StringComparison.OrdinalIgnoreCase) &&
+                                !DrawingStandardProfile.IsStampOrFrameLayer(pLyr) &&
                                 !pLyr.StartsWith("СПДС_", StringComparison.OrdinalIgnoreCase) &&
                                 !pLyr.StartsWith("SPDS_", StringComparison.OrdinalIgnoreCase) &&
                                 !pLyr.StartsWith("ГОСТ_", StringComparison.OrdinalIgnoreCase) &&
@@ -120,12 +121,16 @@ namespace AiDwgCore.Builder
                 doc = new CadDocument(ACadVersion.AC1032);
             }
 
-            doc.Header.InsUnits = ParseInsUnits(req.Value<string>("units"));
+            string rawUnits = (req.Value<string>("units") ?? "").Trim();
+            doc.Header.InsUnits = string.IsNullOrEmpty(rawUnits) &&
+                                  activeProfile.UnitSystem.StartsWith("imperial", StringComparison.OrdinalIgnoreCase)
+                ? ACadSharp.Types.Units.UnitsType.Inches
+                : ParseInsUnits(rawUnits);
             doc.Header.LineTypeScale = req.Value<double?>("lt_scale") ?? 1.0;
 
             GostStandards.EnsureStandardSpdsLayers(doc);
             GostStandards.EnsureGostTextStyle(doc);
-            GostStandards.EnsureGostDimStyle(doc, modelScale);
+            GostStandards.EnsureDimStyleForProfile(doc, activeProfile, modelScale);
 
             var explicitUserLayers = new HashSet<string>(preservedUserLayers, StringComparer.OrdinalIgnoreCase);
             // 1. Custom layers
@@ -205,10 +210,11 @@ namespace AiDwgCore.Builder
             var deferredPaperEntities = new List<JObject>();
             var autoEquipSpecRows = new JArray();
 
+            string defFirstSheet = $"{activeProfile.DefaultSheetNamePrefix ?? "Лист"} 1";
             string firstSheetName = (req["gost_sheet"] as JObject)?.Value<string>("name")
                                     ?? (req["sheet"] as JObject)?.Value<string>("name")
                                     ?? (req["sheets"] as JArray)?.OfType<JObject>().FirstOrDefault()?.Value<string>("name")
-                                    ?? ((req["gost_sheet"] != null || req["sheet"] != null || req["sheets"] != null || (req.Value<bool?>("auto_sheet") ?? false)) ? "Лист 1" : "");
+                                    ?? ((req["gost_sheet"] != null || req["sheet"] != null || req["sheets"] != null || (req.Value<bool?>("auto_sheet") ?? false)) ? defFirstSheet : "");
 
             // 3. Top-level high-level GOST/SPDS & Universal Layer 1 generators in ModelSpace
             if (req["layout_scene"] is JObject layoutSceneObj)
@@ -553,15 +559,33 @@ namespace AiDwgCore.Builder
             for (int i = 0; i < sheetSpecs.Count; i++)
             {
                 int seqNum = createdSheets.Count + 1;
-                string sName = (sheetSpecs[i].Value<string>("name") ?? sheetSpecs[i].Value<string>("layout") ?? $"Лист {seqNum}").Trim();
+                string sName = (sheetSpecs[i].Value<string>("name") ?? sheetSpecs[i].Value<string>("layout") ?? $"{activeProfile.DefaultSheetNamePrefix ?? "Лист"} {seqNum}").Trim();
                 var matchingTables = deferredPaperTables
                     .Where(t => (t.Value<string>("layout") ?? "").Trim().Equals(sName, StringComparison.OrdinalIgnoreCase))
                     .ToList();
                 foreach (var mt in matchingTables) placedDeferredTables.Add(mt);
 
-                var sheetSpecEff = (loadedFromTemplate && replaceIrLayersOnly)
-                    ? (JObject)sheetSpecs[i].DeepClone()
-                    : sheetSpecs[i];
+                var sheetSpecEff = (JObject)sheetSpecs[i].DeepClone();
+                if (sheetSpecEff["standard_profile"] == null && req["standard_profile"] != null)
+                    sheetSpecEff["standard_profile"] = req["standard_profile"].DeepClone();
+                void PropSheetField(string dst, string src)
+                {
+                    if (string.IsNullOrWhiteSpace(sheetSpecEff.Value<string>(dst)) &&
+                        !string.IsNullOrWhiteSpace(req.Value<string>(src)))
+                        sheetSpecEff[dst] = req.Value<string>(src).Trim();
+                }
+                PropSheetField("code", "code");
+                PropSheetField("project_name", "project_name");
+                PropSheetField("building_name", "building_name");
+                PropSheetField("building_name", "name_top");
+                PropSheetField("drawing_title", "drawing_title");
+                PropSheetField("drawing_title", "name");
+                PropSheetField("drawing_title", "title");
+                PropSheetField("organization", "organization");
+                PropSheetField("developer", "developer");
+                PropSheetField("checker", "checker");
+                PropSheetField("gip", "gip");
+                PropSheetField("stage", "stage");
                 if (loadedFromTemplate && replaceIrLayersOnly)
                 {
                     sheetSpecEff["overwrite_layout"] = true;
@@ -577,8 +601,7 @@ namespace AiDwgCore.Builder
                 }
             }
 
-            // Harmonize sequential sheet numbers (Лист 1..N / Листов = N) when multiple sheets were generated together
-            // (e.g. general_data + gost_sheet), preventing duplicate "Лист 1" and empty "Листов" cells!
+            // Harmonize sequential sheet numbers when multiple sheets are generated together
             if (generatedSheetLayouts.Count > 1)
             {
                 string totStr = generatedSheetLayouts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -589,10 +612,10 @@ namespace AiDwgCore.Builder
                     if (pBlk == null) continue;
                     foreach (var stIns in pBlk.Entities.OfType<Insert>())
                     {
-                        if ((stIns.Block?.Name ?? "").IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) < 0 || stIns.Attributes == null)
+                        if (!DrawingStandardProfile.IsTitleBlockName(stIns.Block?.Name) || stIns.Attributes == null)
                             continue;
-                        var aList = stIns.Attributes.FirstOrDefault(a => string.Equals(a.Tag, "ЛИСТ", StringComparison.OrdinalIgnoreCase));
-                        var aTot = stIns.Attributes.FirstOrDefault(a => string.Equals(a.Tag, "ЛИСТОВ", StringComparison.OrdinalIgnoreCase));
+                        var aList = stIns.Attributes.FirstOrDefault(a => DrawingStandardProfile.IsSheetNumberTag(a.Tag));
+                        var aTot = stIns.Attributes.FirstOrDefault(a => DrawingStandardProfile.IsTotalSheetsTag(a.Tag));
                         if (aList != null)
                         {
                             string cur = (aList.Value ?? "").Trim();
@@ -661,7 +684,7 @@ namespace AiDwgCore.Builder
             RunAutoHealPass(doc, modelScale, loadedFromTemplate, explicitUserLayers);
 
             // 8. Evaluate built-in Geometric Quality Gate & Save binary DWG or ASCII DXF
-            var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc);
+            var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc, activeProfile);
             DwgHelpers.SaveDocument(doc, outPath, warnings);
 
             var result = new JObject
@@ -671,6 +694,7 @@ namespace AiDwgCore.Builder
                 ["output_path"] = outPath,
                 ["dwg_version"] = doc.Header.Version.ToString(),
                 ["scale"] = GostStandards.FormatScaleLabel(modelScale),
+                ["standard_profile"] = activeProfile.ToSummaryJson(),
                 ["model_entities_count"] = doc.ModelSpace.Entities.Count,
                 ["created_entities_count"] = createdModelEntities,
                 ["sheets_created"] = createdSheets,

@@ -4,6 +4,7 @@ using System.Linq;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
+using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
@@ -124,9 +125,7 @@ namespace AiDwgCore.Audit
                     if (ent == null || ent.IsInvisible) continue;
                     string layerName = ent.Layer?.Name ?? "0";
                     string h = DwgHelpers.FormatHandle(ent.Handle);
-                    bool isStampOrTable = layerName.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                          layerName.IndexOf("Рамк", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                          layerName.IndexOf("Таблиц", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool isStampOrTable = DrawingStandardProfile.IsStampOrFrameLayer(layerName);
 
                     // 2a. Non-zero Z check (for 2D engineering drawings)
                     if (HasNonZeroZ(ent, out double maxAbsZ))

@@ -1,4 +1,5 @@
 #include "intl/AiDrawingProfile.h"
+#include "AiDomainGuide.h"
 #include "AiWordProEngine.h"
 
 #include <QJsonArray>
@@ -118,6 +119,140 @@ AiDrawingStandardProfile AiDrawingStandardProfile::gostSpdsDefault()
     return p;
 }
 
+AiDrawingStandardProfile AiDrawingStandardProfile::iso5457Default()
+{
+    AiDrawingStandardProfile p = gostSpdsDefault();
+    p.profileId = QStringLiteral("iso_5457_7200");
+    p.standardFamily = QStringLiteral("ISO_5457");
+    p.projectionAngle = QStringLiteral("first_angle");
+    p.unitSystem = QStringLiteral("metric_mm");
+    p.titleBlockStyle = QStringLiteral("iso_7200");
+
+    p.marginLeftMm = 20.0;
+    p.marginRightMm = 10.0;
+    p.marginTopMm = 10.0;
+    p.marginBottomMm = 10.0;
+
+    p.layerMap.insert(QStringLiteral("stamp_thick"), QStringLiteral("ISO_TitleBlock"));
+    p.layerMap.insert(QStringLiteral("stamp_thin"), QStringLiteral("ISO_TitleBlock_Thin"));
+    p.layerMap.insert(QStringLiteral("viewport"), QStringLiteral("ISO_Viewport"));
+    p.layerMap.insert(QStringLiteral("table"), QStringLiteral("ISO_Table"));
+
+    p.textStyleName = QStringLiteral("ISO_3098");
+    p.docxIncludeGostFrame = false;
+
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("document_code"),
+                           {QStringLiteral("code"), QStringLiteral("doc_no"), QStringLiteral("DOC_NO"), QStringLiteral("cipher"), QStringLiteral("шифр")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("organization"),
+                           {QStringLiteral("organization"), QStringLiteral("legal_owner"), QStringLiteral("LEGAL_OWNER"), QStringLiteral("company"), QStringLiteral("организация")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("developer"),
+                           {QStringLiteral("developer"), QStringLiteral("drawn_by"), QStringLiteral("DRAWN_BY"), QStringLiteral("author"), QStringLiteral("разраб")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("checker"),
+                           {QStringLiteral("checker"), QStringLiteral("checked_by"), QStringLiteral("CHECKED_BY"), QStringLiteral("пров")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("approver"),
+                           {QStringLiteral("approver"), QStringLiteral("approved_by"), QStringLiteral("APPROVED_BY"), QStringLiteral("утв")});
+    return p;
+}
+
+AiDrawingStandardProfile AiDrawingStandardProfile::asmeY14Default(bool architecturalImperial)
+{
+    AiDrawingStandardProfile p = gostSpdsDefault();
+    p.profileId = QStringLiteral("asme_y14_1");
+    p.standardFamily = QStringLiteral("ASME_Y14");
+    p.projectionAngle = QStringLiteral("third_angle");
+    p.unitSystem = architecturalImperial ? QStringLiteral("imperial_arch") : QStringLiteral("imperial_dec");
+    p.titleBlockStyle = QStringLiteral("asme_y14_1");
+
+    p.marginLeftMm = 12.7;
+    p.marginRightMm = 12.7;
+    p.marginTopMm = 12.7;
+    p.marginBottomMm = 12.7;
+
+    p.layerMap.insert(QStringLiteral("stamp_thick"), QStringLiteral("ASME_TitleBlock"));
+    p.layerMap.insert(QStringLiteral("stamp_thin"), QStringLiteral("ASME_TitleBlock_Thin"));
+    p.layerMap.insert(QStringLiteral("viewport"), QStringLiteral("ASME_Viewport"));
+    p.layerMap.insert(QStringLiteral("table"), QStringLiteral("ASME_Table"));
+
+    p.paperFormats.clear();
+    p.paperFormats.insert(QStringLiteral("ANSI_A"), QSizeF(215.9, 279.4));
+    p.paperFormats.insert(QStringLiteral("ANSI_B"), QSizeF(431.8, 279.4));
+    p.paperFormats.insert(QStringLiteral("ANSI_C"), QSizeF(558.8, 431.8));
+    p.paperFormats.insert(QStringLiteral("ANSI_D"), QSizeF(863.6, 558.8));
+    p.paperFormats.insert(QStringLiteral("ANSI_E"), QSizeF(1117.6, 863.6));
+    p.paperFormats.insert(QStringLiteral("ARCH_A"), QSizeF(228.6, 304.8));
+    p.paperFormats.insert(QStringLiteral("ARCH_B"), QSizeF(457.2, 304.8));
+    p.paperFormats.insert(QStringLiteral("ARCH_C"), QSizeF(609.6, 457.2));
+    p.paperFormats.insert(QStringLiteral("ARCH_D"), QSizeF(914.4, 609.6));
+    p.paperFormats.insert(QStringLiteral("ARCH_E"), QSizeF(1219.2, 914.4));
+
+    p.textStyleName = QStringLiteral("ASME_Y14");
+    p.docxIncludeGostFrame = false;
+
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("document_code"),
+                           {QStringLiteral("code"), QStringLiteral("dwg_no"), QStringLiteral("DWG_NO"), QStringLiteral("drawing_no")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("organization"),
+                           {QStringLiteral("organization"), QStringLiteral("company"), QStringLiteral("COMPANY")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("developer"),
+                           {QStringLiteral("developer"), QStringLiteral("drawn_by"), QStringLiteral("DRAWN_BY"), QStringLiteral("author")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("checker"),
+                           {QStringLiteral("checker"), QStringLiteral("checked_by"), QStringLiteral("CHECKED_BY")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("approver"),
+                           {QStringLiteral("approver"), QStringLiteral("approved_by"), QStringLiteral("APPROVED_BY")});
+    registerDefaultAliases(p.stampFieldAliases, QStringLiteral("stage"),
+                           {QStringLiteral("stage"), QStringLiteral("rev"), QStringLiteral("REV")});
+    return p;
+}
+
+AiDrawingStandardProfile AiDrawingStandardProfile::universalDefault()
+{
+    AiDrawingStandardProfile p = gostSpdsDefault();
+    p.profileId = QStringLiteral("universal");
+    p.standardFamily = QStringLiteral("UNIVERSAL");
+    p.projectionAngle = QStringLiteral("first_angle");
+    p.unitSystem = QStringLiteral("metric_mm");
+    p.titleBlockStyle = QStringLiteral("universal");
+
+    p.marginLeftMm = 20.0;
+    p.marginRightMm = 10.0;
+    p.marginTopMm = 10.0;
+    p.marginBottomMm = 10.0;
+
+    p.layerMap.insert(QStringLiteral("stamp_thick"), QStringLiteral("CAD_TitleBlock"));
+    p.layerMap.insert(QStringLiteral("stamp_thin"), QStringLiteral("CAD_TitleBlock_Thin"));
+    p.layerMap.insert(QStringLiteral("viewport"), QStringLiteral("CAD_Viewport"));
+    p.layerMap.insert(QStringLiteral("table"), QStringLiteral("CAD_Table"));
+
+    p.paperFormats.insert(QStringLiteral("ANSI_A"), QSizeF(215.9, 279.4));
+    p.paperFormats.insert(QStringLiteral("ANSI_B"), QSizeF(431.8, 279.4));
+    p.paperFormats.insert(QStringLiteral("ANSI_C"), QSizeF(558.8, 431.8));
+    p.paperFormats.insert(QStringLiteral("ANSI_D"), QSizeF(863.6, 558.8));
+
+    p.textStyleName = QStringLiteral("STANDARD");
+    p.docxIncludeGostFrame = false;
+    return p;
+}
+
+AiDrawingStandardProfile AiDrawingStandardProfile::forStandardId(const QString& id, bool* recognizedOut)
+{
+    bool rec = false;
+    const QString norm = AiDomainGuide::normalizeStandardsProfileId(id, &rec);
+    if (recognizedOut) {
+        *recognizedOut = rec;
+    }
+    if (norm == QLatin1String("ISO_5457")) {
+        return iso5457Default();
+    }
+    if (norm == QLatin1String("ASME_Y14")) {
+        const QString upper = id.trimmed().toUpper();
+        const bool arch = upper.contains(QLatin1String("ARCH")) || upper.contains(QLatin1String("IMPERIAL"));
+        return asmeY14Default(arch);
+    }
+    if (norm == QLatin1String("UNIVERSAL")) {
+        return universalDefault();
+    }
+    return gostSpdsDefault();
+}
+
 bool AiDrawingStandardProfile::fromJson(const QJsonObject& obj, AiDrawingStandardProfile& out, QString* errOut)
 {
     AiDrawingStandardProfile p = gostSpdsDefault();
@@ -126,9 +261,38 @@ bool AiDrawingStandardProfile::fromJson(const QJsonObject& obj, AiDrawingStandar
         return true;
     }
 
+    const QString famRaw = obj.value(QStringLiteral("standard_family")).toString().trimmed();
     const QString pid = obj.value(QStringLiteral("profile_id")).toString().trimmed();
+    if (!famRaw.isEmpty()) {
+        bool famRec = false;
+        const AiDrawingStandardProfile seeded = forStandardId(famRaw, &famRec);
+        if (famRec) {
+            p = seeded;
+        }
+    } else if (!pid.isEmpty()) {
+        bool pidRec = false;
+        const AiDrawingStandardProfile seeded = forStandardId(pid, &pidRec);
+        if (pidRec) {
+            p = seeded;
+        }
+    }
+
     if (!pid.isEmpty()) {
         p.profileId = pid;
+    }
+    if (!famRaw.isEmpty()) {
+        bool famRec = false;
+        const QString normFam = AiDomainGuide::normalizeStandardsProfileId(famRaw, &famRec);
+        p.standardFamily = famRec ? normFam : famRaw;
+    }
+    if (!obj.value(QStringLiteral("projection_angle")).toString().trimmed().isEmpty()) {
+        p.projectionAngle = obj.value(QStringLiteral("projection_angle")).toString().trimmed();
+    }
+    if (!obj.value(QStringLiteral("unit_system")).toString().trimmed().isEmpty()) {
+        p.unitSystem = obj.value(QStringLiteral("unit_system")).toString().trimmed();
+    }
+    if (!obj.value(QStringLiteral("title_block_style")).toString().trimmed().isEmpty()) {
+        p.titleBlockStyle = obj.value(QStringLiteral("title_block_style")).toString().trimmed();
     }
     if (obj.contains(QStringLiteral("organization_name"))) {
         p.organizationName = obj.value(QStringLiteral("organization_name")).toString().trimmed();
@@ -259,6 +423,10 @@ QJsonObject AiDrawingStandardProfile::toJson() const
 
     QJsonObject obj;
     obj.insert(QStringLiteral("profile_id"), profileId);
+    obj.insert(QStringLiteral("standard_family"), standardFamily);
+    obj.insert(QStringLiteral("projection_angle"), projectionAngle);
+    obj.insert(QStringLiteral("unit_system"), unitSystem);
+    obj.insert(QStringLiteral("title_block_style"), titleBlockStyle);
     obj.insert(QStringLiteral("organization_name"), organizationName);
     obj.insert(QStringLiteral("margins_mm"), margins);
     obj.insert(QStringLiteral("layers"), lyrs);
