@@ -47,6 +47,7 @@ private slots:
     void testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip();
     void testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility();
     void testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge();
+    void testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge();
 };
 
 void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFeet()
@@ -1385,6 +1386,87 @@ void tst_AiIntl::testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeB
     const QJsonObject isoBuildRes = isoBuild.value(QStringLiteral("result")).toObject();
     QCOMPARE(isoBuildRes.value(QStringLiteral("standard_profile")).toObject().value(QStringLiteral("standard_family")).toString(),
              QStringLiteral("ISO_5457"));
+}
+
+void tst_AiIntl::testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    // 1. Built-in catalogs and profile symbol resolution across RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL
+    AiSymbolPlacement lmPlace;
+    lmPlace.role = QStringLiteral("level_mark");
+    lmPlace.worldAnchorMeters = QPointF(1.0, 2.0);
+
+    const AiSymbolResolveResult gostLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("RU_GOST"), lmPlace);
+    QVERIFY2(gostLm.ok, qPrintable(gostLm.errorMessage));
+    QCOMPARE(gostLm.symbol.blockName, QStringLiteral("SPDS_LEVEL_MARK"));
+    QCOMPARE(gostLm.symbol.unitId, QStringLiteral("mm"));
+
+    AiSymbolPlacement lmIsoPlace = lmPlace;
+    lmIsoPlace.worldAnchorMeters = QPointF(4.0, 2.0);
+    const AiSymbolResolveResult isoLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ISO_5457"), lmIsoPlace);
+    QVERIFY2(isoLm.ok, qPrintable(isoLm.errorMessage));
+    QCOMPARE(isoLm.symbol.blockName, QStringLiteral("ISO_LEVEL_MARK"));
+    QCOMPARE(isoLm.symbol.unitId, QStringLiteral("mm"));
+
+    const AiSymbolResolveResult univLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("UNIVERSAL"), lmIsoPlace);
+    QVERIFY2(univLm.ok, qPrintable(univLm.errorMessage));
+    QCOMPARE(univLm.symbol.blockName, QStringLiteral("ISO_LEVEL_MARK"));
+    QCOMPARE(univLm.symbol.unitId, QStringLiteral("mm"));
+
+    AiSymbolPlacement lmAsmePlace = lmPlace;
+    lmAsmePlace.worldAnchorMeters = QPointF(7.0, 2.0);
+    const AiSymbolResolveResult asmeLm = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ASME_Y14"), lmAsmePlace);
+    QVERIFY2(asmeLm.ok, qPrintable(asmeLm.errorMessage));
+    QCOMPARE(asmeLm.symbol.blockName, QStringLiteral("ASME_LEVEL_MARK"));
+    QCOMPARE(asmeLm.symbol.unitId, QStringLiteral("in"));
+
+    AiSymbolPlacement axAsmePlace;
+    axAsmePlace.role = QStringLiteral("axis_bubble");
+    axAsmePlace.worldAnchorMeters = QPointF(10.0, 2.0);
+    const AiSymbolResolveResult asmeAx = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ASME_Y14"), axAsmePlace);
+    QVERIFY2(asmeAx.ok, qPrintable(asmeAx.errorMessage));
+    QCOMPARE(asmeAx.symbol.blockName, QStringLiteral("ASME_AXIS_BUBBLE"));
+
+    const QJsonObject gostSpec = AiSymbolCatalogResolver::toDwgInsertSpec(gostLm, 100.0, QStringLiteral("IR_Отметки"));
+    const QJsonObject isoSpec = AiSymbolCatalogResolver::toDwgInsertSpec(isoLm, 100.0, QStringLiteral("SYM_ISO"));
+    const QJsonObject asmeSpec = AiSymbolCatalogResolver::toDwgInsertSpec(asmeLm, 100.0, QStringLiteral("SYM_ASME"));
+    const QJsonObject asmeAxSpec = AiSymbolCatalogResolver::toDwgInsertSpec(asmeAx, 100.0, QStringLiteral("SYM_ASME"));
+    QVERIFY(!gostSpec.isEmpty() && !isoSpec.isEmpty() && !asmeSpec.isEmpty() && !asmeAxSpec.isEmpty());
+    QCOMPARE(gostSpec.value(QStringLiteral("pos")).toArray().at(0).toDouble(), 1000.0);
+
+    // 2. Error case: unknown symbol role rejects cleanly (no silent substitution)
+    AiSymbolPlacement badPlace;
+    badPlace.role = QStringLiteral("nonexistent_symbol_role_999");
+    badPlace.worldAnchorMeters = QPointF(0.0, 0.0);
+    const AiSymbolResolveResult badRes = AiSymbolCatalogResolver::resolveForProfile(QStringLiteral("ISO_5457"), badPlace);
+    QVERIFY(!badRes.ok);
+    QVERIFY(AiSymbolCatalogResolver::toDwgInsertSpec(badRes).isEmpty());
+
+    // 3. Bridge into DwgBuilder and verify all standard-specific blocks exist in DWG
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString symDwgPath = QDir(tmp.path()).filePath(QStringLiteral("cadx03_symbol_bridge.dwg"));
+    const QJsonObject buildResp = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), symDwgPath},
+        {QStringLiteral("units"), QStringLiteral("mm")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("entities"), QJsonArray{gostSpec, isoSpec, asmeSpec, asmeAxSpec}}
+    });
+    QVERIFY2(buildResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(buildResp.value(QStringLiteral("error")).toString()));
+
+    const QJsonObject inspResp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), symDwgPath}
+    });
+    QVERIFY2(inspResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(inspResp.value(QStringLiteral("error")).toString()));
+    const QByteArray inspBytes = QJsonDocument(inspResp).toJson(QJsonDocument::Compact);
+    QVERIFY(inspBytes.contains("SPDS_LEVEL_MARK"));
+    QVERIFY(inspBytes.contains("ISO_LEVEL_MARK"));
+    QVERIFY(inspBytes.contains("ASME_LEVEL_MARK"));
+    QVERIFY(inspBytes.contains("ASME_AXIS_BUBBLE"));
 }
 
 QTEST_MAIN(tst_AiIntl)

@@ -112,6 +112,7 @@ namespace AiDwgCore.Audit
             // 1. ModelSpace bounds, texts, block attributes, walls, dimensions, hatches, clearance arcs, and line obstacles
             var modelBounds = Box2D.Empty;
             var wallEnvelope = Box2D.Empty;
+            var wallBoxes = new List<Box2D>();
             var modelTexts = new List<(Obb2D obb, Box2D aabb, double height, string text, string layer, string handle, bool masked)>();
             var modelAttrBoxes = new List<(Box2D box, string ownerBlock, XY insertPt, string label, string handle)>();
             var modelLineSegs = new List<(XY a, XY b, Box2D box, string layer, string handle)>();
@@ -130,6 +131,7 @@ namespace AiDwgCore.Audit
                 if (b.IsValid && DrawingStandardProfile.IsWallLayer(lyr))
                 {
                     wallEnvelope.Include(b);
+                    wallBoxes.Add(b);
                 }
 
                 if (ent is TextEntity te && !string.IsNullOrWhiteSpace(te.Value))
@@ -449,36 +451,57 @@ namespace AiDwgCore.Audit
             }
 
             // Check interior dimension chains placed strictly inside a dense contour/wall envelope when exterior space is available
-            var solidEnv = Box2D.Empty;
-            if (wallEnvelope.IsValid && wallEnvelope.Width > 800.0 && wallEnvelope.Height > 800.0)
-            {
-                solidEnv = wallEnvelope;
-            }
+            var rawClusters = new List<Box2D>();
+            if (wallBoxes.Count > 0)
+                rawClusters.AddRange(wallBoxes);
             else if (modelLineSegs.Count >= 8)
+                rawClusters.AddRange(modelLineSegs.Select(s => s.box));
+
+            var solidEnvs = new List<Box2D>();
+            foreach (var rc in rawClusters)
             {
-                var segEnv = Box2D.Empty;
-                foreach (var s in modelLineSegs) segEnv.Include(s.box);
-                if (segEnv.IsValid && segEnv.Width > 1500.0 && segEnv.Height > 1500.0)
-                    solidEnv = segEnv;
-            }
-            if (solidEnv.IsValid && linearDims.Count > 0 && linearDims.Count <= 400)
-            {
-                double insetX = Math.Min(350.0, solidEnv.Width * 0.14);
-                double insetY = Math.Min(350.0, solidEnv.Height * 0.14);
-                var innerZone = new Box2D(
-                    solidEnv.MinX + insetX, solidEnv.MinY + insetY,
-                    solidEnv.MaxX - insetX, solidEnv.MaxY - insetY);
-                if (innerZone.IsValid && innerZone.Width > 400.0 && innerZone.Height > 400.0)
+                if (!rc.IsValid) continue;
+                Box2D merged = rc;
+                bool changed;
+                do
                 {
-                    foreach (var d in linearDims)
+                    changed = false;
+                    var padded = merged.Inflate(4500.0);
+                    for (int ci = solidEnvs.Count - 1; ci >= 0; ci--)
                     {
-                        bool isHoriz = Math.Abs(Math.Sin(d.Rotation)) < 0.5;
-                        double dMin = isHoriz ? Math.Min(d.FirstPoint.X, d.SecondPoint.X) : Math.Min(d.FirstPoint.Y, d.SecondPoint.Y);
-                        double dMax = isHoriz ? Math.Max(d.FirstPoint.X, d.SecondPoint.X) : Math.Max(d.FirstPoint.Y, d.SecondPoint.Y);
-                        if (dMax - dMin < 100.0) continue;
-                        var dimMid = isHoriz
-                            ? new XY((d.FirstPoint.X + d.SecondPoint.X) * 0.5, d.DefinitionPoint.Y)
-                            : new XY(d.DefinitionPoint.X, (d.FirstPoint.Y + d.SecondPoint.Y) * 0.5);
+                        if (padded.Intersects(solidEnvs[ci]))
+                        {
+                            merged.Include(solidEnvs[ci]);
+                            solidEnvs.RemoveAt(ci);
+                            changed = true;
+                        }
+                    }
+                } while (changed);
+                solidEnvs.Add(merged);
+            }
+            solidEnvs = solidEnvs.Where(se => se.IsValid && se.Width > 800.0 && se.Height > 800.0).ToList();
+
+            if (solidEnvs.Count > 0 && linearDims.Count > 0 && linearDims.Count <= 400)
+            {
+                foreach (var d in linearDims)
+                {
+                    bool isHoriz = Math.Abs(Math.Sin(d.Rotation)) < 0.5;
+                    double dMin = isHoriz ? Math.Min(d.FirstPoint.X, d.SecondPoint.X) : Math.Min(d.FirstPoint.Y, d.SecondPoint.Y);
+                    double dMax = isHoriz ? Math.Max(d.FirstPoint.X, d.SecondPoint.X) : Math.Max(d.FirstPoint.Y, d.SecondPoint.Y);
+                    if (dMax - dMin < 100.0) continue;
+                    var dimMid = isHoriz
+                        ? new XY((d.FirstPoint.X + d.SecondPoint.X) * 0.5, d.DefinitionPoint.Y)
+                        : new XY(d.DefinitionPoint.X, (d.FirstPoint.Y + d.SecondPoint.Y) * 0.5);
+
+                    foreach (var solidEnv in solidEnvs)
+                    {
+                        double insetX = Math.Min(350.0, solidEnv.Width * 0.14);
+                        double insetY = Math.Min(350.0, solidEnv.Height * 0.14);
+                        var innerZone = new Box2D(
+                            solidEnv.MinX + insetX, solidEnv.MinY + insetY,
+                            solidEnv.MaxX - insetX, solidEnv.MaxY - insetY);
+                        if (!innerZone.IsValid || innerZone.Width <= 400.0 || innerZone.Height <= 400.0)
+                            continue;
                         bool spanInside = isHoriz
                             ? (dMin >= solidEnv.MinX - 50.0 && dMax <= solidEnv.MaxX + 50.0)
                             : (dMin >= solidEnv.MinY - 50.0 && dMax <= solidEnv.MaxY + 50.0);
@@ -497,6 +520,7 @@ namespace AiDwgCore.Audit
                                     $"Внутренняя размерная цепочка (#{dHdl}) внутри плотного контура",
                                     "Вынесите размерную цепь ярусами за внешний габарит контура/осей.");
                             }
+                            break;
                         }
                     }
                 }
@@ -566,7 +590,9 @@ namespace AiDwgCore.Audit
             }
 
             // 2. Paper Space sheets: Viewport framing, Paper Space table/notes/stamp/border collisions, & accurate tiny text
-            foreach (var lay in DwgHelpers.GetLayouts(doc).Where(l => l.IsPaperSpace))
+            var allPaperLayouts = DwgHelpers.GetLayouts(doc).Where(l => l.IsPaperSpace).ToList();
+            int totalPaperViewports = allPaperLayouts.Sum(l => l.Block.Entities.OfType<Viewport>().Count(v => !v.RepresentsPaper && v.Width > 5 && v.Height > 5));
+            foreach (var lay in allPaperLayouts)
             {
                 var layProfile = InferProfileForLayout(lay.Block, profile);
                 var ents = lay.Block.Entities.Where(e => e != null && !e.IsInvisible).ToList();
@@ -689,7 +715,7 @@ namespace AiDwgCore.Audit
                         double visibleW = ix / viewW;
                         double visibleH = iy / viewH;
                         fillRatio = Math.Max(visibleW, visibleH);
-                        if (vps.Count == 1 && (modelBounds.Width > viewW * 1.05 || modelBounds.Height > viewH * 1.05))
+                        if (totalPaperViewports == 1 && (modelBounds.Width > viewW * 1.05 || modelBounds.Height > viewH * 1.05))
                             clipped = true;
                     }
 
@@ -834,7 +860,7 @@ namespace AiDwgCore.Audit
                             fixMsg);
                     }
 
-                    if (vps.Count == 1 && !clipped && fillRatio >= 0.14 &&
+                    if (totalPaperViewports == 1 && !clipped && fillRatio >= 0.14 &&
                         modelBounds.IsValid && vpModelBox.IsValid && viewW > 1e-4 && viewH > 1e-4)
                     {
                         double relDx = Math.Abs(modelBounds.Center.X - vpModelBox.Center.X) / viewW;

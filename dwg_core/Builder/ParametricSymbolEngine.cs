@@ -239,6 +239,43 @@ namespace AiDwgCore.Builder
             }
         }
 
+        public static Insert CreateStandardSymbol(
+            CadDocument doc,
+            BlockRecord targetBlock,
+            string roleOrSymbolName,
+            Core.DrawingStandardProfile profile,
+            XY origin,
+            double scale = 50.0,
+            double xScale = 0.0,
+            double yScale = 0.0,
+            double rotationDeg = 0.0,
+            string layerName = null,
+            Dictionary<string, string> attributes = null)
+        {
+            if (doc == null || targetBlock == null)
+                throw new ArgumentNullException(nameof(doc));
+            if (string.IsNullOrWhiteSpace(roleOrSymbolName))
+                throw new ArgumentException("Роль или имя стандартного символа обязательны.", nameof(roleOrSymbolName));
+            if (scale <= 1e-4)
+                throw new ArgumentException("Масштаб стандартного символа должен быть положительным.", nameof(scale));
+
+            var blk = GostSymbols.EnsureProfileSymbolBlock(doc, roleOrSymbolName, profile);
+            if (blk == null)
+            {
+                throw new ArgumentException(
+                    $"Стандартный параметрический символ '{roleOrSymbolName}' не найден (скрытая подмена запрещена).",
+                    nameof(roleOrSymbolName));
+            }
+
+            var lyr = GostStandards.EnsureLayer(doc, string.IsNullOrWhiteSpace(layerName) ? "Оборудование" : layerName.Trim(), 7, 0.25);
+            double sx = Math.Abs(xScale) > 1e-4 ? xScale : scale;
+            double sy = Math.Abs(yScale) > 1e-4 ? yScale : scale;
+            double rotRad = Spatial.GeometryMath2D.DegToRad(rotationDeg);
+            var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(origin.X, origin.Y, 0), lyr, sx, sy, rotRad, attributes);
+            targetBlock.Entities.Add(ins);
+            return ins;
+        }
+
         private static void RefreshAnchors(ParametricSymbolInstance inst)
         {
             inst.Anchors.Clear();

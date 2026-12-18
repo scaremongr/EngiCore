@@ -1,10 +1,12 @@
 #include "intl/AiSymbolTemplateCatalog.h"
+#include "AiDomainGuide.h"
 #include "documents/AiOoxmlPackage.h"
 #include "intl/AiStandardsPackManager.h"
 #include "intl/AiUnitCatalog.h"
 
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QtMath>
 
 #include <cmath>
@@ -93,6 +95,7 @@ QJsonObject AiSymbolDescriptor::toJson() const
     o.insert(QStringLiteral("redistribution_allowed"), redistributionAllowed);
     o.insert(QStringLiteral("asset_path"), assetPath);
     o.insert(QStringLiteral("asset_format"), assetFormat);
+    o.insert(QStringLiteral("standard_profile"), standardProfile);
     o.insert(QStringLiteral("parameters"), parameters);
     return o;
 }
@@ -315,6 +318,104 @@ AiSymbolResolveResult AiSymbolCatalogResolver::resolvePlacement(const IAiSymbolT
     res.resolvedWorldAnchorMeters = QPointF(placement.worldPositionMeters.x() + rx,
                                             placement.worldPositionMeters.y() + ry);
     return res;
+}
+
+AiLocalSymbolTemplateProvider AiLocalSymbolTemplateProvider::createBuiltInCatalogForProfile(
+    const QString& standardsProfileId)
+{
+    bool recognized = false;
+    const QString profile = AiDomainGuide::normalizeStandardsProfileId(standardsProfileId, &recognized);
+    const QString fam = (profile == QLatin1String("UNIVERSAL")) ? QStringLiteral("ISO_5457") : profile;
+    const QString unitId = (fam == QLatin1String("ASME_Y14")) ? QStringLiteral("in") : QStringLiteral("mm");
+
+    AiLocalSymbolTemplateProvider provider(QStringLiteral("builtin.%1").arg(profile.toLower()));
+    auto addSym = [&](const QString& role,
+                      const QString& blockName,
+                      double widthMm,
+                      double heightMm,
+                      const QString& graphicsTag,
+                      const QJsonObject& params = QJsonObject()) {
+        AiSymbolDescriptor d;
+        d.symbolId = QStringLiteral("builtin.%1.%2").arg(profile.toLower(), role);
+        d.role = role;
+        d.version = QStringLiteral("1.0.0");
+        d.unitId = unitId;
+        d.anchorPoint = QPointF(0.0, 0.0);
+        d.physicalWidthMm = widthMm;
+        d.physicalHeightMm = heightMm;
+        d.blockName = blockName;
+        d.graphicsTag = graphicsTag;
+        d.licenseTerms = QStringLiteral("MIT/EngiCore-BuiltIn");
+        d.redistributionAllowed = true;
+        d.assetFormat = QStringLiteral("procedural");
+        d.standardProfile = profile;
+        d.parameters = params;
+        provider.registerSymbol(d);
+    };
+
+    if (fam == QLatin1String("ASME_Y14")) {
+        addSym(QStringLiteral("level_mark"), QStringLiteral("ASME_LEVEL_MARK"), 20.0, 9.0, QStringLiteral("ASME Y14 Target Datum"));
+        addSym(QStringLiteral("axis_bubble"), QStringLiteral("ASME_AXIS_BUBBLE"), 10.4, 9.0, QStringLiteral("ASME/AIA Hex Grid Head"));
+        addSym(QStringLiteral("room_tag"), QStringLiteral("ASME_ROOM_TAG"), 12.0, 10.5, QStringLiteral("ASME Boxed Room Tag"));
+        addSym(QStringLiteral("north_arrow"), QStringLiteral("ASME_NORTH_ARROW"), 11.0, 18.0, QStringLiteral("US Arch North Arrow"));
+        addSym(QStringLiteral("revision_tag"), QStringLiteral("ASME_REV_TAG"), 8.0, 7.0, QStringLiteral("ASME Y14.35 Rev Delta"));
+        addSym(QStringLiteral("section_head"), QStringLiteral("ASME_SECTION_HEAD"), 11.0, 13.7, QStringLiteral("ASME/AIA Section Callout"));
+    } else if (fam == QLatin1String("ISO_5457")) {
+        addSym(QStringLiteral("level_mark"), QStringLiteral("ISO_LEVEL_MARK"), 17.5, 9.0, QStringLiteral("ISO 128 Elevation Mark"));
+        addSym(QStringLiteral("axis_bubble"), QStringLiteral("ISO_AXIS_BUBBLE"), 11.2, 11.2, QStringLiteral("ISO Grid Bubble"));
+        addSym(QStringLiteral("room_tag"), QStringLiteral("ISO_ROOM_TAG"), 20.0, 9.0, QStringLiteral("ISO Boxed Room Tag"));
+        addSym(QStringLiteral("north_arrow"), QStringLiteral("ISO_NORTH_ARROW"), 11.0, 17.0, QStringLiteral("ISO North Pointer"));
+        addSym(QStringLiteral("revision_tag"), QStringLiteral("ISO_REV_TAG"), 7.3, 6.3, QStringLiteral("ISO Revision Delta"));
+        addSym(QStringLiteral("section_head"), QStringLiteral("ISO_SECTION_HEAD"), 12.0, 7.2, QStringLiteral("ISO 128 Section Arrow"));
+    } else {
+        addSym(QStringLiteral("level_mark"), QStringLiteral("SPDS_LEVEL_MARK"), 18.0, 9.5, QStringLiteral("GOST R 21.101 Level Mark"));
+        addSym(QStringLiteral("axis_bubble"), QStringLiteral("SPDS_AXIS_BUBBLE"), 10.0, 10.0, QStringLiteral("SPDS Axis Bubble"));
+        addSym(QStringLiteral("room_tag"), QStringLiteral("SPDS_ROOM_TAG"), 12.0, 17.0, QStringLiteral("SPDS Room Marker"));
+        addSym(QStringLiteral("north_arrow"), QStringLiteral("SPDS_NORTH_ARROW"), 12.0, 20.0, QStringLiteral("GOST North Arrow"));
+        addSym(QStringLiteral("revision_tag"), QStringLiteral("SPDS_REV_TRIANGLE"), 7.2, 6.3, QStringLiteral("GOST 21.101 Rev Triangle"));
+        addSym(QStringLiteral("section_head"), QStringLiteral("SPDS_SECTION_HEAD"), 12.0, 7.5, QStringLiteral("GOST 2.305 Section Cut Head"));
+    }
+
+    addSym(QStringLiteral("door_single"), QStringLiteral("AR_DOOR_SINGLE"), 1.0, 1.0, QStringLiteral("Single Leaf Door Swing"));
+    addSym(QStringLiteral("window_plan"), QStringLiteral("AR_WINDOW"), 1.0, 1.0, QStringLiteral("Window Plan Glazing"));
+    addSym(QStringLiteral("window_elevation"), QStringLiteral("AR_WINDOW_ELEV"), 1.0, 1.0, QStringLiteral("Window Facade Elevation"));
+    addSym(QStringLiteral("door_elevation"), QStringLiteral("AR_DOOR_ELEV"), 1.0, 1.0, QStringLiteral("Door Facade Elevation"));
+    addSym(QStringLiteral("electrical_panel"), QStringLiteral("EOM_PANEL"), 12.0, 7.0, QStringLiteral("Electrical Panel Board"));
+    addSym(QStringLiteral("circuit_breaker"), QStringLiteral("EOM_BREAKER"), 5.6, 12.0, QStringLiteral("Circuit Breaker Switch"));
+    addSym(QStringLiteral("valve"), QStringLiteral("OV_VALVE"), 10.0, 6.0, QStringLiteral("Shutoff Butterfly/Gate Valve"));
+
+    return provider;
+}
+
+AiSymbolResolveResult AiSymbolCatalogResolver::resolveForProfile(const QString& standardsProfileId,
+                                                                 const AiSymbolPlacement& placement)
+{
+    const AiLocalSymbolTemplateProvider catalog =
+        AiLocalSymbolTemplateProvider::createBuiltInCatalogForProfile(standardsProfileId);
+    return resolvePlacement(catalog, placement);
+}
+
+QJsonObject AiSymbolCatalogResolver::toDwgInsertSpec(const AiSymbolResolveResult& resolved,
+                                                     double scaleDenom,
+                                                     const QString& layer)
+{
+    if (!resolved.ok) {
+        return QJsonObject();
+    }
+    QJsonObject spec{
+        {QStringLiteral("type"), QStringLiteral("symbol")},
+        {QStringLiteral("block"), resolved.symbol.blockName},
+        {QStringLiteral("standard_profile"), resolved.symbol.standardProfile},
+        {QStringLiteral("pos"), QJsonArray{
+            resolved.resolvedWorldAnchorMeters.x() * 1000.0,
+            resolved.resolvedWorldAnchorMeters.y() * 1000.0
+        }},
+        {QStringLiteral("scale"), scaleDenom > 0.0 ? scaleDenom : 100.0}
+    };
+    if (!layer.trimmed().isEmpty()) {
+        spec.insert(QStringLiteral("layer"), layer.trimmed());
+    }
+    return spec;
 }
 
 QMap<QString, int> AiSymbolCatalogResolver::extractRoleBoq(const QVector<AiSymbolResolveResult>& resolved)

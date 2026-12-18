@@ -1392,28 +1392,53 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_dwg_from_twin",
-        "Deterministic Layer 2+1 projection from a validated Building IR v1 project_twin.json (or inline twin_json) into a 2D DWG plan on semantic IR_* layers with automatic SPDS grid, cut walls, 90-degree door swing clearances, exterior-only multi-tier dimension chains, shaft-free room tags, docked room explication table, and Paper Space GOST/ISO sheet.",
+        "Deterministic Layer 2+1 projection from a validated Building IR v1 project_twin.json (or inline twin_json) into a 2D DWG plan, section, or facade on semantic IR_* layers with automatic grid, cut walls, openings, exterior-only multi-tier dimension chains, level marks, and Paper Space GOST/ISO/ASME sheet.",
         false, "bim",
         QJsonObject{
             {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
             {"folder_path", propString("Optional project folder containing project_twin.json or 00_Brief/project_twin.json.")},
             {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
-            {"level", propString("Target building level ID (e.g. 'L1' or 'L2'; defaults to first level with walls).")},
+            {"level", propString("Target building level ID for plan view (e.g. 'L1' or 'L2'; defaults to first level with walls).")},
             {"discipline", propString("Target discipline tag ('AR', 'KR', 'MEP'; default 'AR').")},
-            {"view_kind", propString("Projection view kind ('plan'; default 'plan').")},
+            {"view_kind", propString("Projection view kind ('plan' | 'section' | 'facade_south' | 'facade_north' | 'facade_west' | 'facade_east'; default 'plan').")},
+            {"section_axis", propString("Cut axis for section view_kind ('y' = cut parallel to X showing X-axes, 'x' = cut parallel to Y showing Y-axes; default 'y').")},
+            {"section_cut_mm", propNumber("Optional cut coordinate in mm along orthogonal axis for section view_kind (defaults to stair shaft or building center).")},
+            {"section_name", propString("Optional section designation label (default '1-1').")},
             {"output_path", propString("Output DWG path (relative paths resolve against attached folder / temp dir).")},
             {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
             {"landscape", propBool("Use landscape sheet orientation (default true).")},
             {"scale", propNumber("Optional explicit scale denominator (e.g. 50 or 100; <=0 or omitted => auto-fit).")},
-            {"sheet_code", propString("Optional title block code (e.g. '2026-ИЖС-01-АР').")},
+            {"sheet_code", propString("Optional title block code.")},
             {"title", propString("Optional drawing title in title block.")},
             {"sheet_number", propString("Optional sheet number string (default '1').")},
             {"sheet_name", propString("Optional layout tab name (default 'Лист 1').")},
-            {"include_room_explication", propBool("Include Paper Space top-right room explication table (default true).")},
+            {"include_room_explication", propBool("Include Paper Space top-right room explication table on plan views (default true).")},
             {"include_opening_marks", propBool("Include window/door mark annotations (default true).")},
-            {"include_mep_panels", propBool("Include electrical panel block symbols on the level (default true).")},
+            {"include_mep_panels", propBool("Include electrical panel block symbols on plan views (default true).")},
             {"overrides_path", propString("Optional path to sheet_overrides.json (auto-detected beside project_twin.json if present).")},
             {"fail_on_clearance_clash", propBool("Abort build if any door swing or clearance envelope clash is detected (default false).")},
+            {"also_render_preview", propBool("Also render PNG sheet preview and compute quality_report (default true).")}
+        }));
+
+    tools.append(makeToolDef(
+        "project_2d_elevations_and_sections",
+        "Semi-automatic CADX02 multi-view 2D DWG projection from validated Building IR v1 project_twin.json (or inline twin_json): generates architectural section(s) and up to 4 orthogonal facades (south/north/west/east) with floor slabs, roof contours, windows/doors, stairs, exterior vertical/horizontal dimension chains, and profile-specific level marks into multi-sheet or single-sheet DWG.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
+            {"folder_path", propString("Optional project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
+            {"output_path", propString("Output DWG path (relative paths resolve against attached folder / temp dir).")},
+            {"views", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "List of view kinds ('section', 'facade_south', 'facade_north', 'facade_west', 'facade_east'); defaults to all 5 views."}}},
+            {"section_axis", propString("Section cut plane axis ('y' = parallel to X showing X-axes, 'x' = parallel to Y showing Y-axes; default 'y').")},
+            {"section_cut_mm", propNumber("Optional explicit cut coordinate in mm along orthogonal axis (defaults to staircase shaft or center).")},
+            {"section_name", propString("Optional section designation (default '1-1').")},
+            {"layout_mode", propString("Sheet arrangement mode ('multi_sheet' = separate Paper Space tab per view | 'single_sheet' = all viewports on one A1/A0 sheet; default 'multi_sheet').")},
+            {"sheet_format", propString("Sheet format ('AUTO', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
+            {"scale", propNumber("Optional explicit scale denominator (e.g. 50 or 100; <=0 or omitted => auto-fit).")},
+            {"sheet_code", propString("Optional title block code.")},
+            {"title", propString("Optional overall drawing title override.")},
+            {"overrides_path", propString("Optional path to sheet_overrides.json (auto-detected beside project_twin.json if present).")},
             {"also_render_preview", propBool("Also render PNG sheet preview and compute quality_report (default true).")}
         }));
 

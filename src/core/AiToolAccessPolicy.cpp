@@ -324,6 +324,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
         list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
+        list << makeDesc("project_2d_elevations_and_sections", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Generate 2D architectural section(s) and 4 orthogonal facades DWG from validated project_twin.json");
         list << makeDesc("extract_twin_from_dwg", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Extract partial/full project_twin.json (datums, rooms, contours, blocks, tables) from existing DWG file(s)");
         list << makeDesc("propagate_project_changes", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Execute or stage SYNC03 cascade updates from project_twin.json via AiDraftTransaction preserving non-IR_* user layers");
         list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
@@ -791,13 +792,15 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         toolName == QLatin1String("audit_purge_dwg") ||
         toolName == QLatin1String("modify_dwg_geometry") ||
         toolName == QLatin1String("build_dwg_drawing") ||
-        toolName == QLatin1String("build_dwg_from_twin")) {
+        toolName == QLatin1String("build_dwg_from_twin") ||
+        toolName == QLatin1String("project_2d_elevations_and_sections")) {
         if (normalizedArgs.value(QStringLiteral("use_autocad")).toBool(false)) {
             eff |= AiToolEffect::ExternalProcess;
         }
         const bool projectIdIsUploadTarget =
             (toolName == QLatin1String("build_dwg_drawing") ||
-             toolName == QLatin1String("build_dwg_from_twin"));
+             toolName == QLatin1String("build_dwg_from_twin") ||
+             toolName == QLatin1String("project_2d_elevations_and_sections"));
         if (hasUploadTargetArgs(normalizedArgs, projectIdIsUploadTarget)) {
             eff |= AiToolEffect::MutateProject;
         }

@@ -1925,23 +1925,51 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
 
         bool producedOk = false;
         if (supportedDwg) {
-            AiTwinProjectionOptions projOpts;
-            projOpts.levelId = inferCascadeLevelId(ir, step);
-            projOpts.discipline = inferCascadeDiscipline(step);
-            projOpts.sheetCode = ir.project.code;
-            AiLayout2dScene scene;
-            QString projErr;
-            if (!AiTwinDwgProjector::projectPlan(ir, projOpts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
-                tx.abort(projErr);
-                ex.status = QStringLiteral("failed");
-                ex.error = projErr;
-                ex.journalPath = tx.journalFilePath();
-                ex.transactionId = tx.receipt().transactionId;
-                report.steps.append(ex);
-                report.failedCount++;
-                continue;
+            const QString idLower = step.logicalId.trimmed().toLower();
+            const QString pathLower = step.path.trimmed().toLower();
+            const bool isSecOrFac = idLower.contains(QLatin1String("sec")) ||
+                                    idLower.contains(QLatin1String("fac")) ||
+                                    idLower.contains(QLatin1String("elev")) ||
+                                    pathLower.contains(QLatin1String("section")) ||
+                                    pathLower.contains(QLatin1String("facade")) ||
+                                    pathLower.contains(QLatin1String("разрез")) ||
+                                    pathLower.contains(QLatin1String("фасад"));
+            QJsonObject dwgArgs;
+            if (isSecOrFac) {
+                AiTwinProjectionOptions projOpts;
+                projOpts.sheetCode = ir.project.code;
+                AiTwinMultiViewBundle bundle;
+                QString projErr;
+                if (!AiTwinDwgProjector::projectElevationsAndSections(ir, projOpts, bundle, hasOverrides ? &overrides : nullptr, &projErr)) {
+                    tx.abort(projErr);
+                    ex.status = QStringLiteral("failed");
+                    ex.error = projErr;
+                    ex.journalPath = tx.journalFilePath();
+                    ex.transactionId = tx.receipt().transactionId;
+                    report.steps.append(ex);
+                    report.failedCount++;
+                    continue;
+                }
+                dwgArgs = bundle.toDwgBuilderRequestJson(tx.stagingPath(), opts.renderPreviews);
+            } else {
+                AiTwinProjectionOptions projOpts;
+                projOpts.levelId = inferCascadeLevelId(ir, step);
+                projOpts.discipline = inferCascadeDiscipline(step);
+                projOpts.sheetCode = ir.project.code;
+                AiLayout2dScene scene;
+                QString projErr;
+                if (!AiTwinDwgProjector::projectPlan(ir, projOpts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
+                    tx.abort(projErr);
+                    ex.status = QStringLiteral("failed");
+                    ex.error = projErr;
+                    ex.journalPath = tx.journalFilePath();
+                    ex.transactionId = tx.receipt().transactionId;
+                    report.steps.append(ex);
+                    report.failedCount++;
+                    continue;
+                }
+                dwgArgs = scene.toDwgBuilderRequestJson(tx.stagingPath(), opts.renderPreviews);
             }
-            QJsonObject dwgArgs = scene.toDwgBuilderRequestJson(tx.stagingPath(), opts.renderPreviews);
             if (QFileInfo::exists(ex.resolvedPath)) {
                 dwgArgs.insert(QStringLiteral("template_path"), QDir::toNativeSeparators(ex.resolvedPath));
                 dwgArgs.insert(QStringLiteral("replace_ir_layers_only"), true);

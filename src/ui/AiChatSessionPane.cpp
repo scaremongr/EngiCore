@@ -3813,6 +3813,7 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
 
     if (toolName == "create_dwg_drawing" || toolName == "build_dwg_drawing" ||
         toolName == "build_dwg_from_twin" ||
+        toolName == "project_2d_elevations_and_sections" ||
         toolName == "build_gost_docx" || toolName == "build_gost_xlsx" ||
         toolName == "build_excel_pro" || toolName == "generate_iul_docx" ||
         toolName == "assemble_expertise_booklet" || toolName == "build_expertise_response_docx") {
@@ -4347,7 +4348,8 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
             .arg(resObj.value("rooms_count").toInt(0));
     }
 
-    if (toolName == "build_dwg_drawing" || toolName == "build_dwg_from_twin") {
+    if (toolName == "build_dwg_drawing" || toolName == "build_dwg_from_twin" ||
+        toolName == "project_2d_elevations_and_sections") {
         return tr("объектов: %1, листов ГОСТ: %2")
             .arg(resObj.value("model_entities_count").toInt(0))
             .arg(resObj.value("sheets_created").toArray().size());
@@ -4870,7 +4872,8 @@ const QStringList &planModeFileEditorTools()
 const QStringList &planModeHeavyFileGeneratorTools()
 {
     static const QStringList kList = {
-        QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"), QStringLiteral("convert_cad_bim"),
+        QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("convert_cad_bim"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
@@ -11427,6 +11430,7 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
     // explicitly passed also_render_preview=false to skip Vision self-check!
     if (!isAutoBgKb && (tc.name == QLatin1String("build_dwg_drawing") ||
                         tc.name == QLatin1String("build_dwg_from_twin") ||
+                        tc.name == QLatin1String("project_2d_elevations_and_sections") ||
                         tc.name == QLatin1String("modify_dwg_geometry") ||
                         tc.name == QLatin1String("convert_pdf_to_dwg") ||
                         tc.name == QLatin1String("convert_ifc_to_dwg") ||

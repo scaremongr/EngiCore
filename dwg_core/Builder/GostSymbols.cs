@@ -17,6 +17,66 @@ namespace AiDwgCore.Builder
     /// </summary>
     internal static class GostSymbols
     {
+        public static BlockRecord EnsureProfileSymbolBlock(
+            CadDocument doc,
+            string roleOrSymbolName,
+            Core.DrawingStandardProfile profile = null)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(roleOrSymbolName))
+                return null;
+
+            string key = NormalizeKey(roleOrSymbolName);
+            if (key.StartsWith("ISO_", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("ASME_", StringComparison.OrdinalIgnoreCase))
+            {
+                return EnsureSymbolBlock(doc, key);
+            }
+
+            string fam = (profile?.StandardFamily ?? "RU_GOST").Trim().ToUpperInvariant();
+            bool isAsme = fam == "ASME_Y14";
+            bool isIsoOrUniv = fam == "ISO_5457" || fam == "UNIVERSAL";
+
+            string mapped = key;
+            if (isAsme)
+            {
+                switch (key)
+                {
+                    case "SPDS_LEVEL_MARK": case "LEVEL_MARK": mapped = "ASME_LEVEL_MARK"; break;
+                    case "SPDS_AXIS_BUBBLE": case "AXIS_BUBBLE": mapped = "ASME_AXIS_BUBBLE"; break;
+                    case "SPDS_NORTH_ARROW": case "NORTH_ARROW": mapped = "ASME_NORTH_ARROW"; break;
+                    case "SPDS_SECTION_HEAD": case "SECTION_HEAD": mapped = "ASME_SECTION_HEAD"; break;
+                    case "SPDS_REV_TRIANGLE": case "REV_TAG": mapped = "ASME_REV_TAG"; break;
+                    case "SPDS_ROOM_TAG": case "ROOM_TAG": mapped = "ASME_ROOM_TAG"; break;
+                }
+            }
+            else if (isIsoOrUniv)
+            {
+                switch (key)
+                {
+                    case "SPDS_LEVEL_MARK": case "LEVEL_MARK": mapped = "ISO_LEVEL_MARK"; break;
+                    case "SPDS_AXIS_BUBBLE": case "AXIS_BUBBLE": mapped = "ISO_AXIS_BUBBLE"; break;
+                    case "SPDS_NORTH_ARROW": case "NORTH_ARROW": mapped = "ISO_NORTH_ARROW"; break;
+                    case "SPDS_SECTION_HEAD": case "SECTION_HEAD": mapped = "ISO_SECTION_HEAD"; break;
+                    case "SPDS_REV_TRIANGLE": case "REV_TAG": mapped = "ISO_REV_TAG"; break;
+                    case "SPDS_ROOM_TAG": case "ROOM_TAG": mapped = "ISO_ROOM_TAG"; break;
+                }
+            }
+            else
+            {
+                switch (key)
+                {
+                    case "LEVEL_MARK": mapped = "SPDS_LEVEL_MARK"; break;
+                    case "AXIS_BUBBLE": mapped = "SPDS_AXIS_BUBBLE"; break;
+                    case "NORTH_ARROW": mapped = "SPDS_NORTH_ARROW"; break;
+                    case "SECTION_HEAD": mapped = "SPDS_SECTION_HEAD"; break;
+                    case "REV_TAG": mapped = "SPDS_REV_TRIANGLE"; break;
+                    case "ROOM_TAG": mapped = "SPDS_ROOM_TAG"; break;
+                }
+            }
+
+            return EnsureSymbolBlock(doc, mapped);
+        }
+
         public static BlockRecord EnsureSymbolBlock(CadDocument doc, string symbolName)
         {
             if (doc == null || string.IsNullOrWhiteSpace(symbolName))
@@ -697,6 +757,169 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeAttrDef("TAG", "6 ГОСТ 5264", new XYZ(11.0, 7.8, 0), 2.3, textStyle, layer0, center: false));
                     break;
 
+                // ==================== CADX03 INTERNATIONAL & FACADE ELEVATION SYMBOLS ====================
+                case "ISO_LEVEL_MARK":
+                    // ISO 128 right-angled datum triangle (half-filled) + vertical stem + shelf
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakePoly(new[] { new XY(-3.5, 0), new XY(3.5, 0) }, false, layer0));
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(-2.6, 2.6), new XY(0, 2.6), layer0));
+                    blk.Entities.Add(MakePoly(new[] { new XY(0, 0), new XY(-2.6, 2.6), new XY(2.6, 2.6) }, true, layer0));
+                    blk.Entities.Add(MakePoly(new[] { new XY(0, 2.6), new XY(0, 5.5), new XY(14.0, 5.5) }, false, layer0));
+                    blk.Entities.Add(MakeAttrDef("LEVEL", "+0.000", new XYZ(1.5, 6.2, 0), 2.5, textStyle, layer0, center: false));
+                    break;
+
+                case "ASME_LEVEL_MARK":
+                    // US architectural circular target with alternating filled quadrants + crosshairs
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 3.2, Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(3.2, 0), new XY(2.26, 2.26), layer0));
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(2.26, 2.26), new XY(0, 3.2), layer0));
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(-3.2, 0), new XY(-2.26, -2.26), layer0));
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(-2.26, -2.26), new XY(0, -3.2), layer0));
+                    blk.Entities.Add(new Line(new XYZ(-5.0, 0, 0), new XYZ(15.0, 0, 0)) { Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(0, -4.5, 0), new XYZ(0, 4.5, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeAttrDef("LEVEL", "EL. 0'-0\"", new XYZ(4.2, 1.2, 0), 2.4, textStyle, layer0, center: false));
+                    break;
+
+                case "ISO_AXIS_BUBBLE":
+                    // ISO grid circle with 4 small cardinal ticks
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 4.5, Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(0, 4.5, 0), new XYZ(0, 5.6, 0)) { Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(0, -4.5, 0), new XYZ(0, -5.6, 0)) { Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(4.5, 0, 0), new XYZ(5.6, 0, 0)) { Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(-4.5, 0, 0), new XYZ(-5.6, 0, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeAttrDef("AXIS", "A", new XYZ(0, 0, 0), 4.0, textStyle, layer0, center: true));
+                    break;
+
+                case "ASME_AXIS_BUBBLE":
+                    // ASME/AIA hexagonal grid head
+                    blk = new BlockRecord(key);
+                    {
+                        var hexPts = new XY[6];
+                        for (int i = 0; i < 6; i++)
+                        {
+                            double a = i * (Math.PI / 3.0);
+                            hexPts[i] = new XY(5.2 * Math.Cos(a), 5.2 * Math.Sin(a));
+                        }
+                        blk.Entities.Add(MakePoly(hexPts, true, layer0));
+                    }
+                    blk.Entities.Add(MakeAttrDef("AXIS", "A", new XYZ(0, 0, 0), 4.0, textStyle, layer0, center: true));
+                    break;
+
+                case "ISO_NORTH_ARROW":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 5.5, Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(-1.6, 0), new XY(0, 7.2), new XY(0, 0), layer0));
+                    blk.Entities.Add(MakePoly(new[] { new XY(0, 7.2), new XY(1.6, 0), new XY(0, 0) }, true, layer0));
+                    blk.Entities.Add(new TextEntity("N")
+                    {
+                        InsertPoint = new XYZ(0, 8.2, 0), AlignmentPoint = new XYZ(0, 8.2, 0),
+                        Height = 3.2, HorizontalAlignment = TextHorizontalAlignment.Center,
+                        VerticalAlignment = TextVerticalAlignmentType.Bottom, Style = textStyle, Layer = layer0
+                    });
+                    break;
+
+                case "ASME_NORTH_ARROW":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 5.5, Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(5.5, 0), new XY(3.89, 3.89), layer0));
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(3.89, 3.89), new XY(0, 5.5), layer0));
+                    blk.Entities.Add(new Line(new XYZ(0, -6.5, 0), new XYZ(0, 7.5, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 7.5), new XY(-1.2, 4.8), new XY(1.2, 4.8), layer0));
+                    blk.Entities.Add(new TextEntity("N")
+                    {
+                        InsertPoint = new XYZ(0, 8.5, 0), AlignmentPoint = new XYZ(0, 8.5, 0),
+                        Height = 3.2, HorizontalAlignment = TextHorizontalAlignment.Center,
+                        VerticalAlignment = TextVerticalAlignmentType.Bottom, Style = textStyle, Layer = layer0
+                    });
+                    break;
+
+                case "SPDS_SECTION_HEAD":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakePoly(new[] { new XY(-6.0, 0), new XY(6.0, 0) }, false, layer0, width: 0.7));
+                    blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(0, 6.5, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 7.5), new XY(-1.5, 4.5), new XY(1.5, 4.5), layer0));
+                    blk.Entities.Add(MakeAttrDef("SEC", "1", new XYZ(4.5, 3.5, 0), 3.5, textStyle, layer0, center: true));
+                    break;
+
+                case "ISO_SECTION_HEAD":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakePoly(new[] { new XY(-6.0, 0), new XY(6.0, 0) }, false, layer0, width: 0.7));
+                    blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(0, 5.5, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 7.2), new XY(-1.8, 3.8), new XY(1.8, 3.8), layer0));
+                    blk.Entities.Add(MakeAttrDef("SEC", "A", new XYZ(4.8, 3.5, 0), 3.5, textStyle, layer0, center: true));
+                    break;
+
+                case "ASME_SECTION_HEAD":
+                    // ASME/AIA section callout circle with upper view ID, lower sheet ref, and directional pointer
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 5.5, Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(-5.5, 0, 0), new XYZ(5.5, 0, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeSolidTriangle(new XY(0, 8.2), new XY(-3.6, 4.2), new XY(3.6, 4.2), layer0));
+                    blk.Entities.Add(MakeAttrDef("SEC", "A", new XYZ(0, 2.2, 0), 2.8, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("SHEET", "A3.01", new XYZ(0, -2.5, 0), 2.3, textStyle, layer0, center: true));
+                    break;
+
+                case "ISO_REV_TAG":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakePoly(new[]
+                    {
+                        new XY(0, 4.2),
+                        new XY(-3.64, -2.1),
+                        new XY(3.64, -2.1)
+                    }, true, layer0));
+                    blk.Entities.Add(MakeAttrDef("REV", "A", new XYZ(0, -0.2, 0), 2.4, textStyle, layer0, center: true));
+                    break;
+
+                case "ASME_REV_TAG":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakePoly(new[]
+                    {
+                        new XY(0, 4.62),
+                        new XY(-4.0, -2.31),
+                        new XY(4.0, -2.31)
+                    }, true, layer0));
+                    blk.Entities.Add(MakeAttrDef("REV", "1", new XYZ(0, -0.2, 0), 2.5, textStyle, layer0, center: true));
+                    break;
+
+                case "ISO_ROOM_TAG":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakeRect(-10.0, -4.5, 20.0, 9.0, layer0));
+                    blk.Entities.Add(new Line(new XYZ(-10.0, 0.5, 0), new XYZ(10.0, 0.5, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeAttrDef("NUM", "101", new XYZ(-5.0, 2.5, 0), 2.5, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("NAME", "", new XYZ(2.5, 2.5, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("AREA", "0.0 m2", new XYZ(0, -2.2, 0), 2.3, textStyle, layer0, center: true));
+                    break;
+
+                case "ASME_ROOM_TAG":
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakeRect(-5.0, 1.5, 10.0, 4.5, layer0));
+                    blk.Entities.Add(MakeAttrDef("NUM", "101", new XYZ(0, 3.75, 0), 2.6, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("NAME", "", new XYZ(0, -1.2, 0), 2.5, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("AREA", "0 SF", new XYZ(0, -4.5, 0), 2.2, textStyle, layer0, center: true));
+                    break;
+
+                case "AR_WINDOW_ELEV":
+                    // Normalized 1.0 x 1.0 facade window elevation block: bottom-left (0,0), top-right (1,1)
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakeRect(0.0, 0.0, 1.0, 1.0, layer0));
+                    blk.Entities.Add(MakeRect(0.06, 0.06, 0.88, 0.88, layer0));
+                    blk.Entities.Add(new Line(new XYZ(0.50, 0.06, 0), new XYZ(0.50, 0.94, 0)) { Layer = layer0 });
+                    blk.Entities.Add(new Line(new XYZ(0.06, 0.72, 0), new XYZ(0.94, 0.72, 0)) { Layer = layer0 });
+                    blk.Entities.Add(MakeRect(-0.04, -0.04, 1.08, 0.04, layer0));
+                    break;
+
+                case "AR_DOOR_ELEV":
+                    // Normalized 1.0 x 1.0 facade door elevation block: bottom-left (0,0), top-right (1,1)
+                    blk = new BlockRecord(key);
+                    blk.Entities.Add(MakeRect(0.0, 0.0, 1.0, 1.0, layer0));
+                    blk.Entities.Add(MakeRect(0.07, 0.0, 0.86, 0.94, layer0));
+                    blk.Entities.Add(MakeRect(0.18, 0.52, 0.64, 0.32, layer0));
+                    blk.Entities.Add(MakeRect(0.18, 0.12, 0.64, 0.30, layer0));
+                    blk.Entities.Add(new Circle { Center = new XYZ(0.84, 0.48, 0), Radius = 0.03, Layer = layer0 });
+                    break;
+
                 default:
                     return null;
             }
@@ -863,6 +1086,10 @@ namespace AiDwgCore.Builder
                 case "TREE": case "ДЕРЕВО": return "GP_TREE";
                 case "LAMP_POST": case "ОПОРА_ОСВЕЩЕНИЯ": return "GP_LAMP_POST";
                 case "WELD": case "WELD_MARK": case "СВАРНОЙ_ШОВ": case "ШОВ": return "KM_WELD_MARK";
+                case "SECTION_HEAD": case "SECTION_TAG": case "РАЗРЕЗ": return "SPDS_SECTION_HEAD";
+                case "REV_TAG": case "REVISION_TAG": return "SPDS_REV_TRIANGLE";
+                case "WINDOW_ELEV": case "WINDOW_ELEVATION": return "AR_WINDOW_ELEV";
+                case "DOOR_ELEV": case "DOOR_ELEVATION": return "AR_DOOR_ELEV";
                 default: return s;
             }
         }

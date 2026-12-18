@@ -222,7 +222,18 @@ namespace AiDwgCore.Builder
                 createdModelEntities += UniversalLayout2dRenderer.Generate(
                     doc, doc.ModelSpace, layoutSceneObj, modelScale,
                     !string.IsNullOrEmpty(firstSheetName) ? deferredPaperTables : null,
-                    firstSheetName).Count;
+                    firstSheetName, activeProfile).Count;
+            }
+            if (req["layout_scenes"] is JArray layoutScenesArr)
+            {
+                foreach (var lsObj in layoutScenesArr.OfType<JObject>())
+                {
+                    string lsSheet = (lsObj.Value<string>("sheet_name") ?? firstSheetName).Trim();
+                    createdModelEntities += UniversalLayout2dRenderer.Generate(
+                        doc, doc.ModelSpace, lsObj, modelScale,
+                        !string.IsNullOrEmpty(lsSheet) ? deferredPaperTables : null,
+                        lsSheet, activeProfile).Count;
+                }
             }
 
             if (req["spds_grid"] is JObject gridObj || (req["grid"] is JObject g2 && (gridObj = g2) != null))
@@ -480,7 +491,7 @@ namespace AiDwgCore.Builder
                         continue;
                     }
                     int beforeW = builderWarnings.Count;
-                    createdModelEntities += PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, eSpec, modelScale, builderWarnings).Count;
+                    createdModelEntities += PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, eSpec, modelScale, builderWarnings, activeProfile).Count;
                     for (int wi = beforeW; wi < builderWarnings.Count; wi++)
                         builderWarnings[wi] = $"entities[{eIdx}]: " + builderWarnings[wi];
                     eIdx++;
@@ -649,7 +660,7 @@ namespace AiDwgCore.Builder
             {
                 var targetBlk = ResolveTargetBlock(doc, eSpec.Value<string>("layout"));
                 bool isPaper = targetBlk != doc.ModelSpace;
-                PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, eSpec, isPaper ? 1.0 : modelScale, builderWarnings);
+                PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, eSpec, isPaper ? 1.0 : modelScale, builderWarnings, activeProfile);
             }
 
             // 7c. Diagnostic hint if a ModelSpace table dwarfs the actual drawing geometry (e.g. cabinet 0.8x2m + 1:100 table)

@@ -1509,6 +1509,14 @@ namespace AiDwgCore
                 if (!IsLayerVisible(effLayer, vpFrozenLayers))
                     continue;
 
+                if (!string.IsNullOrEmpty(currentXrefName) && vpFrozenLayers != null)
+                {
+                    string rawName = effLayer?.Name ?? "0";
+                    string fullXrefLayer = rawName.Contains("|") ? rawName : (currentXrefName + "|" + rawName);
+                    if (vpFrozenLayers.Contains(fullXrefLayer))
+                        continue;
+                }
+
                 if (depth == 0)
                 {
                     string lName = effLayer?.Name ?? "0";

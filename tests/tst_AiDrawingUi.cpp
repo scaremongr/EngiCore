@@ -115,6 +115,7 @@ private slots:
     void testSync04FolderAttachProjectTwinAutoDigest();
     void testSync03ApplyPlanReviewSingleBatchStagingAndApproval();
     void testGlob01ChatSessionPaneLayeredPromptAndHostAddendum();
+    void testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -2314,6 +2315,166 @@ void tst_AiDrawingUi::testGlob01ChatSessionPaneLayeredPromptAndHostAddendum()
     customSettings.systemPrompt = QStringLiteral("CUSTOM_OVERRIDE_42");
     AiChatSessionPane customPane(&svc, nullptr, customSettings, true, AiExecutionMode::PlanStaging);
     QCOMPARE(customPane.effectiveSystemPrompt(), QStringLiteral("CUSTOM_OVERRIDE_42"));
+}
+
+void tst_AiDrawingUi::testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString xrefBase = tmp.filePath(QStringLiteral("xref_base.dwg"));
+    const QString v1Dwg = tmp.filePath(QStringLiteral("studio_v1.dwg"));
+    const QString v2Dwg = tmp.filePath(QStringLiteral("studio_v2.dwg"));
+
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Build XRef base drawing + v1 & v2 host drawings (with XRef overlay AR_BASE)
+    QVERIFY2(svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+        {QStringLiteral("output_path"), xrefBase},
+        {QStringLiteral("units"), QStringLiteral("mm")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("XBASE_GRID")},
+                        {QStringLiteral("p1"), QJsonArray{0.0, 0.0}},
+                        {QStringLiteral("p2"), QJsonArray{4000.0, 4000.0}}}
+        }}
+    }, ctx).value(QStringLiteral("ok")).toBool(), "Failed to build xref_base.dwg");
+
+    const QJsonArray xrefSpec{
+        QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("AR_BASE")},
+            {QStringLiteral("file_path"), xrefBase},
+            {QStringLiteral("mode"), QStringLiteral("overlay")},
+            {QStringLiteral("pos"), QJsonArray{0.0, 0.0}},
+            {QStringLiteral("scale"), 1.0}
+        }
+    };
+
+    QVERIFY2(svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+        {QStringLiteral("output_path"), v1Dwg},
+        {QStringLiteral("units"), QStringLiteral("mm")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("xrefs"), xrefSpec},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("LAY_WALLS")},
+                        {QStringLiteral("p1"), QJsonArray{0.0, 0.0}},
+                        {QStringLiteral("p2"), QJsonArray{4000.0, 0.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("LAY_DIMS")},
+                        {QStringLiteral("p1"), QJsonArray{0.0, -500.0}},
+                        {QStringLiteral("p2"), QJsonArray{4000.0, -500.0}}}
+        }}
+    }, ctx).value(QStringLiteral("ok")).toBool(), "Failed to build studio_v1.dwg");
+
+    QVERIFY2(svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+        {QStringLiteral("output_path"), v2Dwg},
+        {QStringLiteral("units"), QStringLiteral("mm")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("xrefs"), xrefSpec},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("LAY_WALLS")},
+                        {QStringLiteral("p1"), QJsonArray{0.0, 0.0}},
+                        {QStringLiteral("p2"), QJsonArray{4000.0, 0.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("LAY_WALLS")},
+                        {QStringLiteral("p1"), QJsonArray{0.0, 3000.0}},
+                        {QStringLiteral("p2"), QJsonArray{4000.0, 3000.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("LAY_DIMS")},
+                        {QStringLiteral("p1"), QJsonArray{0.0, -500.0}},
+                        {QStringLiteral("p2"), QJsonArray{4000.0, -500.0}}}
+        }}
+    }, ctx).value(QStringLiteral("ok")).toBool(), "Failed to build studio_v2.dwg");
+
+    // 2. Render interactive scene for v2Dwg and open Studio dialog
+    const QJsonObject scResp = AiDwgEngine::renderDwgInteractiveScene(QJsonObject{
+        {QStringLiteral("file_path"), v2Dwg},
+        {QStringLiteral("output_dir"), tmp.filePath(QStringLiteral("scene_v2"))}
+    });
+    QVERIFY2(scResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(scResp).toJson(QJsonDocument::Compact)));
+    const AiDrawingScene scene = AiDrawingScene::fromJson(
+        scResp.value(QStringLiteral("result")).toObject(), v2Dwg, 0, QStringLiteral("CADX04 Studio"));
+    QVERIFY(scene.valid);
+
+    AiDrawingMarkupDialog dlg(scene, tmp.filePath(QStringLiteral("media")), false);
+    QVERIFY(dlg.knownLayerCount() >= 3);
+
+    // 3. XRef layer hiding & restoration via sceneReloadFinished
+    QSignalSpy reloadSpy(&dlg, &AiDrawingMarkupDialog::sceneReloadFinished);
+    const int xrefCnt = dlg.setXrefLayersHidden(true, true);
+    QVERIFY2(xrefCnt >= 1, "Expected at least 1 XRef layer (AR_BASE|XBASE_GRID) in Studio known layers");
+    QVERIFY2(reloadSpy.wait(15000), "Timed out waiting for XRef hide scene reload");
+    QCOMPARE(reloadSpy.takeFirst().at(0).toBool(), true);
+    for (const AiDrawingPickable &pk : dlg.scene().pickables) {
+        QVERIFY(!pk.isXref());
+    }
+
+    QCOMPARE(dlg.setXrefLayersHidden(false, true), xrefCnt);
+    QVERIFY2(reloadSpy.wait(15000), "Timed out waiting for XRef restore scene reload");
+    QCOMPARE(reloadSpy.takeFirst().at(0).toBool(), true);
+
+    // 4. Single-layer isolation + unknown layer error check
+    QCOMPARE(dlg.isolateLayer(QStringLiteral("NO_SUCH_LAYER_XYZ"), false), false);
+    QVERIFY(dlg.isolateLayer(QStringLiteral("LAY_WALLS"), true));
+    QVERIFY2(reloadSpy.wait(15000), "Timed out waiting for isolateLayer scene reload");
+    QCOMPARE(reloadSpy.takeFirst().at(0).toBool(), true);
+    QCOMPARE(dlg.visibleLayers(), QStringList{QStringLiteral("LAY_WALLS")});
+
+    // 5. Ruler world measurement with angle/meters + degenerate guard + pin to agent
+    QCOMPARE(dlg.measureWorldSpan(QPointF(100.0, 100.0), QPointF(100.0, 100.0)), false);
+    AiDrawingMeasurement meas;
+    QVERIFY(dlg.measureWorldSpan(QPointF(0.0, 0.0), QPointF(3000.0, 4000.0), &meas));
+    QVERIFY(meas.valid);
+    QVERIFY(qAbs(meas.distanceWorld - 5000.0) < 1e-2);
+    QVERIFY(qAbs(meas.angleDeg - 53.13) < 0.2);
+    QVERIFY2(meas.formattedSummary().contains(QStringLiteral("5.000")), qPrintable(meas.formattedSummary()));
+    QVERIFY2(meas.formattedSummary().contains(QStringLiteral("53.1")), qPrintable(meas.formattedSummary()));
+    QCOMPARE(dlg.measurements().size(), 1);
+    QVERIFY(dlg.pinLastMeasurementToAgent(QStringLiteral("Проверить пролёт")));
+
+    // 6. Live DWG Diff overlay + zone-to-annotation conversion + missing file guard
+    QString diffErr;
+    QCOMPARE(dlg.loadDiffAgainstFile(tmp.filePath(QStringLiteral("missing_v0.dwg")), &diffErr), false);
+    QVERIFY(!diffErr.isEmpty());
+
+    QVERIFY2(dlg.loadDiffAgainstFile(v1Dwg, &diffErr), qPrintable(diffErr));
+    QVERIFY(dlg.diffOverlay().valid);
+    QVERIFY(!dlg.diffOverlay().identical);
+    QVERIFY(!dlg.diffOverlay().zones.isEmpty());
+    QVERIFY(dlg.sceneMetaText().contains(QStringLiteral("Diff:")));
+    const int diffAnnCnt = dlg.convertDiffZonesToAnnotations(QStringLiteral("Дифф:"));
+    QVERIFY(diffAnnCnt >= 1);
+
+    // 7. One-click Pin World Point & Pin Pickable Entity (success + error)
+    QVERIFY(dlg.pinWorldPointToAgent(QPointF(2000.0, 3000.0),
+                                     QStringLiteral("Сдвинуть верхнюю стену на +200 мм")));
+    QVERIFY(!dlg.scene().pickables.isEmpty());
+    const QString validHandle = dlg.scene().pickables.first().handle;
+    QVERIFY(dlg.pinPickableEntityToAgent(validHandle, QStringLiteral("Уточнить сечение элемента")));
+    QCOMPARE(dlg.pinPickableEntityToAgent(QStringLiteral("ZZZZ_NONEXISTENT_HANDLE"),
+                                          QStringLiteral("Не должно добавиться")),
+             false);
+
+    // 8. Build Submission Preview with hidden layers, diff context, and pinned annotations
+    const AiDrawingMarkupSubmission preview = dlg.buildSubmissionPreview(false);
+    QVERIFY2(preview.ok, qPrintable(preview.error));
+    QVERIFY(preview.llmPrompt.contains(QStringLiteral("Скрытые пользователем слои")));
+    QVERIFY(preview.llmPrompt.contains(QStringLiteral("Активный визуальный diff-контекст")));
+    QVERIFY(preview.llmPrompt.contains(QStringLiteral("Проверить пролёт")));
+    QVERIFY(preview.llmPrompt.contains(QStringLiteral("Дифф:")));
+    QVERIFY(preview.llmPrompt.contains(QStringLiteral("Сдвинуть верхнюю стену")));
+    QVERIFY(preview.llmPrompt.contains(QStringLiteral("Уточнить сечение элемента")));
+
+    dlg.clearDiffOverlay();
+    QVERIFY(!dlg.diffOverlay().valid);
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

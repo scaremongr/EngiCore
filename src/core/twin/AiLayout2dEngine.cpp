@@ -745,6 +745,9 @@ QJsonObject AiSheetComposition2d::toGostSheetJson() const
     if (!stage.trimmed().isEmpty()) {
         obj.insert(QStringLiteral("stage"), stage);
     }
+    if (!standardsProfile.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("standard_profile"), standardsProfile.trimmed());
+    }
     return obj;
 }
 
@@ -790,8 +793,9 @@ QJsonObject AiLayout2dScene::toLayoutSceneJson() const
         tblArr.append(t.toJson(layName));
     }
 
-    return QJsonObject{
+    QJsonObject lsObj{
         {QStringLiteral("scale_denom"), sheet.resolvedScaleDenom},
+        {QStringLiteral("sheet_name"), layName},
         {QStringLiteral("datum_grid"), datumGrid.toJson()},
         {QStringLiteral("boundary_elements"), bArr},
         {QStringLiteral("clearance_envelopes"), cArr},
@@ -802,6 +806,10 @@ QJsonObject AiLayout2dScene::toLayoutSceneJson() const
         {QStringLiteral("content_bounds_mm"), contentBoundsMm.toJsonArray()},
         {QStringLiteral("total_bounds_mm"), totalBoundsMm.toJsonArray()}
     };
+    if (!sheet.standardsProfile.trimmed().isEmpty()) {
+        lsObj.insert(QStringLiteral("standard_profile"), sheet.standardsProfile.trimmed());
+    }
+    return lsObj;
 }
 
 QJsonObject AiLayout2dScene::toDwgBuilderRequestJson(const QString &outputPath,
@@ -815,6 +823,9 @@ QJsonObject AiLayout2dScene::toDwgBuilderRequestJson(const QString &outputPath,
         {QStringLiteral("layout_scene"), toLayoutSceneJson()},
         {QStringLiteral("gost_sheet"), sheet.toGostSheetJson()}
     };
+    if (!sheet.standardsProfile.trimmed().isEmpty()) {
+        req.insert(QStringLiteral("standard_profile"), sheet.standardsProfile.trimmed());
+    }
     if (!outputPath.trimmed().isEmpty()) {
         req.insert(QStringLiteral("output_path"), outputPath.trimmed());
     }
