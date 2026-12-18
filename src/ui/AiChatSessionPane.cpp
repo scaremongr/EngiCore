@@ -4944,6 +4944,16 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
             .arg(resObj.value("space_count").toInt(0));
     }
 
+    if (toolName == "save_project_twin") {
+        if (resObj.contains("minimal_example")) {
+            return tr("Схема Building IR v1");
+        }
+        return tr("Двойник сохранён: этажей %1, стен %2, помещений %3")
+            .arg(resObj.value("levels_count").toInt(0))
+            .arg(resObj.value("walls_count").toInt(0))
+            .arg(resObj.value("rooms_count").toInt(0));
+    }
+
     if (toolName == "slice_ifc_to_dwg") {
         return tr("2D-нарезка: планов %1, разрезов %2, фасадов %3")
             .arg(resObj.value("sliced_plans_count").toInt(0))
@@ -12141,6 +12151,13 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
 {
     if (!mBusy) {
         return;
+    }
+
+    if (tc.name == QLatin1String("save_project_twin") &&
+        toolResult.value(QStringLiteral("ok")).toBool() &&
+        !tc.arguments.value(QStringLiteral("get_schema")).toBool(false)) {
+        mInjectedFolderTwinSig.clear();
+        mAttachedFolderTwinStatus.clear();
     }
 
     // Progressive tool group auto-expansion (monotonic union: never drops tools mid-conversation!)

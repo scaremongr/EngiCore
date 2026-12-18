@@ -11096,15 +11096,33 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     QVERIFY(foundInBimGip);
     QCOMPARE(cadHardCount, 6);
 
-    // 2. Prepare isolated BENCH_HOUSE vertical-slice workspace
+    // 2. Prepare isolated BENCH_HOUSE natural-language-only workspace (NO pre-existing JSON, NO tool names in prompt!)
     const QString workDir = tmp.filePath(QStringLiteral("bench_house_ws"));
     QStringList prompts, exts;
     QJsonObject meta;
     QVERIFY2(AiEvalEngine::prepareFixturesForCase(
         QStringLiteral("bench_house"), workDir, prompts, exts, meta, &err), qPrintable(err));
     QVERIFY(!prompts.isEmpty());
+    QVERIFY(!exts.contains(QStringLiteral("json")));
+    QCOMPARE(meta.value(QStringLiteral("natural_language_only")).toBool(false), true);
     const QString twinPath = meta.value(QStringLiteral("twin_path")).toString();
-    QVERIFY(QFileInfo::exists(twinPath));
+    QVERIFY(!QFileInfo::exists(twinPath));
+    QVERIFY(AiProjectTwinSync::findProjectTwinInFolder(workDir, true).isEmpty());
+
+    const QString p0 = prompts.first();
+    QVERIFY(!p0.contains(QLatin1String("project_twin.json"), Qt::CaseInsensitive));
+    QVERIFY(!p0.contains(QLatin1String("validate_project_twin"), Qt::CaseInsensitive));
+    QVERIFY(!p0.contains(QLatin1String("build_dwg_from_twin"), Qt::CaseInsensitive));
+    QVERIFY(!p0.contains(QLatin1String("build_ifc_from_twin"), Qt::CaseInsensitive));
+    QVERIFY(!p0.contains(QLatin1String("propagate_project_changes"), Qt::CaseInsensitive));
+
+    // Verify natural-language prompt unlocks all required tool groups automatically
+    const QSet<QString> autoGroups = AiAgentService::detectToolGroupsForContext(p0, {});
+    QVERIFY(autoGroups.contains(QStringLiteral("bim")));
+    QVERIFY(autoGroups.contains(QStringLiteral("dwg_edit")));
+    QVERIFY(autoGroups.contains(QStringLiteral("word")));
+    QVERIFY(autoGroups.contains(QStringLiteral("excel")));
+    QVERIFY(autoGroups.contains(QStringLiteral("expertise_pdf")));
 
     const QString ar1Dwg = meta.value(QStringLiteral("expected_ar1_dwg")).toString();
     const QString ar2Dwg = meta.value(QStringLiteral("expected_ar2_dwg")).toString();
@@ -11119,7 +11137,35 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     AiAgentService svc;
     const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
 
-    // 3. Build complete vertical-slice deliverables: AR1, AR2, Section+Facades, IFC4, KR, EOM, XLSX, DOCX, PDF
+    // 3. Simulate autonomous LLM authoring project_twin.json via save_project_twin tool (loaded from pilot example JSON)
+    QString pilotExamplePath;
+    for (const QString &start : {QDir::currentPath(), QCoreApplication::applicationDirPath()}) {
+        QDir d(start);
+        for (int up = 0; up < 7; ++up) {
+            const QString cand = d.filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json"));
+            if (QFileInfo::exists(cand)) {
+                pilotExamplePath = QFileInfo(cand).canonicalFilePath();
+                break;
+            }
+            if (!d.cdUp()) break;
+        }
+        if (!pilotExamplePath.isEmpty()) break;
+    }
+    QVERIFY2(!pilotExamplePath.isEmpty(), "examples/house_2f_pilot/00_Brief/project_twin.example.json not found");
+    AiBuildingIr seedIr;
+    QVERIFY2(AiBuildingIr::loadFromFile(pilotExamplePath, seedIr, &err), qPrintable(err));
+    const QJsonObject saveTwinResp = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), seedIr.toJson()},
+            {QStringLiteral("output_path"), twinPath}
+        },
+        trustedCtx);
+    QVERIFY2(saveTwinResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(saveTwinResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(twinPath));
+
+    // Build complete vertical-slice deliverables: AR1, AR2, Section+Facades, IFC4, KR, EOM, XLSX, DOCX, PDF
     struct FloorSpec {
         QString level;
         QString sheetNumber;
@@ -11178,12 +11224,19 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     QVERIFY2(ifcResp.value(QStringLiteral("ok")).toBool(false),
              qPrintable(QString::fromUtf8(QJsonDocument(ifcResp).toJson(QJsonDocument::Compact))));
 
-    AiBuildingIr ir;
-    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
-    for (const QString &id : {QStringLiteral("ar_plan_1f"), QStringLiteral("ar_plan_2f"), QStringLiteral("ar_sec_fac")}) {
-        QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, id, workDir, &err), qPrintable(err));
-    }
-    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+    const QJsonObject stampArResp = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{
+                QStringLiteral("ar_plan_1f"),
+                QStringLiteral("ar_plan_2f"),
+                QStringLiteral("ar_sec_fac")
+            }}
+        },
+        trustedCtx);
+    QVERIFY2(stampArResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(stampArResp).toJson(QJsonDocument::Compact))));
 
     const QJsonObject cascadeResp = svc.executeTool(
         QStringLiteral("propagate_project_changes"),
@@ -11222,12 +11275,21 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     QVERIFY2(albumResp.value(QStringLiteral("ok")).toBool(false),
              qPrintable(QString::fromUtf8(QJsonDocument(albumResp).toJson(QJsonDocument::Compact))));
 
-    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
-    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, QStringLiteral("album_pdf"), workDir, &err), qPrintable(err));
-    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+    const QJsonObject stampPdfResp = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{QStringLiteral("album_pdf")}}
+        },
+        trustedCtx);
+    QVERIFY2(stampPdfResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(stampPdfResp).toJson(QJsonDocument::Compact))));
     QVERIFY(QFileInfo::exists(boqXlsx));
     QVERIFY(QFileInfo::exists(pzDocx));
     QVERIFY(QFileInfo::exists(albumPdf));
+
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
 
     // 4. Positive verification: all 7 objective BENCH_HOUSE checks pass with quality >= 85 and 0 collisions
     AiEvalCaseReport repPass;
@@ -11244,6 +11306,22 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     QCOMPARE(repPass.checksPassed, 7);
     QVERIFY(repPass.dwgQualityScore >= 85);
     QCOMPARE(repPass.dwgPaperCollisions, 0);
+
+    // 4b. Dynamic discovery check: evaluator finds all deliverables inside project_root without canonical expected_* paths
+    {
+        QJsonObject dynMeta{
+            {QStringLiteral("project_root"), workDir},
+            {QStringLiteral("expected_code"), QStringLiteral("2026-ИЖС-01")},
+            {QStringLiteral("natural_language_only"), true}
+        };
+        AiEvalCaseReport repDyn;
+        repDyn.caseId = QStringLiteral("bench_house");
+        AiEvalEngine::evaluateCaseOutcome(repDyn.caseId, dynMeta, repDyn);
+        QVERIFY2(repDyn.passed, qPrintable(QStringLiteral("BENCH_HOUSE dynamic discovery failed: %1/%2")
+                                               .arg(repDyn.checksPassed).arg(repDyn.checksTotal)));
+        QCOMPARE(repDyn.checksTotal, 7);
+        QCOMPARE(repDyn.checksPassed, 7);
+    }
 
     // 5. Negative case 1: door_swing_conflict in Project Twin fails BENCH_HOUSE grading
     {

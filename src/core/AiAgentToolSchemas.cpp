@@ -1460,6 +1460,35 @@ QJsonArray AiAgentService::coreToolDefinitions()
         }));
 
     tools.append(makeToolDef(
+        "save_project_twin",
+        "Author, validate, update, or stamp a Building IR v1 project_twin.json from natural-language design decisions. Call with get_schema=true first if you need the compact schema and a minimal valid example. Refuses saving on validation errors or door_swing_conflict warnings (unless fail_on_door_conflict=false) and returns exact offending IDs so you can fix them.",
+        false, "bim",
+        QJsonObject{
+            {"get_schema", propBool("If true, return the compact Building IR v1 schema and a minimal valid example JSON without writing any file.")},
+            {"twin_json", propObject("Full Building IR v1 JSON object (supports both 2-layer datums/domain_data and flat grid/levels/walls/openings/rooms).")},
+            {"output_path", propString("Target path for project_twin.json (relative paths resolve against folder_path or project_root).")},
+            {"file_path", propString("Path to existing project_twin.json for incremental artifact registration/stamping (or alias for output_path).")},
+            {"folder_path", propString("Optional project folder; defaults output_path to <folder_path>/00_Brief/project_twin.json or locates an existing twin for incremental updates.")},
+            {"project_root", propString("Optional project root folder used to resolve relative paths when stamping artifacts.")},
+            {"register_artifacts", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"logical_id", itemStr()},
+                    {"path", itemStr()},
+                    {"kind", itemStr()},
+                    {"depends_on", itemArrStr()}
+                })},
+                {"description", "Upsert artifact entries in artifacts[] (deduplicated case-insensitively by logical_id)."}
+            }},
+            {"stamp_synced_logical_ids", QJsonObject{
+                {"type", "array"},
+                {"items", itemStr()},
+                {"description", "Stamp listed logical_id entries as IN_SYNC against current model SHA-256 and on-disk file SHA-256 (pass ['*'] to stamp all existing on-disk declared artifacts)."}
+            }},
+            {"fail_on_door_conflict", propBool("Refuse saving if validator detects any door_swing_conflict warnings (default true).")}
+        }));
+
+    tools.append(makeToolDef(
         "diff_project_twin",
         "Compute engineering semantic diff between two Building IR v1 versions (axes_changed, levels_changed, elements_added/removed/modified, derived_deltas for room areas/wall lengths/loads, and topologically ordered stale_artifacts[]).",
         true, "bim",

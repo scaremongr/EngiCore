@@ -326,6 +326,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("inspect_step_iges", "bim", E::ReadInput | E::CreateTempFile | E::ExternalProcess, false, false, "Inspect or convert 3D STEP/IGES files via optional external FreeCAD/OpenCASCADE CLI");
         list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect Building IR v1 project_twin.json and compact digest");
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
+        list << makeDesc("save_project_twin", "bim", E::ReadInput, false, false, "Author, validate, update, or stamp Building IR v1 project_twin.json (or inspect schema via get_schema=true)");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
         list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
@@ -746,6 +747,14 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         if (hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("save_project_twin")) {
+        if (normalizedArgs.value(QStringLiteral("get_schema")).toBool(false)) {
+            return AiToolEffect::ReadInput;
+        }
+        eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         return eff;
     }
 
