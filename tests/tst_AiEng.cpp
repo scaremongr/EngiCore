@@ -1,10 +1,15 @@
+#include "AiAgentService.h"
 #include "AiBimEngine.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
+#include "AiToolAccessPolicy.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiCrossSourceLinker.h"
+#include "engineering/AiIfc2dSlicer.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
+#include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcRevisionDiffer.h"
@@ -12,13 +17,16 @@
 #include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiSpatialClashEngine.h"
+#include "twin/AiBuildingIr.h"
 
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -40,6 +48,9 @@ private slots:
     void testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol();
     void testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks();
     void testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip();
+    void testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip();
+    void testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg();
+    void testBim3d03Ifc3dHeadlessMultiViewVisionRenderer();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -1180,6 +1191,527 @@ void tst_AiEng::testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip(
     const AiBcfExportResult badVer = AiBcfIssueExporter::exportBcfZip(
         QDir(tmp.path()).filePath(QStringLiteral("bad.bcfzip")), {topic}, QStringLiteral("1.0"));
     QVERIFY(!badVer.ok);
+}
+
+namespace {
+
+AiBuildingIr makeSynthetic2fHouseIr()
+{
+    AiBuildingIr ir;
+    ir.schemaVersion = AiBuildingIr::kSupportedSchemaVersion;
+    ir.domain = QStringLiteral("aec_building_v1");
+    ir.usesTwoLayerLayout = true;
+    ir.project.code = QStringLiteral("2026-BIM3D-01");
+    ir.project.name = QStringLiteral("Коттедж 2 этажа (BIM3D)");
+    ir.project.stage = QStringLiteral("П");
+    ir.project.units = QStringLiteral("mm");
+    ir.project.standardsProfile = QStringLiteral("RU_GOST");
+    ir.project.hasTotalAreaM2 = true;
+    ir.project.totalAreaM2 = 96.0;
+
+    ir.grid.x = {
+        AiGridAxis{QStringLiteral("1"), 0.0},
+        AiGridAxis{QStringLiteral("2"), 4000.0},
+        AiGridAxis{QStringLiteral("3"), 8000.0}
+    };
+    ir.grid.y = {
+        AiGridAxis{QStringLiteral("А"), 0.0},
+        AiGridAxis{QStringLiteral("Б"), 6000.0}
+    };
+
+    ir.levels = {
+        AiBuildingLevel{QStringLiteral("L1"), QStringLiteral("1 этаж"), 0.0, 200.0, 3000.0},
+        AiBuildingLevel{QStringLiteral("L2"), QStringLiteral("2 этаж"), 3000.0, 200.0, 2800.0}
+    };
+
+    ir.wallTypes = {
+        AiWallType{QStringLiteral("WT_EXT"), 300.0, true, QStringLiteral("Газобетон D500"), QStringLiteral("IR_Стены_Наруж")},
+        AiWallType{QStringLiteral("WT_INT"), 150.0, false, QStringLiteral("Гипсоблок"), QStringLiteral("IR_Перегородки")}
+    };
+
+    auto anc = [](const QString &ax, const QString &ay, double dx = 0.0, double dy = 0.0) {
+        AiAxisAnchor a;
+        a.axisX = ax;
+        a.axisY = ay;
+        a.dxMm = dx;
+        a.dyMm = dy;
+        a.hasDx = (std::abs(dx) > 1e-6);
+        a.hasDy = (std::abs(dy) > 1e-6);
+        return a;
+    };
+
+    ir.walls = {
+        AiBuildingWall{QStringLiteral("W_L1_S"), QStringLiteral("L1"), QStringLiteral("WT_EXT"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("3"), QStringLiteral("А")), QString()},
+        AiBuildingWall{QStringLiteral("W_L1_N"), QStringLiteral("L1"), QStringLiteral("WT_EXT"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("3"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W_L1_W"), QStringLiteral("L1"), QStringLiteral("WT_EXT"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("1"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W_L1_E"), QStringLiteral("L1"), QStringLiteral("WT_EXT"), anc(QStringLiteral("3"), QStringLiteral("А")), anc(QStringLiteral("3"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W_L1_MID"), QStringLiteral("L1"), QStringLiteral("WT_INT"), anc(QStringLiteral("2"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W_L2_S"), QStringLiteral("L2"), QStringLiteral("WT_EXT"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("3"), QStringLiteral("А")), QString()},
+        AiBuildingWall{QStringLiteral("W_L2_N"), QStringLiteral("L2"), QStringLiteral("WT_EXT"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("3"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W_L2_W"), QStringLiteral("L2"), QStringLiteral("WT_EXT"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("1"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W_L2_E"), QStringLiteral("L2"), QStringLiteral("WT_EXT"), anc(QStringLiteral("3"), QStringLiteral("А")), anc(QStringLiteral("3"), QStringLiteral("Б")), QString()}
+    };
+
+    ir.openings = {
+        AiBuildingOpening{QStringLiteral("WIN_1"), QStringLiteral("ОК-1"), QStringLiteral("window"), QStringLiteral("W_L1_S"), 1200.0, 1500.0, 1400.0, 900.0, QString()},
+        AiBuildingOpening{QStringLiteral("DR_1"), QStringLiteral("Д-1"), QStringLiteral("door"), QStringLiteral("W_L1_MID"), 2200.0, 900.0, 2100.0, 0.0, QStringLiteral("left")},
+        AiBuildingOpening{QStringLiteral("WIN_2"), QStringLiteral("ОК-2"), QStringLiteral("window"), QStringLiteral("W_L2_S"), 1200.0, 1500.0, 1400.0, 900.0, QString()}
+    };
+
+    AiBuildingShaft stair;
+    stair.id = QStringLiteral("STAIR_1");
+    stair.kind = QStringLiteral("stair");
+    stair.levels = QStringList{QStringLiteral("L1"), QStringLiteral("L2")};
+    stair.anchor = anc(QStringLiteral("2"), QStringLiteral("А"), 300.0, 300.0);
+    stair.widthMm = 1800.0;
+    stair.depthMm = 2400.0;
+    ir.shafts.append(stair);
+
+    auto makeRoom = [&](const QString &id, const QString &num, const QString &name, const QString &lvl,
+                        const QString &x0, const QString &y0, const QString &x1, const QString &y1, double areaM2) {
+        AiBuildingRoom r;
+        r.id = id;
+        r.number = num;
+        r.name = name;
+        r.level = lvl;
+        r.boundsAxes.valid = true;
+        r.boundsAxes.minAnchor = anc(x0, y0);
+        r.boundsAxes.maxAnchor = anc(x1, y1);
+        r.areaM2 = areaM2;
+        return r;
+    };
+    ir.rooms = {
+        makeRoom(QStringLiteral("RM_101"), QStringLiteral("101"), QStringLiteral("Гостиная"), QStringLiteral("L1"), QStringLiteral("1"), QStringLiteral("А"), QStringLiteral("2"), QStringLiteral("Б"), 24.0),
+        makeRoom(QStringLiteral("RM_102"), QStringLiteral("102"), QStringLiteral("Котельная"), QStringLiteral("L1"), QStringLiteral("2"), QStringLiteral("А"), QStringLiteral("3"), QStringLiteral("Б"), 24.0),
+        makeRoom(QStringLiteral("RM_201"), QStringLiteral("201"), QStringLiteral("Спальня"), QStringLiteral("L2"), QStringLiteral("1"), QStringLiteral("А"), QStringLiteral("3"), QStringLiteral("Б"), 48.0)
+    };
+
+    ir.roof.present = true;
+    ir.roof.type = QStringLiteral("gable");
+    ir.roof.baseLevel = QStringLiteral("L2");
+    ir.roof.ridgeElevationMm = 7400.0;
+    ir.roof.slopeDeg = 22.0;
+    ir.roof.overhangMm = 500.0;
+    ir.roof.ridgeAxis = QStringLiteral("x");
+
+    AiElectricalPanel panel;
+    panel.id = QStringLiteral("PANEL_1");
+    panel.name = QStringLiteral("ЩР-1");
+    panel.level = QStringLiteral("L1");
+    panel.hostWallId = QStringLiteral("W_L1_MID");
+    panel.offsetMm = 800.0;
+    panel.voltageV = 400.0;
+    panel.mainBreaker = QStringLiteral("C32");
+    panel.groups.append(AiElectricalGroup{QStringLiteral("GR_1"), QStringLiteral("Освещение"), 2.5, 230.0, QStringLiteral("C16"), QStringLiteral("ВВГнг 3x1.5")});
+    ir.mep.present = true;
+    ir.mep.electricalPanels.append(panel);
+
+    return ir;
+}
+
+} // namespace
+
+void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const AiBuildingIr ir = makeSynthetic2fHouseIr();
+    const AiIrValidationReport valRep = ir.validate();
+    QVERIFY2(valRep.ok, qPrintable(QString::fromUtf8(QJsonDocument(valRep.toJson()).toJson(QJsonDocument::Compact))));
+
+    // 1. Direct C++ build -> IFC4 STEP
+    const QString ifcPath = QDir(tmp.path()).filePath(QStringLiteral("house_2f_bim3d01.ifc"));
+    AiIfcBuildOptions buildOpts;
+    buildOpts.outputPath = ifcPath;
+    buildOpts.schema = QStringLiteral("IFC4");
+
+    AiIfcBuildResult buildRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(ir, buildOpts, buildRes), qPrintable(buildRes.error));
+    QVERIFY(buildRes.ok);
+    QVERIFY(QFileInfo::exists(ifcPath) && QFileInfo(ifcPath).size() > 2048);
+    QCOMPARE(buildRes.storeyCount, 2);
+    QCOMPARE(buildRes.wallCount, 9);
+    QCOMPARE(buildRes.openingVoidCount, 3);
+    QCOMPARE(buildRes.windowCount, 2);
+    QCOMPARE(buildRes.doorCount, 1);
+    QCOMPARE(buildRes.stairCount, 1);
+    QCOMPARE(buildRes.slabCount, 2);
+    QCOMPARE(buildRes.roofCount, 1);
+    QCOMPARE(buildRes.spaceCount, 3);
+    QCOMPARE(buildRes.mepCount, 1);
+
+    // 2. MGE / SP 333 Audit -> 100/100 green traffic light, 0 errors, 0 warnings!
+    const QJsonObject auditResp = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), ifcPath}});
+    QVERIFY2(auditResp.value(QStringLiteral("ok")).toBool(), qPrintable(auditResp.value(QStringLiteral("error")).toString()));
+    const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(auditRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
+    QCOMPARE(auditRes.value(QStringLiteral("error_count")).toInt(-1), 0);
+    QCOMPARE(auditRes.value(QStringLiteral("warning_count")).toInt(-1), 0);
+    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 100);
+    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("green"));
+    QCOMPARE(auditRes.value(QStringLiteral("mge_ready")).toBool(false), true);
+
+    // 3. AiIfcModelIndex load + UTF-16BE Cyrillic decode + C++/C# Parity
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    QVERIFY(idx.diagnostics().missingReferenceIds.isEmpty());
+    QVERIFY(idx.diagnostics().duplicateGlobalIds.isEmpty());
+    QVERIFY(idx.diagnostics().placementCycleIds.isEmpty());
+    QVERIFY(idx.diagnostics().unknownClasses.isEmpty());
+    QCOMPARE(idx.storeys().size(), 2);
+
+    bool foundLivingRoom = false;
+    bool foundBoilerRoom = false;
+    for (const AiIfcIndexedElement &el : idx.elements()) {
+        if (el.ifcClass == QLatin1String("IFCSPACE")) {
+            if (el.longName == QStringLiteral("Гостиная")) foundLivingRoom = true;
+            if (el.longName == QStringLiteral("Котельная")) foundBoilerRoom = true;
+        }
+    }
+    QVERIFY(foundLivingRoom);
+    QVERIFY(foundBoilerRoom);
+
+    const AiIfcParityReport parity = AiIfcModelIndex::compareCppAndCSharpInspect(ifcPath);
+    QVERIFY2(parity.ok, qPrintable(parity.errorMessage + QStringLiteral(" ") + parity.discrepancies.join(QStringLiteral(","))));
+    QCOMPARE(parity.schemaCpp, QStringLiteral("IFC4"));
+    QCOMPARE(parity.storeyCountCpp, 2);
+    QCOMPARE(parity.spaceCountCpp, 3);
+
+    // 4. AiIfcGeometryProvider exact extraction & opening subtraction
+    const AiIfcGeometryProviderReport geom = AiIfcGeometryProvider::extractFromIfcFile(ifcPath, idx);
+    QVERIFY2(geom.ok, qPrintable(geom.errorMessage));
+    QVERIFY(geom.exactCount >= 18);
+    QCOMPARE(geom.unsupportedCount, 0);
+    QCOMPARE(geom.missingCount, 0);
+    QVERIFY(geom.openingsSubtractedCount >= 3);
+
+    bool foundSubtractedWall = false;
+    QList<AiSpatialElement> arWalls;
+    for (const AiIfcIndexedElement &el : idx.elements()) {
+        const AiIfcElementGeometry *g = geom.findByStepId(el.address.stepId);
+        QVERIFY(g != nullptr);
+        QVERIFY(g->worldBounds.valid);
+        if (el.ifcClass == QLatin1String("IFCWALL")) {
+            AiSpatialElement se;
+            se.elementId = el.address.globalId;
+            se.discipline = QStringLiteral("AR");
+            se.name = el.name;
+            se.worldBounds = g->worldBounds;
+            se.geometryAccuracy = g->accuracy;
+            for (const AiIfcGeometryOpeningCut &cut : g->openings) {
+                se.voidOpenings.append(cut.worldBox);
+            }
+            arWalls.append(se);
+            if (!g->openings.isEmpty() && g->netVolumeM3 < g->grossVolumeM3) {
+                foundSubtractedWall = true;
+            }
+        }
+    }
+    QVERIFY(foundSubtractedWall);
+
+    // 5. AiSpatialClashEngine 3D clash detection directly against exported IFC geometry
+    AiSpatialElement pipeHit;
+    pipeHit.elementId = QStringLiteral("PIPE-CLASH");
+    pipeHit.discipline = QStringLiteral("MEP");
+    pipeHit.name = QStringLiteral("Pipe thru south wall");
+    pipeHit.worldBounds = AiAabb3d{true, {3.0, -0.5, 0.3}, {3.2, 0.5, 0.5}};
+    AiSpatialElement pipeClear;
+    pipeClear.elementId = QStringLiteral("PIPE-ABOVE");
+    pipeClear.discipline = QStringLiteral("MEP");
+    pipeClear.name = QStringLiteral("Pipe high above roof");
+    pipeClear.worldBounds = AiAabb3d{true, {3.0, -0.5, 10.0}, {3.2, 0.5, 10.2}};
+
+    const AiSpatialClashReport clashHit = AiSpatialClashEngine::checkDisciplines(arWalls, {pipeHit});
+    QVERIFY(clashHit.ok);
+    QVERIFY(clashHit.confirmedHardClashCount >= 1);
+
+    const AiSpatialClashReport clashClear = AiSpatialClashEngine::checkDisciplines(arWalls, {pipeClear});
+    QVERIFY(clashClear.ok);
+    QCOMPARE(clashClear.confirmedHardClashCount, 0);
+    QVERIFY(clashClear.separatedZCount >= 1);
+
+    // 6. Agent tool build_ifc_from_twin roundtrip (inline twin_json + policy checks)
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+
+    const QString toolIfc = QDir(tmp.path()).filePath(QStringLiteral("agent_roundtrip.ifc"));
+    const QJsonObject denied = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{{QStringLiteral("twin_json"), ir.toJson()}, {QStringLiteral("output_path"), toolIfc}},
+        roCtx);
+    QVERIFY(!denied.value(QStringLiteral("ok")).toBool(true));
+
+    const QJsonObject agentOk = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{{QStringLiteral("twin_json"), ir.toJson()}, {QStringLiteral("output_path"), toolIfc}},
+        pilotCtx);
+    QVERIFY2(agentOk.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(agentOk).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(toolIfc));
+    QCOMPARE(agentOk.value(QStringLiteral("result")).toObject()
+                 .value(QStringLiteral("audit_summary")).toObject()
+                 .value(QStringLiteral("traffic_light")).toString(),
+             QStringLiteral("green"));
+
+    // 7. Error & boundary cases: invalid IR, unsupported schema, missing twin file, generic_v1 nodes
+    AiBuildingIr badIr = ir;
+    badIr.project.code.clear();
+    AiIfcBuildResult badRes;
+    QCOMPARE(AiIfcBuilder::buildFromBuildingIr(badIr, buildOpts, badRes), false);
+    QVERIFY(!badRes.error.isEmpty());
+
+    AiIfcBuildOptions badSchemaOpts = buildOpts;
+    badSchemaOpts.schema = QStringLiteral("STEP_AP214");
+    badSchemaOpts.outputPath = QDir(tmp.path()).filePath(QStringLiteral("bad_schema.ifc"));
+    QCOMPARE(AiIfcBuilder::buildFromBuildingIr(ir, badSchemaOpts, badRes), false);
+
+    QCOMPARE(AiIfcBuilder::buildFromTwinFile(QDir(tmp.path()).filePath(QStringLiteral("missing_twin.json")),
+                                             buildOpts, badRes),
+             false);
+
+    AiBuildingIr genericIr;
+    genericIr.schemaVersion = 1;
+    genericIr.domain = QStringLiteral("generic_v1");
+    genericIr.project.code = QStringLiteral("GEN-BIM-1");
+    genericIr.project.name = QStringLiteral("Non-AEC Test");
+    genericIr.nodes = QJsonArray{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("N1")}, {QStringLiteral("kind"), QStringLiteral("cabinet")},
+                    {QStringLiteral("props"), QJsonObject{{QStringLiteral("width_mm"), 800.0}, {QStringLiteral("depth_mm"), 600.0}, {QStringLiteral("height_mm"), 2000.0}}}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("N2")}, {QStringLiteral("kind"), QStringLiteral("rack")},
+                    {QStringLiteral("props"), QJsonObject{{QStringLiteral("width_mm"), 1000.0}, {QStringLiteral("depth_mm"), 700.0}, {QStringLiteral("height_mm"), 1800.0}}}}
+    };
+    const QString genIfc = QDir(tmp.path()).filePath(QStringLiteral("generic_nodes.ifc"));
+    AiIfcBuildOptions genOpts;
+    genOpts.outputPath = genIfc;
+    AiIfcBuildResult genRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(genericIr, genOpts, genRes), qPrintable(genRes.error));
+    QCOMPARE(genRes.proxyCount, 2);
+    const QJsonObject genAudit = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), genIfc}});
+    QVERIFY(genAudit.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(genAudit.value(QStringLiteral("result")).toObject().value(QStringLiteral("mge_ready")).toBool(), true);
+}
+
+void tst_AiEng::testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = QDir(tmp.path()).filePath(QStringLiteral("house_for_slice.ifc"));
+    AiIfcBuildOptions buildOpts;
+    buildOpts.outputPath = ifcPath;
+    AiIfcBuildResult buildRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(makeSynthetic2fHouseIr(), buildOpts, buildRes), qPrintable(buildRes.error));
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+
+    // 1. Default 6 views (1 plan + 1 section + 4 orthogonal facades) multi-sheet RU_GOST DWG
+    const QString allDwg = QDir(tmp.path()).filePath(QStringLiteral("ifc_all_6views.dwg"));
+    const QJsonObject resAll = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_path"), allDwg},
+            {QStringLiteral("also_render_preview"), true}
+        },
+        pilotCtx);
+    QVERIFY2(resAll.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(resAll).toJson(QJsonDocument::Compact))));
+    const QJsonObject resAllObj = resAll.value(QStringLiteral("result")).toObject();
+    QCOMPARE(resAllObj.value(QStringLiteral("sliced_plans_count")).toInt(), 1);
+    QCOMPARE(resAllObj.value(QStringLiteral("sliced_sections_count")).toInt(), 1);
+    QCOMPARE(resAllObj.value(QStringLiteral("sliced_facades_count")).toInt(), 4);
+    QVERIFY(resAllObj.value(QStringLiteral("total_sliced_elements")).toInt() > 10);
+    QVERIFY(QFileInfo::exists(allDwg) && QFileInfo(allDwg).size() > 2048);
+
+    const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), allDwg}});
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(false), qPrintable(insp.value(QStringLiteral("error")).toString()));
+    const QJsonObject inspObj = insp.value(QStringLiteral("result")).toObject();
+    QVERIFY(inspObj.value(QStringLiteral("layouts")).toArray().size() >= 6);
+
+    // 2. Boundary: slice ALL storeys horizontal plans (+1.2 m & +4.2 m)
+    const QString plansDwg = QDir(tmp.path()).filePath(QStringLiteral("ifc_all_storeys_plans.dwg"));
+    const QJsonObject resPlans = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_path"), plansDwg},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("plan")}},
+            {QStringLiteral("storey"), QStringLiteral("ALL")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(resPlans.value(QStringLiteral("ok")).toBool(false), qPrintable(resPlans.value(QStringLiteral("error")).toString()));
+    QCOMPARE(resPlans.value(QStringLiteral("result")).toObject().value(QStringLiteral("sliced_plans_count")).toInt(), 2);
+    QVERIFY(QFileInfo::exists(plansDwg) && QFileInfo(plansDwg).size() > 2048);
+
+    // 3. Single-sheet ISO_GENERIC section + facade bundle
+    const QString singleIsoDwg = QDir(tmp.path()).filePath(QStringLiteral("ifc_iso_single.dwg"));
+    const QJsonObject resIso = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_path"), singleIsoDwg},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("section"), QStringLiteral("facade_south")}},
+            {QStringLiteral("standards_profile"), QStringLiteral("ISO_GENERIC")},
+            {QStringLiteral("layout_mode"), QStringLiteral("single_sheet")},
+            {QStringLiteral("section_axis"), QStringLiteral("x")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(resIso.value(QStringLiteral("ok")).toBool(false), qPrintable(resIso.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo::exists(singleIsoDwg) && QFileInfo(singleIsoDwg).size() > 2048);
+
+    // 4. Error & negative cases: missing file, mechanical STEP AP214, invalid view name, invalid section axis
+    QCOMPARE(svc.executeTool(QStringLiteral("slice_ifc_to_dwg"),
+                             QJsonObject{{QStringLiteral("file_path"), QDir(tmp.path()).filePath(QStringLiteral("missing.ifc"))},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("no.dwg"))}},
+                             pilotCtx).value(QStringLiteral("ok")).toBool(true),
+             false);
+
+    const QString ap214Path = QDir(tmp.path()).filePath(QStringLiteral("mech_slice.stp"));
+    QString ioErr;
+    QVERIFY2(AiIfcSyntheticCorpus::writeMechanicalStepAp214(ap214Path, &ioErr), qPrintable(ioErr));
+    QCOMPARE(svc.executeTool(QStringLiteral("slice_ifc_to_dwg"),
+                             QJsonObject{{QStringLiteral("file_path"), ap214Path},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("no2.dwg"))}},
+                             pilotCtx).value(QStringLiteral("ok")).toBool(true),
+             false);
+
+    QCOMPARE(svc.executeTool(QStringLiteral("slice_ifc_to_dwg"),
+                             QJsonObject{{QStringLiteral("file_path"), ifcPath},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("no3.dwg"))},
+                                         {QStringLiteral("views"), QJsonArray{QStringLiteral("invalid_view")}}},
+                             pilotCtx).value(QStringLiteral("ok")).toBool(true),
+             false);
+
+    QCOMPARE(svc.executeTool(QStringLiteral("slice_ifc_to_dwg"),
+                             QJsonObject{{QStringLiteral("file_path"), ifcPath},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("no4.dwg"))},
+                                         {QStringLiteral("views"), QJsonArray{QStringLiteral("section")}},
+                                         {QStringLiteral("section_axis"), QStringLiteral("z")}},
+                             pilotCtx).value(QStringLiteral("ok")).toBool(true),
+             false);
+}
+
+void tst_AiEng::testBim3d03Ifc3dHeadlessMultiViewVisionRenderer()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = QDir(tmp.path()).filePath(QStringLiteral("house_3d_render.ifc"));
+    AiIfcBuildOptions buildOpts;
+    buildOpts.outputPath = ifcPath;
+    AiIfcBuildResult buildRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(makeSynthetic2fHouseIr(), buildOpts, buildRes), qPrintable(buildRes.error));
+
+    // 1. Direct AiIfc3dScene loading & interactive queries
+    AiIfc3dScene scene;
+    QString err;
+    QVERIFY2(scene.loadFromIfcFile(ifcPath, &err), qPrintable(err));
+    QVERIFY(scene.isValid());
+    QVERIFY(scene.elementCount() >= 18);
+    QCOMPARE(scene.storeys().size(), 2);
+    QVERIFY(scene.bounds().valid);
+
+    // 2. Agent tool render_ifc_views multi-angle Vision PNG export (6 views)
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    const QString pngDir = QDir(tmp.path()).filePath(QStringLiteral("vision_pngs"));
+
+    const QJsonObject renderResp = svc.executeTool(
+        QStringLiteral("render_ifc_views"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_dir"), pngDir},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("iso_sw"), QStringLiteral("section_z"),
+                                                 QStringLiteral("south"), QStringLiteral("north"),
+                                                 QStringLiteral("west"), QStringLiteral("east")}},
+            {QStringLiteral("width"), 640},
+            {QStringLiteral("height"), 480}
+        },
+        pilotCtx);
+    QVERIFY2(renderResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(renderResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject renderRes = renderResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(renderRes.value(QStringLiteral("rendered_count")).toInt(), 6);
+
+    QImage isoImg;
+    QImage secImg;
+    for (const QJsonValue &vv : renderRes.value(QStringLiteral("views")).toArray()) {
+        const QJsonObject vo = vv.toObject();
+        const QString pPath = vo.value(QStringLiteral("png_path")).toString();
+        QVERIFY(QFileInfo::exists(pPath));
+        QImage loaded(pPath);
+        QVERIFY(!loaded.isNull());
+        QCOMPARE(loaded.width(), 640);
+        QCOMPARE(loaded.height(), 480);
+        if (vo.value(QStringLiteral("view")).toString() == QLatin1String("iso_sw")) isoImg = loaded;
+        if (vo.value(QStringLiteral("view")).toString() == QLatin1String("section_z")) secImg = loaded;
+    }
+    QVERIFY(!isoImg.isNull() && !secImg.isNull());
+    QVERIFY(isoImg != secImg);
+
+    QSet<QRgb> distinctCols;
+    for (int y = 0; y < isoImg.height(); y += 8) {
+        for (int x = 0; x < isoImg.width(); x += 8) {
+            distinctCols.insert(isoImg.pixel(x, y));
+        }
+    }
+    QVERIFY(distinctCols.size() > 8);
+
+    // 3. Storey visibility filter changes rendered image & hitTest picks element
+    AiIfc3dRenderOptions optsAll;
+    optsAll.widthPx = 640;
+    optsAll.heightPx = 480;
+    optsAll.camera = AiIfc3dCamera::fromPreset(QStringLiteral("iso_sw"));
+    const QImage fullImg = scene.render(optsAll);
+
+    AiIfc3dRenderOptions optsHideL2 = optsAll;
+    optsHideL2.hiddenStoreys.insert(scene.storeys().last().first);
+    const QImage hiddenImg = scene.render(optsHideL2);
+    QVERIFY(fullImg != hiddenImg);
+
+    AiIfc3dHitResult hit;
+    for (int y = 120; y <= 360 && !hit.hit; y += 20) {
+        for (int x = 160; x <= 480 && !hit.hit; x += 20) {
+            hit = scene.hitTest(QPointF(x, y), optsAll);
+        }
+    }
+    QVERIFY(hit.hit);
+    QVERIFY(!hit.globalId.isEmpty());
+    QVERIFY(!hit.ifcClass.isEmpty());
+
+    // 4. Policy effect check: read-only without output_dir vs ExportFile with output_dir
+    const QJsonArray defs = AiAgentService::coreToolDefinitions();
+    QVERIFY(!AiToolAccessPolicy::evaluateEffects(QStringLiteral("render_ifc_views"),
+                                                 QJsonObject{{QStringLiteral("file_path"), ifcPath}}, defs)
+                 .testFlag(AiToolEffect::ExportFile));
+    QVERIFY(AiToolAccessPolicy::evaluateEffects(QStringLiteral("render_ifc_views"),
+                                                QJsonObject{{QStringLiteral("file_path"), ifcPath}, {QStringLiteral("output_dir"), pngDir}}, defs)
+                .testFlag(AiToolEffect::ExportFile));
+
+    // 5. Error & boundary cases: missing file, unsupported view, mechanical STEP, tiny resolution clamp
+    QCOMPARE(AiIfc3dScene::renderMultiViewPngs(QDir(tmp.path()).filePath(QStringLiteral("no.ifc")), pngDir, {})
+                 .value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(AiIfc3dScene::renderMultiViewPngs(ifcPath, pngDir, QStringList{QStringLiteral("invalid_angle_xyz")})
+                 .value(QStringLiteral("ok")).toBool(true),
+             false);
+
+    const QJsonObject clamped = AiIfc3dScene::renderMultiViewPngs(
+        ifcPath, QDir(tmp.path()).filePath(QStringLiteral("clamped")),
+        QStringList{QStringLiteral("top")}, 50, 50);
+    QVERIFY(clamped.value(QStringLiteral("ok")).toBool());
+    const QJsonObject clampedView = clamped.value(QStringLiteral("result")).toObject().value(QStringLiteral("views")).toArray().first().toObject();
+    QCOMPARE(clampedView.value(QStringLiteral("width")).toInt(), 240);
+    QCOMPARE(clampedView.value(QStringLiteral("height")).toInt(), 180);
 }
 
 QTEST_MAIN(tst_AiEng)

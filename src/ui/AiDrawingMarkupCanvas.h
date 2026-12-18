@@ -82,7 +82,19 @@ public:
     int mergeTileSnapPoints(const AiDrawingSceneTile &tile);
 
     void clearRuler();
+    bool setRulerWorldPoints(const QPointF &worldStart, const QPointF &worldEnd);
+    const QList<AiDrawingMeasurement> &measurements() const { return mMeasurements; }
+    const AiDrawingMeasurement &lastMeasurement() const { return mLastMeasurement; }
+    void clearMeasurements();
     QString lastMeasurementText() const { return mLastMeasureText; }
+
+    void setDiffOverlay(const AiDrawingDiffOverlay &overlay);
+    void clearDiffOverlay();
+    const AiDrawingDiffOverlay &diffOverlay() const { return mDiffOverlay; }
+    void setDiffOverlayVisible(bool visible);
+    bool isDiffOverlayVisible() const { return mShowDiffOverlay; }
+    void setDiffOverlayOpacity(double opacity);
+
     bool isDrawingPolygon() const { return mDrawing && mDraftTool == Tool::Polygon; }
     int draftPolygonVertexCount() const { return mDraftPolygonImg.size(); }
 
@@ -99,6 +111,7 @@ signals:
     void annotationDoubleClicked(int index);
     void entityToggledInSelected(int pickableIndex);
     void measurementUpdated(const QString &measureText);
+    void measurementRecorded(const AiDrawingMeasurement &measurement);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -132,6 +145,7 @@ private:
     void drawHdStatusBadge(class QPainter &p);
     void drawActiveDraft(class QPainter &p);
     void drawRulerOverlay(class QPainter &p);
+    void drawDiffOverlay(class QPainter &p);
 
     bool mDarkTheme = false;
     AiDrawingScene mScene;
@@ -189,11 +203,18 @@ private:
     QPolygonF mDraftPolygonImg;
     int mDraftRectEntityCount = 0;
 
-    // Persistent ruler state
+    // Persistent ruler state & measurement history
     bool mHasRuler = false;
     QPointF mRulerStartImg;
     QPointF mRulerEndImg;
     QString mLastMeasureText;
+    QList<AiDrawingMeasurement> mMeasurements;
+    AiDrawingMeasurement mLastMeasurement;
+
+    // Visual DWG Diff overlay state
+    AiDrawingDiffOverlay mDiffOverlay;
+    bool mShowDiffOverlay = true;
+    double mDiffOpacity = 0.72;
 };
 
 #endif // AIDRAWINGMARKUPCANVAS_H

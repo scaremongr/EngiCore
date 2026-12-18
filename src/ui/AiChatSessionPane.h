@@ -158,6 +158,13 @@ public:
                                            const QString &targetPath,
                                            const QStringList &attachedFolders,
                                            QString *errorOut = nullptr);
+    static QString buildAttachedFolderTwinDigestBlock(const QString &folderPath,
+                                                      int maxTokens = 1600,
+                                                      QString *twinPathOut = nullptr,
+                                                      bool *inSyncOut = nullptr,
+                                                      QString *statusBadgeOut = nullptr,
+                                                      QString *irSha256Out = nullptr,
+                                                      QString *errorOut = nullptr);
     void setAttachBarCollapsed(bool collapsed);
 
 signals:
@@ -429,6 +436,8 @@ private:
     QSet<int> mAnnouncedAttachedPlots;
     QSet<QString> mAnnouncedAttachedFiles;
     QSet<QString> mAnnouncedAttachedFolders;
+    QHash<QString, QString> mInjectedFolderTwinSig;
+    QHash<QString, QString> mAttachedFolderTwinStatus;
     QHash<QString, QJsonObject> mReadToolCache;
     QHash<int, QString> mActiveDwgDraftByPlotId; // Latest local DWG draft per plot_id for iterative multi-step editing
     QString activeDwgDraftPathForPlot(int plotId) const;

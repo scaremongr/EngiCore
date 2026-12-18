@@ -319,10 +319,17 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");
         list << makeDesc("extract_ifc_boq", "bim", E::ReadInput, false, true, "Extract IFC BOQ (optional XLSX export)");
         list << makeDesc("diff_ifc_models", "bim", E::ReadInput, false, true, "Compare two IFC models");
+        list << makeDesc("build_ifc_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Build OpenBIM IFC4 STEP model from project_twin.json");
+        list << makeDesc("slice_ifc_to_dwg", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Slice 3D IFC plans, sections, and facades to 2D DWG");
+        list << makeDesc("render_ifc_views", "bim", E::ReadInput | E::CreateTempFile, false, true, "Render headless multi-view PNGs from 3D IFC");
         list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect Building IR v1 project_twin.json and compact digest");
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
+        list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
+        list << makeDesc("project_2d_elevations_and_sections", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Generate 2D architectural section(s) and 4 orthogonal facades DWG from validated project_twin.json");
+        list << makeDesc("extract_twin_from_dwg", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Extract partial/full project_twin.json (datums, rooms, contours, blocks, tables) from existing DWG file(s)");
+        list << makeDesc("propagate_project_changes", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Execute or stage SYNC03 cascade updates from project_twin.json via AiDraftTransaction preserving non-IR_* user layers");
         list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
 
         // ── DWG analysis (AiDwgCore managed local CAD) ──────────────────────
@@ -629,6 +636,14 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         return eff;
     }
 
+    if (toolName == QLatin1String("render_ifc_views")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_dir") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
     if (toolName == QLatin1String("recalculate_excel_formulas")) {
         if (hasNonEmptyStr(normalizedArgs, "output_path") ||
             !normalizedArgs.value(QStringLiteral("edits")).toArray().isEmpty()) {
@@ -712,6 +727,22 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         return eff;
     }
 
+    if (toolName == QLatin1String("extract_twin_from_dwg")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("propagate_project_changes")) {
+        if (normalizedArgs.value(QStringLiteral("apply")).toBool(false)) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        } else if (normalizedArgs.value(QStringLiteral("stage_only")).toBool(false)) {
+            eff |= AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
     if (toolName == QLatin1String("publish_dwg_album")) {
         if (hasUploadTargetArgs(normalizedArgs, false)) {
             eff |= AiToolEffect::MutateProject;
@@ -771,11 +802,16 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         toolName == QLatin1String("fix_dwg_layers") ||
         toolName == QLatin1String("audit_purge_dwg") ||
         toolName == QLatin1String("modify_dwg_geometry") ||
-        toolName == QLatin1String("build_dwg_drawing")) {
+        toolName == QLatin1String("build_dwg_drawing") ||
+        toolName == QLatin1String("build_dwg_from_twin") ||
+        toolName == QLatin1String("project_2d_elevations_and_sections")) {
         if (normalizedArgs.value(QStringLiteral("use_autocad")).toBool(false)) {
             eff |= AiToolEffect::ExternalProcess;
         }
-        const bool projectIdIsUploadTarget = (toolName == QLatin1String("build_dwg_drawing"));
+        const bool projectIdIsUploadTarget =
+            (toolName == QLatin1String("build_dwg_drawing") ||
+             toolName == QLatin1String("build_dwg_from_twin") ||
+             toolName == QLatin1String("project_2d_elevations_and_sections"));
         if (hasUploadTargetArgs(normalizedArgs, projectIdIsUploadTarget)) {
             eff |= AiToolEffect::MutateProject;
         }

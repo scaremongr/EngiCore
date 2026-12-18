@@ -15,7 +15,7 @@ namespace AiDwgCore
     internal static class DwgAuditor
     {
         private static readonly Regex NormRefRegex = new Regex(
-            @"\b(?:ГОСТ\s*Р?|СП|СНиП|СанПиН|ПУЭ|РД|ТУ)\s*[\d\.\-–]+(?:\s*[-–]\s*\d{2,4})?",
+            @"(?:\b(?:ГОСТ\s*Р?|СП|СНиП|СанПиН|ПУЭ|РД|ТУ)\s*[\d\.\-–]+(?:\s*[-–]\s*\d{2,4})?|\b(?:ISO|EN|IEC|ASME|ASTM|ANSI|DIN|BS)\s*[A-Z]?\d[\d\.\-–]*(?:\s*[-–:]\s*\d{2,4})?)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly (Regex Pattern, string Message)[] OutdatedNorms =
@@ -37,6 +37,7 @@ namespace AiDwgCore
 
         public static JObject Audit(JObject req)
         {
+            var profile = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: true);
             var path = req.Value<string>("file_path") ?? "";
             var expectedCode = (req.Value<string>("expected_code") ?? "").Trim();
             var expectedSheet = (req.Value<string>("expected_sheet") ?? "").Trim();
@@ -342,6 +343,7 @@ namespace AiDwgCore
                 ["entities_on_defpoints"] = onDefpoints,
                 ["unused_layers_count"] = unusedLayers,
                 ["empty_title_attrs_count"] = emptyTitleAttrs,
+                ["standard_profile"] = profile.ToSummaryJson(),
                 ["referenced_norms"] = new JArray(referencedNorms.OrderBy(n => n).Take(60)),
                 ["issues"] = issues,
                 ["parser_warnings"] = new JArray(warnings)
@@ -353,8 +355,13 @@ namespace AiDwgCore
             if (string.IsNullOrWhiteSpace(tag)) return false;
             var t = tag.ToUpperInvariant();
             return t.Contains("ШИФР") || t.Contains("ОБОЗН") || t.Contains("CODE") || t.Contains("CIPHER") ||
+                   t.Contains("DOC_NO") || t.Contains("DWG_NO") || t.Contains("PROJECT") ||
+                   t.Contains("LEGAL_OWNER") || t.Contains("COMPANY") ||
                    t.Contains("ЛИСТ") || t.Contains("SHEET") || t.Contains("СТАД") || t.Contains("STAGE") ||
-                   t.Contains("НАИМ") || t.Contains("TITLE") || t.Contains("NAME") || t.Contains("ГИП") || t.Contains("GIP");
+                   t.Contains("НАИМ") || t.Contains("TITLE") || t.Contains("NAME") ||
+                   t.Contains("DRAWN") || t.Contains("CHECKED") || t.Contains("APPROVED") ||
+                   t.Contains("SCALE") || t.Contains("REV") || t.Contains("SIZE") ||
+                   t.Contains("ГИП") || t.Contains("GIP");
         }
     }
 }

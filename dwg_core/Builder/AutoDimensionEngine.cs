@@ -129,8 +129,11 @@ namespace AiDwgCore.Builder
 
             if (doDims)
             {
-                var dimLayer = GostStandards.EnsureLayer(doc, "СПДС_Размеры", 2, 0.18, "Continuous", true);
-                var dimStyle = GostStandards.EnsureGostDimStyle(doc, scaleDenom);
+                var dimStyle = GostStandards.ResolveActiveDimStyle(doc, scaleDenom);
+                string dimLayerName = (dimStyle != null && !dimStyle.Name.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase))
+                    ? "DIMENSIONS"
+                    : "СПДС_Размеры";
+                var dimLayer = GostStandards.EnsureLayer(doc, dimLayerName, 2, 0.18, "Continuous", true);
 
                 // Inspect already-present dimensions (e.g. from SpdsGridGenerator!) so auto_dimension
                 // NEVER overlaps existing grid/overall dimension chains or emits redundant duplicates!
@@ -289,15 +292,21 @@ namespace AiDwgCore.Builder
                 }
                 if (geomBounds.IsValid) fullBounds.Include(geomBounds);
 
+                var activeProf = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: false);
                 string reqFmt = (req.Value<string>("paper_format") ?? req.Value<string>("format") ?? "").Trim();
                 bool landscape = req.Value<bool?>("landscape") ?? (fullBounds.Width >= fullBounds.Height * 0.85);
+                if (string.IsNullOrEmpty(reqFmt) && !string.IsNullOrWhiteSpace(activeProf.DefaultPaperFormat) &&
+                    activeProf.StandardFamily.Equals("ASME_Y14", StringComparison.OrdinalIgnoreCase))
+                    reqFmt = activeProf.DefaultPaperFormat;
                 PickOptimalPaperAndScale(fullBounds, reqFmt, req.Value<string>("scale"), ref landscape, out chosenPaper, out chosenScale, mmPerUnit);
 
-                var sheetSpec = req["gost_sheet"] is JObject gs ? (JObject)gs.DeepClone() : new JObject();
-                sheetSpec["name"] = sheetSpec.Value<string>("name") ?? (req.Value<string>("sheet_name") ?? "Лист 1");
+                var sheetSpec = (req["gost_sheet"] as JObject ?? req["sheet"] as JObject)?.DeepClone() as JObject ?? new JObject();
+                sheetSpec["name"] = sheetSpec.Value<string>("name") ?? (req.Value<string>("sheet_name") ?? $"{activeProf.DefaultSheetNamePrefix ?? "Лист"} 1");
                 sheetSpec["format"] = chosenPaper;
                 sheetSpec["landscape"] = landscape;
                 sheetSpec["scale"] = GostStandards.FormatScaleLabel(chosenScale);
+                if (sheetSpec["standard_profile"] == null && req["standard_profile"] != null)
+                    sheetSpec["standard_profile"] = req["standard_profile"].DeepClone();
                 if (string.IsNullOrEmpty(sheetSpec.Value<string>("code")) && !string.IsNullOrEmpty(req.Value<string>("code")))
                     sheetSpec["code"] = req.Value<string>("code");
                 if (string.IsNullOrEmpty(sheetSpec.Value<string>("drawing_title")) && !string.IsNullOrEmpty(req.Value<string>("name")))

@@ -45,7 +45,7 @@
 | `UI01` | Главный экран `AiEngineer` только для работы с агентом | — | Готово | `app/AiStandaloneMainWindow.*`, `app/AiWorkspaceExplorer.*`, `src/ui/AiChatDockWidget.*` |
 | `UI02` | Контекстный просмотр артефактов из карточек чата | `UI01` | Готово | `src/ui/AiChatSessionPane.*`, `src/ui/AiTranscriptRenderer.*`, `src/ui/AiOfficeStudioWidget.cpp` |
 | `UI03` | Полировка UX подписок CLI (автопоиск, кэш моделей, вход) | — | Готово | `src/core/AiCliSubscriptionBackend.*`, `src/core/AiLlmClient.cpp`, `src/ui/AiSettingsDialog.cpp` |
-| `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + быстрый пресет `cad_hard` | `BENCH03` | К работе | `src/ui/AiEvalDialog.*` |
+| `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + 3D/Twin интеграция в GUI (`UI04-3D-TWIN`) | `BENCH03` | К работе *(Волна 2)* | `src/ui/AiEvalDialog.*`, `src/ui/AiIfc3dViewerWidget.*` |
 
 ### `UI01` · Очистка главного окна `AiEngineer` (Agent-First)
 - **Проблема:** сейчас в центре окна `AiStandaloneMainWindow` закреплены 5 вкладок (`Чат`, `Ведомость изменений`, `Аудит безопасности`, `База знаний`, `Office-студия`), из-за чего интерфейс перегружен ручными инструментами вместо агентного взаимодействия.
@@ -101,11 +101,11 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `GLOB01` | Слоёный системный промпт (`Core + Standard + Host`) | — | К работе | `src/core/AiDomainGuide.*`, `src/core/AiHostBridge.*`, `src/ui/AiChatSessionPane.cpp` |
-| `GLOB02` | Фильтрация инструментов по активному стандарту/хосту + де-VProjectизация | `GLOB01` | К работе | `src/core/AiAgentService.*`, `src/core/AiAgentToolSchemas.cpp`, `src/core/AiDwgEngine.cpp` |
-| `GLOB03` | Зарубежные рамки, штампы и размеры в `dwg_core` (**ISO / ASME / Imperial**) | `INT01`, `INT05` | К работе | `dwg_core/Builder/GostStandards.cs` → `DrawingStandards.cs`, `DwgBuilder.cs`, `DwgRenderer.cs` |
-| `GLOB04` | Нейтральный аудит и скоринг DWG под ISO / ASME / Universal | `GLOB03` | К работе | `dwg_core/Audit/DwgAuditor.cs`, `DwgDeepAuditor.cs`, `DrawingQualityScorer.cs` |
-| `GLOB05` | Чистая интеграция `VProject` поверх общего `AiCore` (промпт, ИБ, инструменты) | `GLOB01–GLOB02` | К работе | `docs/HOST_INTEGRATION_C01.md`, `AiHostBridge.h`, внешний адаптер `VProject` |
+| `GLOB01` | Слоёный системный промпт (`Core + Standard + Host`) | — | **Готово (`main`, `9f70259`)** | `src/core/AiDomainGuide.*`, `src/core/AiHostBridge.*`, `src/ui/AiChatSessionPane.cpp` |
+| `GLOB02` | Фильтрация инструментов по активному стандарту/хосту + де-VProjectизация | `GLOB01` | **Готово (`main`, `9f70259`)** | `src/core/AiAgentService.*`, `src/core/AiAgentToolSchemas.cpp`, `src/core/AiDwgEngine.cpp` |
+| `GLOB03` | Зарубежные рамки, штампы и размеры в `dwg_core` (**ISO / ASME / Imperial**) | `INT01`, `INT05` | **Готово (`main`, `9f70259`)** | `dwg_core/Core/DrawingStandardProfile.cs`, `GostStandards.cs`, `DwgBuilder.cs`, `DwgRenderer.cs` |
+| `GLOB04` | Нейтральный аудит и скоринг DWG под ISO / ASME / Universal | `GLOB03` | **Готово (`main`, `9f70259`)** | `dwg_core/Audit/DwgAuditor.cs`, `DwgDeepAuditor.cs`, `DrawingQualityScorer.cs` |
+| `GLOB05` | Чистая интеграция `VProject` поверх общего `AiCore` (промпт, ИБ, инструменты) | `GLOB01–GLOB02` | **Готово (`main`, `9f70259`)** | `docs/HOST_INTEGRATION_C01.md`, `AiHostBridge.h`, внешний адаптер `VProject` |
 
 ### `GLOB01` · Модульный системный промпт
 - Разделить системный промпт на 3 независимых слоя:

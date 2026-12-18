@@ -4392,6 +4392,529 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 passed.Add("bench04_scorer_top_issues_and_axis_no_false_crossing");
             }
 
+            // SYNC05-CORE: Industry-neutral Layer 1 universal 2D layout renderer
+            {
+                string sync05Dwg = Path.Combine(dir, "sync05_core_mech_layout.dwg");
+                var syncReq = new JObject
+                {
+                    ["op"] = "build_drawing",
+                    ["output_path"] = sync05Dwg,
+                    ["scale"] = "1:50",
+                    ["auto_resolve_overlaps"] = false,
+                    ["layout_scene"] = new JObject
+                    {
+                        ["scale_denom"] = 50.0,
+                        ["content_bounds_mm"] = new JArray(0, 0, 4500, 2800),
+                        ["datum_grid"] = new JObject
+                        {
+                            ["layer"] = "IR_Оси",
+                            ["x_axes"] = new JArray(
+                                new JObject { ["id"] = "A", ["coord_mm"] = 0 },
+                                new JObject { ["id"] = "B", ["coord_mm"] = 4500 }),
+                            ["y_axes"] = new JArray(
+                                new JObject { ["id"] = "1", ["coord_mm"] = 0 },
+                                new JObject { ["id"] = "2", ["coord_mm"] = 2800 })
+                        },
+                        ["boundary_elements"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "FRAME_SOUTH",
+                                ["kind"] = "segment",
+                                ["layer"] = "IR_Контуры",
+                                ["thickness_mm"] = 180.0,
+                                ["hatch_pattern"] = "ANSI31",
+                                ["hatch_layer"] = "IR_Штриховка",
+                                ["start_mm"] = new JArray(0, 0),
+                                ["end_mm"] = new JArray(4500, 0),
+                                ["cutouts"] = new JArray(
+                                    new JObject { ["id"] = "HATCH_DOOR", ["kind"] = "door", ["offset_mm"] = 1800, ["width_mm"] = 800 }),
+                                ["resolved_polygons_mm"] = new JArray(
+                                    new JArray(new JArray(-90, 90), new JArray(1800, 90), new JArray(1800, -90), new JArray(-90, -90)),
+                                    new JArray(new JArray(2600, 90), new JArray(4590, 90), new JArray(4590, -90), new JArray(2600, -90)))
+                            },
+                            new JObject
+                            {
+                                ["id"] = "FRAME_NORTH",
+                                ["kind"] = "segment",
+                                ["layer"] = "IR_Контуры",
+                                ["thickness_mm"] = 180.0,
+                                ["start_mm"] = new JArray(0, 2800),
+                                ["end_mm"] = new JArray(4500, 2800)
+                            }),
+                        ["clearance_envelopes"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "CLR_HATCH_DOOR",
+                                ["kind"] = "arc_sweep",
+                                ["layer"] = "IR_Зазоры",
+                                ["pivot_mm"] = new JArray(1800, 90),
+                                ["radius_mm"] = 800,
+                                ["start_angle_deg"] = 0,
+                                ["sweep_angle_deg"] = 90,
+                                ["leaf_angle_deg"] = 90
+                            },
+                            new JObject
+                            {
+                                ["id"] = "CLR_SERVICE",
+                                ["kind"] = "rect_zone",
+                                ["layer"] = "IR_Зазоры",
+                                ["rect_mm"] = new JArray(3200, 900, 4100, 1700)
+                            }),
+                        ["dimension_chains"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "DIM_X1",
+                                ["orientation"] = "horizontal",
+                                ["side"] = "bottom",
+                                ["tier"] = 1,
+                                ["layer"] = "IR_Размеры",
+                                ["anchor_coord_mm"] = 0,
+                                ["resolved_offset_coord_mm"] = -600,
+                                ["stations_mm"] = new JArray(0, 1800, 2600, 4500)
+                            },
+                            new JObject
+                            {
+                                ["id"] = "DIM_Y1",
+                                ["orientation"] = "vertical",
+                                ["side"] = "left",
+                                ["tier"] = 1,
+                                ["layer"] = "IR_Размеры",
+                                ["anchor_coord_mm"] = 0,
+                                ["resolved_offset_coord_mm"] = -600,
+                                ["stations_mm"] = new JArray(0, 2800)
+                            }),
+                        ["annotations"] = new JArray(
+                            new JObject
+                            {
+                                ["id"] = "ANN_UNIT_1",
+                                ["text"] = "Узел привода М1",
+                                ["style"] = "text",
+                                ["layer"] = "IR_Аннотации",
+                                ["preferred_pos_mm"] = new JArray(1100, 1400),
+                                ["placed_pos_mm"] = new JArray(1100, 1400),
+                                ["text_height_paper_mm"] = 3.0
+                            }),
+                        ["tables"] = new JArray(
+                            new JObject
+                            {
+                                ["title"] = "Спецификация рамы",
+                                ["dock"] = "top_right",
+                                ["headers"] = new JArray("Поз.", "Наименование", "Кол."),
+                                ["col_widths"] = new JArray(16, 52, 16),
+                                ["rows"] = new JArray(
+                                    new JArray("1", "Рама сварная М1", "1"),
+                                    new JArray("2", "Люк ревизионный", "1"))
+                            })
+                    },
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["scale"] = "1:50",
+                        ["code"] = "SYNC05-MECH-01",
+                        ["drawing_title"] = "Рама привода (Слой 1)"
+                    }
+                };
+                var syncRes = DwgBuilder.BuildDrawing(syncReq);
+                Assert(File.Exists(sync05Dwg), "sync05_core_mech_layout.dwg was not created");
+                var syncQr = syncRes["quality_report"] as JObject;
+                Assert(syncQr != null, "Missing quality_report on SYNC05-CORE layout_scene");
+                Assert(syncQr.Value<int>("score") >= 88, $"SYNC05-CORE quality score too low: {syncQr}");
+                Assert(syncQr.Value<int>("paper_space_collisions") == 0, $"SYNC05-CORE paper collisions: {syncQr}");
+                Assert(syncQr.Value<int>("overlapping_dimensions") == 0, $"SYNC05-CORE overlapping dims: {syncQr}");
+                Assert(syncQr.Value<int>("geometry_text_crossings") == 0, $"SYNC05-CORE text crossings: {syncQr}");
+                passed.Add("sync05_core_universal_layout2d");
+            }
+
+            // 33. CADX01-2D: Universal 2D quality invariants (text crossing, interior dims, unclosed hatch, 90-deg clearance arc, off-center viewport)
+            {
+                // (a) Clean drawing -> all 5 invariants == 0 and score >= 90
+                string cleanDwg = Path.Combine(dir, "cadx01_clean.dwg");
+                var cleanReq = new JObject
+                {
+                    ["output_path"] = cleanDwg,
+                    ["scale"] = "1:50",
+                    ["cad_script"] = @"
+cad.layer('АР_Стены', 7, 0.50);
+cad.setLayer('АР_Стены');
+cad.rect(0, 0, 10000, 8000);
+cad.line(0, 4000, 10000, 4000);
+cad.layer('IR_Штриховка', 8, 0.15);
+cad.setLayer('IR_Штриховка');
+cad.rect(200, 200, 1600, 1600, { hatch: 'ANSI31', hatch_scale: 50 });
+cad.layer('IR_Двери', 4, 0.25);
+cad.setLayer('IR_Двери');
+cad.arc(2000, 4000, 900, 0, 90);
+cad.layer('IR_Размеры', 8, 0.18);
+cad.setLayer('IR_Размеры');
+cad.dim(0, 0, 10000, 0, -900);
+cad.layer('IR_Помещения', 7, 0.25);
+cad.setLayer('IR_Помещения');
+cad.text(5000, 2000, 'Пом. 101', 250, { align: 'center' });
+",
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A2",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "CADX01-CLEAN"
+                    }
+                };
+                var cleanBuild = DwgBuilder.BuildDrawing(cleanReq);
+                Assert(File.Exists(cleanDwg), "cadx01_clean.dwg was not created");
+                var cleanQr = DrawingQualityScorer.EvaluateFile(new JObject { ["file_path"] = cleanDwg });
+                Assert(cleanQr.Value<int>("score") >= 90, $"CADX01 clean score too low: {cleanQr}");
+                Assert(cleanQr.Value<int>("geometry_text_crossings") == 0, $"CADX01 clean text crossings: {cleanQr}");
+                Assert(cleanQr.Value<int>("interior_dimension_chains") == 0, $"CADX01 clean interior dims: {cleanQr}");
+                Assert(cleanQr.Value<int>("unclosed_hatches") == 0, $"CADX01 clean unclosed hatches: {cleanQr}");
+                Assert(cleanQr.Value<int>("clearance_arc_conflicts") == 0, $"CADX01 clean clearance conflicts: {cleanQr}");
+                Assert(cleanQr.Value<int>("off_center_viewports") == 0, $"CADX01 clean off-center viewports: {cleanQr}");
+
+                // (b) Defective drawing injecting ALL 5 invariants + off-center Paper Space viewport
+                string badDwg = Path.Combine(dir, "cadx01_defective.dwg");
+                var badBuild = DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = badDwg,
+                    ["scale"] = "1:50",
+                    ["auto_resolve_overlaps"] = false,
+                    ["cad_script"] = @"
+cad.layer('АР_Стены', 7, 0.50);
+cad.setLayer('АР_Стены');
+cad.rect(0, 0, 10000, 8000);
+cad.line(3400, 4000, 3400, 5200);
+cad.line(3500, 2000, 6500, 2000);
+cad.layer('IR_Двери', 4, 0.25);
+cad.setLayer('IR_Двери');
+cad.arc(3000, 4000, 900, 0, 90);
+cad.arc(3500, 4000, 850, 90, 180);
+cad.layer('0', 7, 0.25);
+cad.setLayer('0');
+cad.text(5000, 2000, 'CROSSED_TEXT', 250, { align: 'center' });
+cad.layer('IR_Размеры', 8, 0.18);
+cad.setLayer('IR_Размеры');
+cad.dim(1500, 3500, 5500, 3500, 150);
+",
+                    ["gost_sheet"] = new JObject
+                    {
+                        ["name"] = "Лист 1",
+                        ["format"] = "A2",
+                        ["landscape"] = true,
+                        ["form"] = 3,
+                        ["code"] = "CADX01-BAD"
+                    }
+                });
+                Assert(File.Exists(badDwg), "cadx01_defective.dwg was not created");
+
+                // Add an explicit unclosed Hatch and shift the Paper Space Viewport off-center using ACadSharp
+                var badDoc = DwgHelpers.LoadDocumentFromDisk(badDwg, null);
+                var openHatch = new Hatch { Pattern = new HatchPattern("ANSI31"), Layer = GostStandards.EnsureLayer(badDoc, "IR_Штриховка", 8, 0.15) };
+                var openPath = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External | BoundaryPathFlags.Polyline };
+                var openPl = new Hatch.BoundaryPath.Polyline { IsClosed = false };
+                openPl.Vertices.Add(new XYZ(500, 500, 0));
+                openPl.Vertices.Add(new XYZ(1500, 500, 0));
+                openPl.Vertices.Add(new XYZ(1500, 1500, 0));
+                openPath.Edges.Add(openPl);
+                openHatch.Paths.Add(openPath);
+                badDoc.ModelSpace.Entities.Add(openHatch);
+
+                foreach (var lay in DwgHelpers.GetLayouts(badDoc).Where(l => l.IsPaperSpace))
+                {
+                    foreach (var vp in lay.Block.Entities.OfType<Viewport>().Where(v => !v.RepresentsPaper && v.Width > 5))
+                    {
+                        double vpAspect = vp.Width / Math.Max(1.0, vp.Height);
+                        vp.ViewHeight = Math.Max(vp.ViewHeight, 14000.0);
+                        double effViewW = vp.ViewHeight * vpAspect;
+                        vp.ViewCenter = new XY(vp.ViewCenter.X + effViewW * 0.34, vp.ViewCenter.Y);
+                    }
+                }
+                DwgWriter.Write(badDwg, badDoc);
+
+                var badQr = DrawingQualityScorer.EvaluateFile(new JObject { ["file_path"] = badDwg });
+                Assert(badQr.Value<int>("geometry_text_crossings") >= 1, $"CADX01 expected geometry_text_crossings >= 1: {badQr}");
+                Assert(badQr.Value<int>("interior_dimension_chains") >= 1, $"CADX01 expected interior_dimension_chains >= 1: {badQr}");
+                Assert(badQr.Value<int>("unclosed_hatches") >= 1, $"CADX01 expected unclosed_hatches >= 1: {badQr}");
+                Assert(badQr.Value<int>("clearance_arc_conflicts") >= 1, $"CADX01 expected clearance_arc_conflicts >= 1: {badQr}");
+                Assert(badQr.Value<int>("off_center_viewports") >= 1, $"CADX01 expected off_center_viewports >= 1: {badQr}");
+                Assert(badQr.Value<int>("score") <= 65, $"CADX01 expected degraded score <= 65: {badQr}");
+
+                // (c) Error path: missing file throws FileNotFoundException
+                bool missingThrew = false;
+                try
+                {
+                    DrawingQualityScorer.EvaluateFile(new JObject { ["file_path"] = Path.Combine(dir, "does_not_exist_cadx01.dwg") });
+                }
+                catch (FileNotFoundException)
+                {
+                    missingThrew = true;
+                }
+                Assert(missingThrew, "CADX01 expected FileNotFoundException on missing file");
+                passed.Add("cadx01_universal_2d_quality_invariants");
+            }
+
+            // SYNC06: extract_twin_from_dwg reverse DWG -> IR extractor (success + bare edge + missing error)
+            {
+                var archExt = Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = archDwg });
+                Assert((archExt.Value<string>("file_sha256") ?? "").Length == 64, $"SYNC06 missing file_sha256: {archExt}");
+                Assert(archExt["datums"]?["x"] is JArray dx && dx.Count >= 2, $"SYNC06 expected >=2 X datums: {archExt["datums"]}");
+                Assert(archExt["datums"]?["y"] is JArray dy && dy.Count >= 2, $"SYNC06 expected >=2 Y datums: {archExt["datums"]}");
+                Assert(archExt["rooms"] is JArray rms && rms.Count >= 1, $"SYNC06 expected >=1 extracted room: {archExt["rooms"]}");
+                Assert((archExt["block_inserts"]?.Value<int>("total_count") ?? 0) >= 1, $"SYNC06 expected block_inserts >= 1: {archExt["block_inserts"]}");
+                Assert(archExt["tables"] is JArray tbls && tbls.Count >= 1, $"SYNC06 expected >=1 extracted table: {archExt["tables"]}");
+                Assert(!string.IsNullOrWhiteSpace(archExt["project_meta"]?.Value<string>("code")), $"SYNC06 expected project_meta.code: {archExt["project_meta"]}");
+
+                // Edge case: bare minimal DWG (no axes, rooms, stamps, or tables)
+                string bareDwg = Path.Combine(dir, "sync06_bare.dwg");
+                Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = bareDwg,
+                    ["also_render_preview"] = false,
+                    ["cad_script"] = "cad.line(0, 0, 500, 0);"
+                });
+                Assert(File.Exists(bareDwg), "sync06_bare.dwg was not created");
+                var bareExt = Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = bareDwg });
+                Assert((bareExt.Value<string>("file_sha256") ?? "").Length == 64, "SYNC06 bare DWG missing sha256");
+                Assert(bareExt["datums"]?["x"] is JArray bdx && bdx.Count == 0, $"SYNC06 bare DWG should have 0 X datums: {bareExt["datums"]}");
+                Assert(bareExt["rooms"] is JArray brms && brms.Count == 0, $"SYNC06 bare DWG should have 0 rooms: {bareExt["rooms"]}");
+
+                // Error case: missing file throws FileNotFoundException
+                bool missingSync06Threw = false;
+                try
+                {
+                    Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = Path.Combine(dir, "missing_sync06.dwg") });
+                }
+                catch (FileNotFoundException)
+                {
+                    missingSync06Threw = true;
+                }
+                Assert(missingSync06Threw, "SYNC06 expected FileNotFoundException on missing DWG");
+                passed.Add("sync06_extract_twin_from_dwg");
+            }
+
+            // SYNC03-APPLY: non-destructive IR_* replacement preserves user non-IR_* layers cleanly
+            {
+                string baseDwg = Path.Combine(dir, "sync03_base.dwg");
+                var baseBuilt = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = baseDwg,
+                    ["also_render_preview"] = false,
+                    ["cad_script"] =
+                        "cad.layer('IR_Стены', 7, 0.50); cad.setLayer('IR_Стены'); cad.line(0, 0, 5000, 0);" +
+                        "cad.layer('IR_Оси', 8, 0.18); cad.setLayer('IR_Оси'); cad.line(-1000, 0, 6000, 0);" +
+                        "cad.layer('USER_NOTES', 3, 0.25); cad.setLayer('USER_NOTES'); cad.rect(100, 100, 800, 400); cad.text(200, 250, 'РУЧНАЯ_ЗАМЕТКА_ИНЖЕНЕРА', 150);",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["code"] = "SYNC03-V1" }
+                });
+                Assert(baseBuilt.Value<bool>("created"), $"SYNC03 base build failed: {baseBuilt}");
+
+                string mergedDwg = Path.Combine(dir, "sync03_merged.dwg");
+                var mergeBuilt = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = mergedDwg,
+                    ["template_path"] = baseDwg,
+                    ["replace_ir_layers_only"] = true,
+                    ["also_render_preview"] = false,
+                    ["cad_script"] =
+                        "cad.layer('IR_Стены', 7, 0.50); cad.setLayer('IR_Стены'); cad.line(0, 1500, 6000, 1500);",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["code"] = "SYNC03-V2" }
+                });
+                Assert(mergeBuilt.Value<bool>("created"), $"SYNC03 merge failed: {mergeBuilt}");
+                Assert(mergeBuilt.Value<bool>("ir_merge_applied"), $"SYNC03 expected ir_merge_applied=true: {mergeBuilt}");
+                Assert(mergeBuilt.Value<int>("removed_ir_entities") >= 2, $"SYNC03 expected removed_ir_entities >= 2: {mergeBuilt}");
+                Assert(mergeBuilt.Value<int>("preserved_user_entities") >= 2, $"SYNC03 expected preserved_user_entities >= 2: {mergeBuilt}");
+                var preservedLyrs = (mergeBuilt["preserved_user_layers"] as JArray)?.Select(x => x.ToString()).ToList() ?? new List<string>();
+                Assert(preservedLyrs.Any(l => l.Equals("USER_NOTES", StringComparison.OrdinalIgnoreCase)), $"SYNC03 missing USER_NOTES in preserved layers: {mergeBuilt}");
+
+                var mWarns = new List<string>();
+                var mDoc = DwgHelpers.LoadDocument(mergedDwg, mWarns);
+                int userNotesCount = mDoc.ModelSpace.Entities.Count(e => string.Equals(e.Layer?.Name, "USER_NOTES", StringComparison.OrdinalIgnoreCase));
+                int irAxisCount = mDoc.ModelSpace.Entities.Count(e => string.Equals(e.Layer?.Name, "IR_Оси", StringComparison.OrdinalIgnoreCase));
+                int irWallCount = mDoc.ModelSpace.Entities.Count(e => string.Equals(e.Layer?.Name, "IR_Стены", StringComparison.OrdinalIgnoreCase));
+                bool hasNoteText = mDoc.ModelSpace.Entities.OfType<ACadSharp.Entities.TextEntity>().Any(t => (t.Value ?? "").Contains("РУЧНАЯ_ЗАМЕТКА_ИНЖЕНЕРА")) ||
+                                   mDoc.ModelSpace.Entities.OfType<ACadSharp.Entities.MText>().Any(m => (m.Value ?? "").Contains("РУЧНАЯ_ЗАМЕТКА_ИНЖЕНЕРА"));
+                Assert(userNotesCount >= 2 && hasNoteText, $"SYNC03 user entities/text lost: count={userNotesCount}, hasNoteText={hasNoteText}");
+                Assert(irAxisCount == 0 && irWallCount == 1, $"SYNC03 stale IR_* entities not replaced cleanly: axis={irAxisCount}, wall={irWallCount}");
+                int paperCount = mDoc.Layouts.Count(l => l.IsPaperSpace);
+                Assert(paperCount == 1, $"SYNC03 should update Лист 1 in place without creating duplicate sheets, got {paperCount}");
+
+                // Error case: template_path == output_path throws
+                bool samePathThrew = false;
+                try
+                {
+                    Builder.DwgBuilder.BuildDrawing(new JObject
+                    {
+                        ["output_path"] = baseDwg,
+                        ["template_path"] = baseDwg,
+                        ["replace_ir_layers_only"] = true
+                    });
+                }
+                catch (ArgumentException)
+                {
+                    samePathThrew = true;
+                }
+                Assert(samePathThrew, "SYNC03 expected ArgumentException when output_path == template_path");
+                passed.Add("sync03_ir_layer_merge_preserves_user_layers");
+            }
+
+            {
+                // GLOB03 & GLOB04: ISO 5457 / ISO 7200, ASME Y14.1 Imperial, ANSI/ARCH paper sizes, and neutral quality scoring & audit
+                Assert(GostStandards.FormatImperialArchitectural(150.5) == "12'-6 1/2\"", "Imperial 150.5\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(120.0) == "10'-0\"", "Imperial 120.0\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(6.25) == "6 1/4\"", "Imperial 6.25\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(0.5) == "1/2\"", "Imperial 0.5\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(0.0) == "0\"", "Imperial 0.0\" formatting mismatch");
+                Assert(GostStandards.FormatImperialArchitectural(-6.25) == "-6 1/4\"", "Imperial -6.25\" formatting mismatch");
+                Assert(GostStandards.FormatImperialDecimalInches(2.375, 3) == "2.375\"", "Decimal inch 2.375\" mismatch");
+
+                var ansiB = GostStandards.ResolvePaperSize("ANSI_B", true);
+                Assert(Math.Abs(ansiB.WidthMm - 431.8) < 0.2 && Math.Abs(ansiB.HeightMm - 279.4) < 0.2, $"ANSI_B mismatch: {ansiB.WidthMm}x{ansiB.HeightMm}");
+                var archD = GostStandards.ResolvePaperSize("ARCH_D", true);
+                Assert(Math.Abs(archD.WidthMm - 914.4) < 0.2 && Math.Abs(archD.HeightMm - 609.6) < 0.2, $"ARCH_D mismatch: {archD.WidthMm}x{archD.HeightMm}");
+
+                string isoDwg = Path.Combine(dir, "glob03_iso5457.dwg");
+                var isoRes = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = isoDwg,
+                    ["standard_profile"] = "ISO_5457",
+                    ["scale"] = "1:50",
+                    ["code"] = "ISO-2026-01",
+                    ["name"] = "Pump Skid Base",
+                    ["project_name"] = "Nordic Plant",
+                    ["organization"] = "EuroEng GmbH",
+                    ["developer"] = "M. Weber",
+                    ["checker"] = "K. Brandt",
+                    ["gip"] = "H. Becker",
+                    ["stage"] = "IFC",
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "rect", ["x"] = 0, ["y"] = 0, ["width"] = 4500, ["height"] = 2500, ["layer"] = "WALLS" },
+                        new JObject { ["type"] = "dimension", ["kind"] = "linear", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(2500.5, 0), ["offset"] = -600 },
+                        new JObject { ["type"] = "text", ["pos"] = new JArray(400, 1200), ["text"] = "Ref: ISO 5457-1999 & ASME Y14.1-2020", ["height"] = 180, ["layer"] = "ANNOTATIONS" }
+                    },
+                    ["sheet"] = new JObject
+                    {
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["scale"] = "1:50",
+                        ["notes"] = new JArray("All dimensions in millimeters", "Tolerances per ISO 2768-m")
+                    }
+                });
+                Assert(isoRes.Value<bool>("created"), "ISO 5457 build_drawing failed");
+                Assert(string.Equals(isoRes["standard_profile"]?.Value<string>("standard_family"), "ISO_5457", StringComparison.Ordinal),
+                    "ISO build result missing standard_family=ISO_5457");
+                Assert(string.Equals(isoRes["sheets_created"]?.First?.ToString(), "Sheet 1", StringComparison.Ordinal),
+                    $"Expected ISO sheet name 'Sheet 1', got '{isoRes["sheets_created"]}'");
+
+                var isoLoaded = DwgHelpers.LoadDocument(isoDwg, new List<string>());
+                var isoPs = isoLoaded.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name == "Sheet 1");
+                Assert(isoPs != null, "ISO Sheet 1 Paper Space layout missing");
+                var isoStamp = isoPs.AssociatedBlock.Entities.OfType<Insert>()
+                    .FirstOrDefault(ins => (ins.Block?.Name ?? "").StartsWith("ISO7200_TitleBlock_", StringComparison.OrdinalIgnoreCase));
+                Assert(isoStamp != null, "ISO7200_TitleBlock insert missing on Sheet 1");
+                Assert(string.Equals(isoStamp.Attributes.FirstOrDefault(a => a.Tag == "DOC_NO")?.Value, "ISO-2026-01", StringComparison.Ordinal), "ISO DOC_NO attribute mismatch");
+                Assert(isoPs.AssociatedBlock.Entities.OfType<TextEntity>().Any(t => t.Value == "NOTES:"), "ISO neutral NOTES: header missing");
+                Assert(isoPs.AssociatedBlock.Entities.OfType<TextEntity>().Any(t => t.Value == "A" && t.InsertPoint.X < 20.0), "ISO zone grid row label 'A' missing outside left margin");
+
+                var isoDim = isoLoaded.ModelSpace.Entities.OfType<Dimension>().FirstOrDefault();
+                Assert(isoDim?.Block != null, "ISO dimension block missing");
+                string isoDimTxt = isoDim.Block.Entities.OfType<MText>().FirstOrDefault()?.Value ?? "";
+                Assert(isoDimTxt.Contains(".") && !isoDimTxt.Contains(","), $"ISO dimension should use dot decimal separator, got '{isoDimTxt}'");
+                Assert(isoDim.Block.Entities.OfType<Solid>().Count() >= 2, "ISO dimension should draw closed arrowheads (Solid)");
+
+                var isoQr = Audit.DrawingQualityScorer.EvaluateDocument(isoLoaded);
+                Assert((isoQr.Value<int?>("score") ?? 0) >= 85 && (isoQr.Value<int?>("paper_space_collisions") ?? 9) == 0 && (isoQr.Value<int?>("scale_mismatches") ?? 9) == 0,
+                    $"ISO quality gate unexpected penalty: {isoQr}");
+
+                var isoAudit = DwgAuditor.Audit(new JObject
+                {
+                    ["file_path"] = isoDwg,
+                    ["standard_profile"] = "ISO_5457",
+                    ["expected_code"] = "ISO-2026-01",
+                    ["expected_sheet"] = "1"
+                });
+                var norms = isoAudit["referenced_norms"]?.Select(t => t.ToString()).ToList() ?? new List<string>();
+                Assert(norms.Any(n => n.IndexOf("ISO 5457", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                       norms.Any(n => n.IndexOf("ASME Y14.1", StringComparison.OrdinalIgnoreCase) >= 0),
+                    $"Neutral NormRefRegex failed to extract ISO/ASME norms: [{string.Join(", ", norms)}]");
+                Assert((isoAudit.Value<int?>("error_count") ?? 9) == 0, $"ISO DwgAuditor reported unexpected errors: {isoAudit}");
+
+                // ASME Y14.1 Architectural Imperial on ANSI B (17" x 11")
+                string asmeDwg = Path.Combine(dir, "glob04_asme_imperial.dwg");
+                var asmeRes = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = asmeDwg,
+                    ["standard_profile"] = new JObject { ["standard_family"] = "ASME_Y14", ["unit_system"] = "imperial_arch" },
+                    ["scale"] = "1:48",
+                    ["code"] = "A-101",
+                    ["name"] = "Steel Bay Frame",
+                    ["organization"] = "Acme Structural Corp",
+                    ["also_export_pdf"] = true,
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "rect", ["x"] = 0, ["y"] = 0, ["width"] = 150.5, ["height"] = 120.0, ["layer"] = "WALL" },
+                        new JObject { ["type"] = "dimension", ["kind"] = "linear", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(150.5, 0), ["offset"] = -24 }
+                    },
+                    ["sheet"] = new JObject
+                    {
+                        ["format"] = "ANSI_B",
+                        ["landscape"] = true,
+                        ["scale"] = "1:48"
+                    }
+                });
+                Assert(asmeRes.Value<bool>("created"), "ASME Y14 build_drawing failed");
+                Assert(string.Equals(asmeRes["standard_profile"]?.Value<string>("unit_system"), "imperial_arch", StringComparison.Ordinal),
+                    "ASME build missing unit_system=imperial_arch");
+                string asmePdf = asmeRes.Value<string>("pdf_path") ?? "";
+                Assert(!string.IsNullOrEmpty(asmePdf) && File.Exists(asmePdf), "ASME ANSI_B vector PDF export missing");
+                using (var pdfDoc = PdfDocument.Open(asmePdf))
+                {
+                    var pg = pdfDoc.GetPage(1);
+                    double pgWmm = pg.Width * 25.4 / 72.0;
+                    double pgHmm = pg.Height * 25.4 / 72.0;
+                    Assert(Math.Abs(pgWmm - 431.8) < 2.0 && Math.Abs(pgHmm - 279.4) < 2.0,
+                        $"ASME ANSI_B PDF page dimensions mismatch: {pgWmm:0.1}x{pgHmm:0.1} mm");
+                }
+
+                var asmeLoaded = DwgHelpers.LoadDocument(asmeDwg, new List<string>());
+                Assert(asmeLoaded.Header.InsUnits == ACadSharp.Types.Units.UnitsType.Inches, "ASME imperial drawing should default InsUnits to Inches");
+                var asmePs = asmeLoaded.Layouts.FirstOrDefault(l => l.IsPaperSpace && l.Name == "Sheet 1");
+                Assert(asmePs != null, "ASME Sheet 1 missing");
+                var asmeStamp = asmePs.AssociatedBlock.Entities.OfType<Insert>()
+                    .FirstOrDefault(ins => (ins.Block?.Name ?? "").StartsWith("ASME_Y14_TitleBlock_", StringComparison.OrdinalIgnoreCase));
+                Assert(asmeStamp != null, "ASME_Y14_TitleBlock insert missing");
+                Assert(string.Equals(asmeStamp.Attributes.FirstOrDefault(a => a.Tag == "DWG_NO")?.Value, "A-101", StringComparison.Ordinal), "ASME DWG_NO mismatch");
+                Assert(string.Equals(asmeStamp.Attributes.FirstOrDefault(a => a.Tag == "SIZE")?.Value, "B", StringComparison.Ordinal), "ASME SIZE attribute mismatch");
+
+                var asmeDim = asmeLoaded.ModelSpace.Entities.OfType<Dimension>().FirstOrDefault();
+                string asmeDimTxt = asmeDim?.Block?.Entities?.OfType<MText>().FirstOrDefault()?.Value ?? "";
+                Assert(string.Equals(asmeDimTxt, "12'-6 1/2\"", StringComparison.Ordinal), $"Expected imperial dim \"12'-6 1/2\\\"\", got '{asmeDimTxt}'");
+
+                var asmeQr = Audit.DrawingQualityScorer.EvaluateDocument(asmeLoaded);
+                Assert((asmeQr.Value<int?>("score") ?? 0) >= 85 && (asmeQr.Value<int?>("paper_space_collisions") ?? 9) == 0 && (asmeQr.Value<int?>("scale_mismatches") ?? 9) == 0,
+                    $"ASME imperial quality gate unexpected penalty: {asmeQr}");
+
+                // Error boundary case: unknown standard_profile rejects cleanly
+                bool badProfileThrew = false;
+                try
+                {
+                    Builder.DwgBuilder.BuildDrawing(new JObject
+                    {
+                        ["output_path"] = Path.Combine(dir, "bad_profile.dwg"),
+                        ["standard_profile"] = "UNKNOWN_STD_999"
+                    });
+                }
+                catch (ArgumentException)
+                {
+                    badProfileThrew = true;
+                }
+                Assert(badProfileThrew, "Expected ArgumentException for unknown standard_profile 'UNKNOWN_STD_999'");
+                passed.Add("glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer");
+            }
+
+            CheckCadx02Cadx03ProfileSymbolsAndMultiView(dir, Assert);
+            passed.Add("cadx02_cadx03_profile_symbols_and_multiview_sections_facades");
+
             swTotal.Stop();
             return new JObject
             {
@@ -4594,6 +5117,181 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                         $"Stamp Form {formNum} static label '{te.Value}' gdi=[{gdiBox.MinX:0.2},{gdiBox.MinY:0.2}..{gdiBox.MaxX:0.2},{gdiBox.MaxY:0.2}] intersects grid line ({a.X:0.1},{a.Y:0.1})-({b.X:0.1},{b.Y:0.1})!");
                 }
             }
+        }
+
+        private static void CheckCadx02Cadx03ProfileSymbolsAndMultiView(string dir, Action<bool, string> Assert)
+        {
+            // 1. Profile-aware symbol resolution across RU_GOST, ISO_5457, ASME_Y14 + explicit prefix preservation
+            var symDoc = new CadDocument();
+            var gost = DrawingStandardProfile.CreateGostSpdsDefault();
+            var iso = DrawingStandardProfile.CreateIso5457Default();
+            var asme = DrawingStandardProfile.CreateAsmeY14Default();
+
+            var pairs = new (string role, string gostBlk, string isoBlk, string asmeBlk)[]
+            {
+                ("LEVEL_MARK", "SPDS_LEVEL_MARK", "ISO_LEVEL_MARK", "ASME_LEVEL_MARK"),
+                ("AXIS_BUBBLE", "SPDS_AXIS_BUBBLE", "ISO_AXIS_BUBBLE", "ASME_AXIS_BUBBLE"),
+                ("NORTH_ARROW", "SPDS_NORTH_ARROW", "ISO_NORTH_ARROW", "ASME_NORTH_ARROW"),
+                ("SECTION_HEAD", "SPDS_SECTION_HEAD", "ISO_SECTION_HEAD", "ASME_SECTION_HEAD"),
+                ("REV_TAG", "SPDS_REV_TRIANGLE", "ISO_REV_TAG", "ASME_REV_TAG"),
+                ("ROOM_TAG", "SPDS_ROOM_TAG", "ISO_ROOM_TAG", "ASME_ROOM_TAG")
+            };
+            foreach (var p in pairs)
+            {
+                Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, p.role, gost)?.Name == p.gostBlk, $"GOST map failed for {p.role}");
+                Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, p.role, iso)?.Name == p.isoBlk, $"ISO map failed for {p.role}");
+                Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, p.role, asme)?.Name == p.asmeBlk, $"ASME map failed for {p.role}");
+            }
+            Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, "ISO_LEVEL_MARK", gost)?.Name == "ISO_LEVEL_MARK",
+                "Explicit ISO_* symbol block must not be overwritten by default RU_GOST profile");
+
+            // 2. ParametricSymbolEngine.CreateStandardSymbol success + error on unknown role
+            var insIso = ParametricSymbolEngine.CreateStandardSymbol(
+                symDoc, symDoc.ModelSpace, "level_mark", iso, new XY(1000, 1000), scale: 100.0);
+            Assert(insIso != null && insIso.Block?.Name == "ISO_LEVEL_MARK" && symDoc.ModelSpace.Entities.Contains(insIso),
+                "CreateStandardSymbol failed to insert ISO_LEVEL_MARK");
+
+            bool unknownSymThrew = false;
+            try
+            {
+                ParametricSymbolEngine.CreateStandardSymbol(
+                    symDoc, symDoc.ModelSpace, "UNKNOWN_STD_SYMBOL_XYZ", iso, new XY(0, 0), scale: 50.0);
+            }
+            catch (ArgumentException)
+            {
+                unknownSymThrew = true;
+            }
+            Assert(unknownSymThrew, "CreateStandardSymbol should reject unknown role with ArgumentException");
+
+            // 3. DwgBuilder multi-view layout_scenes + sheets + parametric_symbol (ISO_5457) + quality gate
+            string mvDwg = Path.Combine(dir, "cadx02_cadx03_multiview.dwg");
+            var mvRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = mvDwg,
+                ["standard_profile"] = "ISO_5457",
+                ["scale"] = "1:50",
+                ["units"] = "mm",
+                ["auto_resolve_overlaps"] = false,
+                ["also_render_preview"] = false,
+                ["layout_scenes"] = new JArray(
+                    new JObject
+                    {
+                        ["sheet_name"] = "Sheet 1",
+                        ["standard_profile"] = "ISO_5457",
+                        ["scale_denom"] = 50.0,
+                        ["datum_grid"] = new JObject
+                        {
+                            ["layer"] = "IR_Axes",
+                            ["x_axes"] = new JArray(
+                                new JObject { ["label"] = "A", ["coord_mm"] = 0.0 },
+                                new JObject { ["label"] = "B", ["coord_mm"] = 6000.0 }
+                            )
+                        },
+                        ["boundary_elements"] = new JArray(
+                            new JObject { ["kind"] = "rect", ["layer"] = "IR_Walls", ["bounds_mm"] = new JArray(0, 0, 6000, 3200), ["hatch_pattern"] = "ANSI31" }
+                        ),
+                        ["special_elements"] = new JArray(
+                            new JObject
+                            {
+                                ["kind"] = "level_mark",
+                                ["layer"] = "IR_Levels",
+                                ["bounds_mm"] = new JArray(6100, 3200, 7600, 3600),
+                                ["props"] = new JObject
+                                {
+                                    ["pos"] = new JArray(6800, 3200),
+                                    ["leader_to"] = new JArray(6100, 3200),
+                                    ["level"] = "+3.200"
+                                }
+                            }
+                        ),
+                        ["annotations"] = new JArray(
+                            new JObject
+                            {
+                                ["style"] = "room_tag",
+                                ["layer"] = "IR_Rooms",
+                                ["placed_pos_mm"] = new JArray(3000, 1600),
+                                ["meta"] = new JObject
+                                {
+                                    ["number"] = "101",
+                                    ["name"] = "Hall",
+                                    ["area_str"] = "19.2 m2"
+                                }
+                            }
+                        ),
+                        ["dimension_chains"] = new JArray(
+                            new JObject { ["orientation"] = "horizontal", ["side"] = "bottom", ["tier"] = 1, ["resolved_offset_coord_mm"] = -1200.0, ["stations_mm"] = new JArray(0.0, 6000.0), ["layer"] = "IR_Dims" }
+                        )
+                    },
+                    new JObject
+                    {
+                        ["sheet_name"] = "Sheet 2",
+                        ["standard_profile"] = "ISO_5457",
+                        ["scale_denom"] = 50.0,
+                        ["datum_grid"] = new JObject
+                        {
+                            ["layer"] = "IR_Axes",
+                            ["x_axes"] = new JArray(
+                                new JObject { ["label"] = "1", ["coord_mm"] = 30000.0 },
+                                new JObject { ["label"] = "2", ["coord_mm"] = 36000.0 }
+                            )
+                        },
+                        ["boundary_elements"] = new JArray(
+                            new JObject { ["kind"] = "rect", ["layer"] = "IR_Walls", ["bounds_mm"] = new JArray(30000, 0, 36000, 3200), ["hatch_pattern"] = "ANSI31" }
+                        ),
+                        ["dimension_chains"] = new JArray(
+                            new JObject { ["orientation"] = "horizontal", ["side"] = "bottom", ["tier"] = 1, ["resolved_offset_coord_mm"] = -1200.0, ["stations_mm"] = new JArray(30000.0, 36000.0), ["layer"] = "IR_Dims" }
+                        )
+                    }
+                ),
+                ["entities"] = new JArray(
+                    new JObject
+                    {
+                        ["type"] = "parametric_symbol",
+                        ["role"] = "north_arrow",
+                        ["standard_profile"] = "ISO_5457",
+                        ["pos"] = new JArray(500, 4200),
+                        ["scale"] = 50.0,
+                        ["layer"] = "IR_Symbols"
+                    }
+                ),
+                ["sheets"] = new JArray(
+                    new JObject
+                    {
+                        ["name"] = "Sheet 1",
+                        ["sheet"] = "1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["scale"] = "1:50",
+                        ["drawing_title"] = "Section View 1",
+                        ["standard_profile"] = "ISO_5457",
+                        ["model_bbox"] = new JArray(-1500, -2500, 8200, 5200)
+                    },
+                    new JObject
+                    {
+                        ["name"] = "Sheet 2",
+                        ["sheet"] = "2",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["scale"] = "1:50",
+                        ["drawing_title"] = "Facade South",
+                        ["standard_profile"] = "ISO_5457",
+                        ["model_bbox"] = new JArray(28500, -2500, 37500, 4600)
+                    }
+                )
+            });
+
+            Assert(mvRes.Value<bool>("created") && File.Exists(mvDwg), $"Multi-view build failed: {mvRes}");
+            Assert((mvRes["sheets_created"] as JArray)?.Count == 2, $"Expected 2 sheets in multi-view DWG: {mvRes["sheets_created"]}");
+
+            var loaded = DwgHelpers.LoadDocument(mvDwg, new List<string>());
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_LEVEL_MARK"), "Missing ISO_LEVEL_MARK in multi-view DWG");
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_AXIS_BUBBLE"), "Missing ISO_AXIS_BUBBLE in multi-view DWG");
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_ROOM_TAG"), "Missing ISO_ROOM_TAG in multi-view DWG");
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_NORTH_ARROW"), "Missing ISO_NORTH_ARROW in multi-view DWG");
+
+            var qr = DrawingQualityScorer.EvaluateDocument(loaded);
+            Assert((qr.Value<int?>("score") ?? 0) >= 85 && (qr.Value<int?>("paper_space_collisions") ?? 9) == 0,
+                $"CADX02-03 multi-view quality gate failed: {qr}");
         }
 
         private static string EncodeStepUnicode(string text)

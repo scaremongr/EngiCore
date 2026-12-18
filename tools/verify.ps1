@@ -7,6 +7,7 @@ param(
     [string]$PackageSource,
     [string]$MSBuildPath,
     [string]$SummaryPath,
+    [string]$CMakeGenerator = '',
     [switch]$CleanBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -16,7 +17,7 @@ if (-not $SummaryPath) {
     $SummaryPath = Join-Path $logs 'summary.json'
 }
 $oldEnv = @{}
-foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
+foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','QT_ASSUME_STDERR_HAS_CONSOLE','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
     $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -260,7 +261,7 @@ function Test-AiCoreConfiguration {
 
     Invoke-TimedStep -StepName "${prefix}_configure" -LogPath '' -Action {
         Invoke-AiCoreCheck 'cmake' @(
-            '-S', $root, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            '-S', $root, '-B', $build, '-G', $script:ResolvedCMakeGenerator, '-A', 'x64',
             "-DCMAKE_PREFIX_PATH=$QtRoot", "-DAICORE_BUILD_UI=$Ui", "-DAICORE_BUILD_APP=$Ui",
             '-DAICORE_BUILD_TESTS=ON', '-DAICORE_BUILD_SHARED=ON'
         )
@@ -268,10 +269,6 @@ function Test-AiCoreConfiguration {
 
     Invoke-TimedStep -StepName "${prefix}_build" -LogPath '' -Action {
         Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
-    }
-
-    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath '' -Action {
-        Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
     }
 
     $coreSlots = @(
@@ -324,7 +321,8 @@ function Test-AiCoreConfiguration {
         'testF05CppCSharpProtocolNegotiationAndRefClient',
         'testAg02CoreAgentRunnerAcrossCliEvalAndUi',
         'testAg03PerRunToolCatalogValidationAndLocalProviders',
-        'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout'
+        'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout',
+        'testCadx01Universal2dQualityInvariants'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -404,7 +402,9 @@ function Test-AiCoreConfiguration {
         'testInt07SymbolTemplateProviderRoleSwapImportValidationAndNoSilentFallback',
         'testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest',
         'testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip',
-        'testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility'
+        'testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility',
+        'testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge',
+        'testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge'
     )
     $intlLog = Join-Path $logs "${BuildDir}_intl.txt"
     $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
@@ -421,7 +421,10 @@ function Test-AiCoreConfiguration {
         'testEng08MepGraphExtractionCrossingGuardDoubleLineAndLengthBreakdown',
         'testEng09MepGraphCalcVerificationToleranceNormFreshnessAndProtocol',
         'testEng10IncrementalRegisterMatchesFullRunAndPreservesRemarks',
-        'testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip'
+        'testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip',
+        'testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip',
+        'testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg',
+        'testBim3d03Ifc3dHeadlessMultiViewVisionRenderer'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'
@@ -435,7 +438,12 @@ function Test-AiCoreConfiguration {
         'testSync02CheckProjectSyncAndCascadePlan',
         'testSync03And04SheetOverridesAndCompactDigest',
         'testSync05UniversalNonAecTwin',
-        'testAgentServiceTwinToolsEndToEnd'
+        'testSync05CoreUniversalLayout2dEngine',
+        'testSync05AecProjectorAndBuildDwgFromTwin',
+        'testSync06ExtractTwinFromDwgAndCrossSheetSync',
+        'testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions',
+        'testAgentServiceTwinToolsEndToEnd',
+        'testCadx02Project2dElevationsAndSectionsFromTwin'
     )
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
     $twinProgram = Join-Path $build 'bin\Release\AiCoreTwinTests.exe'
@@ -465,7 +473,12 @@ function Test-AiCoreConfiguration {
             'testChatPaneUxAttachCollapseStagingBusyAndFinalPreviewDedup',
             'testUi01AgentFirstMainWindowAndToolMenus',
             'testUi02ContextualChatArtifactLinksAndDispatch',
-            'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics'
+            'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics',
+            'testSync04FolderAttachProjectTwinAutoDigest',
+            'testSync03ApplyPlanReviewSingleBatchStagingAndApproval',
+            'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum',
+            'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent',
+            'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'
@@ -484,7 +497,76 @@ function Test-AiCoreConfiguration {
             }
         }
     }
+
+    $ctestLastLog = Join-Path $logs "${prefix}_ctest_last.log"
+    Invoke-TimedStep -StepName "${prefix}_ctest" -LogPath $ctestLastLog -Action {
+        try {
+            Invoke-AiCoreCheck 'ctest' @('--test-dir', $build, '-C', 'Release', '--no-tests=error', '--output-on-failure')
+        } finally {
+            $lastTestSrc = Join-Path $build 'Testing\Temporary\LastTest.log'
+            if (Test-Path -LiteralPath $lastTestSrc) {
+                Copy-Item -LiteralPath $lastTestSrc -Destination $ctestLastLog -Force
+            }
+        }
+    }
 }
+
+function Resolve-VsWherePath {
+    $candidates = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        'C:\ProgramData\Chocolatey\bin\vswhere.exe'
+    )
+    $cmd = Get-Command 'vswhere.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+    return ''
+}
+
+function Resolve-MSBuildExe {
+    param([string]$ExplicitPath, [string]$VsWhere)
+    if ($ExplicitPath -and (Test-Path -LiteralPath $ExplicitPath)) { return $ExplicitPath }
+    if ($VsWhere) {
+        foreach ($verRange in @('[17.0,18.0)', '[17.0,)')) {
+            $found = & $VsWhere -latest -version $verRange -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+            if ($found -and (Test-Path -LiteralPath $found)) { return $found }
+        }
+    }
+    $cmd = Get-Command 'MSBuild.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) { return $cmd.Source }
+    return ''
+}
+
+function Resolve-CMakeGeneratorName {
+    param([string]$ExplicitGenerator, [string]$VsWhere)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitGenerator)) { return $ExplicitGenerator.Trim() }
+    $major = 0
+    if ($VsWhere) {
+        foreach ($verRange in @('[17.0,18.0)', '[17.0,)')) {
+            $instVer = & $VsWhere -latest -version $verRange -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1
+            if ($instVer -and ($instVer.Trim() -match '^(\d+)')) {
+                $major = [int]$Matches[1]
+                break
+            }
+        }
+    }
+    if ($major -gt 0) {
+        $helpText = Get-SafeCommandLine 'cmake' @('--help')
+        if ($helpText) {
+            foreach ($line in ($helpText -split "`r?`n")) {
+                if ($line -match "^\s*\*?\s*(Visual Studio $major\s+\d{4})\b") {
+                    return $Matches[1].Trim()
+                }
+            }
+        }
+        if ($major -eq 17) { return 'Visual Studio 17 2022' }
+        if ($major -eq 18) { return 'Visual Studio 18 2026' }
+    }
+    return 'Visual Studio 17 2022'
+}
+
+$script:ResolvedCMakeGenerator = 'Visual Studio 17 2022'
 
 Push-Location -LiteralPath $root
 try {
@@ -494,12 +576,10 @@ try {
         New-Item -Path $summaryDir -ItemType Directory -Force | Out-Null
     }
 
-    if (!$MSBuildPath) {
-        $finder = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
-        if (!(Test-Path -LiteralPath $finder)) { throw 'VS 2022 not found. Specify -MSBuildPath.' }
-        $MSBuildPath = & $finder -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
-    }
+    $vsWherePath = Resolve-VsWherePath
+    $MSBuildPath = Resolve-MSBuildExe -ExplicitPath $MSBuildPath -VsWhere $vsWherePath
     if (!$MSBuildPath -or !(Test-Path -LiteralPath $MSBuildPath)) { throw 'MSBuild.exe not found.' }
+    $script:ResolvedCMakeGenerator = Resolve-CMakeGeneratorName -ExplicitGenerator $CMakeGenerator -VsWhere $vsWherePath
 
     Collect-ToolchainVersions
 
@@ -529,7 +609,7 @@ try {
         if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
             throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers', 'glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"
@@ -546,6 +626,7 @@ try {
         $env:PATH = "$QtRoot\bin;$env:PATH"
         $env:QT_PLUGIN_PATH = Join-Path $QtRoot 'plugins'
         $env:QT_QPA_PLATFORM = 'offscreen'
+        $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
         if ($Mode -in 'Desktop','All') { Test-AiCoreConfiguration 'build_cmake' 'ON' }
         if ($Mode -in 'Headless','All') { Test-AiCoreConfiguration 'build_headless' 'OFF' }
     }

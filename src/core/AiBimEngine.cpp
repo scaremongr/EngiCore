@@ -1,6 +1,11 @@
 #include "AiBimEngine.h"
 #include "AiExcelProEngine.h"
+#include "engineering/AiIfc2dSlicer.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
+#include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcModelIndex.h"
+#include "twin/AiBuildingIr.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QDate>
 #include <QDir>
@@ -1332,4 +1337,168 @@ QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
         {"deleted", deletedArr},
         {"modified", modifiedArr}
     });
+}
+
+QJsonObject AiBimEngine::buildIfcFromTwin(const QJsonObject &args)
+{
+    AiBuildingIr ir;
+    QString resolvedTwinPath;
+    QString err;
+
+    const QString fp = args.value(QStringLiteral("file_path")).toString().trimmed();
+    const QString folderPath = args.value(QStringLiteral("folder_path")).toString().trimmed();
+    const QJsonValue inlineVal = args.value(QStringLiteral("twin_json"));
+
+    if (!fp.isEmpty()) {
+        resolvedTwinPath = fp;
+        if (!AiBuildingIr::loadFromFile(fp, ir, &err)) {
+            return makeError(err.isEmpty() ? QStringLiteral("Ошибка загрузки project_twin.json.") : err);
+        }
+    } else if (!folderPath.isEmpty()) {
+        const QString found = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+        if (found.isEmpty()) {
+            return makeError(QStringLiteral("В папке '%1' не найден файл project_twin.json.").arg(folderPath));
+        }
+        resolvedTwinPath = found;
+        if (!AiBuildingIr::loadFromFile(found, ir, &err)) {
+            return makeError(err.isEmpty() ? QStringLiteral("Ошибка загрузки project_twin.json.") : err);
+        }
+    } else if (inlineVal.isObject()) {
+        if (!AiBuildingIr::fromJson(inlineVal.toObject(), ir, &err)) {
+            return makeError(err.isEmpty() ? QStringLiteral("Ошибка разбора twin_json.") : err);
+        }
+    } else {
+        return makeError(QStringLiteral("Укажите file_path, folder_path или twin_json для экспорта IFC4."));
+    }
+
+    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!outPath.isEmpty() && QFileInfo(outPath).isRelative()) {
+        QString baseRoot = folderPath;
+        if (baseRoot.isEmpty() && !resolvedTwinPath.isEmpty()) {
+            const QDir twinDir = QFileInfo(resolvedTwinPath).absoluteDir();
+            baseRoot = (twinDir.dirName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0)
+                ? QFileInfo(twinDir.absolutePath()).absolutePath()
+                : twinDir.absolutePath();
+        }
+        if (!baseRoot.isEmpty()) {
+            outPath = QDir(baseRoot).filePath(outPath);
+        }
+    }
+    if (outPath.isEmpty()) {
+        const QString slug = ir.computeModelSha256().left(10);
+        outPath = QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_twin_%1.ifc").arg(slug.isEmpty() ? QStringLiteral("model") : slug));
+    }
+
+    AiIfcBuildOptions opts;
+    opts.outputPath = outPath;
+    const QString schemaArg = args.value(QStringLiteral("schema")).toString().trimmed();
+    if (!schemaArg.isEmpty()) opts.schema = schemaArg;
+    opts.failOnValidationErrors = args.value(QStringLiteral("fail_on_validation_errors")).toBool(true);
+    opts.includeSpaces = args.value(QStringLiteral("include_spaces")).toBool(true);
+    opts.includeSlabsAndRoof = args.value(QStringLiteral("include_slabs_and_roof")).toBool(true);
+    opts.includeMep = args.value(QStringLiteral("include_mep")).toBool(true);
+    opts.includeOpenings = args.value(QStringLiteral("include_openings")).toBool(true);
+
+    AiIfcBuildResult buildRes;
+    if (!AiIfcBuilder::buildFromBuildingIr(ir, opts, buildRes) || !buildRes.ok) {
+        return makeError(buildRes.error.isEmpty() ? QStringLiteral("Не удалось сгенерировать IFC-модель.") : buildRes.error);
+    }
+
+    QJsonObject resObj = buildRes.toJson();
+    if (!resolvedTwinPath.isEmpty()) {
+        resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedTwinPath));
+    }
+    if (args.value(QStringLiteral("run_audit")).toBool(true)) {
+        const QJsonObject auditResp = auditIfcModel(QJsonObject{{QStringLiteral("file_path"), buildRes.outputPath}});
+        if (auditResp.value(QStringLiteral("ok")).toBool()) {
+            resObj.insert(QStringLiteral("audit_summary"), auditResp.value(QStringLiteral("result")).toObject());
+        }
+    }
+    return makeOk(resObj);
+}
+
+QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
+{
+    const QString ifcPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (ifcPath.isEmpty()) {
+        return makeError(QStringLiteral("Укажите file_path к .ifc файлу для 2D-нарезки планов/разрезов/фасадов."));
+    }
+
+    QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (outPath.isEmpty()) {
+        const QString stem = QFileInfo(ifcPath).completeBaseName().isEmpty()
+            ? QStringLiteral("ifc")
+            : QFileInfo(ifcPath).completeBaseName();
+        outPath = QDir(QDir::tempPath()).filePath(QStringLiteral("%1_slices.dwg").arg(stem));
+    }
+
+    AiIfcSliceOptions opts;
+    for (const QJsonValue &vv : args.value(QStringLiteral("views")).toArray()) {
+        const QString v = vv.toString().trimmed();
+        if (!v.isEmpty()) opts.views.append(v);
+    }
+    opts.storeyName = args.value(QStringLiteral("storey")).toString().trimmed();
+    if (args.contains(QStringLiteral("plan_cut_height_m"))) {
+        opts.planCutHeightAboveStoreyM = args.value(QStringLiteral("plan_cut_height_m")).toDouble(1.2);
+    }
+    const QString secAxis = args.value(QStringLiteral("section_axis")).toString().trimmed();
+    if (!secAxis.isEmpty()) opts.sectionAxis = secAxis;
+    if (args.contains(QStringLiteral("section_cut_m")) && !args.value(QStringLiteral("section_cut_m")).isNull()) {
+        opts.hasSectionCutCoordM = true;
+        opts.sectionCutCoordM = args.value(QStringLiteral("section_cut_m")).toDouble(0.0);
+    }
+    const QString secName = args.value(QStringLiteral("section_name")).toString().trimmed();
+    if (!secName.isEmpty()) opts.sectionName = secName;
+    const QString prof = args.value(QStringLiteral("standards_profile")).toString().trimmed();
+    if (!prof.isEmpty()) opts.standardsProfile = prof;
+    const QString lMode = args.value(QStringLiteral("layout_mode")).toString().trimmed();
+    if (!lMode.isEmpty()) opts.layoutMode = lMode;
+    const QString sFmt = args.value(QStringLiteral("sheet_format")).toString().trimmed();
+    if (!sFmt.isEmpty()) opts.sheetFormat = sFmt;
+    opts.requestedScaleDenom = args.value(QStringLiteral("scale")).toDouble(0.0);
+    opts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
+    opts.projectName = args.value(QStringLiteral("project_name")).toString().trimmed();
+    const QString stage = args.value(QStringLiteral("stage")).toString().trimmed();
+    if (!stage.isEmpty()) opts.stage = stage;
+
+    const bool renderPreview = args.value(QStringLiteral("also_render_preview")).toBool(true);
+    AiIfcSliceResult res;
+    if (!AiIfc2dSlicer::sliceIfcToDwg(ifcPath, outPath, opts, res, renderPreview) || !res.ok) {
+        return makeError(res.error.isEmpty() ? QStringLiteral("Ошибка 2D-нарезки IFC в DWG.") : res.error);
+    }
+    return makeOk(res.toJson());
+}
+
+QJsonObject AiBimEngine::renderIfcViews(const QJsonObject &args)
+{
+    const QString ifcPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (ifcPath.isEmpty()) {
+        return makeError(QStringLiteral("Укажите file_path к .ifc файлу для рендеринга 3D-ракурсов."));
+    }
+
+    const QString outDir = args.value(QStringLiteral("output_dir")).toString(
+        args.value(QStringLiteral("output_path")).toString()).trimmed();
+    QStringList views;
+    for (const QJsonValue &vv : args.value(QStringLiteral("views")).toArray()) {
+        const QString v = vv.toString().trimmed();
+        if (!v.isEmpty()) views.append(v);
+    }
+
+    const int width = args.value(QStringLiteral("width")).toInt(1024);
+    const int height = args.value(QStringLiteral("height")).toInt(768);
+
+    AiIfc3dRenderOptions opts;
+    opts.showSpaces = args.value(QStringLiteral("show_spaces")).toBool(false);
+    opts.showRoof = args.value(QStringLiteral("show_roof")).toBool(true);
+    opts.darkBackground = args.value(QStringLiteral("dark_background")).toBool(false);
+    if (args.contains(QStringLiteral("clip_z_m")) && !args.value(QStringLiteral("clip_z_m")).isNull()) {
+        opts.clipZEnabled = true;
+        opts.clipZMaxMeters = args.value(QStringLiteral("clip_z_m")).toDouble(1.4);
+    }
+    for (const QJsonValue &sv : args.value(QStringLiteral("hidden_storeys")).toArray()) {
+        const QString st = sv.toString().trimmed();
+        if (!st.isEmpty()) opts.hiddenStoreys.insert(st);
+    }
+
+    return AiIfc3dScene::renderMultiViewPngs(ifcPath, outDir, views, width, height, opts);
 }

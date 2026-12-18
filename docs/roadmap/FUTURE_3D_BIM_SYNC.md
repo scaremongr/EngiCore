@@ -10,10 +10,10 @@
 
 | Поток | Цель | Ключевой эффект | Карточки | Рекомендуемый порядок |
 |---|---|---|---:|---:|
-| **P6 · Project Twin & Sync** | Единая 2-слойная модель проекта (`project_twin.json`), универсальный движок 2D-компоновки и синхронизация комплекта | Изменение оси, площади или нагрузки находит устаревшие DWG/DOCX/XLSX, а чертежи собираются без координатных галлюцинаций | `SYNC01–SYNC06` | **1-й** *(база для всего)* |
-| **P7 · Next-Gen 2D Arch CAD** | Умные стены/проёмы, лестницы, авто-проекции фасадов/разрезов и визуальный редактор в GUI | Сокращение длины `cad_script` в 3–5 раз и устранение ручных просчётов координат на разрезах | `CADX01–CADX04` | **2-й** |
-| **P8 · 3D & OpenBIM Authoring** | Нативный генератор 3D IFC4 (`IfcBuilder`), 2D-нарезка планов/разрезов из 3D, встроенный 3D-вьюер и опциональный STEP-мост для КД | Настоящий 3D-источник истины вместо ручной увязки планов, разрезов и фасадов в 2D | `BIM3D01–BIM3D04` | **3-й** |
-| **P9 · Calculations & Multi-Agent** | Инженерные калькуляторы (теплопотери, предварительный подбор сечений), оркестрация «команды дисциплин» и сквозной бенчмарк дома | ГИП-оркестратор параллельно ведёт АР/КР/ЭОМ/ОВ/ВОР поверх единого `project_twin.json` | `ORCH01–ORCH03` | **4-й** |
+| **P6 · Project Twin & Sync** | Единая 2-слойная модель проекта (`project_twin.json`), универсальный движок 2D-компоновки и синхронизация комплекта | Двухслойное ядро + генерация DWG из Twin (`aec_building_v1`), каскадные правки, `extract_twin_from_dwg` | `SYNC01–SYNC06` | **Выполнено** *(далее `SYNC05-MECH`)* |
+| **P7 · Next-Gen 2D Arch CAD** | Умные 2D-инварианты, авто-проекции фасадов/разрезов, каталог блоков ГОСТ/ISO/ASME и редактор в GUI | Универсальные 2D-инварианты в `DrawingQualityScorer`, 2D-проектор разрезов/фасадов и полировка редактора | `CADX01–CADX04` | **Выполнено** |
+| **P8 · 3D & OpenBIM Authoring** | Нативный генератор 3D IFC4 (`IfcBuilder`), 2D-нарезка планов/разрезов из 3D, встроенный 3D-вьюер и опциональный STEP-мост | Нативный C++20 `IfcBuilder`, слайсер, Vision-рендер и `AiIfc3dViewerWidget` готовы; `BIM3D04` в Волне 2 | `BIM3D01–BIM3D04` | **Выполнено (`BIM3D01–03`)**, `BIM3D04` в Волне 2 |
+| **P9 · Calculations & Multi-Agent** | Инженерные калькуляторы, оркестрация «команды дисциплин» и сквозной бенчмарк дома | Следующий приоритет в [Волне 2 `/goal`](../AUTONOMOUS_GOAL_PLAYBOOK.md) | `ORCH01–ORCH03` | **К работе** *(Волна 2)* |
 
 ---
 
@@ -31,10 +31,10 @@
 |---|---|---|---|---|
 | `SYNC01` | Формат `project_twin.json` (2-слойное ядро + `IAiTwinDomainPack`, `aec_building_v1`, `door_swing_conflict`) | — | **Готово (`main`, `c99cade`)** | `src/core/twin/AiBuildingIr.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
 | `SYNC02` | Граф зависимостей артефактов, семантический diff (включая `parameters`/`nodes`/`constraints`) и контроль устаревания (SHA-256) | `SYNC01` | **Готово (`main`, `c99cade`)** | `src/core/twin/AiProjectTwinSync.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
-| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review | `SYNC02`, `F04` | Ядро готово (`main`, `c99cade`); UI/DWG-хуки — далее | `src/core/twin/AiProjectTwinSync.*` (`sheet_overrides.json`, `buildCascadePlan`, `IR_*`), далее `src/core/artifacts/AiDraftTransaction.*`, `AiDwgEngine.cpp` |
-| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты папки | `SYNC01` | Ядро готово (`main`, `c99cade`); авто-инжект при прикреплении папки — далее | `src/core/twin/AiProjectTwinSync.*` (`generateProjectDigest`, `findProjectTwinInFolder`), далее `src/ui/AiChatSessionPane.cpp` |
-| `SYNC05` | **Универсальный движок 2D-компоновки + доменные проекторы из Project Twin (`Layer 1` + `Layer 2`)** | `SYNC01–SYNC02` | К работе *(приоритет)* | `src/core/twin/`, `dwg_core/Builder/` (`DatumGrid`, `BoundaryElement`, `ClearanceEnvelope`, `DimensionChain`, `AnnotationPlacer`, `SheetComposer`, `aec_building_v1`, `mech_assembly_v1`) |
-| `SYNC06` | **Обратный мост `extract_twin_from_dwg` для существующих DWG** | `SYNC02` | К работе | `dwg_core/`, `src/core/twin/`, `AiAgentService.cpp` |
+| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review (`propagate_project_changes`) | `SYNC02`, `F04` | **Готово (`main`, `d61bd6f`)** | `src/core/twin/AiProjectTwinSync.*`, `src/core/AiAgentService.cpp`, `src/ui/AiChatSessionPane.cpp` |
+| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты прикреплённой папки | `SYNC01` | **Готово (`main`, `f2b3b6a`)** | `src/core/twin/AiProjectTwinSync.*`, `src/ui/AiChatSessionPane.cpp`, `tests/tst_AiDrawingUi.cpp` |
+| `SYNC05` | Универсальный движок 2D-компоновки + доменные проекторы (`Layer 1` готов, `aec_building_v1` готов; `mech_assembly_v1` в Волне 2) | `SYNC01–SYNC02` | **Готово (`aec_building_v1`)**; `SYNC05-MECH` в Волне 2 | `src/core/twin/AiLayout2dEngine.*`, `AiTwinDwgProjector.*`, `dwg_core/Builder/UniversalLayout2dRenderer.cs` |
+| `SYNC06` | Обратный мост `extract_twin_from_dwg` для существующих DWG | `SYNC02` | **Готово (`main`, `35b10ec`)** | `dwg_core/Spatial/TwinDwgExtractor.cs`, `src/core/twin/AiTwinDwgExtractor.*`, `tests/tst_AiTwin.cpp` |
 
 ### Детализация `P6`
 *(Двухслойный технический контракт — универсальное ядро `AiProjectTwin` + подключаемые доменные пакеты `IAiTwinDomainPack`, первым из которых идёт `aec_building_v1` с заделом под `mech_assembly_v1`/`aero_v1` — зафиксирован в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md) и примере [`project_twin.example.json`](../../examples/house_2f_pilot/00_Brief/project_twin.example.json).)*
@@ -53,10 +53,10 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `CADX01` | Высокоуровневые архитектурные макросы в `cad_script` | — | К работе | `dwg_core/Builder/CadScriptEngine.cs`, `dwg_core/Builder/Macros/` |
-| `CADX02` | Полуавтоматическая генерация 2D-разрезов и фасадов по паспорту и планам | `SYNC01`, `CADX01` | К работе | `dwg_core/Builder/Macros/`, `src/core/AiDwgEngine.cpp` |
-| `CADX03` | Параметрическая библиотека типовых CAD-блоков (ГОСТ / ISO / ASME) | `GLOB03` | К работе | `dwg_core/Builder/`, `src/core/intl/AiSymbolTemplateCatalog.*` |
-| `CADX04` | Интерактивный редактор/аннотатор чертежей в GUI (слои, замеры, diff, pin-to-agent) | `UI01–UI02` | К работе | `src/ui/AiDrawingScene.*`, `src/ui/AiDrawingMarkupDialog.*` |
+| `CADX01` | Универсальные 2D-инварианты в `DrawingQualityScorer` и предметные макросы CAD | — | **Готово (`main`, `1d3f899`)** | `dwg_core/Audit/DrawingQualityScorer.cs`, `src/core/AiDwgEngine.cpp`, `dwg_core/Builder/Macros/` |
+| `CADX02` | Генерация 2D-разрезов и фасадов по `project_twin.json` | `SYNC01`, `CADX01` | **Готово (`main`, `19f7f8f`)** | `dwg_core/Builder/Macros/`, `src/core/twin/AiTwinDwgProjector.*`, `src/core/AiDwgEngine.cpp` |
+| `CADX03` | Параметрическая библиотека типовых CAD-блоков (ГОСТ / ISO / ASME) | `GLOB03` | **Готово (`main`, `1be4988`)** | `dwg_core/Builder/ParametricSymbolEngine.cs`, `src/core/intl/AiSymbolTemplateCatalog.*` |
+| `CADX04` | Интерактивный редактор/аннотатор чертежей в GUI (`AiDrawingMarkupDialog`) | `UI01–UI02` | **Готово (`main`, `19f7f8f`)** | `src/ui/AiDrawingMarkupCanvas.*`, `src/ui/AiDrawingMarkupDialog.*`, `src/ui/AiDrawingMarkupModel.*` |
 
 ### Детализация `P7`
 - **`CADX01`:** добавить в JS API `cad_script` предметные примитивы уровня BIM-в-2D:
@@ -73,10 +73,10 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `BIM3D01` | Нативный генератор 3D IFC4 (`IfcBuilder`) из `project_twin.json` | `SYNC01`, `ENG01–04` | К работе | `src/core/AiBimEngine.*`, `src/core/engineering/` |
-| `BIM3D02` | Авто-нарезка 2D DWG-планов, разрезов и фасадов из 3D IFC | `BIM3D01`, `CADX01` | К работе | `src/core/engineering/AiIfcGeometryProvider.*`, `dwg_core/Converters/` |
-| `BIM3D03` | Встроенный 3D-просмотрщик IFC и мульти-ракурсный Vision-рендер для агента | `BIM3D01` | К работе | `src/ui/`, `src/core/AiBimEngine.*` |
-| `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless) | `GLOB03` | Исследование / опция | `src/core/AiCadOfficeEngine.*`, внешний опциональный адаптер |
+| `BIM3D01` | Нативный генератор 3D IFC4 (`IfcBuilder`) из `project_twin.json` | `SYNC01`, `ENG01–04` | **Готово (`main`, `8853cc0`)** | `src/core/AiBimEngine.*`, `src/core/engineering/AiIfcBuilder.*` |
+| `BIM3D02` | Авто-нарезка 2D DWG-планов, разрезов и фасадов из 3D IFC | `BIM3D01`, `CADX01` | **Готово (`main`, `8853cc0`)** | `src/core/engineering/AiIfc2dSlicer.*`, `src/core/AiBimEngine.*` |
+| `BIM3D03` | Встроенный 3D-просмотрщик IFC и мульти-ракурсный Vision-рендер для агента | `BIM3D01` | **Готово (`main`, `7e1bbe7`)** *(UI-кнопки проводника в `UI04-3D-TWIN`)* | `src/ui/AiIfc3dViewerWidget.*`, `src/core/engineering/AiIfc3dSceneRenderer.*` |
+| `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless) | `GLOB03`, `SYNC05-MECH` | К работе *(Волна 2)* | `src/core/AiCadOfficeEngine.*`, внешний опциональный адаптер |
 
 ### Детализация `P8`
 - **`BIM3D01` (`IfcBuilder`):** расширить существующий read-only парсер `AiBimEngine` модулем генерации валидного STEP Physical File (`IFC4`) **на чистом C++20 без тяжёлых внешних 3D-библиотек** (см. ограничение в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md)): `IfcProject → IfcSite → IfcBuilding → IfcBuildingStorey`, стены (`IfcWallStandardCase`/`IfcWall`), перекрытия (`IfcSlab`), проёмы с вырезами (`IfcOpeningElement` + `IfcRelVoidsElement`), окна/двери (`IfcWindow`/`IfcDoor`), лестницы (`IfcStair`), крыша (`IfcRoof`), зоны (`IfcSpace`) и базовые инженерные трассы (`IfcFlowSegment`). Результат сразу проходит встроенную входную проверку `audit_ifc_model` и 3D-коллизии `AiSpatialClashEngine`!

@@ -100,6 +100,19 @@ public:
     /// Returns tools formatted for OpenAI-compatible Chat Completions `tools` parameter.
     QJsonArray openAiToolDefinitions(bool compact = false, AiToolScope scope = AiToolScope::All) const;
 
+    /// Returns tools formatted for OpenAI Chat Completions filtered for a specific standards profile
+    /// (`RU_GOST`, `ISO_5457`, `ASME_Y14`, `UNIVERSAL`) and active host bridge exclusions.
+    QJsonArray openAiToolDefinitionsForProfile(bool compact,
+                                               const QString &standardsProfileId,
+                                               AiToolScope scope = AiToolScope::All) const;
+
+    /// Tool names automatically excluded outside the RU_GOST profile (expertise/IUL RU-only tools).
+    static QSet<QString> toolsExcludedForStandardsProfile(const QString &standardsProfileId);
+
+    /// Returns true if `toolName` should be exposed for `standardsProfileId` (defaulting to active host profile).
+    static bool isToolVisibleForProfile(const QString &toolName,
+                                        const QString &standardsProfileId = QString());
+
     /// Progressive-discovery tool definitions: exposes cross-domain core tools + `enable_tool_group`
     /// plus all tools in `activeGroups` (monotonic union over a conversation).
     QJsonArray openAiToolDefinitionsForGroups(bool compact, const QSet<QString> &activeGroups) const;

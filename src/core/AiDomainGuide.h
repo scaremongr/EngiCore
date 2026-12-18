@@ -32,6 +32,19 @@ public:
     static QString loadFullGuideForLanguage(const QString &language, QString *sourcePathOut = nullptr);
     static QString loadCompactGuideForLanguage(const QString &language);
     static QString guideByTopicForLanguage(const QString &topic, const QString &language);
+
+    /// Layered system prompt helpers (GLOB01): Core + Standards Profile + Host Addendum.
+    static QString normalizeStandardsProfileId(const QString &rawId, bool *recognizedOut = nullptr);
+    static QString coreSystemPromptLayer(bool compact = false,
+                                         const QString &language = QStringLiteral("ru"));
+    static QString standardsSystemPromptLayer(const QString &standardsProfileId,
+                                              bool compact = false,
+                                              const QString &language = QStringLiteral("ru"));
+    static QString assembleLayeredSystemPrompt(bool compact = false,
+                                               const QString &standardsProfileId = QString(),
+                                               const QString &language = QString(),
+                                               const QString &hostAddendumOverride = QString(),
+                                               QString *sourceInfoOut = nullptr);
 };
 
 #endif // AIDOMAINGUIDE_H

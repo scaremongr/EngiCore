@@ -189,12 +189,20 @@ public:
                                                      const AiPrivacyConfig &cfg) const;
     virtual QList<int> resolveProjectIdsFromDocuments(const QList<int> &docIds) const;
 
-    // ── 4. Domain guide hooks ──────────────────────────────────────────────
+    // ── 4. Domain guide, standards profile & host addendum hooks ────────────
     virtual bool hasHostDomainGuide() const;
     virtual QString hostBuiltInGuide() const;
     virtual QString loadHostFullGuide(QString *sourcePathOut = nullptr) const;
     virtual QString loadHostCompactGuide() const;
     virtual QString hostGuideByTopic(const QString &topic) const;
+    /// Active drafting/audit standards family ID: "RU_GOST" | "ISO_5457" | "ASME_Y14" | "UNIVERSAL".
+    virtual QString activeStandardsProfileId() const;
+    /// Active UI/guide language ("ru", "en", ...).
+    virtual QString activeLocaleLanguage() const;
+    /// Host-specific addendum appended as Layer 3 of the layered system prompt.
+    virtual QString hostSystemPromptAddendum() const;
+    /// Additional tool names hidden by the host for a given standards profile.
+    virtual QSet<QString> hiddenToolNamesForProfile(const QString &standardsProfileId) const;
 
     // ── 5. Remote session & knowledge storage + background I/O worker ──────
     virtual bool isRemoteSessionStorageAvailable() const;

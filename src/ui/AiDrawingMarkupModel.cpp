@@ -397,6 +397,11 @@ QRectF AiDrawingViewportInfo::mapPaperRectToModel(const QRectF &paperRect) const
     return QRectF(minX, minY, maxX - minX, maxY - minY);
 }
 
+QPointF AiDrawingViewportInfo::mapModelToPaper(const QPointF &modelPt) const
+{
+    return applyMat(modelToPaper, modelPt);
+}
+
 // ---------------------------------------------------------------------------
 // AiDrawingScene
 // ---------------------------------------------------------------------------
@@ -720,6 +725,195 @@ bool AiDrawingScene::mapPixelPolygonToNativeWorld(const QPolygonF &pxPoly,
         areaOut = (n >= 3) ? (std::abs(shoelace2) * 0.5) : 0.0;
     }
     return true;
+}
+
+bool AiDrawingScene::mapNativeModelPointToPixel(const QPointF &modelPt, QPointF &pxOut) const
+{
+    if (!valid) return false;
+    if (!isPaperSpace || viewports.isEmpty()) {
+        pxOut = canvasWorldToPixel(modelPt);
+        return true;
+    }
+
+    int bestIdx = -1;
+    double bestMetric = 1e30;
+    for (int i = 0; i < viewports.size(); ++i) {
+        const auto &vp = viewports.at(i);
+        if (vp.modelBounds.isValid() && vp.modelBounds.contains(modelPt)) {
+            const double area = rectAreaSafe(vp.modelBounds);
+            if (area < bestMetric) {
+                bestMetric = area;
+                bestIdx = i;
+            }
+        }
+    }
+    if (bestIdx < 0) {
+        for (int i = 0; i < viewports.size(); ++i) {
+            const auto &vp = viewports.at(i);
+            const double d = std::hypot(modelPt.x() - vp.modelBounds.center().x(),
+                                        modelPt.y() - vp.modelBounds.center().y());
+            if (d < bestMetric) {
+                bestMetric = d;
+                bestIdx = i;
+            }
+        }
+    }
+    if (bestIdx < 0) {
+        pxOut = canvasWorldToPixel(modelPt);
+        return true;
+    }
+    pxOut = canvasWorldToPixel(viewports.at(bestIdx).mapModelToPaper(modelPt));
+    return true;
+}
+
+bool AiDrawingScene::mapNativeModelRectToPixel(const QRectF &modelRect, QRectF &pxOut) const
+{
+    if (!valid || modelRect.isNull()) return false;
+    const QRectF nr = modelRect.normalized();
+    const QPointF corners[4] = {
+        nr.topLeft(), nr.topRight(), nr.bottomRight(), nr.bottomLeft()
+    };
+
+    int forcedVpIdx = -1;
+    if (isPaperSpace && !viewports.isEmpty()) {
+        const QPointF centerPt = nr.center();
+        double bestMetric = 1e30;
+        for (int i = 0; i < viewports.size(); ++i) {
+            const auto &vp = viewports.at(i);
+            if (vp.modelBounds.isValid() && vp.modelBounds.contains(centerPt)) {
+                const double area = rectAreaSafe(vp.modelBounds);
+                if (area < bestMetric) {
+                    bestMetric = area;
+                    forcedVpIdx = i;
+                }
+            }
+        }
+        if (forcedVpIdx < 0) {
+            for (int i = 0; i < viewports.size(); ++i) {
+                const auto &vp = viewports.at(i);
+                const double d = std::hypot(centerPt.x() - vp.modelBounds.center().x(),
+                                            centerPt.y() - vp.modelBounds.center().y());
+                if (d < bestMetric) {
+                    bestMetric = d;
+                    forcedVpIdx = i;
+                }
+            }
+        }
+    }
+
+    double minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
+    bool first = true;
+    for (const QPointF &c : corners) {
+        QPointF px;
+        if (forcedVpIdx >= 0) {
+            px = canvasWorldToPixel(viewports.at(forcedVpIdx).mapModelToPaper(c));
+        } else if (!mapNativeModelPointToPixel(c, px)) {
+            return false;
+        }
+        if (first) {
+            minX = maxX = px.x();
+            minY = maxY = px.y();
+            first = false;
+        } else {
+            minX = qMin(minX, px.x());
+            maxX = qMax(maxX, px.x());
+            minY = qMin(minY, px.y());
+            maxY = qMax(maxY, px.y());
+        }
+    }
+    pxOut = QRectF(minX, minY, maxX - minX, maxY - minY);
+    return true;
+}
+
+QString AiDrawingMeasurement::formattedSummary() const
+{
+    if (!valid) return QString();
+    const QString u = unitsLabel.trimmed().isEmpty() ? QStringLiteral("мм") : unitsLabel.trimmed();
+    QString mPart;
+    if ((u == QStringLiteral("мм") || u.compare(QLatin1String("mm"), Qt::CaseInsensitive) == 0) &&
+        distanceWorld >= 100.0) {
+        mPart = QStringLiteral(" (%1 м)").arg(QString::number(distanceWorld / 1000.0, 'f', 3));
+    }
+    double ang = std::fmod(angleDeg, 360.0);
+    if (ang < 0.0) ang += 360.0;
+    if (ang >= 359.95 || ang < 0.05) ang = 0.0;
+    return QStringLiteral("L = %1 %2%3, ΔX = %4, ΔY = %5, ∠%6°")
+        .arg(fmtNum(distanceWorld, distanceWorld),
+             u,
+             mPart,
+             fmtNum(dxWorld, distanceWorld),
+             fmtNum(dyWorld, distanceWorld),
+             QString::number(ang, 'f', 1));
+}
+
+QString AiDrawingDiffOverlay::summaryText() const
+{
+    if (!valid) return QString();
+    if (identical || totalChanges <= 0) {
+        return QStringLiteral("Идентичны");
+    }
+    const int modTotal = movedCount + modifiedCount;
+    return QStringLiteral("+%1 добавлено, -%2 удалено, ~%3 изменено (зон: %4)")
+        .arg(addedCount)
+        .arg(deletedCount)
+        .arg(modTotal)
+        .arg(zones.size());
+}
+
+AiDrawingDiffOverlay AiDrawingDiffOverlay::fromDiffJson(const QJsonObject &diffResultObj,
+                                                        const AiDrawingScene &scene,
+                                                        const QString &baseFile,
+                                                        const QString &compareFile)
+{
+    AiDrawingDiffOverlay ov;
+    if (diffResultObj.isEmpty() ||
+        (!diffResultObj.contains(QStringLiteral("identical")) &&
+         !diffResultObj.contains(QStringLiteral("total_changes")))) {
+        return ov;
+    }
+
+    ov.valid = true;
+    ov.baseFilePath = baseFile.isEmpty()
+        ? diffResultObj.value(QStringLiteral("file_old")).toString()
+        : baseFile;
+    ov.compareFilePath = compareFile.isEmpty()
+        ? diffResultObj.value(QStringLiteral("file_new")).toString()
+        : compareFile;
+    ov.layoutName = diffResultObj.value(QStringLiteral("layout_new")).toString();
+    if (ov.layoutName.isEmpty()) ov.layoutName = scene.layoutName;
+    ov.diffImagePath = diffResultObj.value(QStringLiteral("diff_image_path")).toString();
+    ov.identical = diffResultObj.value(QStringLiteral("identical")).toBool(true);
+    ov.addedCount = diffResultObj.value(QStringLiteral("added_count")).toInt(0);
+    ov.deletedCount = diffResultObj.value(QStringLiteral("deleted_count")).toInt(0);
+    ov.movedCount = diffResultObj.value(QStringLiteral("moved_count")).toInt(0);
+    ov.modifiedCount = diffResultObj.value(QStringLiteral("modified_geometry_count")).toInt(0) +
+                       diffResultObj.value(QStringLiteral("modified_text_or_attr_count")).toInt(0) +
+                       diffResultObj.value(QStringLiteral("modified_layer_count")).toInt(0);
+    ov.totalChanges = diffResultObj.value(QStringLiteral("total_changes")).toInt(0);
+
+    const QJsonArray zArr = diffResultObj.value(QStringLiteral("change_zones")).toArray();
+    for (const QJsonValue &zv : zArr) {
+        const QJsonObject zo = zv.toObject();
+        AiDrawingDiffZone z;
+        z.zoneId = zo.value(QStringLiteral("zone_id")).toInt(ov.zones.size() + 1);
+        z.addedCount = zo.value(QStringLiteral("added")).toInt(0);
+        z.deletedCount = zo.value(QStringLiteral("deleted")).toInt(0);
+        z.modifiedCount = zo.value(QStringLiteral("modified")).toInt(0);
+        z.summary = zo.value(QStringLiteral("summary")).toString();
+        const QJsonArray bboxArr = zo.value(QStringLiteral("bbox")).toArray();
+        if (bboxArr.size() >= 4) {
+            z.worldBounds = parseBoxArray(bboxArr);
+            scene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
+        }
+        const QJsonArray detArr = zo.value(QStringLiteral("sample_details")).toArray();
+        for (const QJsonValue &dv : detArr) {
+            const QString ds = dv.toString().trimmed();
+            if (!ds.isEmpty()) z.sampleDetails.append(ds);
+        }
+        ov.zones.append(z);
+    }
+
+    return ov;
 }
 
 // ---------------------------------------------------------------------------
@@ -2289,6 +2483,21 @@ AiDrawingMarkupSubmission AiDrawingMarkupExporter::buildSubmission(const AiDrawi
     if (scene.hasProxies) {
         llm << QStringLiteral("- **Внимание (прокси-объекты):** в файле обнаружены прокси-объекты (%1) — при вызове `modify_dwg_geometry` сразу передавай `allow_proxy_save: true` (в Режиме плана изменения безопасно сохраняются в локальный черновик для ревью).")
                    .arg(scene.proxyCount);
+    }
+    {
+        QStringList hiddenList;
+        for (const QJsonValue &hv : extraRenderArgs.value(QStringLiteral("hidden_layers")).toArray()) {
+            const QString hs = hv.toString().trimmed();
+            if (!hs.isEmpty()) hiddenList.append(hs);
+        }
+        if (!hiddenList.isEmpty()) {
+            llm << QStringLiteral("- **Скрытые пользователем слои при просмотре:** `%1`")
+                       .arg(hiddenList.join(QStringLiteral(", ")));
+        }
+        const QString diffSummary = extraRenderArgs.value(QStringLiteral("diff_summary")).toString().trimmed();
+        if (!diffSummary.isEmpty()) {
+            llm << QStringLiteral("- **Активный визуальный diff-контекст:** %1").arg(diffSummary);
+        }
     }
     if (!sub.overviewImagePath.isEmpty() && includeVisionImages) {
         QString visLine = QStringLiteral("- **Аннотированная карта правок (приложена как изображение Vision):** номера `#1..#%1` на картинке точно соответствуют пунктам ниже.")

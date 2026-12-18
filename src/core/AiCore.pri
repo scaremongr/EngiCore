@@ -54,6 +54,9 @@ HEADERS += \
     $$PWD/engineering/AiBcfIssueExporter.h \
     $$PWD/engineering/AiCalcRegistry.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
+    $$PWD/engineering/AiIfc2dSlicer.h \
+    $$PWD/engineering/AiIfc3dSceneRenderer.h \
+    $$PWD/engineering/AiIfcBuilder.h \
     $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
@@ -97,7 +100,10 @@ HEADERS += \
     $$PWD/security/AiUnifiedPolicyEngine.h \
     $$PWD/security/AiVisionPrivacyGate.h \
     $$PWD/twin/AiBuildingIr.h \
+    $$PWD/twin/AiLayout2dEngine.h \
     $$PWD/twin/AiTwinDomainPack.h \
+    $$PWD/twin/AiTwinDwgProjector.h \
+    $$PWD/twin/AiTwinDwgExtractor.h \
     $$PWD/twin/AiProjectTwinSync.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
@@ -156,6 +162,9 @@ SOURCES += \
     $$PWD/engineering/AiBcfIssueExporter.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \
+    $$PWD/engineering/AiIfc2dSlicer.cpp \
+    $$PWD/engineering/AiIfc3dSceneRenderer.cpp \
+    $$PWD/engineering/AiIfcBuilder.cpp \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
@@ -199,7 +208,10 @@ SOURCES += \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
     $$PWD/security/AiVisionPrivacyGate.cpp \
     $$PWD/twin/AiBuildingIr.cpp \
+    $$PWD/twin/AiLayout2dEngine.cpp \
     $$PWD/twin/AiTwinDomainPack.cpp \
+    $$PWD/twin/AiTwinDwgProjector.cpp \
+    $$PWD/twin/AiTwinDwgExtractor.cpp \
     $$PWD/twin/AiProjectTwinSync.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \

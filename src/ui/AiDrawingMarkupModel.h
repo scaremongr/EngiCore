@@ -134,6 +134,7 @@ struct AICOREUI_EXPORT AiDrawingViewportInfo {
 
     QPointF mapPaperToModel(const QPointF &paperPt) const;
     QRectF mapPaperRectToModel(const QRectF &paperRect) const;
+    QPointF mapModelToPaper(const QPointF &modelPt) const;
 };
 
 struct AICOREUI_EXPORT AiDrawingLayoutInfo {
@@ -237,6 +238,10 @@ struct AICOREUI_EXPORT AiDrawingScene {
                                       QString &spaceOut,
                                       QString &vpHandleOut,
                                       QString &vpScaleOut) const;
+
+    /// Reverse projection: maps native ModelSpace world point/rect into overview image pixel coordinates.
+    bool mapNativeModelPointToPixel(const QPointF &modelPt, QPointF &pxOut) const;
+    bool mapNativeModelRectToPixel(const QRectF &modelRect, QRectF &pxOut) const;
 
     /// Smart single-point CAD entity picking (favors smaller nested blocks/texts over huge enclosing borders).
     int hitTestPickableAtPixel(const QPointF &px, double tolerancePx = 8.0) const;
@@ -367,6 +372,55 @@ struct AICOREUI_EXPORT AiDrawingMarkupSubmission {
     QList<QPair<QString, QString>> zoomCropImages; // (filePath, caption)
     bool sendImmediately = true;
     bool includeVisionImages = true;
+};
+
+struct AICOREUI_EXPORT AiDrawingMeasurement {
+    bool valid = false;
+    QPointF startImg;
+    QPointF endImg;
+    QPointF startWorld;
+    QPointF endWorld;
+    double distanceWorld = 0.0;
+    double dxWorld = 0.0;
+    double dyWorld = 0.0;
+    double angleDeg = 0.0;
+    QString space;
+    QString viewportHandle;
+    QString unitsLabel;
+
+    QString formattedSummary() const;
+};
+
+struct AICOREUI_EXPORT AiDrawingDiffZone {
+    int zoneId = 0;
+    int addedCount = 0;
+    int deletedCount = 0;
+    int modifiedCount = 0;
+    QString summary;
+    QRectF worldBounds;
+    QRectF pixelBounds;
+    QStringList sampleDetails;
+};
+
+struct AICOREUI_EXPORT AiDrawingDiffOverlay {
+    bool valid = false;
+    bool identical = true;
+    QString baseFilePath;
+    QString compareFilePath;
+    QString layoutName;
+    QString diffImagePath;
+    int addedCount = 0;
+    int deletedCount = 0;
+    int movedCount = 0;
+    int modifiedCount = 0;
+    int totalChanges = 0;
+    QList<AiDrawingDiffZone> zones;
+
+    QString summaryText() const;
+    static AiDrawingDiffOverlay fromDiffJson(const QJsonObject &diffResultObj,
+                                             const AiDrawingScene &scene,
+                                             const QString &baseFile = QString(),
+                                             const QString &compareFile = QString());
 };
 
 class AICOREUI_EXPORT AiDrawingMarkupExporter

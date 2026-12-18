@@ -60,22 +60,63 @@ namespace AiDwgCore.Core
             int mult = 1;
             string baseFmt = raw;
             int xIdx = raw.IndexOf('X');
-            if (xIdx > 0)
+            if (xIdx > 0 && !raw.StartsWith("ANSI", StringComparison.OrdinalIgnoreCase) && !raw.StartsWith("ARCH", StringComparison.OrdinalIgnoreCase))
             {
                 baseFmt = raw.Substring(0, xIdx).Trim();
                 if (!int.TryParse(raw.Substring(xIdx + 1).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out mult) || mult < 1)
                     mult = 1;
             }
 
+            string normKey = baseFmt.Replace("-", "_").Replace(" ", "_");
+            while (normKey.Contains("__"))
+                normKey = normKey.Replace("__", "_");
+
             double shortSide, longSide;
-            switch (baseFmt)
+            bool portraitDefault = false;
+            switch (normKey)
             {
-                case "A4": shortSide = 210; longSide = 297; break;
-                case "A3": shortSide = 297; longSide = 420; break;
-                case "A2": shortSide = 420; longSide = 594; break;
-                case "A1": shortSide = 594; longSide = 841; break;
-                case "A0": shortSide = 841; longSide = 1189; break;
-                default: shortSide = 297; longSide = 420; baseFmt = "A3"; break;
+                case "A4": shortSide = 210.0; longSide = 297.0; baseFmt = "A4"; portraitDefault = true; break;
+                case "A3": shortSide = 297.0; longSide = 420.0; baseFmt = "A3"; break;
+                case "A2": shortSide = 420.0; longSide = 594.0; baseFmt = "A2"; break;
+                case "A1": shortSide = 594.0; longSide = 841.0; baseFmt = "A1"; break;
+                case "A0": shortSide = 841.0; longSide = 1189.0; baseFmt = "A0"; break;
+
+                case "ANSI_A":
+                case "ANSIA":
+                case "LETTER":
+                    shortSide = 215.9; longSide = 279.4; baseFmt = "ANSI_A"; portraitDefault = true; break;
+                case "ANSI_B":
+                case "ANSIB":
+                case "TABLOID":
+                case "LEDGER":
+                    shortSide = 279.4; longSide = 431.8; baseFmt = "ANSI_B"; break;
+                case "ANSI_C":
+                case "ANSIC":
+                    shortSide = 431.8; longSide = 558.8; baseFmt = "ANSI_C"; break;
+                case "ANSI_D":
+                case "ANSID":
+                    shortSide = 558.8; longSide = 863.6; baseFmt = "ANSI_D"; break;
+                case "ANSI_E":
+                case "ANSIE":
+                    shortSide = 863.6; longSide = 1117.6; baseFmt = "ANSI_E"; break;
+
+                case "ARCH_A":
+                case "ARCHA":
+                    shortSide = 228.6; longSide = 304.8; baseFmt = "ARCH_A"; portraitDefault = true; break;
+                case "ARCH_B":
+                case "ARCHB":
+                    shortSide = 304.8; longSide = 457.2; baseFmt = "ARCH_B"; break;
+                case "ARCH_C":
+                case "ARCHC":
+                    shortSide = 457.2; longSide = 609.6; baseFmt = "ARCH_C"; break;
+                case "ARCH_D":
+                case "ARCHD":
+                    shortSide = 609.6; longSide = 914.4; baseFmt = "ARCH_D"; break;
+                case "ARCH_E":
+                case "ARCHE":
+                    shortSide = 914.4; longSide = 1219.2; baseFmt = "ARCH_E"; break;
+
+                default: shortSide = 297.0; longSide = 420.0; baseFmt = "A3"; break;
             }
 
             if (mult > 1)
@@ -93,9 +134,7 @@ namespace AiDwgCore.Core
                 };
             }
 
-            // Standard A4 defaults to portrait per GOST R 21.101; A3..A0 default to landscape
-            bool defaultLandscape = baseFmt != "A4";
-            bool isLand = landscapeOverride ?? defaultLandscape;
+            bool isLand = landscapeOverride ?? !portraitDefault;
             return new PaperSizeMm
             {
                 FormatName = baseFmt,
@@ -412,6 +451,120 @@ namespace AiDwgCore.Core
             };
             doc.DimensionStyles.Add(dsNew);
             return dsNew;
+        }
+
+        public static string FormatImperialArchitectural(double inches, int denominator = 16)
+        {
+            if (double.IsNaN(inches) || double.IsInfinity(inches)) return "0\"";
+            string sign = inches < -1e-6 ? "-" : "";
+            double absIn = Math.Abs(inches);
+            int denom = Math.Max(1, denominator);
+            long totalUnits = (long)Math.Round(absIn * denom, MidpointRounding.AwayFromZero);
+            long feetUnits = 12L * denom;
+            long feet = totalUnits / feetUnits;
+            long remUnits = totalUnits % feetUnits;
+            long wholeIn = remUnits / denom;
+            long num = remUnits % denom;
+            int g = denom;
+            if (num > 0)
+            {
+                long a = num, b = denom;
+                while (b != 0)
+                {
+                    long t = a % b;
+                    a = b;
+                    b = t;
+                }
+                int gcd = (int)a;
+                num /= gcd;
+                g = denom / gcd;
+            }
+            string inchPart = (num > 0)
+                ? (wholeIn > 0 ? $"{wholeIn} {num}/{g}\"" : $"{num}/{g}\"")
+                : $"{wholeIn}\"";
+            return feet > 0 ? $"{sign}{feet}'-{inchPart}" : $"{sign}{inchPart}";
+        }
+
+        public static string FormatImperialDecimalInches(double inches, int decimals = 3)
+        {
+            if (double.IsNaN(inches) || double.IsInfinity(inches)) return "0\"";
+            int dec = Math.Max(0, Math.Min(6, decimals));
+            double rounded = Math.Round(inches, dec, MidpointRounding.AwayFromZero);
+            if (Math.Abs(rounded) < 1e-9) rounded = 0.0;
+            return rounded.ToString("0." + new string('#', dec), CultureInfo.InvariantCulture) + "\"";
+        }
+
+        public static DimensionStyle EnsureDimStyleForProfile(CadDocument doc, DrawingStandardProfile profile, double scaleDenom = 100.0)
+        {
+            if (doc == null) return null;
+            var p = profile ?? DrawingStandardProfile.CreateGostSpdsDefault();
+            string fam = (p.StandardFamily ?? "RU_GOST").Trim().ToUpperInvariant();
+            if (fam == "RU_GOST")
+                return EnsureGostDimStyle(doc, scaleDenom);
+
+            string unitSys = (p.UnitSystem ?? "metric_mm").Trim().ToLowerInvariant();
+            string prefix;
+            double textH = 2.5;
+            double arrowSz = 2.5;
+            int decPlaces = 0;
+            if (fam == "ASME_Y14")
+            {
+                bool isArch = unitSys == "imperial_arch";
+                prefix = isArch ? "ASME_ARCH_DIM" : "ASME_DEC_DIM";
+                textH = 3.175;
+                arrowSz = 3.175;
+                decPlaces = isArch ? 4 : 3;
+            }
+            else if (fam == "ISO_5457")
+            {
+                prefix = "ISO_5457_DIM";
+            }
+            else
+            {
+                prefix = "UNIV_DIM";
+            }
+
+            string name = $"{prefix}_{(int)Math.Round(scaleDenom)}";
+            var existing = doc.DimensionStyles.FirstOrDefault(ds => ds.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) return existing;
+
+            var textStyle = EnsureGostTextStyle(doc);
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+
+            var dsNew = new DimensionStyle(name)
+            {
+                Style = textStyle,
+                ScaleFactor = Math.Max(1e-6, Math.Max(0.1, scaleDenom) / mmPerUnit),
+                TextHeight = textH,
+                ArrowSize = arrowSz,
+                TickSize = 0.0,
+                ExtensionLineOffset = 1.5,
+                ExtensionLineExtension = 2.0,
+                DimensionLineExtension = 0.0,
+                DimensionLineGap = 1.0,
+                DecimalPlaces = (short)decPlaces,
+                DecimalSeparator = '.',
+                ZeroHandling = ZeroHandling.SuppressDecimalTrailingZeroes,
+                TextVerticalAlignment = DimensionTextVerticalAlignment.Above,
+                TextInsideHorizontal = fam == "ASME_Y14",
+                TextOutsideHorizontal = fam == "ASME_Y14"
+            };
+            doc.DimensionStyles.Add(dsNew);
+            return dsNew;
+        }
+
+        public static DimensionStyle ResolveActiveDimStyle(CadDocument doc, double scaleDenom = 100.0)
+        {
+            if (doc == null) return null;
+            if (doc.DimensionStyles.Any(ds => ds != null && ds.Name.StartsWith("ASME_ARCH_", StringComparison.OrdinalIgnoreCase)))
+                return EnsureDimStyleForProfile(doc, DrawingStandardProfile.CreateAsmeY14Default(true), scaleDenom);
+            if (doc.DimensionStyles.Any(ds => ds != null && ds.Name.StartsWith("ASME_DEC_", StringComparison.OrdinalIgnoreCase)))
+                return EnsureDimStyleForProfile(doc, DrawingStandardProfile.CreateAsmeY14Default(false), scaleDenom);
+            if (doc.DimensionStyles.Any(ds => ds != null && ds.Name.StartsWith("ISO_5457_", StringComparison.OrdinalIgnoreCase)))
+                return EnsureDimStyleForProfile(doc, DrawingStandardProfile.CreateIso5457Default(), scaleDenom);
+            if (doc.DimensionStyles.Any(ds => ds != null && ds.Name.StartsWith("UNIV_", StringComparison.OrdinalIgnoreCase)))
+                return EnsureDimStyleForProfile(doc, DrawingStandardProfile.CreateUniversalDefault(), scaleDenom);
+            return EnsureGostDimStyle(doc, scaleDenom);
         }
 
         /// <summary>

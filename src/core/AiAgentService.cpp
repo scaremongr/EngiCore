@@ -19,6 +19,8 @@
 #include "documents/AiWordDiffRedlineEngine.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
+#include "twin/AiTwinDwgProjector.h"
+#include "twin/AiTwinDwgExtractor.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -217,16 +219,25 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("render_dwg_region"), QStringLiteral("query_dwg_spatial"),
             QStringLiteral("diff_dwg_drawings"), QStringLiteral("coordinate_project_drawings"),
             QStringLiteral("analyze_mep_network"), QStringLiteral("extract_dwg_boq"),
+            QStringLiteral("extract_twin_from_dwg"),
             QStringLiteral("compare_document_versions")
         }},
         {QStringLiteral("bim"), {
             QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"),
             QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
+            QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
+            QStringLiteral("render_ifc_views"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
-            QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync")
+            QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
+            QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
+            QStringLiteral("extract_twin_from_dwg"),
+            QStringLiteral("propagate_project_changes")
         }},
         {QStringLiteral("dwg_edit"), {
-            QStringLiteral("build_dwg_drawing"), QStringLiteral("modify_dwg_geometry"),
+            QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
+            QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("slice_ifc_to_dwg"),
+            QStringLiteral("propagate_project_changes"),
+            QStringLiteral("modify_dwg_geometry"),
             QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
             QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
             QStringLiteral("publish_dwg_album"), QStringLiteral("convert_cad_bim"),
@@ -331,6 +342,10 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("audit_purge_dwg"),
         QStringLiteral("modify_dwg_geometry"),
         QStringLiteral("build_dwg_drawing"),
+        QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QStringLiteral("extract_twin_from_dwg"),
+        QStringLiteral("propagate_project_changes"),
         QStringLiteral("build_gost_docx"),
         QStringLiteral("parse_expertise_remarks"),
         QStringLiteral("build_expertise_response_docx"),
@@ -354,7 +369,10 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("audit_project_consistency"),
         QStringLiteral("audit_ifc_model"),
         QStringLiteral("extract_ifc_boq"),
-        QStringLiteral("diff_ifc_models")
+        QStringLiteral("diff_ifc_models"),
+        QStringLiteral("build_ifc_from_twin"),
+        QStringLiteral("slice_ifc_to_dwg"),
+        QStringLiteral("render_ifc_views")
     };
     return kHeavyTools;
 }
@@ -624,21 +642,462 @@ QJsonObject execCheckProjectSyncTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
 }
 
+QJsonObject execBuildDwgFromTwinTool(const QJsonObject &arguments)
+{
+    AiBuildingIr ir;
+    QString resolvedPath;
+    QString err;
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", ir, &resolvedPath, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+
+    const AiIrValidationReport val = ir.validate();
+    if (!val.ok) {
+        QStringList firstErrors;
+        for (int i = 0; i < std::min<int>(val.errors.size(), 3); ++i) {
+            firstErrors.append(val.errors.at(i).message);
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Модель project_twin.json не прошла валидацию (%1): %2")
+                 .arg(val.errors.size())
+                 .arg(firstErrors.join(QStringLiteral("; ")))},
+            {QStringLiteral("validation"), val.toJson()}
+        };
+    }
+
+    QString overridesPath = arguments.value(QStringLiteral("overrides_path")).toString().trimmed();
+    if (overridesPath.isEmpty() && !resolvedPath.isEmpty()) {
+        const QString sibling = QFileInfo(resolvedPath).dir().filePath(QStringLiteral("sheet_overrides.json"));
+        if (QFileInfo::exists(sibling)) {
+            overridesPath = sibling;
+        }
+    }
+    AiSheetOverrides overrides;
+    bool hasOverrides = false;
+    if (!overridesPath.isEmpty() && QFileInfo::exists(overridesPath)) {
+        QString ovErr;
+        if (!AiSheetOverrides::loadFromFile(overridesPath, overrides, &ovErr)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), ovErr.isEmpty() ? QStringLiteral("Ошибка загрузки sheet_overrides.json.") : ovErr}
+            };
+        }
+        hasOverrides = true;
+    }
+
+    AiTwinProjectionOptions opts;
+    opts.levelId = arguments.value(QStringLiteral("level")).toString().trimmed();
+    const QString disc = arguments.value(QStringLiteral("discipline")).toString().trimmed();
+    if (!disc.isEmpty()) opts.discipline = disc;
+    const QString vk = arguments.value(QStringLiteral("view_kind")).toString().trimmed();
+    if (!vk.isEmpty()) opts.viewKind = vk;
+    const QString sax = arguments.value(QStringLiteral("section_axis")).toString().trimmed();
+    if (!sax.isEmpty()) opts.sectionAxis = sax;
+    if (arguments.contains(QStringLiteral("section_cut_mm")) && !arguments.value(QStringLiteral("section_cut_mm")).isNull()) {
+        opts.hasSectionCutCoord = true;
+        opts.sectionCutCoordMm = arguments.value(QStringLiteral("section_cut_mm")).toDouble(0.0);
+    }
+    const QString sname = arguments.value(QStringLiteral("section_name")).toString().trimmed();
+    if (!sname.isEmpty()) opts.sectionName = sname;
+    const QString sf = arguments.value(QStringLiteral("sheet_format")).toString().trimmed();
+    if (!sf.isEmpty()) opts.sheetFormat = sf;
+    opts.landscape = arguments.value(QStringLiteral("landscape")).toBool(true);
+    opts.requestedScaleDenom = arguments.value(QStringLiteral("scale")).toDouble(0.0);
+    opts.sheetName = arguments.value(QStringLiteral("sheet_name")).toString().trimmed();
+    const QString snum = arguments.value(QStringLiteral("sheet_number")).toString().trimmed();
+    if (!snum.isEmpty()) opts.sheetNumber = snum;
+    opts.sheetCode = arguments.value(QStringLiteral("sheet_code")).toString().trimmed();
+    opts.drawingTitle = arguments.value(QStringLiteral("title")).toString().trimmed();
+    opts.includeRoomExplication = arguments.value(QStringLiteral("include_room_explication")).toBool(true);
+    opts.includeOpeningMarks = arguments.value(QStringLiteral("include_opening_marks")).toBool(true);
+    opts.includeMepPanels = arguments.value(QStringLiteral("include_mep_panels")).toBool(true);
+    opts.failOnValidationErrors = true;
+
+    AiLayout2dScene scene;
+    QString projErr;
+    const AiTwinDwgProjector projector;
+    if (!projector.project(ir, opts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), projErr.isEmpty() ? QStringLiteral("Ошибка 2D-проекции модели project_twin.json.") : projErr}
+        };
+    }
+
+    if (arguments.value(QStringLiteral("fail_on_clearance_clash")).toBool(false) && !scene.clearanceClashes.isEmpty()) {
+        QJsonArray clashArr;
+        for (const AiClearanceClash2d &c : scene.clearanceClashes) {
+            clashArr.append(c.toJson());
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Обнаружены пересечения зон открывания/зазоров (%1 шт.).").arg(scene.clearanceClashes.size())},
+            {QStringLiteral("clearance_clashes"), clashArr}
+        };
+    }
+
+    QString outPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!outPath.isEmpty() && QFileInfo(outPath).isRelative()) {
+        QString baseRoot = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+        if (baseRoot.isEmpty() && !resolvedPath.isEmpty()) {
+            const QDir twinDir = QFileInfo(resolvedPath).absoluteDir();
+            baseRoot = (twinDir.dirName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0)
+                ? QFileInfo(twinDir.absolutePath()).absolutePath()
+                : twinDir.absolutePath();
+        } else if (!baseRoot.isEmpty() &&
+                   QFileInfo(baseRoot).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0) {
+            baseRoot = QFileInfo(QFileInfo(baseRoot).absoluteFilePath()).absolutePath();
+        }
+        if (!baseRoot.isEmpty()) {
+            outPath = QDir(baseRoot).filePath(outPath);
+        }
+    }
+    if (!outPath.isEmpty()) {
+        QDir().mkpath(QFileInfo(outPath).absolutePath());
+    }
+    const bool renderPreview = arguments.value(QStringLiteral("also_render_preview")).toBool(true);
+    QJsonObject dwgReq = scene.toDwgBuilderRequestJson(outPath, renderPreview);
+
+    static const char *kForwardKeys[] = {
+        "target_project_id", "project_id", "upload_to_db", "_no_db_upload", "save_to_project", "doc_code"
+    };
+    for (const char *k : kForwardKeys) {
+        const QString key = QLatin1String(k);
+        if (arguments.contains(key)) {
+            dwgReq.insert(key, arguments.value(key));
+        }
+    }
+
+    const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgReq);
+    if (!dwgResp.value(QStringLiteral("ok")).toBool()) {
+        return dwgResp;
+    }
+
+    QJsonObject resObj = dwgResp.value(QStringLiteral("result")).toObject();
+    const QString effLevel = opts.levelId.isEmpty()
+        ? AiTwinDwgProjector::resolveDefaultLevelId(ir)
+        : opts.levelId;
+    resObj.insert(QStringLiteral("twin_projection"), QJsonObject{
+        {QStringLiteral("domain"), ir.effectiveDomain()},
+        {QStringLiteral("level"), effLevel},
+        {QStringLiteral("view_kind"), opts.viewKind},
+        {QStringLiteral("ir_sha256"), ir.computeModelSha256()},
+        {QStringLiteral("validation_warnings_count"), val.warnings.size()},
+        {QStringLiteral("clearance_clashes_count"), scene.clearanceClashes.size()},
+        {QStringLiteral("overrides_applied"), hasOverrides},
+        {QStringLiteral("scene_summary"), scene.buildSummaryJson()}
+    });
+    if (!resolvedPath.isEmpty()) {
+        resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
+QJsonObject execProjectElevationsAndSectionsTool(const QJsonObject &arguments)
+{
+    AiBuildingIr ir;
+    QString resolvedPath;
+    QString err;
+    if (!loadTwinFromSourceArgs(arguments, "file_path", "folder_path", "twin_json", ir, &resolvedPath, err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+
+    const AiIrValidationReport val = ir.validate();
+    if (!val.ok) {
+        QStringList firstErrors;
+        for (int i = 0; i < std::min<int>(val.errors.size(), 3); ++i) {
+            firstErrors.append(val.errors.at(i).message);
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Модель project_twin.json не прошла валидацию (%1): %2")
+                 .arg(val.errors.size())
+                 .arg(firstErrors.join(QStringLiteral("; ")))},
+            {QStringLiteral("validation"), val.toJson()}
+        };
+    }
+
+    QString overridesPath = arguments.value(QStringLiteral("overrides_path")).toString().trimmed();
+    if (overridesPath.isEmpty() && !resolvedPath.isEmpty()) {
+        const QString sibling = QFileInfo(resolvedPath).dir().filePath(QStringLiteral("sheet_overrides.json"));
+        if (QFileInfo::exists(sibling)) {
+            overridesPath = sibling;
+        }
+    }
+    AiSheetOverrides overrides;
+    bool hasOverrides = false;
+    if (!overridesPath.isEmpty() && QFileInfo::exists(overridesPath)) {
+        QString ovErr;
+        if (!AiSheetOverrides::loadFromFile(overridesPath, overrides, &ovErr)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), ovErr.isEmpty() ? QStringLiteral("Ошибка загрузки sheet_overrides.json.") : ovErr}
+            };
+        }
+        hasOverrides = true;
+    }
+
+    AiTwinProjectionOptions opts;
+    opts.failOnValidationErrors = false;
+    const QString sax = arguments.value(QStringLiteral("section_axis")).toString().trimmed();
+    if (!sax.isEmpty()) opts.sectionAxis = sax;
+    if (arguments.contains(QStringLiteral("section_cut_mm")) && !arguments.value(QStringLiteral("section_cut_mm")).isNull()) {
+        opts.hasSectionCutCoord = true;
+        opts.sectionCutCoordMm = arguments.value(QStringLiteral("section_cut_mm")).toDouble(0.0);
+    }
+    const QString sname = arguments.value(QStringLiteral("section_name")).toString().trimmed();
+    if (!sname.isEmpty()) opts.sectionName = sname;
+    const QString lm = arguments.value(QStringLiteral("layout_mode")).toString().trimmed();
+    if (!lm.isEmpty()) opts.layoutMode = lm;
+    const QString sf = arguments.value(QStringLiteral("sheet_format")).toString().trimmed();
+    if (!sf.isEmpty()) opts.sheetFormat = sf;
+    opts.requestedScaleDenom = arguments.value(QStringLiteral("scale")).toDouble(0.0);
+    opts.sheetCode = arguments.value(QStringLiteral("sheet_code")).toString().trimmed();
+    opts.drawingTitle = arguments.value(QStringLiteral("title")).toString().trimmed();
+
+    const QJsonArray vArr = arguments.value(QStringLiteral("views")).toArray();
+    for (const QJsonValue &vv : vArr) {
+        const QString s = vv.toString().trimmed();
+        if (!s.isEmpty()) {
+            opts.views.append(s);
+        }
+    }
+
+    AiTwinMultiViewBundle bundle;
+    QString projErr;
+    if (!AiTwinDwgProjector::projectElevationsAndSections(ir, opts, bundle, hasOverrides ? &overrides : nullptr, &projErr)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), projErr.isEmpty() ? QStringLiteral("Ошибка построения разреза и фасадов из project_twin.json.") : projErr}
+        };
+    }
+
+    QString outPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!outPath.isEmpty() && QFileInfo(outPath).isRelative()) {
+        QString baseRoot = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+        if (baseRoot.isEmpty() && !resolvedPath.isEmpty()) {
+            const QDir twinDir = QFileInfo(resolvedPath).absoluteDir();
+            baseRoot = (twinDir.dirName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0)
+                ? QFileInfo(twinDir.absolutePath()).absolutePath()
+                : twinDir.absolutePath();
+        } else if (!baseRoot.isEmpty() &&
+                   QFileInfo(baseRoot).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0) {
+            baseRoot = QFileInfo(QFileInfo(baseRoot).absoluteFilePath()).absolutePath();
+        }
+        if (!baseRoot.isEmpty()) {
+            outPath = QDir(baseRoot).filePath(outPath);
+        }
+    }
+    if (!outPath.isEmpty()) {
+        QDir().mkpath(QFileInfo(outPath).absolutePath());
+    }
+
+    const bool renderPreview = arguments.value(QStringLiteral("also_render_preview")).toBool(true);
+    QJsonObject dwgReq = bundle.toDwgBuilderRequestJson(outPath, renderPreview);
+
+    static const char *kForwardKeys[] = {
+        "target_project_id", "project_id", "upload_to_db", "_no_db_upload", "save_to_project", "doc_code"
+    };
+    for (const char *k : kForwardKeys) {
+        const QString key = QLatin1String(k);
+        if (arguments.contains(key)) {
+            dwgReq.insert(key, arguments.value(key));
+        }
+    }
+
+    const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgReq);
+    if (!dwgResp.value(QStringLiteral("ok")).toBool()) {
+        return dwgResp;
+    }
+
+    QJsonObject resObj = dwgResp.value(QStringLiteral("result")).toObject();
+    QJsonObject tp = bundle.buildSummaryJson();
+    tp.insert(QStringLiteral("ir_sha256"), ir.computeModelSha256());
+    tp.insert(QStringLiteral("validation_warnings_count"), val.warnings.size());
+    tp.insert(QStringLiteral("overrides_applied"), hasOverrides);
+    resObj.insert(QStringLiteral("twin_projection"), tp);
+    if (!resolvedPath.isEmpty()) {
+        resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
+QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
+{
+    QStringList paths;
+    const QString singlePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!singlePath.isEmpty()) {
+        paths.append(singlePath);
+    }
+    const QJsonArray arr = arguments.value(QStringLiteral("file_paths")).toArray();
+    for (const QJsonValue &v : arr) {
+        const QString p = v.toString().trimmed();
+        if (!p.isEmpty() && !paths.contains(p)) {
+            paths.append(p);
+        }
+    }
+    if (paths.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Укажите file_path или непустой массив file_paths для extract_twin_from_dwg.")}
+        };
+    }
+
+    AiTwinDwgExtractionOptions opts;
+    opts.projectId = arguments.value(QStringLiteral("project_id")).toString().trimmed();
+    opts.projectName = arguments.value(QStringLiteral("project_name")).toString().trimmed();
+    opts.projectCode = arguments.value(QStringLiteral("project_code")).toString().trimmed();
+    opts.levelId = arguments.value(QStringLiteral("level_id")).toString().trimmed();
+    opts.projectRoot = arguments.value(QStringLiteral("project_root")).toString().trimmed();
+    opts.discipline = arguments.value(QStringLiteral("discipline")).toString().trimmed();
+    opts.outputPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!opts.outputPath.isEmpty() && QFileInfo(opts.outputPath).isRelative() && !opts.projectRoot.isEmpty()) {
+        opts.outputPath = QDir(opts.projectRoot).filePath(opts.outputPath);
+    }
+    opts.writeOutput = !opts.outputPath.isEmpty();
+
+    const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles(paths, opts);
+    if (!res.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), res.error}
+        };
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), res.toJson()}
+    };
+}
+
+QJsonObject execPropagateProjectChangesTool(const QJsonObject &arguments)
+{
+    QString twinPath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    QString folderPath = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (twinPath.isEmpty() && !folderPath.isEmpty()) {
+        twinPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, false);
+    }
+    if (twinPath.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Не указан file_path (или folder_path с project_twin.json) для propagate_project_changes.")}
+        };
+    }
+
+    AiCascadeExecutionOptions opts;
+    opts.projectRootDir = arguments.value(QStringLiteral("project_root")).toString().trimmed();
+    opts.overridesPath = arguments.value(QStringLiteral("overrides_path")).toString().trimmed();
+    for (const QJsonValue &lv : arguments.value(QStringLiteral("logical_ids")).toArray()) {
+        const QString lid = lv.toString().trimmed();
+        if (!lid.isEmpty()) opts.filterLogicalIds.append(lid);
+    }
+    const bool wantApply = arguments.value(QStringLiteral("apply")).toBool(false);
+    const bool wantStage = arguments.value(QStringLiteral("stage_only")).toBool(false);
+    const bool wantDryRun = arguments.contains(QStringLiteral("dry_run"))
+        ? arguments.value(QStringLiteral("dry_run")).toBool(false)
+        : (!wantApply && !wantStage);
+    opts.dryRun = wantDryRun;
+    opts.stageOnly = !wantDryRun && wantStage;
+    opts.applyChanges = !wantDryRun && !wantStage && wantApply;
+    opts.renderPreviews = arguments.value(QStringLiteral("also_render_preview")).toBool(false);
+
+    const AiRunContext *scoped = AiScopedRunContext::current();
+    const QString fallbackChannel = opts.stageOnly
+        ? QStringLiteral("plan_review")
+        : (opts.applyChanges ? QStringLiteral("plan_apply") : QStringLiteral("local_pilot"));
+    const AiRunContext fallbackCtx = AiRunContext::create(
+        fallbackChannel,
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true));
+    const AiRunContext &runCtx = scoped ? *scoped : fallbackCtx;
+
+    const AiCascadeExecutionReport rep = AiProjectTwinSync::propagateProjectChanges(twinPath, runCtx, opts);
+    if (!rep.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), rep.error.isEmpty() ? QStringLiteral("Ошибка каскадного обновления.") : rep.error},
+            {QStringLiteral("result"), rep.toJson()}
+        };
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), rep.toJson()}
+    };
+}
+
 } // namespace
 
+QSet<QString> AiAgentService::toolsExcludedForStandardsProfile(const QString &standardsProfileId)
+{
+    const QString norm = AiDomainGuide::normalizeStandardsProfileId(standardsProfileId);
+    if (norm == QLatin1String("RU_GOST")) {
+        return {};
+    }
+    return {
+        QStringLiteral("generate_iul_docx"),
+        QStringLiteral("assemble_expertise_booklet"),
+        QStringLiteral("parse_expertise_remarks"),
+        QStringLiteral("build_expertise_response_docx")
+    };
+}
+
+bool AiAgentService::isToolVisibleForProfile(const QString &toolName, const QString &standardsProfileId)
+{
+    if (toolName == QLatin1String("enable_tool_group")) {
+        return true;
+    }
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString rawProfile = standardsProfileId.trimmed().isEmpty()
+        ? (host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST"))
+        : standardsProfileId;
+    const QString norm = AiDomainGuide::normalizeStandardsProfileId(rawProfile);
+    if (toolsExcludedForStandardsProfile(norm).contains(toolName)) {
+        return false;
+    }
+    if (host && host->hiddenToolNamesForProfile(norm).contains(toolName)) {
+        return false;
+    }
+    return true;
+}
+
 QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope) const
+{
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString rawProfile = host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST");
+    return openAiToolDefinitionsForProfile(compact, rawProfile, scope);
+}
+
+QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
+                                                           const QString &standardsProfileId,
+                                                           AiToolScope scope) const
 {
     Q_UNUSED(scope);
     const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
     const bool useGlobalCache = mExtraProviders.isEmpty();
 
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString rawProfile = standardsProfileId.trimmed().isEmpty()
+        ? (host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST"))
+        : standardsProfileId;
+    const QString normProfile = AiDomainGuide::normalizeStandardsProfileId(rawProfile);
+
+    QSet<QString> hiddenTools = toolsExcludedForStandardsProfile(normProfile);
+    if (host) {
+        hiddenTools.unite(host->hiddenToolNamesForProfile(normProfile));
+    }
+    QStringList sortedHidden = hiddenTools.values();
+    std::sort(sortedHidden.begin(), sortedHidden.end());
+    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
+        + normProfile + QLatin1Char('|') + sortedHidden.join(QLatin1Char(','));
+
     static QMutex sAllDefsMutex;
     static quint64 sAllDefsGen = 0;
-    static QHash<bool, QJsonArray> sAllDefsCache;
+    static QHash<QString, QJsonArray> sAllDefsCache;
     if (useGlobalCache) {
         QMutexLocker lk(&sAllDefsMutex);
         if (sAllDefsGen == globalGen) {
-            auto it = sAllDefsCache.constFind(compact);
+            auto it = sAllDefsCache.constFind(cacheKey);
             if (it != sAllDefsCache.constEnd()) {
                 return it.value();
             }
@@ -651,6 +1110,7 @@ QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (name == QLatin1String("enable_tool_group")) continue;
+        if (hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
         fn.insert("name", name);
@@ -671,7 +1131,8 @@ QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope
             sAllDefsCache.clear();
             sAllDefsGen = globalGen;
         }
-        sAllDefsCache.insert(compact, out);
+        if (sAllDefsCache.size() > 64) sAllDefsCache.clear();
+        sAllDefsCache.insert(cacheKey, out);
     }
     return out;
 }
@@ -814,9 +1275,21 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
     const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
     const bool useGlobalCache = mExtraProviders.isEmpty();
 
+    IAiHostBridge *host = AiHostRegistry::host();
+    const QString normProfile = AiDomainGuide::normalizeStandardsProfileId(
+        host ? host->activeStandardsProfileId() : QStringLiteral("RU_GOST"));
+    QSet<QString> hiddenTools = toolsExcludedForStandardsProfile(normProfile);
+    if (host) {
+        hiddenTools.unite(host->hiddenToolNamesForProfile(normProfile));
+    }
+    QStringList sortedHidden = hiddenTools.values();
+    std::sort(sortedHidden.begin(), sortedHidden.end());
+
     QStringList sortedGroups = activeGroups.values();
     std::sort(sortedGroups.begin(), sortedGroups.end());
-    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|")) + sortedGroups.join(QLatin1Char(','));
+    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
+        + normProfile + QLatin1Char('|') + sortedHidden.join(QLatin1Char(','))
+        + QLatin1Char('|') + sortedGroups.join(QLatin1Char(','));
 
     static QMutex sGroupDefsMutex;
     static quint64 sGroupDefsGen = 0;
@@ -847,6 +1320,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (!allowed.contains(name)) continue;
+        if (name != QLatin1String("enable_tool_group") && hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
         fn.insert("name", name);
@@ -1715,6 +2189,9 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("audit_ifc_model") ||
             toolName == QLatin1String("extract_ifc_boq") ||
             toolName == QLatin1String("diff_ifc_models") ||
+            toolName == QLatin1String("build_ifc_from_twin") ||
+            toolName == QLatin1String("slice_ifc_to_dwg") ||
+            toolName == QLatin1String("render_ifc_views") ||
             toolName == QLatin1String("edit_word_document") ||
             toolName == QLatin1String("review_word_document") ||
             toolName == QLatin1String("convert_to_pdf") ||
@@ -1727,6 +2204,10 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("assemble_expertise_booklet") ||
             toolName == QLatin1String("audit_project_consistency") ||
             toolName == QLatin1String("build_dwg_drawing") ||
+            toolName == QLatin1String("build_dwg_from_twin") ||
+            toolName == QLatin1String("project_2d_elevations_and_sections") ||
+            toolName == QLatin1String("extract_twin_from_dwg") ||
+            toolName == QLatin1String("propagate_project_changes") ||
             toolName == QLatin1String("modify_dwg_geometry") ||
             toolName == QLatin1String("diff_dwg_drawings") ||
             toolName == QLatin1String("convert_cad_bim") ||
@@ -1956,6 +2437,10 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("edit_word_document")) return AiCadOfficeEngine::editWordDocument(workerArgs);
     if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);
     if (toolName == QStringLiteral("build_dwg_drawing")) return AiDwgEngine::buildDwgDrawing(workerArgs);
+    if (toolName == QStringLiteral("build_dwg_from_twin")) return execBuildDwgFromTwinTool(workerArgs);
+    if (toolName == QStringLiteral("project_2d_elevations_and_sections")) return execProjectElevationsAndSectionsTool(workerArgs);
+    if (toolName == QStringLiteral("extract_twin_from_dwg")) return execExtractTwinFromDwgTool(workerArgs);
+    if (toolName == QStringLiteral("propagate_project_changes")) return execPropagateProjectChangesTool(workerArgs);
     if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
     if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
     if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);
@@ -1996,6 +2481,9 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("audit_ifc_model")) return AiBimEngine::auditIfcModel(workerArgs);
     if (toolName == QStringLiteral("extract_ifc_boq")) return AiBimEngine::extractIfcBoq(workerArgs);
     if (toolName == QStringLiteral("diff_ifc_models")) return AiBimEngine::diffIfcModels(workerArgs);
+    if (toolName == QStringLiteral("build_ifc_from_twin")) return AiBimEngine::buildIfcFromTwin(workerArgs);
+    if (toolName == QStringLiteral("slice_ifc_to_dwg")) return AiBimEngine::sliceIfcToDwg(workerArgs);
+    if (toolName == QStringLiteral("render_ifc_views")) return AiBimEngine::renderIfcViews(workerArgs);
     return makeError(QStringLiteral("Tool '%1' is not supported in background worker.").arg(toolName));
 }
 
