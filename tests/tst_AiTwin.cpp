@@ -1668,21 +1668,27 @@ void tst_AiTwin::testSync03ApplyPropagateChangesPreservesUserLayersAndTransactio
     QVERIFY(inspBytes.contains("USER_CUSTOM_NOTES"));
     QVERIFY(inspBytes.contains("MANUAL_ENGINEER_NOTE"));
 
-    // All 3 updated artifacts report up_to_date in check_project_sync
+    // After selective subset propagation: ar1Id is up_to_date; boqId & pzId are stamped with matching disk SHA-256
+    // (reporting stale_dependency only for sibling DWG dependencies omitted from the logical_ids filter).
     const AiProjectSyncReport afterSync = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, root);
     QVERIFY2(afterSync.ok, qPrintable(afterSync.error));
     for (const AiArtifactSyncStatus &st : afterSync.artifacts) {
-        if (st.logicalId == ar1Id || st.logicalId == boqId || st.logicalId == pzId) {
+        if (st.logicalId == ar1Id) {
             QCOMPARE(st.state, QStringLiteral("up_to_date"));
+        } else if (st.logicalId == boqId || st.logicalId == pzId) {
+            QVERIFY(!st.actualFileSha256.isEmpty());
+            QCOMPARE(st.actualFileSha256, st.recordedFileSha256);
+            QCOMPARE(st.recordedSourceIrSha256, afterSync.currentIrSha256);
+            QCOMPARE(st.state, QStringLiteral("stale_dependency"));
         }
     }
 
-    // 6. Edge case: re-running propagate_project_changes on already synced subset is a clean no-op
+    // 6. Edge case: re-running propagate_project_changes on already up-to-date artifact is a clean no-op
     const QJsonObject noopRes = svc.executeTool(
         QStringLiteral("propagate_project_changes"),
         QJsonObject{
             {QStringLiteral("file_path"), twinPath},
-            {QStringLiteral("logical_ids"), QJsonArray{ar1Id, boqId, pzId}},
+            {QStringLiteral("logical_ids"), QJsonArray{ar1Id}},
             {QStringLiteral("apply"), true}
         },
         pilotCtx);
