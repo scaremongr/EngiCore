@@ -2,6 +2,7 @@
 #include "AiDwgEngine.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
+#include "runtime/AiRunContext.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiLayout2dEngine.h"
 #include "twin/AiProjectTwinSync.h"
@@ -35,6 +36,7 @@ private slots:
     void testSync05CoreUniversalLayout2dEngine();
     void testSync05AecProjectorAndBuildDwgFromTwin();
     void testSync06ExtractTwinFromDwgAndCrossSheetSync();
+    void testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions();
     void testAgentServiceTwinToolsEndToEnd();
 };
 
@@ -1476,6 +1478,233 @@ void tst_AiTwin::testSync06ExtractTwinFromDwgAndCrossSheetSync()
     QCOMPARE(bareIr.effectiveDomain(), QStringLiteral("generic"));
     QCOMPARE(bareIr.artifacts.size(), 1);
     QCOMPARE(bareIr.artifacts.first().fileSha256.size(), 64);
+}
+
+void tst_AiTwin::testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    QVERIFY(ir.artifacts.size() >= 3);
+
+    QString ar1Id, ar1Rel, boqId, boqRel, pzId, pzRel;
+    for (const AiTwinArtifact &a : ir.artifacts) {
+        if (ar1Id.isEmpty() && a.kind == QLatin1String("dwg") && a.path.contains(QLatin1String("1F"))) {
+            ar1Id = a.logicalId;
+            ar1Rel = a.path;
+        } else if (boqId.isEmpty() && a.kind == QLatin1String("xlsx")) {
+            boqId = a.logicalId;
+            boqRel = a.path;
+        } else if (pzId.isEmpty() && a.kind == QLatin1String("docx")) {
+            pzId = a.logicalId;
+            pzRel = a.path;
+        }
+    }
+    QVERIFY(!ar1Id.isEmpty() && !boqId.isEmpty() && !pzId.isEmpty());
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    const QString ar1Path = QDir(root).filePath(ar1Rel);
+    const QString boqPath = QDir(root).filePath(boqRel);
+    const QString pzPath = QDir(root).filePath(pzRel);
+    QVERIFY(QDir().mkpath(QFileInfo(twinPath).absolutePath()));
+    QVERIFY(QDir().mkpath(QFileInfo(ar1Path).absolutePath()));
+    QVERIFY(QDir().mkpath(QFileInfo(boqPath).absolutePath()));
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    // 1. Build initial AR_01 DWG from twin and add engineer custom non-IR_* layer content
+    const QString ar1Raw = QDir(root).filePath(QStringLiteral("01_AR/AR_01_raw.dwg"));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+    const QJsonObject initBuilt = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("level"), QStringLiteral("L1")},
+            {QStringLiteral("output_path"), ar1Raw},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(initBuilt.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(initBuilt).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject addUserLayerRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+        {QStringLiteral("file_path"), ar1Raw},
+        {QStringLiteral("output_path"), ar1Path},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("cad_script"), QStringLiteral(
+            "cad.layer('USER_CUSTOM_NOTES', 3, 0.25);"
+            "cad.setLayer('USER_CUSTOM_NOTES');"
+            "cad.line(100, 100, 900, 100);"
+            "cad.text(250, 250, 'MANUAL_ENGINEER_NOTE', 150);")}
+    });
+    QVERIFY2(addUserLayerRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(addUserLayerRes).toJson(QJsonDocument::Compact))));
+    QFile::remove(ar1Raw);
+
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, ar1Id, root, &err), qPrintable(err));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    // 2. Shift axis Б -> twin diverges from AR_01 + BOQ + PZ
+    bool shifted = false;
+    for (AiGridAxis &ay : ir.grid.y) {
+        if (ay.id == QStringLiteral("Б")) {
+            ay.coordMm = 4500.0;
+            shifted = true;
+            break;
+        }
+    }
+    QVERIFY(shifted);
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    const QString preDwgSha = AiProjectTwinSync::computeFileSha256(ar1Path, &err);
+    QVERIFY(!preDwgSha.isEmpty());
+
+    // 3. Dry-run plans cascade without touching disk
+    const QJsonObject dryRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("dry_run"), true}
+        },
+        pilotCtx);
+    QVERIFY2(dryRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(dryRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject dryObj = dryRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(dryObj.value(QStringLiteral("mode")).toString(), QStringLiteral("dry_run"));
+    QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Path), preDwgSha);
+
+    // ReadOnly permits dry_run, forbids apply=true
+    const QJsonObject roDryOk = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{{QStringLiteral("file_path"), twinPath}, {QStringLiteral("dry_run"), true}},
+        roCtx);
+    QVERIFY2(roDryOk.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(roDryOk).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject roApplyDeny = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{{QStringLiteral("file_path"), twinPath}, {QStringLiteral("apply"), true}},
+        roCtx);
+    QCOMPARE(roApplyDeny.value(QStringLiteral("ok")).toBool(true), false);
+    QCOMPARE(roApplyDeny.value(QStringLiteral("denial_code")).toString(), QStringLiteral("local_export_forbidden"));
+    QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Path), preDwgSha);
+
+    // 4. Cancelled AiRunContext stops cascade cleanly without touching files
+    {
+        AiRunContext cancelCtx = AiRunContext::create(QStringLiteral("cancel_test"), pilotCtx);
+        cancelCtx.cancel();
+        AiCascadeExecutionOptions cOpts;
+        cOpts.applyChanges = true;
+        cOpts.filterLogicalIds = QStringList{ar1Id};
+        const AiCascadeExecutionReport cRep = AiProjectTwinSync::propagateProjectChanges(twinPath, cancelCtx, cOpts);
+        QCOMPARE(cRep.ok, false);
+        QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Path), preDwgSha);
+    }
+
+    // 5. Success apply: regenerates AR_01 (preserving USER_CUSTOM_NOTES), BOQ XLSX, PZ DOCX via AiDraftTransaction
+    const QJsonObject applyRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{ar1Id, boqId, pzId}},
+            {QStringLiteral("apply"), true}
+        },
+        pilotCtx);
+    QVERIFY2(applyRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(applyRes).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject appObj = applyRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(appObj.value(QStringLiteral("mode")).toString(), QStringLiteral("applied"));
+    QCOMPARE(appObj.value(QStringLiteral("applied_count")).toInt(), 3);
+    QCOMPARE(appObj.value(QStringLiteral("failed_count")).toInt(), 0);
+    QCOMPARE(appObj.value(QStringLiteral("twin_updated")).toBool(), true);
+    QVERIFY(QFileInfo::exists(ar1Path));
+    QVERIFY(QFileInfo::exists(boqPath));
+    QVERIFY(QFileInfo::exists(pzPath));
+    QVERIFY(AiProjectTwinSync::computeFileSha256(ar1Path) != preDwgSha);
+
+    const QJsonArray stepArr = appObj.value(QStringLiteral("steps")).toArray();
+    QCOMPARE(stepArr.size(), 3);
+    QJsonObject dwgStep;
+    for (const QJsonValue &sv : stepArr) {
+        const QJsonObject so = sv.toObject();
+        QCOMPARE(so.value(QStringLiteral("status")).toString(), QStringLiteral("applied"));
+        QVERIFY(!so.value(QStringLiteral("transaction_id")).toString().isEmpty());
+        QVERIFY(QFileInfo::exists(so.value(QStringLiteral("journal_path")).toString()));
+        if (so.value(QStringLiteral("logical_id")).toString() == ar1Id) {
+            dwgStep = so;
+        }
+    }
+    QCOMPARE(dwgStep.value(QStringLiteral("ir_merge_applied")).toBool(), true);
+    QVERIFY(dwgStep.value(QStringLiteral("removed_ir_entities")).toInt() >= 1);
+    QVERIFY(dwgStep.value(QStringLiteral("preserved_user_entities")).toInt() >= 2);
+    QStringList preservedLayers;
+    for (const QJsonValue &lv : dwgStep.value(QStringLiteral("preserved_user_layers")).toArray()) {
+        preservedLayers.append(lv.toString().toUpper());
+    }
+    QVERIFY(preservedLayers.contains(QStringLiteral("USER_CUSTOM_NOTES")));
+
+    // Inspect updated DWG directly: non-IR_* layer & manual engineer note MUST remain intact
+    const QJsonObject inspRes = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), ar1Path},
+        {QStringLiteral("include_text_samples"), true}
+    });
+    QVERIFY2(inspRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(inspRes).toJson(QJsonDocument::Compact))));
+    const QByteArray inspBytes = QJsonDocument(inspRes).toJson(QJsonDocument::Compact);
+    QVERIFY(inspBytes.contains("USER_CUSTOM_NOTES"));
+    QVERIFY(inspBytes.contains("MANUAL_ENGINEER_NOTE"));
+
+    // All 3 updated artifacts report up_to_date in check_project_sync
+    const AiProjectSyncReport afterSync = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, root);
+    QVERIFY2(afterSync.ok, qPrintable(afterSync.error));
+    for (const AiArtifactSyncStatus &st : afterSync.artifacts) {
+        if (st.logicalId == ar1Id || st.logicalId == boqId || st.logicalId == pzId) {
+            QCOMPARE(st.state, QStringLiteral("up_to_date"));
+        }
+    }
+
+    // 6. Edge case: re-running propagate_project_changes on already synced subset is a clean no-op
+    const QJsonObject noopRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{ar1Id, boqId, pzId}},
+            {QStringLiteral("apply"), true}
+        },
+        pilotCtx);
+    QVERIFY2(noopRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(noopRes).toJson(QJsonDocument::Compact))));
+    QCOMPARE(noopRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("applied_count")).toInt(-1), 0);
+
+    // 7. Error cases: unknown logical_id & missing twin file
+    const QJsonObject badIdRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{QStringLiteral("unknown_art_999")}},
+            {QStringLiteral("dry_run"), true}
+        },
+        pilotCtx);
+    QCOMPARE(badIdRes.value(QStringLiteral("ok")).toBool(true), false);
+
+    const QJsonObject missingTwinRes = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("missing_twin.json"))}},
+        pilotCtx);
+    QCOMPARE(missingTwinRes.value(QStringLiteral("ok")).toBool(true), false);
 }
 
 QTEST_MAIN(tst_AiTwin)

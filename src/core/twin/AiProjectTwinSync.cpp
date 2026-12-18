@@ -1,14 +1,24 @@
 #include "twin/AiProjectTwinSync.h"
+#include "twin/AiTwinDwgProjector.h"
+#include "AiCadOfficeEngine.h"
+#include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
+#include "AiToolCancellation.h"
+#include "artifacts/AiDraftTransaction.h"
 #include "runtime/AiContextBudgetManager.h"
+#include "runtime/AiRunContext.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSet>
+#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
@@ -97,10 +107,16 @@ QList<int> topologicalOrderIndices(const QList<AiTwinArtifact> &artifacts)
     return order;
 }
 
+bool isDwgArtifactKind(const QString &kind)
+{
+    const QString k = normKey(kind);
+    return k == QLatin1String("dwg") || k.startsWith(QLatin1String("dwg_"));
+}
+
 QString cascadeActionForKind(const QString &kind)
 {
     const QString k = normKey(kind);
-    if (k == QLatin1String("dwg")) return QStringLiteral("regenerate_dwg_ir_layers");
+    if (isDwgArtifactKind(k)) return QStringLiteral("regenerate_dwg_ir_layers");
     if (k == QLatin1String("ifc")) return QStringLiteral("regenerate_ifc");
     if (k == QLatin1String("xlsx")) return QStringLiteral("recalculate_xlsx_boq");
     if (k == QLatin1String("docx")) return QStringLiteral("update_docx_tables");
@@ -1343,8 +1359,8 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
         step.path = st.path;
         step.kind = st.kind;
         step.action = cascadeActionForKind(st.kind);
-        step.preservesUserLayers = (st.kind == QLatin1String("dwg"));
-        step.appliesSheetOverrides = (st.kind == QLatin1String("dwg") && overrides != nullptr && !overrides->overrides.isEmpty());
+        step.preservesUserLayers = isDwgArtifactKind(st.kind);
+        step.appliesSheetOverrides = (isDwgArtifactKind(st.kind) && overrides != nullptr && !overrides->overrides.isEmpty());
         step.reason = st.reason;
         plan.steps.append(step);
     }
@@ -1547,4 +1563,520 @@ AiProjectDigest AiProjectTwinSync::generateProjectDigest(const AiBuildingIr &ir,
     out.estimatedTokens = AiContextBudgetManager::estimateTextTokens(out.markdown);
     out.truncated = true;
     return out;
+}
+
+namespace {
+
+bool isPathInsideProjectRoot(const QString &projectRootDir, const QString &candidateAbsPath, const QString &relRaw)
+{
+    const QString normRel = QDir::fromNativeSeparators(relRaw.trimmed());
+    if (normRel.isEmpty() || QFileInfo(normRel).isAbsolute()) {
+        return false;
+    }
+    const QStringList parts = normRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &p : parts) {
+        if (p == QLatin1String("..")) {
+            return false;
+        }
+    }
+    QString cleanRoot = QDir::cleanPath(QFileInfo(projectRootDir).absoluteFilePath());
+    QString cleanTarget = QDir::cleanPath(QFileInfo(candidateAbsPath).absoluteFilePath());
+    if (!cleanRoot.endsWith(QLatin1Char('/'))) {
+        cleanRoot += QLatin1Char('/');
+    }
+#ifdef Q_OS_WIN
+    return cleanTarget.startsWith(cleanRoot, Qt::CaseInsensitive);
+#else
+    return cleanTarget.startsWith(cleanRoot, Qt::CaseSensitive);
+#endif
+}
+
+QString inferCascadeLevelId(const AiBuildingIr &ir, const AiCascadeStep &step)
+{
+    const QString hint = (step.logicalId + QLatin1Char(' ') + step.path).toLower();
+    static const QRegularExpression reFloor(QStringLiteral("(?:^|[^0-9])(l|floor|plan_?|et|эт)([1-9])(?:$|[^0-9])|([1-9])(?:f|эт)"));
+    const QRegularExpressionMatch m = reFloor.match(hint);
+    QString wantNum = m.captured(2);
+    if (wantNum.isEmpty()) wantNum = m.captured(3);
+    if (!wantNum.isEmpty()) {
+        const QString targetLvl = QStringLiteral("L%1").arg(wantNum);
+        for (const AiBuildingLevel &l : ir.levels) {
+            if (l.id.compare(targetLvl, Qt::CaseInsensitive) == 0) {
+                return l.id;
+            }
+        }
+        bool ok = false;
+        const int idx = wantNum.toInt(&ok) - 1;
+        if (ok && idx >= 0 && idx < ir.levels.size()) {
+            return ir.levels.at(idx).id;
+        }
+    }
+    return AiTwinDwgProjector::resolveDefaultLevelId(ir);
+}
+
+QString inferCascadeDiscipline(const AiCascadeStep &step)
+{
+    const QString hint = (step.logicalId + QLatin1Char(' ') + step.path).toLower();
+    if (hint.contains(QLatin1String("eom")) || hint.contains(QLatin1String("эом"))) return QStringLiteral("EOM");
+    if (hint.contains(QLatin1String("_ov")) || hint.contains(QLatin1String("/ov")) || hint.contains(QLatin1String("ов"))) return QStringLiteral("OV");
+    if (hint.contains(QLatin1String("_vk")) || hint.contains(QLatin1String("/vk")) || hint.contains(QLatin1String("вк"))) return QStringLiteral("VK");
+    if (hint.contains(QLatin1String("_kr")) || hint.contains(QLatin1String("/kr")) || hint.contains(QLatin1String("кр"))) return QStringLiteral("KR");
+    return QStringLiteral("AR");
+}
+
+QJsonObject buildSyncBoqExcelArgs(const AiBuildingIr &ir, const QString &stagingPath)
+{
+    QJsonArray roomRows;
+    for (const AiBuildingRoom &r : ir.rooms) {
+        roomRows.append(QJsonArray{r.number, r.name, r.level, r.areaM2});
+    }
+    if (roomRows.isEmpty()) {
+        roomRows.append(QJsonArray{QStringLiteral("—"), QStringLiteral("Без помещений"), QStringLiteral("L1"), 0.0});
+    }
+
+    QJsonArray gridRows;
+    for (const AiGridAxis &ax : ir.grid.x) {
+        gridRows.append(QJsonArray{QStringLiteral("X"), ax.id, ax.coordMm});
+    }
+    for (const AiGridAxis &ay : ir.grid.y) {
+        gridRows.append(QJsonArray{QStringLiteral("Y"), ay.id, ay.coordMm});
+    }
+
+    return QJsonObject{
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(stagingPath)},
+        {QStringLiteral("also_export_pdf"), false},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Экспликация")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Номер"), QStringLiteral("Наименование"), QStringLiteral("Уровень"), QStringLiteral("Площадь, м²")}},
+                {QStringLiteral("rows"), roomRows}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Сетка_осей")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Направление"), QStringLiteral("Ось"), QStringLiteral("Координата, мм")}},
+                {QStringLiteral("rows"), gridRows}
+            }
+        }}
+    };
+}
+
+QJsonObject buildSyncSummaryDocxArgs(const AiBuildingIr &ir, const QString &stagingPath)
+{
+    QJsonArray blocks;
+    blocks.append(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("heading")},
+        {QStringLiteral("level"), 1},
+        {QStringLiteral("text"), QStringLiteral("Пояснительная записка (обновлено по Project Twin %1)").arg(ir.project.code)}
+    });
+    blocks.append(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("paragraph")},
+        {QStringLiteral("text"),
+         QStringLiteral("Проект: %1 (%2). Стадия: %3. Общая площадь помещений: %4 м². Осей X/Y: %5/%6.")
+             .arg(ir.project.name, ir.project.code, ir.project.stage)
+             .arg(ir.totalDeclaredRoomAreaM2(), 0, 'f', 2)
+             .arg(ir.grid.x.size())
+             .arg(ir.grid.y.size())}
+    });
+    return QJsonObject{
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(stagingPath)},
+        {QStringLiteral("title"), ir.project.name.isEmpty() ? ir.project.code : ir.project.name},
+        {QStringLiteral("code"), ir.project.code},
+        {QStringLiteral("also_export_pdf"), false},
+        {QStringLiteral("blocks"), blocks}
+    };
+}
+
+} // namespace
+
+QJsonObject AiCascadeStepExecution::toJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("order"), order},
+        {QStringLiteral("logical_id"), logicalId},
+        {QStringLiteral("path"), path},
+        {QStringLiteral("resolved_path"), QDir::toNativeSeparators(resolvedPath)},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("action"), action},
+        {QStringLiteral("status"), status},
+        {QStringLiteral("preserves_user_layers"), preservesUserLayers},
+        {QStringLiteral("ir_merge_applied"), irMergeApplied},
+        {QStringLiteral("removed_ir_entities"), removedIrEntities},
+        {QStringLiteral("preserved_user_entities"), preservedUserEntities},
+        {QStringLiteral("preserved_user_layers"), QJsonArray::fromStringList(preservedUserLayers)}
+    };
+    if (!stagingPath.isEmpty()) obj.insert(QStringLiteral("staging_path"), QDir::toNativeSeparators(stagingPath));
+    if (!journalPath.isEmpty()) obj.insert(QStringLiteral("journal_path"), QDir::toNativeSeparators(journalPath));
+    if (!transactionId.isEmpty()) obj.insert(QStringLiteral("transaction_id"), transactionId);
+    if (!artifactSha256.isEmpty()) obj.insert(QStringLiteral("artifact_sha256"), artifactSha256);
+    if (!error.isEmpty()) obj.insert(QStringLiteral("error"), error);
+    return obj;
+}
+
+QJsonObject AiCascadeExecutionReport::toJson() const
+{
+    QJsonArray stepArr;
+    for (const AiCascadeStepExecution &s : steps) {
+        stepArr.append(s.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("error"), error},
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("twin_path"), QDir::toNativeSeparators(twinPath)},
+        {QStringLiteral("project_root"), QDir::toNativeSeparators(projectRootDir)},
+        {QStringLiteral("ir_sha256"), irSha256},
+        {QStringLiteral("twin_updated"), twinUpdated},
+        {QStringLiteral("applied_count"), appliedCount},
+        {QStringLiteral("staged_count"), stagedCount},
+        {QStringLiteral("skipped_count"), skippedCount},
+        {QStringLiteral("failed_count"), failedCount},
+        {QStringLiteral("cascade_plan"), plan.toJson()},
+        {QStringLiteral("steps"), stepArr}
+    };
+}
+
+AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
+    const QString &twinFilePath,
+    const AiRunContext &runCtx,
+    const AiCascadeExecutionOptions &opts)
+{
+    AiCascadeExecutionReport report;
+    const QString cleanTwin = twinFilePath.trimmed();
+    if (cleanTwin.isEmpty()) {
+        report.error = QStringLiteral("Не указан путь к файлу project_twin.json для propagate_project_changes.");
+        return report;
+    }
+
+    AiBuildingIr ir;
+    QString err;
+    if (!AiBuildingIr::loadFromFile(cleanTwin, ir, &err)) {
+        report.error = err.isEmpty() ? QStringLiteral("Не удалось загрузить project_twin.json.") : err;
+        return report;
+    }
+
+    const AiIrValidationReport valRep = ir.validate();
+    if (!valRep.ok) {
+        QStringList firstErrors;
+        for (int i = 0; i < std::min<int>(3, valRep.errors.size()); ++i) {
+            firstErrors.append(valRep.errors.at(i).message);
+        }
+        report.error = QStringLiteral("Модель project_twin.json не прошла валидацию (%1): %2")
+                           .arg(valRep.errors.size()).arg(firstErrors.join(QStringLiteral("; ")));
+        return report;
+    }
+
+    const QString absTwin = QFileInfo(cleanTwin).absoluteFilePath();
+    const QString rootDir = inferProjectRootDir(absTwin, ir, opts.projectRootDir);
+    report.twinPath = absTwin;
+    report.projectRootDir = rootDir;
+    report.irSha256 = ir.computeModelSha256();
+
+    // Validate filterLogicalIds against declared artifacts upfront
+    QSet<QString> filterSet;
+    for (const QString &fid : opts.filterLogicalIds) {
+        const QString cleanId = fid.trimmed();
+        if (cleanId.isEmpty()) continue;
+        bool exists = false;
+        for (const AiTwinArtifact &a : ir.artifacts) {
+            if (normKey(a.logicalId) == normKey(cleanId)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            report.error = QStringLiteral("Указанный logical_id '%1' не найден среди артефактов project_twin.json.").arg(cleanId);
+            return report;
+        }
+        filterSet.insert(normKey(cleanId));
+    }
+
+    QString ovPath = opts.overridesPath.trimmed();
+    if (ovPath.isEmpty()) {
+        const QString sib = QFileInfo(absTwin).dir().filePath(QStringLiteral("sheet_overrides.json"));
+        if (QFileInfo::exists(sib)) {
+            ovPath = sib;
+        }
+    }
+    AiSheetOverrides overrides;
+    bool hasOverrides = false;
+    if (!ovPath.isEmpty() && QFileInfo::exists(ovPath)) {
+        if (!AiSheetOverrides::loadFromFile(ovPath, overrides, &err)) {
+            report.error = err.isEmpty() ? QStringLiteral("Ошибка чтения sheet_overrides.json.") : err;
+            return report;
+        }
+        hasOverrides = true;
+    }
+
+    const AiProjectSyncReport syncRep = checkProjectSync(ir, rootDir, hasOverrides ? &overrides : nullptr);
+    AiCascadePlan fullPlan = buildCascadePlan(ir, syncRep, hasOverrides ? &overrides : nullptr);
+    if (!filterSet.isEmpty()) {
+        QList<AiCascadeStep> filtered;
+        int ord = 0;
+        for (AiCascadeStep s : fullPlan.steps) {
+            if (filterSet.contains(normKey(s.logicalId))) {
+                s.order = ++ord;
+                filtered.append(s);
+            }
+        }
+        fullPlan.steps = filtered;
+    }
+    report.plan = fullPlan;
+
+    if (opts.dryRun || (!opts.stageOnly && !opts.applyChanges)) {
+        report.mode = QStringLiteral("dry_run");
+        for (const AiCascadeStep &st : fullPlan.steps) {
+            AiCascadeStepExecution ex;
+            ex.order = st.order;
+            ex.logicalId = st.logicalId;
+            ex.path = st.path;
+            ex.resolvedPath = QDir(rootDir).absoluteFilePath(st.path);
+            ex.kind = st.kind;
+            ex.action = st.action;
+            ex.preservesUserLayers = st.preservesUserLayers;
+            ex.status = QStringLiteral("planned");
+            report.steps.append(ex);
+        }
+        report.ok = true;
+        return report;
+    }
+
+    report.mode = opts.stageOnly ? QStringLiteral("staged") : QStringLiteral("applied");
+    if (fullPlan.steps.isEmpty()) {
+        report.ok = true;
+        return report;
+    }
+
+    const QString runTag = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    const QString workTempDir = opts.tempDir.trimmed().isEmpty()
+        ? QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_sync03_%1").arg(runTag))
+        : QFileInfo(opts.tempDir.trimmed()).absoluteFilePath();
+    const QString journalDir = opts.journalDir.trimmed().isEmpty()
+        ? QDir(workTempDir).filePath(QStringLiteral("journals"))
+        : QFileInfo(opts.journalDir.trimmed()).absoluteFilePath();
+    const QString durableDraftDir = QDir(workTempDir).filePath(QStringLiteral("staged"));
+
+    QDir().mkpath(workTempDir);
+    QDir().mkpath(journalDir);
+    QDir().mkpath(durableDraftDir);
+
+    QStringList protectedPaths{absTwin};
+    if (hasOverrides && !ovPath.isEmpty()) {
+        protectedPaths.append(QFileInfo(ovPath).absoluteFilePath());
+    }
+    const QString twinSha = computeFileSha256(absTwin);
+    QList<AiDocumentRef> baseRefs;
+    {
+        AiDocumentRef ref;
+        ref.logicalId = QStringLiteral("project_twin");
+        ref.sourceKind = QStringLiteral("local_file");
+        ref.sha256 = twinSha;
+        ref.format = QStringLiteral("json");
+        ref.displayPath = absTwin;
+        baseRefs.append(ref);
+    }
+
+    for (const AiCascadeStep &step : fullPlan.steps) {
+        if (AiToolCancellation::isCancelled() || runCtx.isCancelled()) {
+            report.error = QStringLiteral("Каскадное обновление отменено до завершения.");
+            report.ok = false;
+            return report;
+        }
+
+        AiCascadeStepExecution ex;
+        ex.order = step.order;
+        ex.logicalId = step.logicalId;
+        ex.path = step.path;
+        ex.kind = step.kind;
+        ex.action = step.action;
+        ex.preservesUserLayers = step.preservesUserLayers;
+        ex.resolvedPath = QDir(rootDir).absoluteFilePath(step.path);
+
+        if (!isPathInsideProjectRoot(rootDir, ex.resolvedPath, step.path)) {
+            ex.status = QStringLiteral("failed");
+            ex.error = QStringLiteral("Путь артефакта '%1' выходит за границы корня проекта.").arg(step.path);
+            report.steps.append(ex);
+            report.failedCount++;
+            continue;
+        }
+
+        const QString kLower = normKey(step.kind);
+        const bool supportedDwg = isDwgArtifactKind(kLower);
+        const bool supportedXlsx = (kLower == QLatin1String("xlsx"));
+        const bool supportedDocx = (kLower == QLatin1String("docx"));
+
+        if (!supportedDwg && !supportedXlsx && !supportedDocx) {
+            ex.status = QStringLiteral("skipped");
+            ex.error = QStringLiteral("Формат '%1' обновляется отдельной публикацией альбома.").arg(step.kind);
+            report.steps.append(ex);
+            report.skippedCount++;
+            continue;
+        }
+
+        const QString fmt = supportedDwg ? QStringLiteral("dwg") : kLower;
+        QString txErr;
+        AiDraftTransaction tx;
+        if (!tx.begin(runCtx, fmt, protectedPaths, ex.resolvedPath, rootDir, workTempDir, journalDir, true, &txErr)) {
+            ex.status = QStringLiteral("failed");
+            ex.error = txErr;
+            report.steps.append(ex);
+            report.failedCount++;
+            continue;
+        }
+
+        bool producedOk = false;
+        if (supportedDwg) {
+            AiTwinProjectionOptions projOpts;
+            projOpts.levelId = inferCascadeLevelId(ir, step);
+            projOpts.discipline = inferCascadeDiscipline(step);
+            projOpts.sheetCode = ir.project.code;
+            AiLayout2dScene scene;
+            QString projErr;
+            if (!AiTwinDwgProjector::projectPlan(ir, projOpts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
+                tx.abort(projErr);
+                ex.status = QStringLiteral("failed");
+                ex.error = projErr;
+                ex.journalPath = tx.journalFilePath();
+                ex.transactionId = tx.receipt().transactionId;
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            QJsonObject dwgArgs = scene.toDwgBuilderRequest(tx.stagingPath());
+            dwgArgs.insert(QStringLiteral("also_render_preview"), opts.renderPreviews);
+            if (QFileInfo::exists(ex.resolvedPath)) {
+                dwgArgs.insert(QStringLiteral("template_path"), QDir::toNativeSeparators(ex.resolvedPath));
+                dwgArgs.insert(QStringLiteral("replace_ir_layers_only"), true);
+            }
+            const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgArgs);
+            if (!dwgResp.value(QStringLiteral("ok")).toBool(false)) {
+                const QString dErr = dwgResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка перестроения DWG."));
+                tx.abort(dErr);
+                ex.status = QStringLiteral("failed");
+                ex.error = dErr;
+                ex.journalPath = tx.journalFilePath();
+                ex.transactionId = tx.receipt().transactionId;
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            const QJsonObject dRes = dwgResp.value(QStringLiteral("result")).toObject();
+            ex.irMergeApplied = dRes.value(QStringLiteral("ir_merge_applied")).toBool(false);
+            ex.removedIrEntities = dRes.value(QStringLiteral("removed_ir_entities")).toInt(0);
+            ex.preservedUserEntities = dRes.value(QStringLiteral("preserved_user_entities")).toInt(0);
+            for (const QJsonValue &lv : dRes.value(QStringLiteral("preserved_user_layers")).toArray()) {
+                ex.preservedUserLayers.append(lv.toString());
+            }
+            producedOk = true;
+        } else if (supportedXlsx) {
+            const QJsonObject xlResp = AiExcelProEngine::buildExcelPro(buildSyncBoqExcelArgs(ir, tx.stagingPath()));
+            if (!xlResp.value(QStringLiteral("ok")).toBool(false)) {
+                const QString xErr = xlResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка пересчёта XLSX."));
+                tx.abort(xErr);
+                ex.status = QStringLiteral("failed");
+                ex.error = xErr;
+                ex.journalPath = tx.journalFilePath();
+                ex.transactionId = tx.receipt().transactionId;
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            producedOk = true;
+        } else if (supportedDocx) {
+            const QJsonObject dxResp = AiCadOfficeEngine::buildGostDocx(buildSyncSummaryDocxArgs(ir, tx.stagingPath()));
+            if (!dxResp.value(QStringLiteral("ok")).toBool(false)) {
+                const QString wErr = dxResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка обновления DOCX."));
+                tx.abort(wErr);
+                ex.status = QStringLiteral("failed");
+                ex.error = wErr;
+                ex.journalPath = tx.journalFilePath();
+                ex.transactionId = tx.receipt().transactionId;
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            producedOk = true;
+        }
+
+        if (!producedOk || !tx.stageProducedArtifact(baseRefs, QStringLiteral("sync03_v1"), true, &txErr) ||
+            !tx.markReviewed(step.reason, &txErr)) {
+            if (txErr.isEmpty()) txErr = QStringLiteral("Не удалось зафиксировать черновик AiDraftTransaction.");
+            tx.abort(txErr);
+            ex.status = QStringLiteral("failed");
+            ex.error = txErr;
+            ex.journalPath = tx.journalFilePath();
+            ex.transactionId = tx.receipt().transactionId;
+            report.steps.append(ex);
+            report.failedCount++;
+            continue;
+        }
+
+        ex.transactionId = tx.receipt().transactionId;
+        ex.journalPath = tx.journalFilePath();
+        ex.artifactSha256 = tx.receipt().artifact.sha256;
+
+        if (opts.stageOnly) {
+            const QString durablePath = QDir(durableDraftDir).filePath(
+                QStringLiteral("%1_%2").arg(ex.transactionId, QFileInfo(ex.resolvedPath).fileName()));
+            if (QFileInfo::exists(durablePath)) QFile::remove(durablePath);
+            if (!QFile::copy(tx.stagingPath(), durablePath)) {
+                tx.abort(QStringLiteral("Не удалось сохранить предпросмотр черновика в %1.").arg(durablePath));
+                ex.status = QStringLiteral("failed");
+                ex.error = QStringLiteral("Не удалось скопировать черновик для Plan Review.");
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            ex.stagingPath = durablePath;
+            ex.status = QStringLiteral("staged");
+            report.steps.append(ex);
+            report.stagedCount++;
+            continue;
+        }
+
+        const QString idemKey = QStringLiteral("sync03_%1_%2").arg(step.logicalId, report.irSha256.left(12));
+        if (!tx.approve(opts.approver, opts.approvalPurpose, idemKey, 0, 0, &txErr)) {
+            tx.abort(txErr);
+            ex.status = QStringLiteral("failed");
+            ex.error = txErr;
+            report.steps.append(ex);
+            report.failedCount++;
+            continue;
+        }
+
+        AiPublishReceipt receipt;
+        if (!tx.commitLocal(0, receipt)) {
+            ex.status = QStringLiteral("failed");
+            ex.error = receipt.error;
+            report.steps.append(ex);
+            report.failedCount++;
+            continue;
+        }
+
+        QString stampErr;
+        if (!stampArtifactSynced(ir, step.logicalId, rootDir, &stampErr)) {
+            ex.status = QStringLiteral("failed");
+            ex.error = stampErr;
+            report.steps.append(ex);
+            report.failedCount++;
+            continue;
+        }
+
+        ex.status = QStringLiteral("applied");
+        ex.artifactSha256 = receipt.releasedSha256;
+        report.steps.append(ex);
+        report.appliedCount++;
+    }
+
+    if (opts.applyChanges && report.appliedCount > 0) {
+        QString saveErr;
+        if (!ir.saveToFile(absTwin, &saveErr)) {
+            report.error = saveErr;
+            report.ok = false;
+            return report;
+        }
+        report.twinUpdated = true;
+    }
+
+    report.ok = (report.failedCount == 0 && report.error.isEmpty());
+    return report;
 }

@@ -35,6 +35,10 @@ namespace AiDwgCore.Builder
             bool autoResolveOverlaps = req.Value<bool?>("auto_resolve_overlaps") ?? true;
 
             bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;
+            bool replaceIrLayersOnly = req.Value<bool?>("replace_ir_layers_only") ?? false;
+            int removedIrEntities = 0;
+            int preservedUserEntities = 0;
+            var preservedUserLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var warnings = new List<string>();
             var builderWarnings = new List<string>();
             bool loadedFromTemplate = false;
@@ -62,6 +66,54 @@ namespace AiDwgCore.Builder
                     };
                 }
                 loadedFromTemplate = true;
+                if (replaceIrLayersOnly)
+                {
+                    foreach (var oldEnt in doc.ModelSpace.Entities.ToList())
+                    {
+                        string oldLyr = (oldEnt.Layer?.Name ?? "0").Trim();
+                        if (oldLyr.StartsWith("IR_", StringComparison.OrdinalIgnoreCase))
+                        {
+                            doc.ModelSpace.Entities.Remove(oldEnt);
+                            removedIrEntities++;
+                        }
+                        else
+                        {
+                            preservedUserEntities++;
+                            if (!string.IsNullOrEmpty(oldLyr))
+                                preservedUserLayers.Add(oldLyr);
+                        }
+                    }
+                    foreach (var psLay in DwgHelpers.GetLayouts(doc))
+                    {
+                        if (!psLay.IsPaperSpace || psLay.Block?.Entities == null) continue;
+                        foreach (var pe in psLay.Block.Entities)
+                        {
+                            if (pe is Viewport vp && vp.RepresentsPaper) continue;
+                            if (pe is Viewport || pe is TableEntity) continue;
+                            if (pe is Insert peIns)
+                            {
+                                string bn = peIns.Block?.Name ?? "";
+                                if (bn.IndexOf("Штамп", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    bn.IndexOf("Stamp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    bn.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    continue;
+                            }
+                            string pLyr = (pe.Layer?.Name ?? "0").Trim();
+                            if (!pLyr.StartsWith("IR_", StringComparison.OrdinalIgnoreCase) &&
+                                !pLyr.StartsWith("СПДС_", StringComparison.OrdinalIgnoreCase) &&
+                                !pLyr.StartsWith("SPDS_", StringComparison.OrdinalIgnoreCase) &&
+                                !pLyr.StartsWith("ГОСТ_", StringComparison.OrdinalIgnoreCase) &&
+                                !pLyr.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) &&
+                                !pLyr.Equals("Видовые_Экраны", StringComparison.OrdinalIgnoreCase) &&
+                                !pLyr.Equals("VIEWPORT", StringComparison.OrdinalIgnoreCase))
+                            {
+                                preservedUserEntities++;
+                                if (!string.IsNullOrEmpty(pLyr))
+                                    preservedUserLayers.Add(pLyr);
+                            }
+                        }
+                    }
+                }
             }
             else
             {
@@ -75,7 +127,7 @@ namespace AiDwgCore.Builder
             GostStandards.EnsureGostTextStyle(doc);
             GostStandards.EnsureGostDimStyle(doc, modelScale);
 
-            var explicitUserLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var explicitUserLayers = new HashSet<string>(preservedUserLayers, StringComparer.OrdinalIgnoreCase);
             // 1. Custom layers
             if (req["layers"] is JArray layersArr)
             {
@@ -507,7 +559,15 @@ namespace AiDwgCore.Builder
                     .ToList();
                 foreach (var mt in matchingTables) placedDeferredTables.Add(mt);
 
-                var lay = GostSheetGenerator.GenerateSheet(doc, sheetSpecs[i], seqNum, modelScale, matchingTables);
+                var sheetSpecEff = (loadedFromTemplate && replaceIrLayersOnly)
+                    ? (JObject)sheetSpecs[i].DeepClone()
+                    : sheetSpecs[i];
+                if (loadedFromTemplate && replaceIrLayersOnly)
+                {
+                    sheetSpecEff["overwrite_layout"] = true;
+                    sheetSpecEff["preserve_user_layers"] = true;
+                }
+                var lay = GostSheetGenerator.GenerateSheet(doc, sheetSpecEff, seqNum, modelScale, matchingTables);
                 if (lay != null)
                 {
                     if (autoResolveOverlaps)
@@ -619,6 +679,14 @@ namespace AiDwgCore.Builder
                 ["quality_report"] = qualityReport,
                 ["parser_warnings"] = new JArray(warnings)
             };
+
+            if (replaceIrLayersOnly)
+            {
+                result["ir_merge_applied"] = loadedFromTemplate;
+                result["removed_ir_entities"] = removedIrEntities;
+                result["preserved_user_entities"] = preservedUserEntities;
+                result["preserved_user_layers"] = new JArray(preservedUserLayers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            }
 
             if (builderWarnings.Count > 0)
                 result["builder_warnings"] = new JArray(builderWarnings);

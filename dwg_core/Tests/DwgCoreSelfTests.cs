@@ -4693,6 +4693,70 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 passed.Add("sync06_extract_twin_from_dwg");
             }
 
+            // SYNC03-APPLY: non-destructive IR_* replacement preserves user non-IR_* layers cleanly
+            {
+                string baseDwg = Path.Combine(dir, "sync03_base.dwg");
+                var baseBuilt = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = baseDwg,
+                    ["also_render_preview"] = false,
+                    ["cad_script"] =
+                        "cad.layer('IR_Стены', 7, 0.50); cad.setLayer('IR_Стены'); cad.line(0, 0, 5000, 0);" +
+                        "cad.layer('IR_Оси', 8, 0.18); cad.setLayer('IR_Оси'); cad.line(-1000, 0, 6000, 0);" +
+                        "cad.layer('USER_NOTES', 3, 0.25); cad.setLayer('USER_NOTES'); cad.rect(100, 100, 800, 400); cad.text(200, 250, 'РУЧНАЯ_ЗАМЕТКА_ИНЖЕНЕРА', 150);",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["code"] = "SYNC03-V1" }
+                });
+                Assert(baseBuilt.Value<bool>("created"), $"SYNC03 base build failed: {baseBuilt}");
+
+                string mergedDwg = Path.Combine(dir, "sync03_merged.dwg");
+                var mergeBuilt = Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = mergedDwg,
+                    ["template_path"] = baseDwg,
+                    ["replace_ir_layers_only"] = true,
+                    ["also_render_preview"] = false,
+                    ["cad_script"] =
+                        "cad.layer('IR_Стены', 7, 0.50); cad.setLayer('IR_Стены'); cad.line(0, 1500, 6000, 1500);",
+                    ["gost_sheet"] = new JObject { ["name"] = "Лист 1", ["format"] = "A3", ["landscape"] = true, ["code"] = "SYNC03-V2" }
+                });
+                Assert(mergeBuilt.Value<bool>("created"), $"SYNC03 merge failed: {mergeBuilt}");
+                Assert(mergeBuilt.Value<bool>("ir_merge_applied"), $"SYNC03 expected ir_merge_applied=true: {mergeBuilt}");
+                Assert(mergeBuilt.Value<int>("removed_ir_entities") >= 2, $"SYNC03 expected removed_ir_entities >= 2: {mergeBuilt}");
+                Assert(mergeBuilt.Value<int>("preserved_user_entities") >= 2, $"SYNC03 expected preserved_user_entities >= 2: {mergeBuilt}");
+                var preservedLyrs = (mergeBuilt["preserved_user_layers"] as JArray)?.Select(x => x.ToString()).ToList() ?? new List<string>();
+                Assert(preservedLyrs.Any(l => l.Equals("USER_NOTES", StringComparison.OrdinalIgnoreCase)), $"SYNC03 missing USER_NOTES in preserved layers: {mergeBuilt}");
+
+                var mWarns = new List<string>();
+                var mDoc = DwgHelpers.LoadDocument(mergedDwg, mWarns);
+                int userNotesCount = mDoc.ModelSpace.Entities.Count(e => string.Equals(e.Layer?.Name, "USER_NOTES", StringComparison.OrdinalIgnoreCase));
+                int irAxisCount = mDoc.ModelSpace.Entities.Count(e => string.Equals(e.Layer?.Name, "IR_Оси", StringComparison.OrdinalIgnoreCase));
+                int irWallCount = mDoc.ModelSpace.Entities.Count(e => string.Equals(e.Layer?.Name, "IR_Стены", StringComparison.OrdinalIgnoreCase));
+                bool hasNoteText = mDoc.ModelSpace.Entities.OfType<ACadSharp.Entities.TextEntity>().Any(t => (t.Value ?? "").Contains("РУЧНАЯ_ЗАМЕТКА_ИНЖЕНЕРА")) ||
+                                   mDoc.ModelSpace.Entities.OfType<ACadSharp.Entities.MText>().Any(m => (m.Value ?? "").Contains("РУЧНАЯ_ЗАМЕТКА_ИНЖЕНЕРА"));
+                Assert(userNotesCount >= 2 && hasNoteText, $"SYNC03 user entities/text lost: count={userNotesCount}, hasNoteText={hasNoteText}");
+                Assert(irAxisCount == 0 && irWallCount == 1, $"SYNC03 stale IR_* entities not replaced cleanly: axis={irAxisCount}, wall={irWallCount}");
+                int paperCount = mDoc.Layouts.Count(l => l.IsPaperSpace);
+                Assert(paperCount == 1, $"SYNC03 should update Лист 1 in place without creating duplicate sheets, got {paperCount}");
+
+                // Error case: template_path == output_path throws
+                bool samePathThrew = false;
+                try
+                {
+                    Builder.DwgBuilder.BuildDrawing(new JObject
+                    {
+                        ["output_path"] = baseDwg,
+                        ["template_path"] = baseDwg,
+                        ["replace_ir_layers_only"] = true
+                    });
+                }
+                catch (ArgumentException)
+                {
+                    samePathThrew = true;
+                }
+                Assert(samePathThrew, "SYNC03 expected ArgumentException when output_path == template_path");
+                passed.Add("sync03_ir_layer_merge_preserves_user_layers");
+            }
+
             swTotal.Stop();
             return new JObject
             {

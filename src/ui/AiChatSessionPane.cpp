@@ -4841,6 +4841,14 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
     if (toolName == "open_plot_in_editor") {
         return tr("Открыть %1 на редактирование (блокировка в Базе проектов)").arg(formatPlotLabel(args.value("plot_id").toInt()));
     }
+    if (toolName == "propagate_project_changes") {
+        const QJsonArray arts = args.value(QStringLiteral("_staged_artifacts")).toArray();
+        if (!arts.isEmpty()) {
+            return tr("Каскадное обновление проекта (%1 артефакт., слои не-IR_* сохраняются)")
+                .arg(arts.size());
+        }
+        return tr("Каскадное обновление проекта (%1)").arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+    }
     return friendlyToolName(toolName);
 }
 
@@ -5258,6 +5266,102 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
     if (tc.name == "open_ui_view" ||
         (tc.name == "open_plot_in_editor" && tc.arguments.value("mode").toString("view").toLower() != "edit")) {
         return mService->executeTool(tc.name, tc.arguments, accessCtx);
+    }
+
+    if (tc.name == QLatin1String("propagate_project_changes") &&
+        !tc.arguments.value(QStringLiteral("dry_run")).toBool(false)) {
+        QJsonObject stageArgs = tc.arguments;
+        stageArgs.insert(QStringLiteral("stage_only"), true);
+        stageArgs.insert(QStringLiteral("apply"), false);
+        stageArgs.insert(QStringLiteral("dry_run"), false);
+
+        AiToolExecutionContext draftCtx = accessCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
+        draftCtx.allowTempFiles = true;
+        draftCtx.allowManagedLocalCad = true;
+        QJsonObject stageRes = mService->executeTool(tc.name, stageArgs, draftCtx);
+        if (!stageRes.value(QStringLiteral("ok")).toBool(false)) {
+            return stageRes;
+        }
+
+        QJsonObject rObj = stageRes.value(QStringLiteral("result")).toObject();
+        const int stagedCnt = rObj.value(QStringLiteral("staged_count")).toInt(0);
+        if (stagedCnt <= 0) {
+            rObj.insert(QStringLiteral("staged_for_review"), false);
+            rObj.insert(QStringLiteral("db_modified"), false);
+            rObj.insert(QStringLiteral("note"), tr("Устаревшие артефакты для каскадного обновления не обнаружены."));
+            stageRes.insert(QStringLiteral("result"), rObj);
+            return stageRes;
+        }
+
+        QJsonArray compactArts;
+        QString firstPreviewPath;
+        for (const QJsonValue &sv : rObj.value(QStringLiteral("steps")).toArray()) {
+            const QJsonObject so = sv.toObject();
+            compactArts.append(QJsonObject{
+                {QStringLiteral("logical_id"), so.value(QStringLiteral("logical_id")).toString()},
+                {QStringLiteral("path"), so.value(QStringLiteral("path")).toString()},
+                {QStringLiteral("action"), so.value(QStringLiteral("action")).toString()},
+                {QStringLiteral("status"), so.value(QStringLiteral("status")).toString()}
+            });
+            if (firstPreviewPath.isEmpty()) {
+                const QString sp = so.value(QStringLiteral("staging_path")).toString().trimmed();
+                if (!sp.isEmpty()) firstPreviewPath = sp;
+            }
+        }
+
+        const QString canonTwinPath = rObj.value(QStringLiteral("twin_path")).toString().trimmed().isEmpty()
+            ? tc.arguments.value(QStringLiteral("file_path")).toString().trimmed()
+            : rObj.value(QStringLiteral("twin_path")).toString().trimmed();
+
+        QJsonObject applyArgs = tc.arguments;
+        applyArgs.insert(QStringLiteral("file_path"), canonTwinPath);
+        if (!rObj.value(QStringLiteral("project_root")).toString().trimmed().isEmpty() &&
+            applyArgs.value(QStringLiteral("project_root")).toString().trimmed().isEmpty()) {
+            applyArgs.insert(QStringLiteral("project_root"), rObj.value(QStringLiteral("project_root")).toString());
+        }
+        applyArgs.insert(QStringLiteral("apply"), true);
+        applyArgs.insert(QStringLiteral("stage_only"), false);
+        applyArgs.insert(QStringLiteral("dry_run"), false);
+        applyArgs.insert(QStringLiteral("_staged_artifacts"), compactArts);
+        applyArgs.insert(QStringLiteral("_cascade_summary"),
+                         rObj.value(QStringLiteral("cascade_plan")).toObject().value(QStringLiteral("summary")).toString());
+
+        AiStagedAction act;
+        act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+        act.toolName = QStringLiteral("propagate_project_changes");
+        act.arguments = applyArgs;
+        act.previewFilePath = firstPreviewPath;
+        act.summary = describeAction(act.toolName, act.arguments);
+
+        int existingIdx = -1;
+        for (int i = 0; i < mStagedActions.size(); ++i) {
+            if (mStagedActions.at(i).toolName == QLatin1String("propagate_project_changes") &&
+                QDir::cleanPath(mStagedActions.at(i).arguments.value(QStringLiteral("file_path")).toString())
+                    .compare(QDir::cleanPath(canonTwinPath), Qt::CaseInsensitive) == 0) {
+                existingIdx = i;
+                break;
+            }
+        }
+        if (existingIdx >= 0) {
+            act.id = mStagedActions.at(existingIdx).id;
+            mStagedActions[existingIdx] = act;
+        } else {
+            mStagedActions.append(act);
+        }
+        updateStagingBar();
+
+        appendSystemNote(tr("<b>Подготовлен пакет каскадного обновления (%1 артефакт., не-IR_* слои сохраняются):</b> ждёт утверждения в Плане.")
+                             .arg(stagedCnt));
+
+        rObj.insert(QStringLiteral("staged_for_review"), true);
+        rObj.insert(QStringLiteral("staged_id"), act.id);
+        rObj.insert(QStringLiteral("batch_steps_count"), stagedCnt);
+        rObj.insert(QStringLiteral("db_modified"), false);
+        rObj.insert(QStringLiteral("note"), tr("Черновики каскада подготовлены через AiDraftTransaction и поставлены единым пакетом в План на ревью."));
+        stageRes.insert(QStringLiteral("result"), rObj);
+        return stageRes;
     }
 
     if (planModeFileEditorTools().contains(tc.name)) {
@@ -5872,6 +5976,9 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
         if (act.toolName == QLatin1String("load_document_file")) {
             const int appliedPid = act.arguments.value(QStringLiteral("plot_id")).toInt(0);
             if (appliedPid > 0) mActiveDwgDraftByPlotId.remove(appliedPid);
+        } else if (act.toolName == QLatin1String("propagate_project_changes")) {
+            mInjectedFolderTwinSig.clear();
+            mAttachedFolderTwinStatus.clear();
         }
         out.resultObj = res.value("result").toObject();
         const int savedPlotId = out.resultObj.value("new_plot_id").toInt(
