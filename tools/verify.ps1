@@ -330,7 +330,8 @@ function Test-AiCoreConfiguration {
         'testAg02CoreAgentRunnerAcrossCliEvalAndUi',
         'testAg03PerRunToolCatalogValidationAndLocalProviders',
         'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout',
-        'testCadx01Universal2dQualityInvariants'
+        'testCadx01Universal2dQualityInvariants',
+        'testBench01To03CadHardMultiviewSurgicalEditAndPresets'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -492,7 +493,8 @@ function Test-AiCoreConfiguration {
             'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent',
             'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi',
             'testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison',
-            'testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi'
+            'testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi',
+            'testBench03EvalDialogCadHardPresetAndAbUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

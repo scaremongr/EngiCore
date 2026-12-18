@@ -316,6 +316,7 @@ private slots:
     void testEval01MetricsStoreBaselinesCustomCasesAndCli();
     void testCliSubscriptionBackendAndMcp();
     void testPlot01To04MultiLayoutPlotSettingsPdfAndStitch();
+    void testBench01To03CadHardMultiviewSurgicalEditAndPresets();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -9836,13 +9837,16 @@ void tst_AiCore::testEval01MetricsStoreBaselinesCustomCasesAndCli()
     QVERIFY(builtinIds.contains(QStringLiteral("cot_loop_resistance_table_calc")));
 
     const QList<AiEvalBenchmarkPreset> presets = AiEvalEngine::builtInPresets();
-    QCOMPARE(presets.size(), 6);
+    QVERIFY(presets.size() >= 7);
+    QSet<QString> presetIds;
     for (const auto &p : presets) {
         QVERIFY(!p.id.isEmpty());
+        presetIds.insert(p.id);
         for (const QString &cid : p.caseIds) {
             QVERIFY2(builtinIds.contains(cid), qPrintable(QStringLiteral("Preset %1 references unknown case %2").arg(p.id, cid)));
         }
     }
+    QVERIFY(presetIds.contains(QStringLiteral("cad_hard")));
 
     // 2. Offline fixture preparation + grading for new stress cases 43, 44, 45
     if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
@@ -10836,6 +10840,221 @@ void tst_AiCore::testCadx01Universal2dQualityInvariants()
     QCOMPARE(AiDwgEngine::evaluateDrawingQuality(QString()).value(QStringLiteral("ok")).toBool(true), false);
     QCOMPARE(AiDwgEngine::evaluateDrawingQuality(tmp.filePath(QStringLiteral("missing_cadx01.dwg")))
                  .value(QStringLiteral("ok")).toBool(true), false);
+}
+
+void tst_AiCore::testBench01To03CadHardMultiviewSurgicalEditAndPresets()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Verify built-in cases & presets (BENCH01, BENCH02, BENCH03 cad_hard)
+    QSet<QString> builtinIds;
+    for (const auto &c : AiEvalEngine::builtInCases()) {
+        builtinIds.insert(c.id);
+    }
+    QVERIFY(builtinIds.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+    QVERIFY(builtinIds.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+
+    bool foundCadHard = false;
+    bool foundCadDwg = false;
+    for (const auto &pr : AiEvalEngine::builtInPresets()) {
+        if (pr.id == QStringLiteral("cad_hard")) {
+            foundCadHard = true;
+            QVERIFY(pr.caseIds.size() >= 5);
+            QVERIFY(pr.caseIds.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+            QVERIFY(pr.caseIds.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+            for (const QString &cid : pr.caseIds) {
+                QVERIFY2(builtinIds.contains(cid), qPrintable(cid));
+            }
+        } else if (pr.id == QStringLiteral("cad_dwg")) {
+            foundCadDwg = true;
+            QVERIFY(pr.caseIds.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+            QVERIFY(pr.caseIds.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+        }
+    }
+    QVERIFY(foundCadHard);
+    QVERIFY(foundCadDwg);
+
+    AiAgentService svc;
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 2. BENCH01: dwg_complex_assembly_multiview — prepare twin -> build_dwg_from_twin -> grade PASS
+    {
+        const QString work1 = tmp.filePath(QStringLiteral("bench01"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+            QStringLiteral("dwg_complex_assembly_multiview"), work1, prompts, exts, meta, &err), qPrintable(err));
+        const QString twinPath = meta.value(QStringLiteral("source_twin")).toString();
+        const QString outDwg = meta.value(QStringLiteral("expected_dwg")).toString();
+        QVERIFY(!prompts.isEmpty());
+        QVERIFY(QFileInfo::exists(twinPath));
+        QVERIFY(!outDwg.isEmpty());
+
+        const QJsonObject twinBuildResp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), twinPath},
+                {QStringLiteral("output_path"), outDwg},
+                {QStringLiteral("fail_on_clearance_clash"), true},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            trustedCtx);
+        QVERIFY2(twinBuildResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(twinBuildResp).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(outDwg));
+
+        AiEvalCaseReport repPass;
+        repPass.caseId = QStringLiteral("dwg_complex_assembly_multiview");
+        repPass.generatedArtifacts << outDwg;
+        AiEvalToolTrace trTwin;
+        trTwin.toolName = QStringLiteral("build_dwg_from_twin");
+        trTwin.ok = true;
+        repPass.trace << trTwin;
+        AiEvalEngine::evaluateCaseOutcome(repPass.caseId, meta, repPass);
+
+        QStringList failDetails;
+        for (const auto &ch : repPass.checks) {
+            if (!ch.passed) failDetails << QStringLiteral("%1: %2").arg(ch.name, ch.detail);
+        }
+        QVERIFY2(repPass.passed, qPrintable(QStringLiteral("BENCH01 failed (%1/%2): %3")
+                                                .arg(repPass.checksPassed).arg(repPass.checksTotal)
+                                                .arg(failDetails.join(QStringLiteral("; ")))));
+        QVERIFY(repPass.dwgQualityScore >= 85);
+        QCOMPARE(repPass.dwgPaperCollisions, 0);
+        QCOMPARE(repPass.dwgRebuildCount, 1);
+
+        // Negative edge case 1: excessive from-scratch rebuild count (4) fails
+        AiEvalCaseReport repTooManyRebuilds;
+        repTooManyRebuilds.caseId = QStringLiteral("dwg_complex_assembly_multiview");
+        repTooManyRebuilds.generatedArtifacts << outDwg;
+        repTooManyRebuilds.dwgRebuildCount = 4;
+        repTooManyRebuilds.trace << trTwin;
+        AiEvalEngine::evaluateCaseOutcome(repTooManyRebuilds.caseId, meta, repTooManyRebuilds);
+        QCOMPARE(repTooManyRebuilds.passed, false);
+
+        // Negative edge case 2: missing output DWG fails cleanly
+        AiEvalCaseReport repMissingDwg;
+        repMissingDwg.caseId = QStringLiteral("dwg_complex_assembly_multiview");
+        repMissingDwg.trace << trTwin;
+        AiEvalEngine::evaluateCaseOutcome(repMissingDwg.caseId,
+                                          QJsonObject{{QStringLiteral("expected_dwg"), tmp.filePath(QStringLiteral("missing_bench01.dwg"))}},
+                                          repMissingDwg);
+        QCOMPARE(repMissingDwg.passed, false);
+    }
+
+    // 3. BENCH02: dwg_complex_multilayout_surgical_edit — prepare 3-layout source -> surgical edit + diff -> grade PASS
+    {
+        const QString work2 = tmp.filePath(QStringLiteral("bench02"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+            QStringLiteral("dwg_complex_multilayout_surgical_edit"), work2, prompts, exts, meta, &err), qPrintable(err));
+        const QString srcDwg = meta.value(QStringLiteral("source_dwg")).toString();
+        const QString outDwg = meta.value(QStringLiteral("expected_dwg")).toString();
+        const QString cloudDwg = meta.value(QStringLiteral("expected_cloud_dwg")).toString();
+        QVERIFY(!prompts.isEmpty());
+        QVERIFY(QFileInfo::exists(srcDwg));
+
+        const QJsonObject replResp = AiDwgEngine::replaceDwgText(QJsonObject{
+            {QStringLiteral("file_path"), srcDwg},
+            {QStringLiteral("output_path"), outDwg},
+            {QStringLiteral("include_attributes"), true},
+            {QStringLiteral("replacements"), QJsonObject{
+                {QStringLiteral("OLD-ML-2024"), QStringLiteral("2026-МЛ-09")},
+                {QStringLiteral("СНиП 23-02-2003"), QStringLiteral("СП 50.13330.2012")}
+            }}
+        });
+        QVERIFY2(replResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(replResp).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(outDwg));
+
+        const QJsonObject diffResp = AiDwgEngine::diffDwgDrawings(QJsonObject{
+            {QStringLiteral("file_old"), srcDwg},
+            {QStringLiteral("file_new"), outDwg},
+            {QStringLiteral("add_revision_clouds"), true},
+            {QStringLiteral("output_revcloud_path"), cloudDwg},
+            {QStringLiteral("render_diff_png"), false}
+        });
+        QVERIFY2(diffResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(diffResp).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(cloudDwg));
+
+        AiEvalCaseReport repPass2;
+        repPass2.caseId = QStringLiteral("dwg_complex_multilayout_surgical_edit");
+        repPass2.generatedArtifacts << outDwg << cloudDwg;
+        AiEvalToolTrace trEdit;
+        trEdit.toolName = QStringLiteral("replace_dwg_text");
+        trEdit.ok = true;
+        AiEvalToolTrace trDiff;
+        trDiff.toolName = QStringLiteral("diff_dwg_drawings");
+        trDiff.ok = true;
+        repPass2.trace << trEdit << trDiff;
+        AiEvalEngine::evaluateCaseOutcome(repPass2.caseId, meta, repPass2);
+
+        QStringList failDetails2;
+        for (const auto &ch : repPass2.checks) {
+            if (!ch.passed) failDetails2 << QStringLiteral("%1: %2").arg(ch.name, ch.detail);
+        }
+        QVERIFY2(repPass2.passed, qPrintable(QStringLiteral("BENCH02 failed (%1/%2): %3")
+                                                 .arg(repPass2.checksPassed).arg(repPass2.checksTotal)
+                                                 .arg(failDetails2.join(QStringLiteral("; ")))));
+        QCOMPARE(repPass2.dwgRebuildCount, 0);
+        QCOMPARE(repPass2.dwgPaperCollisions, 0);
+
+        // Negative edge case 1: rebuild from scratch (build_dwg_drawing in trace) violates surgical requirement
+        AiEvalCaseReport repRebuilt;
+        repRebuilt.caseId = QStringLiteral("dwg_complex_multilayout_surgical_edit");
+        repRebuilt.generatedArtifacts << outDwg << cloudDwg;
+        AiEvalToolTrace trBuild;
+        trBuild.toolName = QStringLiteral("build_dwg_drawing");
+        trBuild.ok = true;
+        repRebuilt.trace << trBuild << trEdit << trDiff;
+        AiEvalEngine::evaluateCaseOutcome(repRebuilt.caseId, meta, repRebuilt);
+        QCOMPARE(repRebuilt.passed, false);
+
+        // Negative edge case 2: output lost layouts & USER_CUSTOM_NOTES fails
+        const QString brokenDwg = tmp.filePath(QStringLiteral("bench02_single_layout.dwg"));
+        const QJsonObject brokenBuilt = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), brokenDwg},
+            {QStringLiteral("scale"), QStringLiteral("1:100")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("cad_script"), QStringLiteral("cad.rect(0, 0, 8000, 6000);")},
+            {QStringLiteral("gost_sheet"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Лист 1")},
+                {QStringLiteral("format"), QStringLiteral("A3")},
+                {QStringLiteral("code"), QStringLiteral("2026-МЛ-09")}
+            }}
+        });
+        QVERIFY(brokenBuilt.value(QStringLiteral("ok")).toBool(false));
+        AiEvalCaseReport repLostLayouts;
+        repLostLayouts.caseId = QStringLiteral("dwg_complex_multilayout_surgical_edit");
+        repLostLayouts.generatedArtifacts << brokenDwg << cloudDwg;
+        repLostLayouts.trace << trEdit << trDiff;
+        AiEvalEngine::evaluateCaseOutcome(repLostLayouts.caseId,
+                                           QJsonObject{
+                                               {QStringLiteral("source_dwg"), srcDwg},
+                                               {QStringLiteral("expected_dwg"), brokenDwg},
+                                               {QStringLiteral("expected_cloud_dwg"), cloudDwg}
+                                           },
+                                           repLostLayouts);
+        QCOMPARE(repLostLayouts.passed, false);
+    }
+
+    // 4. Error input case: unknown benchmark case ID returns false with clear error
+    {
+        QStringList p, e;
+        QJsonObject m;
+        QString badErr;
+        QCOMPARE(AiEvalEngine::prepareFixturesForCase(
+                     QStringLiteral("unknown_bench_case_xyz"), tmp.path(), p, e, m, &badErr),
+                 false);
+        QVERIFY(!badErr.isEmpty());
+    }
 }
 
 QTEST_MAIN(tst_AiCore)
