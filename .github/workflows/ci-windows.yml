@@ -47,7 +47,10 @@ jobs:
           set -euo pipefail
           dotnet build dwg_core/AiDwgCore.csproj -c Release -f net8.0 -p:Platform=x64 -p:TargetFrameworks=net8.0 --nologo
           mkdir -p artifacts/verify/dwg_linux
-          ./dwg_core/bin/Release/net8.0/AiDwgCore --self-test --out-dir artifacts/verify/dwg_linux > artifacts/verify/dwg_linux.json
+          if ! ./dwg_core/bin/Release/net8.0/AiDwgCore --self-test --out-dir artifacts/verify/dwg_linux > artifacts/verify/dwg_linux.json; then
+            cat artifacts/verify/dwg_linux.json || true
+            exit 1
+          fi
           jq -e '.ok == true and .result.all_passed == true and (.result.tests_passed_count >= 109) and ((.result.tests | index("port01_crossplatform_skia_paths_encodings")) != null)' artifacts/verify/dwg_linux.json
 
       - name: Verify offline NuGet cache build (.NET 8)
@@ -118,7 +121,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "net48 MSBuild fallback failed with $LASTEXITCODE" }
           New-Item -Path artifacts\verify\dwg_net48 -ItemType Directory -Force | Out-Null
           .\dwg_core\bin\Release\net48\AiDwgCore.exe --self-test --out-dir artifacts\verify\dwg_net48 | Set-Content -LiteralPath artifacts\verify\dwg_net48.json -Encoding UTF8
-          if ($LASTEXITCODE -ne 0) { throw "net48 AiDwgCore self-test failed with $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content -LiteralPath artifacts\verify\dwg_net48.json -Encoding UTF8
+            throw "net48 AiDwgCore self-test failed with $LASTEXITCODE"
+          }
           $r48 = Get-Content -LiteralPath artifacts\verify\dwg_net48.json -Raw -Encoding UTF8 | ConvertFrom-Json
           if (-not $r48.ok -or -not $r48.result.all_passed -or ($r48.result.tests -notcontains 'port01_crossplatform_skia_paths_encodings')) {
             throw "Invalid net48 self-test output"

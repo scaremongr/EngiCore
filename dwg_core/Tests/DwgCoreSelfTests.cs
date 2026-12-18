@@ -38,7 +38,7 @@ namespace AiDwgCore.Tests
 
             string dir = string.IsNullOrWhiteSpace(outputDir)
                 ? Path.Combine(Path.GetTempPath(), "aidwgcore_selftest_" + Guid.NewGuid().ToString("N").Substring(0, 8))
-                : outputDir;
+                : Path.GetFullPath(outputDir);
             Directory.CreateDirectory(dir);
 
             var swTotal = Stopwatch.StartNew();

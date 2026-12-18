@@ -10,11 +10,19 @@
     <PlatformTarget Condition="'$(Platform)' == 'x64'">x64</PlatformTarget>
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
-    <AutoGenerateBindingRedirects Condition="'$(TargetFramework)' == 'net48'">true</AutoGenerateBindingRedirects>
-    <GenerateBindingRedirectsOutputType Condition="'$(TargetFramework)' == 'net48'">true</GenerateBindingRedirectsOutputType>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
     <OutputPath>bin\$(Configuration)\</OutputPath>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net48'">
+    <AppConfig>App.config</AppConfig>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'net48'">
+    <None Remove="App.config" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="ACadSharp" Version="3.8.67" />
