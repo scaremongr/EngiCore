@@ -451,7 +451,8 @@ function Test-AiCoreConfiguration {
         'testSync06ExtractTwinFromDwgAndCrossSheetSync',
         'testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions',
         'testAgentServiceTwinToolsEndToEnd',
-        'testCadx02Project2dElevationsAndSectionsFromTwin'
+        'testCadx02Project2dElevationsAndSectionsFromTwin',
+        'testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync'
     )
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
     $twinProgram = Join-Path $build 'bin\Release\AiCoreTwinTests.exe'

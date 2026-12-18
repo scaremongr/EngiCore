@@ -13,9 +13,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRgb>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -39,6 +42,7 @@ private slots:
     void testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions();
     void testAgentServiceTwinToolsEndToEnd();
     void testCadx02Project2dElevationsAndSectionsFromTwin();
+    void testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync();
 };
 
 namespace {
@@ -1856,6 +1860,406 @@ void tst_AiTwin::testCadx02Project2dElevationsAndSectionsFromTwin()
                                          {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_missing.dwg"))}},
                              ctx).value(QStringLiteral("ok")).toBool(true),
              false);
+}
+
+void tst_AiTwin::testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    // 1. Verify pilot twin fixture & updated 6-step playbook
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY2(!exPath.isEmpty(), "Missing examples/house_2f_pilot/00_Brief/project_twin.example.json");
+    const QString playbookPath = QFileInfo(exPath).dir().filePath(QStringLiteral("01_prompts_playbook.md"));
+    QVERIFY2(QFileInfo::exists(playbookPath), qPrintable(playbookPath));
+    {
+        QFile pf(playbookPath);
+        QVERIFY(pf.open(QIODevice::ReadOnly));
+        const QString playbookText = QString::fromUtf8(pf.readAll());
+        for (int chatIdx = 1; chatIdx <= 6; ++chatIdx) {
+            QVERIFY2(playbookText.contains(QStringLiteral("## Чат %1").arg(chatIdx)),
+                     qPrintable(QStringLiteral("Missing Чат %1 in 01_prompts_playbook.md").arg(chatIdx)));
+        }
+        const QStringList requiredTools = {
+            QStringLiteral("validate_project_twin"),
+            QStringLiteral("build_dwg_from_twin"),
+            QStringLiteral("project_2d_elevations_and_sections"),
+            QStringLiteral("build_ifc_from_twin"),
+            QStringLiteral("audit_ifc_model"),
+            QStringLiteral("render_ifc_views"),
+            QStringLiteral("slice_ifc_to_dwg"),
+            QStringLiteral("propagate_project_changes"),
+            QStringLiteral("check_project_sync"),
+            QStringLiteral("publish_dwg_album")
+        };
+        for (const QString &tName : requiredTools) {
+            QVERIFY2(playbookText.contains(tName),
+                     qPrintable(QStringLiteral("Missing pipeline tool '%1' in 01_prompts_playbook.md").arg(tName)));
+        }
+    }
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("00_Brief")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("01_AR")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("05_PDF")));
+
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    QVERIFY2(QFile::copy(exPath, twinPath), "Failed to copy project_twin.example.json into temp project");
+
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+
+    // 2. Validate Building IR (0 errors, 0 door_swing_conflict)
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
+    const AiIrValidationReport directVal = ir.validate();
+    QVERIFY2(directVal.ok && directVal.errors.isEmpty(),
+             qPrintable(QString::fromUtf8(QJsonDocument(directVal.toJson()).toJson(QJsonDocument::Compact))));
+    QVERIFY(!hasWarningCode(directVal, 4, QStringLiteral("door_swing_conflict")));
+
+    const QJsonObject valResp = svc.executeTool(
+        QStringLiteral("validate_project_twin"),
+        QJsonObject{{QStringLiteral("file_path"), twinPath}},
+        pilotCtx);
+    QVERIFY2(valResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(valResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject valRes = valResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(valRes.value(QStringLiteral("ok")).toBool(false), true);
+    QCOMPARE(valRes.value(QStringLiteral("error_count")).toInt(-1), 0);
+    for (const QJsonValue &wv : valRes.value(QStringLiteral("warnings")).toArray()) {
+        QVERIFY(wv.toObject().value(QStringLiteral("code")).toString() != QLatin1String("door_swing_conflict"));
+    }
+
+    // 3. Deterministic AR1 + AR2 floor plans via build_dwg_from_twin (score >= 85, 0 clashes/collisions)
+    const QString ar1Dwg = QDir(root).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    const QString ar2Dwg = QDir(root).filePath(QStringLiteral("01_AR/AR_02_Plan_2F.dwg"));
+    struct FloorSpec {
+        QString level;
+        QString sheetNumber;
+        QString title;
+        QString outPath;
+    };
+    const QList<FloorSpec> floorSpecs = {
+        {QStringLiteral("L1"), QStringLiteral("1"), QStringLiteral("План 1-го этажа на отм. 0.000"), ar1Dwg},
+        {QStringLiteral("L2"), QStringLiteral("2"), QStringLiteral("План 2-го этажа на отм. +3.100"), ar2Dwg}
+    };
+    for (const FloorSpec &fs : floorSpecs) {
+        const QJsonObject resp = svc.executeTool(
+            QStringLiteral("build_dwg_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), twinPath},
+                {QStringLiteral("level"), fs.level},
+                {QStringLiteral("discipline"), QStringLiteral("AR")},
+                {QStringLiteral("sheet_format"), QStringLiteral("A2")},
+                {QStringLiteral("landscape"), true},
+                {QStringLiteral("sheet_code"), QStringLiteral("2026-ИЖС-01-АР")},
+                {QStringLiteral("sheet_number"), fs.sheetNumber},
+                {QStringLiteral("title"), fs.title},
+                {QStringLiteral("fail_on_clearance_clash"), true},
+                {QStringLiteral("output_path"), fs.outPath},
+                {QStringLiteral("also_render_preview"), false}
+            },
+            pilotCtx);
+        QVERIFY2(resp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact))));
+        QVERIFY2(QFileInfo::exists(fs.outPath) && QFileInfo(fs.outPath).size() > 2048,
+                 qPrintable(fs.outPath));
+        const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("twin_projection")).toObject()
+                     .value(QStringLiteral("clearance_clashes_count")).toInt(-1), 0);
+        const QJsonObject qr = res.value(QStringLiteral("quality_report")).toObject();
+        QVERIFY2(qr.value(QStringLiteral("score")).toInt(0) >= 85,
+                 qPrintable(QString::fromUtf8(QJsonDocument(qr).toJson(QJsonDocument::Compact))));
+        QCOMPARE(qr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+        QCOMPARE(qr.value(QStringLiteral("overlapping_dimensions")).toInt(-1), 0);
+    }
+
+    // 4. Section 1-1 & 4 facades via project_2d_elevations_and_sections (5 sheets, score >= 85)
+    const QString secFacDwg = QDir(root).filePath(QStringLiteral("01_AR/AR_03_Section_Facades.dwg"));
+    const QJsonObject secFacResp = svc.executeTool(
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("output_path"), secFacDwg},
+            {QStringLiteral("layout_mode"), QStringLiteral("multi_sheet")},
+            {QStringLiteral("sheet_code"), QStringLiteral("2026-ИЖС-01-АР")},
+            {QStringLiteral("section_axis"), QStringLiteral("y")},
+            {QStringLiteral("section_name"), QStringLiteral("1-1")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(secFacResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(secFacResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(secFacDwg) && QFileInfo(secFacDwg).size() > 2048);
+    const QJsonObject secFacRes = secFacResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(secFacRes.value(QStringLiteral("sheets_created")).toArray().size(), 5);
+    const QJsonObject secFacQr = secFacRes.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(secFacQr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(secFacQr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(secFacQr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+
+    // 5. OpenBIM IFC4 export (build_ifc_from_twin) + audit_ifc_model + 3D Vision PNGs + 2D slicing
+    const QString ifcPath = QDir(root).filePath(QStringLiteral("01_AR/House_2F_BIM.ifc"));
+    const QJsonObject ifcResp = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("output_path"), ifcPath},
+            {QStringLiteral("schema"), QStringLiteral("IFC4")},
+            {QStringLiteral("run_audit"), true}
+        },
+        pilotCtx);
+    QVERIFY2(ifcResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(ifcResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(ifcPath) && QFileInfo(ifcPath).size() > 2048);
+    const QJsonObject ifcRes = ifcResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(ifcRes.value(QStringLiteral("storey_count")).toInt(-1), 4);
+    QCOMPARE(ifcRes.value(QStringLiteral("wall_count")).toInt(-1), 16);
+    QCOMPARE(ifcRes.value(QStringLiteral("space_count")).toInt(-1), 12);
+    QCOMPARE(ifcRes.value(QStringLiteral("roof_count")).toInt(-1), 1);
+    QCOMPARE(ifcRes.value(QStringLiteral("audit_summary")).toObject()
+                 .value(QStringLiteral("traffic_light")).toString(),
+             QStringLiteral("green"));
+    QCOMPARE(ifcRes.value(QStringLiteral("audit_summary")).toObject()
+                 .value(QStringLiteral("mge_ready")).toBool(false),
+             true);
+
+    const QJsonObject auditResp = svc.executeTool(
+        QStringLiteral("audit_ifc_model"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("expected_code"), QStringLiteral("2026-ИЖС-01")}
+        },
+        pilotCtx);
+    QVERIFY2(auditResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(auditResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(auditRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
+    QCOMPARE(auditRes.value(QStringLiteral("error_count")).toInt(-1), 0);
+    QCOMPARE(auditRes.value(QStringLiteral("warning_count")).toInt(-1), 0);
+    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 100);
+    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("green"));
+    QCOMPARE(auditRes.value(QStringLiteral("mge_ready")).toBool(false), true);
+
+    const QString rendersDir = QDir(root).filePath(QStringLiteral("01_AR/renders_3d"));
+    const QJsonObject renderResp = svc.executeTool(
+        QStringLiteral("render_ifc_views"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_dir"), rendersDir},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("iso_sw"), QStringLiteral("section_z"), QStringLiteral("south")}},
+            {QStringLiteral("width"), 480},
+            {QStringLiteral("height"), 360}
+        },
+        pilotCtx);
+    QVERIFY2(renderResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(renderResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject renderRes = renderResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(renderRes.value(QStringLiteral("rendered_count")).toInt(-1), 3);
+
+    QImage isoImg, secImg;
+    for (const QJsonValue &vv : renderRes.value(QStringLiteral("views")).toArray()) {
+        const QJsonObject vo = vv.toObject();
+        const QString pngPath = vo.value(QStringLiteral("png_path")).toString();
+        QVERIFY(QFileInfo::exists(pngPath));
+        QImage img(pngPath);
+        QVERIFY(!img.isNull());
+        QCOMPARE(img.width(), 480);
+        QCOMPARE(img.height(), 360);
+        const QString viewName = vo.value(QStringLiteral("view")).toString();
+        if (viewName == QLatin1String("iso_sw")) isoImg = img;
+        if (viewName == QLatin1String("section_z")) secImg = img;
+    }
+    QVERIFY(!isoImg.isNull() && !secImg.isNull());
+    QVERIFY(isoImg != secImg);
+    QSet<QRgb> distinctCols;
+    for (int y = 0; y < isoImg.height(); y += 8) {
+        for (int x = 0; x < isoImg.width(); x += 8) {
+            distinctCols.insert(isoImg.pixel(x, y));
+        }
+    }
+    QVERIFY(distinctCols.size() > 8);
+
+    const QString ifcSliceDwg = QDir(root).filePath(QStringLiteral("01_AR/AR_03_IFC_Slice_Check.dwg"));
+    const QJsonObject sliceResp = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_path"), ifcSliceDwg},
+            {QStringLiteral("storey"), QStringLiteral("1-й этаж")},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("plan"), QStringLiteral("section"), QStringLiteral("facade_south")}},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(sliceResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(sliceResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(ifcSliceDwg) && QFileInfo(ifcSliceDwg).size() > 2048);
+    const QJsonObject sliceRes = sliceResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(sliceRes.value(QStringLiteral("sliced_plans_count")).toInt(-1), 1);
+    QCOMPARE(sliceRes.value(QStringLiteral("sliced_sections_count")).toInt(-1), 1);
+    QCOMPARE(sliceRes.value(QStringLiteral("sliced_facades_count")).toInt(-1), 1);
+
+    // 6. Stamp AR deliverables, cascade KR/EOM/BOQ/PZ, publish PDF album, and confirm IN_SYNC (8/8)
+    for (const QString &id : {QStringLiteral("ar_plan_1f"), QStringLiteral("ar_plan_2f"), QStringLiteral("ar_sec_fac")}) {
+        QVERIFY2(AiProjectTwinSync::stampArtifactSynced(ir, id, root, &err), qPrintable(err));
+    }
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    const QJsonObject cascadeResp = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{
+                QStringLiteral("kr_main"),
+                QStringLiteral("mep_eom"),
+                QStringLiteral("boq_xlsx"),
+                QStringLiteral("pz_docx")
+            }},
+            {QStringLiteral("apply"), true}
+        },
+        pilotCtx);
+    QVERIFY2(cascadeResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(cascadeResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject cascadeRes = cascadeResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(cascadeRes.value(QStringLiteral("mode")).toString(), QStringLiteral("applied"));
+    QCOMPARE(cascadeRes.value(QStringLiteral("applied_count")).toInt(-1), 4);
+    QCOMPARE(cascadeRes.value(QStringLiteral("failed_count")).toInt(-1), 0);
+
+    const QString krDwg = QDir(root).filePath(QStringLiteral("02_KR/KR_01_Foundation_and_Truss.dwg"));
+    const QString eomDwg = QDir(root).filePath(QStringLiteral("03_MEP/EOM_01_Plan_and_Schematic.dwg"));
+    const QString boqXlsx = QDir(root).filePath(QStringLiteral("04_Docs/BOQ_House_2F.xlsx"));
+    const QString pzDocx = QDir(root).filePath(QStringLiteral("04_Docs/PZ_House_2F.docx"));
+    QVERIFY(QFileInfo::exists(krDwg) && QFileInfo(krDwg).size() > 2048);
+    QVERIFY(QFileInfo::exists(eomDwg) && QFileInfo(eomDwg).size() > 2048);
+    QVERIFY(QFileInfo::exists(boqXlsx) && QFileInfo(boqXlsx).size() > 2048);
+    QVERIFY(QFileInfo::exists(pzDocx) && QFileInfo(pzDocx).size() > 2048);
+
+    const QString albumPdf = QDir(root).filePath(QStringLiteral("05_PDF/2026-IJS-01_Full_Album.pdf"));
+    const QJsonObject albumResp = svc.executeTool(
+        QStringLiteral("publish_dwg_album"),
+        QJsonObject{
+            {QStringLiteral("drawings"), QJsonArray{
+                QJsonObject{{QStringLiteral("file_path"), ar1Dwg}},
+                QJsonObject{{QStringLiteral("file_path"), ar2Dwg}},
+                QJsonObject{{QStringLiteral("file_path"), secFacDwg}},
+                QJsonObject{{QStringLiteral("file_path"), krDwg}},
+                QJsonObject{{QStringLiteral("file_path"), eomDwg}}
+            }},
+            {QStringLiteral("output_mode"), QStringLiteral("merged")},
+            {QStringLiteral("output_pdf"), albumPdf},
+            {QStringLiteral("album_title"), QStringLiteral("Индивидуальный жилой дом")},
+            {QStringLiteral("code"), QStringLiteral("2026-ИЖС-01")},
+            {QStringLiteral("stage"), QStringLiteral("Р")},
+            {QStringLiteral("render_contact_sheet"), false}
+        },
+        pilotCtx);
+    QVERIFY2(albumResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(albumResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(albumPdf) && QFileInfo(albumPdf).size() > 2048);
+    QVERIFY(albumResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_pages")).toInt(0) >= 9);
+
+    AiBuildingIr syncedIr;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, syncedIr, &err), qPrintable(err));
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(syncedIr, QStringLiteral("album_pdf"), root, &err), qPrintable(err));
+    QVERIFY2(syncedIr.saveToFile(twinPath, &err), qPrintable(err));
+
+    const QJsonObject syncResp = svc.executeTool(
+        QStringLiteral("check_project_sync"),
+        QJsonObject{
+            {QStringLiteral("folder_path"), root},
+            {QStringLiteral("include_cascade_plan"), true}
+        },
+        pilotCtx);
+    QVERIFY2(syncResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(syncResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject syncRes = syncResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(syncRes.value(QStringLiteral("in_sync")).toBool(false), true);
+    QCOMPARE(syncRes.value(QStringLiteral("total_artifacts")).toInt(-1), 8);
+    QCOMPARE(syncRes.value(QStringLiteral("up_to_date_count")).toInt(-1), 8);
+    QCOMPARE(syncRes.value(QStringLiteral("stale_count")).toInt(-1), 0);
+    QCOMPARE(syncRes.value(QStringLiteral("missing_count")).toInt(-1), 0);
+
+    // 7. Error input cases & drift edge case
+    AiBuildingIr badOpenIr = syncedIr;
+    badOpenIr.openings[0].offsetMm = 999999.0;
+    const QJsonObject badIfcResp = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), badOpenIr.toJson(true)},
+            {QStringLiteral("output_path"), QDir(root).filePath(QStringLiteral("bad_pilot.ifc"))}
+        },
+        pilotCtx);
+    QCOMPARE(badIfcResp.value(QStringLiteral("ok")).toBool(true), false);
+
+    AiBuildingIr clashIr = syncedIr;
+    for (AiBuildingOpening &o : clashIr.openings) {
+        if (o.id == QLatin1String("D_102")) {
+            o.swing = QStringLiteral("right");
+            o.widthMm = 1700.0;
+        } else if (o.id == QLatin1String("D_106")) {
+            o.swing = QStringLiteral("left");
+            o.widthMm = 1700.0;
+        }
+    }
+    const QJsonObject clashResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), clashIr.toJson(true)},
+            {QStringLiteral("level"), QStringLiteral("L1")},
+            {QStringLiteral("fail_on_clearance_clash"), true},
+            {QStringLiteral("output_path"), QDir(root).filePath(QStringLiteral("clash_pilot.dwg"))},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QCOMPARE(clashResp.value(QStringLiteral("ok")).toBool(true), false);
+    QVERIFY(!clashResp.value(QStringLiteral("clearance_clashes")).toArray().isEmpty());
+
+    const QJsonObject missingIfcResp = svc.executeTool(
+        QStringLiteral("audit_ifc_model"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("no_such_model.ifc"))}},
+        pilotCtx);
+    QCOMPARE(missingIfcResp.value(QStringLiteral("ok")).toBool(true), false);
+
+    // Edge case: shifting axis В detects stale artifacts (8) and dry_run plans without mutating disk files
+    const QString ar1PreSha = AiProjectTwinSync::computeFileSha256(ar1Dwg, &err);
+    QVERIFY(!ar1PreSha.isEmpty());
+    bool shiftedAxisB = false;
+    for (AiGridAxis &ay : syncedIr.grid.y) {
+        if (ay.id == QStringLiteral("В")) {
+            ay.coordMm = 9200.0;
+            shiftedAxisB = true;
+            break;
+        }
+    }
+    QVERIFY(shiftedAxisB);
+    QVERIFY2(syncedIr.saveToFile(twinPath, &err), qPrintable(err));
+
+    const QJsonObject driftedSyncResp = svc.executeTool(
+        QStringLiteral("check_project_sync"),
+        QJsonObject{{QStringLiteral("folder_path"), root}},
+        pilotCtx);
+    QVERIFY2(driftedSyncResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(driftedSyncResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject driftedSyncRes = driftedSyncResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(driftedSyncRes.value(QStringLiteral("in_sync")).toBool(true), false);
+    QCOMPARE(driftedSyncRes.value(QStringLiteral("stale_count")).toInt(-1), 8);
+
+    const QJsonObject dryCascadeResp = svc.executeTool(
+        QStringLiteral("propagate_project_changes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("dry_run"), true}
+        },
+        pilotCtx);
+    QVERIFY2(dryCascadeResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(dryCascadeResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject dryCascadeRes = dryCascadeResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(dryCascadeRes.value(QStringLiteral("mode")).toString(), QStringLiteral("dry_run"));
+    QCOMPARE(dryCascadeRes.value(QStringLiteral("steps")).toArray().size(), 8);
+    QCOMPARE(AiProjectTwinSync::computeFileSha256(ar1Dwg), ar1PreSha);
 }
 
 QTEST_MAIN(tst_AiTwin)
