@@ -230,6 +230,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("render_ifc_views"), QStringLiteral("inspect_step_iges"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
+            QStringLiteral("save_project_twin"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
             QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
             QStringLiteral("extract_twin_from_dwg"),
@@ -238,6 +239,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         }},
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
+            QStringLiteral("save_project_twin"),
             QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("propagate_project_changes"),
             QStringLiteral("modify_dwg_geometry"),
@@ -578,6 +580,336 @@ QJsonObject execValidateProjectTwinTool(const QJsonObject &arguments)
         resObj.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(resolvedPath));
     }
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
+QJsonObject buildProjectTwinSchemaJson()
+{
+    const QJsonObject minimalExample{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("DEMO-01")},
+            {QStringLiteral("name"), QStringLiteral("Двухэтажный жилой дом")},
+            {QStringLiteral("stage"), QStringLiteral("Р")},
+            {QStringLiteral("units"), QStringLiteral("mm")},
+            {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")},
+            {QStringLiteral("metrics"), QJsonObject{
+                {QStringLiteral("total_area_m2"), 62.8}
+            }}
+        }},
+        {QStringLiteral("datums"), QJsonObject{
+            {QStringLiteral("x"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 6000}}
+            }},
+            {QStringLiteral("y"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 6000}}
+            }},
+            {QStringLiteral("z"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("L1")},
+                    {QStringLiteral("name"), QStringLiteral("1-й этаж")},
+                    {QStringLiteral("coord_mm"), 0},
+                    {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2900}}}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("L2")},
+                    {QStringLiteral("name"), QStringLiteral("2-й этаж")},
+                    {QStringLiteral("coord_mm"), 3100},
+                    {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2900}}}
+                }
+            }}
+        }},
+        {QStringLiteral("domain_data"), QJsonObject{
+            {QStringLiteral("wall_types"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("WT_EXT")},
+                    {QStringLiteral("thickness_mm"), 400},
+                    {QStringLiteral("load_bearing"), true},
+                    {QStringLiteral("material"), QStringLiteral("Газобетон D400")},
+                    {QStringLiteral("layer"), QStringLiteral("IR_Стены_Наруж")}
+                }
+            }},
+            {QStringLiteral("walls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_S")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_N")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_W")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_E")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_S")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_N")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_W")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_E")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")}, {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}, {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}}
+            }},
+            {QStringLiteral("openings"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("DN_1")},
+                    {QStringLiteral("mark"), QStringLiteral("ДН-1")},
+                    {QStringLiteral("kind"), QStringLiteral("door")},
+                    {QStringLiteral("host_wall_id"), QStringLiteral("W1_S")},
+                    {QStringLiteral("offset_mm"), 2500},
+                    {QStringLiteral("width_mm"), 1000},
+                    {QStringLiteral("height_mm"), 2100},
+                    {QStringLiteral("sill_mm"), 0},
+                    {QStringLiteral("swing"), QStringLiteral("inward")}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("WIN_1")},
+                    {QStringLiteral("mark"), QStringLiteral("ОК-1")},
+                    {QStringLiteral("kind"), QStringLiteral("window")},
+                    {QStringLiteral("host_wall_id"), QStringLiteral("W1_N")},
+                    {QStringLiteral("offset_mm"), 2100},
+                    {QStringLiteral("width_mm"), 1800},
+                    {QStringLiteral("height_mm"), 1500},
+                    {QStringLiteral("sill_mm"), 900}
+                }
+            }},
+            {QStringLiteral("shafts"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("SHAFT_STAIR")},
+                    {QStringLiteral("kind"), QStringLiteral("stair")},
+                    {QStringLiteral("levels"), QJsonArray{QStringLiteral("L1"), QStringLiteral("L2")}},
+                    {QStringLiteral("anchor"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}, {QStringLiteral("dx_mm"), 200}, {QStringLiteral("dy_mm"), -2200}}},
+                    {QStringLiteral("width_mm"), 2200},
+                    {QStringLiteral("depth_mm"), 2000}
+                }
+            }},
+            {QStringLiteral("rooms"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("R101")}, {QStringLiteral("number"), QStringLiteral("101")}, {QStringLiteral("name"), QStringLiteral("Помещение 1 эт.")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 5800, 5800}}, {QStringLiteral("area_m2"), 31.4}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("R201")}, {QStringLiteral("number"), QStringLiteral("201")}, {QStringLiteral("name"), QStringLiteral("Помещение 2 эт.")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 5800, 5800}}, {QStringLiteral("area_m2"), 31.4}}
+            }},
+            {QStringLiteral("roof"), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("gable")},
+                {QStringLiteral("base_level"), QStringLiteral("L2")},
+                {QStringLiteral("ridge_elevation_mm"), 7500},
+                {QStringLiteral("slope_deg"), 28.0},
+                {QStringLiteral("overhang_mm"), 600},
+                {QStringLiteral("ridge_axis"), QStringLiteral("x")}
+            }}
+        }},
+        {QStringLiteral("artifacts"), QJsonArray{
+            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_plan_1f")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin")}}, {QStringLiteral("status"), QStringLiteral("pending")}},
+            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_plan_2f")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_02_Plan_2F.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin"), QStringLiteral("ar_plan_1f")}}, {QStringLiteral("status"), QStringLiteral("pending")}}
+        }}
+    };
+
+    return QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("required_sections"), QJsonArray{
+            QStringLiteral("project"),
+            QStringLiteral("datums (x, y, z) or flat grid+levels"),
+            QStringLiteral("domain_data (wall_types, walls, openings, shafts, rooms, optional roof/mep)"),
+            QStringLiteral("artifacts")
+        }},
+        {QStringLiteral("validation_rules"), QJsonArray{
+            QStringLiteral("1. Unique case-insensitive IDs across all sections."),
+            QStringLiteral("2. Strictly increasing axes/levels; storey height >= 2000 mm."),
+            QStringLiteral("3. Valid host_wall_id, axis_x/axis_y, level, and type references."),
+            QStringLiteral("4. Openings fit inside wall bounds without overlap (min 100 mm pier)."),
+            QStringLiteral("5. Through-floor stair and wet_mep shafts align consistently across levels."),
+            QStringLiteral("6. Room areas and MEP loads are consistent; no door_swing_conflict warnings.")
+        }},
+        {QStringLiteral("notes"), QStringLiteral("For incremental updates/stamping of existing project_twin.json, pass file_path (or folder_path) + register_artifacts and/or stamp_synced_logical_ids=['*'].")},
+        {QStringLiteral("minimal_example"), minimalExample}
+    };
+}
+
+QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
+{
+    if (arguments.value(QStringLiteral("get_schema")).toBool(false)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), buildProjectTwinSchemaJson()}
+        };
+    }
+
+    const QString folderPath = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    const QString projectRoot = arguments.value(QStringLiteral("project_root")).toString().trimmed();
+    QString outputPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    QString filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    const bool hasInlineTwin = arguments.value(QStringLiteral("twin_json")).isObject();
+
+    const QString relBase = !projectRoot.isEmpty() ? projectRoot : folderPath;
+    if (!outputPath.isEmpty() && QFileInfo(outputPath).isRelative() && !relBase.isEmpty()) {
+        outputPath = QDir(relBase).filePath(outputPath);
+    }
+    if (!filePath.isEmpty() && QFileInfo(filePath).isRelative() && !relBase.isEmpty()) {
+        filePath = QDir(relBase).filePath(filePath);
+    }
+
+    QString targetPath = !outputPath.isEmpty() ? outputPath : filePath;
+    if (targetPath.isEmpty() && !folderPath.isEmpty()) {
+        if (!hasInlineTwin) {
+            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+        }
+        if (targetPath.isEmpty()) {
+            targetPath = QDir(folderPath).filePath(QStringLiteral("00_Brief/project_twin.json"));
+        }
+    }
+
+    AiBuildingIr ir;
+    QString err;
+    if (hasInlineTwin) {
+        if (!AiBuildingIr::fromJson(arguments.value(QStringLiteral("twin_json")).toObject(), ir, &err)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось разобрать twin_json.") : err}
+            };
+        }
+    } else if (!targetPath.isEmpty() && QFileInfo::exists(targetPath)) {
+        if (!AiBuildingIr::loadFromFile(targetPath, ir, &err)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось загрузить существующий project_twin.json.") : err}
+            };
+        }
+    } else {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Передайте twin_json (или вызовите с get_schema=true для получения схемы), либо укажите существующий file_path/folder_path.")}
+        };
+    }
+
+    const QJsonArray regArr = arguments.value(QStringLiteral("register_artifacts")).toArray();
+    for (const QJsonValue &rv : regArr) {
+        if (!rv.isObject()) continue;
+        const QJsonObject ro = rv.toObject();
+        const QString lid = ro.value(QStringLiteral("logical_id")).toString().trimmed();
+        if (lid.isEmpty()) continue;
+        const QString apath = ro.value(QStringLiteral("path")).toString().trimmed();
+        const QString akind = ro.value(QStringLiteral("kind")).toString().trimmed().toLower();
+        QStringList deps;
+        if (ro.value(QStringLiteral("depends_on")).isArray()) {
+            for (const QJsonValue &dv : ro.value(QStringLiteral("depends_on")).toArray()) {
+                const QString d = dv.toString().trimmed();
+                if (!d.isEmpty()) deps.append(d);
+            }
+        }
+        if (AiTwinArtifact *existing = ir.findArtifactMutable(lid)) {
+            if (!apath.isEmpty()) existing->path = apath;
+            if (!akind.isEmpty()) existing->kind = akind;
+            if (ro.contains(QStringLiteral("depends_on"))) existing->dependsOn = deps;
+        } else if (!apath.isEmpty()) {
+            AiTwinArtifact na;
+            na.logicalId = lid;
+            na.path = apath;
+            na.kind = akind.isEmpty() ? QFileInfo(apath).suffix().toLower() : akind;
+            na.dependsOn = deps;
+            na.status = QStringLiteral("pending");
+            ir.artifacts.append(na);
+        }
+    }
+
+    const AiIrValidationReport val = ir.validate();
+    int doorSwingConflicts = 0;
+    for (const AiIrValidationIssue &w : val.warnings) {
+        if (w.code == QLatin1String("door_swing_conflict")) {
+            ++doorSwingConflicts;
+        }
+    }
+    const bool failOnDoorConflict = arguments.value(QStringLiteral("fail_on_door_conflict")).toBool(true);
+    if (!val.ok || !val.errors.isEmpty() || (failOnDoorConflict && doorSwingConflicts > 0)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Модель project_twin.json не прошла валидацию и не сохранена (errors=%1, door_swing_conflict=%2). Исправьте указанные элементы и повторите сохранение.")
+                 .arg(val.errors.size()).arg(doorSwingConflicts)},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("validation"), val.toJson()}
+            }}
+        };
+    }
+
+    if (targetPath.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Укажите output_path, file_path или folder_path для сохранения project_twin.json.")}
+        };
+    }
+
+    QString effectiveRoot = !projectRoot.isEmpty() ? projectRoot : folderPath;
+    if (effectiveRoot.isEmpty()) {
+        const QFileInfo tfi(targetPath);
+        QDir tdir = tfi.absoluteDir();
+        if (tdir.dirName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) == 0 && tdir.cdUp()) {
+            effectiveRoot = tdir.absolutePath();
+        } else {
+            effectiveRoot = tfi.absolutePath();
+        }
+    }
+
+    QJsonArray stampedArtifacts;
+    QJsonArray stampErrors;
+    const QJsonArray stampArr = arguments.value(QStringLiteral("stamp_synced_logical_ids")).toArray();
+    if (!stampArr.isEmpty()) {
+        bool stampAll = false;
+        QStringList reqIds;
+        for (const QJsonValue &sv : stampArr) {
+            const QString s = sv.toString().trimmed();
+            if (s == QLatin1String("*")) {
+                stampAll = true;
+            } else if (!s.isEmpty()) {
+                reqIds.append(s);
+            }
+        }
+        if (stampAll) {
+            for (const AiTwinArtifact &a : ir.artifacts) {
+                const QString resolvedArt = QDir(effectiveRoot).absoluteFilePath(a.path);
+                if (!QFileInfo::exists(resolvedArt)) {
+                    continue;
+                }
+                QString sErr;
+                if (AiProjectTwinSync::stampArtifactSynced(ir, a.logicalId, effectiveRoot, &sErr)) {
+                    stampedArtifacts.append(a.logicalId);
+                } else if (!sErr.isEmpty()) {
+                    stampErrors.append(QStringLiteral("%1: %2").arg(a.logicalId, sErr));
+                }
+            }
+        } else {
+            for (const QString &id : reqIds) {
+                QString sErr;
+                if (AiProjectTwinSync::stampArtifactSynced(ir, id, effectiveRoot, &sErr)) {
+                    stampedArtifacts.append(id);
+                } else {
+                    stampErrors.append(QStringLiteral("%1: %2").arg(id, sErr.isEmpty() ? QStringLiteral("не удалось отметить IN_SYNC") : sErr));
+                }
+            }
+        }
+    }
+
+    if (!QDir().mkpath(QFileInfo(targetPath).absolutePath())) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Не удалось создать каталог для сохранения '%1'.").arg(targetPath)}
+        };
+    }
+    QString saveErr;
+    if (!ir.saveToFile(targetPath, &saveErr)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), saveErr.isEmpty() ? QStringLiteral("Не удалось сохранить project_twin.json.") : saveErr}
+        };
+    }
+
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(targetPath)},
+            {QStringLiteral("ir_sha256"), ir.computeModelSha256()},
+            {QStringLiteral("domain"), ir.effectiveDomain()},
+            {QStringLiteral("levels_count"), ir.levels.size()},
+            {QStringLiteral("walls_count"), ir.walls.size()},
+            {QStringLiteral("openings_count"), ir.openings.size()},
+            {QStringLiteral("rooms_count"), ir.rooms.size()},
+            {QStringLiteral("shafts_count"), ir.shafts.size()},
+            {QStringLiteral("artifacts_count"), ir.artifacts.size()},
+            {QStringLiteral("total_area_m2"), ir.totalDeclaredRoomAreaM2()},
+            {QStringLiteral("validation"), val.toJson()},
+            {QStringLiteral("stamped_artifacts"), stampedArtifacts},
+            {QStringLiteral("stamp_errors"), stampErrors}
+        }}
+    };
 }
 
 QJsonObject execDiffProjectTwinTool(const QJsonObject &arguments)
@@ -1326,7 +1658,9 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     if (hasAny({"dwg", "dxf", "чертеж", "чертёж", "autocad", "xref", "подложк", "коллиз", "штамп", "блок", "уго", "кабел", "воздуховод", "труб", "вентилятор", "светильник", "помещен", "пуэ", "аксонометр", "однолинейн", "армирован", "врс", "профил", "экспликац"})) {
         groups.insert(QStringLiteral("dwg_analysis"));
     }
-    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "freecad", "opencascade"})) {
+    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "freecad", "opencascade",
+                "жилой дом", "жилого дома", "жилом доме", "двухэтаж", "одноэтаж", "многоэтаж", "этаж", "коттедж", "здани", "фасад", "разрез", "планировк", "архитектур", "3d", "3д",
+                "house", "building", "floor plan", "storey", "elevation", "facade", "digital twin"})) {
         groups.insert(QStringLiteral("bim"));
     }
     if (hasAny({"начерт", "нарису", "постро", "спроектир", "сделай черт", "выпусти черт", "поправь черт", "измени черт", "исправь черт", "атрибут", "слои", "слой", "альбом", "конверт", "ifc", "geojson", "размер", "оси спдс", "аксонометр", "однолинейн", "шкаф", "щит", "профил", "пирог", "гребёнк", "гребенк", "армирован", "врс", "общие данные", "лестниц", "сварн", "план этажа", "облак", "очист", "overkill"})) {
@@ -2375,6 +2709,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("assemble_volume_release")) return execAssembleVolumeReleaseTool(arguments);
         if (toolName == QLatin1String("inspect_project_twin")) return execInspectProjectTwinTool(arguments);
         if (toolName == QLatin1String("validate_project_twin")) return execValidateProjectTwinTool(arguments);
+        if (toolName == QLatin1String("save_project_twin")) return execSaveProjectTwinTool(arguments);
         if (toolName == QLatin1String("diff_project_twin")) return execDiffProjectTwinTool(arguments);
         if (toolName == QLatin1String("check_project_sync")) return execCheckProjectSyncTool(arguments);
         if (toolName == QLatin1String("plan_project_team")) return buildProjectTeamPlanJson(arguments);

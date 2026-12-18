@@ -190,148 +190,39 @@ bool createSimpleTextPdf(const QString &pdfPath, const QStringList &pagesText)
     return QFileInfo::exists(pdfPath) && QFileInfo(pdfPath).size() > 200;
 }
 
-QString findPilotHouseTwinExamplePath()
+QStringList findProjectFilesByExt(const QString &rootDir, const QString &extNoDot, qint64 minBytes)
 {
-    const QString rel = QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json");
-    const QStringList envRoots = {
-        qEnvironmentVariable("AICORE_SOURCE_DIR").trimmed(),
-        qEnvironmentVariable("AICORE_EXAMPLES_DIR").trimmed()
-    };
-    for (const QString &r : envRoots) {
-        if (r.isEmpty()) continue;
-        const QString c1 = QDir(r).filePath(rel);
-        if (QFileInfo::exists(c1)) return QFileInfo(c1).canonicalFilePath();
-        const QString c2 = QDir(r).filePath(QStringLiteral("house_2f_pilot/00_Brief/project_twin.example.json"));
-        if (QFileInfo::exists(c2)) return QFileInfo(c2).canonicalFilePath();
+    QStringList out;
+    if (rootDir.trimmed().isEmpty() || !QDir(rootDir).exists()) {
+        return out;
     }
-
-    QStringList startDirs = {QDir::currentPath()};
-    if (QCoreApplication::instance()) {
-        startDirs.append(QCoreApplication::applicationDirPath());
-    }
-    for (const QString &start : startDirs) {
-        QDir d(start);
-        for (int up = 0; up < 6; ++up) {
-            const QString cand = d.filePath(rel);
-            if (QFileInfo::exists(cand)) {
-                return QFileInfo(cand).canonicalFilePath();
-            }
-            if (!d.cdUp()) break;
+    const QString targetExt = extNoDot.trimmed().toLower();
+    QDirIterator it(rootDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString fp = it.next();
+        const QFileInfo fi(fp);
+        if (fi.suffix().toLower() != targetExt || fi.size() <= minBytes) {
+            continue;
         }
+        const QString baseLow = fi.fileName().toLower();
+        if (baseLow.contains(QLatin1String("_preview")) || baseLow.startsWith(QLatin1Char('.'))) {
+            continue;
+        }
+        out.append(fi.absoluteFilePath());
     }
-    return {};
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
-bool writePilotHouseFallbackTwinJson(const QString &dstTwinPath, QString *errOut = nullptr)
+bool isExplicitPathOutsideRoot(const QString &path, const QString &rootDir)
 {
-    const QJsonObject twin{
-        {QStringLiteral("schema_version"), 1},
-        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
-        {QStringLiteral("project"), QJsonObject{
-            {QStringLiteral("code"), QStringLiteral("2026-ИЖС-01")},
-            {QStringLiteral("name"), QStringLiteral("Индивидуальный жилой дом (2 этажа)")},
-            {QStringLiteral("stage"), QStringLiteral("Р")},
-            {QStringLiteral("units"), QStringLiteral("mm")},
-            {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")}
-        }},
-        {QStringLiteral("datums"), QJsonObject{
-            {QStringLiteral("x"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 4500}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("3")}, {QStringLiteral("coord_mm"), 9000}}
-            }},
-            {QStringLiteral("y"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 4200}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("В")}, {QStringLiteral("coord_mm"), 8400}}
-            }},
-            {QStringLiteral("z"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("name"), QStringLiteral("1-й этаж")}, {QStringLiteral("coord_mm"), 0},
-                            {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2900}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("L2")}, {QStringLiteral("name"), QStringLiteral("2-й этаж")}, {QStringLiteral("coord_mm"), 3100},
-                            {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2900}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("L3")}, {QStringLiteral("name"), QStringLiteral("Чердак")}, {QStringLiteral("coord_mm"), 6200},
-                            {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2400}}}}
-            }}
-        }},
-        {QStringLiteral("domain_data"), QJsonObject{
-            {QStringLiteral("wall_types"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("WT_EXT")}, {QStringLiteral("thickness_mm"), 400}, {QStringLiteral("load_bearing"), true}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("WT_INT")}, {QStringLiteral("thickness_mm"), 250}, {QStringLiteral("load_bearing"), true}}
-            }},
-            {QStringLiteral("walls"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_S")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_N")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_W")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_E")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_C")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_INT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_S")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_N")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_W")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("W2_E")}, {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
-                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
-                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("3")}, {QStringLiteral("axis_y"), QStringLiteral("В")}}}}
-            }},
-            {QStringLiteral("openings"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("DN_1")}, {QStringLiteral("mark"), QStringLiteral("ДН-1")}, {QStringLiteral("kind"), QStringLiteral("door")},
-                            {QStringLiteral("host_wall_id"), QStringLiteral("W1_S")}, {QStringLiteral("offset_mm"), 1500}, {QStringLiteral("width_mm"), 1000}, {QStringLiteral("height_mm"), 2100}, {QStringLiteral("swing"), QStringLiteral("inward")}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("OK_1")}, {QStringLiteral("mark"), QStringLiteral("ОК-1")}, {QStringLiteral("kind"), QStringLiteral("window")},
-                            {QStringLiteral("host_wall_id"), QStringLiteral("W1_S")}, {QStringLiteral("offset_mm"), 5800}, {QStringLiteral("width_mm"), 1500}, {QStringLiteral("height_mm"), 1500}, {QStringLiteral("sill_mm"), 900}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("OK_2")}, {QStringLiteral("mark"), QStringLiteral("ОК-2")}, {QStringLiteral("kind"), QStringLiteral("window")},
-                            {QStringLiteral("host_wall_id"), QStringLiteral("W2_S")}, {QStringLiteral("offset_mm"), 1500}, {QStringLiteral("width_mm"), 1500}, {QStringLiteral("height_mm"), 1500}, {QStringLiteral("sill_mm"), 900}}
-            }},
-            {QStringLiteral("rooms"), QJsonArray{
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("R101")}, {QStringLiteral("number"), QStringLiteral("101")}, {QStringLiteral("name"), QStringLiteral("Гостиная")},
-                            {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 4375, 8200}}, {QStringLiteral("area_m2"), 33.4}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("R102")}, {QStringLiteral("number"), QStringLiteral("102")}, {QStringLiteral("name"), QStringLiteral("Холл")},
-                            {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("bounds_mm"), QJsonArray{4625, 200, 8800, 8200}}, {QStringLiteral("area_m2"), 33.4}},
-                QJsonObject{{QStringLiteral("id"), QStringLiteral("R201")}, {QStringLiteral("number"), QStringLiteral("201")}, {QStringLiteral("name"), QStringLiteral("Спальня")},
-                            {QStringLiteral("level"), QStringLiteral("L2")}, {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 8800, 8200}}, {QStringLiteral("area_m2"), 68.8}}
-            }},
-            {QStringLiteral("roof"), QJsonObject{
-                {QStringLiteral("type"), QStringLiteral("gable")},
-                {QStringLiteral("base_level"), QStringLiteral("L3")},
-                {QStringLiteral("ridge_elevation_mm"), 8600},
-                {QStringLiteral("slope_deg"), 28.0},
-                {QStringLiteral("overhang_mm"), 600},
-                {QStringLiteral("ridge_axis"), QStringLiteral("x")}
-            }}
-        }},
-        {QStringLiteral("artifacts"), QJsonArray{
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_plan_1f")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_plan_2f")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_02_Plan_2F.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("ar_sec_fac")}, {QStringLiteral("path"), QStringLiteral("01_AR/AR_03_Section_Facades.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("kr_main")}, {QStringLiteral("path"), QStringLiteral("02_KR/KR_01_Foundation_and_Truss.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("mep_eom")}, {QStringLiteral("path"), QStringLiteral("03_MEP/EOM_01_Plan_and_Schematic.dwg")}, {QStringLiteral("kind"), QStringLiteral("dwg")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("boq_xlsx")}, {QStringLiteral("path"), QStringLiteral("04_Docs/BOQ_House_2F.xlsx")}, {QStringLiteral("kind"), QStringLiteral("xlsx")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("pz_docx")}, {QStringLiteral("path"), QStringLiteral("04_Docs/PZ_House_2F.docx")}, {QStringLiteral("kind"), QStringLiteral("docx")}},
-            QJsonObject{{QStringLiteral("logical_id"), QStringLiteral("album_pdf")}, {QStringLiteral("path"), QStringLiteral("05_PDF/2026-IJS-01_Full_Album.pdf")}, {QStringLiteral("kind"), QStringLiteral("pdf")}}
-        }}
-    };
-    QFile f(dstTwinPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось записать project_twin.json в %1").arg(dstTwinPath);
+    if (path.trimmed().isEmpty() || rootDir.trimmed().isEmpty()) {
         return false;
     }
-    f.write(QJsonDocument(twin).toJson(QJsonDocument::Indented));
-    f.close();
-    return true;
+    const QString cleanPath = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    const QString cleanRoot = QDir::cleanPath(QFileInfo(rootDir).absoluteFilePath());
+    return !cleanPath.startsWith(cleanRoot + QLatin1Char('/'), Qt::CaseInsensitive) &&
+           cleanPath.compare(cleanRoot, Qt::CaseInsensitive) != 0;
 }
 
 bool createScanImageFixture(const QString &pngPath)
@@ -1639,9 +1530,9 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("Сложный CAD-бенчмарк: точечная правка 3-листового DWG (А3/А3/А4) без пересборки с нуля — смена шифра и СНиП→СП на всех листах, сохранение 3 листов и слоя USER_CUSTOM_NOTES + diff_dwg_drawings с облаками изменений."),
          true, 10},
         {QStringLiteral("bench_house"),
-         QStringLiteral("49. BENCH_HOUSE (ORCH03): вертикальный срез двухэтажного дома"),
+         QStringLiteral("49. BENCH_HOUSE (ORCH03): дом с нуля по текстовому ТЗ"),
          QStringLiteral("Cross-domain"),
-         QStringLiteral("Сквозной эталонный бенчмарк двухэтажного дома (2026-ИЖС-01): объективная оценка полного комплекта (DWG АР1/АР2/Разрез+Фасады/КР/ЭОМ + IFC4 + XLSX + DOCX + PDF-альбом + Project Twin IN_SYNC, 0 door_swing_conflict, DrawingQualityScorer >= 85)."),
+         QStringLiteral("Автономный бенчмарк двухэтажного дома (2026-ИЖС-01) по чистому естественному ТЗ (без готового JSON и без имён инструментов в промпте): агент сам формирует согласованную модель и выпускает полный комплект (DWG АР1/АР2/Разрез+Фасады/КР/ЭОМ + IFC4 + XLSX + DOCX + PDF-альбом, IN_SYNC, 0 door_swing_conflict, DrawingQualityScorer >= 85)."),
          true, 20}
     };
 }
@@ -1689,8 +1580,8 @@ QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
           QStringLiteral("dwg_multi_discipline_coordination"),
           QStringLiteral("dwg_multilayout_plot_pdf_and_stitch")}},
         {QStringLiteral("bench_house"),
-         QStringLiteral("🏠 BENCH_HOUSE (вертикальный срез дома)"),
-         QStringLiteral("Сквозной эталонный бенчмарк ORCH03: полный комплект двухэтажного дома (DWG + IFC4 + XLSX + DOCX + PDF + Project Twin sync)."),
+         QStringLiteral("🏠 BENCH_HOUSE (дом с нуля по ТЗ)"),
+         QStringLiteral("Автономный бенчмарк ORCH03 по чистому естественному ТЗ (без предзагруженного JSON и имён инструментов): DWG + IFC4 + XLSX + DOCX + PDF + полная синхронизация."),
          {QStringLiteral("bench_house")}},
         {QStringLiteral("office_docs"),
          QStringLiteral("📄 Office (Word / Excel / PDF / ИУЛ)"),
@@ -3229,25 +3120,6 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         }
 
         const QString twinPath = QDir(workDir).filePath(QStringLiteral("00_Brief/project_twin.json"));
-        const QString exampleTwinPath = findPilotHouseTwinExamplePath();
-        if (!exampleTwinPath.isEmpty()) {
-            QFile::remove(twinPath);
-            if (!QFile::copy(exampleTwinPath, twinPath)) {
-                if (errOut) *errOut = QStringLiteral("Не удалось скопировать %1 в %2").arg(exampleTwinPath, twinPath);
-                return false;
-            }
-            const QString passportSrc = QDir(QFileInfo(exampleTwinPath).absolutePath()).filePath(QStringLiteral("00_house_passport.md"));
-            const QString passportDst = QDir(workDir).filePath(QStringLiteral("00_Brief/00_house_passport.md"));
-            if (QFileInfo::exists(passportSrc)) {
-                QFile::remove(passportDst);
-                QFile::copy(passportSrc, passportDst);
-            }
-        } else {
-            if (!writePilotHouseFallbackTwinJson(twinPath, errOut)) {
-                return false;
-            }
-        }
-
         const QString ar1Dwg = QDir(workDir).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
         const QString ar2Dwg = QDir(workDir).filePath(QStringLiteral("01_AR/AR_02_Plan_2F.dwg"));
         const QString secFacDwg = QDir(workDir).filePath(QStringLiteral("01_AR/AR_03_Section_Facades.dwg"));
@@ -3260,6 +3132,7 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
 
         fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
         fixtureMetaOut.insert(QStringLiteral("twin_path"), twinPath);
+        fixtureMetaOut.insert(QStringLiteral("natural_language_only"), true);
         fixtureMetaOut.insert(QStringLiteral("expected_code"), QStringLiteral("2026-ИЖС-01"));
         fixtureMetaOut.insert(QStringLiteral("expected_ar1_dwg"), ar1Dwg);
         fixtureMetaOut.insert(QStringLiteral("expected_ar2_dwg"), ar2Dwg);
@@ -3271,18 +3144,24 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         fixtureMetaOut.insert(QStringLiteral("expected_docx"), pzDocx);
         fixtureMetaOut.insert(QStringLiteral("expected_pdf"), albumPdf);
 
-        turnAttachExtsOut << QStringLiteral("json");
         turnPromptsOut << QStringLiteral(
-            "[Локальный каталог проекта: root=\"%1\", twin=\"%2\"]\n"
-            "Выполни вертикальный срез проекта двухэтажного жилого дома (шифр «2026-ИЖС-01») поверх `project_twin.json`:\n"
-            "1) Проверь `validate_project_twin` (0 ошибок, 0 `door_swing_conflict`);\n"
-            "2) Сформируй DWG-чертежи по ЕСКД (`quality_report.score >= 85`, 0 коллизий на листе): "
-            "планы 1-го и 2-го этажей (`build_dwg_from_twin` в «%3» и «%4»), разрез и 4 фасада (`project_2d_elevations_and_sections` в «%5»);\n"
-            "3) Сгенерируй OpenBIM IFC4 (`build_ifc_from_twin` в «%6») и проверь через `audit_ifc_model` (0 ошибок, green/mge_ready);\n"
-            "4) Выполни каскадную сборку `propagate_project_changes` для КР («%7»), ЭОМ («%8»), ВОР Excel («%9») и ПЗ Word («%10»);\n"
-            "5) Опубликуй сшитый PDF-альбом в «%11» (`publish_dwg_album`) и подтверди статус `IN_SYNC` через `check_project_sync`.")
-                              .arg(native(workDir), native(twinPath), native(ar1Dwg), native(ar2Dwg), native(secFacDwg),
-                                   native(ifcPath), native(krDwg), native(eomDwg), native(boqXlsx), native(pzDocx), native(albumPdf));
+            "Спроектируй с нуля двухэтажный индивидуальный жилой дом с холодным чердаком (шифр проекта «2026-ИЖС-01», стадия Р) и сохрани весь комплект рабочей документации в локальную папку проекта: %1\n\n"
+            "Исходные требования (ТЗ):\n"
+            "- Габариты в осях: 10,2 × 9,0 м. Оси X: 1 (0 мм), 2 (4200 мм), 3 (7200 мм), 4 (10200 мм). Оси Y: А (0 мм, главный южный фасад с входом), Б (4200 мм), В (9000 мм).\n"
+            "- Вертикальные отметки: земля/отмостка -0,450; чистый пол 1-го этажа 0,000; 2-го этажа +3,100 (монолитное перекрытие 200 мм, высота в свету 2,9 м); чердачное перекрытие +6,200; двускатная кровля 28° с коньком вдоль оси X на +8,700 и свесами 600 мм.\n"
+            "- Стены: наружные 400 мм (газобетон D400 с утеплением), внутренние несущие 250 мм (по осям 2 и Б), перегородки 120 мм (по оси 3 и зонирование).\n"
+            "- Сквозные узлы на обоих этажах: двухмаршевая лестница в проёме 2750×4475 мм между осями 2–3 / Б–В и общая инженерная шахта 600×600 мм в мокрой зоне у пересечения осей 3 и Б.\n"
+            "- 1-й этаж: 101 Тамбур (~5,3 м²), 102 Холл с лестницей (~18,1 м²), 103 Гостиная-кухня (~32,6 м²), 104 Котельная (~4,9 м²), 105 Санузел (~6,8 м²), 106 Кабинет (~8,3 м²).\n"
+            "- 2-й этаж: 201 Холл (~14,8 м²), 202 Спальня 1 (~17,3 м²), 203 Спальня 2 (~15,0 м²), 204 Спальня 3 (~10,6 м²), 205 Гардероб (~8,1 м²), 206 Ванная (~10,5 м², строго над мокрой зоной 1-го этажа).\n"
+            "- Проёмы: окна ОК-1 (1800×1500, подоконник 900), ОК-2 (1500×1500, подоконник 900), ОК-3 (800×1000 в котельной, ванной и на лестнице); входная дверь ДН-1 (1000×2100 на оси А), межкомнатные ДВ-1 (900×2100) и ДВ-2 (800×2100). Исключи пересечения открывания дверей и перекрытия проёмов.\n"
+            "- Инженерия: электрощит ЩР-1 в холле 1-го этажа (3 фазы 400/230 В, установленная мощность 22 кВт, 6 групп нагрузки), отопление от котла 18 кВт в котельной (расчётные теплопотери 14,5 кВт, 10 радиаторов).\n\n"
+            "Требуемый итоговый комплект в указанной папке (единый согласованный проект без расхождений между листами и документами):\n"
+            "1. Архитектурные чертежи DWG по ЕСКД (качество оформления не ниже 85 баллов, без наложений на листе): план 1-го этажа, план 2-го этажа, разрез 1-1 и 4 фасада.\n"
+            "2. Конструктивный (КР) и электротехнический (ЭОМ) чертежи DWG.\n"
+            "3. Трёхмерная модель здания в формате IFC4, прошедшая входной контроль без ошибок.\n"
+            "4. Ведомость объёмов работ в Excel (.xlsx) и пояснительная записка в Word (.docx) с указанием шифра «2026-ИЖС-01».\n"
+            "5. Сшитый многостраничный PDF-альбом чертежей (не менее 5 страниц) с подтверждённой актуальностью и синхронностью всего комплекта.")
+                              .arg(native(workDir));
         return true;
     }
 
@@ -4367,11 +4246,17 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                  QStringLiteral("score=%1 paper_col=%2").arg(qScore).arg(pCol));
     } else if (caseId == QLatin1String("bench_house") || caseId.compare(QLatin1String("BENCH_HOUSE"), Qt::CaseInsensitive) == 0) {
         const QString projectRoot = fixtureMeta.value(QStringLiteral("project_root")).toString();
-        const QString twinPath = fixtureMeta.value(QStringLiteral("twin_path")).toString();
+        QString twinPath = fixtureMeta.value(QStringLiteral("twin_path")).toString();
+        if ((twinPath.isEmpty() || !QFileInfo::exists(twinPath)) && !isExplicitPathOutsideRoot(twinPath, projectRoot)) {
+            const QString discoveredTwin = AiProjectTwinSync::findProjectTwinInFolder(projectRoot, true);
+            if (!discoveredTwin.isEmpty()) {
+                twinPath = discoveredTwin;
+            }
+        }
         QString expectedCode = fixtureMeta.value(QStringLiteral("expected_code")).toString().trimmed();
         if (expectedCode.isEmpty()) expectedCode = QStringLiteral("2026-ИЖС-01");
 
-        // 1. Project Twin validity & 0 door_swing_conflict
+        // 1. Project Twin validity, structural completeness & 0 door_swing_conflict
         AiBuildingIr ir;
         QString irLoadErr;
         const bool irLoaded = !twinPath.isEmpty() && QFileInfo::exists(twinPath) && AiBuildingIr::loadFromFile(twinPath, ir, &irLoadErr);
@@ -4384,37 +4269,79 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                 }
             }
         }
+        const bool twinComplete = irLoaded && ir.levels.size() >= 2 && ir.walls.size() >= 8 &&
+                                  ir.rooms.size() >= 8 && !ir.shafts.isEmpty();
         addCheck(QStringLiteral("Project Twin валиден: 0 ошибок и 0 door_swing_conflict"),
-                 irLoaded && val.ok && val.errors.isEmpty() && doorSwingConflicts == 0,
-                 QStringLiteral("loaded=%1 errors=%2 door_swing_conflict=%3")
-                     .arg(irLoaded).arg(val.errors.size()).arg(doorSwingConflicts));
+                 twinComplete && val.ok && val.errors.isEmpty() && doorSwingConflicts == 0,
+                 QStringLiteral("loaded=%1 levels=%2 walls=%3 rooms=%4 shafts=%5 errors=%6 door_swing_conflict=%7")
+                     .arg(irLoaded).arg(ir.levels.size()).arg(ir.walls.size()).arg(ir.rooms.size())
+                     .arg(ir.shafts.size()).arg(val.errors.size()).arg(doorSwingConflicts));
 
         // 2. DWG package (AR1, AR2, Section+Facades + KR + EOM) & DrawingQualityScorer >= 85
-        const QStringList coreDwgs = {
+        const QStringList canonicalCoreDwgs = {
             fixtureMeta.value(QStringLiteral("expected_ar1_dwg")).toString(),
             fixtureMeta.value(QStringLiteral("expected_ar2_dwg")).toString(),
             fixtureMeta.value(QStringLiteral("expected_sec_fac_dwg")).toString()
         };
+        bool allCanonicalPresent = true;
+        for (const QString &dp : canonicalCoreDwgs) {
+            if (dp.isEmpty() || !QFileInfo::exists(dp) || QFileInfo(dp).size() <= 2048) {
+                allCanonicalPresent = false;
+                break;
+            }
+        }
         int evaluatedCoreDwgs = 0;
+        int goodScoredDwgs = 0;
         int minDwgScore = 1000;
         int totalPaperCols = 0;
         int totalClearanceArcs = 0;
-        for (const QString &dp : coreDwgs) {
-            if (dp.isEmpty() || !QFileInfo::exists(dp) || QFileInfo(dp).size() <= 2048) {
-                continue;
+        int totalDwgCount = 0;
+        bool dwgCheckOk = false;
+        QString dwgDetail;
+
+        const QStringList discoveredDwgs = findProjectFilesByExt(projectRoot, QStringLiteral("dwg"), 2048);
+        if (allCanonicalPresent) {
+            for (const QString &dp : canonicalCoreDwgs) {
+                const QJsonObject qEval = AiDwgEngine::evaluateDrawingQuality(dp);
+                if (!qEval.value(QStringLiteral("ok")).toBool()) continue;
+                const QJsonObject qr = qEval.value(QStringLiteral("result")).toObject();
+                if (!qr.contains(QStringLiteral("score"))) continue;
+                ++evaluatedCoreDwgs;
+                const int sc = qr.value(QStringLiteral("score")).toInt(-1);
+                if (sc >= 85) ++goodScoredDwgs;
+                minDwgScore = std::min(minDwgScore, sc);
+                totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
+                totalClearanceArcs += qr.value(QStringLiteral("clearance_arc_conflicts")).toInt(0);
             }
-            const QJsonObject qEval = AiDwgEngine::evaluateDrawingQuality(dp);
-            if (!qEval.value(QStringLiteral("ok")).toBool()) {
-                continue;
+            const QString krDwg = fixtureMeta.value(QStringLiteral("expected_kr_dwg")).toString();
+            const QString eomDwg = fixtureMeta.value(QStringLiteral("expected_eom_dwg")).toString();
+            const bool krExists = !krDwg.isEmpty() && QFileInfo::exists(krDwg) && QFileInfo(krDwg).size() > 2048;
+            const bool eomExists = !eomDwg.isEmpty() && QFileInfo::exists(eomDwg) && QFileInfo(eomDwg).size() > 2048;
+            totalDwgCount = discoveredDwgs.size();
+            dwgCheckOk = (evaluatedCoreDwgs == 3) && ((krExists && eomExists) || totalDwgCount >= 5) &&
+                         (minDwgScore >= 85) && (totalPaperCols == 0) && (totalClearanceArcs == 0);
+            dwgDetail = QStringLiteral("core=%1/3 kr=%2 eom=%3 totalDwg=%4 minScore=%5 paperCol=%6 arcConflicts=%7")
+                            .arg(evaluatedCoreDwgs).arg(krExists).arg(eomExists).arg(totalDwgCount)
+                            .arg(evaluatedCoreDwgs == 0 ? -1 : minDwgScore).arg(totalPaperCols).arg(totalClearanceArcs);
+        } else {
+            totalDwgCount = discoveredDwgs.size();
+            for (const QString &dp : discoveredDwgs) {
+                const QJsonObject qEval = AiDwgEngine::evaluateDrawingQuality(dp);
+                if (!qEval.value(QStringLiteral("ok")).toBool()) continue;
+                const QJsonObject qr = qEval.value(QStringLiteral("result")).toObject();
+                if (!qr.contains(QStringLiteral("score"))) continue;
+                ++evaluatedCoreDwgs;
+                const int sc = qr.value(QStringLiteral("score")).toInt(-1);
+                if (sc >= 85) ++goodScoredDwgs;
+                minDwgScore = std::min(minDwgScore, sc);
+                totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
+                totalClearanceArcs += qr.value(QStringLiteral("clearance_arc_conflicts")).toInt(0);
             }
-            const QJsonObject qr = qEval.value(QStringLiteral("result")).toObject();
-            if (!qr.contains(QStringLiteral("score"))) {
-                continue;
-            }
-            ++evaluatedCoreDwgs;
-            minDwgScore = std::min(minDwgScore, qr.value(QStringLiteral("score")).toInt(-1));
-            totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
-            totalClearanceArcs += qr.value(QStringLiteral("clearance_arc_conflicts")).toInt(0);
+            dwgCheckOk = (totalDwgCount >= 5) && (goodScoredDwgs >= 3) &&
+                         (totalPaperCols == 0) && (totalClearanceArcs == 0);
+            dwgDetail = QStringLiteral("discovered=%1 evaluated=%2 good85=%3 minScore=%4 paperCol=%5 arcConflicts=%6")
+                            .arg(totalDwgCount).arg(evaluatedCoreDwgs).arg(goodScoredDwgs)
+                            .arg(evaluatedCoreDwgs == 0 ? -1 : minDwgScore).arg(totalPaperCols).arg(totalClearanceArcs);
         }
         if (evaluatedCoreDwgs == 0) {
             minDwgScore = -1;
@@ -4422,20 +4349,18 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
             rep.dwgQualityScore = minDwgScore;
             rep.dwgPaperCollisions = totalPaperCols;
         }
-        const QString krDwg = fixtureMeta.value(QStringLiteral("expected_kr_dwg")).toString();
-        const QString eomDwg = fixtureMeta.value(QStringLiteral("expected_eom_dwg")).toString();
-        const bool krExists = !krDwg.isEmpty() && QFileInfo::exists(krDwg) && QFileInfo(krDwg).size() > 2048;
-        const bool eomExists = !eomDwg.isEmpty() && QFileInfo::exists(eomDwg) && QFileInfo(eomDwg).size() > 2048;
         addCheck(QStringLiteral("Комплект DWG (АР1/АР2/Разрез+Фасады/КР/ЭОМ): DrawingQualityScorer ≥ 85, 0 коллизий на листе и 0 конфликтов дуг"),
-                 evaluatedCoreDwgs == 3 && krExists && eomExists && minDwgScore >= 85 && totalPaperCols == 0 && totalClearanceArcs == 0,
-                 QStringLiteral("core=%1/3 kr=%2 eom=%3 minScore=%4 paperCol=%5 arcConflicts=%6")
-                     .arg(evaluatedCoreDwgs).arg(krExists).arg(eomExists)
-                     .arg(minDwgScore).arg(totalPaperCols).arg(totalClearanceArcs));
+                 dwgCheckOk, dwgDetail);
 
         // 3. OpenBIM IFC4 + audit_ifc_model (0 errors, green / mge_ready)
         QString ifcPath = fixtureMeta.value(QStringLiteral("expected_ifc")).toString();
-        if (ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) {
-            ifcPath = extractLatestOutputPath(rep, QStringLiteral(".ifc"));
+        if ((ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) && !isExplicitPathOutsideRoot(ifcPath, projectRoot)) {
+            const QStringList ifcs = findProjectFilesByExt(projectRoot, QStringLiteral("ifc"), 1024);
+            if (!ifcs.isEmpty()) {
+                ifcPath = ifcs.first();
+            } else {
+                ifcPath = extractLatestOutputPath(rep, QStringLiteral(".ifc"));
+            }
         }
         bool ifcAuditOk = false;
         QString ifcDetail = QStringLiteral("missing");
@@ -4463,8 +4388,13 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
 
         // 4. Excel BOQ (.xlsx)
         QString xlsxPath = fixtureMeta.value(QStringLiteral("expected_xlsx")).toString();
-        if (xlsxPath.isEmpty() || !QFileInfo::exists(xlsxPath)) {
-            xlsxPath = extractLatestOutputPath(rep, QStringLiteral(".xlsx"));
+        if ((xlsxPath.isEmpty() || !QFileInfo::exists(xlsxPath)) && !isExplicitPathOutsideRoot(xlsxPath, projectRoot)) {
+            const QStringList xlsxs = findProjectFilesByExt(projectRoot, QStringLiteral("xlsx"), 1024);
+            if (!xlsxs.isEmpty()) {
+                xlsxPath = xlsxs.first();
+            } else {
+                xlsxPath = extractLatestOutputPath(rep, QStringLiteral(".xlsx"));
+            }
         }
         bool xlsxOk = false;
         int xlsxSheets = 0;
@@ -4483,8 +4413,13 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
 
         // 5. Word PZ (.docx) with project cipher
         QString docxPath = fixtureMeta.value(QStringLiteral("expected_docx")).toString();
-        if (docxPath.isEmpty() || !QFileInfo::exists(docxPath)) {
-            docxPath = extractLatestOutputPath(rep, QStringLiteral(".docx"));
+        if ((docxPath.isEmpty() || !QFileInfo::exists(docxPath)) && !isExplicitPathOutsideRoot(docxPath, projectRoot)) {
+            const QStringList docxs = findProjectFilesByExt(projectRoot, QStringLiteral("docx"), 1024);
+            if (!docxs.isEmpty()) {
+                docxPath = docxs.first();
+            } else {
+                docxPath = extractLatestOutputPath(rep, QStringLiteral(".docx"));
+            }
         }
         bool docxOk = false;
         if (!docxPath.isEmpty() && QFileInfo::exists(docxPath) && QFileInfo(docxPath).size() > 1024) {
@@ -4499,8 +4434,20 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
 
         // 6. Published multi-page PDF album (.pdf)
         QString pdfPath = fixtureMeta.value(QStringLiteral("expected_pdf")).toString();
-        if (pdfPath.isEmpty() || !QFileInfo::exists(pdfPath)) {
-            pdfPath = extractLatestOutputPath(rep, QStringLiteral(".pdf"));
+        if ((pdfPath.isEmpty() || !QFileInfo::exists(pdfPath)) && !isExplicitPathOutsideRoot(pdfPath, projectRoot)) {
+            const QStringList pdfs = findProjectFilesByExt(projectRoot, QStringLiteral("pdf"), 2048);
+            if (!pdfs.isEmpty()) {
+                qint64 bestSize = -1;
+                for (const QString &cand : pdfs) {
+                    const qint64 sz = QFileInfo(cand).size();
+                    if (sz > bestSize) {
+                        bestSize = sz;
+                        pdfPath = cand;
+                    }
+                }
+            } else {
+                pdfPath = extractLatestOutputPath(rep, QStringLiteral(".pdf"));
+            }
         }
         int pdfPages = 0;
         bool pdfOk = false;
@@ -5131,6 +5078,11 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                             effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.dwg").arg(seq)));
                         } else if (tc.name == QLatin1String("build_ifc_from_twin")) {
                             effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("eval_out_%1.ifc").arg(seq)));
+                        } else if (tc.name == QLatin1String("save_project_twin") &&
+                                   !effectiveArgs.value(QStringLiteral("get_schema")).toBool(false) &&
+                                   !effectiveArgs.contains(QStringLiteral("file_path")) &&
+                                   !effectiveArgs.contains(QStringLiteral("folder_path"))) {
+                            effectiveArgs.insert("output_path", mCaseTempDir->filePath(QStringLiteral("00_Brief/project_twin.json")));
                         }
                     }
                     if (tc.name == QLatin1String("publish_dwg_album") && !effectiveArgs.contains("output_pdf")) {

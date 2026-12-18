@@ -44,6 +44,7 @@ private slots:
     void testCadx02Project2dElevationsAndSectionsFromTwin();
     void testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync();
     void testSync05MechAssemblyProjectorEskdIsoAsmeAndClearances();
+    void testSaveProjectTwinToolAndNaturalLanguageRouting();
 };
 
 namespace {
@@ -2601,6 +2602,171 @@ void tst_AiTwin::testSync05MechAssemblyProjectorEskdIsoAsmeAndClearances()
         QCOMPARE(minScene.sheetTables.first().rows.size(), 2);
         QVERIFY(minScene.sheet.resolvedScaleDenom >= 1.0 && minScene.sheet.resolvedScaleDenom <= 10.0);
     }
+}
+
+void tst_AiTwin::testSaveProjectTwinToolAndNaturalLanguageRouting()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const AiToolExecutionContext pilotCtx =
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+
+    // 1. Schema registration & read-only get_schema=true works even in ReadOnly context
+    bool foundSchemaTool = false;
+    for (const QJsonValue &v : svc.openAiToolDefinitions(false)) {
+        const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+        if (fn.value(QStringLiteral("name")).toString() == QLatin1String("save_project_twin")) {
+            foundSchemaTool = true;
+            break;
+        }
+    }
+    QVERIFY(foundSchemaTool);
+    QVERIFY(!svc.isReadOnlyTool(QStringLiteral("save_project_twin")));
+
+    const QJsonObject schemaResp = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{{QStringLiteral("get_schema"), true}},
+        roCtx);
+    QVERIFY2(schemaResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(schemaResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject minExample = schemaResp.value(QStringLiteral("result")).toObject()
+                                       .value(QStringLiteral("minimal_example")).toObject();
+    QVERIFY(!minExample.isEmpty());
+
+    AiBuildingIr parsedMin;
+    QString err;
+    QVERIFY2(AiBuildingIr::fromJson(minExample, parsedMin, &err), qPrintable(err));
+    const AiIrValidationReport minVal = parsedMin.validate();
+    QVERIFY2(minVal.ok && minVal.errors.isEmpty(),
+             qPrintable(QString::fromUtf8(QJsonDocument(minVal.toJson()).toJson(QJsonDocument::Compact))));
+    QVERIFY(!hasWarningCode(minVal, 0, QStringLiteral("door_swing_conflict")));
+
+    // 2. Access control: writing project_twin.json is denied in ReadOnly context
+    const QString outTwinPath = QDir(tmp.path()).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    const QJsonObject deniedResp = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), minExample},
+            {QStringLiteral("output_path"), outTwinPath}
+        },
+        roCtx);
+    QCOMPARE(deniedResp.value(QStringLiteral("ok")).toBool(true), false);
+    QCOMPARE(deniedResp.value(QStringLiteral("denied")).toBool(false), true);
+    QVERIFY(!QFileInfo::exists(outTwinPath));
+
+    // 3. Validation rejection: broken host_wall_id refuses saving and writes nothing to disk
+    {
+        QJsonObject badObj = minExample;
+        QJsonObject dd = badObj.value(QStringLiteral("domain_data")).toObject();
+        QJsonArray openings = dd.value(QStringLiteral("openings")).toArray();
+        QVERIFY(!openings.isEmpty());
+        QJsonObject op0 = openings[0].toObject();
+        op0.insert(QStringLiteral("host_wall_id"), QStringLiteral("NO_SUCH_WALL"));
+        openings[0] = op0;
+        dd.insert(QStringLiteral("openings"), openings);
+        badObj.insert(QStringLiteral("domain_data"), dd);
+
+        const QJsonObject badResp = svc.executeTool(
+            QStringLiteral("save_project_twin"),
+            QJsonObject{
+                {QStringLiteral("twin_json"), badObj},
+                {QStringLiteral("output_path"), outTwinPath}
+            },
+            pilotCtx);
+        QCOMPARE(badResp.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!badResp.value(QStringLiteral("result")).toObject()
+                     .value(QStringLiteral("validation")).toObject().isEmpty());
+        QVERIFY(!QFileInfo::exists(outTwinPath));
+    }
+
+    // 4. Validation rejection: door_swing_conflict refuses saving when fail_on_door_conflict=true (default)
+    {
+        const QString exPath = findPilotTwinExamplePath();
+        QVERIFY2(!exPath.isEmpty(), "examples/house_2f_pilot/00_Brief/project_twin.example.json not found");
+        AiBuildingIr badDoorIr;
+        QVERIFY2(AiBuildingIr::loadFromFile(exPath, badDoorIr, &err), qPrintable(err));
+        for (AiBuildingOpening &o : badDoorIr.openings) {
+            if (o.id == QLatin1String("D_102")) {
+                o.swing = QStringLiteral("right");
+                o.widthMm = 1700.0;
+            } else if (o.id == QLatin1String("D_106")) {
+                o.swing = QStringLiteral("left");
+                o.widthMm = 1700.0;
+            }
+        }
+        const QJsonObject doorResp = svc.executeTool(
+            QStringLiteral("save_project_twin"),
+            QJsonObject{
+                {QStringLiteral("twin_json"), badDoorIr.toJson()},
+                {QStringLiteral("output_path"), outTwinPath}
+            },
+            pilotCtx);
+        QCOMPARE(doorResp.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(doorResp.value(QStringLiteral("error")).toString().contains(QLatin1String("door_swing_conflict")));
+        QVERIFY(!QFileInfo::exists(outTwinPath));
+    }
+
+    // 5. Happy path: save valid twin from inline JSON, then incrementally register & stamp artifact
+    const QJsonObject saveOk = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), minExample},
+            {QStringLiteral("folder_path"), tmp.path()}
+        },
+        pilotCtx);
+    QVERIFY2(saveOk.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(saveOk).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(outTwinPath));
+    const QJsonObject saveRes = saveOk.value(QStringLiteral("result")).toObject();
+    QCOMPARE(saveRes.value(QStringLiteral("levels_count")).toInt(0), 2);
+    QCOMPARE(saveRes.value(QStringLiteral("walls_count")).toInt(0), 8);
+    QCOMPARE(saveRes.value(QStringLiteral("rooms_count")).toInt(0), 2);
+
+    const QString dummyDoc = QDir(tmp.path()).filePath(QStringLiteral("04_Docs/note.txt"));
+    QDir().mkpath(QFileInfo(dummyDoc).absolutePath());
+    {
+        QFile f(dummyDoc);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("synthetic deliverable");
+        f.close();
+    }
+    const QJsonObject stampOk = svc.executeTool(
+        QStringLiteral("save_project_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), outTwinPath},
+            {QStringLiteral("register_artifacts"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("logical_id"), QStringLiteral("pz_note")},
+                    {QStringLiteral("path"), QStringLiteral("04_Docs/note.txt")},
+                    {QStringLiteral("kind"), QStringLiteral("txt")},
+                    {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("twin")}}
+                }
+            }},
+            {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{QStringLiteral("*")}}
+        },
+        pilotCtx);
+    QVERIFY2(stampOk.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(stampOk).toJson(QJsonDocument::Compact))));
+    const QJsonArray stamped = stampOk.value(QStringLiteral("result")).toObject()
+                                   .value(QStringLiteral("stamped_artifacts")).toArray();
+    QVERIFY(stamped.contains(QJsonValue(QStringLiteral("pz_note"))));
+
+    // 6. Natural-language tool-group routing (no "bim"/"ifc"/"twin" jargon needed, no false positive on "ведомость")
+    const QSet<QString> ruGroups = AiAgentService::detectToolGroupsForContext(
+        QStringLiteral("Спроектируй двухэтажный жилой дом 10.2×9 м с планами этажей, разрезом и фасадами"), {});
+    QVERIFY(ruGroups.contains(QStringLiteral("bim")));
+
+    const QSet<QString> enGroups = AiAgentService::detectToolGroupsForContext(
+        QStringLiteral("Design a 2-story house with floor plans and elevations"), {});
+    QVERIFY(enGroups.contains(QStringLiteral("bim")));
+
+    const QSet<QString> xlGroups = AiAgentService::detectToolGroupsForContext(
+        QStringLiteral("Проверь ведомость объёмов и формулы в Excel"), {});
+    QVERIFY(!xlGroups.contains(QStringLiteral("bim")));
+    QVERIFY(xlGroups.contains(QStringLiteral("excel")));
 }
 
 QTEST_MAIN(tst_AiTwin)
