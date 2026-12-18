@@ -324,6 +324,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
         list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
+        list << makeDesc("extract_twin_from_dwg", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Extract partial/full project_twin.json (datums, rooms, contours, blocks, tables) from existing DWG file(s)");
         list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
 
         // ── DWG analysis (AiDwgCore managed local CAD) ──────────────────────
@@ -709,6 +710,13 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         }
         if (hasUploadTargetArgs(normalizedArgs, false)) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile | AiToolEffect::MutateProject;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("extract_twin_from_dwg")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         }
         return eff;
     }

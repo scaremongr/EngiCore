@@ -23,6 +23,7 @@ namespace AiDwgCore.Core
             "query_spatial", "query_snaps", "extract_topology", "detect_clashes", "audit_deep",
             "diff_drawings", "inspect_ifc", "coordinate_drawings", "analyze_mep_network",
             "extract_block_catalog", "extract_boq_takeoff", "evaluate_drawing_quality",
+            "extract_twin_from_dwg",
             "convert_units", "capabilities", "self_test"
         };
 

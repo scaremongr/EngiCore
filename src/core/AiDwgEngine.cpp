@@ -1574,6 +1574,25 @@ QJsonObject AiDwgEngine::evaluateDrawingQuality(const QString &dwgPath, const QJ
     return runDwgCore(req, 60000);
 }
 
+QJsonObject AiDwgEngine::extractTwinFromDwg(const QString &dwgPath, const QJsonObject &extraArgs)
+{
+    const QString cleanPath = dwgPath.trimmed();
+    if (cleanPath.isEmpty()) {
+        return makeError(QStringLiteral("Не указан путь к файлу DWG для извлечения цифрового двойника (extract_twin_from_dwg)."));
+    }
+    const QFileInfo fi(cleanPath);
+    if (!fi.exists() || !fi.isFile()) {
+        return makeError(QStringLiteral("Файл DWG не найден: %1").arg(QDir::toNativeSeparators(cleanPath)));
+    }
+
+    QJsonObject req{
+        {QStringLiteral("op"), QStringLiteral("extract_twin_from_dwg")},
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(fi.absoluteFilePath())}
+    };
+    forwardBoundaryArgsToDwgCore(extraArgs, req);
+    return runDwgCore(req, 60000);
+}
+
 QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
 {
     const QString tempDir = defaultTempDir();

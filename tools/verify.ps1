@@ -447,6 +447,7 @@ function Test-AiCoreConfiguration {
         'testSync05UniversalNonAecTwin',
         'testSync05CoreUniversalLayout2dEngine',
         'testSync05AecProjectorAndBuildDwgFromTwin',
+        'testSync06ExtractTwinFromDwgAndCrossSheetSync',
         'testAgentServiceTwinToolsEndToEnd'
     )
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
@@ -597,7 +598,7 @@ try {
         if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
             throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"

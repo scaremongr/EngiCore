@@ -1414,6 +1414,22 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"also_render_preview", propBool("Also render PNG sheet preview and compute quality_report (default true).")}
         }));
 
+    tools.append(makeToolDef(
+        "extract_twin_from_dwg",
+        "Reverse-extract datums (grid axes), closed room/zone contours, room tags, block inserts, tables, and Paper Space title metadata from one or more existing DWG files into a validated partial/full project_twin.json for multi-sheet check_project_sync.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Single DWG file path to extract.")},
+            {"file_paths", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Array of DWG file paths to extract and merge across sheets into one project_twin.json."}}},
+            {"output_path", propString("Optional destination path to save merged project_twin.json (requires export permission).")},
+            {"project_id", propString("Optional project identifier stored in parameters.project_id.")},
+            {"project_name", propString("Optional project display name overriding title-block metadata.")},
+            {"project_code", propString("Optional project code/cipher overriding title-block metadata.")},
+            {"level_id", propString("Optional level ID for single-sheet extraction (default L1; auto-inferred per sheet if omitted).")},
+            {"project_root", propString("Optional project root folder for storing relative artifact paths in project_twin.json.")},
+            {"discipline", propString("Optional discipline hint (AR, KR, EOM, OV, VK, MEP).")}
+        }));
+
         return tools;
     }();
     return s_coreTools;
