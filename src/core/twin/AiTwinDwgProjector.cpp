@@ -2577,7 +2577,7 @@ bool parseMechModel(const AiBuildingIr &ir,
     }
 
     // Parse domain_data.clearances
-    const QJsonArray domClrs = ir.domainData.value(QStringLiteral("clearances")).toArray();
+    const QJsonArray domClrs = ir.domainDataExtra.value(QStringLiteral("clearances")).toArray();
     for (int ci = 0; ci < domClrs.size(); ++ci) {
         const QJsonObject co = domClrs.at(ci).toObject();
         MechClearanceSpec cs;
@@ -3277,7 +3277,7 @@ bool AiMechAssemblyProjector::hasRichMechanicalFeatures(const AiBuildingIr &ir)
     if (ir.nodes.size() >= 2) {
         return true;
     }
-    if (!ir.domainData.value(QStringLiteral("clearances")).toArray().isEmpty()) {
+    if (!ir.domainDataExtra.value(QStringLiteral("clearances")).toArray().isEmpty()) {
         return true;
     }
     static const char *const kRichKeys[] = {
