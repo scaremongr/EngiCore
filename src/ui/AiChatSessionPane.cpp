@@ -3162,7 +3162,13 @@ QList<BuiltInWorkflowDef> builtInWorkflowCatalog()
              QObject::tr("🔀 Сравнить две версии файла"),
              QObject::tr("Наглядный Diff изменений между старой и новой версиями"),
              QObject::tr("Сравни два прикреплённых файла (compare_document_versions, diff_dwg_drawings для DWG или diff_ifc_models для IFC) и подготовь понятный отчёт об изменениях."),
-             0, false}
+             0, false},
+            {QStringLiteral("wf_sa_11"),
+             QObject::tr("11. Режим «Проектная команда» (ГИП + АР / КР / ЭОМ-ОВ-ВК / Нормоконтроль)"),
+             QObject::tr("👥 Проектная команда (ГИП)"),
+             QObject::tr("Декомпозиция поверх project_twin.json по разделам АР, КР, ЭОМ/ОВ/ВК и нормоконтролю"),
+             QObject::tr("Проведи сквозной междисциплинарный аудит проекта поверх project_twin.json силами разделов АР, КР, ЭОМ/ОВ/ВК и Нормоконтролёра, сформируй сводные замечания и список мероприятий к согласованию."),
+             0, true}
         };
     }
     return {
@@ -3405,7 +3411,7 @@ void AiChatSessionPane::populateWorkflowsMenu(QMenu *targetMenu)
     auto addWorkflow = [&](const QString &wfId, const QString &title, const QString &prompt) {
         targetMenu->addAction(title, this, [this, wfId, prompt]() {
             AiSessionStore::recordWorkflowUsage(wfId);
-            if (wfId == QLatin1String("wf_32")) {
+            if (wfId == QLatin1String("wf_32") || wfId == QLatin1String("wf_sa_11")) {
                 setProjectTeamMode(true);
             }
             mInputEdit->setPlainText(prompt);
