@@ -4504,17 +4504,23 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         }
         int pdfPages = 0;
         bool pdfOk = false;
+        QString pdfDetail = QStringLiteral("missing");
         if (!pdfPath.isEmpty() && QFileInfo::exists(pdfPath) && QFileInfo(pdfPath).size() > 2048) {
             const QJsonObject pdfInsp = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
                 {QStringLiteral("file_path"), pdfPath}
             });
             if (pdfInsp.value(QStringLiteral("ok")).toBool()) {
-                pdfPages = pdfInsp.value(QStringLiteral("result")).toObject().value(QStringLiteral("page_count")).toInt(0);
+                const QJsonObject pdfRes = pdfInsp.value(QStringLiteral("result")).toObject();
+                pdfPages = pdfRes.value(QStringLiteral("total_pages")).toInt(
+                    pdfRes.value(QStringLiteral("page_count")).toInt(0));
                 pdfOk = (pdfPages >= 5);
+                pdfDetail = QStringLiteral("pages=%1").arg(pdfPages);
+            } else {
+                pdfDetail = pdfInsp.value(QStringLiteral("error")).toString();
             }
         }
         addCheck(QStringLiteral("Сшит многостраничный PDF-альбом (≥ 5 стр.)"),
-                 pdfOk, QStringLiteral("pages=%1").arg(pdfPages));
+                 pdfOk, pdfDetail);
 
         // 7. Project Twin full synchronization (IN_SYNC)
         const AiProjectSyncReport sync = (!twinPath.isEmpty() && QFileInfo::exists(twinPath))
