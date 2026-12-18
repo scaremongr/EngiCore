@@ -2994,10 +2994,10 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
             {QStringLiteral("also_render_preview"), false},
             {QStringLiteral("plan_elements"), QJsonObject{
                 {QStringLiteral("walls"), QJsonArray{
-                    QJsonObject{{QStringLiteral("from"), QJsonArray{0, 0}}, {QJsonLiteral("to"), QJsonArray{8000, 0}}, {QStringLiteral("thickness"), 380}},
-                    QJsonObject{{QStringLiteral("from"), QJsonArray{8000, 0}}, {QJsonLiteral("to"), QJsonArray{8000, 6000}}, {QStringLiteral("thickness"), 380}},
-                    QJsonObject{{QStringLiteral("from"), QJsonArray{8000, 6000}}, {QJsonLiteral("to"), QJsonArray{0, 6000}}, {QStringLiteral("thickness"), 380}},
-                    QJsonObject{{QStringLiteral("from"), QJsonArray{0, 6000}}, {QJsonLiteral("to"), QJsonArray{0, 0}}, {QStringLiteral("thickness"), 380}}
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{0, 0}}, {QStringLiteral("to"), QJsonArray{8000, 0}}, {QStringLiteral("thickness"), 380}},
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{8000, 0}}, {QStringLiteral("to"), QJsonArray{8000, 6000}}, {QStringLiteral("thickness"), 380}},
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{8000, 6000}}, {QStringLiteral("to"), QJsonArray{0, 6000}}, {QStringLiteral("thickness"), 380}},
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{0, 6000}}, {QStringLiteral("to"), QJsonArray{0, 0}}, {QStringLiteral("thickness"), 380}}
                 }},
                 {QStringLiteral("rooms"), QJsonArray{
                     QJsonObject{{QStringLiteral("num"), QStringLiteral("101")}, {QStringLiteral("name"), QStringLiteral("Электрощитовая")}, {QStringLiteral("rect"), QJsonArray{0, 0, 8000, 6000}}}
