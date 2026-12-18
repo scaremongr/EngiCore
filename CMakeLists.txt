@@ -441,7 +441,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests)
+    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt)
 
     add_executable(AiCoreContractTests
         tests/tst_AiTestFixtures.cpp
@@ -452,7 +452,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests)
+    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests -v1 -o -,txt)
 
     add_executable(AiCoreAgentTests
         tests/tst_AiAgentRuntime.cpp
@@ -463,7 +463,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests)
+    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests -v1 -o -,txt)
 
     add_executable(AiCoreSecurityTests
         tests/tst_AiSecurity.cpp
@@ -478,7 +478,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests)
+    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests -v1 -o -,txt)
 
     add_executable(AiCoreIntlTests
         tests/tst_AiIntl.cpp
@@ -489,7 +489,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreIntlTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests)
+    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests -v1 -o -,txt)
 
     add_executable(AiCoreEngTests
         tests/tst_AiEng.cpp
@@ -500,7 +500,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreEngTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests)
+    add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests -v1 -o -,txt)
 
     add_executable(AiCoreTwinTests
         tests/tst_AiTwin.cpp
@@ -511,7 +511,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreTwinTests PRIVATE /Zc:__cplusplus /utf-8)
     endif()
-    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests)
+    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests -v1 -o -,txt)
 
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests
@@ -531,6 +531,6 @@ if(AICORE_BUILD_TESTS)
         if(MSVC)
             target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8)
         endif()
-        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests)
+        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt)
     endif()
 endif()
