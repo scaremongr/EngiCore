@@ -58,6 +58,7 @@ struct AICORE_EXPORT AiIfc3dElementSummary
     QString name;
     QString storey;
     AiAabb3d worldBounds;
+    QList<AiFace3d> surfaceFaces;
     QList<AiAabb3d> openingVoids;
     QMap<QString, QString> properties;
 

@@ -7,7 +7,9 @@
 - **Все 9 направлений развития (`docs/roadmap/`) завершены в базовом объёме:** `OFF01–OFF15`, `F01–F05`, `AG01–AG12`, `SEC01–SEC11`, `APP01–APP06`, `CAD01–CAD16`, `INT01–INT10`, `ENG01–ENG11` (сводки по каждому этапу — в [docs/summaries/](summaries/README.md)).
 - **Практические улучшения и подписки CLI:** выполнены `OPT01`, `EVAL01–EVAL03` (студия диагностики моделей, история, база сравнения A vs B), `CLI01–CLI03` (Claude Code CLI / Codex CLI / Gemini CLI, пустой старт профилей, клавиатурное управление, удаление прогонов, `AiCoreCheck --mcp`).
 
-> **Куда идти дальше:** активные карточки следующего этапа для параллельных агентов и переезда на GitHub собраны в [**docs/roadmap/NEXT_GENERATION.md**](roadmap/NEXT_GENERATION.md) (потоки **P1–P5**: чистый Agent-First UI `UI01–UI04`, многолистовая печать DWG→PDF по `PlotSettings` и сшивка `PLOT01–PLOT04`, глобальные стандарты ISO/ASME и отделение хостов `GLOB01–GLOB05`, сложные CAD-бенчмарки `BENCH01–BENCH04`, GitHub/CI `OPS01–OPS02`). Ниже сохранена исходная спецификация очереди A–C для справки.
+> **Куда идти дальше:** активные карточки следующего этапа для параллельных агентов и переезда на GitHub собраны в [**docs/roadmap/NEXT_GENERATION.md**](roadmap/NEXT_GENERATION.md) (потоки **P1–P5**: чистый Agent-First UI `UI01–UI04`, многолистовая печать DWG→PDF по `PlotSettings` и сшивка `PLOT01–PLOT04`, глобальные стандарты ISO/ASME и отделение хостов `GLOB01–GLOB05`, сложные CAD-бенчмарки `BENCH01–BENCH04`, GitHub/CI `OPS01–OPS02`).
+>
+> **Архитектурный принцип универсального 3D (без хардкода под дома/отрасли):** [**docs/roadmap/CAD3D_UNIVERSAL.md**](roadmap/CAD3D_UNIVERSAL.md) (**`3D01–3D08`** — честный меш-пайплайн `AiFace3d`, отказ от эвристик классов в 3D-рендерере, универсальные примитивы `nodes[].geometry_3d`: `extrude_polygon` / `box` / `cylinder` / `mesh`, и план развития до полноценного 3D CAD-ядра). Ниже сохранена исходная спецификация очереди A–C для справки.
 
 ## Цель и границы
 

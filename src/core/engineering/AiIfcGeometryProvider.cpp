@@ -175,8 +175,219 @@ struct Profile2DResult
     double maxX = 0.0;
     double maxY = 0.0;
     double areaM2 = 0.0;
+    QList<AiVec3d> polygon2d; // CCW 2D boundary loop without duplicate closing point
     QString note;
 };
+
+AiVec3d computeNewellNormal(const QList<AiVec3d>& verts)
+{
+    double nx = 0.0, ny = 0.0, nz = 0.0;
+    const int n = verts.size();
+    for (int i = 0; i < n; ++i) {
+        const AiVec3d& c = verts.at(i);
+        const AiVec3d& nxPt = verts.at((i + 1) % n);
+        nx += (c.y - nxPt.y) * (c.z + nxPt.z);
+        ny += (c.z - nxPt.z) * (c.x + nxPt.x);
+        nz += (c.x - nxPt.x) * (c.y + nxPt.y);
+    }
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len <= 1e-12) {
+        return AiVec3d{0.0, 0.0, 1.0};
+    }
+    return AiVec3d{nx / len, ny / len, nz / len};
+}
+
+double mat3Det(const AiMat4d& mat)
+{
+    const auto& m = mat.m;
+    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+}
+
+AiFace3d makeFace3d(QList<AiVec3d> verts, bool flip = false)
+{
+    if (flip) {
+        std::reverse(verts.begin(), verts.end());
+    }
+    AiFace3d f;
+    f.normal = computeNewellNormal(verts);
+    f.vertices = std::move(verts);
+    return f;
+}
+
+QList<AiFace3d> buildExtrudedSolidFaces(const QList<AiVec3d>& poly2d,
+                                        const AiVec3d& uDir,
+                                        double depthM,
+                                        const AiMat4d& itemWorld)
+{
+    QList<AiFace3d> faces;
+    const int n = poly2d.size();
+    if (n < 3 || depthM <= 0.0) {
+        return faces;
+    }
+    QList<AiVec3d> basePts;
+    QList<AiVec3d> topPts;
+    basePts.reserve(n);
+    topPts.reserve(n);
+    for (const AiVec3d& p : poly2d) {
+        basePts.append(itemWorld.transformPoint(AiVec3d{p.x, p.y, 0.0}));
+        topPts.append(itemWorld.transformPoint(AiVec3d{
+            p.x + uDir.x * depthM,
+            p.y + uDir.y * depthM,
+            uDir.z * depthM
+        }));
+    }
+    const bool flip = (uDir.z < 0.0) ^ (mat3Det(itemWorld) < 0.0);
+    faces.reserve(n + 2);
+    // Top cap (+uDir)
+    faces.append(makeFace3d(topPts, flip));
+    // Bottom cap (-uDir)
+    QList<AiVec3d> botVerts = basePts;
+    std::reverse(botVerts.begin(), botVerts.end());
+    faces.append(makeFace3d(std::move(botVerts), flip));
+    // Side quads
+    for (int i = 0; i < n; ++i) {
+        const int j = (i + 1) % n;
+        faces.append(makeFace3d({basePts.at(i), basePts.at(j), topPts.at(j), topPts.at(i)}, flip));
+    }
+    return faces;
+}
+
+QList<AiFace3d> buildBoxFaces(const AiVec3d& corner,
+                              double dx, double dy, double dz,
+                              const AiMat4d& parentToWorld)
+{
+    const AiVec3d v[8] = {
+        parentToWorld.transformPoint({corner.x,      corner.y,      corner.z}),
+        parentToWorld.transformPoint({corner.x + dx, corner.y,      corner.z}),
+        parentToWorld.transformPoint({corner.x + dx, corner.y + dy, corner.z}),
+        parentToWorld.transformPoint({corner.x,      corner.y + dy, corner.z}),
+        parentToWorld.transformPoint({corner.x,      corner.y,      corner.z + dz}),
+        parentToWorld.transformPoint({corner.x + dx, corner.y,      corner.z + dz}),
+        parentToWorld.transformPoint({corner.x + dx, corner.y + dy, corner.z + dz}),
+        parentToWorld.transformPoint({corner.x,      corner.y + dy, corner.z + dz})
+    };
+    const bool flip = (mat3Det(parentToWorld) < 0.0);
+    return {
+        makeFace3d({v[0], v[3], v[2], v[1]}, flip), // -Z
+        makeFace3d({v[4], v[5], v[6], v[7]}, flip), // +Z
+        makeFace3d({v[0], v[1], v[5], v[4]}, flip), // -Y
+        makeFace3d({v[2], v[3], v[7], v[6]}, flip), // +Y
+        makeFace3d({v[3], v[0], v[4], v[7]}, flip), // -X
+        makeFace3d({v[1], v[2], v[6], v[5]}, flip)  // +X
+    };
+}
+
+QList<AiFace3d> extractFacetedBrepFaces(const QHash<int, RawGeomStepEntity>& ents,
+                                        int itemId,
+                                        const AiMat4d& parentToWorld,
+                                        double scaleToM)
+{
+    QList<AiFace3d> faces;
+    const auto brepIt = ents.constFind(itemId);
+    if (brepIt == ents.constEnd() || brepIt->args.isEmpty()) {
+        return faces;
+    }
+    const bool flipMat = (mat3Det(parentToWorld) < 0.0);
+    const int shellId = refId(brepIt->args.first());
+    const auto shellIt = ents.constFind(shellId);
+    if (shellIt == ents.constEnd() || shellIt->args.isEmpty()) {
+        return faces;
+    }
+    for (int faceId : refIds(shellIt->args.first())) {
+        const auto faceIt = ents.constFind(faceId);
+        if (faceIt == ents.constEnd() || faceIt->args.isEmpty()) continue;
+        for (int boundId : refIds(faceIt->args.first())) {
+            const auto bIt = ents.constFind(boundId);
+            if (bIt == ents.constEnd() || bIt->args.isEmpty()) continue;
+            if (bIt->type != QLatin1String("IFCFACEOUTERBOUND") && bIt->type != QLatin1String("IFCFACEBOUND")) {
+                continue;
+            }
+            const bool sameSense = (bIt->args.size() < 2) ||
+                                   (bIt->args.at(1).trimmed().compare(QLatin1String(".F."), Qt::CaseInsensitive) != 0);
+            const auto loopIt = ents.constFind(refId(bIt->args.first()));
+            if (loopIt == ents.constEnd() || loopIt->type != QLatin1String("IFCPOLYLOOP") || loopIt->args.isEmpty()) {
+                continue;
+            }
+            QList<AiVec3d> verts;
+            for (int pid : refIds(loopIt->args.first())) {
+                bool ok = false;
+                const AiVec3d pt = readCartesianOrDir(ents, pid, scaleToM, {}, &ok);
+                if (ok) verts.append(parentToWorld.transformPoint(pt));
+            }
+            if (verts.size() >= 3) {
+                faces.append(makeFace3d(std::move(verts), (!sameSense) ^ flipMat));
+            }
+            if (bIt->type == QLatin1String("IFCFACEOUTERBOUND")) {
+                break;
+            }
+        }
+    }
+    return faces;
+}
+
+QList<AiFace3d> extractTriangulatedFaceSetFaces(const QHash<int, RawGeomStepEntity>& ents,
+                                                int itemId,
+                                                const AiMat4d& parentToWorld,
+                                                double scaleToM)
+{
+    QList<AiFace3d> faces;
+    const auto tfsIt = ents.constFind(itemId);
+    if (tfsIt == ents.constEnd() || tfsIt->args.size() < 4) {
+        return faces;
+    }
+    const auto coordIt = ents.constFind(refId(tfsIt->args.first()));
+    if (coordIt == ents.constEnd() || coordIt->type != QLatin1String("IFCCARTESIANPOINTLIST3D") || coordIt->args.isEmpty()) {
+        return faces;
+    }
+    QList<AiVec3d> pts;
+    static const QRegularExpression tupleRe(QStringLiteral("\\(([^()]+)\\)"));
+    auto ptMatchIt = tupleRe.globalMatch(coordIt->args.first());
+    while (ptMatchIt.hasNext()) {
+        const QStringList nums = ptMatchIt.next().captured(1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        if (nums.size() >= 3) {
+            const AiVec3d lp{
+                stepNum(nums.at(0)) * scaleToM,
+                stepNum(nums.at(1)) * scaleToM,
+                stepNum(nums.at(2)) * scaleToM
+            };
+            pts.append(parentToWorld.transformPoint(lp));
+        }
+    }
+    if (pts.size() < 3) {
+        return faces;
+    }
+    const bool flipMat = (mat3Det(parentToWorld) < 0.0);
+    // IFC4: IfcTriangulatedFaceSet(Coordinates, Normals, Closed, CoordIndex, PnIndex)
+    int coordIdxArg = -1;
+    if (tfsIt->args.size() >= 4 && tfsIt->args.at(3).contains(QStringLiteral("(("))) {
+        coordIdxArg = 3;
+    } else {
+        for (int ai = 2; ai < std::min<int>(tfsIt->args.size(), 5); ++ai) {
+            if (tfsIt->args.at(ai).contains(QStringLiteral("(("))) {
+                coordIdxArg = ai;
+                break;
+            }
+        }
+    }
+    if (coordIdxArg < 0) {
+        return faces;
+    }
+    auto triMatchIt = tupleRe.globalMatch(tfsIt->args.at(coordIdxArg));
+    while (triMatchIt.hasNext()) {
+        const QStringList idxParts = triMatchIt.next().captured(1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        if (idxParts.size() < 3) continue;
+        bool ok0 = false, ok1 = false, ok2 = false;
+        const int i0 = idxParts.at(0).trimmed().toInt(&ok0) - 1;
+        const int i1 = idxParts.at(1).trimmed().toInt(&ok1) - 1;
+        const int i2 = idxParts.at(2).trimmed().toInt(&ok2) - 1;
+        if (!ok0 || !ok1 || !ok2) continue;
+        if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= pts.size() || i1 >= pts.size() || i2 >= pts.size()) continue;
+        faces.append(makeFace3d({pts.at(i0), pts.at(i1), pts.at(i2)}, flipMat));
+    }
+    return faces;
+}
 
 Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int profileId, double scaleToM)
 {
@@ -221,9 +432,11 @@ Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int pro
         const double ys[4] = {-hy, -hy, hy, hy};
         res.minX = 1e18; res.minY = 1e18;
         res.maxX = -1e18; res.maxY = -1e18;
+        res.polygon2d.reserve(4);
         for (int i = 0; i < 4; ++i) {
             const double px = off.x + xs[i] * c - ys[i] * s;
             const double py = off.y + xs[i] * s + ys[i] * c;
+            res.polygon2d.append(AiVec3d{px, py, 0.0});
             res.minX = std::min(res.minX, px);
             res.minY = std::min(res.minY, py);
             res.maxX = std::max(res.maxX, px);
@@ -243,6 +456,12 @@ Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int pro
         AiVec3d off;
         double ang = 0.0;
         readAxis2D(refId(it->args.at(2)), &off, &ang);
+        constexpr int kCircleSegs = 16;
+        res.polygon2d.reserve(kCircleSegs);
+        for (int i = 0; i < kCircleSegs; ++i) {
+            const double a = ang + (2.0 * kPi * i) / kCircleSegs;
+            res.polygon2d.append(AiVec3d{off.x + r * std::cos(a), off.y + r * std::sin(a), 0.0});
+        }
         res.minX = off.x - r;
         res.minY = off.y - r;
         res.maxX = off.x + r;
@@ -262,6 +481,13 @@ Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int pro
                 const AiVec3d p = readCartesianOrDir(ents, pid, scaleToM, {}, &ptOk);
                 if (ptOk) pts.append(p);
             }
+            if (pts.size() >= 4) {
+                const AiVec3d& a = pts.first();
+                const AiVec3d& b = pts.last();
+                if (std::fabs(a.x - b.x) < 1e-9 && std::fabs(a.y - b.y) < 1e-9) {
+                    pts.removeLast();
+                }
+            }
             if (pts.size() >= 3) {
                 res.minX = 1e18; res.minY = 1e18;
                 res.maxX = -1e18; res.maxY = -1e18;
@@ -275,6 +501,10 @@ Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int pro
                     res.maxY = std::max(res.maxY, a.y);
                     area2 += (a.x * b.y - b.x * a.y);
                 }
+                if (area2 < 0.0) {
+                    std::reverse(pts.begin(), pts.end());
+                }
+                res.polygon2d = std::move(pts);
                 res.areaM2 = std::fabs(area2) * 0.5;
                 res.ok = (res.areaM2 > 1e-12);
                 return res;
@@ -340,6 +570,7 @@ struct ItemGeomExtract
     bool isMappedReuse = false;
     int mappedSourceStepId = 0;
     bool hasFallbackMarker = false;
+    QList<AiFace3d> surfaceFaces;
     QString note;
 };
 
@@ -388,18 +619,27 @@ ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& e
             : AiVec3d{0.0, 0.0, 1.0};
 
         const AiMat4d itemWorld = AiMat4d::multiply(parentToWorld, localMat);
-        const double px[2] = {prof.minX, prof.maxX};
-        const double py[2] = {prof.minY, prof.maxY};
-        for (int ix = 0; ix < 2; ++ix) {
-            for (int iy = 0; iy < 2; ++iy) {
-                const AiVec3d basePt{px[ix], py[iy], 0.0};
-                const AiVec3d topPt{
-                    px[ix] + uDir.x * depthM,
-                    py[iy] + uDir.y * depthM,
-                    uDir.z * depthM
-                };
-                res.worldBounds.includePoint(itemWorld.transformPoint(basePt));
-                res.worldBounds.includePoint(itemWorld.transformPoint(topPt));
+        res.surfaceFaces = buildExtrudedSolidFaces(prof.polygon2d, uDir, depthM, itemWorld);
+        if (!res.surfaceFaces.isEmpty()) {
+            for (const AiFace3d& f : res.surfaceFaces) {
+                for (const AiVec3d& pt : f.vertices) {
+                    res.worldBounds.includePoint(pt);
+                }
+            }
+        } else {
+            const double px[2] = {prof.minX, prof.maxX};
+            const double py[2] = {prof.minY, prof.maxY};
+            for (int ix = 0; ix < 2; ++ix) {
+                for (int iy = 0; iy < 2; ++iy) {
+                    const AiVec3d basePt{px[ix], py[iy], 0.0};
+                    const AiVec3d topPt{
+                        px[ix] + uDir.x * depthM,
+                        py[iy] + uDir.y * depthM,
+                        uDir.z * depthM
+                    };
+                    res.worldBounds.includePoint(itemWorld.transformPoint(basePt));
+                    res.worldBounds.includePoint(itemWorld.transformPoint(topPt));
+                }
             }
         }
         res.grossVolumeM3 = prof.areaM2 * depthM * std::fabs(uDir.z > 1e-6 ? uDir.z : 1.0);
@@ -449,6 +689,7 @@ ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& e
                 res.worldBounds.includeBox(sub.worldBounds);
                 res.grossVolumeM3 += sub.grossVolumeM3;
             }
+            res.surfaceFaces.append(sub.surfaceFaces);
             if (static_cast<int>(sub.accuracy) > static_cast<int>(res.accuracy)) {
                 res.accuracy = sub.accuracy;
             }
@@ -475,6 +716,7 @@ ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& e
                     }
                 }
             }
+            res.surfaceFaces = buildBoxFaces(corner, dx, dy, dz, parentToWorld);
             res.grossVolumeM3 = dx * dy * dz;
             res.accuracy = AiIfcGeometryAccuracy::ApproximatedBounding;
             res.note = QStringLiteral("ifc_bounding_box_approximation");
@@ -483,6 +725,21 @@ ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& e
     }
 
     if (it->type == QLatin1String("IFCFACETEDBREP") || it->type == QLatin1String("IFCTRIANGULATEDFACESET")) {
+        const QList<AiFace3d> meshFaces = (it->type == QLatin1String("IFCFACETEDBREP"))
+            ? extractFacetedBrepFaces(ents, itemId, parentToWorld, scaleToM)
+            : extractTriangulatedFaceSetFaces(ents, itemId, parentToWorld, scaleToM);
+        if (!meshFaces.isEmpty()) {
+            res.surfaceFaces = meshFaces;
+            for (const AiFace3d& f : meshFaces) {
+                for (const AiVec3d& p : f.vertices) {
+                    res.worldBounds.includePoint(p);
+                }
+            }
+            res.grossVolumeM3 = res.worldBounds.volumeM3();
+            res.accuracy = AiIfcGeometryAccuracy::ApproximatedBounding;
+            res.note = QStringLiteral("tessellated_aabb_approximation");
+            return res;
+        }
         QSet<int> visited;
         QList<AiVec3d> pts;
         collectCartesianPointsRecursive(ents, itemId, scaleToM, visited, pts);
@@ -593,6 +850,7 @@ void extractEntityShapeFromRaw(const QHash<int, RawGeomStepEntity>& ents,
             geom.worldBounds.includeBox(ex.worldBounds);
             geom.grossVolumeM3 += ex.grossVolumeM3;
         }
+        geom.surfaceFaces.append(ex.surfaceFaces);
         if (ex.isMappedReuse) {
             geom.isMappedReuse = true;
             geom.mappedSourceStepId = ex.mappedSourceStepId;

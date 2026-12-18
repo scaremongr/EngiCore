@@ -58,6 +58,7 @@ private slots:
     void testBim3d04OptionalStepIgesCliAdapterMockAndMissingGuard();
     void testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural();
     void testGableRoof3dIfcPrismAndRenderer();
+    void testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -2505,6 +2506,205 @@ void tst_AiEng::testGableRoof3dIfcPrismAndRenderer()
     opts.clipZMaxMeters = 4.7;
     const QImage clippedGableImg = gableScene.render(opts);
     QVERIFY(!clippedGableImg.isNull());
+}
+
+void tst_AiEng::testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // Pure non-building Twin: ZERO walls, ZERO rooms, ZERO roof, EMPTY levels!
+    const QJsonObject universalTwin{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("universal_3d_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("UNI3D-01")},
+            {QStringLiteral("name"), QStringLiteral("Universal 3D Assembly")},
+            {QStringLiteral("units"), QStringLiteral("mm")}
+        }},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("NODE_PRISM")},
+                {QStringLiteral("kind"), QStringLiteral("bracket")},
+                {QStringLiteral("name"), QStringLiteral("Кронштейн призматический")},
+                {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+                {QStringLiteral("ifc_class"), QStringLiteral("IFCBUILDINGELEMENTPROXY")},
+                {QStringLiteral("geometry_3d"), QJsonObject{
+                    {QStringLiteral("kind"), QStringLiteral("extrude_polygon")},
+                    {QStringLiteral("polygon"), QJsonArray{
+                        QJsonArray{0, 0},
+                        QJsonArray{2000, 0},
+                        QJsonArray{2000, 800},
+                        QJsonArray{1000, 1600},
+                        QJsonArray{0, 800}
+                    }},
+                    {QStringLiteral("depth_mm"), 1500},
+                    {QStringLiteral("origin_mm"), QJsonArray{0, 0, 0}},
+                    {QStringLiteral("axis_z"), QJsonArray{1, 0, 0}},
+                    {QStringLiteral("axis_x"), QJsonArray{0, 1, 0}}
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("NODE_CYL")},
+                {QStringLiteral("kind"), QStringLiteral("support")},
+                {QStringLiteral("name"), QStringLiteral("Опора цилиндрическая")},
+                {QStringLiteral("material"), QStringLiteral("Алюминий АМг6")},
+                {QStringLiteral("ifc_class"), QStringLiteral("IFCCOLUMN")},
+                {QStringLiteral("geometry_3d"), QJsonObject{
+                    {QStringLiteral("kind"), QStringLiteral("cylinder")},
+                    {QStringLiteral("radius_mm"), 600},
+                    {QStringLiteral("depth_mm"), 2400},
+                    {QStringLiteral("origin_mm"), QJsonArray{4000, 1000, 0}},
+                    {QStringLiteral("axis_z"), QJsonArray{0, 0, 1}}
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("NODE_PYRAMID")},
+                {QStringLiteral("kind"), QStringLiteral("shell")},
+                {QStringLiteral("name"), QStringLiteral("Шатровая оболочка (mesh)")},
+                {QStringLiteral("material"), QStringLiteral("Бетон B25")},
+                {QStringLiteral("ifc_class"), QStringLiteral("IFCBUILDINGELEMENTPROXY")},
+                {QStringLiteral("geometry_3d"), QJsonObject{
+                    {QStringLiteral("kind"), QStringLiteral("mesh")},
+                    {QStringLiteral("vertices_mm"), QJsonArray{
+                        QJsonArray{6000, 0, 0},
+                        QJsonArray{8400, 0, 0},
+                        QJsonArray{8400, 2400, 0},
+                        QJsonArray{6000, 2400, 0},
+                        QJsonArray{7200, 1200, 1800}
+                    }},
+                    {QStringLiteral("faces"), QJsonArray{
+                        QJsonArray{0, 1, 4},
+                        QJsonArray{1, 2, 4},
+                        QJsonArray{2, 3, 4},
+                        QJsonArray{3, 0, 4},
+                        QJsonArray{0, 3, 2, 1}
+                    }}
+                }}
+            },
+            // Invalid geometry_3d entries must be gracefully skipped without crashing
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("NODE_BAD_KIND")},
+                {QStringLiteral("geometry_3d"), QJsonObject{{QStringLiteral("kind"), QStringLiteral("unknown_shape_xyz")}}}
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("NODE_BAD_POLY")},
+                {QStringLiteral("geometry_3d"), QJsonObject{
+                    {QStringLiteral("kind"), QStringLiteral("extrude_polygon")},
+                    {QStringLiteral("polygon"), QJsonArray{QJsonArray{0, 0}, QJsonArray{10, 0}}},
+                    {QStringLiteral("depth_mm"), 100}
+                }}
+            }
+        }}
+    };
+
+    const QString ifcPath = tmp.filePath(QStringLiteral("universal_3d.ifc"));
+    const QJsonObject buildRes = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), universalTwin},
+            {QStringLiteral("output_path"), ifcPath},
+            {QStringLiteral("schema"), QStringLiteral("IFC4")},
+            {QStringLiteral("fail_on_validation_errors"), false},
+            {QStringLiteral("include_slabs_and_roof"), false},
+            {QStringLiteral("run_audit"), true}
+        },
+        trustedCtx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    QCOMPARE(buildRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("proxy_count")).toInt(0), 3);
+
+    {
+        QFile f(ifcPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString step = QString::fromUtf8(f.readAll());
+        QVERIFY(step.contains(QLatin1String("IFCARBITRARYCLOSEDPROFILEDEF")));
+        QVERIFY(step.contains(QLatin1String("IFCCIRCLEPROFILEDEF")));
+        QVERIFY(step.contains(QLatin1String("IFCTRIANGULATEDFACESET")));
+        QVERIFY(step.contains(QLatin1String("IFCCARTESIANPOINTLIST3D")));
+        QVERIFY(!step.contains(QLatin1String("NODE_BAD_KIND")));
+        QVERIFY(!step.contains(QLatin1String("NODE_BAD_POLY")));
+    }
+
+    // 2. Audit reports IFC4 with zero errors
+    const QJsonObject audRes = AiBimEngine::auditIfcModel(QJsonObject{
+        {QStringLiteral("file_path"), ifcPath},
+        {QStringLiteral("expected_code"), QStringLiteral("UNI3D-01")}
+    });
+    QVERIFY2(audRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(audRes).toJson(QJsonDocument::Compact))));
+    QCOMPARE(audRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("schema")).toString(),
+             QStringLiteral("IFC4"));
+    QCOMPARE(audRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("error_count")).toInt(-1), 0);
+
+    // 3. Geometry provider extracts true surfaceFaces for all 3 universal primitives
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    const AiIfcGeometryProviderReport geom = AiIfcGeometryProvider::extractFromIfcFile(ifcPath, idx);
+    QVERIFY2(geom.ok, qPrintable(geom.errorMessage));
+
+    int prismFaces = 0, cylFaces = 0, pyrFaces = 0;
+    for (const AiIfcIndexedElement &el : idx.elements()) {
+        const AiIfcElementGeometry *g = geom.findByStepId(el.address.stepId);
+        if (!g) continue;
+        if (el.tag == QLatin1String("NODE_PRISM")) {
+            prismFaces = g->surfaceFaces.size();
+            QVERIFY(g->worldBounds.valid);
+            QVERIFY(qAbs((g->worldBounds.max.x - g->worldBounds.min.x) - 1.5) < 0.05);
+            QVERIFY(qAbs((g->worldBounds.max.y - g->worldBounds.min.y) - 2.0) < 0.05);
+            QVERIFY(qAbs((g->worldBounds.max.z - g->worldBounds.min.z) - 1.6) < 0.05);
+        } else if (el.tag == QLatin1String("NODE_CYL")) {
+            cylFaces = g->surfaceFaces.size();
+            QVERIFY(g->worldBounds.valid);
+            QVERIFY(qAbs((g->worldBounds.max.x - g->worldBounds.min.x) - 1.2) < 0.05);
+            QVERIFY(qAbs((g->worldBounds.max.y - g->worldBounds.min.y) - 1.2) < 0.05);
+            QVERIFY(qAbs((g->worldBounds.max.z - g->worldBounds.min.z) - 2.4) < 0.05);
+        } else if (el.tag == QLatin1String("NODE_PYRAMID")) {
+            pyrFaces = g->surfaceFaces.size();
+            QVERIFY(g->worldBounds.valid);
+            QVERIFY(qAbs((g->worldBounds.max.x - g->worldBounds.min.x) - 2.4) < 0.05);
+            QVERIFY(qAbs((g->worldBounds.max.y - g->worldBounds.min.y) - 2.4) < 0.05);
+            QVERIFY(qAbs((g->worldBounds.max.z - g->worldBounds.min.z) - 1.8) < 0.05);
+        }
+    }
+    QCOMPARE(prismFaces, 7); // 5 side quads + 2 pentagonal caps
+    QCOMPARE(cylFaces, 18);  // 16 side quads + 2 circular caps
+    QCOMPARE(pyrFaces, 6);   // 4 triangular slopes + 2 triangles for base quad
+
+    // 4. Zero-heuristic renderer draws all 3 shapes cleanly, supports Z clipping and hit-testing
+    AiIfc3dScene scene;
+    QString err;
+    QVERIFY2(scene.loadFromIfcFile(ifcPath, &err), qPrintable(err));
+    QCOMPARE(scene.elementCount(), 3);
+
+    AiIfc3dRenderOptions opts;
+    opts.widthPx = 640;
+    opts.heightPx = 480;
+    opts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("iso_sw"));
+    opts.showAxesAndLegend = false;
+    opts.showWireframeEdges = true;
+    const QImage isoImg = scene.render(opts);
+    QVERIFY(!isoImg.isNull());
+
+    opts.clipZEnabled = true;
+    opts.clipZMaxMeters = 1.0;
+    const QImage clippedImg = scene.render(opts);
+    QVERIFY(!clippedImg.isNull());
+    QVERIFY(clippedImg != isoImg);
+
+    opts.clipZEnabled = false;
+    bool hitAny = false;
+    for (int y = 120; y <= 360 && !hitAny; y += 20) {
+        for (int x = 120; x <= 520 && !hitAny; x += 20) {
+            if (scene.hitTest(QPointF(x, y), opts).hit) {
+                hitAny = true;
+            }
+        }
+    }
+    QVERIFY(hitAny);
 }
 
 QTEST_MAIN(tst_AiEng)
