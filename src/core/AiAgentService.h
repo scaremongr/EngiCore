@@ -202,6 +202,7 @@ public:
 
     /// Read-only quick summary of an attached local folder (total files, extension counts, sample names).
     static QJsonObject inspectAttachedFolderSummary(const QString &folderPath, int maxSampleFiles = 12);
+    static QJsonObject buildProjectTeamPlanJson(const QJsonObject &arguments);
 
     void setSchedulerManager(AiSchedulerManager *scheduler);
     AiSchedulerManager *schedulerManager();

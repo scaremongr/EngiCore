@@ -1,5 +1,6 @@
 #include "AiAgentService.h"
 #include "runtime/AiRunContext.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDeliverableEngine.h"
@@ -232,7 +233,8 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
             QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
             QStringLiteral("extract_twin_from_dwg"),
-            QStringLiteral("propagate_project_changes")
+            QStringLiteral("propagate_project_changes"),
+            QStringLiteral("plan_project_team")
         }},
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
@@ -2372,6 +2374,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("validate_project_twin")) return execValidateProjectTwinTool(arguments);
         if (toolName == QLatin1String("diff_project_twin")) return execDiffProjectTwinTool(arguments);
         if (toolName == QLatin1String("check_project_sync")) return execCheckProjectSyncTool(arguments);
+        if (toolName == QLatin1String("plan_project_team")) return buildProjectTeamPlanJson(arguments);
         if (toolName == QLatin1String("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(arguments);
         if (toolName == QLatin1String("inspect_dwg")) return AiDwgEngine::inspectDwg(arguments);
         if (toolName == QLatin1String("audit_dwg")) return AiDwgEngine::auditDwg(arguments);
@@ -3234,5 +3237,49 @@ QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)
         {"extension_counts", extObj},
         {"subfolders", subfoldersArr},
         {"files", filesArr}
+    });
+}
+
+QJsonObject AiAgentService::buildProjectTeamPlanJson(const QJsonObject &arguments)
+{
+    AiProjectTeamRequest req;
+    req.userGoal = arguments.value(QStringLiteral("user_goal")).toString().trimmed();
+    req.twinFilePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    req.projectFolderPath = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (arguments.value(QStringLiteral("twin_json")).isObject()) {
+        req.inlineTwinJson = arguments.value(QStringLiteral("twin_json")).toObject();
+    }
+    if (arguments.contains(QStringLiteral("digest_max_tokens"))) {
+        req.twinDigestMaxTokens = arguments.value(QStringLiteral("digest_max_tokens")).toInt(1200);
+    }
+    for (const QJsonValue &dv : arguments.value(QStringLiteral("disciplines")).toArray()) {
+        AiSpecialistRole role = AiSpecialistRole::DisciplineAr;
+        if (AiSpecialistProposal::roleFromString(dv.toString(), &role)) {
+            req.disciplines.append(role);
+        }
+    }
+
+    QList<AiProjectTeamTaskSpec> plan;
+    AiProjectTeamReport meta;
+    QString err;
+    if (!AiSpecialistDelegator::decomposeProjectTeamPlan(req, plan, &meta, &err)) {
+        return makeError(err);
+    }
+
+    QJsonArray taskArr;
+    for (const AiProjectTeamTaskSpec &t : plan) {
+        taskArr.append(t.toJson());
+    }
+    return makeOk(QJsonObject{
+        {QStringLiteral("project_code"), meta.projectCode},
+        {QStringLiteral("project_name"), meta.projectName},
+        {QStringLiteral("twin_file_path"), QDir::toNativeSeparators(meta.twinFilePath)},
+        {QStringLiteral("project_root_dir"), QDir::toNativeSeparators(meta.projectRootDir)},
+        {QStringLiteral("ir_sha256"), meta.twinIrSha256},
+        {QStringLiteral("in_sync"), meta.twinInSync},
+        {QStringLiteral("stale_artifacts_count"), meta.twinStaleArtifactsCount},
+        {QStringLiteral("twin_digest_markdown"), meta.twinDigestMarkdown},
+        {QStringLiteral("twin_digest_tokens"), meta.twinDigestTokens},
+        {QStringLiteral("tasks"), taskArr}
     });
 }

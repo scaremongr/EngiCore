@@ -144,6 +144,10 @@ public:
                                       bool *inSyncOut = nullptr,
                                       QString *tooltipOut = nullptr,
                                       QString *folderOut = nullptr) const;
+    void setProjectTeamMode(bool enabled);
+    bool isProjectTeamMode() const { return mProjectTeamMode; }
+    QJsonObject runProjectTeamSession(const QString &userGoal = QString(), const QString &explicitTwinPath = QString());
+    QJsonObject lastProjectTeamReport() const { return mLastProjectTeamReport; }
 
     /// Launch an automated prompt triggered by AiSchedulerManager.
     /// Automatically uses safe PlanStaging if session was in modal AskBeforeWrite mode.
@@ -235,6 +239,7 @@ private slots:
     void onReasoningEffortChanged(int index);
     void onToolScopeChanged(int index);
     void onEconomyModeToggled(bool checked);
+    void onProjectTeamModeToggled(bool checked);
     void rebuildWorkflowsMenu();
     void onManageCustomWorkflowsClicked();
     void onReviewPlanClicked();
@@ -410,6 +415,7 @@ private:
     QComboBox *mScopeCombo = nullptr;
     QComboBox *mReasoningCombo = nullptr;
     QPushButton *mEconomyBtn = nullptr;
+    QPushButton *mProjectTeamBtn = nullptr;
     QPushButton *mAttachFileBtn = nullptr;
     QTextBrowser *mChatView = nullptr;
     QFrame *mChatSearchBar = nullptr;
@@ -478,6 +484,7 @@ private:
     QLabel *mAttachHintLabel = nullptr;
     QPushButton *mTwinStatusBtn = nullptr;
     QPushButton *mTwinCheckSyncBtn = nullptr;
+    QPushButton *mTwinProjectTeamBtn = nullptr;
     QPushButton *mAttachActionsBtn = nullptr;
     QMenu *mAttachActionsMenu = nullptr;
     QPushButton *mRegisterCorrBtn = nullptr;
@@ -578,6 +585,9 @@ private:
     AiToolScope mToolScope = AiToolScope::Auto;
     QSet<QString> mActiveToolGroups;
     bool mEconomyMode = false;
+    bool mProjectTeamMode = false;
+    std::shared_ptr<std::atomic_bool> mActiveProjectTeamCancelFlag;
+    QJsonObject mLastProjectTeamReport;
     bool mReasoningFallbackPending = false;
     int mChatFontPointSize = 9;
     bool mAutoUpdateProjectKnowledge = true;
