@@ -1,161 +1,49 @@
-<?xml version="1.0" encoding="utf-8"?>
-<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+<Project Sdk="Microsoft.NET.Sdk">
+
   <PropertyGroup>
-    <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>
-    <Platform Condition=" '$(Platform)' == '' ">x64</Platform>
-    <ProjectGuid>{8A4D2F1C-9B6E-47E1-A123-7C5F90E2B411}</ProjectGuid>
     <OutputType>Exe</OutputType>
     <RootNamespace>AiDwgCore</RootNamespace>
     <AssemblyName>AiDwgCore</AssemblyName>
-    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
-    <FileAlignment>512</FileAlignment>
-    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
-    <Deterministic>true</Deterministic>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">net8.0;net48</TargetFrameworks>
+    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net8.0</TargetFrameworks>
+    <Platforms>x64;AnyCPU</Platforms>
+    <PlatformTarget Condition="'$(Platform)' == 'x64'">x64</PlatformTarget>
     <LangVersion>latest</LangVersion>
-    <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
+    <Deterministic>true</Deterministic>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
   </PropertyGroup>
-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
-    <PlatformTarget>x64</PlatformTarget>
-    <DebugSymbols>true</DebugSymbols>
-    <DebugType>full</DebugType>
-    <Optimize>false</Optimize>
-    <OutputPath>bin\Debug\</OutputPath>
-    <DefineConstants>DEBUG;TRACE</DefineConstants>
-    <ErrorReport>prompt</ErrorReport>
-    <WarningLevel>4</WarningLevel>
+
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net48'">
+    <AppConfig>App.config</AppConfig>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
   </PropertyGroup>
-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x64' ">
-    <PlatformTarget>x64</PlatformTarget>
-    <DebugType>pdbonly</DebugType>
-    <Optimize>true</Optimize>
-    <OutputPath>bin\Release\</OutputPath>
-    <DefineConstants>TRACE</DefineConstants>
-    <ErrorReport>prompt</ErrorReport>
-    <WarningLevel>4</WarningLevel>
-  </PropertyGroup>
-  <ItemGroup>
-    <Reference Include="System" />
-    <Reference Include="System.Core" />
-    <Reference Include="System.Drawing" />
-    <Reference Include="System.IO.Compression" />
-    <Reference Include="System.Xml" />
-    <Reference Include="Microsoft.CSharp" />
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'net48'">
+    <None Remove="App.config" />
   </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="ACadSharp" Version="3.8.67" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="PdfPig" Version="0.1.9" />
+    <PackageReference Include="SkiaSharp" Version="3.119.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="3.119.0" Condition="'$(TargetFramework)' == 'net8.0'" />
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" Condition="'$(TargetFramework)' == 'net8.0'" />
   </ItemGroup>
-  <ItemGroup>
-    <Compile Include="Program.cs" />
-    <Compile Include="DwgHelpers.cs" />
-    <Compile Include="DwgInspector.cs" />
-    <Compile Include="DwgAuditor.cs" />
-    <Compile Include="DwgRenderer.cs" />
-    <Compile Include="DwgEditor.cs" />
-    <Compile Include="Core\DocumentSessionCache.cs" />
-    <Compile Include="Core\DrawingStandardProfile.cs" />
-    <Compile Include="Core\DwgEditSession.cs" />
-    <Compile Include="Core\Dwg3DBoundaryInspector.cs" />
-    <Compile Include="Core\DwgInsertContract.cs" />
-    <Compile Include="Core\DwgServerHost.cs" />
-    <Compile Include="Core\EngineeringCalcProfile.cs" />
-    <Compile Include="Core\FileBoundaryGuard.cs" />
-    <Compile Include="Core\GostStandards.cs" />
-    <Compile Include="Core\MessageCatalog.cs" />
-    <Compile Include="Core\TextMetrics.cs" />
-    <Compile Include="Core\UnitCatalog.cs" />
-    <Compile Include="Core\XrefResolver.cs" />
-    <Compile Include="Spatial\GeometryMath2D.cs" />
-    <Compile Include="Spatial\EntitySnaps.cs" />
-    <Compile Include="Spatial\EntitySnaps.KeyPoints.cs" />
-    <Compile Include="Spatial\EntitySnaps.Projections.cs" />
-    <Compile Include="Spatial\SnapQueryService.cs" />
-    <Compile Include="Spatial\CurveProjection2D.cs" />
-    <Compile Include="Spatial\CurveIntersections2D.cs" />
-    <Compile Include="Spatial\ConicIntersections2D.cs" />
-    <Compile Include="Spatial\PolynomialRoots.cs" />
-    <Compile Include="Spatial\RTree2D.cs" />
-    <Compile Include="Spatial\SpatialIndexer.cs" />
-    <Compile Include="Spatial\SpatialClip.cs" />
-    <Compile Include="Spatial\VisibleCurve2D.cs" />
-    <Compile Include="Spatial\TopologyEngine.cs" />
-    <Compile Include="Spatial\ProjectCoordinator.cs" />
-    <Compile Include="Spatial\MepNetworkAnalyzer.cs" />
-    <Compile Include="Spatial\BoqTakeoffEngine.cs" />
-    <Compile Include="Spatial\TwinDwgExtractor.cs" />
-    <Compile Include="Audit\DwgDeepAuditor.cs" />
-    <Compile Include="Audit\DwgGeometryCleaner.cs" />
-    <Compile Include="Audit\DrawingQualityScorer.cs" />
-    <Compile Include="Diff\DwgDiffer.cs" />
-    <Compile Include="Diff\RevisionCloudGenerator.cs" />
-    <Compile Include="Converters\PdfToDwgConverter.cs" />
-    <Compile Include="Converters\IfcStepEngine.cs" />
-    <Compile Include="Converters\GisToDwgConverter.cs" />
-    <Compile Include="Rendering\ICanvas2D.cs" />
-    <Compile Include="Rendering\GdiPlusCanvas.cs" />
-    <Compile Include="Rendering\SvgVectorCanvas.cs" />
-    <Compile Include="Rendering\PdfVectorCanvas.cs" />
-    <Compile Include="Rendering\PdfMerger.cs" />
-    <Compile Include="Rendering\AlbumPublisher.cs" />
-    <Compile Include="Rendering\InteractiveSceneExporter.cs" />
-    <Compile Include="Builder\GostSymbols.cs" />
-    <Compile Include="Builder\PrimitiveBuilder.cs" />
-    <Compile Include="Builder\ProceduralGeometry.cs" />
-    <Compile Include="Builder\PolygonBoolean2D.cs" />
-    <Compile Include="Builder\Scripting\CadScriptInterpreter.cs" />
-    <Compile Include="Builder\Scripting\CadScriptEngine.cs" />
-    <Compile Include="Builder\AnnotationLayoutSolver.cs" />
-    <Compile Include="Builder\DwgBuilder.cs" />
-    <Compile Include="Builder\DwgGeometryModifier.cs" />
-    <Compile Include="Builder\CurveEditing2D.cs" />
-    <Compile Include="Builder\PolylineEditing2D.cs" />
-    <Compile Include="Builder\ParametricSymbolEngine.cs" />
-    <Compile Include="Builder\XrefManager.cs" />
-    <Compile Include="Builder\BlockLibraryImporter.cs" />
-    <Compile Include="Builder\AutoDimensionEngine.cs" />
-    <Compile Include="Builder\UniversalLayout2dRenderer.cs" />
-    <Compile Include="Builder\Macros\GostTableGenerator.cs" />
-    <Compile Include="Builder\Macros\SpdsGridGenerator.cs" />
-    <Compile Include="Builder\Macros\GostSheetGenerator.cs" />
-    <Compile Include="Builder\Macros\PlanElementsGenerator.cs" />
-    <Compile Include="Builder\Macros\SchematicGenerator.cs" />
-    <Compile Include="Builder\Macros\ProfileGenerator.cs" />
-    <Compile Include="Builder\Macros\EquipmentViewGenerator.cs" />
-    <Compile Include="Builder\Macros\AxonometricGenerator.cs" />
-    <Compile Include="Builder\Macros\DetailAndStructuralGenerator.cs" />
-    <Compile Include="Builder\Macros\RoadAndTrussGenerator.cs" />
-    <Compile Include="Tests\DwgCoreSelfTests.cs" />
-    <Compile Include="Tests\GeometryBatchTests.cs" />
-    <Compile Include="Tests\GeometryEditTests.cs" />
-    <Compile Include="Tests\CadSceneTests.cs" />
-    <Compile Include="Tests\CurveProjectionTests.cs" />
-    <Compile Include="Tests\CurveIntersectionTests.cs" />
-    <Compile Include="Tests\PolylineSelfIntersectionTests.cs" />
-    <Compile Include="Tests\KeyPointSnapTests.cs" />
-    <Compile Include="Tests\CurveEditingTests.cs" />
-    <Compile Include="Tests\OccurrenceTests.cs" />
-    <Compile Include="Tests\EllipticClipTests.cs" />
-    <Compile Include="Tests\ConicContactTests.cs" />
-    <Compile Include="Tests\BlockRenderingTests.cs" />
-    <Compile Include="Tests\DwgContractCompatibilityTests.cs" />
-    <Compile Include="Tests\Cad05TitleBlockAndDiffTests.cs" />
-    <Compile Include="Tests\DwgEditSessionTests.cs" />
-    <Compile Include="Tests\PolylineEditingTests.cs" />
-    <Compile Include="Tests\CadScriptBenchmarkTests.cs" />
-    <Compile Include="Tests\Cad11And12Tests.cs" />
-    <Compile Include="Tests\RenderParityTests.cs" />
-    <Compile Include="Tests\Cad14BoqLoopTests.cs" />
-    <Compile Include="Tests\Cad3DBoundaryTests.cs" />
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
+    <Reference Include="System.IO.Compression" />
   </ItemGroup>
-  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
-  <PropertyGroup>
-    <PostBuildEvent>if not "$(AiDwgCoreDeployDir)" == "" (
-  if not exist "$(AiDwgCoreDeployDir)" mkdir "$(AiDwgCoreDeployDir)"
-  xcopy /y /q "$(TargetDir)*.exe" "$(AiDwgCoreDeployDir)\"
-  xcopy /y /q "$(TargetDir)*.dll" "$(AiDwgCoreDeployDir)\"
-  if exist "$(TargetDir)*.config" xcopy /y /q "$(TargetDir)*.config" "$(AiDwgCoreDeployDir)\"
-)</PostBuildEvent>
-  </PropertyGroup>
+
+  <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">
+    <ItemGroup>
+      <_AiDwgCoreDeployFiles Include="$(TargetDir)**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_AiDwgCoreDeployFiles)"
+          DestinationFiles="@(_AiDwgCoreDeployFiles->'$(AiDwgCoreDeployDir)\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
 </Project>

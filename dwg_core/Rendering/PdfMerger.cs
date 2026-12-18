@@ -1,10 +1,9 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json.Linq;
+using SkiaSharp;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Outline;
@@ -185,91 +184,88 @@ namespace AiDwgCore.Rendering
             ref int totalPagesWritten)
         {
             int pagesAdded = 0;
-            using (var img = Image.FromFile(imagePath))
+            using (var codec = SKCodec.Create(imagePath))
             {
-                int frameCount = 1;
-                try
-                {
-                    if (img.FrameDimensionsList != null && img.FrameDimensionsList.Length > 0)
-                    {
-                        var dim = new FrameDimension(img.FrameDimensionsList[0]);
-                        frameCount = Math.Max(1, img.GetFrameCount(dim));
-                    }
-                }
-                catch { frameCount = 1; }
+                if (codec == null)
+                    throw new InvalidDataException($"Не удалось декодировать растровое изображение: {imagePath}");
+
+                var info = codec.Info;
+                if (info.Width <= 0 || info.Height <= 0)
+                    throw new InvalidDataException($"Некорректные размеры растрового изображения: {imagePath}");
+
+                int frameCount = Math.Max(1, codec.FrameCount);
+                var decodeInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
 
                 for (int frame = 0; frame < frameCount; frame++)
                 {
-                    if (frameCount > 1)
+                    using (var srcBmp = new SKBitmap(decodeInfo))
                     {
-                        try { img.SelectActiveFrame(new FrameDimension(img.FrameDimensionsList[0]), frame); }
-                        catch { break; }
-                    }
-
-                    // Fit raster scan onto standard GOST A4 (210x297 mm = 595.28x841.89 pt) matching image orientation
-                    // so expertise booklets comply with GOST 2.301 / Order 783/pr standard paper sizes!
-                    bool landscape = img.Width > img.Height;
-                    double wPt = landscape ? 841.89 : 595.28;
-                    double hPt = landscape ? 595.28 : 841.89;
-                    double imgAspect = (double)img.Width / Math.Max(1, img.Height);
-                    double pageAspect = wPt / hPt;
-                    double drawW, drawH;
-                    if (imgAspect >= pageAspect)
-                    {
-                        drawW = wPt;
-                        drawH = wPt / imgAspect;
-                    }
-                    else
-                    {
-                        drawH = hPt;
-                        drawW = hPt * imgAspect;
-                    }
-                    double offX = (wPt - drawW) * 0.5;
-                    double offY = (hPt - drawH) * 0.5;
-
-                    // Convert frame to white-composited JPEG for compact, universal PdfPig embedding
-                    byte[] jpegBytes;
-                    using (var bmp = new Bitmap(img.Width, img.Height, PixelFormat.Format24bppRgb))
-                    {
-                        using (var g = Graphics.FromImage(bmp))
+                        var codecRes = frameCount > 1
+                            ? codec.GetPixels(decodeInfo, srcBmp.GetPixels(), new SKCodecOptions(frame))
+                            : codec.GetPixels(decodeInfo, srcBmp.GetPixels());
+                        if (codecRes != SKCodecResult.Success && codecRes != SKCodecResult.IncompleteInput)
                         {
-                            g.Clear(Color.White);
-                            g.DrawImage(img, 0, 0, img.Width, img.Height);
+                            if (frame == 0)
+                                throw new InvalidDataException($"Ошибка декодирования растрового изображения ({codecRes}): {imagePath}");
+                            break;
                         }
-                        using (var ms = new MemoryStream())
+
+                        // Fit raster scan onto standard GOST A4 (210x297 mm = 595.28x841.89 pt) matching image orientation
+                        // so expertise booklets comply with GOST 2.301 / Order 783/pr standard paper sizes!
+                        bool landscape = srcBmp.Width > srcBmp.Height;
+                        double wPt = landscape ? 841.89 : 595.28;
+                        double hPt = landscape ? 595.28 : 841.89;
+                        double imgAspect = (double)srcBmp.Width / Math.Max(1, srcBmp.Height);
+                        double pageAspect = wPt / hPt;
+                        double drawW, drawH;
+                        if (imgAspect >= pageAspect)
                         {
-                            var jpgCodec = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
-                            if (jpgCodec != null)
-                            {
-                                var encParams = new EncoderParameters(1);
-                                encParams.Param[0] = new EncoderParameter(Encoder.Quality, 88L);
-                                bmp.Save(ms, jpgCodec, encParams);
-                            }
-                            else
-                            {
-                                bmp.Save(ms, ImageFormat.Jpeg);
-                            }
-                            jpegBytes = ms.ToArray();
+                            drawW = wPt;
+                            drawH = wPt / imgAspect;
                         }
+                        else
+                        {
+                            drawH = hPt;
+                            drawW = hPt * imgAspect;
+                        }
+                        double offX = (wPt - drawW) * 0.5;
+                        double offY = (hPt - drawH) * 0.5;
+
+                        // Convert frame to white-composited JPEG for compact, universal PdfPig embedding
+                        byte[] jpegBytes;
+                        using (var whiteBmp = new SKBitmap(new SKImageInfo(srcBmp.Width, srcBmp.Height, SKColorType.Rgba8888, SKAlphaType.Opaque)))
+                        using (var canvas = new SKCanvas(whiteBmp))
+                        using (var srcImg = SKImage.FromBitmap(srcBmp))
+                        {
+                            canvas.Clear(SKColors.White);
+                            canvas.DrawImage(srcImg, 0f, 0f);
+                            using (var outImg = SKImage.FromBitmap(whiteBmp))
+                            using (var jpgData = outImg.Encode(SKEncodedImageFormat.Jpeg, 88))
+                            {
+                                if (jpgData == null)
+                                    throw new InvalidOperationException($"Не удалось сжать кадр {frame + 1} в JPEG: {imagePath}");
+                                jpegBytes = jpgData.ToArray();
+                            }
+                        }
+
+                        var page = builder.AddPage(wPt, hPt);
+                        page.AddJpeg(jpegBytes, new PdfRectangle(offX, offY, offX + drawW, offY + drawH));
+                        pagesAdded++;
+                        totalPagesWritten++;
+
+                        double wMm = landscape ? 297.0 : 210.0;
+                        double hMm = landscape ? 210.0 : 297.0;
+                        distinctSizes.Add($"{Math.Round(wMm)}x{Math.Round(hMm)}");
+                        pagesMeta.Add(new JObject
+                        {
+                            ["page"] = totalPagesWritten,
+                            ["width_mm"] = wMm,
+                            ["height_mm"] = hMm,
+                            ["orientation"] = landscape ? "landscape" : "portrait",
+                            ["source"] = label,
+                            ["source_page"] = frame + 1
+                        });
                     }
-
-                    var page = builder.AddPage(wPt, hPt);
-                    page.AddJpeg(jpegBytes, new PdfRectangle(offX, offY, offX + drawW, offY + drawH));
-                    pagesAdded++;
-                    totalPagesWritten++;
-
-                    double wMm = landscape ? 297.0 : 210.0;
-                    double hMm = landscape ? 210.0 : 297.0;
-                    distinctSizes.Add($"{Math.Round(wMm)}x{Math.Round(hMm)}");
-                    pagesMeta.Add(new JObject
-                    {
-                        ["page"] = totalPagesWritten,
-                        ["width_mm"] = wMm,
-                        ["height_mm"] = hMm,
-                        ["orientation"] = landscape ? "landscape" : "portrait",
-                        ["source"] = label,
-                        ["source_page"] = frame + 1
-                    });
                 }
             }
             return pagesAdded;

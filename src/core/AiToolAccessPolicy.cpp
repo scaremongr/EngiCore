@@ -314,6 +314,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
 
         // ── Engineering & BIM analysis ──────────────────────────────────────
         list << makeDesc("engineering_calc", "engineering", E::None, false, true, "Pure C++ engineering math and unit conversions");
+        list << makeDesc("run_engineering_calc", "engineering", E::None, false, true, "Deterministic normative engineering calculator registry");
         list << makeDesc("audit_normative_references", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Audit normative references locally (optional online verify)");
         list << makeDesc("compare_document_versions", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Compare two versions of DOCX/XLSX/DWG/PDF");
         list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");
@@ -322,6 +323,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("build_ifc_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Build OpenBIM IFC4 STEP model from project_twin.json");
         list << makeDesc("slice_ifc_to_dwg", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Slice 3D IFC plans, sections, and facades to 2D DWG");
         list << makeDesc("render_ifc_views", "bim", E::ReadInput | E::CreateTempFile, false, true, "Render headless multi-view PNGs from 3D IFC");
+        list << makeDesc("inspect_step_iges", "bim", E::ReadInput | E::CreateTempFile | E::ExternalProcess, false, false, "Inspect or convert 3D STEP/IGES files via optional external FreeCAD/OpenCASCADE CLI");
         list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect Building IR v1 project_twin.json and compact digest");
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
@@ -330,6 +332,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("project_2d_elevations_and_sections", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Generate 2D architectural section(s) and 4 orthogonal facades DWG from validated project_twin.json");
         list << makeDesc("extract_twin_from_dwg", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Extract partial/full project_twin.json (datums, rooms, contours, blocks, tables) from existing DWG file(s)");
         list << makeDesc("propagate_project_changes", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Execute or stage SYNC03 cascade updates from project_twin.json via AiDraftTransaction preserving non-IR_* user layers");
+        list << makeDesc("plan_project_team", "bim", E::ReadInput, false, true, "Decompose project task into isolated AR/KR/MEP/NormController sub-tasks over project_twin.json");
         list << makeDesc("parse_expertise_remarks", "expertise", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Parse expertise remarks document");
 
         // ── DWG analysis (AiDwgCore managed local CAD) ──────────────────────
@@ -640,6 +643,18 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         if (hasNonEmptyStr(normalizedArgs, "output_dir") ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("inspect_step_iges")) {
+        const QString mode = normalizedArgs.value(QStringLiteral("mode")).toString(QStringLiteral("inspect")).trimmed().toLower();
+        if (mode == QLatin1String("capabilities")) {
+            return AiToolEffect::None;
+        }
+        if ((!mode.isEmpty() && mode != QLatin1String("inspect")) ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
         }
         return eff;
     }

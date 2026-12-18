@@ -11,6 +11,7 @@ using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
+using SkiaSharp;
 using UglyToad.PdfPig;
 
 namespace AiDwgCore.Tests
@@ -85,20 +86,21 @@ namespace AiDwgCore.Tests
             foreach (bool dark in new[] { false, true })
             {
                 string targetPng = dark ? darkPng : lightPng;
-                using (var canvas = new GdiPlusCanvas(920, 480, sheetView, 0,
-                    bgColor: dark ? System.Drawing.Color.Black : System.Drawing.Color.White))
+                using (var canvas = new SkiaCanvas(920, 480, sheetView, 0,
+                    bgColor: dark ? new RgbColor(0, 0, 0) : RgbColor.White))
                 {
                     int drawn = 0;
                     DwgRenderer.RenderLayoutToCanvas(reopened, paperSlice, canvas, sheetView, null, null, ref drawn);
                     canvas.SavePng(targetPng);
 
-                    using (var bmp = new System.Drawing.Bitmap(targetPng))
+                    using (var bmp = SKBitmap.Decode(targetPng))
                     {
+                        check(bmp != null, $"CAD13 failed to decode PNG: {targetPng}");
                         var corner = bmp.GetPixel(5, 5);
                         if (dark)
-                            check(corner.GetBrightness() < 0.1f, $"CAD13 dark background failed: corner={corner}");
+                            check(SkiaCanvas.GetBrightness(corner) < 0.1f, $"CAD13 dark background failed: corner={corner}");
                         else
-                            check(corner.GetBrightness() > 0.9f, $"CAD13 light background failed: corner={corner}");
+                            check(SkiaCanvas.GetBrightness(corner) > 0.9f, $"CAD13 light background failed: corner={corner}");
 
                         // Verify VP1 region [20..100, 60..140] has NO red (#C31C1C) LAYER_A pixels and HAS blue LAYER_B pixels
                         var vp1TL = canvas.WorldToScreen(22, 138);
@@ -113,8 +115,8 @@ namespace AiDwgCore.Tests
                             for (int py = yMin1; py <= yMax1; py += 2)
                             {
                                 var c = bmp.GetPixel(px, py);
-                                if (c.R > 160 && c.G < 60 && c.B < 60) redInVp1++;
-                                if (c.B > 170 && c.R < 40 && c.G > 90) blueInVp1++;
+                                if (c.Red > 160 && c.Green < 60 && c.Blue < 60) redInVp1++;
+                                if (c.Blue > 170 && c.Red < 40 && c.Green > 90) blueInVp1++;
                             }
                         }
                         check(redInVp1 == 0 && blueInVp1 > 0,
@@ -133,8 +135,8 @@ namespace AiDwgCore.Tests
                             for (int py = yMin2; py <= yMax2; py += 2)
                             {
                                 var c = bmp.GetPixel(px, py);
-                                if (c.R > 160 && c.G < 60 && c.B < 60) redInVp2++;
-                                if (c.B > 170 && c.R < 40 && c.G > 90) blueInVp2++;
+                                if (c.Red > 160 && c.Green < 60 && c.Blue < 60) redInVp2++;
+                                if (c.Blue > 170 && c.Red < 40 && c.Green > 90) blueInVp2++;
                             }
                         }
                         check(redInVp2 > 0 && blueInVp2 > 0,

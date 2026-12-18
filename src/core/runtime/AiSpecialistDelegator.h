@@ -12,26 +12,39 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <atomic>
+#include <functional>
 #include <memory>
 
 enum class AiSpecialistRole {
     DrawingAnalyst = 0,
     SpecAnalyst,
-    VerificationAuditor
+    VerificationAuditor,
+    DisciplineAr,
+    DisciplineKr,
+    DisciplineMep,
+    NormController
 };
 
-/// Bounded read-only sub-task delegated to a domain specialist (AG11).
+/// Bounded read-only sub-task delegated to a domain specialist (AG11 / ORCH02).
 struct AICORE_EXPORT AiSpecialistTaskRequest {
     AiSpecialistRole role = AiSpecialistRole::DrawingAnalyst;
     QString prompt;
     QList<AiDocumentRef> allowedDocRefs;
     AiExecutionBudget budgetSlice;
     int delegationDepth = 0; // Parent depth is 0; >= 1 triggers recursive_delegation_forbidden
+    QString sharedTwinDigestMarkdown;
+    QStringList allowedToolGroups;
+    QStringList allowedReadRoots;
+    AiProviderProfile profile;
+    int contextWindowTokens = 32768;
+    std::shared_ptr<std::atomic_bool> cancelToken;
 };
 
-/// Structured read-only proposal returned to the lead coordinator (never executes writes directly) (AG11).
+/// Structured read-only proposal returned to the lead coordinator (never executes writes directly) (AG11 / ORCH02).
 struct AICORE_EXPORT AiSpecialistProposal {
     AiSpecialistRole role = AiSpecialistRole::DrawingAnalyst;
+    QString disciplineCode;
     bool ok = false;
     bool denied = false;
     QString denialCode;
@@ -44,11 +57,81 @@ struct AICORE_EXPORT AiSpecialistProposal {
     int usedToolCalls = 0;
     int usedTokens = 0;
     double usedCostUsd = 0.0;
+    int measuredContextTokens = 0;
+    int isolatedMessageCount = 0;
     int blockedWriteAttempts = 0;
     QStringList blockedTools;
     QStringList allowedDocIdsPassed;
 
     static QString roleToString(AiSpecialistRole r);
+    static QString roleDisplayName(AiSpecialistRole r);
+    static bool roleFromString(const QString &str, AiSpecialistRole *outRole);
+    QJsonObject toJson() const;
+};
+
+/// Decomposed per-discipline task specification in GIP Project Team mode (ORCH02).
+struct AICORE_EXPORT AiProjectTeamTaskSpec {
+    QString taskId;
+    AiSpecialistRole role = AiSpecialistRole::DisciplineAr;
+    QString disciplineCode;
+    QString title;
+    QString prompt;
+    QList<AiDocumentRef> docRefs;
+    QStringList toolGroups;
+    QStringList dependsOnTaskIds;
+
+    QJsonObject toJson() const;
+};
+
+/// Input configuration for Project Team GIP multi-discipline orchestration over project_twin.json (ORCH02).
+struct AICORE_EXPORT AiProjectTeamRequest {
+    QString userGoal;
+    QString twinFilePath;
+    QString projectFolderPath;
+    QJsonObject inlineTwinJson;
+    QList<AiSpecialistRole> disciplines; // Empty => default 4: DisciplineAr, DisciplineKr, DisciplineMep, NormController
+    AiExecutionBudget totalBudget;
+    AiExecutionBudget perSpecialistBudget;
+    int twinDigestMaxTokens = 1200;
+    int perSpecialistContextWindowTokens = 32768;
+    int delegationDepth = 0;
+    AiProviderProfile profile;
+    std::shared_ptr<std::atomic_bool> cancelToken;
+};
+
+/// Optional live progress callbacks fired as the GIP coordinator decomposes and runs disciplines (ORCH02).
+struct AICORE_EXPORT AiProjectTeamCallbacks {
+    std::function<void(const QList<AiProjectTeamTaskSpec> &plan, const QString &irSha256)> onPlanReady;
+    std::function<void(const AiProjectTeamTaskSpec &task, int index, int total)> onSpecialistStarted;
+    std::function<void(const AiProjectTeamTaskSpec &task, const AiSpecialistProposal &proposal, int index, int total)> onSpecialistCompleted;
+};
+
+/// Consolidated GIP report assembled from isolated read-only discipline specialists (ORCH02).
+struct AICORE_EXPORT AiProjectTeamReport {
+    bool ok = false;
+    bool partial = false;
+    bool cancelled = false;
+    QString error;
+    QString userGoal;
+    QString twinFilePath;
+    QString projectRootDir;
+    QString twinIrSha256;
+    QString projectCode;
+    QString projectName;
+    QString twinDigestMarkdown;
+    int twinDigestTokens = 0;
+    bool twinInSync = false;
+    int twinStaleArtifactsCount = 0;
+    QList<AiProjectTeamTaskSpec> plan;
+    QList<AiSpecialistProposal> proposals;
+    int completedDisciplines = 0;
+    int failedDisciplines = 0;
+    int totalFindings = 0;
+    int totalBlockedWriteAttempts = 0;
+    AiExecutionBudget budgetAfter;
+    QString finalSummaryMarkdown;
+    QJsonArray consolidatedActions;
+
     QJsonObject toJson() const;
 };
 
@@ -69,14 +152,28 @@ struct AICORE_EXPORT AiSpecialistComparison {
 };
 
 /// Executes specialized read-only sub-runners under strict privilege narrowing, shared budget
-/// accounting, minimal document refs, and recursion depth limits (AG11).
+/// accounting, minimal document refs, and recursion depth limits (AG11 / ORCH02).
 class AICORE_EXPORT AiSpecialistDelegator
 {
 public:
+    using SpecialistTransportFactory =
+        std::function<std::shared_ptr<IAiModelTransport>(AiSpecialistRole role, const AiProjectTeamTaskSpec &task)>;
+
     AiSpecialistProposal runSpecialist(const AiSpecialistTaskRequest &request,
                                        AiExecutionBudget &parentBudgetInOut,
                                        AiAgentService *toolService,
                                        const std::shared_ptr<IAiModelTransport> &transport) const;
+
+    static bool decomposeProjectTeamPlan(const AiProjectTeamRequest &request,
+                                         QList<AiProjectTeamTaskSpec> &planOut,
+                                         AiProjectTeamReport *metaOut = nullptr,
+                                         QString *errOut = nullptr);
+
+    AiProjectTeamReport runProjectTeam(const AiProjectTeamRequest &request,
+                                       AiAgentService *toolService,
+                                       const std::shared_ptr<IAiModelTransport> &sharedTransport,
+                                       const SpecialistTransportFactory &transportFactory = nullptr,
+                                       const AiProjectTeamCallbacks &callbacks = AiProjectTeamCallbacks()) const;
 
     static AiSpecialistComparison compareSingleVsSpecialist(int singleFindings,
                                                             int singleEvidence,

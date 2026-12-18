@@ -37,11 +37,14 @@
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 
+#include <QAction>
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
+#include <QFileSystemModel>
 #include <QFrame>
 #include <QImage>
+#include <QItemSelectionModel>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,6 +53,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
@@ -58,6 +62,7 @@
 #include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QToolButton>
+#include <QTreeView>
 #include <QUrl>
 #include <QSignalSpy>
 #include <QtTest>
@@ -119,6 +124,9 @@ private slots:
     void testGlob01ChatSessionPaneLayeredPromptAndHostAddendum();
     void testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent();
     void testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi();
+    void testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison();
+    void testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi();
+    void testBench03EvalDialogCadHardPresetAndAbUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -2621,6 +2629,639 @@ void tst_AiDrawingUi::testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAn
     QString loadErr;
     QCOMPARE(viewer->loadIfcFile(tmp.filePath(QStringLiteral("missing_viewer.ifc")), &loadErr), false);
     QVERIFY(!loadErr.isEmpty());
+}
+
+void tst_AiDrawingUi::testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison()
+{
+    auto writeBytes = [](const QString &path, const QByteArray &data) -> bool {
+        const QFileInfo fi(path);
+        QDir().mkpath(fi.absolutePath());
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        return f.write(data) == data.size();
+    };
+
+    QTemporaryDir wsDir;
+    QTemporaryDir twinDir;
+    QTemporaryDir noTwinDir;
+    QTemporaryDir evalDir;
+    QVERIFY(wsDir.isValid() && twinDir.isValid() && noTwinDir.isValid() && evalDir.isValid());
+
+    // Build synthetic 2-storey IFC4 house in workspace directory
+    AiBuildingIr ir;
+    ir.schemaVersion = 1;
+    ir.domain = QStringLiteral("aec_building_v1");
+    ir.project.code = QStringLiteral("UI04-TWIN-3D");
+    ir.project.name = QStringLiteral("Тестовый дом UI04");
+    ir.project.hasTotalAreaM2 = true;
+    ir.project.totalAreaM2 = 48.0;
+    ir.grid.x = {AiGridAxis{QStringLiteral("1"), 0.0}, AiGridAxis{QStringLiteral("2"), 6000.0}};
+    ir.grid.y = {AiGridAxis{QStringLiteral("А"), 0.0}, AiGridAxis{QStringLiteral("Б"), 4000.0}};
+    ir.levels = {
+        AiBuildingLevel{QStringLiteral("L1"), QStringLiteral("Этаж 1"), 0.0, 200.0, 3000.0},
+        AiBuildingLevel{QStringLiteral("L2"), QStringLiteral("Этаж 2"), 3000.0, 200.0, 2800.0}
+    };
+    ir.wallTypes = {AiWallType{QStringLiteral("WT1"), 300.0, true, QStringLiteral("Кирпич"), QStringLiteral("IR_Стены_Наруж")}};
+    auto anc = [](const QString &ax, const QString &ay) {
+        AiAxisAnchor a;
+        a.axisX = ax;
+        a.axisY = ay;
+        return a;
+    };
+    ir.walls = {
+        AiBuildingWall{QStringLiteral("W1S"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("А")), QString()},
+        AiBuildingWall{QStringLiteral("W1N"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W1W"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("1"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W2S"), QStringLiteral("L2"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("А")), QString()},
+        AiBuildingWall{QStringLiteral("W2N"), QStringLiteral("L2"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()}
+    };
+    AiBuildingRoom rm1;
+    rm1.id = QStringLiteral("RM101");
+    rm1.number = QStringLiteral("101");
+    rm1.name = QStringLiteral("Гостиная");
+    rm1.level = QStringLiteral("L1");
+    rm1.boundsAxes.valid = true;
+    rm1.boundsAxes.minAnchor = anc(QStringLiteral("1"), QStringLiteral("А"));
+    rm1.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
+    rm1.areaM2 = 24.0;
+    ir.rooms.append(rm1);
+    AiBuildingRoom rm2;
+    rm2.id = QStringLiteral("RM201");
+    rm2.number = QStringLiteral("201");
+    rm2.name = QStringLiteral("Спальня");
+    rm2.level = QStringLiteral("L2");
+    rm2.boundsAxes.valid = true;
+    rm2.boundsAxes.minAnchor = anc(QStringLiteral("1"), QStringLiteral("А"));
+    rm2.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
+    rm2.areaM2 = 24.0;
+    ir.rooms.append(rm2);
+
+    const QString ifcPath = wsDir.filePath(QStringLiteral("house_2f_ui04.ifc"));
+    AiIfcBuildOptions ifcOpts;
+    ifcOpts.outputPath = ifcPath;
+    AiIfcBuildResult ifcRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(ir, ifcOpts, ifcRes), qPrintable(ifcRes.error));
+    QVERIFY(QFileInfo::exists(ifcPath));
+
+    // =========================================================================
+    // Part A1: AiTranscriptRenderer & AiChatSessionPane contextual .ifc cards/links
+    // =========================================================================
+    QVERIFY(AiTranscriptRenderer::isContextualArtifactExtension(QStringLiteral("ifc")));
+    const QString ifcMd = QStringLiteral("Сформирована модель: [Модель IFC](%1) и `%2`.")
+                              .arg(QUrl::fromLocalFile(ifcPath).toString(QUrl::FullyEncoded),
+                                   QDir::toNativeSeparators(ifcPath));
+    const QString ifcMdHtml = AiTranscriptRenderer::formatMarkdownToHtml(ifcMd, false);
+    QCOMPARE(ifcMdHtml.count(QStringLiteral("vproject-ai://open-artifact?path=")), 2);
+    QCOMPARE(ifcMdHtml.count(QStringLiteral("vproject-ai://reveal-artifact?path=")), 2);
+
+    const QList<AiChatFileCard> ifcCards{
+        AiChatFileCard{ifcPath, QStringLiteral("house_2f_ui04.ifc"), QStringLiteral("ifc"), 1024, ifcPath}
+    };
+    const QString ifcCardsHtml = AiTranscriptRenderer::renderFileCardsHtml(
+        ifcCards,
+        QStringLiteral("vproject-ai://msg-open-file/0"),
+        QStringLiteral("vproject-ai://msg-reveal-file/0"),
+        false,
+        QStringLiteral("vproject-ai://msg-preview-file/0"),
+        QStringLiteral("vproject-ai://msg-edit-dwg/0"));
+    QVERIFY(ifcCardsHtml.contains(QStringLiteral("vproject-ai://msg-preview-file/0/0")));
+    QVERIFY(ifcCardsHtml.contains(QStringLiteral("🧊 3D-просмотр")));
+
+    AiToolLogEntry ifcLog;
+    ifcLog.toolName = QStringLiteral("build_ifc_from_twin");
+    ifcLog.friendlyName = QStringLiteral("Экспорт в IFC4");
+    ifcLog.ok = true;
+    ifcLog.files = ifcCards;
+    AiTranscriptEntry ifcToolEntry;
+    ifcToolEntry.kind = AiTranscriptEntry::Kind::ToolLog;
+    ifcToolEntry.toolLogIndex = 0;
+    const QString ifcToolHtml = AiTranscriptRenderer::renderEntryHtml(ifcToolEntry, {ifcLog}, false);
+    QVERIFY(ifcToolHtml.contains(QStringLiteral("vproject-ai://tool-preview-file/0/0")));
+
+    QList<AiChatImageItem> extImages;
+    QList<AiChatFileCard> extFiles;
+    AiChatSessionPane::extractToolVisualsAndFiles(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{{QStringLiteral("ifc_path"), ifcPath}},
+        QJsonArray{},
+        wsDir.path(),
+        extImages,
+        extFiles);
+    QCOMPARE(extFiles.size(), 1);
+    QCOMPARE(QDir::cleanPath(extFiles.first().filePath), QDir::cleanPath(ifcPath));
+
+    {
+        AiAgentService paneSvc;
+        AiSettingsData paneSettings;
+        AiChatSessionPane standalonePane(&paneSvc, nullptr, paneSettings, false, AiExecutionMode::Autonomous);
+        QList<QPair<QString, QString>> hits;
+        standalonePane.setArtifactActionInterceptor([&hits](const QString &kind, const QString &path) {
+            hits.append({kind, path});
+            return true;
+        });
+        standalonePane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), ifcPath)));
+        QCOMPARE(hits.size(), 1);
+        QCOMPARE(hits.last().first, QStringLiteral("ifc_3d_viewer"));
+        QCOMPARE(hits.last().second, QDir::cleanPath(ifcPath));
+
+        standalonePane.activateChatLink(QUrl::fromLocalFile(ifcPath));
+        QCOMPARE(hits.last().first, QStringLiteral("ifc_3d_viewer"));
+
+        standalonePane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(
+            QStringLiteral("open-artifact"), wsDir.filePath(QStringLiteral("missing_ui04.ifc")))));
+        QCOMPARE(hits.last().first, QStringLiteral("missing_file"));
+
+        standalonePane.setArtifactActionInterceptor(nullptr);
+        standalonePane.activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), ifcPath)));
+        QVERIFY(standalonePane.embeddedIfc3dViewer() != nullptr);
+        QVERIFY(standalonePane.embeddedIfc3dViewer()->isLoaded());
+        QCOMPARE(standalonePane.embeddedIfc3dViewer()->currentFilePath(), QDir::cleanPath(ifcPath));
+    }
+
+    // =========================================================================
+    // Part A2 & B: AiStandaloneMainWindow Explorer/Chat -> 3D Viewer & Project Twin Sync UI
+    // =========================================================================
+    IAiHostBridge *prevHost = AiHostRegistry::hasCustomHost() ? AiHostRegistry::host() : nullptr;
+    struct HostRestoreGuard {
+        IAiHostBridge *prev = nullptr;
+        ~HostRestoreGuard() { AiHostRegistry::setHost(prev); }
+    } hostGuard{prevHost};
+    AiStandaloneHostBridge::install();
+
+    AiStandaloneMainWindow win;
+    win.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+    AiWorkspaceExplorer *exp = win.workspaceExplorer();
+    QVERIFY(exp != nullptr);
+    if (!exp->isVisible()) exp->setVisible(true);
+    exp->setRootFolder(wsDir.path());
+
+    auto *tree = exp->findChild<QTreeView *>();
+    QVERIFY(tree != nullptr);
+    auto *fsModel = qobject_cast<QFileSystemModel *>(tree->model());
+    QVERIFY(fsModel != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(fsModel->index(ifcPath).isValid(), 5000);
+    const QModelIndex ifcIdx = fsModel->index(ifcPath);
+    tree->setCurrentIndex(ifcIdx);
+    tree->selectionModel()->select(ifcIdx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+
+    auto *primaryActBtn = exp->findChild<QPushButton *>(QStringLiteral("wsPrimaryActionBtn"));
+    QVERIFY(primaryActBtn != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(primaryActBtn->text().contains(QStringLiteral("3D-вид IFC")), 3000);
+    bool foundAuditIfcBtn = false;
+    for (QPushButton *b : exp->findChildren<QPushButton *>(QStringLiteral("wsActionBtn"))) {
+        if (!b->isHidden() && b->text().contains(QStringLiteral("Аудит IFC"))) {
+            foundAuditIfcBtn = true;
+            break;
+        }
+    }
+    QVERIFY(foundAuditIfcBtn);
+
+    // Click primary Explorer action -> opens built-in 3D IFC viewer in main window
+    QTest::mouseClick(primaryActBtn, Qt::LeftButton);
+    QVERIFY(win.ifc3dViewerDialog() != nullptr);
+    QVERIFY(win.ifc3dViewerDialog()->isVisible());
+    QVERIFY(!win.ifc3dViewerDialog()->isModal());
+    AiIfc3dViewerWidget *mainViewer = win.openIfc3dViewerTool(QString());
+    QVERIFY(mainViewer != nullptr && mainViewer->isLoaded());
+    QCOMPARE(mainViewer->currentFilePath(), QDir::cleanPath(ifcPath));
+
+    // Clicking .ifc in chat card dispatches to the same shared 3D viewer dialog
+    AiChatSessionPane *activePane = win.chatDock() ? win.chatDock()->activeSessionPane() : nullptr;
+    QVERIFY(activePane != nullptr);
+    activePane->activateChatLink(QUrl(AiTranscriptRenderer::makeArtifactActionUrl(QStringLiteral("open-artifact"), ifcPath)));
+    QCOMPARE(win.openIfc3dViewerTool(QString()), mainViewer);
+
+    // Quick storey solo combo + isometric combo on AiIfc3dViewerWidget
+    auto *isoCombo = mainViewer->findChild<QComboBox *>(QStringLiteral("aiIfcIsoPresetCombo"));
+    auto *storeyCombo = mainViewer->findChild<QComboBox *>(QStringLiteral("aiIfcStoreyCombo"));
+    QVERIFY(isoCombo && storeyCombo);
+    QCOMPARE(storeyCombo->count(), 3); // "Все этажи" + 2 storeys
+    const QImage allStoreysImg = mainViewer->renderedImage();
+    QVERIFY(!allStoreysImg.isNull());
+
+    storeyCombo->setCurrentIndex(1);
+    QCOMPARE(mainViewer->visibleStoreys().size(), 1);
+    QVERIFY(!mainViewer->activeSoloStorey().isEmpty());
+    QVERIFY(mainViewer->renderedImage() != allStoreysImg);
+
+    // Error guard: nonexistent storey returns false without altering visible storeys
+    QCOMPARE(mainViewer->selectStoreySolo(QStringLiteral("NO_SUCH_STOREY_99")), false);
+    QCOMPARE(mainViewer->visibleStoreys().size(), 1);
+
+    storeyCombo->setCurrentIndex(0);
+    QCOMPARE(mainViewer->visibleStoreys().size(), 2);
+    QVERIFY(mainViewer->activeSoloStorey().isEmpty());
+
+    const int isoNeIdx = isoCombo->findData(QStringLiteral("iso_ne"));
+    QVERIFY(isoNeIdx >= 0);
+    isoCombo->setCurrentIndex(isoNeIdx);
+    QCOMPARE(mainViewer->camera().preset, QStringLiteral("iso_ne"));
+    QVERIFY(mainViewer->renderedImage() != allStoreysImg);
+
+    // Project Twin status indicator + "Проверить синхронизацию" button
+    const QString twinRoot = QDir::cleanPath(twinDir.path());
+    const QString twinPlan1 = QDir(twinRoot).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"));
+    const QString twinBoq = QDir(twinRoot).filePath(QStringLiteral("04_Docs/BOQ.xlsx"));
+    QVERIFY(writeBytes(twinPlan1, QByteArray("synthetic_ar_1")));
+
+    AiBuildingIr twinIr = ir;
+    twinIr.artifacts = {
+        AiTwinArtifact{QStringLiteral("ar_plan_1f"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg"), QStringLiteral("dwg"),
+                       {QStringLiteral("twin")}, QString(), QString(), QString()},
+        AiTwinArtifact{QStringLiteral("boq_xlsx"), QStringLiteral("04_Docs/BOQ.xlsx"), QStringLiteral("xlsx"),
+                       {QStringLiteral("twin"), QStringLiteral("ar_plan_1f")}, QString(), QString(), QString()}
+    };
+    QString err;
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(twinIr, QStringLiteral("ar_plan_1f"), twinRoot, &err), qPrintable(err));
+    const QString twinPath = QDir(twinRoot).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    QVERIFY2(twinIr.saveToFile(twinPath, &err), qPrintable(err));
+
+    win.chatDock()->attachLocalFolders(QStringList{twinRoot});
+    auto *twinStatusBtn = activePane->findChild<QPushButton *>(QStringLiteral("aiAttachTwinStatusBtn"));
+    auto *twinCheckBtn = activePane->findChild<QPushButton *>(QStringLiteral("aiAttachTwinCheckSyncBtn"));
+    QPushButton *mainTwinBtn = win.twinStatusButton();
+    QVERIFY(twinStatusBtn && twinCheckBtn && mainTwinBtn);
+    QVERIFY(twinStatusBtn->isVisible());
+    QVERIFY(twinCheckBtn->isVisible());
+    QVERIFY(mainTwinBtn->isVisible());
+    QVERIFY(twinStatusBtn->text().contains(QStringLiteral("OUT_OF_SYNC")));
+    QVERIFY(mainTwinBtn->text().contains(QStringLiteral("OUT_OF_SYNC")));
+    QVERIFY(twinCheckBtn->text().contains(QStringLiteral("Проверить синхронизацию")));
+
+    // Complete missing artifact -> stamp -> click "Проверить синхронизацию" -> updates to IN_SYNC
+    QVERIFY(writeBytes(twinBoq, QByteArray("synthetic_boq")));
+    QVERIFY2(AiProjectTwinSync::stampArtifactSynced(twinIr, QStringLiteral("boq_xlsx"), twinRoot, &err), qPrintable(err));
+    QVERIFY2(twinIr.saveToFile(twinPath, &err), qPrintable(err));
+
+    QTest::mouseClick(twinCheckBtn, Qt::LeftButton);
+    QVERIFY(twinStatusBtn->text().contains(QStringLiteral("IN_SYNC")));
+    QVERIFY(mainTwinBtn->text().contains(QStringLiteral("IN_SYNC")));
+    const QString chatTextAfterSync = activePane->findChild<QTextBrowser *>()->toPlainText();
+    QVERIFY(chatTextAfterSync.contains(QStringLiteral("Проверка синхронизации Project Twin")));
+    QVERIFY(chatTextAfterSync.contains(QStringLiteral("IN_SYNC")));
+
+    QAction *menuCheckTwinAct = win.findChild<QAction *>(QStringLiteral("aiActionCheckTwinSync"));
+    QVERIFY(menuCheckTwinAct != nullptr);
+    menuCheckTwinAct->trigger();
+    QVERIFY(mainTwinBtn->text().contains(QStringLiteral("IN_SYNC")));
+
+    // Error input: corrupt project_twin.json degrades gracefully and shows error badge
+    QVERIFY(writeBytes(twinPath, QByteArray("{ broken_twin_json")));
+    QTest::mouseClick(twinCheckBtn, Qt::LeftButton);
+    QVERIFY(twinStatusBtn->text().contains(QStringLiteral("ошибка")));
+    QVERIFY(mainTwinBtn->text().contains(QStringLiteral("ошибка")));
+
+    // Boundary case: folder without project_twin.json hides Twin status pill and reports NOT_FOUND cleanly
+    QVERIFY(writeBytes(noTwinDir.filePath(QStringLiteral("readme.md")), QByteArray("# Empty\n")));
+    activePane->onClearAttachedDocsClicked();
+    win.chatDock()->attachLocalFolders(QStringList{noTwinDir.path()});
+    QVERIFY(!twinStatusBtn->isVisible());
+    QVERIFY(twinCheckBtn->isVisible());
+    QVERIFY(!mainTwinBtn->isVisible());
+    QCOMPARE(win.chatDock()->checkActiveFolderTwinSync(true), QStringLiteral("NOT_FOUND"));
+    QVERIFY(activePane->findChild<QTextBrowser *>()->toPlainText().contains(QStringLiteral("не найден")));
+
+    QVERIFY(win.close());
+
+    // =========================================================================
+    // Part C: AiEvalDialog Filter Persistence & Visual A/B PNG Render Comparison
+    // =========================================================================
+    auto makePng = [](const QString &path, const QColor &bg, const QColor &boxCol) -> bool {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QImage img(96, 64, QImage::Format_RGB32);
+        img.fill(bg);
+        QPainter p(&img);
+        p.fillRect(16, 12, 48, 36, boxCol);
+        p.end();
+        return img.save(path, "PNG");
+    };
+
+    const QString reportsDir = evalDir.filePath(QStringLiteral("reports"));
+    const QString customCasesDir = evalDir.filePath(QStringLiteral("custom_cases"));
+    const QString baseDiffPng = evalDir.filePath(QStringLiteral("pngs/base_diff.png"));
+    const QString candDiffPng = evalDir.filePath(QStringLiteral("pngs/cand_diff.png"));
+    const QString sameBasePng = evalDir.filePath(QStringLiteral("pngs/same_base.png"));
+    const QString sameCandPng = evalDir.filePath(QStringLiteral("pngs/same_cand.png"));
+    const QString missingPng = evalDir.filePath(QStringLiteral("pngs/missing_render.png"));
+    const QString corruptPng = evalDir.filePath(QStringLiteral("pngs/corrupt_render.png"));
+
+    QVERIFY(makePng(baseDiffPng, Qt::white, Qt::red));
+    QVERIFY(makePng(candDiffPng, Qt::white, Qt::blue));
+    QVERIFY(makePng(sameBasePng, Qt::white, Qt::darkGreen));
+    QVERIFY(makePng(sameCandPng, Qt::white, Qt::darkGreen));
+    QVERIFY(writeBytes(corruptPng, QByteArray("NOT_A_VALID_PNG_PAYLOAD")));
+
+    auto makeVisualCase = [](const QString &cid, const QString &artPath) {
+        AiEvalCaseReport r;
+        r.caseId = cid;
+        r.title = cid;
+        r.category = QStringLiteral("CAD Visual");
+        r.passed = true;
+        r.checksPassed = 1;
+        r.checksTotal = 1;
+        r.checks << AiEvalCheckResult{QStringLiteral("render_check"), true, QStringLiteral("OK")};
+        r.stepsCount = 1;
+        r.toolCallsCount = 1;
+        r.elapsedMs = 500;
+        r.generatedArtifacts << artPath;
+        return r;
+    };
+
+    AiEvalSuiteReport baseRun;
+    baseRun.runId = QStringLiteral("ui04_base_run");
+    baseRun.modelName = QStringLiteral("model-alpha");
+    baseRun.providerName = QStringLiteral("BaseProvider");
+    baseRun.startedAt = QDateTime(QDate(2026, 12, 18), QTime(9, 0, 0));
+    baseRun.finishedAt = QDateTime(QDate(2026, 12, 18), QTime(9, 0, 5));
+    baseRun.cases << makeVisualCase(QStringLiteral("case_diff"), baseDiffPng)
+                  << makeVisualCase(QStringLiteral("case_same"), sameBasePng)
+                  << makeVisualCase(QStringLiteral("case_broken"), missingPng);
+    QVERIFY2(AiEvalStore::saveRun(baseRun, reportsDir, &err), qPrintable(err));
+    QVERIFY2(AiEvalStore::setRunBaseline(baseRun.jsonReportPath, true, QStringLiteral("Base A"), &err), qPrintable(err));
+
+    AiEvalSuiteReport candRun;
+    candRun.runId = QStringLiteral("ui04_cand_run");
+    candRun.modelName = QStringLiteral("model-beta");
+    candRun.providerName = QStringLiteral("CandProvider");
+    candRun.startedAt = QDateTime(QDate(2026, 12, 18), QTime(9, 5, 0));
+    candRun.finishedAt = QDateTime(QDate(2026, 12, 18), QTime(9, 5, 4));
+    candRun.cases << makeVisualCase(QStringLiteral("case_diff"), candDiffPng)
+                  << makeVisualCase(QStringLiteral("case_same"), sameCandPng)
+                  << makeVisualCase(QStringLiteral("case_broken"), corruptPng);
+    QVERIFY2(AiEvalStore::saveRun(candRun, reportsDir, &err), qPrintable(err));
+
+    AiProviderProfile evalProf;
+    evalProf.id = QStringLiteral("ui04_prof");
+    evalProf.displayName = QStringLiteral("UI04 Profile");
+    evalProf.provider = AiProviderType::Ollama;
+    evalProf.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+    evalProf.model = QStringLiteral("qwen2.5:14b");
+
+    AiEvalRunConfig evalCfg;
+    evalCfg.profile = evalProf;
+    evalCfg.outputDir = reportsDir;
+    evalCfg.customCasesDir = customCasesDir;
+
+    AiAgentService evalSvc;
+    QString pickedCat;
+    int savedVisibleCount = 0;
+    {
+        AiEvalDialog dlg1(&evalSvc, evalCfg, nullptr, {evalProf}, 0);
+        dlg1.applyPresetById(QStringLiteral("smoke_fast"));
+
+        for (QComboBox *cb : dlg1.findChildren<QComboBox *>()) {
+            if (cb->count() >= 2 && cb->itemText(0).contains(QStringLiteral("Все категории"))) {
+                for (int i = 1; i < cb->count(); ++i) {
+                    const QString cData = cb->itemData(i).toString();
+                    if (!cData.isEmpty()) {
+                        pickedCat = cData;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        QVERIFY(!pickedCat.isEmpty());
+        dlg1.setCategoryFilter(pickedCat);
+        dlg1.setSearchFilter(QStringLiteral("a"));
+        savedVisibleCount = dlg1.visibleCaseCount();
+    }
+
+    // Reopening AiEvalDialog restores preset, category filter, and search query cleanly
+    {
+        AiEvalDialog dlg2(&evalSvc, evalCfg, nullptr, {evalProf}, 0);
+        QCOMPARE(dlg2.activePresetId(), QStringLiteral("smoke_fast"));
+        QCOMPARE(dlg2.categoryFilter(), pickedCat);
+        QCOMPARE(dlg2.searchFilter(), QStringLiteral("a"));
+        QCOMPARE(dlg2.visibleCaseCount(), savedVisibleCount);
+    }
+
+    // Corrupt/stale saved category falls back to "All categories" without crashing
+    {
+        QSettings st(QDir(reportsDir).filePath(QStringLiteral("eval_ui_state.ini")), QSettings::IniFormat);
+        st.setValue(QStringLiteral("eval_dialog/category"), QStringLiteral("__NONEXISTENT_CATEGORY_XYZ__"));
+        st.sync();
+    }
+    {
+        AiEvalDialog dlg3(&evalSvc, evalCfg, nullptr, {evalProf}, 0);
+        QCOMPARE(dlg3.categoryFilter(), QString());
+
+        QVERIFY(dlg3.selectBaselineByRunId(QStringLiteral("ui04_base_run")));
+        QCOMPARE(dlg3.comparisonDeltaRowCount(), 3);
+
+        QVERIFY(dlg3.selectComparisonCaseById(QStringLiteral("case_diff")));
+        QCOMPARE(dlg3.comparisonVisualPairCount(), 1);
+        QVERIFY(dlg3.comparisonVisualDiffPct() > 5.0);
+        const QString diffHtml = dlg3.comparisonVisualHtml();
+        QVERIFY(diffHtml.contains(QStringLiteral("data:image/png;base64,")));
+        QVERIFY(diffHtml.contains(QStringLiteral("Base A")));
+
+        QVERIFY(dlg3.selectComparisonCaseById(QStringLiteral("case_same")));
+        QCOMPARE(dlg3.comparisonVisualPairCount(), 1);
+        QVERIFY(dlg3.comparisonVisualDiffPct() < 0.01);
+        QVERIFY(dlg3.comparisonVisualHtml().contains(QStringLiteral("Идентичны")));
+
+        QVERIFY(dlg3.selectComparisonCaseById(QStringLiteral("case_broken")));
+        QCOMPARE(dlg3.comparisonVisualPairCount(), 0);
+        QVERIFY(dlg3.comparisonVisualHtml().contains(QStringLiteral("недоступен/повреждён")));
+    }
+}
+
+void tst_AiDrawingUi::testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    QString srcTwin = QFINDTESTDATA("../examples/house_2f_pilot/00_Brief/project_twin.example.json");
+    if (srcTwin.isEmpty() || !QFile::exists(srcTwin)) {
+        const QStringList candidates = {
+            QDir::current().filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../../examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../../../examples/house_2f_pilot/00_Brief/project_twin.example.json"))
+        };
+        for (const QString &c : candidates) {
+            if (QFile::exists(c)) {
+                srcTwin = c;
+                break;
+            }
+        }
+    }
+    QVERIFY2(!srcTwin.isEmpty() && QFile::exists(srcTwin), "Missing project_twin.example.json");
+
+    const QString projectRoot = tmp.filePath(QStringLiteral("pilot_house"));
+    const QString briefDir = QDir(projectRoot).filePath(QStringLiteral("00_Brief"));
+    QVERIFY(QDir().mkpath(briefDir));
+    QVERIFY(QFile::copy(srcTwin, QDir(briefDir).filePath(QStringLiteral("project_twin.json"))));
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+
+    auto *teamToggleBtn = pane->findChild<QPushButton *>(QStringLiteral("aiProjectTeamBtn"));
+    auto *attachTeamBtn = pane->findChild<QPushButton *>(QStringLiteral("aiAttachProjectTeamBtn"));
+    QVERIFY(teamToggleBtn != nullptr);
+    QVERIFY(attachTeamBtn != nullptr);
+    QCOMPARE(teamToggleBtn->isCheckable(), true);
+    QCOMPARE(pane->isProjectTeamMode(), false);
+
+    // Workflows menu includes built-in Project Team scenario
+    QMenu wfMenu;
+    pane->populateWorkflowsMenu(&wfMenu);
+    bool hasTeamWorkflow = false;
+    for (QAction *act : wfMenu.actions()) {
+        if (act && act->text().contains(QStringLiteral("Проектная команда"))) {
+            hasTeamWorkflow = true;
+            break;
+        }
+    }
+    QVERIFY(hasTeamWorkflow);
+
+    // Attaching folder with project_twin.json surfaces the Project Team launch button
+    pane->attachLocalFolders({projectRoot});
+    QVERIFY(!attachTeamBtn->isHidden());
+
+    auto makeTurn = [](const QString &rid, const QString &summary, int findings, const QString &action) {
+        AiRecordedTurn t;
+        t.responseId = rid;
+        t.response.ok = true;
+        t.response.usage = AiTokenUsage{90, 30, 0, 120, 0.01};
+        t.response.content = QStringLiteral("{\"summary\":\"%1\",\"findings_count\":%2,\"proposed_actions\":[{\"action\":\"%3\",\"target\":\"project_twin.json\"}]}")
+                                 .arg(summary).arg(findings).arg(action);
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), t.response.content}
+        };
+        return t;
+    };
+
+    pane->setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("ui_ar"), QStringLiteral("АР планы и фасады согласованы"), 1, QStringLiteral("Проверить марку ОК-2")),
+        makeTurn(QStringLiteral("ui_kr"), QStringLiteral("КР схема проверена (предварительный подбор; требует проверки конструктором/МКЭ)"), 2, QStringLiteral("Проверить прогон перекрытия")),
+        makeTurn(QStringLiteral("ui_mep"), QStringLiteral("ЭОМ/ОВ/ВК нагрузки увязаны"), 2, QStringLiteral("Уточнить диаметр стояка")),
+        makeTurn(QStringLiteral("ui_norm"), QStringLiteral("Нормоконтроль: замечания сведены"), 1, QStringLiteral("Выпустить сводную ведомость"))
+    }));
+
+    // Toggle Project Team mode via toolbar button and submit prompt
+    teamToggleBtn->click();
+    QCOMPARE(pane->isProjectTeamMode(), true);
+    pane->submitPromptText(QStringLiteral("Комплексная проверка коттеджа перед выпуском"), true);
+
+    const QJsonObject rep = pane->lastProjectTeamReport();
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool(), qPrintable(rep.value(QStringLiteral("error")).toString()));
+    QCOMPARE(rep.value(QStringLiteral("completed_disciplines")).toInt(), 4);
+    QCOMPARE(rep.value(QStringLiteral("total_findings")).toInt(), 6);
+    QVERIFY(rep.value(QStringLiteral("final_summary_markdown")).toString().contains(QStringLiteral("Сводный отчёт ГИП")));
+
+    AiAgentTelemetryBar *bar = pane->agentTelemetryBar();
+    QVERIFY(bar != nullptr);
+    QCOMPARE(bar->specialistCallCount(), 4);
+    QVERIFY(bar->specialistText().contains(QStringLiteral("находок: 6")));
+    QVERIFY(bar->dagPlanText().contains(QStringLiteral("4/4")));
+
+    auto *chatBrowser = pane->findChild<QTextBrowser *>();
+    QVERIFY(chatBrowser != nullptr);
+    const QString txt = chatBrowser->toPlainText();
+    QVERIFY(txt.contains(QStringLiteral("Проектная команда")));
+    QVERIFY(txt.contains(QStringLiteral("АР планы и фасады согласованы")));
+    QVERIFY(txt.contains(QStringLiteral("Нормоконтроль: замечания сведены")));
+
+    // Error guard: launching Project Team in a session with no attached project_twin.json fails cleanly
+    auto *emptyPane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    emptyPane->setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>());
+    const QJsonObject noTwinRep = emptyPane->runProjectTeamSession(QStringLiteral("Проверка без twin"));
+    QCOMPARE(noTwinRep.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(!noTwinRep.value(QStringLiteral("error")).toString().isEmpty());
+
+    delete emptyPane;
+    delete pane;
+}
+
+void tst_AiDrawingUi::testBench03EvalDialogCadHardPresetAndAbUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString reportsDir = tmp.filePath(QStringLiteral("eval_reports"));
+    const QString customCasesDir = tmp.filePath(QStringLiteral("custom_cases"));
+    QVERIFY(QDir().mkpath(reportsDir));
+    QVERIFY(QDir().mkpath(customCasesDir));
+
+    AiProviderProfile apiProf;
+    apiProf.id = QStringLiteral("bench03_api_ollama");
+    apiProf.displayName = QStringLiteral("Qwen Local API");
+    apiProf.provider = AiProviderType::Ollama;
+    apiProf.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+    apiProf.model = QStringLiteral("qwen2.5:32b");
+
+    AiProviderProfile cliProf;
+    cliProf.id = QStringLiteral("bench03_cli_claude");
+    cliProf.displayName = QStringLiteral("Claude Subscription");
+    cliProf.provider = AiProviderType::ClaudeCli;
+    cliProf.model = QStringLiteral("claude-sonnet-4-5");
+
+    AiProviderProfile unreadyProf;
+    unreadyProf.id = QStringLiteral("bench03_unready_openai");
+    unreadyProf.displayName = QStringLiteral("OpenAI NoKey");
+    unreadyProf.provider = AiProviderType::OpenAI;
+    unreadyProf.model = QStringLiteral("gpt-4o");
+    unreadyProf.apiKey.clear();
+
+    AiEvalRunConfig cfg;
+    cfg.profile = apiProf;
+    cfg.outputDir = reportsDir;
+    cfg.customCasesDir = customCasesDir;
+
+    AiAgentService svc;
+    {
+        AiEvalDialog dlg(&svc, cfg, nullptr, {apiProf, cliProf, unreadyProf}, 0);
+
+        const QStringList presetIds = dlg.availablePresetIds();
+        QVERIFY(presetIds.contains(QStringLiteral("cad_hard")));
+        QVERIFY(presetIds.contains(QStringLiteral("cad_dwg")));
+
+        auto *cadHardBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiEvalCadHardBtn"));
+        QVERIFY(cadHardBtn != nullptr);
+        cadHardBtn->click();
+
+        QCOMPARE(dlg.activePresetId(), QStringLiteral("cad_hard"));
+        const QStringList checked = dlg.checkedCaseIds();
+        QCOMPARE(checked.size(), 6);
+        QVERIFY(checked.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+        QVERIFY(checked.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+        QCOMPARE(dlg.checkedCaseCount(), 6);
+
+        // Build A/B configs across models & CLI subscriptions, skipping unready profiles
+        const QList<AiEvalRunConfig> batch = dlg.buildAbBatchConfigsForProfiles({}, QStringLiteral("cad_hard"));
+        QCOMPARE(batch.size(), 2);
+        QCOMPARE(batch.at(0).profile.id, apiProf.id);
+        QCOMPARE(batch.at(1).profile.id, cliProf.id);
+        for (const AiEvalRunConfig &bc : batch) {
+            QCOMPARE(bc.presetId, QStringLiteral("cad_hard"));
+            QCOMPARE(bc.selectedCaseIds.size(), 6);
+            QVERIFY(bc.selectedCaseIds.contains(QStringLiteral("dwg_complex_assembly_multiview")));
+            QVERIFY(bc.selectedCaseIds.contains(QStringLiteral("dwg_complex_multilayout_surgical_edit")));
+            QCOMPARE(bc.markAsBaseline, false);
+        }
+        QVERIFY(!batch.at(0).runTag.contains(QStringLiteral("[CLI]")));
+        QVERIFY(batch.at(1).runTag.contains(QStringLiteral("[CLI]")));
+
+        // Error / edge cases
+        QVERIFY(dlg.buildAbBatchConfigsForProfiles({QStringLiteral("nonexistent_profile")}, QStringLiteral("cad_hard")).isEmpty());
+        QVERIFY(dlg.buildAbBatchConfigsForProfiles({}, QStringLiteral("nonexistent_preset")).isEmpty());
+    }
+
+    // Saved preset state ("cad_hard") restores cleanly on reopen
+    {
+        AiEvalDialog dlg2(&svc, cfg, nullptr, {apiProf, cliProf, unreadyProf}, 0);
+        QCOMPARE(dlg2.activePresetId(), QStringLiteral("cad_hard"));
+        QCOMPARE(dlg2.checkedCaseCount(), 6);
+
+        // Unknown preset ID safely leaves zero checked cases without crashing
+        dlg2.applyPresetById(QStringLiteral("unknown_preset_xyz"));
+        QCOMPARE(dlg2.checkedCaseCount(), 0);
+    }
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

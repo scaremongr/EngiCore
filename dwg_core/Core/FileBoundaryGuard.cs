@@ -13,6 +13,10 @@ namespace AiDwgCore.Core
     /// </summary>
     internal sealed class FileBoundaryGuard
     {
+        private static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        private static readonly StringComparison PathComparison =
+            IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
         public bool HasReadRoots { get; }
         public bool BlockNetworkPaths { get; }
         public IReadOnlyList<string> AllowedReadRoots { get; }
@@ -42,7 +46,7 @@ namespace AiDwgCore.Core
                         continue;
                     string canon = ResolveCanonicalPath(raw);
                     if (!string.IsNullOrWhiteSpace(canon) &&
-                        !roots.Exists(x => string.Equals(x, canon, StringComparison.OrdinalIgnoreCase)))
+                        !roots.Exists(x => string.Equals(x, canon, PathComparison)))
                     {
                         roots.Add(canon);
                     }
@@ -110,6 +114,8 @@ namespace AiDwgCore.Core
             }
 
             string candidate = rawPath.Trim();
+            if (!IsWindows)
+                candidate = candidate.Replace('\\', '/');
             if (!Path.IsPathRooted(candidate) && !string.IsNullOrWhiteSpace(relativeBaseDir))
                 candidate = Path.Combine(relativeBaseDir, candidate);
 
@@ -126,12 +132,13 @@ namespace AiDwgCore.Core
                 return false;
             }
 
+            string sep = Path.DirectorySeparatorChar.ToString();
             foreach (string root in AllowedReadRoots)
             {
-                if (string.Equals(canon, root, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(canon, root, PathComparison))
                     return true;
-                string prefix = root.EndsWith("\\") ? root : (root + "\\");
-                if (canon.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                string prefix = root.EndsWith(sep, StringComparison.Ordinal) ? root : (root + sep);
+                if (canon.StartsWith(prefix, PathComparison))
                     return true;
             }
 
@@ -150,8 +157,10 @@ namespace AiDwgCore.Core
             {
                 t = uri.LocalPath;
             }
-            if (t.StartsWith(@"\\?\") && t.Length >= 6 && char.IsLetter(t[4]) && t[5] == ':')
+            if (IsWindows && t.StartsWith(@"\\?\") && t.Length >= 6 && char.IsLetter(t[4]) && t[5] == ':')
                 t = t.Substring(4);
+            if (!IsWindows)
+                t = t.Replace('\\', '/');
 
             string full = NormalizeClean(Path.GetFullPath(t));
             if (File.Exists(full) || Directory.Exists(full))
@@ -172,7 +181,7 @@ namespace AiDwgCore.Core
                 string name = Path.GetFileName(cur);
                 string parent = Path.GetDirectoryName(cur);
                 if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(parent) ||
-                    string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                    string.Equals(parent, cur, PathComparison))
                 {
                     break;
                 }
@@ -185,16 +194,35 @@ namespace AiDwgCore.Core
         private static string NormalizeClean(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return "";
-            string p = path.Replace('/', '\\').Trim();
-            if (p.StartsWith(@"\\?\") && p.Length >= 6 && char.IsLetter(p[4]) && p[5] == ':')
-                p = p.Substring(4);
-            while (p.Length > 3 && p.EndsWith("\\"))
-                p = p.Substring(0, p.Length - 1);
-            return p;
+            if (!IsWindows)
+            {
+                string p = path.Replace('\\', '/').Trim();
+                while (p.Length > 1 && p.EndsWith("/", StringComparison.Ordinal))
+                    p = p.Substring(0, p.Length - 1);
+                return p;
+            }
+            else
+            {
+                string p = path.Replace('/', '\\').Trim();
+                if (p.StartsWith(@"\\?\") && p.Length >= 6 && char.IsLetter(p[4]) && p[5] == ':')
+                    p = p.Substring(4);
+                while (p.Length > 3 && p.EndsWith("\\", StringComparison.Ordinal))
+                    p = p.Substring(0, p.Length - 1);
+                return p;
+            }
         }
 
         private static string CanonicalizeExisting(string fullPath)
         {
+            if (!IsWindows)
+            {
+#if NET8_0_OR_GREATER
+                return CanonicalizeUnixExisting(fullPath, 0);
+#else
+                return NormalizeClean(fullPath);
+#endif
+            }
+
             const uint FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004;
             const uint OPEN_EXISTING = 3;
             const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
@@ -221,6 +249,38 @@ namespace AiDwgCore.Core
             }
             return NormalizeClean(fullPath);
         }
+
+#if NET8_0_OR_GREATER
+        private static string CanonicalizeUnixExisting(string fullPath, int depth)
+        {
+            string norm = NormalizeClean(fullPath);
+            if (depth > 16 || string.IsNullOrEmpty(norm))
+                return norm;
+
+            try
+            {
+                FileSystemInfo target = Directory.Exists(norm)
+                    ? (FileSystemInfo)Directory.ResolveLinkTarget(norm, returnFinalTarget: true)
+                    : File.ResolveLinkTarget(norm, returnFinalTarget: true);
+                if (target != null)
+                {
+                    string resolved = Path.GetFullPath(target.FullName);
+                    if (!string.Equals(NormalizeClean(resolved), norm, StringComparison.Ordinal))
+                        return CanonicalizeUnixExisting(resolved, depth + 1);
+                }
+            }
+            catch { }
+
+            string parent = Path.GetDirectoryName(norm);
+            string name = Path.GetFileName(norm);
+            if (!string.IsNullOrEmpty(parent) && !string.IsNullOrEmpty(name))
+            {
+                string canonParent = CanonicalizeUnixExisting(parent, depth + 1);
+                return NormalizeClean(Path.Combine(canonParent, name));
+            }
+            return norm;
+        }
+#endif
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateFileW(

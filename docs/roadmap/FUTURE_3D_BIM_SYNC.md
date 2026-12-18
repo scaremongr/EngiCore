@@ -10,10 +10,10 @@
 
 | Поток | Цель | Ключевой эффект | Карточки | Рекомендуемый порядок |
 |---|---|---|---:|---:|
-| **P6 · Project Twin & Sync** | Единая 2-слойная модель проекта (`project_twin.json`), универсальный движок 2D-компоновки и синхронизация комплекта | Двухслойное ядро + генерация DWG из Twin (`aec_building_v1`), каскадные правки, `extract_twin_from_dwg` | `SYNC01–SYNC06` | **Выполнено** *(далее `SYNC05-MECH`)* |
+| **P6 · Project Twin & Sync** | Единая 2-слойная модель проекта (`project_twin.json`), универсальный движок 2D-компоновки и синхронизация комплекта | Двухслойное ядро + генерация DWG из Twin (`aec_building_v1` и `mech_assembly_v1`), каскадные правки, `extract_twin_from_dwg` | `SYNC01–SYNC06` | **Выполнено** |
 | **P7 · Next-Gen 2D Arch CAD** | Умные 2D-инварианты, авто-проекции фасадов/разрезов, каталог блоков ГОСТ/ISO/ASME и редактор в GUI | Универсальные 2D-инварианты в `DrawingQualityScorer`, 2D-проектор разрезов/фасадов и полировка редактора | `CADX01–CADX04` | **Выполнено** |
-| **P8 · 3D & OpenBIM Authoring** | Нативный генератор 3D IFC4 (`IfcBuilder`), 2D-нарезка планов/разрезов из 3D, встроенный 3D-вьюер и опциональный STEP-мост | Нативный C++20 `IfcBuilder`, слайсер, Vision-рендер и `AiIfc3dViewerWidget` готовы; `BIM3D04` в Волне 2 | `BIM3D01–BIM3D04` | **Выполнено (`BIM3D01–03`)**, `BIM3D04` в Волне 2 |
-| **P9 · Calculations & Multi-Agent** | Инженерные калькуляторы, оркестрация «команды дисциплин» и сквозной бенчмарк дома | Следующий приоритет в [Волне 2 `/goal`](../AUTONOMOUS_GOAL_PLAYBOOK.md) | `ORCH01–ORCH03` | **К работе** *(Волна 2)* |
+| **P8 · 3D & OpenBIM Authoring** | Нативный генератор 3D IFC4 (`IfcBuilder`), 2D-нарезка планов/разрезов из 3D, встроенный 3D-вьюер и опциональный STEP-мост | Нативный C++20 `IfcBuilder`, слайсер, Vision-рендер, `AiIfc3dViewerWidget` и STEP/IGES CLI-адаптер готовы | `BIM3D01–BIM3D04` | **Выполнено** |
+| **P9 · Calculations & Multi-Agent** | Инженерные калькуляторы, оркестрация «команды дисциплин» и сквозной бенчмарк дома | Калькуляторы, режим «Проектная команда» и эталонный бенчмарк `BENCH_HOUSE` влиты в `main` | `ORCH01–ORCH03` | **Выполнено** |
 
 ---
 
@@ -33,7 +33,7 @@
 | `SYNC02` | Граф зависимостей артефактов, семантический diff (включая `parameters`/`nodes`/`constraints`) и контроль устаревания (SHA-256) | `SYNC01` | **Готово (`main`, `c99cade`)** | `src/core/twin/AiProjectTwinSync.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
 | `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review (`propagate_project_changes`) | `SYNC02`, `F04` | **Готово (`main`, `d61bd6f`)** | `src/core/twin/AiProjectTwinSync.*`, `src/core/AiAgentService.cpp`, `src/ui/AiChatSessionPane.cpp` |
 | `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты прикреплённой папки | `SYNC01` | **Готово (`main`, `f2b3b6a`)** | `src/core/twin/AiProjectTwinSync.*`, `src/ui/AiChatSessionPane.cpp`, `tests/tst_AiDrawingUi.cpp` |
-| `SYNC05` | Универсальный движок 2D-компоновки + доменные проекторы (`Layer 1` готов, `aec_building_v1` готов; `mech_assembly_v1` в Волне 2) | `SYNC01–SYNC02` | **Готово (`aec_building_v1`)**; `SYNC05-MECH` в Волне 2 | `src/core/twin/AiLayout2dEngine.*`, `AiTwinDwgProjector.*`, `dwg_core/Builder/UniversalLayout2dRenderer.cs` |
+| `SYNC05` | Универсальный движок 2D-компоновки + доменные проекторы (`Layer 1`, `aec_building_v1` и `mech_assembly_v1`) | `SYNC01–SYNC02` | **Готово (`main`, `4e1d7c5`)** | `src/core/twin/AiLayout2dEngine.*`, `AiTwinDwgProjector.*`, `dwg_core/Builder/UniversalLayout2dRenderer.cs` |
 | `SYNC06` | Обратный мост `extract_twin_from_dwg` для существующих DWG | `SYNC02` | **Готово (`main`, `35b10ec`)** | `dwg_core/Spatial/TwinDwgExtractor.cs`, `src/core/twin/AiTwinDwgExtractor.*`, `tests/tst_AiTwin.cpp` |
 
 ### Детализация `P6`
@@ -75,8 +75,8 @@
 |---|---|---|---|---|
 | `BIM3D01` | Нативный генератор 3D IFC4 (`IfcBuilder`) из `project_twin.json` | `SYNC01`, `ENG01–04` | **Готово (`main`, `8853cc0`)** | `src/core/AiBimEngine.*`, `src/core/engineering/AiIfcBuilder.*` |
 | `BIM3D02` | Авто-нарезка 2D DWG-планов, разрезов и фасадов из 3D IFC | `BIM3D01`, `CADX01` | **Готово (`main`, `8853cc0`)** | `src/core/engineering/AiIfc2dSlicer.*`, `src/core/AiBimEngine.*` |
-| `BIM3D03` | Встроенный 3D-просмотрщик IFC и мульти-ракурсный Vision-рендер для агента | `BIM3D01` | **Готово (`main`, `7e1bbe7`)** *(UI-кнопки проводника в `UI04-3D-TWIN`)* | `src/ui/AiIfc3dViewerWidget.*`, `src/core/engineering/AiIfc3dSceneRenderer.*` |
-| `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless) | `GLOB03`, `SYNC05-MECH` | К работе *(Волна 2)* | `src/core/AiCadOfficeEngine.*`, внешний опциональный адаптер |
+| `BIM3D03` | Встроенный 3D-просмотрщик IFC и мульти-ракурсный Vision-рендер для агента | `BIM3D01` | **Готово (`main`, `15cd1ae`)** | `src/ui/AiIfc3dViewerWidget.*`, `src/core/engineering/AiIfc3dSceneRenderer.*` |
+| `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless CLI) | `GLOB03`, `SYNC05-MECH` | **Готово (`main`, `ba1afeb`)** | `src/core/AiCadOfficeEngine.*`, `tests/tst_AiEng.cpp` |
 
 ### Детализация `P8`
 - **`BIM3D01` (`IfcBuilder`):** расширить существующий read-only парсер `AiBimEngine` модулем генерации валидного STEP Physical File (`IFC4`) **на чистом C++20 без тяжёлых внешних 3D-библиотек** (см. ограничение в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md)): `IfcProject → IfcSite → IfcBuilding → IfcBuildingStorey`, стены (`IfcWallStandardCase`/`IfcWall`), перекрытия (`IfcSlab`), проёмы с вырезами (`IfcOpeningElement` + `IfcRelVoidsElement`), окна/двери (`IfcWindow`/`IfcDoor`), лестницы (`IfcStair`), крыша (`IfcRoof`), зоны (`IfcSpace`) и базовые инженерные трассы (`IfcFlowSegment`). Результат сразу проходит встроенную входную проверку `audit_ifc_model` и 3D-коллизии `AiSpatialClashEngine`!
@@ -90,9 +90,9 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `ORCH01` | Расширение детерминированных расчётчиков (теплотехника, КР-прикидки, гидравлика ОВ/ВК) | `ENG05`, `ENG09` | К работе | `src/core/engineering/AiCalcRegistry.*`, `AiEngineeringTools.*` |
-| `ORCH02` | Режим «Проектная команда»: оркестратор ГИП + изолированные агенты дисциплин | `SYNC01–04`, `AG11` | К работе | `src/core/runtime/AiSpecialistDelegator.*`, `src/ui/` |
-| `ORCH03` | Сквозной эталонный бенчмарк `BENCH_HOUSE` («Вертикальный срез двухэтажного дома») | `ORCH02`, `BENCH03` | К работе | `src/core/AiEvalEngine.cpp`, `examples/house_2f_pilot/` |
+| `ORCH01` | Расширение детерминированных расчётчиков (теплотехника, КР-прикидки, гидравлика ОВ/ВК) | `ENG05`, `ENG09` | **Готово (`main`, `081b6c4`)** | `src/core/engineering/AiCalcRegistry.*`, `AiAgentToolSchemas.cpp`, `tests/tst_AiEng.cpp` |
+| `ORCH02` | Режим «Проектная команда»: оркестратор ГИП + изолированные агенты дисциплин | `SYNC01–04`, `AG11` | **Готово (`main`, `918a0fd`)** | `src/core/runtime/AiSpecialistDelegator.*`, `src/ui/AiChatSessionPane.*`, `tests/tst_AiAgentRuntime.cpp` |
+| `ORCH03` | Сквозной эталонный бенчмарк `BENCH_HOUSE` («Вертикальный срез двухэтажного дома») | `ORCH02`, `BENCH03` | **Готово (`main`, `03450f5`)** | `src/core/AiEvalEngine.cpp`, `examples/house_2f_pilot/`, `tests/tst_AiCore.cpp` |
 
 ### Детализация `P9`
 - **`ORCH01`:** детерминированные расчёты в `AiCalcRegistry`: расчёт теплопотерь ограждений и мощности радиаторов, расчёт нагрузок и падения напряжения ЭОМ по группам, гидравлический подбор диаметров трубопроводов и **предварительный** инженерный подбор балок/стропил/фундамента с явной маркировкой границ применимости *(«предварительный подбор; требует проверки сертифицированным конструктором/МКЭ»)* и ссылкой на использованный норматив.

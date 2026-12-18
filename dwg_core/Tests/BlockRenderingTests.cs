@@ -11,6 +11,7 @@ using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
+using SkiaSharp;
 
 namespace AiDwgCore.Tests
 {
@@ -29,8 +30,8 @@ namespace AiDwgCore.Tests
             foreach (bool dark in new[] { false, true })
             foreach (string style in new[] { "color", "monochrome" })
             using (new DwgRenderer.PlotStyleScope(new JObject { ["plot_style"] = style }))
-            using (var canvas = new GdiPlusCanvas(400, 400, view, 0,
-                bgColor: dark ? System.Drawing.Color.Black : System.Drawing.Color.White))
+            using (var canvas = new SkiaCanvas(400, 400, view, 0,
+                bgColor: dark ? new RgbColor(0, 0, 0) : RgbColor.White))
             {
                 int drawn = 0;
                 DwgRenderer.RenderLayoutToCanvas(doc, model, canvas, view, null, null, ref drawn);
@@ -38,7 +39,7 @@ namespace AiDwgCore.Tests
                 {
                     var p = canvas.WorldToScreen(20, 5 + i * 10);
                     var color = canvas.RawBitmap.GetPixel((int)p.X, (int)p.Y);
-                    if (dark ? color.GetBrightness() < .75 : color.GetBrightness() > .25)
+                    if (dark ? SkiaCanvas.GetBrightness(color) < .75 : SkiaCanvas.GetBrightness(color) > .25)
                         failures.Add($"dark={dark} {style} line={i}");
                 }
             }
@@ -106,19 +107,21 @@ namespace AiDwgCore.Tests
             var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
             var model = new LayoutSlice { Name = "Model", Block = reopened.ModelSpace };
             var view = new Box2D(-5, -5, 35, 45);
-            using (var canvas = new GdiPlusCanvas(800, 1000, view, 0))
+            using (var canvas = new SkiaCanvas(800, 1000, view, 0))
             {
                 int drawn = 0;
                 DwgRenderer.RenderLayoutToCanvas(reopened, model, canvas, view, null, null, ref drawn);
                 string png = Path.Combine(dir, "nested.png");
                 canvas.SavePng(png);
-                using (var bitmap = new System.Drawing.Bitmap(png))
+                using (var bitmap = SKBitmap.Decode(png))
                 {
+                    check(bitmap != null, $"Failed to decode PNG {png}");
                     for (int i = 0; i < colors.Length; i++)
                     {
                         var pixel = canvas.WorldToScreen(2, i % 4 * 5 + i / 4 * 25);
                         var color = bitmap.GetPixel((int)pixel.X, (int)pixel.Y);
-                        check((color.ToArgb() & 0xffffff).ToString("X6") == colors[i], $"PNG stroke {i}: {color}");
+                        string hex = $"{color.Red:X2}{color.Green:X2}{color.Blue:X2}";
+                        check(hex == colors[i], $"PNG stroke {i}: {color} ({hex})");
                     }
                 }
             }

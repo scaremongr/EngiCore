@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -15,7 +13,7 @@ using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
 using Newtonsoft.Json.Linq;
-using SysColor = System.Drawing.Color;
+using SkiaSharp;
 
 namespace AiDwgCore
 {
@@ -148,7 +146,7 @@ namespace AiDwgCore
                 int drawnCount = 0;
                 var badges = (showHandles || highlightHandles.Count > 0) ? new List<RenderHandleBadge>() : null;
 
-                using (var canvas = new GdiPlusCanvas(imgW, imgH, bounds, marginPx, unitsPerMm))
+                using (var canvas = new SkiaCanvas(imgW, imgH, bounds, marginPx, unitsPerMm))
                 {
                     if (showGrid)
                         DrawCoordinateGridOverlay(canvas, bounds);
@@ -158,7 +156,7 @@ namespace AiDwgCore
                     if (badges != null && badges.Count > 0)
                         DrawHandleBadgesOverlay(canvas, badges, showAllHandles: showHandles);
 
-                    DrawHeaderWatermark(canvas.RawGraphics, $"Лист: {lay.Name} ({doc.Header.Version})");
+                    DrawHeaderWatermark(canvas.RawCanvas, $"Лист: {lay.Name} ({doc.Header.Version})");
                     canvas.SavePng(outPng);
                 }
 
@@ -418,7 +416,7 @@ namespace AiDwgCore
             int drawnCount = 0;
             var badges = (showHandles || highlightHandles.Count > 0) ? new List<RenderHandleBadge>() : null;
 
-            using (var canvas = new GdiPlusCanvas(imgW, imgH, region, marginPx, unitsPerMm))
+            using (var canvas = new SkiaCanvas(imgW, imgH, region, marginPx, unitsPerMm))
             {
                 if (showGrid)
                     DrawCoordinateGridOverlay(canvas, region);
@@ -432,7 +430,7 @@ namespace AiDwgCore
                 int hDec = regionSpan < 20.0 ? 2 : (regionSpan < 200.0 ? 1 : 0);
                 string Fmt(double v) => Math.Round(v, hDec).ToString(CultureInfo.InvariantCulture);
                 DrawHeaderWatermark(
-                    canvas.RawGraphics,
+                    canvas.RawCanvas,
                     $"Фрагмент: {targetLay.Name} [{Fmt(region.MinX)}, {Fmt(region.MinY)} .. {Fmt(region.MaxX)}, {Fmt(region.MaxY)}]");
                 canvas.SavePng(outputPath);
             }
@@ -1245,7 +1243,7 @@ namespace AiDwgCore
             if (colorOverride.HasValue)
                 return colorOverride.Value;
 
-            bool dark = canvas is GdiPlusCanvas raster && raster.HasDarkBackground;
+            bool dark = canvas is SkiaCanvas raster && raster.HasDarkBackground;
             if (_monochromePlotActive)
                 return dark ? RgbColor.White : new RgbColor(18, 20, 24);
 
@@ -1680,7 +1678,7 @@ namespace AiDwgCore
             }
             else if (ent is Arc arc)
             {
-                double pxPerLocal = (canvas is GdiPlusCanvas gdiA ? gdiA.PixelsPerWorldUnit : 0.0) * scaleApprox;
+                double pxPerLocal = (canvas is SkiaCanvas skA ? skA.PixelsPerWorldUnit : 0.0) * scaleApprox;
                 double rPx = pxPerLocal > 0 ? arc.Radius * pxPerLocal : 100.0;
                 if (pxPerLocal > 0 && rPx < 0.65)
                 {
@@ -1702,7 +1700,7 @@ namespace AiDwgCore
             }
             else if (ent is Circle cir)
             {
-                double pxPerLocal = (canvas is GdiPlusCanvas gdiC ? gdiC.PixelsPerWorldUnit : 0.0) * scaleApprox;
+                double pxPerLocal = (canvas is SkiaCanvas skC ? skC.PixelsPerWorldUnit : 0.0) * scaleApprox;
                 double rPx = pxPerLocal > 0 ? cir.Radius * pxPerLocal : 100.0;
                 if (pxPerLocal > 0 && rPx < 0.65)
                 {
@@ -1722,7 +1720,7 @@ namespace AiDwgCore
             }
             else if (ent is Ellipse el)
             {
-                double pxPerLocal = (canvas is GdiPlusCanvas gdiE ? gdiE.PixelsPerWorldUnit : 0.0) * scaleApprox;
+                double pxPerLocal = (canvas is SkiaCanvas skE ? skE.PixelsPerWorldUnit : 0.0) * scaleApprox;
                 double rMaj = Math.Sqrt(el.MajorAxisEndPoint.X * el.MajorAxisEndPoint.X + el.MajorAxisEndPoint.Y * el.MajorAxisEndPoint.Y);
                 double rPx = pxPerLocal > 0 ? rMaj * pxPerLocal : 100.0;
                 if (pxPerLocal > 0 && rPx < 0.65)
@@ -1747,7 +1745,7 @@ namespace AiDwgCore
             }
             else if (ent is Spline spl)
             {
-                double pxPerLocal = (canvas is GdiPlusCanvas gdiS ? gdiS.PixelsPerWorldUnit : 0.0) * scaleApprox;
+                double pxPerLocal = (canvas is SkiaCanvas skS ? skS.PixelsPerWorldUnit : 0.0) * scaleApprox;
                 double spanPx = 200.0;
                 if (pxPerLocal > 0 && spl.ControlPoints != null && spl.ControlPoints.Count >= 2)
                 {
@@ -3098,9 +3096,9 @@ namespace AiDwgCore
             return box;
         }
 
-        internal static void DrawCoordinateGridOverlay(GdiPlusCanvas canvas, Box2D bounds)
+        internal static void DrawCoordinateGridOverlay(SkiaCanvas canvas, Box2D bounds)
         {
-            var g = canvas.RawGraphics;
+            var g = canvas.RawCanvas;
             double span = Math.Max(bounds.Width, bounds.Height);
             double rawStep = span / 8.0;
             double mag = Math.Pow(10.0, Math.Floor(Math.Log10(Math.Max(1e-5, rawStep))));
@@ -3108,23 +3106,25 @@ namespace AiDwgCore
             double step = (norm <= 1.5 ? 1.0 : (norm <= 3.5 ? 2.5 : (norm <= 7.5 ? 5.0 : 10.0))) * mag;
             int dec = step < 0.01 ? 3 : (step < 0.1 ? 2 : (step < 1.0 ? 1 : 0));
 
-            using (var gridPen = new Pen(SysColor.FromArgb(52, 100, 140, 190), 1f) { DashStyle = DashStyle.Dot })
-            using (var font = new Font("Consolas", 8f, FontStyle.Bold))
-            using (var labelBg = new SolidBrush(SysColor.FromArgb(205, 255, 255, 255)))
-            using (var labelBrush = new SolidBrush(SysColor.FromArgb(215, 45, 70, 110)))
+            using (var dotEffect = SKPathEffect.CreateDash(new[] { 1.5f, 3.0f }, 0f))
+            using (var gridPen = new SKPaint { Color = new SKColor(100, 140, 190, 52), StrokeWidth = 1f, Style = SKPaintStyle.Stroke, PathEffect = dotEffect })
+            using (var font = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: true), 10.5f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+            using (var labelBg = new SKPaint { Color = new SKColor(255, 255, 255, 205), Style = SKPaintStyle.Fill })
+            using (var labelBrush = new SKPaint { Color = new SKColor(45, 70, 110, 215), Style = SKPaintStyle.Fill, IsAntialias = true })
             {
+                float textH = SkiaCanvas.MeasureTextHeight(font);
                 double startX = Math.Ceiling(bounds.MinX / step) * step;
                 for (double x = startX; x <= bounds.MaxX + step * 1e-6; x += step)
                 {
                     var pTop = canvas.WorldToScreen(x, bounds.MaxY);
                     var pBot = canvas.WorldToScreen(x, bounds.MinY);
-                    g.DrawLine(gridPen, pTop.X, pTop.Y, pBot.X, pBot.Y);
+                    g.DrawLine(pTop.X, pTop.Y, pBot.X, pBot.Y, gridPen);
                     string lbl = Math.Round(x, dec).ToString(CultureInfo.InvariantCulture);
-                    var sz = g.MeasureString(lbl, font);
-                    float lx = Math.Max(2f, Math.Min(canvas.ImageWidth - sz.Width - 2f, pBot.X - sz.Width * 0.5f));
-                    float ly = Math.Min(canvas.ImageHeight - sz.Height - 2f, pBot.Y + 2f);
-                    g.FillRectangle(labelBg, lx - 1f, ly, sz.Width + 2f, sz.Height);
-                    g.DrawString(lbl, font, labelBrush, lx, ly);
+                    float w = font.MeasureText(lbl);
+                    float lx = Math.Max(2f, Math.Min(canvas.ImageWidth - w - 2f, pBot.X - w * 0.5f));
+                    float ly = Math.Min(canvas.ImageHeight - textH - 2f, pBot.Y + 2f);
+                    g.DrawRect(SKRect.Create(lx - 1f, ly, w + 2f, textH), labelBg);
+                    SkiaCanvas.DrawTextTopLeft(g, lbl, font, labelBrush, lx, ly);
                 }
 
                 double startY = Math.Ceiling(bounds.MinY / step) * step;
@@ -3132,33 +3132,35 @@ namespace AiDwgCore
                 {
                     var pLeft = canvas.WorldToScreen(bounds.MinX, y);
                     var pRight = canvas.WorldToScreen(bounds.MaxX, y);
-                    g.DrawLine(gridPen, pLeft.X, pLeft.Y, pRight.X, pRight.Y);
+                    g.DrawLine(pLeft.X, pLeft.Y, pRight.X, pRight.Y, gridPen);
                     string lbl = Math.Round(y, dec).ToString(CultureInfo.InvariantCulture);
-                    var sz = g.MeasureString(lbl, font);
-                    float ly = Math.Max(2f, Math.Min(canvas.ImageHeight - sz.Height - 18f, pLeft.Y - sz.Height * 0.5f));
-                    g.FillRectangle(labelBg, 2f, ly, sz.Width + 2f, sz.Height);
-                    g.DrawString(lbl, font, labelBrush, 3f, ly);
+                    float w = font.MeasureText(lbl);
+                    float ly = Math.Max(2f, Math.Min(canvas.ImageHeight - textH - 18f, pLeft.Y - textH * 0.5f));
+                    g.DrawRect(SKRect.Create(2f, ly, w + 2f, textH), labelBg);
+                    SkiaCanvas.DrawTextTopLeft(g, lbl, font, labelBrush, 3f, ly);
                 }
             }
         }
 
-        internal static void DrawHandleBadgesOverlay(GdiPlusCanvas canvas, List<RenderHandleBadge> badges, bool showAllHandles = true)
+        internal static void DrawHandleBadgesOverlay(SkiaCanvas canvas, List<RenderHandleBadge> badges, bool showAllHandles = true)
         {
-            var g = canvas.RawGraphics;
-            var occupiedScreenBoxes = new List<RectangleF>();
+            var g = canvas.RawCanvas;
+            var occupiedScreenBoxes = new List<SKRect>();
 
             // Highlighted handles always draw first!
             var ordered = badges.OrderByDescending(b => b.Highlighted).ToList();
 
-            using (var font = new Font("Consolas", 8.0f, FontStyle.Bold))
-            using (var normBg = new SolidBrush(SysColor.FromArgb(205, 240, 246, 255)))
-            using (var normBorder = new Pen(SysColor.FromArgb(180, 60, 110, 185), 1f))
-            using (var normFg = new SolidBrush(SysColor.FromArgb(245, 20, 55, 120)))
-            using (var hiBg = new SolidBrush(SysColor.FromArgb(230, 255, 230, 242)))
-            using (var hiBorder = new Pen(SysColor.FromArgb(235, 215, 0, 110), 1.6f))
-            using (var hiFg = new SolidBrush(SysColor.FromArgb(255, 170, 0, 85)))
-            using (var haloPen = new Pen(SysColor.FromArgb(190, 225, 0, 120), 1.8f) { DashStyle = DashStyle.Dash })
+            using (var font = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: true), 10.5f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+            using (var normBg = new SKPaint { Color = new SKColor(240, 246, 255, 205), Style = SKPaintStyle.Fill })
+            using (var normBorder = new SKPaint { Color = new SKColor(60, 110, 185, 180), StrokeWidth = 1f, Style = SKPaintStyle.Stroke })
+            using (var normFg = new SKPaint { Color = new SKColor(20, 55, 120, 245), Style = SKPaintStyle.Fill, IsAntialias = true })
+            using (var hiBg = new SKPaint { Color = new SKColor(255, 230, 242, 230), Style = SKPaintStyle.Fill })
+            using (var hiBorder = new SKPaint { Color = new SKColor(215, 0, 110, 235), StrokeWidth = 1.6f, Style = SKPaintStyle.Stroke })
+            using (var hiFg = new SKPaint { Color = new SKColor(170, 0, 85, 255), Style = SKPaintStyle.Fill, IsAntialias = true })
+            using (var haloDash = SKPathEffect.CreateDash(new[] { 5f, 3f }, 0f))
+            using (var haloPen = new SKPaint { Color = new SKColor(225, 0, 120, 190), StrokeWidth = 1.8f, Style = SKPaintStyle.Stroke, PathEffect = haloDash })
             {
+                float textH = SkiaCanvas.MeasureTextHeight(font);
                 int drawnBadges = 0;
                 foreach (var b in ordered)
                 {
@@ -3169,9 +3171,9 @@ namespace AiDwgCore
                     {
                         var tl = canvas.WorldToScreen(b.WorldBox.MinX, b.WorldBox.MaxY);
                         var br = canvas.WorldToScreen(b.WorldBox.MaxX, b.WorldBox.MinY);
-                        g.DrawRectangle(haloPen,
+                        g.DrawRect(SKRect.Create(
                             Math.Min(tl.X, br.X) - 4f, Math.Min(tl.Y, br.Y) - 4f,
-                            Math.Max(8f, Math.Abs(br.X - tl.X) + 8f), Math.Max(8f, Math.Abs(br.Y - tl.Y) + 8f));
+                            Math.Max(8f, Math.Abs(br.X - tl.X) + 8f), Math.Max(8f, Math.Abs(br.Y - tl.Y) + 8f)), haloPen);
                     }
 
                     var pt = canvas.WorldToScreen(b.WorldAnchor);
@@ -3179,30 +3181,31 @@ namespace AiDwgCore
                         continue;
 
                     string tag = "#" + b.Handle;
-                    var sz = g.MeasureString(tag, font);
-                    var rect = new RectangleF(pt.X + 3f, pt.Y - sz.Height - 2f, sz.Width + 4f, sz.Height + 2f);
+                    float textW = font.MeasureText(tag);
+                    var rect = SKRect.Create(pt.X + 3f, pt.Y - textH - 2f, textW + 4f, textH + 2f);
 
                     if (!b.Highlighted && occupiedScreenBoxes.Any(r => r.IntersectsWith(rect)))
                         continue;
 
                     occupiedScreenBoxes.Add(rect);
-                    g.FillRectangle(b.Highlighted ? hiBg : normBg, rect);
-                    g.DrawRectangle(b.Highlighted ? hiBorder : normBorder, rect.X, rect.Y, rect.Width, rect.Height);
-                    g.DrawString(tag, font, b.Highlighted ? hiFg : normFg, rect.X + 2f, rect.Y + 1f);
+                    g.DrawRect(rect, b.Highlighted ? hiBg : normBg);
+                    g.DrawRect(rect, b.Highlighted ? hiBorder : normBorder);
+                    SkiaCanvas.DrawTextTopLeft(g, tag, font, b.Highlighted ? hiFg : normFg, rect.Left + 2f, rect.Top + 1f);
                     drawnBadges++;
                 }
             }
         }
 
-        private static void DrawHeaderWatermark(Graphics g, string text)
+        private static void DrawHeaderWatermark(SKCanvas g, string text)
         {
-            using (var hf = new Font("Segoe UI", 9f, FontStyle.Bold))
-            using (var bg = new SolidBrush(SysColor.FromArgb(200, 255, 255, 255)))
-            using (var hb = new SolidBrush(SysColor.FromArgb(175, 65, 75, 92)))
+            using (var hf = new SKFont(SkiaCanvas.ResolveUiTypeface(bold: true, mono: false), 12.0f) { Subpixel = true, Edging = SKFontEdging.Antialias })
+            using (var bg = new SKPaint { Color = new SKColor(255, 255, 255, 200), Style = SKPaintStyle.Fill })
+            using (var hb = new SKPaint { Color = new SKColor(65, 75, 92, 175), Style = SKPaintStyle.Fill, IsAntialias = true })
             {
-                var sz = g.MeasureString(text, hf);
-                g.FillRectangle(bg, 6f, 4f, sz.Width + 6f, sz.Height + 2f);
-                g.DrawString(text, hf, hb, 8f, 5f);
+                float w = hf.MeasureText(text);
+                float h = SkiaCanvas.MeasureTextHeight(hf);
+                g.DrawRect(SKRect.Create(6f, 4f, w + 6f, h + 2f), bg);
+                SkiaCanvas.DrawTextTopLeft(g, text, hf, hb, 8f, 5f);
             }
         }
 

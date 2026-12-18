@@ -58,6 +58,7 @@ void AiToolCatalog::refreshFromService()
             QStringLiteral("inspect_excel_structure"),
             QStringLiteral("inspect_dwg"),
             QStringLiteral("engineering_calc"),
+            QStringLiteral("run_engineering_calc"),
             QStringLiteral("ask_user_options"),
             QStringLiteral("web_search"),
             QStringLiteral("search_web_images"),

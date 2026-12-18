@@ -8,11 +8,23 @@
 #include <QList>
 #include <QPair>
 #include <QString>
+#include <QStringList>
 #include <functional>
 
 struct AiNextVersionInfo {
     QString versionInt;
     QString versionExt;
+};
+
+struct AICORE_EXPORT AiMechanical3dAdapterInfo {
+    bool available = false;
+    QString backendKind = QStringLiteral("none"); // "freecad_cli" | "occt_cli" | "custom_cli" | "none"
+    QString executablePath;
+    QString source = QStringLiteral("none");      // "override" | "env" | "path" | "standard_install" | "none"
+    QStringList searchedLocations;
+    QString diagnostic;
+
+    QJsonObject toJson() const;
 };
 
 /// Native C++/Qt engine for end-to-end engineering automation:
@@ -44,6 +56,10 @@ public:
     static QJsonObject buildExpertiseResponseDocx(const QJsonObject &args);
     static QJsonObject inspectPdfBooklet(const QJsonObject &args);
     static QJsonObject mergePdfFiles(const QJsonObject &args);
+
+    static AiMechanical3dAdapterInfo detectMechanical3dCliAdapter(const QString &overridePath = QString(),
+                                                                  bool skipSystemDiscovery = false);
+    static QJsonObject inspectOrConvertStepIges(const QJsonObject &args);
 
     static QString defaultTempDir();
     static QJsonObject uploadAndApplyMetadata(const QString &filePath, const QJsonObject &args);

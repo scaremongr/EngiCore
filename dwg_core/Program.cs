@@ -18,8 +18,16 @@ namespace AiDwgCore
 {
     internal static class Program
     {
+        internal static void EnsureEncodingsRegistered()
+        {
+#if NET8_0_OR_GREATER
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+#endif
+        }
+
         private static int Main(string[] args)
         {
+            EnsureEncodingsRegistered();
             Console.InputEncoding = Encoding.UTF8;
             Console.OutputEncoding = Encoding.UTF8;
 
