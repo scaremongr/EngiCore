@@ -1,9 +1,11 @@
 #include "AiAgentService.h"
 #include "AiBimEngine.h"
+#include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
+#include "AiToolCancellation.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiCrossSourceLinker.h"
@@ -21,7 +23,9 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -51,6 +55,7 @@ private slots:
     void testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip();
     void testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg();
     void testBim3d03Ifc3dHeadlessMultiViewVisionRenderer();
+    void testBim3d04OptionalStepIgesCliAdapterMockAndMissingGuard();
     void testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural();
 };
 
@@ -1980,6 +1985,354 @@ void tst_AiEng::testOrch01DeterministicCalculatorsThermalEomHydraulicAndPrelimin
         roCtx);
     QVERIFY(!toolErr.value(QStringLiteral("ok")).toBool());
     QCOMPARE(toolErr.value(QStringLiteral("result")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("incomplete_inputs"));
+}
+
+void tst_AiEng::testBim3d04OptionalStepIgesCliAdapterMockAndMissingGuard()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString stepPath = tmp.filePath(QStringLiteral("flange.stp"));
+    QString stepErr;
+    QVERIFY2(AiIfcSyntheticCorpus::writeMechanicalStepAp214(stepPath, &stepErr), qPrintable(stepErr));
+
+    const QString ifcPath = tmp.filePath(QStringLiteral("model.ifc"));
+    QString ifcErr;
+    QVERIFY2(AiIfcSyntheticCorpus::writeSyntheticIfc4(ifcPath, &ifcErr), qPrintable(ifcErr));
+
+    const QString txtPath = tmp.filePath(QStringLiteral("notes.txt"));
+    {
+        QFile tf(txtPath);
+        QVERIFY(tf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        tf.write("not a 3d CAD file\n");
+    }
+
+    const QString igsPath = tmp.filePath(QStringLiteral("flange.igs"));
+    {
+        QFile igf(igsPath);
+        QVERIFY(igf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        igf.write("Synthetic IGES 5.3 flange model                                         S0000001\n");
+        igf.write("1H,,1H;,8Hflange.s,8Hflange.i,16HAiCoreSynthetic,16H5.3 (IGES 5.3),   G0000001\n");
+        igf.write("S      1G      1D      0P      0                                        T0000001\n");
+    }
+
+    auto writeExecScript = [&](const QString &baseName, const QByteArray &winCmd, const QByteArray &unixSh) -> QString {
+#ifdef Q_OS_WIN
+        Q_UNUSED(unixSh);
+        const QString p = tmp.filePath(baseName + QStringLiteral(".cmd"));
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+        f.write(winCmd);
+        f.close();
+        return p;
+#else
+        Q_UNUSED(winCmd);
+        const QString p = tmp.filePath(baseName + QStringLiteral(".sh"));
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+        f.write(unixSh);
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                         QFileDevice::ReadUser | QFileDevice::ExeUser |
+                         QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                         QFileDevice::ReadOther | QFileDevice::ExeOther);
+        return p;
+#endif
+    };
+
+    const QString mockOkCli = writeExecScript(
+        QStringLiteral("mock_occt_ok"),
+        QByteArrayLiteral(
+            "@echo off\r\n"
+            "if \"%AICORE_MECH3D_MODE%\"==\"convert_to_stl\" (\r\n"
+            "  if not \"%AICORE_MECH3D_OUTPUT%\"==\"\" (\r\n"
+            "    >\"%AICORE_MECH3D_OUTPUT%\" echo solid mock_flange\r\n"
+            "    >>\"%AICORE_MECH3D_OUTPUT%\" echo endsolid mock_flange\r\n"
+            "  )\r\n"
+            ")\r\n"
+            ">\"%AICORE_MECH3D_RESULT%\" echo {\"schema\":\"STEP_AP214\",\"solids_count\":2,\"parts_count\":3,\"faces_count\":18,\"volume_mm3\":12500.5,\"surface_area_mm2\":4200.0,\"bbox_mm\":{\"min\":[0,0,0],\"max\":[120,80,60]},\"parts\":[{\"name\":\"ValveBody\",\"solids\":1},{\"name\":\"Flange\",\"solids\":1}]}\r\n"
+            "exit /b 0\r\n"),
+        QByteArrayLiteral(
+            "#!/bin/sh\n"
+            "if [ \"$AICORE_MECH3D_MODE\" = \"convert_to_stl\" ] && [ -n \"$AICORE_MECH3D_OUTPUT\" ]; then\n"
+            "  printf 'solid mock_flange\\nendsolid mock_flange\\n' > \"$AICORE_MECH3D_OUTPUT\"\n"
+            "fi\n"
+            "cat > \"$AICORE_MECH3D_RESULT\" <<'EOF'\n"
+            "{\"schema\":\"STEP_AP214\",\"solids_count\":2,\"parts_count\":3,\"faces_count\":18,\"volume_mm3\":12500.5,\"surface_area_mm2\":4200.0,\"bbox_mm\":{\"min\":[0,0,0],\"max\":[120,80,60]},\"parts\":[{\"name\":\"ValveBody\",\"solids\":1},{\"name\":\"Flange\",\"solids\":1}]}\n"
+            "EOF\n"));
+    QVERIFY(!mockOkCli.isEmpty());
+
+    const QString mockFailCli = writeExecScript(
+        QStringLiteral("mock_occt_fail"),
+        QByteArrayLiteral("@echo off\r\necho mock occt failure >&2\r\nexit /b 42\r\n"),
+        QByteArrayLiteral("#!/bin/sh\necho mock occt failure >&2\nexit 42\n"));
+    QVERIFY(!mockFailCli.isEmpty());
+
+    const QString mockNoOutCli = writeExecScript(
+        QStringLiteral("mock_occt_noout"),
+        QByteArrayLiteral(
+            "@echo off\r\n"
+            ">\"%AICORE_MECH3D_RESULT%\" echo {\"schema\":\"STEP_AP214\",\"solids_count\":1}\r\n"
+            "exit /b 0\r\n"),
+        QByteArrayLiteral(
+            "#!/bin/sh\n"
+            "printf '{\"schema\":\"STEP_AP214\",\"solids_count\":1}\\n' > \"$AICORE_MECH3D_RESULT\"\n"));
+    QVERIFY(!mockNoOutCli.isEmpty());
+
+    const QString mockSlowCli = writeExecScript(
+        QStringLiteral("mock_occt_slow"),
+        QByteArrayLiteral(
+            "@echo off\r\n"
+            "ping -n 8 127.0.0.1 >nul 2>&1\r\n"
+            ">\"%AICORE_MECH3D_RESULT%\" echo {\"schema\":\"STEP_AP214\",\"solids_count\":1}\r\n"),
+        QByteArrayLiteral(
+            "#!/bin/sh\n"
+            "sleep 5\n"
+            "printf '{\"schema\":\"STEP_AP214\",\"solids_count\":1}\\n' > \"$AICORE_MECH3D_RESULT\"\n"));
+    QVERIFY(!mockSlowCli.isEmpty());
+
+    // 1. Policy descriptor, effect classification, and group routing checks
+    QVERIFY(AiToolAccessPolicy::hasCoreDescriptor(QStringLiteral("inspect_step_iges")));
+    QCOMPARE(AiToolAccessPolicy::evaluateEffects(
+                 QStringLiteral("inspect_step_iges"),
+                 QJsonObject{{QStringLiteral("mode"), QStringLiteral("capabilities")}}),
+             AiToolEffects(AiToolEffect::None));
+    const AiToolEffects inspectEffects = AiToolAccessPolicy::evaluateEffects(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("inspect")}});
+    QVERIFY(inspectEffects.testFlag(AiToolEffect::ExternalProcess));
+    QVERIFY(!inspectEffects.testFlag(AiToolEffect::ExportFile));
+    const AiToolEffects convertEffects = AiToolAccessPolicy::evaluateEffects(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("convert_to_stl")}});
+    QVERIFY(convertEffects.testFlag(AiToolEffect::ExternalProcess));
+    QVERIFY(convertEffects.testFlag(AiToolEffect::ExportFile));
+    QVERIFY(AiAgentService::detectToolGroupsForContext(
+                QStringLiteral("Проверь геометрию клапана STEP"),
+                {QStringLiteral("stp")})
+                .contains(QStringLiteral("bim")));
+
+    // 2. Missing/disabled CLI adapter detection diagnostics
+    const AiMechanical3dAdapterInfo disabledInfo = AiCadOfficeEngine::detectMechanical3dCliAdapter(QStringLiteral("__none__"), true);
+    QVERIFY(!disabledInfo.available);
+    QCOMPARE(disabledInfo.backendKind, QStringLiteral("none"));
+    QCOMPARE(disabledInfo.source, QStringLiteral("override"));
+    QVERIFY(!disabledInfo.diagnostic.isEmpty());
+
+    const QString nonexistentCli = tmp.filePath(QStringLiteral("nonexistent_freecad_cli.exe"));
+    const AiMechanical3dAdapterInfo missingInfo = AiCadOfficeEngine::detectMechanical3dCliAdapter(nonexistentCli, true);
+    QVERIFY(!missingInfo.available);
+    QCOMPARE(missingInfo.backendKind, QStringLiteral("none"));
+    QVERIFY(!missingInfo.diagnostic.isEmpty());
+
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // capabilities succeeds under read-only context even when disabled
+    const QJsonObject capsDisabled = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("capabilities")},
+            {QStringLiteral("adapter_cli_path"), QStringLiteral("__none__")},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        roCtx);
+    QVERIFY(capsDisabled.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!capsDisabled.value(QStringLiteral("result")).toObject().value(QStringLiteral("available")).toBool());
+
+    // inspect under read-only context must be rejected by access policy (ExternalProcess)
+    const QJsonObject roInspectDenied = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        roCtx);
+    QVERIFY(!roInspectDenied.value(QStringLiteral("ok")).toBool());
+    QVERIFY(roInspectDenied.value(QStringLiteral("denied")).toBool());
+    QCOMPARE(roInspectDenied.value(QStringLiteral("denial_code")).toString(), QStringLiteral("external_process_forbidden"));
+
+    // missing external adapter on inspect returns adapter_unavailable with sniffed STEP header
+    const QJsonObject unavailableRes = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("adapter_cli_path"), nonexistentCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY(!unavailableRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(unavailableRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("adapter_unavailable"));
+    QCOMPARE(unavailableRes.value(QStringLiteral("detected_header_format")).toString(), QStringLiteral("step_ap214"));
+
+    // 3. Working mock CLI roundtrips (capabilities, STEP AP214 inspect, IGES 5.3 inspect, convert_to_stl)
+    const QJsonObject capsOk = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("capabilities")},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        roCtx);
+    QVERIFY(capsOk.value(QStringLiteral("ok")).toBool());
+    const QJsonObject capsOkRes = capsOk.value(QStringLiteral("result")).toObject();
+    QVERIFY(capsOkRes.value(QStringLiteral("available")).toBool());
+    QCOMPARE(capsOkRes.value(QStringLiteral("backend_kind")).toString(), QStringLiteral("occt_cli"));
+    QCOMPARE(capsOkRes.value(QStringLiteral("source")).toString(), QStringLiteral("override"));
+
+    const QJsonObject stepInspect = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY2(stepInspect.value(QStringLiteral("ok")).toBool(), qPrintable(stepInspect.value(QStringLiteral("error")).toString()));
+    const QJsonObject stepRes = stepInspect.value(QStringLiteral("result")).toObject();
+    QCOMPARE(stepRes.value(QStringLiteral("mode")).toString(), QStringLiteral("inspect"));
+    QCOMPARE(stepRes.value(QStringLiteral("detected_header_format")).toString(), QStringLiteral("step_ap214"));
+    QCOMPARE(stepRes.value(QStringLiteral("solids_count")).toInt(), 2);
+    QCOMPARE(stepRes.value(QStringLiteral("parts_count")).toInt(), 3);
+    QCOMPARE(stepRes.value(QStringLiteral("faces_count")).toInt(), 18);
+    QCOMPARE(stepRes.value(QStringLiteral("parts")).toArray().size(), 2);
+
+    const QJsonObject igesInspect = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), igsPath},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY2(igesInspect.value(QStringLiteral("ok")).toBool(), qPrintable(igesInspect.value(QStringLiteral("error")).toString()));
+    QCOMPARE(igesInspect.value(QStringLiteral("result")).toObject().value(QStringLiteral("detected_header_format")).toString(),
+             QStringLiteral("iges_5_3"));
+
+    const QString outStlPath = tmp.filePath(QStringLiteral("exported_flange.stl"));
+    const QJsonObject stlConv = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("convert_to_stl")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("output_path"), outStlPath},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY2(stlConv.value(QStringLiteral("ok")).toBool(), qPrintable(stlConv.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo::exists(outStlPath));
+    QVERIFY(QFileInfo(outStlPath).size() > 0);
+    QCOMPARE(stlConv.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString(),
+             QFileInfo(outStlPath).absoluteFilePath());
+
+    // 4. Error inputs and failing/silent adapter guards
+    const QJsonObject missingSrc = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("missing.step"))},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY(!missingSrc.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(missingSrc.value(QStringLiteral("error_code")).toString(), QStringLiteral("missing_source"));
+
+    const QJsonObject badExt = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), txtPath},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY(!badExt.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(badExt.value(QStringLiteral("error_code")).toString(), QStringLiteral("unsupported_format"));
+
+    const QJsonObject ifcGuard = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("adapter_cli_path"), mockOkCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY(!ifcGuard.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(ifcGuard.value(QStringLiteral("error_code")).toString(), QStringLiteral("use_native_ifc_engine"));
+
+    const QJsonObject badMode = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("remesh_invalid")},
+            {QStringLiteral("file_path"), stepPath}
+        },
+        trustedCtx);
+    QVERIFY(!badMode.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(badMode.value(QStringLiteral("error_code")).toString(), QStringLiteral("unsupported_mode"));
+
+    const QJsonObject failExit = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("adapter_cli_path"), mockFailCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY(!failExit.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(failExit.value(QStringLiteral("error_code")).toString(), QStringLiteral("adapter_failed"));
+    QCOMPARE(failExit.value(QStringLiteral("exit_code")).toInt(), 42);
+
+    const QJsonObject missingOut = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("convert_to_stl")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("never_written.stl"))},
+            {QStringLiteral("adapter_cli_path"), mockNoOutCli},
+            {QStringLiteral("skip_system_discovery"), true}
+        },
+        trustedCtx);
+    QVERIFY(!missingOut.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(missingOut.value(QStringLiteral("error_code")).toString(), QStringLiteral("missing_output"));
+
+    // 5. Timeout and pre-cancelled execution guards
+    QElapsedTimer timer;
+    timer.start();
+    const QJsonObject timedOut = svc.executeTool(
+        QStringLiteral("inspect_step_iges"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), stepPath},
+            {QStringLiteral("adapter_cli_path"), mockSlowCli},
+            {QStringLiteral("skip_system_discovery"), true},
+            {QStringLiteral("timeout_ms"), 400}
+        },
+        trustedCtx);
+    QVERIFY(!timedOut.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(timedOut.value(QStringLiteral("error_code")).toString(), QStringLiteral("timeout"));
+    QVERIFY(timedOut.value(QStringLiteral("process_terminated")).toBool());
+    QVERIFY(timer.elapsed() < 5000);
+
+    std::atomic_bool cancelFlag{true};
+    const AiToolCancelScope cancelScope(&cancelFlag);
+    const QJsonObject canceledRes = AiCadOfficeEngine::inspectOrConvertStepIges(QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("inspect")},
+        {QStringLiteral("file_path"), stepPath},
+        {QStringLiteral("adapter_cli_path"), mockOkCli},
+        {QStringLiteral("skip_system_discovery"), true}
+    });
+    QVERIFY(!canceledRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(canceledRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("cancelled"));
 }
 
 QTEST_MAIN(tst_AiEng)

@@ -436,6 +436,7 @@ function Test-AiCoreConfiguration {
         'testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip',
         'testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg',
         'testBim3d03Ifc3dHeadlessMultiViewVisionRenderer',
+        'testBim3d04OptionalStepIgesCliAdapterMockAndMissingGuard',
         'testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
