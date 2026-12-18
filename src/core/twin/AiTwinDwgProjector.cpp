@@ -377,6 +377,12 @@ bool AiTwinDwgProjector::project(const AiBuildingIr &ir,
     const QString vk = opts.viewKind.trimmed().isEmpty()
         ? QStringLiteral("plan")
         : opts.viewKind.trimmed().toLower();
+    if (AiMechAssemblyProjector::isMechDomain(ir.effectiveDomain())) {
+        if (vk == QLatin1String("plan") && !AiMechAssemblyProjector::hasRichMechanicalFeatures(ir)) {
+            return projectPlan(ir, opts, sceneOut, overrides, errOut);
+        }
+        return AiMechAssemblyProjector().project(ir, opts, sceneOut, overrides, errOut);
+    }
     if (vk == QLatin1String("plan")) {
         return projectPlan(ir, opts, sceneOut, overrides, errOut);
     }
@@ -423,7 +429,12 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
     const QString cleanView = opts.viewKind.trimmed().isEmpty()
         ? QStringLiteral("plan")
         : opts.viewKind.trimmed().toLower();
-    if (cleanView != QLatin1String("plan")) {
+    if (cleanView != QLatin1String("plan") &&
+        !(AiMechAssemblyProjector::isMechDomain(ir.effectiveDomain()) &&
+          (cleanView == QLatin1String("assembly") ||
+           cleanView == QLatin1String("front") ||
+           cleanView == QLatin1String("side") ||
+           cleanView == QLatin1String("side_section")))) {
         if (errOut) {
             *errOut = QStringLiteral("Неподдерживаемый тип проекции '%1' для AiTwinDwgProjector::projectPlan (ожидается 'plan').")
                           .arg(opts.viewKind);
@@ -448,6 +459,12 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
     }
 
     if (!ir.isAecDomain()) {
+        if (AiMechAssemblyProjector::isMechDomain(ir.effectiveDomain()) &&
+            AiMechAssemblyProjector::hasRichMechanicalFeatures(ir)) {
+            AiTwinProjectionOptions effOpts = opts;
+            effOpts.failOnValidationErrors = false;
+            return AiMechAssemblyProjector().project(ir, effOpts, sceneOut, overrides, errOut);
+        }
         return projectGenericNonAec(ir, opts, sceneOut, overrides, errOut);
     }
 
@@ -1399,16 +1416,14 @@ void translateSceneX(AiLayout2dScene &scene, double dx)
     }
     for (AiLayoutSpecialElement2d &sp : scene.specialElements) {
         translateRectX(sp.boundsMm, dx);
-        if (sp.props.contains(QStringLiteral("pos"))) {
-            const QJsonArray pArr = sp.props.value(QStringLiteral("pos")).toArray();
-            if (pArr.size() >= 2) {
-                sp.props.insert(QStringLiteral("pos"), QJsonArray{pArr.at(0).toDouble() + dx, pArr.at(1).toDouble()});
-            }
-        }
-        if (sp.props.contains(QStringLiteral("leader_to"))) {
-            const QJsonArray lArr = sp.props.value(QStringLiteral("leader_to")).toArray();
-            if (lArr.size() >= 2) {
-                sp.props.insert(QStringLiteral("leader_to"), QJsonArray{lArr.at(0).toDouble() + dx, lArr.at(1).toDouble()});
+        static const char *const kPointKeys[] = {"pos", "leader_to", "center", "start", "end", "target", "shelf"};
+        for (const char *pk : kPointKeys) {
+            const QString key = QLatin1String(pk);
+            if (sp.props.contains(key)) {
+                const QJsonArray pArr = sp.props.value(key).toArray();
+                if (pArr.size() >= 2) {
+                    sp.props.insert(key, QJsonArray{pArr.at(0).toDouble() + dx, pArr.at(1).toDouble()});
+                }
             }
         }
         if (sp.props.contains(QStringLiteral("points"))) {
@@ -1430,11 +1445,14 @@ void translateSceneX(AiLayout2dScene &scene, double dx)
 
 QJsonArray paddedBBoxJson(const AiRectMm &b, double padMm = 300.0)
 {
+    const double effPad = (b.isValid() && std::max(b.widthMm(), b.depthMm()) < 2500.0)
+        ? std::max(8.0, std::max(b.widthMm(), b.depthMm()) * 0.08)
+        : padMm;
     return QJsonArray{
-        b.minX - padMm,
-        b.minY - padMm,
-        b.maxX + padMm,
-        b.maxY + padMm
+        b.minX - effPad,
+        b.minY - effPad,
+        b.maxX + effPad,
+        b.maxY + effPad
     };
 }
 
@@ -1456,13 +1474,23 @@ QJsonObject AiTwinMultiViewBundle::toDwgBuilderRequestJson(const QString &output
                                                              bool alsoRenderPreview) const
 {
     QJsonArray layoutScenesArr;
+    bool hasMechViews = false;
     for (const AiTwinProjectedView &v : views) {
         layoutScenesArr.append(v.scene.toLayoutSceneJson());
+        const QString vkLow = v.viewKind.trimmed().toLower();
+        if (vkLow == QLatin1String("front") ||
+            vkLow == QLatin1String("side") ||
+            vkLow == QLatin1String("side_section") ||
+            vkLow == QLatin1String("assembly")) {
+            hasMechViews = true;
+        }
     }
 
     const QString scaleLabel = cadx02_detail::formatScaleLabel(commonScaleDenom > 0.0 ? commonScaleDenom : 100.0);
     const QString prof = standardsProfile.trimmed().isEmpty() ? QStringLiteral("RU_GOST") : standardsProfile.trimmed();
     const bool singleSheet = (layoutMode.trimmed().compare(QLatin1String("single_sheet"), Qt::CaseInsensitive) == 0);
+    const bool isRuProf = prof.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive);
+    const bool isAsmeProf = prof.startsWith(QLatin1String("ASME"), Qt::CaseInsensitive);
 
     QJsonArray sheetsArr;
     if (singleSheet) {
@@ -1476,17 +1504,23 @@ QJsonObject AiTwinMultiViewBundle::toDwgBuilderRequestJson(const QString &output
                 {QStringLiteral("show_border"), true}
             });
         }
+        const QString defaultFmt = hasMechViews
+            ? (isAsmeProf ? QStringLiteral("ANSI_B") : QStringLiteral("A3"))
+            : QStringLiteral("A1");
         const QString fmt = (!preferredSheetFormat.trimmed().isEmpty() &&
                              preferredSheetFormat.trimmed().compare(QLatin1String("AUTO"), Qt::CaseInsensitive) != 0)
             ? preferredSheetFormat.trimmed().toUpper()
-            : QStringLiteral("A1");
+            : defaultFmt;
+        const QString sheetTitle = hasMechViews
+            ? (isRuProf ? QStringLiteral("Сборочный чертёж") : QStringLiteral("Assembly Drawing"))
+            : QStringLiteral("Разрез и фасады");
         QJsonObject sh{
-            {QStringLiteral("name"), QStringLiteral("Разрез и фасады")},
+            {QStringLiteral("name"), sheetTitle},
             {QStringLiteral("sheet"), QStringLiteral("1")},
             {QStringLiteral("format"), fmt},
             {QStringLiteral("landscape"), true},
             {QStringLiteral("scale"), scaleLabel},
-            {QStringLiteral("drawing_title"), QStringLiteral("Разрез и фасады")},
+            {QStringLiteral("drawing_title"), sheetTitle},
             {QStringLiteral("standard_profile"), prof},
             {QStringLiteral("viewports"), viewportsArr}
         };
@@ -1563,6 +1597,11 @@ bool AiTwinDwgProjector::projectSection(const AiBuildingIr &ir,
             }
             return false;
         }
+    }
+    if (AiMechAssemblyProjector::isMechDomain(ir.effectiveDomain())) {
+        AiTwinProjectionOptions effOpts = opts;
+        effOpts.failOnValidationErrors = false;
+        return AiMechAssemblyProjector::projectSideSectionView(ir, effOpts, sceneOut, overrides, errOut);
     }
     if (!ir.isAecDomain()) {
         if (errOut) {
@@ -2034,14 +2073,17 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
         }
     }
 
+    const bool isMech = AiMechAssemblyProjector::isMechDomain(ir.effectiveDomain());
     const QStringList viewOrder = opts.views.isEmpty()
-        ? QStringList{
-              QStringLiteral("section"),
-              QStringLiteral("facade_south"),
-              QStringLiteral("facade_north"),
-              QStringLiteral("facade_west"),
-              QStringLiteral("facade_east")
-          }
+        ? (isMech
+               ? QStringList{QStringLiteral("front"), QStringLiteral("side_section")}
+               : QStringList{
+                     QStringLiteral("section"),
+                     QStringLiteral("facade_south"),
+                     QStringLiteral("facade_north"),
+                     QStringLiteral("facade_west"),
+                     QStringLiteral("facade_east")
+                 })
         : opts.views;
 
     bundleOut = AiTwinMultiViewBundle{};
@@ -2064,7 +2106,7 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
         ? QStringLiteral("AUTO")
         : opts.sheetFormat.trimmed().toUpper();
 
-    // Pass 1: Project each view to discover a consistent architectural scale
+    // Pass 1: Project each view to discover a consistent scale
     double maxScale = opts.requestedScaleDenom > 0.0 ? opts.requestedScaleDenom : 0.0;
     QList<AiTwinProjectedView> firstPass;
     for (int i = 0; i < viewOrder.size(); ++i) {
@@ -2089,10 +2131,10 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
 
     const double commonScale = (opts.requestedScaleDenom > 0.0)
         ? opts.requestedScaleDenom
-        : std::max(50.0, maxScale);
+        : (isMech ? std::max(1.0, maxScale) : std::max(50.0, maxScale));
     bundleOut.commonScaleDenom = commonScale;
 
-    // Pass 2: Normalize scale across all views and translate horizontally with 24 m separation
+    // Pass 2: Normalize scale across all views and translate horizontally without overlap
     double cursorX = 0.0;
     for (int i = 0; i < firstPass.size(); ++i) {
         AiTwinProjectedView pv = firstPass.at(i);
@@ -2120,9 +2162,1214 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
         pv.placedTotalBoundsMm = pv.scene.totalBoundsMm.isValid()
             ? pv.scene.totalBoundsMm
             : AiRectMm{b.minX + dx, b.minY, b.maxX + dx, b.maxY};
-        cursorX = pv.placedTotalBoundsMm.maxX + 24000.0;
+        const double viewSep = isMech
+            ? std::max(100.0, std::max(b.widthMm(), b.depthMm()) * 0.55)
+            : 24000.0;
+        cursorX = pv.placedTotalBoundsMm.maxX + viewSep;
         bundleOut.views.append(pv);
     }
 
     return true;
+}
+
+namespace mech_detail {
+
+struct MechPart
+{
+    int pos = 1;
+    QString id;
+    QString kind;
+    QString name;
+    QString designation;
+    QString material;
+    int qty = 1;
+    double massKg = 0.0;
+
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double dz = 0.0;
+
+    double diameterMm = 0.0;
+    double boreDiameterMm = 0.0;
+    double boltCircleMm = 0.0;
+    double boltHoleMm = 9.0;
+    int boltCount = 0;
+    double wallThicknessMm = 0.0;
+    bool facingFront = false;
+    bool isShaftLike = false;
+    bool isHousingLike = false;
+    bool hasExplicitX = false;
+    bool hasExplicitY = false;
+    bool hasExplicitZ = false;
+    bool hasBounds = false;
+    QString mountSide;
+    QString clearanceSide;
+    double serviceClearanceMm = 0.0;
+    AiRectMm explicitClearanceRect;
+    bool hasExplicitClearanceRect = false;
+    double swingRadiusMm = 0.0;
+    AiPoint2dMm swingPivotMm;
+    bool hasSwingPivot = false;
+    double swingStartDeg = 0.0;
+    double swingSweepDeg = 90.0;
+};
+
+struct MechClearanceSpec
+{
+    QString id;
+    QString ownerId;
+    QString hostBoundaryId;
+    QString kind = QStringLiteral("rect_zone");
+    QString view = QStringLiteral("front"); // "front" | "side_section" | "both"
+    AiRectMm rectMm;
+    AiPoint2dMm pivotMm;
+    double radiusMm = 0.0;
+    double startAngleDeg = 0.0;
+    double sweepAngleDeg = 90.0;
+    double leafAngleDeg = 90.0;
+};
+
+bool readOptDouble(const QJsonObject &node, const QJsonObject &props, const char *key, double &outVal)
+{
+    const QString k = QLatin1String(key);
+    const QJsonValue nv = node.value(k);
+    if (nv.isDouble()) {
+        outVal = nv.toDouble();
+        return true;
+    }
+    const QJsonValue pv = props.value(k);
+    if (pv.isDouble()) {
+        outVal = pv.toDouble();
+        return true;
+    }
+    return false;
+}
+
+double readNumOr(const QJsonObject &node, const QJsonObject &props, const char *key, double fallback = 0.0)
+{
+    double v = fallback;
+    return readOptDouble(node, props, key, v) ? v : fallback;
+}
+
+QString readStrOr(const QJsonObject &node, const QJsonObject &props, const char *key, const QString &fallback = QString())
+{
+    const QString k = QLatin1String(key);
+    const QString ns = node.value(k).toString().trimmed();
+    if (!ns.isEmpty()) {
+        return ns;
+    }
+    const QString ps = props.value(k).toString().trimmed();
+    if (!ps.isEmpty()) {
+        return ps;
+    }
+    return fallback;
+}
+
+bool isKindShaftLike(const QString &kindLow)
+{
+    return kindLow == QLatin1String("shaft") ||
+           kindLow == QLatin1String("axle") ||
+           kindLow == QLatin1String("spindle") ||
+           kindLow == QLatin1String("pin") ||
+           kindLow == QLatin1String("bolt") ||
+           kindLow == QLatin1String("fastener") ||
+           kindLow == QLatin1String("rod") ||
+           kindLow == QLatin1String("key");
+}
+
+bool isKindHousingLike(const QString &kindLow)
+{
+    return kindLow == QLatin1String("housing") ||
+           kindLow == QLatin1String("casing") ||
+           kindLow == QLatin1String("body") ||
+           kindLow == QLatin1String("base") ||
+           kindLow == QLatin1String("frame") ||
+           kindLow == QLatin1String("block") ||
+           kindLow == QLatin1String("box") ||
+           kindLow == QLatin1String("bracket") ||
+           kindLow == QLatin1String("plate") ||
+           kindLow == QLatin1String("flange") ||
+           kindLow == QLatin1String("cover") ||
+           kindLow == QLatin1String("sleeve") ||
+           kindLow == QLatin1String("bushing") ||
+           kindLow == QLatin1String("bearing") ||
+           kindLow == QLatin1String("gear");
+}
+
+QList<double> dedupSortedStations(const QList<double> &raw, double minStepMm = 4.0)
+{
+    QList<double> vals = raw;
+    std::sort(vals.begin(), vals.end());
+    QList<double> out;
+    for (double v : vals) {
+        if (!std::isfinite(v)) {
+            continue;
+        }
+        if (out.isEmpty() || std::abs(v - out.last()) >= minStepMm) {
+            out.append(v);
+        }
+    }
+    return out;
+}
+
+QString truncateForCell(const QString &s, int maxLen)
+{
+    const QString t = s.trimmed();
+    if (t.size() <= maxLen || maxLen <= 3) {
+        return t;
+    }
+    return t.left(maxLen - 1) + QStringLiteral("…");
+}
+
+bool parseMechModel(const AiBuildingIr &ir,
+                    QList<MechPart> &partsOut,
+                    QList<MechClearanceSpec> &clearancesOut,
+                    QString *errOut)
+{
+    partsOut.clear();
+    clearancesOut.clear();
+    if (ir.nodes.isEmpty()) {
+        if (errOut) {
+            *errOut = QStringLiteral("Модель mech_assembly_v1 не содержит деталей в массиве nodes.");
+        }
+        return false;
+    }
+
+    static const char *const kPositiveKeys[] = {
+        "dx_mm", "dy_mm", "dz_mm", "width_mm", "height_mm", "depth_mm", "length_mm",
+        "thickness_mm", "diameter_mm", "outer_diameter_mm", "bore_diameter_mm",
+        "bolt_circle_diameter_mm", "bolt_hole_diameter_mm", "mass_kg"
+    };
+
+    for (int i = 0; i < ir.nodes.size(); ++i) {
+        const QJsonObject node = ir.nodes.at(i).toObject();
+        const QJsonObject props = node.value(QStringLiteral("props")).toObject();
+        const QString nid = node.value(QStringLiteral("id")).toString().trimmed();
+        const QString partLabel = nid.isEmpty() ? QStringLiteral("PART-%1").arg(i + 1) : nid;
+
+        for (const char *pk : kPositiveKeys) {
+            double checkVal = 0.0;
+            if (readOptDouble(node, props, pk, checkVal) &&
+                (!std::isfinite(checkVal) || checkVal <= 0.0)) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Деталь '%1': некорректный размер '%2' = %3 (должен быть > 0).")
+                                  .arg(partLabel, QLatin1String(pk))
+                                  .arg(checkVal);
+                }
+                return false;
+            }
+        }
+
+        MechPart p;
+        p.id = partLabel;
+        p.kind = node.value(QStringLiteral("kind")).toString(props.value(QStringLiteral("kind")).toString()).trimmed().toLower();
+        p.name = readStrOr(node, props, "name", partLabel);
+        p.designation = readStrOr(node, props, "designation", readStrOr(node, props, "code"));
+        p.material = readStrOr(node, props, "material", QStringLiteral("Steel 45"));
+        p.pos = std::max(1, qRound(readNumOr(node, props, "pos", static_cast<double>(i + 1))));
+        p.qty = std::max(1, qRound(readNumOr(node, props, "qty", 1.0)));
+        p.massKg = std::max(0.0, readNumOr(node, props, "mass_kg", 0.0));
+        p.isShaftLike = isKindShaftLike(p.kind);
+        p.isHousingLike = isKindHousingLike(p.kind);
+
+        p.diameterMm = readNumOr(node, props, "diameter_mm", readNumOr(node, props, "outer_diameter_mm", 0.0));
+        p.boreDiameterMm = readNumOr(node, props, "bore_diameter_mm", 0.0);
+        p.boltCircleMm = readNumOr(node, props, "bolt_circle_diameter_mm", 0.0);
+        p.boltHoleMm = readNumOr(node, props, "bolt_hole_diameter_mm", 9.0);
+        p.boltCount = qRound(readNumOr(node, props, "bolt_count", 0.0));
+        p.wallThicknessMm = readNumOr(node, props, "wall_thickness_mm", 0.0);
+        p.facingFront = node.value(QStringLiteral("facing_front")).toBool(
+            props.value(QStringLiteral("facing_front")).toBool(false));
+        p.mountSide = readStrOr(node, props, "mount_side", readStrOr(node, props, "side")).toLower();
+        p.clearanceSide = readStrOr(node, props, "clearance_side", p.mountSide).toLower();
+        p.serviceClearanceMm = std::max(0.0, readNumOr(node, props, "service_clearance_mm", 0.0));
+
+        const QJsonArray clrArr = node.contains(QStringLiteral("clearance_rect_mm"))
+            ? node.value(QStringLiteral("clearance_rect_mm")).toArray()
+            : props.value(QStringLiteral("clearance_rect_mm")).toArray();
+        if (clrArr.size() >= 4) {
+            p.explicitClearanceRect = AiRectMm{
+                std::min(clrArr.at(0).toDouble(), clrArr.at(2).toDouble()),
+                std::min(clrArr.at(1).toDouble(), clrArr.at(3).toDouble()),
+                std::max(clrArr.at(0).toDouble(), clrArr.at(2).toDouble()),
+                std::max(clrArr.at(1).toDouble(), clrArr.at(3).toDouble())
+            };
+            p.hasExplicitClearanceRect = p.explicitClearanceRect.isValid();
+        }
+
+        p.swingRadiusMm = std::max(0.0, readNumOr(node, props, "swing_radius_mm", 0.0));
+        const QJsonArray pvArr = node.contains(QStringLiteral("swing_pivot_mm"))
+            ? node.value(QStringLiteral("swing_pivot_mm")).toArray()
+            : props.value(QStringLiteral("swing_pivot_mm")).toArray();
+        if (pvArr.size() >= 2) {
+            p.swingPivotMm = AiPoint2dMm{pvArr.at(0).toDouble(), pvArr.at(1).toDouble()};
+            p.hasSwingPivot = true;
+        }
+        p.swingStartDeg = readNumOr(node, props, "swing_start_angle_deg", 0.0);
+        p.swingSweepDeg = readNumOr(node, props, "swing_sweep_angle_deg", 90.0);
+
+        const QJsonArray bArr = props.value(QStringLiteral("bounds_mm")).toArray();
+        if (bArr.size() >= 4) {
+            const double x0 = std::min(bArr.at(0).toDouble(), bArr.at(2).toDouble());
+            const double y0 = std::min(bArr.at(1).toDouble(), bArr.at(3).toDouble());
+            const double x1 = std::max(bArr.at(0).toDouble(), bArr.at(2).toDouble());
+            const double y1 = std::max(bArr.at(1).toDouble(), bArr.at(3).toDouble());
+            p.cx = (x0 + x1) * 0.5;
+            p.cy = (y0 + y1) * 0.5;
+            p.dx = x1 - x0;
+            p.dy = y1 - y0;
+            p.dz = readNumOr(node, props, "dz_mm",
+                             readNumOr(node, props, "depth_mm",
+                                       readNumOr(node, props, "thickness_mm", std::max(16.0, std::min(p.dx, p.dy) * 0.65))));
+            p.hasExplicitX = true;
+            p.hasExplicitY = true;
+            p.hasBounds = true;
+        } else {
+            p.dx = readNumOr(node, props, "dx_mm", readNumOr(node, props, "width_mm", 0.0));
+            const double lenVal = readNumOr(node, props, "length_mm", 0.0);
+            const double thkVal = readNumOr(node, props, "thickness_mm", 0.0);
+            p.dy = readNumOr(node, props, "dy_mm", readNumOr(node, props, "height_mm", 0.0));
+            p.dz = readNumOr(node, props, "dz_mm", readNumOr(node, props, "depth_mm", 0.0));
+
+            if (p.isShaftLike) {
+                if (p.dx <= 0.0 && lenVal > 0.0) p.dx = lenVal;
+                if (p.dy <= 0.0 && p.diameterMm > 0.0) p.dy = p.diameterMm;
+                if (p.dz <= 0.0 && p.diameterMm > 0.0) p.dz = p.diameterMm;
+            } else {
+                if (p.dy <= 0.0 && p.diameterMm > 0.0) p.dy = p.diameterMm;
+                if (p.dz <= 0.0 && p.diameterMm > 0.0) p.dz = p.diameterMm;
+                if (p.dx <= 0.0) {
+                    if (thkVal > 0.0) p.dx = thkVal;
+                    else if (lenVal > 0.0) p.dx = lenVal;
+                }
+            }
+
+            double val = 0.0;
+            if (readOptDouble(node, props, "center_x_mm", val) || readOptDouble(node, props, "x_mm", val)) {
+                p.cx = val;
+                p.hasExplicitX = true;
+            }
+            if (readOptDouble(node, props, "center_y_mm", val) || readOptDouble(node, props, "y_mm", val)) {
+                p.cy = val;
+                p.hasExplicitY = true;
+            }
+            if (readOptDouble(node, props, "center_z_mm", val) || readOptDouble(node, props, "z_mm", val)) {
+                p.cz = val;
+                p.hasExplicitZ = true;
+            }
+        }
+
+        if (p.dx <= 0.0 && p.dy <= 0.0 && p.diameterMm <= 0.0 && p.kind != QLatin1String("shaft")) {
+            p.dx = 160.0;
+            p.dy = 120.0;
+            p.dz = p.dz > 0.0 ? p.dz : 100.0;
+        }
+        partsOut.append(p);
+    }
+
+    // Pass 2: Establish main housing datum & auto-resolve unspecified coordinates / lengths
+    int mainIdx = 0;
+    double bestScore = -1.0;
+    for (int i = 0; i < partsOut.size(); ++i) {
+        const MechPart &mp = partsOut.at(i);
+        double sc = mp.dx * mp.dy;
+        if (mp.kind == QLatin1String("housing") || mp.kind == QLatin1String("casing") || mp.kind == QLatin1String("body")) {
+            sc += 1e7;
+        } else if (mp.isHousingLike && !mp.isShaftLike) {
+            sc += 1e5;
+        }
+        if (sc > bestScore) {
+            bestScore = sc;
+            mainIdx = i;
+        }
+    }
+
+    MechPart &mainPart = partsOut[mainIdx];
+    if (mainPart.dx <= 0.0) mainPart.dx = 200.0;
+    if (mainPart.dy <= 0.0) mainPart.dy = mainPart.diameterMm > 0.0 ? mainPart.diameterMm : 140.0;
+    if (mainPart.dz <= 0.0) mainPart.dz = mainPart.diameterMm > 0.0 ? mainPart.diameterMm : std::max(80.0, mainPart.dy * 0.85);
+    if (!mainPart.hasExplicitX) mainPart.cx = mainPart.dx * 0.5;
+    if (!mainPart.hasExplicitY) mainPart.cy = mainPart.dy * 0.5;
+
+    const double mainMinX = mainPart.cx - mainPart.dx * 0.5;
+    const double mainMaxX = mainPart.cx + mainPart.dx * 0.5;
+    const double anchorCx = mainPart.cx;
+    const double anchorCy = mainPart.cy;
+    const double anchorCz = mainPart.cz;
+
+    double leftCursorX = mainMinX;
+    double rightCursorX = mainMaxX;
+    int sideToggle = 0;
+
+    for (int i = 0; i < partsOut.size(); ++i) {
+        if (i == mainIdx) {
+            continue;
+        }
+        MechPart &p = partsOut[i];
+        if (p.isShaftLike) {
+            if (p.dy <= 0.0) p.dy = (p.diameterMm > 0.0) ? p.diameterMm : std::max(20.0, mainPart.dy * 0.28);
+            if (p.dz <= 0.0) p.dz = p.dy;
+            if (p.dx <= 0.0) p.dx = std::max(60.0, mainPart.dx * 1.25);
+            if (!p.hasExplicitX) p.cx = anchorCx;
+            if (!p.hasExplicitY) p.cy = anchorCy;
+            if (!p.hasExplicitZ) p.cz = anchorCz;
+        } else {
+            if (p.dy <= 0.0) p.dy = (p.diameterMm > 0.0) ? p.diameterMm : std::max(30.0, mainPart.dy * 0.75);
+            if (p.dz <= 0.0) p.dz = (p.diameterMm > 0.0) ? p.diameterMm : std::max(30.0, p.dy);
+            if (p.dx <= 0.0) p.dx = std::max(14.0, (p.diameterMm > 0.0 ? p.diameterMm * 0.18 : 24.0));
+            if (!p.hasExplicitY) p.cy = anchorCy;
+            if (!p.hasExplicitZ) p.cz = anchorCz;
+            if (!p.hasExplicitX) {
+                if (p.kind == QLatin1String("bearing") || p.kind == QLatin1String("sleeve") ||
+                    p.kind == QLatin1String("gear") || p.kind == QLatin1String("bushing")) {
+                    p.cx = anchorCx;
+                } else if (p.mountSide == QLatin1String("left") ||
+                           (p.mountSide.isEmpty() && (p.kind == QLatin1String("flange") || (sideToggle % 2 == 0)))) {
+                    p.cx = leftCursorX - p.dx * 0.5;
+                    leftCursorX -= p.dx;
+                    ++sideToggle;
+                } else {
+                    p.cx = rightCursorX + p.dx * 0.5;
+                    rightCursorX += p.dx;
+                    ++sideToggle;
+                }
+            }
+        }
+    }
+
+    // Derive max passing shaft diameter for bore visualization
+    double maxShaftD = 0.0;
+    for (const MechPart &p : partsOut) {
+        if (p.isShaftLike) {
+            maxShaftD = std::max(maxShaftD, std::max(p.diameterMm, p.dy));
+        }
+    }
+    if (mainPart.boreDiameterMm <= 0.0 && maxShaftD > 1.0 && mainPart.dy > maxShaftD + 12.0) {
+        mainPart.boreDiameterMm = maxShaftD + std::max(6.0, maxShaftD * 0.15);
+    }
+
+    // Ensure unique BOM positions while preserving order
+    QSet<int> usedPos;
+    int nextAutoPos = 1;
+    for (MechPart &p : partsOut) {
+        if (usedPos.contains(p.pos)) {
+            while (usedPos.contains(nextAutoPos)) {
+                ++nextAutoPos;
+            }
+            p.pos = nextAutoPos;
+        }
+        usedPos.insert(p.pos);
+    }
+
+    // Front View outer bounding box across all parts (used to anchor automatic clearances cleanly outside solids)
+    double assyMinX = partsOut.first().cx - partsOut.first().dx * 0.5;
+    double assyMaxX = partsOut.first().cx + partsOut.first().dx * 0.5;
+    double assyMinY = partsOut.first().cy - partsOut.first().dy * 0.5;
+    double assyMaxY = partsOut.first().cy + partsOut.first().dy * 0.5;
+    for (const MechPart &p : partsOut) {
+        assyMinX = std::min(assyMinX, p.cx - p.dx * 0.5);
+        assyMaxX = std::max(assyMaxX, p.cx + p.dx * 0.5);
+        assyMinY = std::min(assyMinY, p.cy - p.dy * 0.5);
+        assyMaxY = std::max(assyMaxY, p.cy + p.dy * 0.5);
+    }
+
+    // Parse domain_data.clearances
+    const QJsonArray domClrs = ir.domainData.value(QStringLiteral("clearances")).toArray();
+    for (int ci = 0; ci < domClrs.size(); ++ci) {
+        const QJsonObject co = domClrs.at(ci).toObject();
+        MechClearanceSpec cs;
+        cs.id = co.value(QStringLiteral("id")).toString(QStringLiteral("CLR-%1").arg(ci + 1)).trimmed();
+        cs.ownerId = co.value(QStringLiteral("owner_id")).toString().trimmed();
+        cs.hostBoundaryId = co.value(QStringLiteral("host_boundary_id")).toString().trimmed();
+        cs.kind = co.value(QStringLiteral("kind")).toString(QStringLiteral("rect_zone")).trimmed().toLower();
+        cs.view = co.value(QStringLiteral("view")).toString(QStringLiteral("front")).trimmed().toLower();
+
+        if (cs.kind == QLatin1String("rect_zone")) {
+            const QJsonArray ra = co.value(QStringLiteral("rect_mm")).toArray();
+            if (ra.size() >= 4) {
+                cs.rectMm = AiRectMm{
+                    std::min(ra.at(0).toDouble(), ra.at(2).toDouble()),
+                    std::min(ra.at(1).toDouble(), ra.at(3).toDouble()),
+                    std::max(ra.at(0).toDouble(), ra.at(2).toDouble()),
+                    std::max(ra.at(1).toDouble(), ra.at(3).toDouble())
+                };
+                if (cs.rectMm.isValid()) {
+                    clearancesOut.append(cs);
+                }
+            }
+        } else if (cs.kind == QLatin1String("arc_sweep")) {
+            const QJsonArray pa = co.value(QStringLiteral("pivot_mm")).toArray();
+            const double rad = co.value(QStringLiteral("radius_mm")).toDouble(0.0);
+            if (pa.size() >= 2 && rad > 1.0) {
+                cs.pivotMm = AiPoint2dMm{pa.at(0).toDouble(), pa.at(1).toDouble()};
+                cs.radiusMm = rad;
+                cs.startAngleDeg = co.value(QStringLiteral("start_angle_deg")).toDouble(0.0);
+                cs.sweepAngleDeg = co.value(QStringLiteral("sweep_angle_deg")).toDouble(90.0);
+                cs.leafAngleDeg = co.contains(QStringLiteral("leaf_angle_deg"))
+                    ? co.value(QStringLiteral("leaf_angle_deg")).toDouble(cs.startAngleDeg + cs.sweepAngleDeg)
+                    : (cs.startAngleDeg + cs.sweepAngleDeg);
+                clearancesOut.append(cs);
+            }
+        }
+    }
+
+    // Per-node explicit clearances / service clearances / swing arcs
+    for (const MechPart &p : partsOut) {
+        if (p.hasExplicitClearanceRect) {
+            MechClearanceSpec cs;
+            cs.id = QStringLiteral("clr_rect_%1").arg(p.id);
+            cs.ownerId = p.id;
+            cs.hostBoundaryId = QStringLiteral("front_%1").arg(p.id);
+            cs.kind = QStringLiteral("rect_zone");
+            cs.view = QStringLiteral("front");
+            cs.rectMm = p.explicitClearanceRect;
+            clearancesOut.append(cs);
+        }
+        if (p.serviceClearanceMm > 1.0) {
+            MechClearanceSpec cs;
+            cs.id = QStringLiteral("clr_srv_%1").arg(p.id);
+            cs.ownerId = p.id;
+            cs.hostBoundaryId = QStringLiteral("front_%1").arg(p.id);
+            cs.kind = QStringLiteral("rect_zone");
+            cs.view = QStringLiteral("front");
+            const double pMinY = p.cy - p.dy * 0.5;
+            const double pMaxY = p.cy + p.dy * 0.5;
+            const QString cSide = p.clearanceSide.isEmpty()
+                ? ((p.cx >= anchorCx) ? QStringLiteral("right") : QStringLiteral("left"))
+                : p.clearanceSide;
+            if (cSide == QLatin1String("left")) {
+                cs.rectMm = AiRectMm{assyMinX - p.serviceClearanceMm - 2.0, pMinY, assyMinX - 2.0, pMaxY};
+            } else if (cSide == QLatin1String("top")) {
+                cs.rectMm = AiRectMm{p.cx - p.dx * 0.5, assyMaxY + 2.0, p.cx + p.dx * 0.5, assyMaxY + p.serviceClearanceMm + 2.0};
+            } else if (cSide == QLatin1String("bottom")) {
+                cs.rectMm = AiRectMm{p.cx - p.dx * 0.5, assyMinY - p.serviceClearanceMm - 2.0, p.cx + p.dx * 0.5, assyMinY - 2.0};
+            } else {
+                cs.rectMm = AiRectMm{assyMaxX + 2.0, pMinY, assyMaxX + 2.0 + p.serviceClearanceMm, pMaxY};
+            }
+            clearancesOut.append(cs);
+        }
+        if (p.swingRadiusMm > 2.0) {
+            MechClearanceSpec cs;
+            cs.id = QStringLiteral("clr_swing_%1").arg(p.id);
+            cs.ownerId = p.id;
+            cs.hostBoundaryId = QStringLiteral("front_%1").arg(p.id);
+            cs.kind = QStringLiteral("arc_sweep");
+            cs.view = QStringLiteral("front");
+            cs.pivotMm = p.hasSwingPivot
+                ? p.swingPivotMm
+                : AiPoint2dMm{p.cx + p.dx * 0.5, p.cy + p.dy * 0.5};
+            cs.radiusMm = p.swingRadiusMm;
+            cs.startAngleDeg = p.swingStartDeg;
+            cs.sweepAngleDeg = p.swingSweepDeg;
+            cs.leafAngleDeg = p.swingStartDeg + p.swingSweepDeg;
+            clearancesOut.append(cs);
+        }
+    }
+
+    return true;
+}
+
+double estimateCompactScale(double spanX, double spanY, double requestedScale)
+{
+    if (requestedScale > 0.0) {
+        return std::max(1.0, requestedScale);
+    }
+    const double availW = 250.0; // landscape A3 / ANSI_B minus 94mm docked BOM table & dim margins
+    const double availH = 180.0;
+    const double need = std::max(spanX / availW, spanY / availH);
+    static const double kScales[] = {1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0};
+    for (double s : kScales) {
+        if (s >= need * 1.15) {
+            return s;
+        }
+    }
+    return std::max(50.0, std::ceil(need / 10.0) * 10.0);
+}
+
+bool buildMechScene(const AiBuildingIr &ir,
+                    const AiTwinProjectionOptions &opts,
+                    bool includeFront,
+                    bool includeSideSection,
+                    AiLayout2dScene &sceneOut,
+                    const AiSheetOverrides *overrides,
+                    QString *errOut)
+{
+    QList<MechPart> parts;
+    QList<MechClearanceSpec> clearanceSpecs;
+    if (!parseMechModel(ir, parts, clearanceSpecs, errOut)) {
+        return false;
+    }
+
+    sceneOut = AiLayout2dScene{};
+    sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
+    sceneOut.datumGrid.showBubbles = false;
+    for (const AiGridAxis &ax : ir.grid.x) {
+        sceneOut.datumGrid.xAxes.append(AiDatumLine2d{ax.id, ax.coordMm, ax.id});
+    }
+    for (const AiGridAxis &ay : ir.grid.y) {
+        sceneOut.datumGrid.yAxes.append(AiDatumLine2d{ay.id, ay.coordMm, ay.id});
+    }
+
+    const QString profId = AiDomainGuide::normalizeStandardsProfileId(ir.project.standardsProfile);
+    const bool isRu = profId.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive);
+    const bool isAsme = profId.startsWith(QLatin1String("ASME"), Qt::CaseInsensitive);
+
+    QString secLetter = isRu ? QStringLiteral("А") : QStringLiteral("A");
+    QString secPair = isRu ? QStringLiteral("А–А") : QStringLiteral("A–A");
+    if (!opts.sectionName.trimmed().isEmpty()) {
+        const QString rawSec = opts.sectionName.trimmed();
+        secPair = rawSec;
+        const int sepIdx = rawSec.indexOf(QChar('-')) >= 0 ? rawSec.indexOf(QChar('-')) : rawSec.indexOf(QChar(0x2013));
+        secLetter = (sepIdx > 0) ? rawSec.left(sepIdx).trimmed() : rawSec;
+    }
+
+    // Compute aggregate Front View and Side/Section extents
+    double frontMinX = 1e12, frontMaxX = -1e12;
+    double frontMinY = 1e12, frontMaxY = -1e12;
+    double maxDz = 0.0;
+    double mainCy = parts.first().cy;
+    double mainCx = parts.first().cx;
+    double mainCz = parts.first().cz;
+    for (int i = 0; i < parts.size(); ++i) {
+        const MechPart &p = parts.at(i);
+        frontMinX = std::min(frontMinX, p.cx - p.dx * 0.5);
+        frontMaxX = std::max(frontMaxX, p.cx + p.dx * 0.5);
+        frontMinY = std::min(frontMinY, p.cy - p.dy * 0.5);
+        frontMaxY = std::max(frontMaxY, p.cy + p.dy * 0.5);
+        maxDz = std::max(maxDz, p.dz);
+        if (p.kind == QLatin1String("housing") || p.kind == QLatin1String("casing") || p.kind == QLatin1String("body")) {
+            mainCx = p.cx;
+            mainCy = p.cy;
+            mainCz = p.cz;
+        }
+    }
+    const double frontW = std::max(10.0, frontMaxX - frontMinX);
+    const double viewH = std::max(10.0, frontMaxY - frontMinY);
+    const double sideW = std::max(10.0, maxDz);
+    const double gapX = (includeFront && includeSideSection)
+        ? std::max(75.0, std::max(frontW, sideW) * 0.35)
+        : 0.0;
+    const double sideCenterX = includeFront ? (frontMaxX + gapX + sideW * 0.5) : 0.0;
+    const double totalRawSpanX = (includeFront && includeSideSection)
+        ? (frontW + gapX + sideW)
+        : (includeFront ? frontW : sideW);
+    const double estScale = estimateCompactScale(totalRawSpanX, viewH, opts.requestedScaleDenom);
+
+    auto addCenterlineSp = [&](const QString &spId, double x0, double y0, double x1, double y1, double overshoot) {
+        AiLayoutSpecialElement2d sp;
+        sp.id = spId;
+        sp.kind = QStringLiteral("centerline");
+        sp.layer = QStringLiteral("IR_Осевые");
+        const double minX = std::min(x0, x1);
+        const double maxX = std::max(x0, x1);
+        const double minY = std::min(y0, y1);
+        const double maxY = std::max(y0, y1);
+        sp.boundsMm = AiRectMm{minX - 1.0, minY - 1.0, maxX + 1.0, maxY + 1.0};
+        sp.props = QJsonObject{
+            {QStringLiteral("start"), QJsonArray{x0, y0}},
+            {QStringLiteral("end"), QJsonArray{x1, y1}},
+            {QStringLiteral("overshoot_mm"), overshoot},
+            {QStringLiteral("color"), 1},
+            {QStringLiteral("lineweight_mm"), 0.18}
+        };
+        sceneOut.specialElements.append(sp);
+    };
+
+    auto addCircleSp = [&](const QString &spId,
+                           double x,
+                           double y,
+                           double radius,
+                           const QString &layer,
+                           const QString &linetype,
+                           double lw,
+                           int color,
+                           bool centerMark) {
+        if (radius <= 0.15) {
+            return;
+        }
+        AiLayoutSpecialElement2d sp;
+        sp.id = spId;
+        sp.kind = QStringLiteral("circle");
+        sp.layer = layer;
+        sp.boundsMm = AiRectMm{x - radius, y - radius, x + radius, y + radius};
+        sp.props = QJsonObject{
+            {QStringLiteral("center"), QJsonArray{x, y}},
+            {QStringLiteral("radius_mm"), radius},
+            {QStringLiteral("linetype"), linetype},
+            {QStringLiteral("lineweight_mm"), lw},
+            {QStringLiteral("color"), color},
+            {QStringLiteral("center_mark"), centerMark},
+            {QStringLiteral("center_overshoot_mm"), 3.0 * estScale}
+        };
+        sceneOut.specialElements.append(sp);
+    };
+
+    QList<double> frontXRaw, frontYRaw;
+    QList<double> sideXRaw, sideYRaw;
+    double sideMinX = 1e12, sideMaxX = -1e12;
+    double sideMinY = 1e12, sideMaxY = -1e12;
+
+    // 1. Emit Front View (X vs Y)
+    if (includeFront) {
+        for (const MechPart &p : parts) {
+            const double x0 = p.cx - p.dx * 0.5;
+            const double x1 = p.cx + p.dx * 0.5;
+            const double y0 = p.cy - p.dy * 0.5;
+            const double y1 = p.cy + p.dy * 0.5;
+            frontXRaw << x0 << x1;
+            frontYRaw << y0 << y1;
+
+            AiBoundaryElement2d bel;
+            bel.id = QStringLiteral("front_%1").arg(p.id);
+            bel.kind = QStringLiteral("rect");
+            bel.layer = QStringLiteral("IR_Мех_Контуры");
+            bel.boundsMm = AiRectMm{x0, y0, x1, y1};
+            bel.hatchPattern.clear();
+            bel.meta = QJsonObject{
+                {QStringLiteral("lineweight_mm"), 0.50},
+                {QStringLiteral("part_id"), p.id},
+                {QStringLiteral("pos"), p.pos}
+            };
+            sceneOut.boundaries.append(bel);
+
+            // If a component faces Z (explicit facing_front, plate/flange without side-only orientation)
+            if (p.facingFront && p.diameterMm > 2.0) {
+                addCircleSp(QStringLiteral("front_od_%1").arg(p.id), p.cx, p.cy, p.diameterMm * 0.5,
+                            QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.50, 7, true);
+            }
+            if (p.facingFront && p.boreDiameterMm > 2.0) {
+                addCircleSp(QStringLiteral("front_bore_%1").arg(p.id), p.cx, p.cy, p.boreDiameterMm * 0.5,
+                            QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.35, 7, false);
+            }
+            if (p.facingFront && p.boltCircleMm > 2.0) {
+                addCircleSp(QStringLiteral("front_bcd_%1").arg(p.id), p.cx, p.cy, p.boltCircleMm * 0.5,
+                            QStringLiteral("IR_Осевые"), QStringLiteral("CENTER"), 0.18, 1, false);
+                const int bCnt = p.boltCount > 0 ? std::min(24, p.boltCount) : 6;
+                const double bRad = std::max(1.5, p.boltHoleMm * 0.5);
+                for (int bi = 0; bi < bCnt; ++bi) {
+                    const double ang = 2.0 * kPi * static_cast<double>(bi) / static_cast<double>(bCnt);
+                    addCircleSp(QStringLiteral("front_bolt_%1_%2").arg(p.id).arg(bi),
+                                p.cx + (p.boltCircleMm * 0.5) * std::cos(ang),
+                                p.cy + (p.boltCircleMm * 0.5) * std::sin(ang),
+                                bRad, QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.25, 7, false);
+                }
+            }
+        }
+
+        frontYRaw << mainCy;
+        addCenterlineSp(QStringLiteral("cl_front_axis_h"), frontMinX, mainCy, frontMaxX, mainCy, 5.0 * estScale);
+        addCenterlineSp(QStringLiteral("cl_front_sym_v"), mainCx, frontMinY, mainCx, frontMaxY, 4.5 * estScale);
+    }
+
+    // 2. Emit Side / Section View A-A (Z vs Y cross-section perpendicular to main X axis)
+    if (includeSideSection) {
+        for (const MechPart &p : parts) {
+            const double zOff = p.cz - mainCz;
+            const double sx0 = sideCenterX + zOff - p.dz * 0.5;
+            const double sx1 = sideCenterX + zOff + p.dz * 0.5;
+            const double sy0 = p.cy - p.dy * 0.5;
+            const double sy1 = p.cy + p.dy * 0.5;
+            const double partSideCx = sideCenterX + zOff;
+
+            sideMinX = std::min(sideMinX, sx0);
+            sideMaxX = std::max(sideMaxX, sx1);
+            sideMinY = std::min(sideMinY, sy0);
+            sideMaxY = std::max(sideMaxY, sy1);
+            sideXRaw << sx0 << sx1;
+            sideYRaw << sy0 << sy1;
+
+            if (p.isShaftLike) {
+                // Concentric solid shaft shown in end cross-section as solid circle with center_mark (unhatched steel shaft contour)
+                const double rShaft = std::max(2.0, (p.diameterMm > 1.0 ? p.diameterMm : p.dy) * 0.5);
+                addCircleSp(QStringLiteral("side_shaft_%1").arg(p.id),
+                            partSideCx, p.cy, rShaft,
+                            QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.50, 7, true);
+                sideYRaw << (p.cy - rShaft) << (p.cy + rShaft);
+                continue;
+            }
+
+            if (p.boreDiameterMm > 2.0 && p.dy > p.boreDiameterMm + 4.0) {
+                // Cut housing/collar walls split into upper & lower hatched wall bands + bore circle (GOST 2.305)
+                const double rBore = p.boreDiameterMm * 0.5;
+                const double wallTopMinY = p.cy + rBore;
+                const double wallBotMaxY = p.cy - rBore;
+
+                if (sy1 - wallTopMinY > 2.0) {
+                    AiBoundaryElement2d topWall;
+                    topWall.id = QStringLiteral("sec_top_%1").arg(p.id);
+                    topWall.kind = QStringLiteral("rect");
+                    topWall.layer = QStringLiteral("IR_Мех_Контуры");
+                    topWall.hatchPattern = QStringLiteral("ANSI31");
+                    topWall.hatchLayer = QStringLiteral("IR_Мех_Штриховка");
+                    topWall.boundsMm = AiRectMm{sx0, wallTopMinY, sx1, sy1};
+                    topWall.meta = QJsonObject{{QStringLiteral("lineweight_mm"), 0.50}};
+                    sceneOut.boundaries.append(topWall);
+                }
+                if (wallBotMaxY - sy0 > 2.0) {
+                    AiBoundaryElement2d botWall;
+                    botWall.id = QStringLiteral("sec_bot_%1").arg(p.id);
+                    botWall.kind = QStringLiteral("rect");
+                    botWall.layer = QStringLiteral("IR_Мех_Контуры");
+                    botWall.hatchPattern = QStringLiteral("ANSI31");
+                    botWall.hatchLayer = QStringLiteral("IR_Мех_Штриховка");
+                    botWall.boundsMm = AiRectMm{sx0, sy0, sx1, wallBotMaxY};
+                    botWall.meta = QJsonObject{{QStringLiteral("lineweight_mm"), 0.50}};
+                    sceneOut.boundaries.append(botWall);
+                }
+
+                // Outer silhouette + circular bore in cross-section
+                AiBoundaryElement2d outerBox;
+                outerBox.id = QStringLiteral("sec_outer_%1").arg(p.id);
+                outerBox.kind = QStringLiteral("rect");
+                outerBox.layer = QStringLiteral("IR_Мех_Контуры");
+                outerBox.boundsMm = AiRectMm{sx0, sy0, sx1, sy1};
+                outerBox.meta = QJsonObject{{QStringLiteral("lineweight_mm"), 0.50}};
+                sceneOut.boundaries.append(outerBox);
+
+                addCircleSp(QStringLiteral("side_bore_%1").arg(p.id), partSideCx, p.cy, rBore,
+                            QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.50, 7, true);
+                sideYRaw << wallBotMaxY << wallTopMinY;
+            } else if (p.diameterMm > 2.0) {
+                // Circular flange / cover / gear / bearing seen facing along axis
+                const double rOut = p.diameterMm * 0.5;
+                addCircleSp(QStringLiteral("side_od_%1").arg(p.id), partSideCx, p.cy, rOut,
+                            QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.50, 7, true);
+                sideMinX = std::min(sideMinX, partSideCx - rOut);
+                sideMaxX = std::max(sideMaxX, partSideCx + rOut);
+                sideMinY = std::min(sideMinY, p.cy - rOut);
+                sideMaxY = std::max(sideMaxY, p.cy + rOut);
+                sideXRaw << (partSideCx - rOut) << (partSideCx + rOut);
+                sideYRaw << (p.cy - rOut) << (p.cy + rOut);
+            } else {
+                // Solid sectioned housing block / bracket
+                AiBoundaryElement2d secBox;
+                secBox.id = QStringLiteral("sec_%1").arg(p.id);
+                secBox.kind = QStringLiteral("rect");
+                secBox.layer = QStringLiteral("IR_Мех_Контуры");
+                secBox.hatchPattern = QStringLiteral("ANSI31");
+                secBox.hatchLayer = QStringLiteral("IR_Мех_Штриховка");
+                secBox.boundsMm = AiRectMm{sx0, sy0, sx1, sy1};
+                secBox.meta = QJsonObject{{QStringLiteral("lineweight_mm"), 0.50}};
+                sceneOut.boundaries.append(secBox);
+            }
+
+            if (p.boltCircleMm > 2.0 && !p.facingFront) {
+                addCircleSp(QStringLiteral("side_bcd_%1").arg(p.id), partSideCx, p.cy, p.boltCircleMm * 0.5,
+                            QStringLiteral("IR_Осевые"), QStringLiteral("CENTER"), 0.18, 1, false);
+                const int bCnt = p.boltCount > 0 ? std::min(24, p.boltCount) : 6;
+                const double bRad = std::max(1.5, p.boltHoleMm * 0.5);
+                for (int bi = 0; bi < bCnt; ++bi) {
+                    const double ang = 2.0 * kPi * static_cast<double>(bi) / static_cast<double>(bCnt);
+                    addCircleSp(QStringLiteral("side_bolt_%1_%2").arg(p.id).arg(bi),
+                                partSideCx + (p.boltCircleMm * 0.5) * std::cos(ang),
+                                p.cy + (p.boltCircleMm * 0.5) * std::sin(ang),
+                                bRad, QStringLiteral("IR_Мех_Контуры"), QStringLiteral("Continuous"), 0.25, 7, false);
+                }
+            }
+        }
+
+        addCenterlineSp(QStringLiteral("cl_side_h"), sideMinX, mainCy, sideMaxX, mainCy, 5.0 * estScale);
+        addCenterlineSp(QStringLiteral("cl_side_v"), sideCenterX, sideMinY, sideCenterX, sideMaxY, 4.5 * estScale);
+    }
+
+    const double globalMaxY = std::max(includeFront ? frontMaxY : -1e12, includeSideSection ? sideMaxY : -1e12);
+    const double globalMinY = std::min(includeFront ? frontMinY : 1e12, includeSideSection ? sideMinY : 1e12);
+
+    // 3. Section Cut plane A-A on Front View when both views are shown
+    if (includeFront && includeSideSection) {
+        AiLayoutSpecialElement2d cutSp;
+        cutSp.id = QStringLiteral("section_cut_A");
+        cutSp.kind = QStringLiteral("section_cut");
+        cutSp.layer = QStringLiteral("IR_Мех_Контуры");
+        const double cutTopY = frontMaxY + 2.0 * estScale;
+        const double cutBotY = frontMinY - 1.5 * estScale;
+        cutSp.boundsMm = AiRectMm{mainCx - 12.0 * estScale, cutBotY - 6.0 * estScale,
+                                  mainCx + 12.0 * estScale, cutTopY + 6.0 * estScale};
+        cutSp.props = QJsonObject{
+            {QStringLiteral("start"), QJsonArray{mainCx, cutBotY}},
+            {QStringLiteral("end"), QJsonArray{mainCx, cutTopY}},
+            {QStringLiteral("label"), secLetter},
+            {QStringLiteral("direction"), isAsme ? QStringLiteral("right") : QStringLiteral("left")},
+            {QStringLiteral("text_height_paper_mm"), 3.5}
+        };
+        sceneOut.specialElements.append(cutSp);
+    }
+
+    // 4. Exterior non-overlapping Dimension Chains (only bottom, left, right so top annotation corridor stays 100% open)
+    if (includeFront) {
+        const QList<double> fx = dedupSortedStations(frontXRaw);
+        if (fx.size() >= 2) {
+            AiDimensionChain2d dc;
+            dc.id = QStringLiteral("dim_front_x_t1");
+            dc.orientation = QStringLiteral("horizontal");
+            dc.side = QStringLiteral("bottom");
+            dc.tier = 1;
+            dc.stationsMm = fx;
+            dc.layer = QStringLiteral("IR_Размеры");
+            sceneOut.dimensionChains.append(dc);
+
+            if (fx.size() >= 3) {
+                AiDimensionChain2d dcTot;
+                dcTot.id = QStringLiteral("dim_front_x_total");
+                dcTot.orientation = QStringLiteral("horizontal");
+                dcTot.side = QStringLiteral("bottom");
+                dcTot.tier = 2;
+                dcTot.stationsMm = {fx.first(), fx.last()};
+                dcTot.layer = QStringLiteral("IR_Размеры");
+                sceneOut.dimensionChains.append(dcTot);
+            }
+        }
+
+        const QList<double> fy = dedupSortedStations(frontYRaw);
+        if (fy.size() >= 2) {
+            AiDimensionChain2d dc;
+            dc.id = QStringLiteral("dim_front_y_t1");
+            dc.orientation = QStringLiteral("vertical");
+            dc.side = QStringLiteral("left");
+            dc.tier = 1;
+            dc.stationsMm = fy;
+            dc.layer = QStringLiteral("IR_Размеры");
+            sceneOut.dimensionChains.append(dc);
+
+            if (fy.size() >= 3) {
+                AiDimensionChain2d dcTot;
+                dcTot.id = QStringLiteral("dim_front_y_total");
+                dcTot.orientation = QStringLiteral("vertical");
+                dcTot.side = QStringLiteral("left");
+                dcTot.tier = 2;
+                dcTot.stationsMm = {fy.first(), fy.last()};
+                dcTot.layer = QStringLiteral("IR_Размеры");
+                sceneOut.dimensionChains.append(dcTot);
+            }
+        }
+    }
+
+    if (includeSideSection) {
+        const QList<double> sx = dedupSortedStations(sideXRaw);
+        if (sx.size() >= 2) {
+            AiDimensionChain2d dc;
+            dc.id = QStringLiteral("dim_side_x");
+            dc.orientation = QStringLiteral("horizontal");
+            dc.side = QStringLiteral("bottom");
+            dc.tier = includeFront ? 3 : 1;
+            dc.stationsMm = {sx.first(), sx.last()};
+            dc.layer = QStringLiteral("IR_Размеры");
+            sceneOut.dimensionChains.append(dc);
+        }
+
+        const QList<double> sy = dedupSortedStations(sideYRaw);
+        if (sy.size() >= 2) {
+            AiDimensionChain2d dc;
+            dc.id = QStringLiteral("dim_side_y");
+            dc.orientation = QStringLiteral("vertical");
+            dc.side = includeFront ? QStringLiteral("right") : QStringLiteral("left");
+            dc.tier = 1;
+            dc.stationsMm = sy;
+            dc.layer = QStringLiteral("IR_Размеры");
+            sceneOut.dimensionChains.append(dc);
+        }
+    }
+
+    // 5. ClearanceEnvelopes mapped to active views
+    for (const MechClearanceSpec &cs : clearanceSpecs) {
+        const bool matchView =
+            (cs.view == QLatin1String("both")) ||
+            (includeFront && cs.view == QLatin1String("front")) ||
+            (!includeFront && includeSideSection && (cs.view == QLatin1String("side") || cs.view == QLatin1String("side_section")));
+        if (!matchView) {
+            continue;
+        }
+        AiClearanceEnvelope2d env;
+        env.id = cs.id;
+        env.ownerId = cs.ownerId;
+        env.hostBoundaryId = cs.hostBoundaryId;
+        env.kind = cs.kind;
+        env.layer = QStringLiteral("IR_Зазоры");
+        if (cs.kind == QLatin1String("rect_zone")) {
+            env.rectMm = cs.rectMm;
+        } else {
+            env.pivotMm = cs.pivotMm;
+            env.radiusMm = cs.radiusMm;
+            env.startAngleDeg = cs.startAngleDeg;
+            env.sweepAngleDeg = cs.sweepAngleDeg;
+            env.leafAngleDeg = cs.leafAngleDeg;
+        }
+        sceneOut.clearances.append(env);
+    }
+
+    // 6. Position Callout Leaders (monotonically ordered left->right on top rail, zero crossings)
+    struct LeaderAnchor
+    {
+        int pos = 1;
+        QString id;
+        double tx = 0.0;
+        double ty = 0.0;
+    };
+    QList<LeaderAnchor> anchors;
+    for (int i = 0; i < parts.size(); ++i) {
+        const MechPart &p = parts.at(i);
+        LeaderAnchor a;
+        a.pos = p.pos;
+        a.id = p.id;
+        if (includeFront) {
+            const double frac = (parts.size() > 1) ? (-0.25 + 0.50 * (static_cast<double>(i) / static_cast<double>(parts.size() - 1))) : 0.0;
+            a.tx = p.cx + p.dx * 0.25 * frac;
+            a.ty = p.cy + (p.isShaftLike ? 0.0 : p.dy * 0.30);
+        } else {
+            const double frac = (parts.size() > 1) ? (-0.25 + 0.50 * (static_cast<double>(i) / static_cast<double>(parts.size() - 1))) : 0.0;
+            a.tx = sideCenterX + (p.cz - mainCz) + frac * p.dz * 0.2;
+            a.ty = p.cy + (p.isShaftLike ? 0.0 : p.dy * 0.30);
+        }
+        anchors.append(a);
+    }
+    std::sort(anchors.begin(), anchors.end(), [](const LeaderAnchor &a, const LeaderAnchor &b) {
+        if (std::abs(a.tx - b.tx) > 1e-3) {
+            return a.tx < b.tx;
+        }
+        return a.pos < b.pos;
+    });
+
+    const int nCallouts = anchors.size();
+    if (nCallouts > 0) {
+        const double railY = globalMaxY + 14.0 * estScale;
+        const double minPitch = 13.0 * estScale;
+        const double spanStart = includeFront ? frontMinX : sideMinX;
+        const double spanEnd = includeSideSection ? sideMaxX : frontMaxX;
+        const double centerRailX = (spanStart + spanEnd) * 0.5;
+        const double reqWidth = static_cast<double>(std::max(1, nCallouts - 1)) * minPitch;
+        const double availSpan = std::max(reqWidth, (spanEnd - spanStart) * 0.85);
+        const double startShelfX = centerRailX - availSpan * 0.5;
+        const double pitch = (nCallouts > 1) ? (availSpan / static_cast<double>(nCallouts - 1)) : 0.0;
+        const double shelfLen = 7.5 * estScale;
+
+        for (int i = 0; i < nCallouts; ++i) {
+            const LeaderAnchor &la = anchors.at(i);
+            const double sx = (nCallouts > 1) ? (startShelfX + pitch * static_cast<double>(i)) : centerRailX;
+            AiLayoutSpecialElement2d sp;
+            sp.id = QStringLiteral("pos_leader_%1").arg(la.id);
+            sp.kind = QStringLiteral("pos_leader");
+            sp.layer = QStringLiteral("IR_Выноски");
+            sp.boundsMm = AiRectMm{
+                std::min(la.tx, sx),
+                std::min(la.ty, railY),
+                std::max(la.tx, sx + shelfLen),
+                railY + 4.5 * estScale
+            };
+            sp.props = QJsonObject{
+                {QStringLiteral("target"), QJsonArray{la.tx, la.ty}},
+                {QStringLiteral("shelf"), QJsonArray{sx, railY}},
+                {QStringLiteral("pos"), QString::number(la.pos)},
+                {QStringLiteral("shelf_dir"), 1.0},
+                {QStringLiteral("shelf_length_mm"), shelfLen},
+                {QStringLiteral("text_height_paper_mm"), 3.0}
+            };
+            sceneOut.specialElements.append(sp);
+        }
+    }
+
+    // 7. View Title Annotations strictly above callout shelves
+    const double titleY = globalMaxY + 26.0 * estScale;
+    const QString frontTitle = isRu
+        ? QStringLiteral("Главный вид")
+        : (isAsme ? QStringLiteral("FRONT VIEW") : QStringLiteral("Front View"));
+    const QString sideTitle = isRu
+        ? QStringLiteral("Разрез %1").arg(secPair)
+        : (isAsme ? QStringLiteral("SECTION %1").arg(secPair) : QStringLiteral("Section %1").arg(secPair));
+
+    if (includeFront) {
+        AiAnnotationItem2d ann;
+        ann.id = QStringLiteral("view_title_front");
+        ann.text = frontTitle;
+        ann.style = QStringLiteral("text");
+        ann.layer = QStringLiteral("IR_Аннотации");
+        ann.preferredPosMm = AiPoint2dMm{(frontMinX + frontMaxX) * 0.5, titleY};
+        ann.textHeightPaperMm = 3.2;
+        ann.hasConfinement = false;
+        ann.meta = QJsonObject{{QStringLiteral("background_mask"), true}};
+        sceneOut.annotations.append(ann);
+    }
+    if (includeSideSection) {
+        double sideTitleX = (sideMinX + sideMaxX) * 0.5;
+        if (includeFront) {
+            sideTitleX = std::max(sideTitleX, ((frontMinX + frontMaxX) * 0.5) + 34.0 * estScale);
+        }
+        AiAnnotationItem2d ann;
+        ann.id = QStringLiteral("view_title_side");
+        ann.text = sideTitle;
+        ann.style = QStringLiteral("text");
+        ann.layer = QStringLiteral("IR_Аннотации");
+        ann.preferredPosMm = AiPoint2dMm{sideTitleX, titleY};
+        ann.textHeightPaperMm = 3.2;
+        ann.hasConfinement = false;
+        ann.meta = QJsonObject{{QStringLiteral("background_mask"), true}};
+        sceneOut.annotations.append(ann);
+    }
+
+    // 8. Docked BOM Specification Table (top_right)
+    if (opts.includeRoomExplication) {
+        AiSheetTable2d bom;
+        bom.dock = QStringLiteral("top_right");
+        if (isRu) {
+            bom.title = QStringLiteral("Спецификация");
+            bom.headers = {QStringLiteral("Поз."), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Материал")};
+        } else if (isAsme) {
+            bom.title = QStringLiteral("BILL OF MATERIALS");
+            bom.headers = {QStringLiteral("ITEM"), QStringLiteral("DESCRIPTION"), QStringLiteral("QTY"), QStringLiteral("MATERIAL")};
+        } else {
+            bom.title = QStringLiteral("Parts List");
+            bom.headers = {QStringLiteral("Item"), QStringLiteral("Description"), QStringLiteral("Qty"), QStringLiteral("Material")};
+        }
+        bom.colWidthsMm = {12.0, 44.0, 12.0, 26.0};
+        for (const MechPart &p : parts) {
+            bom.rows.append(QStringList{
+                QString::number(p.pos),
+                truncateForCell(p.name, 20),
+                QString::number(p.qty),
+                truncateForCell(p.material, 11)
+            });
+        }
+        sceneOut.sheetTables.append(bom);
+    }
+
+    // 9. Sheet metadata
+    AiTwinProjectionOptions effOpts = opts;
+    if (effOpts.discipline.trimmed().isEmpty() ||
+        effOpts.discipline.trimmed().compare(QLatin1String("AR"), Qt::CaseInsensitive) == 0) {
+        effOpts.discipline = isRu ? QStringLiteral("СБ") : QStringLiteral("ASM");
+    }
+    if (effOpts.sheetName.trimmed().isEmpty()) {
+        if (includeFront && !includeSideSection) {
+            effOpts.sheetName = frontTitle;
+        } else if (!includeFront && includeSideSection) {
+            effOpts.sheetName = sideTitle;
+        } else {
+            effOpts.sheetName = isRu ? QStringLiteral("Лист 1") : QStringLiteral("Sheet 1");
+        }
+    }
+    const QString defaultTitle = (includeFront && includeSideSection)
+        ? (isRu ? QStringLiteral("Сборочный чертёж") : (isAsme ? QStringLiteral("ASSEMBLY DRAWING") : QStringLiteral("Assembly Drawing")))
+        : (includeFront ? frontTitle : sideTitle);
+    populateCommonSheetMeta(ir, effOpts, defaultTitle, sceneOut.sheet);
+    Q_UNUSED(globalMinY);
+    return AiLayout2dEngine::compose(sceneOut, overrides, errOut);
+}
+
+} // namespace mech_detail
+
+QString AiMechAssemblyProjector::domainId() const
+{
+    return QStringLiteral("mech_assembly_v1");
+}
+
+bool AiMechAssemblyProjector::isMechDomain(const QString &domain)
+{
+    const QString low = domain.trimmed().toLower();
+    return low == QLatin1String("mech_assembly_v1") ||
+           low == QLatin1String("mechanical_v1") ||
+           low == QLatin1String("industrial_v1");
+}
+
+bool AiMechAssemblyProjector::hasRichMechanicalFeatures(const AiBuildingIr &ir)
+{
+    if (ir.nodes.size() >= 2) {
+        return true;
+    }
+    if (!ir.domainData.value(QStringLiteral("clearances")).toArray().isEmpty()) {
+        return true;
+    }
+    static const char *const kRichKeys[] = {
+        "dx_mm", "dy_mm", "dz_mm", "diameter_mm", "bore_diameter_mm", "depth_mm",
+        "length_mm", "thickness_mm", "wall_thickness_mm", "bolt_circle_diameter_mm",
+        "bolt_count", "clearance_rect_mm", "service_clearance_mm", "swing_radius_mm",
+        "mass_kg", "pos", "material"
+    };
+    for (const QJsonValue &nv : ir.nodes) {
+        const QJsonObject node = nv.toObject();
+        const QJsonObject props = node.value(QStringLiteral("props")).toObject();
+        for (const char *rk : kRichKeys) {
+            const QString k = QLatin1String(rk);
+            if (node.contains(k) || props.contains(k)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool AiMechAssemblyProjector::project(const AiBuildingIr &ir,
+                                      const AiTwinProjectionOptions &opts,
+                                      AiLayout2dScene &sceneOut,
+                                      const AiSheetOverrides *overrides,
+                                      QString *errOut) const
+{
+    if (opts.failOnValidationErrors) {
+        const AiIrValidationReport val = ir.validate();
+        if (!val.ok) {
+            QStringList msgs;
+            for (int i = 0; i < std::min<int>(val.errors.size(), 3); ++i) {
+                msgs.append(val.errors.at(i).message);
+            }
+            if (errOut) {
+                *errOut = QStringLiteral("Модель mech_assembly_v1 содержит ошибки валидации (%1): %2")
+                              .arg(val.errors.size())
+                              .arg(msgs.join(QStringLiteral("; ")));
+            }
+            return false;
+        }
+    }
+
+    const QString vk = opts.viewKind.trimmed().isEmpty()
+        ? QStringLiteral("assembly")
+        : opts.viewKind.trimmed().toLower();
+    if (vk == QLatin1String("plan") || vk == QLatin1String("assembly")) {
+        return mech_detail::buildMechScene(ir, opts, true, true, sceneOut, overrides, errOut);
+    }
+    if (vk == QLatin1String("front")) {
+        return mech_detail::buildMechScene(ir, opts, true, false, sceneOut, overrides, errOut);
+    }
+    if (vk == QLatin1String("side") || vk == QLatin1String("section") || vk == QLatin1String("side_section")) {
+        return mech_detail::buildMechScene(ir, opts, false, true, sceneOut, overrides, errOut);
+    }
+
+    if (errOut) {
+        *errOut = QStringLiteral("Неподдерживаемый тип проекции '%1' для mech_assembly_v1 (ожидается 'assembly', 'plan', 'front' или 'side_section').")
+                      .arg(opts.viewKind);
+    }
+    return false;
+}
+
+bool AiMechAssemblyProjector::projectFrontView(const AiBuildingIr &ir,
+                                               const AiTwinProjectionOptions &opts,
+                                               AiLayout2dScene &sceneOut,
+                                               const AiSheetOverrides *overrides,
+                                               QString *errOut)
+{
+    AiTwinProjectionOptions eff = opts;
+    eff.viewKind = QStringLiteral("front");
+    return AiMechAssemblyProjector().project(ir, eff, sceneOut, overrides, errOut);
+}
+
+bool AiMechAssemblyProjector::projectSideSectionView(const AiBuildingIr &ir,
+                                                     const AiTwinProjectionOptions &opts,
+                                                     AiLayout2dScene &sceneOut,
+                                                     const AiSheetOverrides *overrides,
+                                                     QString *errOut)
+{
+    AiTwinProjectionOptions eff = opts;
+    eff.viewKind = QStringLiteral("side_section");
+    return AiMechAssemblyProjector().project(ir, eff, sceneOut, overrides, errOut);
+}
+
+bool AiMechAssemblyProjector::projectAssemblyDrawing(const AiBuildingIr &ir,
+                                                     const AiTwinProjectionOptions &opts,
+                                                     AiLayout2dScene &sceneOut,
+                                                     const AiSheetOverrides *overrides,
+                                                     QString *errOut)
+{
+    AiTwinProjectionOptions eff = opts;
+    eff.viewKind = QStringLiteral("assembly");
+    return AiMechAssemblyProjector().project(ir, eff, sceneOut, overrides, errOut);
 }
