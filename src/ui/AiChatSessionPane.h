@@ -118,7 +118,7 @@ public:
     void openDrawingMarkupForLocalFile(const QString &filePath);
     void openIfc3dViewerForLocalFile(const QString &filePath);
     AiIfc3dViewerWidget *openEmbeddedIfc3dViewerDialog(const QString &filePath, const QString &caption = QString());
-    AiIfc3dViewerWidget *embeddedIfc3dViewer() const { return mEmbeddedIfcViewer; }
+    AiIfc3dViewerWidget *embeddedIfc3dViewer() const;
     void activateChatLink(const QUrl &url) { onAnchorClicked(url); }
     void openArtifactContextually(const QString &filePath,
                                   const QString &caption = QString(),
