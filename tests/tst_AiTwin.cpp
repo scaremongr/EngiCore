@@ -2489,7 +2489,8 @@ void tst_AiTwin::testSync05MechAssemblyProjectorEskdIsoAsmeAndClearances()
     QVERIFY2(mvResp.value(QStringLiteral("ok")).toBool(false),
              qPrintable(QString::fromUtf8(QJsonDocument(mvResp).toJson(QJsonDocument::Compact))));
     const QJsonObject mvRes = mvResp.value(QStringLiteral("result")).toObject();
-    QCOMPARE(mvRes.value(QStringLiteral("views_count")).toInt(-1), 2);
+    QCOMPARE(mvRes.value(QStringLiteral("twin_projection")).toObject()
+                 .value(QStringLiteral("views_count")).toInt(-1), 2);
     QCOMPARE(mvRes.value(QStringLiteral("sheets_created")).toArray().size(), 2);
     const QJsonObject mvQr = mvRes.value(QStringLiteral("quality_report")).toObject();
     QVERIFY2(mvQr.value(QStringLiteral("score")).toInt(0) >= 85,
