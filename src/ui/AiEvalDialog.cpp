@@ -1,4 +1,6 @@
 #include "AiEvalDialog.h"
+#include "AiHostBridge.h"
+#include "AiImageViewerDialog.h"
 #include "AiPrivacyShield.h"
 #include "AiSettingsDialog.h"
 #include "AiTranscriptRenderer.h"
@@ -17,6 +19,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImage>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -28,8 +31,10 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSet>
+#include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -41,6 +46,10 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <algorithm>
+#include <cstdlib>
+#include <memory>
 
 namespace {
 
@@ -201,6 +210,124 @@ QString renderThinkingCardHtml(const AiEvalLlmCallTrace &lt, bool dark, int prev
     }
     html += QStringLiteral("</div>");
     return html;
+}
+
+std::unique_ptr<QSettings> makeEvalFilterSettings(const QString &outputDir)
+{
+    const QString cleanOut = outputDir.trimmed();
+    if (!cleanOut.isEmpty()) {
+        QDir().mkpath(cleanOut);
+        return std::make_unique<QSettings>(
+            QDir(cleanOut).filePath(QStringLiteral("eval_ui_state.ini")),
+            QSettings::IniFormat);
+    }
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    return std::make_unique<QSettings>(id.settingsOrg, id.settingsApp);
+}
+
+QStringList collectPngArtifacts(const AiEvalCaseReport &c)
+{
+    QStringList out;
+    QSet<QString> seen;
+    for (const QString &raw : c.generatedArtifacts) {
+        const QString cleaned = QDir::cleanPath(raw.trimmed());
+        if (cleaned.isEmpty()) continue;
+        if (!cleaned.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) continue;
+        const QString key = cleaned.toLower();
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+        out.append(cleaned);
+    }
+    return out;
+}
+
+struct PngComparePair
+{
+    QString basePath;
+    QString candPath;
+};
+
+QList<PngComparePair> pairPngArtifacts(const QStringList &basePngs, const QStringList &candPngs)
+{
+    QList<PngComparePair> pairs;
+    QList<bool> candUsed(candPngs.size(), false);
+    QList<bool> baseUsed(basePngs.size(), false);
+
+    // 1. Match identical filenames first
+    for (int bi = 0; bi < basePngs.size(); ++bi) {
+        const QString bName = QFileInfo(basePngs[bi]).fileName().toLower();
+        for (int ci = 0; ci < candPngs.size(); ++ci) {
+            if (candUsed[ci]) continue;
+            if (QFileInfo(candPngs[ci]).fileName().toLower() == bName) {
+                pairs.append(PngComparePair{basePngs[bi], candPngs[ci]});
+                baseUsed[bi] = true;
+                candUsed[ci] = true;
+                break;
+            }
+        }
+    }
+
+    // 2. Pair remaining base & candidate renders sequentially
+    QStringList remBase;
+    QStringList remCand;
+    for (int bi = 0; bi < basePngs.size(); ++bi) {
+        if (!baseUsed[bi]) remBase.append(basePngs[bi]);
+    }
+    for (int ci = 0; ci < candPngs.size(); ++ci) {
+        if (!candUsed[ci]) remCand.append(candPngs[ci]);
+    }
+    const int remMax = qMax(remBase.size(), remCand.size());
+    for (int i = 0; i < remMax; ++i) {
+        PngComparePair p;
+        if (i < remBase.size()) p.basePath = remBase[i];
+        if (i < remCand.size()) p.candPath = remCand[i];
+        pairs.append(p);
+    }
+    return pairs;
+}
+
+double computePngDiffMetrics(const QImage &baseImg, const QImage &candImg)
+{
+    if (baseImg.isNull() || candImg.isNull() || baseImg.width() <= 0 || baseImg.height() <= 0 ||
+        candImg.width() <= 0 || candImg.height() <= 0) {
+        return 100.0;
+    }
+
+    QImage a = baseImg.convertToFormat(QImage::Format_RGBA8888);
+    QImage b = candImg.convertToFormat(QImage::Format_RGBA8888);
+    if (a.size() == b.size()) {
+        if (a.width() > 256 || a.height() > 256) {
+            a = a.scaled(256, 256, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            b = b.scaled(256, 256, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+    } else {
+        const int targetW = qBound(1, qMax(a.width(), b.width()), 256);
+        const int targetH = qBound(1, qMax(a.height(), b.height()), 256);
+        a = a.scaled(targetW, targetH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        b = b.scaled(targetW, targetH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+
+    const int w = qMin(a.width(), b.width());
+    const int h = qMin(a.height(), b.height());
+    if (w <= 0 || h <= 0) return 100.0;
+
+    qint64 changed = 0;
+    const qint64 total = static_cast<qint64>(w) * static_cast<qint64>(h);
+    for (int y = 0; y < h; ++y) {
+        const uchar *pa = a.constScanLine(y);
+        const uchar *pb = b.constScanLine(y);
+        for (int x = 0; x < w; ++x) {
+            const int off = x * 4;
+            const int dr = std::abs(int(pa[off]) - int(pb[off]));
+            const int dg = std::abs(int(pa[off + 1]) - int(pb[off + 1]));
+            const int db = std::abs(int(pa[off + 2]) - int(pb[off + 2]));
+            const int da = std::abs(int(pa[off + 3]) - int(pb[off + 3]));
+            if (dr > 8 || dg > 8 || db > 8 || da > 8) {
+                ++changed;
+            }
+        }
+    }
+    return total > 0 ? (100.0 * double(changed) / double(total)) : 0.0;
 }
 
 } // namespace
@@ -541,7 +668,9 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mCompareSummaryLabel->setWordWrap(true);
     cmpLay->addWidget(mCompareSummaryLabel);
 
-    mCompareTable = new QTableWidget(0, 9, cmpBox);
+    auto *cmpSplit = new QSplitter(Qt::Horizontal, cmpBox);
+
+    mCompareTable = new QTableWidget(0, 9, cmpSplit);
     mCompareTable->setHorizontalHeaderLabels({
         tr("Кейс"), tr("Категория"), tr("Выбранный"), tr("База"),
         tr("Δ Итог"), tr("Время (Выбр / База)"), tr("Скорость"), tr("Шаги (В/Б)"), tr("Токены (В/Б)")
@@ -560,7 +689,29 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
             tr("Сравнение числа LLM-шагов"),
             tr("Сравнение суммарных токенов по кейсу")
         });
-    cmpLay->addWidget(mCompareTable, 1);
+    cmpSplit->addWidget(mCompareTable);
+
+    auto *visualBox = new QWidget(cmpSplit);
+    auto *visualLay = new QVBoxLayout(visualBox);
+    visualLay->setContentsMargins(0, 0, 0, 0);
+    visualLay->setSpacing(4);
+    mCompareVisualHeader = new QLabel(tr("<b>Визуальное сравнение PNG (База A vs Выбранный B):</b>"), visualBox);
+    mCompareVisualHeader->setWordWrap(true);
+    visualLay->addWidget(mCompareVisualHeader);
+
+    mCompareVisualView = new QTextBrowser(visualBox);
+    mCompareVisualView->setObjectName(QStringLiteral("aiEvalCompareVisualView"));
+    mCompareVisualView->setOpenLinks(false);
+    mCompareVisualView->setOpenExternalLinks(false);
+    mCompareVisualView->setMinimumWidth(340);
+    mCompareVisualView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(isDarkTheme(), 9));
+    mCompareVisualView->setHtml(tr("<div style='color:#64748b; padding:6px;'>Выберите кейс слева для визуального A/B-сравнения PNG-рендеров.</div>"));
+    visualLay->addWidget(mCompareVisualView, 1);
+
+    cmpSplit->addWidget(visualBox);
+    cmpSplit->setStretchFactor(0, 3);
+    cmpSplit->setStretchFactor(1, 2);
+    cmpLay->addWidget(cmpSplit, 1);
     histSplit->addWidget(cmpBox);
     histSplit->setStretchFactor(0, 3);
     histSplit->setStretchFactor(1, 2);
@@ -645,12 +796,15 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     // ── Connections ──
     connect(mPresetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         applyPresetById(mPresetCombo->currentData().toString());
+        saveFilterState();
     });
     connect(mCategoryFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         applyCaseTableFilters();
+        saveFilterState();
     });
     connect(mSearchEdit, &QLineEdit::textChanged, this, [this]() {
         applyCaseTableFilters();
+        saveFilterState();
     });
     connect(mSelectAllBtn, &QPushButton::clicked, this, [this]() {
         for (int r = 0; r < mTable->rowCount(); ++r) {
@@ -691,6 +845,8 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     connect(mBaselineCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         onBaselineComboChanged();
     });
+    connect(mCompareTable, &QTableWidget::itemSelectionChanged, this, &AiEvalDialog::updateComparisonVisualPreview);
+    connect(mCompareVisualView, &QTextBrowser::anchorClicked, this, &AiEvalDialog::onCompareVisualAnchorClicked);
     connect(mToggleBaselineBtn, &QPushButton::clicked, this, &AiEvalDialog::onToggleBaselineClicked);
     connect(mRefreshHistoryBtn, &QPushButton::clicked, this, &AiEvalDialog::reloadHistory);
     connect(mImportBaselineBtn, &QPushButton::clicked, this, &AiEvalDialog::onImportBaselineClicked);
@@ -726,12 +882,14 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     refreshSelectedProfileUi();
     reloadCasesTable();
+    restoreFilterState();
     reloadHistory();
     updateActionButtons();
 }
 
 AiEvalDialog::~AiEvalDialog()
 {
+    saveFilterState();
     mBatchQueue.clear();
     if (mEngine && mEngine->isRunning()) {
         mEngine->stopSuite();
@@ -923,15 +1081,99 @@ void AiEvalDialog::applyPresetById(const QString &presetId)
         const QString cid = mTable->item(r, 0)->data(Qt::UserRole).toString();
         mTable->item(r, 0)->setCheckState((selectAll || targetIds.contains(cid)) ? Qt::Checked : Qt::Unchecked);
     }
+    if (!mRestoringFilters) {
+        saveFilterState();
+    }
+}
+
+void AiEvalDialog::setCategoryFilter(const QString &category)
+{
+    if (!mCategoryFilterCombo) return;
+    int idx = category.trimmed().isEmpty() ? 0 : mCategoryFilterCombo->findData(category);
+    if (idx < 0) idx = 0;
+    if (mCategoryFilterCombo->currentIndex() != idx) {
+        mCategoryFilterCombo->setCurrentIndex(idx);
+    } else {
+        applyCaseTableFilters();
+        if (!mRestoringFilters) saveFilterState();
+    }
+}
+
+QString AiEvalDialog::categoryFilter() const
+{
+    return mCategoryFilterCombo ? mCategoryFilterCombo->currentData().toString() : QString();
 }
 
 void AiEvalDialog::setSearchFilter(const QString &text)
 {
     if (mSearchEdit) {
-        mSearchEdit->setText(text);
+        if (mSearchEdit->text() == text) {
+            applyCaseTableFilters();
+            if (!mRestoringFilters) saveFilterState();
+        } else {
+            mSearchEdit->setText(text);
+        }
     } else {
         applyCaseTableFilters();
     }
+}
+
+QString AiEvalDialog::searchFilter() const
+{
+    return mSearchEdit ? mSearchEdit->text() : QString();
+}
+
+QString AiEvalDialog::activePresetId() const
+{
+    return mPresetCombo ? mPresetCombo->currentData().toString() : QString();
+}
+
+void AiEvalDialog::saveFilterState() const
+{
+    if (mRestoringFilters) return;
+    std::unique_ptr<QSettings> st = makeEvalFilterSettings(mConfig.outputDir);
+    if (!st) return;
+    if (mPresetCombo) {
+        st->setValue(QStringLiteral("eval_dialog/preset_id"), mPresetCombo->currentData().toString());
+    }
+    if (mCategoryFilterCombo) {
+        st->setValue(QStringLiteral("eval_dialog/category"), mCategoryFilterCombo->currentData().toString());
+    }
+    if (mSearchEdit) {
+        st->setValue(QStringLiteral("eval_dialog/search_text"), mSearchEdit->text());
+    }
+    st->sync();
+}
+
+void AiEvalDialog::restoreFilterState()
+{
+    std::unique_ptr<QSettings> st = makeEvalFilterSettings(mConfig.outputDir);
+    if (!st) return;
+
+    mRestoringFilters = true;
+    auto resetGuard = qScopeGuard([this]() { mRestoringFilters = false; });
+
+    const QString savedPreset = st->value(QStringLiteral("eval_dialog/preset_id")).toString().trimmed();
+    if (!savedPreset.isEmpty() && mConfig.selectedCaseIds.isEmpty() && mPresetCombo) {
+        if (mPresetCombo->findData(savedPreset) >= 0) {
+            applyPresetById(savedPreset);
+        }
+    }
+
+    if (mCategoryFilterCombo && st->contains(QStringLiteral("eval_dialog/category"))) {
+        const QString savedCat = st->value(QStringLiteral("eval_dialog/category")).toString();
+        const QSignalBlocker b(mCategoryFilterCombo);
+        const int catIdx = mCategoryFilterCombo->findData(savedCat);
+        mCategoryFilterCombo->setCurrentIndex(catIdx >= 0 ? catIdx : 0);
+    }
+
+    if (mSearchEdit && st->contains(QStringLiteral("eval_dialog/search_text"))) {
+        const QString savedSearch = st->value(QStringLiteral("eval_dialog/search_text")).toString();
+        const QSignalBlocker b(mSearchEdit);
+        mSearchEdit->setText(savedSearch);
+    }
+
+    applyCaseTableFilters();
 }
 
 int AiEvalDialog::visibleCaseCount() const
@@ -962,9 +1204,38 @@ int AiEvalDialog::comparisonDeltaRowCount() const
     return mCompareTable ? mCompareTable->rowCount() : 0;
 }
 
+bool AiEvalDialog::selectComparisonCaseById(const QString &caseId)
+{
+    if (!mCompareTable || caseId.trimmed().isEmpty()) return false;
+    for (int r = 0; r < mCompareTable->rowCount(); ++r) {
+        QTableWidgetItem *it = mCompareTable->item(r, 0);
+        if (it && it->data(Qt::UserRole).toString() == caseId) {
+            mCompareTable->selectRow(r);
+            updateComparisonVisualPreview();
+            return true;
+        }
+    }
+    return false;
+}
+
 QString AiEvalDialog::comparisonSummaryText() const
 {
     return mCompareSummaryLabel ? mCompareSummaryLabel->text() : QString();
+}
+
+QString AiEvalDialog::comparisonVisualHtml() const
+{
+    return mCompareVisualView ? mCompareVisualView->toHtml() : QString();
+}
+
+int AiEvalDialog::comparisonVisualPairCount() const
+{
+    return mLastCompareVisualPairs;
+}
+
+double AiEvalDialog::comparisonVisualDiffPct() const
+{
+    return mLastCompareVisualDiffPct;
 }
 
 QString AiEvalDialog::inspectorTraceText() const
@@ -1735,17 +2006,21 @@ void AiEvalDialog::refreshComparisonView()
 {
     mHasLastComparison = false;
     mLastComparison = AiEvalBaselineComparison{};
+    mLastCompareCandidate = AiEvalSuiteReport{};
+    mLastCompareBaseline = AiEvalSuiteReport{};
     if (!mCompareTable || !mCompareSummaryLabel) return;
     mCompareTable->setRowCount(0);
 
     if (!mHistoryTable || mHistoryTable->currentRow() < 0 || mHistoryTable->currentRow() >= mHistoryEntries.size()) {
         mCompareSummaryLabel->setText(tr("Нет выбранного прогона для сравнения."));
+        updateComparisonVisualPreview();
         updateActionButtons();
         return;
     }
     const int baseIdx = mBaselineCombo ? mBaselineCombo->currentIndex() : -1;
     if (baseIdx < 0 || baseIdx >= mHistoryEntries.size()) {
         mCompareSummaryLabel->setText(tr("Выберите базу сравнения в списке выше."));
+        updateComparisonVisualPreview();
         updateActionButtons();
         return;
     }
@@ -1761,11 +2036,14 @@ void AiEvalDialog::refreshComparisonView()
     if (!AiEvalStore::loadRun(candEntry.jsonPath, candRep, &err) ||
         !AiEvalStore::loadRun(baseEntry.jsonPath, baseRep, &err)) {
         mCompareSummaryLabel->setText(tr("Ошибка загрузки отчёта: %1").arg(err));
+        updateComparisonVisualPreview();
         updateActionButtons();
         return;
     }
 
     mLastComparison = AiEvalStore::compareAgainstBaseline(candRep, baseRep);
+    mLastCompareCandidate = candRep;
+    mLastCompareBaseline = baseRep;
     mHasLastComparison = true;
 
     mCompareSummaryLabel->setText(
@@ -1782,7 +2060,18 @@ void AiEvalDialog::refreshComparisonView()
             .arg(mLastComparison.improvementsCount)
             .arg(mLastComparison.regressionsCount));
 
+    auto hasPngArtifactForCase = [](const AiEvalSuiteReport &rep, const QString &caseId) {
+        for (const auto &c : rep.cases) {
+            if (c.caseId == caseId && !collectPngArtifacts(c).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const QSignalBlocker blk(mCompareTable);
     mCompareTable->setRowCount(mLastComparison.caseDeltas.size());
+    int initialVisualRow = -1;
     for (int i = 0; i < mLastComparison.caseDeltas.size(); ++i) {
         const auto &d = mLastComparison.caseDeltas[i];
         const QString deltaStr = d.isRegression
@@ -1790,6 +2079,7 @@ void AiEvalDialog::refreshComparisonView()
             : (d.isImprovement ? tr("🔺 УЛУЧШ.") : (d.candidatePassed ? tr("✅ ОК") : tr("❌ FAIL")));
 
         auto *caseItem = new QTableWidgetItem(d.title.isEmpty() ? d.caseId : d.title);
+        caseItem->setData(Qt::UserRole, d.caseId);
         caseItem->setToolTip(d.caseId);
         mCompareTable->setItem(i, 0, caseItem);
         mCompareTable->setItem(i, 1, new QTableWidgetItem(d.category));
@@ -1808,8 +2098,199 @@ void AiEvalDialog::refreshComparisonView()
                                                               : QStringLiteral("—")));
         mCompareTable->setItem(i, 7, new QTableWidgetItem(QStringLiteral("%1 / %2").arg(d.candidateSteps).arg(d.baselineSteps)));
         mCompareTable->setItem(i, 8, new QTableWidgetItem(QStringLiteral("%1 / %2").arg(d.candidateTokens).arg(d.baselineTokens)));
+
+        if (initialVisualRow < 0 &&
+            (hasPngArtifactForCase(candRep, d.caseId) || hasPngArtifactForCase(baseRep, d.caseId))) {
+            initialVisualRow = i;
+        }
     }
+    if (mCompareTable->rowCount() > 0) {
+        mCompareTable->selectRow(initialVisualRow >= 0 ? initialVisualRow : 0);
+    }
+    updateComparisonVisualPreview();
     updateActionButtons();
+}
+
+void AiEvalDialog::updateComparisonVisualPreview()
+{
+    mCompareVisualPngPaths.clear();
+    mLastCompareVisualPairs = 0;
+    mLastCompareVisualDiffPct = -1.0;
+
+    if (!mCompareVisualView) return;
+    const bool dark = isDarkTheme();
+    mCompareVisualView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(dark, 9));
+    const QString mutedCol = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    const QString borderCol = dark ? QStringLiteral("#334155") : QStringLiteral("#cbd5e1");
+    const QString cardBg = dark ? QStringLiteral("#161b26") : QStringLiteral("#f8fafc");
+
+    if (!mHasLastComparison || !mCompareTable || mCompareTable->rowCount() == 0) {
+        if (mCompareVisualHeader) {
+            mCompareVisualHeader->setText(tr("<b>Визуальное сравнение PNG (База A vs Выбранный B):</b>"));
+        }
+        mCompareVisualView->setHtml(
+            QStringLiteral("<div style='color:%1; padding:6px;'>%2</div>")
+                .arg(mutedCol, tr("Выберите прогон и базу для визуального A/B-сравнения PNG-рендеров.")));
+        return;
+    }
+
+    int row = mCompareTable->currentRow();
+    if (row < 0 || row >= mCompareTable->rowCount()) row = 0;
+    QTableWidgetItem *caseItem = mCompareTable->item(row, 0);
+    const QString caseId = caseItem ? caseItem->data(Qt::UserRole).toString() : QString();
+    const QString caseTitle = caseItem ? caseItem->text() : caseId;
+
+    auto findCase = [](const AiEvalSuiteReport &rep, const QString &cid) -> const AiEvalCaseReport * {
+        for (const auto &c : rep.cases) {
+            if (c.caseId == cid) return &c;
+        }
+        return nullptr;
+    };
+    const AiEvalCaseReport *baseCase = findCase(mLastCompareBaseline, caseId);
+    const AiEvalCaseReport *candCase = findCase(mLastCompareCandidate, caseId);
+
+    const QString baseLabel = mLastComparison.baselineLabel.trimmed().isEmpty()
+        ? mLastComparison.baselineModel
+        : mLastComparison.baselineLabel;
+    const QString candLabel = mLastComparison.candidateModel;
+
+    const QStringList basePngs = baseCase ? collectPngArtifacts(*baseCase) : QStringList();
+    const QStringList candPngs = candCase ? collectPngArtifacts(*candCase) : QStringList();
+
+    if (mCompareVisualHeader) {
+        mCompareVisualHeader->setText(
+            tr("<b>Визуальное сравнение PNG:</b> <code>%1</code> (⭐ %2 vs %3)")
+                .arg(caseId.toHtmlEscaped(), baseLabel.toHtmlEscaped(), candLabel.toHtmlEscaped()));
+    }
+
+    if (basePngs.isEmpty() && candPngs.isEmpty()) {
+        QStringList otherCasesWithPng;
+        for (int r = 0; r < mCompareTable->rowCount(); ++r) {
+            const QString oid = mCompareTable->item(r, 0)->data(Qt::UserRole).toString();
+            const AiEvalCaseReport *ob = findCase(mLastCompareBaseline, oid);
+            const AiEvalCaseReport *oc = findCase(mLastCompareCandidate, oid);
+            if ((ob && !collectPngArtifacts(*ob).isEmpty()) || (oc && !collectPngArtifacts(*oc).isEmpty())) {
+                otherCasesWithPng << oid;
+            }
+        }
+        QString extraHtml;
+        if (!otherCasesWithPng.isEmpty()) {
+            extraHtml = QStringLiteral("<br><span style='color:%1;'>%2 <code>%3</code></span>")
+                            .arg(mutedCol,
+                                 tr("Кейсы с PNG-рендерами в текущем сравнении:"),
+                                 otherCasesWithPng.join(QStringLiteral(", ")).toHtmlEscaped());
+        }
+        mCompareVisualView->setHtml(
+            QStringLiteral("<div style='color:%1; padding:6px;'>%2%3</div>")
+                .arg(mutedCol,
+                     tr("Для кейса «%1» нет PNG-артефактов ни в базе, ни в выбранном прогоне.").arg(caseTitle.toHtmlEscaped()),
+                     extraHtml));
+        return;
+    }
+
+    const QList<PngComparePair> pairs = pairPngArtifacts(basePngs, candPngs);
+
+    auto renderSideCell = [&](const QString &path, QImage &imgOut, bool &validOut) -> QString {
+        validOut = false;
+        imgOut = QImage();
+        if (path.isEmpty()) {
+            return QStringLiteral("<div style='color:%1; padding:8px;'>— (нет PNG-рендера)</div>").arg(mutedCol);
+        }
+        const QFileInfo fi(path);
+        const QString fname = fi.fileName().isEmpty() ? path : fi.fileName();
+        if (!fi.exists() || !imgOut.load(path) || imgOut.isNull()) {
+            return QStringLiteral(
+                "<div style='color:#dc2626; padding:6px;'>⚠️ PNG недоступен/повреждён: <code>%1</code></div>")
+                .arg(fname.toHtmlEscaped());
+        }
+        validOut = true;
+        const int linkIdx = mCompareVisualPngPaths.size();
+        mCompareVisualPngPaths.append(path);
+        const QString dataUri = AiTranscriptRenderer::makeThumbnailDataUri(path, 300, 210);
+        const QString imgHtml = dataUri.isEmpty()
+            ? QString()
+            : QStringLiteral("<a href='eval-compare-png://%1'><img src='%2' style='border:1px solid %3; border-radius:4px;'/></a><br>")
+                  .arg(linkIdx).arg(dataUri, borderCol);
+        return QStringLiteral(
+            "%1<span style='font-size:8pt; color:%2;'><code>%3</code> (%4×%5)</span>")
+            .arg(imgHtml, mutedCol, fname.toHtmlEscaped())
+            .arg(imgOut.width())
+            .arg(imgOut.height());
+    };
+
+    QString html = QStringLiteral("<div style='font-size:8.5pt;'>");
+    for (int pi = 0; pi < pairs.size(); ++pi) {
+        const auto &pair = pairs[pi];
+        QImage baseImg, candImg;
+        bool baseValid = false;
+        bool candValid = false;
+        const QString baseCell = renderSideCell(pair.basePath, baseImg, baseValid);
+        const QString candCell = renderSideCell(pair.candPath, candImg, candValid);
+
+        if (baseValid || candValid) {
+            ++mLastCompareVisualPairs;
+        }
+
+        QString diffBadge;
+        if (baseValid && candValid) {
+            const double diffPct = computePngDiffMetrics(baseImg, candImg);
+            if (mLastCompareVisualDiffPct < 0.0) {
+                mLastCompareVisualDiffPct = diffPct;
+            }
+            if (diffPct <= 0.001) {
+                diffBadge = QStringLiteral(
+                    "<span style='color:#16a34a; font-weight:700;'>✅ Идентичны (0.0%)</span>");
+            } else {
+                diffBadge = QStringLiteral(
+                    "<span style='color:#d97706; font-weight:700;'>Δ отличий: %1% пикселей</span> · "
+                    "<span style='color:%2;'>%3×%4 vs %5×%6</span>")
+                    .arg(QString::number(diffPct, 'f', 1), mutedCol)
+                    .arg(baseImg.width()).arg(baseImg.height())
+                    .arg(candImg.width()).arg(candImg.height());
+            }
+        } else {
+            diffBadge = QStringLiteral("<span style='color:%1;'>Неполная пара рендеров</span>").arg(mutedCol);
+        }
+
+        html += QStringLiteral(
+            "<div style='margin-bottom:8px; padding:6px; border:1px solid %1; background:%2; border-radius:6px;'>"
+            "<div style='margin-bottom:4px;'><b>Ракурс #%3</b> · %4</div>"
+            "<table style='width:100%%; border-collapse:collapse;'>"
+            "<tr>"
+            "<th style='width:50%%; text-align:left; padding:3px; border-bottom:1px solid %1; font-size:8pt;'>⭐ База A (%5)</th>"
+            "<th style='width:50%%; text-align:left; padding:3px; border-bottom:1px solid %1; font-size:8pt;'>Выбранный B (%6)</th>"
+            "</tr>"
+            "<tr>"
+            "<td style='vertical-align:top; padding:4px; text-align:center;'>%7</td>"
+            "<td style='vertical-align:top; padding:4px; text-align:center;'>%8</td>"
+            "</tr>"
+            "</table></div>")
+            .arg(borderCol, cardBg)
+            .arg(pi + 1)
+            .arg(diffBadge,
+                 baseLabel.toHtmlEscaped(),
+                 candLabel.toHtmlEscaped(),
+                 baseCell,
+                 candCell);
+    }
+    html += QStringLiteral("</div>");
+    mCompareVisualView->setHtml(html);
+}
+
+void AiEvalDialog::onCompareVisualAnchorClicked(const QUrl &url)
+{
+    if (url.scheme() == QLatin1String("eval-compare-png")) {
+        bool ok = false;
+        const int idx = url.host().isEmpty()
+            ? url.path().mid(1).toInt(&ok)
+            : url.host().toInt(&ok);
+        if (ok && idx >= 0 && idx < mCompareVisualPngPaths.size()) {
+            const QString p = mCompareVisualPngPaths.at(idx);
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                AiImageViewerDialog::showSingleImage(p, QFileInfo(p).fileName(), isDarkTheme(), this);
+            }
+        }
+    }
 }
 
 void AiEvalDialog::onToggleBaselineClicked()

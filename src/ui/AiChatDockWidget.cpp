@@ -471,6 +471,21 @@ void AiChatDockWidget::revealDeliverableFile(const QString &filePath)
     pane->revealArtifactInFolder(filePath);
 }
 
+QString AiChatDockWidget::checkActiveFolderTwinSync(bool postSystemNote)
+{
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        return QStringLiteral("NO_ACTIVE_SESSION");
+    }
+    return pane->checkAttachedFolderTwinSync(postSystemNote);
+}
+
+QStringList AiChatDockWidget::activeAttachedFolders() const
+{
+    AiChatSessionPane *pane = activePane();
+    return pane ? pane->attachedLocalFolders() : QStringList();
+}
+
 bool AiChatDockWidget::isDarkTheme() const
 {
     const int themeOv = AiHostRegistry::host()->themeOverride();
@@ -920,6 +935,19 @@ AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSe
             emitActiveSessionFiles();
         }
     });
+    connect(pane, &AiChatSessionPane::openIfc3dViewerRequested, this, [this, pane](const QString &ifcPath) {
+        if (receivers(SIGNAL(openIfc3dViewerRequested(QString))) > 0) {
+            emit openIfc3dViewerRequested(ifcPath);
+        } else if (pane) {
+            pane->openEmbeddedIfc3dViewerDialog(ifcPath);
+        }
+    });
+    connect(pane, &AiChatSessionPane::projectTwinStatusChanged,
+            this, [this, sid](const QString &summary, const QString &tip, bool hasTwin, bool inSync, const QString &folder) {
+        if (sid == mActiveSessionId) {
+            emit activeProjectTwinStatusChanged(summary, tip, hasTwin, inSync, folder);
+        }
+    });
 
     evictExcessIdlePanes();
     return pane;
@@ -947,6 +975,7 @@ void AiChatDockWidget::switchToPane(AiChatSessionPane *pane)
     updateHeaderBar();
     refreshSessionsUi(false);
     emitActiveSessionFiles();
+    emitActiveProjectTwinStatus();
     pane->focusInput();
 }
 
@@ -1291,6 +1320,21 @@ void AiChatDockWidget::emitActiveSessionFiles()
         return;
     }
     emit activeSessionFilesChanged(pane->attachedLocalFiles(), pane->generatedArtifactFiles());
+}
+
+void AiChatDockWidget::emitActiveProjectTwinStatus()
+{
+    AiChatSessionPane *pane = activePane();
+    if (!pane) {
+        emit activeProjectTwinStatusChanged(QString(), QString(), false, false, QString());
+        return;
+    }
+    bool hasTwin = false;
+    bool inSync = false;
+    QString tip;
+    QString folder;
+    const QString summary = pane->currentProjectTwinSummary(&hasTwin, &inSync, &tip, &folder);
+    emit activeProjectTwinStatusChanged(summary, tip, hasTwin, inSync, folder);
 }
 
 void AiChatDockWidget::refreshSessionsUi(bool forceReloadStore)

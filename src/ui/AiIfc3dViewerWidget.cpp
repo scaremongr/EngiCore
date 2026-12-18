@@ -3,6 +3,7 @@
 #include "engineering/AiIfc2dSlicer.h"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -163,23 +164,39 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
 
     m_openBtn = makeBtn(QStringLiteral("aiIfcViewerOpenBtn"), tr("Открыть .ifc…"));
     m_presetIsoBtn = makeBtn(QStringLiteral("aiIfcPresetIsoBtn"), tr("Изометрия"));
+    m_isoPresetCombo = new QComboBox(this);
+    m_isoPresetCombo->setObjectName(QStringLiteral("aiIfcIsoPresetCombo"));
+    m_isoPresetCombo->setToolTip(tr("Выбор ракурса изометрии 3D-модели"));
+    m_isoPresetCombo->addItem(tr("Изо ЮЗ"), QStringLiteral("iso_sw"));
+    m_isoPresetCombo->addItem(tr("Изо ЮВ"), QStringLiteral("iso_se"));
+    m_isoPresetCombo->addItem(tr("Изо СВ"), QStringLiteral("iso_ne"));
+    m_isoPresetCombo->addItem(tr("Изо СЗ"), QStringLiteral("iso_nw"));
+
     m_presetTopBtn = makeBtn(QStringLiteral("aiIfcPresetTopBtn"), tr("План (Top)"));
     m_presetSouthBtn = makeBtn(QStringLiteral("aiIfcPresetSouthBtn"), tr("Юг"));
     m_presetNorthBtn = makeBtn(QStringLiteral("aiIfcPresetNorthBtn"), tr("Север"));
     m_presetWestBtn = makeBtn(QStringLiteral("aiIfcPresetWestBtn"), tr("Запад"));
     m_presetEastBtn = makeBtn(QStringLiteral("aiIfcPresetEastBtn"), tr("Восток"));
     m_resetBtn = makeBtn(QStringLiteral("aiIfcResetCameraBtn"), tr("Сброс"));
+
+    m_storeySelectorCombo = new QComboBox(this);
+    m_storeySelectorCombo->setObjectName(QStringLiteral("aiIfcStoreyCombo"));
+    m_storeySelectorCombo->setToolTip(tr("Быстрое переключение активного этажа модели"));
+    m_storeySelectorCombo->addItem(tr("Все этажи"), QString());
+
     m_exportPngBtn = makeBtn(QStringLiteral("aiIfcExportPngBtn"), tr("Экспорт PNG…"));
     m_sliceDwgBtn = makeBtn(QStringLiteral("aiIfcSliceDwgBtn"), tr("2D-нарезка DWG…"));
 
     topBar->addWidget(m_openBtn);
     topBar->addWidget(m_presetIsoBtn);
+    topBar->addWidget(m_isoPresetCombo);
     topBar->addWidget(m_presetTopBtn);
     topBar->addWidget(m_presetSouthBtn);
     topBar->addWidget(m_presetNorthBtn);
     topBar->addWidget(m_presetWestBtn);
     topBar->addWidget(m_presetEastBtn);
     topBar->addWidget(m_resetBtn);
+    topBar->addWidget(m_storeySelectorCombo);
     topBar->addStretch(1);
     topBar->addWidget(m_exportPngBtn);
     topBar->addWidget(m_sliceDwgBtn);
@@ -284,12 +301,21 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
 
     connect(m_openBtn, &QPushButton::clicked, this, &AiIfc3dViewerWidget::onOpenIfcClicked);
     connect(m_presetIsoBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("iso_sw")); });
+    connect(m_isoPresetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        const QString preset = m_isoPresetCombo->currentData().toString();
+        if (!preset.isEmpty()) {
+            setCameraPreset(preset);
+        }
+    });
     connect(m_presetTopBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("top")); });
     connect(m_presetSouthBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("south")); });
     connect(m_presetNorthBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("north")); });
     connect(m_presetWestBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("west")); });
     connect(m_presetEastBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("east")); });
     connect(m_resetBtn, &QPushButton::clicked, this, [this]() { setCameraPreset(QStringLiteral("iso_sw")); });
+    connect(m_storeySelectorCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        selectStoreySolo(m_storeySelectorCombo->currentData().toString());
+    });
     connect(m_exportPngBtn, &QPushButton::clicked, this, &AiIfc3dViewerWidget::onExportPngClicked);
     connect(m_sliceDwgBtn, &QPushButton::clicked, this, &AiIfc3dViewerWidget::onSliceDwgClicked);
 
@@ -328,6 +354,13 @@ bool AiIfc3dViewerWidget::loadIfcFile(const QString &ifcPath, QString *errOut)
         m_opts.clipZMaxMeters = 0.5 * (m_scene.bounds().min.z + m_scene.bounds().max.z);
     }
     m_opts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("iso_sw"));
+    if (m_isoPresetCombo) {
+        const int idx = m_isoPresetCombo->findData(QStringLiteral("iso_sw"));
+        if (idx >= 0) {
+            const QSignalBlocker b(m_isoPresetCombo);
+            m_isoPresetCombo->setCurrentIndex(idx);
+        }
+    }
 
     rebuildStoreyCheckboxes();
     updateInspectorSummary();
@@ -355,6 +388,13 @@ QString AiIfc3dViewerWidget::currentFilePath() const
 void AiIfc3dViewerWidget::setCameraPreset(const QString &presetName)
 {
     m_opts.camera = AiIfc3dCamera::fromPreset(presetName);
+    if (m_isoPresetCombo) {
+        const int idx = m_isoPresetCombo->findData(m_opts.camera.preset);
+        if (idx >= 0) {
+            const QSignalBlocker b(m_isoPresetCombo);
+            m_isoPresetCombo->setCurrentIndex(idx);
+        }
+    }
     refreshRender();
 }
 
@@ -385,7 +425,72 @@ void AiIfc3dViewerWidget::setStoreyVisible(const QString &storeyName, bool visib
             cb->setChecked(visible);
         }
     }
+    syncStoreySelectorCombo();
     refreshRender();
+}
+
+bool AiIfc3dViewerWidget::selectStoreySolo(const QString &storeyName)
+{
+    const QString target = storeyName.trimmed();
+    const auto storeys = m_scene.storeys();
+    if (target.isEmpty()) {
+        m_opts.hiddenStoreys.clear();
+        for (QCheckBox *cb : m_storeyChecks) {
+            const QSignalBlocker b(cb);
+            cb->setChecked(true);
+        }
+        syncStoreySelectorCombo();
+        refreshRender();
+        return true;
+    }
+
+    QString matchedStorey;
+    for (const auto &st : storeys) {
+        if (st.first == target) {
+            matchedStorey = st.first;
+            break;
+        }
+    }
+    if (matchedStorey.isEmpty()) {
+        for (const auto &st : storeys) {
+            if (st.first.compare(target, Qt::CaseInsensitive) == 0) {
+                matchedStorey = st.first;
+                break;
+            }
+        }
+    }
+    if (matchedStorey.isEmpty()) {
+        return false;
+    }
+
+    m_opts.hiddenStoreys.clear();
+    for (const auto &st : storeys) {
+        if (st.first != matchedStorey) {
+            m_opts.hiddenStoreys.insert(st.first);
+        }
+    }
+    for (QCheckBox *cb : m_storeyChecks) {
+        const QSignalBlocker b(cb);
+        cb->setChecked(cb->property("storeyName").toString() == matchedStorey);
+    }
+    syncStoreySelectorCombo();
+    refreshRender();
+    return true;
+}
+
+QString AiIfc3dViewerWidget::activeSoloStorey() const
+{
+    const QStringList vis = visibleStoreys();
+    if (m_scene.storeys().size() > 1 && vis.size() == 1) {
+        return vis.first();
+    }
+    if (m_storeySelectorCombo) {
+        const QString data = m_storeySelectorCombo->currentData().toString().trimmed();
+        if (!data.isEmpty() && vis.size() == 1 && vis.first() == data) {
+            return data;
+        }
+    }
+    return QString();
 }
 
 QStringList AiIfc3dViewerWidget::visibleStoreys() const
@@ -595,6 +700,18 @@ void AiIfc3dViewerWidget::rebuildStoreyCheckboxes()
     }
     m_storeyChecks.clear();
 
+    if (m_storeySelectorCombo) {
+        const QSignalBlocker b(m_storeySelectorCombo);
+        m_storeySelectorCombo->clear();
+        m_storeySelectorCombo->addItem(tr("Все этажи"), QString());
+        for (const auto &st : m_scene.storeys()) {
+            m_storeySelectorCombo->addItem(
+                QStringLiteral("%1 (%2 м)").arg(st.first).arg(st.second, 0, 'f', 2),
+                st.first);
+        }
+        m_storeySelectorCombo->setCurrentIndex(0);
+    }
+
     for (const auto &st : m_scene.storeys()) {
         auto *cb = new QCheckBox(QStringLiteral("%1 (%2 м)").arg(st.first).arg(st.second, 0, 'f', 2), m_storeysBox);
         cb->setProperty("storeyName", st.first);
@@ -604,6 +721,22 @@ void AiIfc3dViewerWidget::rebuildStoreyCheckboxes()
         });
         m_storeysLayout->insertWidget(m_storeyChecks.size(), cb);
         m_storeyChecks.append(cb);
+    }
+}
+
+void AiIfc3dViewerWidget::syncStoreySelectorCombo()
+{
+    if (!m_storeySelectorCombo) return;
+    const QSignalBlocker b(m_storeySelectorCombo);
+    const QStringList vis = visibleStoreys();
+    const int total = m_scene.storeys().size();
+    if (total > 0 && vis.size() == total) {
+        m_storeySelectorCombo->setCurrentIndex(0);
+    } else if (vis.size() == 1) {
+        const int idx = m_storeySelectorCombo->findData(vis.first());
+        m_storeySelectorCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    } else {
+        m_storeySelectorCombo->setCurrentIndex(0);
     }
 }
 
