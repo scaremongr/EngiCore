@@ -2669,6 +2669,7 @@ void tst_AiDrawingUi::testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison()
     ir.walls = {
         AiBuildingWall{QStringLiteral("W1S"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("А")), QString()},
         AiBuildingWall{QStringLiteral("W1N"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()},
+        AiBuildingWall{QStringLiteral("W1W"), QStringLiteral("L1"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("1"), QStringLiteral("Б")), QString()},
         AiBuildingWall{QStringLiteral("W2S"), QStringLiteral("L2"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("А")), anc(QStringLiteral("2"), QStringLiteral("А")), QString()},
         AiBuildingWall{QStringLiteral("W2N"), QStringLiteral("L2"), QStringLiteral("WT1"), anc(QStringLiteral("1"), QStringLiteral("Б")), anc(QStringLiteral("2"), QStringLiteral("Б")), QString()}
     };
@@ -2682,6 +2683,16 @@ void tst_AiDrawingUi::testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison()
     rm1.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
     rm1.areaM2 = 24.0;
     ir.rooms.append(rm1);
+    AiBuildingRoom rm2;
+    rm2.id = QStringLiteral("RM201");
+    rm2.number = QStringLiteral("201");
+    rm2.name = QStringLiteral("Спальня");
+    rm2.level = QStringLiteral("L2");
+    rm2.boundsAxes.valid = true;
+    rm2.boundsAxes.minAnchor = anc(QStringLiteral("1"), QStringLiteral("А"));
+    rm2.boundsAxes.maxAnchor = anc(QStringLiteral("2"), QStringLiteral("Б"));
+    rm2.areaM2 = 24.0;
+    ir.rooms.append(rm2);
 
     const QString ifcPath = wsDir.filePath(QStringLiteral("house_2f_ui04.ifc"));
     AiIfcBuildOptions ifcOpts;
