@@ -113,7 +113,12 @@ bool isEnglishLang(const QString &language)
 
 QString AiDomainGuide::normalizeStandardsProfileId(const QString &rawId, bool *recognizedOut)
 {
-    const QString key = rawId.trimmed().toLower();
+    QString key = rawId.trimmed().toLower();
+    key.replace(QLatin1Char('-'), QLatin1Char('_'));
+    key.replace(QLatin1Char(' '), QLatin1Char('_'));
+    while (key.contains(QLatin1String("__"))) {
+        key.replace(QLatin1String("__"), QLatin1String("_"));
+    }
     auto ok = [&](const QString &canonical) {
         if (recognizedOut) *recognizedOut = true;
         return canonical;
@@ -128,20 +133,24 @@ QString AiDomainGuide::normalizeStandardsProfileId(const QString &rawId, bool *r
         return ok(QStringLiteral("RU_GOST"));
     }
     if (key == QLatin1String("iso") || key == QLatin1String("iso_eu") || key == QLatin1String("iso_5457") ||
-        key == QLatin1String("iso_7200") || key == QLatin1String("iso_5457_7200") ||
-        key == QLatin1String("eu") || key == QLatin1String("metric_iso")) {
+        key == QLatin1String("iso5457") || key == QLatin1String("iso_7200") ||
+        key == QLatin1String("iso_5457_7200") || key == QLatin1String("eu") ||
+        key == QLatin1String("en_iso") || key == QLatin1String("metric_iso")) {
         return ok(QStringLiteral("ISO_5457"));
     }
     if (key == QLatin1String("asme") || key == QLatin1String("us_asme") || key == QLatin1String("asme_y14") ||
         key == QLatin1String("asme_y14_1") || key == QLatin1String("asme_y14_arch") ||
-        key == QLatin1String("ansi") || key == QLatin1String("us") || key == QLatin1String("imperial")) {
+        key == QLatin1String("asme_y14_dec") || key == QLatin1String("asme_arch") ||
+        key == QLatin1String("ansi") || key == QLatin1String("us") || key == QLatin1String("imperial") ||
+        key == QLatin1String("imperial_arch") || key == QLatin1String("imperial_dec")) {
         return ok(QStringLiteral("ASME_Y14"));
     }
-    if (key == QLatin1String("universal") || key == QLatin1String("neutral") || key == QLatin1String("global")) {
+    if (key == QLatin1String("universal") || key == QLatin1String("neutral") ||
+        key == QLatin1String("global") || key == QLatin1String("generic")) {
         return ok(QStringLiteral("UNIVERSAL"));
     }
     if (recognizedOut) *recognizedOut = false;
-    return QString();
+    return QStringLiteral("RU_GOST");
 }
 
 QString AiDomainGuide::coreSystemPromptLayer(bool compact, const QString &language)
