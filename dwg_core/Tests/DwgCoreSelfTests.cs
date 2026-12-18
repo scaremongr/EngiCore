@@ -4912,6 +4912,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 passed.Add("glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer");
             }
 
+            CheckCadx02Cadx03ProfileSymbolsAndMultiView(dir, Assert);
+            passed.Add("cadx02_cadx03_profile_symbols_and_multiview_sections_facades");
+
             swTotal.Stop();
             return new JObject
             {
@@ -5114,6 +5117,181 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                         $"Stamp Form {formNum} static label '{te.Value}' gdi=[{gdiBox.MinX:0.2},{gdiBox.MinY:0.2}..{gdiBox.MaxX:0.2},{gdiBox.MaxY:0.2}] intersects grid line ({a.X:0.1},{a.Y:0.1})-({b.X:0.1},{b.Y:0.1})!");
                 }
             }
+        }
+
+        private static void CheckCadx02Cadx03ProfileSymbolsAndMultiView(string dir, Action<bool, string> Assert)
+        {
+            // 1. Profile-aware symbol resolution across RU_GOST, ISO_5457, ASME_Y14 + explicit prefix preservation
+            var symDoc = new CadDocument();
+            var gost = DrawingStandardProfile.CreateGostSpdsDefault();
+            var iso = DrawingStandardProfile.CreateIso5457Default();
+            var asme = DrawingStandardProfile.CreateAsmeY14Default();
+
+            var pairs = new (string role, string gostBlk, string isoBlk, string asmeBlk)[]
+            {
+                ("LEVEL_MARK", "SPDS_LEVEL_MARK", "ISO_LEVEL_MARK", "ASME_LEVEL_MARK"),
+                ("AXIS_BUBBLE", "SPDS_AXIS_BUBBLE", "ISO_AXIS_BUBBLE", "ASME_AXIS_BUBBLE"),
+                ("NORTH_ARROW", "SPDS_NORTH_ARROW", "ISO_NORTH_ARROW", "ASME_NORTH_ARROW"),
+                ("SECTION_HEAD", "SPDS_SECTION_HEAD", "ISO_SECTION_HEAD", "ASME_SECTION_HEAD"),
+                ("REV_TAG", "SPDS_REV_TRIANGLE", "ISO_REV_TAG", "ASME_REV_TAG"),
+                ("ROOM_TAG", "SPDS_ROOM_TAG", "ISO_ROOM_TAG", "ASME_ROOM_TAG")
+            };
+            foreach (var p in pairs)
+            {
+                Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, p.role, gost)?.Name == p.gostBlk, $"GOST map failed for {p.role}");
+                Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, p.role, iso)?.Name == p.isoBlk, $"ISO map failed for {p.role}");
+                Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, p.role, asme)?.Name == p.asmeBlk, $"ASME map failed for {p.role}");
+            }
+            Assert(GostSymbols.EnsureProfileSymbolBlock(symDoc, "ISO_LEVEL_MARK", gost)?.Name == "ISO_LEVEL_MARK",
+                "Explicit ISO_* symbol block must not be overwritten by default RU_GOST profile");
+
+            // 2. ParametricSymbolEngine.CreateStandardSymbol success + error on unknown role
+            var insIso = ParametricSymbolEngine.CreateStandardSymbol(
+                symDoc, symDoc.ModelSpace, "level_mark", iso, new XY(1000, 1000), scale: 100.0);
+            Assert(insIso != null && insIso.Block?.Name == "ISO_LEVEL_MARK" && symDoc.ModelSpace.Entities.Contains(insIso),
+                "CreateStandardSymbol failed to insert ISO_LEVEL_MARK");
+
+            bool unknownSymThrew = false;
+            try
+            {
+                ParametricSymbolEngine.CreateStandardSymbol(
+                    symDoc, symDoc.ModelSpace, "UNKNOWN_STD_SYMBOL_XYZ", iso, new XY(0, 0), scale: 50.0);
+            }
+            catch (ArgumentException)
+            {
+                unknownSymThrew = true;
+            }
+            Assert(unknownSymThrew, "CreateStandardSymbol should reject unknown role with ArgumentException");
+
+            // 3. DwgBuilder multi-view layout_scenes + sheets + parametric_symbol (ISO_5457) + quality gate
+            string mvDwg = Path.Combine(dir, "cadx02_cadx03_multiview.dwg");
+            var mvRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = mvDwg,
+                ["standard_profile"] = "ISO_5457",
+                ["scale"] = "1:50",
+                ["units"] = "mm",
+                ["auto_resolve_overlaps"] = false,
+                ["also_render_preview"] = false,
+                ["layout_scenes"] = new JArray(
+                    new JObject
+                    {
+                        ["sheet_name"] = "Sheet 1",
+                        ["standard_profile"] = "ISO_5457",
+                        ["scale_denom"] = 50.0,
+                        ["datum_grid"] = new JObject
+                        {
+                            ["layer"] = "IR_Axes",
+                            ["x_axes"] = new JArray(
+                                new JObject { ["label"] = "A", ["coord_mm"] = 0.0 },
+                                new JObject { ["label"] = "B", ["coord_mm"] = 6000.0 }
+                            )
+                        },
+                        ["boundary_elements"] = new JArray(
+                            new JObject { ["kind"] = "rect", ["layer"] = "IR_Walls", ["bounds_mm"] = new JArray(0, 0, 6000, 3200), ["hatch_pattern"] = "ANSI31" }
+                        ),
+                        ["special_elements"] = new JArray(
+                            new JObject
+                            {
+                                ["kind"] = "level_mark",
+                                ["layer"] = "IR_Levels",
+                                ["bounds_mm"] = new JArray(6100, 3200, 7600, 3600),
+                                ["props"] = new JObject
+                                {
+                                    ["pos"] = new JArray(6800, 3200),
+                                    ["leader_to"] = new JArray(6100, 3200),
+                                    ["level"] = "+3.200"
+                                }
+                            }
+                        ),
+                        ["annotations"] = new JArray(
+                            new JObject
+                            {
+                                ["style"] = "room_tag",
+                                ["layer"] = "IR_Rooms",
+                                ["placed_pos_mm"] = new JArray(3000, 1600),
+                                ["meta"] = new JObject
+                                {
+                                    ["number"] = "101",
+                                    ["name"] = "Hall",
+                                    ["area_str"] = "19.2 m2"
+                                }
+                            }
+                        ),
+                        ["dimension_chains"] = new JArray(
+                            new JObject { ["orientation"] = "horizontal", ["side"] = "bottom", ["tier"] = 1, ["resolved_offset_coord_mm"] = -1200.0, ["stations_mm"] = new JArray(0.0, 6000.0), ["layer"] = "IR_Dims" }
+                        )
+                    },
+                    new JObject
+                    {
+                        ["sheet_name"] = "Sheet 2",
+                        ["standard_profile"] = "ISO_5457",
+                        ["scale_denom"] = 50.0,
+                        ["datum_grid"] = new JObject
+                        {
+                            ["layer"] = "IR_Axes",
+                            ["x_axes"] = new JArray(
+                                new JObject { ["label"] = "1", ["coord_mm"] = 30000.0 },
+                                new JObject { ["label"] = "2", ["coord_mm"] = 36000.0 }
+                            )
+                        },
+                        ["boundary_elements"] = new JArray(
+                            new JObject { ["kind"] = "rect", ["layer"] = "IR_Walls", ["bounds_mm"] = new JArray(30000, 0, 36000, 3200), ["hatch_pattern"] = "ANSI31" }
+                        ),
+                        ["dimension_chains"] = new JArray(
+                            new JObject { ["orientation"] = "horizontal", ["side"] = "bottom", ["tier"] = 1, ["resolved_offset_coord_mm"] = -1200.0, ["stations_mm"] = new JArray(30000.0, 36000.0), ["layer"] = "IR_Dims" }
+                        )
+                    }
+                ),
+                ["entities"] = new JArray(
+                    new JObject
+                    {
+                        ["type"] = "parametric_symbol",
+                        ["role"] = "north_arrow",
+                        ["standard_profile"] = "ISO_5457",
+                        ["pos"] = new JArray(500, 4200),
+                        ["scale"] = 50.0,
+                        ["layer"] = "IR_Symbols"
+                    }
+                ),
+                ["sheets"] = new JArray(
+                    new JObject
+                    {
+                        ["name"] = "Sheet 1",
+                        ["sheet"] = "1",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["scale"] = "1:50",
+                        ["drawing_title"] = "Section View 1",
+                        ["standard_profile"] = "ISO_5457",
+                        ["model_bbox"] = new JArray(-1500, -2500, 8200, 5200)
+                    },
+                    new JObject
+                    {
+                        ["name"] = "Sheet 2",
+                        ["sheet"] = "2",
+                        ["format"] = "A3",
+                        ["landscape"] = true,
+                        ["scale"] = "1:50",
+                        ["drawing_title"] = "Facade South",
+                        ["standard_profile"] = "ISO_5457",
+                        ["model_bbox"] = new JArray(28500, -2500, 37500, 4600)
+                    }
+                )
+            });
+
+            Assert(mvRes.Value<bool>("created") && File.Exists(mvDwg), $"Multi-view build failed: {mvRes}");
+            Assert((mvRes["sheets_created"] as JArray)?.Count == 2, $"Expected 2 sheets in multi-view DWG: {mvRes["sheets_created"]}");
+
+            var loaded = DwgHelpers.LoadDocument(mvDwg, new List<string>());
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_LEVEL_MARK"), "Missing ISO_LEVEL_MARK in multi-view DWG");
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_AXIS_BUBBLE"), "Missing ISO_AXIS_BUBBLE in multi-view DWG");
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_ROOM_TAG"), "Missing ISO_ROOM_TAG in multi-view DWG");
+            Assert(loaded.BlockRecords.Any(b => b.Name == "ISO_NORTH_ARROW"), "Missing ISO_NORTH_ARROW in multi-view DWG");
+
+            var qr = DrawingQualityScorer.EvaluateDocument(loaded);
+            Assert((qr.Value<int?>("score") ?? 0) >= 85 && (qr.Value<int?>("paper_space_collisions") ?? 9) == 0,
+                $"CADX02-03 multi-view quality gate failed: {qr}");
         }
 
         private static string EncodeStepUnicode(string text)

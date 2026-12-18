@@ -38,6 +38,7 @@ private slots:
     void testSync06ExtractTwinFromDwgAndCrossSheetSync();
     void testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions();
     void testAgentServiceTwinToolsEndToEnd();
+    void testCadx02Project2dElevationsAndSectionsFromTwin();
 };
 
 namespace {
@@ -1712,6 +1713,149 @@ void tst_AiTwin::testSync03ApplyPropagateChangesPreservesUserLayersAndTransactio
         QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("missing_twin.json"))}},
         pilotCtx);
     QCOMPARE(missingTwinRes.value(QStringLiteral("ok")).toBool(true), false);
+}
+
+void tst_AiTwin::testCadx02Project2dElevationsAndSectionsFromTwin()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString twinPath = QDir(tmp.path()).filePath(QStringLiteral("project_twin.json"));
+    QVERIFY(QFile::copy(exPath, twinPath));
+
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Success (multi_sheet, RU_GOST): 1 section + 4 facades on 5 sheets with high quality score
+    const QString multiDwg = QDir(tmp.path()).filePath(QStringLiteral("pilot_sec_fac_multi.dwg"));
+    const QJsonObject multiResp = svc.executeTool(
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("output_path"), multiDwg},
+            {QStringLiteral("layout_mode"), QStringLiteral("multi_sheet")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(multiResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(multiResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(multiDwg));
+
+    const QJsonObject multiRes = multiResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(multiRes.value(QStringLiteral("sheets_created")).toArray().size(), 5);
+    QCOMPARE(multiRes.value(QStringLiteral("twin_projection")).toObject().value(QStringLiteral("views_count")).toInt(-1), 5);
+    const QJsonObject multiQr = multiRes.value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(multiQr.value(QStringLiteral("score")).toInt(0) >= 85,
+             qPrintable(QString::fromUtf8(QJsonDocument(multiQr).toJson(QJsonDocument::Compact))));
+    QCOMPARE(multiQr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+
+    const QJsonObject multiInsp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), multiDwg}
+    });
+    QVERIFY2(multiInsp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(multiInsp.value(QStringLiteral("error")).toString()));
+    const QByteArray multiBytes = QJsonDocument(multiInsp).toJson(QJsonDocument::Compact);
+    QVERIFY(multiBytes.contains("SPDS_LEVEL_MARK"));
+    QVERIFY(multiBytes.contains("AR_WINDOW_ELEV"));
+    QVERIFY(multiBytes.contains("AR_DOOR_ELEV"));
+
+    // 2. Success (single_sheet + ISO_5457 profile)
+    const QString twinIsoPath = QDir(tmp.path()).filePath(QStringLiteral("project_twin_iso.json"));
+    {
+        QFile f(twinPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+        QVERIFY(doc.isObject());
+        QJsonObject rootObj = doc.object();
+        QJsonObject proj = rootObj.value(QStringLiteral("project")).toObject();
+        proj.insert(QStringLiteral("standards_profile"), QStringLiteral("ISO_5457"));
+        rootObj.insert(QStringLiteral("project"), proj);
+        QVERIFY(writeTextFile(twinIsoPath, QJsonDocument(rootObj).toJson(QJsonDocument::Indented)));
+    }
+
+    const QString isoSingleDwg = QDir(tmp.path()).filePath(QStringLiteral("pilot_sec_fac_iso_single.dwg"));
+    const QJsonObject isoResp = svc.executeTool(
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinIsoPath},
+            {QStringLiteral("output_path"), isoSingleDwg},
+            {QStringLiteral("layout_mode"), QStringLiteral("single_sheet")},
+            {QStringLiteral("sheet_format"), QStringLiteral("A1")},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(isoResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(isoResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(isoSingleDwg));
+    QCOMPARE(isoResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets_created")).toArray().size(), 1);
+
+    const QJsonObject isoInsp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), isoSingleDwg}
+    });
+    QVERIFY(isoInsp.value(QStringLiteral("ok")).toBool(false));
+    const QByteArray isoBytes = QJsonDocument(isoInsp).toJson(QJsonDocument::Compact);
+    QVERIFY(isoBytes.contains("ISO_LEVEL_MARK"));
+    QVERIFY(isoBytes.contains("ISO_AXIS_BUBBLE"));
+
+    // 3. Success via build_dwg_from_twin with view_kind="section" and view_kind="facade_south"
+    const QString secOnlyDwg = QDir(tmp.path()).filePath(QStringLiteral("twin_sec_only.dwg"));
+    const QJsonObject secOnlyResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("view_kind"), QStringLiteral("section")},
+            {QStringLiteral("output_path"), secOnlyDwg},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(secOnlyResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(secOnlyResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(secOnlyDwg));
+
+    const QString facSouthDwg = QDir(tmp.path()).filePath(QStringLiteral("twin_fac_south.dwg"));
+    const QJsonObject facSouthResp = svc.executeTool(
+        QStringLiteral("build_dwg_from_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("view_kind"), QStringLiteral("facade_south")},
+            {QStringLiteral("output_path"), facSouthDwg},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        ctx);
+    QVERIFY2(facSouthResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(facSouthResp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(facSouthDwg));
+
+    // 4. Error & edge cases: bad layout_mode, bad section_axis, bad view_kind, missing twin file
+    QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
+                             QJsonObject{{QStringLiteral("file_path"), twinPath},
+                                         {QStringLiteral("layout_mode"), QStringLiteral("bad_layout_mode")},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_mode.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
+                             QJsonObject{{QStringLiteral("file_path"), twinPath},
+                                         {QStringLiteral("section_axis"), QStringLiteral("z")},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_axis.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(svc.executeTool(QStringLiteral("build_dwg_from_twin"),
+                             QJsonObject{{QStringLiteral("file_path"), twinPath},
+                                         {QStringLiteral("view_kind"), QStringLiteral("axonometric_invalid")},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_vk.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
+    QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
+                             QJsonObject{{QStringLiteral("file_path"), QDir(tmp.path()).filePath(QStringLiteral("no_such_twin.json"))},
+                                         {QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("err_missing.dwg"))}},
+                             ctx).value(QStringLiteral("ok")).toBool(true),
+             false);
 }
 
 QTEST_MAIN(tst_AiTwin)

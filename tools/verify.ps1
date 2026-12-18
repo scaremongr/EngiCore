@@ -403,7 +403,8 @@ function Test-AiCoreConfiguration {
         'testInt08TwoInternalProfilesDeliverableSetAndNonCertificationManifest',
         'testInt09ComplexScriptsBidiCjkLegacyEncodingsFontFallbackAndDocxRoundtrip',
         'testInt10ProfileSdkScaffoldConflictDiffRollbackAndReproducibility',
-        'testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge'
+        'testGlob01To05LayeredPromptToolFilteringHostContractAndIsoAsmeBridge',
+        'testCadx03ParametricSymbolCatalogGostIsoAsmeAndDwgBridge'
     )
     $intlLog = Join-Path $logs "${BuildDir}_intl.txt"
     $intlProgram = Join-Path $build 'bin\Release\AiCoreIntlTests.exe'
@@ -438,7 +439,8 @@ function Test-AiCoreConfiguration {
         'testSync05AecProjectorAndBuildDwgFromTwin',
         'testSync06ExtractTwinFromDwgAndCrossSheetSync',
         'testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions',
-        'testAgentServiceTwinToolsEndToEnd'
+        'testAgentServiceTwinToolsEndToEnd',
+        'testCadx02Project2dElevationsAndSectionsFromTwin'
     )
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
     $twinProgram = Join-Path $build 'bin\Release\AiCoreTwinTests.exe'
@@ -471,7 +473,8 @@ function Test-AiCoreConfiguration {
             'testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics',
             'testSync04FolderAttachProjectTwinAutoDigest',
             'testSync03ApplyPlanReviewSingleBatchStagingAndApproval',
-            'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum'
+            'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum',
+            'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

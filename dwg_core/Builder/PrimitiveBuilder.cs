@@ -167,11 +167,15 @@ namespace AiDwgCore.Builder
             BlockRecord targetBlock,
             JObject spec,
             double modelScale = 100.0,
-            List<string> warnings = null)
+            List<string> warnings = null,
+            DrawingStandardProfile profile = null)
         {
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
+            DrawingStandardProfile effProfile = spec["standard_profile"] != null
+                ? DrawingStandardProfile.ResolveFromToken(spec["standard_profile"])
+                : profile;
             string type = (spec.Value<string>("type") ?? "").Trim().ToLowerInvariant();
             bool isPaper = targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase) ||
                            (doc.Layouts != null && doc.Layouts.Any(l => l.IsPaperSpace && l.AssociatedBlock == targetBlock));
@@ -473,8 +477,55 @@ namespace AiDwgCore.Builder
                 case "block":
                 case "symbol":
                 {
-                    var ins = BuildInsert(doc, spec, effScale, warnings);
+                    var ins = BuildInsert(doc, spec, effScale, warnings, effProfile);
                     if (ins != null) Emit(ins);
+                    break;
+                }
+
+                case "parametric_symbol":
+                {
+                    string role = (spec.Value<string>("role") ?? spec.Value<string>("symbol") ?? spec.Value<string>("block") ?? "").Trim();
+                    if (string.IsNullOrEmpty(role))
+                    {
+                        warnings?.Add("parametric_symbol пропущен: укажите role или symbol.");
+                        break;
+                    }
+                    var origin = ParseXY(spec["pos"] ?? spec["position"] ?? spec["point"]);
+                    double pScale = spec["scale"] != null ? ToDouble(spec["scale"], effScale) : effScale;
+                    double pSx = spec["x_scale"] != null ? ToDouble(spec["x_scale"], 0.0) : 0.0;
+                    double pSy = spec["y_scale"] != null ? ToDouble(spec["y_scale"], 0.0) : 0.0;
+                    double pRot = ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0);
+                    string pLayer = spec.Value<string>("layer");
+                    Dictionary<string, string> pAttrs = null;
+                    if (spec["attributes"] is JObject pAttrObj)
+                    {
+                        pAttrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var prop in pAttrObj.Properties())
+                            pAttrs[prop.Name] = prop.Value?.ToString() ?? "";
+                    }
+                    if (GostSymbols.EnsureProfileSymbolBlock(doc, role, effProfile) != null)
+                    {
+                        var ins = ParametricSymbolEngine.CreateStandardSymbol(
+                            doc, targetBlock, role, effProfile, origin, pScale, pSx, pSy, pRot, pLayer, pAttrs);
+                        if (ins != null) created.Add(ins);
+                    }
+                    else
+                    {
+                        double pw = ToDouble(spec["width"], 0.0);
+                        double ph = ToDouble(spec["height"], 0.0);
+                        double pf = ToDouble(spec["flange"], 0.0);
+                        if (pw > 1e-4 && ph > 1e-4)
+                        {
+                            var inst = ParametricSymbolEngine.CreateEquipmentUnit(doc, targetBlock, role, origin, pw, ph, pf, pScale);
+                            if (inst?.BlockInsert != null) created.Add(inst.BlockInsert);
+                            if (inst?.WidthDimension != null) created.Add(inst.WidthDimension);
+                            if (inst?.HeightDimension != null) created.Add(inst.HeightDimension);
+                        }
+                        else
+                        {
+                            warnings?.Add($"Неизвестный параметрический символ '{role}' без габаритов width/height.");
+                        }
+                    }
                     break;
                 }
 
@@ -498,7 +549,7 @@ namespace AiDwgCore.Builder
                 {
                     var pos = ParseXYZ(spec["pos"] ?? spec["point"]);
                     string val = (spec.Value<string>("value") ?? spec.Value<string>("level") ?? spec.Value<string>("text") ?? "+0,000").Trim();
-                    var blk = GostSymbols.EnsureSymbolBlock(doc, "SPDS_LEVEL_MARK");
+                    var blk = GostSymbols.EnsureProfileSymbolBlock(doc, "LEVEL_MARK", effProfile);
                     if (blk != null)
                     {
                         var lyr = GostStandards.EnsureLayer(doc, spec.Value<string>("layer") ?? "СПДС_Отметки", 7, 0.25);
@@ -1620,13 +1671,21 @@ namespace AiDwgCore.Builder
             return blk;
         }
 
-        public static Insert BuildInsert(CadDocument doc, JObject spec, double effScale, List<string> warnings = null)
+        public static Insert BuildInsert(
+            CadDocument doc,
+            JObject spec,
+            double effScale,
+            List<string> warnings = null,
+            DrawingStandardProfile profile = null)
         {
             string blockName = (spec.Value<string>("block") ?? spec.Value<string>("symbol") ?? spec.Value<string>("name") ?? "").Trim();
             if (string.IsNullOrEmpty(blockName)) return null;
 
+            DrawingStandardProfile effProfile = spec["standard_profile"] != null
+                ? DrawingStandardProfile.ResolveFromToken(spec["standard_profile"])
+                : profile;
             var blk = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(blockName, StringComparison.OrdinalIgnoreCase))
-                      ?? GostSymbols.EnsureSymbolBlock(doc, blockName);
+                      ?? GostSymbols.EnsureProfileSymbolBlock(doc, blockName, effProfile);
             if (blk == null)
             {
                 // Soft fallback instead of aborting the entire drawing on 1 unknown symbol typo!

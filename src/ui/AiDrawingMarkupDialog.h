@@ -50,7 +50,30 @@ public:
 
     void setHiddenLayers(const QStringList &layerNames, bool reloadNow = true);
     QStringList hiddenLayers() const { return mHiddenLayers; }
+    QStringList visibleLayers() const;
+    bool isolateLayer(const QString &layerName, bool reloadNow = true);
+    int setXrefLayersHidden(bool hide, bool reloadNow = true);
     int knownLayerCount() const { return mKnownLayers.size(); }
+
+    QList<AiDrawingMeasurement> measurements() const;
+    bool measureWorldSpan(const QPointF &worldStart,
+                          const QPointF &worldEnd,
+                          AiDrawingMeasurement *outMeasurement = nullptr);
+    bool pinLastMeasurementToAgent(const QString &comment = QString(),
+                                   AiDrawingMarkupItem::Category cat = AiDrawingMarkupItem::Category::TextDim);
+
+    bool loadDiffAgainstFile(const QString &otherDwgPath, QString *errOut = nullptr);
+    void clearDiffOverlay();
+    const AiDrawingDiffOverlay &diffOverlay() const { return mDiffOverlay; }
+    int convertDiffZonesToAnnotations(const QString &prefix = QString());
+
+    bool pinWorldPointToAgent(const QPointF &worldPt,
+                              const QString &comment,
+                              AiDrawingMarkupItem::Category cat = AiDrawingMarkupItem::Category::Modify);
+    bool pinPickableEntityToAgent(const QString &handleOrIndex,
+                                  const QString &comment,
+                                  AiDrawingMarkupItem::Category cat = AiDrawingMarkupItem::Category::Modify);
+    AiDrawingMarkupSubmission buildSubmissionPreview(bool includeVisionImages = false) const;
 
     QString sceneMetaText() const;
     bool queryDynamicSnapsAtWorldPoint(const QPointF &worldPt,
@@ -109,6 +132,10 @@ private slots:
     void onEntityCheckItemChanged(QListWidgetItem *item);
     void onDeleteSelectedAnnotation();
     void onInsertMeasurementClicked();
+    void onPinMeasurementClicked();
+    void onCompareDiffClicked();
+    void onPinDiffZonesClicked();
+    void onClearDiffClicked();
 
     void onExportPngClicked();
     void onInsertToChatClicked();
@@ -170,6 +197,10 @@ private:
     QComboBox *mOsnapSpaceCombo = nullptr;
     QToolButton *mLayersBtn = nullptr;
     QMenu *mLayersMenu = nullptr;
+    QToolButton *mCompareDiffBtn = nullptr;
+    QToolButton *mPinDiffZonesBtn = nullptr;
+    QToolButton *mClearDiffBtn = nullptr;
+    AiDrawingDiffOverlay mDiffOverlay;
     QStringList mHiddenLayers;
     QList<AiDrawingLayerInfo> mKnownLayers;
     QLabel *mZoomLabel = nullptr;
@@ -186,6 +217,7 @@ private:
     QLabel *mCoordsLabel = nullptr;
     QLabel *mSceneMetaLabel = nullptr;
     QPushButton *mInsertMeasureBtn = nullptr;
+    QPushButton *mPinMeasureBtn = nullptr;
 
     // Right panel: Structured annotation list & inspector
     QLabel *mListHeaderLabel = nullptr;

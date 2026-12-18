@@ -27,15 +27,19 @@ namespace AiDwgCore.Builder
             JObject scene,
             double defaultScale = 100.0,
             IList<JObject> outDeferredPaperTables = null,
-            string targetSheetName = "")
+            string targetSheetName = "",
+            Core.DrawingStandardProfile profile = null)
         {
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || scene == null)
                 return created;
 
+            var effProfile = scene["standard_profile"] != null
+                ? Core.DrawingStandardProfile.ResolveFromToken(scene["standard_profile"])
+                : profile;
             double scale = Math.Max(0.1, scene.Value<double?>("scale_denom") ?? defaultScale);
             var textStyle = GostStandards.EnsureGostTextStyle(doc);
-            var dimStyle = GostStandards.EnsureGostDimStyle(doc, scale);
+            var dimStyle = GostStandards.EnsureDimStyleForProfile(doc, effProfile, scale);
 
             void Emit(Entity e)
             {
@@ -252,16 +256,88 @@ namespace AiDwgCore.Builder
                         EmitStairElement(doc, targetBlock, spBox, props, spLayer, scale, textStyle, created);
                         contentEnv.Include(spBox);
                     }
+                    else if (spKind == "level_mark")
+                    {
+                        var lmBlk = GostSymbols.EnsureProfileSymbolBlock(doc, "LEVEL_MARK", effProfile);
+                        if (lmBlk != null)
+                        {
+                            var pos = props["pos"] != null
+                                ? PrimitiveBuilder.ParseXY(props["pos"])
+                                : (spBox.IsValid ? spBox.Center : new XY(0, 0));
+                            string lvlText = (props.Value<string>("level") ?? props.Value<string>("text") ?? "+0,000").Trim();
+                            bool flipX = props.Value<bool?>("flip_x") ?? false;
+                            double xSc = flipX ? -scale : scale;
+                            Emit(GostSymbols.CreateBlockInsert(
+                                lmBlk,
+                                new XYZ(pos.X, pos.Y, 0),
+                                spLayer,
+                                xSc, scale, 0.0,
+                                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["LEVEL"] = lvlText }));
+                            if (props["leader_to"] != null)
+                            {
+                                var lTo = PrimitiveBuilder.ParseXY(props["leader_to"]);
+                                Emit(new Line(new XYZ(lTo.X, lTo.Y, 0), new XYZ(pos.X, pos.Y, 0))
+                                {
+                                    Layer = spLayer,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.18)
+                                });
+                            }
+                            double dirSign = flipX ? -1.0 : 1.0;
+                            contentEnv.Include(new Box2D(
+                                Math.Min(pos.X, pos.X + dirSign * 14.0 * scale),
+                                pos.Y,
+                                Math.Max(pos.X, pos.X + dirSign * 14.0 * scale),
+                                pos.Y + 8.0 * scale));
+                        }
+                    }
+                    else if (spKind == "polyline")
+                    {
+                        var pts = PrimitiveBuilder.ParsePointList(props["points"]);
+                        if (pts.Count >= 2)
+                        {
+                            bool closed = props.Value<bool?>("closed") ?? false;
+                            double lw = PrimitiveBuilder.ToDouble(props["lineweight_mm"], 0.25);
+                            short col = (short)(props.Value<int?>("color") ?? 7);
+                            string lt = (props.Value<string>("linetype") ?? "Continuous").Trim();
+                            var polyLyr = GostStandards.EnsureLayer(doc, spLayerName, col, lw, lt);
+                            var poly = new LwPolyline
+                            {
+                                IsClosed = closed,
+                                Layer = polyLyr,
+                                LineWeight = GostStandards.MillimetersToLineWeight(lw),
+                                LineTypeScale = scale
+                            };
+                            foreach (var pt in pts)
+                                poly.Vertices.Add(new LwPolyline.Vertex(pt));
+                            Emit(poly);
+
+                            string hp = (props.Value<string>("hatch_pattern") ?? "").Trim();
+                            if (closed && !string.IsNullOrEmpty(hp) && !hp.Equals("NONE", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var hl = GostStandards.EnsureLayer(doc, "IR_Штриховка", 8, 0.15);
+                                var h = PrimitiveBuilder.BuildHatchFromPolyline(poly, hp, scale);
+                                if (h != null)
+                                {
+                                    h.Layer = hl;
+                                    Emit(h);
+                                }
+                            }
+                            var pb = GeometryMath2D.ComputeEntityBounds(poly, Xform2D.Identity);
+                            if (pb.IsValid) contentEnv.Include(pb);
+                        }
+                    }
                     else if (spKind == "symbol")
                     {
                         string symName = (props.Value<string>("symbol") ?? "").Trim();
-                        var blk = GostSymbols.EnsureSymbolBlock(doc, symName);
+                        var blk = GostSymbols.EnsureProfileSymbolBlock(doc, symName, effProfile);
                         if (blk != null)
                         {
                             var pos = props["pos"] != null
                                 ? PrimitiveBuilder.ParseXY(props["pos"])
                                 : (spBox.IsValid ? spBox.Center : new XY(0, 0));
                             double symScale = PrimitiveBuilder.ToDouble(props["scale"], scale);
+                            double xSc = PrimitiveBuilder.ToDouble(props["x_scale"], symScale);
+                            double ySc = PrimitiveBuilder.ToDouble(props["y_scale"], symScale);
                             double rotRad = GeometryMath2D.DegToRad(PrimitiveBuilder.ToDouble(props["angle_deg"], 0.0));
                             var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                             if (props["attributes"] is JObject attrObj)
@@ -269,7 +345,8 @@ namespace AiDwgCore.Builder
                                 foreach (var kv in attrObj)
                                     attrs[kv.Key] = kv.Value?.ToString() ?? "";
                             }
-                            Emit(GostSymbols.CreateBlockInsert(blk, new XYZ(pos.X, pos.Y, 0), spLayer, symScale, symScale, rotRad, attrs));
+                            Emit(GostSymbols.CreateBlockInsert(blk, new XYZ(pos.X, pos.Y, 0), spLayer, xSc, ySc, rotRad, attrs));
+                            if (spBox.IsValid) contentEnv.Include(spBox);
                         }
                     }
                 }
@@ -339,7 +416,7 @@ namespace AiDwgCore.Builder
                     bool bothSides = dg.Value<bool?>("bubbles_both_sides") ?? false;
                     double bubbleR = Math.Max(2.0, PrimitiveBuilder.ToDouble(dg["bubble_radius_paper_mm"], 5.0)) * scale;
                     var lyrAxes = GostStandards.EnsureLayer(doc, dgLayerName, 1, 0.18, "CENTER");
-                    var bubbleBlk = GostSymbols.EnsureSymbolBlock(doc, "SPDS_AXIS_BUBBLE");
+                    var bubbleBlk = GostSymbols.EnsureProfileSymbolBlock(doc, "SPDS_AXIS_BUBBLE", effProfile);
 
                     double gridMinX = xList.Count > 0 ? xList.Min(a => a.coord) : (contentEnv.IsValid ? contentEnv.MinX : 0.0);
                     double gridMaxX = xList.Count > 0 ? xList.Max(a => a.coord) : (contentEnv.IsValid ? contentEnv.MaxX : 4000.0);
@@ -449,7 +526,7 @@ namespace AiDwgCore.Builder
             // 6. Annotations (room_tag / text / callout)
             if (scene["annotations"] is JArray annArr)
             {
-                var roomTagBlk = GostSymbols.EnsureSymbolBlock(doc, "SPDS_ROOM_TAG");
+                var roomTagBlk = GostSymbols.EnsureProfileSymbolBlock(doc, "SPDS_ROOM_TAG", effProfile);
                 foreach (var an in annArr.OfType<JObject>())
                 {
                     if (an.Value<bool?>("hidden") ?? false) continue;
