@@ -4558,6 +4558,26 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
             .arg(resObj.value("modified_count").toInt(0));
     }
 
+    if (toolName == "build_ifc_from_twin") {
+        return tr("IFC4: элементов %1, этажей %2, помещений %3")
+            .arg(resObj.value("total_element_count").toInt(0))
+            .arg(resObj.value("storey_count").toInt(0))
+            .arg(resObj.value("space_count").toInt(0));
+    }
+
+    if (toolName == "slice_ifc_to_dwg") {
+        return tr("2D-нарезка: планов %1, разрезов %2, фасадов %3")
+            .arg(resObj.value("sliced_plans_count").toInt(0))
+            .arg(resObj.value("sliced_sections_count").toInt(0))
+            .arg(resObj.value("sliced_facades_count").toInt(0));
+    }
+
+    if (toolName == "render_ifc_views") {
+        return tr("3D-рендеров: %1 (элементов: %2)")
+            .arg(resObj.value("rendered_count").toInt(0))
+            .arg(resObj.value("element_count").toInt(0));
+    }
+
     if (toolName == "audit_bim_registry") {
         return tr("моделей: %1, без справки: %2, с замечаниями: %3")
             .arg(resObj.value("bim_models_count").toInt(0))
@@ -4874,6 +4894,7 @@ const QStringList &planModeHeavyFileGeneratorTools()
     static const QStringList kList = {
         QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("convert_cad_bim"),
+        QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
@@ -11817,6 +11838,7 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
             QStringLiteral("audit_ifc_model"),
             QStringLiteral("extract_ifc_boq"),
             QStringLiteral("diff_ifc_models"),
+            QStringLiteral("render_ifc_views"),
             QStringLiteral("audit_bim_registry"),
             QStringLiteral("run_readonly_sql")
         };

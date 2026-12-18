@@ -33,7 +33,7 @@ const char *kCoreFullRuUtf8 = R"GUIDE(# Ядро ИИ-Инженера (AiCore �
 - Правило итераций DWG: максимум 2 точечные правки через `modify_dwg_geometry` по `handles`/`bbox` из `quality_report.top_issues[]` (без пробных копий); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.
 
 ## 3. OPENBIM IFC, PDF, РАСЧЁТЫ И ИНСТРУМЕНТЫ СРЕДЫ
-- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models` — контроль OpenBIM `.ifc`, ведомости и сравнение по `GlobalId`.
+- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views` — контроль OpenBIM `.ifc`, экспорт IFC4 из `project_twin.json`, 2D-нарезка планов/разрезов/фасадов в DWG и мультиракурсный 3D Vision рендер.
 - `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`.
 - `web_search`, `search_web_images`, `fetch_web_page` (строго без конфиденциальных данных), `list_attached_folder`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
@@ -62,7 +62,7 @@ You are an autonomous AI engineer, designer, and compliance reviewer working loc
 - DWG iteration cap: max 2 targeted edits via `modify_dwg_geometry` using `handles`/`bbox` from `quality_report.top_issues[]` (no trial rebuilds); finish cleanly when `score >= 85` and `paper_space_collisions == 0`.
 
 ## 3. OPENBIM IFC, PDF, CALCULATIONS & WORKSPACE
-- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models` — BIM validation, room/BOQ extraction, `GlobalId` revision diff.
+- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views` — BIM validation, IFC4 export from `project_twin.json`, 2D plan/section/facade slicing to DWG, and multi-view 3D Vision rendering.
 - `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`.
 - `web_search`, `search_web_images`, `fetch_web_page` (redacted queries only), `list_attached_folder`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
@@ -82,7 +82,7 @@ const char *kCoreCompactRuUtf8 = R"GUIDE(Ты — автономный ИИ-Ин
 - Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
 - Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
 - DWG/CAD и Twin: `inspect_dwg`, `audit_dwg`, `build_dwg_drawing`, `modify_dwg_geometry`, `render_dwg_preview`, `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album`, `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `inspect_project_twin`, `validate_project_twin`, `check_project_sync`, `build_dwg_from_twin`, `project_2d_elevations_and_sections`, `extract_twin_from_dwg`, `propagate_project_changes`.
-- IFC / PDF / Расчёты: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
+- IFC / PDF / Расчёты: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
 
 const char *kCoreCompactEnUtf8 = R"GUIDE(You are an autonomous AI Engineer (AiCore) and compliance reviewer.
@@ -100,7 +100,7 @@ Respond concisely in clear engineering English (without exposing internal tool o
 - Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
 - Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
 - DWG/CAD & Twin: `inspect_dwg`, `audit_dwg`, `build_dwg_drawing`, `modify_dwg_geometry`, `render_dwg_preview`, `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album`, `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `inspect_project_twin`, `validate_project_twin`, `check_project_sync`, `build_dwg_from_twin`, `project_2d_elevations_and_sections`, `extract_twin_from_dwg`, `propagate_project_changes`.
-- IFC / PDF / Calculations: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
+- IFC / PDF / Calculations: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
 
 bool isEnglishLang(const QString &language)

@@ -29,6 +29,15 @@ public:
 
     /// Compares two versions of an IFC model by GlobalId (added / deleted / modified elements).
     static QJsonObject diffIfcModels(const QJsonObject &args);
+
+    /// BIM3D01: Exports a validated Building IR v1 project_twin.json (or twin_json) to IFC4/IFC2X3 STEP.
+    static QJsonObject buildIfcFromTwin(const QJsonObject &args);
+
+    /// BIM3D02: Deterministically slices 3D IFC plans, sections, and 4 facades into 2D DWG via AiDwgEngine.
+    static QJsonObject sliceIfcToDwg(const QJsonObject &args);
+
+    /// BIM3D03: Renders multi-angle headless PNG views from 3D IFC for Vision inspection.
+    static QJsonObject renderIfcViews(const QJsonObject &args);
 };
 
 #endif // AIBIMENGINE_H
