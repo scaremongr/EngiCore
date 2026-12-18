@@ -57,6 +57,7 @@ private slots:
     void testBim3d03Ifc3dHeadlessMultiViewVisionRenderer();
     void testBim3d04OptionalStepIgesCliAdapterMockAndMissingGuard();
     void testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural();
+    void testGableRoof3dIfcPrismAndRenderer();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -2333,6 +2334,177 @@ void tst_AiEng::testBim3d04OptionalStepIgesCliAdapterMockAndMissingGuard()
     });
     QVERIFY(!canceledRes.value(QStringLiteral("ok")).toBool());
     QCOMPARE(canceledRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("cancelled"));
+}
+
+void tst_AiEng::testGableRoof3dIfcPrismAndRenderer()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // Helper: minimal 2-story building IR with configurable roof type & ridge axis
+    auto makeHouseTwin = [](const QString &roofType, const QString &ridgeAxis) {
+        return QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+            {QStringLiteral("project"), QJsonObject{
+                {QStringLiteral("code"), QStringLiteral("ROOF-TEST-01")},
+                {QStringLiteral("name"), QStringLiteral("Roof Test House")},
+                {QStringLiteral("stage"), QStringLiteral("Р")},
+                {QStringLiteral("units"), QStringLiteral("mm")}
+            }},
+            {QStringLiteral("datums"), QJsonObject{
+                {QStringLiteral("x"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 10000}}
+                }},
+                {QStringLiteral("y"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 8000}}
+                }},
+                {QStringLiteral("z"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("name"), QStringLiteral("1-й этаж")}, {QStringLiteral("coord_mm"), 0},
+                                {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 3000}}}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("L2")}, {QStringLiteral("name"), QStringLiteral("Чердак")}, {QStringLiteral("coord_mm"), 3200},
+                                {QStringLiteral("meta"), QJsonObject{{QStringLiteral("slab_thickness_mm"), 200}, {QStringLiteral("clear_height_mm"), 2800}}}}
+                }}
+            }},
+            {QStringLiteral("domain_data"), QJsonObject{
+                {QStringLiteral("wall_types"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("WT_EXT")}, {QStringLiteral("thickness_mm"), 400}, {QStringLiteral("load_bearing"), true}}
+                }},
+                {QStringLiteral("walls"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_S")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                                {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
+                                {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_N")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                                {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}},
+                                {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_W")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                                {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
+                                {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("W1_E")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                                {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("А")}}},
+                                {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("Б")}}}}
+                }},
+                {QStringLiteral("openings"), QJsonArray{}},
+                {QStringLiteral("rooms"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("R1")}, {QStringLiteral("number"), QStringLiteral("1")}, {QStringLiteral("name"), QStringLiteral("Зал")},
+                                {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 9800, 7800}}, {QStringLiteral("area_m2"), 73.0}}
+                }},
+                {QStringLiteral("roof"), QJsonObject{
+                    {QStringLiteral("type"), roofType},
+                    {QStringLiteral("base_level"), QStringLiteral("L2")},
+                    {QStringLiteral("ridge_elevation_mm"), 6200},
+                    {QStringLiteral("slope_deg"), 30.0},
+                    {QStringLiteral("overhang_mm"), 500},
+                    {QStringLiteral("ridge_axis"), ridgeAxis}
+                }}
+            }}
+        };
+    };
+
+    // 1. Gable roof along X emits arbitrary closed triangular profile + .GABLE_ROOF.
+    const QString gableXPath = tmp.filePath(QStringLiteral("gable_x.ifc"));
+    const QJsonObject gableXRes = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), makeHouseTwin(QStringLiteral("gable"), QStringLiteral("x"))},
+            {QStringLiteral("output_path"), gableXPath},
+            {QStringLiteral("schema"), QStringLiteral("IFC4")},
+            {QStringLiteral("run_audit"), true}
+        },
+        trustedCtx);
+    QVERIFY2(gableXRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(gableXRes).toJson(QJsonDocument::Compact))));
+    {
+        QFile f(gableXPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString step = QString::fromUtf8(f.readAll());
+        QVERIFY(step.contains(QLatin1String(".GABLE_ROOF.")));
+        QVERIFY(step.contains(QLatin1String("IFCARBITRARYCLOSEDPROFILEDEF")));
+        QVERIFY(step.contains(QLatin1String("IFCPOLYLINE")));
+    }
+
+    // 2. Gable roof along Y also succeeds and preserves valid world AABB (zMin ~3.2 m, zMax ~6.2 m).
+    const QString gableYPath = tmp.filePath(QStringLiteral("gable_y.ifc"));
+    const QJsonObject gableYRes = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), makeHouseTwin(QStringLiteral("gable"), QStringLiteral("y"))},
+            {QStringLiteral("output_path"), gableYPath},
+            {QStringLiteral("schema"), QStringLiteral("IFC4")},
+            {QStringLiteral("run_audit"), true}
+        },
+        trustedCtx);
+    QVERIFY2(gableYRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(gableYRes).toJson(QJsonDocument::Compact))));
+
+    // 3. Flat roof still emits .FLAT_ROOF. + rectangle extrusion (no regression).
+    const QString flatPath = tmp.filePath(QStringLiteral("flat.ifc"));
+    const QJsonObject flatRes = svc.executeTool(
+        QStringLiteral("build_ifc_from_twin"),
+        QJsonObject{
+            {QStringLiteral("twin_json"), makeHouseTwin(QStringLiteral("flat"), QStringLiteral("x"))},
+            {QStringLiteral("output_path"), flatPath},
+            {QStringLiteral("schema"), QStringLiteral("IFC4")},
+            {QStringLiteral("run_audit"), true}
+        },
+        trustedCtx);
+    QVERIFY2(flatRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(flatRes).toJson(QJsonDocument::Compact))));
+    {
+        QFile f(flatPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString step = QString::fromUtf8(f.readAll());
+        QVERIFY(step.contains(QLatin1String(".FLAT_ROOF.")));
+        QVERIFY(!step.contains(QLatin1String("IFCARBITRARYCLOSEDPROFILEDEF")));
+    }
+
+    // 4. Verify geometry provider world AABB + 3D renderer triangular silhouette (gable vs flat differ in west view).
+    auto checkRoofAabb = [](const QString &ifcFile) {
+        const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcFile);
+        QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+        const AiIfcGeometryProviderReport geom = AiIfcGeometryProvider::extractFromIfcFile(ifcFile, idx);
+        QVERIFY2(geom.ok, qPrintable(geom.errorMessage));
+        bool foundRoof = false;
+        for (const AiIfcIndexedElement &el : idx.elements()) {
+            if (el.ifcClass == QLatin1String("IFCROOF")) {
+                foundRoof = true;
+                const AiIfcElementGeometry *optG = geom.findByStepId(el.address.stepId);
+                QVERIFY(optG != nullptr && optG->worldBounds.valid);
+                QVERIFY(qAbs(optG->worldBounds.min.z - 3.2) < 0.25);
+                QVERIFY(qAbs(optG->worldBounds.max.z - 6.2) < 0.25);
+                QVERIFY((optG->worldBounds.max.x - optG->worldBounds.min.x) > 10.5);
+                QVERIFY((optG->worldBounds.max.y - optG->worldBounds.min.y) > 8.5);
+            }
+        }
+        QVERIFY(foundRoof);
+    };
+    checkRoofAabb(gableXPath);
+    checkRoofAabb(gableYPath);
+
+    AiIfc3dScene gableScene, flatScene;
+    QString err;
+    QVERIFY2(gableScene.loadFromIfcFile(gableXPath, &err), qPrintable(err));
+    QVERIFY2(flatScene.loadFromIfcFile(flatPath, &err), qPrintable(err));
+    AiIfc3dRenderOptions opts;
+    opts.widthPx = 640;
+    opts.heightPx = 480;
+    opts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("west"));
+    opts.showAxesAndLegend = false;
+    opts.showWireframeEdges = true;
+    const QImage gableWestImg = gableScene.render(opts);
+    const QImage flatWestImg = flatScene.render(opts);
+    QVERIFY(!gableWestImg.isNull() && !flatWestImg.isNull());
+    QVERIFY2(gableWestImg != flatWestImg, "Gable 3D west view must differ from flat box roof!");
+    // Also verify clipped Z section renders cleanly without crashing
+    opts.clipZEnabled = true;
+    opts.clipZMaxMeters = 4.7;
+    const QImage clippedGableImg = gableScene.render(opts);
+    QVERIFY(!clippedGableImg.isNull());
 }
 
 QTEST_MAIN(tst_AiEng)

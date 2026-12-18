@@ -5389,13 +5389,19 @@ QString extractRequestedLocalOutputPath(const QJsonObject &origArgs,
     };
     for (const char *k : kOutKeys) {
         const QString val = origArgs.value(QLatin1String(k)).toString().trimmed();
-        if (!val.isEmpty() && !isPathInsideTempSandbox(val)) {
+        if (val.isEmpty()) {
+            continue;
+        }
+        QString dummyResolved;
+        if (!isPathInsideTempSandbox(val) ||
+            (!attachedFolders.isEmpty() &&
+             AiChatSessionPane::resolveAttachedLocalOutputPath(val, attachedFolders, &dummyResolved))) {
             return val;
         }
     }
     if (isEditorTool && !attachedFolders.isEmpty()) {
         const QString filePath = origArgs.value(QStringLiteral("file_path")).toString().trimmed();
-        if (!filePath.isEmpty() && !isPathInsideTempSandbox(filePath)) {
+        if (!filePath.isEmpty()) {
             QString dummyResolved;
             if (AiChatSessionPane::resolveAttachedLocalOutputPath(filePath, attachedFolders, &dummyResolved)) {
                 return filePath;
@@ -5674,6 +5680,52 @@ bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolN
     return true;
 }
 
+QString AiChatSessionPane::resolveActiveTwinDraftForArgs(const QJsonObject &args) const
+{
+    if (mActiveTwinDraftByTargetPath.isEmpty() || args.value(QStringLiteral("twin_json")).isObject()) {
+        return QString();
+    }
+    auto checkKey = [&](const QString &raw) -> QString {
+        if (raw.trimmed().isEmpty()) return QString();
+        const QString canon = canonicalizePathResolvingMissingSuffix(raw).toLower();
+        const QString hit = mActiveTwinDraftByTargetPath.value(canon);
+        if (!hit.isEmpty() && QFileInfo::exists(hit)) {
+            return hit;
+        }
+        return QString();
+    };
+
+    const QString fp = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!fp.isEmpty()) {
+        if (QString h = checkKey(fp); !h.isEmpty()) return h;
+        if (QFileInfo(fp).isRelative()) {
+            const QString pr = args.value(QStringLiteral("project_root")).toString().trimmed();
+            if (!pr.isEmpty()) {
+                if (QString h = checkKey(QDir(pr).filePath(fp)); !h.isEmpty()) return h;
+            }
+            const QString fdir = args.value(QStringLiteral("folder_path")).toString().trimmed();
+            if (!fdir.isEmpty()) {
+                if (QString h = checkKey(QDir(fdir).filePath(fp)); !h.isEmpty()) return h;
+            }
+            for (const QString &root : mAttachedLocalFolders) {
+                if (QString h = checkKey(QDir(root).filePath(fp)); !h.isEmpty()) return h;
+            }
+        }
+    }
+    for (const char *k : {"output_path", "folder_path", "project_root"}) {
+        const QString dirOrPath = args.value(QLatin1String(k)).toString().trimmed();
+        if (dirOrPath.isEmpty()) continue;
+        if (QString h = checkKey(dirOrPath); !h.isEmpty()) return h;
+        if (QString h = checkKey(QDir(dirOrPath).filePath(QStringLiteral("00_Brief/project_twin.json"))); !h.isEmpty()) return h;
+        if (QString h = checkKey(QDir(dirOrPath).filePath(QStringLiteral("project_twin.json"))); !h.isEmpty()) return h;
+    }
+    for (const QString &root : mAttachedLocalFolders) {
+        if (QString h = checkKey(root); !h.isEmpty()) return h;
+        if (QString h = checkKey(QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"))); !h.isEmpty()) return h;
+    }
+    return QString();
+}
+
 QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const AiToolExecutionContext &accessCtx)
 {
     if (tc.name == "open_ui_view" ||
@@ -5681,9 +5733,95 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         return mService->executeTool(tc.name, tc.arguments, accessCtx);
     }
 
+    if (tc.name == QLatin1String("save_project_twin")) {
+        if (tc.arguments.value(QStringLiteral("get_schema")).toBool(false)) {
+            return mService->executeTool(tc.name, tc.arguments, accessCtx);
+        }
+
+        // Resolve intended local target path inside attached folder(s)
+        QString rawTarget = tc.arguments.value(QStringLiteral("output_path")).toString().trimmed();
+        if (rawTarget.isEmpty()) {
+            rawTarget = tc.arguments.value(QStringLiteral("file_path")).toString().trimmed();
+        }
+        QString baseRoot = tc.arguments.value(QStringLiteral("project_root")).toString().trimmed();
+        if (baseRoot.isEmpty()) {
+            baseRoot = tc.arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+        }
+        if (baseRoot.isEmpty() && !mAttachedLocalFolders.isEmpty()) {
+            baseRoot = mAttachedLocalFolders.first();
+        }
+        if (rawTarget.isEmpty()) {
+            rawTarget = baseRoot.isEmpty()
+                ? QStringLiteral("00_Brief/project_twin.json")
+                : QDir(baseRoot).filePath(QStringLiteral("00_Brief/project_twin.json"));
+        } else if (QFileInfo(rawTarget).isRelative() && !baseRoot.isEmpty()) {
+            rawTarget = QDir(baseRoot).filePath(rawTarget);
+        }
+
+        const QString canonTarget = canonicalizePathResolvingMissingSuffix(rawTarget).toLower();
+        const QString canonRoot = baseRoot.isEmpty()
+            ? QString()
+            : canonicalizePathResolvingMissingSuffix(baseRoot).toLower();
+        const QString prevDraft = mActiveTwinDraftByTargetPath.value(canonTarget);
+        const bool reusePrev = !prevDraft.isEmpty() && QFileInfo::exists(prevDraft);
+
+        const QString baseTempDir = AiCadOfficeEngine::defaultTempDir();
+        QDir().mkpath(baseTempDir);
+        const QString draftPath = reusePrev
+            ? prevDraft
+            : QDir(baseTempDir).filePath(QStringLiteral("project_twin_draft_%1.json")
+                                             .arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+
+        QJsonObject localArgs = tc.arguments;
+        localArgs.insert(QStringLiteral("output_path"), draftPath);
+        if (!localArgs.value(QStringLiteral("twin_json")).isObject() && reusePrev) {
+            localArgs.insert(QStringLiteral("file_path"), prevDraft);
+        } else {
+            localArgs.remove(QStringLiteral("file_path"));
+        }
+        if (!baseRoot.isEmpty() && !localArgs.contains(QStringLiteral("project_root"))) {
+            localArgs.insert(QStringLiteral("project_root"), baseRoot);
+        }
+
+        AiToolExecutionContext draftCtx = accessCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
+        draftCtx.allowLocalExport = true;
+        draftCtx.allowTempFiles = true;
+        QJsonObject genRes = mService->executeTool(tc.name, localArgs, draftCtx);
+        if (!genRes.value(QStringLiteral("ok")).toBool(false)) {
+            return genRes;
+        }
+
+        if (!canonTarget.isEmpty()) {
+            mActiveTwinDraftByTargetPath.insert(canonTarget, draftPath);
+        }
+        if (!canonRoot.isEmpty()) {
+            mActiveTwinDraftByTargetPath.insert(canonRoot, draftPath);
+        }
+
+        QJsonObject stageOrigArgs = tc.arguments;
+        stageOrigArgs.insert(QStringLiteral("output_path"), rawTarget);
+        bool stagedTmp = false;
+        tryStageLocalFolderSaveAction(tc.name, stageOrigArgs, draftPath, reusePrev ? prevDraft : QString(), genRes, stagedTmp);
+
+        QJsonObject rObj = genRes.value(QStringLiteral("result")).toObject();
+        rObj.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(draftPath));
+        rObj.insert(QStringLiteral("draft_file_path"), QDir::toNativeSeparators(draftPath));
+        genRes.insert(QStringLiteral("result"), rObj);
+        return genRes;
+    }
+
     if (tc.name == QLatin1String("propagate_project_changes") &&
         !tc.arguments.value(QStringLiteral("dry_run")).toBool(false)) {
         QJsonObject stageArgs = tc.arguments;
+        const QString activeTwinDraft = resolveActiveTwinDraftForArgs(stageArgs);
+        if (!activeTwinDraft.isEmpty()) {
+            stageArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+            if (!stageArgs.contains(QStringLiteral("project_root")) && !mAttachedLocalFolders.isEmpty()) {
+                stageArgs.insert(QStringLiteral("project_root"), mAttachedLocalFolders.first());
+            }
+        }
         stageArgs.insert(QStringLiteral("stage_only"), true);
         stageArgs.insert(QStringLiteral("apply"), false);
         stageArgs.insert(QStringLiteral("dry_run"), false);
@@ -5880,6 +6018,17 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
                                    tc.name == QStringLiteral("generate_word_from_template") ||
                                    tc.name == QStringLiteral("generate_excel_from_template"));
         stripAllDbUploadArgs(localArgs, keepInputPid);
+        if (tc.name == QLatin1String("build_dwg_from_twin") ||
+            tc.name == QLatin1String("project_2d_elevations_and_sections") ||
+            tc.name == QLatin1String("build_ifc_from_twin")) {
+            const QString activeTwinDraft = resolveActiveTwinDraftForArgs(localArgs);
+            if (!activeTwinDraft.isEmpty()) {
+                localArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                if (!localArgs.contains(QStringLiteral("project_root")) && !mAttachedLocalFolders.isEmpty()) {
+                    localArgs.insert(QStringLiteral("project_root"), mAttachedLocalFolders.first());
+                }
+            }
+        }
         sanitizeDraftOutputPathsForSandbox(localArgs);
 
         AiToolExecutionContext draftCtx = accessCtx;
@@ -6189,6 +6338,7 @@ void AiChatSessionPane::onReviewPlanClicked()
         for (const auto &a : beforeActions) discarded << a.summary;
         mStagedActions.clear();
         mActiveDwgDraftByPlotId.clear();
+        mActiveTwinDraftByTargetPath.clear();
         mReadToolCache.clear();
         updateStagingBar();
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
@@ -6260,6 +6410,7 @@ void AiChatSessionPane::onDiscardPlanClicked()
     for (const auto &a : mStagedActions) discarded << a.summary;
     mStagedActions.clear();
     mActiveDwgDraftByPlotId.clear();
+    mActiveTwinDraftByTargetPath.clear();
     mReadToolCache.clear();
     updateStagingBar();
     mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
@@ -6389,6 +6540,13 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
         if (act.toolName == QLatin1String("load_document_file")) {
             const int appliedPid = act.arguments.value(QStringLiteral("plot_id")).toInt(0);
             if (appliedPid > 0) mActiveDwgDraftByPlotId.remove(appliedPid);
+        } else if (act.toolName == QLatin1String("save_local_file")) {
+            const QString tgt = act.arguments.value(QStringLiteral("target_path")).toString().trimmed();
+            if (tgt.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
+                mActiveTwinDraftByTargetPath.clear();
+                mInjectedFolderTwinSig.clear();
+                mAttachedFolderTwinStatus.clear();
+            }
         } else if (act.toolName == QLatin1String("propagate_project_changes")) {
             mInjectedFolderTwinSig.clear();
             mAttachedFolderTwinStatus.clear();
@@ -6509,6 +6667,7 @@ void AiChatSessionPane::resetConversation()
     });
     mStagedActions.clear();
     mActiveDwgDraftByPlotId.clear();
+    mActiveTwinDraftByTargetPath.clear();
     mPendingPlanEvents.clear();
     mCurrentTurnStagedActionIds.clear();
     mTurnFinalImages.clear();
@@ -7011,6 +7170,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
 
     mStagedActions.clear();
     mActiveDwgDraftByPlotId.clear();
+    mActiveTwinDraftByTargetPath.clear();
     for (const QJsonValue &v : payload.value("staged_actions").toArray()) {
         const QJsonObject o = v.toObject();
         AiStagedAction a;
@@ -7996,6 +8156,7 @@ void AiChatSessionPane::cancelActiveToolWorker()
     mPendingToolCalls.clear();
     mPendingToolIndex = 0;
     mPausedAtStepLimit = false;
+    mPausedOnError = false;
     mTurnPendingVisionImages = QJsonArray();
     mTurnPausedForUserChoice = false;
     mTurnChoiceToolFailed = false;
@@ -9791,6 +9952,7 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         } else if (url.host() == "continue-agent") {
             if (!mBusy && mPausedAtStepLimit && !mPendingToolCalls.isEmpty() && mService) {
                 mPausedAtStepLimit = false;
+                mPausedOnError = false;
                 mAgentStepCount = 0;
                 mBatchFileReadsExecuted = 0;
                 mTurnFileReadsExecuted = 0;
@@ -9798,6 +9960,29 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 setBusy(true);
                 appendSystemNote(tr("Продолжаю выполнение задачи (дополнительный лимит: +%1 циклов)…").arg(mMaxAgentSteps));
                 runNextPendingToolCall();
+            }
+        } else if (url.host() == "retry-last") {
+            if (!mBusy && mService && !mMessages.isEmpty()) {
+                mPausedOnError = false;
+                mPausedAtStepLimit = false;
+                mAgentStepCount = 0;
+                mLoopGuard.reset();
+                mTurnToolLoopTripped = false;
+                mTurnToolLoopReason.clear();
+                mConsecutiveSameToolFailures = 0;
+                mOverflowRetryPending = false;
+                mBatchFileReadsExecuted = 0;
+                mTurnFileReadsExecuted = 0;
+                mBatchBulkGuardNotified = false;
+                if (mMessages.last().toObject().value(QStringLiteral("role")).toString() == QLatin1String("assistant")) {
+                    mMessages.append(QJsonObject{
+                        {QStringLiteral("role"), QStringLiteral("user")},
+                        {QStringLiteral("content"), QStringLiteral("Продолжай выполнение задачи с того места, где остановился. Не пересоздавай уже готовые валидные файлы — заверши оставшиеся разделы и итоговый отчёт.")}
+                    });
+                }
+                setBusy(true);
+                appendSystemNote(tr("▶ Возобновляю выполнение задачи…"));
+                sendChatCompletionRequest();
             }
         }
         return;
@@ -11352,12 +11537,15 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             startSemanticCompaction(/*resumeChatAfter=*/true, /*userInitiated=*/false);
             return;
         }
+        mPausedOnError = true;
         setBusy(false);
         if (mAgentTelemetryBar) {
             mAgentTelemetryBar->updateRunnerState(tr("Ошибка"), false);
         }
         refreshContextBudgetIndicator();
-        appendSystemNote(tr("Ошибка LLM: %1").arg(response.error.toHtmlEscaped().replace("\n", "<br>")), true);
+        appendSystemNote(tr("Ошибка LLM: %1<br><a href=\"vproject-ai://retry-last\"><b>▶ Повторить / продолжить</b></a>")
+                             .arg(response.error.toHtmlEscaped().replace("\n", "<br>")), true);
+        saveCurrentSession();
         return;
     }
 
@@ -11675,6 +11863,19 @@ void AiChatSessionPane::runNextPendingToolCall()
 
     if (readOnly || isAutoBgKb) {
         QJsonObject effectiveArgs = accessDec.normalizedArgs;
+        if (mExecutionMode == AiExecutionMode::PlanStaging &&
+            (tc.name == QLatin1String("validate_project_twin") ||
+             tc.name == QLatin1String("inspect_project_twin") ||
+             tc.name == QLatin1String("check_project_sync") ||
+             tc.name == QLatin1String("plan_project_team"))) {
+            const QString activeTwinDraft = resolveActiveTwinDraftForArgs(effectiveArgs);
+            if (!activeTwinDraft.isEmpty()) {
+                effectiveArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                if (!effectiveArgs.contains(QStringLiteral("project_root")) && !mAttachedLocalFolders.isEmpty()) {
+                    effectiveArgs.insert(QStringLiteral("project_root"), mAttachedLocalFolders.first());
+                }
+            }
+        }
         if (tc.name == QStringLiteral("export_plot_file") ||
             tc.name == QStringLiteral("render_dwg_region") ||
             tc.name == QStringLiteral("render_dwg_preview")) {
@@ -11714,6 +11915,17 @@ void AiChatSessionPane::runNextPendingToolCall()
             QJsonObject localArgs = accessDec.normalizedArgs;
             const bool keepInputPid = (tc.name == QStringLiteral("assemble_expertise_booklet"));
             stripAllDbUploadArgs(localArgs, keepInputPid);
+            if (tc.name == QLatin1String("build_dwg_from_twin") ||
+                tc.name == QLatin1String("project_2d_elevations_and_sections") ||
+                tc.name == QLatin1String("build_ifc_from_twin")) {
+                const QString activeTwinDraft = resolveActiveTwinDraftForArgs(localArgs);
+                if (!activeTwinDraft.isEmpty()) {
+                    localArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                    if (!localArgs.contains(QStringLiteral("project_root")) && !mAttachedLocalFolders.isEmpty()) {
+                        localArgs.insert(QStringLiteral("project_root"), mAttachedLocalFolders.first());
+                    }
+                }
+            }
             sanitizeDraftOutputPathsForSandbox(localArgs);
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, false, true, false);
             return;
@@ -12553,6 +12765,7 @@ void AiChatSessionPane::finishToolCallBatch()
     mPendingToolCalls.clear();
     mPendingToolIndex = 0;
     mPausedAtStepLimit = false;
+    mPausedOnError = false;
     mTurnPendingVisionImages = QJsonArray();
     mTurnPausedForUserChoice = false;
     mTurnChoiceToolFailed = false;
@@ -12577,7 +12790,8 @@ void AiChatSessionPane::finishToolCallBatch()
         mConsecutiveSameToolFailures = 0;
         mLoopGuard.reset();
         mPendingLoopWarnHint.clear();
-        flushTurnFinalVisualsIfAny();
+        sanitizeMessageHistory(/*wasStepLimitPause=*/true);
+        mPausedOnError = true;
         setBusy(false);
         const auto prof = currentProfile();
         QString extraHint;
@@ -12588,7 +12802,11 @@ void AiChatSessionPane::finishToolCallBatch()
                            "который может обрезать вложенные JSON-параметры. Попробуйте снять этот флаг в "
                            "<b>Настройки → Конфиденциальность и DLP</b> или выбрать другую модель.");
         }
-        appendSystemNote(tr("🛡 <b>Зацикливание вызовов остановлено автоматически:</b> %1.%2")
+        if (!mStagedActions.isEmpty()) {
+            extraHint += tr("<br>Подготовленные черновики (%1) сохранены в панели Плана на утверждение — в чат они не выгружены как готовый результат.").arg(mStagedActions.size());
+        }
+        appendSystemNote(tr("🛡 <b>Зацикливание вызовов остановлено автоматически:</b> %1.%2"
+                            "<br><a href=\"vproject-ai://retry-last\"><b>▶ Продолжить выполнение</b></a>")
                              .arg(reason.toHtmlEscaped(), extraHint), true);
         saveCurrentSession();
         return;
@@ -12866,6 +13084,7 @@ void AiChatSessionPane::startSemanticCompaction(bool resumeChatAfter, bool userI
     AiChatOptions opts;
     opts.enableStreaming = false;
     opts.enablePromptCaching = false;
+    opts.reasoningEffort = AiReasoningEffort::Off;
     opts.maxOutputTokens = 2500;
     opts.requestPurpose = QStringLiteral("compaction");
     QJsonArray outboundCompact;
@@ -12909,7 +13128,8 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
     bool usedLlmSummary = false;
     const QString compactContent = mCompactRequestMasked ? mDlpVault.unmaskText(response.content) : response.content;
     mCompactRequestMasked = false;
-    if (response.ok && compactContent.trimmed().size() >= 80) {
+    if (response.ok && compactContent.trimmed().size() >= 80 &&
+        !AiContextCompactor::looksLikeLeakedReasoning(compactContent)) {
         mMessages = AiContextCompactor::applySemanticSummary(mMessages, splitIdx, compactContent);
         compactedOk = true;
         usedLlmSummary = true;

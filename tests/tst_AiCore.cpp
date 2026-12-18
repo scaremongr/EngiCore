@@ -2268,6 +2268,44 @@ void tst_AiCore::testLoopGuardAndNormalization()
              AiLoopGuardAction::Allow);
     QJsonObject sqAfterEdit = sq5; sqAfterEdit.insert(QStringLiteral("bbox"), QJsonArray{800, 0, 1300, 500});
     QCOMPARE(spatialGuard.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), sqAfterEdit).action, AiLoopGuardAction::Allow);
+
+    // Multi-sheet package budget: building 7 distinct sheets (AR1/AR2/SecFac/KR/OV/VK/EOM) must NOT trip BlockLoop at sheet #5.
+    AiToolLoopGuard multiSheetGuard;
+    const QStringList sheetNames = {
+        QStringLiteral("AR_01_Plan_1F.dwg"), QStringLiteral("AR_02_Plan_2F.dwg"),
+        QStringLiteral("AR_03_Section_Facades.dwg"), QStringLiteral("KR_01_Foundation.dwg"),
+        QStringLiteral("OV_01_Heating.dwg"), QStringLiteral("VK_01_Water.dwg"),
+        QStringLiteral("EOM_01_Power.dwg")
+    };
+    for (int i = 0; i < sheetNames.size(); ++i) {
+        const QJsonObject sheetArgs{
+            {QStringLiteral("output_path"), QStringLiteral("C:/Temp/house/%1").arg(sheetNames.at(i))},
+            {QStringLiteral("code"), QStringLiteral("2026-ИЖС-01-%1").arg(i + 1)},
+            {QStringLiteral("sheet"), QString::number(i + 1)},
+            {QStringLiteral("cad_script"), QStringLiteral("cad.rect(0,0,1000,1000);")}
+        };
+        QCOMPARE(multiSheetGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), sheetArgs).action,
+                 AiLoopGuardAction::Allow);
+        multiSheetGuard.recordResult(QStringLiteral("build_dwg_drawing"), sheetArgs, QJsonObject{{QStringLiteral("ok"), true}});
+    }
+    // Rebuilding the same sheet 4 times is still blocked even inside a multi-sheet package.
+    const QJsonObject repeatSheet{
+        {QStringLiteral("output_path"), QStringLiteral("C:/Temp/house/EOM_01_Power.dwg")},
+        {QStringLiteral("code"), QStringLiteral("2026-ИЖС-01-7")},
+        {QStringLiteral("sheet"), QStringLiteral("7")},
+        {QStringLiteral("cad_script"), QStringLiteral("cad.rect(0,0,1200,1200);")}
+    };
+    QCOMPARE(multiSheetGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), repeatSheet).action, AiLoopGuardAction::Allow);
+    QCOMPARE(multiSheetGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), repeatSheet).action, AiLoopGuardAction::WarnRepeat);
+    QCOMPARE(multiSheetGuard.checkBeforeExecute(QStringLiteral("build_dwg_drawing"), repeatSheet).action, AiLoopGuardAction::BlockLoop);
+
+    // Semantic compaction reasoning-leak guard
+    QVERIFY(AiContextCompactor::looksLikeLeakedReasoning(
+        QStringLiteral("We need produce structured summary in Russian, Markdown, sections 1-5. Let's parse dialogue.")));
+    QVERIFY(AiContextCompactor::looksLikeLeakedReasoning(
+        QStringLiteral("<think>Planning summary...</think>")));
+    QVERIFY(!AiContextCompactor::looksLikeLeakedReasoning(
+        QStringLiteral("### 1. Цель и контекст проекта\nРазработан двухэтажный жилой дом 2026-ИЖС-01 (10.2×9.0 м).")));
 }
 
 void tst_AiCore::testToolAccessPolicyMatrixAndR17()

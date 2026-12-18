@@ -467,6 +467,8 @@ private:
     QHash<QString, QString> mAttachedFolderTwinPath;
     QHash<QString, QJsonObject> mReadToolCache;
     QHash<int, QString> mActiveDwgDraftByPlotId; // Latest local DWG draft per plot_id for iterative multi-step editing
+    QHash<QString, QString> mActiveTwinDraftByTargetPath; // Latest local project_twin.json draft in Plan Mode
+    QString resolveActiveTwinDraftForArgs(const QJsonObject &args) const;
     QString activeDwgDraftPathForPlot(int plotId) const;
     int findTrackedDraftPlotIdByPath(const QString &filePath) const;
 
@@ -527,6 +529,7 @@ private:
     };
     int mMaxAgentSteps = 30;
     bool mPausedAtStepLimit = false;
+    bool mPausedOnError = false;
     bool mWelcomeCardsVisible = false;
     int mWelcomeCardsAnchorPos = -1;
     bool mSessionDirty = false;
