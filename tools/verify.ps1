@@ -325,7 +325,8 @@ function Test-AiCoreConfiguration {
         'testF05CppCSharpProtocolNegotiationAndRefClient',
         'testAg02CoreAgentRunnerAcrossCliEvalAndUi',
         'testAg03PerRunToolCatalogValidationAndLocalProviders',
-        'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout'
+        'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout',
+        'testCadx01Universal2dQualityInvariants'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -588,7 +589,7 @@ try {
         if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
             throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"

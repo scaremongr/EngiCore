@@ -1555,6 +1555,25 @@ QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
     return makeOk(resObj);
 }
 
+QJsonObject AiDwgEngine::evaluateDrawingQuality(const QString &dwgPath, const QJsonObject &extraArgs)
+{
+    const QString cleanPath = dwgPath.trimmed();
+    if (cleanPath.isEmpty()) {
+        return makeError(QStringLiteral("Не указан путь к файлу DWG для оценки качества (evaluate_drawing_quality)."));
+    }
+    const QFileInfo fi(cleanPath);
+    if (!fi.exists() || !fi.isFile()) {
+        return makeError(QStringLiteral("Файл DWG не найден: %1").arg(QDir::toNativeSeparators(cleanPath)));
+    }
+
+    QJsonObject req{
+        {QStringLiteral("op"), QStringLiteral("evaluate_drawing_quality")},
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(fi.absoluteFilePath())}
+    };
+    forwardBoundaryArgsToDwgCore(extraArgs, req);
+    return runDwgCore(req, 60000);
+}
+
 QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
 {
     const QString tempDir = defaultTempDir();

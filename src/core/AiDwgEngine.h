@@ -26,6 +26,7 @@ public:
     static QJsonObject inspectDwg(const QJsonObject &args);
     static QJsonObject extractAllBlockInserts(const QJsonObject &args);
     static QJsonObject auditDwg(const QJsonObject &args);
+    static QJsonObject evaluateDrawingQuality(const QString &dwgPath, const QJsonObject &extraArgs = QJsonObject());
     static QJsonObject renderDwgPreview(const QJsonObject &args);
     static QJsonObject renderDwgRegion(const QJsonObject &args);
     static QJsonObject renderDwgInteractiveScene(const QJsonObject &args);

@@ -312,6 +312,7 @@ private slots:
     void testAg02CoreAgentRunnerAcrossCliEvalAndUi();
     void testAg03PerRunToolCatalogValidationAndLocalProviders();
     void testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout();
+    void testCadx01Universal2dQualityInvariants();
     void testEval01MetricsStoreBaselinesCustomCasesAndCli();
     void testCliSubscriptionBackendAndMcp();
     void testPlot01To04MultiLayoutPlotSettingsPdfAndStitch();
@@ -10720,6 +10721,106 @@ void tst_AiCore::testPlot01To04MultiLayoutPlotSettingsPdfAndStitch()
     }, cancelRun);
     QCOMPARE(cancelledMerge.value(QStringLiteral("ok")).toBool(), false);
     QVERIFY(!QFileInfo::exists(cancelPdf));
+}
+
+void tst_AiCore::testCadx01Universal2dQualityInvariants()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Clean DWG -> AiDwgEngine::evaluateDrawingQuality reports 0 across all 5 universal 2D invariants
+    const QString cleanDwg = tmp.filePath(QStringLiteral("cadx01_clean.dwg"));
+    const QJsonObject cleanBuilt = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), cleanDwg},
+        {QStringLiteral("scale"), QStringLiteral("1:50")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("cad_script"), QStringLiteral(
+            "cad.layer('АР_Стены', 7, 0.50);"
+            "cad.setLayer('АР_Стены');"
+            "cad.rect(0, 0, 10000, 8000);"
+            "cad.line(0, 4000, 10000, 4000);"
+            "cad.layer('IR_Двери', 4, 0.25);"
+            "cad.setLayer('IR_Двери');"
+            "cad.arc(2000, 4000, 900, 0, 90);"
+            "cad.layer('IR_Размеры', 8, 0.18);"
+            "cad.setLayer('IR_Размеры');"
+            "cad.dim(0, 0, 10000, 0, -900);"
+            "cad.layer('IR_Помещения', 7, 0.25);"
+            "cad.setLayer('IR_Помещения');"
+            "cad.text(5000, 2000, 'Холл 101', 250, { align: 'center' });")},
+        {QStringLiteral("gost_sheet"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Лист 1")},
+            {QStringLiteral("format"), QStringLiteral("A2")},
+            {QStringLiteral("landscape"), true},
+            {QStringLiteral("code"), QStringLiteral("CADX01-CLEAN")}
+        }}
+    });
+    QVERIFY2(cleanBuilt.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(cleanBuilt).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(cleanDwg));
+
+    const QJsonObject cleanEval = AiDwgEngine::evaluateDrawingQuality(cleanDwg);
+    QVERIFY2(cleanEval.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(cleanEval).toJson(QJsonDocument::Compact))));
+    const QJsonObject cleanRes = cleanEval.value(QStringLiteral("result")).toObject();
+    QVERIFY2(cleanRes.value(QStringLiteral("score")).toInt(0) >= 88,
+             qPrintable(QString::fromUtf8(QJsonDocument(cleanRes).toJson(QJsonDocument::Compact))));
+    QCOMPARE(cleanRes.value(QStringLiteral("geometry_text_crossings")).toInt(-1), 0);
+    QCOMPARE(cleanRes.value(QStringLiteral("interior_dimension_chains")).toInt(-1), 0);
+    QCOMPARE(cleanRes.value(QStringLiteral("unclosed_hatches")).toInt(-1), 0);
+    QCOMPARE(cleanRes.value(QStringLiteral("clearance_arc_conflicts")).toInt(-1), 0);
+    QCOMPARE(cleanRes.value(QStringLiteral("off_center_viewports")).toInt(-1), 0);
+
+    // 2. Defective DWG -> detects crossed text, internal dimension chain, and colliding 90-deg clearance arc
+    const QString badDwg = tmp.filePath(QStringLiteral("cadx01_defective.dwg"));
+    const QJsonObject badBuilt = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), badDwg},
+        {QStringLiteral("scale"), QStringLiteral("1:50")},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("cad_script"), QStringLiteral(
+            "cad.layer('АР_Стены', 7, 0.50);"
+            "cad.setLayer('АР_Стены');"
+            "cad.rect(0, 0, 10000, 8000);"
+            "cad.line(3400, 4000, 3400, 5200);"
+            "cad.line(4000, 2000, 6000, 2000);"
+            "cad.layer('IR_Двери', 4, 0.25);"
+            "cad.setLayer('IR_Двери');"
+            "cad.arc(3000, 4000, 900, 0, 90);"
+            "cad.layer('0', 7, 0.25);"
+            "cad.setLayer('0');"
+            "cad.text(5000, 2000, 'CROSSED_TEXT', 250, { align: 'center' });"
+            "cad.layer('IR_Размеры', 8, 0.18);"
+            "cad.setLayer('IR_Размеры');"
+            "cad.dim(1500, 3500, 5500, 3500, 150);")},
+        {QStringLiteral("gost_sheet"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Лист 1")},
+            {QStringLiteral("format"), QStringLiteral("A2")},
+            {QStringLiteral("landscape"), true},
+            {QStringLiteral("code"), QStringLiteral("CADX01-BAD")}
+        }}
+    });
+    QVERIFY2(badBuilt.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(badBuilt).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject badEval = AiDwgEngine::evaluateDrawingQuality(badDwg);
+    QVERIFY(badEval.value(QStringLiteral("ok")).toBool(false));
+    const QJsonObject badRes = badEval.value(QStringLiteral("result")).toObject();
+    QVERIFY2(badRes.value(QStringLiteral("geometry_text_crossings")).toInt(0) >= 1,
+             qPrintable(QString::fromUtf8(QJsonDocument(badRes).toJson(QJsonDocument::Compact))));
+    QVERIFY2(badRes.value(QStringLiteral("interior_dimension_chains")).toInt(0) >= 1,
+             qPrintable(QString::fromUtf8(QJsonDocument(badRes).toJson(QJsonDocument::Compact))));
+    QVERIFY2(badRes.value(QStringLiteral("clearance_arc_conflicts")).toInt(0) >= 1,
+             qPrintable(QString::fromUtf8(QJsonDocument(badRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(badRes.value(QStringLiteral("score")).toInt(100) < cleanRes.value(QStringLiteral("score")).toInt(0));
+    QVERIFY(!badRes.value(QStringLiteral("top_issues")).toArray().isEmpty());
+
+    // 3. Error cases: empty path & nonexistent file
+    QCOMPARE(AiDwgEngine::evaluateDrawingQuality(QString()).value(QStringLiteral("ok")).toBool(true), false);
+    QCOMPARE(AiDwgEngine::evaluateDrawingQuality(tmp.filePath(QStringLiteral("missing_cadx01.dwg")))
+                 .value(QStringLiteral("ok")).toBool(true), false);
 }
 
 QTEST_MAIN(tst_AiCore)
