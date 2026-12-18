@@ -2213,6 +2213,48 @@ void tst_AiCore::testLoopGuardAndNormalization()
     const auto cleanRes = AiContextCompactor::detectReasoningLoop(normalReasoning);
     QVERIFY2(!cleanRes.loopDetected, qPrintable(cleanRes.reason));
 
+    // Structured multi-item engineering/JSON reasoning with repeated boilerplate lines (reproduces false-positive seq=197)
+    // must NOT trigger Rule A or Rule B when each item carries distinct identifiers/coordinates.
+    QString structuredReasoning;
+    for (int i = 0; i < 16; ++i) {
+        structuredReasoning += QStringLiteral(
+            "Element EL_%1 on level L%2: span from (%3, %4) to (%5, %6) mm, thickness=%7 mm, offset=%8 mm, "
+            "zone=Z%9, material=grade_%10, clearance_margin=%11 mm, anchor_node=N%12.\n"
+            "Verify clearance and connectivity constraints against neighboring elements.\n")
+            .arg(i + 1, 2, 10, QChar('0'))
+            .arg((i % 2) + 1)
+            .arg(i * 1200)
+            .arg((i % 3) * 1800)
+            .arg(i * 1200 + 3600)
+            .arg((i % 3) * 1800 + 900)
+            .arg(150 + (i % 4) * 50)
+            .arg(300 + i * 250)
+            .arg(100 + i * 7)
+            .arg(QChar('A' + (i % 8)))
+            .arg(45 + i * 3)
+            .arg(500 + i * 11);
+    }
+    QVERIFY(structuredReasoning.size() >= 3500);
+    const auto structuredRes = AiContextCompactor::detectReasoningLoop(structuredReasoning);
+    QVERIFY2(!structuredRes.loopDetected, qPrintable(QStringLiteral("Unexpected false positive: %1").arg(structuredRes.reason)));
+
+    // Genuine non-consecutive cyclic loop (4 distinct ~65-char sentences repeated 4 times with short connectors)
+    QString nonConsecLoop;
+    const QStringList loopSentences{
+        QStringLiteral("I need to double-check the exact parameter alignment for block alpha before continuing."),
+        QStringLiteral("Wait, let me verify the reference tolerance interval again to make sure nothing shifted."),
+        QStringLiteral("Actually I should recompute the boundary offset carefully from the starting coordinate."),
+        QStringLiteral("Hold on, let me re-read the constraint definition and check every numeric value once more.")
+    };
+    for (int rep = 0; rep < 6; ++rep) {
+        for (int s = 0; s < loopSentences.size(); ++s) {
+            nonConsecLoop += loopSentences[s] + QStringLiteral(" Hmm ok step %1.\n").arg(rep * 4 + s);
+        }
+    }
+    QVERIFY(nonConsecLoop.size() >= 2400);
+    const auto nonConsecRes = AiContextCompactor::detectReasoningLoop(nonConsecLoop);
+    QVERIFY2(nonConsecRes.loopDetected, qPrintable(QStringLiteral("Expected non-consecutive loop detection, len=%1").arg(nonConsecLoop.size())));
+
     // Trial DWG rename guard: AR_01_Plan_1F_v1.dwg -> _v2 -> _v3 map to the same normalized key
     // and stop rebuild loops cleanly after an 86/100 (0 collisions) pass.
     AiToolLoopGuard trialGuard;
