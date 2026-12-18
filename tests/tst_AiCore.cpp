@@ -1007,16 +1007,21 @@ void tst_AiCore::testDwgOutputSafetyMocksCancelAndAcadFallback()
             "$ctrl = Get-Content -LiteralPath $env:AICORE_MOCK_CONTROL -Raw -Encoding UTF8 | ConvertFrom-Json\n"
             "$req = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
             "Add-Content -LiteralPath $ctrl.call_log -Value \"dwgcore:$($req.op)\" -Encoding UTF8\n"
-            "if ($req.output_path) {\n"
-            "  Add-Content -LiteralPath $ctrl.stage_log -Value $req.output_path -Encoding UTF8\n"
-            "}\n"
             "$mode = $ctrl.mode\n"
             "if ($mode -eq 'cancel_sleep') {\n"
-            "  if ($req.output_path) { [System.IO.File]::WriteAllText($req.output_path, 'PARTIAL_DWG_DATA') }\n"
+            "  if ($req.output_path) {\n"
+            "    [System.IO.File]::WriteAllText($req.output_path, 'PARTIAL_DWG_DATA')\n"
+            "    Add-Content -LiteralPath $ctrl.stage_log -Value $req.output_path -Encoding UTF8\n"
+            "  }\n"
             "  Start-Sleep -Milliseconds ([int]$ctrl.sleep_ms)\n"
             "  $outObj = @{ ok = $true; result = @{ saved = $true; no_effective_changes = $false; changes_count = 1; replacements_applied = 1; modified_entities = 1; added_count = 1 } }\n"
-            "  [System.IO.File]::WriteAllText($resPath, ($outObj | ConvertTo-Json -Compress))\n"
+            "  if (Test-Path -LiteralPath $reqPath) {\n"
+            "    [System.IO.File]::WriteAllText($resPath, ($outObj | ConvertTo-Json -Compress))\n"
+            "  }\n"
             "  exit 0\n"
+            "}\n"
+            "if ($req.output_path) {\n"
+            "  Add-Content -LiteralPath $ctrl.stage_log -Value $req.output_path -Encoding UTF8\n"
             "}\n"
             "if ($mode -eq 'fail_after_partial_write') {\n"
             "  if ($req.output_path) { [System.IO.File]::WriteAllText($req.output_path, 'BROKEN_PARTIAL_DWG') }\n"
@@ -1195,12 +1200,21 @@ void tst_AiCore::testDwgOutputSafetyMocksCancelAndAcadFallback()
         readAndClearLines(stageLogPath);
         host.resetCounts();
         const QString outMidCancel = tmp.filePath(QStringLiteral("%1_midcancel.dwg").arg(tool));
-        writeCtrl(QJsonObject{{QStringLiteral("mode"), QStringLiteral("cancel_sleep")}, {QStringLiteral("sleep_ms"), 2500}});
+        writeCtrl(QJsonObject{{QStringLiteral("mode"), QStringLiteral("cancel_sleep")}, {QStringLiteral("sleep_ms"), 4000}});
         {
             std::atomic_bool cancelFlag{false};
             AiToolCancelScope scope(&cancelFlag);
             QThread *canceller = QThread::create([&]() {
-                QThread::msleep(250);
+                QElapsedTimer waitReady;
+                waitReady.start();
+                while (waitReady.elapsed() < 5000) {
+                    const QFileInfo sfi(stageLogPath);
+                    if (sfi.exists() && sfi.size() > 0) {
+                        QThread::msleep(60);
+                        break;
+                    }
+                    QThread::msleep(25);
+                }
                 cancelFlag.store(true);
             });
             canceller->start();
