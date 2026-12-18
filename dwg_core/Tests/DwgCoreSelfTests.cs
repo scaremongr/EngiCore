@@ -4676,8 +4676,8 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 Assert(File.Exists(bareDwg), "sync06_bare.dwg was not created");
                 var bareExt = Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = bareDwg });
                 Assert((bareExt.Value<string>("file_sha256") ?? "").Length == 64, "SYNC06 bare DWG missing sha256");
-                Assert(bareExt["datums"]?["x"] is JArray bdx && bdx.Count == 0, $"SYNC06 bare DWG should have 0 X datums: {bdx}");
-                Assert(bareExt["rooms"] is JArray brms && brms.Count == 0, $"SYNC06 bare DWG should have 0 rooms: {brms}");
+                Assert(bareExt["datums"]?["x"] is JArray bdx && bdx.Count == 0, $"SYNC06 bare DWG should have 0 X datums: {bareExt["datums"]}");
+                Assert(bareExt["rooms"] is JArray brms && brms.Count == 0, $"SYNC06 bare DWG should have 0 rooms: {bareExt["rooms"]}");
 
                 // Error case: missing file throws FileNotFoundException
                 bool missingSync06Threw = false;
