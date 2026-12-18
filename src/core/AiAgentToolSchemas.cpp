@@ -1549,6 +1549,20 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"also_render_preview", propBool("Render sheet PNG previews for updated DWG artifacts (default false).")}
         }));
 
+    tools.append(makeToolDef(
+        "plan_project_team",
+        "ORCH02 Project Team GIP planner over project_twin.json: validates Building IR v1, checks sync status, builds a compact shared project digest, and decomposes an engineering task into isolated read-only sub-agent tasks for disciplines AR, KR, MEP (EOM/OV/VK), and NormController.",
+        true, "bim",
+        QJsonObject{
+            {"user_goal", propString("Engineering task or audit goal for the GIP multi-discipline team (required).")},
+            {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json is provided).")},
+            {"folder_path", propString("Project folder path containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
+            {"disciplines", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional discipline subset: ['AR','KR','MEP','NORM'] (defaults to all 4)."}}},
+            {"digest_max_tokens", propInt("Token cap for compact shared project digest (default 1200).")}
+        },
+        {"user_goal"}));
+
         return tools;
     }();
     return s_coreTools;

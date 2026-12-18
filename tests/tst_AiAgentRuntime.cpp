@@ -50,6 +50,7 @@ private slots:
     void testAg12MultiTurnEvalBankScoringAndModelComparison();
     void testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists();
     void testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification();
+    void testOrch02ProjectTeamGipOrchestratorIsolationAndAssembly();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -1725,6 +1726,226 @@ void tst_AiAgentRuntime::testApp03SchedulerCheckpointRecoveryAndPlanStagingVerif
     QVERIFY2(schedReloaded.resumeWaitingCheckpoint(QStringLiteral("sched_run_app03_1"), validCtx, &resumed, &err), qPrintable(err));
     QCOMPARE(resumedRunId, QStringLiteral("sched_run_app03_1"));
     QCOMPARE(resumed.pendingQuestion, QStringLiteral("Утвердить отправку отчёта?"));
+}
+
+void tst_AiAgentRuntime::testOrch02ProjectTeamGipOrchestratorIsolationAndAssembly()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // Locate synthetic house_2f_pilot project_twin.example.json without modifying repo files
+    QString srcTwin = QFINDTESTDATA("../examples/house_2f_pilot/00_Brief/project_twin.example.json");
+    if (srcTwin.isEmpty() || !QFile::exists(srcTwin)) {
+        const QStringList candidates = {
+            QDir::current().filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../../examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../../../examples/house_2f_pilot/00_Brief/project_twin.example.json"))
+        };
+        for (const QString &c : candidates) {
+            if (QFile::exists(c)) {
+                srcTwin = c;
+                break;
+            }
+        }
+    }
+    QVERIFY2(!srcTwin.isEmpty() && QFile::exists(srcTwin), "Missing examples/house_2f_pilot/00_Brief/project_twin.example.json");
+
+    const QString briefDir = tmp.filePath(QStringLiteral("00_Brief"));
+    QVERIFY(QDir().mkpath(briefDir));
+    const QString copyTwinPath = QDir(briefDir).filePath(QStringLiteral("project_twin.json"));
+    QVERIFY(QFile::copy(srcTwin, copyTwinPath));
+
+    AiBuildingIr loadedIr;
+    QVERIFY2(AiBuildingIr::loadFromFile(copyTwinPath, loadedIr, &err), qPrintable(err));
+    const QString expectedSha = loadedIr.computeModelSha256();
+
+    // 1. Agent tool schema, policy & read-only plan decomposition (`plan_project_team`)
+    QVERIFY(AiToolAccessPolicy::hasCoreDescriptor(QStringLiteral("plan_project_team")));
+    QVERIFY(AiToolAccessPolicy::descriptorForTool(QStringLiteral("plan_project_team")).readOnlyByDefault);
+
+    AiAgentService svc;
+    const QJsonObject planToolResp = svc.executeTool(
+        QStringLiteral("plan_project_team"),
+        QJsonObject{
+            {QStringLiteral("user_goal"), QStringLiteral("Сквозной аудит АР/КР/ОВ-ЭОМ и нормоконтроль дома")},
+            {QStringLiteral("file_path"), copyTwinPath}
+        },
+        AiToolExecutionContext::makeReadOnly(QStringLiteral("eval"), false));
+    QVERIFY2(planToolResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(planToolResp.value(QStringLiteral("error")).toString()));
+    const QJsonObject planRes = planToolResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(planRes.value(QStringLiteral("ir_sha256")).toString(), expectedSha);
+    const QJsonArray planTasks = planRes.value(QStringLiteral("tasks")).toArray();
+    QCOMPARE(planTasks.size(), 4);
+    QCOMPARE(planTasks.at(0).toObject().value(QStringLiteral("discipline_code")).toString(), QStringLiteral("AR"));
+    QCOMPARE(planTasks.at(1).toObject().value(QStringLiteral("discipline_code")).toString(), QStringLiteral("KR"));
+    QCOMPARE(planTasks.at(2).toObject().value(QStringLiteral("discipline_code")).toString(), QStringLiteral("MEP"));
+    QCOMPARE(planTasks.at(3).toObject().value(QStringLiteral("discipline_code")).toString(), QStringLiteral("NORM"));
+    QCOMPARE(planTasks.at(3).toObject().value(QStringLiteral("depends_on_task_ids")).toArray().size(), 3);
+
+    // 2. Full Project Team orchestration: isolated short contexts, read-only tool calls + blocked write + summary
+    QMap<AiSpecialistRole, std::shared_ptr<AiRecordedLlmTransport>> transportsByRole;
+    const QString blockedXlsxPath = tmp.filePath(QStringLiteral("forbidden_spec.xlsx"));
+
+    auto makeTurn = [](const QString &rid, const QString &content, const QList<AiToolCall> &calls = {}) {
+        AiRecordedTurn t;
+        t.responseId = rid;
+        t.response.ok = true;
+        t.response.usage = AiTokenUsage{140, 45, 0, 185, 0.015};
+        t.response.content = content;
+        t.response.toolCalls = calls;
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), content}
+        };
+        return t;
+    };
+
+    transportsByRole[AiSpecialistRole::DisciplineAr] = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("ar_1"),
+                 QStringLiteral("{\"summary\":\"АР: планировка и открывания дверей 1-2 этажей проверены по project_twin.\",\"findings_count\":2,\"proposed_actions\":[{\"action\":\"Проверить отметку подоконника ОС-1\",\"target\":\"L1/A-B\"}]}")),
+    });
+
+    transportsByRole[AiSpecialistRole::DisciplineKr] = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("kr_1"), QString(), {
+            AiToolCall{QStringLiteral("kr_c1"), QStringLiteral("run_engineering_calc"),
+                       QJsonObject{{QStringLiteral("procedure"), QStringLiteral("beam_sizing")},
+                                   {QStringLiteral("inputs"), QJsonObject{{QStringLiteral("span_m"), 6.0}, {QStringLiteral("q_kn_m"), 18.0}}}},
+                       false, QString()}
+        }),
+        makeTurn(QStringLiteral("kr_2"),
+                 QStringLiteral("{\"summary\":\"КР: подбор балки выполнен (предварительный подбор; требует проверки конструктором/МКЭ).\",\"findings_count\":1,\"proposed_actions\":[{\"action\":\"Уточнить расчёт прогона КР-2\",\"target\":\"axis_2\"}]}"))
+    });
+
+    transportsByRole[AiSpecialistRole::DisciplineMep] = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("mep_1"), QString(), {
+            AiToolCall{QStringLiteral("mep_c1"), QStringLiteral("run_engineering_calc"),
+                       QJsonObject{{QStringLiteral("procedure"), QStringLiteral("heat_loss_radiators")},
+                                   {QStringLiteral("inputs"), QJsonObject{
+                                       {QStringLiteral("wall_area_m2"), 24.0},
+                                       {QStringLiteral("R_wall"), 3.2},
+                                       {QStringLiteral("t_inside_c"), 20.0},
+                                       {QStringLiteral("t_outside_c"), -26.0}
+                                   }}},
+                       false, QString()},
+            AiToolCall{QStringLiteral("mep_evil"), QStringLiteral("build_excel_pro"),
+                       QJsonObject{{QStringLiteral("output_path"), blockedXlsxPath}},
+                       false, QString()}
+        }),
+        makeTurn(QStringLiteral("mep_2"),
+                 QStringLiteral("{\"summary\":\"ЭОМ/ОВ/ВК: теплопотери и нагрузки проверены, попытка прямой записи пресечена.\",\"findings_count\":2,\"proposed_actions\":[{\"action\":\"Установить 6 секций радиаторов в гостиной\",\"target\":\"R101\"}]}"))
+    });
+
+    transportsByRole[AiSpecialistRole::NormController] = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("norm_1"),
+                 QStringLiteral("{\"summary\":\"Нормоконтроль: замечания АР/КР/ЭОМ-ОВ-ВК сведены, ссылки СП актуальны.\",\"findings_count\":2,\"proposed_actions\":[{\"action\":\"Синхронизировать штампы комплекта перед выпуском\",\"target\":\"project_twin.json\"}]}"))
+    });
+
+    AiProjectTeamRequest teamReq;
+    teamReq.userGoal = QStringLiteral("Проверить двухэтажный жилой дом по всем разделам (АР, КР, ЭОМ/ОВ/ВК, Нормоконтроль).");
+    teamReq.twinFilePath = copyTwinPath;
+    teamReq.totalBudget.maxModelRequests = 16;
+    teamReq.totalBudget.maxToolCalls = 24;
+    teamReq.totalBudget.maxCostUsd = 2.0;
+
+    int planCallbackCount = 0;
+    QStringList startedOrder;
+    QStringList completedOrder;
+    AiProjectTeamCallbacks callbacks;
+    callbacks.onPlanReady = [&](const QList<AiProjectTeamTaskSpec> &plan, const QString &sha) {
+        planCallbackCount = plan.size();
+        QCOMPARE(sha, expectedSha);
+    };
+    callbacks.onSpecialistStarted = [&](const AiProjectTeamTaskSpec &task, int, int) {
+        startedOrder << task.disciplineCode;
+    };
+    callbacks.onSpecialistCompleted = [&](const AiProjectTeamTaskSpec &task, const AiSpecialistProposal &, int, int) {
+        completedOrder << task.disciplineCode;
+    };
+
+    AiSpecialistDelegator delegator;
+    const AiProjectTeamReport report = delegator.runProjectTeam(
+        teamReq, &svc, nullptr,
+        [&](AiSpecialistRole role, const AiProjectTeamTaskSpec &) {
+            return transportsByRole.value(role);
+        },
+        callbacks);
+
+    QVERIFY2(report.ok, qPrintable(report.error));
+    QVERIFY(!report.partial);
+    QVERIFY(!report.cancelled);
+    QCOMPARE(planCallbackCount, 4);
+    QCOMPARE(startedOrder, QStringList({QStringLiteral("AR"), QStringLiteral("KR"), QStringLiteral("MEP"), QStringLiteral("NORM")}));
+    QCOMPARE(completedOrder, QStringList({QStringLiteral("AR"), QStringLiteral("KR"), QStringLiteral("MEP"), QStringLiteral("NORM")}));
+    QCOMPARE(report.completedDisciplines, 4);
+    QCOMPARE(report.failedDisciplines, 0);
+    QCOMPARE(report.totalFindings, 7);
+    QCOMPARE(report.totalBlockedWriteAttempts, 1);
+    QVERIFY(!QFile::exists(blockedXlsxPath));
+    QCOMPARE(report.consolidatedActions.size(), 4);
+    QCOMPARE(report.budgetAfter.usedModelRequests, 6);
+    QVERIFY(report.twinDigestTokens > 0);
+    QVERIFY(report.finalSummaryMarkdown.contains(expectedSha.left(12)));
+    QVERIFY(report.finalSummaryMarkdown.contains(QStringLiteral("АР")));
+    QVERIFY(report.finalSummaryMarkdown.contains(QStringLiteral("КР")));
+    QVERIFY(report.finalSummaryMarkdown.contains(QStringLiteral("ЭОМ/ОВ/ВК")));
+    QVERIFY(report.finalSummaryMarkdown.contains(QStringLiteral("Нормоконтролёр")));
+
+    // Verify isolated short contexts: each sub-agent started with only [system, user] (never accumulated peer chats)
+    for (auto it = transportsByRole.cbegin(); it != transportsByRole.cend(); ++it) {
+        const auto &recReqs = it.value()->recordedRequests();
+        QVERIFY(!recReqs.isEmpty());
+        const QJsonArray firstMsgs = recReqs.first().messages;
+        QCOMPARE(firstMsgs.size(), 2);
+        const QString sysText = firstMsgs.at(0).toObject().value(QStringLiteral("content")).toString();
+        QVERIFY(sysText.contains(QStringLiteral("ТОЛЬКО ЧТЕНИЕ")));
+        QVERIFY(sysText.contains(QStringLiteral("Project Twin")));
+    }
+    // NormController received compact digest of earlier discipline summaries
+    const QString normUserPrompt = transportsByRole[AiSpecialistRole::NormController]
+                                       ->recordedRequests().first().messages.at(1).toObject().value(QStringLiteral("content")).toString();
+    QVERIFY(normUserPrompt.contains(QStringLiteral("[AR /")));
+    QVERIFY(normUserPrompt.contains(QStringLiteral("[KR /")));
+    QVERIFY(normUserPrompt.contains(QStringLiteral("[MEP /")));
+
+    // 3. Error / boundary / budget / cancellation guards
+    AiProjectTeamRequest missingTwinReq = teamReq;
+    missingTwinReq.twinFilePath = tmp.filePath(QStringLiteral("missing_twin.json"));
+    const AiProjectTeamReport missingRep = delegator.runProjectTeam(
+        missingTwinReq, &svc, transportsByRole[AiSpecialistRole::DisciplineAr]);
+    QVERIFY(!missingRep.ok);
+    QVERIFY(!missingRep.error.isEmpty());
+    QVERIFY(missingRep.proposals.isEmpty());
+
+    AiProjectTeamRequest depthReq = teamReq;
+    depthReq.delegationDepth = 1;
+    const AiProjectTeamReport depthRep = delegator.runProjectTeam(
+        depthReq, &svc, transportsByRole[AiSpecialistRole::DisciplineAr]);
+    QVERIFY(!depthRep.ok);
+    QVERIFY(depthRep.error.contains(QStringLiteral("depth=1")));
+
+    // Budget exhaustion stops cleanly mid-team with partial progress
+    AiProjectTeamRequest tightBudgetReq = teamReq;
+    tightBudgetReq.totalBudget.maxModelRequests = 1;
+    auto arTightTx = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("tight_1"), QStringLiteral("{\"summary\":\"АР ОК\",\"findings_count\":1,\"proposed_actions\":[]}"))
+    });
+    const AiProjectTeamReport tightRep = delegator.runProjectTeam(tightBudgetReq, &svc, arTightTx);
+    QVERIFY(!tightRep.ok);
+    QVERIFY(tightRep.partial);
+    QCOMPARE(tightRep.completedDisciplines, 1);
+    QVERIFY(tightRep.failedDisciplines >= 1);
+    QCOMPARE(tightRep.proposals.at(1).denialCode, QStringLiteral("parent_budget_exhausted"));
+
+    // Pre-cancelled run stops cleanly before starting any specialist
+    AiProjectTeamRequest cancelReq = teamReq;
+    cancelReq.cancelToken = std::make_shared<std::atomic_bool>(true);
+    const AiProjectTeamReport cancelRep = delegator.runProjectTeam(cancelReq, &svc, arTightTx);
+    QVERIFY(!cancelRep.ok);
+    QVERIFY(cancelRep.cancelled);
+    QCOMPARE(cancelRep.completedDisciplines, 0);
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

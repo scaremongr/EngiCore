@@ -375,7 +375,8 @@ function Test-AiCoreConfiguration {
         'testAg11SpecialistDelegationIsolationDepthLimitAndComparison',
         'testAg12MultiTurnEvalBankScoringAndModelComparison',
         'testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists',
-        'testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification'
+        'testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification',
+        'testOrch02ProjectTeamGipOrchestratorIsolationAndAssembly'
     )
     $agentLog = Join-Path $logs "${BuildDir}_agent.txt"
     $agentProgram = Join-Path $build 'bin\Release\AiCoreAgentTests.exe'
@@ -490,7 +491,8 @@ function Test-AiCoreConfiguration {
             'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum',
             'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent',
             'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi',
-            'testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison'
+            'testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison',
+            'testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

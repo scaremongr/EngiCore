@@ -1,6 +1,7 @@
 #include "AiChatSessionPane.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "AiAgentService.h"
 #include "AiAgentTelemetryBar.h"
 #include "AiBridgeServer.h"
@@ -1136,14 +1137,22 @@ void AiChatSessionPane::applyThemeAndFont()
                 "QWidget#aiModeBar QPushButton#aiEconomyBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
                 "  background-color: #1a2029; color: #cbd5e1; border: 1px solid #30363d; border-radius: 4px; }"
                 "QWidget#aiModeBar QPushButton#aiEconomyBtn:hover { background-color: #242c38; border-color: #4b5563; color: #f8fafc; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn:checked { background-color: #14532d; color: #bbf7d0; border-color: #22c55e; font-weight: bold; }"));
+                "QWidget#aiModeBar QPushButton#aiEconomyBtn:checked { background-color: #14532d; color: #bbf7d0; border-color: #22c55e; font-weight: bold; }"
+                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
+                "  background-color: #1a2029; color: #cbd5e1; border: 1px solid #30363d; border-radius: 4px; }"
+                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:hover { background-color: #242c38; border-color: #60a5fa; color: #f8fafc; }"
+                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:checked { background-color: #1e3a8a; color: #dbeafe; border-color: #3b82f6; font-weight: bold; }"));
         } else {
             mModeBar->setStyleSheet(QStringLiteral(
                 "QWidget#aiModeBar QComboBox QAbstractItemView { background-color: #ffffff; color: #1e293b; border: 1px solid #94a3b8; selection-background-color: #e8f1fd; selection-color: #1d4ed8; outline: none; padding: 2px; }"
                 "QWidget#aiModeBar QPushButton#aiEconomyBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
                 "  background-color: #f8fafc; color: #475569; border: 1px solid #cbd5e1; border-radius: 4px; }"
                 "QWidget#aiModeBar QPushButton#aiEconomyBtn:hover { background-color: #f1f5f9; border-color: #94a3b8; color: #0f172a; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn:checked { background-color: #dcfce7; color: #166534; border-color: #16a34a; font-weight: bold; }"));
+                "QWidget#aiModeBar QPushButton#aiEconomyBtn:checked { background-color: #dcfce7; color: #166534; border-color: #16a34a; font-weight: bold; }"
+                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
+                "  background-color: #f8fafc; color: #475569; border: 1px solid #cbd5e1; border-radius: 4px; }"
+                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:hover { background-color: #eff6ff; border-color: #60a5fa; color: #1e3a8a; }"
+                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:checked { background-color: #dbeafe; color: #1d4ed8; border-color: #2563eb; font-weight: bold; }"));
         }
     }
 
@@ -1438,6 +1447,14 @@ void AiChatSessionPane::setupUi()
     mTwinCheckSyncBtn->setVisible(false);
     connect(mTwinCheckSyncBtn, &QPushButton::clicked, this, [this]() { checkAttachedFolderTwinSync(true); });
 
+    mTwinProjectTeamBtn = new QPushButton(tr("👥 Проектная команда"), mAttachBar);
+    mTwinProjectTeamBtn->setObjectName(QStringLiteral("aiAttachProjectTeamBtn"));
+    mTwinProjectTeamBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mTwinProjectTeamBtn->setCursor(Qt::PointingHandCursor);
+    mTwinProjectTeamBtn->setToolTip(tr("Запустить режим «Проектная команда» (ГИП + АР / КР / ЭОМ-ОВ-ВК / Нормоконтроль) поверх общего project_twin.json"));
+    mTwinProjectTeamBtn->setVisible(false);
+    connect(mTwinProjectTeamBtn, &QPushButton::clicked, this, [this]() { runProjectTeamSession(); });
+
     mAttachActionsBtn = new QPushButton(tr("⚡ Действия"), mAttachBar);
     mAttachActionsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     mAttachActionsBtn->setToolTip(tr("Пакетные инженерные операции над всеми прикреплёнными документами/файлами"));
@@ -1460,6 +1477,7 @@ void AiChatSessionPane::setupUi()
     attachHeaderRow->addWidget(mAttachLabel, 1);
     attachHeaderRow->addWidget(mTwinStatusBtn, 0);
     attachHeaderRow->addWidget(mTwinCheckSyncBtn, 0);
+    attachHeaderRow->addWidget(mTwinProjectTeamBtn, 0);
     attachHeaderRow->addWidget(mAttachActionsBtn, 0);
     attachHeaderRow->addWidget(mRegisterCorrBtn, 0);
     attachHeaderRow->addWidget(mReviewDocsBtn, 0);
@@ -1767,6 +1785,21 @@ void AiChatSessionPane::setupUi()
         "Особенно полезно для GigaChat, YandexGPT (32K), DeepSeek, Qwen, GLM, Kimi и локальной Ollama."));
     connect(mEconomyBtn, &QPushButton::toggled, this, &AiChatSessionPane::onEconomyModeToggled);
     footerRow->addWidget(mEconomyBtn, 0, Qt::AlignVCenter);
+
+    mProjectTeamBtn = new QPushButton(tr("👥 Команда"), mModeBar);
+    mProjectTeamBtn->setObjectName(QStringLiteral("aiProjectTeamBtn"));
+    mProjectTeamBtn->setCheckable(true);
+    mProjectTeamBtn->setChecked(mProjectTeamMode);
+    mProjectTeamBtn->setCursor(Qt::PointingHandCursor);
+    mProjectTeamBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mProjectTeamBtn->setFixedHeight(kFooterPillH);
+    mProjectTeamBtn->setToolTip(tr(
+        "Режим «Проектная команда» (ГИП-оркестратор поверх project_twin.json):\n"
+        "• Декомпозирует задачу на изолированные субагенты дисциплин (АР, КР, ЭОМ/ОВ/ВК, Нормоконтролёр)\n"
+        "• Каждый субагент работает строго в режиме ТОЛЬКО ЧТЕНИЕ в коротком контексте и возвращает структурированную сводку\n"
+        "• ГИП собирает единый отчёт и список мероприятий к согласованию."));
+    connect(mProjectTeamBtn, &QPushButton::toggled, this, &AiChatSessionPane::onProjectTeamModeToggled);
+    footerRow->addWidget(mProjectTeamBtn, 0, Qt::AlignVCenter);
 
     mStatusLabel = new AiElidedStripLabel(mModeBar);
     mStatusLabel->setObjectName(QStringLiteral("aiStatusLabel"));
@@ -3342,7 +3375,14 @@ QList<BuiltInWorkflowDef> builtInWorkflowCatalog()
          QObject::tr("Входной контроль модели, GlobalId, свойства, ВОР и справка ТИМ"),
          QObject::tr("Выполни входной контроль прикреплённой информационной модели .ifc (или .ifc из архива активного проекта) на соответствие требованиям МГЭ и СП 333 (audit_ifc_model), "
                      "извлеки экспликацию помещений и ВОР в Excel (extract_ifc_boq), а также сверь реестр ТИМ активного проекта с Составом проекта и Справками МГЭ (audit_bim_registry)."),
-         1, false}
+         1, false},
+        {QStringLiteral("wf_32"),
+         QObject::tr("32. Режим «Проектная команда» (ГИП + АР / КР / ЭОМ-ОВ-ВК / Нормоконтроль)"),
+         QObject::tr("👥 Проектная команда (ГИП)"),
+         QObject::tr("Декомпозиция поверх project_twin.json по разделам АР, КР, ЭОМ/ОВ/ВК и нормоконтролю"),
+         QObject::tr("Проведи сквозной междисциплинарный аудит проекта поверх project_twin.json силами разделов АР, КР, ЭОМ/ОВ/ВК и Нормоконтролёра, "
+                     "сформируй сводные замечания и список мероприятий к согласованию."),
+         0, true}
     };
 }
 
@@ -3365,6 +3405,9 @@ void AiChatSessionPane::populateWorkflowsMenu(QMenu *targetMenu)
     auto addWorkflow = [&](const QString &wfId, const QString &title, const QString &prompt) {
         targetMenu->addAction(title, this, [this, wfId, prompt]() {
             AiSessionStore::recordWorkflowUsage(wfId);
+            if (wfId == QLatin1String("wf_32")) {
+                setProjectTeamMode(true);
+            }
             mInputEdit->setPlainText(prompt);
             onSendClicked();
         });
@@ -3591,6 +3634,9 @@ void AiChatSessionPane::updateTwinStatusUi()
     if (mTwinCheckSyncBtn) {
         mTwinCheckSyncBtn->setVisible(!mAttachBarCollapsed && !mAttachedLocalFolders.isEmpty());
     }
+    if (mTwinProjectTeamBtn) {
+        mTwinProjectTeamBtn->setVisible(!mAttachBarCollapsed && hasTwin);
+    }
     emit projectTwinStatusChanged(summary, tip, hasTwin, allInSync, firstFolder);
 }
 
@@ -3793,6 +3839,29 @@ void AiChatSessionPane::onEconomyModeToggled(bool checked)
     appendSystemNote(mEconomyMode
         ? tr("⚡ Включён <b>режим экономии токенов</b>: компактный гайд и сжатые схемы инструментов (−65% входа; подробный гайд доступен модели по требованию).")
         : tr("Режим экономии токенов выключен: используются полный системный гайд и полные описания инструментов."));
+}
+
+void AiChatSessionPane::setProjectTeamMode(bool enabled)
+{
+    if (mProjectTeamMode == enabled) return;
+    if (mProjectTeamBtn) {
+        const QSignalBlocker blk(mProjectTeamBtn);
+        mProjectTeamBtn->setChecked(enabled);
+    }
+    onProjectTeamModeToggled(enabled);
+}
+
+void AiChatSessionPane::onProjectTeamModeToggled(bool checked)
+{
+    if (mProjectTeamMode == checked) return;
+    mProjectTeamMode = checked;
+    if (mProjectTeamBtn && mProjectTeamBtn->isChecked() != checked) {
+        const QSignalBlocker blk(mProjectTeamBtn);
+        mProjectTeamBtn->setChecked(checked);
+    }
+    appendSystemNote(mProjectTeamMode
+        ? tr("👥 Включён режим <b>«Проектная команда»</b>: запросы будут декомпозироваться ГИП-оркестратором по разделам АР, КР, ЭОМ/ОВ/ВК и Нормоконтроль поверх <code>project_twin.json</code>.")
+        : tr("Режим «Проектная команда» выключен: используется обычный одноагентный режим."));
 }
 
 void AiChatSessionPane::updateStagingBar()
@@ -7835,6 +7904,9 @@ QList<AiQuickChoice> AiChatSessionPane::extractQuickChoices(const QString &assis
 void AiChatSessionPane::onClearClicked()
 {
     cancelActiveToolWorker();
+    if (mActiveProjectTeamCancelFlag) {
+        mActiveProjectTeamCancelFlag->store(true);
+    }
     if (mActiveCoreRunner && !AiAgentRunner::isTerminalState(mActiveCoreRunner->state())) {
         mIgnoreNextRunnerCancelNote = true;
         mActiveCoreRunner->cancel(mActiveCoreRunner->stateVersion());
@@ -7921,6 +7993,9 @@ void AiChatSessionPane::cancelActiveToolWorker()
 void AiChatSessionPane::onStopClicked()
 {
     cancelActiveToolWorker();
+    if (mActiveProjectTeamCancelFlag) {
+        mActiveProjectTeamCancelFlag->store(true);
+    }
     if (mActiveCoreRunner && !AiAgentRunner::isTerminalState(mActiveCoreRunner->state())) {
         mIgnoreNextRunnerCancelNote = true;
         mActiveCoreRunner->cancel(mActiveCoreRunner->stateVersion());
@@ -9784,6 +9859,11 @@ void AiChatSessionPane::onSendClicked()
         setBusy(true);
         setBusyPhase(tr("Передача ответа в AiAgentRunner…"));
         mActiveCoreRunner->answer(mActiveCoreRunner->stateVersion(), text);
+        return;
+    }
+
+    if (mProjectTeamMode) {
+        runProjectTeamSession(text);
         return;
     }
 
@@ -13453,5 +13533,183 @@ bool AiChatSessionPane::launchScheduledPrompt(const QString &scheduleId,
         emit scheduledRunFinished(schedId, mCurrentSessionId, !mHasLastError, lastAssistantPreviewText());
     }
     return true;
+}
+
+QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, const QString &explicitTwinPath)
+{
+    if (mBusy || (mLlmClient && mLlmClient->isBusy())) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), tr("Чат уже выполняет другую задачу.")}
+        };
+    }
+
+    const QString goal = userGoal.trimmed().isEmpty()
+        ? QStringLiteral(
+              "Выполни сквозную междисциплинарную проверку проекта по Project Twin (АР, КР, ЭОМ/ОВ/ВК, Нормоконтроль): "
+              "проверь согласованность разделов, ключевые инженерные расчёты и статус синхронизации.")
+        : userGoal.trimmed();
+
+    QString twinPath = explicitTwinPath.trimmed();
+    QString folderPath;
+    if (!mAttachedLocalFolders.isEmpty()) {
+        folderPath = mAttachedLocalFolders.first();
+    }
+    if (twinPath.isEmpty()) {
+        for (const QString &dir : mAttachedLocalFolders) {
+            const QString found = AiProjectTwinSync::findProjectTwinInFolder(dir, true);
+            if (!found.isEmpty()) {
+                twinPath = found;
+                folderPath = dir;
+                break;
+            }
+        }
+    }
+    if (twinPath.isEmpty()) {
+        for (const QString &fp : mAttachedLocalFiles) {
+            const QString nameLow = QFileInfo(fp).fileName().toLower();
+            if (nameLow.contains(QLatin1String("project_twin")) && nameLow.endsWith(QLatin1String(".json"))) {
+                twinPath = fp;
+                break;
+            }
+        }
+    }
+    if (twinPath.isEmpty()) {
+        const QString msg = tr("Для запуска режима «Проектная команда» прикрепите папку проекта с <code>project_twin.json</code> (или сам файл <code>project_twin.json</code>).");
+        appendSystemNote(msg, true);
+        const QString plainErr = QStringLiteral("Не найден project_twin.json в прикреплённых папках или файлах.");
+        mLastProjectTeamReport = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), plainErr}};
+        return mLastProjectTeamReport;
+    }
+
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        appendSystemNote(tr(
+            "Не добавлено ни одного профиля модели. Откройте <b>Настройки → «+ Добавить»</b> для запуска режима «Проектная команда»."), true);
+        emit settingsRequested(0);
+        const QString plainErr = QStringLiteral("Не настроен профиль модели для запуска «Проектной команды».");
+        mLastProjectTeamReport = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), plainErr}};
+        return mLastProjectTeamReport;
+    }
+
+    mHasLastError = false;
+    appendUserOrAssistantMessage(tr("Инженер"), true, QStringLiteral("👥 **[Проектная команда]** %1").arg(goal));
+    mMessages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), goal}});
+    mLastTurnUserText = goal;
+
+    mActiveProjectTeamCancelFlag = std::make_shared<std::atomic_bool>(false);
+    setBusy(true);
+    setBusyPhase(tr("👥 ГИП: декомпозиция задачи поверх project_twin.json…"));
+
+    const AiProviderProfile profile = currentProfile();
+    AiProjectTeamRequest req;
+    req.userGoal = goal;
+    req.twinFilePath = twinPath;
+    req.projectFolderPath = folderPath;
+    req.profile = profile;
+    req.totalBudget.maxModelRequests = 24;
+    req.totalBudget.maxToolCalls = 48;
+    req.perSpecialistBudget.maxModelRequests = 4;
+    req.perSpecialistBudget.maxToolCalls = 8;
+    req.perSpecialistContextWindowTokens = qMax(16384, profile.contextWindowTokens > 0 ? profile.contextWindowTokens : 32768);
+    req.cancelToken = mActiveProjectTeamCancelFlag;
+
+    std::shared_ptr<IAiModelTransport> tx = mCustomCoreTransport
+        ? mCustomCoreTransport
+        : std::make_shared<AiProtectedChatTransport>(this);
+
+    QPointer<AiChatSessionPane> selfGuard(this);
+    QList<AiProjectTeamTaskSpec> livePlan;
+    QSet<QString> doneTaskIds;
+    QSet<QString> failedTaskIds;
+
+    auto makeTeamPlanJson = [&]() -> QJsonObject {
+        QJsonArray stepsArr;
+        for (const AiProjectTeamTaskSpec &t : livePlan) {
+            QString st = QStringLiteral("pending");
+            if (doneTaskIds.contains(t.taskId)) st = QStringLiteral("done");
+            else if (failedTaskIds.contains(t.taskId)) st = QStringLiteral("failed");
+            stepsArr.append(QJsonObject{
+                {QStringLiteral("step_id"), t.taskId},
+                {QStringLiteral("title"), t.title},
+                {QStringLiteral("status"), st}
+            });
+        }
+        return QJsonObject{
+            {QStringLiteral("completed_count"), doneTaskIds.size()},
+            {QStringLiteral("incomplete_count"), qMax(0, livePlan.size() - doneTaskIds.size())},
+            {QStringLiteral("steps"), stepsArr}
+        };
+    };
+
+    AiProjectTeamCallbacks callbacks;
+    callbacks.onPlanReady = [&](const QList<AiProjectTeamTaskSpec> &plan, const QString &) {
+        livePlan = plan;
+        if (!selfGuard) return;
+        if (selfGuard->mAgentTelemetryBar) {
+            selfGuard->mAgentTelemetryBar->updateDependencyPlan(makeTeamPlanJson());
+            selfGuard->mAgentTelemetryBar->updateRunnerState(tr("👥 План ГИП (%1 разд.)").arg(plan.size()), true);
+        }
+    };
+    callbacks.onSpecialistStarted = [&](const AiProjectTeamTaskSpec &task, int idx, int total) {
+        if (!selfGuard) return;
+        const QString disp = AiSpecialistProposal::roleDisplayName(task.role);
+        selfGuard->setBusyPhase(tr("👥 [%1/%2] %3 (%4)…").arg(idx + 1).arg(total).arg(disp, task.disciplineCode));
+        if (selfGuard->mAgentTelemetryBar) {
+            selfGuard->mAgentTelemetryBar->updateSpecialistStarted(disp, task.title);
+        }
+    };
+    callbacks.onSpecialistCompleted = [&](const AiProjectTeamTaskSpec &task, const AiSpecialistProposal &prop, int, int) {
+        if (prop.ok) doneTaskIds.insert(task.taskId);
+        else failedTaskIds.insert(task.taskId);
+        if (!selfGuard) return;
+        if (selfGuard->mAgentTelemetryBar) {
+            selfGuard->mAgentTelemetryBar->updateDependencyPlan(makeTeamPlanJson());
+            selfGuard->mAgentTelemetryBar->updateSpecialistCompleted(prop.toJson());
+        }
+    };
+
+    const AiProjectTeamReport report = AiSpecialistDelegator().runProjectTeam(req, mService, tx, nullptr, callbacks);
+    mActiveProjectTeamCancelFlag.reset();
+
+    if (!selfGuard) {
+        return report.toJson();
+    }
+
+    mLastProjectTeamReport = report.toJson();
+    if (report.budgetAfter.usedTotalTokens > 0) {
+        mSessionPromptTokens += report.budgetAfter.usedTotalTokens;
+    }
+    if (report.budgetAfter.usedCostUsd > 0.0) {
+        mSessionCostUsd += report.budgetAfter.usedCostUsd;
+        mHasCostInfo = true;
+    }
+
+    if (!report.finalSummaryMarkdown.trimmed().isEmpty()) {
+        appendUserOrAssistantMessage(tr("ГИП (Проектная команда)"), false, report.finalSummaryMarkdown);
+        mMessages.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), report.finalSummaryMarkdown}
+        });
+    }
+
+    if (report.cancelled) {
+        appendSystemNote(tr("Режим «Проектная команда» отменён."), false);
+    } else if (!report.ok && report.completedDisciplines == 0) {
+        mHasLastError = true;
+        appendSystemNote(tr("Ошибка режима «Проектная команда»: %1").arg(report.error.toHtmlEscaped()), true);
+    }
+
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->updateRunnerState(
+            report.ok ? tr("Готов (Команда %1/%2)").arg(report.completedDisciplines).arg(report.plan.size())
+                      : tr("Команда: ошибка"),
+            true);
+    }
+
+    setBusy(false);
+    refreshContextBudgetIndicator();
+    updateIdleStatusLabel();
+    scheduleSessionSave(60);
+    return mLastProjectTeamReport;
 }
 

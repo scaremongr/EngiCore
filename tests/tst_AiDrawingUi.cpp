@@ -125,6 +125,7 @@ private slots:
     void testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent();
     void testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi();
     void testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison();
+    void testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3065,6 +3066,116 @@ void tst_AiDrawingUi::testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison()
         QCOMPARE(dlg3.comparisonVisualPairCount(), 0);
         QVERIFY(dlg3.comparisonVisualHtml().contains(QStringLiteral("недоступен/повреждён")));
     }
+}
+
+void tst_AiDrawingUi::testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    QString srcTwin = QFINDTESTDATA("../examples/house_2f_pilot/00_Brief/project_twin.example.json");
+    if (srcTwin.isEmpty() || !QFile::exists(srcTwin)) {
+        const QStringList candidates = {
+            QDir::current().filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../../examples/house_2f_pilot/00_Brief/project_twin.example.json")),
+            QDir::current().filePath(QStringLiteral("../../../examples/house_2f_pilot/00_Brief/project_twin.example.json"))
+        };
+        for (const QString &c : candidates) {
+            if (QFile::exists(c)) {
+                srcTwin = c;
+                break;
+            }
+        }
+    }
+    QVERIFY2(!srcTwin.isEmpty() && QFile::exists(srcTwin), "Missing project_twin.example.json");
+
+    const QString projectRoot = tmp.filePath(QStringLiteral("pilot_house"));
+    const QString briefDir = QDir(projectRoot).filePath(QStringLiteral("00_Brief"));
+    QVERIFY(QDir().mkpath(briefDir));
+    QVERIFY(QFile::copy(srcTwin, QDir(briefDir).filePath(QStringLiteral("project_twin.json"))));
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+
+    auto *teamToggleBtn = pane->findChild<QPushButton *>(QStringLiteral("aiProjectTeamBtn"));
+    auto *attachTeamBtn = pane->findChild<QPushButton *>(QStringLiteral("aiAttachProjectTeamBtn"));
+    QVERIFY(teamToggleBtn != nullptr);
+    QVERIFY(attachTeamBtn != nullptr);
+    QCOMPARE(teamToggleBtn->isCheckable(), true);
+    QCOMPARE(pane->isProjectTeamMode(), false);
+
+    // Workflows menu includes built-in Project Team scenario
+    QMenu wfMenu;
+    pane->populateWorkflowsMenu(&wfMenu);
+    bool hasTeamWorkflow = false;
+    for (QAction *act : wfMenu.actions()) {
+        if (act && act->text().contains(QStringLiteral("Проектная команда"))) {
+            hasTeamWorkflow = true;
+            break;
+        }
+    }
+    QVERIFY(hasTeamWorkflow);
+
+    // Attaching folder with project_twin.json surfaces the Project Team launch button
+    pane->attachLocalFolders({projectRoot});
+    QVERIFY(!attachTeamBtn->isHidden());
+
+    auto makeTurn = [](const QString &rid, const QString &summary, int findings, const QString &action) {
+        AiRecordedTurn t;
+        t.responseId = rid;
+        t.response.ok = true;
+        t.response.usage = AiTokenUsage{90, 30, 0, 120, 0.01};
+        t.response.content = QStringLiteral("{\"summary\":\"%1\",\"findings_count\":%2,\"proposed_actions\":[{\"action\":\"%3\",\"target\":\"project_twin.json\"}]}")
+                                 .arg(summary).arg(findings).arg(action);
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), t.response.content}
+        };
+        return t;
+    };
+
+    pane->setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+        makeTurn(QStringLiteral("ui_ar"), QStringLiteral("АР планы и фасады согласованы"), 1, QStringLiteral("Проверить марку ОК-2")),
+        makeTurn(QStringLiteral("ui_kr"), QStringLiteral("КР схема проверена (предварительный подбор; требует проверки конструктором/МКЭ)"), 2, QStringLiteral("Проверить прогон перекрытия")),
+        makeTurn(QStringLiteral("ui_mep"), QStringLiteral("ЭОМ/ОВ/ВК нагрузки увязаны"), 2, QStringLiteral("Уточнить диаметр стояка")),
+        makeTurn(QStringLiteral("ui_norm"), QStringLiteral("Нормоконтроль: замечания сведены"), 1, QStringLiteral("Выпустить сводную ведомость"))
+    }));
+
+    // Toggle Project Team mode via toolbar button and submit prompt
+    teamToggleBtn->click();
+    QCOMPARE(pane->isProjectTeamMode(), true);
+    pane->submitPromptText(QStringLiteral("Комплексная проверка коттеджа перед выпуском"), true);
+
+    const QJsonObject rep = pane->lastProjectTeamReport();
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool(), qPrintable(rep.value(QStringLiteral("error")).toString()));
+    QCOMPARE(rep.value(QStringLiteral("completed_disciplines")).toInt(), 4);
+    QCOMPARE(rep.value(QStringLiteral("total_findings")).toInt(), 6);
+    QVERIFY(rep.value(QStringLiteral("final_summary_markdown")).toString().contains(QStringLiteral("Сводный отчёт ГИП")));
+
+    AiAgentTelemetryBar *bar = pane->agentTelemetryBar();
+    QVERIFY(bar != nullptr);
+    QCOMPARE(bar->specialistCallCount(), 4);
+    QVERIFY(bar->specialistText().contains(QStringLiteral("находок: 6")));
+    QVERIFY(bar->dagPlanText().contains(QStringLiteral("4/4")));
+
+    auto *chatBrowser = pane->findChild<QTextBrowser *>();
+    QVERIFY(chatBrowser != nullptr);
+    const QString txt = chatBrowser->toPlainText();
+    QVERIFY(txt.contains(QStringLiteral("Проектная команда")));
+    QVERIFY(txt.contains(QStringLiteral("АР планы и фасады согласованы")));
+    QVERIFY(txt.contains(QStringLiteral("Нормоконтроль: замечания сведены")));
+
+    // Error guard: launching Project Team in a session with no attached project_twin.json fails cleanly
+    auto *emptyPane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    emptyPane->setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>());
+    const QJsonObject noTwinRep = emptyPane->runProjectTeamSession(QStringLiteral("Проверка без twin"));
+    QCOMPARE(noTwinRep.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(!noTwinRep.value(QStringLiteral("error")).toString().isEmpty());
+
+    delete emptyPane;
+    delete pane;
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
