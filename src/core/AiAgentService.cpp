@@ -6,6 +6,7 @@
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "engineering/AiCalcRegistry.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
@@ -285,6 +286,7 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("inspect_excel_structure"),
         QStringLiteral("inspect_dwg"),
         QStringLiteral("engineering_calc"),
+        QStringLiteral("run_engineering_calc"),
         QStringLiteral("ask_user_options"),
         QStringLiteral("web_search"),
         QStringLiteral("search_web_images"),
@@ -925,6 +927,99 @@ QJsonObject execProjectElevationsAndSectionsTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
 }
 
+bool isOrch01RegistryProcedureName(const QString &nameLower)
+{
+    return nameLower == QLatin1String("heat_loss_radiators")
+        || nameLower == QLatin1String("heat_loss")
+        || nameLower == QLatin1String("radiator_sizing")
+        || nameLower == QLatin1String("heat_loss_and_radiators")
+        || nameLower == QLatin1String("electrical_groups_load_drop")
+        || nameLower == QLatin1String("eom_groups")
+        || nameLower == QLatin1String("electrical_panel_groups")
+        || nameLower == QLatin1String("electrical_groups")
+        || nameLower == QLatin1String("hydraulic_pipe_sizing")
+        || nameLower == QLatin1String("pipe_sizing")
+        || nameLower == QLatin1String("hvac_pipe_sizing")
+        || nameLower == QLatin1String("ov_vk_pipe_sizing")
+        || nameLower == QLatin1String("preliminary_structural_sizing")
+        || nameLower == QLatin1String("structural_sizing")
+        || nameLower == QLatin1String("beam_sizing")
+        || nameLower == QLatin1String("rafter_sizing")
+        || nameLower == QLatin1String("foundation_sizing");
+}
+
+QJsonObject execRunEngineeringCalcTool(const QJsonObject &arguments)
+{
+    const QString action = arguments.value(QStringLiteral("action")).toString().trimmed().toLower();
+    const QString mode = arguments.value(QStringLiteral("mode")).toString().trimmed().toLower();
+    if (action == QLatin1String("list_procedures") || mode == QLatin1String("list_procedures")) {
+        QJsonArray procs;
+        for (const AiCalcProcedureMeta &meta : AiCalcRegistry::listProcedures()) {
+            procs.append(meta.toJson());
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("procedures"), procs},
+                {QStringLiteral("available_profiles"), QJsonArray::fromStringList(AiCalcRegistry::availableProfiles())}
+            }}
+        };
+    }
+
+    QString procedure = arguments.value(QStringLiteral("procedure")).toString().trimmed();
+    if (procedure.isEmpty()) {
+        procedure = arguments.value(QStringLiteral("formula")).toString().trimmed();
+    }
+    if (procedure.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Missing required 'procedure' parameter for run_engineering_calc.")}
+        };
+    }
+
+    const QString profileId = arguments.value(QStringLiteral("calc_profile")).toString().trimmed();
+    QJsonObject inputs = arguments.value(QStringLiteral("inputs")).toObject();
+    if (inputs.isEmpty() && arguments.value(QStringLiteral("params")).isObject()) {
+        inputs = arguments.value(QStringLiteral("params")).toObject();
+    }
+    for (auto it = arguments.constBegin(); it != arguments.constEnd(); ++it) {
+        const QString &k = it.key();
+        if (k == QLatin1String("action")
+            || k == QLatin1String("mode")
+            || k == QLatin1String("procedure")
+            || k == QLatin1String("formula")
+            || k == QLatin1String("calc_profile")
+            || k == QLatin1String("inputs")
+            || k == QLatin1String("params")
+            || k == QLatin1String("input_sources")) {
+            continue;
+        }
+        if (!inputs.contains(k)) {
+            inputs.insert(k, it.value());
+        }
+    }
+
+    QMap<QString, QString> inputSources;
+    const QJsonObject srcObj = arguments.value(QStringLiteral("input_sources")).toObject();
+    for (auto it = srcObj.constBegin(); it != srcObj.constEnd(); ++it) {
+        inputSources.insert(it.key(), it.value().toString());
+    }
+
+    const AiCalcResult res = AiCalcRegistry::execute(procedure, inputs, profileId, inputSources);
+    const QJsonObject resJson = res.toJson();
+    if (!res.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), res.errorMessage},
+            {QStringLiteral("result"), resJson}
+        };
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), resJson}
+    };
+}
+
 QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
 {
     QStringList paths;
@@ -1422,6 +1517,12 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             }
             args.insert("mode", QStringLiteral("formula"));
             if (notesOut) notesOut->append(QStringLiteral("mode:%1→formula").arg(mLow));
+        } else if (isOrch01RegistryProcedureName(mLow)) {
+            if (!args.contains("procedure") || args.value("procedure").toString().trimmed().isEmpty()) {
+                args.insert("procedure", mLow);
+            }
+            args.insert("mode", QStringLiteral("registry"));
+            if (notesOut) notesOut->append(QStringLiteral("mode:%1→registry").arg(mLow));
         }
     } else if (toolName == QLatin1String("render_dwg_region")) {
         const QString ef = args.value("export_format").toString().trimmed().toLower();
@@ -2182,7 +2283,19 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("web_search")) return AiWebTools::webSearch(arguments);
         if (toolName == QLatin1String("search_web_images")) return AiWebTools::searchImages(arguments);
         if (toolName == QLatin1String("fetch_web_page")) return AiWebTools::fetchWebPage(arguments);
-        if (toolName == QLatin1String("engineering_calc")) return AiEngineeringTools::engineeringCalc(arguments);
+        if (toolName == QLatin1String("run_engineering_calc")) return execRunEngineeringCalcTool(arguments);
+        if (toolName == QLatin1String("engineering_calc")) {
+            const QString mode = arguments.value(QStringLiteral("mode")).toString().trimmed().toLower();
+            const QString formula = arguments.value(QStringLiteral("formula")).toString().trimmed().toLower();
+            const QString procedure = arguments.value(QStringLiteral("procedure")).toString().trimmed().toLower();
+            if (mode == QLatin1String("registry")
+                || mode == QLatin1String("list_procedures")
+                || !procedure.isEmpty()
+                || isOrch01RegistryProcedureName(formula)) {
+                return execRunEngineeringCalcTool(arguments);
+            }
+            return AiEngineeringTools::engineeringCalc(arguments);
+        }
         if (toolName == QLatin1String("audit_normative_references") ||
             toolName == QLatin1String("compare_document_versions") ||
             toolName == QLatin1String("merge_pdf_files") ||

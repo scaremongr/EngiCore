@@ -967,10 +967,10 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "engineering_calc",
-        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, or engineering formula calculation (do NOT call on general search/overview questions!). Supports 4 modes: 'expression', 'convert' (Гкал/ч↔МВт↔кВт, МПа↔бар↔атм↔м вод.ст., м3/ч↔л/с, мм/м/га/т/кг/C/K), 'table_sum' (verify specification/BOQ totals, weights, VAT), and 'formula' (three_phase_current, single_phase_current, voltage_drop, pipe_flow, pipe_volume, heat_power, steel_pipe_weight, concrete_volume).",
+        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, or normative engineering calculation (do NOT call on general search/overview questions!). Supports modes: 'expression', 'convert', 'table_sum', 'formula', 'registry', and 'list_procedures'. Supports ORCH01 normative calculators: heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7), hydraulic_pipe_sizing (СП 30/60.13330), and preliminary_structural_sizing (балка/стропило/фундамент — предварительный подбор; требует проверки конструктором/МКЭ).",
         true, "engineering",
         QJsonObject{
-            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' (auto-detected if omitted).")},
+            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' | 'registry' | 'list_procedures' (auto-detected if omitted).")},
             {"expression", propString("Math expression for mode='expression', e.g. 'sqrt(3) * 380 * 42.5 * 0.85 / 1000'.")},
             {"expressions", propArray("Batch array of math expressions to evaluate at once.")},
             {"value", propNumber("Numeric value for mode='convert'.")},
@@ -982,9 +982,24 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"vat_included", propBool("True if prices in items already include VAT (default false).")},
             {"expected_total", propNumber("Claimed grand total to verify against computed total.")},
             {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
-            {"formula", propString("Formula name for mode='formula': three_phase_current | single_phase_current | voltage_drop | pipe_flow | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
+            {"formula", propString("Formula/procedure name: three_phase_current | single_phase_current | voltage_drop | pipe_flow | heat_loss_radiators | electrical_groups_load_drop | hydraulic_pipe_sizing | preliminary_structural_sizing | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
+            {"procedure", propString("Registry procedure ID for mode='registry' (or run_engineering_calc alias).")},
+            {"inputs", propObject("Structured inputs object for registry procedures (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
+            {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
             {"precision", propInt("Rounding decimals (default 6).")}
+        }));
+
+    tools.append(makeToolDef(
+        "run_engineering_calc",
+        "Deterministic normative C++ calculation registry (AiCalcRegistry): executes heat_loss_radiators (СП 50/60.13330 теплопотери ограждений и подбор радиаторов), electrical_groups_load_drop (СП 256/ПУЭ-7 нагрузки и потери напряжения ЭОМ по группам), hydraulic_pipe_sizing (СП 30/60.13330 подбор диаметров трубопроводов ОВ/ВК и потерь напора), preliminary_structural_sizing (СП 16/64/22 предварительный подбор балок/стропил/фундаментов с обязательной маркировкой границ применимости «предварительный подбор; требует проверки конструктором/МКЭ»), or lists available procedures.",
+        true, "engineering",
+        QJsonObject{
+            {"action", propString("Action: 'execute' (default) or 'list_procedures'.")},
+            {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
+            {"calc_profile", propString("Normative profile: 'gost_32144_2013' (default) | 'pue_legacy_380' | 'nec_us_480'.")},
+            {"inputs", propObject("Procedure input parameters matching procedure meta (required_inputs / optional_inputs).")},
+            {"input_sources", propObject("Optional source provenance map per input key, e.g. {L_m: 'model_extracted'}.") }
         }));
 
     tools.append(makeToolDef(

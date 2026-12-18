@@ -432,7 +432,8 @@ function Test-AiCoreConfiguration {
         'testEng11InfoRequirementCheckerUnhandledRulesAndBcfZipRoundtrip',
         'testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip',
         'testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg',
-        'testBim3d03Ifc3dHeadlessMultiViewVisionRenderer'
+        'testBim3d03Ifc3dHeadlessMultiViewVisionRenderer',
+        'testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural'
     )
     $engLog = Join-Path $logs "${BuildDir}_eng.txt"
     $engProgram = Join-Path $build 'bin\Release\AiCoreEngTests.exe'
