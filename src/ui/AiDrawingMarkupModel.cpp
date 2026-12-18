@@ -768,7 +768,7 @@ bool AiDrawingScene::mapNativeModelPointToPixel(const QPointF &modelPt, QPointF 
 
 bool AiDrawingScene::mapNativeModelRectToPixel(const QRectF &modelRect, QRectF &pxOut) const
 {
-    if (!valid || !modelRect.isValid()) return false;
+    if (!valid || modelRect.isNull()) return false;
     const QRectF nr = modelRect.normalized();
     const QPointF corners[4] = {
         nr.topLeft(), nr.topRight(), nr.bottomRight(), nr.bottomLeft()
@@ -830,7 +830,8 @@ QString AiDrawingMeasurement::formattedSummary() const
     if (!valid) return QString();
     const QString u = unitsLabel.trimmed().isEmpty() ? QStringLiteral("мм") : unitsLabel.trimmed();
     QString mPart;
-    if (u == QLatin1String("мм") && distanceWorld >= 100.0) {
+    if ((u == QStringLiteral("мм") || u.compare(QLatin1String("mm"), Qt::CaseInsensitive) == 0) &&
+        distanceWorld >= 100.0) {
         mPart = QStringLiteral(" (%1 м)").arg(QString::number(distanceWorld / 1000.0, 'f', 3));
     }
     double ang = std::fmod(angleDeg, 360.0);

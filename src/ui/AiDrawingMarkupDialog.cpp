@@ -1072,7 +1072,7 @@ void AiDrawingMarkupDialog::reloadScene(const QString &layoutName, bool monochro
             self->loadSceneIntoUi(nextScene, resetView);
             if (self->mDiffOverlay.valid && sameLayout) {
                 for (auto &z : self->mDiffOverlay.zones) {
-                    if (z.worldBounds.isValid()) {
+                    if (!z.worldBounds.isNull()) {
                         nextScene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
                     }
                 }
@@ -1762,7 +1762,7 @@ int AiDrawingMarkupDialog::convertDiffZonesToAnnotations(const QString &prefix)
                    : AiDrawingMarkupItem::Category::Modify);
 
         QRectF pxR = z.pixelBounds.normalized();
-        if (!pxR.isValid() && z.worldBounds.isValid()) {
+        if (pxR.isNull() && !z.worldBounds.isNull()) {
             mScene.mapNativeModelRectToPixel(z.worldBounds, pxR);
         }
         if (pxR.width() < 12.0) pxR.adjust(-6.0, 0.0, 6.0, 0.0);
@@ -1778,7 +1778,7 @@ int AiDrawingMarkupDialog::convertDiffZonesToAnnotations(const QString &prefix)
         item.comment = desc;
 
         AiDrawingMarkupExporter::resolveCadContext(mScene, item, false);
-        if (z.worldBounds.isValid()) item.worldBounds = z.worldBounds;
+        if (!z.worldBounds.isNull()) item.worldBounds = z.worldBounds;
         mItems.append(item);
         ++created;
     }

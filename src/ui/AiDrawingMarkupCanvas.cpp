@@ -94,7 +94,7 @@ bool AiDrawingMarkupCanvas::setScene(const AiDrawingScene &scene, bool resetView
     }
     if (mDiffOverlay.valid && mScene.valid) {
         for (auto &z : mDiffOverlay.zones) {
-            if (z.worldBounds.isValid()) {
+            if (!z.worldBounds.isNull()) {
                 mScene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
             }
         }
@@ -518,7 +518,7 @@ void AiDrawingMarkupCanvas::setDiffOverlay(const AiDrawingDiffOverlay &overlay)
     mDiffOverlay = overlay;
     if (mDiffOverlay.valid && mScene.valid) {
         for (auto &z : mDiffOverlay.zones) {
-            if (z.worldBounds.isValid() && !z.pixelBounds.isValid()) {
+            if (!z.worldBounds.isNull() && z.pixelBounds.isNull()) {
                 mScene.mapNativeModelRectToPixel(z.worldBounds, z.pixelBounds);
             }
         }
@@ -1236,7 +1236,7 @@ void AiDrawingMarkupCanvas::drawDiffOverlay(QPainter &p)
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
     for (const auto &z : mDiffOverlay.zones) {
-        if (!z.pixelBounds.isValid()) continue;
+        if (z.pixelBounds.isNull()) continue;
         QRectF r = z.pixelBounds.normalized();
         if (r.width() < 10.0 * invS) r.adjust(-5.0 * invS, 0.0, 5.0 * invS, 0.0);
         if (r.height() < 10.0 * invS) r.adjust(0.0, -5.0 * invS, 0.0, 5.0 * invS);

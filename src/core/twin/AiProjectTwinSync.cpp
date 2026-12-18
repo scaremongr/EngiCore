@@ -1932,8 +1932,8 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
                                     idLower.contains(QLatin1String("elev")) ||
                                     pathLower.contains(QLatin1String("section")) ||
                                     pathLower.contains(QLatin1String("facade")) ||
-                                    pathLower.contains(QLatin1String("разрез")) ||
-                                    pathLower.contains(QLatin1String("фасад"));
+                                    pathLower.contains(QStringLiteral("разрез")) ||
+                                    pathLower.contains(QStringLiteral("фасад"));
             QJsonObject dwgArgs;
             if (isSecOrFac) {
                 AiTwinProjectionOptions projOpts;
