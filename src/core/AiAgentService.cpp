@@ -20,6 +20,7 @@
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 #include "twin/AiTwinDwgProjector.h"
+#include "twin/AiTwinDwgExtractor.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -218,6 +219,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("render_dwg_region"), QStringLiteral("query_dwg_spatial"),
             QStringLiteral("diff_dwg_drawings"), QStringLiteral("coordinate_project_drawings"),
             QStringLiteral("analyze_mep_network"), QStringLiteral("extract_dwg_boq"),
+            QStringLiteral("extract_twin_from_dwg"),
             QStringLiteral("compare_document_versions")
         }},
         {QStringLiteral("bim"), {
@@ -225,7 +227,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
-            QStringLiteral("build_dwg_from_twin")
+            QStringLiteral("build_dwg_from_twin"), QStringLiteral("extract_twin_from_dwg")
         }},
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
@@ -335,6 +337,7 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("modify_dwg_geometry"),
         QStringLiteral("build_dwg_drawing"),
         QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("extract_twin_from_dwg"),
         QStringLiteral("build_gost_docx"),
         QStringLiteral("parse_expertise_remarks"),
         QStringLiteral("build_expertise_response_docx"),
@@ -769,6 +772,53 @@ QJsonObject execBuildDwgFromTwinTool(const QJsonObject &arguments)
         resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
     }
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
+}
+
+QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
+{
+    QStringList paths;
+    const QString singlePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!singlePath.isEmpty()) {
+        paths.append(singlePath);
+    }
+    const QJsonArray arr = arguments.value(QStringLiteral("file_paths")).toArray();
+    for (const QJsonValue &v : arr) {
+        const QString p = v.toString().trimmed();
+        if (!p.isEmpty() && !paths.contains(p)) {
+            paths.append(p);
+        }
+    }
+    if (paths.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Укажите file_path или непустой массив file_paths для extract_twin_from_dwg.")}
+        };
+    }
+
+    AiTwinDwgExtractionOptions opts;
+    opts.projectId = arguments.value(QStringLiteral("project_id")).toString().trimmed();
+    opts.projectName = arguments.value(QStringLiteral("project_name")).toString().trimmed();
+    opts.projectCode = arguments.value(QStringLiteral("project_code")).toString().trimmed();
+    opts.levelId = arguments.value(QStringLiteral("level_id")).toString().trimmed();
+    opts.projectRoot = arguments.value(QStringLiteral("project_root")).toString().trimmed();
+    opts.discipline = arguments.value(QStringLiteral("discipline")).toString().trimmed();
+    opts.outputPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!opts.outputPath.isEmpty() && QFileInfo(opts.outputPath).isRelative() && !opts.projectRoot.isEmpty()) {
+        opts.outputPath = QDir(opts.projectRoot).filePath(opts.outputPath);
+    }
+    opts.writeOutput = !opts.outputPath.isEmpty();
+
+    const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles(paths, opts);
+    if (!res.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), res.error}
+        };
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), res.toJson()}
+    };
 }
 
 } // namespace
@@ -1875,6 +1925,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("audit_project_consistency") ||
             toolName == QLatin1String("build_dwg_drawing") ||
             toolName == QLatin1String("build_dwg_from_twin") ||
+            toolName == QLatin1String("extract_twin_from_dwg") ||
             toolName == QLatin1String("modify_dwg_geometry") ||
             toolName == QLatin1String("diff_dwg_drawings") ||
             toolName == QLatin1String("convert_cad_bim") ||
@@ -2105,6 +2156,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);
     if (toolName == QStringLiteral("build_dwg_drawing")) return AiDwgEngine::buildDwgDrawing(workerArgs);
     if (toolName == QStringLiteral("build_dwg_from_twin")) return execBuildDwgFromTwinTool(workerArgs);
+    if (toolName == QStringLiteral("extract_twin_from_dwg")) return execExtractTwinFromDwgTool(workerArgs);
     if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
     if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
     if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);

@@ -100,6 +100,7 @@ HEADERS += \
     $$PWD/twin/AiLayout2dEngine.h \
     $$PWD/twin/AiTwinDomainPack.h \
     $$PWD/twin/AiTwinDwgProjector.h \
+    $$PWD/twin/AiTwinDwgExtractor.h \
     $$PWD/twin/AiProjectTwinSync.h \
     $$PWD/AiOoxmlArchive.h \
     $$PWD/AiPackageSnapshot.h \
@@ -204,6 +205,7 @@ SOURCES += \
     $$PWD/twin/AiLayout2dEngine.cpp \
     $$PWD/twin/AiTwinDomainPack.cpp \
     $$PWD/twin/AiTwinDwgProjector.cpp \
+    $$PWD/twin/AiTwinDwgExtractor.cpp \
     $$PWD/twin/AiProjectTwinSync.cpp \
     $$PWD/AiOoxmlArchive.cpp \
     $$PWD/AiPackageSnapshot.cpp \

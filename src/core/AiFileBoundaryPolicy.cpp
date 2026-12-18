@@ -172,7 +172,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         }
     }
 
-    for (const char *arrKey : {"files", "sources", "drawings", "xrefs"}) {
+    for (const char *arrKey : {"file_paths", "files", "sources", "drawings", "xrefs"}) {
         const QString k = QLatin1String(arrKey);
         if (!obj.value(k).isArray()) continue;
         const QJsonArray arr = obj.value(k).toArray();

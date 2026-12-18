@@ -220,6 +220,7 @@ QString AiTranscriptRenderer::friendlyToolName(const QString &name)
         {"create_dwg_drawing", "Создание чертежа AutoCAD (DWG)"},
         {"build_dwg_drawing", "Построение чертежа DWG по ГОСТ/СПДС"},
         {"build_dwg_from_twin", "Проекция DWG из цифрового двойника"},
+        {"extract_twin_from_dwg", "Извлечение цифрового двойника из DWG"},
         {"modify_dwg_geometry", "Геометрическая правка чертежа DWG"},
         {"extract_dwg_spec_data", "Извлечение спецификации из DWG"},
         {"inspect_dwg", "Анализ структуры чертежа DWG"},

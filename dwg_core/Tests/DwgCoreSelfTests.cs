@@ -4654,6 +4654,45 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 passed.Add("cadx01_universal_2d_quality_invariants");
             }
 
+            // SYNC06: extract_twin_from_dwg reverse DWG -> IR extractor (success + bare edge + missing error)
+            {
+                var archExt = Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = archDwg });
+                Assert((archExt.Value<string>("file_sha256") ?? "").Length == 64, $"SYNC06 missing file_sha256: {archExt}");
+                Assert(archExt["datums"]?["x"] is JArray dx && dx.Count >= 2, $"SYNC06 expected >=2 X datums: {archExt["datums"]}");
+                Assert(archExt["datums"]?["y"] is JArray dy && dy.Count >= 2, $"SYNC06 expected >=2 Y datums: {archExt["datums"]}");
+                Assert(archExt["rooms"] is JArray rms && rms.Count >= 1, $"SYNC06 expected >=1 extracted room: {archExt["rooms"]}");
+                Assert((archExt["block_inserts"]?.Value<int>("total_count") ?? 0) >= 1, $"SYNC06 expected block_inserts >= 1: {archExt["block_inserts"]}");
+                Assert(archExt["tables"] is JArray tbls && tbls.Count >= 1, $"SYNC06 expected >=1 extracted table: {archExt["tables"]}");
+                Assert(!string.IsNullOrWhiteSpace(archExt["project_meta"]?.Value<string>("code")), $"SYNC06 expected project_meta.code: {archExt["project_meta"]}");
+
+                // Edge case: bare minimal DWG (no axes, rooms, stamps, or tables)
+                string bareDwg = Path.Combine(dir, "sync06_bare.dwg");
+                Builder.DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = bareDwg,
+                    ["also_render_preview"] = false,
+                    ["cad_script"] = "cad.line(0, 0, 500, 0);"
+                });
+                Assert(File.Exists(bareDwg), "sync06_bare.dwg was not created");
+                var bareExt = Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = bareDwg });
+                Assert((bareExt.Value<string>("file_sha256") ?? "").Length == 64, "SYNC06 bare DWG missing sha256");
+                Assert(bareExt["datums"]?["x"] is JArray bdx && bdx.Count == 0, $"SYNC06 bare DWG should have 0 X datums: {bdx}");
+                Assert(bareExt["rooms"] is JArray brms && brms.Count == 0, $"SYNC06 bare DWG should have 0 rooms: {brms}");
+
+                // Error case: missing file throws FileNotFoundException
+                bool missingSync06Threw = false;
+                try
+                {
+                    Spatial.TwinDwgExtractor.ExtractFromFile(new JObject { ["file_path"] = Path.Combine(dir, "missing_sync06.dwg") });
+                }
+                catch (FileNotFoundException)
+                {
+                    missingSync06Threw = true;
+                }
+                Assert(missingSync06Threw, "SYNC06 expected FileNotFoundException on missing DWG");
+                passed.Add("sync06_extract_twin_from_dwg");
+            }
+
             swTotal.Stop();
             return new JObject
             {

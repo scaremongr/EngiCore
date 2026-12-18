@@ -84,6 +84,7 @@
     <Compile Include="Spatial\ProjectCoordinator.cs" />
     <Compile Include="Spatial\MepNetworkAnalyzer.cs" />
     <Compile Include="Spatial\BoqTakeoffEngine.cs" />
+    <Compile Include="Spatial\TwinDwgExtractor.cs" />
     <Compile Include="Audit\DwgDeepAuditor.cs" />
     <Compile Include="Audit\DwgGeometryCleaner.cs" />
     <Compile Include="Audit\DrawingQualityScorer.cs" />
