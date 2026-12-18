@@ -11,6 +11,7 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace {
@@ -142,42 +143,129 @@ public:
         return add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"), QStringLiteral("$,$,(#%1)").arg(shapeRep));
     }
 
-    int addGableRoofProductShape(int bodySubCtxId,
-                                 double minX, double minY,
-                                 double maxX, double maxY,
-                                 double relEavesZ, double roofH,
-                                 const QString &ridgeAxis)
+    int addExtrudedPolygonShapeItem(const QList<QPair<double, double>> &poly2dMm,
+                                    double depthMm,
+                                    double ox, double oy, double oz,
+                                    double zx, double zy, double zz,
+                                    double xx, double xy, double xz)
     {
-        const double sx = std::max(kMinExtentMm, maxX - minX);
-        const double sy = std::max(kMinExtentMm, maxY - minY);
-        const double sh = std::max(kMinExtentMm, roofH);
-        const bool ridgeAlongY = (ridgeAxis.trimmed().compare(QLatin1String("y"), Qt::CaseInsensitive) == 0);
-
-        int p0 = 0, p1 = 0, p2 = 0, ax3d = 0;
-        double depth = sx;
-        if (!ridgeAlongY) {
-            // Ridge along X: cross-section triangle in YZ plane, Z_loc = +X, X_loc = +Y => Y_loc = +Z
-            p0 = addPoint2d(minY, 0.0);
-            p1 = addPoint2d(maxY, 0.0);
-            p2 = addPoint2d((minY + maxY) * 0.5, sh);
-            ax3d = addAxis2Placement3d(minX, 0.0, relEavesZ, true, 1.0, 0.0, 0.0, true, 0.0, 1.0, 0.0);
-            depth = sx;
-        } else {
-            // Ridge along Y: cross-section triangle in XZ plane, Z_loc = +Y, X_loc = -X => Y_loc = +Z
-            p0 = addPoint2d(-maxX, 0.0);
-            p1 = addPoint2d(-minX, 0.0);
-            p2 = addPoint2d(-(minX + maxX) * 0.5, sh);
-            ax3d = addAxis2Placement3d(0.0, minY, relEavesZ, true, 0.0, 1.0, 0.0, true, -1.0, 0.0, 0.0);
-            depth = sy;
+        if (poly2dMm.size() < 3) {
+            return 0;
         }
-        const int poly = add(QStringLiteral("IFCPOLYLINE"), QStringLiteral("(#%1,#%2,#%3,#%1)").arg(p0).arg(p1).arg(p2));
-        const int prof = add(QStringLiteral("IFCARBITRARYCLOSEDPROFILEDEF"), QStringLiteral(".AREA.,$,#%1").arg(poly));
+        const double depth = std::max(kMinExtentMm, depthMm);
+        QStringList ptRefs;
+        ptRefs.reserve(poly2dMm.size() + 1);
+        for (const auto &pt : poly2dMm) {
+            ptRefs.append(QStringLiteral("#%1").arg(addPoint2d(pt.first, pt.second)));
+        }
+        const auto &firstPt = poly2dMm.first();
+        const auto &lastPt = poly2dMm.last();
+        if (std::abs(firstPt.first - lastPt.first) > 1e-6 ||
+            std::abs(firstPt.second - lastPt.second) > 1e-6) {
+            ptRefs.append(ptRefs.first());
+        }
+        const int poly = add(QStringLiteral("IFCPOLYLINE"),
+                             QStringLiteral("(%1)").arg(ptRefs.join(QLatin1Char(','))));
+        const int prof = add(QStringLiteral("IFCARBITRARYCLOSEDPROFILEDEF"),
+                             QStringLiteral(".AREA.,$,#%1").arg(poly));
+        const int ax3d = addAxis2Placement3d(ox, oy, oz, true, zx, zy, zz, true, xx, xy, xz);
         const int zDir = addDir3d(0.0, 0.0, 1.0);
-        const int solid = add(QStringLiteral("IFCEXTRUDEDAREASOLID"),
-                              QStringLiteral("#%1,#%2,#%3,%4").arg(prof).arg(ax3d).arg(zDir).arg(fmtNum(depth)));
+        return add(QStringLiteral("IFCEXTRUDEDAREASOLID"),
+                   QStringLiteral("#%1,#%2,#%3,%4").arg(prof).arg(ax3d).arg(zDir).arg(fmtNum(depth)));
+    }
+
+    int addExtrudedPolygonProductShape(int bodySubCtxId,
+                                       const QList<QPair<double, double>> &poly2dMm,
+                                       double depthMm,
+                                       double ox, double oy, double oz,
+                                       double zx, double zy, double zz,
+                                       double xx, double xy, double xz)
+    {
+        const int solid = addExtrudedPolygonShapeItem(poly2dMm, depthMm, ox, oy, oz, zx, zy, zz, xx, xy, xz);
+        if (solid <= 0) return 0;
         const int shapeRep = add(QStringLiteral("IFCSHAPEREPRESENTATION"),
                                  QStringLiteral("#%1,'Body','SweptSolid',(#%2)").arg(bodySubCtxId).arg(solid));
         return add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"), QStringLiteral("$,$,(#%1)").arg(shapeRep));
+    }
+
+    int addBoxShapeItem(double minX, double minY, double minZ,
+                        double maxX, double maxY, double maxZ)
+    {
+        const double sx = std::max(kMinExtentMm, maxX - minX);
+        const double sy = std::max(kMinExtentMm, maxY - minY);
+        const double sz = std::max(kMinExtentMm, maxZ - minZ);
+        const double cx = (minX + maxX) * 0.5;
+        const double cy = (minY + maxY) * 0.5;
+        const int p2d = addPoint2d(cx, cy);
+        const int ax2d = add(QStringLiteral("IFCAXIS2PLACEMENT2D"), QStringLiteral("#%1,$").arg(p2d));
+        const int rect = add(QStringLiteral("IFCRECTANGLEPROFILEDEF"),
+                             QStringLiteral(".AREA.,$,#%1,%2,%3").arg(ax2d).arg(fmtNum(sx), fmtNum(sy)));
+        const int ax3d = addAxis2Placement3d(0.0, 0.0, minZ, true, 0.0, 0.0, 1.0, true, 1.0, 0.0, 0.0);
+        const int zDir = addDir3d(0.0, 0.0, 1.0);
+        return add(QStringLiteral("IFCEXTRUDEDAREASOLID"),
+                   QStringLiteral("#%1,#%2,#%3,%4").arg(rect).arg(ax3d).arg(zDir).arg(fmtNum(sz)));
+    }
+
+    int addCylinderShapeItem(double radiusMm, double depthMm,
+                             double ox, double oy, double oz,
+                             double zx, double zy, double zz)
+    {
+        const double r = std::max(1.0, radiusMm);
+        const double d = std::max(kMinExtentMm, depthMm);
+        const double zLen = std::sqrt(zx * zx + zy * zy + zz * zz);
+        const double nzx = (zLen > 1e-9) ? (zx / zLen) : 0.0;
+        const double nzy = (zLen > 1e-9) ? (zy / zLen) : 0.0;
+        const double nzz = (zLen > 1e-9) ? (zz / zLen) : 1.0;
+        // Choose orthogonal reference X axis
+        double xx = 1.0, xy = 0.0, xz = 0.0;
+        if (std::abs(nzx) > 0.9) {
+            xx = 0.0; xy = 1.0; xz = 0.0;
+        }
+        const double dotXZ = xx * nzx + xy * nzy + xz * nzz;
+        xx -= dotXZ * nzx; xy -= dotXZ * nzy; xz -= dotXZ * nzz;
+        const double xLen = std::sqrt(xx * xx + xy * xy + xz * xz);
+        if (xLen > 1e-9) { xx /= xLen; xy /= xLen; xz /= xLen; }
+        else { xx = 1.0; xy = 0.0; xz = 0.0; }
+
+        const int p2d = addPoint2d(0.0, 0.0);
+        const int ax2d = add(QStringLiteral("IFCAXIS2PLACEMENT2D"), QStringLiteral("#%1,$").arg(p2d));
+        const int circ = add(QStringLiteral("IFCCIRCLEPROFILEDEF"),
+                             QStringLiteral(".AREA.,$,#%1,%2").arg(ax2d).arg(fmtNum(r)));
+        const int ax3d = addAxis2Placement3d(ox, oy, oz, true, nzx, nzy, nzz, true, xx, xy, xz);
+        const int zDir = addDir3d(0.0, 0.0, 1.0);
+        return add(QStringLiteral("IFCEXTRUDEDAREASOLID"),
+                   QStringLiteral("#%1,#%2,#%3,%4").arg(circ).arg(ax3d).arg(zDir).arg(fmtNum(d)));
+    }
+
+    int addTriangulatedMeshShapeItem(const QList<QPair<QPair<double, double>, double>> &vertsMm,
+                                     const QList<std::array<int, 3>> &tris)
+    {
+        if (vertsMm.size() < 3 || tris.isEmpty()) {
+            return 0;
+        }
+        QStringList coordTuples;
+        coordTuples.reserve(vertsMm.size());
+        for (const auto &v : vertsMm) {
+            coordTuples.append(QStringLiteral("(%1,%2,%3)")
+                                   .arg(fmtNum(v.first.first), fmtNum(v.first.second), fmtNum(v.second)));
+        }
+        QStringList triTuples;
+        triTuples.reserve(tris.size());
+        const int nVerts = vertsMm.size();
+        for (const auto &t : tris) {
+            if (t[0] < 0 || t[1] < 0 || t[2] < 0 ||
+                t[0] >= nVerts || t[1] >= nVerts || t[2] >= nVerts) {
+                continue;
+            }
+            triTuples.append(QStringLiteral("(%1,%2,%3)").arg(t[0] + 1).arg(t[1] + 1).arg(t[2] + 1));
+        }
+        if (triTuples.isEmpty()) {
+            return 0;
+        }
+        const int ptListId = add(QStringLiteral("IFCCARTESIANPOINTLIST3D"),
+                                 QStringLiteral("(%1)").arg(coordTuples.join(QLatin1Char(','))));
+        return add(QStringLiteral("IFCTRIANGULATEDFACESET"),
+                   QStringLiteral("#%1,$,.T.,(%2),$").arg(ptListId).arg(triTuples.join(QLatin1Char(','))));
     }
 
     int addBoolProp(const QString &name, bool val)
@@ -977,6 +1065,9 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
         double cursorX = 0.0;
         for (int i = 0; i < ir.nodes.size(); ++i) {
             const QJsonObject node = ir.nodes.at(i).toObject();
+            if (node.contains(QStringLiteral("geometry_3d")) && !node.value(QStringLiteral("geometry_3d")).isNull()) {
+                continue; // Handled authoritatively by Section 11b (universal geometry_3d exporter)
+            }
             const QString nid = node.value(QStringLiteral("id")).toString().trimmed();
             const QString effId = nid.isEmpty() ? QStringLiteral("NODE_%1").arg(i + 1) : nid;
             const QString nKind = node.value(QStringLiteral("kind")).toString().trimmed();
@@ -1109,14 +1200,29 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
 
             const int rfAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
             const int rfPlaceId = sw.addLocalPlacement(rLvl.placementId, rfAxId);
-            const int rfShapeId = isFlatRoof
-                ? sw.addBoxProductShape(bodySubCtxId,
-                                        fp.minX - oh, fp.minY - oh, relEavesZ,
-                                        fp.maxX + oh, fp.maxY + oh, relEavesZ + roofH)
-                : sw.addGableRoofProductShape(bodySubCtxId,
-                                              fp.minX - oh, fp.minY - oh,
-                                              fp.maxX + oh, fp.maxY + oh,
-                                              relEavesZ, roofH, ir.roof.ridgeAxis);
+            int rfShapeId = 0;
+            if (isFlatRoof) {
+                rfShapeId = sw.addBoxProductShape(bodySubCtxId,
+                                                  fp.minX - oh, fp.minY - oh, relEavesZ,
+                                                  fp.maxX + oh, fp.maxY + oh, relEavesZ + roofH);
+            } else {
+                const bool ridgeAlongY = (ir.roof.ridgeAxis.trimmed().compare(QLatin1String("y"), Qt::CaseInsensitive) == 0);
+                const double x0 = fp.minX - oh, x1 = fp.maxX + oh;
+                const double y0 = fp.minY - oh, y1 = fp.maxY + oh;
+                if (!ridgeAlongY) {
+                    const QList<QPair<double, double>> tri{{y0, 0.0}, {y1, 0.0}, {(y0 + y1) * 0.5, roofH}};
+                    rfShapeId = sw.addExtrudedPolygonProductShape(bodySubCtxId, tri, x1 - x0,
+                                                                  x0, 0.0, relEavesZ,
+                                                                  1.0, 0.0, 0.0,
+                                                                  0.0, 1.0, 0.0);
+                } else {
+                    const QList<QPair<double, double>> tri{{-x1, 0.0}, {-x0, 0.0}, {-(x0 + x1) * 0.5, roofH}};
+                    rfShapeId = sw.addExtrudedPolygonProductShape(bodySubCtxId, tri, y1 - y0,
+                                                                  0.0, y0, relEavesZ,
+                                                                  0.0, 1.0, 0.0,
+                                                                  -1.0, 0.0, 0.0);
+                }
+            }
             const int roofId = sw.add(QStringLiteral("IFCROOF"),
                                       QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,'ROOF-1',%7")
                                           .arg(stepStr(sw.nextGuid(QStringLiteral("roof"))))
@@ -1142,6 +1248,211 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
             rLvl.containedElemIds.append(roofId);
             allClassifiedIds.append(roofId);
             out.roofCount++;
+        }
+    }
+
+    // 11b. Universal Layer 1 nodes[].geometry_3d solids (domain-agnostic: extrude_polygon / box / cylinder / mesh)
+    if (!levelCtxs.isEmpty() && !ir.nodes.isEmpty()) {
+        auto readVec3Arr = [](const QJsonArray &arr, double dx, double dy, double dz) -> std::array<double, 3> {
+            return {
+                arr.size() > 0 ? arr.at(0).toDouble(dx) : dx,
+                arr.size() > 1 ? arr.at(1).toDouble(dy) : dy,
+                arr.size() > 2 ? arr.at(2).toDouble(dz) : dz
+            };
+        };
+        auto orthoXForZ = [](const std::array<double, 3> &zAxis) -> std::array<double, 3> {
+            const double zl = std::sqrt(zAxis[0] * zAxis[0] + zAxis[1] * zAxis[1] + zAxis[2] * zAxis[2]);
+            const double nzx = zl > 1e-9 ? zAxis[0] / zl : 0.0;
+            const double nzy = zl > 1e-9 ? zAxis[1] / zl : 0.0;
+            const double nzz = zl > 1e-9 ? zAxis[2] / zl : 1.0;
+            double xx = (std::abs(nzx) > 0.9) ? 0.0 : 1.0;
+            double xy = (std::abs(nzx) > 0.9) ? 1.0 : 0.0;
+            double xz = 0.0;
+            const double d = xx * nzx + xy * nzy + xz * nzz;
+            xx -= d * nzx; xy -= d * nzy; xz -= d * nzz;
+            const double xl = std::sqrt(xx * xx + xy * xy + xz * xz);
+            return xl > 1e-9 ? std::array<double, 3>{xx / xl, xy / xl, xz / xl} : std::array<double, 3>{1.0, 0.0, 0.0};
+        };
+        static const QSet<QString> kAllowedIfcClasses = {
+            QStringLiteral("IFCBUILDINGELEMENTPROXY"),
+            QStringLiteral("IFCROOF"),
+            QStringLiteral("IFCWALL"),
+            QStringLiteral("IFCSLAB"),
+            QStringLiteral("IFCBEAM"),
+            QStringLiteral("IFCCOLUMN"),
+            QStringLiteral("IFCMEMBER"),
+            QStringLiteral("IFCPLATE"),
+            QStringLiteral("IFCMECHANICALFASTENER"),
+            QStringLiteral("IFCFURNISHINGELEMENT")
+        };
+
+        for (const QJsonValue &nv : ir.nodes) {
+            if (!nv.isObject()) continue;
+            const QJsonObject nodeObj = nv.toObject();
+            const QJsonValue geomVal = nodeObj.value(QStringLiteral("geometry_3d"));
+            if (geomVal.isUndefined() || geomVal.isNull()) continue;
+
+            QList<QJsonObject> geomSpecs;
+            if (geomVal.isObject()) {
+                geomSpecs.append(geomVal.toObject());
+            } else if (geomVal.isArray()) {
+                for (const QJsonValue &gv : geomVal.toArray()) {
+                    if (gv.isObject()) geomSpecs.append(gv.toObject());
+                }
+            }
+            if (geomSpecs.isEmpty()) continue;
+
+            QList<int> solidItems;
+            QList<int> meshItems;
+            QString lastKind;
+            for (const QJsonObject &gs : geomSpecs) {
+                const QString kind = gs.value(QStringLiteral("kind")).toString().trimmed().toLower();
+                if (kind == QLatin1String("extrude_polygon")) {
+                    QList<QPair<double, double>> poly2d;
+                    for (const QJsonValue &pv : gs.value(QStringLiteral("polygon")).toArray()) {
+                        const QJsonArray pa = pv.toArray();
+                        if (pa.size() >= 2) {
+                            poly2d.append(qMakePair(pa.at(0).toDouble(), pa.at(1).toDouble()));
+                        }
+                    }
+                    const double depthMm = gs.value(QStringLiteral("depth_mm")).toDouble(0.0);
+                    if (poly2d.size() < 3 || depthMm <= 0.0) continue;
+                    const auto orig = readVec3Arr(gs.value(QStringLiteral("origin_mm")).toArray(), 0.0, 0.0, 0.0);
+                    const auto axZ = readVec3Arr(gs.value(QStringLiteral("axis_z")).toArray(), 0.0, 0.0, 1.0);
+                    const QJsonArray axXArr = gs.value(QStringLiteral("axis_x")).toArray();
+                    const auto axX = (axXArr.size() >= 3)
+                        ? readVec3Arr(axXArr, 1.0, 0.0, 0.0)
+                        : orthoXForZ(axZ);
+                    const int itId = sw.addExtrudedPolygonShapeItem(poly2d, depthMm,
+                                                                    orig[0], orig[1], orig[2],
+                                                                    axZ[0], axZ[1], axZ[2],
+                                                                    axX[0], axX[1], axX[2]);
+                    if (itId > 0) { solidItems.append(itId); lastKind = kind; }
+                } else if (kind == QLatin1String("box")) {
+                    double minX = 0.0, minY = 0.0, minZ = 0.0, maxX = 0.0, maxY = 0.0, maxZ = 0.0;
+                    const QJsonArray minArr = gs.value(QStringLiteral("min_mm")).toArray();
+                    const QJsonArray maxArr = gs.value(QStringLiteral("max_mm")).toArray();
+                    if (minArr.size() >= 3 && maxArr.size() >= 3) {
+                        minX = minArr.at(0).toDouble(); minY = minArr.at(1).toDouble(); minZ = minArr.at(2).toDouble();
+                        maxX = maxArr.at(0).toDouble(); maxY = maxArr.at(1).toDouble(); maxZ = maxArr.at(2).toDouble();
+                    } else {
+                        const auto orig = readVec3Arr(gs.value(QStringLiteral("origin_mm")).toArray(), 0.0, 0.0, 0.0);
+                        const auto sz = readVec3Arr(gs.value(QStringLiteral("size_mm")).toArray(), 0.0, 0.0, 0.0);
+                        minX = orig[0]; minY = orig[1]; minZ = orig[2];
+                        maxX = orig[0] + sz[0]; maxY = orig[1] + sz[1]; maxZ = orig[2] + sz[2];
+                    }
+                    if (maxX > minX && maxY > minY && maxZ > minZ) {
+                        const int itId = sw.addBoxShapeItem(minX, minY, minZ, maxX, maxY, maxZ);
+                        if (itId > 0) { solidItems.append(itId); lastKind = kind; }
+                    }
+                } else if (kind == QLatin1String("cylinder")) {
+                    const double radMm = gs.value(QStringLiteral("radius_mm")).toDouble(0.0);
+                    const double depthMm = gs.value(QStringLiteral("depth_mm")).toDouble(0.0);
+                    if (radMm <= 0.0 || depthMm <= 0.0) continue;
+                    const auto orig = readVec3Arr(gs.value(QStringLiteral("origin_mm")).toArray(), 0.0, 0.0, 0.0);
+                    const auto axZ = readVec3Arr(gs.value(QStringLiteral("axis_z")).toArray(), 0.0, 0.0, 1.0);
+                    const int itId = sw.addCylinderShapeItem(radMm, depthMm, orig[0], orig[1], orig[2], axZ[0], axZ[1], axZ[2]);
+                    if (itId > 0) { solidItems.append(itId); lastKind = kind; }
+                } else if (kind == QLatin1String("mesh")) {
+                    QList<QPair<QPair<double, double>, double>> verts;
+                    for (const QJsonValue &vv : gs.value(QStringLiteral("vertices_mm")).toArray()) {
+                        const QJsonArray va = vv.toArray();
+                        if (va.size() >= 3) {
+                            verts.append(qMakePair(qMakePair(va.at(0).toDouble(), va.at(1).toDouble()), va.at(2).toDouble()));
+                        }
+                    }
+                    QList<std::array<int, 3>> tris;
+                    for (const QJsonValue &fv : gs.value(QStringLiteral("faces")).toArray()) {
+                        const QJsonArray fa = fv.toArray();
+                        if (fa.size() < 3) continue;
+                        const int i0 = fa.at(0).toInt(-1);
+                        for (int k = 1; k + 1 < fa.size(); ++k) {
+                            tris.append({i0, fa.at(k).toInt(-1), fa.at(k + 1).toInt(-1)});
+                        }
+                    }
+                    const int itId = sw.addTriangulatedMeshShapeItem(verts, tris);
+                    if (itId > 0) { meshItems.append(itId); lastKind = kind; }
+                }
+            }
+            if (solidItems.isEmpty() && meshItems.isEmpty()) continue;
+
+            QList<int> repIds;
+            if (!solidItems.isEmpty()) {
+                repIds.append(sw.add(QStringLiteral("IFCSHAPEREPRESENTATION"),
+                                     QStringLiteral("#%1,'Body','SweptSolid',%2").arg(bodySubCtxId).arg(joinRefs(solidItems))));
+            }
+            if (!meshItems.isEmpty()) {
+                repIds.append(sw.add(QStringLiteral("IFCSHAPEREPRESENTATION"),
+                                     QStringLiteral("#%1,'Body','Tessellation',%2").arg(bodySubCtxId).arg(joinRefs(meshItems))));
+            }
+            const int nodeShapeId = sw.add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"),
+                                           QStringLiteral("$,$,%1").arg(joinRefs(repIds)));
+
+            const QString nodeId = nodeObj.value(QStringLiteral("id")).toString(QStringLiteral("NODE")).trimmed();
+            const QString nodeKind = nodeObj.value(QStringLiteral("kind")).toString(QStringLiteral("generic")).trimmed();
+            const QString nodeName = nodeObj.value(QStringLiteral("name")).toString(nodeId).trimmed();
+            const QString material = nodeObj.value(QStringLiteral("material")).toString().trimmed();
+            const QString reqClass = nodeObj.value(QStringLiteral("ifc_class")).toString().trimmed().toUpper();
+            const QString ifcClass = kAllowedIfcClasses.contains(reqClass) ? reqClass : QStringLiteral("IFCBUILDINGELEMENTPROXY");
+
+            const QString reqLvl = nodeObj.value(QStringLiteral("level")).toString().trimmed();
+            const int lvlIdx = reqLvl.isEmpty() ? 0 : levelKeyToIdx.value(normKey(reqLvl), 0);
+            LevelCtx &nLvl = levelCtxs[qBound(0, lvlIdx, levelCtxs.size() - 1)];
+
+            const int nAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+            const int nPlaceId = sw.addLocalPlacement(nLvl.placementId, nAxId);
+            const QString guid = sw.nextGuid(QStringLiteral("node_") + nodeId);
+            int elemStepId = 0;
+            if (ifcClass == QLatin1String("IFCFURNISHINGELEMENT")) {
+                elemStepId = sw.add(ifcClass,
+                                    QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7")
+                                        .arg(stepStr(guid)).arg(ownerHistId)
+                                        .arg(stepStr(nodeName), stepStr(nodeKind))
+                                        .arg(nPlaceId).arg(nodeShapeId).arg(stepStr(nodeId)));
+            } else if (ifcClass == QLatin1String("IFCMECHANICALFASTENER")) {
+                elemStepId = sw.add(ifcClass,
+                                    QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7,$,$,.NOTDEFINED.")
+                                        .arg(stepStr(guid)).arg(ownerHistId)
+                                        .arg(stepStr(nodeName), stepStr(nodeKind))
+                                        .arg(nPlaceId).arg(nodeShapeId).arg(stepStr(nodeId)));
+            } else {
+                const QString predef = (ifcClass == QLatin1String("IFCBUILDINGELEMENTPROXY"))
+                    ? QStringLiteral(".USERDEFINED.")
+                    : QStringLiteral(".NOTDEFINED.");
+                elemStepId = sw.add(ifcClass,
+                                    QStringLiteral("%1,#%2,%3,$,%4,#%5,#%6,%7,%8")
+                                        .arg(stepStr(guid)).arg(ownerHistId)
+                                        .arg(stepStr(nodeName), stepStr(nodeKind))
+                                        .arg(nPlaceId).arg(nodeShapeId).arg(stepStr(nodeId), predef));
+            }
+
+            QList<int> psetProps = {
+                sw.addLabelProp(QStringLiteral("NodeId"), nodeId),
+                sw.addLabelProp(QStringLiteral("NodeKind"), nodeKind),
+                sw.addLabelProp(QStringLiteral("GeometryKind"), lastKind)
+            };
+            if (!material.isEmpty()) {
+                psetProps.append(sw.addLabelProp(QStringLiteral("Material"), material));
+            }
+            const QJsonObject extraProps = nodeObj.value(QStringLiteral("props")).toObject();
+            for (auto pit = extraProps.constBegin(); pit != extraProps.constEnd(); ++pit) {
+                if (pit.value().isString()) {
+                    psetProps.append(sw.addLabelProp(pit.key(), pit.value().toString()));
+                } else if (pit.value().isBool()) {
+                    psetProps.append(sw.addBoolProp(pit.key(), pit.value().toBool()));
+                } else if (pit.value().isDouble()) {
+                    psetProps.append(sw.addRealProp(pit.key(), pit.value().toDouble()));
+                }
+            }
+            sw.attachPropertySet(ownerHistId, elemStepId, QStringLiteral("Pset_GenericElementCommon"),
+                                 psetProps, QStringLiteral("node_") + nodeId);
+            nLvl.containedElemIds.append(elemStepId);
+            allClassifiedIds.append(elemStepId);
+            if (ifcClass == QLatin1String("IFCROOF")) {
+                out.roofCount++;
+            } else {
+                out.proxyCount++;
+            }
         }
     }
 

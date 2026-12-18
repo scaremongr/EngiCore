@@ -37,6 +37,12 @@ struct AICORE_EXPORT AiAabb3d
     QJsonObject toJson() const;
 };
 
+struct AICORE_EXPORT AiFace3d
+{
+    QList<AiVec3d> vertices; // world-space polygon vertices in meters (CCW outward winding)
+    AiVec3d normal;          // unit outward normal in world space
+};
+
 struct AICORE_EXPORT AiIfcGeometryOpeningCut
 {
     int openingStepId = 0;
@@ -62,6 +68,7 @@ struct AICORE_EXPORT AiIfcElementGeometry
     double grossVolumeM3 = 0.0;
     double openingsVolumeM3 = 0.0;
     double netVolumeM3 = 0.0;
+    QList<AiFace3d> surfaceFaces;
     QList<AiIfcGeometryOpeningCut> openings;
     QString approximationNote;
 

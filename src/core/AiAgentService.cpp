@@ -711,6 +711,7 @@ QJsonObject buildProjectTwinSchemaJson()
             QStringLiteral("6. Room areas and MEP loads are consistent; no door_swing_conflict warnings.")
         }},
         {QStringLiteral("notes"), QStringLiteral("For incremental updates/stamping of existing project_twin.json, pass file_path (or folder_path) + register_artifacts and/or stamp_synced_logical_ids=['*'].")},
+        {QStringLiteral("universal_geometry_3d"), QStringLiteral("ANY node in nodes[] may attach geometry_3d (object or array): kind='extrude_polygon' (polygon [[u,v],...], depth_mm, origin_mm, axis_z, optional axis_x), 'box' (min_mm+max_mm or origin_mm+size_mm), 'cylinder' (radius_mm, depth_mm, origin_mm, axis_z), or 'mesh' (vertices_mm [[x,y,z],...], faces [[i0,i1,i2,...],...]); plus optional material, ifc_class, level, name, props. Use this for any arbitrary 3D form (multi-slope/arched roofs, trusses, brackets, enclosures, vehicles) without hardcoded domain templates.")},
         {QStringLiteral("minimal_example"), minimalExample}
     };
 }
