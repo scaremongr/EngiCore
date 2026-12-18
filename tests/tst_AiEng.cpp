@@ -1531,7 +1531,7 @@ void tst_AiEng::testBim3d02Ifc2dSlicingPlansSectionsFacadesToDwg()
     QVERIFY(resAllObj.value(QStringLiteral("total_sliced_elements")).toInt() > 10);
     QVERIFY(QFileInfo::exists(allDwg) && QFileInfo(allDwg).size() > 2048);
 
-    const QJsonObject insp = AiDwgEngine::inspectDwg(allDwg);
+    const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), allDwg}});
     QVERIFY2(insp.value(QStringLiteral("ok")).toBool(false), qPrintable(insp.value(QStringLiteral("error")).toString()));
     const QJsonObject inspObj = insp.value(QStringLiteral("result")).toObject();
     QVERIFY(inspObj.value(QStringLiteral("layouts")).toArray().size() >= 6);
