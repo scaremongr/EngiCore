@@ -2855,10 +2855,10 @@ void tst_AiDrawingUi::testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison()
 
     AiBuildingIr twinIr = ir;
     twinIr.artifacts = {
-        AiTwinArtifactRef{QStringLiteral("ar_plan_1f"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg"), QStringLiteral("dwg"),
-                          {QStringLiteral("twin")}, QString(), QString(), QString()},
-        AiTwinArtifactRef{QStringLiteral("boq_xlsx"), QStringLiteral("04_Docs/BOQ.xlsx"), QStringLiteral("xlsx"),
-                          {QStringLiteral("twin"), QStringLiteral("ar_plan_1f")}, QString(), QString(), QString()}
+        AiTwinArtifact{QStringLiteral("ar_plan_1f"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg"), QStringLiteral("dwg"),
+                       {QStringLiteral("twin")}, QString(), QString(), QString()},
+        AiTwinArtifact{QStringLiteral("boq_xlsx"), QStringLiteral("04_Docs/BOQ.xlsx"), QStringLiteral("xlsx"),
+                       {QStringLiteral("twin"), QStringLiteral("ar_plan_1f")}, QString(), QString(), QString()}
     };
     QString err;
     QVERIFY2(AiProjectTwinSync::stampArtifactSynced(twinIr, QStringLiteral("ar_plan_1f"), twinRoot, &err), qPrintable(err));
