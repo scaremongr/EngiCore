@@ -115,4 +115,37 @@ public:
                                              QString *errOut = nullptr);
 };
 
+class AICORE_EXPORT AiMechAssemblyProjector : public IAiTwin2dProjector
+{
+public:
+    QString domainId() const override;
+
+    static bool isMechDomain(const QString &domain);
+    static bool hasRichMechanicalFeatures(const AiBuildingIr &ir);
+
+    bool project(const AiBuildingIr &ir,
+                 const AiTwinProjectionOptions &opts,
+                 AiLayout2dScene &sceneOut,
+                 const AiSheetOverrides *overrides = nullptr,
+                 QString *errOut = nullptr) const override;
+
+    static bool projectFrontView(const AiBuildingIr &ir,
+                                 const AiTwinProjectionOptions &opts,
+                                 AiLayout2dScene &sceneOut,
+                                 const AiSheetOverrides *overrides = nullptr,
+                                 QString *errOut = nullptr);
+
+    static bool projectSideSectionView(const AiBuildingIr &ir,
+                                       const AiTwinProjectionOptions &opts,
+                                       AiLayout2dScene &sceneOut,
+                                       const AiSheetOverrides *overrides = nullptr,
+                                       QString *errOut = nullptr);
+
+    static bool projectAssemblyDrawing(const AiBuildingIr &ir,
+                                       const AiTwinProjectionOptions &opts,
+                                       AiLayout2dScene &sceneOut,
+                                       const AiSheetOverrides *overrides = nullptr,
+                                       QString *errOut = nullptr);
+};
+
 #endif // AITWINDWGPROJECTOR_H

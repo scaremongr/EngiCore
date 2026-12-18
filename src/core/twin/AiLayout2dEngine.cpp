@@ -141,7 +141,9 @@ bool pointInArcSectorInterior(const AiPoint2dMm &pt,
     const double dx = pt.xMm - env.pivotMm.xMm;
     const double dy = pt.yMm - env.pivotMm.yMm;
     const double dist = std::hypot(dx, dy);
-    const double rMin = std::max(30.0, env.radiusMm * 0.16);
+    const double rMin = (env.radiusMm >= 300.0)
+        ? std::max(30.0, env.radiusMm * 0.16)
+        : std::max(2.0, env.radiusMm * 0.16);
     const double rMax = env.radiusMm - minPenetrationMm;
     if (rMax <= rMin || dist < rMin || dist > rMax) {
         return false;
@@ -263,7 +265,12 @@ constexpr PaperFormatDef kGostFormats[] = {
     {"A3", 297.0, 420.0},
     {"A2", 420.0, 594.0},
     {"A1", 594.0, 841.0},
-    {"A0", 841.0, 1189.0}
+    {"A0", 841.0, 1189.0},
+    {"ANSI_A", 215.9, 279.4},
+    {"ANSI_B", 279.4, 431.8},
+    {"ANSI_C", 431.8, 558.8},
+    {"ANSI_D", 558.8, 863.6},
+    {"ANSI_E", 863.6, 1117.6}
 };
 
 constexpr double kStandardScales[] = {
@@ -278,6 +285,8 @@ void resolveFormatDimensions(const QString &formatName,
 {
     QString key = formatName.trimmed().toUpper();
     key.replace(QChar(0x0410), QLatin1Char('A')); // Cyrillic А -> Latin A
+    key.replace(QLatin1Char('-'), QLatin1Char('_'));
+    key.replace(QLatin1Char(' '), QLatin1Char('_'));
     for (const PaperFormatDef &f : kGostFormats) {
         if (key == QLatin1String(f.name)) {
             resolvedOut = QLatin1String(f.name);
@@ -512,6 +521,7 @@ QJsonObject AiDatumGrid2d::toJson() const
         {QStringLiteral("y_axes"), yArr},
         {QStringLiteral("levels"), lvlArr},
         {QStringLiteral("layer"), layer},
+        {QStringLiteral("show_bubbles"), showBubbles},
         {QStringLiteral("bubbles_both_sides"), bubblesBothSides},
         {QStringLiteral("bubble_radius_paper_mm"), bubbleRadiusPaperMm}
     };
@@ -1036,7 +1046,7 @@ QList<AiClearanceClash2d> AiLayout2dEngine::detectClearanceClashes(
     double minPenetrationMm)
 {
     QList<AiClearanceClash2d> clashes;
-    const double pen = std::max(5.0, minPenetrationMm);
+    const double pen = std::max(1.5, minPenetrationMm);
 
     // 1. Pairwise envelope-vs-envelope overlap
     for (int i = 0; i < envelopes.size(); ++i) {
@@ -1131,7 +1141,8 @@ QList<AiClearanceClash2d> AiLayout2dEngine::detectClearanceClashes(
                 }
                 const AiRectMm pBox = polygonBounds(poly);
                 const AiRectMm inter = rectIntersection(envBox, pBox);
-                if (!inter.isValid() || inter.widthMm() < 10.0 || inter.depthMm() < 10.0) {
+                const double minBoxOverlap = std::min(10.0, pen * 0.5);
+                if (!inter.isValid() || inter.widthMm() < minBoxOverlap || inter.depthMm() < minBoxOverlap) {
                     continue;
                 }
 
@@ -1413,13 +1424,16 @@ void AiLayout2dEngine::computeSheetComposition(const AiRectMm &totalModelBoundsM
         ? totalModelBoundsMm
         : AiRectMm{0.0, 0.0, 10000.0, 6000.0};
 
-    const double modelW = std::max(100.0, bounds.widthMm());
-    const double modelH = std::max(100.0, bounds.depthMm());
+    const double modelW = std::max(10.0, bounds.widthMm());
+    const double modelH = std::max(10.0, bounds.depthMm());
 
     QString chosenFormat = sheet.preferredFormat.trimmed().toUpper();
     if (chosenFormat.isEmpty() || chosenFormat == QLatin1String("AUTO")) {
-        chosenFormat = QStringLiteral("A3");
-        const QStringList candidates = {QStringLiteral("A3"), QStringLiteral("A2"), QStringLiteral("A1"), QStringLiteral("A0")};
+        const bool isAsme = sheet.standardsProfile.trimmed().startsWith(QLatin1String("ASME"), Qt::CaseInsensitive);
+        chosenFormat = isAsme ? QStringLiteral("ANSI_B") : QStringLiteral("A3");
+        const QStringList candidates = isAsme
+            ? QStringList{QStringLiteral("ANSI_B"), QStringLiteral("ANSI_C"), QStringLiteral("ANSI_D"), QStringLiteral("ANSI_E")}
+            : QStringList{QStringLiteral("A3"), QStringLiteral("A2"), QStringLiteral("A1"), QStringLiteral("A0")};
         for (const QString &cand : candidates) {
             QString rf;
             double pw = 0.0, ph = 0.0;
@@ -1434,8 +1448,8 @@ void AiLayout2dEngine::computeSheetComposition(const AiRectMm &totalModelBoundsM
                 chosenFormat = cand;
                 break;
             }
-            if (cand == QLatin1String("A0")) {
-                chosenFormat = QStringLiteral("A1");
+            if (cand == candidates.last()) {
+                chosenFormat = isAsme ? QStringLiteral("ANSI_D") : QStringLiteral("A1");
             }
         }
     }
@@ -1505,7 +1519,11 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
     }
 
     // 2. Clearance envelope clash detection
-    scene.clearanceClashes = detectClearanceClashes(scene.clearances, scene.boundaries);
+    const double contentSpan = std::max(scene.contentBoundsMm.widthMm(), scene.contentBoundsMm.depthMm());
+    const double clashPen = (contentSpan > 0.0 && contentSpan < 2000.0)
+        ? std::max(2.0, contentSpan * 0.015)
+        : 35.0;
+    scene.clearanceClashes = detectClearanceClashes(scene.clearances, scene.boundaries, clashPen);
 
     // Helper to compute total model bounds including datum bubbles, dim chains, clearances & annotations
     auto computeTotalBounds = [&](double effScale) -> AiRectMm {
@@ -1550,18 +1568,27 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
         }
 
         if (!scene.datumGrid.isEmpty()) {
-            const double bubbleR = std::max(2.0, scene.datumGrid.bubbleRadiusPaperMm) * effScale;
-            const double bubblePad = 8.0 * effScale + 2.0 * bubbleR;
-            const double plainExt = 6.0 * effScale;
-            const double yBot = (hasBottomDims ? (minBottomY - bubblePad) : (scene.contentBoundsMm.minY - 14.0 * effScale - 2.0 * bubbleR));
-            const double yTop = (scene.datumGrid.bubblesBothSides
-                ? (hasTopDims ? (maxTopY + bubblePad) : (scene.contentBoundsMm.maxY + 14.0 * effScale + 2.0 * bubbleR))
-                : (scene.contentBoundsMm.maxY + plainExt));
-            const double xLeft = (hasLeftDims ? (minLeftX - bubblePad) : (scene.contentBoundsMm.minX - 14.0 * effScale - 2.0 * bubbleR));
-            const double xRight = (scene.datumGrid.bubblesBothSides
-                ? (hasRightDims ? (maxRightX + bubblePad) : (scene.contentBoundsMm.maxX + 14.0 * effScale + 2.0 * bubbleR))
-                : (scene.contentBoundsMm.maxX + plainExt));
-            includeRect(total, AiRectMm{xLeft, yBot, xRight, yTop}, init);
+            const double plainExt = 5.0 * effScale;
+            if (!scene.datumGrid.showBubbles) {
+                includeRect(total, AiRectMm{
+                    scene.contentBoundsMm.minX - plainExt,
+                    scene.contentBoundsMm.minY - plainExt,
+                    scene.contentBoundsMm.maxX + plainExt,
+                    scene.contentBoundsMm.maxY + plainExt
+                }, init);
+            } else {
+                const double bubbleR = std::max(2.0, scene.datumGrid.bubbleRadiusPaperMm) * effScale;
+                const double bubblePad = 8.0 * effScale + 2.0 * bubbleR;
+                const double yBot = (hasBottomDims ? (minBottomY - bubblePad) : (scene.contentBoundsMm.minY - 14.0 * effScale - 2.0 * bubbleR));
+                const double yTop = (scene.datumGrid.bubblesBothSides
+                    ? (hasTopDims ? (maxTopY + bubblePad) : (scene.contentBoundsMm.maxY + 14.0 * effScale + 2.0 * bubbleR))
+                    : (scene.contentBoundsMm.maxY + plainExt));
+                const double xLeft = (hasLeftDims ? (minLeftX - bubblePad) : (scene.contentBoundsMm.minX - 14.0 * effScale - 2.0 * bubbleR));
+                const double xRight = (scene.datumGrid.bubblesBothSides
+                    ? (hasRightDims ? (maxRightX + bubblePad) : (scene.contentBoundsMm.maxX + 14.0 * effScale + 2.0 * bubbleR))
+                    : (scene.contentBoundsMm.maxX + plainExt));
+                includeRect(total, AiRectMm{xLeft, yBot, xRight, yTop}, init);
+            }
         }
 
         for (const AiAnnotationItem2d &a : scene.annotations) {
@@ -1577,9 +1604,11 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
 
     // 3. Pass 1 scale estimate -> layoutDimensionChains -> placeAnnotations -> SheetComposer -> Pass 2 converge
     AiSheetComposition2d probeSheet = scene.sheet;
-    const AiRectMm paddedContent = inflateRect(
-        scene.contentBoundsMm,
-        std::max(1500.0, std::max(scene.contentBoundsMm.widthMm(), scene.contentBoundsMm.depthMm()) * 0.22));
+    const double maxSpan = std::max(scene.contentBoundsMm.widthMm(), scene.contentBoundsMm.depthMm());
+    const double probePad = (maxSpan >= 3000.0)
+        ? std::max(1500.0, maxSpan * 0.22)
+        : std::max(25.0, maxSpan * 0.25);
+    const AiRectMm paddedContent = inflateRect(scene.contentBoundsMm, probePad);
     computeSheetComposition(paddedContent, probeSheet);
     double passScale = probeSheet.resolvedScaleDenom;
 

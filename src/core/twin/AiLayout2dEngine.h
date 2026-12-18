@@ -35,6 +35,7 @@ struct AICORE_EXPORT AiDatumGrid2d
     QList<AiDatumLine2d> yAxes;
     QList<AiDatumLevel2d> levels;
     QString layer = QStringLiteral("IR_Оси");
+    bool showBubbles = true;
     bool bubblesBothSides = false;
     double bubbleRadiusPaperMm = 5.0;
 

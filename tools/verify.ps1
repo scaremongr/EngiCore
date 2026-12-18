@@ -452,7 +452,8 @@ function Test-AiCoreConfiguration {
         'testSync03ApplyPropagateChangesPreservesUserLayersAndTransactions',
         'testAgentServiceTwinToolsEndToEnd',
         'testCadx02Project2dElevationsAndSectionsFromTwin',
-        'testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync'
+        'testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync',
+        'testSync05MechAssemblyProjectorEskdIsoAsmeAndClearances'
     )
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
     $twinProgram = Join-Path $build 'bin\Release\AiCoreTwinTests.exe'
@@ -671,7 +672,7 @@ try {
         if (!$report.ok -or !$report.result.all_passed -or $report.result.tests_passed_count -lt 32) {
             throw "Invalid CAD self-test result (expected >=32 groups). See $cadLog"
         }
-        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers', 'glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer', 'port01_crossplatform_skia_paths_encodings')) {
+        foreach ($reqCad in @('a06_file_boundaries', 'b01_structured_block_inserts', 'f05_contract_compatibility', 'sync05_core_universal_layout2d', 'cadx01_universal_2d_quality_invariants', 'sync06_extract_twin_from_dwg', 'sync03_ir_layer_merge_preserves_user_layers', 'glob03_glob04_iso_asme_sheets_imperial_dims_and_neutral_scorer', 'port01_crossplatform_skia_paths_encodings', 'sync05_mech_assembly_layout2d')) {
             if (@($report.result.tests) -notcontains $reqCad) {
                 $totals.mandatory_missing += 1
                 throw "Missing mandatory CAD test group '$reqCad' in $cadLog"
