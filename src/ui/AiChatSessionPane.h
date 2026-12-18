@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QPair>
+#include <QPointer>
 #include <QSet>
 #include <QUrl>
 #include <QWidget>
@@ -24,6 +25,7 @@
 #include <functional>
 #include <memory>
 
+class QDialog;
 class QDragEnterEvent;
 class QDragLeaveEvent;
 class QDragMoveEvent;
@@ -44,6 +46,7 @@ class AiAgentService;
 class AiAgentTelemetryBar;
 class AiBridgeServer;
 class AiElidedStripLabel;
+class AiIfc3dViewerWidget;
 class AiSlimActivityProgress;
 
 struct AiAttachedDoc {
@@ -113,12 +116,16 @@ public:
     void triggerOpenEvalDialog();
     void submitPromptText(const QString &prompt, bool sendNow = true);
     void openDrawingMarkupForLocalFile(const QString &filePath);
+    void openIfc3dViewerForLocalFile(const QString &filePath);
+    AiIfc3dViewerWidget *openEmbeddedIfc3dViewerDialog(const QString &filePath, const QString &caption = QString());
+    AiIfc3dViewerWidget *embeddedIfc3dViewer() const { return mEmbeddedIfcViewer; }
     void activateChatLink(const QUrl &url) { onAnchorClicked(url); }
     void openArtifactContextually(const QString &filePath,
                                   const QString &caption = QString(),
                                   bool forceSystemApp = false);
     void revealArtifactInFolder(const QString &filePath) { revealFileInExplorer(filePath); }
     QStringList attachedLocalFiles() const { return mAttachedLocalFiles; }
+    QStringList attachedLocalFolders() const { return mAttachedLocalFolders; }
     QList<QPair<QString, QString>> generatedArtifactFiles() const;
     void setArtifactActionInterceptor(std::function<bool(const QString &actionKind, const QString &filePath)> interceptor);
 
@@ -132,6 +139,11 @@ public:
     /// Attach one or more local folders (e.g. via Drag & Drop or Folder picker) to the chat context.
     /// Grants read-only folder listing (list_attached_folder) strictly scoped to these folder roots.
     void attachLocalFolders(const QStringList &folderPaths);
+    QString checkAttachedFolderTwinSync(bool postSystemNote = true);
+    QString currentProjectTwinSummary(bool *hasTwinOut = nullptr,
+                                      bool *inSyncOut = nullptr,
+                                      QString *tooltipOut = nullptr,
+                                      QString *folderOut = nullptr) const;
 
     /// Launch an automated prompt triggered by AiSchedulerManager.
     /// Automatically uses safe PlanStaging if session was in modal AskBeforeWrite mode.
@@ -172,6 +184,12 @@ signals:
     void sessionPersisted(const QString &sessionId);
     void sessionFilesChanged(const QString &sessionId);
     void artifactActionTriggered(const QString &actionKind, const QString &filePath);
+    void openIfc3dViewerRequested(const QString &ifcPath);
+    void projectTwinStatusChanged(const QString &summaryText,
+                                  const QString &tooltipText,
+                                  bool hasTwin,
+                                  bool inSync,
+                                  const QString &folderPath);
     void scheduledRunFinished(const QString &scheduleId,
                               const QString &sessionId,
                               bool ok,
@@ -260,6 +278,7 @@ private:
     void sendChatCompletionRequest();
     void updateStagingBar();
     void updateAttachmentsBar();
+    void updateTwinStatusUi();
     void showQuickChoices(const QList<AiQuickChoice> &choices,
                           const QString &questionTitle = QString(),
                           bool allowMultiple = false);
@@ -438,6 +457,8 @@ private:
     QSet<QString> mAnnouncedAttachedFolders;
     QHash<QString, QString> mInjectedFolderTwinSig;
     QHash<QString, QString> mAttachedFolderTwinStatus;
+    QHash<QString, bool> mAttachedFolderTwinInSync;
+    QHash<QString, QString> mAttachedFolderTwinPath;
     QHash<QString, QJsonObject> mReadToolCache;
     QHash<int, QString> mActiveDwgDraftByPlotId; // Latest local DWG draft per plot_id for iterative multi-step editing
     QString activeDwgDraftPathForPlot(int plotId) const;
@@ -455,6 +476,8 @@ private:
     QLabel *mAttachLabel = nullptr;
     QWidget *mAttachBodyWidget = nullptr;
     QLabel *mAttachHintLabel = nullptr;
+    QPushButton *mTwinStatusBtn = nullptr;
+    QPushButton *mTwinCheckSyncBtn = nullptr;
     QPushButton *mAttachActionsBtn = nullptr;
     QMenu *mAttachActionsMenu = nullptr;
     QPushButton *mRegisterCorrBtn = nullptr;
@@ -464,6 +487,8 @@ private:
     QList<AiAttachedDoc> mAttachedDocs;
     QStringList mAttachedLocalFiles;
     QStringList mAttachedLocalFolders;
+    QPointer<QDialog> mEmbeddedIfcViewerDialog;
+    QPointer<AiIfc3dViewerWidget> mEmbeddedIfcViewer;
 
     // Staging / Plan review bar
     QFrame *mStagingBar = nullptr;

@@ -81,6 +81,9 @@ public:
     void openDrawingMarkupForFile(const QString &filePath);
     void openDeliverableFile(const QString &filePath, const QString &caption = QString());
     void revealDeliverableFile(const QString &filePath);
+    QString checkActiveFolderTwinSync(bool postSystemNote = true);
+    QStringList activeAttachedFolders() const;
+    AiChatSessionPane *activeSessionPane() const { return activePane(); }
 
     /// Reveal the chat dock (even if closed) and focus the specified session.
     void revealSession(const QString &sessionId, bool activateMainWindow = false);
@@ -92,6 +95,12 @@ public:
 signals:
     void activeSessionFilesChanged(const QStringList &attachedFiles,
                                    const QList<QPair<QString, QString>> &generatedFiles);
+    void openIfc3dViewerRequested(const QString &ifcPath);
+    void activeProjectTwinStatusChanged(const QString &summaryText,
+                                        const QString &tooltipText,
+                                        bool hasTwin,
+                                        bool inSync,
+                                        const QString &folderPath);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -147,6 +156,7 @@ private:
     void refreshSessionsUi(bool forceReloadStore = false);
     void updateHeaderBar();
     void emitActiveSessionFiles();
+    void emitActiveProjectTwinStatus();
     void syncHeaderSpinnerState();
     void startHeaderInlineRename();
 

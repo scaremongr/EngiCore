@@ -486,7 +486,8 @@ function Test-AiCoreConfiguration {
             'testSync03ApplyPlanReviewSingleBatchStagingAndApproval',
             'testGlob01ChatSessionPaneLayeredPromptAndHostAddendum',
             'testCadx04DrawingStudioLayersMeasurementsDiffAndPinToAgent',
-            'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi'
+            'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi',
+            'testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

@@ -45,12 +45,20 @@ public:
     int checkedCaseCount() const;
     int historyRunCount() const;
     void applyPresetById(const QString &presetId);
+    void setCategoryFilter(const QString &category);
+    QString categoryFilter() const;
     void setSearchFilter(const QString &text);
+    QString searchFilter() const;
+    QString activePresetId() const;
     bool inspectRunByJsonPath(const QString &jsonPath);
     bool deleteRunByJsonPath(const QString &jsonPath, QString *errOut = nullptr);
     bool selectBaselineByRunId(const QString &runId);
     int comparisonDeltaRowCount() const;
+    bool selectComparisonCaseById(const QString &caseId);
     QString comparisonSummaryText() const;
+    QString comparisonVisualHtml() const;
+    int comparisonVisualPairCount() const;
+    double comparisonVisualDiffPct() const;
     QString inspectorTraceText() const;
     QString inspectorDialogHtml() const;
     QString liveTranscriptHtml() const;
@@ -82,6 +90,8 @@ private slots:
     void onExportCompareMdClicked();
     void onInspectSelectedRunClicked();
     void onDeleteRunClicked();
+    void updateComparisonVisualPreview();
+    void onCompareVisualAnchorClicked(const QUrl &url);
 
     void onInspectorCaseSelectionChanged();
     void onOpenSelectedArtifact();
@@ -100,6 +110,8 @@ private:
     void updateActionButtons();
     void refreshSelectedProfileUi();
     void applyCaseTableFilters();
+    void saveFilterState() const;
+    void restoreFilterState();
     void startNextBatchItem();
     void refreshComparisonView();
     void populateInspector(const AiEvalSuiteReport &suite, const QString &selectCaseId = QString());
@@ -114,6 +126,7 @@ private:
     AiEvalSuiteReport mLastSuite;
     bool mOwnService = false;
     bool mStopRequested = false;
+    bool mRestoringFilters = false;
 
     // Shared top bar
     QComboBox *mProfileCombo = nullptr;
@@ -167,8 +180,15 @@ private:
     QTableWidget *mHistoryTable = nullptr;
     QLabel *mCompareSummaryLabel = nullptr;
     QTableWidget *mCompareTable = nullptr;
+    QLabel *mCompareVisualHeader = nullptr;
+    QTextBrowser *mCompareVisualView = nullptr;
     QList<AiEvalRunIndexEntry> mHistoryEntries;
     AiEvalBaselineComparison mLastComparison;
+    AiEvalSuiteReport mLastCompareCandidate;
+    AiEvalSuiteReport mLastCompareBaseline;
+    QStringList mCompareVisualPngPaths;
+    int mLastCompareVisualPairs = 0;
+    double mLastCompareVisualDiffPct = -1.0;
     bool mHasLastComparison = false;
 
     // Tab 3: Run & Trace Inspector

@@ -15,6 +15,7 @@
 #include "AiSchedulerManager.h"
 #include "AiSecurityAuditWidget.h"
 #include "security/AiSecurityAuditCenter.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -116,6 +117,18 @@ void AiStandaloneMainWindow::setupCentralLayout()
 
     connect(mChatDock, &AiChatDockWidget::activeSessionFilesChanged,
             mExplorer, &AiWorkspaceExplorer::setSessionFiles);
+    connect(mChatDock, &AiChatDockWidget::openIfc3dViewerRequested,
+            this, [this](const QString &ifcPath) {
+        openIfc3dViewerTool(ifcPath);
+    });
+    connect(mChatDock, &AiChatDockWidget::activeProjectTwinStatusChanged,
+            this, [this](const QString &summary, const QString &tip, bool hasTwin, bool inSync, const QString &) {
+        mChatHasTwinStatus = hasTwin;
+        mChatTwinInSync = inSync;
+        mChatTwinSummary = summary;
+        mChatTwinTooltip = tip;
+        updateStatusBarIndicators();
+    });
     connect(mExplorer, &AiWorkspaceExplorer::openSessionArtifactRequested,
             this, [this](const QString &filePath) {
         if (mChatDock && !filePath.isEmpty()) {
@@ -168,6 +181,7 @@ void AiStandaloneMainWindow::setupCentralLayout()
         QSettings st(id.settingsOrg, id.settingsApp);
         st.setValue(QStringLiteral("standalone/workspace_folder"), folder);
         statusBar()->showMessage(tr("Рабочая папка: %1").arg(QDir::toNativeSeparators(folder)), 4000);
+        updateStatusBarIndicators();
     });
 }
 
@@ -285,7 +299,10 @@ AiIfc3dViewerWidget *AiStandaloneMainWindow::openIfc3dViewerTool(const QString &
             QSize(1120, 740));
     }
     if (mIfc3dViewerWidget && !ifcPath.trimmed().isEmpty()) {
-        mIfc3dViewerWidget->loadIfcFile(ifcPath.trimmed());
+        if (mIfc3dViewerWidget->loadIfcFile(ifcPath.trimmed())) {
+            mIfc3dViewerDialog->setWindowTitle(
+                tr("🧊 3D-просмотрщик IFC — %1").arg(QFileInfo(ifcPath.trimmed()).fileName()));
+        }
     }
     if (mIfc3dViewerDialog->isMinimized()) mIfc3dViewerDialog->showNormal();
     mIfc3dViewerDialog->show();
@@ -354,6 +371,10 @@ void AiStandaloneMainWindow::setupMenus()
         openIfc3dViewerTool();
     });
     ifc3dAct->setObjectName(QStringLiteral("aiActionIfc3dViewer"));
+
+    QAction *twinSyncAct = toolsMenu->addAction(tr("🧩 Проверить синхронизацию Project Twin…"),
+                                                this, &AiStandaloneMainWindow::onCheckProjectTwinSyncClicked);
+    twinSyncAct->setObjectName(QStringLiteral("aiActionCheckTwinSync"));
 
     toolsMenu->addSeparator();
 
@@ -449,6 +470,11 @@ void AiStandaloneMainWindow::setupStatusBar()
         return btn;
     };
 
+    mTwinStatusBtn = makePill(tr("Статус Project Twin (project_twin.json). Нажмите, чтобы проверить синхронизацию."));
+    mTwinStatusBtn->setObjectName(QStringLiteral("aiTwinStatusBtn"));
+    mTwinStatusBtn->setVisible(false);
+    connect(mTwinStatusBtn, &QPushButton::clicked, this, &AiStandaloneMainWindow::onCheckProjectTwinSyncClicked);
+
     mToolsStatusBtn = makePill(tr("Открыть инженерное руководство AiCore и список инструментов"));
     connect(mToolsStatusBtn, &QPushButton::clicked, this, [this]() {
         if (mChatDock) mChatDock->openDomainGuide();
@@ -472,8 +498,87 @@ void AiStandaloneMainWindow::setupStatusBar()
     });
 }
 
+void AiStandaloneMainWindow::onCheckProjectTwinSyncClicked()
+{
+    if (mChatDock && !mChatDock->activeAttachedFolders().isEmpty()) {
+        mChatDock->checkActiveFolderTwinSync(true);
+    } else if (mExplorer && !mExplorer->rootFolder().isEmpty()) {
+        const QString root = mExplorer->rootFolder();
+        const QString twinPath = AiProjectTwinSync::findProjectTwinInFolder(root, false);
+        if (!twinPath.isEmpty() && mChatDock) {
+            mChatDock->attachLocalFolders(QStringList{root});
+            mChatDock->checkActiveFolderTwinSync(true);
+        } else {
+            statusBar()->showMessage(
+                tr("Project Twin (project_twin.json) не найден в прикреплённой или рабочей папке."),
+                5000);
+        }
+    } else {
+        statusBar()->showMessage(
+            tr("Project Twin (project_twin.json) не найден в прикреплённой или рабочей папке."),
+            5000);
+    }
+    updateStatusBarIndicators();
+}
+
 void AiStandaloneMainWindow::updateStatusBarIndicators()
 {
+    if (mTwinStatusBtn) {
+        bool showTwin = false;
+        bool inSync = false;
+        bool hasError = false;
+        QString summary;
+        QString tip;
+        if (mChatHasTwinStatus && !mChatTwinSummary.isEmpty()) {
+            showTwin = true;
+            inSync = mChatTwinInSync;
+            hasError = !inSync && mChatTwinSummary.contains(tr("ошибка"), Qt::CaseInsensitive);
+            summary = mChatTwinSummary;
+            tip = mChatTwinTooltip;
+        } else if (mExplorer && !mExplorer->rootFolder().isEmpty()) {
+            const QString root = mExplorer->rootFolder();
+            const QString twinPath = AiProjectTwinSync::findProjectTwinInFolder(root, false);
+            if (!twinPath.isEmpty()) {
+                showTwin = true;
+                const QString explicitRoot =
+                    (QFileInfo(root).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) != 0)
+                        ? root
+                        : QString();
+                const AiProjectSyncReport rep = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, explicitRoot);
+                if (!rep.ok) {
+                    hasError = true;
+                    summary = tr("⚠️ Twin: ошибка");
+                    tip = tr("Project Twin: %1\nОшибка: %2\nНажмите, чтобы проверить синхронизацию.")
+                              .arg(QDir::toNativeSeparators(twinPath), rep.error);
+                } else {
+                    inSync = rep.inSync;
+                    summary = inSync
+                        ? tr("🧩 Twin: IN_SYNC (%1/%2)").arg(rep.upToDateCount).arg(rep.totalArtifacts)
+                        : tr("🧩 Twin: OUT_OF_SYNC (%1/%2)").arg(rep.upToDateCount).arg(rep.totalArtifacts);
+                    tip = tr("Project Twin в рабочей папке: %1\nАктуальны: %2/%3 · устарело: %4 · отсутствует: %5\nНажмите, чтобы проверить синхронизацию.")
+                              .arg(QDir::toNativeSeparators(twinPath))
+                              .arg(rep.upToDateCount)
+                              .arg(rep.totalArtifacts)
+                              .arg(rep.staleCount)
+                              .arg(rep.missingCount);
+                }
+            }
+        }
+        if (showTwin) {
+            const QString fg = hasError
+                ? QStringLiteral("#dc2626")
+                : (inSync ? QStringLiteral("#16a34a") : QStringLiteral("#d97706"));
+            mTwinStatusBtn->setText(summary);
+            mTwinStatusBtn->setToolTip(tip);
+            mTwinStatusBtn->setStyleSheet(QStringLiteral(
+                "QPushButton { padding: 1px 8px; border-radius: 4px; font-size: 8.5pt; font-weight: 600; color: %1; }"
+                "QPushButton:hover { background-color: rgba(59, 130, 246, 0.16); }").arg(fg));
+            mTwinStatusBtn->setVisible(true);
+        } else {
+            mTwinStatusBtn->setVisible(false);
+        }
+    }
+
     if (mToolsStatusBtn && mService) {
         const int toolCount = mService->toolDefinitions().size();
         mToolsStatusBtn->setText(tr("🤖 AiCore · %1 инстр.").arg(toolCount));

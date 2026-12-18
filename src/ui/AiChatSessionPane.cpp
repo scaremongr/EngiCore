@@ -11,6 +11,7 @@
 #include "AiDwgEngine.h"
 #include "AiEvalDialog.h"
 #include "AiHostBridge.h"
+#include "AiIfc3dViewerWidget.h"
 #include "AiImageViewerDialog.h"
 #include "AiMarkdownViewer.h"
 #include "AiOfficeStudioWidget.h"
@@ -816,6 +817,9 @@ AiChatSessionPane::~AiChatSessionPane()
     }
     cancelActiveToolWorker();
     saveCurrentSession(true);
+    if (mEmbeddedIfcViewerDialog) {
+        mEmbeddedIfcViewerDialog->close();
+    }
     if (mLlmClient) {
         mLlmClient->abort();
     }
@@ -1278,7 +1282,10 @@ void AiChatSessionPane::applyThemeAndFont()
                 "QFrame#aiAttachBar QToolButton#aiAttachChipClose:hover { background-color: #dc2626; color: #ffffff; }"
                 "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn { font-size: %1pt; padding: 1px 6px; min-width: 0px; min-height: 20px; max-height: 22px; "
                 "  background-color: #233447; color: #93c5fd; border: 1px solid #3b82f6; border-radius: 5px; font-weight: bold; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #2d4663; color: #ffffff; }")
+                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #2d4663; color: #ffffff; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"ok\"] { background-color: #143322; color: #86efac; border-color: #16a34a; font-weight: 600; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"warn\"] { background-color: #3b2810; color: #fcd34d; border-color: #d97706; font-weight: 600; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"err\"] { background-color: #3b171b; color: #fca5a5; border-color: #dc2626; font-weight: 600; }")
                 .arg(barFontPt));
             mAttachLabel->setStyleSheet(QString("border: none; background: transparent; color: #bfdbfe; font-weight: bold; font-size: %1pt;").arg(barFontPt));
         } else {
@@ -1298,7 +1305,10 @@ void AiChatSessionPane::applyThemeAndFont()
                 "QFrame#aiAttachBar QToolButton#aiAttachChipClose:hover { background-color: #dc2626; color: #ffffff; }"
                 "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn { font-size: %1pt; padding: 1px 6px; min-width: 0px; min-height: 20px; max-height: 22px; "
                 "  background-color: #ffffff; color: #1d4ed8; border: 1px solid #60a5fa; border-radius: 5px; font-weight: bold; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #dbeafe; }")
+                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #dbeafe; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"ok\"] { background-color: #dcfce7; color: #15803d; border-color: #4ade80; font-weight: 600; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"warn\"] { background-color: #fef3c7; color: #92400e; border-color: #f59e0b; font-weight: 600; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"err\"] { background-color: #fee2e2; color: #b91c1c; border-color: #ef4444; font-weight: 600; }")
                 .arg(barFontPt));
             mAttachLabel->setStyleSheet(QString("border: none; background: transparent; color: #1e40af; font-weight: bold; font-size: %1pt;").arg(barFontPt));
         }
@@ -1413,6 +1423,21 @@ void AiChatSessionPane::setupUi()
         setAttachBarCollapsed(!mAttachBarCollapsed);
     });
     mAttachLabel = new QLabel(tr("Прикреплённые документы:"), mAttachBar);
+    mTwinStatusBtn = new QPushButton(mAttachBar);
+    mTwinStatusBtn->setObjectName(QStringLiteral("aiAttachTwinStatusBtn"));
+    mTwinStatusBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mTwinStatusBtn->setCursor(Qt::PointingHandCursor);
+    mTwinStatusBtn->setVisible(false);
+    connect(mTwinStatusBtn, &QPushButton::clicked, this, [this]() { checkAttachedFolderTwinSync(true); });
+
+    mTwinCheckSyncBtn = new QPushButton(tr("🔄 Проверить синхронизацию"), mAttachBar);
+    mTwinCheckSyncBtn->setObjectName(QStringLiteral("aiAttachTwinCheckSyncBtn"));
+    mTwinCheckSyncBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mTwinCheckSyncBtn->setCursor(Qt::PointingHandCursor);
+    mTwinCheckSyncBtn->setToolTip(tr("Проверить синхронизацию Project Twin (project_twin.json) в прикреплённой папке"));
+    mTwinCheckSyncBtn->setVisible(false);
+    connect(mTwinCheckSyncBtn, &QPushButton::clicked, this, [this]() { checkAttachedFolderTwinSync(true); });
+
     mAttachActionsBtn = new QPushButton(tr("⚡ Действия"), mAttachBar);
     mAttachActionsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     mAttachActionsBtn->setToolTip(tr("Пакетные инженерные операции над всеми прикреплёнными документами/файлами"));
@@ -1433,6 +1458,8 @@ void AiChatSessionPane::setupUi()
     connect(clearDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onClearAttachedDocsClicked);
     attachHeaderRow->addWidget(mAttachCollapseBtn, 0);
     attachHeaderRow->addWidget(mAttachLabel, 1);
+    attachHeaderRow->addWidget(mTwinStatusBtn, 0);
+    attachHeaderRow->addWidget(mTwinCheckSyncBtn, 0);
     attachHeaderRow->addWidget(mAttachActionsBtn, 0);
     attachHeaderRow->addWidget(mRegisterCorrBtn, 0);
     attachHeaderRow->addWidget(mReviewDocsBtn, 0);
@@ -1857,12 +1884,18 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
                 norm, 1600, &twinPath, &twinInSync, &twinStatus, nullptr, &twinErr);
             if (!twinBlock.isEmpty()) {
                 mAttachedFolderTwinStatus.insert(norm, twinStatus);
+                mAttachedFolderTwinInSync.insert(norm, twinInSync);
+                if (!twinPath.isEmpty()) mAttachedFolderTwinPath.insert(norm, twinPath);
                 twinDesc = QStringLiteral(" · 🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
             } else if (!twinErr.isEmpty()) {
                 mAttachedFolderTwinStatus.insert(norm, tr("Ошибка чтения: %1").arg(twinErr));
+                mAttachedFolderTwinInSync.insert(norm, false);
+                if (!twinPath.isEmpty()) mAttachedFolderTwinPath.insert(norm, twinPath);
                 twinDesc = QStringLiteral(" · ⚠️ Project Twin: ошибка чтения");
             } else {
                 mAttachedFolderTwinStatus.remove(norm);
+                mAttachedFolderTwinInSync.remove(norm);
+                mAttachedFolderTwinPath.remove(norm);
             }
             addedDescs.append(QStringLiteral("<b>📁 %1</b> (%2%3 файлов)%4")
                                   .arg(fi.fileName().toHtmlEscaped())
@@ -1909,6 +1942,7 @@ void AiChatSessionPane::setAttachBarCollapsed(bool collapsed)
     if (mRegisterCorrBtn) {
         mRegisterCorrBtn->setVisible(!collapsed && !mAttachedLocalFiles.isEmpty());
     }
+    updateTwinStatusUi();
     if (mAttachLabel) {
         QStringList labelParts;
         if (!mAttachedDocs.isEmpty()) labelParts << tr("БД: %1").arg(mAttachedDocs.size());
@@ -1952,6 +1986,7 @@ void AiChatSessionPane::updateAttachmentsBar()
     }
     if (totalCount == 0) {
         mAttachBarCollapsed = false;
+        updateTwinStatusUi();
         notifySessionFilesChanged();
         return;
     }
@@ -2094,6 +2129,8 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mAnnouncedAttachedFolders.remove(dirPath);
                 mInjectedFolderTwinSig.remove(dirPath);
                 mAttachedFolderTwinStatus.remove(dirPath);
+                mAttachedFolderTwinInSync.remove(dirPath);
+                mAttachedFolderTwinPath.remove(dirPath);
                 mSessionDirty = true;
                 updateAttachmentsBar();
             });
@@ -2139,14 +2176,18 @@ void AiChatSessionPane::updateAttachmentsBar()
             }
         } else {
             chipText = fileIconForExt(ext) + QLatin1Char(' ') + shortName;
+            const bool isIfc = (ext == QLatin1String("ifc"));
             const bool builtinPreview = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ||
                                          ext == QLatin1String("pdf") || ext == QLatin1String("md") ||
-                                         ext == QLatin1String("txt"));
+                                         ext == QLatin1String("txt") || isIfc);
+            const QString actionHint = isIfc
+                ? tr("🧊 Нажмите — открыть в 3D-просмотрщике IFC")
+                : (builtinPreview ? tr("👁 Нажмите — открыть предпросмотр") : tr("↗ Нажмите — открыть файл"));
             tip = QStringLiteral("<div><b>%1</b> (%2)<br><code>%3</code><br><span style='color:#2563eb;'>%4</span></div>")
                       .arg(fi.fileName().toHtmlEscaped(),
                            sizeStr,
                            QDir::toNativeSeparators(fPath).toHtmlEscaped(),
-                           builtinPreview ? tr("👁 Нажмите — открыть предпросмотр") : tr("↗ Нажмите — открыть файл"));
+                           actionHint);
         }
 
         QFrame *chip = makeChipCapsule(
@@ -2292,6 +2333,8 @@ void AiChatSessionPane::onClearAttachedDocsClicked()
     mAnnouncedAttachedFolders.clear();
     mInjectedFolderTwinSig.clear();
     mAttachedFolderTwinStatus.clear();
+    mAttachedFolderTwinInSync.clear();
+    mAttachedFolderTwinPath.clear();
     mAttachBarCollapsed = false;
     updateAttachmentsBar();
 }
@@ -2305,6 +2348,10 @@ void AiChatSessionPane::rebuildAttachActionsMenu()
     if (totalCount == 0) return;
 
     if (!mAttachedLocalFolders.isEmpty()) {
+        mAttachActionsMenu->addAction(
+            tr("🔄 Проверить синхронизацию Project Twin (check_project_sync)"),
+            this,
+            [this]() { checkAttachedFolderTwinSync(true); });
         auto addFolderAction = [&](const QString &label, const QString &prompt) {
             mAttachActionsMenu->addAction(label, this, [this, prompt]() {
                 mInputEdit->setPlainText(prompt);
@@ -3380,6 +3427,257 @@ void AiChatSessionPane::openDrawingMarkupForLocalFile(const QString &filePath)
         return;
     }
     submitDrawingMarkupSubmission(sub);
+}
+
+void AiChatSessionPane::openIfc3dViewerForLocalFile(const QString &filePath)
+{
+    const QString trimmed = filePath.trimmed();
+    if (trimmed.isEmpty() || !QFileInfo::exists(trimmed)) {
+        if (!interceptArtifactAction(QStringLiteral("missing_file"), trimmed)) {
+            appendSystemNote(tr("Файл IFC не найден: %1").arg(trimmed.toHtmlEscaped()), true);
+        }
+        return;
+    }
+    const QString absPath = QDir::cleanPath(QFileInfo(trimmed).absoluteFilePath());
+    if (receivers(SIGNAL(openIfc3dViewerRequested(QString))) > 0) {
+        emit openIfc3dViewerRequested(absPath);
+        return;
+    }
+    openEmbeddedIfc3dViewerDialog(absPath);
+}
+
+AiIfc3dViewerWidget *AiChatSessionPane::openEmbeddedIfc3dViewerDialog(const QString &filePath, const QString &caption)
+{
+    const QString trimmed = filePath.trimmed();
+    if (trimmed.isEmpty() || !QFileInfo::exists(trimmed)) {
+        appendSystemNote(tr("Файл IFC не найден: %1").arg(trimmed.toHtmlEscaped()), true);
+        return nullptr;
+    }
+    const QString absPath = QDir::cleanPath(QFileInfo(trimmed).absoluteFilePath());
+
+    if (!mEmbeddedIfcViewerDialog) {
+        auto *dlg = new QDialog(
+            this,
+            Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
+                Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
+        dlg->setObjectName(QStringLiteral("aiChatEmbeddedIfc3dDialog"));
+        dlg->setModal(false);
+        dlg->setAttribute(Qt::WA_QuitOnClose, false);
+        auto *lay = new QVBoxLayout(dlg);
+        lay->setContentsMargins(4, 4, 4, 4);
+        mEmbeddedIfcViewer = new AiIfc3dViewerWidget(dlg);
+        lay->addWidget(mEmbeddedIfcViewer, 1);
+        dlg->resize(1080, 720);
+        mEmbeddedIfcViewerDialog = dlg;
+    }
+    if (mEmbeddedIfcViewer) {
+        mEmbeddedIfcViewer->applyTheme(isDarkTheme());
+        QString err;
+        if (!mEmbeddedIfcViewer->loadIfcFile(absPath, &err)) {
+            appendSystemNote(tr("Не удалось открыть IFC в 3D-просмотрщике: %1").arg(err.toHtmlEscaped()), true);
+            return nullptr;
+        }
+    }
+    const QString titleLabel = caption.trimmed().isEmpty() ? QFileInfo(absPath).fileName() : caption.trimmed();
+    mEmbeddedIfcViewerDialog->setWindowTitle(tr("🧊 3D-просмотрщик IFC — %1").arg(titleLabel));
+    if (mEmbeddedIfcViewerDialog->isMinimized()) mEmbeddedIfcViewerDialog->showNormal();
+    mEmbeddedIfcViewerDialog->show();
+    mEmbeddedIfcViewerDialog->raise();
+    mEmbeddedIfcViewerDialog->activateWindow();
+    return mEmbeddedIfcViewer;
+}
+
+QString AiChatSessionPane::currentProjectTwinSummary(bool *hasTwinOut,
+                                                     bool *inSyncOut,
+                                                     QString *tooltipOut,
+                                                     QString *folderOut) const
+{
+    if (hasTwinOut) *hasTwinOut = false;
+    if (inSyncOut) *inSyncOut = false;
+    if (tooltipOut) tooltipOut->clear();
+    if (folderOut) folderOut->clear();
+
+    bool anyTwin = false;
+    bool allInSync = true;
+    bool anyError = false;
+    QString firstTwinFolder;
+    QString firstBadge;
+    QStringList tipLines;
+
+    for (const QString &dirPath : mAttachedLocalFolders) {
+        const QString st = mAttachedFolderTwinStatus.value(dirPath).trimmed();
+        if (st.isEmpty()) continue;
+        anyTwin = true;
+        if (firstTwinFolder.isEmpty()) firstTwinFolder = dirPath;
+        const bool isErr = st.startsWith(QLatin1String("Ошибка")) || st.startsWith(QLatin1String("SYNC_CHECK_ERROR"));
+        const bool ok = !isErr && mAttachedFolderTwinInSync.value(dirPath, st.startsWith(QLatin1String("IN_SYNC")));
+        if (isErr) anyError = true;
+        if (!ok) allInSync = false;
+        if (firstBadge.isEmpty()) {
+            const int paren = st.indexOf(QLatin1Char('('));
+            if (paren > 0 && st.startsWith(QLatin1String("IN_SYNC"))) {
+                const int endP = st.indexOf(QLatin1Char(' '), paren);
+                const int closeP = st.indexOf(QLatin1Char(')'), paren);
+                const QString counts = (endP > paren) ? st.mid(paren, endP - paren) + QLatin1Char(')')
+                                                      : (closeP > paren ? st.mid(paren, closeP - paren + 1) : QString());
+                firstBadge = counts.isEmpty() ? QStringLiteral("IN_SYNC") : QStringLiteral("IN_SYNC %1").arg(counts);
+            } else if (paren > 0 && st.startsWith(QLatin1String("OUT_OF_SYNC"))) {
+                const int endP = st.indexOf(QLatin1Char(' '), paren);
+                const int closeP = st.indexOf(QLatin1Char(')'), paren);
+                const QString counts = (endP > paren) ? st.mid(paren, endP - paren) + QLatin1Char(')')
+                                                      : (closeP > paren ? st.mid(paren, closeP - paren + 1) : QString());
+                firstBadge = counts.isEmpty() ? QStringLiteral("OUT_OF_SYNC") : QStringLiteral("OUT_OF_SYNC %1").arg(counts);
+            } else {
+                firstBadge = st;
+            }
+        }
+        tipLines << QStringLiteral("📁 %1: %2").arg(QFileInfo(dirPath).fileName(), st);
+    }
+
+    if (!anyTwin) {
+        return QString();
+    }
+
+    if (hasTwinOut) *hasTwinOut = true;
+    if (inSyncOut) *inSyncOut = allInSync && !anyError;
+    if (folderOut) *folderOut = firstTwinFolder;
+
+    QString summary;
+    if (anyError) {
+        summary = tr("⚠️ Twin: ошибка");
+    } else if (allInSync) {
+        summary = tr("🧩 Twin: %1").arg(firstBadge.isEmpty() ? QStringLiteral("IN_SYNC") : firstBadge);
+    } else {
+        summary = tr("🧩 Twin: %1").arg(firstBadge.isEmpty() ? QStringLiteral("OUT_OF_SYNC") : firstBadge);
+    }
+    if (tooltipOut) {
+        *tooltipOut = tipLines.join(QLatin1Char('\n')) +
+                      tr("\nНажмите, чтобы проверить синхронизацию Project Twin (check_project_sync).");
+    }
+    return summary;
+}
+
+void AiChatSessionPane::updateTwinStatusUi()
+{
+    bool hasTwin = false;
+    bool allInSync = false;
+    QString tip;
+    QString firstFolder;
+    const QString summary = currentProjectTwinSummary(&hasTwin, &allInSync, &tip, &firstFolder);
+    const bool hasError = hasTwin && !allInSync && summary.contains(tr("ошибка"), Qt::CaseInsensitive);
+    const QString stateProp = !hasTwin
+        ? QString()
+        : (hasError ? QStringLiteral("err") : (allInSync ? QStringLiteral("ok") : QStringLiteral("warn")));
+
+    if (mTwinStatusBtn) {
+        mTwinStatusBtn->setText(summary);
+        mTwinStatusBtn->setToolTip(tip);
+        mTwinStatusBtn->setVisible(!mAttachBarCollapsed && hasTwin);
+        if (mTwinStatusBtn->property("twinState").toString() != stateProp) {
+            mTwinStatusBtn->setProperty("twinState", stateProp);
+            if (QStyle *st = mTwinStatusBtn->style()) {
+                st->unpolish(mTwinStatusBtn);
+                st->polish(mTwinStatusBtn);
+            }
+            mTwinStatusBtn->update();
+        }
+    }
+    if (mTwinCheckSyncBtn) {
+        mTwinCheckSyncBtn->setVisible(!mAttachBarCollapsed && !mAttachedLocalFolders.isEmpty());
+    }
+    emit projectTwinStatusChanged(summary, tip, hasTwin, allInSync, firstFolder);
+}
+
+QString AiChatSessionPane::checkAttachedFolderTwinSync(bool postSystemNote)
+{
+    if (mAttachedLocalFolders.isEmpty()) {
+        updateTwinStatusUi();
+        if (postSystemNote) {
+            appendSystemNote(tr("Нет прикреплённых локальных папок для проверки синхронизации Project Twin."));
+        }
+        return QStringLiteral("NO_ATTACHED_FOLDERS");
+    }
+
+    QStringList htmlLines;
+    bool anyTwinFound = false;
+    bool anyOutOfSync = false;
+    bool anyError = false;
+
+    for (const QString &dirPath : mAttachedLocalFolders) {
+        const QString folderName = QFileInfo(dirPath).fileName().isEmpty() ? dirPath : QFileInfo(dirPath).fileName();
+        const QString twinPath = AiProjectTwinSync::findProjectTwinInFolder(dirPath, false);
+        if (twinPath.isEmpty()) {
+            mAttachedFolderTwinStatus.remove(dirPath);
+            mAttachedFolderTwinInSync.remove(dirPath);
+            mAttachedFolderTwinPath.remove(dirPath);
+            htmlLines << tr("📁 <b>%1</b>: <code>project_twin.json</code> не найден.")
+                             .arg(folderName.toHtmlEscaped());
+            continue;
+        }
+
+        anyTwinFound = true;
+        mAttachedFolderTwinPath.insert(dirPath, twinPath);
+
+        AiBuildingIr ir;
+        QString err;
+        if (!AiBuildingIr::loadFromFile(twinPath, ir, &err)) {
+            const QString errMsg = err.isEmpty() ? tr("Не удалось прочитать project_twin.json.") : err;
+            mAttachedFolderTwinStatus.insert(dirPath, tr("Ошибка чтения: %1").arg(errMsg));
+            mAttachedFolderTwinInSync.insert(dirPath, false);
+            anyError = true;
+            htmlLines << tr("⚠️ <b>%1</b>: ошибка чтения Project Twin (%2)")
+                             .arg(folderName.toHtmlEscaped(), errMsg.toHtmlEscaped());
+            continue;
+        }
+
+        const QString explicitRoot =
+            (QFileInfo(dirPath).fileName().compare(QLatin1String("00_Brief"), Qt::CaseInsensitive) != 0)
+                ? dirPath
+                : QString();
+        const AiProjectSyncReport rep = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, explicitRoot);
+        if (!rep.ok) {
+            const QString errBadge = QStringLiteral("SYNC_CHECK_ERROR: %1").arg(rep.error);
+            mAttachedFolderTwinStatus.insert(dirPath, errBadge);
+            mAttachedFolderTwinInSync.insert(dirPath, false);
+            anyError = true;
+            htmlLines << tr("⚠️ <b>%1</b>: ошибка проверки синхронизации (%2)")
+                             .arg(folderName.toHtmlEscaped(), rep.error.toHtmlEscaped());
+            continue;
+        }
+
+        const QString badge = rep.inSync
+            ? QStringLiteral("IN_SYNC (%1/%2 актуальны)").arg(rep.upToDateCount).arg(rep.totalArtifacts)
+            : QStringLiteral("OUT_OF_SYNC (%1/%2 актуальны, устарело=%3, отсутствует=%4)")
+                  .arg(rep.upToDateCount)
+                  .arg(rep.totalArtifacts)
+                  .arg(rep.staleCount)
+                  .arg(rep.missingCount);
+        mAttachedFolderTwinStatus.insert(dirPath, badge);
+        mAttachedFolderTwinInSync.insert(dirPath, rep.inSync);
+        if (!rep.inSync) anyOutOfSync = true;
+
+        QString detail = tr("🧩 <b>%1</b>: <b>%2</b>").arg(folderName.toHtmlEscaped(), badge.toHtmlEscaped());
+        if (!rep.staleArtifacts.isEmpty()) {
+            detail += tr(" · устарели: <code>%1</code>").arg(rep.staleArtifacts.join(QStringLiteral(", ")).toHtmlEscaped());
+        }
+        if (!rep.missingArtifacts.isEmpty()) {
+            detail += tr(" · отсутствуют: <code>%1</code>").arg(rep.missingArtifacts.join(QStringLiteral(", ")).toHtmlEscaped());
+        }
+        htmlLines << detail;
+    }
+
+    updateAttachmentsBar();
+
+    if (postSystemNote) {
+        appendSystemNote(
+            tr("<b>🧩 Проверка синхронизации Project Twin:</b><br>%1").arg(htmlLines.join(QStringLiteral("<br>"))),
+            anyError);
+    }
+
+    if (anyError) return QStringLiteral("ERROR");
+    if (!anyTwinFound) return QStringLiteral("NOT_FOUND");
+    if (anyOutOfSync) return QStringLiteral("OUT_OF_SYNC");
+    return QStringLiteral("IN_SYNC");
 }
 
 void AiChatSessionPane::onManageCustomWorkflowsClicked()
@@ -6046,6 +6344,9 @@ void AiChatSessionPane::finalizePlanApply()
     if (mPlanApplyOk > 0) {
         // Invalidate read-tool cache so follow-up queries see the freshly saved documents/metadata/branches!
         mReadToolCache.clear();
+        if (!mAttachedLocalFolders.isEmpty()) {
+            checkAttachedFolderTwinSync(false);
+        }
     }
     if (!mPlanApplyOutcomes.isEmpty()) {
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanExecutionContextNote(mPlanApplyOutcomes, mStagedActions));
@@ -6095,6 +6396,8 @@ void AiChatSessionPane::resetConversation()
     mAnnouncedAttachedFolders.clear();
     mInjectedFolderTwinSig.clear();
     mAttachedFolderTwinStatus.clear();
+    mAttachedFolderTwinInSync.clear();
+    mAttachedFolderTwinPath.clear();
     mReadToolCache.clear();
     mPausedAtStepLimit = false;
     mStreamThinkingCommitted = false;
@@ -6677,6 +6980,8 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     mAnnouncedAttachedFolders.clear();
     mInjectedFolderTwinSig.clear();
     mAttachedFolderTwinStatus.clear();
+    mAttachedFolderTwinInSync.clear();
+    mAttachedFolderTwinPath.clear();
     for (const QJsonValue &v : payload.value("attached_local_folders").toArray()) {
         const QString dp = v.toString().trimmed();
         if (!dp.isEmpty() && QFileInfo(dp).isDir()) {
@@ -6687,6 +6992,9 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
 
     updateStagingBar();
     updateAttachmentsBar();
+    if (!mAttachedLocalFolders.isEmpty()) {
+        checkAttachedFolderTwinSync(false);
+    }
     hideQuickChoices();
     updateIdleStatusLabel();
     mWelcomeCardsVisible = false;
@@ -8156,6 +8464,12 @@ void AiChatSessionPane::openArtifactContextually(const QString &filePath,
         return;
     }
 
+    if (ext == QLatin1String("ifc")) {
+        if (interceptArtifactAction(QStringLiteral("ifc_3d_viewer"), absPath)) return;
+        openIfc3dViewerForLocalFile(absPath);
+        return;
+    }
+
     if (ext == QLatin1String("pdf")) {
         if (interceptArtifactAction(QStringLiteral("pdf_preview"), absPath)) return;
         previewDeliverableFile(absPath, caption);
@@ -8227,6 +8541,11 @@ void AiChatSessionPane::previewDeliverableFile(const QString &filePath, const QS
     const QFileInfo fi(filePath);
     const QString ext = fi.suffix().toLower();
     const QString baseLabel = caption.trimmed().isEmpty() ? fi.fileName() : caption.trimmed();
+
+    if (ext == QLatin1String("ifc")) {
+        openArtifactContextually(filePath, baseLabel);
+        return;
+    }
 
     if (ext == QLatin1String("png") || ext == QLatin1String("jpg") ||
         ext == QLatin1String("jpeg") || ext == QLatin1String("bmp") ||
@@ -8536,6 +8855,11 @@ void AiChatSessionPane::previewAttachedLocalFile(const QString &filePath)
             openGalleryAt(gal, startIdx);
             return;
         }
+    }
+
+    if (ext == QLatin1String("ifc")) {
+        openArtifactContextually(filePath, fi.fileName());
+        return;
     }
 
     if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") || ext == QLatin1String("pdf")) {
@@ -9016,13 +9340,16 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         return ext == QLatin1String("docx") || ext == QLatin1String("doc") || ext == QLatin1String("rtf") ||
                ext == QLatin1String("xlsx") || ext == QLatin1String("xls") ||
                ext == QLatin1String("pdf") || ext == QLatin1String("dwg") ||
-               ext == QLatin1String("dxf") || ext == QLatin1String("svg") || ext == QLatin1String("md");
+               ext == QLatin1String("dxf") || ext == QLatin1String("svg") ||
+               ext == QLatin1String("ifc") || ext == QLatin1String("md");
     };
 
     // Resolve primary deliverable path & clean human display name (for multi-file disambiguation & captions)
     QString primaryPath = resObj.value("staged_file_path").toString().trimmed();
     if (primaryPath.isEmpty()) primaryPath = resObj.value("output_path").toString().trimmed();
     if (primaryPath.isEmpty()) primaryPath = resObj.value("file_path").toString().trimmed();
+    if (primaryPath.isEmpty()) primaryPath = resObj.value("ifc_path").toString().trimmed();
+    if (primaryPath.isEmpty()) primaryPath = resObj.value("output_ifc_path").toString().trimmed();
     if (primaryPath.isEmpty()) primaryPath = resObj.value("booklet_pdf_path").toString().trimmed();
     if (primaryPath.isEmpty()) primaryPath = resObj.value("album_pdf_path").toString().trimmed();
     if (primaryPath.isEmpty()) primaryPath = resObj.value("merged_dwg_path").toString().trimmed();
@@ -9183,6 +9510,8 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         addFile(resObj.value("output_docx_path").toString(), QString());
         addFile(resObj.value("xlsx_output_path").toString(), tr("Excel: %1").arg(QFileInfo(resObj.value("xlsx_output_path").toString()).fileName()));
         addFile(resObj.value("output_xlsx_path").toString(), tr("Excel: %1").arg(QFileInfo(resObj.value("output_xlsx_path").toString()).fileName()));
+        addFile(resObj.value("ifc_path").toString(), tr("3D-модель IFC: %1").arg(QFileInfo(resObj.value("ifc_path").toString()).fileName()));
+        addFile(resObj.value("output_ifc_path").toString(), tr("3D-модель IFC: %1").arg(QFileInfo(resObj.value("output_ifc_path").toString()).fileName()));
         const QJsonArray pagePdfs = resObj.value("page_pdfs").toArray();
         for (const QJsonValue &pv : pagePdfs) {
             if (pv.isString()) {
@@ -9616,6 +9945,8 @@ void AiChatSessionPane::onSendClicked()
             bool injectedForThisFolder = false;
             if (!twinBlock.isEmpty()) {
                 mAttachedFolderTwinStatus.insert(dp, twinStatus);
+                mAttachedFolderTwinInSync.insert(dp, twinInSync);
+                if (!twinPath.isEmpty()) mAttachedFolderTwinPath.insert(dp, twinPath);
                 const QString sig = twinSha + QLatin1Char('|') + twinStatus;
                 if (!alreadyAnnounced || mInjectedFolderTwinSig.value(dp) != sig) {
                     twinDigestBlocks << twinBlock;
@@ -9624,10 +9955,16 @@ void AiChatSessionPane::onSendClicked()
                 }
             } else if (!twinErr.isEmpty()) {
                 mAttachedFolderTwinStatus.insert(dp, tr("Ошибка чтения: %1").arg(twinErr));
+                mAttachedFolderTwinInSync.insert(dp, false);
+                if (!twinPath.isEmpty()) mAttachedFolderTwinPath.insert(dp, twinPath);
                 if (!alreadyAnnounced) {
                     twinDigestBlocks << QStringLiteral("[Примечание — в папке \"%1\" найден `project_twin.json`, но не удалось прочитать его (%2).]")
                                             .arg(dfi.fileName(), twinErr);
                 }
+            } else {
+                mAttachedFolderTwinStatus.remove(dp);
+                mAttachedFolderTwinInSync.remove(dp);
+                mAttachedFolderTwinPath.remove(dp);
             }
 
             if (!alreadyAnnounced) {
@@ -9642,6 +9979,7 @@ void AiChatSessionPane::onSendClicked()
             }
             displayFolders << QStringLiteral("📁 `%1` (%2%3)").arg(dfi.fileName()).arg(totalFiles).arg(capped ? QStringLiteral("+") : QString());
         }
+        updateTwinStatusUi();
         if (!twinDigestBlocks.isEmpty()) {
             llmContent = twinDigestBlocks.join(QStringLiteral("\n\n")) + QStringLiteral("\n\n") + llmContent;
         }

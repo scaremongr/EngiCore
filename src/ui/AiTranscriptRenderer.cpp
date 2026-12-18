@@ -82,6 +82,7 @@ QString iconForArtifactExt(const QString &ext)
     if (lower == QLatin1String("dwg") || lower == QLatin1String("dxf") || lower == QLatin1String("svg")) {
         return QStringLiteral("📐");
     }
+    if (lower == QLatin1String("ifc")) return QStringLiteral("🧊");
     if (lower == QLatin1String("pdf")) return QStringLiteral("📕");
     if (lower == QLatin1String("docx") || lower == QLatin1String("doc") || lower == QLatin1String("rtf")) {
         return QStringLiteral("📄");
@@ -96,6 +97,9 @@ QString contextualTipForExt(const QString &ext)
     const QString lower = ext.trimmed().toLower();
     if (lower == QLatin1String("dwg") || lower == QLatin1String("dxf")) {
         return QStringLiteral("Открыть в CAD-студии разметки (AiDrawingMarkupDialog)");
+    }
+    if (lower == QLatin1String("ifc")) {
+        return QStringLiteral("Открыть во встроенном 3D-просмотрщике IFC (этажи, изометрия, сечение)");
     }
     if (lower == QLatin1String("pdf")) {
         return QStringLiteral("Открыть встроенный просмотр PDF");
@@ -819,6 +823,7 @@ bool AiTranscriptRenderer::isContextualArtifactExtension(const QString &ext)
 {
     const QString lower = ext.trimmed().toLower();
     return lower == QLatin1String("dwg") || lower == QLatin1String("dxf") ||
+           lower == QLatin1String("ifc") ||
            lower == QLatin1String("pdf") || lower == QLatin1String("docx") ||
            lower == QLatin1String("doc") || lower == QLatin1String("rtf") ||
            lower == QLatin1String("xlsx") || lower == QLatin1String("xls");
@@ -852,6 +857,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
         const QString ext = fi.suffix().toLower();
         const QString icon = iconForArtifactExt(ext);
         const bool isCad = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"));
+        const bool isIfc = (ext == QLatin1String("ifc"));
         const bool isPdf = (ext == QLatin1String("pdf"));
         const bool isOffice = (ext == QLatin1String("docx") || ext == QLatin1String("doc") ||
                                ext == QLatin1String("rtf") || ext == QLatin1String("xlsx") ||
@@ -863,7 +869,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
         QString primaryHref = QStringLiteral("%1/%2").arg(openPrefix).arg(i);
         if (isCad && !editDwgPrefix.isEmpty()) {
             primaryHref = QStringLiteral("%1/%2").arg(editDwgPrefix).arg(i);
-        } else if ((isCad || isPdf || isOffice || isImg) && !previewPrefix.isEmpty()) {
+        } else if ((isCad || isPdf || isOffice || isImg || isIfc) && !previewPrefix.isEmpty()) {
             primaryHref = QStringLiteral("%1/%2").arg(previewPrefix).arg(i);
         }
         const QString primaryTip = contextualTipForExt(ext);
@@ -873,13 +879,16 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
             actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🎨 В CAD-студии</a>")
                                 .arg(editDwgPrefix).arg(i);
         }
-        if ((isCad || isPdf || isOffice || isImg) && !previewPrefix.isEmpty()) {
+        if (isIfc && !previewPrefix.isEmpty()) {
+            actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🧊 3D-просмотр</a>")
+                                .arg(previewPrefix).arg(i);
+        } else if ((isCad || isPdf || isOffice || isImg) && !previewPrefix.isEmpty()) {
             const QString lbl = (isCad || isImg) ? QStringLiteral("👁 Превью") : QStringLiteral("👁 Просмотр");
             const QString styleAttr = (isPdf || isOffice) ? QStringLiteral(" style='font-weight:bold;'") : QString();
             actionsParts << QStringLiteral("<a href='%1/%2'%3>%4</a>")
                                 .arg(previewPrefix).arg(i).arg(styleAttr, lbl);
         }
-        if (isCad || isPdf || isOffice) {
+        if (isCad || isPdf || isOffice || isIfc) {
             actionsParts << QStringLiteral("<a href='%1/%2'>↗ Приложение</a>").arg(openPrefix).arg(i);
         } else {
             actionsParts << QStringLiteral("<a href='%1/%2'>Открыть</a>").arg(openPrefix).arg(i);
@@ -1197,10 +1206,11 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                 const QString icon = iconForArtifactExt(ext);
                 const QString tip = contextualTipForExt(ext);
                 const bool isCad = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"));
-                const bool isOfficeOrPdf = (ext == QLatin1String("pdf") ||
-                                            ext == QLatin1String("docx") || ext == QLatin1String("doc") ||
-                                            ext == QLatin1String("rtf") ||
-                                            ext == QLatin1String("xlsx") || ext == QLatin1String("xls"));
+                const bool isOfficeOrPdfOrIfc = (ext == QLatin1String("pdf") ||
+                                                 ext == QLatin1String("ifc") ||
+                                                 ext == QLatin1String("docx") || ext == QLatin1String("doc") ||
+                                                 ext == QLatin1String("rtf") ||
+                                                 ext == QLatin1String("xlsx") || ext == QLatin1String("xls"));
                 if (isCad) {
                     mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-edit-dwg/%1/%2\" title=\"%3\">%4 %5</a>")
                                       .arg(entry.toolLogIndex)
@@ -1211,7 +1221,7 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                                           .arg(entry.toolLogIndex)
                                           .arg(fIdx);
                     }
-                } else if (isOfficeOrPdf) {
+                } else if (isOfficeOrPdfOrIfc) {
                     mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"%3\">%4 %5</a>")
                                       .arg(entry.toolLogIndex)
                                       .arg(fIdx)

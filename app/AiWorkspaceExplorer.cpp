@@ -426,8 +426,10 @@ void AiWorkspaceExplorer::updateActionBar()
             return;
         }
         if (isIfcExt(ext)) {
-            mPrimaryActionBtn->setText(tr("🏗 Аудит IFC"));
-            mPrimaryActionBtn->setToolTip(tr("Входной контроль OpenBIM IFC (МГЭ / СП 333) и ВОР"));
+            mPrimaryActionBtn->setText(tr("🧊 3D-вид IFC"));
+            mPrimaryActionBtn->setToolTip(tr("Открыть модель .ifc во встроенном 3D-просмотрщике (этажи, изометрия, сечение)"));
+            mSecondaryActionBtn->setText(tr("🏗 Аудит IFC (МГЭ/СП 333)"));
+            mSecondaryActionBtn->setVisible(true);
             return;
         }
         if (isPdfExt(ext)) {
@@ -491,6 +493,10 @@ void AiWorkspaceExplorer::onPrimaryActionClicked()
             emit openDrawingMarkupRequested(f);
             return;
         }
+        if (isIfcExt(ext)) {
+            emit openIfc3dViewerRequested(f);
+            return;
+        }
         if (isMdExt(ext)) {
             emit openMarkdownRequested(f);
             return;
@@ -507,13 +513,6 @@ void AiWorkspaceExplorer::onPrimaryActionClicked()
                 files,
                 tr("Выполни аудит прикреплённого файла Excel (inspect_excel_structure + audit_excel_formulas): "
                    "найди ошибки формул, ручные итоги вместо SUM и арифметические расхождения."));
-            return;
-        }
-        if (isIfcExt(ext)) {
-            emit runPromptWithFilesRequested(
-                files,
-                tr("Выполни входной контроль прикреплённой IFC-модели (audit_ifc_model по МГЭ/СП 333) "
-                   "и сформируй сводку по элементам и помещениям (extract_ifc_boq)."));
             return;
         }
         if (isPdfExt(ext)) {
@@ -551,6 +550,11 @@ void AiWorkspaceExplorer::onSecondaryActionClicked()
             files,
             tr("Проведи полный нормоконтроль прикреплённого DWG-чертежа (audit_dwg с deep=true и render_dwg_preview): "
                "штамп, перебитые размеры, высота текста, слои, коллизии и устаревшие ГОСТ/СП. Выдай таблицу замечаний."));
+    } else if (isIfcExt(ext)) {
+        emit runPromptWithFilesRequested(
+            files,
+            tr("Выполни входной контроль прикреплённой IFC-модели (audit_ifc_model по МГЭ/СП 333) "
+               "и сформируй сводку по элементам и помещениям (extract_ifc_boq)."));
     } else if (isPdfExt(ext)) {
         emit runPromptWithFilesRequested(
             files,
@@ -569,6 +573,8 @@ void AiWorkspaceExplorer::onTreeDoubleClicked(const QModelIndex &index)
     const QString ext = fi.suffix().trimmed().toLower();
     if (isMdExt(ext)) {
         emit openMarkdownRequested(QDir::toNativeSeparators(fi.absoluteFilePath()));
+    } else if (isIfcExt(ext)) {
+        emit openIfc3dViewerRequested(QDir::toNativeSeparators(fi.absoluteFilePath()));
     } else {
         emit attachFilesRequested(QStringList{QDir::toNativeSeparators(fi.absoluteFilePath())});
     }
@@ -809,6 +815,10 @@ void AiWorkspaceExplorer::onSessionListContextMenu(const QPoint &pos)
     if (isCadExt(ext)) {
         menu.addAction(tr("✏️ Открыть в CAD-студии разметки…"), this, [this, path]() {
             emit openDrawingMarkupRequested(path);
+        });
+    } else if (isIfcExt(ext)) {
+        menu.addAction(tr("🧊 Открыть в 3D-просмотрщике IFC…"), this, [this, path]() {
+            emit openIfc3dViewerRequested(path);
         });
     }
     menu.addAction(tr("📁 Показать в папке"), this, [this, path]() {
