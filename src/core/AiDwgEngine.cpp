@@ -4937,9 +4937,6 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     script.replace(QStringLiteral("{{OUTPUT_PATH}}"), acadPath(workOut));
     script.replace(QStringLiteral("{{WORK_DIR}}"), acadPath(workDir));
     script.replace(QStringLiteral("{{LISP_FILE}}"), acadPath(lispPath));
-    if (!lispPath.isEmpty() && scriptRaw.contains(QStringLiteral("{{LISP_FILE}}")) && scriptRaw.contains(QStringLiteral("{{WORK_DIR}}"))) {
-        // both placeholders already substituted above
-    }
     if (!script.contains(QStringLiteral("FILEDIA"), Qt::CaseInsensitive)) {
         script.prepend(QStringLiteral("FILEDIA 0\nCMDDIA 0\n"));
     }
@@ -5081,7 +5078,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         if (!outAbs.isEmpty()) {
             finalOut = outAbs;
         } else {
-            QString destDir = !roots.isEmpty()
+            QString destDir = (!sandboxOnly && !roots.isEmpty())
                 ? roots.first()
                 : QDir(defaultTempDir()).filePath(QStringLiteral("autocad_results_%1").arg(uid));
             QDir().mkpath(destDir);
@@ -5105,7 +5102,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     if (!collectMasks.isEmpty()) {
         QString destDir;
         if (!outAbs.isEmpty()) destDir = QFileInfo(outAbs).absolutePath();
-        else if (!roots.isEmpty()) destDir = roots.first();
+        else if (!sandboxOnly && !roots.isEmpty()) destDir = roots.first();
         else destDir = QDir(defaultTempDir()).filePath(QStringLiteral("autocad_collected_%1").arg(uid));
         QDir().mkpath(destDir);
         const QString inputBase = inputCopy.isEmpty() ? QString() : QFileInfo(inputCopy).fileName();

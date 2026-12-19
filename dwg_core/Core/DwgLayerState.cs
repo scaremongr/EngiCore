@@ -234,8 +234,8 @@ namespace AiDwgCore.Core
         private static void AppendPair(StringBuilder sb, int code, string value)
         {
             string clean = (value ?? "").Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
-            sb.Append(code.ToString(CultureInfo.InvariantCulture)).Append('\n');
-            sb.Append(clean).Append('\n');
+            sb.Append(code.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+            sb.Append(clean).Append("\r\n");
         }
 
         private static string SerializeLas(StateData state)

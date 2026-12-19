@@ -4135,44 +4135,6 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
         return tr("Сохранить файл «%1» в прикреплённую папку: %2").arg(srcFile, targetPath);
     }
 
-    if (toolName == "manage_dwg_layer_state") {
-        const QString act = args.value("action").toString().trimmed().toLower();
-        const QString stateName = args.value("state_name").toString().trimmed();
-        if (act == "inspect") {
-            return tr("Прочитать состояние слоёв AutoCAD .las: «%1»")
-                .arg(QFileInfo(args.value("file_path").toString()).fileName());
-        }
-        if (act == "apply") {
-            return tr("Применить .las «%1» к копии чертежа «%2» → «%3»")
-                .arg(QFileInfo(args.value("las_path").toString()).fileName(),
-                     QFileInfo(args.value("file_path").toString()).fileName(),
-                     QFileInfo(args.value("output_path").toString()).fileName());
-        }
-        return tr("Экспортировать состояние слоёв AutoCAD%1 → «%2»")
-            .arg(stateName.isEmpty() ? QString() : tr(" «%1»").arg(stateName),
-                 QFileInfo(args.value("output_path").toString()).fileName());
-    }
-
-    if (toolName == "write_workspace_file") {
-        QString target = args.value("file_path").toString().trimmed();
-        if (target.isEmpty()) target = args.value("output_path").toString().trimmed();
-        const bool binary = args.contains("content_base64");
-        return binary
-            ? tr("Записать бинарный файл в рабочую папку: %1").arg(QDir::toNativeSeparators(target))
-            : tr("Записать файл в рабочую папку: %1").arg(QDir::toNativeSeparators(target));
-    }
-
-    if (toolName == "run_autocad_script") {
-        QStringList targets;
-        const QString in = QFileInfo(args.value("file_path").toString()).fileName();
-        const QString out = QFileInfo(args.value("output_path").toString()).fileName();
-        if (!in.isEmpty()) targets << in;
-        if (!out.isEmpty()) targets << out;
-        for (const QJsonValue &v : args.value("collect_files").toArray()) targets << v.toString();
-        return tr("Запустить скрипт AutoCAD Core Console (%1)").arg(
-            targets.isEmpty() ? tr("изолированная копия") : targets.join(QStringLiteral(", ")));
-    }
-
     if (toolName == "load_document_file") {
         const QString fname = QFileInfo(args.value("file_path").toString()).fileName();
         if (plotId > 0) {
@@ -5339,6 +5301,41 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
                 .arg(arts.size());
         }
         return tr("Каскадное обновление проекта (%1)").arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+    }
+    if (toolName == QLatin1String("manage_dwg_layer_state")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        const QString stateName = args.value(QStringLiteral("state_name")).toString().trimmed();
+        if (act == QLatin1String("inspect")) {
+            return tr("Прочитать состояние слоёв AutoCAD .las: «%1»")
+                .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+        }
+        if (act == QLatin1String("apply")) {
+            return tr("Применить .las «%1» к копии чертежа «%2» → «%3»")
+                .arg(QFileInfo(args.value(QStringLiteral("las_path")).toString()).fileName(),
+                     QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName(),
+                     QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+        }
+        return tr("Экспортировать состояние слоёв AutoCAD%1 → «%2»")
+            .arg(stateName.isEmpty() ? QString() : tr(" «%1»").arg(stateName),
+                 QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+    }
+    if (toolName == QLatin1String("write_workspace_file")) {
+        QString target = args.value(QStringLiteral("file_path")).toString().trimmed();
+        if (target.isEmpty()) target = args.value(QStringLiteral("output_path")).toString().trimmed();
+        const bool binary = args.contains(QStringLiteral("content_base64"));
+        return binary
+            ? tr("Записать бинарный файл в рабочую папку: %1").arg(QDir::toNativeSeparators(target))
+            : tr("Записать файл в рабочую папку: %1").arg(QDir::toNativeSeparators(target));
+    }
+    if (toolName == QLatin1String("run_autocad_script")) {
+        QStringList targets;
+        const QString in = QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName();
+        const QString out = QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName();
+        if (!in.isEmpty()) targets << in;
+        if (!out.isEmpty()) targets << out;
+        for (const QJsonValue &v : args.value(QStringLiteral("collect_files")).toArray()) targets << v.toString();
+        return tr("Запустить скрипт AutoCAD Core Console (%1)").arg(
+            targets.isEmpty() ? tr("изолированная копия") : targets.join(QStringLiteral(", ")));
     }
     return friendlyToolName(toolName);
 }

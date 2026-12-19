@@ -1595,7 +1595,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"also_render_preview", propBool("Render sheet PNG previews for updated DWG artifacts (default false).")}
         }));
 
-        tools.append(makeToolDef(
+    tools.append(makeToolDef(
         "plan_project_team",
         "ORCH02 Project Team GIP planner over project_twin.json: validates Building IR v1, checks sync status, builds a compact shared project digest, and decomposes an engineering task into isolated read-only sub-agent tasks for disciplines AR, KR, MEP (EOM/OV/VK), and NormController.",
         true, "bim",
