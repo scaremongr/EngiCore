@@ -270,6 +270,9 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
     }
 
     double cursorX = 0.0;
+    QHash<QString, AiRectMm> nodeRects;
+    double maxNodeX = 0.0;
+    double minNodeY = 0.0;
     for (int i = 0; i < ir.nodes.size(); ++i) {
         const QJsonObject node = ir.nodes.at(i).toObject();
         const QString nid = node.value(QStringLiteral("id")).toString().trimmed();
@@ -308,6 +311,9 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
         bel.hatchLayer = QStringLiteral("IR_Штриховка");
         bel.boundsMm = rect;
         sceneOut.boundaries.append(bel);
+        nodeRects.insert(normKey(bel.id), rect);
+        maxNodeX = std::max(maxNodeX, rect.maxX);
+        minNodeY = std::min(minNodeY, rect.minY);
 
         AiAnnotationItem2d ann;
         ann.id = QStringLiteral("node_label:%1").arg(bel.id);
@@ -321,6 +327,66 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
         ann.useLeaderIfMoved = true;
         ann.meta.insert(QStringLiteral("background_mask"), true);
         sceneOut.annotations.append(ann);
+    }
+
+    // Universal EOM panel symbols for non-AEC twins: anchor to a matching node when possible,
+    // otherwise use the free strip to the right of the node row (compose resolves any collisions).
+    if (!ir.mep.electricalPanels.isEmpty()) {
+        int panelIdx = 0;
+        for (const AiElectricalPanel &p : ir.mep.electricalPanels) {
+            if (!p.level.trimmed().isEmpty() && !opts.levelId.trimmed().isEmpty() &&
+                normKey(p.level) != normKey(opts.levelId)) {
+                continue;
+            }
+            AiPoint2dMm pos;
+            const auto nIt = nodeRects.constFind(normKey(p.hostWallId));
+            if (nIt != nodeRects.constEnd()) {
+                pos = AiPoint2dMm{nIt.value().maxX + 420.0,
+                                  (nIt.value().minY + nIt.value().maxY) * 0.5};
+            } else {
+                pos = AiPoint2dMm{maxNodeX + 650.0 + 620.0 * panelIdx,
+                                  minNodeY + 420.0 + 520.0 * (panelIdx % 3)};
+            }
+            AiLayoutSpecialElement2d panelSym;
+            panelSym.id = p.id.trimmed().isEmpty() ? QStringLiteral("PANEL_%1").arg(panelIdx + 1) : p.id;
+            panelSym.kind = QStringLiteral("symbol");
+            panelSym.layer = QStringLiteral("IR_ЭОМ");
+            panelSym.boundsMm = AiRectMm{pos.xMm - 250.0, pos.yMm - 180.0, pos.xMm + 250.0, pos.yMm + 180.0};
+            panelSym.props = QJsonObject{
+                {QStringLiteral("symbol"), QStringLiteral("EOM_PANEL")},
+                {QStringLiteral("pos"), QJsonArray{pos.xMm, pos.yMm}},
+                {QStringLiteral("attributes"), QJsonObject{
+                     {QStringLiteral("TAG"), p.name.trimmed().isEmpty() ? panelSym.id : p.name.trimmed()}
+                 }}
+            };
+            sceneOut.specialElements.append(panelSym);
+            ++panelIdx;
+        }
+    }
+
+    // Legend of elements: docked in the free Paper Space zone (never over the drawing viewport).
+    if (!ir.nodes.isEmpty()) {
+        AiSheetTable2d legend;
+        legend.title = QStringLiteral("Легенда элементов");
+        legend.headers = {QStringLiteral("Поз."), QStringLiteral("Элемент"), QStringLiteral("Тип")};
+        legend.colWidthsMm = {16.0, 52.0, 40.0};
+        legend.dock = QStringLiteral("top_right");
+        const int maxRows = 40;
+        int rowCount = 0;
+        for (const QJsonValue &nv : ir.nodes) {
+            const QJsonObject no = nv.toObject();
+            QString id = no.value(QStringLiteral("id")).toString().trimmed();
+            if (id.isEmpty()) id = QStringLiteral("NODE_%1").arg(rowCount + 1);
+            const QString kind = no.value(QStringLiteral("kind")).toString().trimmed();
+            if (rowCount < maxRows) {
+                legend.rows.append(QStringList{id, id, kind});
+            }
+            ++rowCount;
+        }
+        if (rowCount > maxRows) {
+            legend.rows.append(QStringList{QString(), QStringLiteral("… ещё %1").arg(rowCount - maxRows), QString()});
+        }
+        if (!legend.rows.isEmpty()) sceneOut.sheetTables.append(legend);
     }
 
     appendExteriorDimensionChains(ir, sceneOut);
@@ -831,6 +897,46 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
                  }}
             };
             sceneOut.specialElements.append(panelSym);
+        }
+    }
+
+    // Non-architectural disciplines get a docked element/panel schedule in the free sheet zone:
+    // a legend of KR/EOM elements and electrical panels placed in Paper Space, never over the plan.
+    {
+        const QString discUp = opts.discipline.trimmed().toUpper();
+        const bool nonArchitectural = !(discUp.isEmpty() || discUp == QLatin1String("AR") ||
+                                        discUp == QLatin1String("АР"));
+        if (nonArchitectural && (!ir.mep.electricalPanels.isEmpty() || !ir.nodes.isEmpty())) {
+            AiSheetTable2d legend;
+            legend.title = QStringLiteral("Спецификация щитов и элементов");
+            legend.headers = {QStringLiteral("Поз."), QStringLiteral("Обозначение / элемент"),
+                              QStringLiteral("Тип"), QStringLiteral("Уровень")};
+            legend.colWidthsMm = {14.0, 56.0, 28.0, 20.0};
+            legend.dock = QStringLiteral("top_right");
+            const int maxRows = 40;
+            int total = 0;
+            for (const AiElectricalPanel &p : ir.mep.electricalPanels) {
+                if (total < maxRows) {
+                    legend.rows.append(QStringList{
+                        p.id, p.name.trimmed().isEmpty() ? p.id : p.name.trimmed(),
+                        QStringLiteral("Щит"), p.level});
+                }
+                ++total;
+            }
+            for (const QJsonValue &nv : ir.nodes) {
+                const QJsonObject no = nv.toObject();
+                const QString nid = no.value(QStringLiteral("id")).toString().trimmed();
+                if (nid.isEmpty()) continue;
+                if (total < maxRows) {
+                    legend.rows.append(QStringList{
+                        nid, nid, no.value(QStringLiteral("kind")).toString().trimmed(), QString()});
+                }
+                ++total;
+            }
+            if (total > maxRows) {
+                legend.rows.append(QStringList{QString(), QStringLiteral("… ещё %1").arg(total - maxRows), QString(), QString()});
+            }
+            if (!legend.rows.isEmpty()) sceneOut.sheetTables.append(legend);
         }
     }
 

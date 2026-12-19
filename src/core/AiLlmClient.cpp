@@ -2764,8 +2764,25 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         return;
     }
 
-    const QStringList args = AiCliSubscriptionBackend::buildArguments(profile, isTest, options.reasoningEffort);
-    const QByteArray promptBytes = AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest).toUtf8();
+    // QUOTA01: stateful subscription CLI session. Only a small delta is sent on resumed turns;
+    // cold turns still get the full system prompt + tool catalog.
+    const bool statefulCli = !isTest && options.cliStatefulSession;
+    const QString resumeId = statefulCli ? options.cliResumeSessionId.trimmed() : QString();
+    const bool resumeAttempt = !resumeId.isEmpty();
+    const QStringList args = AiCliSubscriptionBackend::buildArguments(
+        profile, isTest, options.reasoningEffort,
+        resumeAttempt ? resumeId : QString(), statefulCli);
+    QJsonArray deltaMessages = options.cliDeltaMessages;
+    if (deltaMessages.isEmpty() && options.cliSentMessageCount > 0 &&
+        options.cliSentMessageCount < messages.size()) {
+        for (int i = options.cliSentMessageCount; i < messages.size(); ++i) {
+            deltaMessages.append(messages.at(i));
+        }
+    }
+    const bool useDeltaPrompt = resumeAttempt && !deltaMessages.isEmpty();
+    const QByteArray promptBytes = (useDeltaPrompt
+        ? AiCliSubscriptionBackend::buildDeltaPromptForCli(deltaMessages, isTest)
+        : AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest)).toUtf8();
 
     struct CliRunState {
         AiCliSubscriptionBackend::StreamAccumulator acc;
@@ -2858,7 +2875,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
     });
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, proc, state, timeoutTimer, gen, isTest, options, profile, exePath](int exitCode, QProcess::ExitStatus) {
+            [this, proc, state, timeoutTimer, gen, isTest, options, profile, exePath, messages, tools, resumeAttempt](int exitCode, QProcess::ExitStatus) {
         if (state->completed) return;
         state->completed = true;
         timeoutTimer->stop();
@@ -2882,6 +2899,22 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
 
         const QString stdErrStr = QString::fromUtf8(state->stderrBuf).trimmed();
         const AiLlmResponse resp = state->acc.finalizeResponse(exitCode, stdErrStr, exePath);
+        // QUOTA01: a failed resume (expired/unknown session, unsupported format, CLI error) gets
+        // exactly ONE safe cold-start retry with the full prompt. The retried request carries
+        // cliFallbackColdStart=true and an empty resume id, so it can never loop.
+        if (!isTest && resumeAttempt && !resp.ok && !options.cliFallbackColdStart) {
+            AiChatOptions cold = options;
+            cold.cliResumeSessionId.clear();
+            cold.cliDeltaMessages = QJsonArray();
+            cold.cliSentMessageCount = 0;
+            cold.cliFallbackColdStart = true;
+            sendCliSubscription(profile, messages, tools, false, cold);
+            return;
+        }
+        AiLlmResponse finalResp = resp;
+        if (options.cliFallbackColdStart) {
+            finalResp.cliUsedResumeFallback = true;
+        }
         if (isTest) {
             if (resp.ok) {
                 emit testFinished(true, QStringLiteral("CLI %1 (%2) отвечает:\n%3")
@@ -2893,10 +2926,10 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
             }
             return;
         }
-        for (const auto &tc : resp.toolCalls) {
+        for (const auto &tc : finalResp.toolCalls) {
             emit streamToolCallStarted(tc.name);
         }
-        emit chatFinished(resp);
+        emit chatFinished(finalResp);
     });
 
     timeoutTimer->start(timeoutMs);

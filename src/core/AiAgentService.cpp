@@ -26,6 +26,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -37,6 +38,7 @@
 #include <QSet>
 #include <QCryptographicHash>
 #include <QVector>
+#include <QUuid>
 #include <algorithm>
 
 AiAgentService::AiAgentService(QObject *parent)
@@ -235,6 +237,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("save_project_twin"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
             QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
+            QStringLiteral("build_project_package_from_twin"),
             QStringLiteral("extract_twin_from_dwg"),
             QStringLiteral("propagate_project_changes"),
             QStringLiteral("plan_project_team")
@@ -253,7 +256,14 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
             QStringLiteral("wblock_export_dwg"), QStringLiteral("inspect_cad_pattern"),
             QStringLiteral("publish_dwg_album"), QStringLiteral("convert_cad_bim"),
-            QStringLiteral("render_dwg_preview"), QStringLiteral("render_dwg_region")
+            QStringLiteral("render_dwg_preview"), QStringLiteral("render_dwg_region"),
+            QStringLiteral("build_project_package_from_twin")
+        }},
+        {QStringLiteral("cad_utilities"), {
+            QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
+            QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
+            QStringLiteral("wblock_export_dwg"), QStringLiteral("inspect_cad_pattern"),
+            QStringLiteral("run_autocad_script")
         }},
         {QStringLiteral("expertise_pdf"), {
             QStringLiteral("inspect_pdf_booklet"), QStringLiteral("read_pdf_pages"),
@@ -308,13 +318,7 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("inspect_dwg"),
         QStringLiteral("manage_dwg_layer_state"),
         QStringLiteral("write_workspace_file"),
-        QStringLiteral("run_autocad_script"),
-        QStringLiteral("manage_dwg_plot_style"),
-        QStringLiteral("package_dwg_etransmit"),
-        QStringLiteral("manage_dwg_tables"),
-        QStringLiteral("extract_dwg_data"),
-        QStringLiteral("wblock_export_dwg"),
-        QStringLiteral("inspect_cad_pattern"),
+        QStringLiteral("request_tool_group"),
         QStringLiteral("engineering_calc"),
         QStringLiteral("run_engineering_calc"),
         QStringLiteral("ask_user_options"),
@@ -383,6 +387,7 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("inspect_cad_pattern"),
         QStringLiteral("build_dwg_drawing"),
         QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("build_project_package_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"),
         QStringLiteral("extract_twin_from_dwg"),
         QStringLiteral("propagate_project_changes"),
@@ -1297,6 +1302,698 @@ QJsonObject execProjectElevationsAndSectionsTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resObj}};
 }
 
+namespace {
+
+struct Quota02TempDirGuard {
+    QString path;
+    ~Quota02TempDirGuard()
+    {
+        if (!path.isEmpty() && QDir(path).exists()) {
+            QDir(path).removeRecursively();
+        }
+    }
+};
+
+QString quota02Token(const QString &raw)
+{
+    QString out;
+    out.reserve(raw.size());
+    for (const QChar &ch : raw) {
+        out.append(ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-')
+                       ? ch
+                       : QLatin1Char('_'));
+    }
+    while (out.contains(QStringLiteral("__"))) {
+        out.replace(QStringLiteral("__"), QStringLiteral("_"));
+    }
+    while (out.startsWith(QLatin1Char('_')) || out.startsWith(QLatin1Char('-'))) out.remove(0, 1);
+    while (out.endsWith(QLatin1Char('_')) || out.endsWith(QLatin1Char('-'))) out.chop(1);
+    return out.isEmpty() ? QStringLiteral("x") : out;
+}
+
+QStringList quota02StringList(const QJsonValue &value)
+{
+    QStringList out;
+    if (value.isArray()) {
+        for (const QJsonValue &v : value.toArray()) {
+            const QString s = v.toString().trimmed();
+            if (!s.isEmpty() && !out.contains(s, Qt::CaseInsensitive)) out.append(s);
+        }
+    } else if (value.isString()) {
+        for (const QString &part : value.toString().split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts)) {
+            const QString s = part.trimmed();
+            if (!s.isEmpty() && !out.contains(s, Qt::CaseInsensitive)) out.append(s);
+        }
+    }
+    return out;
+}
+
+QStringList quota02Disciplines(const AiBuildingIr &ir)
+{
+    auto readFrom = [](const QJsonObject &obj, QStringList &out) {
+        if (out.isEmpty()) out = quota02StringList(obj.value(QStringLiteral("disciplines")));
+    };
+    QStringList out;
+    readFrom(ir.domainDataExtra, out);
+    readFrom(ir.parameters, out);
+    if (!out.isEmpty()) return out;
+
+    static const QList<QPair<QString, QString>> kKnown = {
+        {QStringLiteral("AR"), QStringLiteral("AR")},
+        {QStringLiteral("KR"), QStringLiteral("KR")},
+        {QStringLiteral("EOM"), QStringLiteral("EOM")},
+        {QStringLiteral("OV"), QStringLiteral("OV")},
+        {QStringLiteral("VK"), QStringLiteral("VK")},
+        {QStringLiteral("SS"), QStringLiteral("SS")},
+        {QStringLiteral("ES"), QStringLiteral("ES")},
+        {QStringLiteral("GP"), QStringLiteral("GP")},
+        {QStringLiteral("АР"), QStringLiteral("AR")},
+        {QStringLiteral("КР"), QStringLiteral("KR")},
+        {QStringLiteral("ЭОМ"), QStringLiteral("EOM")},
+        {QStringLiteral("ОВ"), QStringLiteral("OV")},
+        {QStringLiteral("ВК"), QStringLiteral("VK")}
+    };
+    for (const AiTwinArtifact &a : ir.artifacts) {
+        QString text = (a.logicalId + QLatin1Char(' ') + a.path).toUpper();
+        for (int i = 0; i < text.size(); ++i) {
+            if (!text.at(i).isLetterOrNumber()) text[i] = QLatin1Char(' ');
+        }
+        const QStringList tokens = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        for (const auto &pair : kKnown) {
+            if (tokens.contains(pair.first) && !out.contains(pair.second)) out.append(pair.second);
+        }
+    }
+    if (out.isEmpty()) out.append(QStringLiteral("AR"));
+    return out;
+}
+
+bool quota02LevelHasGeometry(const AiBuildingIr &ir, const QString &levelId)
+{
+    if (!ir.isAecDomain() || levelId.trimmed().isEmpty()) return true;
+    for (const AiBuildingWall &w : ir.walls) {
+        if (w.level.compare(levelId, Qt::CaseInsensitive) == 0) return true;
+    }
+    for (const AiBuildingRoom &r : ir.rooms) {
+        if (r.level.trimmed().isEmpty() || r.level.compare(levelId, Qt::CaseInsensitive) == 0) return true;
+    }
+    for (const AiBuildingShaft &s : ir.shafts) {
+        if (s.levels.isEmpty()) continue;
+        for (const QString &lv : s.levels) {
+            if (lv.compare(levelId, Qt::CaseInsensitive) == 0) return true;
+        }
+    }
+    return false;
+}
+
+QStringList quota02CanonicalRoots(const QStringList &rawRoots)
+{
+    QStringList out;
+    for (const QString &r : rawRoots) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(r, false);
+        if (!c.isEmpty() && !out.contains(c, Qt::CaseInsensitive)) out.append(c);
+    }
+    return out;
+}
+
+void quota02ForwardBoundaryArgs(const QJsonObject &src, QJsonObject &dst)
+{
+    for (const char *k : {"_sandbox_temp_only", "_allowed_folders", "_allowed_write_roots",
+                          "_allowed_read_roots", "_block_network_paths", "_workspace_output_root"}) {
+        const QString key = QLatin1String(k);
+        if (src.contains(key)) dst.insert(key, src.value(key));
+        dst.insert(QStringLiteral("_no_db_upload"), true);
+    }
+}
+
+} // namespace
+
+QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
+{
+    QElapsedTimer elapsed;
+    elapsed.start();
+    auto fail = [&](const QString &error, const QJsonObject &extra = QJsonObject()) {
+        QJsonObject out{{QStringLiteral("ok"), false},
+                        {QStringLiteral("error"), error},
+                        {QStringLiteral("elapsed_ms"), elapsed.elapsed()}};
+        for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) {
+            out.insert(it.key(), it.value());
+        }
+        return out;
+    };
+    auto cancelledFail = [&]() {
+        return fail(QStringLiteral("Операция отменена: пакетная генерация прервана, временные файлы удалены."),
+                    QJsonObject{{QStringLiteral("cancelled"), true}});
+    };
+    if (AiToolCancellation::isCancelled()) return cancelledFail();
+
+    // ── 1. Strict output_dir boundary (workspace / attached folder / temp sandbox) ──
+    const QString outputDirRaw = arguments.value(QStringLiteral("output_dir")).toString().trimmed();
+    if (outputDirRaw.isEmpty()) {
+        return fail(QStringLiteral("Укажите output_dir — каталог для DWG/IFC/PDF пакета (внутри рабочей папки)."));
+    }
+    const bool sandboxOnly = arguments.value(QStringLiteral("_sandbox_temp_only")).toBool(false);
+    const QStringList allowedWriteRoots = quota02StringList(arguments.value(QStringLiteral("_allowed_write_roots")));
+    const QStringList allowedFolders = quota02StringList(arguments.value(QStringLiteral("_allowed_folders")));
+    const QStringList allowedReadRoots = quota02StringList(arguments.value(QStringLiteral("_allowed_read_roots")));
+    const QString workspaceOutputRoot = arguments.value(QStringLiteral("_workspace_output_root")).toString().trimmed();
+
+    QString outCandidate = outputDirRaw;
+    if (QDir::isRelativePath(outCandidate)) {
+        if (sandboxOnly) {
+            outCandidate = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(outCandidate);
+        } else if (!workspaceOutputRoot.isEmpty()) {
+            outCandidate = QDir(workspaceOutputRoot).filePath(outCandidate);
+        } else if (!allowedWriteRoots.isEmpty()) {
+            outCandidate = QDir(allowedWriteRoots.first()).filePath(outCandidate);
+        } else if (!allowedFolders.isEmpty()) {
+            outCandidate = QDir(allowedFolders.first()).filePath(outCandidate);
+        } else {
+            outCandidate = QDir::current().filePath(outCandidate);
+        }
+    }
+    if (AiFileBoundaryPolicy::isNetworkOrUncPath(outputDirRaw) ||
+        AiFileBoundaryPolicy::isNetworkOrUncPath(outCandidate)) {
+        return fail(QStringLiteral("Сетевой или UNC-путь output_dir запрещён: %1").arg(outputDirRaw),
+                    QJsonObject{{QStringLiteral("error_code"), QStringLiteral("network_path_forbidden")}});
+    }
+    QString outCanonErr;
+    const QString outputDirCanon = AiFileBoundaryPolicy::resolveCanonicalPath(
+        QDir::cleanPath(QFileInfo(outCandidate).absoluteFilePath()), false, &outCanonErr);
+    if (outputDirCanon.isEmpty()) {
+        return fail(QStringLiteral("Некорректный или недоступный output_dir «%1»: %2").arg(outputDirRaw, outCanonErr),
+                    QJsonObject{{QStringLiteral("error_code"), QStringLiteral("path_outside_allowed_folders")}});
+    }
+    auto inside = [](const QString &p, const QStringList &roots) {
+        return !p.isEmpty() && !roots.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(p, roots);
+    };
+    if (sandboxOnly) {
+        const QStringList tempRoots = quota02CanonicalRoots({QDir::tempPath(), AiCadOfficeEngine::defaultTempDir()});
+        if (!inside(outputDirCanon, tempRoots)) {
+            return fail(QStringLiteral("В режиме Plan Staging (temp-песочница) output_dir разрешён только внутри temp; путь «%1» вне неё.").arg(outputDirRaw),
+                        QJsonObject{{QStringLiteral("error_code"), QStringLiteral("path_outside_allowed_folders")}});
+        }
+    } else if (!allowedWriteRoots.isEmpty()) {
+        if (!inside(outputDirCanon, quota02CanonicalRoots(allowedWriteRoots))) {
+            return fail(QStringLiteral("output_dir «%1» выходит за пределы разрешённой рабочей папки вывода.").arg(outputDirRaw),
+                        QJsonObject{{QStringLiteral("error_code"), QStringLiteral("write_path_outside_boundary")}});
+        }
+    } else if (!allowedFolders.isEmpty()) {
+        if (!inside(outputDirCanon, quota02CanonicalRoots(allowedFolders))) {
+            return fail(QStringLiteral("output_dir «%1» выходит за пределы прикреплённых рабочих папок пользователя.").arg(outputDirRaw),
+                        QJsonObject{{QStringLiteral("error_code"), QStringLiteral("write_path_outside_boundary")}});
+        }
+    }
+
+    // ── 2. Resolve & validate the twin file ──
+    QString twinArg = arguments.value(QStringLiteral("twin_path")).toString().trimmed();
+    if (twinArg.isEmpty()) twinArg = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    if (twinArg.isEmpty()) {
+        return fail(QStringLiteral("Укажите twin_path (или file_path) к project_twin.json."));
+    }
+    QString twinCandidate = twinArg;
+    if (QDir::isRelativePath(twinCandidate)) {
+        if (!allowedFolders.isEmpty()) twinCandidate = QDir(allowedFolders.first()).filePath(twinCandidate);
+        else if (!allowedWriteRoots.isEmpty()) twinCandidate = QDir(allowedWriteRoots.first()).filePath(twinCandidate);
+        else twinCandidate = QDir::current().filePath(twinCandidate);
+    }
+    const QString twinAbs = AiFileBoundaryPolicy::resolveCanonicalPath(
+        QDir::cleanPath(QFileInfo(twinCandidate).absoluteFilePath()), true);
+    if (twinAbs.isEmpty() || !QFileInfo::exists(twinAbs) || !QFileInfo(twinAbs).isFile()) {
+        return fail(QStringLiteral("Файл project_twin.json не найден: %1").arg(twinArg),
+                    QJsonObject{{QStringLiteral("error_code"), QStringLiteral("twin_not_found")}});
+    }
+    if (!allowedReadRoots.isEmpty() && !inside(twinAbs, quota02CanonicalRoots(allowedReadRoots))) {
+        return fail(QStringLiteral("twin_path «%1» выходит за пределы разрешённых источников чтения.").arg(twinArg),
+                    QJsonObject{{QStringLiteral("error_code"), QStringLiteral("read_path_outside_boundary")}});
+    }
+    AiBuildingIr ir;
+    QString loadErr;
+    if (!AiBuildingIr::loadFromFile(twinAbs, ir, &loadErr)) {
+        return fail(loadErr.isEmpty() ? QStringLiteral("Ошибка загрузки project_twin.json.") : loadErr);
+    }
+    const AiIrValidationReport val = ir.validate();
+    if (!val.ok) {
+        QJsonArray valErrors;
+        QStringList shortErrors;
+        for (const AiIrValidationIssue &iss : val.errors) {
+            valErrors.append(QStringLiteral("%1: %2").arg(iss.code.isEmpty() ? iss.elementId : iss.code, iss.message));
+            if (shortErrors.size() < 5) shortErrors.append(iss.message);
+        }
+        return fail(QStringLiteral("Модель project_twin.json не прошла валидацию (%1): %2")
+                        .arg(val.errors.size()).arg(shortErrors.join(QStringLiteral("; "))),
+                    QJsonObject{{QStringLiteral("validation_errors"), valErrors}});
+    }
+    const QString projectRoot = AiProjectTwinSync::inferProjectRootDir(
+        twinAbs, ir, arguments.value(QStringLiteral("project_root")).toString().trimmed());
+
+    // Optional sheet overrides (sibling file or explicit argument).
+    QString overridesPath = arguments.value(QStringLiteral("overrides_path")).toString().trimmed();
+    if (overridesPath.isEmpty()) {
+        const QString sibling = QFileInfo(twinAbs).dir().filePath(QStringLiteral("sheet_overrides.json"));
+        if (QFileInfo::exists(sibling)) overridesPath = sibling;
+    }
+    AiSheetOverrides overrides;
+    bool hasOverrides = false;
+    if (!overridesPath.isEmpty() && QFileInfo::exists(overridesPath)) {
+        QString ovErr;
+        if (!AiSheetOverrides::loadFromFile(overridesPath, overrides, &ovErr)) {
+            return fail(ovErr.isEmpty() ? QStringLiteral("Ошибка загрузки sheet_overrides.json.") : ovErr);
+        }
+        hasOverrides = true;
+    }
+
+    // ── 3. Levels × disciplines matrix (universal, derived from twin.json/arguments) ──
+    QStringList levels = quota02StringList(arguments.value(QStringLiteral("levels")));
+    if (levels.isEmpty()) levels = quota02StringList(arguments.value(QStringLiteral("level_ids")));
+    if (levels.isEmpty()) {
+        for (const AiBuildingLevel &lv : ir.levels) {
+            if (!lv.id.trimmed().isEmpty()) levels.append(lv.id.trimmed());
+        }
+    }
+    if (levels.isEmpty()) {
+        // Non-AEC twins without explicit levels still get one generic plan per discipline.
+        levels.append(QString());
+    } else if (!ir.levels.isEmpty()) {
+        QStringList validIds;
+        for (const AiBuildingLevel &lv : ir.levels) validIds.append(lv.id);
+        for (const QString &lid : levels) {
+            if (ir.findLevel(lid) == nullptr) {
+                return fail(QStringLiteral("Уровень '%1' не найден в model levels [%2].").arg(lid, validIds.join(QStringLiteral(", "))),
+                            QJsonObject{{QStringLiteral("error_code"), QStringLiteral("invalid_level")}});
+            }
+        }
+    }
+    QStringList disciplines = quota02StringList(arguments.value(QStringLiteral("disciplines")));
+    if (disciplines.isEmpty()) disciplines = quota02Disciplines(ir);
+    if (disciplines.isEmpty()) disciplines.append(QStringLiteral("AR"));
+
+    const bool includeViews = arguments.value(QStringLiteral("include_elevations_and_sections")).toBool(true);
+    const bool includeIfc = arguments.value(QStringLiteral("include_ifc")).toBool(true);
+    const bool includePdf = arguments.value(QStringLiteral("include_pdf_album")).toBool(true);
+    const bool renderPreview = arguments.value(QStringLiteral("also_render_preview")).toBool(false);
+    const QString sheetFormatArg = arguments.value(QStringLiteral("sheet_format")).toString().trimmed();
+    const QString sheetFormat = sheetFormatArg.isEmpty() ? QStringLiteral("AUTO") : sheetFormatArg.toUpper();
+    const bool landscape = arguments.value(QStringLiteral("landscape")).toBool(true);
+    const double requestedScale = arguments.value(QStringLiteral("scale")).toDouble(0.0);
+    const bool includeRoomExplication = arguments.value(QStringLiteral("include_room_explication")).toBool(true);
+    const bool includeOpeningMarks = arguments.value(QStringLiteral("include_opening_marks")).toBool(true);
+    const bool includeMepPanels = arguments.value(QStringLiteral("include_mep_panels")).toBool(true);
+    const QString titlePrefix = arguments.value(QStringLiteral("title")).toString().trimmed();
+    const QString projectCode = ir.project.code.trimmed();
+
+    if (!QDir().mkpath(outputDirCanon)) {
+        return fail(QStringLiteral("Не удалось создать output_dir: %1").arg(QDir::toNativeSeparators(outputDirCanon)));
+    }
+    const QString stagingDir = QDir(outputDirCanon).filePath(
+        QStringLiteral(".aicore_pkg_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(10)));
+    if (!QDir().mkpath(stagingDir)) {
+        return fail(QStringLiteral("Не удалось создать временный каталог пакета."));
+    }
+    Quota02TempDirGuard stagingGuard{stagingDir};
+
+    struct PkgOut {
+        QString kind; // dwg | ifc | pdf
+        QString level;
+        QString discipline;
+        QString stagingPath;
+        QString finalPath;
+        QString logicalId;
+    };
+    QList<PkgOut> outputs;
+    QStringList warnings;
+    for (const AiIrValidationIssue &w : val.warnings) {
+        warnings.append(QStringLiteral("%1: %2").arg(w.code.isEmpty() ? w.elementId : w.code, w.message));
+    }
+    QJsonArray validationErrors;
+    QJsonArray generatedFiles;
+    int sheetsCount = 0;
+    int movedAnnotations = 0;
+    int unresolvedAnnotations = 0;
+    int clearanceClashes = 0;
+
+    auto forwardBoundary = [&](QJsonObject req) {
+        quota02ForwardBoundaryArgs(arguments, req);
+        return req;
+    };
+
+    int sheetSeq = 0;
+    const QString baseDisc = disciplines.first();
+    QSet<QString> usedArtifactIds;
+    auto artifactTokens = [](const AiTwinArtifact &a) {
+        QString text = (a.logicalId + QLatin1Char(' ') + a.path).toUpper();
+        for (int i = 0; i < text.size(); ++i) {
+            if (!text.at(i).isLetterOrNumber()) text[i] = QLatin1Char(' ');
+        }
+        return text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    };
+    auto artifactResolvedAbs = [&](const AiTwinArtifact &a) {
+        const QString p = QFileInfo(a.path).isAbsolute() ? a.path : QDir(projectRoot).filePath(a.path);
+        return QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+    };
+    auto artifactInsideOutput = [&](const AiTwinArtifact &a) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(artifactResolvedAbs(a), false);
+        return !c.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(c, QStringList{outputDirCanon});
+    };
+    auto pickExistingDwgArtifact = [&](const QString &disc, const QString &lv, bool views) -> const AiTwinArtifact * {
+        const QString discTok = quota02Token(disc).toUpper();
+        const QString lvTok = quota02Token(lv).toUpper();
+        const QStringList viewTokens = {QStringLiteral("SEC"), QStringLiteral("FAC"), QStringLiteral("ELEV"),
+                                        QStringLiteral("VIEWS"), QStringLiteral("SECTION"), QStringLiteral("FACADE")};
+        for (const AiTwinArtifact &a : ir.artifacts) {
+            if (a.kind.compare(QLatin1String("dwg"), Qt::CaseInsensitive) != 0) continue;
+            if (usedArtifactIds.contains(a.logicalId)) continue;
+            if (!artifactInsideOutput(a)) continue;
+            const QStringList toks = artifactTokens(a);
+            if (views) {
+                const QString pathLow = a.path.toLower();
+                bool isView = pathLow.contains(QStringLiteral("section")) || pathLow.contains(QStringLiteral("facade")) ||
+                              pathLow.contains(QStringLiteral("views")) || pathLow.contains(QStringLiteral("разрез")) ||
+                              pathLow.contains(QStringLiteral("фасад"));
+                for (const QString &vt : viewTokens) if (toks.contains(vt)) isView = true;
+                if (isView) return &a;
+            } else {
+                if (toks.contains(discTok) && (lvTok.isEmpty() || toks.contains(lvTok))) {
+                    if (lvTok.isEmpty() && toks.contains(QStringLiteral("SEC")) && discTok.isEmpty()) continue;
+                    return &a;
+                }
+            }
+        }
+        return nullptr;
+    };
+    auto pickExistingKindArtifact = [&](const QString &kind) -> const AiTwinArtifact * {
+        for (const AiTwinArtifact &a : ir.artifacts) {
+            if (usedArtifactIds.contains(a.logicalId)) continue;
+            if (a.kind.compare(kind, Qt::CaseInsensitive) != 0) continue;
+            if (!artifactInsideOutput(a)) continue;
+            return &a;
+        }
+        return nullptr;
+    };
+    for (const QString &disc : disciplines) {
+        for (const QString &lv : levels) {
+            if (AiToolCancellation::isCancelled()) return cancelledFail();
+            if (!quota02LevelHasGeometry(ir, lv)) {
+                warnings.append(QStringLiteral("Уровень '%1' не содержит геометрии/помещений — листы для дисциплины %2 пропущены.")
+                                    .arg(lv, disc));
+                continue;
+            }
+            AiTwinProjectionOptions popts;
+            popts.levelId = lv;
+            popts.discipline = disc;
+            popts.failOnValidationErrors = true;
+            popts.sheetFormat = sheetFormat;
+            popts.landscape = landscape;
+            popts.requestedScaleDenom = requestedScale;
+            popts.includeRoomExplication = includeRoomExplication;
+            popts.includeOpeningMarks = includeOpeningMarks;
+            popts.includeMepPanels = includeMepPanels;
+            popts.sheetCode = projectCode.isEmpty() ? disc : QStringLiteral("%1-%2").arg(projectCode, disc);
+            popts.sheetNumber = QString::number(++sheetSeq);
+            if (!titlePrefix.isEmpty()) {
+                popts.drawingTitle = QStringLiteral("%1 (%2)").arg(titlePrefix, lv.isEmpty() ? disc : lv);
+            }
+            AiLayout2dScene scene;
+            QString projErr;
+            if (!AiTwinDwgProjector::projectPlan(ir, popts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
+                return fail(projErr.isEmpty()
+                                ? QStringLiteral("Ошибка проекции листа %1/%2.").arg(disc, lv)
+                                : projErr,
+                            QJsonObject{{QStringLiteral("validation_errors"), validationErrors}});
+            }
+            if (AiToolCancellation::isCancelled()) return cancelledFail();
+            const QString fileName = QStringLiteral("%1_%2_Plan.dwg")
+                                         .arg(quota02Token(disc),
+                                              lv.trimmed().isEmpty() ? QStringLiteral("generic") : quota02Token(lv));
+            PkgOut out;
+            out.kind = QStringLiteral("dwg");
+            out.level = lv;
+            out.discipline = disc;
+            out.stagingPath = QDir(stagingDir).filePath(fileName);
+            out.finalPath = QDir(outputDirCanon).filePath(fileName);
+            if (const AiTwinArtifact *decl = pickExistingDwgArtifact(disc, lv, false)) {
+                out.logicalId = decl->logicalId;
+                out.finalPath = artifactResolvedAbs(*decl);
+                usedArtifactIds.insert(decl->logicalId);
+            }
+            QJsonObject dwgReq = forwardBoundary(scene.toDwgBuilderRequestJson(out.stagingPath, renderPreview));
+            const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgReq);
+            if (!dwgResp.value(QStringLiteral("ok")).toBool(false)) {
+                return fail(dwgResp.value(QStringLiteral("error")).toString(
+                                QStringLiteral("Ошибка генерации DWG %1.").arg(fileName)),
+                            QJsonObject{{QStringLiteral("validation_errors"), validationErrors}});
+            }
+            if (AiToolCancellation::isCancelled()) return cancelledFail();
+            outputs.append(out);
+            ++sheetsCount;
+            movedAnnotations += scene.movedAnnotationsCount;
+            unresolvedAnnotations += scene.unresolvedAnnotationsCount;
+            clearanceClashes += scene.clearanceClashes.size();
+        }
+    }
+
+    // Elevations / sections: a single multi-sheet DWG bundle via AiTwinDwgProjector.
+    if (includeViews) {
+        if (AiToolCancellation::isCancelled()) return cancelledFail();
+        AiTwinProjectionOptions vopts;
+        vopts.discipline = baseDisc;
+        vopts.sheetFormat = sheetFormat;
+        vopts.landscape = landscape;
+        vopts.requestedScaleDenom = requestedScale;
+        vopts.sheetCode = projectCode.isEmpty() ? baseDisc : QStringLiteral("%1-%2").arg(projectCode, baseDisc);
+        AiTwinMultiViewBundle bundle;
+        QString viewErr;
+        if (AiTwinDwgProjector::projectElevationsAndSections(ir, vopts, bundle, hasOverrides ? &overrides : nullptr, &viewErr) &&
+            !bundle.views.isEmpty()) {
+            const QString fileName = QStringLiteral("%1_Views_Sections_Facades.dwg").arg(quota02Token(baseDisc));
+            PkgOut out;
+            out.kind = QStringLiteral("dwg");
+            out.discipline = baseDisc;
+            out.stagingPath = QDir(stagingDir).filePath(fileName);
+            out.finalPath = QDir(outputDirCanon).filePath(fileName);
+            if (const AiTwinArtifact *decl = pickExistingDwgArtifact(baseDisc, QString(), true)) {
+                out.logicalId = decl->logicalId;
+                out.finalPath = artifactResolvedAbs(*decl);
+                usedArtifactIds.insert(decl->logicalId);
+            }
+            QJsonObject dwgReq = forwardBoundary(bundle.toDwgBuilderRequestJson(out.stagingPath, renderPreview));
+            const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgReq);
+            if (!dwgResp.value(QStringLiteral("ok")).toBool(false)) {
+                return fail(dwgResp.value(QStringLiteral("error")).toString(
+                                QStringLiteral("Ошибка генерации DWG видов %1.").arg(fileName)));
+            }
+            if (AiToolCancellation::isCancelled()) return cancelledFail();
+            outputs.append(out);
+            sheetsCount += bundle.views.size();
+            for (const AiTwinProjectedView &v : bundle.views) {
+                movedAnnotations += v.scene.movedAnnotationsCount;
+                unresolvedAnnotations += v.scene.unresolvedAnnotationsCount;
+                clearanceClashes += v.scene.clearanceClashes.size();
+            }
+        } else {
+            warnings.append(QStringLiteral("Виды (разрезы/фасады) не сформированы: %1")
+                                .arg(viewErr.isEmpty() ? QStringLiteral("проекция недоступна для этой модели") : viewErr));
+        }
+    }
+
+    // IFC4 export via AiBimEngine/AiIfcBuilder.
+    QString ifcFinalPath;
+    if (includeIfc) {
+        if (AiToolCancellation::isCancelled()) return cancelledFail();
+        const QString baseName = projectCode.isEmpty() ? QStringLiteral("Project") : quota02Token(projectCode);
+        const QString fileName = QStringLiteral("%1_BIM.ifc").arg(baseName);
+        PkgOut out;
+        out.kind = QStringLiteral("ifc");
+        out.stagingPath = QDir(stagingDir).filePath(fileName);
+        out.finalPath = QDir(outputDirCanon).filePath(fileName);
+        if (const AiTwinArtifact *decl = pickExistingKindArtifact(QStringLiteral("ifc"))) {
+            out.logicalId = decl->logicalId;
+            out.finalPath = artifactResolvedAbs(*decl);
+            usedArtifactIds.insert(decl->logicalId);
+        }
+        QJsonObject ifcReq{{QStringLiteral("file_path"), QDir::toNativeSeparators(twinAbs)},
+                           {QStringLiteral("output_path"), QDir::toNativeSeparators(out.stagingPath)},
+                           {QStringLiteral("schema"), QStringLiteral("IFC4")},
+                           {QStringLiteral("run_audit"), false}};
+        QJsonObject ifcResp = AiBimEngine::buildIfcFromTwin(ifcReq);
+        if (!ifcResp.value(QStringLiteral("ok")).toBool(false)) {
+            return fail(ifcResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка экспорта IFC4.")));
+        }
+        if (AiToolCancellation::isCancelled()) return cancelledFail();
+        ifcFinalPath = out.finalPath;
+        outputs.append(out);
+    }
+
+    // Merged PDF album via AiDwgEngine::publishDwgAlbum over the generated DWG files.
+    QString pdfFinalPath;
+    if (includePdf) {
+        if (AiToolCancellation::isCancelled()) return cancelledFail();
+        QJsonArray drawings;
+        for (const PkgOut &o : outputs) {
+            if (o.kind == QLatin1String("dwg")) {
+                drawings.append(QJsonObject{{QStringLiteral("file_path"), QDir::toNativeSeparators(o.stagingPath)}});
+            }
+        }
+        if (!drawings.isEmpty()) {
+            const QString baseName = projectCode.isEmpty() ? QStringLiteral("Project") : quota02Token(projectCode);
+            const QString fileName = QStringLiteral("%1_Album.pdf").arg(baseName);
+            PkgOut out;
+            out.kind = QStringLiteral("pdf");
+            out.stagingPath = QDir(stagingDir).filePath(fileName);
+            out.finalPath = QDir(outputDirCanon).filePath(fileName);
+            if (const AiTwinArtifact *decl = pickExistingKindArtifact(QStringLiteral("pdf"))) {
+                out.logicalId = decl->logicalId;
+                out.finalPath = artifactResolvedAbs(*decl);
+                usedArtifactIds.insert(decl->logicalId);
+            }
+            QJsonObject albumArgs{
+                {QStringLiteral("drawings"), drawings},
+                {QStringLiteral("output_mode"), QStringLiteral("merged")},
+                {QStringLiteral("output_pdf"), QDir::toNativeSeparators(out.stagingPath)},
+                {QStringLiteral("output_dir"), QDir::toNativeSeparators(stagingDir)},
+                {QStringLiteral("album_title"), ir.project.name},
+                {QStringLiteral("code"), ir.project.code},
+                {QStringLiteral("stage"), ir.project.stage},
+                {QStringLiteral("render_contact_sheet"), false}
+            };
+            for (const char *k : {"plot_style", "plot_style_path"}) {
+                const QString key = QLatin1String(k);
+                if (arguments.contains(key)) albumArgs.insert(key, arguments.value(key));
+            }
+            forwardBoundary(albumArgs);
+            const QJsonObject albumResp = AiDwgEngine::publishDwgAlbum(albumArgs);
+            if (!albumResp.value(QStringLiteral("ok")).toBool(false)) {
+                return fail(albumResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка публикации PDF-альбома.")));
+            }
+            if (AiToolCancellation::isCancelled()) return cancelledFail();
+            if (!QFileInfo::exists(out.stagingPath) || QFileInfo(out.stagingPath).size() <= 0) {
+                return fail(QStringLiteral("PDF-альбом не был создан: %1").arg(QDir::toNativeSeparators(out.finalPath)));
+            }
+            pdfFinalPath = out.finalPath;
+            outputs.append(out);
+        } else {
+            warnings.append(QStringLiteral("Нет DWG-листов для публикации PDF-альбома — альбом пропущен."));
+        }
+    }
+
+    if (AiToolCancellation::isCancelled()) return cancelledFail();
+
+    // ── 4. Commit all staged files to output_dir (nothing is left half-written in output_dir) ──
+    QStringList committedPaths;
+    for (const PkgOut &o : outputs) {
+        if (QFileInfo::exists(o.finalPath) && !QFile::remove(o.finalPath)) {
+            return fail(QStringLiteral("Не удалось перезаписать существующий файл: %1").arg(QDir::toNativeSeparators(o.finalPath)));
+        }
+        QDir().mkpath(QFileInfo(o.finalPath).absolutePath());
+        bool moved = QFile::rename(o.stagingPath, o.finalPath);
+        if (!moved) {
+            moved = QFile::copy(o.stagingPath, o.finalPath);
+            if (moved) QFile::remove(o.stagingPath);
+        }
+        if (!moved) {
+            for (const QString &p : committedPaths) QFile::remove(p);
+            return fail(QStringLiteral("Не удалось зафиксировать результат в %1").arg(QDir::toNativeSeparators(o.finalPath)));
+        }
+        committedPaths.append(o.finalPath);
+    }
+    stagingGuard.path.clear();
+    QDir(stagingDir).removeRecursively();
+
+    // ── 5. Register/stamp generated artifacts as IN_SYNC via AiProjectTwinSync + save twin ──
+    int stampedCount = 0;
+    QJsonArray syncErrors;
+    const QString rootCanon = AiFileBoundaryPolicy::resolveCanonicalPath(projectRoot, false);
+    for (PkgOut &o : outputs) {
+        const QString finalCanon = AiFileBoundaryPolicy::resolveCanonicalPath(o.finalPath, true);
+        QString relPath = QDir::toNativeSeparators(o.finalPath);
+        if (!rootCanon.isEmpty() && !finalCanon.isEmpty() &&
+            AiFileBoundaryPolicy::isCanonicalPathInsideRoots(finalCanon, QStringList{rootCanon})) {
+            relPath = QDir(QDir::fromNativeSeparators(projectRoot)).relativeFilePath(o.finalPath);
+            relPath = QDir::fromNativeSeparators(relPath);
+        }
+        AiTwinArtifact *existing = o.logicalId.isEmpty() ? nullptr : ir.findArtifactMutable(o.logicalId);
+        if (!existing) {
+            for (AiTwinArtifact &a : ir.artifacts) {
+                const QString ap = QFileInfo(a.path).isAbsolute()
+                    ? a.path
+                    : QDir(projectRoot).filePath(a.path);
+                if (AiFileBoundaryPolicy::areSameCanonicalPath(ap, o.finalPath)) {
+                    existing = &a;
+                    break;
+                }
+            }
+        }
+        QString logicalId = existing ? existing->logicalId : QString();
+        if (existing) {
+            logicalId = existing->logicalId;
+            existing->kind = o.kind;
+        } else {
+            QString baseId = QStringLiteral("pkg_%1").arg(quota02Token(o.kind));
+            if (!o.discipline.isEmpty()) baseId += QLatin1Char('_') + quota02Token(o.discipline).toLower();
+            if (!o.level.isEmpty()) baseId += QLatin1Char('_') + quota02Token(o.level).toLower();
+            if (o.kind == QLatin1String("dwg") && o.level.isEmpty() && o.finalPath.contains(QStringLiteral("Views"))) {
+                baseId += QStringLiteral("_views");
+            }
+            if (o.kind == QLatin1String("pdf")) baseId = QStringLiteral("pkg_album_pdf");
+            if (o.kind == QLatin1String("ifc")) baseId = QStringLiteral("pkg_bim_ifc");
+            logicalId = baseId;
+            int suffix = 2;
+            while (ir.findArtifact(logicalId) != nullptr) {
+                logicalId = QStringLiteral("%1_%2").arg(baseId).arg(suffix++);
+            }
+            AiTwinArtifact art;
+            art.logicalId = logicalId;
+            art.path = relPath;
+            art.kind = o.kind;
+            art.status = QStringLiteral("pending");
+            ir.artifacts.append(art);
+        }
+        o.logicalId = logicalId;
+        QString stampErr;
+        if (AiProjectTwinSync::stampArtifactSynced(ir, logicalId, projectRoot, &stampErr)) {
+            ++stampedCount;
+        } else {
+            syncErrors.append(QStringLiteral("%1: %2").arg(logicalId, stampErr));
+        }
+        generatedFiles.append(QDir::toNativeSeparators(o.finalPath));
+    }
+    QString saveErr;
+    if (!ir.saveToFile(twinAbs, &saveErr)) {
+        return fail(saveErr.isEmpty() ? QStringLiteral("Не удалось сохранить метаданные синхронизации в project_twin.json.")
+                                      : saveErr,
+                    QJsonObject{{QStringLiteral("generated_files"), generatedFiles}});
+    }
+    const AiProjectSyncReport wholeSync = AiProjectTwinSync::checkProjectSync(ir, projectRoot);
+    const bool packageInSync = (stampedCount == outputs.size()) && syncErrors.isEmpty();
+
+    QJsonObject result;
+    result.insert(QStringLiteral("generated_files"), generatedFiles);
+    result.insert(QStringLiteral("sheets_count"), sheetsCount);
+    result.insert(QStringLiteral("dwg_files_count"), [&]() {
+        int n = 0;
+        for (const PkgOut &o : outputs) if (o.kind == QLatin1String("dwg")) ++n;
+        return n;
+    }());
+    result.insert(QStringLiteral("pdf_album_path"), QDir::toNativeSeparators(pdfFinalPath));
+    result.insert(QStringLiteral("ifc_path"), QDir::toNativeSeparators(ifcFinalPath));
+    result.insert(QStringLiteral("sync_status"), packageInSync ? QStringLiteral("IN_SYNC") : QStringLiteral("OUT_OF_SYNC"));
+    result.insert(QStringLiteral("project_sync_status"), wholeSync.inSync ? QStringLiteral("IN_SYNC") : QStringLiteral("OUT_OF_SYNC"));
+    result.insert(QStringLiteral("artifacts_stamped"), stampedCount);
+    result.insert(QStringLiteral("sync_errors"), syncErrors);
+    result.insert(QStringLiteral("validation_errors"), validationErrors);
+    result.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
+    result.insert(QStringLiteral("collision_counts"), QJsonObject{
+        {QStringLiteral("clearance_clashes"), clearanceClashes},
+        {QStringLiteral("moved_annotations"), movedAnnotations},
+        {QStringLiteral("unresolved_annotations"), unresolvedAnnotations}
+    });
+    result.insert(QStringLiteral("levels"), QJsonArray::fromStringList(levels));
+    result.insert(QStringLiteral("disciplines"), QJsonArray::fromStringList(disciplines));
+    result.insert(QStringLiteral("twin_path"), QDir::toNativeSeparators(twinAbs));
+    result.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outputDirCanon));
+    result.insert(QStringLiteral("elapsed_ms"), elapsed.elapsed());
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}};
+}
+
 bool isOrch01RegistryProcedureName(const QString &nameLower)
 {
     return nameLower == QLatin1String("heat_loss_radiators")
@@ -1509,7 +2206,7 @@ QSet<QString> AiAgentService::toolsExcludedForStandardsProfile(const QString &st
 
 bool AiAgentService::isToolVisibleForProfile(const QString &toolName, const QString &standardsProfileId)
 {
-    if (toolName == QLatin1String("enable_tool_group")) {
+    if (toolName == QLatin1String("enable_tool_group") || toolName == QLatin1String("request_tool_group")) {
         return true;
     }
     IAiHostBridge *host = AiHostRegistry::host();
@@ -1606,7 +2303,7 @@ QStringList AiAgentService::allToolGroupIds()
 {
     QStringList ids = {
         QStringLiteral("word"), QStringLiteral("excel"),
-        QStringLiteral("dwg_analysis"), QStringLiteral("dwg_edit"), QStringLiteral("bim"),
+        QStringLiteral("dwg_analysis"), QStringLiteral("dwg_edit"), QStringLiteral("cad_utilities"), QStringLiteral("bim"),
         QStringLiteral("expertise_pdf")
     };
     const QList<IAiToolProvider *> providers = AiHostRegistry::globalToolProviders();
@@ -1645,6 +2342,7 @@ QString AiAgentService::toolGroupDescription(const QString &groupId)
     if (groupId == QLatin1String("excel")) return QStringLiteral("Excel: аудит формул, правка ячеек/строк, генерация/сводка ВОР и спецификаций");
     if (groupId == QLatin1String("dwg_analysis")) return QStringLiteral("DWG-анализ: нормоконтроль, коллизии, MEP-расчёт, ВОР/спецификация, diff, рендер");
     if (groupId == QLatin1String("dwg_edit")) return QStringLiteral("DWG-правка/черчение: построение и правка геометрии, атрибуты, текст, слои, альбом PDF, IFC/PDF→DWG");
+    if (groupId == QLatin1String("cad_utilities")) return QStringLiteral("CAD-утилиты: таблицы стилей печати .ctb/.stb, ETRANSMIT-пакет, таблицы/PURGE, extract_dwg_data, WBLOCK, .lin/.pat-штриховки, скрипты AutoCAD .scr");
     if (groupId == QLatin1String("dwg_editing")) return QStringLiteral("DWG-правка/черчение (алиас dwg_edit): слои/.las, геометрия, атрибуты, текст, файлы рабочей папки, скрипты AutoCAD");
     if (groupId == QLatin1String("bim")) return QStringLiteral("ТИМ / BIM / OpenBIM IFC: входной контроль МГЭ/СП 333, ВОР и экспликация помещений, GlobalId diff");
     if (groupId == QLatin1String("expertise_pdf")) return QStringLiteral("Экспертиза/PDF: инспекция/склейка PDF, ИУЛ (MD5/CRC32), сборка тома 783/пр, замечания, сквозной аудит, аудит ГОСТ/СП");
@@ -1666,6 +2364,9 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
         } else if (e == QLatin1String("dwg") || e == QLatin1String("dxf")) {
             groups.insert(QStringLiteral("dwg_analysis"));
             groups.insert(QStringLiteral("dwg_edit"));
+        } else if (e == QLatin1String("ctb") || e == QLatin1String("stb") || e == QLatin1String("lin") ||
+                   e == QLatin1String("pat") || e == QLatin1String("las") || e == QLatin1String("scr")) {
+            groups.insert(QStringLiteral("cad_utilities"));
         } else if (e == QLatin1String("ifc") || e == QLatin1String("rvt") || e == QLatin1String("nwd") || e == QLatin1String("nwc") ||
                    e == QLatin1String("step") || e == QLatin1String("stp") || e == QLatin1String("iges") || e == QLatin1String("igs")) {
             groups.insert(QStringLiteral("bim"));
@@ -1693,6 +2394,12 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     }
     if (hasAny({"dwg", "dxf", "чертеж", "чертёж", "autocad", "xref", "подложк", "коллиз", "штамп", "блок", "уго", "кабел", "воздуховод", "труб", "вентилятор", "светильник", "помещен", "пуэ", "аксонометр", "однолинейн", "армирован", "врс", "профил", "экспликац"})) {
         groups.insert(QStringLiteral("dwg_analysis"));
+    }
+    if (hasAny({"ctb", "stb", "стил печат", "стиль печати", "перья", "перо ", "plot style", "etransmit", "этрансмит",
+                "wblock", "extract_dwg_data", "извлечь данн", "извлечение данн", "data extraction", "штрихов", "pattern",
+                ".lin", ".pat", ".las", ".scr", " scr ", "scr-", "autocad script", "скрипт autocad", "lisp", "таблиц стил", "linetype", "тип линий",
+                "purge", "аудит-очист", "таблицы dwg"})) {
+        groups.insert(QStringLiteral("cad_utilities"));
     }
     if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "freecad", "opencascade",
                 "жилой дом", "жилого дома", "жилом доме", "двухэтаж", "одноэтаж", "многоэтаж", "этаж", "коттедж", "здани", "фасад", "разрез", "планировк", "архитектур", "3d", "3д",
@@ -2611,7 +3318,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
     const QJsonObject &arguments = dec.effectiveArgs;
 
     auto dispatch = [&]() -> QJsonObject {
-        if (toolName == QLatin1String("enable_tool_group")) {
+        if (toolName == QLatin1String("enable_tool_group") || toolName == QLatin1String("request_tool_group")) {
             const QJsonArray reqGroups = arguments.value("groups").toArray();
             const QStringList validAll = allToolGroupIds();
             QJsonArray activated;
@@ -2694,6 +3401,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("audit_project_consistency") ||
             toolName == QLatin1String("build_dwg_drawing") ||
             toolName == QLatin1String("build_dwg_from_twin") ||
+            toolName == QLatin1String("build_project_package_from_twin") ||
             toolName == QLatin1String("project_2d_elevations_and_sections") ||
             toolName == QLatin1String("extract_twin_from_dwg") ||
             toolName == QLatin1String("propagate_project_changes") ||
@@ -2938,6 +3646,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);
     if (toolName == QStringLiteral("build_dwg_drawing")) return AiDwgEngine::buildDwgDrawing(workerArgs);
     if (toolName == QStringLiteral("build_dwg_from_twin")) return execBuildDwgFromTwinTool(workerArgs);
+    if (toolName == QStringLiteral("build_project_package_from_twin")) return execBuildProjectPackageFromTwinTool(workerArgs);
     if (toolName == QStringLiteral("project_2d_elevations_and_sections")) return execProjectElevationsAndSectionsTool(workerArgs);
     if (toolName == QStringLiteral("extract_twin_from_dwg")) return execExtractTwinFromDwgTool(workerArgs);
     if (toolName == QStringLiteral("propagate_project_changes")) return execPropagateProjectChangesTool(workerArgs);

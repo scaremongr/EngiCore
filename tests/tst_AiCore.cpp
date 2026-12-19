@@ -317,6 +317,7 @@ private slots:
     void testCadx01Universal2dQualityInvariants();
     void testEval01MetricsStoreBaselinesCustomCasesAndCli();
     void testCliSubscriptionBackendAndMcp();
+    void testQuota03ToolCatalogBudgetAndDigests();
     void testPlot01To04MultiLayoutPlotSettingsPdfAndStitch();
 void testBench01To03CadHardMultiviewSurgicalEditAndPresets();
 void testOrch03BenchHouseVerticalSliceEvalAndScoring();
@@ -10431,6 +10432,7 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QCOMPARE(d2.textDelta, QStringLiteral("Calling tool. "));
         const auto d3 = acc.feedStdoutLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"<tool_call>{\\\"name\\\":\\\"get_context\\\",\\\"arguments\\\":{}}</tool_call>\"}}}\n");
         QVERIFY(!d3.textDelta.contains(QStringLiteral("<tool_call>")));
+        acc.feedStdoutLine("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-sess-123\"}\n");
         acc.feedStdoutLine("{\"type\":\"result\",\"subtype\":\"success\",\"total_cost_usd\":0.012,\"usage\":{\"input_tokens\":50,\"output_tokens\":25,\"cache_read_input_tokens\":10}}\n");
         const AiLlmResponse resp = acc.finalizeResponse(0, QString(), QStringLiteral("claude.exe"));
         QVERIFY(resp.ok);
@@ -10442,6 +10444,7 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QCOMPARE(resp.usage.completionTokens, 25);
         QCOMPARE(resp.usage.cachedTokens, 10);
         QVERIFY(qAbs(resp.usage.costUsd - 0.012) < 1e-6);
+        QCOMPARE(resp.cliSessionId, QStringLiteral("claude-sess-123"));
         QCOMPARE(resp.rawAssistantMessage.value(QStringLiteral("tool_calls")).toArray().size(), 1);
     }
 
@@ -10449,6 +10452,7 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
     {
         AiCliSubscriptionBackend::StreamAccumulator codexAcc;
         codexAcc.provider = AiProviderType::CodexCli;
+        codexAcc.feedStdoutLine("{\"type\":\"thread.started\",\"thread_id\":\"codex-thread-456\"}\n");
         codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"summary\":[{\"text\":\"Step 1: plan knife profile\"}]}}\n");
         codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Начерчу охотничий нож.\"}}\n");
         codexAcc.feedStdoutLine("{\"type\":\"item.completed\",\"item\":{\"id\":\"r2\",\"type\":\"reasoning\",\"text\":\"Step 2: emit tool call\"}}\n");
@@ -10464,6 +10468,68 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QVERIFY(resp.reasoning.contains(QStringLiteral("Step 2: emit tool call")));
         QCOMPARE(resp.usage.cachedTokens, 20);
         QCOMPARE(resp.usage.totalTokens, 95);
+        QCOMPARE(resp.cliSessionId, QStringLiteral("codex-thread-456"));
+    }
+
+    // QUOTA01: stateful CLI arguments + compact delta prompt (no system instructions / tool catalog).
+    {
+        AiProviderProfile codexP;
+        codexP.provider = AiProviderType::CodexCli;
+        codexP.model = QStringLiteral("auto");
+        AiProviderProfile claudeP;
+        claudeP.provider = AiProviderType::ClaudeCli;
+
+        const QStringList codexTestArgs = AiCliSubscriptionBackend::buildArguments(codexP, true);
+        QVERIFY(codexTestArgs.contains(QStringLiteral("--ephemeral")));
+        QVERIFY(!codexTestArgs.contains(QStringLiteral("resume")));
+        const QStringList claudeTestArgs = AiCliSubscriptionBackend::buildArguments(claudeP, true);
+        QVERIFY(claudeTestArgs.contains(QStringLiteral("--no-session-persistence")));
+        QVERIFY(!claudeTestArgs.contains(QStringLiteral("--resume")));
+
+        const QStringList codexPersistentArgs = AiCliSubscriptionBackend::buildArguments(
+            codexP, false, AiReasoningEffort::Auto, QString(), true);
+        QVERIFY(!codexPersistentArgs.contains(QStringLiteral("--ephemeral")));
+        QCOMPARE(codexPersistentArgs.first(), QStringLiteral("exec"));
+
+        const QStringList codexResumeArgs = AiCliSubscriptionBackend::buildArguments(
+            codexP, false, AiReasoningEffort::Auto, QStringLiteral("thread-abc"), true);
+        QVERIFY(!codexResumeArgs.contains(QStringLiteral("--ephemeral")));
+        QVERIFY(codexResumeArgs.contains(QStringLiteral("resume")));
+        QVERIFY(codexResumeArgs.contains(QStringLiteral("thread-abc")));
+        QCOMPARE(codexResumeArgs.indexOf(QStringLiteral("resume")),
+                 codexResumeArgs.indexOf(QStringLiteral("exec")) + 1);
+        QVERIFY(codexResumeArgs.indexOf(QStringLiteral("resume")) < codexResumeArgs.indexOf(QStringLiteral("--json")));
+
+        const QStringList claudeResumeArgs = AiCliSubscriptionBackend::buildArguments(
+            claudeP, false, AiReasoningEffort::Auto, QStringLiteral("sess-xyz"), true);
+        QVERIFY(!claudeResumeArgs.contains(QStringLiteral("--no-session-persistence")));
+        QVERIFY(claudeResumeArgs.contains(QStringLiteral("--resume")));
+        QVERIFY(claudeResumeArgs.contains(QStringLiteral("sess-xyz")));
+
+        const QStringList claudePersistentArgs = AiCliSubscriptionBackend::buildArguments(
+            claudeP, false, AiReasoningEffort::Auto, QString(), true);
+        QVERIFY(!claudePersistentArgs.contains(QStringLiteral("--no-session-persistence")));
+        QVERIFY(!claudePersistentArgs.contains(QStringLiteral("--resume")));
+
+        const QJsonArray delta{
+            QJsonObject{{"role", "tool"}, {"name", "manage_dwg_plot_style"}, {"tool_call_id", "c1"}, {"content", "NEW_TOOL_RESULT"}},
+            QJsonObject{{"role", "user"}, {"content", "NEW_USER_TEXT"}},
+            QJsonObject{{"role", "system"}, {"content", "MUST_NOT_BE_RESENT_SYS"}}
+        };
+        const QString deltaPrompt = AiCliSubscriptionBackend::buildDeltaPromptForCli(delta, false);
+        QVERIFY(deltaPrompt.contains(QStringLiteral("NEW_TOOL_RESULT")));
+        QVERIFY(deltaPrompt.contains(QStringLiteral("NEW_USER_TEXT")));
+        QVERIFY(!deltaPrompt.contains(QStringLiteral("MUST_NOT_BE_RESENT_SYS")));
+        QVERIFY(!deltaPrompt.contains(QStringLiteral("You are CAD engineer.")));
+        QVERIFY(!deltaPrompt.contains(QStringLiteral("ДОСТУПНЫЕ ИНСТРУМЕНТЫ AICORE")));
+        QVERIFY(!deltaPrompt.contains(QStringLiteral("<tool_call>")));
+        // Incremental prompt must be much smaller than the full system+tools prompt.
+        QVERIFY(deltaPrompt.size() < cliPrompt.size());
+        qInfo().noquote() << QStringLiteral("QUOTA01 delta prompt: %1 chars vs full CLI prompt: %2 chars (history+system+tools)")
+                                 .arg(deltaPrompt.size()).arg(cliPrompt.size());
+        QVERIFY(!cliPrompt.contains(QStringLiteral("MUST_NOT_BE_RESENT_SYS")));
+        QVERIFY(AiCliSubscriptionBackend::buildDeltaPromptForCli(delta, true) ==
+                AiCliSubscriptionBackend::buildPromptForCli(msgsWithImage, sampleTools, true));
     }
 
     // AiEvalStore::deleteRun removes run directory + index entry, and blocks path traversal
@@ -10509,6 +10575,79 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
 
     // 3. Synthetic .cmd mock scripts roundtrip with AiLlmClient (testConnection, sendChat + streaming + tool_call, fetchModels, abort)
 #ifdef Q_OS_WIN
+    // QUOTA01: failed resume triggers exactly ONE cold-start fallback with the full prompt.
+    {
+        const QString resumeMock = tmp.filePath(QStringLiteral("mock_codex_resume_fallback.cmd"));
+        const QString resumeLog = tmp.filePath(QStringLiteral("mock_codex_resume_fallback.log"));
+        QFile::remove(resumeLog);
+        {
+            QFile f(resumeMock);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QString script =
+                QStringLiteral("@echo off\r\n"
+                               "setlocal EnableExtensions\r\n"
+                               "set \"ARGS=%*\"\r\n"
+                               ">>\"%1\" echo %ARGS%\r\n"
+                               "echo %ARGS%| findstr /I /C:\"resume\" >nul\r\n"
+                               "if not errorlevel 1 (\r\n"
+                               "  >>\"%1\" echo RESUME_FAIL\r\n"
+                               "  echo {\"type\":\"error\",\"message\":\"thread not found: old-thread-abc\"}\r\n"
+                               "  exit /b 1\r\n"
+                               ")\r\n"
+                               ">>\"%1\" echo COLD_OK\r\n"
+                               "echo {\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-777\"}\r\n"
+                               "echo {\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"fallback ok\"}}\r\n")
+                    .arg(resumeLog);
+            f.write(script.toUtf8());
+        }
+        AiProviderProfile resumeProf;
+        resumeProf.id = QStringLiteral("quota01_resume_mock");
+        resumeProf.displayName = QStringLiteral("QUOTA01 resume mock");
+        resumeProf.provider = AiProviderType::CodexCli;
+        resumeProf.model = QStringLiteral("auto");
+        resumeProf.baseUrl = resumeMock;
+
+        AiLlmClient resumeClient;
+        bool finished = false;
+        int finishCount = 0;
+        AiLlmResponse finalResp;
+        QObject::connect(&resumeClient, &AiLlmClient::chatFinished, &resumeClient,
+                         [&](const AiLlmResponse &r) {
+                             ++finishCount;
+                             finalResp = r;
+                             finished = true;
+                         });
+        const QJsonArray fullMessages{
+            QJsonObject{{"role", "system"}, {"content", "QUOTA01_FULL_SYSTEM_PROMPT"}},
+            QJsonObject{{"role", "user"}, {"content", "Initial request"}},
+            QJsonObject{{"role", "assistant"}, {"content", "Partial answer"}},
+            QJsonObject{{"role", "user"}, {"content", "QUOTA01_FULL_HISTORY"}},
+            QJsonObject{{"role", "user"}, {"content", "QUOTA01_NEW_DELTA"}}
+        };
+        AiChatOptions resumeOpts;
+        resumeOpts.cliStatefulSession = true;
+        resumeOpts.cliResumeSessionId = QStringLiteral("old-thread-abc");
+        resumeOpts.cliSentMessageCount = 4;
+        resumeOpts.cliDeltaMessages = QJsonArray{QJsonObject{{"role", "user"}, {"content", "QUOTA01_NEW_DELTA"}}};
+        resumeClient.sendChat(resumeProf, fullMessages, sampleTools, resumeOpts);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 30000);
+        QCOMPARE(finishCount, 1);
+        QVERIFY2(finalResp.ok, qPrintable(finalResp.error));
+        QVERIFY(finalResp.cliUsedResumeFallback);
+        QCOMPARE(finalResp.content, QStringLiteral("fallback ok"));
+        QCOMPARE(finalResp.cliSessionId, QStringLiteral("fresh-thread-777"));
+
+        QFile lf(resumeLog);
+        QVERIFY(lf.open(QIODevice::ReadOnly));
+        const QString logText = QString::fromLocal8Bit(lf.readAll());
+        QVERIFY2(logText.contains(QStringLiteral("RESUME_FAIL")), qPrintable(logText));
+        QVERIFY2(logText.contains(QStringLiteral("COLD_OK")), qPrintable(logText));
+        QCOMPARE(logText.count(QStringLiteral("RESUME_FAIL")), 1);
+        QCOMPARE(logText.count(QStringLiteral("COLD_OK")), 1);
+        QCOMPARE(logText.count(QStringLiteral("--ephemeral")), 0);
+        QCOMPARE(logText.count(QStringLiteral("--json")), 2);
+    }
+
     const QString mockClaudeCmd = tmp.filePath(QStringLiteral("mock_claude.cmd"));
     {
         QFile f(mockClaudeCmd);
@@ -12520,6 +12659,256 @@ void tst_AiCore::testNat01To06NativeCadTools()
     }
 
     QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
+}
+
+void tst_AiCore::testQuota03ToolCatalogBudgetAndDigests()
+{
+    AiAgentService svc;
+    const QJsonArray coreDefs = svc.openAiToolDefinitionsForGroups(true, QSet<QString>{});
+    QStringList coreNames;
+    qint64 coreBytes = 0;
+    for (const QJsonValue &v : coreDefs) {
+        const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+        coreNames.append(fn.value(QStringLiteral("name")).toString());
+        coreBytes += QJsonDocument(fn).toJson(QJsonDocument::Compact).size();
+    }
+    const QStringList movedToUtilities{
+        QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
+        QStringLiteral("wblock_export_dwg"), QStringLiteral("inspect_cad_pattern"),
+        QStringLiteral("run_autocad_script")
+    };
+    for (const QString &name : movedToUtilities) {
+        QVERIFY2(!coreNames.contains(name), qPrintable(QStringLiteral("core catalog still contains %1").arg(name)));
+    }
+    QVERIFY(coreNames.contains(QStringLiteral("request_tool_group")));
+    // The 7 narrow utilities moved to groups while 1 small group-activation alias was added.
+    qInfo().noquote() << QStringLiteral("QUOTA03 core catalog after: %1 tools, %2 compact bytes (before = +7 tools/-1 alias)")
+                             .arg(coreDefs.size()).arg(coreBytes);
+
+    QVERIFY(svc.allToolGroupIds().contains(QStringLiteral("cad_utilities")));
+    QVERIFY(AiAgentService::detectToolGroupsForContext(QStringLiteral("нужен стиль печати .ctb и перья"), QStringList{})
+                .contains(QStringLiteral("cad_utilities")));
+    QVERIFY(AiAgentService::detectToolGroupsForContext(QStringLiteral("выгрузи scr-скрипт"), QStringList{})
+                .contains(QStringLiteral("cad_utilities")));
+    QVERIFY(AiAgentService::detectToolGroupsForContext(QString(), QStringList{QStringLiteral("scr")})
+                .contains(QStringLiteral("cad_utilities")));
+    QVERIFY(AiAgentService::detectToolGroupsForContext(QString(), QStringList{QStringLiteral("ctb")})
+                .contains(QStringLiteral("cad_utilities")));
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+    const QJsonObject activate = svc.executeTool(
+        QStringLiteral("enable_tool_group"),
+        QJsonObject{{QStringLiteral("groups"), QJsonArray{QStringLiteral("cad_utilities")}}}, trusted);
+    QVERIFY2(activate.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(activate).toJson(QJsonDocument::Compact))));
+    const QJsonObject alias = svc.executeTool(
+        QStringLiteral("request_tool_group"),
+        QJsonObject{{QStringLiteral("groups"), QJsonArray{QStringLiteral("cad_utilities")}}}, trusted);
+    QVERIFY2(alias.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(alias).toJson(QJsonDocument::Compact))));
+
+    const QJsonArray groupDefs = svc.openAiToolDefinitionsForGroups(true, QSet<QString>{QStringLiteral("cad_utilities")});
+    QStringList groupNames;
+    for (const QJsonValue &v : groupDefs) {
+        groupNames.append(v.toObject().value(QStringLiteral("function")).toObject()
+                              .value(QStringLiteral("name")).toString());
+    }
+    for (const QString &name : movedToUtilities) {
+        QVERIFY2(groupNames.contains(name), qPrintable(QStringLiteral("cad_utilities must load %1").arg(name)));
+    }
+    {
+        qint64 movedCompactBytes = 0;
+        for (const QJsonValue &v : groupDefs) {
+            const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+            if (movedToUtilities.contains(fn.value(QStringLiteral("name")).toString())) {
+                movedCompactBytes += QJsonDocument(fn).toJson(QJsonDocument::Compact).size();
+            }
+        }
+        qint64 aliasCompactBytes = 0;
+        for (const QJsonValue &v : coreDefs) {
+            const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+            if (fn.value(QStringLiteral("name")).toString() == QLatin1String("request_tool_group")) {
+                aliasCompactBytes = QJsonDocument(fn).toJson(QJsonDocument::Compact).size();
+            }
+        }
+        qInfo().noquote() << QStringLiteral("QUOTA03 core catalog before: %1 tools, %2 compact bytes; delta: -%3 tools, -%4 bytes")
+                                 .arg(coreDefs.size() + 6)
+                                 .arg(coreBytes + movedCompactBytes - aliasCompactBytes)
+                                 .arg(7 - 1)
+                                 .arg(movedCompactBytes - aliasCompactBytes);
+    }
+
+    auto parseObject = [](const QString &raw) {
+        return QJsonDocument::fromJson(raw.toUtf8()).object();
+    };
+    auto reductionAtLeast70 = [](const QString &raw, const QString &compact) {
+        return static_cast<qint64>(compact.toUtf8().size()) * 10 <= static_cast<qint64>(raw.toUtf8().size()) * 3;
+    };
+
+    // 1. manage_dwg_plot_style inspect: 255 pens -> compact summary + up to 10 changed pens.
+    {
+        QJsonArray styles;
+        for (int i = 0; i < 255; ++i) {
+            QJsonObject s{
+                {QStringLiteral("index"), i}, {QStringLiteral("aci"), i + 1},
+                {QStringLiteral("name"), QStringLiteral("Pen_%1").arg(i)},
+                {QStringLiteral("description"), i % 37 == 0 ? QStringLiteral("custom pen %1").arg(i) : QString()},
+                {QStringLiteral("color"), i % 7},
+                {QStringLiteral("screening"), i % 53 == 0 ? 80 : 100},
+                {QStringLiteral("lineweight_mm"), (i % 11 == 0) ? 0.35 : 0.0},
+                {QStringLiteral("padding"), QString(180, QLatin1Char('x'))}
+            };
+            if (i % 41 == 0) s.insert(QStringLiteral("rgb"), QJsonArray{10, 20, 30});
+            styles.append(s);
+        }
+        const QJsonObject payload{
+            {QStringLiteral("kind"), QStringLiteral("ctb")},
+            {QStringLiteral("description"), QStringLiteral("Synthetic CTB")},
+            {QStringLiteral("scale_factor"), 1.0},
+            {QStringLiteral("apply_factor"), false},
+            {QStringLiteral("styles_count"), 255},
+            {QStringLiteral("styles"), styles}
+        };
+        const QString raw = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("ok"), true},
+                                                                       {QStringLiteral("result"), payload}})
+                                                   .toJson(QJsonDocument::Compact));
+        const QString compact = AiContextCompactor::compactToolResultForHistory(
+            QStringLiteral("manage_dwg_plot_style"), raw, 32000);
+        QVERIFY2(compact.toUtf8().size() <= 32000, "plot style digest exceeds history budget");
+        QVERIFY2(reductionAtLeast70(raw, compact), "plot style digest must reduce raw size > 70%");
+        qInfo().noquote() << QStringLiteral("QUOTA03 plot_style digest: %1 -> %2 chars").arg(raw.size()).arg(compact.size());
+        const QJsonObject res = parseObject(compact).value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("kind")).toString(), QStringLiteral("ctb"));
+        QCOMPARE(res.value(QStringLiteral("description")).toString(), QStringLiteral("Synthetic CTB"));
+        QCOMPARE(res.value(QStringLiteral("scale_factor")).toDouble(), 1.0);
+        QCOMPARE(res.value(QStringLiteral("apply_factor")).toBool(true), false);
+        QCOMPARE(res.value(QStringLiteral("styles_count")).toInt(), 255);
+        QVERIFY(res.value(QStringLiteral("styles")).toArray().size() <= 10);
+        QCOMPARE(res.value(QStringLiteral("truncated")).toBool(), true);
+    }
+
+    // 2. extract_dwg_data: >24 KB JSON -> metadata + first 20 rows + rows_truncated.
+    {
+        QJsonArray rows;
+        for (int i = 0; i < 320; ++i) {
+            QJsonObject r{
+                {QStringLiteral("id"), i}, {QStringLiteral("layer"), QStringLiteral("IR_WALL")},
+                {QStringLiteral("entity"), QStringLiteral("LINE")},
+                {QStringLiteral("length"), 123.45 + i}, {QStringLiteral("area"), i * 0.5},
+                {QStringLiteral("x"), i * 3.3}, {QStringLiteral("y"), i * 4.4},
+                {QStringLiteral("handle"), QStringLiteral("H%1").arg(i, 5, 16, QLatin1Char('0'))},
+                {QStringLiteral("note"), QString(120, QLatin1Char('y'))}
+            };
+            rows.append(r);
+        }
+        const QJsonObject payload{
+            {QStringLiteral("columns"), QJsonArray{QStringLiteral("id"), QStringLiteral("layer"), QStringLiteral("entity"),
+                                                    QStringLiteral("length"), QStringLiteral("area"), QStringLiteral("x"),
+                                                    QStringLiteral("y"), QStringLiteral("handle"), QStringLiteral("note")}},
+            {QStringLiteral("rows"), rows},
+            {QStringLiteral("row_count"), 320},
+            {QStringLiteral("total_length"), 987654.0},
+            {QStringLiteral("total_area"), 12345.0},
+            {QStringLiteral("groups"), QJsonArray{QJsonObject{{QStringLiteral("key"), QStringLiteral("IR_WALL")},
+                                                               {QStringLiteral("count"), 320}}}},
+            {QStringLiteral("output_csv_path"), QStringLiteral("C:/tmp/extract.csv")},
+            {QStringLiteral("output_json_path"), QStringLiteral("C:/tmp/extract.json")}
+        };
+        const QString raw = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("ok"), true},
+                                                                       {QStringLiteral("result"), payload}})
+                                                   .toJson(QJsonDocument::Compact));
+        QVERIFY(raw.toUtf8().size() > 24 * 1024);
+        const QString compact = AiContextCompactor::compactToolResultForHistory(
+            QStringLiteral("extract_dwg_data"), raw, 32000);
+        QVERIFY2(compact.toUtf8().size() <= 32000, "extract digest exceeds history budget");
+        QVERIFY2(reductionAtLeast70(raw, compact), "extract digest must reduce raw size > 70%");
+        qInfo().noquote() << QStringLiteral("QUOTA03 extract_dwg_data digest: %1 -> %2 chars").arg(raw.size()).arg(compact.size());
+        const QJsonObject res = parseObject(compact).value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("rows")).toArray().size(), 20);
+        QCOMPARE(res.value(QStringLiteral("row_count")).toInt(), 320);
+        QCOMPARE(res.value(QStringLiteral("rows_truncated")).toBool(), true);
+        QCOMPARE(res.value(QStringLiteral("total_length")).toDouble(), 987654.0);
+        QCOMPARE(res.value(QStringLiteral("total_area")).toDouble(), 12345.0);
+        QVERIFY(res.contains(QStringLiteral("columns")));
+        QVERIFY(res.contains(QStringLiteral("groups")));
+        QCOMPARE(res.value(QStringLiteral("output_csv_path")).toString(), QStringLiteral("C:/tmp/extract.csv"));
+        QCOMPARE(res.value(QStringLiteral("output_json_path")).toString(), QStringLiteral("C:/tmp/extract.json"));
+    }
+
+    // 3. package_dwg_etransmit: compact ZIP summary, capped missing refs/warnings, no manifest blob.
+    {
+        QJsonArray missing;
+        for (int i = 0; i < 45; ++i) missing.append(QStringLiteral("C:/very/long/missing/reference/path_%1.dwg").arg(i));
+        QJsonArray warnings;
+        for (int i = 0; i < 40; ++i) warnings.append(QStringLiteral("warning %1").arg(i));
+        QJsonArray rewritten;
+        for (int i = 0; i < 25; ++i) rewritten.append(QStringLiteral("xref_%1").arg(i));
+        QJsonArray bound;
+        for (int i = 0; i < 3; ++i) bound.append(QStringLiteral("bound_%1").arg(i));
+        const QJsonObject payload{
+            {QStringLiteral("output_zip_path"), QStringLiteral("C:/tmp/pkg.zip")},
+            {QStringLiteral("size_bytes"), 1234567},
+            {QStringLiteral("files_count"), 17},
+            {QStringLiteral("missing_references_count"), 45},
+            {QStringLiteral("missing_references"), missing},
+            {QStringLiteral("rewritten_xrefs"), rewritten},
+            {QStringLiteral("bound_xrefs"), bound},
+            {QStringLiteral("warnings"), warnings},
+            {QStringLiteral("manifest"), QString(90000, QLatin1Char('m'))}
+        };
+        const QString raw = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("ok"), true},
+                                                                       {QStringLiteral("result"), payload}})
+                                                   .toJson(QJsonDocument::Compact));
+        const QString compact = AiContextCompactor::compactToolResultForHistory(
+            QStringLiteral("package_dwg_etransmit"), raw, 32000);
+        QVERIFY(compact.toUtf8().size() <= 32000);
+        QVERIFY2(reductionAtLeast70(raw, compact), "etransmit digest must reduce raw size > 70%");
+        qInfo().noquote() << QStringLiteral("QUOTA03 etransmit digest: %1 -> %2 chars").arg(raw.size()).arg(compact.size());
+        const QJsonObject res = parseObject(compact).value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("output_zip_path")).toString(), QStringLiteral("C:/tmp/pkg.zip"));
+        QCOMPARE(res.value(QStringLiteral("size_bytes")).toInt(), 1234567);
+        QCOMPARE(res.value(QStringLiteral("files_count")).toInt(), 17);
+        QCOMPARE(res.value(QStringLiteral("missing_references_count")).toInt(), 45);
+        QVERIFY(res.value(QStringLiteral("missing_references")).toArray().size() <= 20);
+        QVERIFY(res.value(QStringLiteral("warnings")).toArray().size() <= 15);
+        QCOMPARE(res.value(QStringLiteral("rewritten_xrefs")).toArray().size(), 25);
+        QCOMPARE(res.value(QStringLiteral("bound_xrefs")).toArray().size(), 3);
+        QVERIFY(!res.contains(QStringLiteral("manifest")));
+    }
+
+    // 4. build_project_package_from_twin: compact table preserves summary/collision counters.
+    {
+        QJsonArray generated;
+        for (int i = 0; i < 12; ++i) generated.append(QStringLiteral("C:/tmp/out/sheet_%1.dwg").arg(i));
+        QJsonArray warnings;
+        for (int i = 0; i < 40; ++i) warnings.append(QStringLiteral("warn %1").arg(i));
+        const QJsonObject payload{
+            {QStringLiteral("generated_files"), generated},
+            {QStringLiteral("sheets_count"), 12},
+            {QStringLiteral("pdf_album_path"), QStringLiteral("C:/tmp/out/album.pdf")},
+            {QStringLiteral("ifc_path"), QStringLiteral("C:/tmp/out/model.ifc")},
+            {QStringLiteral("sync_status"), QStringLiteral("IN_SYNC")},
+            {QStringLiteral("validation_errors"), QJsonArray()},
+            {QStringLiteral("warnings"), warnings},
+            {QStringLiteral("elapsed_ms"), 3210},
+            {QStringLiteral("collision_counts"), QJsonObject{{QStringLiteral("clearance_clashes"), 0},
+                                                              {QStringLiteral("unresolved_annotations"), 0}}},
+            {QStringLiteral("unused_blob"), QString(60000, QLatin1Char('z'))}
+        };
+        const QString raw = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("ok"), true},
+                                                                       {QStringLiteral("result"), payload}})
+                                                   .toJson(QJsonDocument::Compact));
+        const QString compact = AiContextCompactor::compactToolResultForHistory(
+            QStringLiteral("build_project_package_from_twin"), raw, 32000);
+        QVERIFY(compact.toUtf8().size() <= 32000);
+        const QJsonObject res = parseObject(compact).value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("sheets_count")).toInt(), 12);
+        QCOMPARE(res.value(QStringLiteral("sync_status")).toString(), QStringLiteral("IN_SYNC"));
+        QCOMPARE(res.value(QStringLiteral("collision_counts")).toObject()
+                     .value(QStringLiteral("clearance_clashes")).toInt(), 0);
+        QVERIFY(res.value(QStringLiteral("warnings")).toArray().size() <= 30);
+        QVERIFY(!res.contains(QStringLiteral("unused_blob")));
+    }
 }
 
 QTEST_MAIN(tst_AiCore)

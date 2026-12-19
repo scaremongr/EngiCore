@@ -404,6 +404,117 @@ AiRectMm annotationBoxAt(const AiPoint2dMm &center, double wMm, double hMm, cons
     };
 }
 
+void resolveSpecialSymbolOverlaps(AiLayout2dScene &scene, double scaleDenom)
+{
+    const double effScale = std::max(1.0, scaleDenom);
+    QList<AiRectMm> fixedObstacles;
+    for (const AiBoundaryElement2d &b : scene.boundaries) {
+        for (const QList<AiPoint2dMm> &poly : b.resolvedPolygonsMm) {
+            const AiRectMm r = polygonBounds(poly);
+            if (r.isValid()) fixedObstacles.append(inflateRect(r, 0.8 * effScale));
+        }
+    }
+    for (const AiDimensionChain2d &dc : scene.dimensionChains) {
+        if (dc.stationsMm.size() < 2) continue;
+        const double s0 = dc.stationsMm.first();
+        const double s1 = dc.stationsMm.last();
+        const double halfBand = 2.5 * effScale;
+        if (dc.orientation == QLatin1String("horizontal")) {
+            fixedObstacles.append(AiRectMm{s0, dc.resolvedOffsetCoordMm - halfBand, s1, dc.resolvedOffsetCoordMm + halfBand});
+        } else {
+            fixedObstacles.append(AiRectMm{dc.resolvedOffsetCoordMm - halfBand, s0, dc.resolvedOffsetCoordMm + halfBand, s1});
+        }
+    }
+    for (const AiLayoutSpecialElement2d &sp : scene.specialElements) {
+        if (sp.kind != QLatin1String("symbol") && sp.boundsMm.isValid()) {
+            fixedObstacles.append(sp.boundsMm);
+        }
+    }
+
+    const double pad = 0.8 * effScale;
+    QList<AiRectMm> placedSymbolBoxes;
+    for (AiLayoutSpecialElement2d &sp : scene.specialElements) {
+        if (sp.kind != QLatin1String("symbol") || !sp.boundsMm.isValid()) continue;
+        const AiRectMm origBox = sp.boundsMm;
+        const AiPoint2dMm origCenter{(origBox.minX + origBox.maxX) * 0.5, (origBox.minY + origBox.maxY) * 0.5};
+        AiPoint2dMm basePos = origCenter;
+        const QJsonArray posArr = sp.props.value(QStringLiteral("pos")).toArray();
+        if (posArr.size() >= 2) {
+            basePos = AiPoint2dMm{posArr.at(0).toDouble(), posArr.at(1).toDouble()};
+        }
+        const double dx0 = basePos.xMm - origCenter.xMm;
+        const double dy0 = basePos.yMm - origCenter.yMm;
+        const double wMm = origBox.widthMm();
+        const double hMm = origBox.depthMm();
+
+        auto boxFor = [&](const AiPoint2dMm &pos) {
+            return AiRectMm{pos.xMm - dx0 + origBox.minX - origCenter.xMm,
+                            pos.yMm - dy0 + origBox.minY - origCenter.yMm,
+                            pos.xMm - dx0 + origBox.maxX - origCenter.xMm,
+                            pos.yMm - dy0 + origBox.maxY - origCenter.yMm};
+        };
+        auto penaltyFor = [&](const AiPoint2dMm &pos) {
+            const AiRectMm box = boxFor(pos);
+            double fixedArea = 0.0;
+            for (const AiRectMm &obs : fixedObstacles) fixedArea += rectOverlapArea(box, obs);
+            double symbolArea = 0.0;
+            for (const AiRectMm &pb : placedSymbolBoxes) symbolArea += rectOverlapArea(box, inflateRect(pb, pad));
+            return fixedArea * 1.0e9 + symbolArea * 2.0e9 + pointDist(pos, basePos) * 0.001;
+        };
+
+        AiPoint2dMm bestPos = basePos;
+        double bestPenalty = penaltyFor(basePos);
+        if (bestPenalty > 1e-3) {
+            const double baseStep = std::max(1.6 * effScale, std::max(wMm, hMm) * 0.45);
+            const int dirCount = 16;
+            double dirs[16][2];
+            for (int d = 0; d < dirCount; ++d) {
+                const double ang = (2.0 * 3.14159265358979323846 * d) / dirCount;
+                dirs[d][0] = std::cos(ang);
+                dirs[d][1] = std::sin(ang);
+            }
+            for (int ring = 1; ring <= 64; ++ring) {
+                const double rDist = baseStep * static_cast<double>(ring);
+                for (int d = 0; d < dirCount; ++d) {
+                    const AiPoint2dMm cand{basePos.xMm + dirs[d][0] * rDist, basePos.yMm + dirs[d][1] * rDist};
+                    const AiRectMm candBox = boxFor(cand);
+                    bool hits = false;
+                    for (const AiRectMm &obs : fixedObstacles) {
+                        if (rectOverlapArea(candBox, obs) > 0.01) { hits = true; break; }
+                    }
+                    if (!hits) {
+                        for (const AiRectMm &pb : placedSymbolBoxes) {
+                            if (rectOverlapArea(candBox, inflateRect(pb, pad)) > 0.01) { hits = true; break; }
+                        }
+                    }
+                    if (!hits) {
+                        const double pen = penaltyFor(cand);
+                        if (pen + 1e-6 < bestPenalty) {
+                            bestPenalty = pen;
+                            bestPos = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if (pointDist(bestPos, basePos) > 0.5) {
+            const double dx = bestPos.xMm - basePos.xMm;
+            const double dy = bestPos.yMm - basePos.yMm;
+            if (!sp.props.contains(QStringLiteral("leader_from"))) {
+                sp.props.insert(QStringLiteral("leader_from"), QJsonArray{basePos.xMm, basePos.yMm});
+            }
+            sp.props.insert(QStringLiteral("pos"), QJsonArray{bestPos.xMm, bestPos.yMm});
+            sp.props.insert(QStringLiteral("auto_repositioned"), true);
+            sp.boundsMm = AiRectMm{origBox.minX + dx, origBox.minY + dy, origBox.maxX + dx, origBox.maxY + dy};
+        }
+        placedSymbolBoxes.append(sp.boundsMm);
+    }
+    bool init = scene.contentBoundsMm.isValid();
+    for (const AiLayoutSpecialElement2d &sp : scene.specialElements) {
+        if (sp.boundsMm.isValid()) includeRect(scene.contentBoundsMm, sp.boundsMm, init);
+    }
+}
+
 } // namespace
 
 QJsonObject AiDatumLine2d::toJson() const
@@ -669,6 +780,8 @@ QJsonObject AiAnnotationItem2d::toJson() const
         {QStringLiteral("use_leader_if_moved"), useLeaderIfMoved},
         {QStringLiteral("moved"), moved},
         {QStringLiteral("collision_free"), collisionFree},
+        {QStringLiteral("estimated_width_mm"), estimatedWidthMm},
+        {QStringLiteral("estimated_height_mm"), estimatedHeightMm},
         {QStringLiteral("hidden"), hidden}
     };
     if (!meta.isEmpty()) {
@@ -1280,7 +1393,8 @@ void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
                                         const AiSheetOverrides *overrides,
                                         const QString &sheetLayoutName,
                                         int *movedCountOut,
-                                        int *unresolvedCountOut)
+                                        int *unresolvedCountOut,
+                                        const QList<AiLayoutSpecialElement2d> *specialElements)
 {
     int movedCount = 0;
     int unresolvedCount = 0;
@@ -1306,6 +1420,13 @@ void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
             hardObstacles.append(AiRectMm{s0, dc.resolvedOffsetCoordMm - halfBand, s1, dc.resolvedOffsetCoordMm + halfBand});
         } else {
             hardObstacles.append(AiRectMm{dc.resolvedOffsetCoordMm - halfBand, s0, dc.resolvedOffsetCoordMm + halfBand, s1});
+        }
+    }
+    if (specialElements) {
+        for (const AiLayoutSpecialElement2d &sp : *specialElements) {
+            if (sp.boundsMm.isValid()) {
+                hardObstacles.append(inflateRect(sp.boundsMm, 0.4 * effScale));
+            }
         }
     }
 
@@ -1347,66 +1468,92 @@ void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
 
         const double wMm = estimateAnnotationWidthMm(ann, effScale);
         const double hMm = estimateAnnotationHeightMm(ann, effScale);
+        // Persist the estimated bbox so downstream consumers/tests use the same geometry as the placer.
+        ann.estimatedWidthMm = wMm;
+        ann.estimatedHeightMm = hMm;
 
-        auto scoreCandidate = [&](const AiPoint2dMm &cand, double &penaltyOut) {
-            const AiRectMm box = annotationBoxAt(cand, wMm, hMm, ann.style);
-            double pen = 0.0;
+        auto hardOverlap = [&](const AiRectMm &box) {
             for (const AiRectMm &obs : hardObstacles) {
-                pen += rectOverlapArea(box, obs) * 10.0;
+                if (rectOverlapArea(box, obs) > 0.01) return true;
             }
+            return false;
+        };
+        auto labelOverlap = [&](const AiRectMm &box) {
             for (const AiRectMm &pb : placedLabelBoxes) {
-                pen += rectOverlapArea(box, inflateRect(pb, pad)) * 12.0;
+                if (rectOverlapArea(box, inflateRect(pb, pad)) > 0.01) return true;
             }
-            for (const AiRectMm &so : softObstacles) {
-                pen += rectOverlapArea(box, so) * 0.5;
-            }
+            return false;
+        };
+        auto scoreCandidate = [&](const AiPoint2dMm &cand) {
+            const AiRectMm box = annotationBoxAt(cand, wMm, hMm, ann.style);
+            double hardArea = 0.0;
+            for (const AiRectMm &obs : hardObstacles) hardArea += rectOverlapArea(box, obs);
+            double labelArea = 0.0;
+            for (const AiRectMm &pb : placedLabelBoxes) labelArea += rectOverlapArea(box, inflateRect(pb, pad));
+            double softArea = 0.0;
+            for (const AiRectMm &so : softObstacles) softArea += rectOverlapArea(box, so);
+            double confOverflow = 0.0;
             if (ann.hasConfinement && ann.confinementBoundsMm.isValid()) {
                 const AiRectMm &conf = ann.confinementBoundsMm;
-                if (box.minX < conf.minX) pen += (conf.minX - box.minX) * 5000.0;
-                if (box.maxX > conf.maxX) pen += (box.maxX - conf.maxX) * 5000.0;
-                if (box.minY < conf.minY) pen += (conf.minY - box.minY) * 5000.0;
-                if (box.maxY > conf.maxY) pen += (box.maxY - conf.maxY) * 5000.0;
+                confOverflow += std::max(0.0, conf.minX - box.minX);
+                confOverflow += std::max(0.0, box.maxX - conf.maxX);
+                confOverflow += std::max(0.0, conf.minY - box.minY);
+                confOverflow += std::max(0.0, box.maxY - conf.maxY);
             }
-            penaltyOut = pen;
+            // Collision avoidance strictly dominates: any overlap with geometry or another label is
+            // orders of magnitude worse than leaving the soft confinement area or a clearance zone.
+            return hardArea * 1.0e9 + labelArea * 2.0e9 + softArea * 1.0 +
+                   confOverflow * 100.0 + pointDist(cand, basePt) * 0.001;
         };
 
         AiPoint2dMm bestPt = basePt;
-        double bestPenalty = std::numeric_limits<double>::infinity();
-        scoreCandidate(basePt, bestPenalty);
+        double bestPenalty = scoreCandidate(basePt);
+        const bool baseFree = !hardOverlap(annotationBoxAt(basePt, wMm, hMm, ann.style)) &&
+                              !labelOverlap(annotationBoxAt(basePt, wMm, hMm, ann.style));
 
-        if (bestPenalty > 1e-3) {
-            const double baseStep = std::max(2.2 * effScale, std::min(wMm, hMm) * 0.45);
-            const double dirs[8][2] = {
-                {1.0, 0.0}, {0.0, 1.0}, {-1.0, 0.0}, {0.0, -1.0},
-                {0.707, 0.707}, {-0.707, 0.707}, {-0.707, -0.707}, {0.707, -0.707}
-            };
-            for (int ring = 1; ring <= 6 && bestPenalty > 1e-3; ++ring) {
+        if (!baseFree) {
+            // Deterministic 16-direction spiral through nearest free positions. The step scales with
+            // label height (not its full width), so dense sheets get many compact candidates.
+            const double baseStep = std::max(1.6 * effScale, std::max(1.0, hMm) * 0.55);
+            const int dirCount = 16;
+            double dirs[16][2];
+            for (int d = 0; d < dirCount; ++d) {
+                const double ang = (2.0 * 3.14159265358979323846 * d) / dirCount;
+                dirs[d][0] = std::cos(ang);
+                dirs[d][1] = std::sin(ang);
+            }
+            for (int ring = 1; ring <= 72; ++ring) {
                 const double rDist = baseStep * static_cast<double>(ring);
-                for (int d = 0; d < 8; ++d) {
+                for (int d = 0; d < dirCount; ++d) {
                     const AiPoint2dMm cand{basePt.xMm + dirs[d][0] * rDist, basePt.yMm + dirs[d][1] * rDist};
-                    double pen = 0.0;
-                    scoreCandidate(cand, pen);
-                    if (pen + 1e-3 < bestPenalty) {
+                    const AiRectMm candBox = annotationBoxAt(cand, wMm, hMm, ann.style);
+                    const bool free = !hardOverlap(candBox) && !labelOverlap(candBox);
+                    if (!free && ring > 8) continue; // only track colliding fallbacks near the base
+                    const double pen = scoreCandidate(cand);
+                    if (pen + 1e-6 < bestPenalty) {
                         bestPenalty = pen;
                         bestPt = cand;
-                        if (bestPenalty <= 1e-3) {
-                            break;
-                        }
                     }
                 }
             }
         }
 
+        const AiRectMm finalBox = annotationBoxAt(bestPt, wMm, hMm, ann.style);
         ann.placedPosMm = bestPt;
         ann.moved = (pointDist(bestPt, basePt) > 1.0);
-        ann.collisionFree = (bestPenalty < 1.0);
+        ann.collisionFree = !hardOverlap(finalBox) && !labelOverlap(finalBox);
         if (ann.moved) {
             ++movedCount;
+            if (ann.useLeaderIfMoved) {
+                // Tight placement: keep the callout anchored at preferredPosMm and emit a short leader.
+                ann.meta.insert(QStringLiteral("leader_short"),
+                                pointDist(bestPt, basePt) > 1.6 * std::max(wMm, hMm));
+            }
         }
         if (!ann.collisionFree) {
             ++unresolvedCount;
         }
-        placedLabelBoxes.append(annotationBoxAt(bestPt, wMm, hMm, ann.style));
+        placedLabelBoxes.append(finalBox);
     }
 
     if (movedCountOut) {
@@ -1415,6 +1562,15 @@ void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
     if (unresolvedCountOut) {
         *unresolvedCountOut = unresolvedCount;
     }
+}
+
+AiRectMm AiLayout2dEngine::annotationBoundsMm(const AiAnnotationItem2d &ann, double scaleDenom)
+{
+    const double effScale = std::max(1.0, scaleDenom);
+    return annotationBoxAt(ann.placedPosMm,
+                           estimateAnnotationWidthMm(ann, effScale),
+                           estimateAnnotationHeightMm(ann, effScale),
+                           ann.style);
 }
 
 void AiLayout2dEngine::computeSheetComposition(const AiRectMm &totalModelBoundsMm,
@@ -1613,6 +1769,8 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
     double passScale = probeSheet.resolvedScaleDenom;
 
     layoutDimensionChains(scene.dimensionChains, scene.contentBoundsMm, passScale);
+    resolveSpecialSymbolOverlaps(scene, passScale);
+    layoutDimensionChains(scene.dimensionChains, scene.contentBoundsMm, passScale);
     placeAnnotations(scene.annotations,
                      scene.boundaries,
                      scene.clearances,
@@ -1621,13 +1779,16 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
                      overrides,
                      scene.sheet.sheetName,
                      &scene.movedAnnotationsCount,
-                     &scene.unresolvedAnnotationsCount);
+                     &scene.unresolvedAnnotationsCount,
+                     &scene.specialElements);
     scene.totalBoundsMm = computeTotalBounds(passScale);
     computeSheetComposition(scene.totalBoundsMm, scene.sheet);
 
     if (scene.sheet.requestedScaleDenom <= 0.0 &&
         std::abs(scene.sheet.resolvedScaleDenom - passScale) > 1e-3) {
         const double finalScale = scene.sheet.resolvedScaleDenom;
+        layoutDimensionChains(scene.dimensionChains, scene.contentBoundsMm, finalScale);
+        resolveSpecialSymbolOverlaps(scene, finalScale);
         layoutDimensionChains(scene.dimensionChains, scene.contentBoundsMm, finalScale);
         placeAnnotations(scene.annotations,
                          scene.boundaries,
@@ -1637,7 +1798,8 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
                          overrides,
                          scene.sheet.sheetName,
                          &scene.movedAnnotationsCount,
-                         &scene.unresolvedAnnotationsCount);
+                         &scene.unresolvedAnnotationsCount,
+                         &scene.specialElements);
         scene.totalBoundsMm = computeTotalBounds(finalScale);
         computeSheetComposition(scene.totalBoundsMm, scene.sheet);
     }

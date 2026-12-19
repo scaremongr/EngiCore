@@ -1328,11 +1328,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "enable_tool_group",
-        "Load specialized tool groups on demand (never removes loaded tools): 'word' (edit/review/build/merge Word & PDF), 'excel' (formulas/edit/build/merge Excel), 'dwg_analysis' (audit/clashes/MEP/BOQ/diff/render), 'dwg_edit' / 'dwg_editing' (build/modify DWG, attrs/text/layers, .las, album, workspace files, AutoCAD scripts, IFC/PDF), 'bim' (OpenBIM IFC MGE audit/BOQ/diff, BIM registry/help), 'expertise_pdf' (PDF booklet, IUL, remarks, norms, GIP audit), 'correspondence' (letters/replies/customers/emails), 'project_mgmt' (card/consist/TU/approvals/tasks/vacations/contracts), 'archive_sql' (FTS5 search, readonly SQL), 'scheduler' (cron/timed schedules), 'local_folders' (list_attached_folder, write_workspace_file, run_autocad_script, manage_dwg_layer_state).",
+        "Load specialized tool groups on demand (never removes loaded tools): 'word' (edit/review/build/merge Word & PDF), 'excel' (formulas/edit/build/merge Excel), 'dwg_analysis' (audit/clashes/MEP/BOQ/diff/render), 'dwg_edit' / 'dwg_editing' (build/modify DWG, attrs/text/layers, .las, album, workspace files, AutoCAD scripts, IFC/PDF), 'cad_utilities' (plot style .ctb/.stb, etransmit .zip, DWG tables, extract_dwg_data, wblock, .lin/.pat patterns, AutoCAD .scr scripts — auto-loaded by .ctb/.stb/.lin/.pat/.las/.scr attachments and matching keywords), 'bim' (OpenBIM IFC MGE audit/BOQ/diff, project_twin package builder, BIM registry/help), 'expertise_pdf' (PDF booklet, IUL, remarks, norms, GIP audit), 'correspondence' (letters/replies/customers/emails), 'project_mgmt' (card/consist/TU/approvals/tasks/vacations/contracts), 'archive_sql' (FTS5 search, readonly SQL), 'scheduler' (cron/timed schedules), 'local_folders' (list_attached_folder, write_workspace_file, manage_dwg_layer_state).",
         true, "context",
         QJsonObject{
             {"groups", propArray("Group IDs to activate.",
-                                 propEnum("Tool group ID", {"word", "excel", "dwg_analysis", "dwg_edit", "dwg_editing", "bim", "expertise_pdf", "correspondence", "project_mgmt", "archive_sql", "scheduler", "local_folders"}))}
+                                 propEnum("Tool group ID", {"word", "excel", "dwg_analysis", "dwg_edit", "dwg_editing", "cad_utilities", "bim", "expertise_pdf", "correspondence", "project_mgmt", "archive_sql", "scheduler", "local_folders"}))}
+        },
+        {"groups"}));
+
+    tools.append(makeToolDef(
+        "request_tool_group",
+        "Alias of enable_tool_group: request and activate specialized tool groups (e.g. 'cad_utilities' for plot styles/etransmit/extract_dwg_data/patterns/scripts, 'dwg_edit', 'bim'). Never removes already loaded tools.",
+        true, "context",
+        QJsonObject{
+            {"groups", propArray("Group IDs to activate.",
+                                 propEnum("Tool group ID", {"word", "excel", "dwg_analysis", "dwg_edit", "dwg_editing", "cad_utilities", "bim", "expertise_pdf", "correspondence", "project_mgmt", "archive_sql", "scheduler", "local_folders"}))}
         },
         {"groups"}));
 
@@ -1567,6 +1577,34 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"overrides_path", propString("Optional path to sheet_overrides.json (auto-detected beside project_twin.json if present).")},
             {"also_render_preview", propBool("Also render PNG sheet preview and compute quality_report (default true).")}
         }));
+
+    tools.append(makeToolDef(
+        "build_project_package_from_twin",
+        "One-call batch package builder from a validated Building IR v1 project_twin.json: generates the full DWG sheet matrix levels x disciplines (all twin levels/disciplines by default), elevations/sections, optional IFC4 and merged PDF album, stamps generated artifacts IN_SYNC via AiProjectTwinSync and returns a compact summary (paths, sheets_count, sync_status, warnings, collision_counts). Use instead of many sequential build_dwg_from_twin / project_2d_elevations_and_sections / build_ifc_from_twin / publish_dwg_album calls. output_dir is mandatory and validated by the file boundary policy (temp sandbox in Plan Staging).",
+        false, "bim",
+        QJsonObject{
+            {"twin_path", propString("Path to project_twin.json (alias: file_path).")},
+            {"file_path", propString("Alias of twin_path.")},
+            {"output_dir", propString("Mandatory output directory for generated DWG/IFC/PDF files; must be inside attached workspace folder or temp sandbox in Plan Staging.")},
+            {"levels", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional array of level_id values; default = all levels from project_twin.json."}}},
+            {"disciplines", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional array of discipline tags (e.g. ['AR','KR','EOM']); default = disciplines from twin.json / artifact paths, else ['AR']."}}},
+            {"include_elevations_and_sections", propBool("Include the multi-sheet elevations/sections DWG bundle (default true).")},
+            {"include_ifc", propBool("Include IFC4 model export (default true).")},
+            {"include_pdf_album", propBool("Include merged PDF album of all generated DWG sheets (default true).")},
+            {"plot_style", propString("Optional plot style preset forwarded to publish_dwg_album.")},
+            {"plot_style_path", propString("Optional .ctb/.stb path forwarded to publish_dwg_album.")},
+            {"sheet_format", propString("Sheet format for plan sheets ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
+            {"landscape", propBool("Landscape sheet orientation (default true).")},
+            {"scale", propNumber("Optional explicit scale denominator; <=0/omitted => auto-fit.")},
+            {"title", propString("Optional drawing title prefix.")},
+            {"include_room_explication", propBool("Include room explication table on plan sheets (default true).")},
+            {"include_opening_marks", propBool("Include opening marks on plan sheets (default true).")},
+            {"include_mep_panels", propBool("Include electrical panel symbols on plan sheets (default true).")},
+            {"overrides_path", propString("Optional sheet_overrides.json path (auto-detected beside the twin).")},
+            {"project_root", propString("Optional explicit project root for artifact paths.")},
+            {"also_render_preview", propBool("Also render sheet previews (default false for speed).")}
+        },
+        {"output_dir"}));
 
     tools.append(makeToolDef(
         "extract_twin_from_dwg",

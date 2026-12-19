@@ -1134,8 +1134,6 @@ namespace AiDwgCore.Builder
             return dim;
         }
 
-        private static int _dimBlkSeq = 1;
-
         /// <summary>
         /// Ensures every generated Dimension has 100% AutoCAD/nanoCAD-valid DXF properties
         /// (AttachmentPoint=MiddleCenter(5), LineSpacingStyle=AtLeast(1), LineSpacingFactor=1.0,
@@ -1211,9 +1209,12 @@ namespace AiDwgCore.Builder
                 return fmt;
             }
 
-            string blkName = $"*D{_dimBlkSeq++}";
+            // Choose the first unused *D name in THIS document. A process-global counter is unsafe in
+            // the persistent --server daemon: after many requests it can collide with an existing block.
+            int dimBlkSeq = 1;
+            string blkName = $"*D{dimBlkSeq++}";
             while (doc.BlockRecords.Any(b => b != null && b.Name.Equals(blkName, StringComparison.OrdinalIgnoreCase)))
-                blkName = $"*D{_dimBlkSeq++}";
+                blkName = $"*D{dimBlkSeq++}";
 
             var blk = new BlockRecord(blkName);
             var lyrZero = doc.Layers["0"];

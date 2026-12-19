@@ -1,5 +1,6 @@
 #include "AiAgentService.h"
 #include "AiDwgEngine.h"
+#include "AiToolCancellation.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
@@ -20,9 +21,11 @@
 #include <QRgb>
 #include <QSet>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <QtTest>
 
 #include <cmath>
+#include <atomic>
 
 class tst_AiTwin : public QObject
 {
@@ -45,6 +48,8 @@ private slots:
     void testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync();
     void testSync05MechAssemblyProjectorEskdIsoAsmeAndClearances();
     void testSaveProjectTwinToolAndNaturalLanguageRouting();
+    void testQuota02BatchProjectPackageFromTwin();
+    void testQuota04DenseKrEomAnnotationLayout();
 };
 
 namespace {
@@ -2767,6 +2772,284 @@ void tst_AiTwin::testSaveProjectTwinToolAndNaturalLanguageRouting()
         QStringLiteral("Проверь ведомость объёмов и формулы в Excel"), {});
     QVERIFY(!xlGroups.contains(QStringLiteral("bim")));
     QVERIFY(xlGroups.contains(QStringLiteral("excel")));
+}
+
+void tst_AiTwin::testQuota02BatchProjectPackageFromTwin()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("00_Brief")));
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic();
+    const QString outDir = QDir(root).filePath(QStringLiteral("pkg_out"));
+    const QJsonObject args{
+        {QStringLiteral("twin_path"), QDir::toNativeSeparators(twinPath)},
+        {QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir)},
+        {QStringLiteral("levels"), QJsonArray{QStringLiteral("L1"), QStringLiteral("L2")}},
+        {QStringLiteral("disciplines"), QJsonArray{QStringLiteral("AR"), QStringLiteral("KR")}},
+        {QStringLiteral("include_elevations_and_sections"), true},
+        {QStringLiteral("include_ifc"), true},
+        {QStringLiteral("include_pdf_album"), true},
+        {QStringLiteral("also_render_preview"), false}
+    };
+    const QJsonObject resp = svc.executeTool(QStringLiteral("build_project_package_from_twin"), args, ctx);
+    QVERIFY2(resp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact))));
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    const QJsonArray files = res.value(QStringLiteral("generated_files")).toArray();
+    QVERIFY2(files.size() >= 4 + 1 + 1 + 1, // 4 plans + views + IFC + PDF
+             qPrintable(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact))));
+    QVERIFY(res.value(QStringLiteral("sheets_count")).toInt() >= 4 + 5);
+    QCOMPARE(res.value(QStringLiteral("sync_status")).toString(), QStringLiteral("IN_SYNC"));
+    const QString pdfPath = res.value(QStringLiteral("pdf_album_path")).toString();
+    const QString ifcPath = res.value(QStringLiteral("ifc_path")).toString();
+    QVERIFY(QFileInfo::exists(pdfPath) && QFileInfo(pdfPath).size() > 1024);
+    QVERIFY(QFileInfo::exists(ifcPath) && QFileInfo(ifcPath).size() > 1024);
+    int dwgCount = 0;
+    for (const QJsonValue &fv : files) {
+        const QString p = fv.toString();
+        QVERIFY2(QFileInfo::exists(p), qPrintable(p));
+        if (p.endsWith(QStringLiteral(".dwg"), Qt::CaseInsensitive)) ++dwgCount;
+    }
+    QVERIFY(dwgCount >= 5);
+    QVERIFY(QFileInfo(ifcPath).size() > 2048);
+
+    // Stamping: every generated file has a matching artifact with matching model/file SHA-256.
+    AiBuildingIr synced;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, synced, &err), qPrintable(err));
+    const QString modelSha = synced.computeModelSha256();
+    for (const QJsonValue &fv : files) {
+        const QString abs = QDir::cleanPath(QFileInfo(fv.toString()).absoluteFilePath());
+        bool matched = false;
+        for (const AiTwinArtifact &a : synced.artifacts) {
+            const QString ap = QDir::cleanPath(QFileInfo(QFileInfo(a.path).isAbsolute()
+                                                             ? a.path
+                                                             : QDir(root).filePath(a.path)).absoluteFilePath());
+            if (ap.compare(abs, Qt::CaseInsensitive) != 0) continue;
+            matched = true;
+            QCOMPARE(a.sourceIrSha256, modelSha);
+            QCOMPARE(a.fileSha256, AiProjectTwinSync::computeFileSha256(abs));
+            QCOMPARE(a.status, QStringLiteral("up_to_date"));
+            break;
+        }
+        QVERIFY2(matched, qPrintable(QStringLiteral("no IN_SYNC artifact for %1").arg(abs)));
+    }
+
+    // Error: missing twin path -> ok=false, no output directory created.
+    const QString missingOut = QDir(root).filePath(QStringLiteral("pkg_missing_out"));
+    const QJsonObject missingResp = svc.executeTool(
+        QStringLiteral("build_project_package_from_twin"),
+        QJsonObject{{QStringLiteral("twin_path"), QDir::toNativeSeparators(QDir(root).filePath(QStringLiteral("absent_twin.json")))},
+                    {QStringLiteral("output_dir"), QDir::toNativeSeparators(missingOut)}},
+        ctx);
+    QVERIFY(!missingResp.value(QStringLiteral("ok")).toBool(true));
+    QVERIFY(!QFileInfo::exists(missingOut));
+    QCOMPARE(missingResp.value(QStringLiteral("error_code")).toString(), QStringLiteral("twin_not_found"));
+
+    // Error: output_dir outside the allowed workspace write roots (boundary policy).
+    const QString allowedOut = QDir(root).filePath(QStringLiteral("pkg_allowed_out"));
+    const QString forbiddenOut = QDir(root).filePath(QStringLiteral("pkg_forbidden_out"));
+    AiToolExecutionContext bound = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    bound.trustedAllowedFolders = QStringList{root};
+    bound.fileBoundary.enforceBoundaries = true;
+    bound.fileBoundary.allowedReadRoots = QStringList{root};
+    bound.fileBoundary.allowedWriteRoots = QStringList{allowedOut};
+    const QJsonObject forbiddenResp = svc.executeTool(
+        QStringLiteral("build_project_package_from_twin"),
+        QJsonObject{{QStringLiteral("twin_path"), QDir::toNativeSeparators(twinPath)},
+                    {QStringLiteral("output_dir"), QDir::toNativeSeparators(forbiddenOut)}},
+        bound);
+    QVERIFY(!forbiddenResp.value(QStringLiteral("ok")).toBool(true));
+    QVERIFY(!forbiddenResp.value(QStringLiteral("denial_code")).toString().isEmpty() ||
+            forbiddenResp.value(QStringLiteral("error_code")).toString().contains(QStringLiteral("boundary")));
+    QVERIFY(!QFileInfo::exists(forbiddenOut));
+
+    // _sandbox_temp_only (Plan Staging): output inside allowed roots but outside temp is rejected by the tool.
+    const QString outsideTempOut = QDir(QDir::currentPath()).filePath(
+        QStringLiteral("artifacts/quota02_sandbox_probe_%1")
+            .arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+    AiToolExecutionContext planCtx = AiToolExecutionContext::makeInteractiveChat(0, QStringList{root}, false);
+    planCtx.forceSandboxTempOnly = true;
+    planCtx.fileBoundary.enforceBoundaries = true;
+    planCtx.fileBoundary.allowedReadRoots = QStringList{root};
+    planCtx.fileBoundary.allowedWriteRoots = QStringList{root, outsideTempOut};
+    const QJsonObject sandboxDeny = svc.executeTool(
+        QStringLiteral("build_project_package_from_twin"),
+        QJsonObject{{QStringLiteral("twin_path"), QDir::toNativeSeparators(twinPath)},
+                    {QStringLiteral("output_dir"), QDir::toNativeSeparators(outsideTempOut)}},
+        planCtx);
+    QVERIFY(!sandboxDeny.value(QStringLiteral("ok")).toBool(true));
+    QCOMPARE(sandboxDeny.value(QStringLiteral("error_code")).toString(), QStringLiteral("path_outside_allowed_folders"));
+    QVERIFY(!QFileInfo::exists(outsideTempOut));
+
+    // _sandbox_temp_only allows a temp-root output_dir (the missing twin then fails later with twin_not_found).
+    const QString tempOut = QDir(root).filePath(QStringLiteral("pkg_sandbox_temp_ok"));
+    const QJsonObject sandboxTempCheck = svc.executeTool(
+        QStringLiteral("build_project_package_from_twin"),
+        QJsonObject{{QStringLiteral("twin_path"), QDir::toNativeSeparators(QDir(root).filePath(QStringLiteral("absent_in_sandbox.json")))},
+                    {QStringLiteral("output_dir"), QDir::toNativeSeparators(tempOut)}},
+        planCtx);
+    QVERIFY(!sandboxTempCheck.value(QStringLiteral("ok")).toBool(true));
+    QCOMPARE(sandboxTempCheck.value(QStringLiteral("error_code")).toString(), QStringLiteral("twin_not_found"));
+
+    // Cancellation: direct background execution stops before generation and leaves no staging debris.
+    const QString cancelOut = QDir(root).filePath(QStringLiteral("pkg_cancel_out"));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("pkg_cancel_out")));
+    std::atomic_bool cancelFlag{true};
+    {
+        AiToolCancelScope cancelScope(&cancelFlag);
+        QJsonObject cancelArgs = args;
+        cancelArgs.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(cancelOut));
+        const QJsonObject cancelResp = AiAgentService::executeBackgroundTool(
+            QStringLiteral("build_project_package_from_twin"), cancelArgs);
+        QVERIFY(!cancelResp.value(QStringLiteral("ok")).toBool(true));
+        QVERIFY(cancelResp.value(QStringLiteral("cancelled")).toBool(false));
+    }
+    QVERIFY(QDir(cancelOut).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty());
+}
+
+void tst_AiTwin::testQuota04DenseKrEomAnnotationLayout()
+{
+    QJsonArray nodes;
+    for (int i = 0; i < 12; ++i) {
+        const double x = (i % 4) * 260.0;
+        const double y = (i / 4) * 190.0;
+        nodes.append(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("N%1").arg(i + 1)},
+            {QStringLiteral("kind"), QStringLiteral("equipment")},
+            {QStringLiteral("props"), QJsonObject{
+                 {QStringLiteral("bounds_mm"), QJsonArray{x, y, x + 220.0, y + 160.0}}
+             }}
+        });
+    }
+    QJsonArray panels;
+    for (int i = 0; i < 10; ++i) {
+        panels.append(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("PANEL_%1").arg(i + 1)},
+            {QStringLiteral("name"), QStringLiteral("Щит ЩР-%1").arg(i + 1)},
+            {QStringLiteral("level"), QString()},
+            {QStringLiteral("host_wall_id"), QStringLiteral("N%1").arg((i % 12) + 1)},
+            {QStringLiteral("offset_mm"), 40.0 + i * 15.0}
+        });
+    }
+    const QJsonObject twinJson{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("generic_universal_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("QUOTA04-DENSE")},
+            {QStringLiteral("name"), QStringLiteral("Плотный синтетический узел")},
+            {QStringLiteral("stage"), QStringLiteral("РД")},
+            {QStringLiteral("units"), QStringLiteral("mm")}
+        }},
+        {QStringLiteral("parameters"), QJsonObject{}},
+        {QStringLiteral("datums"), QJsonObject{
+            {QStringLiteral("x"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("X0")}, {QStringLiteral("coord_mm"), 0.0}},
+                                             QJsonObject{{QStringLiteral("id"), QStringLiteral("X1")}, {QStringLiteral("coord_mm"), 1500.0}}}},
+            {QStringLiteral("y"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("Y0")}, {QStringLiteral("coord_mm"), 0.0}},
+                                             QJsonObject{{QStringLiteral("id"), QStringLiteral("Y1")}, {QStringLiteral("coord_mm"), 1000.0}}}},
+            {QStringLiteral("z"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("Z0")},
+                                                         {QStringLiteral("name"), QStringLiteral("Отметка 0")},
+                                                         {QStringLiteral("coord_mm"), 0.0}}}}
+        }},
+        {QStringLiteral("nodes"), nodes},
+        {QStringLiteral("constraints"), QJsonArray{}},
+        {QStringLiteral("mep"), QJsonObject{{QStringLiteral("electrical_panels"), panels}}},
+        {QStringLiteral("artifacts"), QJsonArray{}}
+    };
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::fromJson(twinJson, ir, &err), qPrintable(err));
+    QVERIFY(!ir.isAecDomain());
+    const AiIrValidationReport val = ir.validate();
+    QVERIFY2(val.ok, qPrintable(QString::fromUtf8(QJsonDocument(val.toJson()).toJson(QJsonDocument::Compact))));
+
+    auto overlapArea = [](const AiRectMm &a, const AiRectMm &b) {
+        if (!a.isValid() || !b.isValid()) return 0.0;
+        const double w = std::min(a.maxX, b.maxX) - std::max(a.minX, b.minX);
+        const double h = std::min(a.maxY, b.maxY) - std::max(a.minY, b.minY);
+        return (w > 0.01 && h > 0.01) ? w * h : 0.0;
+    };
+    for (const QString &disc : {QStringLiteral("KR"), QStringLiteral("EOM")}) {
+        AiTwinProjectionOptions opts;
+        opts.discipline = disc;
+        opts.failOnValidationErrors = true;
+        opts.includeMepPanels = true;
+        opts.includeRoomExplication = false;
+        opts.includeOpeningMarks = false;
+        opts.sheetFormat = QStringLiteral("AUTO");
+        AiLayout2dScene scene;
+        QString projErr;
+        QVERIFY2(AiTwinDwgProjector::projectPlan(ir, opts, scene, nullptr, &projErr), qPrintable(projErr));
+
+        QList<AiRectMm> boxes;
+        int nodeLabels = 0;
+        for (const AiAnnotationItem2d &a : scene.annotations) {
+            if (a.hidden) continue;
+            if (a.id.startsWith(QStringLiteral("node_label:"))) ++nodeLabels;
+            boxes.append(AiLayout2dEngine::annotationBoundsMm(a, scene.sheet.resolvedScaleDenom));
+        }
+        QVERIFY2(nodeLabels >= 12, qPrintable(QStringLiteral("expected node_label annotations for discipline %1").arg(disc)));
+        QList<AiRectMm> symbolBoxes;
+        for (const AiLayoutSpecialElement2d &sp : scene.specialElements) {
+            if (sp.kind == QLatin1String("symbol") && sp.props.value(QStringLiteral("symbol")).toString() == QLatin1String("EOM_PANEL")) {
+                symbolBoxes.append(sp.boundsMm);
+            }
+        }
+        QVERIFY2(symbolBoxes.size() >= 10, qPrintable(QStringLiteral("expected EOM_PANEL symbols for %1").arg(disc)));
+
+        int annotationCollisions = 0;
+        for (int i = 0; i < boxes.size(); ++i) {
+            for (int j = i + 1; j < boxes.size(); ++j) {
+                if (overlapArea(boxes[i], boxes[j]) > 0.01) ++annotationCollisions;
+            }
+        }
+        int annotationSymbolCollisions = 0;
+        for (const AiRectMm &b : boxes) {
+            for (const AiRectMm &sb : symbolBoxes) {
+                if (overlapArea(b, sb) > 0.01) ++annotationSymbolCollisions;
+            }
+        }
+        int symbolCollisions = 0;
+        for (int i = 0; i < symbolBoxes.size(); ++i) {
+            for (int j = i + 1; j < symbolBoxes.size(); ++j) {
+                if (overlapArea(symbolBoxes[i], symbolBoxes[j]) > 0.01) ++symbolCollisions;
+            }
+        }
+        QCOMPARE(annotationCollisions, 0);
+        QCOMPARE(annotationSymbolCollisions, 0);
+        QCOMPARE(symbolCollisions, 0);
+        QCOMPARE(scene.unresolvedAnnotationsCount, 0);
+
+        // Every annotation/symbol bbox must stay inside the sheet working field (model mm).
+        const double sc = scene.sheet.resolvedScaleDenom;
+        const AiPoint2dMm vc = scene.sheet.viewCenterModelMm;
+        const AiRectMm vp = scene.sheet.viewportPaperRectMm;
+        const double halfW = vp.widthMm() * sc * 0.5;
+        const double halfH = vp.depthMm() * sc * 0.5;
+        const double eps = 1.0;
+        auto insideField = [&](const AiRectMm &b) {
+            return b.minX >= vc.xMm - halfW - eps && b.maxX <= vc.xMm + halfW + eps &&
+                   b.minY >= vc.yMm - halfH - eps && b.maxY <= vc.yMm + halfH + eps;
+        };
+        for (const AiRectMm &b : boxes) QVERIFY2(insideField(b), qPrintable(QStringLiteral("%1 annotation outside working field").arg(disc)));
+        for (const AiRectMm &b : symbolBoxes) QVERIFY2(insideField(b), qPrintable(QStringLiteral("%1 symbol outside working field").arg(disc)));
+
+        QVERIFY(!scene.sheetTables.isEmpty());
+        QVERIFY(scene.sheet.dockedTableWidthPaperMm > 1.0);
+        QVERIFY2(vp.maxX <= scene.sheet.paperWidthMm - scene.sheet.dockedTableWidthPaperMm - 8.0,
+                 qPrintable(QStringLiteral("%1 viewport overlaps the docked legend table").arg(disc)));
+    }
 }
 
 QTEST_MAIN(tst_AiTwin)

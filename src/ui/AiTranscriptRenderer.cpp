@@ -225,6 +225,8 @@ QString AiTranscriptRenderer::friendlyToolName(const QString &name)
         {"create_dwg_drawing", "Создание чертежа AutoCAD (DWG)"},
         {"build_dwg_drawing", "Построение чертежа DWG по ГОСТ/СПДС"},
         {"build_dwg_from_twin", "Проекция DWG из цифрового двойника"},
+        {"build_project_package_from_twin", "Пакетная генерация комплекта из цифрового двойника"},
+        {"request_tool_group", "Запрос специализированной группы инструментов"},
         {"project_2d_elevations_and_sections", "Генерация 2D разреза и 4 фасадов (Project Twin)"},
         {"extract_twin_from_dwg", "Извлечение цифрового двойника из DWG"},
         {"propagate_project_changes", "Каскадное обновление проекта (Project Twin)"},

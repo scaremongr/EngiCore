@@ -54,10 +54,16 @@ public:
 
     static QStringList buildArguments(const AiProviderProfile &profile,
                                       bool isTest,
-                                      AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto);
+                                      AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto,
+                                      const QString &resumeSessionId = QString(),
+                                      bool persistentSession = false);
     static QString buildPromptForCli(const QJsonArray &openAiMessages,
                                      const QJsonArray &openAiTools,
                                      bool isTest = false);
+    /// QUOTA01: compact incremental prompt for a resumed CLI session. Sends ONLY the new
+    /// user/assistant/tool messages and never repeats system instructions or the tool catalog.
+    static QString buildDeltaPromptForCli(const QJsonArray &deltaMessages,
+                                          bool isTest = false);
     static QList<AiToolCall> extractToolCallsFromText(const QString &text, QString *cleanTextOut = nullptr);
     static QString formatCliError(AiProviderType type,
                                   const QString &exePath,
@@ -88,6 +94,7 @@ public:
         bool suppressToolCallStream = false;
         bool insideToolCallTag = false;
         QString streamTagHoldback;
+        QString cliSessionId; // Codex thread_id / Claude session_id extracted from stream-json
 
         struct LineDelta {
             QString textDelta;

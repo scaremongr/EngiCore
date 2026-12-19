@@ -102,6 +102,15 @@ struct AiChatOptions {
     QString requestPurpose = QStringLiteral("chat");
     QList<int> involvedProjectIds;
     bool hasConfidentialRecord = false;
+    // QUOTA01: stateful subscription CLI session (Codex/Claude CLI only).
+    // cliResumeSessionId resumes a remote CLI session; cliDeltaMessages holds ONLY the new
+    // messages/tool results since cliSentMessageCount (the full prompt is never re-sent).
+    QString cliResumeSessionId;
+    int cliSentMessageCount = 0;
+    QJsonArray cliDeltaMessages;
+    bool cliStatefulSession = false;
+    // Internal marker set for the single cold fallback attempt after a failed resume.
+    bool cliFallbackColdStart = false;
 };
 
 struct AiLlmResponse {
@@ -112,6 +121,8 @@ struct AiLlmResponse {
     QJsonObject rawAssistantMessage; // Normalized OpenAI-style assistant message for history
     AiTokenUsage usage;
     QString reasoning;               // Optional model chain-of-thought / thinking text (UI-only, not fed back into history)
+    QString cliSessionId;            // QUOTA01: remote CLI session id (Codex thread_id / Claude session_id)
+    bool cliUsedResumeFallback = false; // QUOTA01 telemetry: resume failed and cold-start fallback was used
 };
 
 /// Unified async LLM client supporting OpenAI-compatible APIs, OpenRouter, native GigaChat OAuth2,

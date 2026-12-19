@@ -247,7 +247,11 @@ public:
                                  const AiSheetOverrides *overrides = nullptr,
                                  const QString &sheetLayoutName = QString(),
                                  int *movedCountOut = nullptr,
-                                 int *unresolvedCountOut = nullptr);
+                                 int *unresolvedCountOut = nullptr,
+                                 const QList<AiLayoutSpecialElement2d> *specialElements = nullptr);
+
+    /// Annotation bounding box in model mm for the current scale (same heuristic as the placer).
+    static AiRectMm annotationBoundsMm(const AiAnnotationItem2d &ann, double scaleDenom);
 
     static void computeSheetComposition(const AiRectMm &totalModelBoundsMm,
                                         AiSheetComposition2d &sheet);

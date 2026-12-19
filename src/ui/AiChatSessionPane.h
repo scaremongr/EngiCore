@@ -565,6 +565,22 @@ private:
     double mSessionCostUsd = 0.0;
     bool mHasCostInfo = false;
 
+    // QUOTA01: stateful CLI (codex_cli/claude_cli) session resume state.
+    QString mCliSessionId;
+    QString mCliSessionProfileFingerprint;
+    QString mCliSessionToolCatalogHash;
+    int mCliSessionLastSyncedMessageCount = 0;
+    int mCliSessionHashPrefixCount = 0;
+    QString mCliSessionPrefixHash;
+    // Metadata of the in-flight request used to update the CLI session after success.
+    bool mCliPendingStateful = false;
+    bool mCliPendingResume = false;
+    int mCliPendingMessageCount = 0;
+    QString mCliPendingProfileFingerprint;
+    QString mCliPendingToolCatalogHash;
+    QString mCliPendingPrefixHash;
+    void resetCliSessionState();
+
     // Semantic LLM context compaction state
     int mPendingCompactSplitIndex = -1;
     int mPendingCompactTokensBefore = 0;

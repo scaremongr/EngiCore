@@ -920,10 +920,16 @@ bool AiCliSubscriptionBackend::launchTerminalLogin(AiProviderType type,
 
 QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &profile,
                                                      bool isTest,
-                                                     AiReasoningEffort reasoningEffort)
+                                                     AiReasoningEffort reasoningEffort,
+                                                     const QString &resumeSessionId,
+                                                     bool persistentSession)
 {
-    Q_UNUSED(isTest);
     QStringList args;
+    const QString resumeId = resumeSessionId.trimmed();
+    // Test pings are always isolated: never persist or resume a session for them.
+    const bool resume = !isTest && !resumeId.isEmpty();
+    // Legacy callers (no resume, no persistentSession flag) keep the old ephemeral behavior.
+    const bool persist = !isTest && (resume || persistentSession);
     QString model = profile.model.trimmed();
     if (model.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
         model.clear();
@@ -936,19 +942,28 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
     case AiProviderType::ClaudeCli:
         args << QStringLiteral("-p")
              << QStringLiteral("--output-format") << QStringLiteral("stream-json")
-             << QStringLiteral("--verbose")
-             << QStringLiteral("--no-session-persistence")
-             << QStringLiteral("--tools") << QString();
+             << QStringLiteral("--verbose");
+        if (resume) {
+            args << QStringLiteral("--resume") << resumeId;
+        } else if (!persist) {
+            args << QStringLiteral("--no-session-persistence");
+        }
+        args << QStringLiteral("--tools") << QString();
         if (!model.isEmpty()) {
             args << QStringLiteral("--model") << model;
         }
         args.append(extra);
         break;
     case AiProviderType::CodexCli:
-        args << QStringLiteral("exec")
-             << QStringLiteral("--json")
-             << QStringLiteral("--ephemeral")
-             << QStringLiteral("--color") << QStringLiteral("never")
+        args << QStringLiteral("exec");
+        if (resume) {
+            args << QStringLiteral("resume") << resumeId;
+        }
+        args << QStringLiteral("--json");
+        if (!persist) {
+            args << QStringLiteral("--ephemeral");
+        }
+        args << QStringLiteral("--color") << QStringLiteral("never")
              << QStringLiteral("--skip-git-repo-check")
              << QStringLiteral("--sandbox") << QStringLiteral("read-only")
              << QStringLiteral("--disable") << QStringLiteral("shell_tool")
@@ -985,6 +1000,67 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
         break;
     }
     return args;
+}
+
+QString AiCliSubscriptionBackend::buildDeltaPromptForCli(const QJsonArray &deltaMessages,
+                                                         bool isTest)
+{
+    if (isTest) {
+        return QStringLiteral("Ответь одним словом: OK");
+    }
+
+    QStringList historyParts;
+    for (const QJsonValue &v : deltaMessages) {
+        const QJsonObject msg = v.toObject();
+        const QString role = msg.value(QStringLiteral("role")).toString().trimmed().toLower();
+        const QString text = extractMessageTextSanitized(msg.value(QStringLiteral("content")));
+        if (role == QLatin1String("system")) {
+            // The resumed CLI session already owns the system instructions; never resend them.
+            continue;
+        }
+        if (role == QLatin1String("user")) {
+            historyParts.append(QStringLiteral("[ПОЛЬЗОВАТЕЛЬ]\n%1").arg(text));
+        } else if (role == QLatin1String("assistant")) {
+            QString block = text;
+            const QJsonArray tcalls = msg.value(QStringLiteral("tool_calls")).toArray();
+            if (!tcalls.isEmpty()) {
+                QStringList tcLines;
+                for (const QJsonValue &tv : tcalls) {
+                    const QJsonObject tc = tv.toObject();
+                    const QJsonObject fn = tc.value(QStringLiteral("function")).toObject();
+                    QJsonObject callObj{
+                        {QStringLiteral("name"), fn.value(QStringLiteral("name")).toString()},
+                        {QStringLiteral("arguments"), QJsonDocument::fromJson(fn.value(QStringLiteral("arguments")).toString().toUtf8()).object()}
+                    };
+                    if (callObj.value(QStringLiteral("arguments")).toObject().isEmpty()) {
+                        const QString rawArgs = fn.value(QStringLiteral("arguments")).toString().trimmed();
+                        if (!rawArgs.isEmpty() && rawArgs != QLatin1String("{}")) {
+                            callObj.insert(QStringLiteral("arguments_raw"), rawArgs);
+                        }
+                    }
+                    tcLines.append(QStringLiteral("<tool_call>%1</tool_call>")
+                                       .arg(QString::fromUtf8(QJsonDocument(callObj).toJson(QJsonDocument::Compact))));
+                }
+                if (!block.isEmpty()) block += QLatin1Char('\n');
+                block += tcLines.join(QLatin1Char('\n'));
+            }
+            historyParts.append(QStringLiteral("[АССИСТЕНТ]\n%1").arg(block));
+        } else if (role == QLatin1String("tool")) {
+            const QString tname = msg.value(QStringLiteral("name")).toString();
+            const QString callId = msg.value(QStringLiteral("tool_call_id")).toString();
+            historyParts.append(QStringLiteral("[РЕЗУЛЬТАТ ИНСТРУМЕНТА name=%1 id=%2]\n%3")
+                                    .arg(tname, callId, text));
+        }
+    }
+
+    QString prompt = QStringLiteral(
+        "[ПРОДОЛЖЕНИЕ СЕССИИ] Системные инструкции и каталог инструментов уже загружены в этой сессии — "
+        "не повторяю их. Ниже только новые сообщения и результаты инструментов, появившиеся после последнего шага.");
+    if (!historyParts.isEmpty()) {
+        prompt += QStringLiteral("\n\n### НОВЫЕ СООБЩЕНИЯ ###\n") + historyParts.join(QStringLiteral("\n\n"));
+    }
+    prompt += QStringLiteral("\n\nПродолжи выполнение с учётом состояния сессии.");
+    return prompt;
 }
 
 QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMessages,
@@ -1468,6 +1544,25 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
     const QJsonObject obj = doc.object();
     const QString type = obj.value(QStringLiteral("type")).toString();
 
+    // QUOTA01: remember the remote CLI session id so the next turn can resume statefully.
+    // Codex emits {"type":"thread.started","thread_id":"..."}; Claude Code puts
+    // session_id into system/init, assistant and result stream-json events.
+    if (type == QLatin1String("thread.started")) {
+        QString tid = obj.value(QStringLiteral("thread_id")).toString().trimmed();
+        if (tid.isEmpty()) tid = obj.value(QStringLiteral("session_id")).toString().trimmed();
+        if (!tid.isEmpty()) cliSessionId = tid;
+        return delta;
+    }
+    if (type == QLatin1String("system") || type == QLatin1String("init") ||
+        type == QLatin1String("result") || type == QLatin1String("assistant")) {
+        QString sid = obj.value(QStringLiteral("session_id")).toString().trimmed();
+        if (sid.isEmpty() && obj.value(QStringLiteral("message")).isObject()) {
+            sid = obj.value(QStringLiteral("message")).toObject()
+                      .value(QStringLiteral("session_id")).toString().trimmed();
+        }
+        if (!sid.isEmpty()) cliSessionId = sid;
+    }
+
     // 1. Claude Code stream-json events
     if (type == QLatin1String("stream_event")) {
         const QJsonObject ev = obj.value(QStringLiteral("event")).toObject();
@@ -1663,6 +1758,7 @@ AiLlmResponse AiCliSubscriptionBackend::StreamAccumulator::finalizeResponse(int 
     AiLlmResponse resp;
     resp.usage = usage;
     resp.reasoning = accumulatedReasoning.trimmed();
+    resp.cliSessionId = cliSessionId;
 
     QString cleanContent;
     resp.toolCalls = extractToolCallsFromText(accumulatedText, &cleanContent);

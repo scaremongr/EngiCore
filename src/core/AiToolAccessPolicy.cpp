@@ -293,6 +293,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("get_context", "context", E::ReadInput, false, true, "Session context and host capabilities");
         list << makeDesc("get_domain_guide", "context", E::ReadInput, false, true, "Static domain glossary and guides");
         list << makeDesc("enable_tool_group", "context", E::None, false, true, "Expand progressive tool group visibility");
+        list << makeDesc("request_tool_group", "context", E::None, false, true, "Alias of enable_tool_group: activate specialized tool groups such as cad_utilities");
         list << makeDesc("list_attached_folder", "context", E::ReadInput, false, true, "List files inside caller-attached folders");
         list << makeDesc("ask_user_options", "ui", E::UiInteraction, false, true, "Present structured choice UI to user");
 
@@ -331,6 +332,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
         list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
         list << makeDesc("project_2d_elevations_and_sections", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Generate 2D architectural section(s) and 4 orthogonal facades DWG from validated project_twin.json");
+        list << makeDesc("build_project_package_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "One-call batch package from project_twin.json: full levels x disciplines DWG matrix, elevations/sections, IFC4, PDF album, IN_SYNC artifact stamps");
         list << makeDesc("extract_twin_from_dwg", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Extract partial/full project_twin.json (datums, rooms, contours, blocks, tables) from existing DWG file(s)");
         list << makeDesc("propagate_project_changes", "bim", E::ReadInput | E::ManagedLocalCad, false, false, "Execute or stage SYNC03 cascade updates from project_twin.json via AiDraftTransaction preserving non-IR_* user layers");
         list << makeDesc("plan_project_team", "bim", E::ReadInput, false, true, "Decompose project task into isolated AR/KR/MEP/NormController sub-tasks over project_twin.json");

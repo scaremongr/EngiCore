@@ -53,6 +53,13 @@ public:
 
     static AiPruneStats applyTier1SurgicalPrune(QJsonArray &messages, int keepTail = 12);
 
+    /// QUOTA03: deterministic compact digest of a large tool response for chat history.
+    /// Direct tool responses stay full for programmatic consumers; this only builds the
+    /// history copy (plot style inspect, extract_dwg_data, etransmit, twin package builder).
+    static QString compactToolResultForHistory(const QString &toolName,
+                                               const QString &rawContent,
+                                               int maxChars = 32000);
+
     /// Computes a safe split index in [2 .. messages.size()-1] that never splits an assistant(tool_calls)->tool group.
     /// Returns -1 if the conversation is too short to split safely.
     static int findSafeSplitIndex(const QJsonArray &messages, int keepTail = 8);
