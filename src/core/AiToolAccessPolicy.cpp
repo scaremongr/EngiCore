@@ -365,6 +365,12 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("manage_dwg_layer_state", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Export/inspect/apply AutoCAD Layer State (.las) natively via AiDwgCore");
         list << makeDesc("write_workspace_file", "cad_office", E::ExportFile | E::CreateTempFile, false, false, "Write any workspace file (text/base64, any extension) strictly inside attached folders");
         list << makeDesc("run_autocad_script", "cad_office", E::ReadInput | E::ExternalProcess | E::ExportFile | E::CreateTempFile, false, false, "Run arbitrary AutoCAD Core Console .scr/AutoLISP on an isolated DWG copy");
+        list << makeDesc("manage_dwg_plot_style", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Inspect/export AutoCAD plot style tables (.ctb/.stb) natively");
+        list << makeDesc("package_dwg_etransmit", "cad_office", E::ReadInput | E::CreateTempFile | E::ExportFile | E::ManagedLocalCad, false, false, "Package DWG with XRefs/rasters/support files into an ETRANSMIT ZIP");
+        list << makeDesc("manage_dwg_tables", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Native multi-pass PURGE and DWG style/table/layout management");
+        list << makeDesc("extract_dwg_data", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Native DATAEXTRACTION-style universal entity table extractor (CSV/JSON)");
+        list << makeDesc("wblock_export_dwg", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Native WBLOCK exporter of selected entities to a clean DWG");
+        list << makeDesc("inspect_cad_pattern", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Inspect/export AutoCAD .lin line types and .pat hatch patterns");
         list << makeDesc("build_dwg_drawing", "cad_office", E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Build new DWG drawing via AiDwgCore");
         list << makeDesc("modify_dwg_geometry", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Modify DWG geometry via AiDwgCore");
         list << makeDesc("convert_cad_bim", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, false, "Convert PDF/IFC/GIS or inspect IFC");
@@ -619,6 +625,36 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
             return AiToolEffect::ReadInput;
         }
         return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile | AiToolEffect::ManagedLocalCad;
+    }
+
+    if (toolName == QLatin1String("manage_dwg_plot_style")) {
+        const QString act = normalizedArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
+        if (act == QLatin1String("inspect")) return AiToolEffect::ReadInput;
+        return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile | AiToolEffect::ManagedLocalCad;
+    }
+
+    if (toolName == QLatin1String("manage_dwg_tables")) {
+        const QString act = normalizedArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
+        if (act == QLatin1String("list")) return AiToolEffect::ReadInput;
+        return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile | AiToolEffect::ManagedLocalCad;
+    }
+
+    if (toolName == QLatin1String("extract_dwg_data")) {
+        AiToolEffects e = AiToolEffect::ReadInput;
+        if (hasNonEmptyStr(normalizedArgs, "output_csv_path") || hasNonEmptyStr(normalizedArgs, "output_json_path")) {
+            e |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return e;
+    }
+
+    if (toolName == QLatin1String("inspect_cad_pattern")) {
+        const QString act = normalizedArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
+        if (act == QLatin1String("export") ||
+            (act.isEmpty() && hasNonEmptyStr(normalizedArgs, "output_path") &&
+             (normalizedArgs.contains(QStringLiteral("patterns")) || normalizedArgs.contains(QStringLiteral("linetypes"))))) {
+            return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return AiToolEffect::ReadInput;
     }
 
     if (toolName == QLatin1String("audit_project_consistency")) {

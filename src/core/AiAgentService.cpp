@@ -249,6 +249,9 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
             QStringLiteral("manage_dwg_layer_state"), QStringLiteral("write_workspace_file"),
             QStringLiteral("run_autocad_script"),
+            QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
+            QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
+            QStringLiteral("wblock_export_dwg"), QStringLiteral("inspect_cad_pattern"),
             QStringLiteral("publish_dwg_album"), QStringLiteral("convert_cad_bim"),
             QStringLiteral("render_dwg_preview"), QStringLiteral("render_dwg_region")
         }},
@@ -268,7 +271,10 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("list_attached_folder"),
             QStringLiteral("write_workspace_file"),
             QStringLiteral("run_autocad_script"),
-            QStringLiteral("manage_dwg_layer_state")
+            QStringLiteral("manage_dwg_layer_state"),
+            QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
+            QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
+            QStringLiteral("wblock_export_dwg"), QStringLiteral("inspect_cad_pattern")
         }}
     };
 
@@ -303,6 +309,12 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("manage_dwg_layer_state"),
         QStringLiteral("write_workspace_file"),
         QStringLiteral("run_autocad_script"),
+        QStringLiteral("manage_dwg_plot_style"),
+        QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("manage_dwg_tables"),
+        QStringLiteral("extract_dwg_data"),
+        QStringLiteral("wblock_export_dwg"),
+        QStringLiteral("inspect_cad_pattern"),
         QStringLiteral("engineering_calc"),
         QStringLiteral("run_engineering_calc"),
         QStringLiteral("ask_user_options"),
@@ -363,6 +375,12 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("modify_dwg_geometry"),
         QStringLiteral("manage_dwg_layer_state"),
         QStringLiteral("run_autocad_script"),
+        QStringLiteral("manage_dwg_plot_style"),
+        QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("manage_dwg_tables"),
+        QStringLiteral("extract_dwg_data"),
+        QStringLiteral("wblock_export_dwg"),
+        QStringLiteral("inspect_cad_pattern"),
         QStringLiteral("build_dwg_drawing"),
         QStringLiteral("build_dwg_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"),
@@ -2682,6 +2700,12 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("modify_dwg_geometry") ||
             toolName == QLatin1String("manage_dwg_layer_state") ||
             toolName == QLatin1String("run_autocad_script") ||
+            toolName == QLatin1String("manage_dwg_plot_style") ||
+            toolName == QLatin1String("package_dwg_etransmit") ||
+            toolName == QLatin1String("manage_dwg_tables") ||
+            toolName == QLatin1String("extract_dwg_data") ||
+            toolName == QLatin1String("wblock_export_dwg") ||
+            toolName == QLatin1String("inspect_cad_pattern") ||
             toolName == QLatin1String("diff_dwg_drawings") ||
             toolName == QLatin1String("convert_cad_bim") ||
             toolName == QLatin1String("coordinate_project_drawings") ||
@@ -2920,6 +2944,12 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
     if (toolName == QStringLiteral("manage_dwg_layer_state")) return AiDwgEngine::manageDwgLayerState(workerArgs);
     if (toolName == QStringLiteral("run_autocad_script")) return AiDwgEngine::runAutocadScript(workerArgs);
+    if (toolName == QStringLiteral("manage_dwg_plot_style")) return AiDwgEngine::manageDwgPlotStyle(workerArgs);
+    if (toolName == QStringLiteral("package_dwg_etransmit")) return AiDwgEngine::packageDwgEtransmit(workerArgs);
+    if (toolName == QStringLiteral("manage_dwg_tables")) return AiDwgEngine::manageDwgTables(workerArgs);
+    if (toolName == QStringLiteral("extract_dwg_data")) return AiDwgEngine::extractDwgData(workerArgs);
+    if (toolName == QStringLiteral("wblock_export_dwg")) return AiDwgEngine::exportDwgWblock(workerArgs);
+    if (toolName == QStringLiteral("inspect_cad_pattern")) return AiDwgEngine::inspectCadPattern(workerArgs);
     if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
     if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);
     if (toolName == QStringLiteral("render_dwg_preview")) return AiDwgEngine::renderDwgPreview(workerArgs);

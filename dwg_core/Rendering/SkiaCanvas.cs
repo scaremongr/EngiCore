@@ -293,8 +293,13 @@ namespace AiDwgCore.Rendering
                 {
                     using (var dashHolder = CreateDashedPaint(color, strokePx2, dashPatternWorld, out var dashEffect))
                     using (dashEffect)
+                    using (var dashPath = new SKPath())
                     {
-                        _canvas.DrawLine((float)x0, (float)y0, (float)x1, (float)y1, dashHolder);
+                        // SKCanvas.DrawLine does not honor SKPathEffect on all Skia builds;
+                        // draw the 2-point segment as a path so raster dashes match PDF/SVG.
+                        dashPath.MoveTo((float)x0, (float)y0);
+                        dashPath.LineTo((float)x1, (float)y1);
+                        _canvas.DrawPath(dashPath, dashHolder);
                     }
                 }
                 return;
@@ -374,7 +379,9 @@ namespace AiDwgCore.Rendering
                 StrokeWidth = strokePx,
                 Style = SKPaintStyle.Stroke,
                 StrokeJoin = SKStrokeJoin.Round,
-                StrokeCap = SKStrokeCap.Round,
+                // Dashed strokes use butt caps: round caps extend into the gap and can
+                // visually close short GOST dash-dot gaps into an apparently solid line.
+                StrokeCap = SKStrokeCap.Butt,
                 IsAntialias = true
             };
 

@@ -112,7 +112,7 @@ namespace AiDwgCore.Builder
             return a < 0 ? a + CurvePiece2D.Turn : a;
         }
 
-        private static void CopyEntityVisualTraits(Entity src, Entity dst, Insert parentInsert = null)
+        internal static void CopyEntityVisualTraits(Entity src, Entity dst, Insert parentInsert = null)
         {
             if (dst == null) return;
             if (src != null)
@@ -329,7 +329,7 @@ namespace AiDwgCore.Builder
 
         // ==================== JOIN ====================
 
-        internal static JoinResult Join(IReadOnlyList<Entity> entities, double tol = 1e-6)
+        internal static JoinResult Join(IReadOnlyList<Entity> entities, double tol = 1e-6, bool? closeOverride = null)
         {
             if (entities == null || entities.Count < 1)
                 return new JoinResult { Error = "Требуется хотя бы один элемент для join." };
@@ -415,8 +415,9 @@ namespace AiDwgCore.Builder
                     return new JoinResult { Error = "Кривые не образуют связную цепочку в пределах допуска join." };
             }
 
-            bool isClosed = GeometryMath2D.Distance(assembled[0].A, assembled[assembled.Count - 1].B) <= tol &&
-                            (assembled.Count >= 3 || assembled.Any(p => p.IsArc) && assembled.Count >= 2);
+            bool autoClosed = GeometryMath2D.Distance(assembled[0].A, assembled[assembled.Count - 1].B) <= tol &&
+                              (assembled.Count >= 3 || assembled.Any(p => p.IsArc) && assembled.Count >= 2);
+            bool isClosed = closeOverride ?? autoClosed;
             var joined = CurveEditing2D.BuildLwPolyline(assembled, isClosed, entities[0]);
             return new JoinResult { Success = true, Polyline = joined };
         }

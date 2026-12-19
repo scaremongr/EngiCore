@@ -53,6 +53,12 @@ public:
     static QJsonObject auditPurgeDwg(const QJsonObject &args);
     static QJsonObject manageDwgLayerState(const QJsonObject &args);
     static QJsonObject runAutocadScript(const QJsonObject &args);
+    static QJsonObject manageDwgPlotStyle(const QJsonObject &args);
+    static QJsonObject packageDwgEtransmit(const QJsonObject &args);
+    static QJsonObject manageDwgTables(const QJsonObject &args);
+    static QJsonObject extractDwgData(const QJsonObject &args);
+    static QJsonObject exportDwgWblock(const QJsonObject &args);
+    static QJsonObject inspectCadPattern(const QJsonObject &args);
     static QJsonObject runDwgBatch(const QJsonArray &steps, bool stopOnError = true, int timeoutMs = 90000);
     static QJsonObject mergePdfLossless(const QJsonObject &args);
     static QJsonObject applyOptionalUpload(const QString &outPath, int srcPlotId, const QJsonObject &args);

@@ -30,6 +30,8 @@ namespace AiDwgCore
         [ThreadStatic]
         private static bool _monochromePlotActive;
         [ThreadStatic]
+        private static DwgPlotStyleTable.PlotStyleFile _activePlotStyle;
+        [ThreadStatic]
         private static bool _respectPlotFlag;
         [ThreadStatic]
         private static RenderLimitScope _activeLimitScope;
@@ -56,28 +58,40 @@ namespace AiDwgCore
         {
             private readonly bool _prev;
             private readonly bool _prevPlotFlag;
+            private readonly DwgPlotStyleTable.PlotStyleFile _prevPlotStyle;
             public PlotStyleScope(JObject req, bool respectPlotFlag = false)
             {
                 _prev = _monochromePlotActive;
                 _prevPlotFlag = _respectPlotFlag;
+                _prevPlotStyle = _activePlotStyle;
                 _respectPlotFlag = respectPlotFlag;
                 string ps = (req?.Value<string>("plot_style") ?? "").Trim().ToLowerInvariant();
                 if (ps == "monochrome" || ps == "gost_bw" || ps == "bw" || ps == "black_white")
                     _monochromePlotActive = true;
                 else if (ps == "color")
                     _monochromePlotActive = false;
+                string psp = (req?.Value<string>("plot_style_path") ?? "").Trim();
+                if (!string.IsNullOrEmpty(psp))
+                {
+                    string drawingPath = req?.Value<string>("file_path") ?? req?.Value<string>("host_file_path") ?? "";
+                    string resolved = DwgPlotStyleTable.ResolvePath(psp, drawingPath);
+                    _activePlotStyle = DwgPlotStyleTable.Load(resolved);
+                }
             }
             public PlotStyleScope(bool monochrome, bool respectPlotFlag = true)
             {
                 _prev = _monochromePlotActive;
                 _prevPlotFlag = _respectPlotFlag;
+                _prevPlotStyle = _activePlotStyle;
                 _respectPlotFlag = respectPlotFlag;
                 _monochromePlotActive = monochrome;
+                // Keep an already active .ctb/.stb table inherited from an outer scope.
             }
             public void Dispose()
             {
                 _monochromePlotActive = _prev;
                 _respectPlotFlag = _prevPlotFlag;
+                _activePlotStyle = _prevPlotStyle;
             }
         }
 
@@ -1223,11 +1237,25 @@ namespace AiDwgCore
             public readonly RgbColor Color;
             public readonly double WeightMm;
             public readonly LineType LineType;
+            public readonly ACadSharp.Color EffectiveColor;
+            public readonly int AciIndex;
 
             public BlockStroke(Entity entity, Layer layer, BlockStroke? parent, RgbColor? forced, ICanvas2D canvas)
             {
+                ACadSharp.Color cadColor = entity.Color;
+                if (cadColor.IsByBlock && parent.HasValue) cadColor = parent.Value.EffectiveColor;
+                if (cadColor.IsByLayer || cadColor.IsByBlock)
+                    cadColor = layer?.Color ?? entity.Layer?.Color ?? new ACadSharp.Color(7);
+                EffectiveColor = cadColor;
+                AciIndex = (!cadColor.IsTrueColor && cadColor.Index >= 1 && cadColor.Index <= 255) ? cadColor.Index : 0;
                 Color = ResolveEntityColor(entity, layer, forced, parent?.Color, canvas);
                 WeightMm = GostStandards.ResolveLineWeightMm(entity, layer, parent?.WeightMm);
+                if (_activePlotStyle != null && !forced.HasValue && AciIndex > 0 &&
+                    _activePlotStyle.TryResolvePen(AciIndex, Color, out var penColor, out var penWeightMm))
+                {
+                    Color = penColor;
+                    if (penWeightMm.HasValue) WeightMm = Math.Max(0.0, penWeightMm.Value);
+                }
                 var lt = entity.LineType;
                 if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
                     lt = layer?.LineType;

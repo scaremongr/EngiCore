@@ -23,7 +23,8 @@ namespace AiDwgCore.Core
             "query_spatial", "query_snaps", "extract_topology", "detect_clashes", "audit_deep",
             "diff_drawings", "inspect_ifc", "coordinate_drawings", "analyze_mep_network",
             "extract_block_catalog", "extract_boq_takeoff", "evaluate_drawing_quality",
-            "extract_twin_from_dwg", "inspect_layer_state",
+            "extract_twin_from_dwg", "inspect_layer_state", "inspect_plot_style",
+            "inspect_cad_pattern", "extract_data",
             "convert_units", "capabilities", "self_test"
         };
 
@@ -33,7 +34,8 @@ namespace AiDwgCore.Core
             "build_drawing", "modify_geometry", "cleanup_geometry",
             "add_revision_clouds", "import_vector_pdf", "convert_ifc_to_dwg",
             "import_gis_to_dwg", "publish_dwg_album", "auto_dimension_drawing", "merge_pdf",
-            "export_layer_state", "apply_layer_state"
+            "export_layer_state", "apply_layer_state", "export_plot_style",
+            "etransmit_package", "manage_tables", "wblock_export", "export_cad_pattern"
         };
 
         public static readonly string[] AllowedModifyActions = DwgGeometryModifier.ActionNames();
@@ -41,7 +43,9 @@ namespace AiDwgCore.Core
         public static readonly string[] Capabilities =
         {
             "ping", "capabilities", "structured_block_inserts",
-            "modify_geometry", "diff_drawings", "batch", "dynamic_snaps"
+            "modify_geometry", "diff_drawings", "batch", "dynamic_snaps",
+            "native_edit_2d", "plot_style_ctb_stb", "etransmit_package",
+            "manage_tables_purge", "extract_data", "wblock_export", "cad_patterns"
         };
 
         public static JObject BuildCapabilitiesPayload()

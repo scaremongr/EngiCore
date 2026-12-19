@@ -40,6 +40,13 @@
   <!-- ECO01: explicitly tracked (SDK default glob also includes it automatically). -->
   <ItemGroup>
     <Compile Update="Core\DwgLayerState.cs" />
+    <Compile Update="Builder\DwgEditCommands2D.cs" />
+    <Compile Update="Core\DwgPlotStyleTable.cs" />
+    <Compile Update="Core\DwgEtransmitPackager.cs" />
+    <Compile Update="Core\DwgTableManager.cs" />
+    <Compile Update="Core\DwgPatternParser.cs" />
+    <Compile Update="Spatial\DwgDataExtractor.cs" />
+    <Compile Update="Builder\DwgWblockExporter.cs" />
   </ItemGroup>
 
   <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">

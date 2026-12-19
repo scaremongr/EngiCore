@@ -4129,6 +4129,41 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
         return target;
     }
 
+    if (toolName == QLatin1String("manage_dwg_plot_style")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        const QString p = act == QLatin1String("inspect")
+            ? args.value(QStringLiteral("file_path")).toString()
+            : args.value(QStringLiteral("output_path")).toString();
+        return tr("Стили печати .ctb/.stb: %1").arg(QFileInfo(p).fileName());
+    }
+    if (toolName == QLatin1String("package_dwg_etransmit")) {
+        const QString zip = QFileInfo(args.value(QStringLiteral("output_zip_path")).toString()).fileName();
+        return tr("ETRANSMIT-пакет%1").arg(zip.isEmpty() ? QString() : QStringLiteral(" → ") + zip);
+    }
+    if (toolName == QLatin1String("manage_dwg_tables")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        const QString nm = args.value(QStringLiteral("name")).toString().trimmed();
+        const QString f = QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName();
+        return tr("Таблицы DWG (%1): %2 %3").arg(act, f, nm).trimmed();
+    }
+    if (toolName == QLatin1String("extract_dwg_data")) {
+        const QString f = QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName();
+        const QString csv = QFileInfo(args.value(QStringLiteral("output_csv_path")).toString()).fileName();
+        return tr("Извлечение данных DWG: %1%2").arg(f, csv.isEmpty() ? QString() : QStringLiteral(" → ") + csv);
+    }
+    if (toolName == QLatin1String("wblock_export_dwg")) {
+        return tr("WBLOCK: %1 → %2")
+            .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName(),
+                 QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+    }
+    if (toolName == QLatin1String("inspect_cad_pattern")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        const QString p = act == QLatin1String("export")
+            ? args.value(QStringLiteral("output_path")).toString()
+            : args.value(QStringLiteral("file_path")).toString();
+        return tr("Шаблоны .lin/.pat: %1").arg(QFileInfo(p).fileName());
+    }
+
     if (toolName == "save_local_file") {
         const QString srcFile = QFileInfo(args.value("file_path").toString()).fileName();
         const QString targetPath = QDir::toNativeSeparators(args.value("target_path").toString());
@@ -5337,6 +5372,66 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
         return tr("Запустить скрипт AutoCAD Core Console (%1)").arg(
             targets.isEmpty() ? tr("изолированная копия") : targets.join(QStringLiteral(", ")));
     }
+    if (toolName == QLatin1String("manage_dwg_plot_style")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        if (act == QLatin1String("inspect")) {
+            return tr("Прочитать таблицу стилей печати AutoCAD «%1» (ACI-цвета, толщины, screening, grayscale)")
+                .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+        }
+        const QString preset = args.value(QStringLiteral("preset")).toString(QStringLiteral("color_gost"));
+        return tr("Сгенерировать таблицу стилей печати AutoCAD «%1» (пресет %2) → «%3»")
+            .arg(args.value(QStringLiteral("format")).toString(QStringLiteral("ctb")).toUpper(), preset,
+                 QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+    }
+    if (toolName == QLatin1String("package_dwg_etransmit")) {
+        int n = args.value(QStringLiteral("files")).toArray().size();
+        if (n == 0 && !args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty()) n = 1;
+        return tr("Собрать ETRANSMIT-пакет (%1 DWG + XRef/растры/вложения) → «%2»%3")
+            .arg(n).arg(QFileInfo(args.value(QStringLiteral("output_zip_path")).toString()).fileName(),
+                        args.value(QStringLiteral("bind_xrefs")).toBool(false) ? tr(" · bind XRef") : tr(" · относительные XRef"));
+    }
+    if (toolName == QLatin1String("manage_dwg_tables")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        const QString table = args.value(QStringLiteral("table")).toString().trimmed();
+        const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+        if (act == QLatin1String("purge")) {
+            return tr("Многопроходный PURGE чертежа «%1» (неиспользуемые блоки/слои/типы линий/стили)")
+                .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+        }
+        if (act == QLatin1String("list")) {
+            return tr("Прочитать таблицы чертежа «%1»").arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+        }
+        if (act == QLatin1String("delete_style")) {
+            return tr("Удалить запись таблицы «%1» «%2» из копии чертежа → «%3»")
+                .arg(table, name, QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+        }
+        return tr("Создать/обновить запись таблицы «%1»%2 в копии чертежа → «%3»")
+            .arg(table, name.isEmpty() ? QString() : tr(" «%1»").arg(name),
+                 QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+    }
+    if (toolName == QLatin1String("extract_dwg_data")) {
+        const QString csv = QFileInfo(args.value(QStringLiteral("output_csv_path")).toString()).fileName();
+        return tr("Извлечь табличные данные из «%1»%2%3")
+            .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName(),
+                 args.value(QStringLiteral("fields")).toArray().isEmpty() ? QString() : tr(" · %1 колонок").arg(args.value(QStringLiteral("fields")).toArray().size()),
+                 csv.isEmpty() ? QString() : tr(" → «%1»").arg(csv));
+    }
+    if (toolName == QLatin1String("wblock_export_dwg")) {
+        return tr("WBLOCK: экспортировать выбранные объекты «%1» в новый чистый DWG «%2» (базовая точка %3)")
+            .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName(),
+                 QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName(),
+                 args.value(QStringLiteral("base_point")).isArray() ? QStringLiteral("[x,y]") : QStringLiteral("[0,0]"));
+    }
+    if (toolName == QLatin1String("inspect_cad_pattern")) {
+        const QString act = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+        if (act == QLatin1String("export")) {
+            return tr("Сгенерировать описание шаблонов AutoCAD «%1» → «%2»")
+                .arg(args.value(QStringLiteral("format")).toString(QStringLiteral("lin")).toLower(),
+                     QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName());
+        }
+        return tr("Разобрать описания шаблонов AutoCAD «%1» (.lin/.pat)")
+            .arg(QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName());
+    }
     return friendlyToolName(toolName);
 }
 
@@ -5351,9 +5446,25 @@ const QStringList &planModeFileEditorTools()
         QStringLiteral("publish_dwg_album"), QStringLiteral("extract_dwg_boq"),
         QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
         QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
-        QStringLiteral("manage_dwg_layer_state")
+        QStringLiteral("manage_dwg_layer_state"),
+        QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("manage_dwg_tables"), QStringLiteral("wblock_export_dwg"),
+        QStringLiteral("extract_dwg_data"), QStringLiteral("inspect_cad_pattern")
     };
     return kList;
+}
+
+// Tools whose output is a NEW artifact (different extension/role than input): never use the
+// input file_path as an implicit PlanStaging save target.
+bool isExplicitOutputOnlyTool(const QString &toolName)
+{
+    static const QSet<QString> kTools = {
+        QStringLiteral("manage_dwg_layer_state"), QStringLiteral("manage_dwg_plot_style"),
+        QStringLiteral("package_dwg_etransmit"), QStringLiteral("manage_dwg_tables"),
+        QStringLiteral("wblock_export_dwg"), QStringLiteral("extract_dwg_data"),
+        QStringLiteral("inspect_cad_pattern")
+    };
+    return kTools.contains(toolName);
 }
 
 const QStringList &planModeHeavyFileGeneratorTools()
@@ -5394,7 +5505,8 @@ void sanitizeDraftOutputPathsForSandbox(QJsonObject &args)
 {
     static const char *const kOutKeys[] = {
         "output_path", "output_pdf", "output_svg", "output_dwg",
-        "output_annotated_dwg", "annotate_output_path", "output_dir", "target_path"
+        "output_annotated_dwg", "annotate_output_path", "output_dir", "target_path",
+        "output_zip_path", "output_csv_path", "output_json_path"
     };
     const QString srcClean = args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty()
         ? QString()
@@ -5463,7 +5575,8 @@ QString extractRequestedLocalOutputPath(const QJsonObject &origArgs,
     static const char *const kOutKeys[] = {
         "output_path", "output_dwg", "output_pdf", "output_svg",
         "output_annotated_dwg", "annotate_output_path", "output_xlsx",
-        "export_report_docx", "export_report_xlsx", "target_path"
+        "export_report_docx", "export_report_xlsx", "target_path",
+        "output_zip_path", "output_csv_path", "output_json_path"
     };
     for (const char *k : kOutKeys) {
         const QString val = origArgs.value(QLatin1String(k)).toString().trimmed();
@@ -5499,7 +5612,8 @@ bool resolveRelativeAttachedOutputArgs(QJsonObject &args,
     static const char *const kOutKeys[] = {
         "output_path", "output_dwg", "output_pdf", "output_svg",
         "output_annotated_dwg", "annotate_output_path", "output_xlsx",
-        "export_report_docx", "export_report_xlsx", "target_path"
+        "export_report_docx", "export_report_xlsx", "target_path",
+        "output_zip_path", "output_csv_path", "output_json_path"
     };
     for (const char *k : kOutKeys) {
         const QString key = QLatin1String(k);
@@ -5709,7 +5823,7 @@ bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolN
     // manage_dwg_layer_state may OUTPUT a different artifact (.las) than its DWG input:
     // never use the input file_path as the implicit save target for it.
     const bool isEditorTool = planModeFileEditorTools().contains(sourceToolName) &&
-                              sourceToolName != QLatin1String("manage_dwg_layer_state");
+                              !isExplicitOutputOnlyTool(sourceToolName);
     const QString requestedOut = extractRequestedLocalOutputPath(origArgs, isEditorTool, mAttachedLocalFolders);
     if (requestedOut.isEmpty()) {
         return false;
@@ -9904,7 +10018,8 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
                ext == QLatin1String("ctb") || ext == QLatin1String("stb") || ext == QLatin1String("dwt") ||
                ext == QLatin1String("csv") || ext == QLatin1String("json") || ext == QLatin1String("txt") ||
                ext == QLatin1String("xml") || ext == QLatin1String("yaml") || ext == QLatin1String("yml") ||
-               ext == QLatin1String("py") || ext == QLatin1String("bat") || ext == QLatin1String("cmd");
+               ext == QLatin1String("py") || ext == QLatin1String("bat") || ext == QLatin1String("cmd") ||
+               ext == QLatin1String("zip");
     };
 
     // Resolve primary deliverable path & clean human display name (for multi-file disambiguation & captions)
@@ -12973,7 +13088,7 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
             QString localTarget = resObjForLog.value(QStringLiteral("staged_target_path")).toString().trimmed();
             if (localTarget.isEmpty() && !mAttachedLocalFolders.isEmpty()) {
                 const bool isEditorTool = planModeFileEditorTools().contains(tc.name) &&
-                                          tc.name != QLatin1String("manage_dwg_layer_state");
+                                          !isExplicitOutputOnlyTool(tc.name);
                 const QString reqOut = extractRequestedLocalOutputPath(tc.arguments, isEditorTool, mAttachedLocalFolders);
                 if (!reqOut.isEmpty()) {
                     resolveAttachedLocalOutputPath(reqOut, mAttachedLocalFolders, &localTarget);

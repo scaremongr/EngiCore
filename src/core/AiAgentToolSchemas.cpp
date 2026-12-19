@@ -431,6 +431,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"max_px", propInt("Max image dimension in pixels (default 3200, range 800..3200; Vision preview auto-fits to 1800 px).")},
             {"max_layouts", propInt("Max layouts to render (default 3, max 5).")},
             {"plot_style", propString("Plot style: 'color' (default) or 'monochrome' (GOST black-ink CTB).")},
+            {"plot_style_path", propString("Optional path to a native AutoCAD .ctb/.stb plot style table (CTB pens override color/screening/lineweight per ACI color). Relative paths resolve against attached folders.")},
             {"use_autocad_plot", propBool("If true and AutoCAD is installed, plot reference PDF/PNG via accoreconsole.exe (default false).")}
         }));
 
@@ -567,6 +568,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"library_paths", propArray("Optional array of local corporate .dwg/.dwt block library paths.", QJsonObject{{"type", "string"}})},
             {"output_path", propString("Optional local output .dwg/.dxf path.")},
             {"plot_style", propString("Preview/PDF plot style: 'color' (default) or 'monochrome' (black-ink CTB).")},
+            {"plot_style_path", propString("Optional path to a native AutoCAD .ctb plot style table for region preview/export.")},
             {"also_export_pdf", propBool("Also export standalone Vector PDF 1.4 with calibrated page dimensions (default false).")},
             {"also_export_svg", propBool("Also export Vector SVG 1.1 (default false).")},
             {"also_render_preview", propBool("Attach rendered sheet image(s) for immediate Vision self-check (default true).")},
@@ -590,7 +592,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"plot_id", propInt("Source Host document/plot ID (.dwg / .dxf).")},
             {"file_path", propString("Optional local .dwg / .dxf path.")},
-            {"operations", propArray("Array of geometric, script & XRef operations (mutually exclusive with top-level cad_script; for sequential script + edits, put action:'run_script' inside operations): [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'stretch'|'offset'|'clip_to_polygon'|'match_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths', code?, handle?, handles?:['1A4'], target_handles?, filter_layer?, filter_type?, filter_text?, filter_block?, filter_bbox?:[x1,y1,x2,y2], select_all?, entities?:[...], delta?:[dx,dy], window?:[x1,y1,x2,y2], polygon?:[[x,y],...], vertices?:[[x,y],...], distance?, outside?, source_handle?, properties?:[...], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?}].",
+        {"operations", propArray("Array of geometric, script, 2D-edit & XRef operations (mutually exclusive with top-level cad_script; for sequential script + edits, put action:'run_script' inside operations): [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'stretch'|'offset'|'clip_to_polygon'|'match_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths'|'explode'|'burst'|'join'|'pedit_join'|'fillet'|'chamfer'|'trim'|'extend'|'align', code?, handle?, handles?:['1A4'], target_handles?, filter_layer?, filter_type?, filter_text?, filter_block?, filter_bbox?:[x1,y1,x2,y2], select_all?, entities?:[...], delta?:[dx,dy], window?:[x1,y1,x2,y2], polygon?:[[x,y],...], vertices?:[[x,y],...], distance?, outside?, source_handle?, properties?:[...], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?, recursive?:true|false (explode/burst), tolerance_mm?:0.5 (join/trim/extend), close?:true|false (join), radius?:number (fillet; 0=sharp corner), dist1?, dist2? (chamfer), boundary_handles?:['AA','BB'] (trim/extend), pick_point?:[x,y] / pick_points?:[[x,y],...], vertex_index?, src1?:[x,y], src2?:[x,y], dst1?:[x,y], dst2?:[x,y], scale?:true|false (align)}].",
                                      propObjectItems(QJsonObject{
                                          {"action", itemStr()}, {"code", itemStr()},
                                          {"handle", itemStr()}, {"handles", itemArrStr()}, {"target_handles", itemArrStr()},
@@ -610,6 +612,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"also_render_preview", propBool("Attach post-edit Vision preview image (default true).")},
             {"preview_bbox", propArray("Optional post-edit zoom [minX,minY,maxX,maxY] in ModelSpace: returns a zoomed Vision PNG with grid & #HANDLEs of ONLY the edited area.", QJsonObject{{"type", "number"}})},
             {"plot_style", propString("Preview plot style after edit: 'color' (default) or 'monochrome'.")},
+            {"plot_style_path", propString("Optional path to a native AutoCAD .ctb plot style table for the after-edit preview.")},
             {"allow_proxy_save", propBool("Allow standalone save if proxy objects exist (default false).")},
             {"output_path", propString("Optional new non-existent local output .dwg/.dxf path (overwriting the source or an existing file is rejected).")},
             {"save_as_new_version", propBool("If true and plot_id is given, upload edited DWG as a new version (staged in Plan Mode).")},
@@ -642,6 +645,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"show_handles", propBool("Overlay [#HANDLE] badges on visible entities for surgical editing (default false).")},
             {"export_format", propString("Optional vector export format: 'pdf', 'svg', or 'both'.")},
             {"plot_style", propString("Plot style: 'color' (default) or 'monochrome' (GOST black-ink CTB).")},
+            {"plot_style_path", propString("Optional path to a native AutoCAD .ctb plot style table for vector export.")},
             {"paper_format", propString("Optional GOST paper format override for vector export (e.g. 'A3', 'A2', 'A1').")},
             {"scale", propString("Optional scale override for ModelSpace vector export (e.g. '1:100').")},
             {"output_path", propString("Optional local output path for PNG/PDF/SVG.")},
@@ -799,6 +803,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"watermark_subtext", propString("Optional stamp subtext (date / signature).")},
             {"watermark_red", propBool("Use red stamp instead of blue (default false).")},
             {"plot_style", propString("Plot style: 'auto' (default - respects each layout's CTB stylesheet e.g. monochrome.ctb), 'color', or 'monochrome'.")},
+            {"plot_style_path", propString("Optional path to a native AutoCAD .ctb/.stb plot style table applied to every album sheet.")},
             {"output_pdf", propString("Optional local output .pdf path for merged/both modes.")},
             {"upload_to_project", propBool("Upload resulting album PDF into project_id (staged in Plan Mode).")},
             {"target_project_id", propInt("Optional Project ID to upload album PDF.")},
@@ -1615,11 +1620,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
         "action=export: экспортирует таблицу слоёв существующего DWG/DXF в валидный .las файл (output_path) с опциональной фильтрацией (layer_filter, маски вида 'AR_*') и переопределениями свойств (overrides), "
         "либо синтезирует .las из явного массива layers[] + state_name без входного DWG. "
         "action=inspect: читает .las (file_path) и возвращает state_name, mask, current_layer и все слои с флагами on/frozen/locked/plot, color_index/true_color/rgb, linetype, lineweight, plot_style, transparency, description. "
-        "action=apply: применяет .las (las_path) к КОПИИ DWG (file_path → output_path) — исходник не изменяется; поддерживает allow_proxy_save и no_effective_changes. "
+        "action=apply: применяет .las (las_path) к КОПИИ DWG (file_path → output_path) — исходник не изменяется; поддерживает allow_proxy_save и no_effective_changes; save_into_dwg_dictionary=true (или action=save_to_dwg) дополнительно записывает именованное состояние в словарь ACAD_LAYERSTATES (XRecord, доступно затем в inspect_dwg.layer_states). "
         "Используй этот инструмент первым для .las и настроек слоёв — он работает везде без AutoCAD.",
         false, "cad_office",
         QJsonObject{
-            {"action", propEnum("Действие: export | inspect | apply", {"export", "inspect", "apply"})},
+            {"action", propEnum("Действие: export | inspect | apply | save_to_dwg", {"export", "inspect", "apply", "save_to_dwg"})},
             {"file_path", propString("export: исходный DWG/DXF; inspect: .las файл; apply: исходный DWG/DXF (или .las при указании dwg_path).")},
             {"output_path", propString("Выходной файл: .las для export, .dwg/.dxf для apply. В интерактивном чате относительный путь разрешается от прикреплённой папки и обязан оставаться внутри неё.")},
             {"las_path", propString("Для apply: путь к .las файлу (можно относительно прикреплённой папки).")},
@@ -1632,6 +1637,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"overrides", propObject("Опционально для export: переопределения свойств по имени слоя, например {\"AR_WALLS\": {\"on\": false, \"color_index\": 1, \"linetype\": \"DASHED\"}}.")},
             {"mask", propInt("Битовая маска свойств состояния (91), по умолчанию 2047 (все свойства On/Frozen/Locked/Plot/Color/Linetype/Lineweight/Transparency).")},
             {"allow_proxy_save", propBool("apply: разрешить сохранение DWG с прокси-объектами (по умолчанию false — прокси-защита A01).")},
+            {"save_into_dwg_dictionary", propBool("apply/save_to_dwg: сохранить состояние в ACAD_LAYERSTATES XRecord внутри DWG (dictionary_saved, dictionary_layers_count, dictionary_error).")},
             {"overwrite_existing", propBool("apply: перезаписать output_path, если он существует (по умолчанию true).")}
         },
         {"action"}));
@@ -1674,6 +1680,146 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"timeout_sec", propInt("Таймаут, сек (по умолчанию 120, максимум 600).")},
             {"autocad_console_path", propString("Опционально: путь-переопределение к accoreconsole.exe (например для mock-runner в CI).")},
             {"keep_work_dir", propBool("Опционально: не удалять временную песочницу после прогона (для отладки).")}
+        }));
+
+    tools.append(makeToolDef(
+        "manage_dwg_plot_style",
+        "NAT02: нативные таблицы стилей печати AutoCAD .ctb/.stb без AutoCAD. action=inspect — читает .ctb/.stb (file_path) и возвращает description, scale_factor, apply_factor, lineweight_table[], styles[] всех ACI 1..255 (color, mode_color, color_policy, screening, lineweight_index/mm, linetype, fill_style, end_style, join_style). "
+        "action=export — генерирует валидный zlib-сжатый .ctb (или .stb) в output_path из пресета 'monochrome_gost' | 'grayscale' | 'color_gost' (по умолчанию color_gost) с настраиваемой таблицей толщин (lineweights_mm / lineweight_mm_by_aci / thickness_mm), цветов ACI 1..255 (colors / aci_colors), screening и styles[]. "
+        "Указанный plot_style_path (.ctb) также поддерживается в render_dwg_preview, render_dwg_region, export_vector, publish_dwg_album: цвет пера (включая монохром/grayscale/screening) и толщина линии каждого примитива с ACI-цветом берутся из таблицы печати.",
+        false, "cad_office",
+        QJsonObject{
+            {"action", propEnum("Действие: inspect | export", {"inspect", "export"})},
+            {"file_path", propString("Для inspect: путь к .ctb/.stb.")},
+            {"output_path", propString("Для export: путь выходного .ctb/.stb (в интерактивном чате — внутри прикреплённой папки).")},
+            {"preset", propString("Пресет export: monochrome_gost | grayscale | color_gost (default color_gost).")},
+            {"format", propEnum("Формат экспорта (или по расширению output_path).", {"ctb", "stb"})},
+            {"description", propString("Описание таблицы стилей печати.")},
+            {"scale_factor", propNumber("Масштаб таблицы (scale_factor, по умолчанию 1.0).")},
+            {"apply_factor", propBool("Применять scale_factor к толщинам линий (по умолчанию false).")},
+            {"lineweights_mm", propArray("Полная таблица толщин в мм (массив чисел, переопределяет custom_lineweight_table).", itemNum())},
+            {"colors", propObject("Переопределения цветов по ACI: {\"1\":\"#000000\", \"2\":[r,g,b], ...}.")},
+            {"aci_colors", propObject("Синоним colors.")},
+            {"lineweight_mm_by_aci", propObject("Толщины по ACI: {\"1\":0.5,\"8\":0.18,...}.")},
+            {"thickness_mm", propObject("Синоним lineweight_mm_by_aci.")},
+            {"styles", propArray("Точечные переопределения стилей: [{aci, color, screening, lineweight_mm, linetype, fill_style, color_policy, grayscale}].", itemObj())}
+        },
+        {"action"}));
+
+    tools.append(makeToolDef(
+        "package_dwg_etransmit",
+        "NAT03: нативный ETRANSMIT-упаковщик пакета чертежей в ZIP — на копиях, исходники не изменяются. "
+        "Вход: file_path или files[] (один/несколько DWG), output_zip_path (целевой .zip), опционально include_files[] (доп. .ctb/.las/.lin/.pat/PDF/спецификации), relative_xref_paths (по умолчанию true), bind_xrefs (по умолчанию false), report_format ('txt'|'json'|'both'). "
+        "Рекурсивно находит XRef и растровые ссылки, собирает дерево зависимостей, честно перечисляет missing_references[] (не молчит о пропавших), при relative_xref_paths=true переписывает XRef-пути на относительные в копиях, при bind_xrefs=true встраивает XRef с прокси-защитой. "
+        "Пишет transmittal_report.txt и manifest.json (файлы, SHA-256, XRef-структура, missing, warnings) и упаковывает всё в UTF-8 ZIP. В PlanStaging — черновик ZIP + save_local_file.",
+        false, "cad_office",
+        QJsonObject{
+            {"file_path", propString("Главный исходный DWG (или используйте files[]).")},
+            {"files", propArray("Несколько исходных DWG: строки путей или объекты {file_path}.", itemObj())},
+            {"output_zip_path", propString("Целевой .zip пакет ETRANSMIT (relative — внутри прикреплённой папки).")},
+            {"include_files", propArray("Дополнительные файлы (.ctb/.las/.lin/.pat/PDF/спецификации) — строки путей или {file_path, target_path?}.", itemObj())},
+            {"relative_xref_paths", propBool("Переписать XRef-пути на относительные в копиях DWG (по умолчанию true).")},
+            {"bind_xrefs", propBool("Встроить XRef в копии DWG вместо относительных путей (по умолчанию false; прокси-защита требует allow_proxy_save=true).")},
+            {"report_format", propEnum("Какие отчёты включить в ZIP: txt | json | both.", {"txt", "json", "both"})},
+            {"allow_proxy_save", propBool("Разрешить bind_xrefs для DWG с прокси-объектами (по умолчанию false).")}
+        }));
+
+    tools.append(makeToolDef(
+        "manage_dwg_tables",
+        "NAT04: нативное управление таблицами DWG и многопроходный PURGE. action=purge — итеративно (пока находятся новые неиспользуемые записи) удаляет неиспользуемые blocks, layers, linetypes, text_styles, dim_styles с защитой системных ('0','Defpoints','Continuous','ByLayer','ByBlock','Standard', Model/Paper, анонимных/XRef блоков); возвращает purged_counts, purged_items, iterations, no_effective_changes. "
+        "action=upsert_style — создаёт/обновляет linetype (pattern[] / pattern_text / .lin через lin_file_path или lin_content), text_style (font, bigfont, height, width_factor, oblique_angle), dim_style (text_height, arrow_size, scale, linear_scale_factor, decimal_places, units, text_style, linetype) или layout (создание/переименование new_name, paper_width/height/size/units/rotation, plot_type, style_sheet/plot_style_name, window_*, plot_origin_*, standard_scale/numerator_scale/denominator_scale, plot_settings{}). "
+        "action=delete_style — удаляет linetype/text_style/dim_style/layout по name (системные и используемые стили защищены). action=list — чтение таблиц. Исходный DWG никогда не перезаписывается; прокси-защита A01 (allow_proxy_save).",
+        false, "cad_office",
+        QJsonObject{
+            {"action", propEnum("Действие: purge | upsert_style | delete_style | list", {"purge", "upsert_style", "delete_style", "list"})},
+            {"file_path", propString("Исходный DWG/DXF.")},
+            {"output_path", propString("Выходной DWG (копия; для list не нужен).")},
+            {"types", propArray("purge: категории для очистки (blocks,layers,linetypes,text_styles,dim_styles; по умолчанию все).", itemStr())},
+            {"table", propString("Таблица: linetype | text_style | dim_style | layout (алиасы linetypes, text_styles и т. п.).")},
+            {"name", propString("Имя записи/листа.")},
+            {"new_name", propString("Новое имя для переименования layout.")},
+            {"description", propString("Описание linetype/text_style.")},
+            {"pattern", propArray("Паттерн linetype в единицах чертежа (например [12,-3,1.5,-3]).", itemNum())},
+            {"pattern_text", propString("Текст паттерна linetype, например 'A,12,-3,1.5,-3'.")},
+            {"lin_file_path", propString("Импорт типов линий из .lin файла (имя выбирается по name).")},
+            {"lin_content", propString("Импорт типов линий из текста .lin.")},
+            {"font", propString("text_style: шрифт (filename).")},
+            {"bigfont", propString("text_style: big font.")},
+            {"height", propNumber("text_style: фиксированная высота (0 = плавающая).")},
+            {"width_factor", propNumber("text_style: width factor.")},
+            {"oblique_angle", propNumber("text_style: угол наклона.")},
+            {"text_height", propNumber("dim_style: высота размерного текста.")},
+            {"arrow_size", propNumber("dim_style: размер стрелок.")},
+            {"scale", propNumber("dim_style: ScaleFactor (dimscale).")},
+            {"linear_scale_factor", propNumber("dim_style: линейный масштаб.")},
+            {"decimal_places", propInt("dim_style: точность (число знаков).")},
+            {"text_style", propString("dim_style: имя текстового стиля.")},
+            {"linetype", propString("dim_style: имя типа линии.")},
+            {"units", propString("dim_style: LinearUnitFormat (Decimal, Architectural, ... или число).")},
+            {"paper_width", propNumber("layout: ширина бумаги, мм/дюймы.")},
+            {"paper_height", propNumber("layout: высота бумаги.")},
+            {"paper_size", propString("layout: имя формата бумаги (ISO_full_bleed_A3_(420.00_x_297.00_MM)).")},
+            {"paper_units", propString("layout: mm | inches.")},
+            {"paper_rotation", propString("layout: 0 | 90 | 180 | 270 (или degrees90/...).")},
+            {"plot_type", propString("layout: layout | extents | limits | window | view | display.")},
+            {"style_sheet", propString("layout: имя таблицы стилей печати (.ctb/.stb) — plot_style_name.")},
+            {"plot_settings", propObject("layout: вложенный объект с теми же полями PlotSettings (paper_width, ...).")},
+            {"allow_proxy_save", propBool("Разрешить сохранение DWG с прокси-объектами (по умолчанию false).")},
+            {"overwrite_existing", propBool("Перезаписать output_path, если существует (по умолчанию true).")}
+        },
+        {"action"}));
+
+    tools.append(makeToolDef(
+        "extract_dwg_data",
+        "NAT05: универсальное табличное извлечение ЛЮБЫХ объектов DWG (аналог DATAEXTRACTION) без AutoCAD. Фильтры: entity_types[], layers[], block_names[], layout, bbox [x0,y0,x1,y1]. "
+        "Поля fields[]: handle, type, layer, color, color_index, linetype, lineweight, length, area, perimeter, center_x, center_y, min_x..max_y, text, block_name, rotation_deg, scale_x, scale_y, attributes, а также attr:<TAG> для атрибутов вставок. "
+        "Поддерживает group_by[] (count, sum_length, sum_area) и экспорт таблицы в output_csv_path (UTF-8 BOM, разделитель ';' или csv_delimiter) и/или output_json_path.",
+        false, "cad_office",
+        QJsonObject{
+            {"file_path", propString("Исходный DWG/DXF.")},
+            {"entity_types", propArray("Фильтр типов: Line, LwPolyline, Polyline2D, Arc, Circle, TextEntity, MText, Insert, Dimension, ...", itemStr())},
+            {"layers", propArray("Фильтр слоёв (точные имена или маски AR_*).", itemStr())},
+            {"block_names", propArray("Фильтр вставок по имени блока (точные имена или маски).", itemStr())},
+            {"layout", propString("Фильтр листа по имени (Model, Лист 1, ...).")},
+            {"bbox", propArray("Прямоугольный фильтр [x0,y0,x1,y1] по bounds объектов.", itemNum())},
+            {"fields", propArray("Колонки результата (см. описание; по умолчанию handle,type,layer,text,block_name,length,area).", itemStr())},
+            {"group_by", propArray("Колонки группировки; результат groups[] с count/sum_length/sum_area.", itemStr())},
+            {"output_csv_path", propString("Опционально: путь .csv (UTF-8 BOM, CRLF, разделитель ;).")},
+            {"output_json_path", propString("Опционально: путь .json с полным результатом.")},
+            {"csv_delimiter", propString("Разделитель CSV: ';' (по умолчанию) или ','.")},
+            {"max_rows", propInt("Лимит строк (по умолчанию 50000).")}
+        },
+        {"file_path"}));
+
+    tools.append(makeToolDef(
+        "wblock_export_dwg",
+        "NAT05: нативный WBLOCK — экспорт выбранных объектов (handles[], слой layer, прямоугольник bbox или определение блока block_name) в НОВЫЙ чистый DWG (output_path) с заданной базовой точкой base_point [x,y] (сдвиг координат в (0,0)). "
+        "Переносит только реально используемые слои, типы линий, текстовые/размерные стили и вложенные блоки. Исходник не изменяется.",
+        false, "cad_office",
+        QJsonObject{
+            {"file_path", propString("Исходный DWG/DXF.")},
+            {"output_path", propString("Выходной чистый DWG (не совпадает с исходником).")},
+            {"handles", propArray("Список handles экспортируемых объектов.", itemStr())},
+            {"layer", propString("Экспортировать все объекты ModelSpace на слое.")},
+            {"bbox", propArray("Экспортировать объекты ModelSpace, чьи bounds пересекают [x0,y0,x1,y1].", itemNum())},
+            {"block_name", propString("Экспортировать содержимое определения блока как объекты чертежа.")},
+            {"base_point", propArray("Базовая точка [x,y] для сдвига в (0,0); по умолчанию [0,0].", itemNum())},
+            {"overwrite_existing", propBool("Перезаписать output_path, если существует (по умолчанию true).")}
+        },
+        {"file_path", "output_path"}));
+
+    tools.append(makeToolDef(
+        "inspect_cad_pattern",
+        "NAT06: парсер/генератор AutoCAD .lin (типы линий) и .pat (штриховки). action=inspect читает file_path (.lin/.pat) в структурированный JSON: linetypes [{name, description, pattern[], pattern_length}] или patterns [{name, description, lines:[{angle_deg, origin, delta, dashes[]}]}]. "
+        "action=export генерирует .lin/.pat (output_path) из linetypes[]/patterns[] с CRLF. Для импорта типа линии в чертёж используй manage_dwg_tables action=upsert_style table=linetype lin_file_path=...; штрих-пунктирные паттерны рисуются по LineType.Segments в PNG/PDF/SVG.",
+        false, "cad_office",
+        QJsonObject{
+            {"action", propEnum("Действие: inspect | export", {"inspect", "export"})},
+            {"file_path", propString("Для inspect: путь к .lin/.pat.")},
+            {"output_path", propString("Для export: выходной .lin/.pat.")},
+            {"format", propEnum("Формат export: lin | pat (или по расширению).", {"lin", "pat"})},
+            {"linetypes", propArray("export lin: [{name, description, pattern:[12,-3,1.5,-3]}].", itemObj())},
+            {"patterns", propArray("export pat: [{name, description, lines:[{angle_deg, origin:[x,y], delta:[dx,dy], dashes:[...]}]}].", itemObj())}
         }));
 
         return tools;
