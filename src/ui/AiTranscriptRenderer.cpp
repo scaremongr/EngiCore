@@ -1228,11 +1228,9 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                                       .arg(entry.toolLogIndex)
                                       .arg(fIdx)
                                       .arg(tip.toHtmlEscaped(), icon, fname.toHtmlEscaped());
-                    if (log.images.isEmpty()) {
-                        mediaLinks += QStringLiteral(" <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"Быстрое превью\">👁</a>")
-                                          .arg(entry.toolLogIndex)
-                                          .arg(fIdx);
-                    }
+                    mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"Быстрое превью чертежа\">👁 Превью</a>")
+                                      .arg(entry.toolLogIndex)
+                                      .arg(fIdx);
                 } else if (isOfficeOrPdfOrIfc) {
                     mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"%3\">%4 %5</a>")
                                       .arg(entry.toolLogIndex)

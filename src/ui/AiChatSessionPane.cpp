@@ -823,7 +823,7 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
     }
     mHelperProfileIndex = sharedSettings.helperProfileIndex;
     mChatFontPointSize = qBound(7, sharedSettings.chatFontPointSize, 18);
-    mMaxAgentSteps = qBound(5, sharedSettings.maxAgentSteps, 100);
+    mMaxAgentSteps = qBound(0, sharedSettings.maxAgentSteps, 250);
     mAutoUpdateProjectKnowledge = sharedSettings.autoUpdateProjectKnowledge;
     mEnableStreaming = sharedSettings.enableStreaming;
     mEnablePromptCaching = sharedSettings.enablePromptCaching;
@@ -3935,9 +3935,9 @@ void AiChatSessionPane::updateStagingBar()
 {
     if (!mStagingBar) return;
     const int count = mStagedActions.size();
-    // Do not pop up the Plan Review bar with active "Approve" buttons mid-generation;
-    // wait until the assistant turn finishes (or while plan execution itself is running).
-    mStagingBar->setVisible(mApplyingPlan || (!mBusy && count > 0));
+    // Do not pop up the Plan Review bar mid-generation or while paused at the step limit;
+    // wait until the assistant turn finishes completely (or while plan execution itself is running).
+    mStagingBar->setVisible(mApplyingPlan || (!mBusy && !mPausedAtStepLimit && count > 0));
     if (mReviewBtn) mReviewBtn->setEnabled(!mApplyingPlan);
     if (mApproveBtn) mApproveBtn->setEnabled(!mApplyingPlan);
     if (mDiscardBtn) mDiscardBtn->setEnabled(!mApplyingPlan);
@@ -10241,6 +10241,7 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         addFile(resObj.value("report_docx_path").toString(), tr("Ведомость ГИПа (Word): %1").arg(QFileInfo(resObj.value("report_docx_path").toString()).fileName()));
         addFile(resObj.value("report_xlsx_path").toString(), tr("Ведомость ГИПа (Excel): %1").arg(QFileInfo(resObj.value("report_xlsx_path").toString()).fileName()));
         addFile(resObj.value("album_pdf_path").toString(), tr("Альбом чертежей (PDF): %1").arg(QFileInfo(resObj.value("album_pdf_path").toString()).fileName()));
+        addFile(resObj.value("pdf_album_path").toString(), tr("Альбом чертежей (PDF): %1").arg(QFileInfo(resObj.value("pdf_album_path").toString()).fileName()));
         addFile(resObj.value("sheet_list_docx").toString(), tr("Ведомость чертежей (Word): %1").arg(QFileInfo(resObj.value("sheet_list_docx").toString()).fileName()));
         addFile(resObj.value("boq_xlsx_path").toString(), tr("ВОР / Спецификация (Excel): %1").arg(QFileInfo(resObj.value("boq_xlsx_path").toString()).fileName()));
         addFile(resObj.value("spec_dwg_path").toString(), tr("Лист спецификации ГОСТ 21.110 (DWG): %1").arg(QFileInfo(resObj.value("spec_dwg_path").toString()).fileName()));
@@ -10255,6 +10256,13 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         addFile(resObj.value("output_xlsx_path").toString(), tr("Excel: %1").arg(QFileInfo(resObj.value("output_xlsx_path").toString()).fileName()));
         addFile(resObj.value("ifc_path").toString(), tr("3D-модель IFC: %1").arg(QFileInfo(resObj.value("ifc_path").toString()).fileName()));
         addFile(resObj.value("output_ifc_path").toString(), tr("3D-модель IFC: %1").arg(QFileInfo(resObj.value("output_ifc_path").toString()).fileName()));
+        const QJsonArray genFiles = resObj.value("generated_files").toArray();
+        const int maxGenCards = qMin(genFiles.size(), 24);
+        for (int gIdx = 0; gIdx < maxGenCards; ++gIdx) {
+            if (genFiles.at(gIdx).isString()) {
+                addFile(genFiles.at(gIdx).toString(), QString());
+            }
+        }
         const QJsonArray pagePdfs = resObj.value("page_pdfs").toArray();
         for (const QJsonValue &pv : pagePdfs) {
             if (pv.isString()) {
@@ -10350,20 +10358,31 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 }
             });
         } else if (url.host() == "tool-image" && idx >= 0 && idx < mToolLogs.size()) {
-            openGalleryAt(mToolLogs.at(idx).images, subIdx);
-        } else if (url.host() == "msg-image" && idx >= 0 && idx < mTranscript.size()) {
-            openGalleryAt(mTranscript.at(idx).images, subIdx);
-        } else if (url.host() == "tool-preview-file" && idx >= 0 && idx < mToolLogs.size()) {
-            const auto &files = mToolLogs.at(idx).files;
-            if (subIdx >= 0 && subIdx < files.size()) {
-                const auto &fc = files.at(subIdx);
-                const QString ext = QFileInfo(fc.filePath).suffix().toLower();
-                if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
-                    previewDeliverableFile(fc.filePath, fc.label);
-                } else {
-                    openArtifactContextually(fc.filePath, fc.label);
+            QTimer::singleShot(0, this, [this, idx, subIdx]() {
+                if (idx >= 0 && idx < mToolLogs.size()) {
+                    openGalleryAt(mToolLogs.at(idx).images, subIdx);
                 }
-            }
+            });
+        } else if (url.host() == "msg-image" && idx >= 0 && idx < mTranscript.size()) {
+            QTimer::singleShot(0, this, [this, idx, subIdx]() {
+                if (idx >= 0 && idx < mTranscript.size()) {
+                    openGalleryAt(mTranscript.at(idx).images, subIdx);
+                }
+            });
+        } else if (url.host() == "tool-preview-file" && idx >= 0 && idx < mToolLogs.size()) {
+            QTimer::singleShot(0, this, [this, idx, subIdx]() {
+                if (idx < 0 || idx >= mToolLogs.size()) return;
+                const auto &files = mToolLogs.at(idx).files;
+                if (subIdx >= 0 && subIdx < files.size()) {
+                    const auto &fc = files.at(subIdx);
+                    const QString ext = QFileInfo(fc.filePath).suffix().toLower();
+                    if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
+                        previewDeliverableFile(fc.filePath, fc.label);
+                    } else {
+                        openArtifactContextually(fc.filePath, fc.label);
+                    }
+                }
+            });
         } else if (url.host() == "tool-open-file" && idx >= 0 && idx < mToolLogs.size()) {
             const auto &files = mToolLogs.at(idx).files;
             if (subIdx >= 0 && subIdx < files.size()) {
@@ -10381,26 +10400,35 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 revealFileInExplorer(files.at(subIdx).filePath);
             }
         } else if (url.host() == "tool-edit-dwg" && idx >= 0 && idx < mToolLogs.size()) {
-            const auto &files = mToolLogs.at(idx).files;
-            if (subIdx >= 0 && subIdx < files.size()) {
-                openDrawingMarkupEditor(files.at(subIdx).filePath, 0, files.at(subIdx).label);
-            }
-        } else if (url.host() == "msg-preview-file" && idx >= 0 && idx < mTranscript.size()) {
-            const auto &files = mTranscript.at(idx).files;
-            if (subIdx >= 0 && subIdx < files.size()) {
-                const auto &fc = files.at(subIdx);
-                const QString ext = QFileInfo(fc.filePath).suffix().toLower();
-                if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
-                    previewDeliverableFile(fc.filePath, fc.label);
-                } else {
-                    openArtifactContextually(fc.filePath, fc.label);
+            QTimer::singleShot(0, this, [this, idx, subIdx]() {
+                if (idx < 0 || idx >= mToolLogs.size()) return;
+                const auto &files = mToolLogs.at(idx).files;
+                if (subIdx >= 0 && subIdx < files.size()) {
+                    openDrawingMarkupEditor(files.at(subIdx).filePath, 0, files.at(subIdx).label);
                 }
-            }
+            });
+        } else if (url.host() == "msg-preview-file" && idx >= 0 && idx < mTranscript.size()) {
+            QTimer::singleShot(0, this, [this, idx, subIdx]() {
+                if (idx < 0 || idx >= mTranscript.size()) return;
+                const auto &files = mTranscript.at(idx).files;
+                if (subIdx >= 0 && subIdx < files.size()) {
+                    const auto &fc = files.at(subIdx);
+                    const QString ext = QFileInfo(fc.filePath).suffix().toLower();
+                    if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
+                        previewDeliverableFile(fc.filePath, fc.label);
+                    } else {
+                        openArtifactContextually(fc.filePath, fc.label);
+                    }
+                }
+            });
         } else if (url.host() == "msg-edit-dwg" && idx >= 0 && idx < mTranscript.size()) {
-            const auto &files = mTranscript.at(idx).files;
-            if (subIdx >= 0 && subIdx < files.size()) {
-                openDrawingMarkupEditor(files.at(subIdx).filePath, 0, files.at(subIdx).label);
-            }
+            QTimer::singleShot(0, this, [this, idx, subIdx]() {
+                if (idx < 0 || idx >= mTranscript.size()) return;
+                const auto &files = mTranscript.at(idx).files;
+                if (subIdx >= 0 && subIdx < files.size()) {
+                    openDrawingMarkupEditor(files.at(subIdx).filePath, 0, files.at(subIdx).label);
+                }
+            });
         } else if (url.host() == "msg-open-file" && idx >= 0 && idx < mTranscript.size()) {
             const auto &files = mTranscript.at(idx).files;
             if (subIdx >= 0 && subIdx < files.size()) {
@@ -11459,7 +11487,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rCfg.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : mReasoningEffort;
         rCfg.contextWindowTokens = ctxWindow;
         rCfg.autoCompactContext = true;
-        rCfg.maxSteps = mMaxAgentSteps;
+        rCfg.maxSteps = mMaxAgentSteps > 0 ? mMaxAgentSteps : 250;
         rCfg.initialActiveGroups = mActiveToolGroups;
         rCfg.enableParallelReads = true;
         rCfg.enableStreaming = mEnableStreaming;
@@ -12256,9 +12284,9 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     mTurnChoiceAllowMultiple = false;
     mTurnAssistantContent = cleanResp.content;
 
-    if (++mAgentStepCount > mMaxAgentSteps) {
+    if (mMaxAgentSteps > 0 && ++mAgentStepCount > mMaxAgentSteps) {
         mPausedAtStepLimit = true;
-        flushTurnFinalVisualsIfAny();
+        // Keep intermediate drafts/test files out of "Итоговый результат" and hide Plan Review while paused.
         setBusy(false);
         appendSystemNote(
             tr("Пауза: выполнено %1 последовательных обращений ИИ к инструментам (защита от зацикливания; лимит меняется в ⚙ Настройки). "
@@ -12451,31 +12479,45 @@ void AiChatSessionPane::runNextPendingToolCall()
         QStringLiteral("audit_normative_references")
     };
     if (kHeavyFileDownloadTools.contains(tc.name)) {
-        const bool isLocalAttachedFolderRead =
-            !mAttachedLocalFolders.isEmpty() &&
+        const QString localFilePathArg = tc.arguments.value(QStringLiteral("file_path")).toString().trimmed();
+        const bool isLocalFileRead =
             tc.arguments.value(QStringLiteral("plot_id")).toInt(0) <= 0 &&
-            !tc.arguments.value(QStringLiteral("file_path")).toString().trimmed().isEmpty() &&
-            AiAgentService::isPathInsideAllowedFolders(
-                tc.arguments.value(QStringLiteral("file_path")).toString().trimmed(),
-                mAttachedLocalFolders);
-        const int kMaxFileReadsPerStep = isLocalAttachedFolderRead ? 8 : 5;
-        const int kMaxFileReadsPerTurn = isLocalAttachedFolderRead ? 30 : 12;
+            !localFilePathArg.isEmpty() &&
+            ((!mAttachedLocalFolders.isEmpty() &&
+              AiAgentService::isPathInsideAllowedFolders(localFilePathArg, mAttachedLocalFolders)) ||
+             AiAgentService::isPathInsideAllowedFolders(
+                 localFilePathArg,
+                 QStringList{AiCadOfficeEngine::defaultTempDir(), QDir::tempPath()}) ||
+             QFileInfo::exists(localFilePathArg));
+        const int kMaxFileReadsPerStep = isLocalFileRead ? 12 : 5;
+        const int kMaxFileReadsPerTurn = isLocalFileRead ? 80 : 12;
         if (mBatchFileReadsExecuted >= kMaxFileReadsPerStep || mTurnFileReadsExecuted >= kMaxFileReadsPerTurn) {
             if (!mBatchBulkGuardNotified) {
                 mBatchBulkGuardNotified = true;
-                appendSystemNote(tr("🛡 Защита от массового скачивания: остановлено чтение лишних файлов "
-                                    "(лимит: %1 за шаг / %2 за запрос). Модели рекомендовано сузить список или спросить вас.")
-                                     .arg(kMaxFileReadsPerStep)
-                                     .arg(kMaxFileReadsPerTurn));
+                appendSystemNote(isLocalFileRead
+                                     ? tr("🛡 Ограничение частоты локального чтения: остановлено чтение лишних файлов "
+                                          "(лимит: %1 за шаг / %2 за запрос). Модели рекомендовано сузить перечень.")
+                                           .arg(kMaxFileReadsPerStep)
+                                           .arg(kMaxFileReadsPerTurn)
+                                     : tr("🛡 Защита от массового скачивания: остановлено чтение лишних файлов "
+                                          "(лимит: %1 за шаг / %2 за запрос). Модели рекомендовано сузить список или спросить вас.")
+                                           .arg(kMaxFileReadsPerStep)
+                                           .arg(kMaxFileReadsPerTurn));
             }
             const QJsonObject blocked{
                 {"ok", false},
-                {"error", QStringLiteral(
-                    "Сработала защита от массового скачивания файлов (лимит: %1 файлов за один шаг, %2 за один запрос пользователя). "
-                    "НЕ скачивай десятки файлов вслепую! Сначала отфильтруй нужные документы по шифрам/названиям (list_plots), "
-                    "используй полнотекстовый поиск (search_archive_content), либо кратко покажи инженеру список найденных файлов "
-                    "с указанием проектов и уточни через ask_user_options, какие именно документы нужно открыть.")
-                    .arg(kMaxFileReadsPerStep).arg(kMaxFileReadsPerTurn)}
+                {"error", isLocalFileRead
+                    ? QStringLiteral(
+                        "Сработало ограничение частоты локального чтения/рендера файлов (лимит: %1 за один шаг, %2 за один запрос пользователя). "
+                        "Используй пакетные инструменты (например, build_project_package_from_twin, extract_dwg_data или точечный render_dwg_region) "
+                        "и не перечитывай один и тот же локальный файл многократно.")
+                        .arg(kMaxFileReadsPerStep).arg(kMaxFileReadsPerTurn)
+                    : QStringLiteral(
+                        "Сработала защита от массового скачивания файлов (лимит: %1 файлов за один шаг, %2 за один запрос пользователя). "
+                        "НЕ скачивай десятки файлов вслепую! Сначала отфильтруй нужные документы по шифрам/названиям (list_plots), "
+                        "используй полнотекстовый поиск (search_archive_content), либо кратко покажи инженеру список найденных файлов "
+                        "с указанием проектов и уточни через ask_user_options, какие именно документы нужно открыть.")
+                        .arg(kMaxFileReadsPerStep).arg(kMaxFileReadsPerTurn)}
             };
             finishSingleToolCall(tc, blocked, false, false);
             return;
@@ -14299,7 +14341,7 @@ void AiChatSessionPane::applySharedSettings(const AiSettingsData &shared,
     mHelperProfileIndex = shared.helperProfileIndex;
     const bool fontChanged = (mChatFontPointSize != qBound(7, shared.chatFontPointSize, 18));
     mChatFontPointSize = qBound(7, shared.chatFontPointSize, 18);
-    mMaxAgentSteps = qBound(5, shared.maxAgentSteps, 100);
+    mMaxAgentSteps = qBound(0, shared.maxAgentSteps, 250);
     mAutoUpdateProjectKnowledge = shared.autoUpdateProjectKnowledge;
     mEnableStreaming = shared.enableStreaming;
     mEnablePromptCaching = shared.enablePromptCaching;

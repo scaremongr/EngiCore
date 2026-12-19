@@ -749,6 +749,20 @@ namespace AiDwgCore.Builder
         public static void TranslateEntity2D(Entity ent, double dx, double dy)
         {
             if (ent == null || (Math.Abs(dx) < 1e-12 && Math.Abs(dy) < 1e-12)) return;
+            if (ent is Insert ins)
+            {
+                ins.InsertPoint = new XYZ(ins.InsertPoint.X + dx, ins.InsertPoint.Y + dy, ins.InsertPoint.Z);
+                if (ins.Attributes != null)
+                {
+                    foreach (var att in ins.Attributes)
+                    {
+                        if (att == null) continue;
+                        att.InsertPoint = new XYZ(att.InsertPoint.X + dx, att.InsertPoint.Y + dy, att.InsertPoint.Z);
+                        att.AlignmentPoint = new XYZ(att.AlignmentPoint.X + dx, att.AlignmentPoint.Y + dy, att.AlignmentPoint.Z);
+                    }
+                }
+                return;
+            }
             ent.ApplyTransform(Transform.CreateTranslation(new XYZ(dx, dy, 0)));
         }
 
@@ -799,16 +813,33 @@ namespace AiDwgCore.Builder
 
         public static void ScaleEntity2D(Entity ent, double cx, double cy, double factor)
         {
-            if (ent == null || Math.Abs(factor - 1.0) < 1e-12 || factor <= 1e-6) return;
+            ScaleEntity2D(ent, cx, cy, factor, factor);
+        }
+
+        public static void ScaleEntity2D(Entity ent, double cx, double cy, double factorX, double factorY)
+        {
+            if (ent == null || (Math.Abs(factorX - 1.0) < 1e-12 && Math.Abs(factorY - 1.0) < 1e-12) ||
+                factorX <= 1e-6 || factorY <= 1e-6) return;
+            double uniform = Math.Sqrt(factorX * factorY);
             if (ent is Insert ins)
             {
-                ins.InsertPoint = new XYZ(cx + (ins.InsertPoint.X - cx) * factor, cy + (ins.InsertPoint.Y - cy) * factor, ins.InsertPoint.Z);
-                ins.XScale *= factor;
-                ins.YScale *= factor;
-                ins.ZScale *= factor;
+                ins.InsertPoint = new XYZ(cx + (ins.InsertPoint.X - cx) * factorX, cy + (ins.InsertPoint.Y - cy) * factorY, ins.InsertPoint.Z);
+                ins.XScale *= factorX;
+                ins.YScale *= factorY;
+                ins.ZScale *= uniform;
+                if (ins.Attributes != null)
+                {
+                    foreach (var att in ins.Attributes)
+                    {
+                        if (att == null) continue;
+                        att.InsertPoint = new XYZ(cx + (att.InsertPoint.X - cx) * factorX, cy + (att.InsertPoint.Y - cy) * factorY, att.InsertPoint.Z);
+                        att.AlignmentPoint = new XYZ(cx + (att.AlignmentPoint.X - cx) * factorX, cy + (att.AlignmentPoint.Y - cy) * factorY, att.AlignmentPoint.Z);
+                        if (att.Height > 1e-9) att.Height *= uniform;
+                    }
+                }
                 return;
             }
-            var xf = Transform.CreateScaling(new XYZ(factor, factor, 1.0), new XYZ(cx, cy, 0));
+            var xf = Transform.CreateScaling(new XYZ(factorX, factorY, 1.0), new XYZ(cx, cy, 0));
             ent.ApplyTransform(xf);
         }
 

@@ -1536,8 +1536,42 @@ namespace AiDwgCore.Builder.Scripting
                 var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
                 double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
-                double factor = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 1.0);
-                bool copy = a.Count >= 5 && CadScriptEvaluator.IsTruthy(a[4]);
+                double fx = 1.0, fy = 1.0;
+                bool copy = false;
+                var arg3 = a.ElementAtOrDefault(3);
+                if (arg3 is List<object> sList && sList.Count >= 2)
+                {
+                    fx = CadScriptEvaluator.ToNumber(sList[0], 1.0);
+                    fy = CadScriptEvaluator.ToNumber(sList[1], fx);
+                    copy = a.Count >= 5 && CadScriptEvaluator.IsTruthy(a[4]);
+                }
+                else if (arg3 is Dictionary<string, object> sDict)
+                {
+                    object vx = sDict.ContainsKey("x") ? sDict["x"]
+                        : (sDict.ContainsKey("sx") ? sDict["sx"]
+                        : (sDict.ContainsKey("x_scale") ? sDict["x_scale"]
+                        : (sDict.ContainsKey("scale_x") ? sDict["scale_x"]
+                        : (sDict.ContainsKey("xscale") ? sDict["xscale"] : null))));
+                    object vy = sDict.ContainsKey("y") ? sDict["y"]
+                        : (sDict.ContainsKey("sy") ? sDict["sy"]
+                        : (sDict.ContainsKey("y_scale") ? sDict["y_scale"]
+                        : (sDict.ContainsKey("scale_y") ? sDict["scale_y"]
+                        : (sDict.ContainsKey("yscale") ? sDict["yscale"] : null))));
+                    fx = vx != null ? CadScriptEvaluator.ToNumber(vx, 1.0) : 1.0;
+                    fy = vy != null ? CadScriptEvaluator.ToNumber(vy, fx) : fx;
+                    copy = a.Count >= 5 && CadScriptEvaluator.IsTruthy(a[4]);
+                }
+                else if (a.Count >= 5 && (a[4] is double || a[4] is int || a[4] is long))
+                {
+                    fx = CadScriptEvaluator.ToNumber(arg3, 1.0);
+                    fy = CadScriptEvaluator.ToNumber(a[4], fx);
+                    copy = a.Count >= 6 && CadScriptEvaluator.IsTruthy(a[5]);
+                }
+                else
+                {
+                    fx = fy = CadScriptEvaluator.ToNumber(arg3, 1.0);
+                    copy = a.Count >= 5 && CadScriptEvaluator.IsTruthy(a[4]);
+                }
                 var res = new List<object>();
                 foreach (int idx in ids)
                 {
@@ -1546,12 +1580,12 @@ namespace AiDwgCore.Builder.Scripting
                     {
                         var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
                         if (cl == null) continue;
-                        ProceduralGeometry.ScaleEntity2D(cl, cx, cy, factor);
+                        ProceduralGeometry.ScaleEntity2D(cl, cx, cy, fx, fy);
                         res.Add((double)RegisterClonedEntity(cl));
                     }
                     else
                     {
-                        ProceduralGeometry.ScaleEntity2D(_registry[idx], cx, cy, factor);
+                        ProceduralGeometry.ScaleEntity2D(_registry[idx], cx, cy, fx, fy);
                         res.Add((double)idx);
                     }
                 }
@@ -1687,24 +1721,66 @@ namespace AiDwgCore.Builder.Scripting
                     _doc.BlockRecords.Any(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
                 double defaultSc = isExistingCustomBlock ? 1.0 : _effScale;
 
-                double sc = a.Count > 3 && a[3] != null ? CadScriptEvaluator.ToNumber(a[3], defaultSc) : defaultSc;
+                double sx = defaultSc;
+                double sy = defaultSc;
+                if (a.Count > 3 && a[3] != null)
+                {
+                    if (a[3] is List<object> sList && sList.Count >= 2)
+                    {
+                        sx = CadScriptEvaluator.ToNumber(sList[0], defaultSc);
+                        sy = CadScriptEvaluator.ToNumber(sList[1], sx);
+                    }
+                    else if (a[3] is Dictionary<string, object> sDict)
+                    {
+                        object vx = sDict.ContainsKey("x") ? sDict["x"]
+                            : (sDict.ContainsKey("sx") ? sDict["sx"]
+                            : (sDict.ContainsKey("x_scale") ? sDict["x_scale"]
+                            : (sDict.ContainsKey("scale_x") ? sDict["scale_x"]
+                            : (sDict.ContainsKey("xscale") ? sDict["xscale"] : null))));
+                        object vy = sDict.ContainsKey("y") ? sDict["y"]
+                            : (sDict.ContainsKey("sy") ? sDict["sy"]
+                            : (sDict.ContainsKey("y_scale") ? sDict["y_scale"]
+                            : (sDict.ContainsKey("scale_y") ? sDict["scale_y"]
+                            : (sDict.ContainsKey("yscale") ? sDict["yscale"] : null))));
+                        sx = vx != null ? CadScriptEvaluator.ToNumber(vx, defaultSc) : defaultSc;
+                        sy = vy != null ? CadScriptEvaluator.ToNumber(vy, sx) : sx;
+                    }
+                    else
+                    {
+                        sx = sy = CadScriptEvaluator.ToNumber(a[3], defaultSc);
+                    }
+                }
                 double rotDeg = a.Count > 4 && a[4] != null ? CadScriptEvaluator.ToNumber(a[4], 0.0) : 0.0;
                 var attrsDict = a.ElementAtOrDefault(5) as Dictionary<string, object>;
                 var opts = AsOpts(a.ElementAtOrDefault(6));
 
                 // If caller passed `{ layer: ... }` as 6th arg without separate attrs, recognize opts keys
                 if (opts == null && attrsDict != null &&
-                    (attrsDict.ContainsKey("layer") || attrsDict.ContainsKey("color") || attrsDict.ContainsKey("linetype")))
+                    (attrsDict.ContainsKey("layer") || attrsDict.ContainsKey("color") || attrsDict.ContainsKey("linetype") ||
+                     attrsDict.ContainsKey("xScale") || attrsDict.ContainsKey("yScale") ||
+                     attrsDict.ContainsKey("x_scale") || attrsDict.ContainsKey("y_scale") ||
+                     attrsDict.ContainsKey("scaleX") || attrsDict.ContainsKey("scaleY") ||
+                     attrsDict.ContainsKey("scale_x") || attrsDict.ContainsKey("scale_y") ||
+                     attrsDict.ContainsKey("xscale") || attrsDict.ContainsKey("yscale")))
                 {
                     opts = attrsDict;
                     attrsDict = null;
+                }
+                if (opts != null)
+                {
+                    foreach (var k in new[] { "xScale", "x_scale", "scaleX", "scale_x", "xscale", "sx" })
+                        if (opts.TryGetValue(k, out var ovx) && ovx != null) { sx = CadScriptEvaluator.ToNumber(ovx, sx); break; }
+                    foreach (var k in new[] { "yScale", "y_scale", "scaleY", "scale_y", "yscale", "sy" })
+                        if (opts.TryGetValue(k, out var ovy) && ovy != null) { sy = CadScriptEvaluator.ToNumber(ovy, sy); break; }
                 }
 
                 var spec = new JObject
                 {
                     ["block"] = name,
                     ["pos"] = new JArray(x, y),
-                    ["scale"] = sc,
+                    ["scale"] = sx,
+                    ["x_scale"] = sx,
+                    ["y_scale"] = sy,
                     ["rotation_deg"] = rotDeg,
                     ["layer"] = GetOptStr(opts, "layer", _currentLayer)
                 };

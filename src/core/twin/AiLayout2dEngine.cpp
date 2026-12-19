@@ -435,6 +435,9 @@ void resolveSpecialSymbolOverlaps(AiLayout2dScene &scene, double scaleDenom)
     QList<AiRectMm> placedSymbolBoxes;
     for (AiLayoutSpecialElement2d &sp : scene.specialElements) {
         if (sp.kind != QLatin1String("symbol") || !sp.boundsMm.isValid()) continue;
+        // Hosted architectural openings (e.g. facade/section windows and doors) are anchored
+        // directly to their wall geometry and must never be pushed outside the building envelope.
+        if (sp.props.value(QStringLiteral("fixed_position")).toBool(false)) continue;
         const AiRectMm origBox = sp.boundsMm;
         const AiPoint2dMm origCenter{(origBox.minX + origBox.maxX) * 0.5, (origBox.minY + origBox.maxY) * 0.5};
         AiPoint2dMm basePos = origCenter;

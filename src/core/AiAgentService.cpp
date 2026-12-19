@@ -1690,6 +1690,13 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         return nullptr;
     };
     for (const QString &disc : disciplines) {
+        const QString discUp = disc.trimmed().toUpper();
+        if (ir.isAecDomain() &&
+            (discUp == QLatin1String("EOM") || discUp == QLatin1String("ЭОМ")) &&
+            ir.mep.electricalPanels.isEmpty()) {
+            warnings.append(QStringLiteral(
+                "Дисциплина ЭОМ: в project_twin.json не заданы электрощиты/оборудование (mep.electrical_panels пуст) — сформирована архитектурная подоснова."));
+        }
         for (const QString &lv : levels) {
             if (AiToolCancellation::isCancelled()) return cancelledFail();
             if (!quota02LevelHasGeometry(ir, lv)) {

@@ -527,7 +527,7 @@ private:
         QString id;
         QString prompt;
     };
-    int mMaxAgentSteps = 30;
+    int mMaxAgentSteps = 80;
     bool mPausedAtStepLimit = false;
     bool mPausedOnError = false;
     bool mWelcomeCardsVisible = false;

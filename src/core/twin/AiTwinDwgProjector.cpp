@@ -1219,7 +1219,8 @@ void addSymbolSpecial(AiLayout2dScene &scene,
         {QStringLiteral("symbol"), symbolName},
         {QStringLiteral("pos"), QJsonArray{pos.xMm, pos.yMm}},
         {QStringLiteral("x_scale"), xScale},
-        {QStringLiteral("y_scale"), yScale}
+        {QStringLiteral("y_scale"), yScale},
+        {QStringLiteral("fixed_position"), true}
     };
     if (!attrs.isEmpty()) {
         sp.props.insert(QStringLiteral("attributes"), attrs);

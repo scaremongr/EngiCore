@@ -3734,6 +3734,33 @@ void tst_AiDrawingUi::testNatPlanStagingNativeCadTools()
                                                 QJsonObject{{QStringLiteral("file_path"), sampleDwg},
                                                             {QStringLiteral("output_zip_path"), QStringLiteral("nat_ui/package.zip")}})
                   .trimmed().isEmpty(), "NAT describeAction must produce meaningful text");
+
+    // Regression: DWG tool-log row must always show explicit "👁 Превью" text (even with images present).
+    {
+        AiToolLogEntry log;
+        log.friendlyName = QStringLiteral("Правка DWG");
+        log.ok = true;
+        AiChatFileCard fc;
+        fc.filePath = sampleDwg;
+        fc.label = QStringLiteral("sample.dwg");
+        log.files.append(fc);
+        AiChatImageItem img;
+        img.filePath = QStringLiteral("preview.png");
+        img.caption = QStringLiteral("Лист 1");
+        log.images.append(img);
+        QVector<AiToolLogEntry> logs{log};
+        AiTranscriptEntry entry;
+        entry.kind = AiTranscriptEntry::Kind::ToolLog;
+        entry.toolLogIndex = 0;
+        const QString html = AiTranscriptRenderer::renderEntryHtml(entry, logs, false);
+        QVERIFY2(html.contains(QStringLiteral("👁 Превью")), qPrintable(html));
+    }
+
+    // Regression: default maxAgentSteps raised from 30 to 80 and supports 0 ("Без лимита")..250.
+    {
+        AiSettingsData defSettings;
+        QCOMPARE(defSettings.maxAgentSteps, 80);
+    }
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

@@ -179,7 +179,14 @@ namespace AiDwgCore.Builder
             string type = (spec.Value<string>("type") ?? "").Trim().ToLowerInvariant();
             bool isPaper = targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase) ||
                            (doc.Layouts != null && doc.Layouts.Any(l => l.IsPaperSpace && l.AssociatedBlock == targetBlock));
-            double effScale = isPaper ? 1.0 : Math.Max(0.1, spec.Value<double?>("scale") ?? modelScale);
+            double rawScaleScalar = modelScale;
+            var rawScaleTok = spec["scale"];
+            if (rawScaleTok != null && rawScaleTok.Type != JTokenType.Array && rawScaleTok.Type != JTokenType.Object &&
+                rawScaleTok.Type != JTokenType.Null)
+            {
+                rawScaleScalar = ToDouble(rawScaleTok, modelScale);
+            }
+            double effScale = isPaper ? 1.0 : Math.Max(0.1, rawScaleScalar);
 
             void Emit(Entity e, string defaultLayer = "0")
             {
@@ -1721,9 +1728,38 @@ namespace AiDwgCore.Builder
             }
 
             var pos = ParseXYZ(spec["pos"] ?? spec["position"] ?? spec["point"]);
-            double scale = spec["scale"] != null ? ToDouble(spec["scale"], 1.0) : effScale;
-            double sx = spec["x_scale"] != null ? ToDouble(spec["x_scale"], scale) : scale;
-            double sy = spec["y_scale"] != null ? ToDouble(spec["y_scale"], scale) : scale;
+            double scale = effScale;
+            double sx = effScale;
+            double sy = effScale;
+            bool hasVecScale = false;
+            var scaleTok = spec["scale"];
+            if (scaleTok != null)
+            {
+                if (scaleTok is JArray sa && sa.Count >= 2)
+                {
+                    sx = ToDouble(sa[0], effScale);
+                    sy = ToDouble(sa[1], sx);
+                    scale = sx;
+                    hasVecScale = true;
+                }
+                else if (scaleTok is JObject so)
+                {
+                    sx = ToDouble(so["x"] ?? so["sx"] ?? so["x_scale"] ?? so["scale_x"] ?? so["xscale"], effScale);
+                    sy = ToDouble(so["y"] ?? so["sy"] ?? so["y_scale"] ?? so["scale_y"] ?? so["yscale"], sx);
+                    scale = sx;
+                    hasVecScale = true;
+                }
+                else
+                {
+                    scale = ToDouble(scaleTok, effScale);
+                    sx = scale;
+                    sy = scale;
+                }
+            }
+            var sxTok = spec["x_scale"] ?? spec["scale_x"] ?? spec["xscale"] ?? spec["sx"];
+            var syTok = spec["y_scale"] ?? spec["scale_y"] ?? spec["yscale"] ?? spec["sy"];
+            if (sxTok != null) sx = ToDouble(sxTok, hasVecScale ? sx : scale);
+            if (syTok != null) sy = ToDouble(syTok, hasVecScale ? sy : scale);
             double rotRad = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0));
 
             Dictionary<string, string> attrs = null;

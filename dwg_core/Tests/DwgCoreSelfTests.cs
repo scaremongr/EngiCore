@@ -4940,6 +4940,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             CheckNat06PatternsAndXclip(dir, Assert);
             passed.Add("nat06_lin_pat_linetype_rendering_xclip");
 
+            CheckInsertNonUniformScaleAndAttrMove(dir, Assert);
+            passed.Add("fix_insert_nonuniform_scale_and_attribute_move");
+
             swTotal.Stop();
             return new JObject
             {
@@ -6755,6 +6758,97 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             catch (ArgumentException) { noSelThrew = true; }
             Assert(noSelThrew, "NAT05 WBLOCK must reject selection that resolves to zero entities");
             Assert(File.ReadAllBytes(src).SequenceEqual(srcBefore), "NAT05 extract/wblock must keep source untouched");
+        }
+
+        // ======================= Non-uniform Insert scale + Attribute translation =======================
+        private static void CheckInsertNonUniformScaleAndAttrMove(string dir, Action<bool, string> Assert)
+        {
+            string fdir = Path.Combine(dir, "ins_scale_attr");
+            Directory.CreateDirectory(fdir);
+            string src = Path.Combine(fdir, "src.dwg");
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var blk = new BlockRecord("FIX_TAG_BLK");
+            blk.Entities.Add(new Circle(XYZ.Zero, 10));
+            blk.Entities.Add(new AttributeDefinition
+            {
+                Tag = "TAG", Value = "A", InsertPoint = new XYZ(5, 2, 0), Height = 2.5
+            });
+            doc.BlockRecords.Add(blk);
+            var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(100, 200, 0), doc.Layers["0"], 1.0, 1.0, 0.0,
+                new Dictionary<string, string> { ["TAG"] = "M1" });
+            doc.ModelSpace.Entities.Add(ins);
+            var ws = new List<string>();
+            DwgHelpers.SaveDocument(doc, src, ws, overwriteExisting: true);
+
+            // 1. Move must shift both InsertPoint and AttributeEntity.InsertPoint.
+            string moved = Path.Combine(fdir, "moved.dwg");
+            var mvRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = src,
+                ["output_path"] = moved,
+                ["operations"] = new JArray
+                {
+                    new JObject { ["action"] = "move", ["block_name"] = "FIX_TAG_BLK", ["dx"] = 50, ["dy"] = -30 }
+                }
+            });
+            Assert(mvRes.Value<bool>("saved"), "move Insert must save: " + mvRes);
+            var dMoved = DwgHelpers.LoadDocument(moved, ws);
+            var insMoved = dMoved.ModelSpace.Entities.OfType<Insert>().First(i => i.Block?.Name == "FIX_TAG_BLK");
+            Assert(Math.Abs(insMoved.InsertPoint.X - 150) < 1e-4 && Math.Abs(insMoved.InsertPoint.Y - 170) < 1e-4,
+                $"moved InsertPoint mismatch: {insMoved.InsertPoint}");
+            var attMoved = insMoved.Attributes.FirstOrDefault(a => a.Tag == "TAG");
+            Assert(attMoved != null && Math.Abs(attMoved.InsertPoint.X - 155) < 1e-4 && Math.Abs(attMoved.InsertPoint.Y - 172) < 1e-4,
+                $"moved AttributeEntity.InsertPoint must move with Insert: {attMoved?.InsertPoint}");
+
+            // 2. Non-uniform scale via DwgGeometryModifier add (scale: [fx, fy]) and scale (scale_x/scale_y & [fx, fy]).
+            string scaled = Path.Combine(fdir, "scaled.dwg");
+            var scRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = moved,
+                ["output_path"] = scaled,
+                ["operations"] = new JArray
+                {
+                    new JObject { ["action"] = "scale", ["block_name"] = "FIX_TAG_BLK", ["scale"] = new JArray(2.0, 0.5) },
+                    new JObject
+                    {
+                        ["action"] = "add", ["type"] = "insert", ["block"] = "FIX_TAG_BLK",
+                        ["pos"] = new JArray(0, 0), ["scale"] = new JArray(1500, 1400)
+                    },
+                    new JObject
+                    {
+                        ["action"] = "add", ["type"] = "insert", ["block"] = "FIX_TAG_BLK",
+                        ["pos"] = new JArray(5000, 0), ["scale_x"] = 900, ["scale_y"] = 2100
+                    }
+                }
+            });
+            Assert(scRes.Value<bool>("saved"), "non-uniform scale/add must save: " + scRes);
+            var dScaled = DwgHelpers.LoadDocument(scaled, ws);
+            var allIns = dScaled.ModelSpace.Entities.OfType<Insert>().Where(i => i.Block?.Name == "FIX_TAG_BLK").ToList();
+            Assert(allIns.Any(i => Math.Abs(i.XScale - 2.0) < 1e-4 && Math.Abs(i.YScale - 0.5) < 1e-4),
+                "existing Insert non-uniform scale [2.0, 0.5] must apply");
+            Assert(allIns.Any(i => Math.Abs(i.XScale - 1500) < 1e-4 && Math.Abs(i.YScale - 1400) < 1e-4),
+                "add Insert scale [1500, 1400] must apply");
+            Assert(allIns.Any(i => Math.Abs(i.XScale - 900) < 1e-4 && Math.Abs(i.YScale - 2100) < 1e-4),
+                "add Insert scale_x/scale_y must apply");
+            var scaledOrig = allIns.First(i => Math.Abs(i.XScale - 2.0) < 1e-4 && Math.Abs(i.YScale - 0.5) < 1e-4);
+            var attScaled = scaledOrig.Attributes.FirstOrDefault(a => a.Tag == "TAG");
+            Assert(attScaled != null &&
+                   Math.Abs((attScaled.InsertPoint.X - scaledOrig.InsertPoint.X) - 10.0) < 1e-3 &&
+                   Math.Abs((attScaled.InsertPoint.Y - scaledOrig.InsertPoint.Y) - 1.0) < 1e-3,
+                $"scaled AttributeEntity offset mismatch: att={attScaled?.InsertPoint} ins={scaledOrig.InsertPoint}");
+
+            // 3. cad_script insert([sx, sy]) + scaleEnt(id, cx, cy, [fx, fy]).
+            string scriptOut = Path.Combine(fdir, "script_scale.dwg");
+            var bRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = scriptOut,
+                ["cad_script"] = "var id = cad.insert('AR_WINDOW_ELEV', 100, 200, [1500, 1400]);\ncad.scaleEnt(id, 100, 200, [2, 0.5]);\n"
+            });
+            Assert(bRes.Value<bool>("created"), "cad_script non-uniform insert/scaleEnt must save: " + bRes);
+            var dScript = DwgHelpers.LoadDocument(scriptOut, ws);
+            var sIns = dScript.ModelSpace.Entities.OfType<Insert>().FirstOrDefault(i => i.Block?.Name == "AR_WINDOW_ELEV");
+            Assert(sIns != null && Math.Abs(sIns.XScale - 3000) < 1e-3 && Math.Abs(sIns.YScale - 700) < 1e-3,
+                $"cad_script AR_WINDOW_ELEV scale mismatch: xs={sIns?.XScale} ys={sIns?.YScale}");
         }
 
         // ======================= NAT06: .lin/.pat, linetype rendering, XCLIP =======================
