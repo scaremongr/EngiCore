@@ -1421,8 +1421,8 @@ void quota02ForwardBoundaryArgs(const QJsonObject &src, QJsonObject &dst)
                           "_allowed_read_roots", "_block_network_paths", "_workspace_output_root"}) {
         const QString key = QLatin1String(k);
         if (src.contains(key)) dst.insert(key, src.value(key));
-        dst.insert(QStringLiteral("_no_db_upload"), true);
     }
+    dst.insert(QStringLiteral("_no_db_upload"), true);
 }
 
 } // namespace
@@ -1859,7 +1859,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
                 const QString key = QLatin1String(k);
                 if (arguments.contains(key)) albumArgs.insert(key, arguments.value(key));
             }
-            forwardBoundary(albumArgs);
+            albumArgs = forwardBoundary(albumArgs);
             const QJsonObject albumResp = AiDwgEngine::publishDwgAlbum(albumArgs);
             if (!albumResp.value(QStringLiteral("ok")).toBool(false)) {
                 return fail(albumResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка публикации PDF-альбома.")));
@@ -1956,8 +1956,15 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         }
         generatedFiles.append(QDir::toNativeSeparators(o.finalPath));
     }
+    const QStringList tempRoots = quota02CanonicalRoots({QDir::tempPath(), AiCadOfficeEngine::defaultTempDir()});
+    const bool twinInsideTemp = inside(twinAbs, tempRoots);
+    const bool twinInsideWrite = allowedWriteRoots.isEmpty() || inside(twinAbs, quota02CanonicalRoots(allowedWriteRoots));
+    const bool writeBackSourceTwin = (!sandboxOnly || twinInsideTemp) && twinInsideWrite;
+    const QString twinSaveTarget = writeBackSourceTwin
+        ? twinAbs
+        : QDir(outputDirCanon).filePath(QFileInfo(twinAbs).fileName());
     QString saveErr;
-    if (!ir.saveToFile(twinAbs, &saveErr)) {
+    if (!ir.saveToFile(twinSaveTarget, &saveErr)) {
         return fail(saveErr.isEmpty() ? QStringLiteral("Не удалось сохранить метаданные синхронизации в project_twin.json.")
                                       : saveErr,
                     QJsonObject{{QStringLiteral("generated_files"), generatedFiles}});
@@ -1966,6 +1973,10 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
     const bool packageInSync = (stampedCount == outputs.size()) && syncErrors.isEmpty();
 
     QJsonObject result;
+    if (!writeBackSourceTwin) {
+        result.insert(QStringLiteral("twin_staged_path"), QDir::toNativeSeparators(twinSaveTarget));
+        result.insert(QStringLiteral("source_twin_untouched"), true);
+    }
     result.insert(QStringLiteral("generated_files"), generatedFiles);
     result.insert(QStringLiteral("sheets_count"), sheetsCount);
     result.insert(QStringLiteral("dwg_files_count"), [&]() {

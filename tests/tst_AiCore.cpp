@@ -10489,16 +10489,22 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         const QStringList codexPersistentArgs = AiCliSubscriptionBackend::buildArguments(
             codexP, false, AiReasoningEffort::Auto, QString(), true);
         QVERIFY(!codexPersistentArgs.contains(QStringLiteral("--ephemeral")));
+        QVERIFY(codexPersistentArgs.contains(QStringLiteral("--color")));
+        QVERIFY(codexPersistentArgs.contains(QStringLiteral("--sandbox")));
         QCOMPARE(codexPersistentArgs.first(), QStringLiteral("exec"));
 
         const QStringList codexResumeArgs = AiCliSubscriptionBackend::buildArguments(
             codexP, false, AiReasoningEffort::Auto, QStringLiteral("thread-abc"), true);
         QVERIFY(!codexResumeArgs.contains(QStringLiteral("--ephemeral")));
+        QVERIFY(!codexResumeArgs.contains(QStringLiteral("--color")));
+        QVERIFY(!codexResumeArgs.contains(QStringLiteral("--sandbox")));
         QVERIFY(codexResumeArgs.contains(QStringLiteral("resume")));
         QVERIFY(codexResumeArgs.contains(QStringLiteral("thread-abc")));
         QCOMPARE(codexResumeArgs.indexOf(QStringLiteral("resume")),
                  codexResumeArgs.indexOf(QStringLiteral("exec")) + 1);
-        QVERIFY(codexResumeArgs.indexOf(QStringLiteral("resume")) < codexResumeArgs.indexOf(QStringLiteral("--json")));
+        QVERIFY(codexResumeArgs.indexOf(QStringLiteral("--json")) < codexResumeArgs.indexOf(QStringLiteral("thread-abc")));
+        QCOMPARE(codexResumeArgs.indexOf(QStringLiteral("thread-abc")), codexResumeArgs.size() - 2);
+        QCOMPARE(codexResumeArgs.last(), QStringLiteral("-"));
 
         const QStringList claudeResumeArgs = AiCliSubscriptionBackend::buildArguments(
             claudeP, false, AiReasoningEffort::Auto, QStringLiteral("sess-xyz"), true);

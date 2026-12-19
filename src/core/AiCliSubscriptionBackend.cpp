@@ -955,21 +955,29 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
         args.append(extra);
         break;
     case AiProviderType::CodexCli:
-        args << QStringLiteral("exec");
         if (resume) {
-            args << QStringLiteral("resume") << resumeId;
+            // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` does not accept --color or --sandbox.
+            args << QStringLiteral("exec") << QStringLiteral("resume")
+                 << QStringLiteral("--json")
+                 << QStringLiteral("--skip-git-repo-check")
+                 << QStringLiteral("--disable") << QStringLiteral("shell_tool")
+                 << QStringLiteral("--disable") << QStringLiteral("apps")
+                 << QStringLiteral("--disable") << QStringLiteral("browser_use")
+                 << QStringLiteral("-c") << QStringLiteral("approval_policy=never");
+        } else {
+            args << QStringLiteral("exec")
+                 << QStringLiteral("--json");
+            if (!persist) {
+                args << QStringLiteral("--ephemeral");
+            }
+            args << QStringLiteral("--color") << QStringLiteral("never")
+                 << QStringLiteral("--skip-git-repo-check")
+                 << QStringLiteral("--sandbox") << QStringLiteral("read-only")
+                 << QStringLiteral("--disable") << QStringLiteral("shell_tool")
+                 << QStringLiteral("--disable") << QStringLiteral("apps")
+                 << QStringLiteral("--disable") << QStringLiteral("browser_use")
+                 << QStringLiteral("-c") << QStringLiteral("approval_policy=never");
         }
-        args << QStringLiteral("--json");
-        if (!persist) {
-            args << QStringLiteral("--ephemeral");
-        }
-        args << QStringLiteral("--color") << QStringLiteral("never")
-             << QStringLiteral("--skip-git-repo-check")
-             << QStringLiteral("--sandbox") << QStringLiteral("read-only")
-             << QStringLiteral("--disable") << QStringLiteral("shell_tool")
-             << QStringLiteral("--disable") << QStringLiteral("apps")
-             << QStringLiteral("--disable") << QStringLiteral("browser_use")
-             << QStringLiteral("-c") << QStringLiteral("approval_policy=never");
         if (reasoningEffort != AiReasoningEffort::Auto) {
             QString rLevel;
             switch (reasoningEffort) {
@@ -987,6 +995,9 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
             args << QStringLiteral("-m") << model;
         }
         args.append(extra);
+        if (resume) {
+            args << resumeId;
+        }
         args << QStringLiteral("-");
         break;
     case AiProviderType::GeminiCli:
