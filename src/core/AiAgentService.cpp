@@ -33,7 +33,9 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
+#include <QCryptographicHash>
 #include <QVector>
 #include <algorithm>
 
@@ -245,6 +247,8 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("modify_dwg_geometry"),
             QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
             QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
+            QStringLiteral("manage_dwg_layer_state"), QStringLiteral("write_workspace_file"),
+            QStringLiteral("run_autocad_script"),
             QStringLiteral("publish_dwg_album"), QStringLiteral("convert_cad_bim"),
             QStringLiteral("render_dwg_preview"), QStringLiteral("render_dwg_region")
         }},
@@ -261,7 +265,10 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("manage_schedule")
         }},
         {QStringLiteral("local_folders"), {
-            QStringLiteral("list_attached_folder")
+            QStringLiteral("list_attached_folder"),
+            QStringLiteral("write_workspace_file"),
+            QStringLiteral("run_autocad_script"),
+            QStringLiteral("manage_dwg_layer_state")
         }}
     };
 
@@ -274,6 +281,10 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
                 dst.insert(t);
             }
         }
+    }
+    // `dwg_editing` is an alias for the DWG editing group (ECO tools are also exposed there).
+    if (map.contains(QStringLiteral("dwg_edit")) && !map.contains(QStringLiteral("dwg_editing"))) {
+        map.insert(QStringLiteral("dwg_editing"), map.value(QStringLiteral("dwg_edit")));
     }
     return map;
 }
@@ -289,6 +300,9 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("inspect_word_structure"),
         QStringLiteral("inspect_excel_structure"),
         QStringLiteral("inspect_dwg"),
+        QStringLiteral("manage_dwg_layer_state"),
+        QStringLiteral("write_workspace_file"),
+        QStringLiteral("run_autocad_script"),
         QStringLiteral("engineering_calc"),
         QStringLiteral("run_engineering_calc"),
         QStringLiteral("ask_user_options"),
@@ -347,6 +361,8 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("fix_dwg_layers"),
         QStringLiteral("audit_purge_dwg"),
         QStringLiteral("modify_dwg_geometry"),
+        QStringLiteral("manage_dwg_layer_state"),
+        QStringLiteral("run_autocad_script"),
         QStringLiteral("build_dwg_drawing"),
         QStringLiteral("build_dwg_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"),
@@ -1590,7 +1606,7 @@ QStringList AiAgentService::allToolGroupIds()
             }
         }
     }
-    for (const QString &tail : {QStringLiteral("scheduler"), QStringLiteral("local_folders")}) {
+    for (const QString &tail : {QStringLiteral("scheduler"), QStringLiteral("local_folders"), QStringLiteral("dwg_editing")}) {
         if (!ids.contains(tail)) ids.append(tail);
     }
     return ids;
@@ -1611,6 +1627,7 @@ QString AiAgentService::toolGroupDescription(const QString &groupId)
     if (groupId == QLatin1String("excel")) return QStringLiteral("Excel: аудит формул, правка ячеек/строк, генерация/сводка ВОР и спецификаций");
     if (groupId == QLatin1String("dwg_analysis")) return QStringLiteral("DWG-анализ: нормоконтроль, коллизии, MEP-расчёт, ВОР/спецификация, diff, рендер");
     if (groupId == QLatin1String("dwg_edit")) return QStringLiteral("DWG-правка/черчение: построение и правка геометрии, атрибуты, текст, слои, альбом PDF, IFC/PDF→DWG");
+    if (groupId == QLatin1String("dwg_editing")) return QStringLiteral("DWG-правка/черчение (алиас dwg_edit): слои/.las, геометрия, атрибуты, текст, файлы рабочей папки, скрипты AutoCAD");
     if (groupId == QLatin1String("bim")) return QStringLiteral("ТИМ / BIM / OpenBIM IFC: входной контроль МГЭ/СП 333, ВОР и экспликация помещений, GlobalId diff");
     if (groupId == QLatin1String("expertise_pdf")) return QStringLiteral("Экспертиза/PDF: инспекция/склейка PDF, ИУЛ (MD5/CRC32), сборка тома 783/пр, замечания, сквозной аудит, аудит ГОСТ/СП");
     if (groupId == QLatin1String("scheduler")) return QStringLiteral("Расписание (cron): создание, просмотр, изменение и удаление автоматических задач по времени");
@@ -2663,6 +2680,8 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("extract_twin_from_dwg") ||
             toolName == QLatin1String("propagate_project_changes") ||
             toolName == QLatin1String("modify_dwg_geometry") ||
+            toolName == QLatin1String("manage_dwg_layer_state") ||
+            toolName == QLatin1String("run_autocad_script") ||
             toolName == QLatin1String("diff_dwg_drawings") ||
             toolName == QLatin1String("convert_cad_bim") ||
             toolName == QLatin1String("coordinate_project_drawings") ||
@@ -2728,6 +2747,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("ask_user_options")) return toolAskUserOptions(arguments);
         if (toolName == QLatin1String("manage_schedule")) return toolManageSchedule(arguments);
         if (toolName == QLatin1String("list_attached_folder")) return toolListAttachedFolder(arguments);
+        if (toolName == QLatin1String("write_workspace_file")) return toolWriteWorkspaceFile(arguments, ctx);
 
         return AiToolAccessPolicy::makeDeniedResponse(dec);
     };
@@ -2898,6 +2918,8 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("extract_twin_from_dwg")) return execExtractTwinFromDwgTool(workerArgs);
     if (toolName == QStringLiteral("propagate_project_changes")) return execPropagateProjectChangesTool(workerArgs);
     if (toolName == QStringLiteral("modify_dwg_geometry")) return AiDwgEngine::modifyDwgGeometry(workerArgs);
+    if (toolName == QStringLiteral("manage_dwg_layer_state")) return AiDwgEngine::manageDwgLayerState(workerArgs);
+    if (toolName == QStringLiteral("run_autocad_script")) return AiDwgEngine::runAutocadScript(workerArgs);
     if (toolName == QStringLiteral("inspect_dwg")) return AiDwgEngine::inspectDwg(workerArgs);
     if (toolName == QStringLiteral("audit_dwg")) return AiDwgEngine::auditDwg(workerArgs);
     if (toolName == QStringLiteral("render_dwg_preview")) return AiDwgEngine::renderDwgPreview(workerArgs);
@@ -3451,6 +3473,242 @@ QJsonObject AiAgentService::inspectAttachedFolderSummary(const QString &folderPa
         {"extension_counts", extObj},
         {"sample_files", sampleArr}
     };
+}
+
+QJsonObject AiAgentService::toolWriteWorkspaceFile(const QJsonObject &args, const AiToolExecutionContext &ctx)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+
+    const bool hasText = args.contains(QStringLiteral("content")) &&
+                         !args.value(QStringLiteral("content")).isNull() &&
+                         !args.value(QStringLiteral("content")).isUndefined();
+    const bool hasBase64 = args.contains(QStringLiteral("content_base64")) &&
+                           !args.value(QStringLiteral("content_base64")).isNull() &&
+                           !args.value(QStringLiteral("content_base64")).isUndefined();
+    if (hasText == hasBase64) {
+        return fail(QStringLiteral("invalid_arguments"),
+                    QStringLiteral("Укажите ровно одно из полей content (текст) ИЛИ content_base64 (любые бинарные данные)."));
+    }
+    if (hasText && !args.value(QStringLiteral("content")).isString()) {
+        return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Поле content должно быть строкой."));
+    }
+    if (hasBase64 && !args.value(QStringLiteral("content_base64")).isString()) {
+        return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Поле content_base64 должно быть строкой Base64."));
+    }
+
+    QString encoding = args.value(QStringLiteral("encoding")).toString().trimmed().toLower();
+    if (encoding.isEmpty()) encoding = QStringLiteral("utf-8");
+    if (encoding != QLatin1String("utf-8") && encoding != QLatin1String("utf-8-bom") &&
+        encoding != QLatin1String("cp1251") && encoding != QLatin1String("ascii")) {
+        return fail(QStringLiteral("invalid_encoding"),
+                    QStringLiteral("Неподдерживаемая encoding: '%1'. Допустимо: utf-8 | utf-8-bom | cp1251 | ascii.").arg(encoding));
+    }
+    QString lineEndings = args.value(QStringLiteral("line_endings")).toString().trimmed().toLower();
+    if (lineEndings.isEmpty()) lineEndings = QStringLiteral("preserve");
+    if (lineEndings != QLatin1String("crlf") && lineEndings != QLatin1String("lf") &&
+        lineEndings != QLatin1String("preserve")) {
+        return fail(QStringLiteral("invalid_line_endings"),
+                    QStringLiteral("Неподдерживаемый line_endings: '%1'. Допустимо: crlf | lf | preserve.").arg(lineEndings));
+    }
+    const bool overwrite = args.contains(QStringLiteral("overwrite"))
+        ? args.value(QStringLiteral("overwrite")).toBool(true)
+        : true;
+    constexpr qint64 kMaxBytes = 25LL * 1024LL * 1024LL;
+
+    QByteArray bytes;
+    if (hasBase64) {
+        QByteArray raw = args.value(QStringLiteral("content_base64")).toString().trimmed().toLatin1();
+        raw.replace("\r", "").replace("\n", "").replace(" ", "").replace("\t", "");
+        const QByteArray::FromBase64Result dec = QByteArray::fromBase64Encoding(
+            raw, QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+        if (dec.decodingStatus != QByteArray::Base64DecodingStatus::Ok) {
+            return fail(QStringLiteral("invalid_base64"),
+                        QStringLiteral("content_base64 не является корректной строкой Base64 (status=%1).").arg(static_cast<int>(dec.decodingStatus)));
+        }
+        bytes = dec.decoded;
+    } else {
+        QString text = args.value(QStringLiteral("content")).toString();
+        if (lineEndings != QLatin1String("preserve")) {
+            text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+            text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+            if (lineEndings == QLatin1String("crlf")) {
+                text.replace(QStringLiteral("\n"), QStringLiteral("\r\n"));
+            }
+        }
+        if (encoding == QLatin1String("utf-8")) {
+            bytes = text.toUtf8();
+        } else if (encoding == QLatin1String("utf-8-bom")) {
+            bytes = QByteArray("\xEF\xBB\xBF", 3);
+            bytes += text.toUtf8();
+        } else if (encoding == QLatin1String("ascii")) {
+            for (const QChar ch : text) {
+                if (ch.unicode() > 0x7F) {
+                    return fail(QStringLiteral("encoding_error"),
+                                QStringLiteral("Символ U+%1 нельзя закодировать в ascii (выберите utf-8 или cp1251).")
+                                    .arg(QString::number(ch.unicode(), 16).toUpper().rightJustified(4, QLatin1Char('0'))));
+                }
+            }
+            bytes = text.toLatin1();
+        } else { // cp1251
+            static const ushort kCp1251High[64] = {
+                0x0402,0x0403,0x201A,0x0453,0x201E,0x2026,0x2020,0x2021,
+                0x20AC,0x2030,0x0409,0x2039,0x040A,0x040C,0x040B,0x040F,
+                0x0452,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
+                0x0098,0x2122,0x0459,0x203A,0x045A,0x045D,0x045B,0x045F,
+                0x00A0,0x040E,0x045E,0x0408,0x00A4,0x0490,0x00A6,0x00A7,
+                0x0401,0x00A9,0x0404,0x00AB,0x00AC,0x00AD,0x00AE,0x0407,
+                0x00B0,0x00B1,0x0406,0x0456,0x0491,0x00B5,0x00B6,0x00B7,
+                0x0451,0x2116,0x0454,0x00BB,0x0458,0x0405,0x0455,0x0457
+            };
+            bytes.reserve(text.size());
+            for (int i = 0; i < text.size(); ++i) {
+                const ushort u = text.at(i).unicode();
+                if (u < 0x80) {
+                    bytes.append(static_cast<char>(u));
+                } else if (u >= 0x0410 && u <= 0x044F) {
+                    bytes.append(static_cast<char>(0xC0 + (u - 0x0410)));
+                } else {
+                    int found = -1;
+                    for (int k = 0; k < 64; ++k) {
+                        if (kCp1251High[k] == u) { found = k; break; }
+                    }
+                    if (found < 0) {
+                        return fail(QStringLiteral("encoding_error"),
+                                    QStringLiteral("Символ U+%1 (позиция %2) невозможно представить в cp1251.")
+                                        .arg(QString::number(u, 16).toUpper().rightJustified(4, QLatin1Char('0'))).arg(i));
+                    }
+                    bytes.append(static_cast<char>(0x80 + found));
+                }
+            }
+        }
+    }
+    if (bytes.size() > kMaxBytes) {
+        return fail(QStringLiteral("file_too_large"),
+                    QStringLiteral("Размер содержимого %1 байт превышает лимит %2 МБ.").arg(bytes.size()).arg(kMaxBytes / (1024 * 1024)));
+    }
+
+    // ── Hard boundary invariant: the target must stay strictly inside the attached
+    // workspace folders (or the temp sandbox in PlanStaging). No extension whitelist. ──
+    QString rawPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (rawPath.isEmpty()) rawPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (rawPath.isEmpty()) rawPath = args.value(QStringLiteral("path")).toString().trimmed();
+    if (rawPath.isEmpty()) {
+        return fail(QStringLiteral("invalid_arguments"),
+                    QStringLiteral("Укажите file_path (или output_path) — путь внутри прикреплённой рабочей папки."));
+    }
+
+    QStringList roots;
+    for (const QString &r : ctx.trustedAllowedFolders) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(r, false);
+        if (!c.isEmpty() && !roots.contains(c, Qt::CaseInsensitive)) roots.append(c);
+    }
+    if (roots.isEmpty()) {
+        for (const QJsonValue &v : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+            const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(v.toString(), false);
+            if (!c.isEmpty() && !roots.contains(c, Qt::CaseInsensitive)) roots.append(c);
+        }
+    }
+    const bool interactive = (ctx.mode == AiToolAccessMode::InteractiveAutonomous ||
+                              ctx.mode == AiToolAccessMode::InteractivePlanStaging ||
+                              ctx.mode == AiToolAccessMode::InteractiveAskBeforeWrite);
+    const bool sandboxOnly = ctx.forceSandboxTempOnly || args.value(QStringLiteral("_sandbox_temp_only")).toBool(false);
+    auto canonicalRoot = [](const QString &p) { return AiFileBoundaryPolicy::resolveCanonicalPath(p, false); };
+    QStringList tempRoots;
+    for (const QString &t : {QDir::tempPath(), AiCadOfficeEngine::defaultTempDir()}) {
+        const QString c = canonicalRoot(t);
+        if (!c.isEmpty() && !tempRoots.contains(c, Qt::CaseInsensitive)) tempRoots.append(c);
+    }
+
+    QString cand = rawPath;
+    if (QDir::isRelativePath(cand)) {
+        if (sandboxOnly) {
+            cand = QDir(AiCadOfficeEngine::defaultTempDir()).filePath(cand);
+        } else if (!roots.isEmpty()) {
+            cand = QDir(roots.first()).filePath(cand);
+        } else if (interactive) {
+            return fail(QStringLiteral("path_outside_allowed_folders"),
+                        QStringLiteral("К этому диалогу не прикреплена локальная рабочая папка — запись «%1» невозможна. "
+                                       "Прикрепите папку (📎 → «Прикрепить папку…») или работайте в PlanStaging (temp-песочница).").arg(rawPath));
+        }
+    }
+    const QString canon = canonicalRoot(QDir::cleanPath(QFileInfo(cand).absoluteFilePath()));
+    if (canon.isEmpty()) {
+        return fail(QStringLiteral("path_outside_allowed_folders"),
+                    QStringLiteral("Некорректный или недоступный путь записи: «%1» (сетевые/UNC-пути запрещены).").arg(rawPath));
+    }
+    auto insideRoots = [](const QString &p, const QStringList &rr) {
+        return !p.isEmpty() && !rr.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(p, rr);
+    };
+    if (sandboxOnly) {
+        if (!insideRoots(canon, tempRoots)) {
+            return fail(QStringLiteral("path_outside_allowed_folders"),
+                        QStringLiteral("В Режиме плана черновик разрешено писать только в temp-песочницу; путь «%1» вне неё.").arg(rawPath));
+        }
+    } else if (interactive) {
+        if (roots.isEmpty() || !insideRoots(canon, roots)) {
+            return fail(QStringLiteral("path_outside_allowed_folders"),
+                        QStringLiteral("Путь «%1» выходит за пределы прикреплённых рабочих папок пользователя (path traversal запрещён).").arg(rawPath));
+        }
+        for (const QString &r : roots) {
+            if (canon.compare(r, Qt::CaseInsensitive) == 0) {
+                return fail(QStringLiteral("path_outside_allowed_folders"),
+                            QStringLiteral("Путь «%1» указывает на корень папки, а не на файл внутри неё.").arg(rawPath));
+            }
+        }
+    }
+    const QFileInfo targetFi(canon);
+    if (targetFi.exists() && targetFi.isDir()) {
+        return fail(QStringLiteral("target_is_directory"), QStringLiteral("Целевой путь является каталогом, а не файлом: %1").arg(rawPath));
+    }
+    const bool existed = targetFi.exists();
+    if (existed && !overwrite) {
+        return fail(QStringLiteral("file_exists"),
+                    QStringLiteral("Целевой файл уже существует, а overwrite=false: %1. Укажите другой путь или overwrite=true (по умолчанию).")
+                        .arg(QDir::toNativeSeparators(canon)));
+    }
+    if (!QDir().mkpath(targetFi.absolutePath())) {
+        return fail(QStringLiteral("mkdir_failed"),
+                    QStringLiteral("Не удалось создать каталог для записи: %1").arg(targetFi.absolutePath()));
+    }
+    QSaveFile sf(canon);
+    if (!sf.open(QIODevice::WriteOnly)) {
+        return fail(QStringLiteral("write_failed"),
+                    QStringLiteral("Не удалось открыть целевой файл для атомарной записи: %1 (%2)")
+                        .arg(QDir::toNativeSeparators(canon), sf.errorString()));
+    }
+    if (sf.write(bytes) != bytes.size()) {
+        sf.cancelWriting();
+        return fail(QStringLiteral("write_failed"),
+                    QStringLiteral("Ошибка записи данных в %1: %2").arg(QDir::toNativeSeparators(canon), sf.errorString()));
+    }
+    if (!overwrite && QFileInfo::exists(canon) && !existed) {
+        sf.cancelWriting();
+        return fail(QStringLiteral("file_exists"),
+                    QStringLiteral("Целевой файл появился во время записи, а overwrite=false: %1").arg(QDir::toNativeSeparators(canon)));
+    }
+    if (!sf.commit()) {
+        return fail(QStringLiteral("write_failed"),
+                    QStringLiteral("Не удалось атомарно зафиксировать файл %1: %2")
+                        .arg(QDir::toNativeSeparators(canon), sf.errorString()));
+    }
+    const QByteArray sha = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    return makeOk(QJsonObject{
+        {QStringLiteral("saved"), true},
+        {QStringLiteral("output_path"), QDir::toNativeSeparators(canon)},
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(canon)},
+        {QStringLiteral("bytes_written"), static_cast<int>(bytes.size())},
+        {QStringLiteral("encoding"), encoding},
+        {QStringLiteral("line_endings"), lineEndings},
+        {QStringLiteral("overwritten"), existed},
+        {QStringLiteral("overwrite"), overwrite},
+        {QStringLiteral("sha256"), QString::fromLatin1(sha)},
+        {QStringLiteral("extension"), targetFi.suffix().toLower()},
+        {QStringLiteral("engine"), QStringLiteral("AiAgentService atomic QSaveFile writer")}
+    });
 }
 
 QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)

@@ -129,6 +129,7 @@ private slots:
     void testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi();
     void testBench03EvalDialogCadHardPresetAndAbUi();
     void testPlanModeSaveProjectTwinDraftRedirect();
+    void testEcoPlanStagingWorkspaceAndAutocadScript();
     void testReasoningLoopAbortResumableLinksAndRetryState();
     void testChatViewLinkClickDoesNotLeakSelectionOrAnchor();
     void testStandaloneUiZeroThirdPartyBrandingAndVisionStrip();
@@ -3451,6 +3452,203 @@ void tst_AiDrawingUi::testStandaloneUiZeroThirdPartyBrandingAndVisionStrip()
     });
     QVERIFY(pane.stripVisionImagesFromHistory(false));
     QVERIFY(pane.mMessages.last().toObject().value(QStringLiteral("content")).isString());
+}
+
+void tst_AiDrawingUi::testEcoPlanStagingWorkspaceAndAutocadScript()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString folder = tmp.filePath(QStringLiteral("eco_workspace"));
+    QVERIFY(QDir().mkpath(folder));
+    const QString sampleDwg = QDir(folder).filePath(QStringLiteral("eco_plan_sample.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(sampleDwg, &err), qPrintable(err));
+    const QByteArray sampleSha = AiTestFixtures::snapshotFile(sampleDwg).sha256;
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    pane.attachLocalFolders({folder});
+
+    AiToolExecutionContext planCtx = AiToolExecutionContext::makeInteractiveChat(
+        static_cast<int>(AiExecutionMode::PlanStaging), {folder}, false);
+    planCtx.forceNoDbUpload = true;
+    planCtx.forceSandboxTempOnly = true;
+
+    // ── 1. write_workspace_file in PlanStaging: temp draft + save_local_file; target untouched ──
+    AiToolCall writeTc;
+    writeTc.id = QStringLiteral("tc_eco_write");
+    writeTc.name = QStringLiteral("write_workspace_file");
+    const QString writeContent = QStringLiteral("0\nLAYERSTATEDICTIONARY\n0\nLAYERSTATE\n; ECO_PLAN_STAGED\n");
+    writeTc.arguments = QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("staged/eco_plan.las")},
+        {QStringLiteral("content"), writeContent},
+        {QStringLiteral("encoding"), QStringLiteral("utf-8")},
+        {QStringLiteral("line_endings"), QStringLiteral("crlf")}
+    };
+    const QJsonObject writeRes = pane.handleToolInPlanMode(writeTc, planCtx);
+    QVERIFY2(writeRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(writeRes).toJson(QJsonDocument::Compact))));
+    const QString targetLas = QDir(folder).filePath(QStringLiteral("staged/eco_plan.las"));
+    QVERIFY2(!QFileInfo::exists(targetLas), "PlanStaging must NOT write the target file before approval");
+    QCOMPARE(pane.mStagedActions.size(), 1);
+    const AiStagedAction writeAct = pane.mStagedActions.first();
+    QCOMPARE(writeAct.toolName, QStringLiteral("save_local_file"));
+    QCOMPARE(QDir::cleanPath(writeAct.arguments.value(QStringLiteral("target_path")).toString()),
+             QDir::cleanPath(targetLas));
+    const QString draftPath = writeAct.arguments.value(QStringLiteral("file_path")).toString();
+    QVERIFY(!draftPath.isEmpty() && QFileInfo::exists(draftPath));
+    QVERIFY(QDir::cleanPath(draftPath) != QDir::cleanPath(targetLas));
+    QCOMPARE(writeAct.previewFilePath, draftPath);
+    {
+        QFile df(draftPath);
+        QVERIFY(df.open(QIODevice::ReadOnly));
+        const QByteArray draftBytes = df.readAll();
+        QVERIFY(draftBytes.contains("ECO_PLAN_STAGED"));
+        QVERIFY(draftBytes.contains("\r\n"));
+    }
+    {
+        const QList<AiDiffRow> rows = AiPlanReviewDialog::buildDiffRows(writeAct);
+        bool foundPreview = false;
+        for (const AiDiffRow &row : rows) {
+            if (row.newValue.contains(QStringLiteral("ECO_PLAN_STAGED"))) foundPreview = true;
+        }
+        QVERIFY2(foundPreview, "AiPlanReviewDialog diff rows must preview the staged file content");
+    }
+    // Traversal outside the attached folder is refused also in PlanStaging.
+    {
+        AiToolCall badTc = writeTc;
+        badTc.arguments.insert(QStringLiteral("file_path"), QStringLiteral("../outside/evil.txt"));
+        const QJsonObject badRes = pane.handleToolInPlanMode(badTc, planCtx);
+        QVERIFY(!badRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(pane.mStagedActions.size(), 1);
+        QVERIFY(!QFileInfo::exists(tmp.filePath(QStringLiteral("outside/evil.txt"))));
+    }
+    // Simulate approval → target is written from the approved draft.
+    {
+        QString saveErr;
+        QVERIFY2(AiChatSessionPane::executeLocalFileSaveAction(
+                     writeAct.arguments.value(QStringLiteral("file_path")).toString(),
+                     writeAct.arguments.value(QStringLiteral("target_path")).toString(),
+                     QStringList{folder}, &saveErr),
+                 qPrintable(saveErr));
+        QVERIFY(QFileInfo::exists(targetLas));
+    }
+
+    // ── 2. run_autocad_script in PlanStaging: staged with full text, console NOT launched ──
+    const QString mockDir = tmp.filePath(QStringLiteral("eco_mock"));
+    QVERIFY(QDir().mkpath(mockDir));
+    const QString mockPs1 = QDir(mockDir).filePath(QStringLiteral("mock_accore.ps1"));
+    const QString mockCmd = QDir(mockDir).filePath(QStringLiteral("mock_accore.cmd"));
+    const QString mockLog = QDir(mockDir).filePath(QStringLiteral("mock_invoked.log"));
+    auto psQuote = [](QString p) {
+        p.replace(QLatin1Char('\''), QStringLiteral("''"));
+        return p;
+    };
+    QString ps = QString::fromUtf8(R"PS($ErrorActionPreference='Stop'
+$inDwg=''; $scrPath=''
+for ($i=0; $i -lt $args.Count; $i++) {
+  if ($args[$i] -eq '/i' -and $i+1 -lt $args.Count) { $inDwg=$args[++$i] }
+  elseif ($args[$i] -eq '/s' -and $i+1 -lt $args.Count) { $scrPath=$args[++$i] }
+}
+Set-Content -LiteralPath '__LOG__' -Value ('INVOKED ' + $scrPath) -Encoding UTF8
+$scriptText = Get-Content -LiteralPath $scrPath -Raw -Encoding UTF8
+$mOut = [regex]::Match($scriptText, '(?m)^;\s*MOCK_OUTPUT=(.+)$')
+$mWork = [regex]::Match($scriptText, '(?m)^;\s*MOCK_WORK=(.+)$')
+if ($mOut.Success) {
+  $out = $mOut.Groups[1].Value.Trim()
+  $d = Split-Path -Parent $out
+  if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+  Copy-Item -LiteralPath $inDwg -Destination $out -Force
+}
+if ($mWork.Success) {
+  $w = $mWork.Groups[1].Value.Trim()
+  New-Item -ItemType Directory -Force -Path $w | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $w 'plan.las'), 'PLAN_COLLECTED', [System.Text.Encoding]::UTF8)
+}
+Write-Output 'MOCK_PLAN_CONSOLE_OK'
+exit 0
+)PS");
+    ps.replace(QStringLiteral("__LOG__"), psQuote(mockLog));
+    {
+        QFile f(mockPs1);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(ps.toUtf8());
+    }
+    {
+        QFile f(mockCmd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                    .arg(QDir::toNativeSeparators(mockPs1)).toUtf8());
+    }
+    const QString scriptContent = QStringLiteral(
+        "; MOCK_OUTPUT={{OUTPUT_DWG}}\n"
+        "; MOCK_WORK={{WORK_DIR}}\n"
+        "(load \"{{LISP_FILE}}\")\n"
+        "-LAYERSTATE _Restore ECO_SAVED _Yes\n");
+    const QString lispContent = QStringLiteral("(defun c:ECO_PLAN () (princ \"ECO_PLAN_LISP_BODY\"))");
+    AiToolCall runTc;
+    runTc.id = QStringLiteral("tc_eco_run");
+    runTc.name = QStringLiteral("run_autocad_script");
+    runTc.arguments = QJsonObject{
+        {QStringLiteral("file_path"), QDir::toNativeSeparators(sampleDwg)},
+        {QStringLiteral("script_content"), scriptContent},
+        {QStringLiteral("lisp_content"), lispContent},
+        {QStringLiteral("output_path"), QStringLiteral("staged/script_result.dwg")},
+        {QStringLiteral("collect_files"), QJsonArray{QStringLiteral("*.las")}},
+        {QStringLiteral("timeout_sec"), 30},
+        {QStringLiteral("autocad_console_path"), QDir::toNativeSeparators(mockCmd)}
+    };
+    const QJsonObject runRes = pane.handleToolInPlanMode(runTc, planCtx);
+    QVERIFY2(runRes.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(runRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(runRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("staged_for_review")).toBool());
+    QVERIFY2(!QFileInfo::exists(mockLog), "accoreconsole must NOT be launched before approval");
+    QVERIFY2(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("staged/script_result.dwg"))),
+             "PlanStaging must not create the script output before approval");
+    QCOMPARE(pane.mStagedActions.size(), 2);
+    const AiStagedAction runAct = pane.mStagedActions.last();
+    QCOMPARE(runAct.toolName, QStringLiteral("run_autocad_script"));
+    QCOMPARE(runAct.arguments.value(QStringLiteral("script_content")).toString(), scriptContent);
+    QCOMPARE(runAct.arguments.value(QStringLiteral("lisp_content")).toString(), lispContent);
+    QVERIFY(QFileInfo::exists(runAct.previewFilePath));
+    {
+        QFile pf(runAct.previewFilePath);
+        QVERIFY(pf.open(QIODevice::ReadOnly));
+        const QString previewText = QString::fromUtf8(pf.readAll());
+        QVERIFY2(previewText.contains(scriptContent.left(40)), "plan preview must show the full script_content");
+        QVERIFY2(previewText.contains(lispContent), "plan preview must show the full lisp_content");
+        QVERIFY2(previewText.contains(QStringLiteral("script_result.dwg")), "plan preview must list target files");
+    }
+    {
+        const QList<AiDiffRow> rows = AiPlanReviewDialog::buildDiffRows(runAct);
+        bool foundScript = false, foundLisp = false, foundTarget = false;
+        for (const AiDiffRow &row : rows) {
+            if (row.newValue == scriptContent) foundScript = true;
+            if (row.newValue == lispContent) foundLisp = true;
+            if (row.newValue.contains(QStringLiteral("script_result.dwg"))) foundTarget = true;
+        }
+        QVERIFY2(foundScript, "AiPlanReviewDialog must show full script_content");
+        QVERIFY2(foundLisp, "AiPlanReviewDialog must show full lisp_content");
+        QVERIFY2(foundTarget, "AiPlanReviewDialog must show target files");
+    }
+    QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, sampleSha);
+
+    // Simulate plan approval: execute the staged action under the approved-plan context.
+    {
+        const AiToolExecutionContext approvedCtx = AiToolExecutionContext::makeApprovedPlanAction(
+            QStringList{folder}, false);
+        const QJsonObject applied = svc.executeTool(runAct.toolName, runAct.arguments, approvedCtx);
+        QVERIFY2(applied.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(applied).toJson(QJsonDocument::Compact))));
+        const QJsonObject r = applied.value(QStringLiteral("result")).toObject();
+        QVERIFY(QFileInfo::exists(mockLog));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("staged/script_result.dwg"))));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("staged/plan.las"))));
+        QVERIFY(r.value(QStringLiteral("console_output")).toString().contains(QStringLiteral("MOCK_PLAN_CONSOLE_OK")));
+        QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, sampleSha);
+    }
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

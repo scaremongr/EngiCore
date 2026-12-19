@@ -318,8 +318,10 @@ private slots:
     void testEval01MetricsStoreBaselinesCustomCasesAndCli();
     void testCliSubscriptionBackendAndMcp();
     void testPlot01To04MultiLayoutPlotSettingsPdfAndStitch();
-    void testBench01To03CadHardMultiviewSurgicalEditAndPresets();
-    void testOrch03BenchHouseVerticalSliceEvalAndScoring();
+void testBench01To03CadHardMultiviewSurgicalEditAndPresets();
+void testOrch03BenchHouseVerticalSliceEvalAndScoring();
+void testEco01To04CadEcoTools();
+void testEco04StoreyAwareCoordination();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -11488,6 +11490,675 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
         QCOMPARE(repStale.passed, false);
         QVERIFY(!repStale.checks.isEmpty());
         QCOMPARE(repStale.checks.last().passed, false);
+    }
+}
+
+void tst_AiCore::testEco01To04CadEcoTools()
+{
+#ifndef Q_OS_WIN
+    QSKIP("ECO mock accoreconsole (.cmd/.ps1) runner is Windows-specific.");
+#else
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString folder = tmp.filePath(QStringLiteral("workspace"));
+    const QString outside = tmp.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(folder));
+    QVERIFY(QDir().mkpath(outside));
+
+    QString err;
+    QString dwgCoreExe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(dwgCoreExe, &err), qPrintable(err));
+
+    const QString samplePath = QDir(folder).filePath(QStringLiteral("eco_sample.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(samplePath, &err), qPrintable(err));
+    const FileSnapshot sampleSnap = snapshotFile(samplePath);
+
+    AiAgentService svc;
+    const AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
+        2, QStringList{folder}, true);
+
+    // ======================= ECO01: manage_dwg_layer_state =======================
+    {
+        const QJsonObject exp = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("export")},
+                {QStringLiteral("file_path"), QStringLiteral("eco_sample.dwg")},
+                {QStringLiteral("output_path"), QStringLiteral("eco_state.las")},
+                {QStringLiteral("state_name"), QStringLiteral("ECO_TEST")}
+            },
+            chatCtx);
+        QVERIFY2(exp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(exp).toJson(QJsonDocument::Compact))));
+        const QJsonObject expRes = exp.value(QStringLiteral("result")).toObject();
+        QVERIFY2(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_state.las"))),
+                 "manage_dwg_layer_state export must create .las inside attached folder");
+        QVERIFY2(expRes.value(QStringLiteral("layers_count")).toInt() > 0, "export must report layers_count");
+
+        const QJsonObject insp = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("inspect")},
+                        {QStringLiteral("file_path"), QStringLiteral("eco_state.las")}},
+            chatCtx);
+        QVERIFY2(insp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+        const QJsonObject inspRes = insp.value(QStringLiteral("result")).toObject();
+        QCOMPARE(inspRes.value(QStringLiteral("state_name")).toString(), QStringLiteral("ECO_TEST"));
+        QVERIFY(inspRes.value(QStringLiteral("layers_count")).toInt() > 0);
+
+        // Export the same DWG with explicit per-layer overrides; then apply to a copy.
+        const QJsonObject expOvr = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("export")},
+                {QStringLiteral("file_path"), QStringLiteral("eco_sample.dwg")},
+                {QStringLiteral("output_path"), QStringLiteral("eco_override.las")},
+                {QStringLiteral("state_name"), QStringLiteral("ECO_OVR")},
+                {QStringLiteral("overrides"), QJsonObject{
+                    {QStringLiteral("АР_Стены"), QJsonObject{
+                        {QStringLiteral("on"), false},
+                        {QStringLiteral("locked"), true},
+                        {QStringLiteral("color_index"), 1},
+                        {QStringLiteral("lineweight"), 70}}}}}
+            },
+            chatCtx);
+        QVERIFY2(expOvr.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(expOvr).toJson(QJsonDocument::Compact))));
+
+        const QJsonObject apply = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("apply")},
+                {QStringLiteral("file_path"), QStringLiteral("eco_sample.dwg")},
+                {QStringLiteral("las_path"), QStringLiteral("eco_override.las")},
+                {QStringLiteral("output_path"), QStringLiteral("eco_applied.dwg")}
+            },
+            chatCtx);
+        QVERIFY2(apply.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(apply).toJson(QJsonDocument::Compact))));
+        const QJsonObject applyRes = apply.value(QStringLiteral("result")).toObject();
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_applied.dwg"))));
+        QVERIFY2(applyRes.value(QStringLiteral("saved")).toBool(), "apply must save output DWG");
+        QVERIFY2(applyRes.value(QStringLiteral("changes_count")).toInt() > 0, "apply must report changes");
+        QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
+
+        // Applying the same .las to the already-updated copy must be a no-op.
+        const QJsonObject apply2 = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("apply")},
+                {QStringLiteral("file_path"), QStringLiteral("eco_applied.dwg")},
+                {QStringLiteral("las_path"), QStringLiteral("eco_override.las")},
+                {QStringLiteral("output_path"), QStringLiteral("eco_applied2.dwg")}
+            },
+            chatCtx);
+        QVERIFY2(apply2.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(apply2).toJson(QJsonDocument::Compact))));
+        const QJsonObject apply2Res = apply2.value(QStringLiteral("result")).toObject();
+        QVERIFY2(apply2Res.value(QStringLiteral("no_effective_changes")).toBool(),
+                 qPrintable(QJsonDocument(apply2Res).toJson(QJsonDocument::Compact)));
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_applied2.dwg"))));
+
+        // Boundary: output traversal outside the attached folder must be rejected.
+        const QJsonObject expTraversal = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("export")},
+                {QStringLiteral("file_path"), QStringLiteral("eco_sample.dwg")},
+                {QStringLiteral("output_path"), QStringLiteral("../outside/evil_las.las")}
+            },
+            chatCtx);
+        QVERIFY(!expTraversal.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(expTraversal.value(QStringLiteral("error_code")).toString() == QLatin1String("path_outside_allowed_folders") ||
+                 expTraversal.value(QStringLiteral("error")).toString().contains(QStringLiteral("выходит")),
+                 qPrintable(QString::fromUtf8(QJsonDocument(expTraversal).toJson(QJsonDocument::Compact))));
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil_las.las"))));
+        // Boundary: absolute outside path is rejected too.
+        const QJsonObject expOutside = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("export")},
+                {QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("eco_sample.dwg"))},
+                {QStringLiteral("output_path"), QDir(outside).filePath(QStringLiteral("evil_abs.las"))}
+            },
+            chatCtx);
+        QVERIFY(!expOutside.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil_abs.las"))));
+
+        // Invalid .las input → explicit error (never crash / never write).
+        const QString badLas = QDir(folder).filePath(QStringLiteral("eco_bad.las"));
+        {
+            QFile bf(badLas);
+            QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            bf.write("THIS IS NOT A LAS FILE\n");
+        }
+        const QJsonObject badInsp = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("inspect")},
+                        {QStringLiteral("file_path"), QStringLiteral("eco_bad.las")}},
+            chatCtx);
+        QVERIFY(!badInsp.value(QStringLiteral("ok")).toBool());
+        const QJsonObject badApply = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("apply")},
+                {QStringLiteral("file_path"), QStringLiteral("eco_sample.dwg")},
+                {QStringLiteral("las_path"), QStringLiteral("eco_bad.las")},
+                {QStringLiteral("output_path"), QStringLiteral("eco_bad_apply.dwg")}
+            },
+            chatCtx);
+        QVERIFY(!badApply.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_bad_apply.dwg"))));
+        QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
+    }
+
+    // ======================= ECO02: write_workspace_file =======================
+    {
+        const QJsonObject wLas = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QStringLiteral("configs/eco_layers.las")},
+                {QStringLiteral("content"), QStringLiteral("0\nLAYERSTATEDICTIONARY\n0\nLAYERSTATE\n")},
+                {QStringLiteral("encoding"), QStringLiteral("utf-8")},
+                {QStringLiteral("line_endings"), QStringLiteral("crlf")}
+            },
+            chatCtx);
+        QVERIFY2(wLas.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(wLas).toJson(QJsonDocument::Compact))));
+        const QString lasPath = QDir(folder).filePath(QStringLiteral("configs/eco_layers.las"));
+        QVERIFY(QFileInfo::exists(lasPath));
+        {
+            QFile f(lasPath);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(f.readAll(), QByteArray("0\r\nLAYERSTATEDICTIONARY\r\n0\r\nLAYERSTATE\r\n"));
+        }
+
+        const QJsonObject wScr = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("output_path"), QStringLiteral("scripts/eco.scr")},
+                {QStringLiteral("content"), QStringLiteral("FILEDIA 0\n-LAYERSTATE _Restore ECO _Yes\n")}
+            },
+            chatCtx);
+        QVERIFY2(wScr.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(wScr).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("scripts/eco.scr"))));
+
+        // cp1251 encoding for a typical Russian AutoCAD script/LISP.
+        const QJsonObject wLsp = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QStringLiteral("scripts/eco_cp1251.lsp")},
+                {QStringLiteral("content"), QStringLiteral(";; Слой\n")},
+                {QStringLiteral("encoding"), QStringLiteral("cp1251")}
+            },
+            chatCtx);
+        QVERIFY2(wLsp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(wLsp).toJson(QJsonDocument::Compact))));
+        {
+            QFile f(QDir(folder).filePath(QStringLiteral("scripts/eco_cp1251.lsp")));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QByteArray raw = f.readAll();
+            QCOMPARE(raw.left(3), QByteArray(";; "));
+            QCOMPARE(raw.mid(3, 4), QByteArray::fromHex("D1EBEEE9")); // "Слой" in CP1251
+        }
+
+        // Any binary file via content_base64 (no extension whitelist).
+        const QByteArray bin = QByteArray::fromHex("00010203FF7F8081A5");
+        const QJsonObject wBin = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QStringLiteral("assets/eco_blob.dat")},
+                {QStringLiteral("content_base64"), QString::fromLatin1(bin.toBase64())}
+            },
+            chatCtx);
+        QVERIFY2(wBin.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(wBin).toJson(QJsonDocument::Compact))));
+        {
+            QFile f(QDir(folder).filePath(QStringLiteral("assets/eco_blob.dat")));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(f.readAll(), bin);
+        }
+
+        // overwrite=false on an existing target → explicit file_exists, original preserved.
+        const QJsonObject wNoOverwrite = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QStringLiteral("configs/eco_layers.las")},
+                {QStringLiteral("content"), QStringLiteral("SHOULD NOT BE WRITTEN")},
+                {QStringLiteral("overwrite"), false}
+            },
+            chatCtx);
+        QVERIFY(!wNoOverwrite.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(wNoOverwrite.value(QStringLiteral("error_code")).toString(), QStringLiteral("file_exists"));
+        {
+            QFile f(lasPath);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QVERIFY(!f.readAll().contains("SHOULD NOT BE WRITTEN"));
+        }
+
+        // Path traversal outside the attached folder → denied and nothing written.
+        const QJsonObject wTrav = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QStringLiteral("../outside/evil.txt")},
+                {QStringLiteral("content"), QStringLiteral("evil")}
+            },
+            chatCtx);
+        QVERIFY(!wTrav.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(wTrav.value(QStringLiteral("error_code")).toString(), QStringLiteral("path_outside_allowed_folders"));
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil.txt"))));
+
+        // Absolute outside path → denied.
+        const QJsonObject wAbs = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QDir(outside).filePath(QStringLiteral("evil_abs.txt"))},
+                {QStringLiteral("content"), QStringLiteral("evil")}
+            },
+            chatCtx);
+        QVERIFY(!wAbs.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil_abs.txt"))));
+
+        // Invalid content selectors and encoding are rejected.
+        const QJsonObject wNoContent = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{{QStringLiteral("file_path"), QStringLiteral("x.txt")}}, chatCtx);
+        QVERIFY(!wNoContent.value(QStringLiteral("ok")).toBool());
+        const QJsonObject wBadEnc = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{{QStringLiteral("file_path"), QStringLiteral("x.txt")},
+                        {QStringLiteral("content"), QStringLiteral("данные")},
+                        {QStringLiteral("encoding"), QStringLiteral("ascii")}},
+            chatCtx);
+        QVERIFY(!wBadEnc.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("x.txt"))));
+
+        // LocalPilot keeps A05/R17 restrictions (ExportFile forbidden).
+        AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), false);
+        pilotCtx.trustedAllowedFolders = QStringList{folder};
+        const QJsonObject wPilot = svc.executeTool(
+            QStringLiteral("write_workspace_file"),
+            QJsonObject{{QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("pilot.txt"))},
+                        {QStringLiteral("content"), QStringLiteral("denied")}},
+            pilotCtx);
+        QVERIFY(!wPilot.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(wPilot.value(QStringLiteral("denial_code")).toString(), QStringLiteral("local_export_forbidden"));
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("pilot.txt"))));
+    }
+
+    // ======================= ECO03: run_autocad_script (mock runner) =======================
+    {
+        const QString mockDir = tmp.filePath(QStringLiteral("mock"));
+        QVERIFY(QDir().mkpath(mockDir));
+        const QString mockPs1 = QDir(mockDir).filePath(QStringLiteral("mock_accore.ps1"));
+        const QString mockCmd = QDir(mockDir).filePath(QStringLiteral("mock_accore.cmd"));
+        const QString mockLog = QDir(mockDir).filePath(QStringLiteral("mock_run.log"));
+        const QString mockStart = QDir(mockDir).filePath(QStringLiteral("mock_started.flag"));
+        const QString mockStop = QDir(mockDir).filePath(QStringLiteral("mock_stop.flag"));
+        auto psQuote = [](QString p) {
+            p.replace(QLatin1Char('\''), QStringLiteral("''"));
+            return p;
+        };
+        QString ps = QString::fromUtf8(R"PS($ErrorActionPreference = 'Stop'
+$inDwg = ''; $scrPath = ''
+for ($i = 0; $i -lt $args.Count; $i++) {
+  if ($args[$i] -eq '/i' -and $i + 1 -lt $args.Count) { $inDwg = $args[++$i] }
+  elseif ($args[$i] -eq '/s' -and $i + 1 -lt $args.Count) { $scrPath = $args[++$i] }
+}
+$scriptText = Get-Content -LiteralPath $scrPath -Raw -Encoding UTF8
+Set-Content -LiteralPath '__LOG__' -Value ("INPUT=" + $inDwg + "`nSCRIPT_START`n" + $scriptText + "`nSCRIPT_END") -Encoding UTF8
+$mMode = [regex]::Match($scriptText, ';\s*MOCK_MODE=([A-Za-z_]+)')
+$mode = 'success'
+if ($mMode.Success) { $mode = $mMode.Groups[1].Value }
+if ($mode -eq 'cancel') { [System.IO.File]::WriteAllText('__START__', 'started') }
+if ($mode -eq 'timeout' -or $mode -eq 'cancel') {
+  for ($k = 0; $k -lt 600; $k++) {
+    if (Test-Path -LiteralPath '__STOP__') { break }
+    Start-Sleep -Milliseconds 100
+  }
+  exit 0
+}
+function Get-Marker([string]$key) {
+  $mm = [regex]::Match($scriptText, '(?m)^;\s*' + $key + '=(.+)$')
+  if ($mm.Success) { return $mm.Groups[1].Value.Trim() } else { return '' }
+}
+$inCopy = Get-Marker 'MOCK_INPUT'
+$out = Get-Marker 'MOCK_OUTPUT'
+$work = Get-Marker 'MOCK_WORK'
+$lisp = Get-Marker 'MOCK_LISP'
+if ($inCopy -and -not (Test-Path -LiteralPath $inCopy)) { Write-Error 'input copy missing'; exit 3 }
+if (-not $lisp -or -not (Test-Path -LiteralPath $lisp)) { Write-Error 'lisp file missing'; exit 4 }
+if ($out) {
+  $outDir = Split-Path -Parent $out
+  if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+  Copy-Item -LiteralPath $inCopy -Destination $out -Force
+}
+if ($work) {
+  New-Item -ItemType Directory -Force -Path $work | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $work 'layers.las'), "LAYERSTATEDICTIONARY`r`n0`r`nMOCK_LAS`r`n", [System.Text.Encoding]::UTF8)
+  [System.IO.File]::WriteAllText((Join-Path $work 'table.csv'), "a,b`r`n1,2`r`n", [System.Text.Encoding]::UTF8)
+}
+Write-Output 'MOCK_CONSOLE_OK'
+exit 0
+)PS");
+        ps.replace(QStringLiteral("__LOG__"), psQuote(mockLog));
+        ps.replace(QStringLiteral("__START__"), psQuote(mockStart));
+        ps.replace(QStringLiteral("__STOP__"), psQuote(mockStop));
+        {
+            QFile f(mockPs1);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(ps.toUtf8());
+        }
+        {
+            QFile f(mockCmd);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                        .arg(QDir::toNativeSeparators(mockPs1)).toUtf8());
+        }
+
+        auto mkScript = [](const QString &mode) {
+            return QStringLiteral("; MOCK_MODE=%1\n"
+                                  "; MOCK_INPUT={{INPUT_DWG}}\n"
+                                  "; MOCK_OUTPUT={{OUTPUT_DWG}}\n"
+                                  "; MOCK_WORK={{WORK_DIR}}\n"
+                                  "; MOCK_LISP={{LISP_FILE}}\n"
+                                  "(princ \"ECO_MOCK_SCRIPT\")\n").arg(mode);
+        };
+        const QString mockNative = QDir::toNativeSeparators(mockCmd);
+
+        // 1. Success: placeholders substituted, isolated copy used, output + collected files saved.
+        const QJsonObject runOk = svc.executeTool(
+            QStringLiteral("run_autocad_script"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
+                {QStringLiteral("script_content"), mkScript(QStringLiteral("success"))},
+                {QStringLiteral("lisp_content"), QStringLiteral("(defun c:ECO_MOCK () (princ \"ECO_LISP\"))")},
+                {QStringLiteral("output_path"), QStringLiteral("eco_script_out/result.dwg")},
+                {QStringLiteral("collect_files"), QJsonArray{QStringLiteral("*.las"), QStringLiteral("*.csv")}},
+                {QStringLiteral("timeout_sec"), 30},
+                {QStringLiteral("autocad_console_path"), mockNative}
+            },
+            chatCtx);
+        QVERIFY2(runOk.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(runOk).toJson(QJsonDocument::Compact))));
+        const QJsonObject rr = runOk.value(QStringLiteral("result")).toObject();
+        QCOMPARE(rr.value(QStringLiteral("exit_code")).toInt(-1), 0);
+        QVERIFY2(rr.value(QStringLiteral("console_output")).toString().contains(QStringLiteral("MOCK_CONSOLE_OK")),
+                 qPrintable(rr.value(QStringLiteral("console_output")).toString()));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/result.dwg"))));
+        QStringList collected;
+        for (const QJsonValue &cv : rr.value(QStringLiteral("collected_files")).toArray()) collected << cv.toString();
+        QCOMPARE(collected.size(), 2);
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/layers.las"))));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/table.csv"))));
+        QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
+        {
+            QFile lf(mockLog);
+            QVERIFY2(lf.open(QIODevice::ReadOnly), "mock accoreconsole log must exist");
+            const QString logText = QString::fromUtf8(lf.readAll());
+            QVERIFY(logText.contains(QStringLiteral("SCRIPT_START")));
+            QVERIFY2(!logText.contains(QStringLiteral("{{")), "placeholders must be fully substituted before launch");
+            QVERIFY2(logText.contains(QStringLiteral("autocad_script_")), "input must be an isolated copy inside WORK_DIR");
+            QVERIFY(logText.contains(QStringLiteral("SCRIPT_END")));
+        }
+
+        // 2. Interactive/PlanStaging allowed by policy; background/bridge/eval/local-pilot denied.
+        const QJsonObject polArgs{
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
+            {QStringLiteral("script_content"), QStringLiteral("; nope\n")},
+            {QStringLiteral("output_path"), QStringLiteral("eco_script_out/denied.dwg")},
+            {QStringLiteral("autocad_console_path"), mockNative}
+        };
+        QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs, chatCtx).allowed);
+        QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs,
+                                       AiToolExecutionContext::makeInteractiveChat(0, QStringList{folder}, true)).allowed);
+        QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs,
+                                       AiToolExecutionContext::makeApprovedPlanAction(QStringList{folder}, true)).allowed);
+        struct DenyCase { const char *label; AiToolExecutionContext ctx; };
+        AiToolExecutionContext localPilot = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+        localPilot.trustedAllowedFolders = QStringList{folder};
+        const QList<DenyCase> denyCases = {
+            {"LocalPilot", localPilot},
+            {"BridgeMcp", AiToolExecutionContext::makeExternalBridge(true, QStringLiteral("bridge"))},
+            {"Eval", AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval"))},
+            {"BackgroundCron", AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("scheduler"))}
+        };
+        for (const DenyCase &dc : denyCases) {
+            const AiToolAccessDecision dec = svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs, dc.ctx);
+            QVERIFY2(!dec.allowed, dc.label);
+            QCOMPARE(dec.denialCode, QStringLiteral("external_process_forbidden"));
+            const QJsonObject denied = svc.executeTool(QStringLiteral("run_autocad_script"), polArgs, dc.ctx);
+            QVERIFY2(!denied.value(QStringLiteral("ok")).toBool(), dc.label);
+            QVERIFY2(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/denied.dwg"))), dc.label);
+        }
+
+        // 3. Timeout is reported clearly and no output file is produced.
+        {
+            QFile::remove(mockStop);
+            const QJsonObject runTimeout = svc.executeTool(
+                QStringLiteral("run_autocad_script"),
+                QJsonObject{
+                    {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
+                    {QStringLiteral("script_content"), QStringLiteral("; MOCK_MODE=timeout\n(princ \"slow\")\n")},
+                    {QStringLiteral("output_path"), QStringLiteral("eco_script_out/timeout.dwg")},
+                    {QStringLiteral("timeout_sec"), 1},
+                    {QStringLiteral("autocad_console_path"), mockNative}
+                },
+                chatCtx);
+            QVERIFY(!runTimeout.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(runTimeout.value(QStringLiteral("error_code")).toString(), QStringLiteral("autocad_script_timeout"));
+            QVERIFY(runTimeout.value(QStringLiteral("timed_out")).toBool(false));
+            QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/timeout.dwg"))));
+            QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
+            { QFile sf(mockStop); QVERIFY(sf.open(QIODevice::WriteOnly)); sf.write("stop"); }
+            QThread::msleep(250);
+        }
+
+        // 4. Cancellation via AiToolCancellation: process is killed, error is autocad_script_cancelled.
+        {
+            QFile::remove(mockStart);
+            QFile::remove(mockLog);
+            QFile::remove(mockStop);
+            std::atomic_bool cancelFlag{false};
+            QThread *canceller = QThread::create([&]() {
+                QElapsedTimer wait; wait.start();
+                while (wait.elapsed() < 10000) {
+                    if (QFileInfo::exists(mockStart)) {
+                        QThread::msleep(120);
+                        cancelFlag.store(true);
+                        return;
+                    }
+                    QThread::msleep(20);
+                }
+            });
+            canceller->start();
+            QJsonObject res;
+            {
+                AiToolCancelScope scope(&cancelFlag);
+                res = svc.executeTool(
+                    QStringLiteral("run_autocad_script"),
+                    QJsonObject{
+                        {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
+                        {QStringLiteral("script_content"), QStringLiteral("; MOCK_MODE=cancel\n(princ \"hang\")\n")},
+                        {QStringLiteral("output_path"), QStringLiteral("eco_script_out/cancel.dwg")},
+                        {QStringLiteral("timeout_sec"), 30},
+                        {QStringLiteral("autocad_console_path"), mockNative}
+                    },
+                    chatCtx);
+            }
+            canceller->wait();
+            delete canceller;
+            QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(res.value(QStringLiteral("error_code")).toString(), QStringLiteral("autocad_script_cancelled"));
+            QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/cancel.dwg"))));
+            QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
+            { QFile sf(mockStop); QVERIFY(sf.open(QIODevice::WriteOnly)); sf.write("stop"); }
+            QThread::msleep(250);
+        }
+
+        // 5. Missing accoreconsole.exe → autocad_console_unavailable with native-tool hints.
+        {
+            const QByteArray prevAcad = qgetenv("AUTOCAD_CORE_CONSOLE");
+            const bool hadAcad = qEnvironmentVariableIsSet("AUTOCAD_CORE_CONSOLE");
+            auto restoreAcad = qScopeGuard([&]() {
+                if (hadAcad) qputenv("AUTOCAD_CORE_CONSOLE", prevAcad); else qunsetenv("AUTOCAD_CORE_CONSOLE");
+            });
+            qputenv("AUTOCAD_CORE_CONSOLE", "disabled");
+            const QJsonObject noAcad = svc.executeTool(
+                QStringLiteral("run_autocad_script"),
+                QJsonObject{
+                    {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
+                    {QStringLiteral("script_content"), QStringLiteral("; no console\n")},
+                    {QStringLiteral("output_path"), QStringLiteral("eco_script_out/noacad.dwg")},
+                    {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("no_such_accoreconsole.exe"))}
+                },
+                chatCtx);
+            QVERIFY(!noAcad.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(noAcad.value(QStringLiteral("error_code")).toString(), QStringLiteral("autocad_console_unavailable"));
+            QVERIFY(noAcad.value(QStringLiteral("error")).toString().contains(QStringLiteral("autocad_console_unavailable")));
+            QVERIFY(noAcad.value(QStringLiteral("hint")).toString().contains(QStringLiteral("manage_dwg_layer_state")));
+            QVERIFY(noAcad.value(QStringLiteral("hint")).toString().contains(QStringLiteral("write_workspace_file")));
+            QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/noacad.dwg"))));
+        }
+    }
+}
+#endif
+
+void tst_AiCore::testEco04StoreyAwareCoordination()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString d1 = tmp.filePath(QStringLiteral("eco_ar_plan.dwg"));
+    const QString d2 = tmp.filePath(QStringLiteral("eco_kr_plan.dwg"));
+    AiAgentService svc;
+    for (const QString &path : {d1, d2}) {
+        const QJsonObject built = svc.executeTool(
+            QStringLiteral("build_dwg_drawing"),
+            QJsonObject{
+                {QStringLiteral("output_path"), path},
+                {QStringLiteral("also_render_preview"), false},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                                {QStringLiteral("layer"), QStringLiteral("WALLS_ECO")},
+                                {QStringLiteral("p1"), QJsonArray{0, 0}},
+                                {QStringLiteral("p2"), QJsonArray{1000, 0}}},
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                                {QStringLiteral("layer"), QStringLiteral("WALLS_ECO")},
+                                {QStringLiteral("p1"), QJsonArray{500, -500}},
+                                {QStringLiteral("p2"), QJsonArray{500, 500}}}
+                }}
+            });
+        QVERIFY2(built.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(built).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(path));
+    }
+
+    auto coord = [](const QJsonArray &drawings) {
+        return AiDwgEngine::coordinateDwgDrawings(QJsonObject{
+            {QStringLiteral("drawings"), drawings},
+            {QStringLiteral("render_composite_png"), false},
+            {QStringLiteral("max_clash_zooms"), 0},
+            {QStringLiteral("render_top_clashes"), 0}
+        });
+    };
+    auto drawingObj = [](const QString &path, const QString &discipline, const QJsonObject &extra = QJsonObject()) {
+        QJsonObject o = extra;
+        o.insert(QStringLiteral("file_path"), path);
+        o.insert(QStringLiteral("discipline"), discipline);
+        return o;
+    };
+
+    // 1. Plans explicitly named "1 этаж" / "2 этаж" must NOT be overlaid in 2D as one level.
+    {
+        const QJsonObject r = coord(QJsonArray{
+            drawingObj(d1, QStringLiteral("АР План 1 этажа")),
+            drawingObj(d2, QStringLiteral("КР План 2 этажа"))
+        });
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(r).toJson(QJsonDocument::Compact))));
+        const QJsonObject res = r.value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("total_clashes")).toInt(-1), 0);
+        QCOMPARE(res.value(QStringLiteral("pairs_skipped_different_levels")).toInt(), 1);
+        QCOMPARE(res.value(QStringLiteral("pairs_checked")).toInt(), 0);
+        const QJsonArray skipped = res.value(QStringLiteral("skipped_level_pairs")).toArray();
+        QCOMPARE(skipped.size(), 1);
+        QCOMPARE(skipped.first().toObject().value(QStringLiteral("level_a")).toString(), QStringLiteral("1"));
+        QCOMPARE(skipped.first().toObject().value(QStringLiteral("level_b")).toString(), QStringLiteral("2"));
+    }
+
+    // 2. REAL clash on the same level must still be detected.
+    {
+        const QJsonObject r = coord(QJsonArray{
+            drawingObj(d1, QStringLiteral("АР План 1 этажа")),
+            drawingObj(d2, QStringLiteral("КР План 1 этажа"))
+        });
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(r).toJson(QJsonDocument::Compact))));
+        const QJsonObject res = r.value(QStringLiteral("result")).toObject();
+        QVERIFY2(res.value(QStringLiteral("total_clashes")).toInt(-1) > 0,
+                 qPrintable(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact))));
+        QCOMPARE(res.value(QStringLiteral("pairs_skipped_different_levels")).toInt(), 0);
+        QCOMPARE(res.value(QStringLiteral("pairs_checked")).toInt(), 1);
+        const QJsonArray clashes = res.value(QStringLiteral("clashes")).toArray();
+        QVERIFY(!clashes.isEmpty());
+        QVERIFY(clashes.first().toObject().value(QStringLiteral("pair")).toString().contains(QStringLiteral("1 этажа")));
+    }
+
+    // 3. Explicit level/storey metadata wins; "L1" and "1F" normalize to the same storey.
+    {
+        const QJsonObject rDiff = coord(QJsonArray{
+            drawingObj(d1, QStringLiteral("АР"), QJsonObject{{QStringLiteral("level"), QStringLiteral("L1")}}),
+            drawingObj(d2, QStringLiteral("КР"), QJsonObject{{QStringLiteral("storey"), QStringLiteral("L2")}})
+        });
+        QVERIFY(rDiff.value(QStringLiteral("ok")).toBool());
+        const QJsonObject resDiff = rDiff.value(QStringLiteral("result")).toObject();
+        QCOMPARE(resDiff.value(QStringLiteral("total_clashes")).toInt(-1), 0);
+        QCOMPARE(resDiff.value(QStringLiteral("pairs_skipped_different_levels")).toInt(), 1);
+
+        const QJsonObject rSame = coord(QJsonArray{
+            drawingObj(d1, QStringLiteral("АР"), QJsonObject{{QStringLiteral("level"), QStringLiteral("L1")}}),
+            drawingObj(d2, QStringLiteral("КР"), QJsonObject{{QStringLiteral("level"), QStringLiteral("1F")}})
+        });
+        QVERIFY(rSame.value(QStringLiteral("ok")).toBool());
+        const QJsonObject resSame = rSame.value(QStringLiteral("result")).toObject();
+        QVERIFY(resSame.value(QStringLiteral("total_clashes")).toInt(-1) > 0);
+        QCOMPARE(resSame.value(QStringLiteral("pairs_skipped_different_levels")).toInt(), 0);
+    }
+
+    // 4. Drawings without any explicit level keep the previous behaviour (paired & checked).
+    {
+        const QJsonObject r = coord(QJsonArray{
+            drawingObj(d1, QStringLiteral("AR_SET_A")),
+            drawingObj(d2, QStringLiteral("KR_SET_B"))
+        });
+        QVERIFY(r.value(QStringLiteral("ok")).toBool());
+        const QJsonObject res = r.value(QStringLiteral("result")).toObject();
+        QVERIFY(res.value(QStringLiteral("total_clashes")).toInt(-1) > 0);
+        QCOMPARE(res.value(QStringLiteral("pairs_skipped_different_levels")).toInt(), 0);
+        QCOMPARE(res.value(QStringLiteral("pairs_checked")).toInt(), 1);
+    }
+
+    // 5. audit_project_consistency passes the label to C# and gets no false storey clashes.
+    {
+        const QJsonObject audit = svc.executeTool(
+            QStringLiteral("audit_project_consistency"),
+            QJsonObject{
+                {QStringLiteral("files"), QJsonArray{
+                    QJsonObject{{QStringLiteral("file_path"), d1}, {QStringLiteral("label"), QStringLiteral("АР План 1 этажа")}},
+                    QJsonObject{{QStringLiteral("file_path"), d2}, {QStringLiteral("label"), QStringLiteral("АР План 2 этажа")}}
+                }},
+                {QStringLiteral("check_norms"), false},
+                {QStringLiteral("check_dwg_clashes"), true}
+            });
+        QVERIFY2(audit.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(audit).toJson(QJsonDocument::Compact))));
+        const QJsonObject ar = audit.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ar.value(QStringLiteral("coordination_clashes_count")).toInt(-1), 0);
+        const QString findingsDump = QString::fromUtf8(
+            QJsonDocument(ar.value(QStringLiteral("findings")).toArray()).toJson(QJsonDocument::Compact));
+        QVERIFY2(!findingsDump.contains(QStringLiteral("Междисциплинарные коллизии DWG")),
+                 qPrintable(findingsDump.left(2000)));
     }
 }
 

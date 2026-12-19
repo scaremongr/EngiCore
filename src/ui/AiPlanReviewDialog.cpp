@@ -365,6 +365,78 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
         return rows;
     }
 
+    // 7b. ECO01–ECO03 workspace file / AutoCAD script / layer state actions.
+    if (tool == QLatin1String("save_local_file") || tool == QLatin1String("write_workspace_file")) {
+        const QString draft = a.value(QStringLiteral("file_path")).toString().trimmed();
+        const QString target = tool == QLatin1String("save_local_file")
+            ? a.value(QStringLiteral("target_path")).toString().trimmed()
+            : a.value(QStringLiteral("output_path")).toString().trimmed();
+        addRow(QStringLiteral("Целевой файл в рабочей папке"), QStringLiteral("—"),
+               QDir::toNativeSeparators(target.isEmpty() ? draft : target), AiDiffRow::Kind::Added);
+        if (!draft.isEmpty()) {
+            addRow(QStringLiteral("Черновик (temp)"), QStringLiteral("—"), QDir::toNativeSeparators(draft), AiDiffRow::Kind::Info);
+            QFile pf(draft);
+            if (pf.open(QIODevice::ReadOnly)) {
+                QByteArray raw = pf.read(12000);
+                if (!raw.contains('\0')) {
+                    addRow(QStringLiteral("Содержимое (фрагмент)"), QStringLiteral("—"),
+                           QString::fromUtf8(raw), AiDiffRow::Kind::Info);
+                } else {
+                    addRow(QStringLiteral("Содержимое"), QStringLiteral("—"),
+                           tr("Бинарный файл, %1 КБ").arg(qMax<qint64>(1, QFileInfo(draft).size() / 1024)),
+                           AiDiffRow::Kind::Info);
+                }
+            }
+        }
+        if (tool == QLatin1String("write_workspace_file")) {
+            addRow(QStringLiteral("Кодировка / переводы строк"),
+                   QStringLiteral("—"),
+                   QStringLiteral("%1 · %2").arg(a.value(QStringLiteral("encoding")).toString(QStringLiteral("utf-8")),
+                                                a.value(QStringLiteral("line_endings")).toString(QStringLiteral("preserve"))),
+                   AiDiffRow::Kind::Info);
+        }
+        return rows;
+    }
+
+    if (tool == QLatin1String("run_autocad_script")) {
+        addRow(QStringLiteral("Входной чертёж (изолированная копия)"), QStringLiteral("—"),
+               a.value(QStringLiteral("file_path")).toString().isEmpty()
+                   ? QStringLiteral("(пустой чертёж / шаблон)")
+                   : QDir::toNativeSeparators(a.value(QStringLiteral("file_path")).toString()),
+               AiDiffRow::Kind::Info);
+        addRow(QStringLiteral("Целевой файл"), QStringLiteral("—"),
+               QDir::toNativeSeparators(a.value(QStringLiteral("output_path")).toString(
+                   a.value(QStringLiteral("output_path")).toString())),
+               AiDiffRow::Kind::Added);
+        QStringList masks;
+        for (const QJsonValue &v : a.value(QStringLiteral("collect_files")).toArray()) masks << v.toString();
+        if (!masks.isEmpty()) {
+            addRow(QStringLiteral("Дополнительные файлы (collect_files)"), QStringLiteral("—"),
+                   masks.join(QStringLiteral(", ")), AiDiffRow::Kind::Added);
+        }
+        addRow(QStringLiteral("Таймаут, сек"), QStringLiteral("—"),
+               QString::number(a.value(QStringLiteral("timeout_sec")).toInt(120)), AiDiffRow::Kind::Info);
+        const QString script = a.value(QStringLiteral("script_content")).toString();
+        if (!script.isEmpty()) {
+            addRow(QStringLiteral("script_content (полный текст)"), QStringLiteral("—"), script, AiDiffRow::Kind::Added);
+        }
+        const QString lisp = a.value(QStringLiteral("lisp_content")).toString();
+        if (!lisp.isEmpty()) {
+            addRow(QStringLiteral("lisp_content (полный текст)"), QStringLiteral("—"), lisp, AiDiffRow::Kind::Added);
+        }
+        return rows;
+    }
+
+    if (tool == QLatin1String("manage_dwg_layer_state")) {
+        const QString act = a.value(QStringLiteral("action")).toString(QStringLiteral("export"));
+        addRow(QStringLiteral("Действие .las"), QStringLiteral("—"), act, AiDiffRow::Kind::Info);
+        for (const char *k : {"file_path", "las_path", "output_path", "state_name"}) {
+            const QString v = a.value(QLatin1String(k)).toString().trimmed();
+            if (!v.isEmpty()) addRow(QString::fromLatin1(k), QStringLiteral("—"), QDir::toNativeSeparators(v), AiDiffRow::Kind::Info);
+        }
+        return rows;
+    }
+
     // 8. Generic structured create/update view with human-readable Russian field names
     static const QHash<QString, QString> kFieldLabels = {
         {"project_id", QStringLiteral("ID проекта")},
@@ -2904,11 +2976,66 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
         }
         vis.richHtml = html;
     }
-    // ── Case F: Markdown / Plain Text ──
-    else if (hasLocalFile && (ext == QLatin1String("md") || ext == QLatin1String("txt"))) {
+    // ── Case F: Markdown / any plain-text or script/config file (.las, .scr, .lsp, .lin, .pat,
+    // .ctb, .csv, .json, .md, .txt, .xml, .yaml, .py, .bat, ...) — ECO01–ECO03 previews ──
+    else if (hasLocalFile && (ext == QLatin1String("md") || ext == QLatin1String("txt") ||
+                               ext == QLatin1String("las") || ext == QLatin1String("scr") ||
+                               ext == QLatin1String("lsp") || ext == QLatin1String("dcl") ||
+                               ext == QLatin1String("lin") || ext == QLatin1String("pat") ||
+                               ext == QLatin1String("ctb") || ext == QLatin1String("stb") ||
+                               ext == QLatin1String("csv") || ext == QLatin1String("json") ||
+                               ext == QLatin1String("xml") || ext == QLatin1String("yaml") ||
+                               ext == QLatin1String("yml") || ext == QLatin1String("py") ||
+                               ext == QLatin1String("bat") || ext == QLatin1String("cmd") ||
+                               ext == QLatin1String("log"))) {
         QFile f(fp);
-        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            vis.richHtml = AiTranscriptRenderer::formatMarkdownToHtml(QString::fromUtf8(f.read(8000)), mDarkTheme);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray raw = f.read(60000);
+            const bool binary = raw.contains('\0');
+            if (binary) {
+                vis.richHtml = QStringLiteral("<div><b>Бинарный файл:</b> <code>%1</code> (%2 КБ) — показано только описание, не текст.</div>")
+                                   .arg(fi.fileName().toHtmlEscaped())
+                                   .arg(qMax<qint64>(1, fi.size() / 1024));
+            } else if (ext == QLatin1String("md")) {
+                vis.richHtml = AiTranscriptRenderer::formatMarkdownToHtml(QString::fromUtf8(raw), mDarkTheme);
+            } else {
+                const QString title = ext == QLatin1String("las") ? tr("Содержимое состояния слоёв (.las)")
+                                       : (ext == QLatin1String("scr") ? tr("Текст скрипта AutoCAD (.scr)")
+                                       : (ext == QLatin1String("lsp") ? tr("Текст AutoLISP (.lsp)")
+                                       : tr("Содержимое файла: %1").arg(fi.fileName())));
+                const bool truncated = fi.size() > raw.size();
+                QString txt = QString::fromUtf8(raw);
+                const QString bg = mDarkTheme ? QStringLiteral("#131820") : QStringLiteral("#f8fafc");
+                const QString fg = mDarkTheme ? QStringLiteral("#e2e8f0") : QStringLiteral("#0f172a");
+                const QString bd = mDarkTheme ? QStringLiteral("#30363d") : QStringLiteral("#cbd5e1");
+                vis.richHtml = QStringLiteral("<div style='font-weight:bold; color:#60a5fa; margin-bottom:4px;'>%1 (%2 КБ%3)</div>")
+                                   .arg(title.toHtmlEscaped())
+                                   .arg(qMax<qint64>(1, fi.size() / 1024))
+                                   .arg(truncated ? tr(", показаны первые %1 КБ").arg(raw.size() / 1024) : QString())
+                             + QStringLiteral("<pre style='white-space:pre-wrap; background:%1; color:%2; border:1px solid %3; padding:8px; font-family:Consolas,monospace;'>%4</pre>")
+                                   .arg(bg, fg, bd, txt.toHtmlEscaped());
+            }
+        }
+    }
+    // Fallback: any other file (unknown extension) — show text preview when it is not binary.
+    else if (hasLocalFile && !vis.preferCanvas && vis.richHtml.isEmpty() && vis.afterPages.isEmpty()) {
+        QFile f(fp);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray raw = f.read(16000);
+            if (!raw.contains('\0') && !raw.trimmed().isEmpty()) {
+                const QString bg = mDarkTheme ? QStringLiteral("#131820") : QStringLiteral("#f8fafc");
+                const QString fg = mDarkTheme ? QStringLiteral("#e2e8f0") : QStringLiteral("#0f172a");
+                const QString bd = mDarkTheme ? QStringLiteral("#30363d") : QStringLiteral("#cbd5e1");
+                vis.richHtml = QStringLiteral("<div style='font-weight:bold; color:#60a5fa; margin-bottom:4px;'>%1 (%2 КБ)</div>")
+                                   .arg(fi.fileName().toHtmlEscaped())
+                                   .arg(qMax<qint64>(1, fi.size() / 1024))
+                             + QStringLiteral("<pre style='white-space:pre-wrap; background:%1; color:%2; border:1px solid %3; padding:8px; font-family:Consolas,monospace;'>%4</pre>")
+                                   .arg(bg, fg, bd, QString::fromUtf8(raw).toHtmlEscaped());
+            } else if (!raw.isEmpty()) {
+                vis.richHtml = QStringLiteral("<div><b>Бинарный файл:</b> <code>%1</code> (%2 КБ)</div>")
+                                   .arg(fi.fileName().toHtmlEscaped())
+                                   .arg(qMax<qint64>(1, fi.size() / 1024));
+            }
         }
     }
 

@@ -220,6 +220,7 @@ private:
     QJsonObject toolAskUserOptions(const QJsonObject &args);
     QJsonObject toolManageSchedule(const QJsonObject &args);
     QJsonObject toolListAttachedFolder(const QJsonObject &args);
+    QJsonObject toolWriteWorkspaceFile(const QJsonObject &args, const AiToolExecutionContext &ctx);
 
     QPointer<AiSchedulerManager> mScheduler;
     QList<IAiToolProvider *> mExtraProviders;
