@@ -6229,7 +6229,11 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 ["output_path"] = custom, ["preset"] = "color_gost",
                 ["colors"] = new JObject { ["1"] = "#112233", ["2"] = new JArray(200, 100, 50) },
                 ["lineweight_mm_by_aci"] = new JObject { ["1"] = 0.7, ["2"] = 0.33 },
-                ["styles"] = new JArray { new JObject { ["aci"] = 3, ["screening"] = 50 } }
+                ["styles"] = new JArray
+                {
+                    new JObject { ["aci"] = 3, ["screening"] = 50 },
+                    new JObject { ["index"] = 0, ["lineweight_mm"] = 0.70 }
+                }
             });
             var ins2 = DwgPlotStyleTable.Inspect(new JObject { ["file_path"] = custom });
             var cs = ins2["styles"] as JArray;
@@ -6241,6 +6245,17 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             Assert(Math.Abs(c1.Value<double>("lineweight_mm") - 0.7) < 0.02, $"NAT02 custom lineweight mismatch: {c1}");
             Assert(Math.Abs(c2.Value<double>("lineweight_mm") - 0.33) < 0.02, $"NAT02 custom lineweight 2 mismatch: {c2}");
             Assert(c3.Value<int>("screening") == 50, $"NAT02 screening roundtrip mismatch: {c3}");
+            // Verify 0-based styles[].index targets ACI = index + 1 (not off-by-one).
+            string customIdx = Path.Combine(ndir, "custom_index0.ctb");
+            DwgPlotStyleTable.Export(new JObject
+            {
+                ["output_path"] = customIdx, ["preset"] = "color_gost",
+                ["styles"] = new JArray { new JObject { ["index"] = 0, ["lineweight_mm"] = 0.70 } }
+            });
+            var insIdx = DwgPlotStyleTable.Inspect(new JObject { ["file_path"] = customIdx });
+            var idxSt1 = (insIdx["styles"] as JArray).OfType<JObject>().First(s => s.Value<int>("index") == 0);
+            Assert(idxSt1.Value<int>("aci") == 1 && Math.Abs(idxSt1.Value<double>("lineweight_mm") - 0.70) < 0.02,
+                $"NAT02 0-based styles[].index must update ACI 1: {idxSt1}");
 
             // STB container (named plot styles) is readable too.
             string stb = Path.Combine(ndir, "named.stb");
@@ -6365,12 +6380,27 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                         ((JArray)dd["xrefs"]).Any(x => x.Value<string>("block_name") == "NAT_CHILD" && x.Value<string>("status") == "resolved")),
                         "NAT03 manifest xref tree missing resolved NAT_CHILD");
                 }
-                // Extract the rewritten host copy and verify relative XRef path.
+                // Extract the rewritten host copy and verify relative XRef path + manifest SHA-256/size match.
                 var hostEntry = zf.Entries.First(e => e.FullName.EndsWith("host.dwg"));
                 string extractedHost = Path.Combine(ndir, "extracted_host.dwg");
                 using (var es = hostEntry.Open())
                 using (var fs = File.Create(extractedHost))
                     es.CopyTo(fs);
+                byte[] zippedHostBytes = File.ReadAllBytes(extractedHost);
+                string actualSha;
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                    actualSha = BitConverter.ToString(sha.ComputeHash(zippedHostBytes)).Replace("-", "").ToLowerInvariant();
+                using (var sr2 = new StreamReader(zf.GetEntry("manifest.json").Open(), Encoding.UTF8))
+                {
+                    var mf2 = JObject.Parse(sr2.ReadToEnd());
+                    var hostRec = ((JArray)mf2["files"]).OfType<JObject>()
+                        .FirstOrDefault(f => (f.Value<string>("path") ?? "").EndsWith("host.dwg"));
+                    Assert(hostRec != null, "NAT03 manifest must list host.dwg");
+                    Assert(string.Equals(hostRec.Value<string>("sha256"), actualSha, StringComparison.OrdinalIgnoreCase),
+                        $"NAT03 manifest sha256 must match rewritten zipped host.dwg (manifest={hostRec.Value<string>("sha256")}, actual={actualSha})");
+                    Assert(hostRec.Value<long>("size_bytes") == zippedHostBytes.LongLength,
+                        $"NAT03 manifest size_bytes must match rewritten zipped host.dwg (manifest={hostRec.Value<long>("size_bytes")}, actual={zippedHostBytes.LongLength})");
+                }
                 var w = new List<string>();
                 var hd2 = DwgHelpers.LoadDocument(extractedHost, w);
                 var xrefBr = hd2.BlockRecords.FirstOrDefault(b => b.Name == "NAT_CHILD");
@@ -6472,6 +6502,16 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             var pr2 = DwgTableManager.Manage(new JObject { ["file_path"] = purgedPath, ["output_path"] = purgedAgain, ["action"] = "purge" });
             Assert(pr2.Value<bool>("no_effective_changes") && !pr2.Value<bool>("saved"), "NAT04 second purge must be no_effective_changes");
             Assert(!File.Exists(purgedAgain), "NAT04 no_effective_changes must not write output");
+            // Verify "line_types" alias works in Purge types[] (alongside layers since NAT_DEAD_LT is used by NAT_DEAD_LAYER).
+            string purgedAlias = Path.Combine(ndir, "purged_alias_lt.dwg");
+            var prAlias = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = purgedAlias, ["action"] = "purge",
+                ["types"] = new JArray("layers", "line_types")
+            });
+            Assert(prAlias.Value<bool>("saved") && File.Exists(purgedAlias), "NAT04 purge with line_types alias must save: " + prAlias);
+            Assert((prAlias["purged_counts"] as JObject)?.Value<int>("linetypes") >= 1,
+                $"NAT04 purge types=['layers','line_types'] must remove unused linetype: {prAlias}");
 
             // upsert linetype from .lin text
             string ltOut = Path.Combine(ndir, "lt_out.dwg");

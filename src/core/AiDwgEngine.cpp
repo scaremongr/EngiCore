@@ -3386,8 +3386,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             if (args.contains(QStringLiteral("preview_radius"))) regReq.insert(QStringLiteral("radius"), args.value(QStringLiteral("preview_radius")));
             if (args.contains(QStringLiteral("xref_map"))) regReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
             if (args.contains(QStringLiteral("xref_fade"))) regReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-    if (args.contains(QStringLiteral("plot_style"))) regReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
-    if (args.contains(QStringLiteral("plot_style_path"))) regReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
+            if (args.contains(QStringLiteral("plot_style"))) regReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+            if (args.contains(QStringLiteral("plot_style_path"))) regReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
             const QJsonObject renResp = runDwgCore(regReq, 45000);
             if (renResp.value(QStringLiteral("ok")).toBool()) {
                 const QJsonObject rr = renResp.value(QStringLiteral("result")).toObject();
@@ -3423,8 +3423,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             if (!changedHighlightArr.isEmpty()) renReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
             if (args.contains(QStringLiteral("xref_map"))) renReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
             if (args.contains(QStringLiteral("xref_fade"))) renReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-    if (args.contains(QStringLiteral("plot_style"))) renReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
-    if (args.contains(QStringLiteral("plot_style_path"))) renReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
+            if (args.contains(QStringLiteral("plot_style"))) renReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+            if (args.contains(QStringLiteral("plot_style_path"))) renReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
             const QJsonObject renResp = runDwgCore(renReq, 45000);
             QJsonArray visionImages;
             if (renResp.value(QStringLiteral("ok")).toBool()) {
@@ -3473,8 +3473,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                     if (!changedHighlightArr.isEmpty()) zReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
                     if (args.contains(QStringLiteral("xref_map"))) zReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
                     if (args.contains(QStringLiteral("xref_fade"))) zReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-    if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
-    if (args.contains(QStringLiteral("plot_style_path"))) zReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
+                    if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+                    if (args.contains(QStringLiteral("plot_style_path"))) zReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
                     const QJsonObject zResp = runDwgCore(zReq, 30000);
                     if (zResp.value(QStringLiteral("ok")).toBool()) {
                         const QJsonObject zRes = zResp.value(QStringLiteral("result")).toObject();
@@ -3584,8 +3584,8 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
         };
         if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
         if (args.contains(QStringLiteral("xref_fade"))) vecReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-    if (args.contains(QStringLiteral("plot_style"))) vecReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
-    if (args.contains(QStringLiteral("plot_style_path"))) vecReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
+        if (args.contains(QStringLiteral("plot_style"))) vecReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+        if (args.contains(QStringLiteral("plot_style_path"))) vecReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
         const QJsonObject vecResp = runDwgCore(vecReq, 75000);
 
         if (!vecResp.value(QStringLiteral("ok")).toBool()) {
@@ -5475,9 +5475,7 @@ QJsonObject AiDwgEngine::packageDwgEtransmit(const QJsonObject &args)
         return fail(errCode, errMsg);
     }
     req.insert(QStringLiteral("output_zip_path"), QDir::toNativeSeparators(resolvedZip));
-    for (const char *k : {"bind_xrefs", "relative_xref_paths", "report_format", "xref_map", "allow_proxy_save"}) {
-        if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
-    }
+    forwardBoundaryArgsToDwgCore(args, req);
     const QJsonObject resp = runDwgCore(req, 180000);
     if (!resp.value(QStringLiteral("ok")).toBool()) {
         QJsonObject e = resp;

@@ -12322,6 +12322,36 @@ void tst_AiCore::testNat01To06NativeCadTools()
                         {QStringLiteral("output_zip_path"), QDir(folder).filePath(QStringLiteral("pilot.zip"))}}, pilotCtx);
         QVERIFY(!pdec.allowed);
         QCOMPARE(pdec.denialCode, QStringLiteral("local_export_forbidden"));
+
+        // NAT-REVIEW-FIX: InteractiveWorkspace etransmit must NOT bundle an XRef located outside _allowed_folders.
+        const QString secretXrefPath = QDir(outside).filePath(QStringLiteral("secret_xref.dwg"));
+        const QJsonObject buildSecret = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), secretXrefPath},
+            {QStringLiteral("cad_script"), QStringLiteral("cad.line(0,0,10,0);\n")}
+        });
+        QVERIFY2(buildSecret.value(QStringLiteral("ok")).toBool(), qPrintable(dump(buildSecret)));
+        const QString hostWithOutsideXref = QDir(folder).filePath(QStringLiteral("nat_host_outside_xref.dwg"));
+        const QJsonObject attachRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+            {QStringLiteral("file_path"), samplePath},
+            {QStringLiteral("output_path"), hostWithOutsideXref},
+            {QStringLiteral("operations"), QJsonArray{QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("attach_xref")},
+                {QStringLiteral("path"), secretXrefPath},
+                {QStringLiteral("block_name"), QStringLiteral("SECRET_OUTSIDE_XREF")}
+            }}}
+        });
+        QVERIFY2(attachRes.value(QStringLiteral("ok")).toBool(), qPrintable(dump(attachRes)));
+        const QJsonObject pkBoundary = svc.executeTool(
+            QStringLiteral("package_dwg_etransmit"),
+            QJsonObject{{QStringLiteral("file_path"), hostWithOutsideXref},
+                        {QStringLiteral("output_zip_path"), QDir(folder).filePath(QStringLiteral("nat_boundary_pkg.zip"))},
+                        {QStringLiteral("report_format"), QStringLiteral("json")}},
+            chatCtx);
+        QVERIFY2(pkBoundary.value(QStringLiteral("ok")).toBool(), qPrintable(dump(pkBoundary)));
+        const QJsonObject pkBRes = pkBoundary.value(QStringLiteral("result")).toObject();
+        QCOMPARE(pkBRes.value(QStringLiteral("files_count")).toInt(), 1);
+        QVERIFY2(pkBRes.value(QStringLiteral("missing_references_count")).toInt() >= 1,
+                 qPrintable("outside XRef must be blocked/missing, not bundled: " + dump(pkBRes)));
     }
 
     // ================= NAT04: PURGE / tables / ACAD_LAYERSTATES =================
