@@ -2903,6 +2903,47 @@ void tst_AiTwin::testQuota02BatchProjectPackageFromTwin()
     QVERIFY(!sandboxTempCheck.value(QStringLiteral("ok")).toBool(true));
     QCOMPARE(sandboxTempCheck.value(QStringLiteral("error_code")).toString(), QStringLiteral("twin_not_found"));
 
+    // QUOTA-REVIEW-FIX: _sandbox_temp_only must NEVER overwrite a source project_twin.json outside temp.
+    const QString nonTempDir = QDir(QDir::currentPath()).filePath(
+        QStringLiteral("artifacts/quota02_src_twin_%1")
+            .arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+    struct NonTempDirGuard {
+        QString path;
+        ~NonTempDirGuard() { if (!path.isEmpty()) QDir(path).removeRecursively(); }
+    } nonTempGuard{nonTempDir};
+    QVERIFY(QDir().mkpath(nonTempDir));
+    const QString nonTempTwin = QDir(nonTempDir).filePath(QStringLiteral("project_twin.json"));
+    QVERIFY(QFile::copy(twinPath, nonTempTwin));
+    QFile origTwinFile(nonTempTwin);
+    QVERIFY(origTwinFile.open(QIODevice::ReadOnly));
+    const QByteArray origTwinBytes = origTwinFile.readAll();
+    origTwinFile.close();
+    const QString stagedOut = QDir(root).filePath(QStringLiteral("pkg_sandbox_staged_twin"));
+    AiToolExecutionContext stagedCtx = AiToolExecutionContext::makeInteractiveChat(0, QStringList{nonTempDir, root}, false);
+    stagedCtx.forceSandboxTempOnly = true;
+    stagedCtx.fileBoundary.enforceBoundaries = true;
+    stagedCtx.fileBoundary.allowedReadRoots = QStringList{nonTempDir, root};
+    stagedCtx.fileBoundary.allowedWriteRoots = QStringList{root};
+    const QJsonObject stagedResp = svc.executeTool(
+        QStringLiteral("build_project_package_from_twin"),
+        QJsonObject{{QStringLiteral("twin_path"), QDir::toNativeSeparators(nonTempTwin)},
+                    {QStringLiteral("output_dir"), QDir::toNativeSeparators(stagedOut)},
+                    {QStringLiteral("include_elevations_and_sections"), false},
+                    {QStringLiteral("include_ifc"), false},
+                    {QStringLiteral("include_pdf_album"), false}},
+        stagedCtx);
+    QVERIFY2(stagedResp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(stagedResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject stagedRes = stagedResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(stagedRes.value(QStringLiteral("source_twin_untouched")).toBool(false));
+    const QString twinStagedPath = stagedRes.value(QStringLiteral("twin_staged_path")).toString();
+    QVERIFY2(!twinStagedPath.isEmpty() && QFileInfo::exists(twinStagedPath), qPrintable(twinStagedPath));
+    QVERIFY(QDir::cleanPath(QFileInfo(twinStagedPath).absolutePath())
+                .startsWith(QDir::cleanPath(QFileInfo(stagedOut).absoluteFilePath()), Qt::CaseInsensitive));
+    QVERIFY(origTwinFile.open(QIODevice::ReadOnly));
+    QCOMPARE(origTwinFile.readAll(), origTwinBytes);
+    origTwinFile.close();
+
     // Cancellation: direct background execution stops before generation and leaves no staging debris.
     const QString cancelOut = QDir(root).filePath(QStringLiteral("pkg_cancel_out"));
     QVERIFY(QDir(root).mkpath(QStringLiteral("pkg_cancel_out")));

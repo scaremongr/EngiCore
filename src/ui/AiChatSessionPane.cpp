@@ -11392,9 +11392,9 @@ void AiChatSessionPane::sendChatCompletionRequest()
         return;
     }
 
-    // CLI subscription invocations: in stateful resume mode the remote session owns the old context,
-    // so pruning here only protects the cold-start/fallback prompt; any change invalidates the session.
-    if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
+    // CLI subscription invocations: keep the aggressive stateless prune only for cold starts
+    // (when no remote CLI session is active) so turn 4+ never wipes a live resumed session.
+    if (AiCliSubscriptionBackend::isCliProvider(profile.provider) && mCliSessionId.isEmpty()) {
         const AiPruneStats cliT1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 6);
         if (cliT1.changed) {
             resetCliSessionState();
