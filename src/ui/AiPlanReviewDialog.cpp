@@ -904,7 +904,10 @@ protected:
             p.setPen(QPen(sheetBorder, 1.0));
             p.drawRect(leftTarget.adjusted(-1, -1, 0, 0));
             p.drawPixmap(leftTarget, mBeforePix, QRectF(mBeforePix.rect()));
-            drawBadgePill(QPointF(leftVp.left() + 10, 10), QObject::tr("БЫЛО (в Базе проектов)"),
+            drawBadgePill(QPointF(leftVp.left() + 10, 10),
+                          AiHostRegistry::host()->isHostReady()
+                              ? QObject::tr("БЫЛО (%1)").arg(AiHostRegistry::identity().storageLabelLoc)
+                              : QObject::tr("БЫЛО (исходный файл)"),
                           mDark ? QColor("#3b1d1d") : QColor("#fee2e2"),
                           mDark ? QColor("#fca5a5") : QColor("#b91c1c"),
                           mDark ? QColor("#ef4444") : QColor("#f87171"));
@@ -1006,7 +1009,10 @@ protected:
 
         if (!mBeforePix.isNull()) {
             if (showBefore) {
-                drawBadgePill(QPointF(10, 10), QObject::tr("БЫЛО (текущая версия в Базе проектов)"),
+                drawBadgePill(QPointF(10, 10),
+                              AiHostRegistry::host()->isHostReady()
+                                  ? QObject::tr("БЫЛО (текущая версия %1)").arg(AiHostRegistry::identity().storageLabelLoc)
+                                  : QObject::tr("БЫЛО (исходная версия)"),
                               mDark ? QColor("#3b1d1d") : QColor("#fee2e2"),
                               mDark ? QColor("#fca5a5") : QColor("#b91c1c"),
                               mDark ? QColor("#ef4444") : QColor("#f87171"));
@@ -1535,7 +1541,9 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     , mTempDir(new QTemporaryDir())
 {
     setObjectName(QStringLiteral("aiPlanReviewDialog"));
-    setWindowTitle(tr("Ревью и утверждение плана изменений (до сохранения в Базе проектов)"));
+    setWindowTitle(AiHostRegistry::host()->isHostReady()
+        ? tr("Ревью и утверждение плана изменений (до сохранения %1)").arg(AiHostRegistry::identity().storageLabelLoc)
+        : tr("Ревью и утверждение плана изменений (до сохранения на диск)"));
     setWindowFlags(windowFlags() | Qt::WindowMaximizeButtonHint);
 
     QSize targetSz(1080, 720);
@@ -1560,7 +1568,9 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     hdrRow->setSpacing(8);
 
     auto *hdrTitle = new QLabel(
-        tr("<b>📝 Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения в Базе проектов"),
+        AiHostRegistry::host()->isHostReady()
+            ? tr("<b>📝 Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения %1").arg(AiHostRegistry::identity().storageLabelLoc)
+            : tr("<b>📝 Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения на диск"),
         headerCard);
     hdrTitle->setWordWrap(true);
 
@@ -1829,7 +1839,13 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mDiffTable = new QTableWidget(0, 3, mDetailsTabs);
     mDiffTable->setObjectName(QStringLiteral("aiPlanDiffTable"));
     mDiffTable->setFrameShape(QFrame::NoFrame);
-    mDiffTable->setHorizontalHeaderLabels({tr("Поле / объект"), tr("Было (в Базе проектов)"), tr("Станет (по плану)")});
+    mDiffTable->setHorizontalHeaderLabels({
+        tr("Поле / объект"),
+        AiHostRegistry::host()->isHostReady()
+            ? tr("Было (%1)").arg(AiHostRegistry::identity().storageLabelLoc)
+            : tr("Было (исходный файл)"),
+        tr("Станет (по плану)")
+    });
     mDiffTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     mDiffTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     mDiffTable->setWordWrap(true);
@@ -1915,7 +1931,9 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     reviseBtn->setObjectName(QStringLiteral("aiPlanReviseBtn"));
     reviseBtn->setCursor(Qt::PointingHandCursor);
     reviseBtn->setFixedHeight(27);
-    reviseBtn->setToolTip(tr("Вернуть агенту замечание и список снятых галочек на переделку (без сохранения в Базе проектов)"));
+    reviseBtn->setToolTip(AiHostRegistry::host()->isHostReady()
+        ? tr("Вернуть агенту замечание и список снятых галочек на переделку (без сохранения %1)").arg(AiHostRegistry::identity().storageLabelLoc)
+        : tr("Вернуть агенту замечание и список снятых галочек на переделку (без сохранения на диск)"));
 
     revLay->addWidget(mFeedbackEdit, 1);
     revLay->addWidget(reviseBtn, 0);
@@ -1936,7 +1954,9 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     closeBtn->setCursor(Qt::PointingHandCursor);
     closeBtn->setFixedHeight(31);
 
-    mApproveBtn = new QPushButton(tr("✓ Утвердить и сохранить в Базе проектов"), this);
+    mApproveBtn = new QPushButton(AiHostRegistry::host()->isHostReady()
+        ? tr("✓ Утвердить и сохранить %1").arg(AiHostRegistry::identity().storageLabelLoc)
+        : tr("✓ Утвердить и сохранить"), this);
     mApproveBtn->setObjectName(QStringLiteral("aiPlanApproveBtn"));
     mApproveBtn->setCursor(Qt::PointingHandCursor);
     mApproveBtn->setFixedHeight(31);
@@ -2269,9 +2289,12 @@ void AiPlanReviewDialog::updateSelectionSummaryUi()
     }
     if (mApproveBtn) {
         mApproveBtn->setEnabled(checkedCnt > 0);
+        const QString baseLabel = AiHostRegistry::host()->isHostReady()
+            ? tr("✓ Утвердить и сохранить %1").arg(AiHostRegistry::identity().storageLabelLoc)
+            : tr("✓ Утвердить и сохранить");
         mApproveBtn->setText(checkedCnt > 0
-            ? tr("✓ Утвердить и сохранить в Базе проектов (%1)").arg(checkedCnt)
-            : tr("✓ Утвердить и сохранить в Базе проектов"));
+            ? QStringLiteral("%1 (%2)").arg(baseLabel).arg(checkedCnt)
+            : baseLabel);
     }
 }
 
@@ -2780,14 +2803,17 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
                     const QJsonArray changes = r.value("changes").toArray();
                     html += QStringLiteral(
                         "<div style='margin:6px 0; padding:6px 9px; border:1px solid %1; background:%2;'>"
-                        "<b>⇄ Сравнение с текущей версией в Базе проектов (#%3):</b> &nbsp;"
+                        "<b>⇄ Сравнение с текущей версией (%6 #%3):</b> &nbsp;"
                         "<span style='color:#22c55e; font-weight:bold;'>+%4 добавлено</span> &nbsp;·&nbsp; "
                         "<span style='color:#ef4444; font-weight:bold;'>−%5 удалено</span></div>")
                         .arg(mDarkTheme ? QStringLiteral("#334155") : QStringLiteral("#cbd5e1"),
                              mDarkTheme ? QStringLiteral("#1a222d") : QStringLiteral("#f8fafc"))
                         .arg(existingPlotId)
                         .arg(r.value("added_lines").toInt(0))
-                        .arg(r.value("removed_lines").toInt(0));
+                        .arg(r.value("removed_lines").toInt(0))
+                        .arg(AiHostRegistry::host()->isHostReady()
+                            ? AiHostRegistry::identity().storageLabelLoc
+                            : QStringLiteral("исходный файл"));
 
                     if (!changes.isEmpty()) {
                         const QString bdCol = mDarkTheme ? QStringLiteral("#334155") : QStringLiteral("#cbd5e1");
@@ -2798,7 +2824,7 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
 
                         html += QStringLiteral(
                             "<table width='100%' cellspacing='0' cellpadding='5' style='border-collapse:collapse; border:1px solid %1; font-size:88%; margin-bottom:10px;'>"
-                            "<tr><th width='50%' style='background:%2; border:1px solid %1; text-align:left;'>Было (в Базе проектов)</th>"
+                            "<tr><th width='50%' style='background:%2; border:1px solid %1; text-align:left;'>Было (исходная версия)</th>"
                             "<th width='50%' style='background:%2; border:1px solid %1; text-align:left;'>Станет (новый черновик)</th></tr>")
                             .arg(bdCol, hdrBg);
                         int shown = 0;
@@ -2824,7 +2850,10 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
                         }
                         html += QStringLiteral("</table>");
                     } else if (r.value("identical").toBool()) {
-                        html += QStringLiteral("<div style='color:#22c55e; margin-bottom:8px;'>✓ Текстовое содержимое идентично текущей версии в Базе проектов.</div>");
+                        html += QStringLiteral("<div style='color:#22c55e; margin-bottom:8px;'>✓ Текстовое содержимое идентично текущей версии (%1).</div>")
+                            .arg(AiHostRegistry::host()->isHostReady()
+                                ? AiHostRegistry::identity().storageLabelLoc
+                                : QStringLiteral("исходный файл"));
                     }
                 }
             }
@@ -3048,12 +3077,15 @@ void AiPlanReviewDialog::showActionDetails(int row)
             const QString bdCol = mDarkTheme ? QStringLiteral("#30363d") : QStringLiteral("#cbd5e1");
             const QString hdrBg = mDarkTheme ? QStringLiteral("#1e293b") : QStringLiteral("#f1f5f9");
             QString summaryHtml = QStringLiteral(
-                "<div style='margin-bottom:8px; color:%1;'>Действие изменяет записи Базы проектов без отдельного локального файла. Сводка изменений:</div>"
+                "<div style='margin-bottom:8px; color:%1;'>Действие изменяет записи (%4) без отдельного локального файла. Сводка изменений:</div>"
                 "<table width='100%' cellspacing='0' cellpadding='5' style='border-collapse:collapse; border:1px solid %2; font-size:90%;'>"
                 "<tr><th style='background:%3; border:1px solid %2; text-align:left;'>Поле</th>"
                 "<th style='background:%3; border:1px solid %2; text-align:left;'>Было</th>"
                 "<th style='background:%3; border:1px solid %2; text-align:left;'>Станет</th></tr>")
-                .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b"), bdCol, hdrBg);
+                .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b"), bdCol, hdrBg,
+                     AiHostRegistry::host()->isHostReady()
+                         ? AiHostRegistry::identity().storageLabelGen
+                         : QStringLiteral("проекта"));
             for (const auto &dr : diffRows) {
                 const QString newCol = (dr.kind == AiDiffRow::Kind::Removed)
                     ? QStringLiteral("#ef4444")

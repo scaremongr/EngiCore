@@ -33,7 +33,8 @@
 AiMarkdownViewerWidget::AiMarkdownViewerWidget(QWidget *parent)
     : QWidget(parent)
 {
-    QSettings s("VProject", "AiAssistant");
+    const auto id = AiHostRegistry::identity();
+    QSettings s(id.settingsOrg, id.settingsApp);
     mFontPointSize = qBound(8, s.value("mdViewerFontPointSize", 10).toInt(), 18);
 
     auto *root = new QVBoxLayout(this);
@@ -506,7 +507,8 @@ void AiMarkdownViewerWidget::onFontDec()
 {
     if (mFontPointSize > 8) {
         mFontPointSize--;
-        QSettings("VProject", "AiAssistant").setValue("mdViewerFontPointSize", mFontPointSize);
+        const auto id = AiHostRegistry::identity();
+        QSettings(id.settingsOrg, id.settingsApp).setValue("mdViewerFontPointSize", mFontPointSize);
         applyThemeAndFont();
     }
 }
@@ -515,7 +517,8 @@ void AiMarkdownViewerWidget::onFontInc()
 {
     if (mFontPointSize < 18) {
         mFontPointSize++;
-        QSettings("VProject", "AiAssistant").setValue("mdViewerFontPointSize", mFontPointSize);
+        const auto id = AiHostRegistry::identity();
+        QSettings(id.settingsOrg, id.settingsApp).setValue("mdViewerFontPointSize", mFontPointSize);
         applyThemeAndFont();
     }
 }

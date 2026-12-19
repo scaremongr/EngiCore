@@ -368,6 +368,37 @@ void tst_AiCore::testStandaloneIdentityAndUniversalTools()
     const QJsonObject guideRes = svc.executeTool(QStringLiteral("get_domain_guide"), QJsonObject{{"topic", "all"}});
     QVERIFY(guideRes.value(QStringLiteral("ok")).toBool());
     QVERIFY(guideRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("guide")).toString().size() > 200);
+
+    // Standalone branding MUST NOT leak third-party host names ("VProject" / "База проектов")
+    const QStringList brandingFields = {
+        id.productName, id.storageLabelNom, id.storageLabelLoc,
+        id.storageLabelAcc, id.storageLabelGen, id.hostExecutableName, id.appDataSubdir
+    };
+    for (const QString &bf : brandingFields) {
+        QVERIFY(!bf.isEmpty());
+        QVERIFY2(!bf.contains(QStringLiteral("VProject"), Qt::CaseInsensitive), qPrintable(bf));
+        QVERIFY2(!bf.contains(QStringLiteral("Баз"), Qt::CaseInsensitive), qPrintable(bf));
+    }
+
+    const QJsonArray compReq = AiContextCompactor::buildSemanticCompactionRequest(
+        QJsonArray{
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("sys")}},
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("u1")}},
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("a1")}},
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("u2")}},
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("a2")}},
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("u3")}},
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("a3")}}
+        },
+        2);
+    QVERIFY(!compReq.isEmpty());
+    QVERIFY(!compReq.at(0).toObject().value(QStringLiteral("content")).toString()
+                 .contains(QStringLiteral("VProject"), Qt::CaseInsensitive));
+
+    const QJsonObject auditErr = AiDeliverableEngine::auditCrossDocumentConsistency(QJsonObject{});
+    QVERIFY(!auditErr.value(QStringLiteral("ok")).toBool(true));
+    QVERIFY(!auditErr.value(QStringLiteral("error")).toString()
+                 .contains(QStringLiteral("VProject"), Qt::CaseInsensitive));
 }
 
 void tst_AiCore::testCustomHostBridgeAndToolProviderPlugin()

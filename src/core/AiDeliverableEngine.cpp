@@ -1,5 +1,6 @@
 #include "AiDeliverableEngine.h"
 #include "AiArchiveIndex.h"
+#include "AiHostBridge.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
@@ -766,7 +767,10 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     }
     const QJsonArray filesArr = args.value("files").toArray();
     if (filesArr.isEmpty()) {
-        return makeError(QStringLiteral("Передайте массив files (или project_id через инструмент VProject) для сквозной сверки комплекта."));
+        const QString hostHint = AiHostRegistry::host()->isHostReady()
+            ? QStringLiteral(" (или project_id через инструмент %1)").arg(AiHostRegistry::identity().productName)
+            : QString();
+        return makeError(QStringLiteral("Передайте массив files%1 для сквозной сверки комплекта.").arg(hostHint));
     }
 
     const QJsonObject expectedMeta = args.value("expected_meta").toObject();
@@ -868,7 +872,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             const QString msg = QStringLiteral("Файл отсутствует на диске/в выгрузке: %1").arg(docLabel);
             addFinding(QStringLiteral("critical"), QStringLiteral("Полнота комплекта"), docLabel, plotId,
                        QStringLiteral("Файл отсутствует на диске/в выгрузке."),
-                       QStringLiteral("Загрузите актуальную версию документа в Базу проектов."));
+                       QStringLiteral("Сохраните актуальную версию документа %1.").arg(AiHostRegistry::identity().storageLabelAcc));
             addIncompleteReason(msg);
             filesStatusArr.append(QJsonObject{
                 {"document", docLabel},
@@ -1579,7 +1583,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     for (const QJsonValue &ef : args.value("extra_findings").toArray()) {
         const QJsonObject fo = ef.toObject();
         addFinding(fo.value("severity").toString(QStringLiteral("warning")),
-                   fo.value("category").toString(QStringLiteral("База проектов")),
+                   fo.value("category").toString(AiHostRegistry::identity().storageLabelNom),
                    fo.value("document").toString(),
                    fo.value("plot_id").toInt(0),
                    fo.value("problem").toString(),

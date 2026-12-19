@@ -2491,7 +2491,8 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
             if (needsAcad) {
                 return makeError(QStringLiteral(
                     "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы), а AutoCAD на этом ПК не найден. "
-                    "Выполните замену на ПК с AutoCAD или повторите с allow_proxy_save=true (в Режиме плана черновик можно проверить до сохранения в Базу проектов)."));
+                    "Выполните замену на ПК с AutoCAD или повторите с allow_proxy_save=true (в Режиме плана черновик можно проверить до сохранения %1).")
+                    .arg(AiHostRegistry::identity().storageLabelAcc));
             }
             return coreRes;
         }
@@ -3198,7 +3199,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         return makeError(QStringLiteral(
             "В чертеже обнаружены прокси-объекты (СПДС/Civil 3D/таблицы). "
             "Чтобы не повредить прокси при геометрической правке через автономное ядро, повторите вызов с allow_proxy_save=true "
-            "(в Режиме плана черновик сохранится локально для безопасной проверки перед загрузкой в Базу проектов)."));
+            "(в Режиме плана черновик сохранится локально для безопасной проверки перед загрузкой %1).")
+            .arg(AiHostRegistry::identity().storageLabelAcc));
     }
 
     finalResult.insert(QStringLiteral("plot_id"), plotId);

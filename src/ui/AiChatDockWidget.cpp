@@ -613,7 +613,7 @@ void AiChatDockWidget::scheduleTempFilesCleanup()
 {
     QTimer::singleShot(4000, this, []() {
         const QString base = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                                 .filePath(QStringLiteral("VProject_AI"));
+                                 .filePath(AiHostRegistry::identity().appDataSubdir);
         cleanupStaleTempDir(base, 72);
     });
 }

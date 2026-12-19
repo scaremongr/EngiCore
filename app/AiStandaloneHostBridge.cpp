@@ -48,6 +48,13 @@ AiHostAppIdentity AiStandaloneHostBridge::appIdentity() const
     id.httpReferer = QStringLiteral("https://aicore.local");
     id.httpTitle = QStringLiteral("AiEngineer (AiCore)");
     id.bridgeWritesEnvVar = QStringLiteral("AICORE_AI_BRIDGE_ALLOW_WRITES");
+    id.productName = QStringLiteral("AiEngineer");
+    id.storageLabelNom = QStringLiteral("Проект");
+    id.storageLabelLoc = QStringLiteral("в рабочей папке");
+    id.storageLabelAcc = QStringLiteral("в рабочую папку");
+    id.storageLabelGen = QStringLiteral("рабочей папки");
+    id.hostExecutableName = QStringLiteral("AiEngineer.exe");
+    id.appDataSubdir = QStringLiteral("AiEngineer_AI");
     return id;
 }
 

@@ -94,12 +94,44 @@ QList<AiVec3d> clipPolygonMaxAxis(const QList<AiVec3d> &poly, int axis, double m
 struct ProjFace
 {
     QPolygonF poly;
-    double avgVz = 0.0;
+    QList<QPointF> screenPts;
+    QList<float> depthKeys;
+    float avgDepth = 0.0f;
+    float depthBias = 0.0f;
     int elemIndex = -1;
     QColor fillColor;
     QColor edgeColor;
     double edgeWidth = 1.0;
+    bool translucent = false;
+    bool selected = false;
 };
+
+QRgb blendPixelArgb32(QRgb dst, const QColor &src)
+{
+    const int a = src.alpha();
+    if (a <= 0) return dst;
+    if (a >= 255) return qRgba(src.red(), src.green(), src.blue(), 255);
+    const int invA = 255 - a;
+    const int r = (src.red() * a + qRed(dst) * invA + 127) / 255;
+    const int g = (src.green() * a + qGreen(dst) * invA + 127) / 255;
+    const int b = (src.blue() * a + qBlue(dst) * invA + 127) / 255;
+    return qRgba(r, g, b, 255);
+}
+
+float depthBiasMultiplierForClass(const QString &ifcClass, bool selected)
+{
+    if (selected) return 6e-4f;
+    if (ifcClass.startsWith(QLatin1String("IFCWINDOW")) || ifcClass.startsWith(QLatin1String("IFCDOOR"))) {
+        return 4e-4f;
+    }
+    if (ifcClass.startsWith(QLatin1String("IFCSLAB")) || ifcClass.startsWith(QLatin1String("IFCFOOTING"))) {
+        return 0.0f;
+    }
+    if (ifcClass == QLatin1String("IFCSPACE")) {
+        return -1e-4f;
+    }
+    return 2e-4f;
+}
 
 QColor colorForIfcClass(const QString &ifcClass, bool &translucentOut)
 {
@@ -371,7 +403,15 @@ bool AiIfc3dScene::loadFromIfcFile(const QString &ifcPath, QString *errOut)
 QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
                             QList<QPair<QPolygonF, int>> *hitPolygonsOut) const
 {
+    return renderInternal(opts, hitPolygonsOut, nullptr);
+}
+
+QImage AiIfc3dScene::renderInternal(const AiIfc3dRenderOptions &opts,
+                                    QList<QPair<QPolygonF, int>> *hitPolygonsOut,
+                                    std::vector<int> *elemBufferOut) const
+{
     if (hitPolygonsOut) hitPolygonsOut->clear();
+    if (elemBufferOut) elemBufferOut->clear();
     const int w = qBound(160, opts.widthPx, 4096);
     const int h = qBound(120, opts.heightPx, 4096);
 
@@ -558,6 +598,9 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
 
     std::vector<ProjFace> faces;
     faces.reserve(static_cast<size_t>(boxes.size()) * 4 + static_cast<size_t>(meshFaces.size()));
+    const float depthScale = opts.camera.perspective
+        ? float(1.0 / camDist)
+        : float(radius);
 
     auto emitPolygon = [&](int elemIndex,
                            const QList<AiVec3d> &pts,
@@ -566,20 +609,33 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
                            bool selected,
                            bool translucent,
                            bool isCutFace) {
+        if (pts.size() < 3) {
+            return;
+        }
         const AiVec3d n = vecNormalize3(rawNormal);
         const double eyeDot = vecDot3(n, vEye);
         if (eyeDot <= -1e-5) {
             return;
         }
         QPolygonF poly;
+        QList<QPointF> screenPts;
+        QList<float> depthKeys;
         poly.reserve(pts.size());
-        double sumVz = 0.0;
+        screenPts.reserve(pts.size());
+        depthKeys.reserve(pts.size());
+        double sumDepth = 0.0;
         for (const AiVec3d &pt : pts) {
             double vz = 0.0;
-            poly.append(projectPt(pt, vz));
-            sumVz += vz;
+            const QPointF sp = projectPt(pt, vz);
+            const float dk = opts.camera.perspective
+                ? float(1.0 / std::max(0.2 * camDist, camDist - vz))
+                : float(vz);
+            poly.append(sp);
+            screenPts.append(sp);
+            depthKeys.append(dk);
+            sumDepth += dk;
         }
-        const double avgVz = pts.isEmpty() ? 0.0 : (sumVz / static_cast<double>(pts.size()));
+        const float avgDepth = float(sumDepth / static_cast<double>(pts.size()));
 
         QColor baseCol = isCutFace ? QColor(51, 65, 85) : customColor;
         if (selected) {
@@ -592,15 +648,24 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
         const int gCol = qBound(0, static_cast<int>(std::round(baseCol.green() * shade)), 255);
         const int bCol = qBound(0, static_cast<int>(std::round(baseCol.blue() * shade)), 255);
 
+        const QString &ifcCls = (elemIndex >= 0 && elemIndex < m_elements.size())
+            ? m_elements.at(elemIndex).ifcClass
+            : QString();
+
         ProjFace pf;
         pf.poly = std::move(poly);
-        pf.avgVz = avgVz;
+        pf.screenPts = std::move(screenPts);
+        pf.depthKeys = std::move(depthKeys);
+        pf.avgDepth = avgDepth;
+        pf.depthBias = depthBiasMultiplierForClass(ifcCls, selected) * depthScale + (isCutFace ? 5e-5f * depthScale : 0.0f);
         pf.elemIndex = elemIndex;
         pf.fillColor = QColor(rCol, gCol, bCol, baseCol.alpha());
         pf.edgeColor = selected
-            ? QColor(154, 52, 18)
-            : (opts.darkBackground ? QColor(15, 23, 42, 190) : QColor(51, 65, 85, 165));
+            ? QColor(154, 52, 18, 255)
+            : (opts.darkBackground ? QColor(15, 23, 42, 195) : QColor(51, 65, 85, 175));
         pf.edgeWidth = selected ? 2.2 : (opts.showWireframeEdges ? 0.9 : 0.0);
+        pf.translucent = translucent;
+        pf.selected = selected;
         faces.push_back(std::move(pf));
     };
 
@@ -626,29 +691,204 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
         }
     }
 
-    // Painter's algorithm sort: back-to-front (smaller avgVz first -> larger avgVz closest to eye last)
-    std::stable_sort(faces.begin(), faces.end(), [](const ProjFace &a, const ProjFace &b) {
-        return a.avgVz < b.avgVz;
-    });
+    // End QPainter before writing directly to img.scanLine() during software Z-buffer rasterization
+    p.end();
 
-    for (const ProjFace &pf : faces) {
-        p.setBrush(pf.fillColor);
-        if (pf.edgeWidth > 0.05) {
-            p.setPen(QPen(pf.edgeColor, pf.edgeWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        } else {
-            p.setPen(Qt::NoPen);
+    const size_t totalPx = size_t(w) * size_t(h);
+    std::vector<float> zBuf(totalPx, -1e30f);
+    std::vector<int> localElemBuf;
+    std::vector<int> &elemBuf = elemBufferOut ? *elemBufferOut : localElemBuf;
+    elemBuf.assign(totalPx, -1);
+
+    const float zTieEps = 1e-6f * std::max(1e-6f, depthScale);
+
+    auto rasterizeTriangle = [&](const QPointF &p0In, float z0In,
+                                 const QPointF &p1In, float z1In,
+                                 const QPointF &p2In, float z2In,
+                                 const QColor &fillColor,
+                                 int elemIndex,
+                                 float depthBias,
+                                 bool translucent) {
+        QPointF p0 = p0In, p1 = p1In, p2 = p2In;
+        float z0 = z0In, z1 = z1In, z2 = z2In;
+
+        const double ax = p1.x() - p0.x();
+        const double ay = p1.y() - p0.y();
+        double area = ax * (p2.y() - p0.y()) - ay * (p2.x() - p0.x());
+        if (std::fabs(area) < 1e-4) {
+            return;
         }
-        p.drawPolygon(pf.poly);
+        if (area < 0.0) {
+            std::swap(p1, p2);
+            std::swap(z1, z2);
+            area = -area;
+        }
+        const double invArea = 1.0 / area;
+
+        const int minX = std::max(0, static_cast<int>(std::floor(std::min({p0.x(), p1.x(), p2.x()}))));
+        const int maxX = std::min(w - 1, static_cast<int>(std::ceil(std::max({p0.x(), p1.x(), p2.x()}))));
+        const int minY = std::max(0, static_cast<int>(std::floor(std::min({p0.y(), p1.y(), p2.y()}))));
+        const int maxY = std::min(h - 1, static_cast<int>(std::ceil(std::max({p0.y(), p1.y(), p2.y()}))));
+        if (minX > maxX || minY > maxY) {
+            return;
+        }
+
+        const QRgb opaqueRgb = qRgba(fillColor.red(), fillColor.green(), fillColor.blue(), 255);
+        const double e0x = p2.x() - p1.x(), e0y = p2.y() - p1.y();
+        const double e1x = p0.x() - p2.x(), e1y = p0.y() - p2.y();
+        const double e2x = p1.x() - p0.x(), e2y = p1.y() - p0.y();
+        const double edgeEps = -1e-5 * area;
+
+        for (int py = minY; py <= maxY; ++py) {
+            const double cy = double(py) + 0.5;
+            QRgb *row = reinterpret_cast<QRgb *>(img.scanLine(py));
+            const size_t rowOff = size_t(py) * size_t(w);
+            for (int px = minX; px <= maxX; ++px) {
+                const double cx = double(px) + 0.5;
+                const double c0 = e0x * (cy - p1.y()) - e0y * (cx - p1.x());
+                const double c1 = e1x * (cy - p2.y()) - e1y * (cx - p2.x());
+                const double c2 = e2x * (cy - p0.y()) - e2y * (cx - p0.x());
+                if (c0 < edgeEps || c1 < edgeEps || c2 < edgeEps) {
+                    continue;
+                }
+                const float w0 = float(c0 * invArea);
+                const float w1 = float(c1 * invArea);
+                const float w2 = 1.0f - w0 - w1;
+                const float z = w0 * z0 + w1 * z1 + w2 * z2 + depthBias;
+                const size_t idx = rowOff + size_t(px);
+                if (!translucent) {
+                    const float curZ = zBuf[idx];
+                    if (z > curZ + zTieEps || (std::fabs(z - curZ) <= zTieEps && elemIndex > elemBuf[idx])) {
+                        zBuf[idx] = z;
+                        elemBuf[idx] = elemIndex;
+                        row[px] = opaqueRgb;
+                    }
+                } else {
+                    if (z >= zBuf[idx] - zTieEps) {
+                        row[px] = blendPixelArgb32(row[px], fillColor);
+                        if (elemBuf[idx] < 0) {
+                            elemBuf[idx] = elemIndex;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    auto rasterizeDepthTestedEdge = [&](const QPointF &p0, float z0,
+                                        const QPointF &p1, float z1,
+                                        const QColor &edgeColor,
+                                        double edgeWidth,
+                                        float edgeBias) {
+        const double dx = p1.x() - p0.x();
+        const double dy = p1.y() - p0.y();
+        const double dist = std::max(std::fabs(dx), std::fabs(dy));
+        const int steps = std::max(1, static_cast<int>(std::ceil(dist)));
+        if (steps > (w + h) * 8) {
+            return;
+        }
+        const bool thick = (edgeWidth > 1.5);
+        for (int s = 0; s <= steps; ++s) {
+            const float t = float(s) / float(steps);
+            const int px = static_cast<int>(std::round(p0.x() + dx * double(t)));
+            const int py = static_cast<int>(std::round(p0.y() + dy * double(t)));
+            const float z = z0 + (z1 - z0) * t + edgeBias;
+            if (thick) {
+                for (int oy = 0; oy <= 1; ++oy) {
+                    const int ny = py + oy;
+                    if (ny < 0 || ny >= h) continue;
+                    QRgb *row = reinterpret_cast<QRgb *>(img.scanLine(ny));
+                    const size_t rowOff = size_t(ny) * size_t(w);
+                    for (int ox = 0; ox <= 1; ++ox) {
+                        const int nx = px + ox;
+                        if (nx < 0 || nx >= w) continue;
+                        const size_t idx = rowOff + size_t(nx);
+                        if (z >= zBuf[idx] - zTieEps) {
+                            row[nx] = blendPixelArgb32(row[nx], edgeColor);
+                        }
+                    }
+                }
+            } else {
+                if (px < 0 || px >= w || py < 0 || py >= h) continue;
+                const size_t idx = size_t(py) * size_t(w) + size_t(px);
+                if (z >= zBuf[idx] - zTieEps) {
+                    QRgb *row = reinterpret_cast<QRgb *>(img.scanLine(py));
+                    row[px] = blendPixelArgb32(row[px], edgeColor);
+                }
+            }
+        }
+    };
+
+    // Pass 1: Opaque filled triangles into Z-buffer
+    for (const ProjFace &pf : faces) {
+        if (pf.translucent) continue;
+        const int n = pf.screenPts.size();
+        for (int k = 1; k + 1 < n; ++k) {
+            rasterizeTriangle(pf.screenPts[0], pf.depthKeys[0],
+                              pf.screenPts[k], pf.depthKeys[k],
+                              pf.screenPts[k + 1], pf.depthKeys[k + 1],
+                              pf.fillColor, pf.elemIndex, pf.depthBias, false);
+        }
     }
 
-    // Record front-to-back hit polygons if requested
+    // Pass 2: Crisp, depth-tested outer boundary edges of opaque faces (zero flicker, no internal diagonals)
+    const float edgeBiasScale = 0.004f * depthScale;
+    for (const ProjFace &pf : faces) {
+        if (pf.translucent || pf.edgeWidth <= 0.05) continue;
+        const int n = pf.screenPts.size();
+        const float eBias = pf.depthBias + edgeBiasScale;
+        for (int k = 0; k < n; ++k) {
+            const int nk = (k + 1) % n;
+            rasterizeDepthTestedEdge(pf.screenPts[k], pf.depthKeys[k],
+                                     pf.screenPts[nk], pf.depthKeys[nk],
+                                     pf.edgeColor, pf.edgeWidth, eBias);
+        }
+    }
+
+    // Pass 3: Translucent faces sorted back-to-front against opaque Z-buffer
+    std::vector<const ProjFace *> transFaces;
+    for (const ProjFace &pf : faces) {
+        if (pf.translucent) {
+            transFaces.push_back(&pf);
+        }
+    }
+    std::stable_sort(transFaces.begin(), transFaces.end(), [](const ProjFace *a, const ProjFace *b) {
+        return a->avgDepth < b->avgDepth;
+    });
+    for (const ProjFace *pf : transFaces) {
+        const int n = pf->screenPts.size();
+        for (int k = 1; k + 1 < n; ++k) {
+            rasterizeTriangle(pf->screenPts[0], pf->depthKeys[0],
+                              pf->screenPts[k], pf->depthKeys[k],
+                              pf->screenPts[k + 1], pf->depthKeys[k + 1],
+                              pf->fillColor, pf->elemIndex, pf->depthBias, true);
+        }
+        if (pf->edgeWidth > 0.05) {
+            const float eBias = pf->depthBias + edgeBiasScale;
+            for (int k = 0; k < n; ++k) {
+                const int nk = (k + 1) % n;
+                rasterizeDepthTestedEdge(pf->screenPts[k], pf->depthKeys[k],
+                                         pf->screenPts[nk], pf->depthKeys[nk],
+                                         pf->edgeColor, pf->edgeWidth, eBias);
+            }
+        }
+    }
+
+    // Record front-to-back hit polygons for backwards-compatible callers
     if (hitPolygonsOut) {
+        std::stable_sort(faces.begin(), faces.end(), [](const ProjFace &a, const ProjFace &b) {
+            return a.avgDepth < b.avgDepth;
+        });
         hitPolygonsOut->reserve(static_cast<int>(faces.size()));
         for (int i = static_cast<int>(faces.size()) - 1; i >= 0; --i) {
             hitPolygonsOut->append(qMakePair(faces[static_cast<size_t>(i)].poly,
                                              faces[static_cast<size_t>(i)].elemIndex));
         }
     }
+
+    // Re-open QPainter for crisp 2D HUD overlay and compass axes
+    QPainter pHud(&img);
+    pHud.setRenderHint(QPainter::Antialiasing, true);
 
     // Draw compass axes + HUD overlay
     if (opts.showAxesAndLegend) {
@@ -658,11 +898,11 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
             const double rx = vecDot3(ax, uRight);
             const double ry = vecDot3(ax, uUp);
             const QPointF endPt(gizmoC.x() + rx * gizmoLen, gizmoC.y() - ry * gizmoLen);
-            p.setPen(QPen(col, 2.2));
-            p.drawLine(gizmoC, endPt);
+            pHud.setPen(QPen(col, 2.2));
+            pHud.drawLine(gizmoC, endPt);
             if (hasGuiFontSupport) {
-                p.setFont(QFont(QStringLiteral("Arial"), 8, QFont::Bold));
-                p.drawText(QRectF(endPt.x() - 10, endPt.y() - 10, 20, 20), Qt::AlignCenter, lbl);
+                pHud.setFont(QFont(QStringLiteral("Arial"), 8, QFont::Bold));
+                pHud.drawText(QRectF(endPt.x() - 10, endPt.y() - 10, 20, 20), Qt::AlignCenter, lbl);
             }
         };
         drawAxis({1.0, 0.0, 0.0}, QColor(239, 68, 68), QStringLiteral("X"));
@@ -673,13 +913,13 @@ QImage AiIfc3dScene::render(const AiIfc3dRenderOptions &opts,
             const QString header = opts.overlayTitle.trimmed().isEmpty()
                 ? QStringLiteral("%1 · %2 | Элементов: %3").arg(m_projectName, opts.camera.preset).arg(m_elements.size())
                 : opts.overlayTitle.trimmed();
-            p.setBrush(opts.darkBackground ? QColor(15, 23, 42, 185) : QColor(255, 255, 255, 210));
-            p.setPen(opts.darkBackground ? QColor(51, 65, 85) : QColor(203, 213, 225));
-            p.drawRoundedRect(QRectF(12, 12, std::min<double>(w - 24, 520.0), 30), 6, 6);
-            p.setPen(opts.darkBackground ? QColor(241, 245, 249) : QColor(15, 23, 42));
-            p.setFont(QFont(QStringLiteral("Arial"), 9, QFont::DemiBold));
-            p.drawText(QRectF(20, 12, std::min<double>(w - 40, 504.0), 30),
-                       Qt::AlignVCenter | Qt::AlignLeft, header);
+            pHud.setBrush(opts.darkBackground ? QColor(15, 23, 42, 185) : QColor(255, 255, 255, 210));
+            pHud.setPen(opts.darkBackground ? QColor(51, 65, 85) : QColor(203, 213, 225));
+            pHud.drawRoundedRect(QRectF(12, 12, std::min<double>(w - 24, 520.0), 30), 6, 6);
+            pHud.setPen(opts.darkBackground ? QColor(241, 245, 249) : QColor(15, 23, 42));
+            pHud.setFont(QFont(QStringLiteral("Arial"), 9, QFont::DemiBold));
+            pHud.drawText(QRectF(20, 12, std::min<double>(w - 40, 504.0), 30),
+                          Qt::AlignVCenter | Qt::AlignLeft, header);
         }
     }
 
@@ -690,8 +930,32 @@ AiIfc3dHitResult AiIfc3dScene::hitTest(const QPointF &pixelPos,
                                        const AiIfc3dRenderOptions &opts) const
 {
     AiIfc3dHitResult res;
+    const int w = qBound(160, opts.widthPx, 4096);
+    const int h = qBound(120, opts.heightPx, 4096);
     QList<QPair<QPolygonF, int>> hitPolys;
-    render(opts, &hitPolys);
+    std::vector<int> elemBuf;
+    renderInternal(opts, &hitPolys, &elemBuf);
+
+    const int px = static_cast<int>(std::floor(pixelPos.x()));
+    const int py = static_cast<int>(std::floor(pixelPos.y()));
+    if (px >= 0 && px < w && py >= 0 && py < h) {
+        const size_t bufIdx = size_t(py) * size_t(w) + size_t(px);
+        if (bufIdx < elemBuf.size()) {
+            const int idx = elemBuf[bufIdx];
+            if (idx >= 0 && idx < m_elements.size()) {
+                const AiIfc3dElementSummary &el = m_elements.at(idx);
+                res.hit = true;
+                res.elementIndex = idx;
+                res.globalId = el.globalId;
+                res.ifcClass = el.ifcClass;
+                res.name = el.name;
+                res.storey = el.storey;
+                res.worldBounds = el.worldBounds;
+                res.properties = el.properties;
+                return res;
+            }
+        }
+    }
 
     for (const auto &pair : hitPolys) {
         if (pair.first.containsPoint(pixelPos, Qt::OddEvenFill)) {

@@ -16,6 +16,7 @@ const char *kCoreFullRuUtf8 = R"GUIDE(# Ядро ИИ-Инженера (AiCore �
 - Отвечай чётко в инженерной терминологии, НЕ упоминай внутренние имена инструментов и C++-классов в тексте ответа.
 - НЕ придумывай цифры, шифры, даты, параметры и содержание файлов — сначала проверяй инструментами.
 - Перед серией вызовов инструментов напиши 1 короткую строку, что и зачем проверяешь.
+- Группируй независимые вызовы инструментов параллельно в одном ходе (пакетное чтение/генерация/правки), чтобы не тратить лишние обороты и лимиты модели.
 - Если запрос расплывчатый («посмотри файл и сделай как надо») — прочитай файл, кратко перескажи содержание и уточни задачу через `ask_user_options`, НЕ редактируй файл вслепую.
 - Конфиденциальность (NDA): при `web_search` / `fetch_web_page` отправляй только обезличенные шифры норм и серийные марки оборудования.
 
@@ -47,6 +48,7 @@ You are an autonomous AI engineer, designer, and compliance reviewer working loc
 - Answer clearly in concise engineering terminology in English; avoid exposing internal tool/C++ class names.
 - NEVER fabricate numbers, document codes, dates, or file contents — verify with tools first.
 - Write 1 short status line explaining what you are checking before issuing tool calls.
+- Batch independent tool calls in parallel within a single turn (reads, builds, edits) instead of issuing one tool per turn to reduce latency and quota burn.
 - If a request is ambiguous, inspect the file first and clarify via `ask_user_options` instead of editing blindly.
 - Confidentiality (NDA): send only anonymized standard codes and public equipment models to `web_search` / `fetch_web_page`.
 
@@ -74,7 +76,7 @@ const char *kCoreCompactRuUtf8 = R"GUIDE(Ты — автономный ИИ-Ин
 
 ## КЛЮЧЕВЫЕ ПРАВИЛА
 1. НЕ придумывай цифры, шифры, даты и содержание файлов — сначала проверяй инструментами.
-2. Экономь шаги и токены: вызывай только нужные инструменты (`web_search`, `engineering_calc`, `audit_normative_references`, `compare_document_versions` — по необходимости).
+2. Экономь шаги и токены: группируй независимые вызовы инструментов параллельно в одном ходе и вызывай только нужные (`web_search`, `engineering_calc`, `audit_normative_references`, `compare_document_versions` — по необходимости).
 3. Если запрос расплывчатый — прочитай файл и уточни задачу через `ask_user_options`, не редактируй вслепую.
 4. Не зацикливайся: на DWG максимум 2 точечные правки по `quality_report.top_issues[]` (без пробных копий и слепых поисков `query_dwg_spatial`); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.
 5. NDA: во внешний поиск отправляй только обезличенные шифры норм и марки оборудования.

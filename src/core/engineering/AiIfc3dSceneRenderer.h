@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <vector>
 
 struct AICORE_EXPORT AiIfc3dCamera
 {
@@ -113,6 +114,10 @@ public:
                                            const AiIfc3dRenderOptions &baseOpts = {});
 
 private:
+    QImage renderInternal(const AiIfc3dRenderOptions &opts,
+                          QList<QPair<QPolygonF, int>> *hitPolygonsOut,
+                          std::vector<int> *elemBufferOut) const;
+
     bool m_valid = false;
     QString m_filePath;
     QString m_schema;
