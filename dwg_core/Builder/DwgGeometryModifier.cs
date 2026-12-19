@@ -26,7 +26,7 @@ namespace AiDwgCore.Builder
         {
             Add, Delete, Move, Rotate, Scale, Mirror, Copy, SetProperties, Stretch, Offset,
             ClipToPolygon, MatchProperties, ResolveOverlaps, AttachXref, BindXref, DetachXref,
-            FixXrefPaths, RunScript
+            FixXrefPaths, RunScript, Explode, Burst, Join, Fillet, Chamfer, Trim, Extend, Align
         }
 
         // F05 capabilities and CAD01 preflight must accept exactly the same vocabulary.
@@ -61,6 +61,15 @@ namespace AiDwgCore.Builder
                 { "run_script", GeometryAction.RunScript },
                 { "cad_script", GeometryAction.RunScript },
                 { "script", GeometryAction.RunScript },
+                { "explode", GeometryAction.Explode },
+                { "burst", GeometryAction.Burst },
+                { "join", GeometryAction.Join },
+                { "pedit_join", GeometryAction.Join },
+                { "fillet", GeometryAction.Fillet },
+                { "chamfer", GeometryAction.Chamfer },
+                { "trim", GeometryAction.Trim },
+                { "extend", GeometryAction.Extend },
+                { "align", GeometryAction.Align },
             };
 
         internal static string[] ActionNames() => Actions.Keys.ToArray();
@@ -101,7 +110,10 @@ namespace AiDwgCore.Builder
                 if (action is GeometryAction.Delete or GeometryAction.Move or GeometryAction.Rotate
                     or GeometryAction.Scale or GeometryAction.Mirror or GeometryAction.Copy
                     or GeometryAction.SetProperties or GeometryAction.Stretch or GeometryAction.Offset
-                    or GeometryAction.ClipToPolygon or GeometryAction.MatchProperties)
+                    or GeometryAction.ClipToPolygon or GeometryAction.MatchProperties
+                    or GeometryAction.Explode or GeometryAction.Burst or GeometryAction.Join
+                    or GeometryAction.Fillet or GeometryAction.Chamfer
+                    or GeometryAction.Trim or GeometryAction.Extend or GeometryAction.Align)
                 {
                     handles = ValidateTargetFilter(spec, context);
                 }
@@ -198,6 +210,58 @@ namespace AiDwgCore.Builder
                         Require(spec["properties"] is JArray properties && properties.All(p =>
                             p.ToString().Trim().ToLowerInvariant() is "layer" or "color" or "linetype" or
                             "linetype_scale" or "lineweight" or "height"), "properties");
+                    break;
+                case GeometryAction.Explode:
+                case GeometryAction.Burst:
+                    Numbers("tolerance_mm", "tolerance");
+                    if (spec["recursive"] != null)
+                        Require(spec["recursive"].Type == JTokenType.Boolean || spec["recursive"].Type == JTokenType.String, "recursive");
+                    break;
+                case GeometryAction.Join:
+                    Numbers("tolerance_mm", "tolerance");
+                    if (spec["tolerance_mm"] != null)
+                        Require(PrimitiveBuilder.ToDouble(spec["tolerance_mm"], -1) >= 0, "tolerance_mm (>= 0)");
+                    break;
+                case GeometryAction.Fillet:
+                case GeometryAction.Chamfer:
+                    Numbers("radius", "dist1", "dist2", "distance", "dist", "tolerance_mm");
+                    if (action == GeometryAction.Fillet && spec["radius"] != null)
+                        Require(PrimitiveBuilder.ToDouble(spec["radius"], -1) >= 0, "radius (>= 0)");
+                    if (action == GeometryAction.Chamfer)
+                    {
+                        if (spec["dist1"] != null) Require(PrimitiveBuilder.ToDouble(spec["dist1"], -1) >= 0, "dist1 (>= 0)");
+                        if (spec["dist2"] != null) Require(PrimitiveBuilder.ToDouble(spec["dist2"], -1) >= 0, "dist2 (>= 0)");
+                    }
+                    if (spec["pick_point"] != null) Require(ValidPoint(spec["pick_point"]), "pick_point");
+                    if (spec["pick_points"] is JArray fpArr) Require(fpArr.All(ValidPoint), "pick_points");
+                    ValidateTargetFilter(spec, context);
+                    if (spec["handles"] == null && spec["target_handles"] == null &&
+                        spec["handle1"] == null && spec["handle2"] == null &&
+                        spec["handle_a"] == null && spec["handle_b"] == null)
+                        throw new ArgumentException($"{context}: fillet/chamfer требуют handles: [h1, h2] (или один handle полилинии + vertex_index/pick_point).");
+                    break;
+                case GeometryAction.Trim:
+                case GeometryAction.Extend:
+                    Numbers("tolerance_mm", "tolerance");
+                    if (spec["pick_point"] != null) Require(ValidPoint(spec["pick_point"]), "pick_point");
+                    if (spec["pick_points"] is JArray tpArr) Require(tpArr.All(ValidPoint), "pick_points");
+                    var boundary = spec["boundary_handles"] ?? spec["cutting_handles"] ?? spec["boundary"] ?? spec["edges"];
+                    Require(boundary is JArray bArr && bArr.Count > 0, "boundary_handles (непустой массив)");
+                    if (boundary is JArray bArr2)
+                        foreach (var bh in bArr2)
+                            Require(DwgHelpers.TryParseHandle(bh?.ToString(), out ulong bhv) && bhv != 0, "boundary_handles");
+                    break;
+                case GeometryAction.Align:
+                    Require(ValidPoint(spec["src1"] ?? spec["source1"]), "src1");
+                    Require(ValidPoint(spec["dst1"] ?? spec["target1"]), "dst1");
+                    Require(ValidPoint(spec["src2"] ?? spec["source2"]), "src2");
+                    Require(ValidPoint(spec["dst2"] ?? spec["target2"]), "dst2");
+                    Require(GeometryMath2D.Distance(
+                        PrimitiveBuilder.ParseXY(spec["src1"] ?? spec["source1"]),
+                        PrimitiveBuilder.ParseXY(spec["src2"] ?? spec["source2"])) > 1e-9, "src1/src2 (вырожденный вектор)");
+                    Require(GeometryMath2D.Distance(
+                        PrimitiveBuilder.ParseXY(spec["dst1"] ?? spec["target1"]),
+                        PrimitiveBuilder.ParseXY(spec["dst2"] ?? spec["target2"])) > 1e-9, "dst1/dst2 (вырожденный вектор)");
                     break;
             }
         }
@@ -1255,6 +1319,99 @@ namespace AiDwgCore.Builder
                                 }
                             }
                         }
+                        break;
+                    }
+
+                    case GeometryAction.Explode:
+                    case GeometryAction.Burst:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        if (targets.Count == 0)
+                        {
+                            builderWarnings.Add((action == GeometryAction.Burst ? "burst" : "explode") +
+                                ": не найдено целевых объектов (укажите handles / фильтр).");
+                            break;
+                        }
+                        bool recursive = opObj.Value<bool?>("recursive") ?? false;
+                        double tol = opObj["tolerance_mm"] != null
+                            ? PrimitiveBuilder.ToDouble(opObj["tolerance_mm"], 1e-6) : 1e-6;
+                        var er = DwgEditCommands2D.ExplodeTargets(targets, action == GeometryAction.Burst,
+                            recursive, tol, builderWarnings);
+                        addedCount += er.AddedCount;
+                        deletedCount += er.DeletedCount;
+                        transformedCount += er.TransformedCount;
+                        foreach (var ce in er.Created) TrackAdded(ce);
+                        break;
+                    }
+
+                    case GeometryAction.Join:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        if (targets.Count < 2)
+                        {
+                            builderWarnings.Add("join: требуется минимум два объекта (handles / фильтр).");
+                            break;
+                        }
+                        double tol = opObj["tolerance_mm"] != null
+                            ? PrimitiveBuilder.ToDouble(opObj["tolerance_mm"], 0.5) : 0.5;
+                        bool? closeOverride = opObj["close"] != null ? opObj.Value<bool?>("close") : (bool?)null;
+                        var jr = DwgEditCommands2D.JoinTargets(targets, tol, closeOverride, builderWarnings);
+                        addedCount += jr.AddedCount;
+                        deletedCount += jr.DeletedCount;
+                        transformedCount += jr.TransformedCount;
+                        foreach (var ce in jr.Created) TrackAdded(ce);
+                        break;
+                    }
+
+                    case GeometryAction.Fillet:
+                    case GeometryAction.Chamfer:
+                    {
+                        var fr = DwgEditCommands2D.FilletChamfer(doc, opObj, action == GeometryAction.Chamfer,
+                            builderWarnings);
+                        addedCount += fr.AddedCount;
+                        deletedCount += fr.DeletedCount;
+                        transformedCount += fr.TransformedCount;
+                        foreach (var ce in fr.Created) TrackAdded(ce);
+                        break;
+                    }
+
+                    case GeometryAction.Trim:
+                    case GeometryAction.Extend:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        if (targets.Count == 0)
+                        {
+                            builderWarnings.Add((action == GeometryAction.Trim ? "trim" : "extend") +
+                                ": не найдено целевых объектов (укажите handles / фильтр).");
+                            break;
+                        }
+                        var tr = DwgEditCommands2D.TrimExtend(doc, targets, opObj,
+                            action == GeometryAction.Extend, builderWarnings);
+                        addedCount += tr.AddedCount;
+                        deletedCount += tr.DeletedCount;
+                        transformedCount += tr.TransformedCount;
+                        foreach (var ce in tr.Created) TrackAdded(ce);
+                        break;
+                    }
+
+                    case GeometryAction.Align:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        if (targets.Count == 0)
+                        {
+                            builderWarnings.Add("align: не найдено целевых объектов (укажите handles / фильтр).");
+                            break;
+                        }
+                        XY src1 = PrimitiveBuilder.ParseXY(opObj["src1"] ?? opObj["source1"]);
+                        XY dst1 = PrimitiveBuilder.ParseXY(opObj["dst1"] ?? opObj["target1"]);
+                        XY src2 = PrimitiveBuilder.ParseXY(opObj["src2"] ?? opObj["source2"]);
+                        XY dst2 = PrimitiveBuilder.ParseXY(opObj["dst2"] ?? opObj["target2"]);
+                        bool scale = opObj.Value<bool?>("scale") ?? false;
+                        var ar = DwgEditCommands2D.AlignTargets(targets, src1, dst1, src2, dst2, scale, builderWarnings);
+                        addedCount += ar.AddedCount;
+                        deletedCount += ar.DeletedCount;
+                        transformedCount += ar.TransformedCount;
+                        foreach (var ce in ar.Created) TrackAdded(ce);
                         break;
                     }
                     default:

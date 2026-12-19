@@ -130,6 +130,7 @@ private slots:
     void testBench03EvalDialogCadHardPresetAndAbUi();
     void testPlanModeSaveProjectTwinDraftRedirect();
     void testEcoPlanStagingWorkspaceAndAutocadScript();
+    void testNatPlanStagingNativeCadTools();
     void testReasoningLoopAbortResumableLinksAndRetryState();
     void testChatViewLinkClickDoesNotLeakSelectionOrAnchor();
     void testStandaloneUiZeroThirdPartyBrandingAndVisionStrip();
@@ -3649,6 +3650,90 @@ exit 0
         QVERIFY(r.value(QStringLiteral("console_output")).toString().contains(QStringLiteral("MOCK_PLAN_CONSOLE_OK")));
         QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, sampleSha);
     }
+}
+
+void tst_AiDrawingUi::testNatPlanStagingNativeCadTools()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString folder = tmp.filePath(QStringLiteral("nat_workspace"));
+    QVERIFY(QDir().mkpath(folder));
+    const QString sampleDwg = QDir(folder).filePath(QStringLiteral("nat_plan_sample.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(sampleDwg, &err), qPrintable(err));
+    const QByteArray sampleSha = AiTestFixtures::snapshotFile(sampleDwg).sha256;
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    pane.attachLocalFolders({folder});
+    AiToolExecutionContext planCtx = AiToolExecutionContext::makeInteractiveChat(
+        static_cast<int>(AiExecutionMode::PlanStaging), {folder}, false);
+    planCtx.forceNoDbUpload = true;
+    planCtx.forceSandboxTempOnly = true;
+
+    int seq = 0;
+    auto stageCase = [&](const QString &toolName, const QJsonObject &arguments, const QString &targetRel) {
+        const int before = pane.mStagedActions.size();
+        AiToolCall tc;
+        tc.id = QStringLiteral("tc_nat_%1").arg(++seq);
+        tc.name = toolName;
+        tc.arguments = arguments;
+        const QJsonObject res = pane.handleToolInPlanMode(tc, planCtx);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact))));
+        QCOMPARE(pane.mStagedActions.size(), before + 1);
+        const AiStagedAction act = pane.mStagedActions.last();
+        QCOMPARE(act.toolName, QStringLiteral("save_local_file"));
+        const QString target = QDir(folder).filePath(targetRel);
+        QCOMPARE(QDir::cleanPath(act.arguments.value(QStringLiteral("target_path")).toString()),
+                 QDir::cleanPath(target));
+        QVERIFY2(!QFileInfo::exists(target), "NAT PlanStaging must not write target before approval");
+        const QString draft = act.arguments.value(QStringLiteral("file_path")).toString();
+        QVERIFY2(!draft.isEmpty() && QFileInfo::exists(draft), "NAT PlanStaging draft must exist");
+        QVERIFY(QDir::cleanPath(draft) != QDir::cleanPath(target));
+        QVERIFY2(!act.summary.trimmed().isEmpty(), "NAT PlanStaging staged action summary must not be empty");
+    };
+
+    // NAT02: plot style export -> temp draft CTB + save_local_file
+    stageCase(QStringLiteral("manage_dwg_plot_style"),
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("export")},
+                          {QStringLiteral("preset"), QStringLiteral("monochrome_gost")},
+                          {QStringLiteral("output_path"), QStringLiteral("nat_ui/plot.ctb")}},
+              QStringLiteral("nat_ui/plot.ctb"));
+
+    // NAT03: ETRANSMIT ZIP staged for approval, never written early
+    stageCase(QStringLiteral("package_dwg_etransmit"),
+              QJsonObject{{QStringLiteral("file_path"), sampleDwg},
+                          {QStringLiteral("output_zip_path"), QStringLiteral("nat_ui/package.zip")},
+                          {QStringLiteral("report_format"), QStringLiteral("both")}},
+              QStringLiteral("nat_ui/package.zip"));
+
+    // NAT04: DWG table edit (new linetype) -> staged output DWG
+    stageCase(QStringLiteral("manage_dwg_tables"),
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("upsert_style")},
+                          {QStringLiteral("file_path"), sampleDwg},
+                          {QStringLiteral("output_path"), QStringLiteral("nat_ui/tables.dwg")},
+                          {QStringLiteral("table"), QStringLiteral("linetype")},
+                          {QStringLiteral("name"), QStringLiteral("NAT_UI_DASH")},
+                          {QStringLiteral("pattern"), QJsonArray{10, -2}}},
+              QStringLiteral("nat_ui/tables.dwg"));
+
+    // NAT05: WBLOCK by layer -> staged output DWG
+    stageCase(QStringLiteral("wblock_export_dwg"),
+              QJsonObject{{QStringLiteral("file_path"), sampleDwg},
+                          {QStringLiteral("output_path"), QStringLiteral("nat_ui/wblock.dwg")},
+                          {QStringLiteral("layer"), QStringLiteral("АР_Стены")},
+                          {QStringLiteral("base_point"), QJsonArray{0, 0}}},
+              QStringLiteral("nat_ui/wblock.dwg"));
+
+    QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_ui"))));
+    QCOMPARE(AiTestFixtures::snapshotFile(sampleDwg).sha256, sampleSha);
+    QVERIFY2(!AiChatSessionPane::describeAction(QStringLiteral("package_dwg_etransmit"),
+                                                QJsonObject{{QStringLiteral("file_path"), sampleDwg},
+                                                            {QStringLiteral("output_zip_path"), QStringLiteral("nat_ui/package.zip")}})
+                  .trimmed().isEmpty(), "NAT describeAction must produce meaningful text");
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

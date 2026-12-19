@@ -322,6 +322,7 @@ void testBench01To03CadHardMultiviewSurgicalEditAndPresets();
 void testOrch03BenchHouseVerticalSliceEvalAndScoring();
 void testEco01To04CadEcoTools();
 void testEco04StoreyAwareCoordination();
+void testNat01To06NativeCadTools();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -12160,6 +12161,335 @@ void tst_AiCore::testEco04StoreyAwareCoordination()
         QVERIFY2(!findingsDump.contains(QStringLiteral("Междисциплинарные коллизии DWG")),
                  qPrintable(findingsDump.left(2000)));
     }
+}
+
+void tst_AiCore::testNat01To06NativeCadTools()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString folder = tmp.filePath(QStringLiteral("workspace"));
+    const QString outside = tmp.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(folder));
+    QVERIFY(QDir().mkpath(outside));
+    QString err, dwgCoreExe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(dwgCoreExe, &err), qPrintable(err));
+
+    const QString sampleName = QStringLiteral("nat_sample.dwg");
+    const QString samplePath = QDir(folder).filePath(sampleName);
+    AiAgentService svc;
+    const QJsonObject build = svc.executeTool(
+        QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), samplePath},
+            {QStringLiteral("cad_script"), QStringLiteral(
+                "cad.layer('NAT_JOIN',1,0.5);\n"
+                "cad.line(0,0,50,0,{layer:'NAT_JOIN'});\n"
+                "cad.line(50,0,50,50,{layer:'NAT_JOIN'});\n"
+                "cad.circle(120,120,10);\n"
+                "cad.text(0,20,'NAT_TEXT',2.5);\n")}
+        },
+        AiToolExecutionContext::makeInteractiveChat(2, QStringList{folder}, true));
+    QVERIFY2(build.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(build).toJson(QJsonDocument::Compact))));
+    QVERIFY2(QFileInfo::exists(samplePath), "build_dwg_drawing must create NAT sample DWG");
+    const FileSnapshot sampleSnap = snapshotFile(samplePath);
+
+    const AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(2, QStringList{folder}, true);
+    auto dump = [](const QJsonObject &o) {
+        return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
+    };
+
+    // ================= NAT01: explode/burst/join/fillet/chamfer/trim/extend/align =================
+    {
+        const QJsonObject preEx = svc.executeTool(
+            QStringLiteral("extract_dwg_data"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("fields"), QJsonArray{QStringLiteral("handle"), QStringLiteral("type"), QStringLiteral("layer")}}},
+            chatCtx);
+        QVERIFY2(preEx.value(QStringLiteral("ok")).toBool(), qPrintable(dump(preEx)));
+        QJsonArray lineHandles;
+        for (const QJsonValue &rv : preEx.value(QStringLiteral("result")).toObject().value(QStringLiteral("rows")).toArray()) {
+            const QJsonObject row = rv.toObject();
+            if (row.value(QStringLiteral("type")).toString() == QStringLiteral("Line"))
+                lineHandles.append(row.value(QStringLiteral("handle")).toString());
+        }
+        QVERIFY2(lineHandles.size() >= 2,
+                 qPrintable(QStringLiteral("NAT sample must contain two lines; got ")
+                            + QString::fromUtf8(QJsonDocument(preEx).toJson(QJsonDocument::Compact))));
+        const QJsonObject joinOp{
+            {QStringLiteral("action"), QStringLiteral("join")},
+            {QStringLiteral("handles"), lineHandles},
+            {QStringLiteral("tolerance_mm"), 0.5}
+        };
+        const QJsonObject mj = svc.executeTool(
+            QStringLiteral("modify_dwg_geometry"),
+            QJsonObject{
+                {QStringLiteral("file_path"), samplePath},
+                {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_join.dwg"))},
+                {QStringLiteral("operations"), QJsonArray{joinOp}}
+            },
+            chatCtx);
+        QVERIFY2(mj.value(QStringLiteral("ok")).toBool(), qPrintable(dump(mj)));
+        QVERIFY2(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_join.dwg"))),
+                 qPrintable("modify_dwg_geometry join must create output: " + dump(mj)));
+        const QJsonObject ex = svc.executeTool(
+            QStringLiteral("extract_dwg_data"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("nat_join.dwg"))},
+                {QStringLiteral("entity_types"), QJsonArray{QStringLiteral("LwPolyline")}},
+                {QStringLiteral("fields"), QJsonArray{QStringLiteral("type"), QStringLiteral("layer")}}},
+            chatCtx);
+        QVERIFY2(ex.value(QStringLiteral("ok")).toBool(), qPrintable(dump(ex)));
+        QCOMPARE(ex.value(QStringLiteral("result")).toObject().value(QStringLiteral("row_count")).toInt(), 1);
+        const QJsonObject exr = ex.value(QStringLiteral("result")).toObject();
+        QCOMPARE(exr.value(QStringLiteral("rows")).toArray().first().toObject().value(QStringLiteral("type")).toString(),
+                 QStringLiteral("LwPolyline"));
+        // invalid new action arguments must be rejected, not crash
+        const QJsonObject badOp{
+            {QStringLiteral("action"), QStringLiteral("fillet")},
+            {QStringLiteral("handles"), QJsonArray{}}
+        };
+        const QJsonObject bad = svc.executeTool(
+            QStringLiteral("modify_dwg_geometry"),
+            QJsonObject{
+                {QStringLiteral("file_path"), samplePath}, {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_badj.dwg"))},
+                {QStringLiteral("operations"), QJsonArray{badOp}}},
+            chatCtx);
+        QVERIFY2(!bad.value(QStringLiteral("ok")).toBool(), "fillet with no handles must be rejected");
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_badj.dwg"))));
+    }
+
+    // ================= NAT02: .ctb/.stb plot styles =================
+    {
+        const QJsonObject pexp = svc.executeTool(
+            QStringLiteral("manage_dwg_plot_style"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("export")},
+                        {QStringLiteral("preset"), QStringLiteral("monochrome_gost")},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_mono.ctb"))}},
+            chatCtx);
+        QVERIFY2(pexp.value(QStringLiteral("ok")).toBool(), qPrintable(dump(pexp)));
+        QVERIFY2(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_mono.ctb"))), "manage_dwg_plot_style must export .ctb");
+        const QJsonObject pinsp = svc.executeTool(
+            QStringLiteral("manage_dwg_plot_style"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("inspect")}, {QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("nat_mono.ctb"))}},
+            chatCtx);
+        QVERIFY2(pinsp.value(QStringLiteral("ok")).toBool(), qPrintable(dump(pinsp)));
+        QCOMPARE(pinsp.value(QStringLiteral("result")).toObject().value(QStringLiteral("styles_count")).toInt(), 255);
+        const QJsonObject poutside = svc.executeTool(
+            QStringLiteral("manage_dwg_plot_style"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("export")}, {QStringLiteral("output_path"), QStringLiteral("../outside/evil.ctb")}},
+            chatCtx);
+        QVERIFY2(!poutside.value(QStringLiteral("ok")).toBool(), "plot style export outside attached folder must be rejected");
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil.ctb"))));
+        AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), false);
+        pilotCtx.trustedAllowedFolders = QStringList{folder};
+        const AiToolAccessDecision pd = svc.evaluateToolAccess(
+            QStringLiteral("manage_dwg_plot_style"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("export")}, {QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("pilot.ctb"))}}, pilotCtx);
+        QVERIFY2(!pd.allowed, "LocalPilot must forbid plot style export");
+        QCOMPARE(pd.denialCode, QStringLiteral("local_export_forbidden"));
+        const AiToolAccessDecision prd = svc.evaluateToolAccess(
+            QStringLiteral("manage_dwg_plot_style"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("inspect")}, {QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("nat_mono.ctb"))}},
+            pilotCtx);
+        QVERIFY2(prd.allowed, "LocalPilot must allow reading plot styles");
+    }
+
+    // ================= NAT03: ETRANSMIT package =================
+    {
+        const QJsonObject pk = svc.executeTool(
+            QStringLiteral("package_dwg_etransmit"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_zip_path"), QDir(folder).filePath(QStringLiteral("nat_package.zip"))},
+                        {QStringLiteral("report_format"), QStringLiteral("both")}},
+            chatCtx);
+        QVERIFY2(pk.value(QStringLiteral("ok")).toBool(), qPrintable(dump(pk)));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_package.zip"))));
+        QVERIFY(pk.value(QStringLiteral("result")).toObject().value(QStringLiteral("files_count")).toInt() >= 1);
+        const QJsonObject pkOut = svc.executeTool(
+            QStringLiteral("package_dwg_etransmit"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_zip_path"), QStringLiteral("../outside/evil.zip")}},
+            chatCtx);
+        QVERIFY2(!pkOut.value(QStringLiteral("ok")).toBool(), "etransmit outside output must be rejected");
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil.zip"))));
+        AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), false);
+        pilotCtx.trustedAllowedFolders = QStringList{folder};
+        const AiToolAccessDecision pdec = svc.evaluateToolAccess(
+            QStringLiteral("package_dwg_etransmit"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_zip_path"), QDir(folder).filePath(QStringLiteral("pilot.zip"))}}, pilotCtx);
+        QVERIFY(!pdec.allowed);
+        QCOMPARE(pdec.denialCode, QStringLiteral("local_export_forbidden"));
+    }
+
+    // ================= NAT04: PURGE / tables / ACAD_LAYERSTATES =================
+    {
+        const QJsonObject lt = svc.executeTool(
+            QStringLiteral("manage_dwg_tables"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("upsert_style")},
+                        {QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_linetype.dwg"))},
+                        {QStringLiteral("table"), QStringLiteral("linetype")},
+                        {QStringLiteral("name"), QStringLiteral("NAT_DASH")},
+                        {QStringLiteral("pattern"), QJsonArray{12, -3, 1.5, -3}}},
+            chatCtx);
+        QVERIFY2(lt.value(QStringLiteral("ok")).toBool(), qPrintable(dump(lt)));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_linetype.dwg"))));
+        const QJsonObject ltList = svc.executeTool(
+            QStringLiteral("manage_dwg_tables"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("list")}, {QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("nat_linetype.dwg"))}},
+            chatCtx);
+        QVERIFY2(ltList.value(QStringLiteral("ok")).toBool(), qPrintable(dump(ltList)));
+        QVERIFY(ltList.value(QStringLiteral("result")).toObject().value(QStringLiteral("linetypes")).toArray().contains(QStringLiteral("NAT_DASH")));
+        const QJsonObject ltOut = svc.executeTool(
+            QStringLiteral("manage_dwg_tables"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("purge")}, {QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QStringLiteral("../outside/evil_purge.dwg")}},
+            chatCtx);
+        QVERIFY2(!ltOut.value(QStringLiteral("ok")).toBool(), "manage_dwg_tables outside output must be rejected");
+        QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil_purge.dwg"))));
+        const QJsonObject las = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("export")}, {QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_state.las"))}, {QStringLiteral("state_name"), QStringLiteral("NAT_STATE")}},
+            chatCtx);
+        QVERIFY2(las.value(QStringLiteral("ok")).toBool(), qPrintable(dump(las)));
+        const QJsonObject dictApply = svc.executeTool(
+            QStringLiteral("manage_dwg_layer_state"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("apply")}, {QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("las_path"), QDir(folder).filePath(QStringLiteral("nat_state.las"))},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_dict.dwg"))},
+                        {QStringLiteral("save_into_dwg_dictionary"), true}},
+            chatCtx);
+        QVERIFY2(dictApply.value(QStringLiteral("ok")).toBool(), qPrintable(dump(dictApply)));
+        QVERIFY2(dictApply.value(QStringLiteral("result")).toObject().value(QStringLiteral("dictionary_saved")).toBool(true),
+                 qPrintable(dump(dictApply)));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_dict.dwg"))));
+    }
+
+    // ================= NAT05: extract_data + wblock =================
+    {
+        const QJsonObject ex = svc.executeTool(
+            QStringLiteral("extract_dwg_data"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("fields"), QJsonArray{QStringLiteral("type"), QStringLiteral("layer"), QStringLiteral("length")}},
+                        {QStringLiteral("group_by"), QJsonArray{QStringLiteral("type")}},
+                        {QStringLiteral("output_csv_path"), QDir(folder).filePath(QStringLiteral("nat_extract.csv"))}},
+            chatCtx);
+        QVERIFY2(ex.value(QStringLiteral("ok")).toBool(), qPrintable(dump(ex)));
+        QVERIFY(ex.value(QStringLiteral("result")).toObject().value(QStringLiteral("row_count")).toInt() >= 4);
+        QVERIFY(ex.value(QStringLiteral("result")).toObject().value(QStringLiteral("groups")).toArray().size() >= 2);
+        const QString csvPath = QDir(folder).filePath(QStringLiteral("nat_extract.csv"));
+        QVERIFY(QFileInfo::exists(csvPath));
+        {
+            QFile f(csvPath);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QByteArray head = f.read(3);
+            QCOMPARE(head, QByteArray("\xEF\xBB\xBF"));
+        }
+        AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), false);
+        pilotCtx.trustedAllowedFolders = QStringList{folder};
+        const AiToolAccessDecision exPilot = svc.evaluateToolAccess(
+            QStringLiteral("extract_dwg_data"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath}, {QStringLiteral("fields"), QJsonArray{QStringLiteral("type")}},
+                        {QStringLiteral("output_csv_path"), QDir(folder).filePath(QStringLiteral("pilot.csv"))}}, pilotCtx);
+        QVERIFY(!exPilot.allowed);
+        QCOMPARE(exPilot.denialCode, QStringLiteral("local_export_forbidden"));
+        const AiToolAccessDecision exRead = svc.evaluateToolAccess(
+            QStringLiteral("extract_dwg_data"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath}, {QStringLiteral("fields"), QJsonArray{QStringLiteral("type")}}}, pilotCtx);
+        QVERIFY2(exRead.allowed, "LocalPilot must allow read-only extract_dwg_data without export paths");
+
+        const QJsonObject wb = svc.executeTool(
+            QStringLiteral("wblock_export_dwg"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_wblock.dwg"))},
+                        {QStringLiteral("bbox"), QJsonArray{-1, -1, 60, 60}}},
+            chatCtx);
+        QVERIFY2(wb.value(QStringLiteral("ok")).toBool(), qPrintable(dump(wb)));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_wblock.dwg"))));
+        QVERIFY(wb.value(QStringLiteral("result")).toObject().value(QStringLiteral("entities_count")).toInt() >= 2);
+        const QJsonObject wbBad = svc.executeTool(
+            QStringLiteral("wblock_export_dwg"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_wblock_bad.dwg"))},
+                        {QStringLiteral("handles"), QJsonArray{QStringLiteral("ZZ")}}},
+            chatCtx);
+        QVERIFY2(!wbBad.value(QStringLiteral("ok")).toBool(), "wblock with unresolved selection must be rejected");
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_wblock_bad.dwg"))));
+    }
+
+    // ================= NAT06: .lin/.pat patterns =================
+    {
+        const QString linPath = QDir(folder).filePath(QStringLiteral("nat_nat.lin"));
+        {
+            QFile f(linPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("*NAT_DASH,NAT test dash\r\nA,10,-2,0,-2\r\n");
+        }
+        const QJsonObject pat = svc.executeTool(
+            QStringLiteral("inspect_cad_pattern"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("inspect")}, {QStringLiteral("file_path"), QDir(folder).filePath(QStringLiteral("nat_nat.lin"))}},
+            chatCtx);
+        QVERIFY2(pat.value(QStringLiteral("ok")).toBool(), qPrintable(dump(pat)));
+        QCOMPARE(pat.value(QStringLiteral("result")).toObject().value(QStringLiteral("count")).toInt(), 1);
+        QCOMPARE(pat.value(QStringLiteral("result")).toObject().value(QStringLiteral("linetypes")).toArray().first()
+                     .toObject().value(QStringLiteral("name")).toString(), QStringLiteral("NAT_DASH"));
+        const QJsonObject linImport = svc.executeTool(
+            QStringLiteral("manage_dwg_tables"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("upsert_style")},
+                        {QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_lin_import.dwg"))},
+                        {QStringLiteral("table"), QStringLiteral("linetype")},
+                        {QStringLiteral("lin_file_path"), QDir(folder).filePath(QStringLiteral("nat_nat.lin"))},
+                        {QStringLiteral("name"), QStringLiteral("NAT_DASH")}},
+            chatCtx);
+        QVERIFY2(linImport.value(QStringLiteral("ok")).toBool(), qPrintable(dump(linImport)));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_lin_import.dwg"))));
+        const QJsonObject linExport = svc.executeTool(
+            QStringLiteral("inspect_cad_pattern"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("export")},
+                        {QStringLiteral("output_path"), QDir(folder).filePath(QStringLiteral("nat_nat_export.lin"))},
+                        {QStringLiteral("format"), QStringLiteral("lin")},
+                        {QStringLiteral("linetypes"), pat.value(QStringLiteral("result")).toObject().value(QStringLiteral("linetypes")).toArray()}},
+            chatCtx);
+        QVERIFY2(linExport.value(QStringLiteral("ok")).toBool(), qPrintable(dump(linExport)));
+        QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_nat_export.lin"))));
+    }
+
+    // ================= sandboxOnly: outputs strictly in temp, never in attached roots =================
+    {
+        AiToolExecutionContext sandCtx = chatCtx;
+        sandCtx.forceSandboxTempOnly = true;
+        const QString forbidden = QDir(folder).filePath(QStringLiteral("nat_sandbox_must_not_exist.dwg"));
+        const QJsonObject sb = svc.executeTool(
+            QStringLiteral("manage_dwg_tables"),
+            QJsonObject{{QStringLiteral("action"), QStringLiteral("upsert_style")}, {QStringLiteral("table"), QStringLiteral("linetype")},
+                        {QStringLiteral("name"), QStringLiteral("NAT_SB")}, {QStringLiteral("pattern"), QJsonArray{5, -2}},
+                        {QStringLiteral("file_path"), samplePath}, {QStringLiteral("output_path"), QStringLiteral("nat_sandbox_must_not_exist.dwg")}},
+            sandCtx);
+        QVERIFY2(sb.value(QStringLiteral("ok")).toBool(), qPrintable(dump(sb)));
+        const QString sbOut = sb.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString();
+        QVERIFY(!sbOut.isEmpty() && QFileInfo::exists(sbOut));
+        QVERIFY2(!sbOut.startsWith(QDir(folder).absolutePath(), Qt::CaseInsensitive),
+                 "sandboxOnly manage_dwg_tables must NOT write to attached root");
+        QVERIFY(!QFileInfo::exists(forbidden));
+        const QJsonObject sbZip = svc.executeTool(
+            QStringLiteral("package_dwg_etransmit"),
+            QJsonObject{{QStringLiteral("file_path"), samplePath},
+                        {QStringLiteral("output_zip_path"), QStringLiteral("nat_sandbox_must_not_exist.zip")}},
+            sandCtx);
+        QVERIFY2(sbZip.value(QStringLiteral("ok")).toBool(), qPrintable(dump(sbZip)));
+        const QString sbZipOut = sbZip.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString();
+        QVERIFY(!sbZipOut.isEmpty() && QFileInfo::exists(sbZipOut));
+        QVERIFY2(!sbZipOut.startsWith(QDir(folder).absolutePath(), Qt::CaseInsensitive),
+                 "sandboxOnly etransmit must NOT write ZIP to attached root");
+        QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("nat_sandbox_must_not_exist.zip"))));
+    }
+
+    QCOMPARE(snapshotFile(samplePath).sha256, sampleSnap.sha256);
 }
 
 QTEST_MAIN(tst_AiCore)

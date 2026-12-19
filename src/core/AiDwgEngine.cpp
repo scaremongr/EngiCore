@@ -180,6 +180,105 @@ bool areSameFileOrPath(const QString &a, const QString &b)
     return false;
 }
 
+QString resolveDwgInputPath(const QJsonObject &args, const QString &rawPath)
+{
+    const QString raw = rawPath.trimmed();
+    if (raw.isEmpty()) return QString();
+    if (QFileInfo::exists(raw)) return QDir::toNativeSeparators(QFileInfo(raw).absoluteFilePath());
+    for (const QJsonValue &rv : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+        const QString root = rv.toString().trimmed();
+        if (root.isEmpty()) continue;
+        const QString cand = QDir(root).filePath(raw);
+        if (QFileInfo::exists(cand)) return QDir::toNativeSeparators(QFileInfo(cand).absoluteFilePath());
+    }
+    return QDir::toNativeSeparators(raw);
+}
+
+QString resolvedAuxiliaryInputPath(const QJsonObject &args, const QString &key)
+{
+    const QString raw = args.value(key).toString().trimmed();
+    return resolveDwgInputPath(args, raw);
+}
+
+QJsonObject coreArgsWithoutServiceKeys(const QJsonObject &args, const QStringList &extraExclude = QStringList())
+{
+    QJsonObject req;
+    for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
+        if (it.key().startsWith(QLatin1Char('_'))) continue;
+        if (extraExclude.contains(it.key())) continue;
+        req.insert(it.key(), it.value());
+    }
+    return req;
+}
+
+/// Resolves an output path for interactive chat / PlanStaging temp sandbox, following the
+/// same boundary rules as write_workspace_file: strictly inside attached folders, or
+/// strictly inside temp () when `_sandbox_temp_only` is set — never roots.first() in that mode.
+bool resolveDwgEngineOutputPath(const QJsonObject &args, const QString &rawOut, const QString &defaultExt,
+                                QString &resolvedOut, QString &errCode, QString &errMsg)
+{
+    auto localTempDir = []() -> QString {
+        auto *host = AiHostRegistry::host();
+        QString base = host->tempDataDir();
+        if (base.isEmpty()) base = QDir::tempPath() + QLatin1Char('/') + host->appIdentity().tempSubdir + QLatin1Char('/');
+        if (!base.endsWith('/') && !base.endsWith('\\')) base += QLatin1Char('/');
+        QDir().mkpath(base);
+        return base;
+    };
+    QStringList roots;
+    for (const QJsonValue &v : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(v.toString(), false);
+        if (!c.isEmpty() && !roots.contains(c, Qt::CaseInsensitive)) roots.append(c);
+    }
+    const QString accessMode = args.value(QStringLiteral("_access_mode")).toString();
+    const bool interactive = accessMode.startsWith(QLatin1String("Interactive"));
+    const bool sandboxOnly = args.value(QStringLiteral("_sandbox_temp_only")).toBool();
+    QStringList tempRoots;
+    for (const QString &t : {QDir::tempPath(), localTempDir()}) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(t, false);
+        if (!c.isEmpty() && !tempRoots.contains(c, Qt::CaseInsensitive)) tempRoots.append(c);
+    }
+    auto inside = [](const QString &canon, const QStringList &rr) {
+        return !canon.isEmpty() && !rr.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, rr);
+    };
+    QString raw = rawOut.trimmed();
+    if (raw.isEmpty()) {
+        const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+        resolvedOut = QDir(localTempDir()).filePath(QStringLiteral("dwg_tool_%1.%2").arg(uid, defaultExt));
+        return true;
+    }
+    if (QDir::isRelativePath(raw)) {
+        if (sandboxOnly) raw = QDir(localTempDir()).filePath(raw);
+        else if (!roots.isEmpty()) raw = QDir(roots.first()).filePath(raw);
+        else if (interactive) {
+            errCode = QStringLiteral("path_outside_allowed_folders");
+            errMsg = QStringLiteral("К этому диалогу не прикреплена рабочая папка — запись «%1» невозможна.").arg(rawOut);
+            return false;
+        }
+    }
+    const QString canon = AiFileBoundaryPolicy::resolveCanonicalPath(QDir::cleanPath(QFileInfo(raw).absoluteFilePath()), false);
+    if (canon.isEmpty()) {
+        errCode = QStringLiteral("path_outside_allowed_folders");
+        errMsg = QStringLiteral("Некорректный или недоступный путь записи: «%1».").arg(rawOut);
+        return false;
+    }
+    if (sandboxOnly) {
+        if (!inside(canon, tempRoots)) {
+            errCode = QStringLiteral("path_outside_allowed_folders");
+            errMsg = QStringLiteral("В temp-песочнице запрещена запись вне defaultTempDir: «%1».").arg(rawOut);
+            return false;
+        }
+    } else if (interactive) {
+        if (roots.isEmpty() || !inside(canon, roots)) {
+            errCode = QStringLiteral("path_outside_allowed_folders");
+            errMsg = QStringLiteral("Путь «%1» выходит за пределы прикреплённых рабочих папок пользователя.").arg(rawOut);
+            return false;
+        }
+    }
+    resolvedOut = canon;
+    return true;
+}
+
 bool moveFileNoOverwriteAtomic(const QString &srcStaging,
                                const QString &dstFinal,
                                bool &outAlreadyExists,
@@ -1847,6 +1946,7 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
         if (args.contains("xref_fade")) req.insert("xref_fade", args.value("xref_fade"));
         if (args.contains("resolve_xrefs")) req.insert("resolve_xrefs", args.value("resolve_xrefs"));
         if (args.contains("plot_style")) req.insert("plot_style", args.value("plot_style"));
+        if (args.contains("plot_style_path")) req.insert("plot_style_path", resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
         forwardBoundaryArgsToDwgCore(args, req);
         const QJsonObject resp = runDwgCore(req, 60000);
         if (!resp.value("ok").toBool()) {
@@ -1950,6 +2050,7 @@ QJsonObject AiDwgEngine::renderDwgInteractiveScene(const QJsonObject &args)
     if (args.contains(QStringLiteral("max_snap_points"))) req.insert(QStringLiteral("max_snap_points"), args.value(QStringLiteral("max_snap_points")));
     if (args.contains(QStringLiteral("hidden_layers"))) req.insert(QStringLiteral("hidden_layers"), args.value(QStringLiteral("hidden_layers")));
     if (args.contains(QStringLiteral("plot_style"))) req.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style_path"))) req.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
     if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (args.contains(QStringLiteral("xref_fade"))) req.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
     if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
@@ -3285,7 +3386,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             if (args.contains(QStringLiteral("preview_radius"))) regReq.insert(QStringLiteral("radius"), args.value(QStringLiteral("preview_radius")));
             if (args.contains(QStringLiteral("xref_map"))) regReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
             if (args.contains(QStringLiteral("xref_fade"))) regReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-            if (args.contains(QStringLiteral("plot_style"))) regReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style"))) regReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style_path"))) regReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
             const QJsonObject renResp = runDwgCore(regReq, 45000);
             if (renResp.value(QStringLiteral("ok")).toBool()) {
                 const QJsonObject rr = renResp.value(QStringLiteral("result")).toObject();
@@ -3321,7 +3423,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             if (!changedHighlightArr.isEmpty()) renReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
             if (args.contains(QStringLiteral("xref_map"))) renReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
             if (args.contains(QStringLiteral("xref_fade"))) renReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-            if (args.contains(QStringLiteral("plot_style"))) renReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style"))) renReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style_path"))) renReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
             const QJsonObject renResp = runDwgCore(renReq, 45000);
             QJsonArray visionImages;
             if (renResp.value(QStringLiteral("ok")).toBool()) {
@@ -3370,7 +3473,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                     if (!changedHighlightArr.isEmpty()) zReq.insert(QStringLiteral("highlight_handles"), changedHighlightArr);
                     if (args.contains(QStringLiteral("xref_map"))) zReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
                     if (args.contains(QStringLiteral("xref_fade"))) zReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-                    if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style_path"))) zReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
                     const QJsonObject zResp = runDwgCore(zReq, 30000);
                     if (zResp.value(QStringLiteral("ok")).toBool()) {
                         const QJsonObject zRes = zResp.value(QStringLiteral("result")).toObject();
@@ -3480,7 +3584,8 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
         };
         if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
         if (args.contains(QStringLiteral("xref_fade"))) vecReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
-        if (args.contains(QStringLiteral("plot_style"))) vecReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style"))) vecReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+    if (args.contains(QStringLiteral("plot_style_path"))) vecReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
         const QJsonObject vecResp = runDwgCore(vecReq, 75000);
 
         if (!vecResp.value(QStringLiteral("ok")).toBool()) {
@@ -4318,6 +4423,7 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     const QString contactPng = outDir + QStringLiteral("/album_contact.png");
 
     QJsonObject req = args;
+    if (args.contains(QStringLiteral("plot_style_path"))) req.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
     req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
     req.insert(QStringLiteral("drawings"), resolvedDrawings);
     req.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
@@ -4567,7 +4673,12 @@ QJsonObject AiDwgEngine::manageDwgLayerState(const QJsonObject &args)
         return o;
     };
 
-    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    bool forceSaveIntoDictionary = false;
+    if (action == QLatin1String("save_to_dwg")) {
+        forceSaveIntoDictionary = true;
+        action = QStringLiteral("apply");
+    }
     if (action != QLatin1String("export") && action != QLatin1String("inspect") && action != QLatin1String("apply")) {
         return fail(QStringLiteral("invalid_action"),
                     QStringLiteral("Неизвестное действие manage_dwg_layer_state: '%1'. Допустимые действия: export | inspect | apply.")
@@ -4729,9 +4840,11 @@ QJsonObject AiDwgEngine::manageDwgLayerState(const QJsonObject &args)
         req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(dwgAbs));
         req.insert(QStringLiteral("las_path"), QDir::toNativeSeparators(lasAbs));
         req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outResolved));
-        for (const char *k : {"allow_proxy_save", "overwrite_existing", "overwrite", "dry_run", "preview_only"}) {
+        for (const char *k : {"allow_proxy_save", "overwrite_existing", "overwrite", "dry_run", "preview_only",
+                              "save_into_dwg_dictionary", "save_to_dwg_dictionary", "save_into_dwg"}) {
             if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
         }
+        if (forceSaveIntoDictionary) req.insert(QStringLiteral("save_into_dwg_dictionary"), true);
     }
 
     const QJsonObject resp = runDwgCore(req, 90000);
@@ -5159,6 +5272,342 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     res.insert(QStringLiteral("work_dir_cleaned"), !keepWorkDir);
     res.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine (AutoCAD Core Console, isolated copy)"));
     return makeOk(res);
+}
+
+// =========================================================================
+// NAT02 · native CTB/STB plot style tables (inspect / export)
+// =========================================================================
+QJsonObject AiDwgEngine::manageDwgPlotStyle(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    if (action == QLatin1String("inspect")) {
+        QString raw = args.value(QStringLiteral("file_path")).toString().trimmed();
+        if (raw.isEmpty()) raw = args.value(QStringLiteral("plot_style_path")).toString().trimmed();
+        if (raw.isEmpty()) return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Укажите file_path (.ctb/.stb) для action=inspect."));
+        QString path = resolvedAuxiliaryInputPath(QJsonObject{{QStringLiteral("file_path"), raw},
+                                                             {QStringLiteral("_allowed_folders"), args.value(QStringLiteral("_allowed_folders"))}},
+                                                 QStringLiteral("file_path"));
+        if (!QFileInfo::exists(path)) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("Файл таблицы стилей печати не найден: %1").arg(raw));
+        }
+        const QJsonObject resp = runDwgCore(QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("inspect_plot_style")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(path)}
+        }, 45000);
+        if (!resp.value(QStringLiteral("ok")).toBool()) {
+            QJsonObject e = resp;
+            if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("plot_style_inspect_failed"));
+            return e;
+        }
+        return makeOk(resp.value(QStringLiteral("result")).toObject());
+    }
+    if (action == QLatin1String("export")) {
+        const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        QString resolvedOut, errCode, errMsg;
+        const QString defaultExt = (args.value(QStringLiteral("format")).toString().trimmed().toLower() == QLatin1String("stb")) ? QStringLiteral("stb") : QStringLiteral("ctb");
+        if (!resolveDwgEngineOutputPath(args, rawOut, defaultExt, resolvedOut, errCode, errMsg)) {
+            return fail(errCode, errMsg);
+        }
+        QJsonObject req{
+            {QStringLiteral("op"), QStringLiteral("export_plot_style")},
+            {QStringLiteral("output_path"), QDir::toNativeSeparators(resolvedOut)}
+        };
+        for (const char *k : {"preset", "description", "scale_factor", "apply_factor", "lineweights", "lineweights_mm",
+                              "colors", "aci_colors", "lineweight_mm_by_aci", "thickness_mm", "styles", "format"}) {
+            if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
+        }
+        const QJsonObject resp = runDwgCore(req, 45000);
+        if (!resp.value(QStringLiteral("ok")).toBool()) {
+            QJsonObject e = resp;
+            if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("plot_style_export_failed"));
+            return e;
+        }
+        QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+        r.insert(QStringLiteral("action"), action);
+        r.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine + AiDwgCore (native CTB/STB)"));
+        return makeOk(r);
+    }
+    return fail(QStringLiteral("invalid_action"),
+                QStringLiteral("Неизвестное действие manage_dwg_plot_style: '%1'. Допустимо: inspect | export.").arg(action));
+}
+
+// =========================================================================
+// NAT04 · native PURGE + style/table manager (manage_tables)
+// =========================================================================
+QJsonObject AiDwgEngine::manageDwgTables(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    if (action != QLatin1String("purge") && action != QLatin1String("upsert_style") &&
+        action != QLatin1String("delete_style") && action != QLatin1String("list")) {
+        return fail(QStringLiteral("invalid_action"),
+                    QStringLiteral("Неизвестное действие manage_dwg_tables: '%1'. Допустимо: purge | upsert_style | delete_style | list.").arg(action));
+    }
+    const QString rawIn = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (rawIn.isEmpty()) return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Укажите file_path (исходный DWG/DXF)."));
+    const QString inAbs = resolvedAuxiliaryInputPath(args, QStringLiteral("file_path"));
+    if (!QFileInfo::exists(inAbs)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(rawIn));
+
+    QJsonObject req;
+    for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
+        if (it.key().startsWith(QLatin1Char('_'))) continue;
+        if (it.key() == QLatin1String("file_path") || it.key() == QLatin1String("output_path") || it.key() == QLatin1String("op")) continue;
+        req.insert(it.key(), it.value());
+    }
+    req.insert(QStringLiteral("op"), QStringLiteral("manage_tables"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(inAbs));
+    req.insert(QStringLiteral("action"), action);
+    for (const char *ltKey : {"lin_file_path", "lin_path"}) {
+        const QString rawLt = args.value(QLatin1String(ltKey)).toString().trimmed();
+        if (rawLt.isEmpty()) continue;
+        const QString ltAbs = resolvedAuxiliaryInputPath(args, QLatin1String(ltKey));
+        if (ltAbs.isEmpty() || !QFileInfo::exists(ltAbs)) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("Файл .lin не найден: %1").arg(rawLt));
+        }
+        req.insert(QLatin1String(ltKey), QDir::toNativeSeparators(ltAbs));
+    }
+    if (action != QLatin1String("list")) {
+        QString resolvedOut, errCode, errMsg;
+        const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (!resolveDwgEngineOutputPath(args, rawOut, QStringLiteral("dwg"), resolvedOut, errCode, errMsg)) {
+            return fail(errCode, errMsg);
+        }
+        if (QFileInfo::exists(inAbs) && canonicalOrParentJoinedPath(inAbs) == canonicalOrParentJoinedPath(resolvedOut)) {
+            return fail(QStringLiteral("output_matches_input"),
+                        QStringLiteral("output_path не может совпадать с исходным file_path: исходный чертёж не перезаписывается."));
+        }
+        req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(resolvedOut));
+    }
+    const QJsonObject resp = runDwgCore(req, 90000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        QJsonObject e = resp;
+        if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("tables_failed"));
+        return e;
+    }
+    QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+    if (action != QLatin1String("list") && r.value(QStringLiteral("needs_autocad_backend")).toBool()) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), r.value(QStringLiteral("reason")).toString(
+                               QStringLiteral("Прокси-объекты требуют allow_proxy_save=true или run_autocad_script."))},
+                           {QStringLiteral("error_code"), QStringLiteral("proxy_protection")},
+                           {QStringLiteral("result"), r}};
+    }
+    r.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine + AiDwgCore Table Manager"));
+    return makeOk(r);
+}
+
+// =========================================================================
+// NAT03 · native ETRANSMIT package (etransmit_package)
+// =========================================================================
+QJsonObject AiDwgEngine::packageDwgEtransmit(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+    QJsonObject req = coreArgsWithoutServiceKeys(args,
+        {QStringLiteral("file_path"), QStringLiteral("files"), QStringLiteral("include_files"),
+         QStringLiteral("output_zip_path"), QStringLiteral("output_path"), QStringLiteral("allow_proxy_save")});
+    req.insert(QStringLiteral("op"), QStringLiteral("etransmit_package"));
+    if (args.contains(QStringLiteral("allow_proxy_save"))) req.insert(QStringLiteral("allow_proxy_save"), args.value(QStringLiteral("allow_proxy_save")));
+
+    const QString rawFile = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!rawFile.isEmpty()) {
+        const QString p = resolveDwgInputPath(args, rawFile);
+        if (p.isEmpty() || !QFileInfo::exists(p)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(rawFile));
+        req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(p));
+    }
+    QJsonArray filesOut;
+    for (const QJsonValue &fv : args.value(QStringLiteral("files")).toArray()) {
+        if (fv.isString()) {
+            const QString p = resolveDwgInputPath(args, fv.toString());
+            if (p.isEmpty() || !QFileInfo::exists(p)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(fv.toString()));
+            filesOut.append(QDir::toNativeSeparators(p));
+        } else if (fv.isObject()) {
+            QJsonObject fo = fv.toObject();
+            QString fp = fo.value(QStringLiteral("file_path")).toString(fo.value(QStringLiteral("path")).toString());
+            if (fp.trimmed().isEmpty()) continue;
+            const QString p = resolveDwgInputPath(args, fp);
+            if (p.isEmpty() || !QFileInfo::exists(p)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(fp));
+            fo.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(p));
+            fo.remove(QStringLiteral("path"));
+            filesOut.append(fo);
+        }
+    }
+    if (!filesOut.isEmpty()) req.insert(QStringLiteral("files"), filesOut);
+    if (!rawFile.isEmpty() || !filesOut.isEmpty()) {
+        // ok
+    } else {
+        return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Укажите file_path или непустой files[] для package_dwg_etransmit."));
+    }
+    QJsonArray incOut;
+    for (const QJsonValue &iv : args.value(QStringLiteral("include_files")).toArray()) {
+        if (iv.isString()) {
+            const QString p = resolveDwgInputPath(args, iv.toString());
+            incOut.append(QDir::toNativeSeparators(p));
+        } else if (iv.isObject()) {
+            QJsonObject io = iv.toObject();
+            QString fp = io.value(QStringLiteral("file_path")).toString(io.value(QStringLiteral("path")).toString());
+            if (!fp.trimmed().isEmpty()) {
+                const QString p = resolveDwgInputPath(args, fp);
+                io.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(p));
+                io.remove(QStringLiteral("path"));
+            }
+            incOut.append(io);
+        }
+    }
+    if (!incOut.isEmpty()) req.insert(QStringLiteral("include_files"), incOut);
+
+    QString rawZip = args.value(QStringLiteral("output_zip_path")).toString().trimmed();
+    if (rawZip.isEmpty()) rawZip = args.value(QStringLiteral("output_path")).toString().trimmed();
+    QString resolvedZip, errCode, errMsg;
+    if (!resolveDwgEngineOutputPath(args, rawZip, QStringLiteral("zip"), resolvedZip, errCode, errMsg)) {
+        return fail(errCode, errMsg);
+    }
+    req.insert(QStringLiteral("output_zip_path"), QDir::toNativeSeparators(resolvedZip));
+    for (const char *k : {"bind_xrefs", "relative_xref_paths", "report_format", "xref_map", "allow_proxy_save"}) {
+        if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
+    }
+    const QJsonObject resp = runDwgCore(req, 180000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        QJsonObject e = resp;
+        if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("etransmit_failed"));
+        return e;
+    }
+    QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+    r.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine + AiDwgCore native ETRANSMIT packager"));
+    return makeOk(r);
+}
+
+// =========================================================================
+// NAT05 · native DATAEXTRACTION + WBLOCK
+// =========================================================================
+QJsonObject AiDwgEngine::extractDwgData(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+    const QString rawFile = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (rawFile.isEmpty()) return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Укажите file_path для extract_dwg_data."));
+    const QString src = resolveDwgInputPath(args, rawFile);
+    if (src.isEmpty() || !QFileInfo::exists(src)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Файл чертежа не найден: %1").arg(rawFile));
+    QJsonObject req = coreArgsWithoutServiceKeys(args,
+        {QStringLiteral("file_path"), QStringLiteral("output_csv_path"), QStringLiteral("output_json_path"),
+         QStringLiteral("output_path"), QStringLiteral("op")});
+    req.insert(QStringLiteral("op"), QStringLiteral("extract_data"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(src));
+    const QString rawCsv = args.value(QStringLiteral("output_csv_path")).toString().trimmed();
+    if (!rawCsv.isEmpty()) {
+        QString resolved, code, msg;
+        if (!resolveDwgEngineOutputPath(args, rawCsv, QStringLiteral("csv"), resolved, code, msg)) return fail(code, msg);
+        req.insert(QStringLiteral("output_csv_path"), QDir::toNativeSeparators(resolved));
+    }
+    const QString rawJson = args.value(QStringLiteral("output_json_path")).toString().trimmed();
+    if (!rawJson.isEmpty()) {
+        QString resolved, code, msg;
+        if (!resolveDwgEngineOutputPath(args, rawJson, QStringLiteral("json"), resolved, code, msg)) return fail(code, msg);
+        req.insert(QStringLiteral("output_json_path"), QDir::toNativeSeparators(resolved));
+    }
+    const QJsonObject resp = runDwgCore(req, 90000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        QJsonObject e = resp;
+        if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("extract_data_failed"));
+        return e;
+    }
+    QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+    r.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine + AiDwgCore native DATAEXTRACTION"));
+    return makeOk(r);
+}
+
+QJsonObject AiDwgEngine::exportDwgWblock(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+    const QString rawFile = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (rawFile.isEmpty()) return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Укажите file_path для wblock_export_dwg."));
+    const QString src = resolveDwgInputPath(args, rawFile);
+    if (src.isEmpty() || !QFileInfo::exists(src)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(rawFile));
+    const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+    QString out, code, msg;
+    if (!resolveDwgEngineOutputPath(args, rawOut, QStringLiteral("dwg"), out, code, msg)) return fail(code, msg);
+    if (canonicalOrParentJoinedPath(src) == canonicalOrParentJoinedPath(out)) {
+        return fail(QStringLiteral("output_matches_input"), QStringLiteral("output_path не может совпадать с исходным file_path."));
+    }
+    QJsonObject req = coreArgsWithoutServiceKeys(args,
+        {QStringLiteral("file_path"), QStringLiteral("output_path"), QStringLiteral("op")});
+    req.insert(QStringLiteral("op"), QStringLiteral("wblock_export"));
+    req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(src));
+    req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(out));
+    const QJsonObject resp = runDwgCore(req, 90000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        QJsonObject e = resp;
+        if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("wblock_failed"));
+        return e;
+    }
+    QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+    r.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine + AiDwgCore native WBLOCK exporter"));
+    return makeOk(r);
+}
+
+// =========================================================================
+// NAT06 · native .lin/.pat patterns (inspect / export)
+// =========================================================================
+QJsonObject AiDwgEngine::inspectCadPattern(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), message},
+                           {QStringLiteral("error_code"), code}};
+    };
+    QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    if (action.isEmpty()) {
+        action = (args.contains(QStringLiteral("output_path")) &&
+                  (args.contains(QStringLiteral("patterns")) || args.contains(QStringLiteral("linetypes"))))
+            ? QStringLiteral("export") : QStringLiteral("inspect");
+    }
+    if (action == QLatin1String("export")) {
+        const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        QString out, code, msg;
+        if (!resolveDwgEngineOutputPath(args, rawOut, QStringLiteral("lin"), out, code, msg)) return fail(code, msg);
+        QJsonObject req = coreArgsWithoutServiceKeys(args,
+            {QStringLiteral("output_path"), QStringLiteral("action"), QStringLiteral("op")});
+        req.insert(QStringLiteral("op"), QStringLiteral("export_cad_pattern"));
+        req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(out));
+        const QJsonObject resp = runDwgCore(req, 45000);
+        if (!resp.value(QStringLiteral("ok")).toBool()) return resp;
+        QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+        r.insert(QStringLiteral("action"), QStringLiteral("export"));
+        return makeOk(r);
+    }
+    if (action == QLatin1String("inspect")) {
+        const QString raw = args.value(QStringLiteral("file_path")).toString().trimmed();
+        if (raw.isEmpty()) return fail(QStringLiteral("invalid_arguments"), QStringLiteral("Укажите file_path (.lin/.pat) для inspect_cad_pattern."));
+        const QString src = resolveDwgInputPath(args, raw);
+        if (src.isEmpty() || !QFileInfo::exists(src)) return fail(QStringLiteral("file_not_found"), QStringLiteral("Файл .lin/.pat не найден: %1").arg(raw));
+        const QJsonObject resp = runDwgCore(QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("inspect_cad_pattern")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(src)}
+        }, 45000);
+        if (!resp.value(QStringLiteral("ok")).toBool()) return resp;
+        return makeOk(resp.value(QStringLiteral("result")).toObject());
+    }
+    return fail(QStringLiteral("invalid_action"),
+                QStringLiteral("Неизвестное действие inspect_cad_pattern: '%1'. Допустимо: inspect | export.").arg(action));
 }
 
 int AiDwgEngine::cleanupTempFiles(int maxAgeHours)

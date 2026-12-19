@@ -4927,6 +4927,19 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             CheckEco01LayerStates(dir, Assert);
             passed.Add("eco01_layer_state_las_roundtrip");
 
+            CheckNat01EditCommands(dir, Assert);
+            passed.Add("nat01_explode_burst_join_fillet_chamfer_trim_extend_align");
+            CheckNat02PlotStyles(dir, Assert);
+            passed.Add("nat02_ctb_stb_plot_style_parser_generator_render");
+            CheckNat03Etransmit(dir, Assert);
+            passed.Add("nat03_native_etransmit_package_xrefs");
+            CheckNat04Tables(dir, Assert);
+            passed.Add("nat04_purge_tables_layouts_layer_states_dictionary");
+            CheckNat05ExtractWblock(dir, Assert);
+            passed.Add("nat05_data_extraction_and_wblock");
+            CheckNat06PatternsAndXclip(dir, Assert);
+            passed.Add("nat06_lin_pat_linetype_rendering_xclip");
+
             swTotal.Stop();
             return new JObject
             {
@@ -5973,6 +5986,884 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                        (qr.Value<int?>("scale_mismatches") ?? 9) == 0,
                     $"{cfg.prof} mech quality gate failed: {qr}");
             }
+        }
+
+        // ======================= NAT01: classic 2D edit commands =======================
+        private static void CheckNat01EditCommands(string dir, Action<bool, string> Assert)
+        {
+            string ndir = Path.Combine(dir, "nat01");
+            Directory.CreateDirectory(ndir);
+            int seq = 0;
+            string Next(string tag) => Path.Combine(ndir, $"{++seq:00}_{tag}");
+            void Save(CadDocument d, string p) { var w = new List<string>(); DwgWriter.Write(p, d); }
+            CadDocument Load(string p) { var w = new List<string>(); return DwgHelpers.LoadDocument(p, w); }
+            JObject Modify(string src, string tag, JObject op)
+            {
+                string outp = Next(tag + "_out.dwg");
+                var res = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = src,
+                    ["output_path"] = outp,
+                    ["operations"] = new JArray { op }
+                });
+                if (res.Value<bool>("saved")) return new JObject { ["res"] = res, ["doc_path"] = outp };
+                return new JObject { ["res"] = res };
+            }
+            ulong HandleOf(CadDocument d, Func<Entity, bool> pred)
+            {
+                var e = d.ModelSpace.Entities.FirstOrDefault(x => x != null && pred(x));
+                return e?.Handle ?? 0;
+            }
+
+            // --- explode Insert (rotation+scale, ByBlock layer inheritance) + recursive block explode ---
+            {
+                string p = Next("explode_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                var inner = new BlockRecord("NAT_INNER");
+                inner.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(3, 0, 0)) { Layer = d.Layers["0"], Color = new ACadSharp.Color(7) });
+                d.BlockRecords.Add(inner);
+                var outer = new BlockRecord("NAT_OUTER");
+                outer.Entities.Add(new Insert(inner) { InsertPoint = new XYZ(10, 0, 0) });
+                outer.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)) { Layer = d.Layers["0"] });
+                d.BlockRecords.Add(outer);
+                var insLayer = new Layer("NAT_INS_LAYER") { Color = new ACadSharp.Color((short)1) };
+                d.Layers.Add(insLayer);
+                d.ModelSpace.Entities.Add(new Insert(outer) { InsertPoint = new XYZ(100, 200, 0), Rotation = Math.PI / 2, XScale = 2, YScale = 2, Layer = insLayer });
+                Save(d, p);
+                var loaded = Load(p);
+                ulong ih = HandleOf(loaded, e => e is Insert);
+                Assert(ih != 0, "NAT01 explode: insert handle missing");
+                var r1 = Modify(p, "explode", new JObject { ["action"] = "explode", ["handles"] = new JArray { DwgHelpers.FormatHandle(ih) } });
+                Assert(r1["doc_path"] != null, "NAT01 explode must save output: " + r1["res"]);
+                var edoc = Load(r1["doc_path"].ToString());
+                Assert(!edoc.ModelSpace.Entities.Any(e => e != null && e.Handle == ih), "NAT01 explode must remove original Insert");
+                Assert(edoc.ModelSpace.Entities.OfType<Line>().Any(l => l.Layer != null && l.Layer.Name == "NAT_INS_LAYER"),
+                    "NAT01 explode must inherit insert layer into exploded primitives");
+                // local (0,0)->(10,0) rotated 90° and scaled 2 => (100,200)->(100,220)
+                Assert(edoc.ModelSpace.Entities.OfType<Line>().Any(l =>
+                    Math.Abs(l.EndPoint.X - 100) < 1e-6 && Math.Abs(l.EndPoint.Y - 220) < 1e-6),
+                    "NAT01 explode must apply rotation/scale/translation");
+                // recursive explode
+                ulong ih2 = HandleOf(Load(p), e => e is Insert);
+                var r2 = Modify(p, "explode_rec", new JObject { ["action"] = "explode", ["handles"] = new JArray { DwgHelpers.FormatHandle(ih2) }, ["recursive"] = true });
+                Assert(r2["doc_path"] != null, "NAT01 recursive explode must save");
+                var rd = Load(r2["doc_path"].ToString());
+                Assert(!rd.ModelSpace.Entities.OfType<Insert>().Any(), "NAT01 recursive explode must expand nested inserts");
+                Assert(rd.ModelSpace.Entities.OfType<Line>().Count() >= 2, "NAT01 recursive explode must produce nested line geometry");
+            }
+
+            // --- burst: visible attributes -> TextEntity, invisible attributes dropped, no ATTDEF ---
+            {
+                string p = Next("burst_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                var blk = new BlockRecord("NAT_ATTR_BLK");
+                blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(5, 0, 0)));
+                blk.Entities.Add(new AttributeDefinition { Tag = "TAG_A", Value = "DEF_A", InsertPoint = new XYZ(1, 1, 0), Height = 2.0 });
+                blk.Entities.Add(new AttributeDefinition { Tag = "TAG_H", Value = "DEF_H", InsertPoint = new XYZ(1, 3, 0), Height = 2.0, IsInvisible = true });
+                d.BlockRecords.Add(blk);
+                var ins = new Insert(blk) { InsertPoint = new XYZ(50, 60, 0) };
+                ins.Attributes.Add(new AttributeEntity { Tag = "TAG_A", Value = "VISIBLE_VALUE", InsertPoint = new XYZ(51, 61, 0), Height = 2.0 });
+                ins.Attributes.Add(new AttributeEntity { Tag = "TAG_H", Value = "HIDDEN_VALUE", InsertPoint = new XYZ(51, 63, 0), Height = 2.0, IsInvisible = true });
+                d.ModelSpace.Entities.Add(ins);
+                Save(d, p);
+                ulong h = HandleOf(Load(p), e => e is Insert);
+                var rr = Modify(p, "burst", new JObject { ["action"] = "burst", ["handles"] = new JArray { DwgHelpers.FormatHandle(h) } });
+                Assert(rr["doc_path"] != null, "NAT01 burst must save: " + rr["res"]);
+                var bd = Load(rr["doc_path"].ToString());
+                Assert(!bd.ModelSpace.Entities.OfType<Insert>().Any(), "NAT01 burst must remove Insert");
+                Assert(bd.ModelSpace.Entities.OfType<TextEntity>().Any(t => t.Value == "VISIBLE_VALUE"), "NAT01 burst must convert visible attribute value to TextEntity");
+                Assert(!bd.ModelSpace.Entities.Any(e => e is AttributeDefinition || e is AttributeEntity), "NAT01 burst must not emit ATTDEF/ATTRIB entities");
+                Assert(!bd.ModelSpace.Entities.OfType<TextEntity>().Any(t => (t.Value ?? "").Contains("HIDDEN_VALUE")), "NAT01 burst must drop invisible attributes");
+            }
+
+            // --- join: two lines -> one LwPolyline (close option) ---
+            {
+                string p = Next("join_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)));
+                d.ModelSpace.Entities.Add(new Line(new XYZ(10, 0, 0), new XYZ(10, 10, 0)));
+                Save(d, p);
+                var ld = Load(p);
+                var hs = ld.ModelSpace.Entities.OfType<Line>().Select(l => DwgHelpers.FormatHandle(l.Handle)).ToArray();
+                var rj = Modify(p, "join", new JObject { ["action"] = "join", ["handles"] = new JArray(hs), ["tolerance_mm"] = 0.5, ["close"] = false });
+                Assert(rj["doc_path"] != null, "NAT01 join must save: " + rj["res"]);
+                var jd = Load(rj["doc_path"].ToString());
+                Assert(!jd.ModelSpace.Entities.OfType<Line>().Any(), "NAT01 join must consume source lines");
+                var jp = jd.ModelSpace.Entities.OfType<LwPolyline>().FirstOrDefault();
+                Assert(jp != null && jp.Vertices.Count == 3 && !jp.IsClosed, $"NAT01 join polyline mismatch: {jp?.Vertices.Count}");
+            }
+
+            // --- fillet and chamfer on two lines ---
+            {
+                string p = Next("fillet_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)));
+                d.ModelSpace.Entities.Add(new Line(new XYZ(10, 0, 0), new XYZ(10, 10, 0)));
+                Save(d, p);
+                var ld = Load(p);
+                var hs = ld.ModelSpace.Entities.OfType<Line>().Select(l => DwgHelpers.FormatHandle(l.Handle)).ToArray();
+                var rf = Modify(p, "fillet", new JObject { ["action"] = "fillet", ["handles"] = new JArray(hs), ["radius"] = 2.0 });
+                Assert(rf["doc_path"] != null, "NAT01 fillet must save: " + rf["res"]);
+                var fd = Load(rf["doc_path"].ToString());
+                Assert(fd.ModelSpace.Entities.OfType<Arc>().Any(a => Math.Abs(a.Radius - 2.0) < 1e-6), "NAT01 fillet must add R=2 arc");
+                Assert(fd.ModelSpace.Entities.OfType<Line>().Count() == 2, "NAT01 fillet must keep two trimmed lines");
+                var rc = Modify(p, "chamfer", new JObject { ["action"] = "chamfer", ["handles"] = new JArray(hs), ["dist1"] = 3.0, ["dist2"] = 4.0 });
+                Assert(rc["doc_path"] != null, "NAT01 chamfer must save: " + rc["res"]);
+                var cd = Load(rc["doc_path"].ToString());
+                Assert(cd.ModelSpace.Entities.OfType<Line>().Count() == 3, "NAT01 chamfer must add connector line and keep two trimmed lines");
+            }
+
+            // --- trim and extend by boundary handles ---
+            {
+                string p = Next("trim_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(20, 0, 0)));
+                d.ModelSpace.Entities.Add(new Line(new XYZ(10, -5, 0), new XYZ(10, 5, 0)));
+                Save(d, p);
+                var ld = Load(p);
+                var target = ld.ModelSpace.Entities.OfType<Line>().First(l => Math.Abs(l.StartPoint.X) < 1e-6 && Math.Abs(l.EndPoint.X - 20) < 1e-6);
+                var cutter = ld.ModelSpace.Entities.OfType<Line>().First(l => Math.Abs(l.StartPoint.X - 10) < 1e-6);
+                var rt = Modify(p, "trim", new JObject
+                {
+                    ["action"] = "trim",
+                    ["handles"] = new JArray { DwgHelpers.FormatHandle(target.Handle) },
+                    ["boundary_handles"] = new JArray { DwgHelpers.FormatHandle(cutter.Handle) },
+                    ["pick_point"] = new JArray(15, 0)
+                });
+                Assert(rt["doc_path"] != null, "NAT01 trim must save: " + rt["res"]);
+                var td = Load(rt["doc_path"].ToString());
+                Assert(td.ModelSpace.Entities.OfType<Line>().Any(l =>
+                    Math.Abs(l.StartPoint.X - 10) < 1e-6 && Math.Abs(l.EndPoint.X - 20) < 1e-6), "NAT01 trim must keep [10,20] segment");
+
+                string pe = Next("extend_src.dwg");
+                var de = new CadDocument(ACadVersion.AC1032);
+                de.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(5, 0, 0)));
+                de.ModelSpace.Entities.Add(new Line(new XYZ(10, -5, 0), new XYZ(10, 5, 0)));
+                Save(de, pe);
+                var le = Load(pe);
+                var tgtE = le.ModelSpace.Entities.OfType<Line>().First(l => Math.Abs(l.EndPoint.X - 5) < 1e-6);
+                var bndE = le.ModelSpace.Entities.OfType<Line>().First(l => Math.Abs(l.StartPoint.X - 10) < 1e-6);
+                var re = Modify(pe, "extend", new JObject
+                {
+                    ["action"] = "extend",
+                    ["handles"] = new JArray { DwgHelpers.FormatHandle(tgtE.Handle) },
+                    ["boundary_handles"] = new JArray { DwgHelpers.FormatHandle(bndE.Handle) },
+                    ["pick_point"] = new JArray(4.9, 0)
+                });
+                Assert(re["doc_path"] != null, "NAT01 extend must save: " + re["res"]);
+                var exd = Load(re["doc_path"].ToString());
+                Assert(exd.ModelSpace.Entities.OfType<Line>().Any(l => Math.Abs(l.EndPoint.X - 10) < 1e-6 && Math.Abs(l.EndPoint.Y) < 1e-6),
+                    "NAT01 extend must reach boundary x=10");
+            }
+
+            // --- align (rotate + translate + optional scale) ---
+            {
+                string p = Next("align_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)));
+                Save(d, p);
+                var ld = Load(p);
+                var h = ld.ModelSpace.Entities.OfType<Line>().First().Handle;
+                var ra = Modify(p, "align", new JObject
+                {
+                    ["action"] = "align", ["handles"] = new JArray { DwgHelpers.FormatHandle(h) },
+                    ["src1"] = new JArray(0, 0), ["src2"] = new JArray(10, 0),
+                    ["dst1"] = new JArray(5, 5), ["dst2"] = new JArray(5, 25), ["scale"] = true
+                });
+                Assert(ra["doc_path"] != null, "NAT01 align must save: " + ra["res"]);
+                var ad = Load(ra["doc_path"].ToString());
+                var al = ad.ModelSpace.Entities.OfType<Line>().FirstOrDefault();
+                Assert(al != null && Math.Abs(al.StartPoint.X - 5) < 1e-5 && Math.Abs(al.StartPoint.Y - 5) < 1e-5 &&
+                       Math.Abs(al.EndPoint.X - 5) < 1e-5 && Math.Abs(al.EndPoint.Y - 25) < 1e-5,
+                    $"NAT01 align transform mismatch: {al?.StartPoint} -> {al?.EndPoint}");
+            }
+
+            // --- negative: join of disjoint lines yields no effective changes with a warning ---
+            {
+                string p = Next("join_bad_src.dwg");
+                var d = new CadDocument(ACadVersion.AC1032);
+                d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1, 0, 0)));
+                d.ModelSpace.Entities.Add(new Line(new XYZ(100, 100, 0), new XYZ(101, 100, 0)));
+                Save(d, p);
+                var ld = Load(p);
+                var hs = ld.ModelSpace.Entities.OfType<Line>().Select(l => DwgHelpers.FormatHandle(l.Handle)).ToArray();
+                var rb = DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = p, ["output_path"] = Next("join_bad_out.dwg"),
+                    ["operations"] = new JArray { new JObject { ["action"] = "join", ["handles"] = new JArray(hs), ["tolerance_mm"] = 0.1 } }
+                });
+                Assert(rb.Value<bool>("no_effective_changes") || (rb["builder_warnings"]?.Any(x => x.ToString().Contains("join")) ?? false),
+                    "NAT01 disjoint join must be a reported no-op: " + rb);
+            }
+        }
+
+        // ======================= NAT02: CTB/STB parser/generator + renderer pen table =======================
+        private static void CheckNat02PlotStyles(string dir, Action<bool, string> Assert)
+        {
+            string ndir = Path.Combine(dir, "nat02");
+            Directory.CreateDirectory(ndir);
+            string ctb = Path.Combine(ndir, "mono_gost.ctb");
+            var exp = DwgPlotStyleTable.Export(new JObject
+            {
+                ["output_path"] = ctb, ["preset"] = "monochrome_gost",
+                ["description"] = "NAT02 mono", ["scale_factor"] = 1.0, ["apply_factor"] = false
+            });
+            Assert(exp.Value<bool>("saved") && File.Exists(ctb), "NAT02 export monochrome_gost must write .ctb");
+            byte[] raw = File.ReadAllBytes(ctb);
+            Assert(raw.Length > 60 && Encoding.ASCII.GetString(raw, 0, 48).StartsWith("PIAFILEVERSION_2.0,CTBVER1,compress"),
+                "NAT02 .ctb header prefix must be PIAFILEVERSION_2.0,CTBVER1,compress");
+            var insp = DwgPlotStyleTable.Inspect(new JObject { ["file_path"] = ctb });
+            Assert(insp.Value<string>("kind") == "ctb", "NAT02 inspect kind mismatch");
+            Assert(insp.Value<int>("styles_count") == 255, $"NAT02 CTB must have 255 ACI styles, got {insp.Value<int>("styles_count")}");
+            var styles = insp["styles"] as JArray;
+            var st1 = styles.OfType<JObject>().FirstOrDefault(s => s.Value<int>("aci") == 1);
+            Assert(st1 != null && st1["rgb"] is JArray && st1["rgb"][0].Value<int>() == 0 && st1["rgb"][1].Value<int>() == 0 && st1["rgb"][2].Value<int>() == 0,
+                $"NAT02 monochrome_gost ACI 1 pen must be black: {st1}");
+            Assert(st1.Value<double>("lineweight_mm") > 0, "NAT02 CTB lineweight_mm must be resolved from custom lineweight table");
+            Assert(insp["lineweight_table"] is JArray && ((JArray)insp["lineweight_table"]).Count >= 20, "NAT02 lineweight_table missing");
+
+            // Custom colors + thickness + screening roundtrip through compressed CTB text tree.
+            string custom = Path.Combine(ndir, "custom.ctb");
+            DwgPlotStyleTable.Export(new JObject
+            {
+                ["output_path"] = custom, ["preset"] = "color_gost",
+                ["colors"] = new JObject { ["1"] = "#112233", ["2"] = new JArray(200, 100, 50) },
+                ["lineweight_mm_by_aci"] = new JObject { ["1"] = 0.7, ["2"] = 0.33 },
+                ["styles"] = new JArray { new JObject { ["aci"] = 3, ["screening"] = 50 } }
+            });
+            var ins2 = DwgPlotStyleTable.Inspect(new JObject { ["file_path"] = custom });
+            var cs = ins2["styles"] as JArray;
+            var c1 = cs.OfType<JObject>().First(s => s.Value<int>("aci") == 1);
+            var c2 = cs.OfType<JObject>().First(s => s.Value<int>("aci") == 2);
+            var c3 = cs.OfType<JObject>().First(s => s.Value<int>("aci") == 3);
+            Assert(c1["rgb"][0].Value<int>() == 0x11 && c1["rgb"][1].Value<int>() == 0x22 && c1["rgb"][2].Value<int>() == 0x33,
+                $"NAT02 custom color roundtrip mismatch: {c1}");
+            Assert(Math.Abs(c1.Value<double>("lineweight_mm") - 0.7) < 0.02, $"NAT02 custom lineweight mismatch: {c1}");
+            Assert(Math.Abs(c2.Value<double>("lineweight_mm") - 0.33) < 0.02, $"NAT02 custom lineweight 2 mismatch: {c2}");
+            Assert(c3.Value<int>("screening") == 50, $"NAT02 screening roundtrip mismatch: {c3}");
+
+            // STB container (named plot styles) is readable too.
+            string stb = Path.Combine(ndir, "named.stb");
+            var stbExp = DwgPlotStyleTable.Export(new JObject { ["output_path"] = stb, ["format"] = "stb", ["preset"] = "color_gost" });
+            Assert(stbExp.Value<string>("kind") == "stb", "NAT02 stb export kind mismatch");
+            var insStb = DwgPlotStyleTable.Inspect(new JObject { ["file_path"] = stb });
+            Assert(insStb.Value<string>("kind") == "stb" && insStb.Value<int>("styles_count") > 0, $"NAT02 STB inspect failed: {insStb}");
+
+            // Invalid container must be rejected with a clear error.
+            string bad = Path.Combine(ndir, "bad.ctb");
+            File.WriteAllText(bad, "not a CTB file");
+            bool badThrew = false;
+            try { DwgPlotStyleTable.Load(bad); } catch (ArgumentException) { badThrew = true; }
+            Assert(badThrew, "NAT02 invalid .ctb must be rejected");
+
+            // Renderer must apply the .ctb pen table (monochrome output has no saturated pixels; color render does).
+            string dwg = Path.Combine(ndir, "pen_source.dwg");
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var red = new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0))
+            {
+                Color = new ACadSharp.Color((short)1), LineWeight = LineWeightType.W100
+            };
+            doc.Entities.Add(red);
+            DwgWriter.Write(dwg, doc);
+            string outColor = Path.Combine(ndir, "render_color");
+            string outMono = Path.Combine(ndir, "render_mono");
+            Directory.CreateDirectory(outColor); Directory.CreateDirectory(outMono);
+            var colorRes = DwgRenderer.Render(new JObject
+            {
+                ["file_path"] = dwg, ["layout"] = "Model", ["output_dir"] = outColor, ["max_px"] = 400,
+                ["plot_style"] = "color"
+            });
+            var monoRes = DwgRenderer.Render(new JObject
+            {
+                ["file_path"] = dwg, ["layout"] = "Model", ["output_dir"] = outMono, ["max_px"] = 400,
+                ["plot_style"] = "color", ["plot_style_path"] = ctb
+            });
+            string colorPng = (colorRes["images"] as JArray)?.FirstOrDefault()?.Value<string>("image_path");
+            string monoPng = (monoRes["images"] as JArray)?.FirstOrDefault()?.Value<string>("image_path");
+            Assert(!string.IsNullOrEmpty(colorPng) && File.Exists(colorPng) && !string.IsNullOrEmpty(monoPng) && File.Exists(monoPng),
+                "NAT02 renders with/without .ctb must produce PNGs");
+            int CountSaturated(string png)
+            {
+                using var bmp = SKBitmap.Decode(png);
+                int cnt = 0;
+                for (int y = 0; y < bmp.Height; y++)
+                    for (int x = 0; x < bmp.Width; x++)
+                    {
+                        var px = bmp.GetPixel(x, y);
+                        if (Math.Abs(px.Red - px.Green) > 20 || Math.Abs(px.Green - px.Blue) > 20) cnt++;
+                    }
+                return cnt;
+            }
+            int satColor = CountSaturated(colorPng), satMono = CountSaturated(monoPng);
+            Assert(satColor > 20, $"NAT02 color render must contain colored pen pixels: {satColor}");
+            Assert(satMono < satColor / 5, $"NAT02 monochrome .ctb render must be visibly different (color={satColor}, mono={satMono})");
+        }
+
+        // ======================= NAT03: native ETRANSMIT package =======================
+        private static void CheckNat03Etransmit(string dir, Action<bool, string> Assert)
+        {
+            string ndir = Path.Combine(dir, "nat03");
+            string srcDir = Path.Combine(ndir, "src");
+            string xrefDir = Path.Combine(srcDir, "xrefs");
+            Directory.CreateDirectory(xrefDir);
+            string childPath = Path.Combine(xrefDir, "child.dwg");
+            {
+                var cd = new CadDocument(ACadVersion.AC1032);
+                cd.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)));
+                DwgWriter.Write(childPath, cd);
+            }
+            string hostPath = Path.Combine(srcDir, "host.dwg");
+            {
+                var hd = new CadDocument(ACadVersion.AC1032);
+                hd.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(200, 200, 0)));
+                XrefManager.AttachXref(hd, hd.ModelSpace, new JObject
+                {
+                    ["file_path"] = childPath, ["name"] = "NAT_CHILD", ["relative_path"] = true
+                }, hostPath, null, null);
+                XrefManager.AttachXref(hd, hd.ModelSpace, new JObject
+                {
+                    ["file_path"] = Path.Combine(xrefDir, "missing_xref.dwg"), ["name"] = "NAT_MISSING", ["relative_path"] = true
+                }, hostPath, null, null);
+                DwgWriter.Write(hostPath, hd);
+            }
+            byte[] hostBefore = File.ReadAllBytes(hostPath);
+            string support = Path.Combine(ndir, "note.txt");
+            File.WriteAllText(support, "support attachment", new UTF8Encoding(false));
+
+            string zip = Path.Combine(ndir, "package.zip");
+            var res = DwgEtransmitPackager.Package(new JObject
+            {
+                ["file_path"] = hostPath,
+                ["output_zip_path"] = zip,
+                ["include_files"] = new JArray(support),
+                ["relative_xref_paths"] = true,
+                ["report_format"] = "both"
+            });
+            Assert(res.Value<bool>("saved") && File.Exists(zip), "NAT03 etransmit must create ZIP");
+            Assert(res.Value<int>("missing_references_count") >= 1, "NAT03 etransmit must honestly report missing XRefs");
+            var missing = res["missing_references"] as JArray;
+            Assert(missing != null && missing.OfType<JObject>().Any(m => m.Value<string>("block_name") == "NAT_MISSING"),
+                "NAT03 missing_references[] must name NAT_MISSING");
+            Assert((res["warnings"] as JArray) != null, "NAT03 warnings[] must be present");
+            Assert(File.ReadAllBytes(hostPath).SequenceEqual(hostBefore), "NAT03 etransmit must never modify source DWG");
+
+            using (var zfs = File.OpenRead(zip))
+            using (var zf = new System.IO.Compression.ZipArchive(zfs, System.IO.Compression.ZipArchiveMode.Read))
+            {
+                var names = zf.Entries.Select(e => e.FullName).ToList();
+                Assert(names.Any(n => n.EndsWith("host.dwg")), "NAT03 ZIP must contain host DWG: " + string.Join(",", names));
+                Assert(names.Any(n => n.EndsWith("child.dwg")), "NAT03 ZIP must contain recursive XRef child: " + string.Join(",", names));
+                Assert(names.Contains("transmittal_report.txt") && names.Contains("manifest.json"), "NAT03 ZIP must contain both report files");
+                Assert(names.Any(n => n.EndsWith("note.txt")), "NAT03 ZIP must contain include_files attachment");
+                var manifestEntry = zf.GetEntry("manifest.json");
+                using (var sr = new StreamReader(manifestEntry.Open(), Encoding.UTF8))
+                {
+                    var mf = JObject.Parse(sr.ReadToEnd());
+                    Assert(mf["files"] is JArray && ((JArray)mf["files"]).Count >= 3, "NAT03 manifest files[] incomplete");
+                    Assert(mf["missing_references"] is JArray && ((JArray)mf["missing_references"]).Count >= 1, "NAT03 manifest must include missing references");
+                    Assert(mf["drawings"] is JArray && ((JArray)mf["drawings"]).Any(dd =>
+                        ((JArray)dd["xrefs"]).Any(x => x.Value<string>("block_name") == "NAT_CHILD" && x.Value<string>("status") == "resolved")),
+                        "NAT03 manifest xref tree missing resolved NAT_CHILD");
+                }
+                // Extract the rewritten host copy and verify relative XRef path.
+                var hostEntry = zf.Entries.First(e => e.FullName.EndsWith("host.dwg"));
+                string extractedHost = Path.Combine(ndir, "extracted_host.dwg");
+                using (var es = hostEntry.Open())
+                using (var fs = File.Create(extractedHost))
+                    es.CopyTo(fs);
+                var w = new List<string>();
+                var hd2 = DwgHelpers.LoadDocument(extractedHost, w);
+                var xrefBr = hd2.BlockRecords.FirstOrDefault(b => b.Name == "NAT_CHILD");
+                Assert(xrefBr != null && xrefBr.BlockEntity != null && !Path.IsPathRooted(xrefBr.BlockEntity.XRefPath ?? "") &&
+                       (xrefBr.BlockEntity.XRefPath ?? "").Contains("child.dwg"),
+                    $"NAT03 relative_xref_paths must rewrite xref path: {xrefBr?.BlockEntity?.XRefPath}");
+            }
+
+            // bind_xrefs=true must actually bind the resolved XRef (proxies absent in this synthetic doc).
+            string zipBind = Path.Combine(ndir, "package_bind.zip");
+            var resBind = DwgEtransmitPackager.Package(new JObject
+            {
+                ["file_path"] = hostPath, ["output_zip_path"] = zipBind,
+                ["relative_xref_paths"] = false, ["bind_xrefs"] = true, ["report_format"] = "json"
+            });
+            Assert(resBind.Value<bool>("saved") && File.Exists(zipBind), "NAT03 bind package must be saved");
+            Assert(resBind.Value<int>("bound_xrefs") >= 1, $"NAT03 bind_xrefs must report bound XRefs: {resBind.Value<int>("bound_xrefs")}");
+            Assert(File.ReadAllBytes(hostPath).SequenceEqual(hostBefore), "NAT03 bind package must keep source untouched");
+
+            bool missingRootThrew = false;
+            try
+            {
+                DwgEtransmitPackager.Package(new JObject { ["file_path"] = Path.Combine(ndir, "no_such.dwg"), ["output_zip_path"] = Path.Combine(ndir, "x.zip") });
+            }
+            catch (FileNotFoundException) { missingRootThrew = true; }
+            Assert(missingRootThrew, "NAT03 etransmit must reject a missing input DWG");
+        }
+
+        // ======================= NAT04: PURGE / tables / ACAD_LAYERSTATES =======================
+        private static void CheckNat04Tables(string dir, Action<bool, string> Assert)
+        {
+            string ndir = Path.Combine(dir, "nat04");
+            Directory.CreateDirectory(ndir);
+            string src = Path.Combine(ndir, "tables_src.dwg");
+            var d = new CadDocument(ACadVersion.AC1032);
+            var usedLt = new LineType("NAT_USED_LT") { Description = "used" };
+            usedLt.AddSegment(new LineType.Segment { Length = 5 });
+            usedLt.AddSegment(new LineType.Segment { Length = -2 });
+            d.LineTypes.Add(usedLt);
+            var deadLt = new LineType("NAT_DEAD_LT") { Description = "unused from dead layer" };
+            deadLt.AddSegment(new LineType.Segment { Length = 3 });
+            deadLt.AddSegment(new LineType.Segment { Length = -1 });
+            d.LineTypes.Add(deadLt);
+
+            var usedTs = new TextStyle("NAT_USED_TS") { Filename = "arial.ttf" };
+            d.TextStyles.Add(usedTs);
+            d.TextStyles.Add(new TextStyle("NAT_DEAD_TS") { Filename = "times.ttf" });
+            d.DimensionStyles.Add(new DimensionStyle("NAT_DEAD_DS") { TextHeight = 2.5 });
+
+            var usedLayer = new Layer("NAT_USED_LAYER") { Color = new ACadSharp.Color((short)3), LineType = usedLt };
+            d.Layers.Add(usedLayer);
+            var deadLayer = new Layer("NAT_DEAD_LAYER") { Color = new ACadSharp.Color((short)5), LineType = deadLt };
+            d.Layers.Add(deadLayer);
+
+            var usedBlk = new BlockRecord("NAT_USED_BLK");
+            usedBlk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1, 0, 0)) { Layer = usedLayer });
+            d.BlockRecords.Add(usedBlk);
+            var deadParent = new BlockRecord("NAT_DEAD_PARENT");
+            var deadChild = new BlockRecord("NAT_DEAD_CHILD");
+            deadChild.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1, 1, 0)));
+            d.BlockRecords.Add(deadChild);
+            deadParent.Entities.Add(new Insert(deadChild));
+            d.BlockRecords.Add(deadParent);
+
+            d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0))
+            { Layer = usedLayer, LineType = usedLt });
+            d.ModelSpace.Entities.Add(new TextEntity { Value = "hello", InsertPoint = new XYZ(0, 10, 0), Style = usedTs, Layer = usedLayer });
+            d.ModelSpace.Entities.Add(new Insert(usedBlk) { InsertPoint = new XYZ(50, 50, 0), Layer = usedLayer });
+            var ws = new List<string>();
+            DwgWriter.Write(src, d);
+            byte[] srcBefore = File.ReadAllBytes(src);
+
+            string purgedPath = Path.Combine(ndir, "purged.dwg");
+            var pr = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = purgedPath, ["action"] = "purge"
+            });
+            Assert(pr.Value<bool>("saved") && File.Exists(purgedPath), "NAT04 purge must save output: " + pr);
+            var counts = pr["purged_counts"] as JObject;
+            Assert(counts != null && counts.Value<int>("blocks") >= 2, $"NAT04 purge must remove unused parent+child blocks: {counts}");
+            Assert(counts.Value<int>("layers") >= 1, $"NAT04 purge must remove NAT_DEAD_LAYER: {counts}");
+            Assert(counts.Value<int>("linetypes") >= 1, $"NAT04 purge must iteratively remove NAT_DEAD_LT: {counts}");
+            Assert(counts.Value<int>("text_styles") >= 1, $"NAT04 purge must remove NAT_DEAD_TS: {counts}");
+            Assert(counts.Value<int>("dim_styles") >= 1, $"NAT04 purge must remove NAT_DEAD_DS: {counts}");
+            Assert(pr.Value<int>("iterations") >= 2, $"NAT04 purge must be multi-pass iterative: {pr.Value<int>("iterations")}");
+            Assert(File.ReadAllBytes(src).SequenceEqual(srcBefore), "NAT04 purge must never modify source");
+            var pd = DwgHelpers.LoadDocument(purgedPath, ws);
+            Assert(pd.Layers.Any(l => l.Name == "0") && pd.LineTypes.Any(l => l.Name == "Continuous") &&
+                   pd.TextStyles.Any(t => t.Name == "Standard") && pd.DimensionStyles.Any(t => t.Name == "Standard"),
+                "NAT04 purge must protect system table records");
+            Assert(pd.Layers.Any(l => l.Name == "NAT_USED_LAYER") && pd.LineTypes.Any(l => l.Name == "NAT_USED_LT") &&
+                   pd.TextStyles.Any(t => t.Name == "NAT_USED_TS") && pd.BlockRecords.Any(b => b.Name == "NAT_USED_BLK"),
+                "NAT04 purge must preserve used records");
+            Assert(!pd.Layers.Any(l => l.Name == "NAT_DEAD_LAYER") && !pd.LineTypes.Any(l => l.Name == "NAT_DEAD_LT") &&
+                   !pd.TextStyles.Any(t => t.Name == "NAT_DEAD_TS") && !pd.DimensionStyles.Any(t => t.Name == "NAT_DEAD_DS") &&
+                   !pd.BlockRecords.Any(b => b.Name == "NAT_DEAD_PARENT" || b.Name == "NAT_DEAD_CHILD"),
+                "NAT04 purge must remove all unused records");
+            string purgedAgain = Path.Combine(ndir, "purged_again.dwg");
+            var pr2 = DwgTableManager.Manage(new JObject { ["file_path"] = purgedPath, ["output_path"] = purgedAgain, ["action"] = "purge" });
+            Assert(pr2.Value<bool>("no_effective_changes") && !pr2.Value<bool>("saved"), "NAT04 second purge must be no_effective_changes");
+            Assert(!File.Exists(purgedAgain), "NAT04 no_effective_changes must not write output");
+
+            // upsert linetype from .lin text
+            string ltOut = Path.Combine(ndir, "lt_out.dwg");
+            var lu = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = ltOut, ["action"] = "upsert_style", ["table"] = "linetype",
+                ["lin_content"] = "*NAT_DASH,NAT dash\r\nA,12,-3,1.5,-3\r\n"
+            });
+            Assert(lu.Value<bool>("saved"), "NAT04 upsert linetype from .lin must save");
+            var ltd = DwgHelpers.LoadDocument(ltOut, ws);
+            var nlt = ltd.LineTypes.FirstOrDefault(l => l.Name == "NAT_DASH");
+            Assert(nlt != null && nlt.Segments != null && nlt.Segments.Count() == 4, "NAT04 .lin import must create 4-segment NAT_DASH linetype");
+
+            // upsert text style
+            string tsOut = Path.Combine(ndir, "ts_out.dwg");
+            var tu = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = tsOut, ["action"] = "upsert_style", ["table"] = "text_style",
+                ["name"] = "NAT_TXT", ["font"] = "arial.ttf", ["height"] = 3.5, ["width_factor"] = 0.8, ["oblique_angle"] = 10
+            });
+            Assert(tu.Value<bool>("saved"), "NAT04 upsert text style must save");
+            var td = DwgHelpers.LoadDocument(tsOut, ws);
+            var nts = td.TextStyles.FirstOrDefault(t => t.Name == "NAT_TXT");
+            Assert(nts != null && nts.Filename == "arial.ttf" && Math.Abs(nts.Height - 3.5) < 1e-9 &&
+                   Math.Abs(nts.Width - 0.8) < 1e-9 && Math.Abs(nts.ObliqueAngle - 10) < 1e-9, "NAT04 text style upsert mismatch");
+
+            // upsert dim style
+            string dsOut = Path.Combine(ndir, "ds_out.dwg");
+            var du = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = dsOut, ["action"] = "upsert_style", ["table"] = "dim_style",
+                ["name"] = "NAT_DIM", ["text_height"] = 3.5, ["arrow_size"] = 2.5, ["scale"] = 50,
+                ["decimal_places"] = 2, ["linetype"] = "Continuous"
+            });
+            Assert(du.Value<bool>("saved"), "NAT04 upsert dim style must save");
+            var dd = DwgHelpers.LoadDocument(dsOut, ws);
+            var nds = dd.DimensionStyles.FirstOrDefault(x => x.Name == "NAT_DIM");
+            Assert(nds != null && Math.Abs(nds.TextHeight - 3.5) < 1e-9 && Math.Abs(nds.ArrowSize - 2.5) < 1e-9 &&
+                   Math.Abs(nds.ScaleFactor - 50) < 1e-9 && (int)nds.DecimalPlaces == 2, "NAT04 dim style upsert mismatch");
+
+            // layout create + PlotSettings + rename + delete
+            string layOut = Path.Combine(ndir, "lay_out.dwg");
+            var layRes = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = layOut, ["action"] = "upsert_style", ["table"] = "layout",
+                ["name"] = "NAT_SHEET", ["paper_width"] = 420, ["paper_height"] = 297, ["paper_units"] = "mm",
+                ["paper_rotation"] = 0, ["plot_type"] = "layout", ["style_sheet"] = "monochrome.ctb"
+            });
+            Assert(layRes.Value<bool>("saved"), "NAT04 layout upsert must save: " + layRes);
+            var lyd = DwgHelpers.LoadDocument(layOut, ws);
+            var nlay = lyd.Layouts.FirstOrDefault(l => l.Name == "NAT_SHEET");
+            Assert(nlay != null && Math.Abs(nlay.PaperWidth - 420) < 1e-6 && Math.Abs(nlay.PaperHeight - 297) < 1e-6 &&
+                   nlay.PaperUnits == ACadSharp.Objects.PlotPaperUnits.Millimeters && nlay.StyleSheet == "monochrome.ctb" &&
+                   nlay.PlotType == ACadSharp.Objects.PlotType.LayoutInformation,
+                "NAT04 layout creation with PlotSettings failed");
+            string renameOut = Path.Combine(ndir, "lay_rename.dwg");
+            var renRes = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = layOut, ["output_path"] = renameOut, ["action"] = "upsert_style", ["table"] = "layout",
+                ["name"] = "NAT_SHEET", ["new_name"] = "NAT_SHEET_2"
+            });
+            Assert(renRes.Value<bool>("saved"), "NAT04 layout rename must save");
+            var rnd = DwgHelpers.LoadDocument(renameOut, ws);
+            Assert(rnd.Layouts.Any(l => l.Name == "NAT_SHEET_2") && !rnd.Layouts.Any(l => l.Name == "NAT_SHEET"), "NAT04 layout rename mismatch");
+            string delOut = Path.Combine(ndir, "lay_delete.dwg");
+            var delRes = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = renameOut, ["output_path"] = delOut, ["action"] = "delete_style", ["table"] = "layout", ["name"] = "NAT_SHEET_2"
+            });
+            Assert(delRes.Value<bool>("saved"), "NAT04 layout delete must save");
+            var dld = DwgHelpers.LoadDocument(delOut, ws);
+            Assert(!dld.Layouts.Any(l => l.Name == "NAT_SHEET_2"), "NAT04 layout delete mismatch");
+
+            // system/used protections
+            bool protectModelThrew = false;
+            try { DwgTableManager.Manage(new JObject { ["file_path"] = src, ["output_path"] = Path.Combine(ndir, "bad1.dwg"), ["action"] = "delete_style", ["table"] = "layout", ["name"] = "Model" }); }
+            catch (ArgumentException) { protectModelThrew = true; }
+            Assert(protectModelThrew, "NAT04 Model layout must be protected from delete");
+            bool protectUsedThrew = false;
+            try { DwgTableManager.Manage(new JObject { ["file_path"] = src, ["output_path"] = Path.Combine(ndir, "bad2.dwg"), ["action"] = "delete_style", ["table"] = "linetype", ["name"] = "NAT_USED_LT" }); }
+            catch (ArgumentException) { protectUsedThrew = true; }
+            Assert(protectUsedThrew, "NAT04 used linetype must be protected from delete_style");
+            bool protect0Threw = false;
+            try { DwgTableManager.Manage(new JObject { ["file_path"] = src, ["output_path"] = Path.Combine(ndir, "bad3.dwg"), ["action"] = "delete_style", ["table"] = "linetype", ["name"] = "Continuous" }); }
+            catch (ArgumentException) { protect0Threw = true; }
+            Assert(protect0Threw, "NAT04 Continuous linetype must be protected");
+
+            // save_into_dwg_dictionary: ACAD_LAYERSTATES XRecord persisted into output DWG
+            string lasPath = Path.Combine(ndir, "dict.las");
+            DwgLayerState.ExportLayerState(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = lasPath, ["state_name"] = "NAT_DICT",
+                ["overrides"] = new JObject { ["NAT_USED_LAYER"] = new JObject { ["locked"] = true } }
+            });
+            string dictOut = Path.Combine(ndir, "dict_out.dwg");
+            var applyDict = DwgLayerState.ApplyLayerState(new JObject
+            {
+                ["file_path"] = src, ["las_path"] = lasPath, ["output_path"] = dictOut,
+                ["save_into_dwg_dictionary"] = true
+            });
+            Assert(applyDict.Value<bool>("saved"), "NAT04 apply_layer_state with dictionary must save: " + applyDict);
+            Assert(applyDict.Value<bool>("dictionary_saved"), "NAT04 dictionary_saved must be true: " + applyDict.Value<string>("dictionary_error"));
+            var di = DwgInspector.Inspect(new JObject { ["file_path"] = dictOut });
+            var lstates = di["layer_states"] as JArray;
+            Assert(lstates != null && lstates.OfType<JObject>().Any(s => s.Value<string>("name") == "NAT_DICT"),
+                "NAT04 ACAD_LAYERSTATES XRecord must be readable back from the saved DWG: " + (lstates?.ToString() ?? "null"));
+            Assert(File.ReadAllBytes(src).SequenceEqual(srcBefore), "NAT04 table/layer-state operations must keep source untouched");
+        }
+
+        // ======================= NAT05: DATAEXTRACTION + WBLOCK =======================
+        private static void CheckNat05ExtractWblock(string dir, Action<bool, string> Assert)
+        {
+            string ndir = Path.Combine(dir, "nat05");
+            Directory.CreateDirectory(ndir);
+            string src = Path.Combine(ndir, "data_src.dwg");
+            var d = new CadDocument(ACadVersion.AC1032);
+            var lay = new Layer("NAT_LAYER") { Color = new ACadSharp.Color((short)4) };
+            d.Layers.Add(lay);
+            d.Layers.Add(new Layer("NAT_UNUSED_LAYER"));
+            var ts = new TextStyle("NAT_TEXT_STYLE") { Filename = "arial.ttf" };
+            d.TextStyles.Add(ts);
+            d.ModelSpace.Entities.Add(new Line(new XYZ(10, 0, 0), new XYZ(20, 0, 0)) { Layer = lay, Color = new ACadSharp.Color((short)1), LineWeight = LineWeightType.W50 });
+            var circle = new Circle { Center = new XYZ(110, 50, 0), Radius = 10, Layer = lay };
+            d.ModelSpace.Entities.Add(circle);
+            d.ModelSpace.Entities.Add(new TextEntity { Value = "NOTE", InsertPoint = new XYZ(30, 40, 0), Style = ts, Layer = lay, Height = 2.5 });
+            var rect = new LwPolyline();
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 100)) { Bulge = 0 });
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(20, 100)));
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(20, 120)));
+            rect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 120)));
+            rect.IsClosed = true; rect.Layer = lay;
+            d.ModelSpace.Entities.Add(rect);
+            var blk = new BlockRecord("NAT_WBLK");
+            blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(5, 0, 0)) { Layer = lay });
+            d.BlockRecords.Add(blk);
+            var unusedBlk = new BlockRecord("NAT_UNUSED_BLOCK");
+            unusedBlk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1, 1, 0)));
+            d.BlockRecords.Add(unusedBlk);
+            var ins = new Insert(blk) { InsertPoint = new XYZ(100, 100, 0), Layer = lay };
+            ins.Attributes.Add(new AttributeEntity { Tag = "A1", Value = "V1", InsertPoint = new XYZ(100, 101, 0), Height = 2 });
+            d.ModelSpace.Entities.Add(ins);
+            DwgWriter.Write(src, d);
+            byte[] srcBefore = File.ReadAllBytes(src);
+
+            string csv = Path.Combine(ndir, "extract.csv");
+            string json = Path.Combine(ndir, "extract.json");
+            var fields = new JArray("handle", "type", "layer", "length", "area", "perimeter", "text", "block_name", "attr:A1", "rotation_deg", "color");
+            var ex = DwgDataExtractor.Extract(new JObject
+            {
+                ["file_path"] = src, ["fields"] = fields, ["group_by"] = new JArray("type"),
+                ["output_csv_path"] = csv, ["output_json_path"] = json, ["csv_delimiter"] = ";"
+            });
+            int rowCount = ex.Value<int>("row_count");
+            Assert(rowCount >= 5, $"NAT05 extract must return all entities, got {rowCount}");
+            var rows = ex["rows"] as JArray;
+            Assert(rows != null && rows.OfType<JObject>().Any(r => r.Value<string>("type") == "TextEntity" && r.Value<string>("text") == "NOTE"),
+                "NAT05 extract text column mismatch");
+            Assert(rows.OfType<JObject>().Any(r => r.Value<string>("attr:A1") == "V1"), "NAT05 extract attribute column attr:A1 missing");
+            var lineRow = rows.OfType<JObject>().FirstOrDefault(r => r.Value<string>("type") == "Line");
+            Assert(lineRow != null && Math.Abs(lineRow.Value<double>("length") - 10) < 1e-6 && Math.Abs(lineRow.Value<double>("area")) < 1e-9,
+                "NAT05 Line length/area mismatch");
+            Assert(rows.OfType<JObject>().Any(r => r.Value<string>("type") == "Circle" && Math.Abs(r.Value<double>("area") - Math.PI * 100) < 1e-3),
+                "NAT05 Circle area mismatch");
+            Assert(rows.OfType<JObject>().Any(r => r.Value<string>("type") == "LwPolyline" && Math.Abs(r.Value<double>("area") - 400) < 1e-4 &&
+                                               Math.Abs(r.Value<double>("perimeter") - 80) < 1e-4), "NAT05 closed LwPolyline area/perimeter mismatch");
+            var groups = ex["groups"] as JArray;
+            Assert(groups != null && groups.OfType<JObject>().Any(g => g["key"]?.Value<string>("type") == "Line" && g.Value<int>("count") >= 1 &&
+                                                                    g.Value<double>("sum_length") >= 10), "NAT05 group_by type/sum_length missing");
+            Assert(groups.OfType<JObject>().Any(g => g["key"]?.Value<string>("type") == "Circle" && Math.Abs(g.Value<double>("sum_area") - Math.PI * 100) < 1e-2),
+                "NAT05 group_by sum_area missing");
+            Assert(File.Exists(csv) && File.Exists(json), "NAT05 CSV/JSON outputs must exist");
+            byte[] csvBytes = File.ReadAllBytes(csv);
+            Assert(csvBytes.Length >= 3 && csvBytes[0] == 0xEF && csvBytes[1] == 0xBB && csvBytes[2] == 0xBF, "NAT05 CSV must start with UTF-8 BOM");
+            string csvText = Encoding.UTF8.GetString(csvBytes, 3, csvBytes.Length - 3);
+            Assert(csvText.Contains("handle;type;layer;length;area;perimeter;text;block_name;attr:A1;rotation_deg;color\r\n"),
+                "NAT05 CSV header must use delimiter ';' and CRLF");
+            Assert(csvText.Contains("NOTE") && csvText.Contains("V1"), "NAT05 CSV must contain extracted text and attributes");
+            var jsonObj = JObject.Parse(File.ReadAllText(json, Encoding.UTF8));
+            Assert(jsonObj.Value<int>("row_count") == rowCount, "NAT05 output_json_path must contain full result");
+
+            var filtered = DwgDataExtractor.Extract(new JObject
+            {
+                ["file_path"] = src, ["entity_types"] = new JArray("Line"), ["layers"] = new JArray("NAT_LAYER")
+            });
+            Assert(filtered.Value<int>("row_count") == 1 && (filtered["rows"] as JArray)?.FirstOrDefault()?.Value<string>("type") == "Line",
+                "NAT05 entity_types/layers filters mismatch");
+            var bboxRows = DwgDataExtractor.Extract(new JObject
+            {
+                ["file_path"] = src, ["layout"] = "Model", ["bbox"] = new JArray(100, 40, 120, 60), ["fields"] = new JArray("type")
+            });
+            Assert(bboxRows.Value<int>("row_count") == 1 && (bboxRows["rows"] as JArray)?.FirstOrDefault()?.Value<string>("type") == "Circle",
+                "NAT05 bbox filter mismatch");
+
+            // --- WBLOCK by handles with base_point shift ---
+            var ldw = DwgHelpers.LoadDocument(src, new List<string>());
+            var lineEnt = ldw.ModelSpace.Entities.OfType<Line>().First(l => Math.Abs(l.StartPoint.X - 10) < 1e-6);
+            var textEnt = ldw.ModelSpace.Entities.OfType<TextEntity>().First(t => t.Value == "NOTE");
+            var insertEnt = ldw.ModelSpace.Entities.OfType<Insert>().First();
+            string wout = Path.Combine(ndir, "wblock_handles.dwg");
+            var wr = DwgWblockExporter.Export(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = wout,
+                ["handles"] = new JArray { DwgHelpers.FormatHandle(lineEnt.Handle), DwgHelpers.FormatHandle(textEnt.Handle), DwgHelpers.FormatHandle(insertEnt.Handle) },
+                ["base_point"] = new JArray(10, 0)
+            });
+            Assert(wr.Value<bool>("saved") && File.Exists(wout), "NAT05 WBLOCK by handles must save: " + wr);
+            Assert(wr.Value<int>("entities_count") == 3, $"NAT05 WBLOCK entities_count mismatch: {wr.Value<int>("entities_count")}");
+            var wd = DwgHelpers.LoadDocument(wout, new List<string>());
+            var wline = wd.ModelSpace.Entities.OfType<Line>().FirstOrDefault(l => Math.Abs(l.StartPoint.X) < 1e-6 && Math.Abs(l.EndPoint.X - 10) < 1e-6);
+            Assert(wline != null && Math.Abs(wline.StartPoint.Y) < 1e-6, "NAT05 WBLOCK must shift coordinates by base_point");
+            Assert(wd.ModelSpace.Entities.OfType<TextEntity>().Any(t => t.Value == "NOTE"), "NAT05 WBLOCK must copy text with style");
+            Assert(wd.TextStyles.Any(t => t.Name == "NAT_TEXT_STYLE"), "NAT05 WBLOCK must copy used text style");
+            Assert(wd.Layers.Any(l => l.Name == "NAT_LAYER") && !wd.Layers.Any(l => l.Name == "NAT_UNUSED_LAYER"),
+                "NAT05 WBLOCK must copy only used layers");
+            var wi = wd.ModelSpace.Entities.OfType<Insert>().FirstOrDefault();
+            Assert(wi != null && wi.Block != null && wi.Block.Name == "NAT_WBLK" && wi.Attributes.Any(a => a.Tag == "A1" && a.Value == "V1"),
+                "NAT05 WBLOCK must copy block definition and attributes");
+            Assert(wd.BlockRecords.Any(b => b.Name == "NAT_WBLK") && !wd.BlockRecords.Any(b => b.Name == "NAT_UNUSED_BLOCK"),
+                "NAT05 WBLOCK must copy only used block definitions");
+            Assert(wd.LineTypes.Any(l => l.Name == "Continuous"), "NAT05 WBLOCK must keep built-in line types");
+
+            // --- WBLOCK by bbox with circle shift ---
+            string bout = Path.Combine(ndir, "wblock_bbox.dwg");
+            var br = DwgWblockExporter.Export(new JObject
+            {
+                ["file_path"] = src, ["output_path"] = bout,
+                ["bbox"] = new JArray(100, 40, 120, 60), ["base_point"] = new JArray(100, 50)
+            });
+            Assert(br.Value<bool>("saved"), "NAT05 WBLOCK by bbox must save");
+            var bd = DwgHelpers.LoadDocument(bout, new List<string>());
+            var bc = bd.ModelSpace.Entities.OfType<Circle>().FirstOrDefault();
+            Assert(bc != null && Math.Abs(bc.Center.X - 10) < 1e-6 && Math.Abs(bc.Center.Y) < 1e-6 && Math.Abs(bc.Radius - 10) < 1e-6,
+                "NAT05 WBLOCK bbox circle shift mismatch");
+
+            // negative: unknown handles/no selection must fail explicitly
+            bool noSelThrew = false;
+            try
+            {
+                DwgWblockExporter.Export(new JObject { ["file_path"] = src, ["output_path"] = Path.Combine(ndir, "wblock_bad.dwg"), ["handles"] = new JArray("DEAD") });
+            }
+            catch (ArgumentException) { noSelThrew = true; }
+            Assert(noSelThrew, "NAT05 WBLOCK must reject selection that resolves to zero entities");
+            Assert(File.ReadAllBytes(src).SequenceEqual(srcBefore), "NAT05 extract/wblock must keep source untouched");
+        }
+
+        // ======================= NAT06: .lin/.pat, linetype rendering, XCLIP =======================
+        private static void CheckNat06PatternsAndXclip(string dir, Action<bool, string> Assert)
+        {
+            string ndir = Path.Combine(dir, "nat06");
+            Directory.CreateDirectory(ndir);
+            string linFile = Path.Combine(ndir, "sample.lin");
+            File.WriteAllText(linFile,
+                "; NAT06 sample linetypes\r\n" +
+                "*DASHED,Dashed __ __ __\r\n" +
+                "A,12,-3\r\n" +
+                "*DASHDOT,Dash dot __ . __ .\r\n" +
+                "A,12,-3,0,-3\r\n", new UTF8Encoding(false));
+            var li = DwgPatternParser.InspectFile(linFile);
+            Assert(li.Value<string>("format") == "lin" && li.Value<int>("count") == 2, "NAT06 .lin parser must find 2 linetypes");
+            var lArr = li["linetypes"] as JArray;
+            var dashdot = lArr.OfType<JObject>().FirstOrDefault(x => x.Value<string>("name") == "DASHDOT");
+            Assert(dashdot != null && dashdot["pattern"] is JArray && ((JArray)dashdot["pattern"]).Count == 4 &&
+                   ((JArray)dashdot["pattern"]).Select(v => v.Value<double>()).SequenceEqual(new[] { 12.0, -3.0, 0.0, -3.0 }),
+                "NAT06 .lin DASHDOT pattern mismatch");
+            string linOut = Path.Combine(ndir, "generated.lin");
+            var lExp = DwgPatternParser.Export(new JObject
+            {
+                ["output_path"] = linOut, ["format"] = "lin", ["linetypes"] = new JArray(lArr)
+            });
+            Assert(lExp.Value<bool>("saved") && lExp.Value<int>("count") == 2, "NAT06 .lin export must save");
+            byte[] lBytes = File.ReadAllBytes(linOut);
+            string lText = Encoding.UTF8.GetString(lBytes);
+            Assert(lText.Contains("*DASHED,Dashed __ __ __\r\nA,12,-3\r\n") && !lText.Replace("\r\n", "").Contains("\n"),
+                "NAT06 .lin export must use CRLF");
+            Assert(DwgPatternParser.InspectFile(linOut).Value<int>("count") == 2, "NAT06 exported .lin must roundtrip");
+
+            string patFile = Path.Combine(ndir, "sample.pat");
+            File.WriteAllText(patFile,
+                "; NAT06 sample patterns\r\n" +
+                "*NAT_ANSI31,ANSI iron\r\n" +
+                "45,0,0,0,0.5\r\n" +
+                "45,0.5,0,0,0.5\r\n" +
+                "*NAT_DOTS,Dots\r\n" +
+                "0,0,0,1,1,0,-1\r\n", new UTF8Encoding(false));
+            var pi = DwgPatternParser.InspectFile(patFile);
+            Assert(pi.Value<string>("format") == "pat" && pi.Value<int>("count") == 2, "NAT06 .pat parser must find 2 patterns");
+            var patArr = pi["patterns"] as JArray;
+            var dots = patArr.OfType<JObject>().FirstOrDefault(x => x.Value<string>("name") == "NAT_DOTS");
+            Assert(dots != null && ((JArray)dots["lines"]).Count == 1 &&
+                   ((((JArray)dots["lines"])[0] as JObject)?["dashes"] as JArray)?.Select(v => v.Value<double>()).SequenceEqual(new[] { 0.0, -1.0 }) == true,
+                "NAT06 .pat DOTS line/dashes mismatch");
+            string patOut = Path.Combine(ndir, "generated.pat");
+            var pExp = DwgPatternParser.Export(new JObject
+            {
+                ["output_path"] = patOut, ["format"] = "pat", ["patterns"] = new JArray(patArr)
+            });
+            Assert(pExp.Value<bool>("saved") && pExp.Value<int>("count") == 2, "NAT06 .pat export must save");
+            string pText = File.ReadAllText(patOut, Encoding.UTF8);
+            Assert(pText.Contains("*NAT_DOTS,Dots\r\n0,0,0,1,1,0,-1\r\n") && !pText.Replace("\r\n", "").Contains("\n"),
+                "NAT06 .pat export must use CRLF and preserve lines");
+            Assert(DwgPatternParser.InspectFile(patOut).Value<int>("count") == 2, "NAT06 exported .pat must roundtrip");
+
+            // Import .lin into DWG via manage_tables + render dashed line in PNG/SVG.
+            string baseDwg = Path.Combine(ndir, "line_base.dwg");
+            {
+                var d0 = new CadDocument(ACadVersion.AC1032);
+                d0.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(10, 0, 0)));
+                DwgWriter.Write(baseDwg, d0);
+            }
+            string ltDwg = Path.Combine(ndir, "line_dashdot.dwg");
+            var ltImport = DwgTableManager.Manage(new JObject
+            {
+                ["file_path"] = baseDwg, ["output_path"] = ltDwg, ["action"] = "upsert_style", ["table"] = "linetype",
+                ["lin_file_path"] = linFile, ["name"] = "DASHDOT"
+            });
+            Assert(ltImport.Value<bool>("saved"), "NAT06 manage_tables must import DASHDOT from .lin: " + ltImport);
+            var ltd = DwgHelpers.LoadDocument(ltDwg, new List<string>());
+            var importedLt = ltd.LineTypes.FirstOrDefault(l => l.Name == "DASHDOT");
+            Assert(importedLt != null && importedLt.Segments != null && importedLt.Segments.Count() == 4,
+                "NAT06 imported DASHDOT linetype must have 4 segments (incl. zero dot)");
+            // Add a long line using the imported linetype, colour black, wide enough for visible gaps.
+            var line = ltd.ModelSpace.Entities.OfType<Line>().First();
+            line.StartPoint = new XYZ(0, 0, 0); line.EndPoint = new XYZ(1000, 0, 0);
+            line.LineType = importedLt; line.Color = new ACadSharp.Color((short)7); line.LineWeight = LineWeightType.W100;
+            string dashDwg = Path.Combine(ndir, "dash_line.dwg");
+            DwgWriter.Write(dashDwg, ltd);
+            string svgOut = Path.Combine(ndir, "dash_preview.svg");
+            var svg = DwgRenderer.ExportVector(new JObject
+            {
+                ["file_path"] = dashDwg, ["format"] = "svg", ["output_path"] = svgOut,
+                ["layouts"] = new JArray("Model"), ["plot_style"] = "color"
+            });
+            Assert(File.Exists(svgOut) && File.ReadAllText(svgOut, Encoding.UTF8).Contains("stroke-dasharray="),
+                "NAT06 SVG export must contain stroke-dasharray for DASHDOT linetype");
+            // PNG: count dark pixels for continuous vs dashed same geometry.
+            string contDwg = Path.Combine(ndir, "continuous_line.dwg");
+            var cdoc = DwgHelpers.LoadDocument(dashDwg, new List<string>());
+            var cl = cdoc.ModelSpace.Entities.OfType<Line>().First();
+            cl.LineType = cdoc.LineTypes.First(l => l.Name == "Continuous");
+            DwgWriter.Write(contDwg, cdoc);
+            string rd = Path.Combine(ndir, "render_dash"), rc = Path.Combine(ndir, "render_cont");
+            Directory.CreateDirectory(rd); Directory.CreateDirectory(rc);
+            string pngDash = DwgRenderer.Render(new JObject { ["file_path"] = dashDwg, ["layout"] = "Model", ["output_dir"] = rd, ["max_px"] = 800 })
+                .Value<JArray>("images")?.FirstOrDefault()?.Value<string>("image_path");
+            string pngCont = DwgRenderer.Render(new JObject { ["file_path"] = contDwg, ["layout"] = "Model", ["output_dir"] = rc, ["max_px"] = 800 })
+                .Value<JArray>("images")?.FirstOrDefault()?.Value<string>("image_path");
+            int Dark(string png)
+            {
+                using var bmp = SKBitmap.Decode(png);
+                int cnt = 0;
+                for (int y = 0; y < bmp.Height; y++) for (int x = 0; x < bmp.Width; x++)
+                {
+                    var p = bmp.GetPixel(x, y);
+                    if (p.Red < 160 && p.Green < 160 && p.Blue < 160) cnt++;
+                }
+                return cnt;
+            }
+            Assert(!string.IsNullOrEmpty(pngDash) && !string.IsNullOrEmpty(pngCont) && File.Exists(pngDash) && File.Exists(pngCont), "NAT06 PNG renders failed");
+            int darkDash = Dark(pngDash), darkCont = Dark(pngCont);
+            Assert(darkDash > 50 && darkDash < darkCont * 0.92, $"NAT06 PNG dashed line must have visible gaps (dark dashed={darkDash}, continuous={darkCont})");
+
+            // --- XCLIP render clip test on an internal block Insert ---
+            string clipDwg = Path.Combine(ndir, "xclip_block.dwg");
+            var cd = new CadDocument(ACadVersion.AC1032);
+            var clipBlk = new BlockRecord("NAT_CLIP_BLK");
+            clipBlk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)) { LineWeight = LineWeightType.W100 });
+            cd.BlockRecords.Add(clipBlk);
+            var clipIns = new Insert(clipBlk) { InsertPoint = new XYZ(0, 0, 0) };
+            cd.ModelSpace.Entities.Add(clipIns);
+            clipIns.SpatialFilter = new SpatialFilter
+            {
+                BoundaryPoints = new List<XY> { new XY(0, 0), new XY(30, 0), new XY(30, 30), new XY(0, 30) },
+                DisplayBoundary = true
+            };
+            DwgWriter.Write(clipDwg, cd);
+            string clipFullDwg = Path.Combine(ndir, "xclip_block_unclipped.dwg");
+            var cfull = DwgHelpers.LoadDocument(clipDwg, new List<string>());
+            var cfullIns = cfull.ModelSpace.Entities.OfType<Insert>().First();
+            if (cfullIns.XDictionary != null) cfullIns.XDictionary.Remove("ACAD_FILTER");
+            DwgWriter.Write(clipFullDwg, cfull);
+            string rclip = Path.Combine(ndir, "render_clip"), rfull = Path.Combine(ndir, "render_full");
+            Directory.CreateDirectory(rclip); Directory.CreateDirectory(rfull);
+            string clipPng = DwgRenderer.Render(new JObject { ["file_path"] = clipDwg, ["layout"] = "Model", ["output_dir"] = rclip, ["max_px"] = 500 })
+                .Value<JArray>("images")?.FirstOrDefault()?.Value<string>("image_path");
+            string fullPng = DwgRenderer.Render(new JObject { ["file_path"] = clipFullDwg, ["layout"] = "Model", ["output_dir"] = rfull, ["max_px"] = 500 })
+                .Value<JArray>("images")?.FirstOrDefault()?.Value<string>("image_path");
+            int darkClip = Dark(clipPng), darkFull = Dark(fullPng);
+            Assert(darkClip > 0 && darkFull > darkClip, $"NAT06 XCLIP render must clip geometry (clipped dark={darkClip}, full={darkFull})");
+            string clipSvg = Path.Combine(ndir, "xclip_preview.svg");
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = clipDwg, ["format"] = "svg", ["output_path"] = clipSvg, ["layouts"] = new JArray("Model") });
+            Assert(File.Exists(clipSvg) && File.ReadAllText(clipSvg, Encoding.UTF8).Contains("clipPath"),
+                "NAT06 SVG export of XCLIP insert must contain clipPath");
         }
 
         private static string EncodeStepUnicode(string text)

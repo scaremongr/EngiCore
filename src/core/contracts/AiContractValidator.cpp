@@ -19,7 +19,10 @@ const QSet<QString> &allowedDwgModifyActions()
         QStringLiteral("clip_to_polygon"), QStringLiteral("trim_to_polygon"), QStringLiteral("clip"),
         QStringLiteral("match_properties"), QStringLiteral("clone_style"), QStringLiteral("resolve_overlaps"),
         QStringLiteral("attach_xref"), QStringLiteral("bind_xref"), QStringLiteral("detach_xref"), QStringLiteral("fix_xref_paths"),
-        QStringLiteral("run_script"), QStringLiteral("cad_script"), QStringLiteral("script")
+        QStringLiteral("run_script"), QStringLiteral("cad_script"), QStringLiteral("script"),
+        QStringLiteral("explode"), QStringLiteral("burst"), QStringLiteral("join"), QStringLiteral("pedit_join"),
+        QStringLiteral("fillet"), QStringLiteral("chamfer"), QStringLiteral("trim"), QStringLiteral("extend"),
+        QStringLiteral("align")
     };
     return kActions;
 }

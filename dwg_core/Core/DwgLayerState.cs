@@ -865,6 +865,95 @@ namespace AiDwgCore.Core
             return outObj;
         }
 
+        /// <summary>
+        /// NAT04: store the named layer state as XRecord inside the ACAD_LAYERSTATES dictionary
+        /// of the layer table extension dictionary (same structure AutoCAD uses).
+        /// </summary>
+        private static void WriteLayerStateDictionary(CadDocument doc, StateData state, List<string> warnings,
+            out int writtenLayers, out string error)
+        {
+            writtenLayers = 0;
+            error = "";
+            try
+            {
+                CadDictionary ext = doc.Layers.XDictionary;
+                if (ext == null)
+                {
+                    ext = doc.Layers.CreateExtendedDictionary();
+                }
+                if (ext == null)
+                {
+                    error = "ACadSharp не смог создать extension dictionary таблицы слоёв.";
+                    return;
+                }
+                CadDictionary lsDict = null;
+                if (ext.ContainsKey("ACAD_LAYERSTATES"))
+                {
+                    try { lsDict = ext.GetEntry<CadDictionary>("ACAD_LAYERSTATES"); } catch { }
+                }
+                if (lsDict == null)
+                {
+                    foreach (var o in ext)
+                    {
+                        var d = o as CadDictionary;
+                        if (d != null && d.Name != null &&
+                            (d.Name.Equals("ACAD_LAYERSTATES", StringComparison.OrdinalIgnoreCase) ||
+                             d.Name.Equals("ACAD_LAYERSTATE", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            lsDict = d;
+                            break;
+                        }
+                    }
+                }
+                if (lsDict == null)
+                {
+                    lsDict = new CadDictionary("ACAD_LAYERSTATES");
+                    ext.Add(lsDict);
+                }
+                if (lsDict.ContainsKey(state.Name))
+                    lsDict.Remove(state.Name);
+                var xr = new XRecord(state.Name);
+                xr.CreateEntry(91, state.Mask);
+                xr.CreateEntry(301, state.Description ?? "");
+                xr.CreateEntry(290, state.Hidden ? 1 : 0);
+                xr.CreateEntry(302, state.CurrentLayer ?? "");
+                foreach (var saved in state.Layers)
+                {
+                    Layer layer = doc.Layers.FirstOrDefault(l => l != null && l.Name.Equals(saved.Name, StringComparison.OrdinalIgnoreCase));
+                    if (layer == null) continue;
+                    int flags = 0;
+                    if (!saved.On) flags |= 1;
+                    if (saved.Frozen) flags |= 2;
+                    if (saved.Locked) flags |= 4;
+                    if (saved.Plot) flags |= 8;
+                    if (saved.NewViewportFrozen) flags |= 16;
+                    LineType lt = null;
+                    if (!string.IsNullOrEmpty(saved.LineType))
+                        lt = doc.LineTypes.FirstOrDefault(x => x != null && x.Name.Equals(saved.LineType, StringComparison.OrdinalIgnoreCase));
+                    if (lt == null) lt = layer.LineType;
+                    xr.CreateEntry(330, layer);
+                    xr.CreateEntry(90, flags);
+                    xr.CreateEntry(62, (short)Math.Max(1, Math.Min(255, saved.ColorIndex)));
+                    if (saved.TrueColor.HasValue)
+                        xr.CreateEntry(92, unchecked((int)(0xC2000000u | (uint)(saved.TrueColor.Value & 0xFFFFFF))));
+                    xr.CreateEntry(370, (short)saved.LineWeight);
+                    if (lt != null) xr.CreateEntry(331, lt);
+                    xr.CreateEntry(1, string.IsNullOrEmpty(saved.PlotStyle)
+                        ? "Color_" + Math.Max(1, saved.ColorIndex).ToString(CultureInfo.InvariantCulture)
+                        : saved.PlotStyle);
+                    if (saved.Transparency > 0)
+                        xr.CreateEntry(440, PercentToRaw(saved.Transparency));
+                    writtenLayers++;
+                }
+                lsDict.Add(xr);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                warnings.Add("ACAD_LAYERSTATES: " + ex.Message);
+            }
+        }
+
         public static JObject ApplyLayerState(JObject req)
         {
             string srcPath = GetStr(req, "file_path", "input_path", "dwg_path", "source_path");
@@ -1032,6 +1121,16 @@ namespace AiDwgCore.Core
                 catch (Exception ex) { warnings.Add("current_layer: " + ex.Message); }
             }
 
+            bool saveIntoDictionary = ToBool(req["save_into_dwg_dictionary"] ?? req["save_to_dwg_dictionary"] ?? req["save_into_dwg"], false);
+            bool dictionarySaved = false;
+            string dictionaryError = "";
+            int dictionaryLayers = 0;
+            if (saveIntoDictionary && !parseOnly)
+            {
+                WriteLayerStateDictionary(doc, state, warnings, out dictionaryLayers, out dictionaryError);
+                dictionarySaved = string.IsNullOrEmpty(dictionaryError);
+            }
+
             if (parseOnly)
             {
                 return new JObject
@@ -1045,12 +1144,15 @@ namespace AiDwgCore.Core
                     ["unmatched_layers"] = unmatched,
                     ["changes_count"] = changes.Count,
                     ["changes"] = changes,
+                    ["dictionary_saved"] = false,
+                    ["dictionary_layers_count"] = 0,
+                    ["dictionary_error"] = dictionaryError,
                     ["skipped_properties"] = new JArray(skippedProps.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
                     ["parser_warnings"] = new JArray(warnings)
                 };
             }
 
-            if (changes.Count == 0 && !currentLayerChanged)
+            if (changes.Count == 0 && !currentLayerChanged && !dictionarySaved)
             {
                 return new JObject
                 {
@@ -1063,6 +1165,9 @@ namespace AiDwgCore.Core
                     ["unmatched_layers"] = unmatched,
                     ["changes_count"] = 0,
                     ["changes"] = changes,
+                    ["dictionary_saved"] = false,
+                    ["dictionary_layers_count"] = dictionaryLayers,
+                    ["dictionary_error"] = dictionaryError,
                     ["skipped_properties"] = new JArray(skippedProps.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
                     ["has_proxies"] = proxies.HasProxies,
                     ["parser_warnings"] = new JArray(warnings)
@@ -1086,6 +1191,9 @@ namespace AiDwgCore.Core
                 ["changes"] = changes,
                 ["current_layer_changed"] = currentLayerChanged,
                 ["current_layer"] = doc.Header?.CurrentLayerName ?? "",
+                ["dictionary_saved"] = dictionarySaved,
+                ["dictionary_layers_count"] = dictionaryLayers,
+                ["dictionary_error"] = dictionaryError,
                 ["skipped_properties"] = new JArray(skippedProps.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
                 ["has_proxies"] = proxies.HasProxies,
                 ["parser_warnings"] = new JArray(warnings)

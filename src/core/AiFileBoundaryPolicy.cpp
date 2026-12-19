@@ -149,7 +149,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         "file_path", "input_path", "file_path_old", "file_path_new",
         "file_old", "file_new", "folder_path", "template_path",
         "base_file_path", "library_path", "organization_logo_path",
-        "accoreconsole_path"
+        "accoreconsole_path", "las_path", "plot_style_path", "lin_file_path", "lin_path"
     };
     for (const char *rk : kTopReadKeys) {
         const QString k = QLatin1String(rk);
@@ -163,7 +163,8 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         "output_xlsx", "output_docx", "output_annotated_dwg",
         "annotate_output_path", "output_revcloud_path", "output_spec_dwg",
         "output_merged_dwg", "export_report_xlsx", "export_report_docx",
-        "report_xlsx_path", "report_docx_path", "output_dir", "target_path"
+        "report_xlsx_path", "report_docx_path", "output_dir", "target_path",
+        "output_zip_path", "output_csv_path", "output_json_path"
     };
     for (const char *wk : kWriteKeys) {
         const QString k = QLatin1String(wk);
@@ -172,7 +173,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         }
     }
 
-    for (const char *arrKey : {"file_paths", "files", "sources", "drawings", "xrefs"}) {
+    for (const char *arrKey : {"file_paths", "files", "sources", "drawings", "xrefs", "include_files"}) {
         const QString k = QLatin1String(arrKey);
         if (!obj.value(k).isArray()) continue;
         const QJsonArray arr = obj.value(k).toArray();

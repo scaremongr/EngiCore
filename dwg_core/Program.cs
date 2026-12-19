@@ -153,6 +153,22 @@ namespace AiDwgCore
                     return DwgLayerState.InspectLayerState(req);
                 case "apply_layer_state":
                     return DwgLayerState.ApplyLayerState(req);
+                case "inspect_plot_style":
+                    return DwgPlotStyleTable.Inspect(req);
+                case "export_plot_style":
+                    return DwgPlotStyleTable.Export(req);
+                case "etransmit_package":
+                    return DwgEtransmitPackager.Package(req);
+                case "manage_tables":
+                    return DwgTableManager.Manage(req);
+                case "extract_data":
+                    return DwgDataExtractor.Extract(req);
+                case "wblock_export":
+                    return DwgWblockExporter.Export(req);
+                case "inspect_cad_pattern":
+                    return DwgPatternParser.Inspect(req);
+                case "export_cad_pattern":
+                    return DwgPatternParser.Export(req);
                 case "create_sample":
                     return DwgEditor.CreateSelfTestSample(req);
 
