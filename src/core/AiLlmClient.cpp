@@ -742,6 +742,69 @@ bool AiLlmClient::isUnsupportedReasoningError(const QString &errorText)
            low.contains("ошибка api");
 }
 
+bool AiLlmClient::looksLikePrematureToolDrop(const QString &assistantText)
+{
+    const QString trimmed = assistantText.trimmed();
+    if (trimmed.isEmpty() || trimmed.size() > 700) {
+        return false;
+    }
+
+    const QString tail = trimmed.right(200);
+    if (tail.contains(QLatin1Char('?'))) {
+        return false;
+    }
+
+    static const QRegularExpression kHeadingRe(
+        QStringLiteral("^#{1,3}\\s"),
+        QRegularExpression::MultilineOption);
+    if (kHeadingRe.match(trimmed).hasMatch() || trimmed.contains(QStringLiteral("\n|"))) {
+        return false;
+    }
+
+    static const QRegularExpression kListLineRe(QStringLiteral("^\\s*([-*•]|\\d+[.)])\\s+"));
+    const QStringList lines = trimmed.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    int listLines = 0;
+    QString lastNonEmptyLine;
+    for (const QString &ln : lines) {
+        const QString t = ln.trimmed();
+        if (t.isEmpty()) continue;
+        if (kListLineRe.match(t).hasMatch()) ++listLines;
+        lastNonEmptyLine = t;
+    }
+    if (listLines >= 3 || lastNonEmptyLine.isEmpty()) {
+        return false;
+    }
+
+    static const QRegularExpression kSentenceSplitRe(QStringLiteral("[.!?]+\\s+"));
+    const QStringList sentences = lastNonEmptyLine.split(kSentenceSplitRe, Qt::SkipEmptyParts);
+    QString lastSentence = sentences.isEmpty() ? lastNonEmptyLine : sentences.last().trimmed();
+    while (!lastSentence.isEmpty()) {
+        const QChar ch = lastSentence.back();
+        if (ch == QLatin1Char('.') || ch == QChar(0x2026) || ch == QLatin1Char(':') || ch.isSpace()) {
+            lastSentence.chop(1);
+        } else {
+            break;
+        }
+    }
+    if (lastSentence.isEmpty()) {
+        return false;
+    }
+
+    static const QRegularExpression::PatternOptions kRxOpts =
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption;
+    static const QRegularExpression kDoneRe(
+        QStringLiteral("\\b(готово|готов[аоы]?|выполнено|завершено|сформирован[аоы]?|создан[аоы]?|сохран[её]н[аоы]?|итог|резюме|done|completed|finished|saved)\\b"),
+        kRxOpts);
+    if (kDoneRe.match(lastSentence).hasMatch()) {
+        return false;
+    }
+
+    static const QRegularExpression kActionPromiseRe(
+        QStringLiteral("\\b(формирую|создаю|запускаю|выполняю|собираю|генерирую|строю|проверяю|исправляю|пересобираю|обновляю|сохраняю|экспортирую|подготавливаю|приступаю\\s+к|перехожу\\s+к|начинаю\\s+(формировать|создавать|собирать|строить|генерировать)|сейчас\\s+(сформирую|создам|запущу|выполню|соберу|построю|исправлю|сохраню|проверю|сгенерирую|экспортирую)|generating|creating|building|running|executing|exporting|saving|fixing|now\\s+(i\\s+will|i'll|let\\s+me)\\s+(generate|create|build|run|execute|export|save|fix|call))\\b"),
+        kRxOpts);
+    return kActionPromiseRe.match(lastSentence).hasMatch();
+}
+
 bool AiLlmClient::isTransientHttpError(int statusCode, const QByteArray &body)
 {
     if (statusCode == 408 || statusCode == 502 || statusCode == 503 || statusCode == 504 || statusCode == 529) {

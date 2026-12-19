@@ -748,22 +748,27 @@ namespace AiDwgCore.Builder
 
         public static void TranslateEntity2D(Entity ent, double dx, double dy)
         {
-            if (ent == null || (Math.Abs(dx) < 1e-12 && Math.Abs(dy) < 1e-12)) return;
+            TranslateEntity(ent, new XYZ(dx, dy, 0));
+        }
+
+        public static void TranslateEntity(Entity ent, XYZ delta)
+        {
+            if (ent == null || (Math.Abs(delta.X) < 1e-12 && Math.Abs(delta.Y) < 1e-12 && Math.Abs(delta.Z) < 1e-12)) return;
             if (ent is Insert ins)
             {
-                ins.InsertPoint = new XYZ(ins.InsertPoint.X + dx, ins.InsertPoint.Y + dy, ins.InsertPoint.Z);
+                ins.InsertPoint = new XYZ(ins.InsertPoint.X + delta.X, ins.InsertPoint.Y + delta.Y, ins.InsertPoint.Z + delta.Z);
                 if (ins.Attributes != null)
                 {
                     foreach (var att in ins.Attributes)
                     {
                         if (att == null) continue;
-                        att.InsertPoint = new XYZ(att.InsertPoint.X + dx, att.InsertPoint.Y + dy, att.InsertPoint.Z);
-                        att.AlignmentPoint = new XYZ(att.AlignmentPoint.X + dx, att.AlignmentPoint.Y + dy, att.AlignmentPoint.Z);
+                        att.InsertPoint = new XYZ(att.InsertPoint.X + delta.X, att.InsertPoint.Y + delta.Y, att.InsertPoint.Z + delta.Z);
+                        att.AlignmentPoint = new XYZ(att.AlignmentPoint.X + delta.X, att.AlignmentPoint.Y + delta.Y, att.AlignmentPoint.Z + delta.Z);
                     }
                 }
                 return;
             }
-            ent.ApplyTransform(Transform.CreateTranslation(new XYZ(dx, dy, 0)));
+            ent.ApplyTransform(Transform.CreateTranslation(delta));
         }
 
         public static void RotateEntity2D(Entity ent, double cx, double cy, double angleDeg)

@@ -279,6 +279,7 @@ private slots:
     void testDlpPrivacyShieldStandalone();
     void testCronScheduleStandalone();
     void testLoopGuardAndNormalization();
+    void testPrematureToolDropDetection();
     void testToolAccessPolicyMatrixAndR17();
     void testFileBoundaryPolicyAndOwnedCleanup();
     void testA07OoxmlDocxXlsxReadingAndSafety();
@@ -12915,6 +12916,31 @@ void tst_AiCore::testQuota03ToolCatalogBudgetAndDigests()
         QVERIFY(res.value(QStringLiteral("warnings")).toArray().size() <= 30);
         QVERIFY(!res.contains(QStringLiteral("unused_blob")));
     }
+}
+
+void tst_AiCore::testPrematureToolDropDetection()
+{
+    // Positive cases: model announces next action without emitting tool calls.
+    QVERIFY(AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Данные ВОР получены (53 элемента, 12 помещений, 156,78 м²). "
+                       "Формирую ведомость объёмов с живыми формулами.")));
+    QVERIFY(AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Сейчас запущу build_excel_pro для выгрузки ведомости...")));
+    QVERIFY(AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Приступаю к созданию пояснительной записки.")));
+    QVERIFY(AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Now I'll generate the Excel BOQ spreadsheet.")));
+
+    // Negative cases: completed summaries, questions, structured reports, empty/long text.
+    QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Готово! Ведомость объёмов сформирована и сохранена в папке проекта.")));
+    QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Формирую ведомость — подскажите, какой формат листа выбрать?")));
+    QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Итог работы:\n1. Собраны чертежи\n2. Проверен IFC\n3. Сформирован PDF")));
+    QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(QString()));
+    QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(
+        QStringLiteral("Формирую ведомость. ") + QString(750, QLatin1Char('a'))));
 }
 
 QTEST_MAIN(tst_AiCore)

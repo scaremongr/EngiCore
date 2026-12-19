@@ -4943,6 +4943,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             CheckInsertNonUniformScaleAndAttrMove(dir, Assert);
             passed.Add("fix_insert_nonuniform_scale_and_attribute_move");
 
+            CheckMoveAliasesAndScriptInPlaceModified(dir, Assert);
+            passed.Add("fix_move_aliases_copy_and_script_inplace_modified");
+
             swTotal.Stop();
             return new JObject
             {
@@ -6849,6 +6852,173 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             var sIns = dScript.ModelSpace.Entities.OfType<Insert>().FirstOrDefault(i => i.Block?.Name == "AR_WINDOW_ELEV");
             Assert(sIns != null && Math.Abs(sIns.XScale - 3000) < 1e-3 && Math.Abs(sIns.YScale - 700) < 1e-3,
                 $"cad_script AR_WINDOW_ELEV scale mismatch: xs={sIns?.XScale} ys={sIns?.YScale}");
+        }
+
+        // ======================= Move/Copy aliases + Centered Attribute + Script in-place modified =======================
+        private static void CheckMoveAliasesAndScriptInPlaceModified(string dir, Action<bool, string> Assert)
+        {
+            string fdir = Path.Combine(dir, "move_aliases_script");
+            Directory.CreateDirectory(fdir);
+            string src = Path.Combine(fdir, "src.dwg");
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var blk = new BlockRecord("ROOM_TAG_FIX");
+            blk.Entities.Add(new Circle(XYZ.Zero, 15));
+            blk.Entities.Add(new AttributeDefinition
+            {
+                Tag = "NUM",
+                Value = "000",
+                InsertPoint = new XYZ(4, 3, 0),
+                AlignmentPoint = new XYZ(12, 8, 0),
+                HorizontalAlignment = TextHorizontalAlignment.Center,
+                VerticalAlignment = TextVerticalAlignmentType.Middle,
+                Height = 2.5
+            });
+            doc.BlockRecords.Add(blk);
+            var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(100, 200, 0), doc.Layers["0"], 1.0, 1.0, 0.0,
+                new Dictionary<string, string> { ["NUM"] = "104" });
+            // Ensure AlignmentPoint is non-zero and explicitly set for the test.
+            var origAtt = ins.Attributes.First(a => a.Tag == "NUM");
+            origAtt.HorizontalAlignment = TextHorizontalAlignment.Center;
+            origAtt.VerticalAlignment = TextVerticalAlignmentType.Middle;
+            origAtt.InsertPoint = new XYZ(104, 203, 0);
+            origAtt.AlignmentPoint = new XYZ(112, 208, 0);
+            doc.ModelSpace.Entities.Add(ins);
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)));
+            var ws = new List<string>();
+            DwgHelpers.SaveDocument(doc, src, ws, overwriteExisting: true);
+
+            // 1. Move with delta_mm and delta_x/delta_y aliases shifts InsertPoint, att.InsertPoint, AND att.AlignmentPoint.
+            string moved = Path.Combine(fdir, "moved.dwg");
+            var mvRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = src,
+                ["output_path"] = moved,
+                ["operations"] = new JArray
+                {
+                    new JObject { ["action"] = "move", ["block_name"] = "ROOM_TAG_FIX", ["delta_mm"] = new JArray(50, -30) },
+                    new JObject { ["action"] = "move", ["block_name"] = "ROOM_TAG_FIX", ["delta_x"] = 10, ["delta_y"] = 20 }
+                }
+            });
+            Assert(mvRes.Value<bool>("saved"), "move with delta_mm/delta_x/delta_y must save: " + mvRes);
+            Assert(!mvRes.Value<bool>("no_effective_changes"), "move with aliases must report effective changes: " + mvRes);
+            var dMoved = DwgHelpers.LoadDocument(moved, ws);
+            var insMoved = dMoved.ModelSpace.Entities.OfType<Insert>().First(i => i.Block?.Name == "ROOM_TAG_FIX");
+            Assert(Math.Abs(insMoved.InsertPoint.X - 160) < 1e-4 && Math.Abs(insMoved.InsertPoint.Y - 190) < 1e-4,
+                $"moved InsertPoint mismatch: {insMoved.InsertPoint}");
+            var attMoved = insMoved.Attributes.First(a => a.Tag == "NUM");
+            Assert(Math.Abs(attMoved.InsertPoint.X - 164) < 1e-4 && Math.Abs(attMoved.InsertPoint.Y - 193) < 1e-4,
+                $"moved att.InsertPoint mismatch: {attMoved.InsertPoint}");
+            Assert(Math.Abs(attMoved.AlignmentPoint.X - 172) < 1e-4 && Math.Abs(attMoved.AlignmentPoint.Y - 198) < 1e-4,
+                $"moved att.AlignmentPoint mismatch: {attMoved.AlignmentPoint}");
+
+            // 2. Copy with delta_mm shifts cloned Insert and its attribute AlignmentPoint.
+            string copied = Path.Combine(fdir, "copied.dwg");
+            var cpRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = moved,
+                ["output_path"] = copied,
+                ["operations"] = new JArray
+                {
+                    new JObject { ["action"] = "copy", ["block_name"] = "ROOM_TAG_FIX", ["delta_mm"] = new JArray(200, 100) }
+                }
+            });
+            Assert(cpRes.Value<bool>("saved"), "copy with delta_mm must save: " + cpRes);
+            var dCopied = DwgHelpers.LoadDocument(copied, ws);
+            var clones = dCopied.ModelSpace.Entities.OfType<Insert>().Where(i => i.Block?.Name == "ROOM_TAG_FIX").ToList();
+            Assert(clones.Count == 2, $"expected 2 ROOM_TAG_FIX inserts after copy, got {clones.Count}");
+            var cloneIns = clones.FirstOrDefault(i => Math.Abs(i.InsertPoint.X - 360) < 1e-4 && Math.Abs(i.InsertPoint.Y - 290) < 1e-4);
+            Assert(cloneIns != null, "cloned Insert not at expected (360, 290)");
+            var cloneAtt = cloneIns.Attributes.First(a => a.Tag == "NUM");
+            Assert(Math.Abs(cloneAtt.AlignmentPoint.X - 372) < 1e-4 && Math.Abs(cloneAtt.AlignmentPoint.Y - 298) < 1e-4,
+                $"copied att.AlignmentPoint mismatch: {cloneAtt.AlignmentPoint}");
+
+            // 3. cad_script in-place move/rotate/scale/mirror must set EntitiesModified and save DWG.
+            string scMove = Path.Combine(fdir, "sc_move.dwg");
+            var rMove = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = src,
+                ["output_path"] = scMove,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "run_script",
+                        ["cad_script"] = "var ids = cad.query({type:'Insert'}); cad.move(ids, 25, -15);"
+                    }
+                }
+            });
+            Assert(rMove.Value<bool>("saved") && !rMove.Value<bool>("no_effective_changes"),
+                "cad_script in-place cad.move must save and report changes: " + rMove);
+            var dScMove = DwgHelpers.LoadDocument(scMove, ws);
+            var sInsMove = dScMove.ModelSpace.Entities.OfType<Insert>().First(i => i.Block?.Name == "ROOM_TAG_FIX");
+            Assert(Math.Abs(sInsMove.InsertPoint.X - 125) < 1e-4 && Math.Abs(sInsMove.InsertPoint.Y - 185) < 1e-4,
+                $"cad.move InsertPoint mismatch: {sInsMove.InsertPoint}");
+            var sAttMove = sInsMove.Attributes.First(a => a.Tag == "NUM");
+            Assert(Math.Abs(sAttMove.AlignmentPoint.X - 137) < 1e-4 && Math.Abs(sAttMove.AlignmentPoint.Y - 193) < 1e-4,
+                $"cad.move att.AlignmentPoint mismatch: {sAttMove.AlignmentPoint}");
+
+            string scRot = Path.Combine(fdir, "sc_rot.dwg");
+            var rRot = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = src,
+                ["output_path"] = scRot,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "run_script",
+                        ["cad_script"] = "var ls = cad.query({type:'Line'}); cad.rotate(ls, 0, 0, 90);"
+                    }
+                }
+            });
+            Assert(rRot.Value<bool>("saved") && !rRot.Value<bool>("no_effective_changes"),
+                "cad_script in-place cad.rotate must save: " + rRot);
+            var dScRot = DwgHelpers.LoadDocument(scRot, ws);
+            var lRot = dScRot.ModelSpace.Entities.OfType<Line>().First();
+            Assert(Math.Abs(lRot.EndPoint.X) < 1e-3 && Math.Abs(lRot.EndPoint.Y - 100) < 1e-3,
+                $"cad.rotate Line endpoint mismatch: {lRot.EndPoint}");
+
+            string scScale = Path.Combine(fdir, "sc_scale.dwg");
+            var rScale = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = src,
+                ["output_path"] = scScale,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "run_script",
+                        ["cad_script"] = "var ls = cad.query({type:'Line'}); cad.scaleEnt(ls, 0, 0, 2);"
+                    }
+                }
+            });
+            Assert(rScale.Value<bool>("saved") && !rScale.Value<bool>("no_effective_changes"),
+                "cad_script in-place cad.scaleEnt must save: " + rScale);
+            var dScScale = DwgHelpers.LoadDocument(scScale, ws);
+            var lScale = dScScale.ModelSpace.Entities.OfType<Line>().First();
+            Assert(Math.Abs(lScale.EndPoint.X - 200) < 1e-3 && Math.Abs(lScale.EndPoint.Y) < 1e-3,
+                $"cad.scaleEnt Line endpoint mismatch: {lScale.EndPoint}");
+
+            string scMir = Path.Combine(fdir, "sc_mir.dwg");
+            var rMir = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = src,
+                ["output_path"] = scMir,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "run_script",
+                        ["cad_script"] = "var ls = cad.query({type:'Line'}); cad.mirror(ls, 0, 0, 0, 100, false);"
+                    }
+                }
+            });
+            Assert(rMir.Value<bool>("saved") && !rMir.Value<bool>("no_effective_changes"),
+                "cad_script in-place cad.mirror must save: " + rMir);
+            var dScMir = DwgHelpers.LoadDocument(scMir, ws);
+            var lMir = dScMir.ModelSpace.Entities.OfType<Line>().First();
+            Assert(Math.Abs(lMir.EndPoint.X - (-100)) < 1e-3 && Math.Abs(lMir.EndPoint.Y) < 1e-3,
+                $"cad.mirror Line endpoint mismatch: {lMir.EndPoint}");
         }
 
         // ======================= NAT06: .lin/.pat, linetype rendering, XCLIP =======================

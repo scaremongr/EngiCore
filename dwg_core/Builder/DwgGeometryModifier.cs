@@ -630,9 +630,13 @@ namespace AiDwgCore.Builder
 
                     case GeometryAction.Move:
                     {
-                        XYZ delta = (opObj["delta"] != null || opObj["offset"] != null)
-                            ? PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"])
-                            : new XYZ(PrimitiveBuilder.ToDouble(opObj["dx"]), PrimitiveBuilder.ToDouble(opObj["dy"]), PrimitiveBuilder.ToDouble(opObj["dz"]));
+                        var deltaTok = opObj["delta"] ?? opObj["offset"] ?? opObj["delta_mm"] ?? opObj["offset_mm"];
+                        XYZ delta = deltaTok != null
+                            ? PrimitiveBuilder.ParseXYZ(deltaTok)
+                            : new XYZ(
+                                PrimitiveBuilder.ToDouble(opObj["dx"] ?? opObj["delta_x"] ?? opObj["offset_x"]),
+                                PrimitiveBuilder.ToDouble(opObj["dy"] ?? opObj["delta_y"] ?? opObj["offset_y"]),
+                                PrimitiveBuilder.ToDouble(opObj["dz"] ?? opObj["delta_z"] ?? opObj["offset_z"]));
                         if (Math.Abs(delta.X) < 1e-9 && Math.Abs(delta.Y) < 1e-9 && Math.Abs(delta.Z) < 1e-9)
                         {
                             builderWarnings.Add("move: смещение равно (0, 0, 0) — укажите delta:[dx,dy] или dx/dy.");
@@ -641,6 +645,8 @@ namespace AiDwgCore.Builder
                         var xf = Transform.CreateTranslation(delta);
                         bool moveCompanionHatches = opObj.Value<bool?>("move_companion_hatches") ?? true;
                         var selected = SelectTargetEntities(doc, opObj, handles);
+                        if (selected.Count == 0)
+                            builderWarnings.Add($"move: не найдено объектов по фильтру (укажите handles:[...], block_name, filter_layer или filter_bbox; получены ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
                         var movedSet = new HashSet<Entity>(selected.Select(s => s.entity));
                         // Precompute hatch bounds ONCE per block (O(H) instead of O(M*H)) for companion hatch moves
                         Dictionary<BlockRecord, List<(Hatch hatch, Box2D bounds)>> hatchCacheByBlk = null;
@@ -654,7 +660,7 @@ namespace AiDwgCore.Builder
                             Box2D preBounds = (moveCompanionHatches && (ent is LwPolyline || ent is Circle))
                                 ? GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity)
                                 : Box2D.Empty;
-                            ent.ApplyTransform(xf);
+                            ProceduralGeometry.TranslateEntity(ent, delta);
                             transformedCount++;
                             TrackChanged(ent);
 
@@ -808,13 +814,18 @@ namespace AiDwgCore.Builder
                                     if (r != 0 || c != 0)
                                         deltas.Add(new XYZ(c * dx, r * dy, 0));
                         }
-                        else if (opObj["delta"] != null || opObj["offset"] != null)
+                        else if (opObj["delta"] != null || opObj["offset"] != null || opObj["delta_mm"] != null || opObj["offset_mm"] != null)
                         {
-                            deltas.Add(PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"]));
+                            deltas.Add(PrimitiveBuilder.ParseXYZ(opObj["delta"] ?? opObj["offset"] ?? opObj["delta_mm"] ?? opObj["offset_mm"]));
                         }
-                        else if (opObj["dx"] != null || opObj["dy"] != null)
+                        else if (opObj["dx"] != null || opObj["dy"] != null || opObj["dz"] != null ||
+                                 opObj["delta_x"] != null || opObj["delta_y"] != null || opObj["delta_z"] != null ||
+                                 opObj["offset_x"] != null || opObj["offset_y"] != null || opObj["offset_z"] != null)
                         {
-                            deltas.Add(new XYZ(PrimitiveBuilder.ToDouble(opObj["dx"]), PrimitiveBuilder.ToDouble(opObj["dy"]), PrimitiveBuilder.ToDouble(opObj["dz"])));
+                            deltas.Add(new XYZ(
+                                PrimitiveBuilder.ToDouble(opObj["dx"] ?? opObj["delta_x"] ?? opObj["offset_x"]),
+                                PrimitiveBuilder.ToDouble(opObj["dy"] ?? opObj["delta_y"] ?? opObj["offset_y"]),
+                                PrimitiveBuilder.ToDouble(opObj["dz"] ?? opObj["delta_z"] ?? opObj["offset_z"])));
                         }
 
                         var sources = SelectTargetEntities(doc, opObj, handles);
@@ -824,7 +835,7 @@ namespace AiDwgCore.Builder
                             {
                                 if (ent.Clone() is Entity clone)
                                 {
-                                    clone.ApplyTransform(Transform.CreateTranslation(d));
+                                    ProceduralGeometry.TranslateEntity(clone, d);
                                     blk.Entities.Add(clone);
                                     copiedCount++;
                                     TrackAdded(clone);

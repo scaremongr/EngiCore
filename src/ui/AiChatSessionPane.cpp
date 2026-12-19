@@ -9533,6 +9533,8 @@ void AiChatSessionPane::submitDrawingMarkupSubmission(const AiDrawingMarkupSubmi
     });
 
     mAgentStepCount = 0;
+    mConsecutiveAutoNudgeCount = 0;
+    mTurnAutoNudgeCount = 0;
     mConsecutiveChoiceErrors = 0;
     mLastToolCallSig.clear();
     mConsecutiveIdenticalToolCalls = 0;
@@ -10489,6 +10491,8 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mPausedAtStepLimit = false;
                 mPausedOnError = false;
                 mAgentStepCount = 0;
+                mConsecutiveAutoNudgeCount = 0;
+                mTurnAutoNudgeCount = 0;
                 mBatchFileReadsExecuted = 0;
                 mTurnFileReadsExecuted = 0;
                 mBatchBulkGuardNotified = false;
@@ -10502,6 +10506,8 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mPausedOnError = false;
                 mPausedAtStepLimit = false;
                 mAgentStepCount = 0;
+                mConsecutiveAutoNudgeCount = 0;
+                mTurnAutoNudgeCount = 0;
                 mLoopGuard.reset();
                 mTurnToolLoopTripped = false;
                 mTurnToolLoopReason.clear();
@@ -10628,6 +10634,8 @@ void AiChatSessionPane::onSendClicked()
             appendUserOrAssistantMessage(tr("Инженер"), true, text);
             mPausedAtStepLimit = false;
             mAgentStepCount = 0;
+            mConsecutiveAutoNudgeCount = 0;
+            mTurnAutoNudgeCount = 0;
             mBatchFileReadsExecuted = 0;
             mTurnFileReadsExecuted = 0;
             mBatchBulkGuardNotified = false;
@@ -10940,6 +10948,8 @@ void AiChatSessionPane::onSendClicked()
     });
 
     mAgentStepCount = 0;
+    mConsecutiveAutoNudgeCount = 0;
+    mTurnAutoNudgeCount = 0;
     mConsecutiveChoiceErrors = 0;
     mLastToolCallSig.clear();
     mConsecutiveIdenticalToolCalls = 0;
@@ -12230,7 +12240,19 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         }
     }
 
-    const bool isFinalAnswer = cleanResp.toolCalls.isEmpty() || !mService;
+    bool dummySuggestMulti = false;
+    const bool shouldAutoNudgePrematureDrop =
+        cleanResp.toolCalls.isEmpty() &&
+        mService != nullptr &&
+        mAgentStepCount > 0 &&
+        !mTurnPausedForUserChoice &&
+        mConsecutiveAutoNudgeCount == 0 &&
+        mTurnAutoNudgeCount < 2 &&
+        (mMaxAgentSteps == 0 || mAgentStepCount < mMaxAgentSteps) &&
+        extractQuickChoices(cleanResp.content, &dummySuggestMulti).isEmpty() &&
+        AiLlmClient::looksLikePrematureToolDrop(cleanResp.content);
+
+    const bool isFinalAnswer = (cleanResp.toolCalls.isEmpty() && !shouldAutoNudgePrematureDrop) || !mService;
     if (!cleanResp.content.isEmpty() || (isFinalAnswer && (!mTurnFinalImages.isEmpty() || !mTurnFinalFiles.isEmpty()))) {
         AiTranscriptEntry e;
         e.kind = AiTranscriptEntry::Kind::Message;
@@ -12256,6 +12278,19 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     }
 
     if (cleanResp.toolCalls.isEmpty() || !mService) {
+        if (shouldAutoNudgePrematureDrop) {
+            ++mConsecutiveAutoNudgeCount;
+            ++mTurnAutoNudgeCount;
+            QJsonObject nudgeMsg;
+            nudgeMsg.insert(QStringLiteral("role"), QStringLiteral("user"));
+            nudgeMsg.insert(QStringLiteral("content"),
+                            QStringLiteral("Вы объявили действие текстом, но не вызвали инструмент. "
+                                           "Продолжайте выполнение и вызовите нужный инструмент (tool call) сейчас."));
+            mMessages.append(nudgeMsg);
+            appendSystemNote(tr("ℹ️ Модель объявила действие без вызова инструмента — автоматически продолжаю выполнение…"));
+            sendChatCompletionRequest();
+            return;
+        }
         setBusy(false);
         if (mAgentTelemetryBar) {
             mAgentTelemetryBar->updateRunnerState(tr("Готов"), false);
@@ -12271,6 +12306,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         return;
     }
 
+    mConsecutiveAutoNudgeCount = 0;
     mPendingToolCalls = cleanResp.toolCalls;
     mPendingToolIndex = 0;
     mBatchFileReadsExecuted = 0;

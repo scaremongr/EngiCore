@@ -514,6 +514,8 @@ private:
     QList<AiCapturedTable> mCapturedTables;
     QList<AiCapturedCodeBlock> mCapturedCodeBlocks;
     int mAgentStepCount = 0;
+    int mConsecutiveAutoNudgeCount = 0;
+    int mTurnAutoNudgeCount = 0;
     int mConsecutiveChoiceErrors = 0;
     QString mLastToolCallSig;
     int mConsecutiveIdenticalToolCalls = 0;

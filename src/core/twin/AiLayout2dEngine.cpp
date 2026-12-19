@@ -1509,6 +1509,20 @@ void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
                    confOverflow * 100.0 + pointDist(cand, basePt) * 0.001;
         };
 
+        const bool strictConfinement =
+            ann.hasConfinement && ann.confinementBoundsMm.isValid() && !ann.useLeaderIfMoved;
+        auto isInsideConfinement = [&](const AiPoint2dMm &pt) {
+            if (!strictConfinement) return true;
+            const AiRectMm &conf = ann.confinementBoundsMm;
+            return pt.xMm >= conf.minX - 1e-6 && pt.xMm <= conf.maxX + 1e-6 &&
+                   pt.yMm >= conf.minY - 1e-6 && pt.yMm <= conf.maxY + 1e-6;
+        };
+        if (strictConfinement) {
+            const AiRectMm &conf = ann.confinementBoundsMm;
+            basePt.xMm = std::max(conf.minX, std::min(conf.maxX, basePt.xMm));
+            basePt.yMm = std::max(conf.minY, std::min(conf.maxY, basePt.yMm));
+        }
+
         AiPoint2dMm bestPt = basePt;
         double bestPenalty = scoreCandidate(basePt);
         const bool baseFree = !hardOverlap(annotationBoxAt(basePt, wMm, hMm, ann.style)) &&
@@ -1529,15 +1543,42 @@ void AiLayout2dEngine::placeAnnotations(QList<AiAnnotationItem2d> &annotations,
                 const double rDist = baseStep * static_cast<double>(ring);
                 for (int d = 0; d < dirCount; ++d) {
                     const AiPoint2dMm cand{basePt.xMm + dirs[d][0] * rDist, basePt.yMm + dirs[d][1] * rDist};
+                    if (strictConfinement && !isInsideConfinement(cand)) continue;
                     const AiRectMm candBox = annotationBoxAt(cand, wMm, hMm, ann.style);
                     const bool free = !hardOverlap(candBox) && !labelOverlap(candBox);
-                    if (!free && ring > 8) continue; // only track colliding fallbacks near the base
+                    if (!strictConfinement && !free && ring > 8) continue; // only track colliding fallbacks near the base
                     const double pen = scoreCandidate(cand);
                     if (pen + 1e-6 < bestPenalty) {
                         bestPenalty = pen;
                         bestPt = cand;
                     }
                 }
+            }
+            if (strictConfinement) {
+                const AiRectMm &conf = ann.confinementBoundsMm;
+                auto evalGrid = [&](double minX, double maxX, double minY, double maxY) {
+                    if (maxX < minX || maxY < minY) return;
+                    const int n = 5;
+                    for (int ix = 0; ix < n; ++ix) {
+                        const double tx = (maxX > minX) ? static_cast<double>(ix) / (n - 1) : 0.5;
+                        const double cx = minX + (maxX - minX) * tx;
+                        for (int iy = 0; iy < n; ++iy) {
+                            const double ty = (maxY > minY) ? static_cast<double>(iy) / (n - 1) : 0.5;
+                            const double cy = minY + (maxY - minY) * ty;
+                            const AiPoint2dMm cand{cx, cy};
+                            if (!isInsideConfinement(cand)) continue;
+                            const double pen = scoreCandidate(cand);
+                            if (pen + 1e-6 < bestPenalty) {
+                                bestPenalty = pen;
+                                bestPt = cand;
+                            }
+                        }
+                    }
+                };
+                evalGrid(conf.minX, conf.maxX, conf.minY, conf.maxY);
+                const double halfW = std::min(wMm * 0.5, conf.widthMm() * 0.45);
+                const double halfH = std::min(hMm * 0.5, conf.depthMm() * 0.45);
+                evalGrid(conf.minX + halfW, conf.maxX - halfW, conf.minY + halfH, conf.maxY - halfH);
             }
         }
 
