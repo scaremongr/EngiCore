@@ -145,6 +145,7 @@ public:
     static QString reasoningEffortLabel(AiReasoningEffort effort);
     static AiReasoningEffort reasoningEffortFromInt(int value);
     static bool isUnsupportedReasoningError(const QString &errorText);
+    static bool looksLikePrematureToolDrop(const QString &assistantText);
     static bool isTransientHttpError(int statusCode, const QByteArray &body);
     static int parseRetryAfterSeconds(const QString &retryAfterHeader,
                                       const QString &rateLimitResetHeader = QString(),

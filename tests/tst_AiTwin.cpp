@@ -50,6 +50,7 @@ private slots:
     void testSaveProjectTwinToolAndNaturalLanguageRouting();
     void testQuota02BatchProjectPackageFromTwin();
     void testQuota04DenseKrEomAnnotationLayout();
+    void testStrictConfinementKeepsRoomTagInsideTightRoom();
 };
 
 namespace {
@@ -3121,6 +3122,74 @@ void tst_AiTwin::testQuota04DenseKrEomAnnotationLayout()
         QVERIFY2(vp.maxX <= scene.sheet.paperWidthMm - scene.sheet.dockedTableWidthPaperMm - 8.0,
                  qPrintable(QStringLiteral("%1 viewport overlaps the docked legend table").arg(disc)));
     }
+}
+
+void tst_AiTwin::testStrictConfinementKeepsRoomTagInsideTightRoom()
+{
+    AiLayout2dScene scene;
+    scene.sheet.preferredFormat = QStringLiteral("A3");
+    scene.sheet.requestedScaleDenom = 100.0;
+
+    // Small tight room surrounded by thick walls, with vast empty space outside.
+    auto addWall = [&](const QString &id, double x0, double y0, double x1, double y1) {
+        AiBoundaryElement2d b;
+        b.id = id;
+        b.kind = QStringLiteral("rect");
+        b.boundsMm = {x0, y0, x1, y1};
+        scene.boundaries.append(b);
+    };
+    addWall(QStringLiteral("W_LEFT"),   0.0,    0.0,  200.0, 2000.0);
+    addWall(QStringLiteral("W_RIGHT"), 1200.0,  0.0, 1400.0, 2000.0);
+    addWall(QStringLiteral("W_BOT"),    0.0,    0.0, 1400.0,  200.0);
+    addWall(QStringLiteral("W_TOP"),    0.0, 1800.0, 1400.0, 2000.0);
+
+    // Obstacle box outside far enough away for node_label test.
+    addWall(QStringLiteral("NODE_BLK"), 5000.0, 500.0, 5800.0, 1300.0);
+
+    const AiRectMm roomConf{350.0, 350.0, 1050.0, 1650.0};
+
+    AiAnnotationItem2d roomTag;
+    roomTag.id = QStringLiteral("room_tag:R104");
+    roomTag.text = QStringLiteral("Котельная");
+    roomTag.style = QStringLiteral("room_tag");
+    roomTag.layer = QStringLiteral("IR_Помещения");
+    roomTag.preferredPosMm = {700.0, 1000.0};
+    roomTag.textHeightPaperMm = 2.5;
+    roomTag.confinementBoundsMm = roomConf;
+    roomTag.hasConfinement = true;
+    roomTag.useLeaderIfMoved = false;
+    scene.annotations.append(roomTag);
+
+    AiAnnotationItem2d nodeLabel;
+    nodeLabel.id = QStringLiteral("node_label:N1");
+    nodeLabel.text = QStringLiteral("N1 (Узел)");
+    nodeLabel.style = QStringLiteral("text");
+    nodeLabel.layer = QStringLiteral("IR_Аннотации");
+    nodeLabel.preferredPosMm = {5400.0, 900.0};
+    nodeLabel.textHeightPaperMm = 2.2;
+    nodeLabel.confinementBoundsMm = {5000.0, 500.0, 5800.0, 1300.0};
+    nodeLabel.hasConfinement = true;
+    nodeLabel.useLeaderIfMoved = true;
+    scene.annotations.append(nodeLabel);
+
+    QString err;
+    QVERIFY2(AiLayout2dEngine::compose(scene, nullptr, &err), qPrintable(err));
+    QCOMPARE(scene.annotations.size(), 2);
+
+    const AiAnnotationItem2d &placedRoomTag = scene.annotations[0];
+    QVERIFY2(placedRoomTag.placedPosMm.xMm >= roomConf.minX - 1e-6 &&
+             placedRoomTag.placedPosMm.xMm <= roomConf.maxX + 1e-6 &&
+             placedRoomTag.placedPosMm.yMm >= roomConf.minY - 1e-6 &&
+             placedRoomTag.placedPosMm.yMm <= roomConf.maxY + 1e-6,
+             qPrintable(QStringLiteral("room_tag escaped confinement bounds: (%1, %2) outside [%3..%4, %5..%6]")
+                            .arg(placedRoomTag.placedPosMm.xMm)
+                            .arg(placedRoomTag.placedPosMm.yMm)
+                            .arg(roomConf.minX).arg(roomConf.maxX)
+                            .arg(roomConf.minY).arg(roomConf.maxY)));
+
+    const AiAnnotationItem2d &placedNodeLabel = scene.annotations[1];
+    QVERIFY2(placedNodeLabel.collisionFree, "leader-enabled node_label must be allowed to step outside to avoid collision");
+    QVERIFY2(placedNodeLabel.moved, "leader-enabled node_label should move away from NODE_BLK");
 }
 
 QTEST_MAIN(tst_AiTwin)

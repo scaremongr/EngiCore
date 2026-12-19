@@ -1470,6 +1470,7 @@ namespace AiDwgCore.Builder.Scripting
                     else
                     {
                         ProceduralGeometry.MirrorEntity2D(ent, p1, p2);
+                        _result.EntitiesModified++;
                         res.Add(idx);
                     }
                 }
@@ -1498,6 +1499,7 @@ namespace AiDwgCore.Builder.Scripting
                     else
                     {
                         ProceduralGeometry.TranslateEntity2D(_registry[idx], dx, dy);
+                        _result.EntitiesModified++;
                         res.Add((double)idx);
                     }
                 }
@@ -1525,6 +1527,7 @@ namespace AiDwgCore.Builder.Scripting
                     else
                     {
                         ProceduralGeometry.RotateEntity2D(_registry[idx], cx, cy, angDeg);
+                        _result.EntitiesModified++;
                         res.Add((double)idx);
                     }
                 }
@@ -1586,6 +1589,7 @@ namespace AiDwgCore.Builder.Scripting
                     else
                     {
                         ProceduralGeometry.ScaleEntity2D(_registry[idx], cx, cy, fx, fy);
+                        _result.EntitiesModified++;
                         res.Add((double)idx);
                     }
                 }
