@@ -708,8 +708,7 @@ namespace AiDwgCore.Core
             {
                 foreach (var sv in stylesArr.OfType<JObject>())
                 {
-                    int aci = sv.Value<int?>("aci") ?? (sv.Value<int?>("index")
-                        .HasValue ? sv.Value<int>("index") : 0);
+                    int aci = sv.Value<int?>("aci") ?? (sv.Value<int?>("index").HasValue ? sv.Value<int>("index") + 1 : 0);
                     if (aci < 1 || aci > 255) continue;
                     var st = file.Styles.FirstOrDefault(s => s.Index == aci - 1);
                     if (st == null) continue;

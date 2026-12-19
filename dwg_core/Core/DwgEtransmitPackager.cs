@@ -469,7 +469,15 @@ namespace AiDwgCore.Core
                         }
                         if (changed)
                         {
-                            try { DwgHelpers.SaveDocument(doc, stagedFull, docWarn, overwriteExisting: true); }
+                            try
+                            {
+                                DwgHelpers.SaveDocument(doc, stagedFull, docWarn, overwriteExisting: true);
+                                if (packed.TryGetValue(kv.Key, out var modifiedPf) && File.Exists(stagedFull))
+                                {
+                                    modifiedPf.Sha256 = Sha256(stagedFull);
+                                    modifiedPf.SizeBytes = new FileInfo(stagedFull).Length;
+                                }
+                            }
                             catch (Exception ex) { warnings.Add($"etransmit: не удалось сохранить изменённую копию {node.StagedRel}: {ex.Message}"); }
                         }
                         warnings.AddRange(docWarn.Where(w => !warnings.Contains(w)));

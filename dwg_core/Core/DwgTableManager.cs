@@ -132,7 +132,7 @@ namespace AiDwgCore.Core
             {
                 types.Add("blocks"); types.Add("layers"); types.Add("linetypes"); types.Add("text_styles"); types.Add("dim_styles");
             }
-            bool want(string n) => types.Contains(n) || (n == "linetypes" && types.Contains("linetypes")) || (n == "text_styles" && types.Contains("textstyles")) || (n == "dim_styles" && types.Contains("dimstyles"));
+            bool want(string n) => types.Contains(n) || (n == "linetypes" && types.Contains("line_types")) || (n == "text_styles" && types.Contains("textstyles")) || (n == "dim_styles" && types.Contains("dimstyles"));
             var counts = new JObject
             {
                 ["blocks"] = 0, ["layers"] = 0, ["linetypes"] = 0, ["text_styles"] = 0, ["dim_styles"] = 0
@@ -558,6 +558,7 @@ namespace AiDwgCore.Core
                     case "plot_origin_x": if (!DoubleEq(lay.PlotOriginX, v)) { lay.PlotOriginX = v; changed = true; } break;
                     case "plot_origin_y": if (!DoubleEq(lay.PlotOriginY, v)) { lay.PlotOriginY = v; changed = true; } break;
                     case "standard_scale": if (!DoubleEq(lay.StandardScale, v)) { lay.StandardScale = v; changed = true; } break;
+                    case "print_scale": if (v > 0 && !DoubleEq(lay.StandardScale, v)) { lay.StandardScale = v; changed = true; } break;
                     case "numerator_scale": if (!DoubleEq(lay.NumeratorScale, v)) { lay.NumeratorScale = v; changed = true; } break;
                     case "denominator_scale": if (!DoubleEq(lay.DenominatorScale, v)) { lay.DenominatorScale = v; changed = true; } break;
                 }
