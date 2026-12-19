@@ -32,6 +32,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -73,6 +74,40 @@
 #include <QProcess>
 #include <QPushButton>
 #include <cmath>
+
+// ── QUOTA01: stateful CLI session fingerprints ─────────────────────────────
+namespace {
+QString quotaCliSha256(const QByteArray &data)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
+}
+
+QString quotaCliProfileFingerprint(const AiProviderProfile &p)
+{
+    const QJsonObject o{
+        {QStringLiteral("provider"), static_cast<int>(p.provider)},
+        {QStringLiteral("model"), p.model},
+        {QStringLiteral("baseUrl"), p.baseUrl},
+        {QStringLiteral("extraParam"), p.extraParam}
+    };
+    return quotaCliSha256(QJsonDocument(o).toJson(QJsonDocument::Compact));
+}
+
+QString quotaCliToolCatalogHash(const QJsonArray &tools)
+{
+    return quotaCliSha256(QJsonDocument(tools).toJson(QJsonDocument::Compact));
+}
+
+QString quotaCliMessagesPrefixHash(const QJsonArray &msgs, int count)
+{
+    QJsonArray prefix;
+    const int n = qBound(0, count, msgs.size());
+    for (int i = 0; i < n; ++i) {
+        prefix.append(msgs.at(i));
+    }
+    return quotaCliSha256(QJsonDocument(prefix).toJson(QJsonDocument::Compact));
+}
+} // namespace
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QSettings>
@@ -2945,6 +2980,8 @@ void AiChatSessionPane::onProfileChanged(int comboIndex)
         if (mProfiles[i].id == pid) { realIdx = i; break; }
     }
     if (realIdx < 0 || realIdx == mActiveProfileIndex) return;
+    // QUOTA01: a different provider/model/baseUrl/extraParam invalidates the remote CLI session.
+    resetCliSessionState();
 
     mActiveProfileIndex = realIdx;
     mActiveProfileId = mProfiles[realIdx].id;
@@ -4265,6 +4302,11 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
         return QFileInfo(args.value("dwg_path").toString()).fileName();
     }
 
+    if (toolName == "build_project_package_from_twin") {
+        const QString dir = QFileInfo(args.value("output_dir").toString()).fileName();
+        return dir.isEmpty() ? QStringLiteral("пакет DWG/IFC/PDF") : dir;
+    }
+
     if (toolName == "create_dwg_drawing" || toolName == "build_dwg_drawing" ||
         toolName == "build_dwg_from_twin" ||
         toolName == "project_2d_elevations_and_sections" ||
@@ -4800,6 +4842,12 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
         return tr("позиций ГОСТ 21.110: %1, помещ.: %2")
             .arg(resObj.value("total_spec_positions").toInt(0))
             .arg(resObj.value("rooms_count").toInt(0));
+    }
+
+    if (toolName == "build_project_package_from_twin") {
+        return tr("листов: %1, синхр.: %2")
+            .arg(resObj.value("sheets_count").toInt(0))
+            .arg(resObj.value("sync_status").toString());
     }
 
     if (toolName == "build_dwg_drawing" || toolName == "build_dwg_from_twin" ||
@@ -5471,6 +5519,7 @@ const QStringList &planModeHeavyFileGeneratorTools()
 {
     static const QStringList kList = {
         QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("build_project_package_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("convert_cad_bim"),
         QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
@@ -6412,11 +6461,17 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
                                    tc.name == QStringLiteral("generate_excel_from_template"));
         stripAllDbUploadArgs(localArgs, keepInputPid);
         if (tc.name == QLatin1String("build_dwg_from_twin") ||
+            tc.name == QLatin1String("build_project_package_from_twin") ||
             tc.name == QLatin1String("project_2d_elevations_and_sections") ||
             tc.name == QLatin1String("build_ifc_from_twin")) {
             const QString activeTwinDraft = resolveActiveTwinDraftForArgs(localArgs);
             if (!activeTwinDraft.isEmpty()) {
-                localArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                if (tc.name == QLatin1String("build_project_package_from_twin") &&
+                    localArgs.contains(QStringLiteral("twin_path"))) {
+                    localArgs.insert(QStringLiteral("twin_path"), activeTwinDraft);
+                } else {
+                    localArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                }
                 if (!localArgs.contains(QStringLiteral("project_root")) && !mAttachedLocalFolders.isEmpty()) {
                     localArgs.insert(QStringLiteral("project_root"), mAttachedLocalFolders.first());
                 }
@@ -7022,6 +7077,7 @@ void AiChatSessionPane::resetConversation()
     mHasLastError = false;
     mInjectedKnowledgeProjects.clear();
     mActiveToolGroups.clear();
+    resetCliSessionState();
     mDlpVault.clear();
     if (mAgentTelemetryBar) {
         mAgentTelemetryBar->resetForNewSession();
@@ -7430,6 +7486,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     if (mCompactClient) mCompactClient->abort();
     if (mBgKbClient) mBgKbClient->abort();
     mDlpVault.clear();
+    resetCliSessionState();
     if (mAgentTelemetryBar) {
         mAgentTelemetryBar->resetForNewSession();
     }
@@ -8510,6 +8567,7 @@ void AiChatSessionPane::onClearClicked()
 void AiChatSessionPane::onRetryLastClicked()
 {
     if (mBusy || mLlmClient->isBusy()) return;
+    resetCliSessionState();
     QString lastUserText;
     for (int i = mTranscript.size() - 1; i >= 0; --i) {
         if (mTranscript[i].kind == AiTranscriptEntry::Kind::Message && mTranscript[i].isUser) {
@@ -8531,6 +8589,7 @@ void AiChatSessionPane::onRetryLastClicked()
 void AiChatSessionPane::onCompactConversationClicked()
 {
     if (mBusy || mLlmClient->isBusy() || (mCompactClient && mCompactClient->isBusy())) return;
+    resetCliSessionState();
     const AiPruneStats t1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 10);
     if (t1.changed) {
         mLastPromptTokens = 0;
@@ -8797,6 +8856,7 @@ void AiChatSessionPane::handleReasoningLoopAbort(const QString &loopReason, bool
 
 void AiChatSessionPane::sanitizeMessageHistory(bool wasStepLimitPause)
 {
+    const QJsonArray messagesBefore = mMessages;
     // Keep message role alternation valid for OpenAI / OpenRouter / Anthropic after an abort or pause:
     // 1. Drop any trailing assistant message that has unanswered tool_calls.
     while (!mMessages.isEmpty()) {
@@ -8816,6 +8876,10 @@ void AiChatSessionPane::sanitizeMessageHistory(bool wasStepLimitPause)
             {"role", "assistant"},
             {"content", note}
         });
+    }
+    if (mMessages != messagesBefore) {
+        // QUOTA01: removed/rewritten history must not be resumed against the old remote CLI context.
+        resetCliSessionState();
     }
 }
 
@@ -8845,6 +8909,7 @@ bool AiChatSessionPane::stripVisionImagesFromHistory(bool keepRecent)
             changed = true;
         }
     }
+    if (changed) resetCliSessionState();
     return changed;
 }
 
@@ -11274,6 +11339,22 @@ void AiChatSessionPane::scheduleTempFilesCleanup()
     });
 }
 
+void AiChatSessionPane::resetCliSessionState()
+{
+    mCliSessionId.clear();
+    mCliSessionProfileFingerprint.clear();
+    mCliSessionToolCatalogHash.clear();
+    mCliSessionLastSyncedMessageCount = 0;
+    mCliSessionHashPrefixCount = 0;
+    mCliSessionPrefixHash.clear();
+    mCliPendingStateful = false;
+    mCliPendingResume = false;
+    mCliPendingMessageCount = 0;
+    mCliPendingProfileFingerprint.clear();
+    mCliPendingToolCatalogHash.clear();
+    mCliPendingPrefixHash.clear();
+}
+
 void AiChatSessionPane::sendChatCompletionRequest()
 {
     const auto profile = currentProfile();
@@ -11288,6 +11369,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
         usage.recommendedAction == AiCompactionAction::Tier2Semantic) {
         const AiPruneStats t1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 12);
         if (t1.changed) {
+            resetCliSessionState();
             mLastPromptTokens = 0;
             mMsgCountAtLastPrompt = 0;
             if (mAgentTelemetryBar) {
@@ -11310,11 +11392,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
         return;
     }
 
-    // Cold stateless CLI subscription invocations (e.g. codex exec --ephemeral) re-send history on every turn:
-    // keep stale large tool outputs pruned aggressively to protect quota.
+    // CLI subscription invocations: in stateful resume mode the remote session owns the old context,
+    // so pruning here only protects the cold-start/fallback prompt; any change invalidates the session.
     if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
         const AiPruneStats cliT1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 6);
         if (cliT1.changed) {
+            resetCliSessionState();
             mLastPromptTokens = 0;
             mMsgCountAtLastPrompt = 0;
         }
@@ -11694,6 +11777,45 @@ void AiChatSessionPane::sendChatCompletionRequest()
         return;
     }
     mCurrentRequestMasked = usedMask;
+
+    // QUOTA01: resume only when provider+model+baseUrl+extraParam, the tool catalog, and the
+    // already-synced message prefix all match. Otherwise cold-start and capture a fresh session id.
+    if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
+        const QString profileFp = quotaCliProfileFingerprint(profile);
+        const QString toolHash = quotaCliToolCatalogHash(tools);
+        const int total = outboundMsgs.size();
+        const bool sameProfile = profileFp == mCliSessionProfileFingerprint;
+        const bool sameTools = toolHash == mCliSessionToolCatalogHash;
+        const bool prefixOk =
+            !mCliSessionId.isEmpty() &&
+            mCliSessionLastSyncedMessageCount >= 0 &&
+            mCliSessionLastSyncedMessageCount < total &&
+            mCliSessionHashPrefixCount >= 0 &&
+            mCliSessionHashPrefixCount <= mCliSessionLastSyncedMessageCount &&
+            quotaCliMessagesPrefixHash(outboundMsgs, mCliSessionHashPrefixCount) == mCliSessionPrefixHash;
+        const bool stateUsable = sameProfile && sameTools && prefixOk;
+        if (!stateUsable) {
+            resetCliSessionState();
+        }
+        opts.cliStatefulSession = true;
+        if (stateUsable) {
+            opts.cliResumeSessionId = mCliSessionId;
+            opts.cliSentMessageCount = mCliSessionLastSyncedMessageCount;
+            QJsonArray delta;
+            for (int i = mCliSessionLastSyncedMessageCount; i < total; ++i) {
+                delta.append(outboundMsgs.at(i));
+            }
+            opts.cliDeltaMessages = delta;
+        }
+        mCliPendingStateful = true;
+        mCliPendingResume = stateUsable;
+        mCliPendingMessageCount = total;
+        mCliPendingProfileFingerprint = profileFp;
+        mCliPendingToolCatalogHash = toolHash;
+        mCliPendingPrefixHash = quotaCliMessagesPrefixHash(outboundMsgs, total);
+    } else {
+        resetCliSessionState();
+    }
     mLlmClient->sendChat(profile, outboundMsgs, tools, opts);
 }
 
@@ -11971,6 +12093,8 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     }
 
     if (!response.ok) {
+        // QUOTA01: a failed turn invalidates the remote CLI session; the next request cold-starts.
+        resetCliSessionState();
         const QString errLow = response.error.toLower();
         const bool likelyVisionUnsupported = mLastRequestHadImages && (
             errLow.contains("image") ||
@@ -12025,6 +12149,37 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         assistantMsgForHistory.insert("_turn_reasoning", cleanResp.reasoning.trimmed());
     }
     mMessages.append(assistantMsgForHistory);
+
+    // QUOTA01: commit the stateful CLI session mirror. The assistant reply is already part of the
+    // remote session (and skipped in the next delta), so "last synced" points just past it.
+    if (mCliPendingStateful) {
+        if (!response.cliSessionId.trimmed().isEmpty()) {
+            mCliSessionId = response.cliSessionId.trimmed();
+        } else if (mCliPendingResume && !response.cliUsedResumeFallback) {
+            // Remote CLI did not echo the id: keep the known session id for the next resume.
+        } else {
+            mCliSessionId.clear();
+        }
+        if (mCliSessionId.isEmpty()) {
+            mCliSessionProfileFingerprint.clear();
+            mCliSessionToolCatalogHash.clear();
+            mCliSessionLastSyncedMessageCount = 0;
+            mCliSessionHashPrefixCount = 0;
+            mCliSessionPrefixHash.clear();
+        } else {
+            mCliSessionProfileFingerprint = mCliPendingProfileFingerprint;
+            mCliSessionToolCatalogHash = mCliPendingToolCatalogHash;
+            mCliSessionLastSyncedMessageCount = qMin(mCliPendingMessageCount + 1, mMessages.size());
+            mCliSessionHashPrefixCount = qMin(mCliPendingMessageCount, mMessages.size());
+            mCliSessionPrefixHash = mCliPendingPrefixHash;
+        }
+        mCliPendingStateful = false;
+        mCliPendingResume = false;
+        mCliPendingMessageCount = 0;
+        mCliPendingProfileFingerprint.clear();
+        mCliPendingToolCatalogHash.clear();
+        mCliPendingPrefixHash.clear();
+    }
 
     // Show model chain-of-thought / reasoning block (if already committed live at start of answer stream,
     // keep it seamlessly in place and only refresh its full text without flickering or duplicating!)
@@ -12384,11 +12539,17 @@ void AiChatSessionPane::runNextPendingToolCall()
             const bool keepInputPid = (tc.name == QStringLiteral("assemble_expertise_booklet"));
             stripAllDbUploadArgs(localArgs, keepInputPid);
             if (tc.name == QLatin1String("build_dwg_from_twin") ||
+                tc.name == QLatin1String("build_project_package_from_twin") ||
                 tc.name == QLatin1String("project_2d_elevations_and_sections") ||
                 tc.name == QLatin1String("build_ifc_from_twin")) {
                 const QString activeTwinDraft = resolveActiveTwinDraftForArgs(localArgs);
                 if (!activeTwinDraft.isEmpty()) {
-                    localArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                    if (tc.name == QLatin1String("build_project_package_from_twin") &&
+                        localArgs.contains(QStringLiteral("twin_path"))) {
+                        localArgs.insert(QStringLiteral("twin_path"), activeTwinDraft);
+                    } else {
+                        localArgs.insert(QStringLiteral("file_path"), activeTwinDraft);
+                    }
                     if (!localArgs.contains(QStringLiteral("project_root")) && !mAttachedLocalFolders.isEmpty()) {
                         localArgs.insert(QStringLiteral("project_root"), mAttachedLocalFolders.first());
                     }
@@ -12571,6 +12732,7 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
     // explicitly passed also_render_preview=false to skip Vision self-check!
     if (!isAutoBgKb && (tc.name == QLatin1String("build_dwg_drawing") ||
                         tc.name == QLatin1String("build_dwg_from_twin") ||
+                        tc.name == QLatin1String("build_project_package_from_twin") ||
                         tc.name == QLatin1String("project_2d_elevations_and_sections") ||
                         tc.name == QLatin1String("modify_dwg_geometry") ||
                         tc.name == QLatin1String("convert_pdf_to_dwg") ||
@@ -12842,7 +13004,8 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
     }
 
     // Progressive tool group auto-expansion (monotonic union: never drops tools mid-conversation!)
-    if (tc.name == QLatin1String("enable_tool_group") && toolResult.value("ok").toBool()) {
+    if ((tc.name == QLatin1String("enable_tool_group") || tc.name == QLatin1String("request_tool_group")) &&
+        toolResult.value("ok").toBool()) {
         for (const QJsonValue &gv : toolResult.value("result").toObject().value("activated_groups").toArray()) {
             const QString gid = gv.toString().trimmed();
             if (!gid.isEmpty()) mActiveToolGroups.insert(gid);
@@ -13201,6 +13364,9 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
 
     QString compactRes = QString::fromUtf8(QJsonDocument(toolResult).toJson(QJsonDocument::Compact));
     const int maxToolResultChars = mEconomyMode ? 22000 : 48000;
+    // QUOTA03: heavy CAD/twin tools get a deterministic compact digest in history
+    // (the direct tool result/log/UI cards above remain full).
+    compactRes = AiContextCompactor::compactToolResultForHistory(tc.name, compactRes, 32000);
     if (compactRes.size() > maxToolResultChars) {
         const QJsonObject trimmedObj{
             {"ok", ok},
@@ -13493,6 +13659,7 @@ int AiChatSessionPane::estimateContextChars() const
 bool AiChatSessionPane::compactConversation(bool userInitiated)
 {
     if (mMessages.size() <= 4) return false;
+    resetCliSessionState();
     const int beforeTok = AiContextCompactor::estimateMessagesTokens(mMessages, mLastPromptTokens, mMsgCountAtLastPrompt);
     const AiPruneStats t1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 10);
     bool changed = t1.changed;
@@ -13515,6 +13682,7 @@ bool AiChatSessionPane::compactConversation(bool userInitiated)
 
 void AiChatSessionPane::startSemanticCompaction(bool resumeChatAfter, bool userInitiated)
 {
+    resetCliSessionState();
     if (!mCompactClient) {
         compactConversation(true);
         if (resumeChatAfter) sendChatCompletionRequest();
@@ -13615,6 +13783,7 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
     if (compactedOk) {
         mLastPromptTokens = 0;
         mMsgCountAtLastPrompt = 0;
+        resetCliSessionState();
         const int afterTok = AiContextCompactor::estimateMessagesTokens(mMessages);
         appendSystemNote(
             usedLlmSummary

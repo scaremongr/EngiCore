@@ -105,6 +105,162 @@ QString extractCompactToolMetadata(const QString &toolName, const QString &rawCo
     return QString::fromUtf8(QJsonDocument(wrapped).toJson(QJsonDocument::Compact));
 }
 
+QJsonArray takeJsonArrayPrefix(const QJsonArray &arr, int maxItems, bool *truncatedOut = nullptr)
+{
+    QJsonArray out;
+    const int n = qMin(maxItems, arr.size());
+    for (int i = 0; i < n; ++i) out.append(arr.at(i));
+    if (truncatedOut) *truncatedOut = arr.size() > n;
+    return out;
+}
+
+QJsonObject compactPlotStyleForHistory(const QJsonObject &res)
+{
+    const QJsonArray styles = res.value(QStringLiteral("styles")).toArray();
+    const int stylesCount = res.contains(QStringLiteral("styles_count"))
+        ? res.value(QStringLiteral("styles_count")).toInt(styles.size())
+        : styles.size();
+    QJsonArray selected;
+    QSet<int> added;
+    auto isNonStandard = [](const QJsonObject &s) {
+        if (s.contains(QStringLiteral("rgb"))) return true;
+        if (!s.value(QStringLiteral("description")).toString().trimmed().isEmpty()) return true;
+        if (s.contains(QStringLiteral("lineweight_mm")) &&
+            s.value(QStringLiteral("lineweight_mm")).toDouble(0.0) > 0.0001) return true;
+        if (s.contains(QStringLiteral("screening")) &&
+            s.value(QStringLiteral("screening")).toInt(100) != 100) return true;
+        if (s.contains(QStringLiteral("grayscale")) && s.value(QStringLiteral("grayscale")).toBool(false)) return true;
+        return false;
+    };
+    for (int pass = 0; pass < 2 && selected.size() < 10; ++pass) {
+        for (int i = 0; i < styles.size() && selected.size() < 10; ++i) {
+            if (added.contains(i)) continue;
+            const QJsonObject s = styles.at(i).toObject();
+            if (pass == 0 && !isNonStandard(s)) continue;
+            selected.append(s);
+            added.insert(i);
+        }
+    }
+    QJsonObject out;
+    for (const char *k : {"kind", "format", "description", "scale_factor", "apply_factor",
+                          "file_path", "custom_lineweight_display_units", "styles_count"}) {
+        const QString key = QLatin1String(k);
+        if (res.contains(key)) out.insert(key, res.value(key));
+    }
+    out.insert(QStringLiteral("styles_count"), stylesCount);
+    out.insert(QStringLiteral("styles"), selected);
+    out.insert(QStringLiteral("styles_truncated"), styles.size() > selected.size() || stylesCount > selected.size());
+    out.insert(QStringLiteral("truncated"), true);
+    const QJsonArray warnings = res.value(QStringLiteral("warnings")).toArray();
+    if (!warnings.isEmpty()) {
+        bool wTrunc = false;
+        out.insert(QStringLiteral("warnings"), takeJsonArrayPrefix(warnings, 15, &wTrunc));
+        if (wTrunc) out.insert(QStringLiteral("warnings_truncated"), true);
+    }
+    return out;
+}
+
+QJsonObject compactExtractDataForHistory(const QJsonObject &res)
+{
+    QJsonObject out;
+    for (const char *k : {"file_path", "columns", "row_count", "truncated", "total_length", "total_area",
+                          "groups", "group_by", "output_csv_path", "output_json_path", "output_path",
+                          "saved", "engine"}) {
+        const QString key = QLatin1String(k);
+        if (res.contains(key)) out.insert(key, res.value(key));
+    }
+    const QJsonArray rows = res.value(QStringLiteral("rows")).toArray();
+    out.insert(QStringLiteral("rows"), takeJsonArrayPrefix(rows, 20));
+    out.insert(QStringLiteral("rows_returned"), qMin(20, rows.size()));
+    out.insert(QStringLiteral("rows_truncated"), true);
+    if (res.value(QStringLiteral("groups")).isArray() &&
+        res.value(QStringLiteral("groups")).toArray().size() > 200) {
+        bool gt = false;
+        out.insert(QStringLiteral("groups"), takeJsonArrayPrefix(res.value(QStringLiteral("groups")).toArray(), 200, &gt));
+        out.insert(QStringLiteral("groups_truncated"), true);
+    }
+    const QJsonArray pw = res.value(QStringLiteral("parser_warnings")).toArray();
+    if (pw.size() > 30) {
+        out.insert(QStringLiteral("parser_warnings"), takeJsonArrayPrefix(pw, 30));
+        out.insert(QStringLiteral("parser_warnings_truncated"), true);
+    }
+    out.insert(QStringLiteral("compacted_for_history"), true);
+    return out;
+}
+
+QJsonObject compactEtransmitForHistory(const QJsonObject &res)
+{
+    QJsonObject out;
+    for (const char *k : {"output_zip_path", "output_path", "size_bytes", "files_count", "roots_count",
+                          "drawings_count", "missing_references_count", "manifest_file", "report_file",
+                          "report_format", "saved", "engine", "source_untouched", "bind_xrefs"}) {
+        const QString key = QLatin1String(k);
+        if (res.contains(key)) out.insert(key, res.value(key));
+    }
+    const QJsonArray missing = res.value(QStringLiteral("missing_references")).toArray();
+    bool missTrunc = false;
+    out.insert(QStringLiteral("missing_references"), takeJsonArrayPrefix(missing, 20, &missTrunc));
+    if (missTrunc || missing.size() > 20) out.insert(QStringLiteral("missing_references_truncated"), true);
+    const QJsonArray warnings = res.value(QStringLiteral("warnings")).toArray();
+    bool warnTrunc = false;
+    out.insert(QStringLiteral("warnings"), takeJsonArrayPrefix(warnings, 15, &warnTrunc));
+    if (warnTrunc || warnings.size() > 15) out.insert(QStringLiteral("warnings_truncated"), true);
+    for (const char *k : {"rewritten_xrefs", "bound_xrefs", "relative_xref_paths"}) {
+        const QString key = QLatin1String(k);
+        if (!res.contains(key)) continue;
+        if (res.value(key).isArray() && res.value(key).toArray().size() > 100) {
+            out.insert(key, takeJsonArrayPrefix(res.value(key).toArray(), 100));
+            out.insert(key + QStringLiteral("_truncated"), true);
+        } else {
+            out.insert(key, res.value(key));
+        }
+    }
+    out.insert(QStringLiteral("compacted_for_history"), true);
+    return out;
+}
+
+QJsonObject compactPackageForHistory(const QJsonObject &res)
+{
+    QJsonObject out;
+    for (const char *k : {"sheets_count", "dwg_files_count", "pdf_album_path", "ifc_path", "sync_status",
+                          "project_sync_status", "artifacts_stamped", "elapsed_ms", "collision_counts",
+                          "levels", "disciplines", "output_dir", "twin_path"}) {
+        const QString key = QLatin1String(k);
+        if (res.contains(key)) out.insert(key, res.value(key));
+    }
+    const QJsonArray files = res.value(QStringLiteral("generated_files")).toArray();
+    bool filesTrunc = false;
+    out.insert(QStringLiteral("generated_files"), takeJsonArrayPrefix(files, 200, &filesTrunc));
+    if (filesTrunc) out.insert(QStringLiteral("generated_files_truncated"), true);
+    const QJsonArray warnings = res.value(QStringLiteral("warnings")).toArray();
+    bool warnTrunc = false;
+    out.insert(QStringLiteral("warnings"), takeJsonArrayPrefix(warnings, 30, &warnTrunc));
+    if (warnTrunc) out.insert(QStringLiteral("warnings_truncated"), true);
+    for (const char *k : {"validation_errors", "sync_errors"}) {
+        const QString key = QLatin1String(k);
+        if (!res.contains(key)) continue;
+        if (res.value(key).isArray() && res.value(key).toArray().size() > 30) {
+            out.insert(key, takeJsonArrayPrefix(res.value(key).toArray(), 30));
+            out.insert(key + QStringLiteral("_truncated"), true);
+        } else {
+            out.insert(key, res.value(key));
+        }
+    }
+    out.insert(QStringLiteral("compacted_for_history"), true);
+    return out;
+}
+
+bool isHistoryDigestTool(const QString &toolName)
+{
+    static const QSet<QString> kTools = {
+        QStringLiteral("manage_dwg_plot_style"),
+        QStringLiteral("extract_dwg_data"),
+        QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("build_project_package_from_twin")
+    };
+    return kTools.contains(toolName);
+}
+
 QString extractReadDocSignature(const QString &rawContent)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(rawContent.toUtf8());
@@ -176,6 +332,114 @@ QString formatMessageForSummarizer(const QJsonObject &m, int maxToolChars)
 }
 
 } // namespace
+
+QString AiContextCompactor::compactToolResultForHistory(const QString &toolName,
+                                                        const QString &rawContent,
+                                                        int maxChars)
+{
+    if (rawContent.isEmpty() || !isHistoryDigestTool(toolName)) return rawContent;
+    const QJsonDocument doc = QJsonDocument::fromJson(rawContent.toUtf8());
+    if (!doc.isObject()) return rawContent;
+    QJsonObject root = doc.object();
+    if (!root.value(QStringLiteral("ok")).toBool(true)) return rawContent;
+    const bool wrapped = root.value(QStringLiteral("result")).isObject();
+    const QJsonObject payload = wrapped ? root.value(QStringLiteral("result")).toObject() : root;
+    QJsonObject compact = payload;
+    bool changed = false;
+    if (toolName == QLatin1String("manage_dwg_plot_style") && payload.value(QStringLiteral("styles")).isArray()) {
+        compact = compactPlotStyleForHistory(payload);
+        changed = true;
+    } else if (toolName == QLatin1String("extract_dwg_data") && payload.value(QStringLiteral("rows")).isArray()) {
+        const int payloadBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact).size();
+        if (payloadBytes > 24 * 1024 || rawContent.toUtf8().size() > 24 * 1024) {
+            compact = compactExtractDataForHistory(payload);
+            changed = true;
+        }
+    } else if (toolName == QLatin1String("package_dwg_etransmit")) {
+        compact = compactEtransmitForHistory(payload);
+        changed = true;
+    } else if (toolName == QLatin1String("build_project_package_from_twin")) {
+        compact = compactPackageForHistory(payload);
+        changed = true;
+    }
+    if (!changed) return rawContent;
+
+    auto wrapResult = [&](const QJsonObject &payloadCompact) {
+        QJsonObject outRoot;
+        if (wrapped) {
+            outRoot = root;
+            outRoot.insert(QStringLiteral("result"), payloadCompact);
+        } else {
+            outRoot = QJsonObject{{QStringLiteral("ok"), root.value(QStringLiteral("ok")).toBool(true)},
+                                  {QStringLiteral("result"), payloadCompact}};
+        }
+        outRoot.insert(QStringLiteral("compacted_for_history"), true);
+        outRoot.insert(QStringLiteral("original_chars"), rawContent.size());
+        return outRoot;
+    };
+    QByteArray bytes = QJsonDocument(wrapResult(compact)).toJson(QJsonDocument::Compact);
+
+    // Hard budget clamp (e.g. pathological synthetic metadata arrays): drop bulky trailing arrays.
+    if (maxChars > 0 && bytes.size() > maxChars) {
+        if (toolName == QLatin1String("extract_dwg_data")) {
+            if (compact.value(QStringLiteral("rows")).isArray()) {
+                compact.insert(QStringLiteral("rows"), takeJsonArrayPrefix(compact.value(QStringLiteral("rows")).toArray(), 5));
+                compact.insert(QStringLiteral("rows_truncated"), true);
+            }
+            if (compact.value(QStringLiteral("groups")).isArray()) {
+                compact.insert(QStringLiteral("groups"), takeJsonArrayPrefix(compact.value(QStringLiteral("groups")).toArray(), 30));
+                compact.insert(QStringLiteral("groups_truncated"), true);
+            }
+            if (compact.value(QStringLiteral("columns")).isArray() && compact.value(QStringLiteral("columns")).toArray().size() > 200) {
+                compact.insert(QStringLiteral("columns"), takeJsonArrayPrefix(compact.value(QStringLiteral("columns")).toArray(), 200));
+                compact.insert(QStringLiteral("columns_truncated"), true);
+            }
+        } else if (toolName == QLatin1String("manage_dwg_plot_style")) {
+            if (compact.value(QStringLiteral("styles")).isArray()) {
+                compact.insert(QStringLiteral("styles"), takeJsonArrayPrefix(compact.value(QStringLiteral("styles")).toArray(), 5));
+                compact.insert(QStringLiteral("styles_truncated"), true);
+            }
+        } else if (toolName == QLatin1String("package_dwg_etransmit")) {
+            if (compact.value(QStringLiteral("missing_references")).isArray()) {
+                compact.insert(QStringLiteral("missing_references"), takeJsonArrayPrefix(compact.value(QStringLiteral("missing_references")).toArray(), 5));
+                compact.insert(QStringLiteral("missing_references_truncated"), true);
+            }
+            if (compact.value(QStringLiteral("warnings")).isArray()) {
+                compact.insert(QStringLiteral("warnings"), takeJsonArrayPrefix(compact.value(QStringLiteral("warnings")).toArray(), 5));
+                compact.insert(QStringLiteral("warnings_truncated"), true);
+            }
+            for (const char *k : {"rewritten_xrefs", "bound_xrefs", "relative_xref_paths"}) {
+                const QString key = QLatin1String(k);
+                if (compact.value(key).isArray()) {
+                    compact.insert(key, takeJsonArrayPrefix(compact.value(key).toArray(), 10));
+                    compact.insert(key + QStringLiteral("_truncated"), true);
+                }
+            }
+        } else if (toolName == QLatin1String("build_project_package_from_twin")) {
+            if (compact.value(QStringLiteral("generated_files")).isArray()) {
+                compact.insert(QStringLiteral("generated_files"), takeJsonArrayPrefix(compact.value(QStringLiteral("generated_files")).toArray(), 60));
+                compact.insert(QStringLiteral("generated_files_truncated"), true);
+            }
+            if (compact.value(QStringLiteral("warnings")).isArray()) {
+                compact.insert(QStringLiteral("warnings"), takeJsonArrayPrefix(compact.value(QStringLiteral("warnings")).toArray(), 10));
+                compact.insert(QStringLiteral("warnings_truncated"), true);
+            }
+        }
+        bytes = QJsonDocument(wrapResult(compact)).toJson(QJsonDocument::Compact);
+        if (bytes.size() > maxChars) {
+            QJsonObject tiny{
+                {QStringLiteral("ok"), root.value(QStringLiteral("ok")).toBool(true)},
+                {QStringLiteral("truncated_for_context"), true},
+                {QStringLiteral("compacted_for_history"), true},
+                {QStringLiteral("tool"), toolName},
+                {QStringLiteral("original_chars"), rawContent.size()},
+                {QStringLiteral("preview"), QString::fromUtf8(bytes).left(qMax(256, maxChars - 400))}
+            };
+            bytes = QJsonDocument(tiny).toJson(QJsonDocument::Compact);
+        }
+    }
+    return QString::fromUtf8(bytes);
+}
 
 int AiContextCompactor::estimateSingleMessageTokens(const QJsonObject &msg)
 {
@@ -319,6 +583,18 @@ AiPruneStats AiContextCompactor::applyTier1SurgicalPrune(QJsonArray &messages, i
                 stats.changed = true;
             }
             continue;
+        }
+
+        // Case 1b: Heavy verbose tool output (QUOTA03) — deterministic compact digest for history.
+        if (isHistoryDigestTool(toolName) && !content.contains(QStringLiteral("\"ok\":false"))) {
+            const QString digest = AiContextCompactor::compactToolResultForHistory(toolName, content, 24576);
+            if (digest.size() + 100 < content.size()) {
+                msg.insert("content", digest);
+                messages[i] = msg;
+                stats.noisyToolsPruned++;
+                stats.changed = true;
+                continue;
+            }
         }
 
         // Case 2: Failed tool call OR noisy/ephemeral listing tool

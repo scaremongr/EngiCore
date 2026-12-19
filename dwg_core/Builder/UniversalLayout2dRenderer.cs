@@ -368,6 +368,17 @@ namespace AiDwgCore.Builder
                                     attrs[kv.Key] = kv.Value?.ToString() ?? "";
                             }
                             Emit(GostSymbols.CreateBlockInsert(blk, new XYZ(pos.X, pos.Y, 0), spLayer, xSc, ySc, rotRad, attrs));
+                            if (props["leader_from"] is JArray lf && lf.Count >= 2)
+                            {
+                                // QUOTA04: auto-repositioned symbols keep a leader back to their original anchor.
+                                var from = PrimitiveBuilder.ParseXY(lf);
+                                var lyrLeader = GostStandards.EnsureLayer(doc, "IR_Выноски", 8, 0.18);
+                                Emit(new Line(new XYZ(from.X, from.Y, 0), new XYZ(pos.X, pos.Y, 0))
+                                {
+                                    Layer = lyrLeader,
+                                    LineWeight = GostStandards.MillimetersToLineWeight(0.18)
+                                });
+                            }
                             if (spBox.IsValid) contentEnv.Include(spBox);
                         }
                     }

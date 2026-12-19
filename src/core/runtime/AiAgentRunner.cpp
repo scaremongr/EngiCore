@@ -1,4 +1,5 @@
 #include "AiAgentRunner.h"
+#include "AiContextCompactor.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiSpecialistDelegator.h"
@@ -972,6 +973,8 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
     }
     toolPayloadForLlm.insert(QStringLiteral("_untrusted_tool_data"), true);
     QString serializedStr = QString::fromUtf8(QJsonDocument(toolPayloadForLlm).toJson(QJsonDocument::Compact));
+    // QUOTA03: compact verbose CAD/twin tool results for history; direct tool payloads stay full.
+    serializedStr = AiContextCompactor::compactToolResultForHistory(tc.name, serializedStr, 32000);
     if (serializedStr.size() > 48000) {
         const QJsonObject truncatedEnvelope{
             {QStringLiteral("ok"), rec.ok},

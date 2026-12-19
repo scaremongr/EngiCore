@@ -146,7 +146,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
     };
 
     static const char *const kTopReadKeys[] = {
-        "file_path", "input_path", "file_path_old", "file_path_new",
+        "file_path", "twin_path", "input_path", "file_path_old", "file_path_new",
         "file_old", "file_new", "folder_path", "template_path",
         "base_file_path", "library_path", "organization_logo_path",
         "accoreconsole_path", "las_path", "plot_style_path", "lin_file_path", "lin_path"
