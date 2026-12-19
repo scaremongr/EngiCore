@@ -6,6 +6,7 @@
 #include "AiAgentTelemetryBar.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
+#include "AiCliSubscriptionBackend.h"
 #include "AiContextCompactor.h"
 #include "AiDomainGuide.h"
 #include "AiDrawingMarkupDialog.h"
@@ -247,7 +248,7 @@ protected:
             const QImage img = qvariant_cast<QImage>(source->imageData());
             if (!img.isNull()) {
                 const QString dirPath = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                                            .filePath(QStringLiteral("VProject_AI/clipboard"));
+                                            .filePath(AiHostRegistry::identity().appDataSubdir + QStringLiteral("/clipboard"));
                 QDir().mkpath(dirPath);
                 const QString outPath = QDir(dirPath).filePath(
                     QStringLiteral("screenshot_%1_%2.png")
@@ -1392,6 +1393,7 @@ void AiChatSessionPane::setupUi()
     mChatView->setOpenExternalLinks(false);
     mChatView->setOpenLinks(false);
     mChatView->setReadOnly(true);
+    mChatView->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::LinksAccessibleByMouse);
     mChatView->document()->setUndoRedoEnabled(false); // Eliminates undo-snapshot churn during streaming
     mChatView->document()->setIndentWidth(qMax(20.0, mChatFontPointSize * 2.2));
     mChatView->setAcceptDrops(true);
@@ -1525,7 +1527,9 @@ void AiChatSessionPane::setupUi()
     stagingBtns->setSpacing(5);
     mReviewBtn = new QPushButton(tr("Ревью плана..."), mStagingBar);
     mReviewBtn->setCursor(Qt::PointingHandCursor);
-    mApproveBtn = new QPushButton(tr("✓ Сохранить в Базе проектов"), mStagingBar);
+    mApproveBtn = new QPushButton(AiHostRegistry::host()->isHostReady()
+        ? tr("✓ Сохранить %1").arg(AiHostRegistry::identity().storageLabelLoc)
+        : tr("✓ Применить и сохранить"), mStagingBar);
     mApproveBtn->setObjectName(QStringLiteral("aiStagingApproveBtn"));
     mApproveBtn->setCursor(Qt::PointingHandCursor);
     mDiscardBtn = new QPushButton(tr("Отменить"), mStagingBar);
@@ -1683,11 +1687,15 @@ void AiChatSessionPane::setupUi()
     mModeCombo->addItem(tr("⚡ Автономно"));
     mModeCombo->setCurrentIndex(static_cast<int>(mExecutionMode));
     modeCb->updateGeometry();
-    mModeCombo->setToolTip(tr(
-        "Режим выполнения действий в Базе проектов:\n"
-        "• 📝 План (черновик): файлы DWG/Word/Excel создаются локально, а любые изменения и загрузки в Базу проектов копятся в очереди до вашего ручного ревью и утверждения.\n"
-        "• ✋ Подтв.: спрашивать подтверждение перед каждым изменением.\n"
-        "• ⚡ Автономно: сохранять изменения в Базе проектов сразу без вопросов."));
+    {
+        const auto id = AiHostRegistry::identity();
+        mModeCombo->setToolTip(tr(
+            "Режим выполнения действий (%1):\n"
+            "• 📝 План (черновик): файлы DWG/Word/Excel создаются локально, а любые изменения и сохранения %2 копятся в очереди до вашего ручного ревью и утверждения.\n"
+            "• ✋ Подтв.: спрашивать подтверждение перед каждым изменением.\n"
+            "• ⚡ Автономно: сохранять изменения %2 сразу без вопросов.")
+            .arg(id.storageLabelNom, id.storageLabelAcc));
+    }
     connect(mModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &AiChatSessionPane::onExecutionModeChanged);
     composerBottomRow->addWidget(mModeCombo, 0);
@@ -2327,10 +2335,13 @@ void AiChatSessionPane::onReviewAttachedDocsClicked()
 {
     if (mAttachedDocs.isEmpty() && mAttachedLocalFiles.isEmpty() && mAttachedLocalFolders.isEmpty()) return;
     if (!mAttachedLocalFolders.isEmpty() && mAttachedDocs.isEmpty() && mAttachedLocalFiles.isEmpty()) {
-        mInputEdit->setPlainText(tr(
-            "Просмотри все документы в прикреплённой папке (list_attached_folder), проведи инженерный обзор и нормоконтроль "
-            "(проверка комплектности, шифров, штампов, формул Excel и актуальности ГОСТ/СП) и выдай сводную таблицу замечаний "
-            "с предложениями по доработке и загрузке в Базу проектов."));
+        mInputEdit->setPlainText(AiHostRegistry::host()->isHostReady()
+            ? tr("Просмотри все документы в прикреплённой папке (list_attached_folder), проведи инженерный обзор и нормоконтроль "
+                 "(проверка комплектности, шифров, штампов, формул Excel и актуальности ГОСТ/СП) и выдай сводную таблицу замечаний "
+                 "с предложениями по доработке и загрузке %1.").arg(AiHostRegistry::identity().storageLabelAcc)
+            : tr("Просмотри все документы в прикреплённой папке (list_attached_folder), проведи инженерный обзор и нормоконтроль "
+                 "(проверка комплектности, шифров, штампов, формул Excel и актуальности ГОСТ/СП) и выдай сводную таблицу замечаний "
+                 "с предложениями по доработке."));
         onSendClicked();
         return;
     }
@@ -2349,10 +2360,11 @@ void AiChatSessionPane::onRegisterScanInCorrespondenceClicked()
     mInputEdit->setPlainText(tr(
         "Распознай прикреплённый файл/скан (read_document_content и при необходимости inspect_document_images): "
         "определи входящее это или исходящее письмо, номер и дату документа от организации, организацию-контрагента, "
-        "подписанта/контактное лицо, краткое содержание, приложения и подходящий проект в Базе проектов. "
+        "подписанта/контактное лицо, краткое содержание, приложения и подходящий проект (%1). "
         "Подбери организацию в справочнике (list_customers), проверь доступные типы корреспонденции (list_correspondence_dictionaries) "
         "и создай новую запись в корреспонденции через create_correspondence, заполнив все распознанные поля и прикрепив этот файл. "
-        "Если проект однозначно определить невозможно — уточни его у меня через ask_user_options."));
+        "Если проект однозначно определить невозможно — уточни его у меня через ask_user_options.")
+            .arg(AiHostRegistry::identity().storageLabelLoc));
     onSendClicked();
 }
 
@@ -2391,12 +2403,21 @@ void AiChatSessionPane::rebuildAttachActionsMenu()
                 onSendClicked();
             });
         };
-        addFolderAction(
-            tr("📥 Разобрать папку, проверить и загрузить комплект в Базу проектов"),
-            tr("Изучи состав прикреплённой папки через list_attached_folder: определи типы, шифры и разделы всех документов "
-               "(DWG, Word, Excel, PDF), при необходимости проверь/доработай их, подбери нужный проект и ветки дерева "
-               "(list_document_tree_types; если проект или ветка неочевидны — уточни у меня через ask_user_options) "
-               "и подготовь загрузку всего комплекта в Базу проектов (load_document_file / create_document_version)."));
+        if (AiHostRegistry::host()->isHostReady()) {
+            const auto id = AiHostRegistry::identity();
+            addFolderAction(
+                tr("📥 Разобрать папку, проверить и загрузить комплект %1").arg(id.storageLabelAcc),
+                tr("Изучи состав прикреплённой папки через list_attached_folder: определи типы, шифры и разделы всех документов "
+                   "(DWG, Word, Excel, PDF), при необходимости проверь/доработай их, подбери нужный проект и ветки дерева "
+                   "(list_document_tree_types; если проект или ветка неочевидны — уточни у меня через ask_user_options) "
+                   "и подготовь загрузку всего комплекта %1 (load_document_file / create_document_version).").arg(id.storageLabelAcc));
+        } else {
+            addFolderAction(
+                tr("📥 Разобрать папку, проверить и упорядочить комплект"),
+                tr("Изучи состав прикреплённой папки через list_attached_folder: определи типы, шифры и разделы всех документов "
+                   "(DWG, Word, Excel, PDF), при необходимости проверь/доработай их и подготовь итоговый комплект "
+                   "с сохранением в рабочую папку."));
+        }
         addFolderAction(
             tr("🔎 Проверить комплектность и нормоконтроль всех файлов в папке"),
             tr("Выполни обзор прикреплённой папки (list_attached_folder), проверь комплектность, соответствие шифров и дат "
@@ -2949,11 +2970,13 @@ void AiChatSessionPane::onExecutionModeChanged(int index)
     mExecutionMode = static_cast<AiExecutionMode>(index);
     saveSettings();
     if (mExecutionMode == AiExecutionMode::PlanStaging) {
-        appendSystemNote(tr("Включён <b>Режим плана (черновик)</b>: изменения и новые файлы не сохраняются в Базе проектов до вашего ручного ревью и утверждения."));
+        appendSystemNote(tr("Включён <b>Режим плана (черновик)</b>: изменения и новые файлы не сохраняются %1 до вашего ручного ревью и утверждения.")
+                             .arg(AiHostRegistry::identity().storageLabelLoc));
     } else if (mExecutionMode == AiExecutionMode::AskBeforeWrite) {
         appendSystemNote(tr("Включён режим <b>с подтверждением</b> каждого изменения."));
     } else {
-        appendSystemNote(tr("Включён <b>Автономный режим</b>: изменения сохраняются в Базе проектов сразу."));
+        appendSystemNote(tr("Включён <b>Автономный режим</b>: изменения сохраняются %1 сразу.")
+                             .arg(AiHostRegistry::identity().storageLabelLoc));
     }
 }
 
@@ -3747,8 +3770,9 @@ void AiChatSessionPane::onManageCustomWorkflowsClicked()
 
     auto *info = new QLabel(
         tr("Свои повторяющиеся инженерные чек-листы и промпты сохраняются в <code>%1</code>.<br>"
-           "Для общих корпоративных сценариев на весь институт положите <code>ai_custom_workflows.json</code> рядом с VProject.exe.")
-            .arg(QDir::toNativeSeparators(userCustomWorkflowsPath()).toHtmlEscaped()),
+           "Для общих корпоративных сценариев на весь институт положите <code>ai_custom_workflows.json</code> рядом с %2.")
+            .arg(QDir::toNativeSeparators(userCustomWorkflowsPath()).toHtmlEscaped(),
+                 AiHostRegistry::identity().hostExecutableName.toHtmlEscaped()),
         &dlg);
     info->setWordWrap(true);
     lay->addWidget(info);
@@ -3897,7 +3921,7 @@ void AiChatSessionPane::updateStagingBar()
         if (hasLocalActions && !hasDbActions) {
             statusTail = tr("в прикреплённую папку ещё не сохранено");
         } else if (hasDbActions && !hasLocalActions) {
-            statusTail = tr("в Базу проектов ещё не сохранено");
+            statusTail = tr("%1 ещё не сохранено").arg(AiHostRegistry::identity().storageLabelAcc);
         }
         mStagingLabel->setText(tr("План изменений (черновик): %1 %2 — %3")
                                    .arg(count)
@@ -5250,7 +5274,9 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
             : tr("Обновить Справку ТИМ %1").arg(formatProjectLabel(args.value("project_id").toInt()));
     }
     if (toolName == "open_plot_in_editor") {
-        return tr("Открыть %1 на редактирование (блокировка в Базе проектов)").arg(formatPlotLabel(args.value("plot_id").toInt()));
+        return tr("Открыть %1 на редактирование (блокировка %2)")
+            .arg(formatPlotLabel(args.value("plot_id").toInt()),
+                 AiHostRegistry::identity().storageLabelLoc);
     }
     if (toolName == "propagate_project_changes") {
         const QJsonArray arts = args.value(QStringLiteral("_staged_artifacts")).toArray();
@@ -5995,7 +6021,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             rObj.insert("staged_for_review", true);
             rObj.insert("staged_id", act.id);
             rObj.insert("db_modified", false);
-            rObj.insert("note", "Отредактированный файл сохранён локально для проверки. Загрузка в Базу проектов обновлена в очереди ревью.");
+            rObj.insert("note", QStringLiteral("Отредактированный файл сохранён локально для проверки. Сохранение %1 обновлено в очереди ревью.")
+                .arg(AiHostRegistry::identity().storageLabelAcc));
             editRes.insert("result", rObj);
         } else if (!noEffective && !outPath.isEmpty()) {
             bool stagedTmp = false;
@@ -6126,9 +6153,10 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         mStagedActions.append(act);
         updateStagingBar();
 
-        appendSystemNote(tr("<b>Черновик базы знаний проекта #%1 готов:</b> <a href=\"file:///%2\">Открыть предпросмотр</a> (сохранение в Базе проектов ждёт утверждения)")
+        appendSystemNote(tr("<b>Черновик базы знаний проекта #%1 готов:</b> <a href=\"file:///%2\">Открыть предпросмотр</a> (сохранение %3 ждёт утверждения)")
                              .arg(pid)
-                             .arg(QString(previewPath).replace('\\', '/').toHtmlEscaped()));
+                             .arg(QString(previewPath).replace('\\', '/').toHtmlEscaped(),
+                                  AiHostRegistry::identity().storageLabelLoc));
 
         return QJsonObject{
             {"ok", true},
@@ -6221,7 +6249,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             {"staged_id", act.id},
             {"db_modified", false},
             {"summary", act.summary},
-            {"note", "Режим плана: действие добавлено в черновик. В Базу проектов ничего не сохранено до утверждения инженером."}
+            {"note", QStringLiteral("Режим плана: действие добавлено в черновик. %1 ничего не сохранено до утверждения инженером.")
+                         .arg(AiHostRegistry::identity().storageLabelAcc)}
         }}
     };
 }
@@ -6342,13 +6371,15 @@ void AiChatSessionPane::onReviewPlanClicked()
         mReadToolCache.clear();
         updateStagingBar();
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
-        appendSystemNote(tr("План изменений отклонён. Изменения в Базу проектов не сохранялись."));
+        appendSystemNote(tr("План изменений отклонён. Изменения %1 не сохранялись.")
+                             .arg(AiHostRegistry::identity().storageLabelAcc));
         saveCurrentSession();
     } else if (dlg.outcome() == AiPlanReviewDialog::Outcome::ApproveSelected) {
         applyStagedActions(dlg.selectedIndices());
     } else if (dlg.outcome() == AiPlanReviewDialog::Outcome::RequestRevision) {
         QStringList lines;
-        lines << tr("По ревью черновика плана нужна доработка (изменения пока не сохранены в Базе проектов):");
+        lines << tr("По ревью черновика плана нужна доработка (изменения пока не сохранены %1):")
+                     .arg(AiHostRegistry::identity().storageLabelLoc);
         if (!dlg.uncheckedIndices().isEmpty()) {
             lines << tr("Пункты плана, с которых снята галочка (требуют правки/замены):");
             for (int idx : dlg.uncheckedIndices()) {
@@ -6393,7 +6424,9 @@ void AiChatSessionPane::onApproveAllStagedClicked()
     const auto ans = QMessageBox::question(
         this,
         tr("Утверждение плана изменений"),
-        tr("Сохранить все %1 запланированных изменений в Базе проектов (документы, версии, карточки)?").arg(mStagedActions.size()),
+        tr("Сохранить все %1 запланированных изменений (%2)?")
+            .arg(mStagedActions.size())
+            .arg(AiHostRegistry::identity().storageLabelLoc),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
     if (ans != QMessageBox::Yes) return;
@@ -6414,7 +6447,8 @@ void AiChatSessionPane::onDiscardPlanClicked()
     mReadToolCache.clear();
     updateStagingBar();
     mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
-    appendSystemNote(tr("Черновик плана очищен. Изменения в Базу проектов не сохранялись."));
+    appendSystemNote(tr("Черновик плана очищен. Изменения %1 не сохранялись.")
+                         .arg(AiHostRegistry::identity().storageLabelAcc));
     saveCurrentSession();
 }
 
@@ -6454,7 +6488,8 @@ void AiChatSessionPane::processNextStagedAction()
     }
     const AiStagedAction act = mStagedActions[idx];
     if (mStagingLabel) {
-        mStagingLabel->setText(tr("⏳ Сохранение в Базе проектов (%1/%2): %3")
+        mStagingLabel->setText(tr("⏳ Сохранение %1 (%2/%3): %4")
+                                   .arg(AiHostRegistry::identity().storageLabelLoc)
                                    .arg(mPlanApplyDone + 1)
                                    .arg(mPlanApplyTotal)
                                    .arg(act.summary.left(90)));
@@ -6564,8 +6599,9 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
         if (!savedTreePath.isEmpty()) {
             extraHtml += tr(" · ветка «%1»").arg(savedTreePath.toHtmlEscaped());
         }
-        appendSystemNote(tr("<b>Сохранено в Базе проектов:</b> %1 → Готово%2")
-                             .arg(act.summary.toHtmlEscaped(), extraHtml));
+        appendSystemNote(tr("<b>Сохранено %1:</b> %2 → Готово%3")
+                             .arg(AiHostRegistry::identity().storageLabelLoc,
+                                  act.summary.toHtmlEscaped(), extraHtml));
     } else {
         mPlanApplyFail++;
         out.error = res.value("error").toString();
@@ -6601,7 +6637,9 @@ void AiChatSessionPane::finalizePlanApply()
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanExecutionContextNote(mPlanApplyOutcomes, mStagedActions));
     }
 
-    appendSystemNote(tr("<b>Итог сохранения в Базе проектов:</b> успешно: %1, ошибок: %2.").arg(mPlanApplyOk).arg(mPlanApplyFail),
+    appendSystemNote(tr("<b>Итог сохранения (%1):</b> успешно: %2, ошибок: %3.")
+                         .arg(AiHostRegistry::identity().storageLabelLoc)
+                         .arg(mPlanApplyOk).arg(mPlanApplyFail),
                      mPlanApplyFail > 0);
     mPlanApplySucceededSet.clear();
     mPlanApplyOutcomes.clear();
@@ -6708,7 +6746,9 @@ void AiChatSessionPane::resetConversation()
     const QString sessionsHint = savedCount > 0
         ? tr("<br>Сохранённых сессий: <b>%1</b> (выпадающий список сессий сверху · %2).")
               .arg(savedCount)
-              .arg(AiSessionStore::isDbSessionStorageAvailable() ? tr("в Базе проектов") : tr("локально"))
+              .arg(AiSessionStore::isDbSessionStorageAvailable()
+                       ? AiHostRegistry::identity().storageLabelLoc
+                       : tr("локально"))
         : QString();
     appendSystemNote(tr("Профиль: <b>%1</b> · модель <code>%2</code> · %3<br>"
                         "Режим: <b>%4</b> · Подсказка: правый клик по документу проекта → «Добавить в чат ИИ» или перетащите файл/скриншот (<code>Ctrl+V</code>) в поле ввода.%5")
@@ -7897,7 +7937,7 @@ void AiChatSessionPane::onOpenUserHelpClicked()
         return;
     }
 
-    AiMarkdownViewerDialog dlg(tr("Справка — ИИ-Инженер (База проектов)"), this);
+    AiMarkdownViewerDialog dlg(tr("Справка — ИИ-Инженер (%1)").arg(AiHostRegistry::identity().productName), this);
     dlg.viewer()->setHeaderInfo(tr("Руководство пользователя: ИИ-Инженер"), tr("Источник: %1").arg(sourceLabel));
     dlg.viewer()->setEditable(false);
     dlg.viewer()->setMarkdown(contentMd, true);
@@ -7909,7 +7949,7 @@ void AiChatSessionPane::onOpenDomainGuideClicked()
 {
     QString src;
     const QString md = AiDomainGuide::loadFullGuide(&src);
-    AiMarkdownViewerDialog dlg(tr("Системное руководство ИИ (База проектов)"), this);
+    AiMarkdownViewerDialog dlg(tr("Системное руководство ИИ (%1)").arg(AiHostRegistry::identity().productName), this);
     dlg.viewer()->setHeaderInfo(tr("Системное руководство ИИ-инженера"), tr("Источник: %1").arg(src));
     dlg.viewer()->setEditable(false);
     dlg.viewer()->setMarkdown(md, true);
@@ -8550,7 +8590,7 @@ QString AiChatSessionPane::sessionMediaDir() const
 {
     const QString sid = mCurrentSessionId.isEmpty() ? QStringLiteral("active") : mCurrentSessionId;
     const QString dir = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                            .filePath(QStringLiteral("VProject_AI/chat_media/%1").arg(sid));
+                            .filePath(AiHostRegistry::identity().appDataSubdir + QStringLiteral("/chat_media/%1").arg(sid));
     QDir().mkpath(dir);
     return dir;
 }
@@ -9294,7 +9334,7 @@ QString AiChatSessionPane::makeCleanStagedFilePath(const QString &rawPath, const
     }
 
     const QString stagedDir = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                                  .filePath(QStringLiteral("VProject_AI/staged/%1")
+                                  .filePath(AiHostRegistry::identity().appDataSubdir + QStringLiteral("/staged/%1")
                                                 .arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
     QDir().mkpath(stagedDir);
     const QString cleanPath = QDir(stagedDir).filePath(targetName);
@@ -9830,6 +9870,18 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
 
 void AiChatSessionPane::onAnchorClicked(const QUrl &url)
 {
+    // Clear any leftover text selection/anchor focus so subsequent appended HTML is never highlighted
+    if (mChatView) {
+        QScrollBar *sb = mChatView->verticalScrollBar();
+        const int savedScroll = sb ? sb->value() : 0;
+        QTextCursor c = mChatView->textCursor();
+        if (c.hasSelection()) {
+            c.clearSelection();
+            mChatView->setTextCursor(c);
+        }
+        if (sb) sb->setValue(savedScroll);
+    }
+
     if (url.scheme() == "vproject-ai") {
         QString p = url.path();
         if (p.startsWith('/')) p.remove(0, 1);
@@ -9850,7 +9902,11 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         } else if (url.host() == "open-system-file") {
             openArtifactContextually(decodeArtifactPath(), QString(), true);
         } else if (url.host() == "tool") {
-            showToolLogDialog(idx);
+            QTimer::singleShot(0, this, [this, idx]() {
+                if (idx >= 0 && idx < mToolLogs.size()) {
+                    showToolLogDialog(idx);
+                }
+            });
         } else if (url.host() == "tool-image" && idx >= 0 && idx < mToolLogs.size()) {
             openGalleryAt(mToolLogs.at(idx).images, subIdx);
         } else if (url.host() == "msg-image" && idx >= 0 && idx < mTranscript.size()) {
@@ -9928,11 +9984,14 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
         } else if (url.host() == "export-msg-md" && idx >= 0 && idx < mTranscript.size()) {
             exportMessageToMarkdown(idx);
         } else if (url.host() == "thinking" && idx >= 0 && idx < mTranscript.size()) {
-            const auto &te = mTranscript.at(idx);
-            AiMarkdownViewerDialog mdDlg(tr("💭 Размышления ИИ-Инженера"), this);
-            mdDlg.viewer()->setMarkdown(te.rawText, false);
-            connect(mdDlg.viewer(), &AiMarkdownViewerWidget::linkActivated, this, &AiChatSessionPane::onAnchorClicked);
-            mdDlg.exec();
+            QTimer::singleShot(0, this, [this, idx]() {
+                if (idx < 0 || idx >= mTranscript.size()) return;
+                const auto &te = mTranscript.at(idx);
+                AiMarkdownViewerDialog mdDlg(tr("💭 Размышления ИИ-Инженера"), this);
+                mdDlg.viewer()->setMarkdown(te.rawText, false);
+                connect(mdDlg.viewer(), &AiMarkdownViewerWidget::linkActivated, this, &AiChatSessionPane::onAnchorClicked);
+                mdDlg.exec();
+            });
         } else if (url.host() == "copy-table" && idx >= 0 && idx < mCapturedTables.size()) {
             const auto &tbl = mCapturedTables[idx];
             auto *mime = new QMimeData();
@@ -10151,9 +10210,9 @@ void AiChatSessionPane::onSendClicked()
         if (!newDocCtxLines.isEmpty()) {
             displayText += "\n\n📎 Прикреплено: " + displayLinks.join(", ");
             llmContent = QString(
-                "[Контекст — прикреплённые пользователем документы из Базы проектов:\n%1\n"
-                "Используй указанный plot_id и рекомендуемый инструмент сразу без лишних поисков.]\n\n%2")
-                .arg(newDocCtxLines.join("\n"), llmContent);
+                "[Контекст — прикреплённые пользователем документы (%1):\n%2\n"
+                "Используй указанный plot_id и рекомендуемый инструмент сразу без лишних поисков.]\n\n%3")
+                .arg(AiHostRegistry::identity().storageLabelNom, newDocCtxLines.join("\n"), llmContent);
         } else if (!existingDocCtxLines.isEmpty()) {
             llmContent = QString(
                 "[В панели прикреплений остаются ранее переданные документы: %1. "
@@ -10195,10 +10254,13 @@ void AiChatSessionPane::onSendClicked()
                 "[Контекст — прикреплённые пользователем локальные файлы (перетащены в чат / вставлены Ctrl+V / выбраны с диска):\n%1\n"
                 "Для чтения текста/PDF-сканов/изображений используй read_document_content(file_path=...) и при необходимости "
                 "inspect_document_images(file_path=...) (OCR + визуальный просмотр штампов/подписей). "
-                "Для DWG/DXF используй inspect_dwg / audit_dwg / render_dwg_preview. "
-                "Эти файлы можно сразу загружать в Базу проектов при создании корреспонденции (create_correspondence), "
-                "ТУ и согласований (create_technical_spec / update_technical_spec / add_technical_spec_history) или документов (load_document_file).]\n\n%2")
-                .arg(newFileCtxLines.join("\n"), llmContent);
+                "Для DWG/DXF используй inspect_dwg / audit_dwg / render_dwg_preview. %3]\n\n%2")
+                .arg(newFileCtxLines.join("\n"), llmContent,
+                     AiHostRegistry::host()->isHostReady()
+                         ? QStringLiteral("Эти файлы можно сразу загружать %1 при создании корреспонденции (create_correspondence), "
+                                          "ТУ и согласований (create_technical_spec / update_technical_spec / add_technical_spec_history) или документов (load_document_file).")
+                               .arg(AiHostRegistry::identity().storageLabelAcc)
+                         : QString());
         } else if (!existingFileCtxLines.isEmpty()) {
             llmContent = QString(
                 "[В панели прикреплений остаются ранее переданные локальные файлы: %1. "
@@ -10293,9 +10355,12 @@ void AiChatSessionPane::onSendClicked()
                 "Сначала вызови list_attached_folder(folder_path=...) для получения точного списка всех file_path и подпапок. "
                 "Затем обработай нужные файлы профильными инструментами (read_document_content, inspect_dwg, edit_word_document, edit_excel_document, build_dwg_drawing, merge_pdf_files и др.). "
                 "Чтобы сохранить результат в прикреплённую папку, укажи относительный путь от папки (например, `01_AR/AR_01_Plan_1F.dwg`) или полный путь внутри неё в output_path: "
-                "в Режиме плана изменения сначала собираются в черновик и ставятся на утверждение пользователю, а в Автономном режиме записываются сразу. "
-                "Чтобы загрузить результаты в Базу проектов, сначала уточни дерево разделов через list_document_tree_types(project_id) и используй load_document_file / create_document_version.]\n\n%2")
-                .arg(newFolderCtxLines.join(QStringLiteral("\n")), llmContent);
+                "в Режиме плана изменения сначала собираются в черновик и ставятся на утверждение пользователю, а в Автономном режиме записываются сразу.%3]\n\n%2")
+                .arg(newFolderCtxLines.join(QStringLiteral("\n")), llmContent,
+                     AiHostRegistry::host()->isHostReady()
+                         ? QStringLiteral(" Чтобы загрузить результаты %1, сначала уточни дерево разделов через list_document_tree_types(project_id) и используй load_document_file / create_document_version.")
+                               .arg(AiHostRegistry::identity().storageLabelAcc)
+                         : QString());
         } else if (!existingFolderCtxLines.isEmpty()) {
             llmContent = QStringLiteral(
                 "[В панели прикреплений остаются ранее переданные рабочие папки: %1. "
@@ -10811,7 +10876,7 @@ void AiChatSessionPane::scheduleTempFilesCleanup()
              << (QDir::tempPath() + QStringLiteral("/vproject_ai_webimg"))
              << (QDir::tempPath() + QStringLiteral("/vproject_ai_webdoc"))
              << (QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                     .filePath(QStringLiteral("VProject_AI/clipboard")));
+                     .filePath(AiHostRegistry::identity().appDataSubdir + QStringLiteral("/clipboard")));
         dirs << AiHostRegistry::host()->additionalTempCleanupDirs();
         QSet<QString> protectedPaths;
         for (const auto &sa : mStagedActions) {
@@ -10866,6 +10931,16 @@ void AiChatSessionPane::sendChatCompletionRequest()
         AiContextCompactor::findSafeSplitIndex(mMessages, 8) > 2) {
         startSemanticCompaction(/*resumeChatAfter=*/true, /*userInitiated=*/false);
         return;
+    }
+
+    // Cold stateless CLI subscription invocations (e.g. codex exec --ephemeral) re-send history on every turn:
+    // keep stale large tool outputs pruned aggressively to protect quota.
+    if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
+        const AiPruneStats cliT1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 6);
+        if (cliT1.changed) {
+            mLastPromptTokens = 0;
+            mMsgCountAtLastPrompt = 0;
+        }
     }
 
     mLastRequestHadImages = false;
@@ -12254,7 +12329,8 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                             rObj.insert("staged_id", act.id);
                             rObj.insert("staged_file_path", cleanPath);
                             rObj.insert("db_modified", false);
-                            rObj.insert("note", "Отредактированный файл сохранён локально для проверки. Загрузка в Базу проектов обновлена в очереди ревью.");
+                            rObj.insert("note", QStringLiteral("Отредактированный файл сохранён локально для проверки. Сохранение %1 обновлено в очереди ревью.")
+                .arg(AiHostRegistry::identity().storageLabelAcc));
                             finalRes.insert("result", rObj);
                         }
                     } else if (!noEffective && !outPath.isEmpty()) {
@@ -12862,10 +12938,17 @@ void AiChatSessionPane::finishToolCallBatch()
         return;
     }
 
+    // Always strip previous turns' base64 images once the model has already seen them and moved on to tool calls.
+    // Prevents 700KB-1MB image payloads from accumulating across every subsequent non-vision step!
+    stripVisionImagesFromHistory(/*keepRecent=*/false);
+
     if (!pendingVisionImages.isEmpty()) {
         const AiProviderTrustTier curTier = AiPrivacyShield::classifyProviderTier(currentProfile());
         const bool visBlockedByDlp = AiPrivacyShield::scopeAppliesToTier(mPrivacyConfig.blockVisionScope, curTier);
-        if (!currentProfile().supportsVision) {
+        const bool isCliBridge = AiCliSubscriptionBackend::isCliProvider(currentProfile().provider);
+        if (isCliBridge) {
+            // CLI text bridges drop images anyway; do not bloat mMessages or audit logs with base64 blobs.
+        } else if (!currentProfile().supportsVision) {
             appendSystemNote(tr("ℹ️ Текущая модель (<code>%1</code>) отмечена как <b>📝 только текст</b> — изображения сканов не отправлялись. "
                                 "Для визуального просмотра сканов переключитесь на модель с <b>👁 Vision</b> (или включите галочку Vision в Настройках).")
                                  .arg(currentProfile().model.toHtmlEscaped()));
@@ -12874,8 +12957,6 @@ void AiChatSessionPane::finishToolCallBatch()
                                  .arg(pendingVisionImages.size())
                                  .arg(AiPrivacyShield::tierShortLabel(curTier).toHtmlEscaped()));
         } else {
-            stripVisionImagesFromHistory(false);
-
             QJsonArray contentParts;
             QStringList labels;
             for (const QJsonValue &iv : pendingVisionImages) {
@@ -13171,7 +13252,17 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
 
     if (resumeAfter && mBusy) {
         const auto profile = currentProfile();
-        mLastRequestHadImages = false;
+        // Cold stateless CLI subscription invocations (e.g. codex exec --ephemeral) re-send history on every turn:
+    // keep stale large tool outputs pruned aggressively to protect quota.
+    if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
+        const AiPruneStats cliT1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 6);
+        if (cliT1.changed) {
+            mLastPromptTokens = 0;
+            mMsgCountAtLastPrompt = 0;
+        }
+    }
+
+    mLastRequestHadImages = false;
         for (const QJsonValue &mv : mMessages) {
             if (mv.toObject().value("content").isArray()) {
                 mLastRequestHadImages = true;
@@ -13429,7 +13520,7 @@ void AiChatSessionPane::maybeTriggerBackgroundKnowledgeUpdate(const QString &ass
             const QString existingMd = kb.exists ? kb.contentMd.trimmed() : QString();
             const QString projLabel = formatProjectLabel(targetProjectId);
             const QString sysPrompt = QStringLiteral(
-                "Ты — фоновый редактор общей командной базы знаний проекта (PROJECT.md) в инженерной системе База проектов (VProject).\n"
+                "Ты — фоновый редактор общей командной базы знаний проекта (PROJECT.md) в инженерной системе %1.\n"
                 "Твоя единственная задача — определить, появились ли в последнем анализе НОВЫЕ важные долгоживущие факты о проекте, "
                 "которых ЕЩЁ НЕТ в существующей базе знаний.\n\n"
                 "ЧТО МОЖНО ДОБАВЛЯТЬ (только проверенные факты из анализа, 3–12 коротких маркированных пунктов):\n"
@@ -13443,7 +13534,7 @@ void AiChatSessionPane::maybeTriggerBackgroundKnowledgeUpdate(const QString &ass
                 "СТРОГИЙ ФОРМАТ ОТВЕТА:\n"
                 "- Если НОВЫХ важных долгоживущих фактов НЕТ — ответь строго одним словом: NO_UPDATE\n"
                 "- Если есть — верни ТОЛЬКО чистые пункты Markdown на русском (без вступлений, без заголовка документа, без тройных кавычек ```), "
-                "максимум 15 строк, чистым инженерным языком без имён таблиц БД и внутренних переменных.");
+                "максимум 15 строк, чистым инженерным языком без имён таблиц БД и внутренних переменных.").arg(AiHostRegistry::identity().productName);
 
             const QString userPrompt = QStringLiteral(
                 "Проект: %1\n\n"

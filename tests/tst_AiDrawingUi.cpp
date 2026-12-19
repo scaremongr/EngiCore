@@ -13,6 +13,7 @@
 #include "AiIfc3dViewerWidget.h"
 #include "AiKnowledgeBrowserWidget.h"
 #include <QScopeGuard>
+#include <QTextBlock>
 #include "AiLlmClient.h"
 #include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
@@ -129,6 +130,8 @@ private slots:
     void testBench03EvalDialogCadHardPresetAndAbUi();
     void testPlanModeSaveProjectTwinDraftRedirect();
     void testReasoningLoopAbortResumableLinksAndRetryState();
+    void testChatViewLinkClickDoesNotLeakSelectionOrAnchor();
+    void testStandaloneUiZeroThirdPartyBrandingAndVisionStrip();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3380,6 +3383,74 @@ void tst_AiDrawingUi::testReasoningLoopAbortResumableLinksAndRetryState()
              qPrintable(lastSystemHtml));
     QCOMPARE(pane.mMessages.last().toObject().value(QStringLiteral("role")).toString(),
              QStringLiteral("assistant"));
+}
+
+void tst_AiDrawingUi::testChatViewLinkClickDoesNotLeakSelectionOrAnchor()
+{
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+
+    QVERIFY(pane.mChatView != nullptr);
+    QVERIFY(!(pane.mChatView->textInteractionFlags() & Qt::LinksAccessibleByKeyboard));
+
+    AiToolLogEntry log;
+    log.toolName = QStringLiteral("get_context");
+    log.friendlyName = AiTranscriptRenderer::friendlyToolName(log.toolName);
+    log.ok = true;
+    log.outcomeSummary = QStringLiteral("Готово");
+    pane.mToolLogs.append(log);
+    pane.appendToolLogNote(0);
+
+    // Simulate a leftover selection covering the appended "Подробно" link block
+    QTextCursor cur = pane.mChatView->textCursor();
+    cur.movePosition(QTextCursor::Start);
+    cur.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+    pane.mChatView->setTextCursor(cur);
+    QVERIFY(pane.mChatView->textCursor().hasSelection());
+
+    // Invoke non-modal anchor handler; selection must clear cleanly without leaking anchor formatting
+    pane.onAnchorClicked(QUrl(QStringLiteral("vproject-ai://copy-msg/999")));
+    QVERIFY(!pane.mChatView->textCursor().hasSelection());
+
+    pane.appendUserOrAssistantMessage(QStringLiteral("ИИ-Инженер"), false, QStringLiteral("Следующий обычный текст."));
+    const QTextBlock lastBlk = pane.mChatView->document()->lastBlock();
+    QVERIFY(!lastBlk.charFormat().isAnchor());
+    QVERIFY(lastBlk.charFormat().anchorHref().isEmpty());
+}
+
+void tst_AiDrawingUi::testStandaloneUiZeroThirdPartyBrandingAndVisionStrip()
+{
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+
+    QVERIFY2(!pane.mApproveBtn->text().contains(QStringLiteral("Баз"), Qt::CaseInsensitive),
+             qPrintable(pane.mApproveBtn->text()));
+    QVERIFY2(!pane.mApproveBtn->text().contains(QStringLiteral("VProject"), Qt::CaseInsensitive),
+             qPrintable(pane.mApproveBtn->text()));
+    QVERIFY2(!pane.mModeCombo->toolTip().contains(QStringLiteral("Баз"), Qt::CaseInsensitive),
+             qPrintable(pane.mModeCombo->toolTip()));
+    QVERIFY2(!pane.mModeCombo->toolTip().contains(QStringLiteral("VProject"), Qt::CaseInsensitive),
+             qPrintable(pane.mModeCombo->toolTip()));
+
+    for (const char *tn : {"get_domain_guide", "open_ui_view", "load_document_file"}) {
+        const QString lbl = AiTranscriptRenderer::friendlyToolName(QString::fromLatin1(tn));
+        QVERIFY2(!lbl.contains(QStringLiteral("VProject"), Qt::CaseInsensitive), qPrintable(lbl));
+        QVERIFY2(!lbl.contains(QStringLiteral("Баз"), Qt::CaseInsensitive), qPrintable(lbl));
+    }
+
+    // Old base64 vision images must be stripped unconditionally from mMessages
+    pane.mMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), QStringLiteral("Preview:")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                        {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), QStringLiteral("data:image/jpeg;base64,AAAA")}}}}
+        }}
+    });
+    QVERIFY(pane.stripVisionImagesFromHistory(false));
+    QVERIFY(pane.mMessages.last().toObject().value(QStringLiteral("content")).isString());
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

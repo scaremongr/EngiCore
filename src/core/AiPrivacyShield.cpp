@@ -3110,8 +3110,8 @@ AiOutboundCheckResult AiPrivacyShield::checkMcpBridgeToolAllowed(const QString &
             res.allowed = false;
             res.blockReason = QStringLiteral(
                 "Доступ к закрытому (конфиденциальному) проекту #%1 через MCP-мост (инструмент «%2») "
-                "заблокирован политикой защиты данных VProject.")
-                .arg(formatProjectIdList(matched), toolName);
+                "заблокирован политикой защиты данных %3.")
+                .arg(formatProjectIdList(matched), toolName, AiHostRegistry::identity().productName);
             return res;
         }
     }

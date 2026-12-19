@@ -59,6 +59,7 @@ private slots:
     void testOrch01DeterministicCalculatorsThermalEomHydraulicAndPreliminaryStructural();
     void testGableRoof3dIfcPrismAndRenderer();
     void testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer();
+    void testZBufferOcclusionNoPopThroughAndExactHitTest();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -2705,6 +2706,124 @@ void tst_AiEng::testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer()
         }
     }
     QVERIFY(hitAny);
+}
+
+void tst_AiEng::testZBufferOcclusionNoPopThroughAndExactHitTest()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // Build a synthetic IFC4 scene where a large horizontal slab spans beneath a front opaque wall
+    // (centroid Painter's Algorithm frequently flipped them or let the slab pop through).
+    const QJsonObject twin{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("ZBUF-01")}}},
+        {QStringLiteral("datums"), QJsonObject{
+            {QStringLiteral("x"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 10000}}
+            }},
+            {QStringLiteral("y"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("A")}, {QStringLiteral("coord_mm"), 0}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("B")}, {QStringLiteral("coord_mm"), 10000}}
+            }},
+            {QStringLiteral("z"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("coord_mm"), 0},
+                            {QStringLiteral("meta"), QJsonObject{{QStringLiteral("clear_height_mm"), 3000}, {QStringLiteral("slab_thickness_mm"), 300}}}}
+            }}
+        }},
+        {QStringLiteral("domain_data"), QJsonObject{
+            {QStringLiteral("wall_types"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("WT_EXT")}, {QStringLiteral("thickness_mm"), 400}, {QStringLiteral("load_bearing"), true}}
+            }},
+            {QStringLiteral("walls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W_FRONT")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("A")}}},
+                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("A")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W_BACK")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("B")}}},
+                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("2")}, {QStringLiteral("axis_y"), QStringLiteral("B")}}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("W_WEST")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("type"), QStringLiteral("WT_EXT")},
+                            {QStringLiteral("from"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("A")}}},
+                            {QStringLiteral("to"), QJsonObject{{QStringLiteral("axis_x"), QStringLiteral("1")}, {QStringLiteral("axis_y"), QStringLiteral("B")}}}}
+            }},
+            {QStringLiteral("openings"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("WIN_1")}, {QStringLiteral("host_wall_id"), QStringLiteral("W_FRONT")},
+                            {QStringLiteral("kind"), QStringLiteral("window")}, {QStringLiteral("offset_mm"), 4500},
+                            {QStringLiteral("width_mm"), 1800}, {QStringLiteral("height_mm"), 1500}, {QStringLiteral("sill_mm"), 900}}
+            }},
+            {QStringLiteral("rooms"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("R1")}, {QStringLiteral("number"), QStringLiteral("1")},
+                            {QStringLiteral("name"), QStringLiteral("Room")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                            {QStringLiteral("bounds_mm"), QJsonArray{200, 200, 9800, 9800}}, {QStringLiteral("area_m2"), 92.16}}
+            }}
+        }},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("SLAB_BIG")},
+                        {QStringLiteral("kind"), QStringLiteral("slab")},
+                        {QStringLiteral("ifc_class"), QStringLiteral("IFCSLAB")},
+                        {QStringLiteral("geometry_3d"), QJsonObject{
+                            {QStringLiteral("kind"), QStringLiteral("box")},
+                            {QStringLiteral("origin_mm"), QJsonArray{0, 0, -300}},
+                            {QStringLiteral("size_mm"), QJsonArray{10000, 10000, 300}}
+                        }}}
+        }}
+    };
+    const QString twinPath = tmp.filePath(QStringLiteral("zbuf_twin.json"));
+    const QString ifcPath = tmp.filePath(QStringLiteral("zbuf_scene.ifc"));
+    QFile tf(twinPath);
+    QVERIFY(tf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    tf.write(QJsonDocument(twin).toJson(QJsonDocument::Indented));
+    tf.close();
+
+    AiAgentService svc;
+    const QJsonObject buildRes = svc.executeTool(QStringLiteral("build_ifc_from_twin"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("output_path"), ifcPath}
+    });
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+
+    AiIfc3dScene scene;
+    QString err;
+    QVERIFY2(scene.loadFromIfcFile(ifcPath, &err), qPrintable(err));
+
+    // Render from south: the front opaque wall MUST occlude the slab and back wall deterministically
+    AiIfc3dRenderOptions opts;
+    opts.widthPx = 640;
+    opts.heightPx = 480;
+    opts.showAxesAndLegend = false;
+    opts.showWireframeEdges = true;
+    opts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("south"));
+    const QImage r1 = scene.render(opts);
+    const QImage r2 = scene.render(opts);
+    QVERIFY(!r1.isNull());
+    QCOMPARE(r1, r2); // Deterministic, zero flicker
+
+    // Hit-test across lower-center region of the south wall (avoiding the window) must hit IFCWALL, never IFCSLAB
+    int wallHits = 0;
+    for (int x = 180; x <= 260; x += 20) {
+        const AiIfc3dHitResult h = scene.hitTest(QPointF(x, 260), opts);
+        if (h.hit) {
+            QVERIFY2(h.ifcClass.startsWith(QLatin1String("IFCWALL")),
+                     qPrintable(QStringLiteral("Expected IFCWALL at (%1,260), got %2 (%3)").arg(x).arg(h.ifcClass, h.name)));
+            ++wallHits;
+        }
+    }
+    QVERIFY2(wallHits >= 3, qPrintable(QStringLiteral("Expected >=3 wall hits, got %1").arg(wallHits)));
+
+    // Verify all 4 iso presets render cleanly and deterministically
+    for (const QString &preset : {QStringLiteral("iso_sw"), QStringLiteral("iso_se"), QStringLiteral("iso_ne"), QStringLiteral("iso_nw")}) {
+        opts.camera = AiIfc3dCamera::fromPreset(preset);
+        const QImage imgA = scene.render(opts);
+        const QImage imgB = scene.render(opts);
+        QVERIFY(!imgA.isNull());
+        QCOMPARE(imgA, imgB);
+    }
 }
 
 QTEST_MAIN(tst_AiEng)

@@ -1,4 +1,5 @@
 #include "AiTranscriptRenderer.h"
+#include "AiHostBridge.h"
 
 #include <QBuffer>
 #include <QDateTime>
@@ -164,7 +165,7 @@ QString AiTranscriptRenderer::friendlyToolName(const QString &name)
 {
     static const QHash<QString, QString> kNames = {
         {"get_context", "Чтение контекста сессии"},
-        {"get_domain_guide", "Чтение регламента VProject"},
+        {"get_domain_guide", "Чтение инженерного регламента"},
         {"get_db_schema_overview", "Анализ структуры данных"},
         {"list_document_tree_types", "Чтение дерева типов документов"},
         {"list_projects", "Поиск проектов"},
@@ -250,11 +251,11 @@ QString AiTranscriptRenderer::friendlyToolName(const QString &name)
         {"generate_excel_from_template", "Генерация Excel по шаблону"},
         {"export_plot_file", "Выгрузка файла документа"},
         {"open_plot_in_editor", "Открытие документа в редакторе"},
-        {"open_ui_view", "Открытие раздела в VProject"},
+        {"open_ui_view", "Открытие раздела интерфейса"},
         {"update_plot_metadata", "Обновление карточки документа"},
         {"batch_update_plots_metadata", "Пакетное обновление карточек"},
         {"add_plot_comment", "Добавление комментария к документу"},
-        {"load_document_file", "Сохранение документа в Базе проектов"},
+        {"load_document_file", "Сохранение документа в проекте"},
         {"create_document_version", "Создание новой версии документа"},
         {"send_user_message", "Отправка внутреннего сообщения сотрудникам"},
         {"get_project_knowledge", "Чтение базы знаний проекта"},
@@ -1436,6 +1437,13 @@ void AiTranscriptRenderer::sanitizeDocumentBlocks(QTextDocument *doc, int fromBl
             if (modified) {
                 bc.setBlockFormat(bf);
             }
+            // Prevent anchor/link focus formatting from leaking into empty trailing or plain blocks
+            QTextCharFormat bcf = blk.charFormat();
+            if (bcf.isAnchor() || !bcf.anchorHref().isEmpty()) {
+                bcf.setAnchor(false);
+                bcf.setAnchorHref(QString());
+                bc.setBlockCharFormat(bcf);
+            }
         }
         blk = blk.next();
     }
@@ -1455,7 +1463,9 @@ void AiTranscriptRenderer::appendCleanHtml(QTextDocument *doc, const QString &ht
     cleanBf.setRightMargin(0);
     cleanBf.setIndent(0);
     cleanBf.setTextIndent(0);
-    const QTextCharFormat cleanCf;
+    QTextCharFormat cleanCf;
+    cleanCf.setAnchor(false);
+    cleanCf.setAnchorHref(QString());
 
     if (!wasEmpty) {
         cur.insertBlock(cleanBf, cleanCf);
@@ -1600,8 +1610,9 @@ QString AiTranscriptRenderer::formatPlanExecutionContextNote(const QList<AiExecu
             if (!mode.isEmpty()) facts << QStringLiteral("mode=%1").arg(mode);
 
             const QString factsStr = facts.isEmpty() ? QString() : (QStringLiteral(" [") + facts.join(QStringLiteral(", ")) + QStringLiteral("]"));
-            lines << QStringLiteral("- ✅ ВЫПОЛНЕНО И СОХРАНЕНО В БАЗЕ ПРОЕКТОВ (staged_id=%1, %2): %3%4")
-                         .arg(o.stagedId, o.toolName, o.summary, factsStr);
+            lines << QStringLiteral("- ✅ ВЫПОЛНЕНО И СОХРАНЕНО %1 (staged_id=%2, %3): %4%5")
+                         .arg(AiHostRegistry::identity().storageLabelLoc.toUpper(),
+                              o.stagedId, o.toolName, o.summary, factsStr);
         } else {
             ++failCount;
             lines << QStringLiteral("- ❌ ОШИБКА ПРИ СОХРАНЕНИИ (staged_id=%1, %2): %3 → %4")
@@ -1622,16 +1633,18 @@ QString AiTranscriptRenderer::formatPlanExecutionContextNote(const QList<AiExecu
                       .arg(remItems.join(QStringLiteral("; ")));
     }
 
+    const auto hostId = AiHostRegistry::identity();
     return QStringLiteral(
-        "[Событие интерфейса — пользователь УТВЕРДИЛ И ПРИМЕНИЛ план изменений в Базе проектов (успешно: %1, ошибок: %2):\n"
-        "%3\n"
+        "[Событие интерфейса — пользователь УТВЕРДИЛ И ПРИМЕНИЛ план изменений %1 (успешно: %2, ошибок: %3):\n"
         "%4\n"
-        "ВАЖНО: Успешно выполненные пункты УЖЕ реально записаны в Базу проектов! НЕ утверждай, что документ ещё «не записан» или «висит черновиком». "
+        "%5\n"
+        "ВАЖНО: Успешно выполненные пункты УЖЕ реально записаны %6! НЕ утверждай, что документ ещё «не записан» или «висит черновиком». "
         "Если пользователь просит сменить ветку дерева или поправить реквизиты уже загруженного документа — используй update_plot_metadata(plot_id=<реальный plot_id из итога выше>, type_id=...) "
         "вместо повторной загрузки дубликата!]")
+        .arg(hostId.storageLabelLoc)
         .arg(okCount)
         .arg(failCount)
-        .arg(lines.join(QLatin1Char('\n')), remLine);
+        .arg(lines.join(QLatin1Char('\n')), remLine, hostId.storageLabelAcc);
 }
 
 QString AiTranscriptRenderer::formatPlanDiscardContextNote(const QStringList &discardedSummaries,
@@ -1644,9 +1657,9 @@ QString AiTranscriptRenderer::formatPlanDiscardContextNote(const QStringList &di
             : discardedSummaries.join(QStringLiteral("; "));
         return QStringLiteral(
             "[Событие интерфейса — пользователь ОТКЛОНИЛ и очистил черновик плана (%1 действий: %2). "
-            "Изменения в Базу проектов НЕ сохранялись; очередь плана сейчас пуста.]")
+            "Изменения %3 НЕ сохранялись; очередь плана сейчас пуста.]")
             .arg(discardedSummaries.size())
-            .arg(listStr);
+            .arg(listStr, AiHostRegistry::identity().storageLabelAcc);
     }
 
     QString remLine;

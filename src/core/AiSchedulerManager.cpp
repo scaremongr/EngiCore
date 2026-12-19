@@ -704,7 +704,10 @@ QJsonObject AiSchedulerManager::executeTool(const QJsonObject &args)
             {QStringLiteral("current_local_time"), now.toString(QStringLiteral("yyyy-MM-dd HH:mm"))},
             {QStringLiteral("active_count"), activeTaskCount()},
             {QStringLiteral("schedule"), taskToToolJson(saved, now)},
-            {QStringLiteral("note"), QStringLiteral("Расписание создано и отображается в интерфейсе окна ИИ-Инженера (кнопка «⏰») и в строке состояния Базы проектов. В назначенное время чат откроется автоматически.")}
+            {QStringLiteral("note"), QStringLiteral("Расписание создано и отображается в интерфейсе окна ИИ-Инженера (кнопка «⏰»)%1 В назначенное время чат откроется автоматически.")
+                .arg(AiHostRegistry::host()->isHostReady()
+                    ? QStringLiteral(" и в строке состояния %1.").arg(AiHostRegistry::identity().storageLabelGen)
+                    : QStringLiteral("."))}
         });
     }
 

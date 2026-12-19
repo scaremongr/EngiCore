@@ -2085,7 +2085,8 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"offset_chars", offsetChars},
             {"returned_chars", slice.size()},
             {"text_preview", slice},
-            {"note", "Для чтения PDF-сканов (Windows OCR + Vision) положите Qt6Pdf.dll рядом с VProject.exe — Python не требуется."}
+            {"note", QStringLiteral("Для чтения PDF-сканов (Windows OCR + Vision) положите Qt6Pdf.dll рядом с %1 — Python не требуется.")
+                         .arg(AiHostRegistry::identity().hostExecutableName)}
         });
     }
 

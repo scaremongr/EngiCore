@@ -42,6 +42,13 @@ struct AiHostAppIdentity {
     QString httpReferer = QStringLiteral("https://aicore.local");
     QString httpTitle = QStringLiteral("AiCore AI Engineer");
     QString bridgeWritesEnvVar = QStringLiteral("AICORE_AI_BRIDGE_ALLOW_WRITES");
+    QString productName = QStringLiteral("AiEngineer");
+    QString storageLabelNom = QStringLiteral("Проект");
+    QString storageLabelLoc = QStringLiteral("в рабочей папке");
+    QString storageLabelAcc = QStringLiteral("в рабочую папку");
+    QString storageLabelGen = QStringLiteral("рабочей папки");
+    QString hostExecutableName = QStringLiteral("AiEngineer.exe");
+    QString appDataSubdir = QStringLiteral("AiEngineer_AI");
 };
 
 /// Pure-data document descriptor returned by a host document management system
@@ -371,6 +378,9 @@ public:
     /// Returns the active host bridge (explicit override -> lazy factory -> built-in standalone default).
     /// Guaranteed non-null.
     static IAiHostBridge *host();
+
+    /// Shorthand for `host()->appIdentity()`.
+    static AiHostAppIdentity identity() { return host()->appIdentity(); }
 
     /// Returns true if a non-default host bridge is currently active.
     static bool hasCustomHost();
