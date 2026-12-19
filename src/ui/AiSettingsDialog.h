@@ -22,7 +22,7 @@ struct AiSettingsData {
     int activeProfileIndex = 0;
     int helperProfileIndex = -1; // -1 = same as activeProfileIndex (for background PROJECT.md & compaction)
     int chatFontPointSize = 9;
-    int maxAgentSteps = 30;
+    int maxAgentSteps = 80;
     bool autoUpdateProjectKnowledge = true;
     bool enableStreaming = true;
     bool enablePromptCaching = true;

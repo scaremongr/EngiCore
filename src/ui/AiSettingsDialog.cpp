@@ -369,7 +369,7 @@ AiSettingsData AiSettingsDialog::importConfigFromJson(const QJsonObject &obj, co
 {
     AiSettingsData out = base;
     if (obj.contains("chat_font_pt")) out.chatFontPointSize = qBound(7, obj.value("chat_font_pt").toInt(out.chatFontPointSize), 18);
-    if (obj.contains("max_agent_steps")) out.maxAgentSteps = qBound(5, obj.value("max_agent_steps").toInt(out.maxAgentSteps), 100);
+    if (obj.contains("max_agent_steps")) out.maxAgentSteps = qBound(0, obj.value("max_agent_steps").toInt(out.maxAgentSteps), 250);
     if (obj.contains("auto_update_project_knowledge")) out.autoUpdateProjectKnowledge = obj.value("auto_update_project_knowledge").toBool(out.autoUpdateProjectKnowledge);
     if (obj.contains("enable_streaming")) out.enableStreaming = obj.value("enable_streaming").toBool(out.enableStreaming);
     if (obj.contains("enable_prompt_caching")) out.enablePromptCaching = obj.value("enable_prompt_caching").toBool(out.enablePromptCaching);
@@ -1232,10 +1232,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     fontSpin->setFixedWidth(74);
 
     auto *maxStepsSpin = new QSpinBox(globalGroup);
-    maxStepsSpin->setRange(5, 100);
-    maxStepsSpin->setValue(qBound(5, mData.maxAgentSteps, 100));
-    maxStepsSpin->setFixedWidth(74);
-    maxStepsSpin->setToolTip(tr("Максимум последовательных вызовов инструментов за один ход (защита от зацикливания)."));
+    maxStepsSpin->setRange(0, 250);
+    maxStepsSpin->setSpecialValueText(tr("Без лимита"));
+    maxStepsSpin->setValue(qBound(0, mData.maxAgentSteps, 250));
+    maxStepsSpin->setFixedWidth(96);
+    maxStepsSpin->setToolTip(tr("Максимум последовательных вызовов инструментов за один ход (0 = без лимита, защита от зацикливания работает отдельно)."));
 
     fontAndStepsRow->addWidget(fontSpin);
     fontAndStepsRow->addSpacing(14);

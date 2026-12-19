@@ -168,9 +168,36 @@ namespace AiDwgCore.Builder
             switch (action)
             {
                 case GeometryAction.Scale:
+                {
                     var factor = spec["factor"] ?? spec["scale"];
-                    Require(IsFiniteNumber(factor) && PrimitiveBuilder.ToDouble(factor) >= 1e-4, "factor/scale (>= 0.0001)");
+                    var fxTok = spec["factor_x"] ?? spec["scale_x"] ?? spec["x_scale"] ?? spec["xscale"];
+                    var fyTok = spec["factor_y"] ?? spec["scale_y"] ?? spec["y_scale"] ?? spec["yscale"];
+                    bool hasAxis = fxTok != null || fyTok != null;
+                    if (factor is JArray fa)
+                    {
+                        Require(fa.Count >= 2 && IsFiniteNumber(fa[0]) && IsFiniteNumber(fa[1]) &&
+                                PrimitiveBuilder.ToDouble(fa[0]) >= 1e-4 && PrimitiveBuilder.ToDouble(fa[1]) >= 1e-4,
+                                "factor/scale ([fx, fy] >= 0.0001)");
+                    }
+                    else if (factor is JObject fo)
+                    {
+                        var xT = fo["x"] ?? fo["sx"] ?? fo["x_scale"] ?? fo["scale_x"] ?? fo["xscale"];
+                        var yT = fo["y"] ?? fo["sy"] ?? fo["y_scale"] ?? fo["scale_y"] ?? fo["yscale"];
+                        Require(IsFiniteNumber(xT) && IsFiniteNumber(yT) &&
+                                PrimitiveBuilder.ToDouble(xT) >= 1e-4 && PrimitiveBuilder.ToDouble(yT) >= 1e-4,
+                                "factor/scale ({x, y} >= 0.0001)");
+                    }
+                    else if (hasAxis)
+                    {
+                        if (fxTok != null) Require(IsFiniteNumber(fxTok) && PrimitiveBuilder.ToDouble(fxTok) >= 1e-4, "scale_x (>= 0.0001)");
+                        if (fyTok != null) Require(IsFiniteNumber(fyTok) && PrimitiveBuilder.ToDouble(fyTok) >= 1e-4, "scale_y (>= 0.0001)");
+                    }
+                    else
+                    {
+                        Require(IsFiniteNumber(factor) && PrimitiveBuilder.ToDouble(factor) >= 1e-4, "factor/scale (>= 0.0001)");
+                    }
                     break;
+                }
                 case GeometryAction.Rotate:
                     Require(IsFiniteNumber(spec["angle_deg"] ?? spec["angle"]), "angle_deg/angle");
                     break;
@@ -693,8 +720,27 @@ namespace AiDwgCore.Builder
                         bool hasExplicitBase = opObj["base_point"] != null || opObj["center"] != null;
                         bool aroundEach = (opObj.Value<bool?>("around_each_center") ?? opObj.Value<bool?>("per_entity") ?? false) || !hasExplicitBase;
                         var basePt = hasExplicitBase ? PrimitiveBuilder.ParseXYZ(opObj["base_point"] ?? opObj["center"]) : XYZ.Zero;
-                        double factor = PrimitiveBuilder.ToDouble(opObj["factor"] ?? opObj["scale"]);
-                        if (Math.Abs(factor - 1.0) < 1e-12) break;
+                        double factorX = 1.0, factorY = 1.0;
+                        var factorTok = opObj["factor"] ?? opObj["scale"];
+                        if (factorTok is JArray fa && fa.Count >= 2)
+                        {
+                            factorX = PrimitiveBuilder.ToDouble(fa[0], 1.0);
+                            factorY = PrimitiveBuilder.ToDouble(fa[1], factorX);
+                        }
+                        else if (factorTok is JObject fo)
+                        {
+                            factorX = PrimitiveBuilder.ToDouble(fo["x"] ?? fo["sx"] ?? fo["x_scale"] ?? fo["scale_x"] ?? fo["xscale"], 1.0);
+                            factorY = PrimitiveBuilder.ToDouble(fo["y"] ?? fo["sy"] ?? fo["y_scale"] ?? fo["scale_y"] ?? fo["yscale"], factorX);
+                        }
+                        else if (factorTok != null)
+                        {
+                            factorX = factorY = PrimitiveBuilder.ToDouble(factorTok, 1.0);
+                        }
+                        var fxTok = opObj["factor_x"] ?? opObj["scale_x"] ?? opObj["x_scale"] ?? opObj["xscale"];
+                        var fyTok = opObj["factor_y"] ?? opObj["scale_y"] ?? opObj["y_scale"] ?? opObj["yscale"];
+                        if (fxTok != null) factorX = PrimitiveBuilder.ToDouble(fxTok, factorX);
+                        if (fyTok != null) factorY = PrimitiveBuilder.ToDouble(fyTok, factorY);
+                        if (Math.Abs(factorX - 1.0) < 1e-12 && Math.Abs(factorY - 1.0) < 1e-12) break;
 
                         var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)
@@ -707,7 +753,7 @@ namespace AiDwgCore.Builder
                                 var c = ResolveEntityPivot2D(ent);
                                 cx = c.X; cy = c.Y;
                             }
-                            ProceduralGeometry.ScaleEntity2D(ent, cx, cy, factor);
+                            ProceduralGeometry.ScaleEntity2D(ent, cx, cy, factorX, factorY);
                             transformedCount++;
                             TrackChanged(ent);
                         }

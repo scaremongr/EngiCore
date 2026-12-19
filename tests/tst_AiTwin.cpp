@@ -1843,6 +1843,36 @@ void tst_AiTwin::testCadx02Project2dElevationsAndSectionsFromTwin()
              qPrintable(QString::fromUtf8(QJsonDocument(facSouthResp).toJson(QJsonDocument::Compact))));
     QVERIFY(QFileInfo::exists(facSouthDwg));
 
+    // Regression: hosted facade/section window/door symbols must stay fixed inside building envelope
+    // and never get ejected with auto_repositioned/leader_from by resolveSpecialSymbolOverlaps.
+    {
+        AiBuildingIr pilotIr;
+        QVERIFY2(AiBuildingIr::loadFromFile(twinPath, pilotIr, &err), qPrintable(err));
+        AiTwinProjectionOptions opts;
+        AiTwinMultiViewBundle bundle;
+        QVERIFY2(AiTwinDwgProjector::projectElevationsAndSections(pilotIr, opts, bundle, nullptr, &err), qPrintable(err));
+        int openingSymbolsChecked = 0;
+        for (const AiTwinProjectedView &view : bundle.views) {
+            for (const AiLayoutSpecialElement2d &sp : view.scene.specialElements) {
+                const QString sym = sp.props.value(QStringLiteral("symbol")).toString();
+                if (sym != QLatin1String("AR_WINDOW_ELEV") && sym != QLatin1String("AR_DOOR_ELEV")) continue;
+                ++openingSymbolsChecked;
+                QVERIFY2(sp.props.value(QStringLiteral("fixed_position")).toBool(false),
+                         qPrintable(QStringLiteral("View %1 opening %2 missing fixed_position").arg(view.viewKind, sp.id)));
+                QVERIFY2(!sp.props.value(QStringLiteral("auto_repositioned")).toBool(false),
+                         qPrintable(QStringLiteral("View %1 opening %2 was erroneously repositioned").arg(view.viewKind, sp.id)));
+                QVERIFY2(!sp.props.contains(QStringLiteral("leader_from")),
+                         qPrintable(QStringLiteral("View %1 opening %2 must not get a leader_from").arg(view.viewKind, sp.id)));
+                const QJsonArray pos = sp.props.value(QStringLiteral("pos")).toArray();
+                QVERIFY(pos.size() >= 2);
+                const double y = pos.at(1).toDouble();
+                QVERIFY2(y >= -50.0 && y <= 15000.0,
+                         qPrintable(QStringLiteral("View %1 opening %2 Y=%3 out of wall envelope").arg(view.viewKind, sp.id).arg(y)));
+            }
+        }
+        QVERIFY2(openingSymbolsChecked > 0, "Expected at least one AR_WINDOW_ELEV/AR_DOOR_ELEV symbol on facades/sections");
+    }
+
     // 4. Error & edge cases: bad layout_mode, bad section_axis, bad view_kind, missing twin file
     QCOMPARE(svc.executeTool(QStringLiteral("project_2d_elevations_and_sections"),
                              QJsonObject{{QStringLiteral("file_path"), twinPath},
