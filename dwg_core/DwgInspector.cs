@@ -840,6 +840,14 @@ namespace AiDwgCore
                 ["overridden_dimensions"] = overriddenDimsArr,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            // ECO01: full drawing configuration so the agent can inspect/apply .las and
+            // manage styles/linetypes/layouts/layer states without AutoCAD installed.
+            var extendedCfg = DwgLayerState.BuildExtendedInspection(doc, warnings);
+            res["linetypes"] = extendedCfg["linetypes"];
+            res["text_styles"] = extendedCfg["text_styles"];
+            res["dim_styles"] = extendedCfg["dim_styles"];
+            res["layer_states"] = extendedCfg["layer_states"];
+            res["parser_warnings"] = new JArray(warnings);
             return res;
         }
     }

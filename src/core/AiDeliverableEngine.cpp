@@ -890,10 +890,22 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         // A. DWG drawings: audit title blocks, overridden dims, norms + inspect structured blocks
         if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
             dwgRequested = true;
-            dwgCoordList.append(QJsonObject{
-                {"file_path", path},
-                {"discipline", docLabel.left(24)}
-            });
+            {
+                // ECO04: carry level/storey metadata (and the full label for level-token parsing)
+                // so 2D coordination never overlays plans of different storeys as one horizontal level.
+                QJsonObject coordItem{
+                    {"file_path", path},
+                    {"discipline", docLabel.left(24)},
+                    {"label", docLabel}
+                };
+                if (fv.isObject()) {
+                    const QJsonObject fo = fv.toObject();
+                    for (const char *lk : {"level", "level_id", "storey", "story", "floor", "floor_level", "этаж", "уровень"}) {
+                        if (fo.contains(QLatin1String(lk))) coordItem.insert(QLatin1String(lk), fo.value(QLatin1String(lk)));
+                    }
+                }
+                dwgCoordList.append(coordItem);
+            }
             QJsonObject auditArgs{{"file_path", path}};
             if (!expectedCode.isEmpty()) auditArgs.insert("expected_code", expectedCode);
             if (!expectedStage.isEmpty()) auditArgs.insert("expected_stage", expectedStage);

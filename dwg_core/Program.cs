@@ -147,6 +147,12 @@ namespace AiDwgCore
                     return DwgEditor.ReplaceText(req);
                 case "fix_layers":
                     return DwgEditor.FixLayers(req);
+                case "export_layer_state":
+                    return DwgLayerState.ExportLayerState(req);
+                case "inspect_layer_state":
+                    return DwgLayerState.InspectLayerState(req);
+                case "apply_layer_state":
+                    return DwgLayerState.ApplyLayerState(req);
                 case "create_sample":
                     return DwgEditor.CreateSelfTestSample(req);
 

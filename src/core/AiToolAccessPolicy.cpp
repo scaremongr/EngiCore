@@ -362,6 +362,9 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("replace_dwg_text", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Replace DWG text and attributes");
         list << makeDesc("fix_dwg_layers", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Standardize DWG layers and properties");
         list << makeDesc("audit_purge_dwg", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Audit and purge DWG");
+        list << makeDesc("manage_dwg_layer_state", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Export/inspect/apply AutoCAD Layer State (.las) natively via AiDwgCore");
+        list << makeDesc("write_workspace_file", "cad_office", E::ExportFile | E::CreateTempFile, false, false, "Write any workspace file (text/base64, any extension) strictly inside attached folders");
+        list << makeDesc("run_autocad_script", "cad_office", E::ReadInput | E::ExternalProcess | E::ExportFile | E::CreateTempFile, false, false, "Run arbitrary AutoCAD Core Console .scr/AutoLISP on an isolated DWG copy");
         list << makeDesc("build_dwg_drawing", "cad_office", E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Build new DWG drawing via AiDwgCore");
         list << makeDesc("modify_dwg_geometry", "cad_office", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Modify DWG geometry via AiDwgCore");
         list << makeDesc("convert_cad_bim", "cad_office", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, false, "Convert PDF/IFC/GIS or inspect IFC");
@@ -608,6 +611,14 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
             return AiToolEffect::ScheduleRead;
         }
         return AiToolEffect::ScheduleMutate;
+    }
+
+    if (toolName == QLatin1String("manage_dwg_layer_state")) {
+        const QString act = normalizedArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
+        if (act == QLatin1String("inspect")) {
+            return AiToolEffect::ReadInput;
+        }
+        return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile | AiToolEffect::ManagedLocalCad;
     }
 
     if (toolName == QLatin1String("audit_project_consistency")) {
@@ -887,6 +898,8 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
 
     auto buildEffectiveArgs = [&]() {
         QJsonObject eff = dec.normalizedArgs;
+        eff.insert(QStringLiteral("_access_mode"), accessModeName(ctx.mode));
+        eff.insert(QStringLiteral("_channel"), ctx.channel);
         if (!ctx.trustedAllowedFolders.isEmpty()) {
             eff.insert(QStringLiteral("_allowed_folders"), QJsonArray::fromStringList(ctx.trustedAllowedFolders));
         }
@@ -955,6 +968,34 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
 
     // 4. Evaluate concrete side effects for tool + arguments
     dec.effects = evaluateEffects(toolName, dec.normalizedArgs, registeredToolDefs);
+
+    // ECO03: arbitrary AutoCAD Core Console scripts are allowed ONLY in the interactive
+    // chat (Autonomous immediately / PlanStaging after approval) or trusted programmatic API.
+    // Background cron, Bridge/MCP, Eval sandbox, LocalPilot and ReadOnly channels stay locked.
+    if (toolName == QLatin1String("run_autocad_script")) {
+        const QString ch = ctx.channel.trimmed().toLower();
+        const bool forbiddenChannel = (ch == QLatin1String("scheduler") || ch == QLatin1String("bridge") ||
+                                       ch == QLatin1String("eval") || ch == QLatin1String("local_pilot") ||
+                                       ch == QLatin1String("local_pilot_trusted") || ch == QLatin1String("forced_local_pilot") ||
+                                       ch == QLatin1String("readonly") || ch == QLatin1String("cli_headless") ||
+                                       ch == QLatin1String("plan_review"));
+        const bool interactiveMode = (ctx.mode == AiToolAccessMode::InteractiveAutonomous ||
+                                      ctx.mode == AiToolAccessMode::InteractivePlanStaging ||
+                                      ctx.mode == AiToolAccessMode::InteractiveAskBeforeWrite);
+        const bool interactiveChannel = (ch == QLatin1String("chat") || ch == QLatin1String("interactive_chat") ||
+                                         ch == QLatin1String("plan_apply"));
+        const bool trustedDirect = (ctx.mode == AiToolAccessMode::TrustedProgrammatic && !forbiddenChannel);
+        if (!forbiddenChannel && ((interactiveMode && interactiveChannel) || trustedDirect)) {
+            // allowed — continue with normal capability checks (export/temp/external process flags).
+        } else {
+            dec.denialCode = QStringLiteral("external_process_forbidden");
+            dec.denialReason = QStringLiteral(
+                "Запуск произвольного скрипта AutoCAD Core Console (run_autocad_script) запрещён в текущем режиме доступа «%1» (канал %2). "
+                "Он разрешён только в интерактивном чате (Autonomous / после утверждения в PlanStaging).")
+                .arg(accessModeName(ctx.mode), ctx.channel);
+            return dec;
+        }
+    }
 
     // 5. Enforce capabilities in a fixed deterministic order so denial codes & messages
     //    are identical across direct calls, background preparation, bridge, eval, and UI.

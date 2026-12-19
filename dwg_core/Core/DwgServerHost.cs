@@ -23,7 +23,7 @@ namespace AiDwgCore.Core
             "query_spatial", "query_snaps", "extract_topology", "detect_clashes", "audit_deep",
             "diff_drawings", "inspect_ifc", "coordinate_drawings", "analyze_mep_network",
             "extract_block_catalog", "extract_boq_takeoff", "evaluate_drawing_quality",
-            "extract_twin_from_dwg",
+            "extract_twin_from_dwg", "inspect_layer_state",
             "convert_units", "capabilities", "self_test"
         };
 
@@ -32,7 +32,8 @@ namespace AiDwgCore.Core
             "edit_attributes", "replace_text", "fix_layers", "create_sample",
             "build_drawing", "modify_geometry", "cleanup_geometry",
             "add_revision_clouds", "import_vector_pdf", "convert_ifc_to_dwg",
-            "import_gis_to_dwg", "publish_dwg_album", "auto_dimension_drawing", "merge_pdf"
+            "import_gis_to_dwg", "publish_dwg_album", "auto_dimension_drawing", "merge_pdf",
+            "export_layer_state", "apply_layer_state"
         };
 
         public static readonly string[] AllowedModifyActions = DwgGeometryModifier.ActionNames();

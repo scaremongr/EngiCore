@@ -4924,6 +4924,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             CheckSync05MechAssemblyRenderer(dir, Assert);
             passed.Add("sync05_mech_assembly_layout2d");
 
+            CheckEco01LayerStates(dir, Assert);
+            passed.Add("eco01_layer_state_las_roundtrip");
+
             swTotal.Stop();
             return new JObject
             {
@@ -4970,6 +4973,181 @@ cad.dim(1500, 3500, 5500, 3500, 150);
         private static void Check(bool cond, string msg)
         {
             if (!cond) throw new InvalidOperationException("SelfTest FAILED: " + msg);
+        }
+
+        /// <summary>
+        /// ECO01: .las export from DWG + JSON synthesis → inspect → apply to a DWG copy,
+        /// no_effective_changes, proxy/source protection and invalid .las rejection.
+        /// </summary>
+        private static void CheckEco01LayerStates(string dir, Action<bool, string> Assert)
+        {
+            string srcPath = Path.Combine(dir, "eco01_las_source.dwg");
+            var doc = new CadDocument(ACadVersion.AC1032);
+
+            var walls = new Layer("ECO_WALLS") { Color = new ACadSharp.Color((short)1), LineWeight = LineWeightType.W50 };
+            var hidden = new Layer("ECO_HIDDEN") { Color = new ACadSharp.Color((short)2) };
+            hidden.IsOn = false;
+            var frozen = new Layer("ECO_FROZEN") { Color = new ACadSharp.Color((short)3) };
+            frozen.Flags = frozen.Flags | LayerFlags.Frozen;
+            var locked = new Layer("ECO_LOCKED") { Color = new ACadSharp.Color((short)4) };
+            locked.Flags = locked.Flags | LayerFlags.Locked;
+            var noPlot = new Layer("ECO_NOPLOT") { Color = new ACadSharp.Color((short)5), PlotFlag = false };
+            var trueColor = new Layer("ECO_TRUECOLOR") { Color = new ACadSharp.Color((byte)255, (byte)128, (byte)0), LineWeight = LineWeightType.W100 };
+            foreach (var l in new[] { walls, hidden, frozen, locked, noPlot, trueColor })
+                doc.Layers.Add(l);
+
+            var line = new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0)) { Layer = walls };
+            doc.Entities.Add(line);
+            DwgWriter.Write(srcPath, doc);
+            byte[] sourceBytes = File.ReadAllBytes(srcPath);
+
+            // 1. Export from existing DWG → valid LAS with all flags.
+            string lasFromDwg = Path.Combine(dir, "eco01_from_dwg.las");
+            var expReq = new JObject
+            {
+                ["file_path"] = srcPath,
+                ["output_path"] = lasFromDwg,
+                ["state_name"] = "ECO_ROOT"
+            };
+            var expRes = DwgLayerState.ExportLayerState(expReq);
+            Assert(expRes.Value<bool>("saved") && File.Exists(lasFromDwg), "export_layer_state from DWG must write .las");
+            Assert(expRes.Value<int>("layers_count") >= 6, $"export_layer_state produced too few layers: {expRes.Value<int>("layers_count")}");
+            string lasText = File.ReadAllText(lasFromDwg, Encoding.UTF8);
+            Assert(lasText.Contains("LAYERSTATEDICTIONARY") && lasText.Contains("LAYERSTATE") && lasText.Contains("ECO_WALLS"),
+                "LAS header/layer names missing in exported file");
+
+            var inspFromDwg = DwgLayerState.InspectLayerState(new JObject { ["file_path"] = lasFromDwg });
+            Assert(inspFromDwg.Value<string>("state_name") == "ECO_ROOT", "inspect_layer_state state_name mismatch");
+            var layersJson = inspFromDwg["layers"] as JArray;
+            Assert(layersJson != null && layersJson.Count >= 6, "inspect_layer_state layers[] mismatch");
+            JObject FindLayer(JArray arr, string name)
+            {
+                return arr.OfType<JObject>().FirstOrDefault(x => x.Value<string>("name") == name);
+            }
+            var hw = FindLayer(layersJson, "ECO_HIDDEN");
+            Assert(hw != null && !hw.Value<bool>("on") && hw.Value<bool>("off"), "ECO_HIDDEN must roundtrip as Off");
+            var fw = FindLayer(layersJson, "ECO_FROZEN");
+            Assert(fw != null && fw.Value<bool>("frozen"), "ECO_FROZEN must roundtrip as Frozen");
+            var lk = FindLayer(layersJson, "ECO_LOCKED");
+            Assert(lk != null && lk.Value<bool>("locked"), "ECO_LOCKED must roundtrip as Locked");
+            var np = FindLayer(layersJson, "ECO_NOPLOT");
+            Assert(np != null && !np.Value<bool>("plot"), "ECO_NOPLOT must roundtrip as non-plottable");
+            var tc = FindLayer(layersJson, "ECO_TRUECOLOR");
+            Assert(tc != null && tc.Value<int?>("true_color") == 0xFF8000, $"ECO_TRUECOLOR must roundtrip TrueColor: {tc}");
+            Assert(tc["rgb"] is JArray && tc["rgb"][0].Value<int>() == 255 && tc["rgb"][1].Value<int>() == 128 && tc["rgb"][2].Value<int>() == 0,
+                "ECO_TRUECOLOR rgb[] mismatch");
+            var wl = FindLayer(layersJson, "ECO_WALLS");
+            Assert(wl != null && wl.Value<int>("lineweight") == 50, "ECO_WALLS lineweight W50 must roundtrip");
+
+            // 2. Export from explicit JSON layers[] (no DWG) with filter + overrides.
+            string synthLas = Path.Combine(dir, "eco01_synthetic.las");
+            var synthReq = new JObject
+            {
+                ["output_path"] = synthLas,
+                ["state_name"] = "ECO_SYNTH",
+                ["description"] = "Synthetic layer state description",
+                ["current_layer"] = "ECO_WALLS",
+                ["layers"] = new JArray
+                {
+                    new JObject { ["name"] = "ECO_WALLS", ["color_index"] = 3, ["linetype"] = "Continuous", ["lineweight"] = 35, ["plot"] = true },
+                    new JObject { ["name"] = "ECO_HIDDEN", ["on"] = true, ["color_index"] = 2, ["frozen"] = false },
+                    new JObject { ["name"] = "ECO_TRUECOLOR", ["true_color"] = "#00AAFF" },
+                    new JObject { ["name"] = "ECO_NOT_IN_DWG", ["on"] = true }
+                },
+                ["overrides"] = new JObject
+                {
+                    ["ECO_WALLS"] = new JObject { ["frozen"] = true, ["locked"] = true, ["plot"] = false, ["transparency"] = 30, ["description"] = "Synthetic walls" }
+                },
+                ["layer_filter"] = new JArray { "ECO_*", "ECO_NOT_IN_DWG" }
+            };
+            var synthRes = DwgLayerState.ExportLayerState(synthReq);
+            Assert(synthRes.Value<bool>("saved") && File.Exists(synthLas), "export_layer_state must synthesize .las from layers[] JSON");
+            var inspSynth = DwgLayerState.InspectLayerState(new JObject { ["file_path"] = synthLas });
+            Assert(inspSynth.Value<string>("state_name") == "ECO_SYNTH", "synthetic state_name mismatch");
+            Assert(inspSynth.Value<string>("description") == "Synthetic layer state description", "synthetic state description mismatch");
+            var synthLayers = inspSynth["layers"] as JArray;
+            Assert(synthLayers != null && synthLayers.Count == 4, $"synthetic filtered layers count mismatch: {synthLayers?.Count}");
+            var sw = FindLayer(synthLayers, "ECO_WALLS");
+            Assert(sw != null && sw.Value<bool>("frozen") && sw.Value<bool>("locked") && !sw.Value<bool>("plot") &&
+                   sw.Value<int>("color_index") == 3 && sw.Value<int>("transparency") == 30 &&
+                   sw.Value<string>("description") == "Synthetic walls" && sw.Value<int>("lineweight") == 35,
+                $"synthetic overrides mismatch: {sw}");
+            var stc = FindLayer(synthLayers, "ECO_TRUECOLOR");
+            Assert(stc != null && stc.Value<int?>("true_color") == 0x00AAFF, "synthetic true_color mismatch");
+            Assert(!inspSynth["layers"].Any(x => x.Value<string>("name") == "ECO_NOPLOT"), "layer_filter must exclude non-matching layers");
+
+            // 3. Apply synthetic LAS to a copy of DWG; source must remain byte-identical.
+            string dst1 = Path.Combine(dir, "eco01_applied.dwg");
+            var applyRes = DwgLayerState.ApplyLayerState(new JObject
+            {
+                ["file_path"] = srcPath,
+                ["las_path"] = synthLas,
+                ["output_path"] = dst1
+            });
+            Assert(applyRes.Value<bool>("saved") && File.Exists(dst1), $"apply_layer_state must save output DWG: {applyRes}");
+            Assert(applyRes.Value<int>("changes_count") > 0, "apply_layer_state must report real changes");
+            Assert(applyRes["unmatched_layers"].Any(x => x.ToString() == "ECO_NOT_IN_DWG"), "apply_layer_state must list unmatched layers");
+            Assert(applyRes["skipped_properties"].Any(x => x.ToString() == "transparency"), "transparency must be reported as skipped");
+            byte[] afterBytes = File.ReadAllBytes(srcPath);
+            Assert(afterBytes.Length == sourceBytes.Length && afterBytes.SequenceEqual(sourceBytes), "apply_layer_state must never modify source DWG");
+
+            // 4. Re-export from the applied DWG and verify the persisted changes.
+            string lasAfter = Path.Combine(dir, "eco01_after_apply.las");
+            DwgLayerState.ExportLayerState(new JObject { ["file_path"] = dst1, ["output_path"] = lasAfter, ["state_name"] = "AFTER" });
+            var inspAfter = DwgLayerState.InspectLayerState(new JObject { ["file_path"] = lasAfter });
+            var afterLayers = inspAfter["layers"] as JArray;
+            var aw = FindLayer(afterLayers, "ECO_WALLS");
+            Assert(aw != null && aw.Value<bool>("frozen") && aw.Value<bool>("locked") && !aw.Value<bool>("plot") && aw.Value<int>("color_index") == 3,
+                $"applied DWG flags mismatch: {aw}");
+            var ah = FindLayer(afterLayers, "ECO_HIDDEN");
+            Assert(ah != null && ah.Value<bool>("on"), "ECO_HIDDEN must be switched On by LAS");
+            var atc = FindLayer(afterLayers, "ECO_TRUECOLOR");
+            Assert(atc != null && atc.Value<int?>("true_color") == 0x00AAFF, $"applied TrueColor mismatch: {atc}");
+
+            // 5. Applying the same LAS again → no_effective_changes, no output file written.
+            string dst2 = Path.Combine(dir, "eco01_applied_noop.dwg");
+            if (File.Exists(dst2)) File.Delete(dst2);
+            var noopRes = DwgLayerState.ApplyLayerState(new JObject
+            {
+                ["file_path"] = dst1,
+                ["las_path"] = synthLas,
+                ["output_path"] = dst2
+            });
+            Assert(noopRes.Value<bool>("no_effective_changes") && !noopRes.Value<bool>("saved"),
+                $"second apply must be no_effective_changes: {noopRes}");
+            Assert(!File.Exists(dst2), "no_effective_changes must not write output DWG");
+
+            // 6. Invalid .las → explicit error (exception in engine, caught by Program as ok=false).
+            string badLas = Path.Combine(dir, "eco01_bad.las");
+            File.WriteAllText(badLas, "NOT_A_LAS_FILE\n0\nUNKNOWN\n", new UTF8Encoding(false));
+            bool inspectThrew = false;
+            try { DwgLayerState.InspectLayerState(new JObject { ["file_path"] = badLas }); }
+            catch (ArgumentException) { inspectThrew = true; }
+            Assert(inspectThrew, "inspect_layer_state must reject invalid .las");
+            bool applyThrew = false;
+            try
+            {
+                DwgLayerState.ApplyLayerState(new JObject { ["file_path"] = srcPath, ["las_path"] = badLas, ["output_path"] = Path.Combine(dir, "eco01_bad_out.dwg") });
+            }
+            catch (ArgumentException) { applyThrew = true; }
+            Assert(applyThrew, "apply_layer_state must reject invalid .las");
+
+            bool selfOverwriteThrew = false;
+            try
+            {
+                DwgLayerState.ApplyLayerState(new JObject { ["file_path"] = srcPath, ["las_path"] = synthLas, ["output_path"] = srcPath });
+            }
+            catch (ArgumentException) { selfOverwriteThrew = true; }
+            Assert(selfOverwriteThrew, "apply_layer_state must refuse output_path == source file_path");
+
+            // 7. Extended drawing configuration inspection (linetypes/styles/layouts/layer_states).
+            var inspDwg = DwgInspector.Inspect(new JObject { ["file_path"] = srcPath, ["max_texts"] = 10 });
+            Assert(inspDwg["linetypes"] is JArray && ((JArray)inspDwg["linetypes"]).Count > 0, "inspect must expose linetypes[]");
+            Assert(inspDwg["text_styles"] is JArray && ((JArray)inspDwg["text_styles"]).Count > 0, "inspect must expose text_styles[]");
+            Assert(inspDwg["dim_styles"] is JArray && ((JArray)inspDwg["dim_styles"]).Count > 0, "inspect must expose dim_styles[]");
+            Assert(inspDwg["layouts"] is JArray && ((JArray)inspDwg["layouts"]).Count > 0, "inspect must expose layouts[]");
+            Assert(inspDwg["layer_states"] is JArray, "inspect must expose layer_states[]");
+            Assert(((JArray)inspDwg["text_styles"]).OfType<JObject>().Any(x => x.Value<string>("name") == "Standard"), "Standard text style must be present");
         }
 
         private static void VerifyTableCellsStrictlyContained(TableEntity tbl)

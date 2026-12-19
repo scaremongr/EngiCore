@@ -28,6 +28,7 @@ namespace AiDwgCore.Spatial
         {
             public string Name;
             public string FilePath;
+            public string LevelKey;
             public CadDocument Doc;
             public LayoutSlice Layout;
             public Xform2D Transform;
@@ -222,6 +223,7 @@ namespace AiDwgCore.Spatial
                 {
                     Name = discName,
                     FilePath = fPath,
+                    LevelKey = ExtractLevelKey(dt, discName, fPath),
                     Doc = doc,
                     Layout = lay,
                     Transform = xf,
@@ -261,12 +263,30 @@ namespace AiDwgCore.Spatial
             // 3. Run cross-discipline clash matrix with fair per-pair budget so one noisy pair cannot starve the rest
             var allClashes = new List<CoordClash>();
             var matrixCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var skippedLevelPairs = new JArray();
+            int pairsChecked = 0;
             int perPairLimit = pairs.Count > 0 ? Math.Max(5, (int)Math.Ceiling((double)maxClashes / pairs.Count)) : maxClashes;
 
             foreach (var (da, db) in pairs)
             {
                 string pairKey = $"{da.Name} vs {db.Name}";
                 if (!matrixCounts.ContainsKey(pairKey)) matrixCounts[pairKey] = 0;
+                // ECO04: floor plans belonging to explicitly different storeys must never be overlaid
+                // in 2D as the same horizontal level. Pairing remains unchanged unless BOTH drawings
+                // have a clearly detected level token.
+                if (!string.IsNullOrEmpty(da.LevelKey) && !string.IsNullOrEmpty(db.LevelKey) &&
+                    !string.Equals(da.LevelKey, db.LevelKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    skippedLevelPairs.Add(new JObject
+                    {
+                        ["pair"] = pairKey,
+                        ["level_a"] = da.LevelKey,
+                        ["level_b"] = db.LevelKey,
+                        ["reason"] = "different_levels"
+                    });
+                    continue;
+                }
+                pairsChecked++;
                 int pairClashes = 0;
 
                 var localPoints = new List<XY>();
@@ -378,6 +398,7 @@ namespace AiDwgCore.Spatial
                 {
                     ["discipline"] = d.Name,
                     ["file_path"] = d.FilePath,
+                    ["level"] = d.LevelKey,
                     ["layout"] = d.Layout.Name,
                     ["is_underlay"] = d.IsUnderlay,
                     ["indexed_clash_items"] = d.Items.Count,
@@ -394,6 +415,10 @@ namespace AiDwgCore.Spatial
                 ["total_clashes"] = allClashes.Count,
                 ["hard_clashes"] = allClashes.Count(c => c.IsHard),
                 ["clearance_violations"] = allClashes.Count(c => !c.IsHard),
+                ["pairs_requested"] = pairs.Count,
+                ["pairs_checked"] = pairsChecked,
+                ["pairs_skipped_different_levels"] = skippedLevelPairs.Count,
+                ["skipped_level_pairs"] = skippedLevelPairs,
                 ["clash_matrix"] = matrixObj,
                 ["clashes"] = clashesJson,
                 ["composite_image_path"] = compositePngPath,
@@ -401,6 +426,67 @@ namespace AiDwgCore.Spatial
                 ["output_dwg"] = savedDwgPath,
                 ["parser_warnings"] = new JArray(warnings)
             };
+        }
+
+        private static string NormalizeLevelToken(string raw)
+        {
+            string s = (raw ?? "").Trim().ToLowerInvariant();
+            if (s.Length == 0) return "";
+            // Explicit metadata may already be a canonical id such as "L1", "1F", "B1", "1".
+            string m = ExtractLevelFromText(s);
+            return m.Length > 0 ? m : s;
+        }
+
+        private static string ExtractLevelFromText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string t = text.ToLowerInvariant();
+            // Prefix forms: "1 этаж", "1-й этаж", "2 этажа", "1 эт", "1f", "f1", "l2", "level 3", "storey 2", "floor 2".
+            var numFirst = new System.Text.RegularExpressions.Regex(
+                @"(?:^|[^0-9a-zа-яё])(\d{1,3})\s*(?:-?(?:й|я|ой))?\s*[\.\-_]?\s*(?:этаж(?:а|е|у|ом)?|эт\.?|floor|storey|story|level|fl|f|l)(?=$|[^0-9a-zа-яё])",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var m1 = numFirst.Match(t);
+            if (m1.Success) return m1.Groups[1].Value;
+            // Label-first forms: "этаж 1", "эт. 2", "level 3", "f1", "l1", "storey 2".
+            var labelFirst = new System.Text.RegularExpressions.Regex(
+                @"(?:^|[^0-9a-zа-яё])(?:этаж(?:а|е|у|ом)?|эт\.?|floor|storey|story|level|fl|f|l)\s*[\.\-_]?\s*(\d{1,3})(?=$|[^0-9a-zа-яё])",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var m2 = labelFirst.Match(t);
+            if (m2.Success) return m2.Groups[1].Value;
+            // Basement / ground synonyms.
+            if (System.Text.RegularExpressions.Regex.IsMatch(t, "(?:^|[^0-9a-zа-яё])(подвал|цоколь|basement|ground)(?=$|[^0-9a-zа-яё])"))
+                return "b1";
+            return "";
+        }
+
+        private static string ExtractLevelKey(JObject dt, string discName, string fPath)
+        {
+            if (dt != null)
+            {
+                foreach (var key in new[] { "level", "level_id", "storey", "story", "floor", "floor_level", "этаж", "уровень" })
+                {
+                    var tok = dt[key];
+                    if (tok == null || tok.Type == JTokenType.Null) continue;
+                    string raw = tok.ToString().Trim();
+                    if (raw.Length == 0) continue;
+                    string norm = NormalizeLevelToken(raw);
+                    if (norm.Length > 0) return norm;
+                }
+                foreach (var key in new[] { "label", "doc_label", "title", "name", "section" })
+                {
+                    var tok = dt[key];
+                    if (tok == null || tok.Type != JTokenType.String) continue;
+                    string found = ExtractLevelFromText(tok.ToString());
+                    if (found.Length > 0) return found;
+                }
+            }
+            string fromName = ExtractLevelFromText(discName ?? "");
+            if (fromName.Length > 0) return fromName;
+            try
+            {
+                return ExtractLevelFromText(System.IO.Path.GetFileNameWithoutExtension(fPath ?? ""));
+            }
+            catch { return ""; }
         }
 
         private static void RenderCompositePng(

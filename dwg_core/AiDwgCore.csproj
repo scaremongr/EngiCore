@@ -37,6 +37,11 @@
     <Reference Include="System.IO.Compression" />
   </ItemGroup>
 
+  <!-- ECO01: explicitly tracked (SDK default glob also includes it automatically). -->
+  <ItemGroup>
+    <Compile Update="Core\DwgLayerState.cs" />
+  </ItemGroup>
+
   <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">
     <ItemGroup>
       <_AiDwgCoreDeployFiles Include="$(TargetDir)**\*.*" />

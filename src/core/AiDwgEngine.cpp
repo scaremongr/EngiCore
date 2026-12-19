@@ -25,6 +25,7 @@
 #include <QPdfDocument>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QSet>
 #include <QSettings>
@@ -4551,6 +4552,616 @@ QJsonObject AiDwgEngine::autoDimensionDwg(const QJsonObject &args)
         resObj.insert(it.key(), it.value());
     }
     return makeOk(resObj);
+}
+
+// =========================================================================
+// ECO01 · native .las layer state management (no AutoCAD required)
+// =========================================================================
+QJsonObject AiDwgEngine::manageDwgLayerState(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message, const QJsonObject &extra = QJsonObject()) {
+        QJsonObject o = extra;
+        o.insert(QStringLiteral("ok"), false);
+        o.insert(QStringLiteral("error"), message);
+        o.insert(QStringLiteral("error_code"), code);
+        return o;
+    };
+
+    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    if (action != QLatin1String("export") && action != QLatin1String("inspect") && action != QLatin1String("apply")) {
+        return fail(QStringLiteral("invalid_action"),
+                    QStringLiteral("Неизвестное действие manage_dwg_layer_state: '%1'. Допустимые действия: export | inspect | apply.")
+                        .arg(action));
+    }
+
+    QStringList roots;
+    for (const QJsonValue &v : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(v.toString(), false);
+        if (!c.isEmpty() && !roots.contains(c, Qt::CaseInsensitive)) roots.append(c);
+    }
+    const QString accessMode = args.value(QStringLiteral("_access_mode")).toString();
+    const bool interactive = accessMode.startsWith(QLatin1String("Interactive"));
+    const bool sandboxOnly = args.value(QStringLiteral("_sandbox_temp_only")).toBool();
+
+    auto resolvePath = [&](const QString &raw) -> QString {
+        QString p = raw.trimmed();
+        if (p.isEmpty()) return QString();
+        if (QDir::isRelativePath(p)) {
+            if (!roots.isEmpty()) p = QDir(roots.first()).filePath(p);
+        }
+        return QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+    };
+    auto canonicalPath = [](const QString &abs) -> QString {
+        return abs.trimmed().isEmpty() ? QString() : AiFileBoundaryPolicy::resolveCanonicalPath(abs, false);
+    };
+    QStringList tempRoots;
+    for (const QString &t : {QDir::tempPath(), defaultTempDir()}) {
+        const QString c = canonicalPath(t);
+        if (!c.isEmpty() && !tempRoots.contains(c, Qt::CaseInsensitive)) tempRoots.append(c);
+    }
+    auto insideRoots = [](const QString &canon, const QStringList &rr) -> bool {
+        return !canon.isEmpty() && !rr.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, rr);
+    };
+    auto checkWritePath = [&](const QString &outRaw, QString *resolvedOut, QString *errOut) -> bool {
+        const QString abs = resolvePath(outRaw);
+        const QString canon = canonicalPath(abs);
+        if (canon.isEmpty()) {
+            *errOut = QStringLiteral("Некорректный выходной путь: %1").arg(outRaw);
+            return false;
+        }
+        if (sandboxOnly) {
+            if (!insideRoots(canon, tempRoots)) {
+                *errOut = QStringLiteral("В Режиме плана запись разрешена только в temp-песочницу, путь «%1» вне неё.").arg(outRaw);
+                return false;
+            }
+        } else if (interactive) {
+            if (roots.isEmpty() || !insideRoots(canon, roots)) {
+                *errOut = QStringLiteral("Путь «%1» выходит за пределы прикреплённых рабочих папок пользователя.").arg(outRaw);
+                return false;
+            }
+        }
+        if (resolvedOut) *resolvedOut = canon;
+        return true;
+    };
+
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    auto freshTempPath = [&](const QString &ext) -> QString {
+        return QDir(defaultTempDir()).filePath(QStringLiteral("layer_state_%1.%2").arg(uid, ext));
+    };
+
+    if (action == QLatin1String("inspect")) {
+        const QString rawIn = args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty()
+            ? args.value(QStringLiteral("las_path")).toString()
+            : args.value(QStringLiteral("file_path")).toString();
+        const QString inAbs = resolvePath(rawIn);
+        if (inAbs.isEmpty()) {
+            return fail(QStringLiteral("invalid_arguments"),
+                        QStringLiteral("Для action=inspect укажите file_path (путь к .las файлу)."));
+        }
+        if (!QFileInfo::exists(inAbs)) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("LAS-файл не найден: %1").arg(rawIn));
+        }
+        const QJsonObject resp = runDwgCore(QJsonObject{
+            {QStringLiteral("op"), QStringLiteral("inspect_layer_state")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(inAbs)}
+        }, 45000);
+        if (!resp.value(QStringLiteral("ok")).toBool()) {
+            QJsonObject e = resp;
+            e.insert(QStringLiteral("ok"), false);
+            if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("las_inspect_failed"));
+            return e;
+        }
+        QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+        r.insert(QStringLiteral("action"), QStringLiteral("inspect"));
+        return makeOk(r);
+    }
+
+    QJsonObject req;
+    if (action == QLatin1String("export")) {
+        req.insert(QStringLiteral("op"), QStringLiteral("export_layer_state"));
+        const QString rawIn = args.value(QStringLiteral("file_path")).toString().trimmed();
+        if (!rawIn.isEmpty()) {
+            const QString inAbs = resolvePath(rawIn);
+            if (!QFileInfo::exists(inAbs)) {
+                return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(rawIn));
+            }
+            req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(inAbs));
+        } else if (!args.contains(QStringLiteral("layers"))) {
+            return fail(QStringLiteral("invalid_arguments"),
+                        QStringLiteral("Для action=export укажите file_path (.dwg/.dxf) или явный массив layers[] + state_name."));
+        }
+        if (args.contains(QStringLiteral("layers"))) req.insert(QStringLiteral("layers"), args.value(QStringLiteral("layers")));
+        for (const char *k : {"state_name", "description", "current_layer", "layer_filter", "filter", "overrides", "mask"}) {
+            if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
+        }
+        const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (!rawOut.isEmpty()) {
+            QString outResolved, outErr;
+            if (!checkWritePath(rawOut, &outResolved, &outErr)) {
+                return fail(QStringLiteral("path_outside_allowed_folders"), outErr);
+            }
+            req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outResolved));
+        } else {
+            req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(freshTempPath(QStringLiteral("las"))));
+        }
+    } else { // apply
+        req.insert(QStringLiteral("op"), QStringLiteral("apply_layer_state"));
+        QString rawDwg = args.value(QStringLiteral("file_path")).toString().trimmed();
+        QString rawLas = args.value(QStringLiteral("las_path")).toString().trimmed();
+        if (rawLas.isEmpty()) rawLas = args.value(QStringLiteral("state_path")).toString().trimmed();
+        if (rawLas.isEmpty()) rawLas = args.value(QStringLiteral("layer_state_path")).toString().trimmed();
+        if (rawLas.isEmpty() && rawDwg.endsWith(QLatin1String(".las"), Qt::CaseInsensitive)) {
+            rawLas = rawDwg;
+            rawDwg = args.value(QStringLiteral("dwg_path")).toString().trimmed();
+            if (rawDwg.isEmpty()) rawDwg = args.value(QStringLiteral("input_dwg_path")).toString().trimmed();
+            if (rawDwg.isEmpty()) rawDwg = args.value(QStringLiteral("source_dwg_path")).toString().trimmed();
+        }
+        if (rawDwg.isEmpty()) {
+            return fail(QStringLiteral("invalid_arguments"),
+                        QStringLiteral("Для action=apply укажите file_path (исходный DWG/DXF) и las_path (.las)."));
+        }
+        if (rawLas.isEmpty()) {
+            return fail(QStringLiteral("invalid_arguments"),
+                        QStringLiteral("Для action=apply укажите las_path (путь к .las файлу)."));
+        }
+        const QString dwgAbs = resolvePath(rawDwg);
+        const QString lasAbs = resolvePath(rawLas);
+        if (!QFileInfo::exists(dwgAbs)) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("Исходный чертёж не найден: %1").arg(rawDwg));
+        }
+        if (!QFileInfo::exists(lasAbs)) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("LAS-файл не найден: %1").arg(rawLas));
+        }
+        const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        QString outResolved;
+        if (!rawOut.isEmpty()) {
+            QString outErr;
+            if (!checkWritePath(rawOut, &outResolved, &outErr)) {
+                return fail(QStringLiteral("path_outside_allowed_folders"), outErr);
+            }
+            if (canonicalPath(dwgAbs).compare(canonicalPath(outResolved), Qt::CaseInsensitive) == 0) {
+                return fail(QStringLiteral("output_matches_input"),
+                            QStringLiteral("output_path не может совпадать с исходным file_path: исходный чертёж не перезаписывается."));
+            }
+        } else {
+            outResolved = freshTempPath(QStringLiteral("dwg"));
+        }
+        req.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(dwgAbs));
+        req.insert(QStringLiteral("las_path"), QDir::toNativeSeparators(lasAbs));
+        req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outResolved));
+        for (const char *k : {"allow_proxy_save", "overwrite_existing", "overwrite", "dry_run", "preview_only"}) {
+            if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
+        }
+    }
+
+    const QJsonObject resp = runDwgCore(req, 90000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        QJsonObject e = resp;
+        e.insert(QStringLiteral("ok"), false);
+        if (!e.contains(QStringLiteral("error_code"))) e.insert(QStringLiteral("error_code"), QStringLiteral("layer_state_failed"));
+        return e;
+    }
+    QJsonObject r = resp.value(QStringLiteral("result")).toObject();
+    if (action == QLatin1String("apply") && r.value(QStringLiteral("needs_autocad_backend")).toBool()) {
+        QString reason = r.value(QStringLiteral("reason")).toString();
+        if (reason.isEmpty()) {
+            reason = QStringLiteral("В чертеже обнаружены прокси-объекты — для 100% сохранности требуется AutoCAD Core Console "
+                                    "(run_autocad_script) или явный allow_proxy_save=true.");
+        }
+        QJsonObject e{{QStringLiteral("ok"), false},
+                      {QStringLiteral("error"), reason},
+                      {QStringLiteral("error_code"), QStringLiteral("proxy_protection")},
+                      {QStringLiteral("result"), r}};
+        return e;
+    }
+    r.insert(QStringLiteral("action"), action);
+    if (action == QLatin1String("export")) {
+        r.insert(QStringLiteral("output_path"), req.value(QStringLiteral("output_path")));
+    }
+    r.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine + AiDwgCore (ACadSharp)"));
+    return makeOk(r);
+}
+
+// =========================================================================
+// ECO03 · universal AutoCAD Core Console script runner (isolated sandbox copy)
+// =========================================================================
+QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
+{
+    auto fail = [](const QString &code, const QString &message, const QJsonObject &extra = QJsonObject()) {
+        QJsonObject o = extra;
+        o.insert(QStringLiteral("ok"), false);
+        o.insert(QStringLiteral("error"), message);
+        o.insert(QStringLiteral("error_code"), code);
+        return o;
+    };
+    auto failWithHint = [&](const QString &message, const QJsonObject &extra) {
+        QJsonObject o = extra;
+        o.insert(QStringLiteral("ok"), false);
+        o.insert(QStringLiteral("error"), message);
+        o.insert(QStringLiteral("error_code"), QStringLiteral("autocad_console_unavailable"));
+        o.insert(QStringLiteral("autocad_console_available"), false);
+        o.insert(QStringLiteral("hint"),
+                 QStringLiteral("accoreconsole.exe не найден. Укажите autocad_console_path или установите AutoCAD. "
+                                "Без AutoCAD доступны нативные инструменты: manage_dwg_layer_state (слои и .las), "
+                                "write_workspace_file (любые конфиги/скрипты/таблицы в рабочей папке), "
+                                "build_dwg_drawing, modify_dwg_geometry, fix_dwg_layers, audit_purge_dwg."));
+        return o;
+    };
+
+    const QString scriptRaw = args.value(QStringLiteral("script_content")).toString();
+    const QString lispRaw = args.value(QStringLiteral("lisp_content")).toString();
+    if (scriptRaw.trimmed().isEmpty() && lispRaw.trimmed().isEmpty()) {
+        return fail(QStringLiteral("invalid_arguments"),
+                    QStringLiteral("Укажите script_content (команды AutoCAD .scr) и/или lisp_content (код AutoLISP)."));
+    }
+    if (AiToolCancellation::isCancelled()) {
+        return fail(QStringLiteral("autocad_script_cancelled"), QStringLiteral("Операция отменена пользователем до запуска AutoCAD Core Console."));
+    }
+
+    QStringList roots;
+    for (const QJsonValue &v : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+        const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(v.toString(), false);
+        if (!c.isEmpty() && !roots.contains(c, Qt::CaseInsensitive)) roots.append(c);
+    }
+    const QString accessMode = args.value(QStringLiteral("_access_mode")).toString();
+    const bool interactive = accessMode.startsWith(QLatin1String("Interactive"));
+    const bool sandboxOnly = args.value(QStringLiteral("_sandbox_temp_only")).toBool();
+
+    auto resolvePath = [&](const QString &raw) -> QString {
+        QString p = raw.trimmed();
+        if (p.isEmpty()) return QString();
+        if (QDir::isRelativePath(p)) {
+            if (!roots.isEmpty()) p = QDir(roots.first()).filePath(p);
+        }
+        return QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+    };
+    auto canonicalPath = [](const QString &abs) -> QString {
+        return abs.trimmed().isEmpty() ? QString() : AiFileBoundaryPolicy::resolveCanonicalPath(abs, false);
+    };
+    QStringList tempRoots;
+    for (const QString &t : {QDir::tempPath(), defaultTempDir()}) {
+        const QString c = canonicalPath(t);
+        if (!c.isEmpty() && !tempRoots.contains(c, Qt::CaseInsensitive)) tempRoots.append(c);
+    }
+    auto insideRoots = [](const QString &canon, const QStringList &rr) -> bool {
+        return !canon.isEmpty() && !rr.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, rr);
+    };
+
+    const QString rawIn = args.value(QStringLiteral("file_path")).toString().trimmed();
+    const QString rawTemplate = args.value(QStringLiteral("template_path")).toString().trimmed();
+    QString inAbs;
+    if (!rawIn.isEmpty()) {
+        inAbs = resolvePath(rawIn);
+        if (inAbs.isEmpty() || !QFileInfo::exists(inAbs) || !QFileInfo(inAbs).isFile()) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("Входной чертёж не найден: %1").arg(rawIn));
+        }
+    }
+    QString templateAbs;
+    if (rawTemplate.isEmpty() == false) {
+        templateAbs = resolvePath(rawTemplate);
+        if (templateAbs.isEmpty() || !QFileInfo::exists(templateAbs)) {
+            return fail(QStringLiteral("file_not_found"), QStringLiteral("Шаблон не найден: %1").arg(rawTemplate));
+        }
+    }
+
+    const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+    QString outAbs;
+    if (!rawOut.isEmpty()) {
+        const QString abs = resolvePath(rawOut);
+        const QString canon = canonicalPath(abs);
+        if (canon.isEmpty()) {
+            return fail(QStringLiteral("path_outside_allowed_folders"), QStringLiteral("Некорректный output_path: %1").arg(rawOut));
+        }
+        if (sandboxOnly) {
+            if (!insideRoots(canon, tempRoots)) {
+                return fail(QStringLiteral("path_outside_allowed_folders"),
+                            QStringLiteral("Путь «%1» выходит за пределы temp-песочницы Режима плана.").arg(rawOut));
+            }
+        } else if (interactive) {
+            if (roots.isEmpty() || !insideRoots(canon, roots)) {
+                return fail(QStringLiteral("path_outside_allowed_folders"),
+                            QStringLiteral("output_path «%1» выходит за пределы прикреплённых рабочих папок пользователя.").arg(rawOut));
+            }
+        }
+        if (!inAbs.isEmpty() && canonicalPath(inAbs).compare(canon, Qt::CaseInsensitive) == 0) {
+            return fail(QStringLiteral("output_matches_input"),
+                        QStringLiteral("output_path не может совпадать с исходным file_path: исходный чертёж не перезаписывается."));
+        }
+        outAbs = canon;
+    }
+
+    const QString overridePath = args.value(QStringLiteral("autocad_console_path")).toString().trimmed();
+    const QString acExe = findAcCoreConsole(overridePath);
+    if (acExe.isEmpty()) {
+        return failWithHint(QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК (или путь autocad_console_path не существует)."), QJsonObject{});
+    }
+
+    const int timeoutSec = qBound(1, args.value(QStringLiteral("timeout_sec")).toInt(120), 600);
+    const bool keepWorkDir = args.value(QStringLiteral("keep_work_dir")).toBool(false);
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    const QString workDir = QDir(defaultTempDir()).filePath(QStringLiteral("autocad_script_%1").arg(uid));
+    if (!QDir().mkpath(workDir)) {
+        return fail(QStringLiteral("work_dir_failed"), QStringLiteral("Не удалось создать временную рабочую папку: %1").arg(workDir));
+    }
+    auto cleanupGuard = qScopeGuard([&]() {
+        if (!keepWorkDir) QDir(workDir).removeRecursively();
+    });
+
+    auto acadPath = [](const QString &p) -> QString {
+        if (p.trimmed().isEmpty()) return QString();
+        return QDir::fromNativeSeparators(QFileInfo(p).absoluteFilePath());
+    };
+
+    // 1. Isolated copy of the input DWG (or template).
+    QString inputCopy;
+    const QString inSource = !inAbs.isEmpty() ? inAbs : templateAbs;
+    if (!inSource.isEmpty()) {
+        QString ext = QFileInfo(inSource).suffix().toLower();
+        if (ext.isEmpty()) ext = QStringLiteral("dwg");
+        inputCopy = QDir(workDir).filePath(QStringLiteral("input_%1.%2").arg(uid, ext));
+        if (!QFile::copy(inSource, inputCopy)) {
+            return fail(QStringLiteral("input_copy_failed"), QStringLiteral("Не удалось скопировать входной чертёж в изолированную песочницу."));
+        }
+    }
+
+    const QString outExt = !outAbs.isEmpty() && !QFileInfo(outAbs).suffix().isEmpty()
+        ? QFileInfo(outAbs).suffix().toLower()
+        : QStringLiteral("dwg");
+    const QString workOut = QDir(workDir).filePath(QStringLiteral("output.%1").arg(outExt));
+
+    // 2. AutoLISP file.
+    QString lispPath;
+    if (!lispRaw.trimmed().isEmpty()) {
+        lispPath = QDir(workDir).filePath(QStringLiteral("script_%1.lsp").arg(uid));
+        QFile lf(lispPath);
+        if (!lf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return fail(QStringLiteral("lisp_write_failed"), QStringLiteral("Не удалось записать временный LSP-файл."));
+        }
+        lf.write("\xEF\xBB\xBF", 3);
+        lf.write(lispRaw.toUtf8());
+        if (!lispRaw.endsWith(QLatin1Char('\n'))) lf.write("\n");
+        lf.write("(princ)\n");
+        lf.close();
+    }
+
+    // 3. Script with placeholder substitution.
+    QString script = scriptRaw;
+    if (script.trimmed().isEmpty() && !lispPath.isEmpty()) {
+        script = QStringLiteral("(load \"{{LISP_FILE}}\")\n");
+    }
+    script.replace(QStringLiteral("{{INPUT_DWG}}"), acadPath(inputCopy));
+    script.replace(QStringLiteral("{{INPUT_FILE}}"), acadPath(inputCopy));
+    script.replace(QStringLiteral("{{INPUT_PATH}}"), acadPath(inputCopy));
+    script.replace(QStringLiteral("{{OUTPUT_DWG}}"), acadPath(workOut));
+    script.replace(QStringLiteral("{{OUTPUT_FILE}}"), acadPath(workOut));
+    script.replace(QStringLiteral("{{OUTPUT_PATH}}"), acadPath(workOut));
+    script.replace(QStringLiteral("{{WORK_DIR}}"), acadPath(workDir));
+    script.replace(QStringLiteral("{{LISP_FILE}}"), acadPath(lispPath));
+    if (!lispPath.isEmpty() && scriptRaw.contains(QStringLiteral("{{LISP_FILE}}")) && scriptRaw.contains(QStringLiteral("{{WORK_DIR}}"))) {
+        // both placeholders already substituted above
+    }
+    if (!script.contains(QStringLiteral("FILEDIA"), Qt::CaseInsensitive)) {
+        script.prepend(QStringLiteral("FILEDIA 0\nCMDDIA 0\n"));
+    }
+    {
+        const QRegularExpression quitRe(QStringLiteral("(?im)^\\s*_?(?:QUIT|EXIT)\\b"));
+        if (!quitRe.match(script).hasMatch()) {
+            script += QStringLiteral("\n_QUIT _Y\n");
+        }
+    }
+    const QString scrPath = QDir(workDir).filePath(QStringLiteral("script_%1.scr").arg(uid));
+    {
+        QFile sf(scrPath);
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return fail(QStringLiteral("script_write_failed"), QStringLiteral("Не удалось записать временный SCR-файл."));
+        }
+        sf.write(script.toUtf8());
+        sf.close();
+    }
+
+    // 4. Launch accoreconsole on the isolated copy.
+    QStringList procArgs;
+    if (!inputCopy.isEmpty()) {
+        procArgs << QStringLiteral("/i") << QDir::toNativeSeparators(inputCopy);
+    }
+    procArgs << QStringLiteral("/s") << QDir::toNativeSeparators(scrPath);
+    const QDir acDir = QFileInfo(acExe).absoluteDir();
+    if (acDir.exists(QStringLiteral("ru-RU"))) {
+        procArgs << QStringLiteral("/l") << QStringLiteral("ru-RU");
+    }
+
+    QProcess proc;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    proc.start(acExe, procArgs);
+    if (!proc.waitForStarted(15000)) {
+        QJsonObject extra{{QStringLiteral("acad_console"), acExe},
+                          {QStringLiteral("console_output"), QString()},
+                          {QStringLiteral("exit_code"), -1}};
+        return fail(QStringLiteral("autocad_script_start_failed"),
+                    QStringLiteral("Не удалось запустить accoreconsole.exe: %1").arg(proc.errorString()), extra);
+    }
+    const AiProcWaitResult waitRes = AiToolCancellation::waitForProcess(proc, timeoutSec * 1000);
+    const QString consoleOut = QString::fromLocal8Bit(proc.readAllStandardOutput());
+    const QString consoleErr = QString::fromLocal8Bit(proc.readAllStandardError());
+    const int exitCode = proc.exitCode();
+    const qint64 elapsedMs = elapsed.elapsed();
+    auto baseResult = [&]() {
+        return QJsonObject{
+            {QStringLiteral("acad_console"), acExe},
+            {QStringLiteral("console_output"), consoleOut},
+            {QStringLiteral("stderr_output"), consoleErr},
+            {QStringLiteral("exit_code"), exitCode},
+            {QStringLiteral("duration_ms"), elapsedMs},
+            {QStringLiteral("timeout_sec"), timeoutSec},
+            {QStringLiteral("work_dir"), keepWorkDir ? QDir::toNativeSeparators(workDir) : QString()},
+            {QStringLiteral("work_dir_cleaned"), !keepWorkDir}
+        };
+    };
+    if (waitRes == AiProcWaitResult::Cancelled) {
+        QJsonObject extra = baseResult();
+        extra.insert(QStringLiteral("cancelled"), true);
+        extra.insert(QStringLiteral("timed_out"), false);
+        return fail(QStringLiteral("autocad_script_cancelled"),
+                    QStringLiteral("Операция AutoCAD Core Console остановлена пользователем."), extra);
+    }
+    if (waitRes == AiProcWaitResult::TimedOut) {
+        QJsonObject extra = baseResult();
+        extra.insert(QStringLiteral("cancelled"), false);
+        extra.insert(QStringLiteral("timed_out"), true);
+        return fail(QStringLiteral("autocad_script_timeout"),
+                    QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с).").arg(timeoutSec), extra);
+    }
+    if (exitCode != 0) {
+        QJsonObject extra = baseResult();
+        extra.insert(QStringLiteral("timed_out"), false);
+        extra.insert(QStringLiteral("cancelled"), false);
+        return fail(QStringLiteral("autocad_script_failed"),
+                    QStringLiteral("AutoCAD Core Console завершился с кодом %1.").arg(exitCode), extra);
+    }
+
+    // 5. Resolve the produced output file.
+    QString produced;
+    if (QFileInfo::exists(workOut)) {
+        produced = workOut;
+    } else if (!outAbs.isEmpty()) {
+        const QString alt = QDir(workDir).filePath(QFileInfo(outAbs).fileName());
+        if (QFileInfo::exists(alt)) produced = alt;
+    } else {
+        const QFileInfoList wfiles = QDir(workDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &fi : wfiles) {
+            if (fi.suffix().toLower() != QLatin1String("dwg")) continue;
+            if (!inputCopy.isEmpty() && fi.absoluteFilePath().compare(inputCopy, Qt::CaseInsensitive) == 0) continue;
+            produced = fi.absoluteFilePath();
+            break;
+        }
+    }
+    if (produced.isEmpty() && !rawOut.isEmpty()) {
+        QJsonObject extra = baseResult();
+        extra.insert(QStringLiteral("timed_out"), false);
+        extra.insert(QStringLiteral("cancelled"), false);
+        return fail(QStringLiteral("autocad_output_missing"),
+                    QStringLiteral("Скрипт завершился, но выходной файл не создан (%1). Проверьте script_content и консольный вывод.")
+                        .arg(QFileInfo(outAbs).fileName()),
+                    extra);
+    }
+
+    auto writeFileAtomic = [](const QString &src, const QString &dst, QString *errOut) -> bool {
+        QDir().mkpath(QFileInfo(dst).absolutePath());
+        QFile in(src);
+        if (!in.open(QIODevice::ReadOnly)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось открыть файл для копирования: %1").arg(src);
+            return false;
+        }
+        QSaveFile out(dst);
+        if (!out.open(QIODevice::WriteOnly)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось открыть целевой файл для записи: %1").arg(dst);
+            return false;
+        }
+        char buf[65536];
+        while (true) {
+            const qint64 n = in.read(buf, sizeof(buf));
+            if (n <= 0) break;
+            if (out.write(buf, n) != n) {
+                out.cancelWriting();
+                if (errOut) *errOut = QStringLiteral("Ошибка записи целевого файла: %1").arg(dst);
+                return false;
+            }
+        }
+        in.close();
+        if (!out.commit()) {
+            if (errOut) *errOut = QStringLiteral("Не удалось атомарно зафиксировать файл: %1 (%2)").arg(dst, out.errorString());
+            return false;
+        }
+        return true;
+    };
+
+    QString finalOut;
+    if (!produced.isEmpty()) {
+        if (!outAbs.isEmpty()) {
+            finalOut = outAbs;
+        } else {
+            QString destDir = !roots.isEmpty()
+                ? roots.first()
+                : QDir(defaultTempDir()).filePath(QStringLiteral("autocad_results_%1").arg(uid));
+            QDir().mkpath(destDir);
+            finalOut = QDir(destDir).filePath(QFileInfo(produced).fileName());
+        }
+        if (QFileInfo(finalOut).absoluteFilePath().compare(QFileInfo(produced).absoluteFilePath(), Qt::CaseInsensitive) != 0) {
+            QString copyErr;
+            if (!writeFileAtomic(produced, finalOut, &copyErr)) {
+                QJsonObject extra = baseResult();
+                extra.insert(QStringLiteral("timed_out"), false);
+                extra.insert(QStringLiteral("cancelled"), false);
+                return fail(QStringLiteral("autocad_output_copy_failed"), copyErr, extra);
+            }
+        }
+    }
+
+    // 6. Collect additional files by masks from WORK_DIR.
+    QJsonArray collectedArr;
+    QJsonArray collectedDetails;
+    const QJsonArray collectMasks = args.value(QStringLiteral("collect_files")).toArray();
+    if (!collectMasks.isEmpty()) {
+        QString destDir;
+        if (!outAbs.isEmpty()) destDir = QFileInfo(outAbs).absolutePath();
+        else if (!roots.isEmpty()) destDir = roots.first();
+        else destDir = QDir(defaultTempDir()).filePath(QStringLiteral("autocad_collected_%1").arg(uid));
+        QDir().mkpath(destDir);
+        const QString inputBase = inputCopy.isEmpty() ? QString() : QFileInfo(inputCopy).fileName();
+        const QString scrBase = QFileInfo(scrPath).fileName();
+        const QString lspBase = lispPath.isEmpty() ? QString() : QFileInfo(lispPath).fileName();
+        const QFileInfoList wfiles = QDir(workDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
+        QSet<QString> seen;
+        for (const QJsonValue &mv : collectMasks) {
+            QString mask = mv.toString().trimmed();
+            if (mask.isEmpty()) continue;
+            mask = QFileInfo(mask).fileName();
+            if (mask.isEmpty()) continue;
+            for (const QFileInfo &fi : wfiles) {
+                const QString name = fi.fileName();
+                if (!QDir::match(mask, name)) continue;
+                if (name == inputBase || name == scrBase || name == lspBase) continue;
+                if (seen.contains(name.toLower())) continue;
+                const QString dest = QDir(destDir).filePath(name);
+                if (QFileInfo(dest).absoluteFilePath().compare(fi.absoluteFilePath(), Qt::CaseInsensitive) == 0) {
+                    seen.insert(name.toLower());
+                    continue;
+                }
+                QString copyErr;
+                if (!writeFileAtomic(fi.absoluteFilePath(), dest, &copyErr)) {
+                    QJsonObject extra = baseResult();
+                    extra.insert(QStringLiteral("timed_out"), false);
+                    extra.insert(QStringLiteral("cancelled"), false);
+                    return fail(QStringLiteral("autocad_collect_failed"), copyErr, extra);
+                }
+                seen.insert(name.toLower());
+                collectedArr.append(QDir::toNativeSeparators(dest));
+                collectedDetails.append(QJsonObject{
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("pattern"), mask},
+                    {QStringLiteral("path"), QDir::toNativeSeparators(dest)},
+                    {QStringLiteral("source_path"), QDir::toNativeSeparators(fi.absoluteFilePath())},
+                    {QStringLiteral("size_bytes"), fi.size()}
+                });
+            }
+        }
+    }
+
+    QJsonObject res = baseResult();
+    res.insert(QStringLiteral("cancelled"), false);
+    res.insert(QStringLiteral("timed_out"), false);
+    res.insert(QStringLiteral("output_path"), finalOut.isEmpty() ? QString() : QDir::toNativeSeparators(finalOut));
+    res.insert(QStringLiteral("collected_files"), collectedArr);
+    res.insert(QStringLiteral("collected_file_details"), collectedDetails);
+    res.insert(QStringLiteral("collected_count"), collectedArr.size());
+    res.insert(QStringLiteral("input_copy_path"), inputCopy.isEmpty() ? QString() : QDir::toNativeSeparators(inputCopy));
+    res.insert(QStringLiteral("script_path"), keepWorkDir ? QDir::toNativeSeparators(scrPath) : QString());
+    res.insert(QStringLiteral("lisp_path"), (keepWorkDir && !lispPath.isEmpty()) ? QDir::toNativeSeparators(lispPath) : QString());
+    res.insert(QStringLiteral("work_dir"), keepWorkDir ? QDir::toNativeSeparators(workDir) : QString());
+    res.insert(QStringLiteral("work_dir_cleaned"), !keepWorkDir);
+    res.insert(QStringLiteral("engine"), QStringLiteral("AiDwgEngine (AutoCAD Core Console, isolated copy)"));
+    return makeOk(res);
 }
 
 int AiDwgEngine::cleanupTempFiles(int maxAgeHours)
