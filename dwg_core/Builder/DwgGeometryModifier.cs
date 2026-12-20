@@ -434,9 +434,10 @@ namespace AiDwgCore.Builder
             }
 
             bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
-            DwgHelpers.SaveDocument(doc, outPath, warnings, overwriteExisting);
+            DwgHelpers.SaveDocumentVerified(doc, outPath, warnings, overwriteExisting, validateGeometry: true);
 
             execRes["saved"] = true;
+            execRes["save_verified"] = true;
             execRes["no_effective_changes"] = false;
             execRes["output_path"] = outPath;
             execRes["has_proxies"] = proxies.HasProxies;

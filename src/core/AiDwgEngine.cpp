@@ -3307,6 +3307,35 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
 
     finalResult.insert(QStringLiteral("plot_id"), plotId);
     finalResult.insert(QStringLiteral("title"), title);
+
+    // CAD-01 defense-in-depth: never commit/publish if dwg_core reported unverified save
+    // or critical writer diagnostics (e.g. Writer Error / Invalid entity / dropped object).
+    const QJsonArray parserWarnings = finalResult.value(QStringLiteral("parser_warnings")).toArray();
+    QString criticalWriteWarning;
+    for (const QJsonValue &wv : parserWarnings) {
+        const QString ws = wv.toString();
+        const QString wl = ws.toLower();
+        if (wl.contains(QLatin1String("writer error:")) ||
+            (wl.contains(QLatin1String("writer warning:")) &&
+             (wl.contains(QLatin1String("invalid entity")) ||
+              wl.contains(QLatin1String("invalid object")) ||
+              wl.contains(QLatin1String("cannot write")) ||
+              wl.contains(QLatin1String("failed to write")) ||
+              wl.contains(QLatin1String("not written")) ||
+              wl.contains(QLatin1String("dropped"))))) {
+            criticalWriteWarning = ws;
+            break;
+        }
+    }
+    if (!criticalWriteWarning.isEmpty() ||
+        (finalResult.contains(QStringLiteral("save_verified")) &&
+         !finalResult.value(QStringLiteral("save_verified")).toBool(false))) {
+        outputTarget.discard();
+        return makeError(QStringLiteral(
+            "Запись DWG заблокирована проверкой сохранности (%1). Исходный и целевой файлы не изменены.")
+            .arg(criticalWriteWarning.isEmpty() ? QStringLiteral("save_verified=false") : criticalWriteWarning));
+    }
+
     if (!finalResult.value(QStringLiteral("builder_warnings")).toArray().isEmpty()) {
         finalResult.insert(QStringLiteral("complete"), false);
         finalResult.insert(QStringLiteral("partial_execution"), true);
