@@ -4,8 +4,23 @@
 #include "AiCore_global.h"
 
 #include <QJsonObject>
+#include <QList>
+#include <QMap>
 #include <QString>
 #include <QStringList>
+
+/// Explicit delivery status distinguishing text answers, drafts, partial/waiting runs,
+/// verified deliveries, and errors (P0.2).
+enum class AiRunDeliveryStatus {
+    Answer = 0,
+    Draft,
+    PartialResult,
+    Waiting,
+    VerifiedDelivery,
+    Error
+};
+
+AICORE_EXPORT QString aiRunDeliveryStatusToString(AiRunDeliveryStatus status);
 
 /// Specification for mandatory domain verification of an edit before proposing it to the user (AG10).
 struct AICORE_EXPORT AiEditVerificationSpec {
@@ -30,6 +45,73 @@ struct AICORE_EXPORT AiEditVerificationOutcome {
     QString afterSha256;
 
     QJsonObject toJson() const;
+    static AiEditVerificationOutcome fromJson(const QJsonObject &obj);
+};
+
+/// Per-target verification record bound to a specific content revision (SHA-256).
+struct AICORE_EXPORT AiTargetVerificationRecord {
+    QString targetKey;
+    QString revision;
+    QString toolName;
+    AiEditVerificationOutcome outcome;
+    bool stale = false;
+    QString staleReason;
+    qint64 checkedAtUtcMs = 0;
+
+    QJsonObject toJson() const;
+    static AiTargetVerificationRecord fromJson(const QJsonObject &obj);
+};
+
+/// Tracks verification outcomes per target and revision so a later successful edit on B
+/// never overwrites an unresolved failure on A, and detects stale derived outputs (e.g. PDF older than DWG).
+class AICORE_EXPORT AiTargetVerificationLedger
+{
+public:
+    static QString normalizeTargetKey(const QString &rawTarget);
+
+    void clear();
+    void recordVerification(const QString &targetKey,
+                            const QString &revision,
+                            const QString &toolName,
+                            const AiEditVerificationOutcome &outcome,
+                            qint64 checkedAtUtcMs = 0);
+    void recordToolFailure(const QString &targetKey,
+                           const QString &toolName,
+                           const QString &errorCode,
+                           const QString &errorDetail,
+                           qint64 checkedAtUtcMs = 0);
+    void registerDependency(const QString &derivedTargetKey,
+                            const QString &upstreamTargetKey);
+    void markStale(const QString &targetKey, const QString &reason);
+    void refreshStaleness();
+
+    bool isEmpty() const;
+    bool hasAnyFailure() const;
+    bool hasAnyStale() const;
+    bool hasAnyVerified() const;
+    bool hasClarificationRequired() const;
+    QString firstClarificationPrompt() const;
+    QList<AiTargetVerificationRecord> failedRecords() const;
+    QList<AiTargetVerificationRecord> staleRecords() const;
+    QList<AiTargetVerificationRecord> allRecords() const;
+    const AiTargetVerificationRecord *findLatest(const QString &targetKey) const;
+
+    static AiRunDeliveryStatus classifyDeliveryStatus(const AiTargetVerificationLedger &ledger,
+                                                      bool hasFinalAnswerText,
+                                                      bool isWaitingForUser,
+                                                      bool hasStagedUnappliedDraft,
+                                                      bool hadAnyMutationAttempt,
+                                                      bool hadFatalError,
+                                                      QString *reasonOut = nullptr);
+
+    QJsonObject toJson() const;
+    static AiTargetVerificationLedger fromJson(const QJsonObject &obj);
+
+private:
+    QMap<QString, AiTargetVerificationRecord> mByTarget;
+    QMap<QString, QStringList> mDependencies;
+    QMap<QString, QString> mUpstreamShaAtBind;
+    QMap<QString, qint64> mDerivedMtimeAtBind;
 };
 
 /// Mandatory post-edit verification gate enforcing real SHA-256 and domain inspection

@@ -11,6 +11,58 @@
 #include <QThread>
 #include <QUuid>
 
+namespace {
+
+bool isMutatingEffectSet(AiToolEffects effects)
+{
+    return effects.testFlag(AiToolEffect::ExportFile) ||
+           effects.testFlag(AiToolEffect::MutateProject) ||
+           effects.testFlag(AiToolEffect::ScheduleMutate);
+}
+
+QString extractTargetKeyFromTool(const QString &toolName,
+                                 const QString &callId,
+                                 const QJsonObject &normArgs,
+                                 const QJsonObject &rawToolResult)
+{
+    const QJsonObject resObj = rawToolResult.value(QStringLiteral("result")).toObject();
+    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("pdf_album_path"), QStringLiteral("output_pdf"),
+                             QStringLiteral("staged_target_path"), QStringLiteral("file_path")}) {
+        const QString v = resObj.value(k).toString().trimmed();
+        if (!v.isEmpty()) return v;
+    }
+    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("output_pdf"),
+                             QStringLiteral("file_path"), QStringLiteral("path")}) {
+        const QString v = normArgs.value(k).toString().trimmed();
+        if (!v.isEmpty()) return v;
+    }
+    return QStringLiteral("%1#%2").arg(toolName, callId);
+}
+
+void registerToolDependencies(AiTargetVerificationLedger &ledger,
+                              const QString &derivedKey,
+                              const QJsonObject &normArgs)
+{
+    if (derivedKey.isEmpty() || !QFileInfo::exists(derivedKey)) {
+        return;
+    }
+    const QString srcFile = normArgs.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!srcFile.isEmpty() && AiTargetVerificationLedger::normalizeTargetKey(srcFile) !=
+                                  AiTargetVerificationLedger::normalizeTargetKey(derivedKey)) {
+        ledger.registerDependency(derivedKey, srcFile);
+    }
+    for (const QJsonValue &dv : normArgs.value(QStringLiteral("drawings")).toArray()) {
+        const QString dp = dv.isObject()
+            ? dv.toObject().value(QStringLiteral("file_path")).toString().trimmed()
+            : dv.toString().trimmed();
+        if (!dp.isEmpty()) {
+            ledger.registerDependency(derivedKey, dp);
+        }
+    }
+}
+
+} // namespace
+
 // ============================================================================
 // AiAgentEvent
 // ============================================================================
@@ -132,6 +184,11 @@ void AiAgentRunner::emitEvent(const QString &kind, const QString &stepId, const 
     }
 }
 
+void AiAgentRunner::registerArtifactDependency(const QString &derivedPath, const QString &upstreamPath)
+{
+    mVerificationLedger.registerDependency(derivedPath, upstreamPath);
+}
+
 void AiAgentRunner::transitionTo(AiAgentRunState next,
                                  const QString &kind,
                                  const QString &stepId,
@@ -139,6 +196,16 @@ void AiAgentRunner::transitionTo(AiAgentRunState next,
 {
     mState = next;
     ++mStateVersion;
+    if (next == AiAgentRunState::WaitingInput) {
+        mDeliveryStatus = AiRunDeliveryStatus::Waiting;
+    } else if (next == AiAgentRunState::WaitingApproval) {
+        mDeliveryStatus = hasStagedPlan() ? AiRunDeliveryStatus::Draft : AiRunDeliveryStatus::Waiting;
+    } else if (next == AiAgentRunState::Failed || next == AiAgentRunState::Rejected ||
+               next == AiAgentRunState::Cancelled || next == AiAgentRunState::Stale) {
+        mDeliveryStatus = mVerificationLedger.hasAnyVerified()
+            ? AiRunDeliveryStatus::PartialResult
+            : AiRunDeliveryStatus::Error;
+    }
     if (isTerminalState(next) && mFinishedAtUtcMs == 0) {
         mFinishedAtUtcMs = nowUtcMs();
     }
@@ -557,7 +624,7 @@ void AiAgentRunner::pumpLoop()
         if (!refreshAndValidatePolicy(QStringLiteral("before_model_request"), stepId)) {
             return;
         }
-        if (mStepCount >= mConfig.maxSteps) {
+        if (mConfig.maxSteps > 0 && mStepCount >= mConfig.maxSteps) {
             mLastError = QStringLiteral("Достигнут предел шагов агента (%1).").arg(mConfig.maxSteps);
             mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, mLastError);
             transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
@@ -714,19 +781,43 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     });
 
     if (resp.toolCalls.isEmpty()) {
-        // Block claiming success if a mandatory domain post-edit check failed and was never repaired
-        if (mHasUnverifiedEditFailure) {
-            mLastError = QStringLiteral("Самопроверка правки не пройдена (%1): нельзя объявить успех.")
-                             .arg(mLastEditVerification.status);
-            mDecisions.append(QStringLiteral("edit_self_verification_blocked:%1").arg(mLastEditVerification.status));
-            if (mLastEditVerification.status == QLatin1String("clarification_required")) {
-                mPendingQuestion = mLastEditVerification.clarificationPrompt;
-                transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("clarification_required"), stepId,
-                             mLastEditVerification.toJson());
-            } else {
-                transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
-                             mLastEditVerification.toJson());
-            }
+        // Refresh disk hashes & upstream dependency staleness before allowing completion
+        mVerificationLedger.refreshStaleness();
+        if (mVerificationLedger.hasClarificationRequired()) {
+            mPendingQuestion = mVerificationLedger.firstClarificationPrompt();
+            mDeliveryStatus = AiRunDeliveryStatus::Waiting;
+            mDecisions.append(QStringLiteral("edit_self_verification_blocked:clarification_required"));
+            transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("clarification_required"), stepId,
+                         mVerificationLedger.toJson());
+            return;
+        }
+        if (mVerificationLedger.hasAnyStale()) {
+            mLastError = QStringLiteral("Обнаружен устаревший результат после изменения исходного файла.");
+            mDeliveryStatus = mVerificationLedger.hasAnyVerified()
+                ? AiRunDeliveryStatus::PartialResult
+                : AiRunDeliveryStatus::Error;
+            mDecisions.append(QStringLiteral("stale_artifact_blocked"));
+            transitionTo(AiAgentRunState::Stale, QStringLiteral("stale_artifact"), stepId,
+                         mVerificationLedger.toJson());
+            return;
+        }
+        if (mVerificationLedger.hasAnyFailure()) {
+            mLastError = QStringLiteral("Не все правки прошли проверку (%1 ошибок): нельзя объявить успех.")
+                             .arg(mVerificationLedger.failedRecords().size());
+            mDeliveryStatus = mVerificationLedger.hasAnyVerified()
+                ? AiRunDeliveryStatus::PartialResult
+                : AiRunDeliveryStatus::Error;
+            mDecisions.append(QStringLiteral("edit_self_verification_blocked"));
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
+                         mVerificationLedger.toJson());
+            return;
+        }
+        if (resp.content.trimmed().isEmpty() && !mVerificationLedger.hasAnyVerified() && !hasStagedPlan()) {
+            mLastError = QStringLiteral("Пустая выдача: модель вернула пустой ответ без подтверждённых результатов.");
+            mDeliveryStatus = AiRunDeliveryStatus::Error;
+            mDecisions.append(QStringLiteral("empty_output_rejected"));
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("empty_output"), stepId,
+                         QJsonObject{{QStringLiteral("error"), mLastError}});
             return;
         }
         // Re-check policy BEFORE delivering final answer (catches policy tightening during execution!)
@@ -737,10 +828,18 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             mConfig.systemPrompt, resolveToolsForRequest(), mMessages, mConfig.contextWindowTokens);
         emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
         mFinalAnswer = resp.content;
+        mDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
+            mVerificationLedger,
+            !mFinalAnswer.trimmed().isEmpty(),
+            false,
+            hasStagedPlan(),
+            mHadAnyMutationAttempt,
+            false);
         mDecisions.append(QStringLiteral("final_answer"));
         transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId,
                      QJsonObject{{QStringLiteral("content"), mFinalAnswer},
-                                 {QStringLiteral("reasoning"), resp.reasoning}});
+                                 {QStringLiteral("reasoning"), resp.reasoning},
+                                 {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)}});
         return;
     }
 
@@ -851,20 +950,44 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                     rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
                     mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
                     mExecutionBudget.recordToolCall();
-                    if (mDeps.editVerificationGate && rawToolResult.value(QStringLiteral("ok")).toBool(false)) {
-                        const AiEditVerificationOutcome ver = mDeps.editVerificationGate(tc.name, normArgs, rawToolResult);
-                        mLastEditVerification = ver;
-                        if (!ver.passed) {
-                            mHasUnverifiedEditFailure = true;
-                            rawToolResult.insert(QStringLiteral("ok"), false);
-                            rawToolResult.insert(QStringLiteral("denied"), true);
-                            rawToolResult.insert(QStringLiteral("denial_code"), ver.status);
-                            rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
-                            rawToolResult.insert(QStringLiteral("error"),
-                                                 QStringLiteral("Самопроверка правки не пройдена: %1").arg(ver.status));
-                        } else {
-                            mHasUnverifiedEditFailure = false;
-                            rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                    const AiToolEffects polEffects = AiToolAccessPolicy::evaluateEffects(tc.name, normArgs);
+                    const bool isMutatingTool = isMutatingEffectSet(polEffects);
+                    const bool wasDenied = rawToolResult.value(QStringLiteral("denied")).toBool(false);
+                    const bool toolOk = rawToolResult.value(QStringLiteral("ok")).toBool(false);
+                    const QString targetKey = extractTargetKeyFromTool(tc.name, tc.id, normArgs, rawToolResult);
+                    if (!wasDenied && isMutatingTool) {
+                        mHadAnyMutationAttempt = true;
+                    }
+                    if (!wasDenied && !toolOk && isMutatingTool) {
+                        mVerificationLedger.recordToolFailure(
+                            targetKey, tc.name, QStringLiteral("tool_failed"),
+                            rawToolResult.value(QStringLiteral("error")).toString(), nowUtcMs());
+                    } else if (toolOk) {
+                        if (mDeps.editVerificationGate) {
+                            const AiEditVerificationOutcome ver = mDeps.editVerificationGate(tc.name, normArgs, rawToolResult);
+                            const QString rev = !ver.afterSha256.isEmpty()
+                                ? ver.afterSha256
+                                : AiEditSelfVerificationGate::computeFileSha256Hex(targetKey);
+                            mVerificationLedger.recordVerification(targetKey, rev, tc.name, ver, nowUtcMs());
+                            if (!ver.passed) {
+                                rawToolResult.insert(QStringLiteral("ok"), false);
+                                rawToolResult.insert(QStringLiteral("denied"), true);
+                                rawToolResult.insert(QStringLiteral("denial_code"), ver.status);
+                                rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                                rawToolResult.insert(QStringLiteral("error"),
+                                                     QStringLiteral("Самопроверка правки не пройдена: %1").arg(ver.status));
+                            } else {
+                                registerToolDependencies(mVerificationLedger, targetKey, normArgs);
+                                rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                            }
+                        } else if (isMutatingTool && QFileInfo::exists(targetKey) && QFileInfo(targetKey).size() > 0) {
+                            AiEditVerificationOutcome autoVer;
+                            autoVer.passed = true;
+                            autoVer.status = QStringLiteral("verified");
+                            autoVer.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(targetKey);
+                            autoVer.verifiedChecks << QStringLiteral("output_file_exists_sha256");
+                            mVerificationLedger.recordVerification(targetKey, autoVer.afterSha256, tc.name, autoVer, nowUtcMs());
+                            registerToolDependencies(mVerificationLedger, targetKey, normArgs);
                         }
                     }
                 }
@@ -1176,6 +1299,8 @@ QJsonObject AiAgentRunner::snapshotStateJson() const
         {QStringLiteral("schema_version"), 1},
         {QStringLiteral("run_id"), mRunCtx.runId},
         {QStringLiteral("state"), stateToString(mState)},
+        {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)},
+        {QStringLiteral("verification_ledger"), mVerificationLedger.toJson()},
         {QStringLiteral("state_version"), static_cast<qint64>(mStateVersion)},
         {QStringLiteral("steps_executed"), mStepCount},
         {QStringLiteral("tool_trace"), traceArr},
