@@ -43,6 +43,7 @@ private slots:
     void testAg01RecordedTransportAndReplayScenarios();
     void testApp05OfficeChatToolsRedlineExcelPdfAndVolume();
     void testApp06DynamicSnapsF02RevisionXclipAndEllipticIntervals();
+    void testW1DeliveryFileBoundaryInputDirAndStylePaths();
 };
 
 void tst_AiTestFixtures::testDocxAndXlsxGeneratorsAndDeterminism()
@@ -1737,6 +1738,141 @@ void tst_AiTestFixtures::testApp06DynamicSnapsF02RevisionXclipAndEllipticInterva
     QCOMPARE(scObj.value(QStringLiteral("document_sha256")).toString(), docSha);
     QCOMPARE(scObj.value(QStringLiteral("snap_points_truncated")).toBool(), true);
     QVERIFY(scObj.value(QStringLiteral("snap_points_total")).toInt() > 2);
+}
+
+void tst_AiTestFixtures::testW1DeliveryFileBoundaryInputDirAndStylePaths()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString allowedRoot = tmp.filePath(QStringLiteral("allowed_root"));
+    const QString inputDir = allowedRoot + QStringLiteral("/input_dir");
+    const QString subDir = inputDir + QStringLiteral("/sub");
+    const QString stylesDir = allowedRoot + QStringLiteral("/styles");
+    const QString outDir = tmp.filePath(QStringLiteral("workspace_out"));
+    const QString outsideRoot = tmp.filePath(QStringLiteral("outside_root"));
+    QVERIFY(QDir().mkpath(subDir));
+    QVERIFY(QDir().mkpath(stylesDir));
+    QVERIFY(QDir().mkpath(outDir));
+    QVERIFY(QDir().mkpath(outsideRoot));
+
+    auto writeTiny = [](const QString &p, const QByteArray &data) {
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        return f.write(data) == data.size();
+    };
+    QVERIFY(writeTiny(subDir + QStringLiteral("/a.dwg"), QByteArray("AC1032dummy")));
+    QVERIFY(writeTiny(stylesDir + QStringLiteral("/s.ctb"), QByteArray("ctb")));
+    QVERIFY(writeTiny(outsideRoot + QStringLiteral("/secret.dwg"), QByteArray("AC1032secret")));
+    QVERIFY(writeTiny(outsideRoot + QStringLiteral("/ext.ctb"), QByteArray("ext")));
+
+    AiFileBoundaryContext bc;
+    bc.enforceBoundaries = true;
+    bc.blockNetworkPaths = true;
+    bc.allowTempReads = false;
+    bc.allowTempWrites = false;
+    bc.allowedReadRoots = {allowedRoot};
+    bc.allowedWriteRoots = {outDir};
+    bc.workspaceOutputRoot = outDir;
+    bc.allowOverwriteExisting = true;
+
+    // 1. Clean input_dir & style_search_paths inside allowed root pass (non-recursive and recursive)
+    {
+        const QJsonObject args{
+            {QStringLiteral("input_dir"), inputDir},
+            {QStringLiteral("recursive"), true},
+            {QStringLiteral("style_search_paths"), QJsonArray{stylesDir}},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        };
+        const auto res = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), args, bc);
+        QVERIFY2(res.allowed, qPrintable(res.denialReason));
+    }
+
+    // 2. input_dir outside allowed root, traversal, and UNC blocked
+    {
+        const auto rOut = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("input_dir"), outsideRoot},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        }, bc);
+        QVERIFY(!rOut.allowed);
+        QCOMPARE(rOut.denialCode, QStringLiteral("read_path_outside_boundary"));
+        QCOMPARE(rOut.offendingField, QStringLiteral("input_dir"));
+
+        const auto rTrav = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("input_dir"), allowedRoot + QStringLiteral("/../outside_root")},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        }, bc);
+        QVERIFY(!rTrav.allowed);
+
+        const auto rUnc = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("input_dir"), QStringLiteral("\\\\fileserver\\share\\drawings")},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        }, bc);
+        QVERIFY(!rUnc.allowed);
+        QCOMPARE(rUnc.denialCode, QStringLiteral("network_path_forbidden"));
+    }
+
+    // 3. style_search_paths with disallowed element and drawings[].plot_style_path outside root
+    {
+        const auto rStyle = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("input_dir"), inputDir},
+            {QStringLiteral("style_search_paths"), QJsonArray{stylesDir, outsideRoot}},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        }, bc);
+        QVERIFY(!rStyle.allowed);
+        QCOMPARE(rStyle.denialCode, QStringLiteral("read_path_outside_boundary"));
+        QCOMPARE(rStyle.offendingField, QStringLiteral("style_search_paths[1]"));
+
+        const auto rPlotStyle = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("drawings"), QJsonArray{QJsonObject{
+                {QStringLiteral("file_path"), subDir + QStringLiteral("/a.dwg")},
+                {QStringLiteral("plot_style_path"), outsideRoot + QStringLiteral("/ext.ctb")}
+            }}},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        }, bc);
+        QVERIFY(!rPlotStyle.allowed);
+        QCOMPARE(rPlotStyle.offendingField, QStringLiteral("drawings[0].plot_style_path"));
+    }
+
+#ifdef Q_OS_WIN
+    // 4. Nested NTFS junction escaping allowed root inside recursive input_dir must be caught
+    {
+        const QString juncPath = subDir + QStringLiteral("/escape_link");
+        QProcess mk;
+        mk.start(QStringLiteral("cmd.exe"), {
+            QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+            QDir::toNativeSeparators(juncPath), QDir::toNativeSeparators(outsideRoot)
+        });
+        QVERIFY(mk.waitForFinished(5000));
+        if (mk.exitCode() == 0 && QFileInfo::exists(juncPath)) {
+            const auto rRec = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+                {QStringLiteral("input_dir"), inputDir},
+                {QStringLiteral("recursive"), true},
+                {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+            }, bc);
+            QVERIFY(!rRec.allowed);
+            QCOMPARE(rRec.denialCode, QStringLiteral("read_path_outside_boundary"));
+            QVERIFY(rRec.offendingField.startsWith(QStringLiteral("input_dir/")));
+            // Remove junction cleanly without touching outsideRoot
+            QProcess rm;
+            rm.start(QStringLiteral("cmd.exe"), {QStringLiteral("/c"), QStringLiteral("rmdir"), QDir::toNativeSeparators(juncPath)});
+            rm.waitForFinished(5000);
+        }
+    }
+#endif
+
+    // 5. Cancellation stops boundary check
+    {
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope scope(&cancelled);
+        const auto rCancel = AiFileBoundaryPolicy::validate(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("input_dir"), inputDir},
+            {QStringLiteral("output_pdf"), outDir + QStringLiteral("/album.pdf")}
+        }, bc);
+        QVERIFY(!rCancel.allowed);
+        QVERIFY(rCancel.cancelled);
+        QCOMPARE(rCancel.denialCode, QStringLiteral("cancelled"));
+    }
 }
 
 QTEST_MAIN(tst_AiTestFixtures)
