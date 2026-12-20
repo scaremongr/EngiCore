@@ -2,6 +2,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
+#include "documents/AiExcelWorkbookModel.h"
 
 #include <QDir>
 #include <QDomDocument>
@@ -2235,94 +2236,18 @@ QDomElement findOrCreateWorksheetCell(QDomDocument &dom, QDomElement &rowEl, int
     return newC;
 }
 
-// Shifts A1 cell and range references in formulas (on the same sheet, avoiding cross-sheet ! refs and quoted strings)
-// whenever rows >= thresholdRow1 shift by delta (positive = insert, negative = delete).
-// When inserting rows immediately before a totals/summary row (formulaOriginalRow1 >= thresholdRow1),
-// adjacent vertical/aggregate ranges whose end row sits at (thresholdRow1 - 1) automatically expand
-// (e.g. =SUM(C3:C4) in C5 becomes =SUM(C3:C5) in C6 when inserting before_row=5).
-QString shiftFormulaRowRefs(const QString &formula, int thresholdRow1, int delta, int formulaOriginalRow1 = 0)
-{
-    if (formula.isEmpty() || delta == 0) return formula;
-    // Match either a range (A1:B2) OR a single cell ref (A5, $B$12) not preceded by '!', alphanumeric, or '_' and not followed by '(' or '!'
-    static const QRegularExpression refRe(QStringLiteral(
-        R"((?<![A-Za-z0-9_!'])(?:(\$?[A-Za-z]{1,3})(\$?)(\d+)\s*:\s*(\$?[A-Za-z]{1,3})(\$?)(\d+)|(\$?[A-Za-z]{1,3})(\$?)(\d+))(?![A-Za-z0-9_(!]))"));
-    static const QRegularExpression aggPrefixRe(QStringLiteral(
-        R"((?:SUM|SUMIF|SUMIFS|AVERAGE|AVERAGEIF|AVERAGEIFS|MIN|MAX|COUNT|COUNTA|SUBTOTAL|AGGREGATE|СУММ|СУММЕСЛИ|СУММЕСЛИМН|СРЗНАЧ|МИН|МАКС|СЧЁТ|СЧЕТ|СЧЁТЗ|СЧЕТЗ|ПРОМЕЖУТОЧНЫЕ\.ИТОГИ)\s*\([^()]*$)"),
-        QRegularExpression::CaseInsensitiveOption);
-
-    auto shiftSingleRow = [thresholdRow1, delta](int rowNum, bool isRangeStart) -> int {
-        if (delta > 0) {
-            return (rowNum >= thresholdRow1) ? (rowNum + delta) : rowNum;
-        }
-        const int delEnd = thresholdRow1 - delta - 1; // inclusive deleted range [thresholdRow1 .. delEnd]
-        if (rowNum > delEnd) return rowNum + delta;
-        if (rowNum >= thresholdRow1) {
-            return isRangeStart ? thresholdRow1 : qMax(1, thresholdRow1 - 1);
-        }
-        return rowNum;
-    };
-
-    QString out;
-    out.reserve(formula.size() + 16);
-    int lastPos = 0;
-    auto it = refRe.globalMatch(formula);
-    while (it.hasNext()) {
-        const auto m = it.next();
-        // Skip matches inside string literals "..."
-        const int quoteCount = formula.left(m.capturedStart()).count(QLatin1Char('"'));
-        if ((quoteCount % 2) != 0) continue;
-
-        out.append(formula.mid(lastPos, m.capturedStart() - lastPos));
-        lastPos = m.capturedEnd();
-
-        if (!m.captured(1).isEmpty()) {
-            // Range branch: col1 $ r1 : col2 $ r2
-            const QString col1 = m.captured(1);
-            const QString abs1 = m.captured(2);
-            const int r1 = m.captured(3).toInt();
-            const QString col2 = m.captured(4);
-            const QString abs2 = m.captured(5);
-            const int r2 = m.captured(6).toInt();
-
-            int newR1 = shiftSingleRow(r1, r1 <= r2);
-            int newR2 = shiftSingleRow(r2, r2 < r1);
-
-            if (delta > 0 && r1 <= r2 && r1 < thresholdRow1 && r2 == thresholdRow1 - 1 &&
-                formulaOriginalRow1 >= thresholdRow1) {
-                QString c1Clean = col1;
-                QString c2Clean = col2;
-                c1Clean.remove(QLatin1Char('$'));
-                c2Clean.remove(QLatin1Char('$'));
-                const bool sameColVertical = (c1Clean.compare(c2Clean, Qt::CaseInsensitive) == 0);
-                const bool insideAggFn = aggPrefixRe.match(formula.left(m.capturedStart())).hasMatch();
-                if (sameColVertical || insideAggFn) {
-                    newR2 = r2 + delta;
-                }
-            }
-
-            if (newR1 > newR2 && r1 <= r2) newR2 = newR1;
-            out.append(col1).append(abs1).append(QString::number(qMax(1, newR1)))
-               .append(QLatin1Char(':'))
-               .append(col2).append(abs2).append(QString::number(qMax(1, newR2)));
-        } else {
-            // Single cell reference branch
-            const int rowNum = m.captured(9).toInt();
-            const int newRow = shiftSingleRow(rowNum, false);
-            out.append(m.captured(7)).append(m.captured(8)).append(QString::number(qMax(1, newRow)));
-        }
-    }
-    out.append(formula.mid(lastPos));
-    return out;
-}
-
-void shiftWorksheetRows(QDomDocument &dom, int thresholdRow1, int delta)
+void shiftWorksheetRows(QDomDocument &dom,
+                        const QString &sheetName,
+                        const QStringList &sheetOrder,
+                        int thresholdRow1,
+                        int delta)
 {
     if (delta == 0) return;
     QDomElement ws = dom.documentElement();
     QDomElement sheetData = ws.firstChildElement(QStringLiteral("sheetData"));
     if (sheetData.isNull()) return;
 
-    // 1. Shift <row r="..."> and every child <c r="COL+ROW"> and formula refs
+    // 1. Shift <row r="..."> and every child <c r="COL+ROW"> and formula refs via unified rewriter
     for (QDomElement rowEl = sheetData.firstChildElement(QStringLiteral("row")); !rowEl.isNull(); rowEl = rowEl.nextSiblingElement(QStringLiteral("row"))) {
         const int origRow = rowEl.attribute(QStringLiteral("r")).toInt();
         int r = origRow;
@@ -2341,10 +2266,20 @@ void shiftWorksheetRows(QDomDocument &dom, int thresholdRow1, int delta)
             QDomElement fEl = cEl.firstChildElement(QStringLiteral("f"));
             if (!fEl.isNull()) {
                 const QString oldF = fEl.text();
-                const QString newF = shiftFormulaRowRefs(oldF, thresholdRow1, delta, origRow);
-                if (newF != oldF) {
+                bool changed = false;
+                QString unsup;
+                const QString newF = AiExcelStructuralRefPlan::rewriteFormulaForRowShift(
+                    oldF, sheetName, sheetName, sheetOrder, thresholdRow1, delta, origRow, false, changed, unsup);
+                if (changed && unsup.isEmpty()) {
                     while (fEl.hasChildNodes()) fEl.removeChild(fEl.firstChild());
                     fEl.appendChild(dom.createTextNode(newF));
+                    const QDomElement vEl = cEl.firstChildElement(QStringLiteral("v"));
+                    if (!vEl.isNull()) cEl.removeChild(vEl);
+                    const QString tAttr = cEl.attribute(QStringLiteral("t"));
+                    if (tAttr == QLatin1String("str") || tAttr == QLatin1String("b") ||
+                        tAttr == QLatin1String("e") || tAttr == QLatin1String("d")) {
+                        cEl.removeAttribute(QStringLiteral("t"));
+                    }
                 }
                 if (fEl.hasAttribute(QStringLiteral("ref"))) {
                     const QStringList parts = fEl.attribute(QStringLiteral("ref")).split(':');
@@ -2396,6 +2331,31 @@ void shiftWorksheetRows(QDomDocument &dom, int thresholdRow1, int delta)
         if (kept == 0) ws.removeChild(mergeCells);
         else mergeCells.setAttribute(QStringLiteral("count"), QString::number(kept));
     }
+
+    // 3. Shift <autoFilter ref="A1:D10"/>
+    QDomElement autoFilter = ws.firstChildElement(QStringLiteral("autoFilter"));
+    if (!autoFilter.isNull()) {
+        const QStringList parts = autoFilter.attribute(QStringLiteral("ref")).split(':');
+        if (parts.size() == 2) {
+            int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+            if (parseCellRef(parts[0], r1, c1) && parseCellRef(parts[1], r2, c2)) {
+                int lo = qMin(r1, r2), hi = qMax(r1, r2);
+                if (delta > 0) {
+                    if (lo >= thresholdRow1) lo += delta;
+                    if (hi >= thresholdRow1) hi += delta;
+                } else {
+                    const int delEnd = thresholdRow1 - delta - 1;
+                    if (lo > delEnd) lo += delta;
+                    else if (lo >= thresholdRow1) lo = thresholdRow1;
+                    if (hi > delEnd) hi += delta;
+                    else if (hi >= thresholdRow1) hi = qMax(lo, thresholdRow1 - 1);
+                }
+                autoFilter.setAttribute(QStringLiteral("ref"),
+                                        colToLetters(qMin(c1, c2)) + QString::number(lo) + QLatin1Char(':') +
+                                        colToLetters(qMax(c1, c2)) + QString::number(hi));
+            }
+        }
+    }
 }
 
 void updateSheetDimensionAndInvalidateFormulas(QDomDocument &dom)
@@ -2417,6 +2377,11 @@ void updateSheetDimensionAndInvalidateFormulas(QDomDocument &dom)
             if (!fEl.isNull()) {
                 QDomElement cachedV = cEl.firstChildElement(QStringLiteral("v"));
                 if (!cachedV.isNull()) cEl.removeChild(cachedV);
+                const QString tAttr = cEl.attribute(QStringLiteral("t"));
+                if (tAttr == QLatin1String("str") || tAttr == QLatin1String("b") ||
+                    tAttr == QLatin1String("e") || tAttr == QLatin1String("d")) {
+                    cEl.removeAttribute(QStringLiteral("t"));
+                }
             }
         }
     }
@@ -2676,6 +2641,28 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         return {};
     };
 
+    // Pre-flight validation of unified structural reference plan (XLS-02)
+    AiExcelStructuralRefPlan structPlan;
+    QString structPlanErr;
+    if (!AiExcelStructuralRefPlan::buildAndValidateFromArgs(workDir, args, structPlan, &structPlanErr)) {
+        statsOut.warnings.append(structPlanErr);
+        return;
+    }
+
+    QSet<int> expandedSharedSheetIdx;
+    auto ensureSharedExpandedIfNeeded = [&](int sIdx, QDomDocument &dom) -> bool {
+        if (expandedSharedSheetIdx.contains(sIdx)) return true;
+        if (!structPlan.sheetsNeedingSharedExpand.contains(sheets[sIdx].name)) return true;
+        int expCnt = 0;
+        QString expErr;
+        if (!AiExcelStructuralRefPlan::expandSharedFormulasInWorksheet(dom, sheets[sIdx].name, &expCnt, &expErr)) {
+            statsOut.warnings.append(expErr);
+            return false;
+        }
+        expandedSharedSheetIdx.insert(sIdx);
+        return true;
+    };
+
     // 2. Delete rows: [{sheet?, start_row, count?}] or [{sheet?, rows: [5, 7]}]
     const QJsonArray deleteRowsArr = asArrayOrSingleObject(args.value("delete_rows"));
     for (const QJsonValue &dv : deleteRowsArr) {
@@ -2687,6 +2674,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         }
         QDomDocument *dom = ensureSheetLoaded(sIdx);
         if (!dom) continue;
+        if (!ensureSharedExpandedIfNeeded(sIdx, *dom)) continue;
         QDomElement sheetData = dom->documentElement().firstChildElement(QStringLiteral("sheetData"));
         if (sheetData.isNull()) continue;
 
@@ -2715,7 +2703,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     break;
                 }
             }
-            shiftWorksheetRows(*dom, delRow, -1);
+            shiftWorksheetRows(*dom, sheets[sIdx].name, structPlan.sheetOrder, delRow, -1);
             statsOut.rowsDeleted++;
             dirtySheets.insert(sIdx);
         }
@@ -2750,6 +2738,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
 
         QDomDocument *dom = ensureSheetLoaded(sIdx);
         if (!dom) continue;
+        if (!ensureSharedExpandedIfNeeded(sIdx, *dom)) continue;
         QDomElement sheetData = dom->documentElement().firstChildElement(QStringLiteral("sheetData"));
         if (sheetData.isNull()) {
             sheetData = dom->createElement(QStringLiteral("sheetData"));
@@ -2794,7 +2783,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         const int insertAtRow1 = (beforeRowReq > 0) ? beforeRowReq : (maxExistingRow + 1);
         const int nInsert = rowsData.size();
         if (beforeRowReq > 0 && beforeRowReq <= maxExistingRow) {
-            shiftWorksheetRows(*dom, insertAtRow1, nInsert);
+            shiftWorksheetRows(*dom, sheets[sIdx].name, structPlan.sheetOrder, insertAtRow1, nInsert);
         }
 
         for (int ri = 0; ri < nInsert; ++ri) {
@@ -2811,6 +2800,40 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             statsOut.rowsInserted++;
         }
         dirtySheets.insert(sIdx);
+    }
+
+    // 3b. Flush dirty sheets and apply cross-sheet, chart & definedName updates from the unified plan
+    bool structuralDependentsApplied = false;
+    if (!structPlan.ops.isEmpty()) {
+        if (!dirtySheets.isEmpty()) {
+            QList<int> sortedDirty = dirtySheets.values();
+            std::sort(sortedDirty.begin(), sortedDirty.end());
+            for (int sIdx : sortedDirty) {
+                auto it = loadedSheets.find(sIdx);
+                if (it == loadedSheets.end()) continue;
+                updateSheetDimensionAndInvalidateFormulas(it.value());
+                const QString fullPath = workDir + QLatin1Char('/') + sheets[sIdx].relPath;
+                QFile f(fullPath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    f.write(it.value().toByteArray(-1));
+                }
+                if (!statsOut.editedSheets.contains(sheets[sIdx].name)) {
+                    statsOut.editedSheets.append(sheets[sIdx].name);
+                }
+            }
+            loadedSheets.clear();
+            dirtySheets.clear();
+        }
+        AiExcelStructuralRefStats refStats;
+        QString depErr;
+        if (!AiExcelStructuralRefPlan::applyExternalDependents(workDir, structPlan, refStats, &depErr)) {
+            statsOut.warnings.append(QStringLiteral("Ошибка обновления зависимых ссылок: %1").arg(depErr));
+        } else {
+            structuralDependentsApplied = true;
+            for (const QString &sn : refStats.touchedSheets) {
+                if (!statsOut.editedSheets.contains(sn)) statsOut.editedSheets.append(sn);
+            }
+        }
     }
 
     // 4. Targeted cell edits: [{sheet?, cell: "B5"|"Sheet2!B5", row?, col?, value?, formula?}]
@@ -2883,7 +2906,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
     }
 
     // 5. Save dirty worksheets (invalidating formula cached <v> + updating <dimension>) & finalize workbook recalc
-    if (!dirtySheets.isEmpty()) {
+    if (!dirtySheets.isEmpty() || structuralDependentsApplied) {
         QList<int> sortedDirty = dirtySheets.values();
         std::sort(sortedDirty.begin(), sortedDirty.end());
         for (int sIdx : sortedDirty) {
@@ -2895,7 +2918,9 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
                 f.write(it.value().toByteArray(-1));
             }
-            statsOut.editedSheets.append(sheets[sIdx].name);
+            if (!statsOut.editedSheets.contains(sheets[sIdx].name)) {
+                statsOut.editedSheets.append(sheets[sIdx].name);
+            }
         }
         finalizeWorkbookRecalculation(workDir);
     }

@@ -8,6 +8,8 @@
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
+#include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiOoxmlPackage.h"
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "intl/AiDrawingProfile.h"
@@ -5238,6 +5240,14 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         return makeError(QStringLiteral("Редактирование .xlsx остановлено пользователем."));
     }
 
+    // Pre-flight validation of structural reference transformations BEFORE mutating or writing any file (XLS-02)
+    AiExcelStructuralRefPlan structPlan;
+    QString structPlanErr;
+    if (!AiExcelStructuralRefPlan::buildAndValidateFromArgs(workDir, args, structPlan, &structPlanErr)) {
+        cleanupTemps();
+        return makeError(structPlanErr);
+    }
+
     AiExcelProEngine::ExcelEditStats excelStats;
     AiExcelProEngine::applyAdvancedEditsToWorkDir(workDir, args, excelStats);
     const int replacedCount = excelStats.replacementsApplied;
@@ -5251,11 +5261,55 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         return makeError(QStringLiteral("Редактирование .xlsx остановлено пользователем."));
     }
 
-    const bool packed = packDirToStoreZip(workDir, packedXlsxPath);
+    // Pack to a temporary sibling file and verify OOXML integrity BEFORE publishing to outPath,
+    // protecting any pre-existing target file on failure or cancellation.
+    const QFileInfo targetInfo(packedXlsxPath);
+    QDir().mkpath(targetInfo.absolutePath());
+    const QString stagedPackPath = targetInfo.absolutePath() + QStringLiteral("/.aicore_tmp_%1.xlsx").arg(uid);
+    auto removeStagedPack = [&]() {
+        if (QFileInfo::exists(stagedPackPath)) QFile::remove(stagedPackPath);
+    };
+
+    const bool packed = packDirToStoreZip(workDir, stagedPackPath);
     cleanupTemps();
 
     if (!packed) {
+        removeStagedPack();
         return makeError(QString("Не удалось собрать отредактированный .xlsx: %1").arg(packedXlsxPath));
+    }
+
+    {
+        AiOoxmlPackage verifyPkg;
+        QString verifyErr;
+        if (!verifyPkg.open(stagedPackPath, AiOoxmlArchive::effectiveDefaultLimits(), &verifyErr) ||
+            !verifyPkg.hasPart(QStringLiteral("xl/workbook.xml"))) {
+            removeStagedPack();
+            return makeError(QStringLiteral("Проверка собранного .xlsx после правки не пройдена: %1")
+                                 .arg(verifyErr.isEmpty() ? QStringLiteral("отсутствует xl/workbook.xml") : verifyErr));
+        }
+    }
+
+    if (AiToolCancellation::isCancelled()) {
+        removeStagedPack();
+        return makeError(QStringLiteral("Редактирование .xlsx остановлено пользователем перед публикацией."));
+    }
+
+    // Atomic-style replacement into packedXlsxPath (preserving backup if rename fails)
+    if (QFileInfo::exists(packedXlsxPath)) {
+        const QString backupPath = targetInfo.absolutePath() + QStringLiteral("/.aicore_bak_%1.xlsx").arg(uid);
+        if (!QFile::rename(packedXlsxPath, backupPath)) {
+            removeStagedPack();
+            return makeError(QStringLiteral("Не удалось безопасно заменить существующий файл: %1").arg(packedXlsxPath));
+        }
+        if (!QFile::rename(stagedPackPath, packedXlsxPath)) {
+            QFile::rename(backupPath, packedXlsxPath);
+            removeStagedPack();
+            return makeError(QStringLiteral("Не удалось опубликовать отредактированный .xlsx: %1").arg(packedXlsxPath));
+        }
+        QFile::remove(backupPath);
+    } else if (!QFile::rename(stagedPackPath, packedXlsxPath)) {
+        removeStagedPack();
+        return makeError(QStringLiteral("Не удалось опубликовать отредактированный .xlsx: %1").arg(packedXlsxPath));
     }
 
     bool savedBackAsLegacy = false;
