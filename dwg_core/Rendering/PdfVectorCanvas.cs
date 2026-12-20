@@ -421,11 +421,16 @@ namespace AiDwgCore.Rendering
 
         public void Save(string outputPath)
         {
-            var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            string fullOut = Path.GetFullPath(outputPath);
+            var dir = Path.GetDirectoryName(fullOut);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmpPath = Path.Combine(dir ?? Path.GetTempPath(),
+                $".aidwg_pdf_{Guid.NewGuid():N}.pdf");
 
+            try
+            {
             var offsets = new List<long> { 0 }; // 1-based PDF object IDs
-            using (var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write))
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 void WriteAscii(string s)
                 {
@@ -645,6 +650,35 @@ namespace AiDwgCore.Rendering
                 }
                 WriteAscii($"trailer\n<< /Size {offsets.Count} /Root 1 0 R /Info {infoObjId} 0 R >>\nstartxref\n{xrefPos}\n%%EOF\n");
             }
+
+            if (File.Exists(fullOut))
+            {
+                try
+                {
+                    File.Replace(tmpPath, fullOut, null, ignoreMetadataErrors: true);
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    string bak = Path.Combine(dir ?? Path.GetTempPath(), $".aidwg_pdf_bak_{Guid.NewGuid():N}.pdf");
+                    File.Move(fullOut, bak);
+                    try { File.Move(tmpPath, fullOut); }
+                    catch
+                    {
+                        try { if (File.Exists(bak) && !File.Exists(fullOut)) File.Move(bak, fullOut); } catch { }
+                        throw;
+                    }
+                    try { File.Delete(bak); } catch { }
+                }
+            }
+            else
+            {
+                File.Move(tmpPath, fullOut);
+            }
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
         }
 
         private static string EncodePdfUtf16Hex(string s)
@@ -739,6 +773,8 @@ namespace AiDwgCore.Rendering
 
         private bool _inLayerBdc;
         private int _clipDepth;
+        private readonly bool _hasRotationWrapper;
+        private readonly int _contentRotationDeg;
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
@@ -748,17 +784,41 @@ namespace AiDwgCore.Rendering
             Box2D viewBounds,
             double pageWidthMm,
             double pageHeightMm,
-            double unitsPerMm = 1.0)
+            double unitsPerMm = 1.0,
+            int contentRotationDeg = 0)
         {
             _docBuilder = docBuilder;
             _viewBounds = viewBounds;
-            _widthPt = Math.Max(20.0, pageWidthMm * MmToPt);
-            _heightPt = Math.Max(20.0, pageHeightMm * MmToPt);
+            double finalW = Math.Max(20.0, pageWidthMm * MmToPt);
+            double finalH = Math.Max(20.0, pageHeightMm * MmToPt);
+            int rot = ((contentRotationDeg % 360) + 360) % 360;
+            if (rot != 0 && rot != 90 && rot != 180 && rot != 270) rot = 0;
+            _contentRotationDeg = rot;
+
+            bool swapCanvas = (rot == 90 || rot == 270);
+            _widthPt = swapCanvas ? finalH : finalW;
+            _heightPt = swapCanvas ? finalW : finalH;
             _unitsPerMm = unitsPerMm > 1e-6 ? unitsPerMm : 1.0;
 
             double sx = _widthPt / Math.Max(1e-6, viewBounds.Width);
             double sy = _heightPt / Math.Max(1e-6, viewBounds.Height);
             _scaleToPt = Math.Min(sx, sy);
+
+            if (rot == 90)
+            {
+                _stream.AppendLine($"q 0 1 -1 0 {F(finalW)} 0 cm");
+                _hasRotationWrapper = true;
+            }
+            else if (rot == 180)
+            {
+                _stream.AppendLine($"q -1 0 0 -1 {F(finalW)} {F(finalH)} cm");
+                _hasRotationWrapper = true;
+            }
+            else if (rot == 270)
+            {
+                _stream.AppendLine($"q 0 -1 1 0 0 {F(finalH)} cm");
+                _hasRotationWrapper = true;
+            }
 
             // Round line joins and caps per engineering drawing aesthetics
             _stream.AppendLine("1 J 1 j");
@@ -1135,6 +1195,7 @@ namespace AiDwgCore.Rendering
         {
             EndLayer();
             while (_clipDepth > 0) PopClip();
+            if (_hasRotationWrapper) _stream.AppendLine("Q");
             return Encoding.ASCII.GetBytes(_stream.ToString());
         }
 
