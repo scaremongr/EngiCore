@@ -347,6 +347,10 @@ private:
                                          const QString &srcDraftPath,
                                          QJsonObject &resultEnvelope,
                                          bool &wasStaged);
+    bool tryStageLocalFolderPackageAction(const QString &sourceToolName,
+                                            const QJsonObject &origArgs,
+                                            QJsonObject &resultEnvelope,
+                                            bool &wasStaged);
     static QString makeCleanStagedFilePath(const QString &rawPath, const QJsonObject &uploadArgs);
     static void extractToolVisualsAndFiles(const QString &toolName,
                                            const QJsonObject &resObj,
@@ -536,8 +540,10 @@ private:
     int mConsecutiveSameToolFailures = 0;
     AiToolLoopGuard mLoopGuard;
     QString mPendingLoopWarnHint;
+    int mConsecutiveLoopBlocks = 0;
     bool mTurnToolLoopTripped = false;
     QString mTurnToolLoopReason;
+    QStringList mPendingMidRunContextNotices;
     struct QuickStartCardRef {
         QString id;
         QString prompt;
@@ -587,6 +593,8 @@ private:
     int mCliSessionLastSyncedMessageCount = 0;
     int mCliSessionHashPrefixCount = 0;
     QString mCliSessionPrefixHash;
+    int mCliSessionCumulativePromptTokens = 0;
+    int mCliSessionCumulativeCachedTokens = 0;
     // Metadata of the in-flight request used to update the CLI session after success.
     bool mCliPendingStateful = false;
     bool mCliPendingResume = false;

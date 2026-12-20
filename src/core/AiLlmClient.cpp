@@ -5,6 +5,7 @@
 #include "AiWebTools.h"
 
 #include <QCryptographicHash>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -2912,6 +2913,9 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
     state->acc.suppressToolCallStream = !isTest && !tools.isEmpty();
 
     auto *proc = new QProcess(this);
+    const QString cliWorkDir = QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_cli_workdir"));
+    QDir().mkpath(cliWorkDir);
+    proc->setWorkingDirectory(cliWorkDir);
     mActiveCliProcess = proc;
     mBusy = true;
 

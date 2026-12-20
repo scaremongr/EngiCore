@@ -1241,8 +1241,35 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
     });
 }
 
-QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
+QJsonValue sanitizeExcelDirtyJsonKeys(const QJsonValue &v)
 {
+    if (v.isArray()) {
+        const QJsonArray arr = v.toArray();
+        QJsonArray out;
+        for (const QJsonValue &iv : arr) out.append(sanitizeExcelDirtyJsonKeys(iv));
+        return out;
+    }
+    if (!v.isObject()) return v;
+    const QJsonObject obj = v.toObject();
+    QJsonObject out;
+    auto cleanKey = [](const QString &k) {
+        QString c = k.trimmed();
+        while (c.endsWith(QLatin1Char(':'))) c.chop(1);
+        return c.trimmed();
+    };
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        if (it.key() == cleanKey(it.key())) out.insert(it.key(), sanitizeExcelDirtyJsonKeys(it.value()));
+    }
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        const QString ck = cleanKey(it.key());
+        if (it.key() != ck && !ck.isEmpty() && !out.contains(ck)) out.insert(ck, sanitizeExcelDirtyJsonKeys(it.value()));
+    }
+    return out;
+}
+
+QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &rawArgs)
+{
+    const QJsonObject args = sanitizeExcelDirtyJsonKeys(rawArgs).toObject();
     QString outputPath = args.value("output_path").toString().trimmed();
     if (outputPath.isEmpty()) {
         const QString base = args.value("title").toString(QStringLiteral("gost_table")).trimmed();
@@ -1278,21 +1305,18 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &args)
         sheetsSpec.append(s0);
     }
 
-    bool hasAnyContent = false;
+    int totalHeaders = 0;
+    int totalDataRows = 0;
     for (const QJsonValue &sv : sheetsSpec) {
         const QJsonObject sh = sv.toObject();
-        if (!sh.value("headers").toArray().isEmpty() ||
-            !sh.value("rows").toArray().isEmpty() ||
-            !sh.value("totals_row").toArray().isEmpty() ||
-            !sh.value("title").toString().trimmed().isEmpty()) {
-            hasAnyContent = true;
-            break;
-        }
+        totalHeaders += sh.value("headers").toArray().size();
+        totalDataRows += sh.value("rows").toArray().size();
+        totalDataRows += sh.value("totals_row").toArray().isEmpty() ? 0 : 1;
     }
-    if (!hasAnyContent) {
+    if (totalHeaders == 0 && totalDataRows == 0) {
         return makeError(QStringLiteral(
-            "Переданы пустые данные для build_excel_pro (пустые sheets/headers/rows). "
-            "Заполните sheets: [{name, headers: [...], rows: [[...], ...], totals_row?: [...]}] либо headers и rows."));
+            "Переданы пустые данные для build_excel_pro (0 заголовков и 0 строк на всех листах). "
+            "Ожидаемые ключи: name, title, headers, rows, col_widths, totals_row."));
     }
 
     // Style indices in xl/styles.xml:

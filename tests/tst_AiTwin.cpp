@@ -51,6 +51,7 @@ private slots:
     void testQuota02BatchProjectPackageFromTwin();
     void testQuota04DenseKrEomAnnotationLayout();
     void testStrictConfinementKeepsRoomTagInsideTightRoom();
+    void testTwinPackageMatchesLegacyFloorArtifactNames();
 };
 
 namespace {
@@ -3190,6 +3191,68 @@ void tst_AiTwin::testStrictConfinementKeepsRoomTagInsideTightRoom()
     const AiAnnotationItem2d &placedNodeLabel = scene.annotations[1];
     QVERIFY2(placedNodeLabel.collisionFree, "leader-enabled node_label must be allowed to step outside to avoid collision");
     QVERIFY2(placedNodeLabel.moved, "leader-enabled node_label should move away from NODE_BLK");
+}
+
+void tst_AiTwin::testTwinPackageMatchesLegacyFloorArtifactNames()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("00_Brief")));
+    const QString twinPath = QDir(root).filePath(QStringLiteral("00_Brief/project_twin.json"));
+
+    AiBuildingIr ir;
+    QVERIFY2(AiBuildingIr::loadFromFile(exPath, ir, &err), qPrintable(err));
+    ir.artifacts.clear();
+    auto addArt = [&](const QString &id, const QString &path, const QString &kind) {
+        AiTwinArtifact a;
+        a.logicalId = id;
+        a.path = path;
+        a.kind = kind;
+        a.status = QStringLiteral("pending");
+        ir.artifacts.append(a);
+    };
+    addArt(QStringLiteral("ar_plan_1f"), QStringLiteral("01_AR/AR_01_Plan_1F.dwg"), QStringLiteral("dwg"));
+    addArt(QStringLiteral("ar_plan_2f"), QStringLiteral("01_AR/AR_02_Plan_2F.dwg"), QStringLiteral("dwg"));
+    addArt(QStringLiteral("kr_plan"), QStringLiteral("02_KR/KR_01_Plan.dwg"), QStringLiteral("dwg"));
+    addArt(QStringLiteral("eom_plan"), QStringLiteral("03_EOM/EOM_01_Plan.dwg"), QStringLiteral("dwg"));
+    QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic();
+    const QJsonObject args{
+        {QStringLiteral("twin_path"), QDir::toNativeSeparators(twinPath)},
+        {QStringLiteral("output_dir"), QDir::toNativeSeparators(root)},
+        {QStringLiteral("levels"), QJsonArray{QStringLiteral("L1"), QStringLiteral("L2")}},
+        {QStringLiteral("disciplines"), QJsonArray{QStringLiteral("AR"), QStringLiteral("KR"), QStringLiteral("EOM")}},
+        {QStringLiteral("include_elevations_and_sections"), false},
+        {QStringLiteral("include_ifc"), false},
+        {QStringLiteral("include_pdf_album"), false},
+        {QStringLiteral("also_render_preview"), false}
+    };
+    const QJsonObject resp = svc.executeTool(QStringLiteral("build_project_package_from_twin"), args, ctx);
+    QVERIFY2(resp.value(QStringLiteral("ok")).toBool(false),
+             qPrintable(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact))));
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(res.value(QStringLiteral("sync_status")).toString(), QStringLiteral("IN_SYNC"));
+
+    AiBuildingIr synced;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, synced, &err), qPrintable(err));
+    QVERIFY(synced.findArtifact(QStringLiteral("ar_plan_1f")) != nullptr);
+    QVERIFY(synced.findArtifact(QStringLiteral("ar_plan_2f")) != nullptr);
+    QVERIFY(synced.findArtifact(QStringLiteral("kr_plan")) != nullptr);
+    QVERIFY(synced.findArtifact(QStringLiteral("eom_plan")) != nullptr);
+    QVERIFY2(synced.findArtifact(QStringLiteral("pkg_dwg_ar_l1")) == nullptr, "Duplicate pkg_dwg_ar_l1 created!");
+    QVERIFY2(synced.findArtifact(QStringLiteral("pkg_dwg_ar_l2")) == nullptr, "Duplicate pkg_dwg_ar_l2 created!");
+    QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("01_AR/AR_01_Plan_1F.dwg"))));
+    QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("01_AR/AR_02_Plan_2F.dwg"))));
+    QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("02_KR/KR_01_Plan.dwg"))));
+    QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("03_EOM/EOM_01_Plan.dwg"))));
 }
 
 QTEST_MAIN(tst_AiTwin)

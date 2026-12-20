@@ -64,6 +64,15 @@ public:
     /// user/assistant/tool messages and never repeats system instructions or the tool catalog.
     static QString buildDeltaPromptForCli(const QJsonArray &deltaMessages,
                                           bool isTest = false);
+    /// Normalize CLI turn token usage into per-turn values. Codex CLI `exec resume --json`
+    /// reports cumulative thread totals in `turn.completed.usage`, which must be differenced
+    /// so `mLastPromptTokens` reflects the real context window occupancy instead of summing turns.
+    static AiTokenUsage normalizeTurnUsage(AiProviderType provider,
+                                           bool isResumedTurn,
+                                           const AiTokenUsage &rawUsage,
+                                           int &cumulativePromptTokensInOut,
+                                           int &cumulativeCachedTokensInOut,
+                                           int prevTurnPromptTokens);
     static QList<AiToolCall> extractToolCallsFromText(const QString &text, QString *cleanTextOut = nullptr);
     static QString formatCliError(AiProviderType type,
                                   const QString &exePath,

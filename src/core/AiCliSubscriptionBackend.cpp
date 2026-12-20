@@ -18,16 +18,59 @@
 
 namespace {
 
+QJsonObject compactSchemaForCli(const QJsonObject &schema, int depth, bool dropDescriptions)
+{
+    QJsonObject out;
+    for (const char *k : {"type", "required", "enum", "additionalProperties"}) {
+        const QString key = QLatin1String(k);
+        if (schema.contains(key)) {
+            out.insert(key, schema.value(key));
+        }
+    }
+    if (!dropDescriptions && depth < 2 && schema.contains(QStringLiteral("description"))) {
+        QString d = schema.value(QStringLiteral("description")).toString().simplified();
+        if (!d.isEmpty()) {
+            if (d.size() > 60) {
+                d = d.left(57) + QStringLiteral("...");
+            }
+            out.insert(QStringLiteral("description"), d);
+        }
+    }
+    if (schema.value(QStringLiteral("items")).isObject()) {
+        out.insert(QStringLiteral("items"),
+                   compactSchemaForCli(schema.value(QStringLiteral("items")).toObject(),
+                                       depth + 1,
+                                       dropDescriptions));
+    }
+    if (schema.value(QStringLiteral("properties")).isObject()) {
+        const QJsonObject props = schema.value(QStringLiteral("properties")).toObject();
+        QJsonObject compactProps;
+        for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+            if (it.value().isObject()) {
+                compactProps.insert(it.key(), compactSchemaForCli(it.value().toObject(), depth + 1, dropDescriptions));
+            } else {
+                compactProps.insert(it.key(), it.value());
+            }
+        }
+        out.insert(QStringLiteral("properties"), compactProps);
+    }
+    return out;
+}
+
 QString compactToolSchemaLine(const QJsonObject &toolObj)
 {
     const QJsonObject fn = toolObj.value(QStringLiteral("function")).toObject();
     const QString name = fn.value(QStringLiteral("name")).toString().trimmed();
     if (name.isEmpty()) return QString();
     QString desc = fn.value(QStringLiteral("description")).toString().simplified();
-    if (desc.size() > 260) {
-        desc = desc.left(257) + QStringLiteral("...");
+    if (desc.size() > 160) {
+        desc = desc.left(157) + QStringLiteral("...");
     }
-    const QByteArray paramsJson = QJsonDocument(fn.value(QStringLiteral("parameters")).toObject()).toJson(QJsonDocument::Compact);
+    const QJsonObject rawParams = fn.value(QStringLiteral("parameters")).toObject();
+    QByteArray paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, false)).toJson(QJsonDocument::Compact);
+    if (paramsJson.size() > 550) {
+        paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, true)).toJson(QJsonDocument::Compact);
+    }
     return QStringLiteral("- %1: %2\n  params: %3").arg(name, desc, QString::fromUtf8(paramsJson));
 }
 
@@ -1072,6 +1115,46 @@ QString AiCliSubscriptionBackend::buildDeltaPromptForCli(const QJsonArray &delta
     }
     prompt += QStringLiteral("\n\nПродолжи выполнение с учётом состояния сессии.");
     return prompt;
+}
+
+AiTokenUsage AiCliSubscriptionBackend::normalizeTurnUsage(AiProviderType provider,
+                                                          bool isResumedTurn,
+                                                          const AiTokenUsage &rawUsage,
+                                                          int &cumulativePromptTokensInOut,
+                                                          int &cumulativeCachedTokensInOut,
+                                                          int prevTurnPromptTokens)
+{
+    if (provider != AiProviderType::CodexCli) {
+        return rawUsage;
+    }
+
+    AiTokenUsage out = rawUsage;
+    if (!isResumedTurn) {
+        cumulativePromptTokensInOut = rawUsage.promptTokens;
+        cumulativeCachedTokensInOut = rawUsage.cachedTokens;
+        return out;
+    }
+
+    if (cumulativePromptTokensInOut > 0 && rawUsage.promptTokens > cumulativePromptTokensInOut) {
+        const int deltaPrompt = rawUsage.promptTokens - cumulativePromptTokensInOut;
+        // Guard for future Codex CLI versions switching from cumulative to per-turn usage:
+        // on an append-only resumed thread, current-turn input tokens cannot drop below half the previous turn.
+        if (prevTurnPromptTokens <= 0 || deltaPrompt >= (prevTurnPromptTokens / 2)) {
+            out.promptTokens = deltaPrompt;
+            cumulativePromptTokensInOut = rawUsage.promptTokens;
+            if (rawUsage.cachedTokens >= cumulativeCachedTokensInOut) {
+                out.cachedTokens = rawUsage.cachedTokens - cumulativeCachedTokensInOut;
+                cumulativeCachedTokensInOut = rawUsage.cachedTokens;
+            }
+            out.totalTokens = out.promptTokens + out.completionTokens;
+            return out;
+        }
+    }
+
+    // Non-cumulative or reset counter: adopt rawUsage directly as the new baseline.
+    cumulativePromptTokensInOut = rawUsage.promptTokens;
+    cumulativeCachedTokensInOut = rawUsage.cachedTokens;
+    return out;
 }
 
 QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMessages,

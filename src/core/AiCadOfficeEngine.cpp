@@ -6057,8 +6057,78 @@ QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
     });
 }
 
-QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgs)
+QJsonValue sanitizeDocxDirtyJsonKeys(const QJsonValue &v)
 {
+    if (v.isArray()) {
+        const QJsonArray arr = v.toArray();
+        QJsonArray out;
+        for (const QJsonValue &iv : arr) out.append(sanitizeDocxDirtyJsonKeys(iv));
+        return out;
+    }
+    if (!v.isObject()) return v;
+    const QJsonObject obj = v.toObject();
+    QJsonObject out;
+    auto cleanKey = [](const QString &k) {
+        QString c = k.trimmed();
+        while (c.endsWith(QLatin1Char(':'))) c.chop(1);
+        return c.trimmed();
+    };
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        if (it.key() == cleanKey(it.key())) out.insert(it.key(), sanitizeDocxDirtyJsonKeys(it.value()));
+    }
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        const QString ck = cleanKey(it.key());
+        if (it.key() != ck && !ck.isEmpty() && !out.contains(ck)) out.insert(ck, sanitizeDocxDirtyJsonKeys(it.value()));
+    }
+    return out;
+}
+
+bool countNonEmptyWordBlocks(const QJsonArray &blocks, int &nonEmptyCount)
+{
+    for (const QJsonValue &bv : blocks) {
+        if (!bv.isObject()) continue;
+        const QJsonObject bo = bv.toObject();
+        const QString type = bo.value(QStringLiteral("type")).toString().trimmed().toLower();
+        if (type == QLatin1String("table")) {
+            if (!bo.value(QStringLiteral("headers")).toArray().isEmpty() ||
+                !bo.value(QStringLiteral("rows")).toArray().isEmpty()) {
+                ++nonEmptyCount;
+            }
+        } else if (type == QLatin1String("list") || type == QLatin1String("bullet_list") || type == QLatin1String("numbered_list")) {
+            const QJsonArray items = bo.value(QStringLiteral("items")).toArray();
+            for (const QJsonValue &iv : items) {
+                if (!iv.toString().trimmed().isEmpty()) {
+                    ++nonEmptyCount;
+                    break;
+                }
+            }
+        } else if (type == QLatin1String("image")) {
+            if (!bo.value(QStringLiteral("path")).toString().trimmed().isEmpty() ||
+                !bo.value(QStringLiteral("file_path")).toString().trimmed().isEmpty() ||
+                !bo.value(QStringLiteral("data_url")).toString().trimmed().isEmpty()) {
+                ++nonEmptyCount;
+            }
+        } else if (type == QLatin1String("title_block") || type == QLatin1String("title")) {
+            if (!bo.value(QStringLiteral("title")).toString().trimmed().isEmpty() ||
+                !bo.value(QStringLiteral("text")).toString().trimmed().isEmpty()) {
+                ++nonEmptyCount;
+            }
+        } else if (type == QLatin1String("toc") || type == QLatin1String("signature_block") || type == QLatin1String("formula")) {
+            ++nonEmptyCount;
+        } else {
+            if (!bo.value(QStringLiteral("text")).toString().trimmed().isEmpty() ||
+                !bo.value(QStringLiteral("content")).toString().trimmed().isEmpty() ||
+                !bo.value(QStringLiteral("title")).toString().trimmed().isEmpty()) {
+                ++nonEmptyCount;
+            }
+        }
+    }
+    return nonEmptyCount > 0;
+}
+
+QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
+{
+    const QJsonObject rawArgs = sanitizeDocxDirtyJsonKeys(rawArgsIn).toObject();
     AiDrawingStandardProfile activeProfile = AiDrawingStandardProfile::gostSpdsDefault();
     if (rawArgs.value("standard_profile").isObject()) {
         QString profErr;
@@ -6125,6 +6195,27 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgs)
         QString schemaErr;
         if (!AiWordBlockSchemaValidator::validatePagesOrBlocks(effectiveCheck, &schemaErr)) {
             return makeError(schemaErr);
+        }
+    }
+    if (hasStructuredBody && introText.isEmpty() && rows.isEmpty()) {
+        int nonEmptyBlocks = 0;
+        if (!blocksArr.isEmpty()) {
+            countNonEmptyWordBlocks(blocksArr, nonEmptyBlocks);
+        }
+        for (const QJsonValue &pv : pagesArr) {
+            if (!pv.isObject()) continue;
+            const QJsonObject po = pv.toObject();
+            if (!po.value(QStringLiteral("blocks")).toArray().isEmpty()) {
+                countNonEmptyWordBlocks(po.value(QStringLiteral("blocks")).toArray(), nonEmptyBlocks);
+            } else if (!po.value(QStringLiteral("text")).toString().trimmed().isEmpty() ||
+                       !po.value(QStringLiteral("title")).toString().trimmed().isEmpty()) {
+                ++nonEmptyBlocks;
+            }
+        }
+        if (nonEmptyBlocks == 0) {
+            return makeError(QStringLiteral(
+                "build_gost_docx вызван с пустыми блоками (0 непустых абзацев, заголовков или таблиц). "
+                "Пустой .docx не создан — проверьте ключи блоков (type, text, level, headers, rows)."));
         }
     }
     const bool includeGostFrame = stampFields.includeGostFrame;

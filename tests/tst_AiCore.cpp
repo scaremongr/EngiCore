@@ -329,6 +329,9 @@ void testNat01To06NativeCadTools();
     void testP1DiagnosticFiveCasesAndMetrics();
     void testWebSearchProvidersBatchNativeAndNoSilentWiki();
     void testW1DeliveryCoreAndEvalTruthfulness();
+    void testCodexCliUsageNormalizationAndCompactPrompt();
+    void testCompactorPinsOriginalUserBriefAcrossRepeatedCompactions();
+    void testDirtyKeyNormalizationAndEmptyOfficeRefusal();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -336,6 +339,7 @@ void testNat01To06NativeCadTools();
     void testAg02ChatSessionPaneSafeDetachOnClose();
     void testP1CrossChannelParityWithoutRouteSwitch();
     void testW1DeliveryClientTruthfulnessAcrossUiCoreEval();
+    void testSoftLoopBreakerAndPlanModeTwinPackageStaging();
 #endif
 };
 
@@ -14691,7 +14695,394 @@ void tst_AiCore::testW1DeliveryClientTruthfulnessAcrossUiCoreEval()
         delete pane;
     }
 }
+
+void tst_AiCore::testSoftLoopBreakerAndPlanModeTwinPackageStaging()
+{
+    AiAgentService svc;
+    AiProviderProfile prof;
+    prof.id = QStringLiteral("ui_soft_loop_mock");
+    prof.provider = AiProviderType::Ollama;
+    prof.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    prof.model = QStringLiteral("mock");
+    AiSettingsData settings;
+    settings.profiles = {prof};
+    settings.activeProfileIndex = 0;
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString attachedDir = tmp.filePath(QStringLiteral("house_proj"));
+    QVERIFY(QDir().mkpath(attachedDir));
+
+    auto makePane = [&]() -> AiChatSessionPane * {
+        auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+        pane->setForceCoreRunnerOnLiveChat(false);
+        pane->setCoreRunnerTransport(nullptr);
+        pane->attachLocalFolders({attachedDir});
+        return pane;
+    };
+    auto makeToolTurn = [](const QString &callId, const QString &name, const QJsonObject &args) {
+        AiLlmResponse r;
+        r.ok = true;
+        AiToolCall tc;
+        tc.id = callId;
+        tc.name = name;
+        tc.arguments = args;
+        r.toolCalls.append(tc);
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), callId},
+                {QStringLiteral("type"), QStringLiteral("function")},
+                {QStringLiteral("function"), QJsonObject{
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))}
+                }}
+            }}}
+        };
+        return r;
+    };
+    auto makeTextTurn = [](const QString &text) {
+        AiLlmResponse r;
+        r.ok = true;
+        r.content = text;
+        r.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), text}};
+        return r;
+    };
+
+    // 1. Soft Loop Breaker: 3rd identical call returns soft_redirect (does NOT pause/stop dialog),
+    //    allowing the model to pivot immediately to a valid call and finish cleanly.
+    {
+        const QString dummyTxt = QDir(attachedDir).filePath(QStringLiteral("note.txt"));
+        {
+            QFile f(dummyTxt);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello world");
+        }
+        auto *pane = makePane();
+        int step = 0;
+        bool sawSoftRedirect = false;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &msgs, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step <= 3) {
+                    deliver(makeToolTurn(QStringLiteral("dup_%1").arg(step), QStringLiteral("list_attached_folder"), QJsonObject{}));
+                } else if (step == 4) {
+                    const QString lastTool = msgs.last().toObject().value(QStringLiteral("content")).toString();
+                    sawSoftRedirect = lastTool.contains(QStringLiteral("\"soft_redirect\":true")) &&
+                                      lastTool.contains(QStringLiteral("\"blocked_by_loop_guard\":true"));
+                    deliver(makeToolTurn(QStringLiteral("pivot_1"), QStringLiteral("read_document_content"),
+                                         QJsonObject{{QStringLiteral("file_path"), dummyTxt}}));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Удалось сменить подход и прочитать файл.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Проверь папку и прочитай заметку"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 5, 15000);
+        QVERIFY(sawSoftRedirect);
+        QCOMPARE(step, 5);
+        delete pane;
+    }
+
+    // 2. Soft Loop Breaker hard emergency pause only after 3 CONSECUTIVE loop blocks without progress.
+    {
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                deliver(makeToolTurn(QStringLiteral("loop_%1").arg(step), QStringLiteral("list_attached_folder"), QJsonObject{}));
+            });
+        pane->submitPromptText(QStringLiteral("Зацикленный вызов"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 5, 15000);
+        QCOMPARE(step, 5); // 1 allow, 2 warn, 3 soft block (#1), 4 soft block (#2), 5 hard pause (#3)
+        delete pane;
+    }
+
+    // 3. Mid-run attachLocalFolders queues a context notice injected into the next LLM turn.
+    {
+        const QString midDir = tmp.filePath(QStringLiteral("attached_mid_run"));
+        QVERIFY(QDir().mkpath(midDir));
+        auto *pane = makePane();
+        int step = 0;
+        bool sawMidRunNotice = false;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &msgs, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    pane->attachLocalFolders({midDir});
+                    deliver(makeToolTurn(QStringLiteral("m1"), QStringLiteral("list_attached_folder"), QJsonObject{}));
+                } else {
+                    for (const QJsonValue &mv : msgs) {
+                        const QString c = mv.toObject().value(QStringLiteral("content")).toString();
+                        if (c.contains(QStringLiteral("attached_mid_run")) &&
+                            c.contains(QStringLiteral("[Обновление контекста от пользователя]"))) {
+                            sawMidRunNotice = true;
+                        }
+                    }
+                    deliver(makeTextTurn(QStringLiteral("Вижу новую прикреплённую папку.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Работай с папкой"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QVERIFY(sawMidRunNotice);
+        delete pane;
+    }
+
+    // 4. Plan Mode build_project_package_from_twin does NOT fail with "Укажите output_dir",
+    //    writes drafts into temp sandbox, and stages save_local_file actions targeting attachedDir.
+    {
+        QString exe, err;
+        if (!AiTestFixtures::requireDwgCoreExe(exe, &err)) {
+            QSKIP(qPrintable(err));
+        }
+        const QString twinPath = QDir(attachedDir).filePath(QStringLiteral("project_twin.json"));
+        QString examplePath;
+        QDir searchDir(QCoreApplication::applicationDirPath());
+        for (int i = 0; i < 7; ++i) {
+            const QString cand = searchDir.filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json"));
+            if (QFileInfo::exists(cand)) {
+                examplePath = cand;
+                break;
+            }
+            if (!searchDir.cdUp()) break;
+        }
+        QVERIFY2(!examplePath.isEmpty(), "Pilot project_twin.example.json not found");
+        QVERIFY2(QFile::copy(examplePath, twinPath), "Failed to copy pilot project_twin.example.json");
+
+        const QString outDir = QDir(attachedDir).filePath(QStringLiteral("out_pkg"));
+        auto *pane = makePane();
+        int step = 0;
+        QString toolOut;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &msgs, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("pkg_1"), QStringLiteral("build_project_package_from_twin"), QJsonObject{
+                        {QStringLiteral("twin_path"), twinPath},
+                        {QStringLiteral("output_dir"), outDir},
+                        {QStringLiteral("levels"), QJsonArray{QStringLiteral("L1")}},
+                        {QStringLiteral("disciplines"), QJsonArray{QStringLiteral("AR")}},
+                        {QStringLiteral("include_elevations_and_sections"), false},
+                        {QStringLiteral("include_ifc"), true},
+                        {QStringLiteral("include_pdf_album"), false},
+                        {QStringLiteral("also_render_preview"), false}
+                    }));
+                } else {
+                    toolOut = msgs.last().toObject().value(QStringLiteral("content")).toString();
+                    deliver(makeTextTurn(QStringLiteral("Пакет поставлен в план на утверждение.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Собери пакет проекта из двойника"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 45000);
+        QVERIFY2(!toolOut.contains(QStringLiteral("Укажите output_dir")), qPrintable(toolOut));
+        QVERIFY2(toolOut.contains(QStringLiteral("\"staged_for_review\":true")), qPrintable(toolOut));
+        QVERIFY(pane->stagedActionsCount() >= 2); // AR_L1_Plan.dwg + IFC
+        QVERIFY(!QFileInfo::exists(QDir(outDir).filePath(QStringLiteral("AR_L1_Plan.dwg"))));
+        delete pane;
+    }
+}
 #endif
+
+void tst_AiCore::testCodexCliUsageNormalizationAndCompactPrompt()
+{
+    // 1. Codex CLI cumulative thread usage -> per-turn actual context window occupancy
+    int cumPrompt = 0;
+    int cumCached = 0;
+    int prevPrompt = 0;
+    const QList<QPair<int, int>> rollout = {
+        {55786, 8832},
+        {115425, 64615},
+        {176135, 124251},
+        {237093, 184958}
+    };
+    const QList<int> expectedPrompt = {55786, 59639, 60710, 60958};
+    const QList<int> expectedCached = {8832, 55783, 59636, 60707};
+    for (int i = 0; i < rollout.size(); ++i) {
+        AiTokenUsage raw;
+        raw.promptTokens = rollout[i].first;
+        raw.cachedTokens = rollout[i].second;
+        raw.completionTokens = 250;
+        raw.totalTokens = raw.promptTokens + raw.completionTokens;
+        const AiTokenUsage norm = AiCliSubscriptionBackend::normalizeTurnUsage(
+            AiProviderType::CodexCli, i > 0, raw, cumPrompt, cumCached, prevPrompt);
+        QCOMPARE(norm.promptTokens, expectedPrompt[i]);
+        QCOMPARE(norm.cachedTokens, expectedCached[i]);
+        QCOMPARE(norm.totalTokens, expectedPrompt[i] + 250);
+        prevPrompt = norm.promptTokens;
+    }
+
+    // 2. Non-cumulative (per-turn) Codex usage guard: if delta would drop below half of previous turn, keep raw
+    {
+        int cp = 55786, cc = 8832;
+        AiTokenUsage perTurn;
+        perTurn.promptTokens = 58000;
+        perTurn.cachedTokens = 55000;
+        perTurn.completionTokens = 100;
+        const AiTokenUsage norm = AiCliSubscriptionBackend::normalizeTurnUsage(
+            AiProviderType::CodexCli, true, perTurn, cp, cc, 55786);
+        QCOMPARE(norm.promptTokens, 58000);
+        QCOMPARE(norm.cachedTokens, 55000);
+    }
+
+    // 3. Claude CLI usage passes through untouched
+    {
+        int cp = 10000, cc = 5000;
+        AiTokenUsage raw;
+        raw.promptTokens = 12000;
+        raw.cachedTokens = 9000;
+        raw.completionTokens = 300;
+        const AiTokenUsage norm = AiCliSubscriptionBackend::normalizeTurnUsage(
+            AiProviderType::ClaudeCli, true, raw, cp, cc, 10000);
+        QCOMPARE(norm.promptTokens, 12000);
+        QCOMPARE(norm.cachedTokens, 9000);
+    }
+
+    // 4. Compact CLI tool prompt is dramatically smaller than 165 KB full dump
+    AiAgentService svc;
+    const QJsonArray fullCompactTools = svc.openAiToolDefinitions(true, AiToolScope::All);
+    const QJsonArray msgs{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("Engineer")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Design house")}}
+    };
+    const QString cliPrompt = AiCliSubscriptionBackend::buildPromptForCli(msgs, fullCompactTools, false);
+    QVERIFY2(cliPrompt.toUtf8().size() < 75000,
+             qPrintable(QStringLiteral("CLI prompt too large: %1 bytes").arg(cliPrompt.toUtf8().size())));
+    QVERIFY(cliPrompt.contains(QStringLiteral("build_project_package_from_twin")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("save_project_twin")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("<tool_call>")));
+}
+
+void tst_AiCore::testCompactorPinsOriginalUserBriefAcrossRepeatedCompactions()
+{
+    const QString originalBrief = QStringLiteral(
+        "Спроектировать дом 2026-ИЖС-01. Помещения: 103 — кухня-гостиная 38 м², 106 — кабинет 8,3 м², "
+        "203 — спальня 15,0 м², 204 — детская 10,6 м², 205 — гардеробная 8,1 м².");
+    QJsonArray msgs{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("SYS")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), originalBrief}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Принял.")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Продолжай расчёт.")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Расчёт выполнен.")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Сделай IFC.")}}
+    };
+
+    // Simulate 3 repeated lossy LLM compactions that drop room numbers from summaries
+    for (int round = 1; round <= 3; ++round) {
+        const QString lossySummary = QStringLiteral("## 1. Прогресс раунд %1\n- Помещения опущены моделью.").arg(round);
+        msgs = AiContextCompactor::applySemanticSummary(msgs, msgs.size() - 2, lossySummary);
+        QVERIFY(msgs.size() >= 4);
+        QCOMPARE(msgs.at(0).toObject().value(QStringLiteral("content")).toString(), QStringLiteral("SYS"));
+        const QString pinned = msgs.at(1).toObject().value(QStringLiteral("content")).toString();
+        QVERIFY2(pinned.contains(originalBrief), qPrintable(QStringLiteral("Round %1 lost original brief: %2").arg(round).arg(pinned)));
+        QVERIFY(pinned.contains(lossySummary));
+        // Ensure strict role alternation is preserved
+        for (int i = 2; i < msgs.size(); ++i) {
+            const QString prevRole = msgs.at(i - 1).toObject().value(QStringLiteral("role")).toString();
+            const QString curRole = msgs.at(i).toObject().value(QStringLiteral("role")).toString();
+            QVERIFY2(prevRole != curRole || prevRole == QLatin1String("tool"),
+                     qPrintable(QStringLiteral("Round %1 broke alternation at %2 (%3)").arg(round).arg(i).arg(curRole)));
+        }
+        msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("ОК %1").arg(round)}});
+        msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Шаг %1").arg(round)}});
+    }
+}
+
+void tst_AiCore::testDirtyKeyNormalizationAndEmptyOfficeRefusal()
+{
+    // 1. Recursive dirty key normalization in AiAgentService::normalizeToolArguments
+    const QJsonObject dirtyArgs{
+        {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+            {QStringLiteral("name "), QStringLiteral("ВОР")},
+            {QStringLiteral("headers "), QJsonArray{QStringLiteral("№"), QStringLiteral("Наименование")}},
+            {QStringLiteral("rows "), QJsonArray{QJsonArray{1, QStringLiteral("Фундамент")}}},
+            {QStringLiteral("col_widths "), QJsonArray{8, 40}}
+        }}},
+        {QStringLiteral("blocks"), QJsonArray{QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("heading")},
+            {QStringLiteral("level:"), 1},
+            {QStringLiteral("text:"), QStringLiteral("Общие данные")}
+        }}}
+    };
+    const QJsonObject norm = AiAgentService::normalizeToolArguments(QStringLiteral("build_excel_pro"), dirtyArgs);
+    const QJsonObject sh0 = norm.value(QStringLiteral("sheets")).toArray().at(0).toObject();
+    QVERIFY(sh0.contains(QStringLiteral("name")));
+    QVERIFY(sh0.contains(QStringLiteral("headers")));
+    QVERIFY(sh0.contains(QStringLiteral("rows")));
+    QVERIFY(sh0.contains(QStringLiteral("col_widths")));
+    const QJsonObject b0 = norm.value(QStringLiteral("blocks")).toArray().at(0).toObject();
+    QCOMPARE(b0.value(QStringLiteral("level")).toInt(), 1);
+    QCOMPARE(b0.value(QStringLiteral("text")).toString(), QStringLiteral("Общие данные"));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 2. Excel: dirty keys succeed with actual rows; title-only empty sheet returns ok=false
+    {
+        const QString okXlsx = tmp.filePath(QStringLiteral("dirty_ok.xlsx"));
+        const QJsonObject resOk = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), okXlsx},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("ВОР")},
+                {QStringLiteral("headers "), QJsonArray{QStringLiteral("Поз"), QStringLiteral("Работа")}},
+                {QStringLiteral("rows "), QJsonArray{QJsonArray{QStringLiteral("1"), QStringLiteral("Стены")}}}
+            }}}
+        });
+        QVERIFY2(resOk.value(QStringLiteral("ok")).toBool(), qPrintable(resOk.value(QStringLiteral("error")).toString()));
+        const QJsonObject shSum = resOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray().at(0).toObject();
+        QCOMPARE(shSum.value(QStringLiteral("cols")).toInt(), 2);
+        QVERIFY(shSum.value(QStringLiteral("rows")).toInt() >= 2);
+
+        const QString emptyXlsx = tmp.filePath(QStringLiteral("empty_fail.xlsx"));
+        const QJsonObject resEmpty = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), emptyXlsx},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("ВОР")},
+                {QStringLiteral("title"), QStringLiteral("Только заголовок без таблицы")}
+            }}}
+        });
+        QCOMPARE(resEmpty.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(emptyXlsx));
+    }
+
+    // 3. Word: dirty keys succeed; non-empty blocks[] that all render empty returns ok=false; intro_text-only still works
+    {
+        const QString okDocx = tmp.filePath(QStringLiteral("dirty_ok.docx"));
+        const QJsonObject resOk = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), okDocx},
+            {QStringLiteral("code"), QStringLiteral("TEST-01")},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level:"), 1}, {QStringLiteral("text:"), QStringLiteral("1. Раздел")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text "), QStringLiteral("Текст пояснительной записки.")}}
+            }}
+        });
+        QVERIFY2(resOk.value(QStringLiteral("ok")).toBool(), qPrintable(resOk.value(QStringLiteral("error")).toString()));
+
+        const QString emptyDocx = tmp.filePath(QStringLiteral("empty_fail.docx"));
+        const QJsonObject resEmpty = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), emptyDocx},
+            {QStringLiteral("code"), QStringLiteral("TEST-EMPTY")},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level:"), 1}, {QStringLiteral("text:"), QString()}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text:"), QString()}}
+            }}
+        });
+        QCOMPARE(resEmpty.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(!QFileInfo::exists(emptyDocx));
+
+        const QString introDocx = tmp.filePath(QStringLiteral("intro_ok.docx"));
+        const QJsonObject resIntro = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), introDocx},
+            {QStringLiteral("code"), QStringLiteral("TEST-INTRO")},
+            {QStringLiteral("intro_text"), QStringLiteral("Короткое введение без blocks.")}
+        });
+        QVERIFY2(resIntro.value(QStringLiteral("ok")).toBool(), qPrintable(resIntro.value(QStringLiteral("error")).toString()));
+    }
+}
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"
