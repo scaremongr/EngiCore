@@ -12,6 +12,9 @@
 #include "documents/AiOoxmlPackage.h"
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordSchemaAndIds.h"
+#include "engineering/AiIfc2dSlicer.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
+#include "engineering/AiParametric3dEngine.h"
 #include "intl/AiDrawingProfile.h"
 
 #include <QBuffer>
@@ -30,6 +33,8 @@
 #include <QJsonDocument>
 #include <QLibrary>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
@@ -2111,12 +2116,13 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
     // 5. Plain text fallback (STRICT whitelist + binary guard — NEVER dump raw binary bytes into LLM!)
     static const QSet<QString> kPlainTextExts{
         "txt", "csv", "tsv", "json", "xml", "md", "log", "ini", "cfg",
-        "lsp", "scr", "sql", "html", "htm", "yaml", "yml", "dxf", "bat", "ps1"
+        "lsp", "scr", "sql", "html", "htm", "yaml", "yml", "dxf", "bat", "ps1",
+        "ifc", "step", "stp", "iges", "igs", "obj", "stl", "py", "scad"
     };
     if (!kPlainTextExts.contains(effectiveExt)) {
         cleanup();
         return makeError(QString("Формат .%1 является бинарным или не поддерживается для извлечения текста. "
-                                 "Поддерживаются: .docx, .doc, .rtf, .xlsx, .xls, .pdf (включая сканы), .png/.jpg/.tif, .dwg и текстовые файлы.")
+                                 "Поддерживаются: .docx, .doc, .rtf, .xlsx, .xls, .pdf (включая сканы), .png/.jpg/.tif, .dwg, .ifc/.step/.obj и текстовые файлы.")
                              .arg(origExt));
     }
 
@@ -7557,7 +7563,275 @@ QString classifyMech3dBackendKind(const QString &exePath)
         fnLow.contains(QLatin1String("drawexe"))) {
         return QStringLiteral("occt_cli");
     }
+    if (fnLow.contains(QLatin1String("build123d"))) {
+        return QStringLiteral("build123d_python");
+    }
+    if (fnLow.contains(QLatin1String("cadquery"))) {
+        return QStringLiteral("cadquery_python");
+    }
     return QStringLiteral("custom_cli");
+}
+
+QString probePythonBrepModule(const QString &pythonExe, int timeoutMs = 2500)
+{
+    QProcess p;
+    p.start(pythonExe, {
+        QStringLiteral("-c"),
+        QStringLiteral("import importlib.util as u; "
+                       "print('build123d' if u.find_spec('build123d') else ('cadquery' if u.find_spec('cadquery') else ''))")
+    });
+    if (!p.waitForStarted(1000)) {
+        return {};
+    }
+    if (!p.waitForFinished(timeoutMs)) {
+        p.kill();
+        p.waitForFinished(500);
+        return {};
+    }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+        return {};
+    }
+    const QString out = QString::fromUtf8(p.readAllStandardOutput()).trimmed().toLower();
+    if (out == QLatin1String("build123d")) return QStringLiteral("build123d_python");
+    if (out == QLatin1String("cadquery")) return QStringLiteral("cadquery_python");
+    return {};
+}
+
+QByteArray freecadScriptBridgePython()
+{
+    return QByteArray(
+        "import json, os, sys, uuid\n"
+        "req_path = os.environ.get('AICORE_MECH3D_REQUEST', '')\n"
+        "res_path = os.environ.get('AICORE_MECH3D_RESULT', '')\n"
+        "def write_res(obj):\n"
+        "    if res_path:\n"
+        "        with open(res_path, 'w', encoding='utf-8') as f:\n"
+        "            json.dump(obj, f, ensure_ascii=False)\n"
+        "    else:\n"
+        "        print(json.dumps(obj, ensure_ascii=False))\n"
+        "def write_ifc4_from_parts(parts, out_ifc):\n"
+        "    lines = []\n"
+        "    nid = [1]\n"
+        "    def add(e):\n"
+        "        i = nid[0]; nid[0] += 1; lines.append(f'#{i}={e};'); return i\n"
+        "    def gid():\n"
+        "        alpha = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$'\n"
+        "        b = uuid.uuid4().bytes; acc = 0; bits = 0; out = []\n"
+        "        for by in b:\n"
+        "            acc = (acc << 8) | by; bits += 8\n"
+        "            while bits >= 6 and len(out) < 22:\n"
+        "                bits -= 6; out.append(alpha[(acc >> bits) & 63])\n"
+        "        return ''.join(out).ljust(22, '0')\n"
+        "    o = add('IFCCARTESIANPOINT((0.,0.,0.))')\n"
+        "    dz = add('IFCDIRECTION((0.,0.,1.))')\n"
+        "    dx = add('IFCDIRECTION((1.,0.,0.))')\n"
+        "    ax = add(f'IFCAXIS2PLACEMENT3D(#{o},#{dz},#{dx})')\n"
+        "    ctx = add(f\"IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#{ax},$)\")\n"
+        "    sctx = add(f\"IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#{ctx},$,.MODEL_VIEW.,$)\")\n"
+        "    ul = add('IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.)')\n"
+        "    ua = add('IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.)')\n"
+        "    uv = add('IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.)')\n"
+        "    ua2 = add('IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.)')\n"
+        "    units = add(f'IFCUNITASSIGNMENT((#{ul},#{ua},#{uv},#{ua2}))')\n"
+        "    per = add(\"IFCPERSON($,'AiCore',$,$,$,$,$,$)\")\n"
+        "    org = add(\"IFCORGANIZATION($,'AiCore B-Rep',$,$,$)\")\n"
+        "    po = add(f'IFCPERSONANDORGANIZATION(#{per},#{org},$)')\n"
+        "    app = add(f\"IFCAPPLICATION(#{org},'1.0','FreeCAD','FreeCAD')\")\n"
+        "    oh = add(f'IFCOWNERHISTORY(#{po},#{app},$,.NOCHANGE.,$,$,$,0)')\n"
+        "    proj = add(f\"IFCPROJECT('{gid()}',#{oh},'BRepModel',$,$,$,$,(#{ctx}),#{units})\")\n"
+        "    sp = add(f'IFCLOCALPLACEMENT($,#{ax})')\n"
+        "    site = add(f\"IFCSITE('{gid()}',#{oh},'Site',$,$,#{sp},$,$,.ELEMENT.,$,$,$,$,$)\")\n"
+        "    bp = add(f'IFCLOCALPLACEMENT(#{sp},#{ax})')\n"
+        "    bldg = add(f\"IFCBUILDING('{gid()}',#{oh},'Model',$,$,#{bp},$,$,.ELEMENT.,$,$,$)\")\n"
+        "    lp = add(f'IFCLOCALPLACEMENT(#{bp},#{ax})')\n"
+        "    st = add(f\"IFCBUILDINGSTOREY('{gid()}',#{oh},'Level 0',$,$,#{lp},$,$,.ELEMENT.,0.)\")\n"
+        "    add(f\"IFCRELAGGREGATES('{gid()}',#{oh},$,$,#{proj},(#{site}))\")\n"
+        "    add(f\"IFCRELAGGREGATES('{gid()}',#{oh},$,$,#{site},(#{bldg}))\")\n"
+        "    add(f\"IFCRELAGGREGATES('{gid()}',#{oh},$,$,#{bldg},(#{st}))\")\n"
+        "    refs = []\n"
+        "    for name, shp in parts:\n"
+        "        verts, tris = shp.tessellate(0.25)\n"
+        "        if not verts or not tris: continue\n"
+        "        pts = ','.join(f'({v.x:.4f},{v.y:.4f},{v.z:.4f})' for v in verts)\n"
+        "        pl = add(f'IFCCARTESIANPOINTLIST3D(({pts}))')\n"
+        "        ti = ','.join(f'({a+1},{b+1},{c+1})' for a, b, c in tris)\n"
+        "        tfs = add(f'IFCTRIANGULATEDFACESET(#{pl},$,.T.,({ti}),$)')\n"
+        "        sr = add(f\"IFCSHAPEREPRESENTATION(#{sctx},'Body','Tessellation',(#{tfs}))\")\n"
+        "        ps = add(f'IFCPRODUCTDEFINITIONSHAPE($,$,(#{sr}))')\n"
+        "        ep = add(f'IFCLOCALPLACEMENT(#{lp},#{ax})')\n"
+        "        sn = str(name).replace(\"'\", \"''\")\n"
+        "        el = add(f\"IFCBUILDINGELEMENTPROXY('{gid()}',#{oh},'{sn}',$,$,#{ep},#{ps},$,$)\")\n"
+        "        refs.append(f'#{el}')\n"
+        "    add(f\"IFCRELCONTAINEDINSPATIALSTRUCTURE('{gid()}',#{oh},$,$,({','.join(refs)}),#{st})\")\n"
+        "    with open(out_ifc, 'w', encoding='utf-8') as f:\n"
+        "        f.write(\"ISO-10303-21;\\nHEADER;\\nFILE_DESCRIPTION(('BRep Export'),'2;1');\\n\")\n"
+        "        f.write(\"FILE_NAME('model.ifc','',('AiCore'),('AiCore'),'FreeCAD','AiCore','');\\n\")\n"
+        "        f.write(\"FILE_SCHEMA(('IFC4'));\\nENDSEC;\\nDATA;\\n\" + '\\n'.join(lines) + \"\\nENDSEC;\\nEND-ISO-10303-21;\\n\")\n"
+        "try:\n"
+        "    with open(req_path, 'r', encoding='utf-8') as rf:\n"
+        "        req = json.load(rf)\n"
+        "    import FreeCAD, Part, Mesh\n"
+        "    script_path = req.get('script_path', '')\n"
+        "    out_dir = req.get('output_dir', os.getcwd())\n"
+        "    stem = req.get('stem', 'model_3d')\n"
+        "    os.makedirs(out_dir, exist_ok=True)\n"
+        "    ns = {'FreeCAD': FreeCAD, 'Part': Part, 'Mesh': Mesh, 'RESULT_SHAPE': None, 'EXPORT_PARTS': []}\n"
+        "    with open(script_path, 'r', encoding='utf-8') as sf:\n"
+        "        code = sf.read()\n"
+        "    exec(compile(code, script_path, 'exec'), ns)\n"
+        "    parts = []\n"
+        "    if ns.get('EXPORT_PARTS'):\n"
+        "        for idx, item in enumerate(ns['EXPORT_PARTS']):\n"
+        "            if isinstance(item, tuple) and len(item) >= 2:\n"
+        "                parts.append((str(item[0]), item[1]))\n"
+        "            else:\n"
+        "                parts.append((f'Part_{idx+1}', item))\n"
+        "    elif ns.get('RESULT_SHAPE') is not None:\n"
+        "        parts.append((stem, ns['RESULT_SHAPE']))\n"
+        "    if not parts:\n"
+        "        raise RuntimeError('Script must set RESULT_SHAPE or EXPORT_PARTS')\n"
+        "    doc = FreeCAD.newDocument('AiCoreBRep')\n"
+        "    feats = []\n"
+        "    all_shapes = []\n"
+        "    for idx, (nm, sh) in enumerate(parts):\n"
+        "        f = doc.addObject('Part::Feature', f'Part_{idx+1}')\n"
+        "        f.Label = nm\n"
+        "        f.Shape = sh\n"
+        "        feats.append(f)\n"
+        "        all_shapes.append(sh)\n"
+        "    comp = Part.makeCompound(all_shapes) if len(all_shapes) > 1 else all_shapes[0]\n"
+        "    bb = comp.BoundBox\n"
+        "    files = {}\n"
+        "    if req.get('export_step', True):\n"
+        "        p = os.path.join(out_dir, f'{stem}.step')\n"
+        "        comp.exportStep(p); files['step_path'] = p\n"
+        "    if req.get('export_stl', True):\n"
+        "        p = os.path.join(out_dir, f'{stem}.stl')\n"
+        "        Mesh.export(feats, p); files['stl_path'] = p\n"
+        "    if req.get('export_obj', False):\n"
+        "        p = os.path.join(out_dir, f'{stem}.obj')\n"
+        "        Mesh.export(feats, p); files['obj_path'] = p\n"
+        "    if req.get('export_ifc', True):\n"
+        "        p = os.path.join(out_dir, f'{stem}.ifc')\n"
+        "        write_ifc4_from_parts(parts, p); files['ifc_path'] = p\n"
+        "    res = {'ok': True, 'solids_count': len(getattr(comp, 'Solids', [])), 'faces_count': len(getattr(comp, 'Faces', [])),\n"
+        "           'parts_count': len(parts), 'parts': [n for n, _ in parts],\n"
+        "           'bbox_mm': [round(bb.XLength, 3), round(bb.YLength, 3), round(bb.ZLength, 3)],\n"
+        "           'volume_mm3': round(float(getattr(comp, 'Volume', 0.0)), 3),\n"
+        "           'surface_area_mm2': round(float(getattr(comp, 'Area', 0.0)), 3)}\n"
+        "    res.update(files)\n"
+        "    write_res(res)\n"
+        "except Exception as exc:\n"
+        "    write_res({'ok': False, 'error': str(exc)})\n"
+        "    sys.exit(1)\n"
+    );
+}
+
+QByteArray pythonBrepScriptBridge(const QString &backendKind)
+{
+    const bool isB123 = (backendKind == QLatin1String("build123d_python"));
+    QByteArray script;
+    script += "import json, os, sys, uuid\n"
+              "req_path = os.environ.get('AICORE_MECH3D_REQUEST', '')\n"
+              "res_path = os.environ.get('AICORE_MECH3D_RESULT', '')\n"
+              "def write_res(obj):\n"
+              "    if res_path:\n"
+              "        with open(res_path, 'w', encoding='utf-8') as f: json.dump(obj, f, ensure_ascii=False)\n"
+              "    else:\n"
+              "        print(json.dumps(obj, ensure_ascii=False))\n"
+              "def write_ifc4(name, verts, tris, out_ifc):\n"
+              "    lines = []; nid = [1]\n"
+              "    def add(e):\n"
+              "        i = nid[0]; nid[0] += 1; lines.append(f'#{i}={e};'); return i\n"
+              "    def gid():\n"
+              "        alpha = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$'\n"
+              "        b = uuid.uuid4().bytes; acc = 0; bits = 0; out = []\n"
+              "        for by in b:\n"
+              "            acc = (acc << 8) | by; bits += 8\n"
+              "            while bits >= 6 and len(out) < 22:\n"
+              "                bits -= 6; out.append(alpha[(acc >> bits) & 63])\n"
+              "        return ''.join(out).ljust(22, '0')\n"
+              "    o = add('IFCCARTESIANPOINT((0.,0.,0.))'); dz = add('IFCDIRECTION((0.,0.,1.))'); dx = add('IFCDIRECTION((1.,0.,0.))')\n"
+              "    ax = add(f'IFCAXIS2PLACEMENT3D(#{o},#{dz},#{dx})')\n"
+              "    ctx = add(f\"IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#{ax},$)\")\n"
+              "    sctx = add(f\"IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#{ctx},$,.MODEL_VIEW.,$)\")\n"
+              "    ul = add('IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.)'); ua = add('IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.)')\n"
+              "    uv = add('IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.)'); ua2 = add('IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.)')\n"
+              "    units = add(f'IFCUNITASSIGNMENT((#{ul},#{ua},#{uv},#{ua2}))')\n"
+              "    per = add(\"IFCPERSON($,'AiCore',$,$,$,$,$,$)\"); org = add(\"IFCORGANIZATION($,'AiCore B-Rep',$,$,$)\")\n"
+              "    po = add(f'IFCPERSONANDORGANIZATION(#{per},#{org},$)'); app = add(f\"IFCAPPLICATION(#{org},'1.0','PythonBRep','AiCore')\")\n"
+              "    oh = add(f'IFCOWNERHISTORY(#{po},#{app},$,.NOCHANGE.,$,$,$,0)')\n"
+              "    proj = add(f\"IFCPROJECT('{gid()}',#{oh},'{name}',$,$,$,$,(#{ctx}),#{units})\")\n"
+              "    sp = add(f'IFCLOCALPLACEMENT($,#{ax})'); site = add(f\"IFCSITE('{gid()}',#{oh},'Site',$,$,#{sp},$,$,.ELEMENT.,$,$,$,$,$)\")\n"
+              "    bp = add(f'IFCLOCALPLACEMENT(#{sp},#{ax})'); bldg = add(f\"IFCBUILDING('{gid()}',#{oh},'{name}',$,$,#{bp},$,$,.ELEMENT.,$,$,$)\")\n"
+              "    lp = add(f'IFCLOCALPLACEMENT(#{bp},#{ax})'); st = add(f\"IFCBUILDINGSTOREY('{gid()}',#{oh},'Level 0',$,$,#{lp},$,$,.ELEMENT.,0.)\")\n"
+              "    add(f\"IFCRELAGGREGATES('{gid()}',#{oh},$,$,#{proj},(#{site}))\")\n"
+              "    add(f\"IFCRELAGGREGATES('{gid()}',#{oh},$,$,#{site},(#{bldg}))\")\n"
+              "    add(f\"IFCRELAGGREGATES('{gid()}',#{oh},$,$,#{bldg},(#{st}))\")\n"
+              "    pts = ','.join(f'({v[0]:.4f},{v[1]:.4f},{v[2]:.4f})' for v in verts)\n"
+              "    pl = add(f'IFCCARTESIANPOINTLIST3D(({pts}))')\n"
+              "    ti = ','.join(f'({a+1},{b+1},{c+1})' for a, b, c in tris)\n"
+              "    tfs = add(f'IFCTRIANGULATEDFACESET(#{pl},$,.T.,({ti}),$)')\n"
+              "    sr = add(f\"IFCSHAPEREPRESENTATION(#{sctx},'Body','Tessellation',(#{tfs}))\")\n"
+              "    ps = add(f'IFCPRODUCTDEFINITIONSHAPE($,$,(#{sr}))')\n"
+              "    ep = add(f'IFCLOCALPLACEMENT(#{lp},#{ax})')\n"
+              "    el = add(f\"IFCBUILDINGELEMENTPROXY('{gid()}',#{oh},'{name}',$,$,#{ep},#{ps},$,$)\")\n"
+              "    add(f\"IFCRELCONTAINEDINSPATIALSTRUCTURE('{gid()}',#{oh},$,$,(#{el}),#{st})\")\n"
+              "    with open(out_ifc, 'w', encoding='utf-8') as f:\n"
+              "        f.write(\"ISO-10303-21;\\nHEADER;\\nFILE_DESCRIPTION(('BRep Export'),'2;1');\\nFILE_NAME('model.ifc','',('AiCore'),('AiCore'),'PythonBRep','AiCore','');\\nFILE_SCHEMA(('IFC4'));\\nENDSEC;\\nDATA;\\n\" + '\\n'.join(lines) + \"\\nENDSEC;\\nEND-ISO-10303-21;\\n\")\n"
+              "try:\n"
+              "    with open(req_path, 'r', encoding='utf-8') as rf: req = json.load(rf)\n"
+              "    script_path = req.get('script_path', '')\n"
+              "    out_dir = req.get('output_dir', os.getcwd())\n"
+              "    stem = req.get('stem', 'model_3d')\n"
+              "    os.makedirs(out_dir, exist_ok=True)\n";
+    if (isB123) {
+        script += "    import build123d as bd\n"
+                  "    ns = {'bd': bd, 'RESULT_SHAPE': None, 'result': None}\n"
+                  "    with open(script_path, 'r', encoding='utf-8') as sf: exec(compile(sf.read(), script_path, 'exec'), ns)\n"
+                  "    shp = ns.get('RESULT_SHAPE') or ns.get('result')\n"
+                  "    if shp is None: raise RuntimeError('Script must assign RESULT_SHAPE or result')\n"
+                  "    if hasattr(shp, 'part'): shp = shp.part\n"
+                  "    files = {}\n"
+                  "    if req.get('export_step', True):\n"
+                  "        p = os.path.join(out_dir, f'{stem}.step'); bd.export_step(shp, p); files['step_path'] = p\n"
+                  "    if req.get('export_stl', True):\n"
+                  "        p = os.path.join(out_dir, f'{stem}.stl'); bd.export_stl(shp, p); files['stl_path'] = p\n"
+                  "    verts, tris = shp.tessellate(0.25)\n"
+                  "    vlist = [(float(v.X), float(v.Y), float(v.Z)) for v in verts]\n"
+                  "    if req.get('export_ifc', True):\n"
+                  "        p = os.path.join(out_dir, f'{stem}.ifc'); write_ifc4(stem, vlist, tris, p); files['ifc_path'] = p\n"
+                  "    bb = shp.bounding_box()\n"
+                  "    res = {'ok': True, 'solids_count': len(shp.solids()), 'faces_count': len(shp.faces()), 'parts_count': max(1, len(shp.solids())),\n"
+                  "           'bbox_mm': [round(bb.size.X, 3), round(bb.size.Y, 3), round(bb.size.Z, 3)],\n"
+                  "           'volume_mm3': round(float(shp.volume), 3), 'surface_area_mm2': round(float(shp.area), 3), 'parts': [stem]}\n"
+                  "    res.update(files); write_res(res)\n";
+    } else {
+        script += "    import cadquery as cq\n"
+                  "    ns = {'cq': cq, 'RESULT_SHAPE': None, 'result': None}\n"
+                  "    with open(script_path, 'r', encoding='utf-8') as sf: exec(compile(sf.read(), script_path, 'exec'), ns)\n"
+                  "    shp = ns.get('RESULT_SHAPE') or ns.get('result')\n"
+                  "    if shp is None: raise RuntimeError('Script must assign RESULT_SHAPE or result')\n"
+                  "    solid = shp.val() if hasattr(shp, 'val') else shp\n"
+                  "    files = {}\n"
+                  "    if req.get('export_step', True):\n"
+                  "        p = os.path.join(out_dir, f'{stem}.step'); cq.exporters.export(shp, p); files['step_path'] = p\n"
+                  "    if req.get('export_stl', True):\n"
+                  "        p = os.path.join(out_dir, f'{stem}.stl'); cq.exporters.export(shp, p); files['stl_path'] = p\n"
+                  "    verts, tris = solid.tessellate(0.25)\n"
+                  "    vlist = [(float(v.x), float(v.y), float(v.z)) for v in verts]\n"
+                  "    if req.get('export_ifc', True):\n"
+                  "        p = os.path.join(out_dir, f'{stem}.ifc'); write_ifc4(stem, vlist, tris, p); files['ifc_path'] = p\n"
+                  "    bb = solid.BoundingBox()\n"
+                  "    res = {'ok': True, 'solids_count': len(solid.Solids()) if hasattr(solid, 'Solids') else 1,\n"
+                  "           'faces_count': len(solid.Faces()) if hasattr(solid, 'Faces') else 0, 'parts_count': 1,\n"
+                  "           'bbox_mm': [round(bb.xlen, 3), round(bb.ylen, 3), round(bb.zlen, 3)],\n"
+                  "           'volume_mm3': round(float(solid.Volume()), 3), 'surface_area_mm2': round(float(solid.Area()), 3), 'parts': [stem]}\n"
+                  "    res.update(files); write_res(res)\n";
+    }
+    script += "except Exception as exc:\n"
+              "    write_res({'ok': False, 'error': str(exc)}); sys.exit(1)\n";
+    return script;
 }
 
 QString resolveMech3dExecutableCandidate(const QString &rawCandidate)
@@ -7864,6 +8138,54 @@ AiMechanical3dAdapterInfo AiCadOfficeEngine::detectMechanical3dCliAdapter(const 
             }
         }
 #endif
+        const QString pyEnv = qEnvironmentVariable("AICORE_CAD3D_PYTHON").trimmed();
+        if (!pyEnv.isEmpty()) {
+            info.source = QStringLiteral("env");
+            info.searchedLocations.append(QStringLiteral("AICORE_CAD3D_PYTHON=%1").arg(pyEnv));
+            const QString resolvedPy = resolveMech3dExecutableCandidate(pyEnv);
+            if (!resolvedPy.isEmpty()) {
+                const QString kind = probePythonBrepModule(resolvedPy);
+                if (!kind.isEmpty()) {
+                    info.available = true;
+                    info.executablePath = resolvedPy;
+                    info.backendKind = kind;
+                    info.diagnostic = QStringLiteral("Обнаружен Python B-Rep адаптер (%1): %2")
+                                          .arg(kind, QDir::toNativeSeparators(resolvedPy));
+                    return info;
+                }
+            }
+        }
+
+        // Cached one-time system probe for Python build123d / cadquery modules
+        static QMutex sPyProbeMutex;
+        static bool sPyProbeDone = false;
+        static QString sPyProbeExe;
+        static QString sPyProbeKind;
+        {
+            QMutexLocker lk(&sPyProbeMutex);
+            if (!sPyProbeDone) {
+                sPyProbeDone = true;
+                for (const QString &pyName : {QStringLiteral("python"), QStringLiteral("python3"), QStringLiteral("py")}) {
+                    const QString pyPath = QStandardPaths::findExecutable(pyName);
+                    if (pyPath.isEmpty()) continue;
+                    const QString foundKind = probePythonBrepModule(pyPath, 2500);
+                    if (!foundKind.isEmpty()) {
+                        sPyProbeExe = QFileInfo(pyPath).absoluteFilePath();
+                        sPyProbeKind = foundKind;
+                        break;
+                    }
+                }
+            }
+            if (!sPyProbeExe.isEmpty() && !sPyProbeKind.isEmpty()) {
+                info.available = true;
+                info.source = QStringLiteral("python_module");
+                info.executablePath = sPyProbeExe;
+                info.backendKind = sPyProbeKind;
+                info.diagnostic = QStringLiteral("Обнаружен Python B-Rep модуль (%1): %2")
+                                      .arg(sPyProbeKind, QDir::toNativeSeparators(sPyProbeExe));
+                return info;
+            }
+        }
     }
 
     info.available = false;
@@ -8215,5 +8537,463 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
             resOut.insert(k, adapterObj.value(k));
         }
     }
+    return makeOk(resOut);
+}
+
+QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
+{
+    QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+    if (mode.isEmpty()) {
+        if (!args.value(QStringLiteral("script")).toString().trimmed().isEmpty()) {
+            mode = QStringLiteral("execute_script");
+        } else if (!args.value(QStringLiteral("parts")).toArray().isEmpty()) {
+            mode = QStringLiteral("build_parametric");
+        } else {
+            mode = QStringLiteral("capabilities");
+        }
+    }
+
+    const QString overrideCli = args.value(QStringLiteral("adapter_cli_path")).toString().trimmed();
+    const bool skipDiscovery = args.value(QStringLiteral("skip_system_discovery")).toBool(false);
+
+    if (mode == QLatin1String("capabilities")) {
+        const AiMechanical3dAdapterInfo adapter = detectMechanical3dCliAdapter(overrideCli, skipDiscovery);
+        return makeOk(QJsonObject{
+            {QStringLiteral("native_parametric_engine"), QJsonObject{
+                {QStringLiteral("available"), true},
+                {QStringLiteral("engine"), QStringLiteral("AiParametric3dEngine (Pure C++20)")},
+                {QStringLiteral("units"), QStringLiteral("mm")},
+                {QStringLiteral("primitives"), QJsonArray{
+                    QStringLiteral("box"), QStringLiteral("cylinder"), QStringLiteral("cone"),
+                    QStringLiteral("frustum"), QStringLiteral("sphere"), QStringLiteral("extrude"),
+                    QStringLiteral("loft"), QStringLiteral("revolve"), QStringLiteral("mesh")
+                }},
+                {QStringLiteral("exports"), QJsonArray{
+                    QStringLiteral("ifc"), QStringLiteral("stl"), QStringLiteral("obj"),
+                    QStringLiteral("dwg"), QStringLiteral("png_views")
+                }}
+            }},
+            {QStringLiteral("external_brep_adapter"), adapter.toJson()},
+            {QStringLiteral("recommended_mode"), adapter.available
+                ? QStringLiteral("execute_script_or_build_parametric")
+                : QStringLiteral("build_parametric")}
+        });
+    }
+
+    if (mode != QLatin1String("build_parametric") && mode != QLatin1String("execute_script")) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("unsupported_mode")},
+            {QStringLiteral("error"), QStringLiteral("Неподдерживаемый режим build_cad_3d: '%1' (допустимы capabilities, build_parametric, execute_script).").arg(mode)}
+        };
+    }
+
+    if (AiToolCancellation::isCancelled()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("cancelled")},
+            {QStringLiteral("error"), QStringLiteral("Построение 3D-модели остановлено пользователем.")}
+        };
+    }
+
+    QString outDir = args.value(QStringLiteral("output_dir")).toString().trimmed();
+    if (outDir.isEmpty()) {
+        const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+        outDir = QDir(defaultTempDir()).filePath(QStringLiteral("cad3d_%1").arg(uid));
+    }
+    QDir().mkpath(outDir);
+    outDir = QDir::cleanPath(QFileInfo(outDir).absoluteFilePath());
+
+    QString rawName = args.value(QStringLiteral("name")).toString(QStringLiteral("model_3d")).trimmed();
+    QString stem = rawName;
+    stem.replace(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|\\s]+")), QStringLiteral("_"));
+    if (stem.isEmpty()) stem = QStringLiteral("model_3d");
+
+    const bool exportStl = args.value(QStringLiteral("export_stl")).toBool(true);
+    const bool exportObj = args.value(QStringLiteral("export_obj")).toBool(false);
+    const bool exportStep = args.value(QStringLiteral("export_step")).toBool(true);
+    const bool exportDwg = args.value(QStringLiteral("export_dwg")).toBool(true);
+    const QString stdProfile = args.value(QStringLiteral("standards_profile")).toString(QStringLiteral("RU_GOST")).trimmed();
+    const QString layoutMode = args.value(QStringLiteral("layout_mode")).toString(QStringLiteral("single_sheet")).trimmed();
+    const QString sheetFormat = args.value(QStringLiteral("sheet_format")).toString(QStringLiteral("AUTO")).trimmed();
+    const double scaleDenom = args.value(QStringLiteral("scale")).toDouble(0.0);
+
+    QStringList dwgViews;
+    if (args.contains(QStringLiteral("dwg_views"))) {
+        for (const QJsonValue &vv : args.value(QStringLiteral("dwg_views")).toArray()) {
+            const QString s = vv.toString().trimmed();
+            if (!s.isEmpty()) dwgViews.append(s);
+        }
+    } else {
+        dwgViews = {QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right")};
+    }
+
+    QStringList renderViews;
+    if (args.contains(QStringLiteral("render_views"))) {
+        for (const QJsonValue &vv : args.value(QStringLiteral("render_views")).toArray()) {
+            const QString s = vv.toString().trimmed();
+            if (!s.isEmpty()) renderViews.append(s);
+        }
+    } else {
+        renderViews = {QStringLiteral("iso_sw"), QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right")};
+    }
+
+    auto attachSync2dAndRenders = [&](const QString &ifcPath, QStringList &genFiles, QJsonObject &resObj) {
+        if (ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) return;
+
+        if (exportDwg && !dwgViews.isEmpty()) {
+            const QString dwgPath = QDir(outDir).filePath(stem + QStringLiteral(".dwg"));
+            AiIfcSliceOptions slOpts;
+            slOpts.views = dwgViews;
+            slOpts.layoutMode = layoutMode.isEmpty() ? QStringLiteral("single_sheet") : layoutMode;
+            slOpts.standardsProfile = stdProfile.isEmpty() ? QStringLiteral("RU_GOST") : stdProfile;
+            slOpts.sheetFormat = sheetFormat.isEmpty() ? QStringLiteral("AUTO") : sheetFormat;
+            slOpts.requestedScaleDenom = scaleDenom;
+            slOpts.projectName = rawName;
+            slOpts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
+            AiIfcSliceResult slRes;
+            if (AiIfc2dSlicer::sliceIfcToDwg(ifcPath, dwgPath, slOpts, slRes, true) && slRes.ok) {
+                resObj.insert(QStringLiteral("dwg_path"), QDir::toNativeSeparators(slRes.dwgPath));
+                resObj.insert(QStringLiteral("dwg_result"), slRes.dwgBuildResult);
+                resObj.insert(QStringLiteral("synchronized_2d_from_3d"), true);
+                genFiles.append(slRes.dwgPath);
+                const QString prevPng = slRes.dwgBuildResult.value(QStringLiteral("preview_png")).toString().trimmed();
+                if (!prevPng.isEmpty() && QFileInfo::exists(prevPng)) {
+                    resObj.insert(QStringLiteral("preview_png"), QDir::toNativeSeparators(prevPng));
+                }
+            } else {
+                resObj.insert(QStringLiteral("synchronized_2d_from_3d"), false);
+                resObj.insert(QStringLiteral("dwg_error"), slRes.error);
+            }
+        }
+
+        if (!renderViews.isEmpty()) {
+            const QString viewsDir = QDir(outDir).filePath(QStringLiteral("views_3d"));
+            QDir().mkpath(viewsDir);
+            AiIfc3dRenderOptions rOpts;
+            rOpts.darkBackground = args.value(QStringLiteral("dark_background")).toBool(false);
+            const QJsonObject renderRes = AiIfc3dScene::renderMultiViewPngs(ifcPath, viewsDir, renderViews, 1024, 768, rOpts);
+            if (renderRes.value(QStringLiteral("ok")).toBool()) {
+                const QJsonObject renderPayload = renderRes.contains(QStringLiteral("result"))
+                    ? renderRes.value(QStringLiteral("result")).toObject()
+                    : renderRes;
+                const QJsonArray vArr = renderPayload.value(QStringLiteral("views")).toArray();
+                resObj.insert(QStringLiteral("views"), vArr);
+                resObj.insert(QStringLiteral("rendered_count"), renderPayload.value(QStringLiteral("rendered_count")).toInt(vArr.size()));
+                for (const QJsonValue &vv : vArr) {
+                    const QString png = vv.toObject().value(QStringLiteral("png_path")).toString().trimmed();
+                    if (!png.isEmpty() && QFileInfo::exists(png)) {
+                        genFiles.append(png);
+                    }
+                }
+            } else {
+                resObj.insert(QStringLiteral("render_error"), renderRes.value(QStringLiteral("error")).toString());
+            }
+        }
+    };
+
+    if (mode == QLatin1String("build_parametric")) {
+        AiParametric3dModel model;
+        QString err;
+        if (!AiParametric3dEngine::buildFromJson(args, model, &err)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error_code"), QStringLiteral("invalid_parametric_spec")},
+                {QStringLiteral("error"), err}
+            };
+        }
+
+        QStringList genFiles;
+        const QString ifcPath = QDir(outDir).filePath(stem + QStringLiteral(".ifc"));
+        if (!AiParametric3dEngine::exportIfc4(model, ifcPath, &err)) {
+            return makeError(err);
+        }
+        genFiles.append(ifcPath);
+
+        QString stlPath;
+        if (exportStl) {
+            stlPath = QDir(outDir).filePath(stem + QStringLiteral(".stl"));
+            if (!AiParametric3dEngine::exportAsciiStl(model, stlPath, &err)) {
+                return makeError(err);
+            }
+            genFiles.append(stlPath);
+        }
+
+        QString objPath;
+        if (exportObj) {
+            objPath = QDir(outDir).filePath(stem + QStringLiteral(".obj"));
+            if (!AiParametric3dEngine::exportObj(model, objPath, &err)) {
+                return makeError(err);
+            }
+            genFiles.append(objPath);
+        }
+
+        QJsonObject resOut = model.toSummaryJson();
+        resOut.insert(QStringLiteral("mode"), mode);
+        resOut.insert(QStringLiteral("engine"), QStringLiteral("AiParametric3dEngine (Pure C++20)"));
+        resOut.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
+        resOut.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(ifcPath));
+        resOut.insert(QStringLiteral("ifc_path"), QDir::toNativeSeparators(ifcPath));
+        if (!stlPath.isEmpty()) resOut.insert(QStringLiteral("stl_path"), QDir::toNativeSeparators(stlPath));
+        if (!objPath.isEmpty()) resOut.insert(QStringLiteral("obj_path"), QDir::toNativeSeparators(objPath));
+
+        attachSync2dAndRenders(ifcPath, genFiles, resOut);
+
+        QJsonArray gfArr;
+        for (const QString &f : genFiles) gfArr.append(QDir::toNativeSeparators(f));
+        resOut.insert(QStringLiteral("generated_files"), gfArr);
+        return makeOk(resOut);
+    }
+
+    // mode == "execute_script"
+    const QString userScript = args.value(QStringLiteral("script")).toString();
+    if (userScript.trimmed().isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("missing_script")},
+            {QStringLiteral("error"), QStringLiteral("Для режима execute_script передайте непустой параметр 'script'.")}
+        };
+    }
+
+    const AiMechanical3dAdapterInfo adapter = detectMechanical3dCliAdapter(overrideCli, skipDiscovery);
+    if (!adapter.available) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_unavailable")},
+            {QStringLiteral("adapter_available"), false},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("hint"), QStringLiteral("Встроенный режим mode='build_parametric' работает без внешних CAD-ядер. Для B-Rep скриптов установите FreeCADCmd или Python-пакеты cadquery / build123d.")},
+            {QStringLiteral("error"), adapter.diagnostic}
+        };
+    }
+
+    const QString workUid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+    const QString workDir = QDir(defaultTempDir()).filePath(QStringLiteral("cad3d_work_%1").arg(workUid));
+    QDir().mkpath(workDir);
+    const auto cleanupWork = qScopeGuard([workDir]() {
+        QDir(workDir).removeRecursively();
+    });
+
+    const QString scriptPath = QDir(workDir).filePath(QStringLiteral("user_script.py"));
+    {
+        QFile sf(scriptPath);
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось записать user_script.py во временный каталог."));
+        }
+        sf.write(userScript.toUtf8());
+        sf.close();
+    }
+
+    const QString reqJsonPath = QDir(workDir).filePath(QStringLiteral("request.json"));
+    const QString resJsonPath = QDir(workDir).filePath(QStringLiteral("result.json"));
+    const QJsonObject reqObj{
+        {QStringLiteral("mode"), QStringLiteral("execute_script")},
+        {QStringLiteral("stem"), stem},
+        {QStringLiteral("script_path"), QDir::toNativeSeparators(scriptPath)},
+        {QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir)},
+        {QStringLiteral("export_step"), exportStep},
+        {QStringLiteral("export_stl"), exportStl},
+        {QStringLiteral("export_obj"), exportObj},
+        {QStringLiteral("export_ifc"), true},
+        {QStringLiteral("standards_profile"), stdProfile},
+        {QStringLiteral("result_json_path"), QDir::toNativeSeparators(resJsonPath)}
+    };
+    {
+        QFile rf(reqJsonPath);
+        if (!rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось создать request.json для 3D-скрипта."));
+        }
+        rf.write(QJsonDocument(reqObj).toJson(QJsonDocument::Compact));
+        rf.close();
+    }
+
+    QProcess proc;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("AICORE_MECH3D_REQUEST"), QDir::toNativeSeparators(reqJsonPath));
+    env.insert(QStringLiteral("AICORE_MECH3D_RESULT"), QDir::toNativeSeparators(resJsonPath));
+    env.insert(QStringLiteral("AICORE_MECH3D_MODE"), QStringLiteral("execute_script"));
+    env.insert(QStringLiteral("AICORE_MECH3D_SCRIPT"), QDir::toNativeSeparators(scriptPath));
+    env.insert(QStringLiteral("AICORE_MECH3D_OUTPUT_DIR"), QDir::toNativeSeparators(outDir));
+    proc.setProcessEnvironment(env);
+    proc.setWorkingDirectory(workDir);
+
+    QString program = adapter.executablePath;
+    QStringList procArgs;
+    if (adapter.backendKind == QLatin1String("freecad_cli")) {
+        const QString pyPath = QDir(workDir).filePath(QStringLiteral("run_freecad_script.py"));
+        QFile pf(pyPath);
+        if (!pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось записать FreeCAD script bridge."));
+        }
+        pf.write(freecadScriptBridgePython());
+        pf.close();
+        procArgs << QDir::toNativeSeparators(pyPath);
+    } else if (adapter.backendKind == QLatin1String("cadquery_python") ||
+               adapter.backendKind == QLatin1String("build123d_python")) {
+        const QString pyPath = QDir(workDir).filePath(QStringLiteral("run_py_brep.py"));
+        QFile pf(pyPath);
+        if (!pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return makeError(QStringLiteral("Не удалось записать Python B-Rep bridge."));
+        }
+        pf.write(pythonBrepScriptBridge(adapter.backendKind));
+        pf.close();
+        procArgs << QDir::toNativeSeparators(pyPath);
+    } else {
+#ifdef Q_OS_WIN
+        if (adapter.executablePath.endsWith(QLatin1String(".cmd"), Qt::CaseInsensitive) ||
+            adapter.executablePath.endsWith(QLatin1String(".bat"), Qt::CaseInsensitive)) {
+            program = QStringLiteral("cmd.exe");
+            procArgs << QStringLiteral("/d") << QStringLiteral("/c") << QStringLiteral("call")
+                     << QDir::toNativeSeparators(adapter.executablePath)
+                     << QStringLiteral("--request") << QDir::toNativeSeparators(reqJsonPath)
+                     << QStringLiteral("--result") << QDir::toNativeSeparators(resJsonPath);
+        } else {
+            procArgs << QStringLiteral("--request") << QDir::toNativeSeparators(reqJsonPath)
+                     << QStringLiteral("--result") << QDir::toNativeSeparators(resJsonPath);
+        }
+#else
+        if (adapter.executablePath.endsWith(QLatin1String(".sh"), Qt::CaseInsensitive)) {
+            program = QStringLiteral("/bin/sh");
+            procArgs << adapter.executablePath
+                     << QStringLiteral("--request") << reqJsonPath
+                     << QStringLiteral("--result") << resJsonPath;
+        } else {
+            procArgs << QStringLiteral("--request") << reqJsonPath
+                     << QStringLiteral("--result") << resJsonPath;
+        }
+#endif
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    proc.start(program, procArgs);
+    if (!proc.waitForStarted(5000)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_start_failed")},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("Не удалось запустить B-Rep адаптер (%1): %2").arg(program, proc.errorString())}
+        };
+    }
+
+#ifdef Q_OS_WIN
+    const qint64 rootPid = proc.processId();
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (rootPid > 0) {
+            HANDLE hRootProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(rootPid));
+            if (hRootProc) {
+                AssignProcessToJobObject(hJob, hRootProc);
+                CloseHandle(hRootProc);
+            }
+        }
+    }
+    const auto cleanupJob = qScopeGuard([hJob]() {
+        if (hJob) {
+            terminateAndWaitMech3dJob(hJob, 0);
+            CloseHandle(hJob);
+        }
+    });
+#endif
+
+    const int timeoutMs = qBound(250, args.value(QStringLiteral("timeout_ms")).toInt(60000), 300000);
+    const AiProcWaitResult waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    const qint64 elapsedMs = timer.elapsed();
+
+    if (waitRes == AiProcWaitResult::TimedOut || waitRes == AiProcWaitResult::Cancelled) {
+#ifdef Q_OS_WIN
+        terminateAndWaitMech3dJob(hJob, rootPid);
+#endif
+        if (proc.state() != QProcess::NotRunning) {
+            proc.kill();
+            proc.waitForFinished(2000);
+        }
+        proc.close();
+        const bool isTimeout = (waitRes == AiProcWaitResult::TimedOut);
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), isTimeout ? QStringLiteral("timeout") : QStringLiteral("cancelled")},
+            {QStringLiteral("process_terminated"), true},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), isTimeout
+                ? QStringLiteral("B-Rep скрипт превысил таймаут %1 мс и был остановлен.").arg(timeoutMs)
+                : QStringLiteral("Выполнение B-Rep скрипта отменено пользователем.")}
+        };
+    }
+
+    const QByteArray stdoutBytes = proc.readAllStandardOutput();
+    const QByteArray stderrBytes = proc.readAllStandardError();
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_failed")},
+            {QStringLiteral("exit_code"), proc.exitCode()},
+            {QStringLiteral("stderr_tail"), QString::fromUtf8(stderrBytes).trimmed().left(1000)},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("B-Rep адаптер завершился с кодом %1.").arg(proc.exitCode())}
+        };
+    }
+
+    QByteArray resultBytes;
+    if (QFileInfo::exists(resJsonPath)) {
+        QFile rf(resJsonPath);
+        if (rf.open(QIODevice::ReadOnly)) resultBytes = rf.readAll().trimmed();
+    }
+    if (resultBytes.isEmpty()) resultBytes = stdoutBytes.trimmed();
+
+    QJsonParseError parseErr{};
+    const QJsonDocument doc = QJsonDocument::fromJson(resultBytes, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("invalid_adapter_output")},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), QStringLiteral("B-Rep адаптер вернул некорректный JSON (%1).").arg(parseErr.errorString())}
+        };
+    }
+
+    const QJsonObject adObj = doc.object();
+    if (adObj.contains(QStringLiteral("ok")) && !adObj.value(QStringLiteral("ok")).toBool(true)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("adapter_reported_error")},
+            {QStringLiteral("elapsed_ms"), elapsedMs},
+            {QStringLiteral("adapter"), adapter.toJson()},
+            {QStringLiteral("error"), adObj.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка выполнения B-Rep скрипта."))}
+        };
+    }
+
+    QStringList genFiles;
+    QJsonObject resOut = adObj;
+    resOut.insert(QStringLiteral("mode"), mode);
+    resOut.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
+    resOut.insert(QStringLiteral("elapsed_ms"), elapsedMs);
+    resOut.insert(QStringLiteral("adapter"), adapter.toJson());
+
+    for (const QString &pk : {QStringLiteral("ifc_path"), QStringLiteral("step_path"),
+                              QStringLiteral("stl_path"), QStringLiteral("obj_path"),
+                              QStringLiteral("dxf_path")}) {
+        const QString fp = adObj.value(pk).toString().trimmed();
+        if (!fp.isEmpty() && QFileInfo::exists(fp)) {
+            genFiles.append(QDir::cleanPath(fp));
+        }
+    }
+    const QString producedIfc = adObj.value(QStringLiteral("ifc_path")).toString().trimmed();
+    if (!producedIfc.isEmpty()) {
+        resOut.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(producedIfc));
+        attachSync2dAndRenders(producedIfc, genFiles, resOut);
+    } else if (!genFiles.isEmpty()) {
+        resOut.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(genFiles.first()));
+    }
+
+    QJsonArray gfArr;
+    for (const QString &f : genFiles) gfArr.append(QDir::toNativeSeparators(f));
+    resOut.insert(QStringLiteral("generated_files"), gfArr);
     return makeOk(resOut);
 }

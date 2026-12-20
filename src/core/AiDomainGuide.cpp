@@ -40,8 +40,18 @@ const char *kCoreFullRuUtf8 = R"GUIDE(# Ядро ИИ-Инженера (AiCore �
   4) NAT01–NAT06 (нативное CAD-покрытие): modify_dwg_geometry получил explode/burst/join/pedit_join/fillet/chamfer/trim/extend/align (recursive, boundary_handles, pick_point/pick_points, vertex_index, radius/dist, tolerance_mm, close, scale). manage_dwg_plot_style — inspect/export .ctb/.stb (пресеты monochrome_gost/grayscale/color_gost, scale_factor/apply_factor, lineweights_mm, colors/aci_colors, lineweight_mm_by_aci, styles), контейнер PIAFILEVERSION zlib; plot_style_path применяется в render_dwg_preview/render_dwg_region/export_vector/publish_dwg_album. package_dwg_etransmit — ZIP-пакет DWG с рекурсивными XRef, растрами и include_files[] (relative_xref_paths, bind_xrefs с allow_proxy_save, report_format txt|json|both, manifest SHA-256 и честный missing_references[]). manage_dwg_tables — многопроходный PURGE, upsert_style/delete_style/list для linetype/text_style/dim_style/layout (PlotSettings, импорт .lin); manage_dwg_layer_state принимает save_into_dwg_dictionary=true или action=save_to_dwg и пишет ACAD_LAYERSTATES в словарь. extract_dwg_data — табличное извлечение любых объектов (entity_types/layers/block_names/layout/bbox, fields[] включая attr:<TAG>, group_by count/sum_length/sum_area, CSV UTF-8 BOM и JSON). wblock_export_dwg — WBLOCK по handles/layer/bbox/block_name, base_point, только используемые стили/блоки. inspect_cad_pattern — разбор/генерация .lin/.pat; штриховые типы линий рисуются в PNG/PDF/SVG; XCLIP (SpatialFilter) обрезает геометрию и границу.
   5) Группа `cad_utilities` (активация `enable_tool_group` или `request_tool_group`: groups=["cad_utilities"]) содержит узкоспециализированные CAD-утилиты `manage_dwg_plot_style`, `package_dwg_etransmit`, `manage_dwg_tables`, `extract_dwg_data`, `wblock_export_dwg`, `inspect_cad_pattern`, `run_autocad_script` и автоподгружается по вложениям `.ctb/.stb/.lin/.pat/.las/.scr` и ключевым словам запроса (перья, стиль печати, etransmit, wblock, штриховка и т.п.). Для массовой генерации комплекта из twin используй один вызов `build_project_package_from_twin` вместо серии `build_dwg_from_twin`/`project_2d_elevations_and_sections`/`build_ifc_from_twin`/`publish_dwg_album`.
 
-## 3. OPENBIM IFC, PDF, РАСЧЁТЫ И ИНСТРУМЕНТЫ СРЕДЫ
-- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views` — контроль OpenBIM `.ifc`, экспорт IFC4 из `project_twin.json`, 2D-нарезка планов/разрезов/фасадов в DWG и мультиракурсный 3D Vision рендер.
+## 3. OPENBIM IFC, 3D-МОДЕЛИРОВАНИЕ (CAD 3D / B-REP), PDF И РАСЧЁТЫ
+- **Единый источник истины (Single Source of Truth):** НЕ черти 2D DWG и 3D-модель раздельно вручную. Для зданий используй `project_twin.json`; для машиностроительных и произвольных 3D-деталей (корпуса, валы, фланцы, клинки, оснастка) используй `build_cad_3d`, который строит 3D-модель и автоматически генерирует согласованные 2D-проекции DWG + Vision PNG.
+- **`build_cad_3d`**:
+  1) `mode="capabilities"` — проверяет встроенный параметрический движок (`AiParametric3dEngine`, C++20, мм) и наличие внешних B-Rep ядер (`FreeCADCmd` / `CadQuery` / `build123d` / `OCCT CLI`).
+  2) `mode="execute_script"` — при наличии внешнего B-Rep ядра выполняет Python-скрипт (присваивающий `RESULT_SHAPE` или `EXPORT_PARTS=[(name, shape), ...]`), экспортирует STEP/STL/IFC4 и автоматически нарезает согласованный 2D DWG и Vision PNG.
+  3) `mode="build_parametric"` — работает везде без внешних зависимостей: `parts[]` с примитивами `box` (`chamfer`), `cylinder` (`bevel_top`/`bevel_bottom`), `cone`/`frustum`, `sphere`, `extrude` (`fillet_radius`/`taper_scale`/`bevel`), `loft` (переменные сечения по `sections[]`, включая острые кромки из 2 точек и вершины из 1 точки), `revolve`, `mesh`, трансформации `translate`/`rotate_deg`/`scale`/`mirror` и цвет `#RRGGBB` → IFC4 + STL/OBJ + согласованный DWG + Vision PNG.
+- **Нативная поддержка геометрии IFC4** в `render_ifc_views` и `slice_ifc_to_dwg`:
+  - **Поддерживаются:** `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM` (`IFCCOLOURRGB`).
+  - **НЕ поддерживаются нативно:** `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (булевы CSG-операции в сыром IFC вручную НЕ пиши — используй `build_cad_3d` или `IFCTRIANGULATEDFACESET`).
+- `slice_ifc_to_dwg` поддерживает любые масштабы (без строительного порога) и виды `plan`, `top`, `section`, `front`/`south`/`facade_south`, `back`/`north`/`facade_north`, `right`/`east`/`facade_east`, `left`/`west`/`facade_west`.
+- `read_document_content` читает текстовые 3D-форматы `.ifc`, `.step`/`.stp`, `.iges`/`.igs`, `.obj`, ASCII `.stl`.
+- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `inspect_step_iges`.
 - `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`.
 - `web_search`, `search_web_images`, `fetch_web_page` (строго без конфиденциальных данных), `list_attached_folder`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
@@ -77,8 +87,18 @@ You are an autonomous AI engineer, designer, and compliance reviewer working loc
   4) NAT01–NAT06 (native CAD coverage): modify_dwg_geometry now supports explode/burst/join/pedit_join/fillet/chamfer/trim/extend/align (recursive, boundary_handles, pick_point/pick_points, vertex_index, radius/dist, tolerance_mm, close, scale). manage_dwg_plot_style — inspect/export .ctb/.stb (presets monochrome_gost/grayscale/color_gost, scale_factor/apply_factor, lineweights_mm, colors/aci_colors, lineweight_mm_by_aci, styles), PIAFILEVERSION zlib container; plot_style_path works in render_dwg_preview/render_dwg_region/export_vector/publish_dwg_album. package_dwg_etransmit — DWG ZIP package with recursive XRefs, rasters and include_files[] (relative_xref_paths, bind_xrefs with allow_proxy_save, report_format txt|json|both, SHA-256 manifest and honest missing_references[]). manage_dwg_tables — multi-pass PURGE, upsert_style/delete_style/list for linetype/text_style/dim_style/layout (PlotSettings, .lin import); manage_dwg_layer_state accepts save_into_dwg_dictionary=true or action=save_to_dwg and stores ACAD_LAYERSTATES in the dictionary. extract_dwg_data — universal entity table extraction (entity_types/layers/block_names/layout/bbox, fields[] incl. attr:<TAG>, group_by count/sum_length/sum_area, CSV UTF-8 BOM and JSON). wblock_export_dwg — WBLOCK by handles/layer/bbox/block_name, base_point, only used styles/blocks. inspect_cad_pattern — parse/generate .lin/.pat; dashed linetypes render as real dashes in PNG/PDF/SVG; XCLIP (SpatialFilter) clips geometry and boundary.
   5) Group `cad_utilities` (activate via `enable_tool_group` or `request_tool_group`: groups=["cad_utilities"]) holds narrow CAD utilities `manage_dwg_plot_style`, `package_dwg_etransmit`, `manage_dwg_tables`, `extract_dwg_data`, `wblock_export_dwg`, `inspect_cad_pattern`, `run_autocad_script`; it auto-loads for `.ctb/.stb/.lin/.pat/.las/.scr` attachments and matching request keywords (plot style, pens, etransmit, wblock, hatch pattern, etc.). For a full twin deliverable set call `build_project_package_from_twin` once instead of sequencing `build_dwg_from_twin`/`project_2d_elevations_and_sections`/`build_ifc_from_twin`/`publish_dwg_album`.
 
-## 3. OPENBIM IFC, PDF, CALCULATIONS & WORKSPACE
-- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views` — BIM validation, IFC4 export from `project_twin.json`, 2D plan/section/facade slicing to DWG, and multi-view 3D Vision rendering.
+## 3. OPENBIM IFC, 3D CAD / B-REP, PDF, CALCULATIONS & WORKSPACE
+- **Single Source of Truth:** NEVER hand-author 2D DWG and 3D models separately. For buildings use `project_twin.json`; for mechanical/general 3D parts use `build_cad_3d`, which generates the 3D model and synchronized 2D DWG projections + Vision PNGs in one call.
+- **`build_cad_3d`**:
+  1) `mode="capabilities"` detects native `AiParametric3dEngine` (pure C++20, mm) and external B-Rep kernels (`FreeCADCmd` / `CadQuery` / `build123d` / `OCCT CLI`).
+  2) `mode="execute_script"` executes Python B-Rep scripts (`RESULT_SHAPE` or `EXPORT_PARTS=[(name, shape), ...]`) when an external kernel is installed, exporting STEP/STL/IFC4 + synchronized 2D DWG + PNGs.
+  3) `mode="build_parametric"` works everywhere with zero external deps: `parts[]` primitives `box` (`chamfer`), `cylinder` (`bevel_top`/`bevel_bottom`), `cone`/`frustum`, `sphere`, `extrude` (`fillet_radius`/`taper_scale`/`bevel`), `loft` (variable cross-sections incl. 1-pt apex / 2-pt sharp edges), `revolve`, `mesh`, transforms & `#RRGGBB` colors → IFC4 + STL/OBJ + synchronized DWG + Vision PNGs.
+- **Native IFC4 geometry support** (`render_ifc_views`, `slice_ifc_to_dwg`):
+  - **Supported:** `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`.
+  - **Unsupported natively:** `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (never hand-write raw IFC CSG booleans — use `build_cad_3d` or `IFCTRIANGULATEDFACESET`).
+- `slice_ifc_to_dwg` is scale-agnostic and accepts `plan`, `top`, `section`, `front`/`south`/`facade_south`, `back`/`north`/`facade_north`, `right`/`east`/`facade_east`, `left`/`west`/`facade_west`.
+- `read_document_content` reads textual `.ifc`, `.step`/`.stp`, `.iges`/`.igs`, `.obj`, ASCII `.stl`.
+- `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `inspect_step_iges`.
 - `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`.
 - `web_search`, `search_web_images`, `fetch_web_page` (redacted queries only), `list_attached_folder`, `manage_schedule`, `ask_user_options`.
 )GUIDE";
@@ -99,7 +119,7 @@ const char *kCoreCompactRuUtf8 = R"GUIDE(Ты — автономный ИИ-Ин
 - Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
 - DWG/CAD и Twin: `inspect_dwg`, `audit_dwg`, `build_dwg_drawing`, `modify_dwg_geometry`, `render_dwg_preview`, `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album`, `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `inspect_project_twin`, `validate_project_twin`, `save_project_twin`, `check_project_sync`, `build_dwg_from_twin`, `build_project_package_from_twin` (весь комплект в один вызов), `project_2d_elevations_and_sections`, `extract_twin_from_dwg`, `propagate_project_changes`. Узкие CAD-утилиты — группа `cad_utilities` (`enable_tool_group`/`request_tool_group`).
 - Twin-First (проектирование дома/здания с нуля): по текстовому ТЗ не проси JSON и не черти этажи врозь — сначала создай и провалидируй `project_twin.json` (`save_project_twin`, схема через `get_schema=true`), затем сгенерируй DWG-планы/разрез/фасады, 3D IFC4, каскад (`propagate_project_changes`) и PDF-альбом, после чего отметь артефакты `IN_SYNC` через `save_project_twin`.
-- IFC / PDF / Расчёты: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
+- IFC / 3D CAD / PDF / Расчёты: НЕ черти DWG и 3D раздельно — для зданий `project_twin.json`, для произвольных/машиностроительных 3D-деталей `build_cad_3d` (`mode="capabilities"` → `execute_script` при FreeCAD/CadQuery/build123d или встроенный C++20 `build_parametric`: box/cylinder/cone/frustum/sphere/extrude/loft/revolve/mesh → IFC4+STL/OBJ + синхронный DWG + Vision PNG). Нативно в IFC4 поддерживаются `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; `IFCBOOLEANRESULT` НЕ поддерживается! `slice_ifc_to_dwg` принимает `plan`/`top`/`section`/`front`/`back`/`left`/`right` без строительного порога. `read_document_content` читает текстовые `.ifc`/`.step`/`.obj`/ASCII `.stl`. Также: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `render_ifc_views`, `inspect_step_iges`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
 - Свободная работа с файлами и AutoCAD (приоритет): 1) нативно без AutoCAD — `manage_dwg_layer_state` (.las export/inspect/apply), `build_dwg_drawing`, `modify_dwg_geometry`, `fix_dwg_layers`; NAT01–NAT06: modify_dwg_geometry (explode/burst/join/fillet/chamfer/trim/extend/align), `manage_dwg_plot_style` (.ctb/.stb + plot_style_path в render/export), `package_dwg_etransmit` (XRef/растры/ZIP), `manage_dwg_tables` (PURGE/стили/листы + ACAD_LAYERSTATES через save_into_dwg_dictionary), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_cad_pattern` (.lin/.pat), XCLIP; 2) любой файл в рабочей папке — `write_workspace_file` (`content`/`content_base64`, encoding, line_endings, overwrite; любые расширения; строго внутри прикреплённой папки; в PlanStaging — черновик и save_local_file); 3) редкая команда/вертикалка AutoCAD при `autocad_console_available == true` — `run_autocad_script` (`script_content`/`lisp_content`, плейсхолдеры `{{INPUT_DWG}}`/`{{OUTPUT_DWG}}`/`{{WORK_DIR}}`/`{{LISP_FILE}}`, `output_path`, `collect_files[]`, `timeout_sec`) на изолированной копии; в Autonomous сразу, в PlanStaging — после утверждения; без accoreconsole — `autocad_console_unavailable`, используй нативные инструменты.
 )GUIDE";
 
@@ -119,7 +139,7 @@ Respond concisely in clear engineering English (without exposing internal tool o
 - Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
 - DWG/CAD & Twin: `inspect_dwg`, `audit_dwg`, `build_dwg_drawing`, `modify_dwg_geometry`, `render_dwg_preview`, `render_dwg_region`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `publish_dwg_album`, `diff_dwg_drawings`, `convert_cad_bim`, `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `inspect_project_twin`, `validate_project_twin`, `save_project_twin`, `check_project_sync`, `build_dwg_from_twin`, `build_project_package_from_twin` (full package in one call), `project_2d_elevations_and_sections`, `extract_twin_from_dwg`, `propagate_project_changes`. Narrow CAD utilities live in the `cad_utilities` group (`enable_tool_group`/`request_tool_group`).
 - Twin-First (greenfield building design): from a plain-text brief, do not ask for JSON or draw floors separately — first author and validate `project_twin.json` via `save_project_twin` (`get_schema=true` for schema), then project DWG plans/sections/facades, 3D IFC4, cascade deliverables (`propagate_project_changes`), and PDF album, then stamp `IN_SYNC` via `save_project_twin`.
-- IFC / PDF / Calculations: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `slice_ifc_to_dwg`, `render_ifc_views`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
+- IFC / 3D CAD / PDF / Calculations: NEVER author DWG and 3D separately — use `project_twin.json` for buildings and `build_cad_3d` for mechanical/general 3D parts (`mode="capabilities"` → `execute_script` if FreeCAD/CadQuery/build123d available, else native C++20 `build_parametric`: box/cylinder/cone/frustum/sphere/extrude/loft/revolve/mesh → IFC4+STL/OBJ + synchronized DWG + Vision PNGs). Native IFC4 supports `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; `IFCBOOLEANRESULT` is unsupported natively. `slice_ifc_to_dwg` accepts `plan`/`top`/`section`/`front`/`back`/`left`/`right` at any scale. `read_document_content` reads textual `.ifc`/`.step`/`.obj`/ASCII `.stl`. Also: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `build_ifc_from_twin`, `render_ifc_views`, `inspect_step_iges`, `inspect_pdf_booklet`, `merge_pdf_files`, `audit_project_consistency`, `engineering_calc`, `audit_normative_references`, `compare_document_versions`, `web_search`, `search_web_images`, `fetch_web_page`, `manage_schedule`, `ask_user_options`.
 - Full file/AutoCAD freedom (priority): 1) native without AutoCAD — `manage_dwg_layer_state` (.las export/inspect/apply), `build_dwg_drawing`, `modify_dwg_geometry`, `fix_dwg_layers`; NAT01–NAT06: modify_dwg_geometry (explode/burst/join/fillet/chamfer/trim/extend/align), `manage_dwg_plot_style` (.ctb/.stb + plot_style_path in render/export), `package_dwg_etransmit` (XRef/rasters/ZIP), `manage_dwg_tables` (PURGE/styles/layouts + ACAD_LAYERSTATES via save_into_dwg_dictionary), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_cad_pattern` (.lin/.pat), XCLIP; 2) any workspace file — `write_workspace_file` (`content`/`content_base64`, encoding, line_endings, overwrite; any extension; strictly inside the attached folder; PlanStaging drafts + save_local_file); 3) rare AutoCAD command/add-on when `autocad_console_available == true` — `run_autocad_script` (`script_content`/`lisp_content`, `{{INPUT_DWG}}`/`{{OUTPUT_DWG}}`/`{{WORK_DIR}}`/`{{LISP_FILE}}`, `output_path`, `collect_files[]`, `timeout_sec`) on an isolated copy; immediate in Autonomous, after approval in PlanStaging; without accoreconsole — `autocad_console_unavailable`, fall back to native tools.
 )GUIDE";
 
@@ -383,6 +403,18 @@ QString AiDomainGuide::guideByTopic(const QString &topic)
         return full;
     }
 
+    const bool is3dTopic = key.contains(QLatin1String("ifc")) ||
+                           key.contains(QLatin1String("3d")) ||
+                           key.contains(QLatin1String("step")) ||
+                           key.contains(QLatin1String("stl")) ||
+                           key.contains(QLatin1String("brep")) ||
+                           key.contains(QLatin1String("b-rep")) ||
+                           key.contains(QLatin1String("freecad")) ||
+                           key.contains(QLatin1String("cadquery")) ||
+                           key.contains(QLatin1String("геометр")) ||
+                           key.contains(QLatin1String("geometry")) ||
+                           key.contains(QLatin1String("профиль")) ||
+                           key.contains(QLatin1String("bim"));
     const QStringList lines = full.split(QLatin1Char('\n'));
     QStringList matched;
     bool capture = false;
@@ -393,7 +425,7 @@ QString AiDomainGuide::guideByTopic(const QString &topic)
                       (key == QLatin1String("word") && (low.contains(QStringLiteral("word")) || low.contains(QStringLiteral("гост")))) ||
                       (key == QLatin1String("excel") && low.contains(QStringLiteral("excel"))) ||
                       ((key == QLatin1String("dwg") || key == QLatin1String("cad")) && (low.contains(QStringLiteral("dwg")) || low.contains(QStringLiteral("черт")))) ||
-                      ((key == QLatin1String("bim") || key == QLatin1String("ifc")) && low.contains(QStringLiteral("ifc"))) ||
+                      (is3dTopic && (low.contains(QStringLiteral("ifc")) || low.contains(QStringLiteral("3d")))) ||
                       (key == QLatin1String("pdf") && low.contains(QStringLiteral("pdf")));
         }
         if (capture) {
@@ -434,6 +466,16 @@ QString AiDomainGuide::guideByTopicForLanguage(const QString &topic, const QStri
     if (key.isEmpty() || key == QLatin1String("all")) {
         return full;
     }
+    const bool is3dTopic = key.contains(QLatin1String("ifc")) ||
+                           key.contains(QLatin1String("3d")) ||
+                           key.contains(QLatin1String("step")) ||
+                           key.contains(QLatin1String("stl")) ||
+                           key.contains(QLatin1String("brep")) ||
+                           key.contains(QLatin1String("b-rep")) ||
+                           key.contains(QLatin1String("freecad")) ||
+                           key.contains(QLatin1String("cadquery")) ||
+                           key.contains(QLatin1String("geometry")) ||
+                           key.contains(QLatin1String("bim"));
     const QStringList lines = full.split(QLatin1Char('\n'));
     QStringList matched;
     bool capture = false;
@@ -442,7 +484,7 @@ QString AiDomainGuide::guideByTopicForLanguage(const QString &topic, const QStri
             const QString low = line.toLower();
             capture = low.contains(key)
                 || ((key == QLatin1String("dwg") || key == QLatin1String("cad")) && (low.contains(QStringLiteral("dwg")) || low.contains(QStringLiteral("cad"))))
-                || ((key == QLatin1String("bim") || key == QLatin1String("ifc")) && low.contains(QStringLiteral("ifc")));
+                || (is3dTopic && (low.contains(QStringLiteral("ifc")) || low.contains(QStringLiteral("3d"))));
         }
         if (capture) {
             matched.append(line);

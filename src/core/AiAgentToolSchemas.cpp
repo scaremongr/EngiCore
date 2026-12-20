@@ -1136,21 +1136,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "slice_ifc_to_dwg",
-        "Pure-C++20 BIM3D02 slicer: slices any valid OpenBIM .ifc model into deterministic 2D floor plans (per storey at +1.2 m), vertical section(s), and 4 orthogonal facades (south/north/west/east) on IR_* layers and builds a multi-sheet or single-sheet DWG via AiDwgEngine.",
+        "Pure-C++20 BIM3D02 slicer: slices/projects any valid OpenBIM .ifc model (buildings AND compact mechanical/general 3D parts) into deterministic 2D views (plan, top, section, front/south/facade_south, back/north/facade_north, right/east/facade_east, left/west/facade_west) with true 3D face silhouette/crease projection and plane cross-sections, producing a multi-sheet or single-sheet DWG via AiDwgEngine.",
         false, "bim",
         QJsonObject{
             {"file_path", propString("Local path to .ifc model.")},
             {"output_path", propString("Output .dwg path (auto-generated if omitted).")},
-            {"views", propStringArray("Views to slice ('plan', 'section', 'facade_south', 'facade_north', 'facade_west', 'facade_east'; defaults to all 6).")},
+            {"views", propStringArray("Views to slice/project ('plan', 'top', 'section', 'front'/'facade_south', 'back'/'facade_north', 'right'/'facade_east', 'left'/'facade_west'; defaults to all 6 architectural views).")},
             {"storey", propString("Storey name for plan slicing (or 'ALL' to slice every storey).")},
-            {"plan_cut_height_m", propNumber("Horizontal cut height above storey elevation in meters (default 1.2).")},
+            {"plan_cut_height_m", propNumber("Horizontal cut height above storey/base elevation in meters (scale-agnostic; default 1.2 m for buildings, mid-height for compact parts).")},
             {"section_axis", propEnum("Section cut plane axis ('y' or 'x'; default 'y').", {"y", "x"})},
             {"section_cut_m", propNumber("Optional explicit section cut coordinate in meters.")},
             {"section_name", propString("Section designation label (default '1-1').")},
             {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_GENERIC', 'ASME_Y14'; default 'RU_GOST').")},
             {"layout_mode", propEnum("Sheet arrangement mode (default 'multi_sheet').", {"multi_sheet", "single_sheet"})},
             {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
-            {"scale", propNumber("Optional scale denominator (e.g. 50 or 100).")},
+            {"scale", propNumber("Optional scale denominator (e.g. 1, 2, 5, 50, or 100).")},
             {"project_code", propString("Optional title block code.")},
             {"project_name", propString("Optional project name.")},
             {"stage", propString("Optional stage (e.g. 'П' or 'РД').")},
@@ -1160,12 +1160,12 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "render_ifc_views",
-        "Pure-C++20 + QtGui headless 3D OpenBIM renderer (BIM3D03): renders multi-angle PNG views (isometric, Z-section cut, 4 facades) of any .ifc file without OpenGL/GPU for Vision inspection.",
+        "Pure-C++20 + QtGui headless 3D OpenBIM renderer (BIM3D03): renders multi-angle PNG views of any .ifc file without OpenGL/GPU for Vision inspection. Native supported IFC4 geometry: IFCEXTRUDEDAREASOLID, IFCTRIANGULATEDFACESET, IFCPOLYGONALFACESET, IFCFACETEDBREP, IFCMAPPEDITEM, IFCSTYLEDITEM (IFCBOOLEANRESULT is unsupported natively — use build_cad_3d instead).",
         true, "bim",
         QJsonObject{
             {"file_path", propString("Local path to .ifc model.")},
             {"output_dir", propString("Directory for output PNGs (auto-generated in temp dir if omitted).")},
-            {"views", propStringArray("Views to render ('iso_sw', 'iso_ne', 'top', 'section_z', 'section_x', 'section_y', 'south', 'north', 'west', 'east'; default 6 views).")},
+            {"views", propStringArray("Views to render ('iso_sw', 'iso_ne', 'top', 'section_z', 'section_x', 'section_y', 'front'/'south', 'back'/'north', 'left'/'west', 'right'/'east'; default 6 views).")},
             {"width", propInt("Output PNG width in pixels (default 1024, range 240..2560).")},
             {"height", propInt("Output PNG height in pixels (default 768, range 180..2048).")},
             {"clip_z_m", propNumber("Optional explicit horizontal Z section cut elevation in meters.")},
@@ -1175,6 +1175,35 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"dark_background", propBool("Use dark slate background (default false).")}
         },
         {"file_path"}));
+
+    tools.append(makeToolDef(
+        "build_cad_3d",
+        "Universal dual-tier 3D CAD builder with guaranteed 3D->2D synchronization (Single Source of Truth). mode='capabilities' inspects native engine + optional external B-Rep kernels (FreeCADCmd, CadQuery, build123d, OCCT CLI). mode='build_parametric' (pure C++20, zero external deps, mm units) builds arbitrary mechanical/industrial solids from parts[] primitives (box w/ chamfer, cylinder w/ bevel, cone/frustum, sphere, extrude w/ fillet/taper/bevel, loft w/ variable cross-sections & sharp edge/apex support, revolve, mesh) and exports IFC4 + STL/OBJ + synchronized 2D DWG views + 3D Vision PNGs in one call. mode='execute_script' runs a Python B-Rep script via FreeCADCmd/CadQuery/build123d when installed and exports STEP/STL/IFC4 + synchronized 2D DWG + PNGs.",
+        false, "bim",
+        QJsonObject{
+            {"mode", propEnum("Operation mode: capabilities, build_parametric (native C++20), or execute_script (external FreeCAD/CadQuery/build123d B-Rep).",
+                              {QStringLiteral("capabilities"), QStringLiteral("build_parametric"), QStringLiteral("execute_script")})},
+            {"name", propString("Model base name used for output filenames (default 'model_3d').")},
+            {"parts", propArray("For mode='build_parametric': array of part objects {name, type: box|cylinder|cone|frustum|sphere|extrude|loft|revolve|mesh, material?, color? (#RRGGBB), ifc_class?, translate?: [x,y,z], rotate_deg?: [rx,ry,rz], scale?: [sx,sy,sz], mirror?: 'x'|'y'|'z', ...primitive params} in millimeters.",
+                                propObjectItems(QJsonObject{{"name", itemStr()}, {"type", itemStr()}, {"material", itemStr()}, {"color", itemStr()}}))},
+            {"script", propString("For mode='execute_script': Python script assigning RESULT_SHAPE (or EXPORT_PARTS=[(name, shape), ...]) in FreeCAD/CadQuery/build123d.")},
+            {"output_dir", propString("Target directory for generated files (.ifc, .stl, .obj, .step, .dwg, views_3d/*.png). Auto-generated in temp dir if omitted.")},
+            {"export_stl", propBool("Export ASCII STL mesh (default true).")},
+            {"export_obj", propBool("Export Wavefront OBJ mesh (default false).")},
+            {"export_step", propBool("Export STEP in execute_script mode (default true).")},
+            {"export_dwg", propBool("Automatically project synchronized 2D DWG drawing from the 3D model (default true).")},
+            {"dwg_views", propStringArray("2D projection views for synchronized DWG (default ['front', 'top', 'right']).")},
+            {"render_views", propStringArray("3D Vision PNG views (default ['iso_sw', 'front', 'top', 'right']; pass [] to skip).")},
+            {"layout_mode", propEnum("DWG sheet layout mode (default 'single_sheet').", {"single_sheet", "multi_sheet"})},
+            {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_GENERIC', 'ASME_Y14'; default 'RU_GOST').")},
+            {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
+            {"scale", propNumber("Optional explicit DWG scale denominator (e.g. 1, 2, 5; 0=auto).")},
+            {"project_code", propString("Optional title block code.")},
+            {"dark_background", propBool("Use dark background for 3D Vision renders (default false).")},
+            {"adapter_cli_path", propString("Optional override path for FreeCADCmd / OCCT CLI / mock script ('__none__' disables lookup).")},
+            {"skip_system_discovery", propBool("Skip system PATH / FreeCAD / Python module scan (default false).")},
+            {"timeout_ms", propInt("External script execution timeout in ms (default 60000, range 250..300000).")}
+        }));
 
     tools.append(makeToolDef(
         "inspect_step_iges",

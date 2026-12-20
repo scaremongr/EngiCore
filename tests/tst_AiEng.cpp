@@ -14,6 +14,7 @@
 #include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
+#include "engineering/AiParametric3dEngine.h"
 #include "engineering/AiIfcRevisionDiffer.h"
 #include "engineering/AiIncrementalDisciplineRegister.h"
 #include "engineering/AiMepGraphCalcVerifier.h"
@@ -61,6 +62,9 @@ private slots:
     void testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer();
     void testZBufferOcclusionNoPopThroughAndExactHitTest();
     void testIfc4IndexedPolyCurveConcaveSmallScaleAndStyledColors();
+    void testReadDocumentContentTextual3dFormats();
+    void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
+    void testBuildCad3dParametricAndScriptAdapters();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -3008,6 +3012,425 @@ END-ISO-10303-21;
     QString badErr;
     QVERIFY(!badScene.loadFromIfcFile(badPath, &badErr));
     QVERIFY(!badErr.isEmpty());
+}
+
+void tst_AiEng::testReadDocumentContentTextual3dFormats()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto writeBytes = [&](const QString &name, const QByteArray &data) {
+        const QString p = tmp.filePath(name);
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return QString();
+        f.write(data);
+        f.close();
+        return p;
+    };
+
+    const QString ifcPath = writeBytes(QStringLiteral("sample.ifc"),
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n");
+    const QString stepPath = writeBytes(QStringLiteral("sample.step"),
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n");
+    const QString objPath = writeBytes(QStringLiteral("sample.obj"),
+        "o Box\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    const QString stlAsciiPath = writeBytes(QStringLiteral("sample_ascii.stl"),
+        "solid tri\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 1 0 0\n      vertex 0 1 0\n    endloop\n  endfacet\nendsolid tri\n");
+    QByteArray binStl(84 + 50, '\0');
+    binStl[80] = 1; // 1 triangle, contains NUL bytes => binary
+    const QString stlBinPath = writeBytes(QStringLiteral("sample_bin.stl"), binStl);
+
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+
+    for (const QString &p : {ifcPath, stepPath, objPath, stlAsciiPath}) {
+        const QJsonObject res = svc.executeTool(
+            QStringLiteral("read_document_content"),
+            QJsonObject{{QStringLiteral("file_path"), p}, {QStringLiteral("max_chars"), 4000}},
+            roCtx);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(p + QStringLiteral(": ") + res.value(QStringLiteral("error")).toString()));
+        QVERIFY(!res.value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString().isEmpty());
+    }
+
+    const QJsonObject binRes = svc.executeTool(
+        QStringLiteral("read_document_content"),
+        QJsonObject{{QStringLiteral("file_path"), stlBinPath}, {QStringLiteral("max_chars"), 4000}},
+        roCtx);
+    QVERIFY(!binRes.value(QStringLiteral("ok")).toBool());
+    QVERIFY(binRes.value(QStringLiteral("error")).toString().contains(QStringLiteral("бинар"), Qt::CaseInsensitive));
+}
+
+void tst_AiEng::testIfcPolygonalFaceSetAndCompactMechanicalSlicing()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = tmp.filePath(QStringLiteral("compact_polyfaceset.ifc"));
+
+    // 240 x 40 x 38 mm compact wedge/box assembly using IFCPOLYGONALFACESET + IFCTRIANGULATEDFACESET
+    const QByteArray ifcData = R"(ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('Compact.ifc','2026-12-20T00:00:00',('D'),('D'),'IFC4','Test','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,1.));
+#3=IFCDIRECTION((1.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#4,$);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#7=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#8=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#9=IFCUNITASSIGNMENT((#6,#7,#8));
+#10=IFCPROJECT('1Poly00000000000000001',$,'CompactPart',$,$,$,$,(#5),#9);
+#11=IFCLOCALPLACEMENT($,#4);
+#12=IFCSITE('1Poly00000000000000002',$,'Site',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);
+#13=IFCRELAGGREGATES('1Poly00000000000000003',$,$,$,#10,(#12));
+#14=IFCBUILDING('1Poly00000000000000004',$,'Model',$,$,#11,$,$,.ELEMENT.,$,$,$);
+#15=IFCRELAGGREGATES('1Poly00000000000000005',$,$,$,#12,(#14));
+#16=IFCBUILDINGSTOREY('1Poly00000000000000006',$,'Level 0',$,$,#11,$,$,.ELEMENT.,0.);
+#17=IFCRELAGGREGATES('1Poly00000000000000007',$,$,$,#14,(#16));
+#20=IFCCARTESIANPOINTLIST3D(((0.,-10.,0.),(120.,-2.,0.),(120.,2.,0.),(0.,10.,0.),(0.,-10.,38.),(120.,-2.,20.),(120.,2.,20.),(0.,10.,38.)));
+#21=IFCINDEXEDPOLYGONALFACE((1,4,3,2));
+#22=IFCINDEXEDPOLYGONALFACE((5,6,7,8));
+#23=IFCINDEXEDPOLYGONALFACE((1,2,6,5));
+#24=IFCINDEXEDPOLYGONALFACE((2,3,7,6));
+#25=IFCINDEXEDPOLYGONALFACE((3,4,8,7));
+#26=IFCINDEXEDPOLYGONALFACE((4,1,5,8));
+#27=IFCPOLYGONALFACESET(#20,.T.,(#21,#22,#23,#24,#25,#26),$);
+#28=IFCCOLOURRGB('Steel',0.68,0.72,0.78);
+#29=IFCSURFACESTYLERENDERING(#28,0.,$,$,$,$,$,$,.NOTDEFINED.);
+#30=IFCSURFACESTYLE('Steel',.BOTH.,(#29));
+#31=IFCSTYLEDITEM(#27,(#30),$);
+#32=IFCSHAPEREPRESENTATION(#5,'Body','Tessellation',(#27));
+#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#34=IFCBUILDINGELEMENTPROXY('1Poly00000000000000008',$,'BladePoly',$,$,#11,#33,'01',.USERDEFINED.);
+#40=IFCCARTESIANPOINTLIST3D(((120.,-13.,0.),(240.,-13.,0.),(240.,13.,0.),(120.,13.,0.),(120.,-13.,30.),(240.,-13.,30.),(240.,13.,30.),(120.,13.,30.)));
+#41=IFCTRIANGULATEDFACESET(#40,$,.T.,((1,4,3),(1,3,2),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$);
+#42=IFCCOLOURRGB('Wood',0.48,0.28,0.14);
+#43=IFCSURFACESTYLERENDERING(#42,0.,$,$,$,$,$,$,.NOTDEFINED.);
+#44=IFCSURFACESTYLE('Wood',.BOTH.,(#43));
+#45=IFCSTYLEDITEM(#41,(#44),$);
+#46=IFCSHAPEREPRESENTATION(#5,'Body','Tessellation',(#41));
+#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));
+#48=IFCBUILDINGELEMENTPROXY('1Poly00000000000000009',$,'GripTfs',$,$,#11,#47,'02',.USERDEFINED.);
+#50=IFCRELCONTAINEDINSPATIALSTRUCTURE('1Poly00000000000000010',$,$,$,(#34,#48),#16);
+ENDSEC;
+END-ISO-10303-21;
+)";
+    {
+        QFile f(ifcPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(ifcData);
+    }
+
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    const AiIfcGeometryProviderReport gRep = AiIfcGeometryProvider::extractFromIfcFile(ifcPath, idx);
+    QVERIFY2(gRep.ok, qPrintable(gRep.errorMessage));
+    const AiIfcElementGeometry *polyGeom = gRep.findByGlobalId(QStringLiteral("1Poly00000000000000008"));
+    QVERIFY(polyGeom != nullptr);
+    QCOMPARE(polyGeom->surfaceFaces.size(), 6);
+    QVERIFY(polyGeom->grossVolumeM3 > 1e-6);
+    QVERIFY(polyGeom->hasStyleColor);
+
+    AiIfc3dScene scene;
+    QString err;
+    QVERIFY2(scene.loadFromIfcFile(ifcPath, &err), qPrintable(err));
+    QCOMPARE(scene.elementCount(), 2);
+
+    // Slice compact 38mm part with engineering view aliases & 12 mm horizontal cut!
+    AiAgentService svc;
+    const AiToolExecutionContext pilotCtx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+    const QString outDwg = tmp.filePath(QStringLiteral("compact_views.dwg"));
+    const QJsonObject sliceRes = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_path"), outDwg},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right"), QStringLiteral("plan")}},
+            {QStringLiteral("plan_cut_height_m"), 0.012},
+            {QStringLiteral("layout_mode"), QStringLiteral("single_sheet")},
+            {QStringLiteral("scale"), 1},
+            {QStringLiteral("also_render_preview"), false}
+        },
+        pilotCtx);
+    QVERIFY2(sliceRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(sliceRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject srObj = sliceRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(srObj.value(QStringLiteral("sliced_plans_count")).toInt(), 2); // top + plan
+    QCOMPARE(srObj.value(QStringLiteral("sliced_facades_count")).toInt(), 2); // front + right
+    QVERIFY(srObj.value(QStringLiteral("total_sliced_elements")).toInt() >= 8);
+    QVERIFY(QFileInfo::exists(outDwg) && QFileInfo(outDwg).size() > 2048);
+
+    // Still rejects invalid view names
+    const QJsonObject badSlice = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifcPath},
+            {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("bad_views.dwg"))},
+            {QStringLiteral("views"), QJsonArray{QStringLiteral("invalid_view")}}
+        },
+        pilotCtx);
+    QVERIFY(!badSlice.value(QStringLiteral("ok")).toBool());
+}
+
+void tst_AiEng::testBuildCad3dParametricAndScriptAdapters()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Access policy descriptor & mode-aware effect checks
+    QVERIFY(AiToolAccessPolicy::hasCoreDescriptor(QStringLiteral("build_cad_3d")));
+    QCOMPARE(AiToolAccessPolicy::evaluateEffects(
+                 QStringLiteral("build_cad_3d"),
+                 QJsonObject{{QStringLiteral("mode"), QStringLiteral("capabilities")}}),
+             AiToolEffects(AiToolEffect::None));
+    const AiToolEffects paramEff = AiToolAccessPolicy::evaluateEffects(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("build_parametric")},
+                    {QStringLiteral("parts"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("box")}}}}});
+    QVERIFY(paramEff.testFlag(AiToolEffect::ExportFile));
+    QVERIFY(!paramEff.testFlag(AiToolEffect::ExternalProcess));
+    const AiToolEffects scriptEff = AiToolAccessPolicy::evaluateEffects(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("execute_script")},
+                    {QStringLiteral("script"), QStringLiteral("RESULT_SHAPE = None")}});
+    QVERIFY(scriptEff.testFlag(AiToolEffect::ExternalProcess));
+    QVERIFY(scriptEff.testFlag(AiToolEffect::ExportFile));
+
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    const QJsonObject roDenied = svc.executeTool(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("execute_script")},
+                    {QStringLiteral("script"), QStringLiteral("RESULT_SHAPE = None")}},
+        roCtx);
+    QVERIFY(!roDenied.value(QStringLiteral("ok")).toBool());
+    QVERIFY(roDenied.value(QStringLiteral("denied")).toBool());
+
+    // capabilities succeeds under read-only
+    const QJsonObject capsRes = svc.executeTool(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("capabilities")},
+                    {QStringLiteral("adapter_cli_path"), QStringLiteral("__none__")},
+                    {QStringLiteral("skip_system_discovery"), true}},
+        roCtx);
+    QVERIFY(capsRes.value(QStringLiteral("ok")).toBool());
+    QVERIFY(capsRes.value(QStringLiteral("result")).toObject()
+                .value(QStringLiteral("native_parametric_engine")).toObject()
+                .value(QStringLiteral("available")).toBool());
+
+    // 2. Parametric 3D build: loft (sharp edge apex) + extrude (fillet) + revolve + box (chamfer) + exports + sync DWG + PNGs
+    const QString outDir = tmp.filePath(QStringLiteral("param_out"));
+    const QJsonObject buildArgs{
+        {QStringLiteral("mode"), QStringLiteral("build_parametric")},
+        {QStringLiteral("name"), QStringLiteral("TestAssembly")},
+        {QStringLiteral("output_dir"), outDir},
+        {QStringLiteral("export_stl"), true},
+        {QStringLiteral("export_obj"), true},
+        {QStringLiteral("export_dwg"), true},
+        {QStringLiteral("dwg_views"), QJsonArray{QStringLiteral("front"), QStringLiteral("top")}},
+        {QStringLiteral("render_views"), QJsonArray{QStringLiteral("iso_sw"), QStringLiteral("front"), QStringLiteral("top")}},
+        {QStringLiteral("parts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("TaperBlade")},
+                {QStringLiteral("type"), QStringLiteral("loft")},
+                {QStringLiteral("axis"), QStringLiteral("x")},
+                {QStringLiteral("material"), QStringLiteral("Steel")},
+                {QStringLiteral("color"), QStringLiteral("#B0BAC4")},
+                {QStringLiteral("sections"), QJsonArray{
+                    QJsonObject{{QStringLiteral("offset"), 0.0},
+                                {QStringLiteral("profile"), QJsonArray{
+                                    QJsonArray{-2.5, 0.0}, QJsonArray{2.5, 0.0},
+                                    QJsonArray{2.5, 22.0}, QJsonArray{0.0, 28.0}, QJsonArray{-2.5, 22.0}
+                                }}},
+                    QJsonObject{{QStringLiteral("offset"), 100.0},
+                                {QStringLiteral("profile"), QJsonArray{
+                                    QJsonArray{0.0, 14.0}, QJsonArray{0.0, 18.0}
+                                }}}
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Guard")},
+                {QStringLiteral("type"), QStringLiteral("box")},
+                {QStringLiteral("size"), QJsonArray{8.0, 24.0, 40.0}},
+                {QStringLiteral("chamfer"), 1.5},
+                {QStringLiteral("translate"), QJsonArray{100.0, -12.0, -6.0}},
+                {QStringLiteral("material"), QStringLiteral("Brass")},
+                {QStringLiteral("color"), QStringLiteral("#C8A24A")}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Handle")},
+                {QStringLiteral("type"), QStringLiteral("extrude")},
+                {QStringLiteral("axis"), QStringLiteral("x")},
+                {QStringLiteral("height"), 110.0},
+                {QStringLiteral("fillet_radius"), 3.0},
+                {QStringLiteral("taper_scale"), 0.9},
+                {QStringLiteral("translate"), QJsonArray{108.0, 0.0, 0.0}},
+                {QStringLiteral("profile"), QJsonArray{
+                    QJsonArray{-12.0, 0.0}, QJsonArray{12.0, 0.0},
+                    QJsonArray{12.0, 28.0}, QJsonArray{-12.0, 28.0}
+                }},
+                {QStringLiteral("material"), QStringLiteral("Wood")},
+                {QStringLiteral("color"), QStringLiteral("#6E4223")}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Pin")},
+                {QStringLiteral("type"), QStringLiteral("revolve")},
+                {QStringLiteral("segments"), 20},
+                {QStringLiteral("rotate_deg"), QJsonArray{90.0, 0.0, 0.0}},
+                {QStringLiteral("translate"), QJsonArray{160.0, 12.0, 14.0}},
+                {QStringLiteral("profile"), QJsonArray{
+                    QJsonArray{0.0, 0.0}, QJsonArray{3.0, 0.0},
+                    QJsonArray{3.0, 24.0}, QJsonArray{0.0, 24.0}
+                }},
+                {QStringLiteral("material"), QStringLiteral("Brass")},
+                {QStringLiteral("color"), QStringLiteral("#D4AF37")}
+            }
+        }}
+    };
+
+    const QJsonObject buildRes = svc.executeTool(QStringLiteral("build_cad_3d"), buildArgs, trustedCtx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject br = buildRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(br.value(QStringLiteral("parts_count")).toInt(), 4);
+    QVERIFY(br.value(QStringLiteral("total_triangles")).toInt() > 100);
+    QVERIFY(br.value(QStringLiteral("volume_mm3")).toDouble() > 1000.0);
+    QVERIFY(br.value(QStringLiteral("synchronized_2d_from_3d")).toBool());
+
+    const QString ifcOut = br.value(QStringLiteral("ifc_path")).toString();
+    const QString stlOut = br.value(QStringLiteral("stl_path")).toString();
+    const QString objOut = br.value(QStringLiteral("obj_path")).toString();
+    const QString dwgOut = br.value(QStringLiteral("dwg_path")).toString();
+    QVERIFY(QFileInfo::exists(ifcOut) && QFileInfo(ifcOut).size() > 500);
+    QVERIFY(QFileInfo::exists(stlOut) && QFileInfo(stlOut).size() > 500);
+    QVERIFY(QFileInfo::exists(objOut) && QFileInfo(objOut).size() > 500);
+    QVERIFY(QFileInfo::exists(dwgOut) && QFileInfo(dwgOut).size() > 2048);
+    QCOMPARE(br.value(QStringLiteral("views")).toArray().size(), 3);
+
+    // Check IFC audit recognizes all 4 parts
+    const QJsonObject auditRes = svc.executeTool(
+        QStringLiteral("audit_ifc_model"),
+        QJsonObject{{QStringLiteral("file_path"), ifcOut}},
+        roCtx);
+    QVERIFY(auditRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(auditRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("elements_count")).toInt(), 4);
+
+    // Check DWG contains non-empty geometry
+    const QJsonObject inspRes = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), dwgOut}});
+    QVERIFY(inspRes.value(QStringLiteral("ok")).toBool());
+    QVERIFY(inspRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_entities")).toInt() > 10);
+
+    // 3. Error inputs
+    QVERIFY(!svc.executeTool(QStringLiteral("build_cad_3d"),
+                             QJsonObject{{QStringLiteral("mode"), QStringLiteral("build_parametric")},
+                                         {QStringLiteral("parts"), QJsonArray{}}},
+                             trustedCtx).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!svc.executeTool(QStringLiteral("build_cad_3d"),
+                             QJsonObject{{QStringLiteral("mode"), QStringLiteral("build_parametric")},
+                                         {QStringLiteral("parts"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("nonexistent_shape")}}}}},
+                             trustedCtx).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!svc.executeTool(QStringLiteral("build_cad_3d"),
+                             QJsonObject{{QStringLiteral("mode"), QStringLiteral("execute_script")},
+                                         {QStringLiteral("script"), QStringLiteral("   ")}},
+                             trustedCtx).value(QStringLiteral("ok")).toBool());
+
+    // 4. execute_script unavailable guard + mock CLI execution + fail + timeout + cancel
+    const QJsonObject unavail = svc.executeTool(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("execute_script")},
+                    {QStringLiteral("script"), QStringLiteral("RESULT_SHAPE = 1")},
+                    {QStringLiteral("adapter_cli_path"), QStringLiteral("__none__")},
+                    {QStringLiteral("skip_system_discovery"), true}},
+        trustedCtx);
+    QVERIFY(!unavail.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(unavail.value(QStringLiteral("error_code")).toString(), QStringLiteral("adapter_unavailable"));
+
+    auto writeExec = [&](const QString &baseName, const QByteArray &batBody, const QByteArray &shBody) -> QString {
+#ifdef Q_OS_WIN
+        const QString p = tmp.filePath(baseName + QStringLiteral(".cmd"));
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+        f.write(batBody);
+        f.close();
+        return p;
+#else
+        const QString p = tmp.filePath(baseName + QStringLiteral(".sh"));
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+        f.write(shBody);
+        f.close();
+        QFile::setPermissions(p, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
+                                     QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther);
+        return p;
+#endif
+    };
+    const QString mockOk = writeExec(
+        QStringLiteral("mock_cad3d_ok"),
+        QByteArrayLiteral("@echo off\r\n>\"%AICORE_MECH3D_RESULT%\" echo {\"ok\":true,\"solids_count\":1,\"volume_mm3\":123.4}\r\nexit /b 0\r\n"),
+        QByteArrayLiteral("#!/bin/sh\nprintf '{\"ok\":true,\"solids_count\":1,\"volume_mm3\":123.4}\\n' > \"$AICORE_MECH3D_RESULT\"\n"));
+    const QJsonObject mockOkRes = svc.executeTool(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("execute_script")},
+                    {QStringLiteral("script"), QStringLiteral("RESULT_SHAPE = 1")},
+                    {QStringLiteral("adapter_cli_path"), mockOk},
+                    {QStringLiteral("skip_system_discovery"), true},
+                    {QStringLiteral("export_dwg"), false},
+                    {QStringLiteral("render_views"), QJsonArray{}}},
+        trustedCtx);
+    QVERIFY2(mockOkRes.value(QStringLiteral("ok")).toBool(), qPrintable(mockOkRes.value(QStringLiteral("error")).toString()));
+    QCOMPARE(mockOkRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("solids_count")).toInt(), 1);
+
+    const QString mockSlow = writeExec(
+        QStringLiteral("mock_cad3d_slow"),
+        QByteArrayLiteral("@echo off\r\nping -n 8 127.0.0.1 >nul 2>&1\r\n>\"%AICORE_MECH3D_RESULT%\" echo {\"ok\":true}\r\n"),
+        QByteArrayLiteral("#!/bin/sh\nsleep 5\nprintf '{\"ok\":true}\\n' > \"$AICORE_MECH3D_RESULT\"\n"));
+    const QJsonObject slowRes = svc.executeTool(
+        QStringLiteral("build_cad_3d"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("execute_script")},
+                    {QStringLiteral("script"), QStringLiteral("RESULT_SHAPE = 1")},
+                    {QStringLiteral("adapter_cli_path"), mockSlow},
+                    {QStringLiteral("skip_system_discovery"), true},
+                    {QStringLiteral("timeout_ms"), 350}},
+        trustedCtx);
+    QVERIFY(!slowRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(slowRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("timeout"));
+
+    {
+        std::atomic_bool cancelFlag{true};
+        const AiToolCancelScope cancelScope(&cancelFlag);
+        const QJsonObject cancelRes = AiCadOfficeEngine::buildCad3d(QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("execute_script")},
+            {QStringLiteral("script"), QStringLiteral("RESULT_SHAPE = 1")},
+            {QStringLiteral("adapter_cli_path"), mockOk},
+            {QStringLiteral("skip_system_discovery"), true}
+        });
+        QVERIFY(!cancelRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(cancelRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("cancelled"));
+    }
+
+    // 5. Focused domain guide lookup
+    const QJsonObject fullGuideRes = svc.executeTool(QStringLiteral("get_domain_guide"), QJsonObject{{QStringLiteral("topic"), QStringLiteral("all")}}, roCtx);
+    QVERIFY(fullGuideRes.value(QStringLiteral("ok")).toBool());
+    const QJsonObject ifcGuideRes = svc.executeTool(QStringLiteral("get_domain_guide"), QJsonObject{{QStringLiteral("topic"), QStringLiteral("ifc4")}}, roCtx);
+    QVERIFY(ifcGuideRes.value(QStringLiteral("ok")).toBool());
+    const QString fullText = fullGuideRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("guide")).toString();
+    const QString ifcText = ifcGuideRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("guide")).toString();
+    QVERIFY(ifcText.contains(QStringLiteral("IFCTRIANGULATEDFACESET")));
+    QVERIFY(ifcText.contains(QStringLiteral("IFCBOOLEANRESULT")));
+    QVERIFY(ifcText.contains(QStringLiteral("build_cad_3d")));
+    QVERIFY(ifcText.size() < fullText.size());
 }
 
 QTEST_MAIN(tst_AiEng)

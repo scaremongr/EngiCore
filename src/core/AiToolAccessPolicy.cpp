@@ -325,6 +325,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("slice_ifc_to_dwg", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Slice 3D IFC plans, sections, and facades to 2D DWG");
         list << makeDesc("render_ifc_views", "bim", E::ReadInput | E::CreateTempFile, false, true, "Render headless multi-view PNGs from 3D IFC");
         list << makeDesc("inspect_step_iges", "bim", E::ReadInput | E::CreateTempFile | E::ExternalProcess, false, false, "Inspect or convert 3D STEP/IGES files via optional external FreeCAD/OpenCASCADE CLI");
+        list << makeDesc("build_cad_3d", "bim", E::ReadInput | E::CreateTempFile | E::ExportFile | E::ExternalProcess, false, false, "Universal parametric 3D CAD & optional FreeCAD/CadQuery/build123d B-Rep builder with synchronized 2D DWG & Vision renders");
         list << makeDesc("inspect_project_twin", "bim", E::ReadInput, false, true, "Inspect Building IR v1 project_twin.json and compact digest");
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("save_project_twin", "bim", E::ReadInput, false, false, "Author, validate, update, or stamp Building IR v1 project_twin.json (or inspect schema via get_schema=true)");
@@ -707,6 +708,26 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
             eff |= AiToolEffect::ExportFile;
         }
         return eff;
+    }
+
+    if (toolName == QLatin1String("build_cad_3d")) {
+        QString mode = normalizedArgs.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        if (mode.isEmpty()) {
+            if (hasNonEmptyStr(normalizedArgs, "script")) {
+                mode = QStringLiteral("execute_script");
+            } else if (!normalizedArgs.value(QStringLiteral("parts")).toArray().isEmpty()) {
+                mode = QStringLiteral("build_parametric");
+            } else {
+                mode = QStringLiteral("capabilities");
+            }
+        }
+        if (mode == QLatin1String("capabilities")) {
+            return AiToolEffect::None;
+        }
+        if (mode == QLatin1String("build_parametric")) {
+            return AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return AiToolEffect::ExternalProcess | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
     }
 
     if (toolName == QLatin1String("recalculate_excel_formulas")) {

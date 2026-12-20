@@ -1438,7 +1438,8 @@ QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
         if (!v.isEmpty()) opts.views.append(v);
     }
     opts.storeyName = args.value(QStringLiteral("storey")).toString().trimmed();
-    if (args.contains(QStringLiteral("plan_cut_height_m"))) {
+    if (args.contains(QStringLiteral("plan_cut_height_m")) && !args.value(QStringLiteral("plan_cut_height_m")).isNull()) {
+        opts.hasPlanCutHeightM = true;
         opts.planCutHeightAboveStoreyM = args.value(QStringLiteral("plan_cut_height_m")).toDouble(1.2);
     }
     const QString secAxis = args.value(QStringLiteral("section_axis")).toString().trimmed();
