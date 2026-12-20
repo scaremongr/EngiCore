@@ -4667,6 +4667,8 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     const int tableIndex = args.value("table_index").toInt(0);
 
     int replacedCount = 0;
+    int ommlSkippedMatches = 0;
+    QStringList skippedOmmlKeys;
     int paragraphsAdded = 0;
     int rowsAdded = 0;
     int nextRevId = 10;
@@ -4674,6 +4676,64 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     WordOoxml::RenderContext renderCtx;
     renderCtx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
     renderCtx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);
+
+    auto collectOmmlSkippedMatches = [&](const QDomDocument &dom) {
+        if (replacements.isEmpty()) return;
+        QStringList keys;
+        keys.reserve(replacements.size());
+        for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) {
+            const QString k = it.key();
+            if (!k.isEmpty() && replacements.value(k).toVariant().toString() != k) {
+                keys.append(k);
+            }
+        }
+        if (keys.isEmpty()) return;
+        std::sort(keys.begin(), keys.end(), [](const QString &a, const QString &b) { return a.size() > b.size(); });
+        QStringList escaped;
+        escaped.reserve(keys.size());
+        for (const QString &k : keys) escaped.append(QRegularExpression::escape(k));
+        const QRegularExpression re(escaped.join(QLatin1Char('|')));
+
+        // Read-only scan of protected OMML math nodes (<m:oMath> / <m:oMathPara>) — NEVER modifies them!
+        auto localOf = [](const QDomElement &el) -> QString {
+            const QString t = el.tagName();
+            const int c = t.indexOf(QLatin1Char(':'));
+            return c >= 0 ? t.mid(c + 1) : t;
+        };
+        std::function<void(const QDomElement &, QString &)> collectMathText = [&](const QDomElement &node, QString &buf) {
+            for (QDomElement ch = node.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                if (ch.tagName() == QLatin1String("m:t") ||
+                    (ch.tagName().startsWith(QLatin1String("m:")) && localOf(ch) == QLatin1String("t"))) {
+                    buf += ch.text();
+                } else {
+                    collectMathText(ch, buf);
+                }
+            }
+        };
+        std::function<void(const QDomElement &)> scanNode = [&](const QDomElement &node) {
+            for (QDomElement ch = node.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                const QString loc = localOf(ch);
+                const QString tName = ch.tagName();
+                if (tName == QLatin1String("m:oMath") || tName == QLatin1String("m:oMathPara") ||
+                    (tName.startsWith(QLatin1String("m:")) && (loc == QLatin1String("oMath") || loc == QLatin1String("oMathPara")))) {
+                    // Only scan outermost oMathPara / standalone oMath to avoid double counting
+                    QString mathText;
+                    collectMathText(ch, mathText);
+                    if (!mathText.isEmpty()) {
+                        auto mit = re.globalMatch(mathText);
+                        while (mit.hasNext()) {
+                            const QString matched = mit.next().captured(0);
+                            ++ommlSkippedMatches;
+                            if (!skippedOmmlKeys.contains(matched)) skippedOmmlKeys.append(matched);
+                        }
+                    }
+                    continue;
+                }
+                scanNode(ch);
+            }
+        };
+        scanNode(dom.documentElement());
+    };
 
     auto applyReplacementsToDom = [&](QDomDocument &dom) {
         if (replacements.isEmpty()) return;
@@ -4784,8 +4844,10 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 auto mit = singlePassRe.globalMatch(combined);
                 while (mit.hasNext()) {
                     const auto m = mit.next();
-                    matches.append({int(m.capturedStart()), int(m.capturedEnd()),
-                                    replacements.value(m.captured(0)).toVariant().toString()});
+                    const QString orig = m.captured(0);
+                    const QString repl = replacements.value(orig).toVariant().toString();
+                    if (repl == orig) continue; // Ignore no-op same old/new text across runs
+                    matches.append({int(m.capturedStart()), int(m.capturedEnd()), repl});
                 }
 
                 if (!matches.isEmpty()) {
@@ -4847,6 +4909,8 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
             continue;
         }
         f.close();
+
+        collectOmmlSkippedMatches(dom);
 
         if (relXml == "word/document.xml") {
             QDomElement body = dom.documentElement().firstChildElement("w:body");
@@ -4972,6 +5036,90 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, renderCtx.images);
     }
 
+    const int totalWordChanges = replacedCount + paragraphsAdded + rowsAdded + renderCtx.blocksRendered +
+        renderCtx.tablesRendered + renderCtx.imagesEmbedded + (replaceBodyKeepFrame ? 1 : 0) +
+        advStats.cellsEdited + advStats.tableRowsInserted + advStats.tableRowsDeleted +
+        advStats.tablesReplaced + advStats.sectionsReplaced + advStats.insertionsApplied +
+        advStats.elementsDeleted + advStats.docPropertiesUpdated + advStats.commentsAdded +
+        advStats.trackedChangesApplied;
+
+    QStringList allWarnings = renderCtx.warnings + advStats.warnings;
+    if (ommlSkippedMatches > 0) {
+        allWarnings.append(
+            QStringLiteral("Пропущены совпадения внутри защищённых формул OMML (m:oMath): %1 (%2 совп.). Границы защиты OMML не ослаблялись.")
+                .arg(skippedOmmlKeys.join(QStringLiteral(", ")))
+                .arg(ommlSkippedMatches));
+    }
+
+    auto buildZeroChangesWarning = [&]() -> QString {
+        auto hasNonEmptyArrArg = [&](const char *k) {
+            const QJsonValue v = args.value(QLatin1String(k));
+            return (v.isArray() && !v.toArray().isEmpty()) || (v.isObject() && !v.toObject().isEmpty());
+        };
+        const bool anyWordEditOpsProvided =
+            !args.value("replacements").toObject().isEmpty() ||
+            !args.value("tracked_replacements").toObject().isEmpty() ||
+            hasNonEmptyArrArg("comments") ||
+            hasNonEmptyArrArg("edit_table_cells") ||
+            hasNonEmptyArrArg("insert_table_rows") ||
+            hasNonEmptyArrArg("delete_table_rows") ||
+            hasNonEmptyArrArg("replace_table") ||
+            hasNonEmptyArrArg("replace_section") ||
+            hasNonEmptyArrArg("insert_blocks_at") ||
+            !args.value("delete_elements").toObject().isEmpty() ||
+            !args.value("doc_properties").toObject().isEmpty() ||
+            replaceBodyKeepFrame ||
+            hasNonEmptyArrArg("pages") ||
+            hasNonEmptyArrArg("blocks") ||
+            hasNonEmptyArrArg("append_blocks") ||
+            hasNonEmptyArrArg("append_paragraphs") ||
+            hasNonEmptyArrArg("append_table_rows");
+        if (!anyWordEditOpsProvided) {
+            return QStringLiteral(
+                "ВНИМАНИЕ: в edit_word_document/review_word_document НЕ передан ни один параметр изменений "
+                "(replacements, comments, edit_table_cells, insert_table_rows, replace_section и т.д.)! "
+                "Если шлюз провайдера вырезает вложенные массивы (comments / edit_table_cells) — передайте их "
+                "одной JSON-строкой в параметре spec_json, напр.: "
+                "spec_json: '{\"comments\":[{\"paragraph_match\":\"2. Основной раздел\",\"text\":\"...\"}],\"edit_table_cells\":[{\"table_index\":1,\"row\":0,\"col\":2,\"text\":\"...\"}]}'.");
+        }
+        if (!allWarnings.isEmpty()) {
+            return QStringLiteral(
+                "ВНИМАНИЕ: в документе Word выполнено 0 фактических изменений! Причина: %1 "
+                "НЕ сообщайте пользователю об успешной правке — исправьте параметры и повторите.")
+                .arg(allWarnings.join(QStringLiteral(" ")));
+        }
+        return QStringLiteral(
+            "ВНИМАНИЕ: в документе Word выполнено 0 фактических изменений! Ни один искомый текст/ячейка/заголовок не совпал. "
+            "НЕ сообщайте пользователю об успешной правке — проверьте точное содержимое через inspect_word_structure или read_document_content.");
+    };
+
+    // No-op safeguard: do NOT pack/write output_path, do NOT export PDF, do NOT upload or stage for review
+    // when zero effective changes were applied (including OMML-only matches or identical old/new text).
+    if (totalWordChanges == 0) {
+        cleanupTemps();
+        const QString zeroWarn = buildZeroChangesWarning();
+        allWarnings.append(zeroWarn);
+        QJsonObject res{
+            {"replacements_applied", replacedCount},
+            {"paragraphs_added", paragraphsAdded},
+            {"table_rows_added", rowsAdded},
+            {"blocks_added", renderCtx.blocksRendered},
+            {"tables_added", renderCtx.tablesRendered},
+            {"images_embedded", renderCtx.imagesEmbedded},
+            {"body_replaced_keep_frame", false},
+            {"edited", false},
+            {"saved", false},
+            {"no_effective_changes", true},
+            {"warning", zeroWarn},
+            {"warnings", QJsonArray::fromStringList(allWarnings)}
+        };
+        if (ommlSkippedMatches > 0) {
+            res.insert("omml_skipped_matches", ommlSkippedMatches);
+            res.insert("skipped_omml_keys", QJsonArray::fromStringList(skippedOmmlKeys));
+        }
+        return makeOk(res);
+    }
+
     if (AiToolCancellation::isCancelled()) {
         cleanupTemps();
         return makeError(QStringLiteral("Редактирование .docx остановлено пользователем."));
@@ -4981,11 +5129,42 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         ? (defaultTempDir() + QString("edited_tmp_%1.docx").arg(uid))
         : outPath;
 
-    const bool packed = packDirToStoreZip(workDir, packedDocxPath);
+    // Pack to a temp sibling file first and replace atomically so existing targets survive failures/cancellation
+    const QFileInfo docxTargetInfo(packedDocxPath);
+    QDir().mkpath(docxTargetInfo.absolutePath());
+    const QString stagedDocxPath = docxTargetInfo.absolutePath() + QStringLiteral("/.aicore_tmp_%1.docx").arg(uid);
+    auto removeStagedDocx = [&]() {
+        if (QFileInfo::exists(stagedDocxPath)) QFile::remove(stagedDocxPath);
+    };
+
+    const bool packed = packDirToStoreZip(workDir, stagedDocxPath);
     cleanupTemps();
 
     if (!packed) {
+        removeStagedDocx();
         return makeError(QString("Не удалось собрать отредактированный .docx: %1").arg(packedDocxPath));
+    }
+
+    if (AiToolCancellation::isCancelled()) {
+        removeStagedDocx();
+        return makeError(QStringLiteral("Редактирование .docx остановлено пользователем перед публикацией."));
+    }
+
+    if (QFileInfo::exists(packedDocxPath)) {
+        const QString backupDocxPath = docxTargetInfo.absolutePath() + QStringLiteral("/.aicore_bak_%1.docx").arg(uid);
+        if (!QFile::rename(packedDocxPath, backupDocxPath)) {
+            removeStagedDocx();
+            return makeError(QStringLiteral("Не удалось безопасно заменить существующий .docx: %1").arg(packedDocxPath));
+        }
+        if (!QFile::rename(stagedDocxPath, packedDocxPath)) {
+            QFile::rename(backupDocxPath, packedDocxPath);
+            removeStagedDocx();
+            return makeError(QStringLiteral("Не удалось опубликовать отредактированный .docx: %1").arg(packedDocxPath));
+        }
+        QFile::remove(backupDocxPath);
+    } else if (!QFile::rename(stagedDocxPath, packedDocxPath)) {
+        removeStagedDocx();
+        return makeError(QStringLiteral("Не удалось опубликовать отредактированный .docx: %1").arg(packedDocxPath));
     }
 
     bool savedBackAsLegacy = false;
@@ -5014,7 +5193,9 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         {"tables_added", renderCtx.tablesRendered},
         {"images_embedded", renderCtx.imagesEmbedded},
         {"body_replaced_keep_frame", replaceBodyKeepFrame},
-        {"edited", true}
+        {"edited", true},
+        {"saved", true},
+        {"no_effective_changes", false}
     };
     if (advStats.cellsEdited > 0) res.insert("cells_edited", advStats.cellsEdited);
     if (advStats.tableRowsInserted > 0) res.insert("table_rows_inserted", advStats.tableRowsInserted);
@@ -5026,61 +5207,13 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     if (advStats.docPropertiesUpdated > 0) res.insert("doc_properties_updated", advStats.docPropertiesUpdated);
     if (advStats.commentsAdded > 0) res.insert("comments_added", advStats.commentsAdded);
     if (advStats.trackedChangesApplied > 0) res.insert("tracked_changes_applied", advStats.trackedChangesApplied);
-
-    const int totalWordChanges = replacedCount + paragraphsAdded + rowsAdded + renderCtx.blocksRendered +
-        renderCtx.tablesRendered + renderCtx.imagesEmbedded + (replaceBodyKeepFrame ? 1 : 0) +
-        advStats.cellsEdited + advStats.tableRowsInserted + advStats.tableRowsDeleted +
-        advStats.tablesReplaced + advStats.sectionsReplaced + advStats.insertionsApplied +
-        advStats.elementsDeleted + advStats.docPropertiesUpdated + advStats.commentsAdded +
-        advStats.trackedChangesApplied;
-
-    QStringList allWarnings = renderCtx.warnings + advStats.warnings;
-    if (totalWordChanges == 0) {
-        res.insert("no_effective_changes", true);
-        auto hasNonEmptyArrArg = [&](const char *k) {
-            const QJsonValue v = args.value(QLatin1String(k));
-            return (v.isArray() && !v.toArray().isEmpty()) || (v.isObject() && !v.toObject().isEmpty());
-        };
-        const bool anyWordEditOpsProvided =
-            !args.value("replacements").toObject().isEmpty() ||
-            !args.value("tracked_replacements").toObject().isEmpty() ||
-            hasNonEmptyArrArg("comments") ||
-            hasNonEmptyArrArg("edit_table_cells") ||
-            hasNonEmptyArrArg("insert_table_rows") ||
-            hasNonEmptyArrArg("delete_table_rows") ||
-            hasNonEmptyArrArg("replace_table") ||
-            hasNonEmptyArrArg("replace_section") ||
-            hasNonEmptyArrArg("insert_blocks_at") ||
-            !args.value("delete_elements").toObject().isEmpty() ||
-            !args.value("doc_properties").toObject().isEmpty() ||
-            replaceBodyKeepFrame ||
-            hasNonEmptyArrArg("pages") ||
-            hasNonEmptyArrArg("blocks") ||
-            hasNonEmptyArrArg("append_blocks") ||
-            hasNonEmptyArrArg("append_paragraphs") ||
-            hasNonEmptyArrArg("append_table_rows");
-        QString zeroWarn;
-        if (!anyWordEditOpsProvided) {
-            zeroWarn = QStringLiteral(
-                "ВНИМАНИЕ: в edit_word_document/review_word_document НЕ передан ни один параметр изменений "
-                "(replacements, comments, edit_table_cells, insert_table_rows, replace_section и т.д.)! "
-                "Если шлюз провайдера вырезает вложенные массивы (comments / edit_table_cells) — передайте их "
-                "одной JSON-строкой в параметре spec_json, напр.: "
-                "spec_json: '{\"comments\":[{\"paragraph_match\":\"2. Основной раздел\",\"text\":\"...\"}],\"edit_table_cells\":[{\"table_index\":1,\"row\":0,\"col\":2,\"text\":\"...\"}]}'.");
-        } else if (!allWarnings.isEmpty()) {
-            zeroWarn = QStringLiteral(
-                "ВНИМАНИЕ: в документе Word выполнено 0 фактических изменений! Причина: %1 "
-                "НЕ сообщайте пользователю об успешной правке — исправьте параметры и повторите.")
-                .arg(allWarnings.join(QStringLiteral(" ")));
-        } else {
-            zeroWarn = QStringLiteral(
-                "ВНИМАНИЕ: в документе Word выполнено 0 фактических изменений! Ни один искомый текст/ячейка/заголовок не совпал. "
-                "НЕ сообщайте пользователю об успешной правке — проверьте точное содержимое через inspect_word_structure или read_document_content.");
-        }
-        res.insert("warning", zeroWarn);
-        allWarnings.append(zeroWarn);
+    if (ommlSkippedMatches > 0) {
+        res.insert("omml_skipped_matches", ommlSkippedMatches);
+        res.insert("skipped_omml_keys", QJsonArray::fromStringList(skippedOmmlKeys));
     }
+
     if (!allWarnings.isEmpty()) {
+        res.insert("warning", allWarnings.join(QStringLiteral(" ")));
         res.insert("warnings", QJsonArray::fromStringList(allWarnings));
     }
     if (convertedFromLegacy) {
