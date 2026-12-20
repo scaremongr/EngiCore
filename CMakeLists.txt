@@ -523,6 +523,24 @@ if(AICORE_BUILD_TESTS)
     endif()
     add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests -v1 -o -,txt)
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/tst_W1Office.cpp")
+        add_executable(AiCoreW1OfficeTests
+            tests/tst_W1Office.cpp
+        )
+        target_link_libraries(AiCoreW1OfficeTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Gui Qt6::Pdf)
+        if(MSVC)
+            target_compile_options(AiCoreW1OfficeTests PRIVATE /Zc:__cplusplus /utf-8)
+        endif()
+        if(WIN32 AND MSVC AND AICORE_BUILD_SHARED)
+            target_link_libraries(AiCoreW1OfficeTests PRIVATE delayimp)
+            target_link_options(AiCoreW1OfficeTests PRIVATE
+                $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+                $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+            )
+        endif()
+        add_test(NAME AiCoreW1OfficeTests COMMAND AiCoreW1OfficeTests -v1 -o -,txt)
+    endif()
+
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests
             tests/tst_AiDrawingUi.cpp

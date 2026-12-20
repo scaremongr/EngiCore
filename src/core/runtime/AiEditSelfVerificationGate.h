@@ -8,6 +8,7 @@
 #include <QMap>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
 /// Explicit delivery status distinguishing text answers, drafts, partial/waiting runs,
 /// verified deliveries, and errors (P0.2).
@@ -51,9 +52,14 @@ struct AICORE_EXPORT AiEditVerificationOutcome {
 /// Per-target verification record bound to a specific content revision (SHA-256).
 struct AICORE_EXPORT AiTargetVerificationRecord {
     QString targetKey;
+    QString beforeRevision;
     QString revision;
     QString toolName;
     AiEditVerificationOutcome outcome;
+    bool fileExistsAndHashed = false;
+    bool effectiveEditConfirmed = false;
+    bool domainValidatorPassed = false;
+    bool published = false;
     bool stale = false;
     QString staleReason;
     qint64 checkedAtUtcMs = 0;
@@ -70,6 +76,7 @@ public:
     static QString normalizeTargetKey(const QString &rawTarget);
 
     void clear();
+    void recordAssessment(const AiTargetVerificationRecord &record);
     void recordVerification(const QString &targetKey,
                             const QString &revision,
                             const QString &toolName,
@@ -89,6 +96,7 @@ public:
     bool hasAnyFailure() const;
     bool hasAnyStale() const;
     bool hasAnyVerified() const;
+    bool hasAnyUnverifiedDiskOutput() const;
     bool hasClarificationRequired() const;
     QString firstClarificationPrompt() const;
     QList<AiTargetVerificationRecord> failedRecords() const;
@@ -119,8 +127,41 @@ private:
 class AICORE_EXPORT AiEditSelfVerificationGate
 {
 public:
+    using ExternalGateFn = std::function<AiEditVerificationOutcome(
+        const QString &toolName,
+        const QJsonObject &normArgs,
+        const QJsonObject &rawToolResult)>;
+
     static AiEditVerificationOutcome verifyEdit(const AiEditVerificationSpec &spec);
     static QString computeFileSha256Hex(const QString &filePath);
+
+    /// Detects explicit no-op indicators or contradictory flags (e.g. edited=true + no_effective_changes=true
+    /// or edited=true + replacements_applied=0).
+    static bool hasNoEffectiveChangesOrConflict(const QString &toolName,
+                                                const QJsonObject &normArgs,
+                                                const QJsonObject &resObj,
+                                                QString *statusOut = nullptr,
+                                                QString *detailOut = nullptr);
+
+    static QString extractTargetPathForTool(const QString &toolName,
+                                            const QString &callId,
+                                            const QJsonObject &normArgs,
+                                            const QJsonObject &rawToolResult);
+
+    static QStringList extractUpstreamDependencyPaths(const QString &targetKey,
+                                                      const QJsonObject &normArgs);
+
+    /// Unified per-target/revision delivery assessment shared by UI, Core, and Eval.
+    /// Separates file existence & hash, effective edit confirmation, domain validation, and publication.
+    static AiTargetVerificationRecord assessMutatingToolResult(
+        const QString &toolName,
+        const QString &callId,
+        const QJsonObject &normArgs,
+        const QJsonObject &rawToolResult,
+        const QString &beforeTargetSha256,
+        bool wasStaged,
+        const ExternalGateFn &externalGate = {},
+        qint64 checkedAtUtcMs = 0);
 };
 
 #endif // AIEDITSELFVERIFICATIONGATE_H

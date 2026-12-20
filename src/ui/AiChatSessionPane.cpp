@@ -6375,8 +6375,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         }
 
         const QJsonObject editObj = editRes.value("result").toObject();
-        const bool noEffective = editObj.value("no_effective_changes").toBool(false) ||
-                                 !editObj.value("saved").toBool(true);
+        const bool noEffective = AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            tc.name, tc.arguments, editObj);
         const QString outPath = noEffective ? QString() : editObj.value("output_path").toString();
         const QString srcDraftPath = tc.arguments.value("file_path").toString().trimmed();
         const int existingChainIdx = !srcDraftPath.isEmpty()
@@ -9538,8 +9538,10 @@ void AiChatSessionPane::submitDrawingMarkupSubmission(const AiDrawingMarkupSubmi
     mTransientDegenerateRetryCount = 0;
     mTurnLoopAdvisoryReminders.clear();
     mTurnVerificationLedger.clear();
+    mTurnPreToolTargetSha.clear();
     mTurnHadMutationAttempt = false;
     mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
+    mLastDeliveryReason.clear();
     mConsecutiveChoiceErrors = 0;
     mLastToolCallSig.clear();
     mConsecutiveIdenticalToolCalls = 0;
@@ -10962,8 +10964,10 @@ void AiChatSessionPane::onSendClicked()
     mTransientDegenerateRetryCount = 0;
     mTurnLoopAdvisoryReminders.clear();
     mTurnVerificationLedger.clear();
+    mTurnPreToolTargetSha.clear();
     mTurnHadMutationAttempt = false;
     mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
+    mLastDeliveryReason.clear();
     mConsecutiveChoiceErrors = 0;
     mLastToolCallSig.clear();
     mConsecutiveIdenticalToolCalls = 0;
@@ -12361,6 +12365,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             mTurnHadMutationAttempt,
             false,
             &deliveryReason);
+        mLastDeliveryReason = deliveryReason;
         if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
             QStringList details;
             for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
@@ -12392,7 +12397,10 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             QString runnerLabel = tr("Готов");
             if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) runnerLabel = tr("Ошибка проверки");
             else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) runnerLabel = tr("Частичный результат");
-            else if (mLastDeliveryStatus == AiRunDeliveryStatus::Draft) runnerLabel = tr("Черновик");
+            else if (mLastDeliveryStatus == AiRunDeliveryStatus::Draft)
+                runnerLabel = mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()
+                    ? tr("Черновик (без доменной проверки)")
+                    : tr("Черновик");
             else if (mLastDeliveryStatus == AiRunDeliveryStatus::Waiting) runnerLabel = tr("Ожидание");
             else if (mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery) runnerLabel = tr("Подтверждено");
             mAgentTelemetryBar->updateRunnerState(runnerLabel, false);
@@ -12449,6 +12457,17 @@ void AiChatSessionPane::runNextPendingToolCall()
     }
 
     const AiToolCall tc = mPendingToolCalls[mPendingToolIndex++];
+    {
+        const QString prePath = AiEditSelfVerificationGate::extractTargetPathForTool(
+            tc.name, tc.id, tc.arguments, QJsonObject{});
+        if (prePath.contains(QLatin1Char('/')) || prePath.contains(QLatin1Char('\\')) ||
+            (prePath.size() >= 3 && prePath[1] == QLatin1Char(':'))) {
+            const QString sha = AiEditSelfVerificationGate::computeFileSha256Hex(prePath);
+            if (!sha.isEmpty()) {
+                mTurnPreToolTargetSha.insert(tc.id, sha);
+            }
+        }
+    }
 
     // If model emitted malformed/truncated JSON arguments, report explicitly instead of silently executing `{}`
     if (tc.argumentsParseFailed) {
@@ -12986,8 +13005,8 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                     const int targetProjectId = tc.arguments.value("target_project_id").toInt(
                         tc.arguments.value("upload_to_project").toBool(false) ? tc.arguments.value("project_id").toInt(0) : 0);
                     const QJsonObject genObj = finalRes.value("result").toObject();
-                    const bool noEffective = genObj.value("no_effective_changes").toBool(false) ||
-                                             !genObj.value("saved").toBool(true);
+                    const bool noEffective = AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+                        tc.name, tc.arguments, genObj);
                     QString outPath = noEffective ? QString() : genObj.value("output_path").toString();
                     if (!noEffective && outPath.isEmpty()) outPath = genObj.value("booklet_pdf_path").toString();
                     if (!noEffective && outPath.isEmpty()) outPath = genObj.value("file_path").toString();
@@ -13549,45 +13568,24 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
     mToolLogs.append(logEntry);
     appendToolLogNote(logIdx);
 
-    // P0.2: per-target/revision verification ledger (independent of LLM prose)
+    // P0.2 / W1-DELIVERY: per-target/revision verification ledger (independent of LLM prose)
     {
         const bool wasDenied = toolResult.value(QStringLiteral("denied")).toBool(false);
         const bool isMutating = !mService || !mService->isReadOnlyToolCall(tc.name, tc.arguments);
-        QString ledgerTarget = resObjForLog.value(QStringLiteral("output_path")).toString().trimmed();
-        if (ledgerTarget.isEmpty()) ledgerTarget = resObjForLog.value(QStringLiteral("pdf_album_path")).toString().trimmed();
-        if (ledgerTarget.isEmpty()) ledgerTarget = resObjForLog.value(QStringLiteral("output_pdf")).toString().trimmed();
-        if (ledgerTarget.isEmpty()) ledgerTarget = tc.arguments.value(QStringLiteral("output_path")).toString().trimmed();
-        if (ledgerTarget.isEmpty()) ledgerTarget = tc.arguments.value(QStringLiteral("output_pdf")).toString().trimmed();
-        if (ledgerTarget.isEmpty()) ledgerTarget = tc.arguments.value(QStringLiteral("file_path")).toString().trimmed();
-        if (ledgerTarget.isEmpty()) ledgerTarget = QStringLiteral("%1#%2").arg(tc.name, tc.id);
+        const QString beforeSha = mTurnPreToolTargetSha.take(tc.id);
 
-        if (!wasStaged && !wasDenied && isMutating) {
+        if (!wasDenied && isMutating) {
             mTurnHadMutationAttempt = true;
-            if (!ok) {
-                mTurnVerificationLedger.recordToolFailure(
-                    ledgerTarget, tc.name, QStringLiteral("tool_failed"),
-                    toolResult.value(QStringLiteral("error")).toString());
-            } else if (QFileInfo::exists(ledgerTarget) && QFileInfo(ledgerTarget).size() > 0) {
-                AiEditVerificationOutcome ver;
-                ver.passed = true;
-                ver.status = QStringLiteral("verified");
-                ver.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(ledgerTarget);
-                ver.verifiedChecks << QStringLiteral("output_file_exists_sha256");
-                mTurnVerificationLedger.recordVerification(ledgerTarget, ver.afterSha256, tc.name, ver);
-
-                const QString srcFile = tc.arguments.value(QStringLiteral("file_path")).toString().trimmed();
-                if (!srcFile.isEmpty() && AiTargetVerificationLedger::normalizeTargetKey(srcFile) !=
-                                              AiTargetVerificationLedger::normalizeTargetKey(ledgerTarget)) {
-                    mTurnVerificationLedger.registerDependency(ledgerTarget, srcFile);
-                }
-                for (const QJsonValue &dv : tc.arguments.value(QStringLiteral("drawings")).toArray()) {
-                    const QString dp = dv.isObject()
-                        ? dv.toObject().value(QStringLiteral("file_path")).toString().trimmed()
-                        : dv.toString().trimmed();
-                    if (!dp.isEmpty()) {
-                        mTurnVerificationLedger.registerDependency(ledgerTarget, dp);
-                    }
-                }
+            const AiTargetVerificationRecord rec = AiEditSelfVerificationGate::assessMutatingToolResult(
+                tc.name, tc.id, tc.arguments, toolResult, beforeSha, wasStaged);
+            mTurnVerificationLedger.recordAssessment(rec);
+            for (const QString &dep : AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, tc.arguments)) {
+                mTurnVerificationLedger.registerDependency(rec.targetKey, dep);
+            }
+            if (ok && !wasStaged && !rec.outcome.passed &&
+                rec.outcome.status != QLatin1String("unverified_disk_output") &&
+                rec.outcome.status != QLatin1String("staged_draft")) {
+                toolResult.insert(QStringLiteral("verification"), rec.outcome.toJson());
             }
         }
     }

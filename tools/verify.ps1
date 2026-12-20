@@ -332,13 +332,15 @@ function Test-AiCoreConfiguration {
         'testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout',
         'testCadx01Universal2dQualityInvariants',
         'testBench01To03CadHardMultiviewSurgicalEditAndPresets',
-        'testOrch03BenchHouseVerticalSliceEvalAndScoring'
+        'testOrch03BenchHouseVerticalSliceEvalAndScoring',
+        'testW1DeliveryCoreAndEvalTruthfulness'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
         $coreSlots += 'testB07ChangeRegisterUiWorkflowWithoutChat'
         $coreSlots += 'testOff12PlanReviewAsyncWordVisualDiff'
         $coreSlots += 'testAg02ChatSessionPaneSafeDetachOnClose'
+        $coreSlots += 'testW1DeliveryClientTruthfulnessAcrossUiCoreEval'
     }
 
     $log = Join-Path $logs "$BuildDir.txt"
@@ -360,7 +362,8 @@ function Test-AiCoreConfiguration {
         'testF05ContractCompatibilitySchemasAndLegacyFixtures',
         'testAg01RecordedTransportAndReplayScenarios',
         'testApp05OfficeChatToolsRedlineExcelPdfAndVolume',
-        'testApp06DynamicSnapsF02RevisionXclipAndEllipticIntervals'
+        'testApp06DynamicSnapsF02RevisionXclipAndEllipticIntervals',
+        'testW1DeliveryFileBoundaryInputDirAndStylePaths'
     )
     $contractLog = Join-Path $logs "${BuildDir}_contracts.txt"
     $contractProgram = Join-Path $build 'bin\Release\AiCoreContractTests.exe'
@@ -463,6 +466,18 @@ function Test-AiCoreConfiguration {
     $twinLog = Join-Path $logs "${BuildDir}_twin.txt"
     $twinProgram = Join-Path $build 'bin\Release\AiCoreTwinTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_twin" -Executable $twinProgram -LogPath $twinLog -RequiredSlots $twinSlots
+
+    $w1OfficeSrc = Join-Path $root 'tests\tst_W1Office.cpp'
+    if (Test-Path -LiteralPath $w1OfficeSrc) {
+        $w1OfficeMatches = [regex]::Matches((Get-Content -LiteralPath $w1OfficeSrc -Raw -Encoding UTF8), '\bvoid\s+(test[A-Za-z0-9_]+)\s*\(\s*\)')
+        $w1OfficeSlots = @($w1OfficeMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        if ($w1OfficeSlots.Count -eq 0) {
+            throw "No QTest slots found in $w1OfficeSrc"
+        }
+        $w1OfficeLog = Join-Path $logs "${BuildDir}_w1_office.txt"
+        $w1OfficeProgram = Join-Path $build 'bin\Release\AiCoreW1OfficeTests.exe'
+        Run-MandatoryQTest -StepName "${prefix}_qtest_w1_office" -Executable $w1OfficeProgram -LogPath $w1OfficeLog -RequiredSlots $w1OfficeSlots
+    }
 
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {

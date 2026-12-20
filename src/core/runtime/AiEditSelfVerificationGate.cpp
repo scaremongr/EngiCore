@@ -1,6 +1,9 @@
 #include "AiEditSelfVerificationGate.h"
 #include "AiDwgEngine.h"
+#include "AiOoxmlArchive.h"
+#include "documents/AiOoxmlPackage.h"
 #include "documents/AiWordDocumentModel.h"
+#include "twin/AiBuildingIr.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -9,6 +12,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLibrary>
+#include <QPdfDocument>
+#include <QSet>
 
 QString aiRunDeliveryStatusToString(AiRunDeliveryStatus status)
 {
@@ -57,9 +63,14 @@ QJsonObject AiTargetVerificationRecord::toJson() const
 {
     return QJsonObject{
         {QStringLiteral("target_key"), targetKey},
+        {QStringLiteral("before_revision"), beforeRevision},
         {QStringLiteral("revision"), revision},
         {QStringLiteral("tool_name"), toolName},
         {QStringLiteral("outcome"), outcome.toJson()},
+        {QStringLiteral("file_exists_and_hashed"), fileExistsAndHashed},
+        {QStringLiteral("effective_edit_confirmed"), effectiveEditConfirmed},
+        {QStringLiteral("domain_validator_passed"), domainValidatorPassed},
+        {QStringLiteral("published"), published},
         {QStringLiteral("stale"), stale},
         {QStringLiteral("stale_reason"), staleReason},
         {QStringLiteral("checked_at_utc_ms"), checkedAtUtcMs}
@@ -70,9 +81,15 @@ AiTargetVerificationRecord AiTargetVerificationRecord::fromJson(const QJsonObjec
 {
     AiTargetVerificationRecord rec;
     rec.targetKey = obj.value(QStringLiteral("target_key")).toString();
+    rec.beforeRevision = obj.value(QStringLiteral("before_revision")).toString();
     rec.revision = obj.value(QStringLiteral("revision")).toString();
     rec.toolName = obj.value(QStringLiteral("tool_name")).toString();
     rec.outcome = AiEditVerificationOutcome::fromJson(obj.value(QStringLiteral("outcome")).toObject());
+    const bool legacyPassed = rec.outcome.passed;
+    rec.fileExistsAndHashed = obj.value(QStringLiteral("file_exists_and_hashed")).toBool(legacyPassed && !rec.revision.isEmpty());
+    rec.effectiveEditConfirmed = obj.value(QStringLiteral("effective_edit_confirmed")).toBool(legacyPassed);
+    rec.domainValidatorPassed = obj.value(QStringLiteral("domain_validator_passed")).toBool(legacyPassed);
+    rec.published = obj.value(QStringLiteral("published")).toBool(false);
     rec.stale = obj.value(QStringLiteral("stale")).toBool(false);
     rec.staleReason = obj.value(QStringLiteral("stale_reason")).toString();
     rec.checkedAtUtcMs = static_cast<qint64>(obj.value(QStringLiteral("checked_at_utc_ms")).toDouble(0));
@@ -115,28 +132,21 @@ void AiTargetVerificationLedger::clear()
     mDerivedMtimeAtBind.clear();
 }
 
-void AiTargetVerificationLedger::recordVerification(const QString &targetKey,
-                                                    const QString &revision,
-                                                    const QString &toolName,
-                                                    const AiEditVerificationOutcome &outcome,
-                                                    qint64 checkedAtUtcMs)
+void AiTargetVerificationLedger::recordAssessment(const AiTargetVerificationRecord &record)
 {
-    const QString normKey = normalizeTargetKey(targetKey);
+    const QString normKey = normalizeTargetKey(record.targetKey);
     if (normKey.isEmpty()) {
         return;
     }
-    AiTargetVerificationRecord rec;
+    AiTargetVerificationRecord rec = record;
     rec.targetKey = normKey;
-    rec.revision = revision;
-    rec.toolName = toolName;
-    rec.outcome = outcome;
-    rec.stale = false;
-    rec.staleReason.clear();
-    rec.checkedAtUtcMs = checkedAtUtcMs > 0 ? checkedAtUtcMs : QDateTime::currentMSecsSinceEpoch();
+    if (rec.checkedAtUtcMs <= 0) {
+        rec.checkedAtUtcMs = QDateTime::currentMSecsSinceEpoch();
+    }
     mByTarget.insert(normKey, rec);
 
-    // If this target is a derived output and was freshly re-verified, refresh dependency baseline timestamps/hashes.
-    if (outcome.passed) {
+    // Only a passed, domain-validated, non-stale target refreshes dependency baselines.
+    if (rec.outcome.passed && rec.domainValidatorPassed && !rec.stale) {
         if (looksLikeFilePath(normKey)) {
             const QFileInfo dfi(normKey);
             if (dfi.exists()) {
@@ -155,6 +165,27 @@ void AiTargetVerificationLedger::recordVerification(const QString &targetKey,
             }
         }
     }
+}
+
+void AiTargetVerificationLedger::recordVerification(const QString &targetKey,
+                                                    const QString &revision,
+                                                    const QString &toolName,
+                                                    const AiEditVerificationOutcome &outcome,
+                                                    qint64 checkedAtUtcMs)
+{
+    AiTargetVerificationRecord rec;
+    rec.targetKey = targetKey;
+    rec.beforeRevision = outcome.beforeSha256;
+    rec.revision = revision;
+    rec.toolName = toolName;
+    rec.outcome = outcome;
+    rec.fileExistsAndHashed = !revision.isEmpty();
+    rec.effectiveEditConfirmed = outcome.passed;
+    rec.domainValidatorPassed = outcome.passed;
+    rec.stale = false;
+    rec.staleReason.clear();
+    rec.checkedAtUtcMs = checkedAtUtcMs;
+    recordAssessment(rec);
 }
 
 void AiTargetVerificationLedger::recordToolFailure(const QString &targetKey,
@@ -271,7 +302,9 @@ bool AiTargetVerificationLedger::isEmpty() const
 bool AiTargetVerificationLedger::hasAnyFailure() const
 {
     for (const auto &rec : mByTarget) {
-        if (!rec.outcome.passed) {
+        if (!rec.outcome.passed &&
+            rec.outcome.status != QLatin1String("unverified_disk_output") &&
+            rec.outcome.status != QLatin1String("staged_draft")) {
             return true;
         }
     }
@@ -291,7 +324,19 @@ bool AiTargetVerificationLedger::hasAnyStale() const
 bool AiTargetVerificationLedger::hasAnyVerified() const
 {
     for (const auto &rec : mByTarget) {
-        if (rec.outcome.passed && !rec.stale) {
+        if (rec.outcome.passed && rec.domainValidatorPassed && !rec.stale) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AiTargetVerificationLedger::hasAnyUnverifiedDiskOutput() const
+{
+    for (const auto &rec : mByTarget) {
+        if (rec.fileExistsAndHashed && rec.effectiveEditConfirmed &&
+            !rec.domainValidatorPassed && !rec.stale &&
+            rec.outcome.status == QLatin1String("unverified_disk_output")) {
             return true;
         }
     }
@@ -392,8 +437,16 @@ AiRunDeliveryStatus AiTargetVerificationLedger::classifyDeliveryStatus(
         return AiRunDeliveryStatus::Error;
     }
     if (ledger.hasAnyVerified()) {
+        if (ledger.hasAnyUnverifiedDiskOutput()) {
+            setReason(QStringLiteral("partial_verified_with_unverified_output"));
+            return AiRunDeliveryStatus::PartialResult;
+        }
         setReason(QStringLiteral("all_targets_verified"));
         return AiRunDeliveryStatus::VerifiedDelivery;
+    }
+    if (ledger.hasAnyUnverifiedDiskOutput()) {
+        setReason(QStringLiteral("unverified_disk_output"));
+        return AiRunDeliveryStatus::Draft;
     }
     if (hadAnyMutationAttempt && !hasStagedUnappliedDraft) {
         setReason(QStringLiteral("mutated_without_verification"));
@@ -588,4 +641,521 @@ AiEditVerificationOutcome AiEditSelfVerificationGate::verifyEdit(const AiEditVer
     out.status = QStringLiteral("clarification_required");
     out.clarificationPrompt = QStringLiteral("Неизвестный домен самопроверки: '%1'.").arg(spec.domain);
     return out;
+}
+
+namespace {
+
+bool isEditLikeToolName(const QString &toolName)
+{
+    return toolName == QLatin1String("edit_word_document") ||
+           toolName == QLatin1String("edit_excel_document") ||
+           toolName == QLatin1String("replace_dwg_text") ||
+           toolName == QLatin1String("edit_dwg_attributes") ||
+           toolName == QLatin1String("modify_dwg_geometry") ||
+           toolName == QLatin1String("fix_dwg_layers") ||
+           toolName == QLatin1String("review_word_document");
+}
+
+bool readFileHeadBytes(const QString &filePath, int maxBytes, QByteArray &out)
+{
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    out = f.read(maxBytes);
+    return !out.isEmpty();
+}
+
+void runBuiltInDomainValidator(const QString &toolName,
+                               const QString &targetPath,
+                               const QJsonObject &resObj,
+                               AiTargetVerificationRecord &rec)
+{
+    const QString ext = QFileInfo(targetPath).suffix().toLower();
+    const QString fileNameLow = QFileInfo(targetPath).fileName().toLower();
+
+    if (ext == QLatin1String("docx")) {
+        AiWordDocumentModel model;
+        QString loadErr;
+        if (!AiWordDocumentModel::loadFromFile(targetPath, model, &loadErr)) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << (loadErr.isEmpty() ? QStringLiteral("docx_parse_failed") : loadErr);
+            return;
+        }
+        rec.outcome.verifiedChecks << QStringLiteral("docx_structure_valid");
+        if (!model.complete) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("clarification_required");
+            rec.outcome.clarificationPrompt = QStringLiteral("Проверка структуры DOCX выполнена не полностью.");
+            return;
+        }
+        rec.domainValidatorPassed = true;
+        rec.outcome.passed = true;
+        rec.outcome.status = QStringLiteral("verified");
+        return;
+    }
+
+    if (ext == QLatin1String("xlsx")) {
+        AiOoxmlPackage pkg;
+        QString loadErr;
+        if (!pkg.open(targetPath, AiOoxmlArchive::effectiveDefaultLimits(), &loadErr) ||
+            !pkg.hasPart(QStringLiteral("xl/workbook.xml"))) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << (loadErr.isEmpty() ? QStringLiteral("xlsx_ooxml_invalid") : loadErr);
+            return;
+        }
+        rec.domainValidatorPassed = true;
+        rec.outcome.passed = true;
+        rec.outcome.status = QStringLiteral("verified");
+        rec.outcome.verifiedChecks << QStringLiteral("xlsx_ooxml_valid");
+        return;
+    }
+
+    if (ext == QLatin1String("pdf")) {
+        QByteArray head;
+        if (!readFileHeadBytes(targetPath, 16, head) || !head.startsWith("%PDF-")) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("pdf_header_invalid");
+            return;
+        }
+#ifdef QT_DEBUG
+        const QString pdfDllName = QStringLiteral("Qt6Pdfd");
+#else
+        const QString pdfDllName = QStringLiteral("Qt6Pdf");
+#endif
+        QLibrary pdfLib(pdfDllName);
+        if (!pdfLib.load()) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("unverified_disk_output");
+            rec.outcome.verifiedChecks << QStringLiteral("pdf_header_present");
+            rec.outcome.failedChecks << QStringLiteral("pdf_validator_unavailable");
+            return;
+        }
+        QPdfDocument pdf;
+        if (pdf.load(targetPath) != QPdfDocument::Error::None || pdf.pageCount() <= 0) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("pdf_parse_failed_or_empty");
+            return;
+        }
+        const int reportedPages = resObj.value(QStringLiteral("pages_count")).toInt(
+            resObj.value(QStringLiteral("total_pages")).toInt(0));
+        if (reportedPages > 0 && pdf.pageCount() != reportedPages) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("pdf_page_count_mismatch:%1!=%2")
+                                            .arg(pdf.pageCount()).arg(reportedPages);
+            return;
+        }
+        rec.domainValidatorPassed = true;
+        rec.outcome.passed = true;
+        rec.outcome.status = QStringLiteral("verified");
+        rec.outcome.verifiedChecks << QStringLiteral("pdf_document_valid:%1").arg(pdf.pageCount());
+        return;
+    }
+
+    if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
+        QByteArray head;
+        if (!readFileHeadBytes(targetPath, 256, head)) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("dwg_read_failed");
+            return;
+        }
+        const bool magicOk = (ext == QLatin1String("dwg"))
+            ? head.startsWith("AC10")
+            : (head.contains("SECTION") || head.contains("section"));
+        if (!magicOk) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("dwg_header_invalid");
+            return;
+        }
+        // NEVER treat quality_report.score alone as domain proof!
+        if (resObj.value(QStringLiteral("verification")).toObject().value(QStringLiteral("passed")).toBool(false)) {
+            rec.domainValidatorPassed = true;
+            rec.outcome.passed = true;
+            rec.outcome.status = QStringLiteral("verified");
+            rec.outcome.verifiedChecks << QStringLiteral("dwg_verification_passed");
+            return;
+        }
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("unverified_disk_output");
+            rec.outcome.verifiedChecks << QStringLiteral("dwg_header_present");
+            return;
+        }
+        const QJsonObject summaryRes = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), targetPath},
+            {QStringLiteral("view"), QStringLiteral("summary")}
+        });
+        if (!summaryRes.value(QStringLiteral("ok")).toBool(false)) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("dwg_inspect_failed");
+            return;
+        }
+        rec.domainValidatorPassed = true;
+        rec.outcome.passed = true;
+        rec.outcome.status = QStringLiteral("verified");
+        rec.outcome.verifiedChecks << QStringLiteral("dwg_structure_valid");
+        return;
+    }
+
+    if (ext == QLatin1String("json") &&
+        (toolName == QLatin1String("save_project_twin") ||
+         toolName == QLatin1String("extract_twin_from_dwg") ||
+         fileNameLow.contains(QStringLiteral("project_twin")))) {
+        AiBuildingIr ir;
+        QString loadErr;
+        if (!AiBuildingIr::loadFromFile(targetPath, ir, &loadErr) || !ir.validate().ok) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << (loadErr.isEmpty() ? QStringLiteral("twin_ir_invalid") : loadErr);
+            return;
+        }
+        rec.domainValidatorPassed = true;
+        rec.outcome.passed = true;
+        rec.outcome.status = QStringLiteral("verified");
+        rec.outcome.verifiedChecks << QStringLiteral("twin_ir_valid");
+        return;
+    }
+
+    if (ext == QLatin1String("ifc")) {
+        QFile f(targetPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("ifc_read_failed");
+            return;
+        }
+        const QByteArray bytes = f.readAll();
+        if (!bytes.contains("ISO-10303-21;") || !bytes.contains("DATA;") || !bytes.contains("END-ISO-10303-21;")) {
+            rec.domainValidatorPassed = false;
+            rec.outcome.passed = false;
+            rec.outcome.status = QStringLiteral("rejected_corrupt_output");
+            rec.outcome.failedChecks << QStringLiteral("ifc_step_invalid");
+            return;
+        }
+        rec.domainValidatorPassed = true;
+        rec.outcome.passed = true;
+        rec.outcome.status = QStringLiteral("verified");
+        rec.outcome.verifiedChecks << QStringLiteral("ifc_step_valid");
+        return;
+    }
+
+    // No domain validator for this file type: file existence & SHA-256 alone MUST NOT become VerifiedDelivery.
+    rec.domainValidatorPassed = false;
+    rec.outcome.passed = false;
+    rec.outcome.status = QStringLiteral("unverified_disk_output");
+    rec.outcome.verifiedChecks << QStringLiteral("file_exists_sha256");
+}
+
+} // namespace
+
+bool AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(const QString &toolName,
+                                                                 const QJsonObject &normArgs,
+                                                                 const QJsonObject &resObj,
+                                                                 QString *statusOut,
+                                                                 QString *detailOut)
+{
+    auto report = [&](const QString &status, const QString &detail) -> bool {
+        if (statusOut) *statusOut = status;
+        if (detailOut) *detailOut = detail;
+        return true;
+    };
+
+    const bool hasNoEff = resObj.contains(QStringLiteral("no_effective_changes"));
+    const bool noEff = resObj.value(QStringLiteral("no_effective_changes")).toBool(false);
+    const bool hasEdited = resObj.contains(QStringLiteral("edited"));
+    const bool edited = resObj.value(QStringLiteral("edited")).toBool(false);
+    const bool hasSaved = resObj.contains(QStringLiteral("saved"));
+    const bool saved = resObj.value(QStringLiteral("saved")).toBool(true);
+    const bool hasRepApplied = resObj.contains(QStringLiteral("replacements_applied"));
+    const int repApplied = resObj.value(QStringLiteral("replacements_applied")).toInt(-1);
+    const bool hasEntMod = resObj.contains(QStringLiteral("entities_modified"));
+    const int entMod = resObj.value(QStringLiteral("entities_modified")).toInt(-1);
+
+    // 1. Contradictory flags are never trusted as a valid edit!
+    if (hasEdited && edited && hasNoEff && noEff) {
+        return report(QStringLiteral("rejected_conflicting_flags"),
+                      QStringLiteral("conflicting_flags:edited=true_and_no_effective_changes=true"));
+    }
+    if (hasEdited && edited && hasSaved && !saved) {
+        return report(QStringLiteral("rejected_conflicting_flags"),
+                      QStringLiteral("conflicting_flags:edited=true_and_saved=false"));
+    }
+    if (hasSaved && saved && hasNoEff && noEff) {
+        return report(QStringLiteral("rejected_conflicting_flags"),
+                      QStringLiteral("conflicting_flags:saved=true_and_no_effective_changes=true"));
+    }
+    if (hasEdited && edited && hasRepApplied && repApplied == 0) {
+        return report(QStringLiteral("rejected_conflicting_flags"),
+                      QStringLiteral("conflicting_flags:edited=true_and_replacements_applied=0"));
+    }
+    if (hasEdited && edited && hasEntMod && entMod == 0) {
+        return report(QStringLiteral("rejected_conflicting_flags"),
+                      QStringLiteral("conflicting_flags:edited=true_and_entities_modified=0"));
+    }
+
+    // 2. Explicit zero-effect / unsaved flags
+    if (hasNoEff && noEff) {
+        return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("no_effective_changes=true"));
+    }
+    if (hasSaved && !saved) {
+        return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("saved=false"));
+    }
+    if (hasEdited && !edited) {
+        return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("edited=false"));
+    }
+
+    // 3. Zero replacements/modifications on edit tools
+    if (isEditLikeToolName(toolName)) {
+        const bool requestedReplace =
+            (normArgs.contains(QStringLiteral("replacements")) && !normArgs.value(QStringLiteral("replacements")).isNull()) ||
+            !normArgs.value(QStringLiteral("old_text")).toString().isEmpty() ||
+            !normArgs.value(QStringLiteral("find_text")).toString().isEmpty() ||
+            normArgs.contains(QStringLiteral("replace_text"));
+        if (hasRepApplied && repApplied == 0 && requestedReplace) {
+            return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("replacements_applied=0"));
+        }
+        if (hasEntMod && entMod == 0 && !resObj.contains(QStringLiteral("entities_created"))) {
+            return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("entities_modified=0"));
+        }
+    }
+
+    return false;
+}
+
+QString AiEditSelfVerificationGate::extractTargetPathForTool(const QString &toolName,
+                                                             const QString &callId,
+                                                             const QJsonObject &normArgs,
+                                                             const QJsonObject &rawToolResult)
+{
+    const QJsonObject resObj = rawToolResult.value(QStringLiteral("result")).toObject();
+    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("pdf_album_path"),
+                             QStringLiteral("booklet_pdf_path"), QStringLiteral("output_pdf"),
+                             QStringLiteral("staged_target_path"), QStringLiteral("output_xlsx"),
+                             QStringLiteral("output_docx"), QStringLiteral("output_dwg"),
+                             QStringLiteral("file_path")}) {
+        const QString v = resObj.value(k).toString().trimmed();
+        if (!v.isEmpty()) return v;
+    }
+    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("output_pdf"),
+                             QStringLiteral("output_xlsx"), QStringLiteral("output_docx"),
+                             QStringLiteral("output_dwg"), QStringLiteral("file_path"),
+                             QStringLiteral("path")}) {
+        const QString v = normArgs.value(k).toString().trimmed();
+        if (!v.isEmpty()) return v;
+    }
+    return QStringLiteral("%1#%2").arg(toolName, callId);
+}
+
+QStringList AiEditSelfVerificationGate::extractUpstreamDependencyPaths(const QString &targetKey,
+                                                                       const QJsonObject &normArgs)
+{
+    QStringList out;
+    const QString normTarget = AiTargetVerificationLedger::normalizeTargetKey(targetKey);
+    QSet<QString> seen;
+    auto addDep = [&](const QString &raw) {
+        const QString trimmed = raw.trimmed();
+        if (trimmed.isEmpty()) return;
+        const QString norm = AiTargetVerificationLedger::normalizeTargetKey(trimmed);
+        if (norm.isEmpty() || norm == normTarget || seen.contains(norm)) return;
+        seen.insert(norm);
+        out.append(trimmed);
+    };
+    addDep(normArgs.value(QStringLiteral("file_path")).toString());
+    addDep(normArgs.value(QStringLiteral("twin_path")).toString());
+    for (const char *arrKey : {"drawings", "sources", "files"}) {
+        for (const QJsonValue &v : normArgs.value(QLatin1String(arrKey)).toArray()) {
+            if (v.isString()) {
+                addDep(v.toString());
+            } else if (v.isObject()) {
+                const QJsonObject o = v.toObject();
+                addDep(o.value(QStringLiteral("file_path")).toString(
+                    o.value(QStringLiteral("path")).toString()));
+            }
+        }
+    }
+    return out;
+}
+
+AiTargetVerificationRecord AiEditSelfVerificationGate::assessMutatingToolResult(
+    const QString &toolName,
+    const QString &callId,
+    const QJsonObject &normArgs,
+    const QJsonObject &rawToolResult,
+    const QString &beforeTargetSha256,
+    bool wasStaged,
+    const ExternalGateFn &externalGate,
+    qint64 checkedAtUtcMs)
+{
+    AiTargetVerificationRecord rec;
+    rec.targetKey = extractTargetPathForTool(toolName, callId, normArgs, rawToolResult);
+    rec.beforeRevision = beforeTargetSha256;
+    rec.toolName = toolName;
+    rec.checkedAtUtcMs = checkedAtUtcMs > 0 ? checkedAtUtcMs : QDateTime::currentMSecsSinceEpoch();
+    rec.outcome.beforeSha256 = beforeTargetSha256;
+
+    const bool toolOk = rawToolResult.value(QStringLiteral("ok")).toBool(false);
+    const QJsonObject resObj = rawToolResult.value(QStringLiteral("result")).toObject();
+
+    // 1. Tool returned ok=false
+    if (!toolOk) {
+        rec.outcome.passed = false;
+        rec.outcome.status = QStringLiteral("tool_failed");
+        const QString errTxt = rawToolResult.value(QStringLiteral("error")).toString().trimmed();
+        rec.outcome.failedChecks << (errTxt.isEmpty() ? QStringLiteral("tool_failed") : errTxt);
+        if (looksLikeFilePath(rec.targetKey) && QFileInfo::exists(rec.targetKey) && QFileInfo(rec.targetKey).size() > 0) {
+            rec.fileExistsAndHashed = true;
+            rec.revision = computeFileSha256Hex(rec.targetKey);
+            rec.outcome.afterSha256 = rec.revision;
+        }
+        return rec;
+    }
+
+    // 2. Conflicting flags or zero-effect no-op (e.g. OMML protected formula with 0 replacements)
+    QString conflictStatus, conflictDetail;
+    if (hasNoEffectiveChangesOrConflict(toolName, normArgs, resObj, &conflictStatus, &conflictDetail)) {
+        rec.outcome.passed = false;
+        rec.outcome.status = conflictStatus;
+        rec.outcome.failedChecks << conflictDetail;
+        rec.effectiveEditConfirmed = false;
+        rec.domainValidatorPassed = false;
+        if (looksLikeFilePath(rec.targetKey) && QFileInfo::exists(rec.targetKey) && QFileInfo(rec.targetKey).size() > 0) {
+            rec.fileExistsAndHashed = true;
+            rec.revision = computeFileSha256Hex(rec.targetKey);
+            rec.outcome.afterSha256 = rec.revision;
+        }
+        return rec;
+    }
+
+    // 3. Partial / strict / requested-upload failure flags inside an ok=true payload
+    //    (A standalone host-bridge notice when NO upload was requested only leaves published=false.)
+    const QString uploadErr = resObj.value(QStringLiteral("upload_error")).toString().trimmed();
+    const bool uploadRequested =
+        normArgs.value(QStringLiteral("upload_to_project")).toBool(false) ||
+        normArgs.value(QStringLiteral("upload_to_db")).toBool(false) ||
+        normArgs.value(QStringLiteral("save_as_new_version")).toBool(false) ||
+        normArgs.value(QStringLiteral("target_project_id")).toInt(0) > 0 ||
+        normArgs.value(QStringLiteral("upload_project_id")).toInt(0) > 0 ||
+        normArgs.value(QStringLiteral("upload_plot_id")).toInt(0) > 0 ||
+        normArgs.value(QStringLiteral("project_id")).toInt(0) > 0;
+    const bool standaloneNoHostUploadNotice =
+        !uploadRequested &&
+        uploadErr.contains(QStringLiteral("автономном режиме"), Qt::CaseInsensitive);
+    if ((!uploadErr.isEmpty() && !standaloneNoHostUploadNotice) ||
+        resObj.value(QStringLiteral("partial")).toBool(false) ||
+        resObj.value(QStringLiteral("strict_failed")).toBool(false) ||
+        resObj.value(QStringLiteral("failed_count")).toInt(0) > 0) {
+        rec.outcome.passed = false;
+        rec.outcome.status = QStringLiteral("partial_tool_result");
+        rec.outcome.failedChecks << (!uploadErr.isEmpty() ? uploadErr : QStringLiteral("partial_or_strict_failure_flag"));
+        rec.domainValidatorPassed = false;
+        if (looksLikeFilePath(rec.targetKey) && QFileInfo::exists(rec.targetKey) && QFileInfo(rec.targetKey).size() > 0) {
+            rec.fileExistsAndHashed = true;
+            rec.revision = computeFileSha256Hex(rec.targetKey);
+            rec.outcome.afterSha256 = rec.revision;
+        }
+        return rec;
+    }
+
+    // 4. Staged drafts are NOT verified deliveries until actually applied
+    if (wasStaged || resObj.value(QStringLiteral("staged_for_review")).toBool(false)) {
+        rec.outcome.passed = false;
+        rec.outcome.status = QStringLiteral("staged_draft");
+        rec.published = false;
+        if (looksLikeFilePath(rec.targetKey) && QFileInfo::exists(rec.targetKey) && QFileInfo(rec.targetKey).size() > 0) {
+            rec.fileExistsAndHashed = true;
+            rec.revision = computeFileSha256Hex(rec.targetKey);
+            rec.outcome.afterSha256 = rec.revision;
+            rec.outcome.verifiedChecks << QStringLiteral("staged_file_exists_sha256");
+        }
+        return rec;
+    }
+
+    // 5. External domain gate (used by Core callers / tests providing custom verification)
+    if (externalGate) {
+        const AiEditVerificationOutcome gateOut = externalGate(toolName, normArgs, rawToolResult);
+        rec.outcome = gateOut;
+        if (rec.outcome.beforeSha256.isEmpty()) rec.outcome.beforeSha256 = beforeTargetSha256;
+        const QString rev = !gateOut.afterSha256.isEmpty()
+            ? gateOut.afterSha256
+            : (looksLikeFilePath(rec.targetKey) ? computeFileSha256Hex(rec.targetKey) : QString());
+        rec.revision = rev;
+        rec.fileExistsAndHashed = !rev.isEmpty();
+        rec.effectiveEditConfirmed = gateOut.passed && (beforeTargetSha256.isEmpty() || rev != beforeTargetSha256 || !isEditLikeToolName(toolName));
+        rec.domainValidatorPassed = gateOut.passed;
+        rec.published = gateOut.passed &&
+                        (resObj.value(QStringLiteral("db_modified")).toBool(false) ||
+                         resObj.value(QStringLiteral("published")).toBool(false)) &&
+                        uploadErr.isEmpty();
+        return rec;
+    }
+
+    // 6. File existence & SHA-256 check
+    if (!looksLikeFilePath(rec.targetKey)) {
+        rec.outcome.passed = false;
+        rec.outcome.status = QStringLiteral("unverified_disk_output");
+        rec.outcome.failedChecks << QStringLiteral("non_file_target");
+        return rec;
+    }
+    const QFileInfo fi(rec.targetKey);
+    if (!fi.exists() || fi.size() <= 0) {
+        rec.fileExistsAndHashed = false;
+        rec.effectiveEditConfirmed = false;
+        rec.domainValidatorPassed = false;
+        rec.outcome.passed = false;
+        rec.outcome.status = QStringLiteral("rejected_missing_output");
+        rec.outcome.failedChecks << QStringLiteral("output_file_missing_or_empty");
+        return rec;
+    }
+
+    rec.fileExistsAndHashed = true;
+    rec.revision = computeFileSha256Hex(rec.targetKey);
+    rec.outcome.afterSha256 = rec.revision;
+    rec.outcome.verifiedChecks << QStringLiteral("output_file_exists_sha256");
+
+    // 7. Actual edit confirmation when target existed before the tool call
+    const QString normBeforePath = AiTargetVerificationLedger::normalizeTargetKey(
+        normArgs.value(QStringLiteral("file_path")).toString());
+    const QString normTargetPath = AiTargetVerificationLedger::normalizeTargetKey(rec.targetKey);
+    const bool inPlaceTarget = !normBeforePath.isEmpty() && normBeforePath == normTargetPath;
+    if (!beforeTargetSha256.isEmpty() && beforeTargetSha256 == rec.revision &&
+        (inPlaceTarget || isEditLikeToolName(toolName))) {
+        rec.effectiveEditConfirmed = false;
+        rec.domainValidatorPassed = false;
+        rec.outcome.passed = false;
+        rec.outcome.status = QStringLiteral("rejected_zero_effect");
+        rec.outcome.failedChecks << QStringLiteral("sha256_unchanged_on_disk");
+        return rec;
+    }
+    rec.effectiveEditConfirmed = true;
+
+    // 8. Built-in domain validation (never turns ok / size>0 / quality_report.score alone into proof!)
+    runBuiltInDomainValidator(toolName, rec.targetKey, resObj, rec);
+
+    // 9. Publication flag (separate from local disk verification)
+    rec.published = rec.outcome.passed && rec.domainValidatorPassed &&
+                    (resObj.value(QStringLiteral("db_modified")).toBool(false) ||
+                     resObj.value(QStringLiteral("published")).toBool(false)) &&
+                    uploadErr.isEmpty();
+    return rec;
 }

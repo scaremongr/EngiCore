@@ -2,6 +2,7 @@
 #include "AiToolCancellation.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -147,7 +148,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
 
     static const char *const kTopReadKeys[] = {
         "file_path", "twin_path", "input_path", "file_path_old", "file_path_new",
-        "file_old", "file_new", "folder_path", "template_path",
+        "file_old", "file_new", "folder_path", "input_dir", "template_path",
         "base_file_path", "library_path", "organization_logo_path",
         "accoreconsole_path", "las_path", "plot_style_path", "lin_file_path", "lin_path"
     };
@@ -184,7 +185,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
                 addPathIfNonEmpty(readsOut, itemPrefix, v.toString(), false);
             } else if (v.isObject()) {
                 const QJsonObject itemObj = v.toObject();
-                for (const char *pk : {"file_path", "path", "input_path"}) {
+                for (const char *pk : {"file_path", "path", "input_path", "plot_style_path"}) {
                     const QString pKey = QLatin1String(pk);
                     if (itemObj.value(pKey).isString()) {
                         addPathIfNonEmpty(readsOut, itemPrefix + QLatin1Char('.') + pKey,
@@ -195,8 +196,12 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         }
     }
 
-    for (const char *strArrKey : {"library_paths", "xref_search_dirs"}) {
+    for (const char *strArrKey : {"library_paths", "xref_search_dirs", "style_search_paths"}) {
         const QString k = QLatin1String(strArrKey);
+        if (obj.value(k).isString()) {
+            addPathIfNonEmpty(readsOut, fieldKey(k), obj.value(k).toString(), false);
+            continue;
+        }
         if (!obj.value(k).isArray()) continue;
         const QJsonArray arr = obj.value(k).toArray();
         for (int i = 0; i < arr.size(); ++i) {
@@ -851,6 +856,57 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
                     "Входной путь «%1» (поле «%2») выходит за пределы разрешённых источников чтения.")
                     .arg(entry.rawPath, entry.fieldPath);
                 return res;
+            }
+        }
+
+        const bool isDirPolicyField =
+            entry.fieldPath == QLatin1String("input_dir") ||
+            entry.fieldPath.startsWith(QLatin1String("style_search_paths")) ||
+            (toolName == QLatin1String("publish_dwg_album") && entry.fieldPath == QLatin1String("folder_path"));
+        if (isDirPolicyField && !canon.isEmpty() && QFileInfo(canon).isDir()) {
+            const bool recurse = (entry.fieldPath == QLatin1String("input_dir") ||
+                                  entry.fieldPath == QLatin1String("folder_path"))
+                ? normalizedArgs.value(QStringLiteral("recursive")).toBool(false)
+                : false;
+            const QDir baseDir(canon);
+            QDirIterator it(canon,
+                            QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System,
+                            recurse ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
+            int visited = 0;
+            constexpr int kMaxNestedEntries = 4096;
+            while (it.hasNext() && visited < kMaxNestedEntries) {
+                if (AiToolCancellation::isCancelled()) {
+                    res.allowed = false;
+                    res.cancelled = true;
+                    res.denialCode = QStringLiteral("cancelled");
+                    res.denialReason = QStringLiteral("Операция отменена во время проверки вложенных путей.");
+                    return res;
+                }
+                const QString nestedPath = it.next();
+                ++visited;
+                const QString relNested = baseDir.relativeFilePath(nestedPath);
+                if (boundary.blockNetworkPaths && isNetworkOrUncPath(nestedPath)) {
+                    res.allowed = false;
+                    res.denialCode = QStringLiteral("network_path_forbidden");
+                    res.offendingField = entry.fieldPath + QLatin1Char('/') + relNested;
+                    res.offendingPath = nestedPath;
+                    res.denialReason = QStringLiteral(
+                        "Вложенный путь «%1» (поле «%2») является сетевым или UNC-путём.")
+                        .arg(nestedPath, res.offendingField);
+                    return res;
+                }
+                const QString nestedCanon = resolveCanonicalPath(nestedPath, false);
+                if (boundary.enforceBoundaries &&
+                    (nestedCanon.isEmpty() || canonReadRoots.isEmpty() || !isCanonicalPathInsideRoots(nestedCanon, canonReadRoots))) {
+                    res.allowed = false;
+                    res.denialCode = QStringLiteral("read_path_outside_boundary");
+                    res.offendingField = entry.fieldPath + QLatin1Char('/') + relNested;
+                    res.offendingPath = nestedPath;
+                    res.denialReason = QStringLiteral(
+                        "Вложенный путь «%1» (поле «%2») выходит за пределы разрешённых источников чтения.")
+                        .arg(nestedPath, res.offendingField);
+                    return res;
+                }
             }
         }
     }
