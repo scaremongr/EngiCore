@@ -123,6 +123,7 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool enableStreaming = true;
     bool enablePromptCaching = true;
     int maxOutputTokens = 0;
+    int maxDegenerateRetries = 0; // >0 retries INVALID_TOOL_ARGUMENTS / EMPTY_RESPONSE before mutating history
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -184,6 +185,7 @@ public:
                                               const std::shared_ptr<IAiModelTransport> &specialistTransport = nullptr);
 
     int compactionCount() const { return mCompactionCount; }
+    int degenerateRetryCount() const { return mTotalDegenerateRetries; }
     int parallelBatchesExecuted() const { return mParallelBatchesExecuted; }
     int parallelReadsExecuted() const { return mParallelReadsExecuted; }
     int replanCount() const { return mReplanCount; }
@@ -269,6 +271,8 @@ private:
     bool mHadAnyMutationAttempt = false;
     bool mAwaitingAsyncTransport = false;
     int mCompactionCount = 0;
+    int mConsecutiveDegenerateRetries = 0;
+    int mTotalDegenerateRetries = 0;
     int mParallelBatchesExecuted = 0;
     int mParallelReadsExecuted = 0;
     int mReplanCount = 0;

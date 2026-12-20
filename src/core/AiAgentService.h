@@ -38,6 +38,7 @@ struct AiLoopGuardDecision {
 class AICORE_EXPORT AiToolLoopGuard
 {
 public:
+    static QString canonicalJsonCompact(const QJsonValue &val);
     void reset();
     AiLoopGuardDecision checkBeforeExecute(const QString &toolName, const QJsonObject &normalizedArgs);
     QString recordResult(const QString &toolName, const QJsonObject &normalizedArgs, const QJsonObject &toolResult);

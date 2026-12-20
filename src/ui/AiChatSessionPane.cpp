@@ -9535,6 +9535,8 @@ void AiChatSessionPane::submitDrawingMarkupSubmission(const AiDrawingMarkupSubmi
     mAgentStepCount = 0;
     mConsecutiveAutoNudgeCount = 0;
     mTurnAutoNudgeCount = 0;
+    mTransientDegenerateRetryCount = 0;
+    mTurnLoopAdvisoryReminders.clear();
     mTurnVerificationLedger.clear();
     mTurnHadMutationAttempt = false;
     mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
@@ -9932,8 +9934,6 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
         }
 
         QSet<QString> existingImgPaths;
-        for (const auto &ex : mTurnFinalImages) existingImgPaths.insert(normKey(ex.filePath));
-
         for (const auto &im : effectiveImgs) {
             if (hasPrimarySheet && im.isAuxiliaryModel) continue;
             const QString ik = normKey(im.filePath);
@@ -10496,6 +10496,8 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mAgentStepCount = 0;
                 mConsecutiveAutoNudgeCount = 0;
                 mTurnAutoNudgeCount = 0;
+                mTransientDegenerateRetryCount = 0;
+                mTurnLoopAdvisoryReminders.clear();
                 mBatchFileReadsExecuted = 0;
                 mTurnFileReadsExecuted = 0;
                 mBatchBulkGuardNotified = false;
@@ -10511,6 +10513,8 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mAgentStepCount = 0;
                 mConsecutiveAutoNudgeCount = 0;
                 mTurnAutoNudgeCount = 0;
+                mTransientDegenerateRetryCount = 0;
+                mTurnLoopAdvisoryReminders.clear();
                 mLoopGuard.reset();
                 mTurnToolLoopTripped = false;
                 mTurnToolLoopReason.clear();
@@ -10639,6 +10643,8 @@ void AiChatSessionPane::onSendClicked()
             mAgentStepCount = 0;
             mConsecutiveAutoNudgeCount = 0;
             mTurnAutoNudgeCount = 0;
+            mTransientDegenerateRetryCount = 0;
+            mTurnLoopAdvisoryReminders.clear();
             mBatchFileReadsExecuted = 0;
             mTurnFileReadsExecuted = 0;
             mBatchBulkGuardNotified = false;
@@ -10953,6 +10959,8 @@ void AiChatSessionPane::onSendClicked()
     mAgentStepCount = 0;
     mConsecutiveAutoNudgeCount = 0;
     mTurnAutoNudgeCount = 0;
+    mTransientDegenerateRetryCount = 0;
+    mTurnLoopAdvisoryReminders.clear();
     mTurnVerificationLedger.clear();
     mTurnHadMutationAttempt = false;
     mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
@@ -11432,6 +11440,23 @@ void AiChatSessionPane::sendChatCompletionRequest()
     }
     if (usage.recommendedAction == AiCompactionAction::Tier2Semantic &&
         AiContextCompactor::findSafeSplitIndex(mMessages, 8) > 2) {
+        // Deterministic UTF-16-safe head+tail tool-result pruning before paying for LLM compaction
+        const AiPruneStats htStats = AiContextCompactor::pruneOversizedToolResults(mMessages, 8, 6000, 3500, 2000);
+        if (htStats.changed) {
+            resetCliSessionState();
+            mLastPromptTokens = 0;
+            mMsgCountAtLastPrompt = 0;
+            usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, 0, 0);
+            if (usage.recommendedAction != AiCompactionAction::Tier2Semantic) {
+                appendSystemNote(
+                    tr("🧹 Сжаты длинные выводы старых инструментов (head+tail, ~%1k → ~%2k ток.) — LLM-суммаризация не потребовалась.")
+                        .arg(QString::number(htStats.tokensBefore / 1000.0, 'f', 1),
+                             QString::number(htStats.tokensAfter / 1000.0, 'f', 1)));
+            }
+        }
+    }
+    if (usage.recommendedAction == AiCompactionAction::Tier2Semantic &&
+        AiContextCompactor::findSafeSplitIndex(mMessages, 8) > 2) {
         startSemanticCompaction(/*resumeChatAfter=*/true, /*userInitiated=*/false);
         return;
     }
@@ -11509,6 +11534,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rCfg.enableStreaming = mEnableStreaming;
         rCfg.enablePromptCaching = mEnablePromptCaching;
         rCfg.maxOutputTokens = profile.maxOutputTokens;
+        rCfg.maxDegenerateRetries = AiCliSubscriptionBackend::isCliProvider(profile.provider) ? 0 : 2;
         if (mMessages.size() > 2 || lastUserIsArray) {
             rCfg.initialMessages = mMessages;
         }
@@ -12186,6 +12212,34 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     }
 
     const AiLlmResponse cleanResp = unmaskResponseIfNeeded(response, mCurrentRequestMasked);
+    {
+        bool hasMalformedToolCall = false;
+        for (const AiToolCall &tc : cleanResp.toolCalls) {
+            if (tc.argumentsParseFailed) {
+                hasMalformedToolCall = true;
+                break;
+            }
+        }
+        const bool isEmptyDegenerate = cleanResp.toolCalls.isEmpty() &&
+                                       cleanResp.content.trimmed().isEmpty() &&
+                                       mTurnFinalFiles.isEmpty() &&
+                                       mTurnFinalImages.isEmpty();
+        const bool safeToRetryCleanly = !mCliPendingStateful &&
+                                        !AiCliSubscriptionBackend::isCliProvider(currentProfile().provider);
+        if ((hasMalformedToolCall || isEmptyDegenerate) &&
+            safeToRetryCleanly &&
+            mTransientDegenerateRetryCount < 2) {
+            ++mTransientDegenerateRetryCount;
+            const QString kindLabel = hasMalformedToolCall
+                ? tr("невалидный JSON аргументов инструмента")
+                : tr("пустой ответ");
+            appendSystemNote(tr("↻ Модель вернула %1 — автоматически повторяю запрос (%2/2)…")
+                                 .arg(kindLabel).arg(mTransientDegenerateRetryCount));
+            QTimer::singleShot(400 * mTransientDegenerateRetryCount, this, &AiChatSessionPane::sendChatCompletionRequest);
+            return;
+        }
+        mTransientDegenerateRetryCount = 0;
+    }
     QJsonObject assistantMsgForHistory = cleanResp.rawAssistantMessage;
     // DeepSeek/Kimi/Zhipu direct APIs require reasoning_content on active tool-call turns;
     // AiLlmClient::buildOpenAiChatBody promotes _turn_reasoning ONLY for those providers on active turns and strips it everywhere else.
@@ -12441,6 +12495,9 @@ void AiChatSessionPane::runNextPendingToolCall()
     }
     if (loopDec.action == AiLoopGuardAction::WarnRepeat) {
         mPendingLoopWarnHint = loopDec.hint;
+        if (!mTurnLoopAdvisoryReminders.contains(loopDec.hint)) {
+            mTurnLoopAdvisoryReminders.append(loopDec.hint);
+        }
     }
 
     const QString preTarget = formatToolTarget(tc.name, tc.arguments);
@@ -13307,6 +13364,9 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         if (!postHint.isEmpty()) {
             if (!combinedHint.isEmpty()) combinedHint += QStringLiteral(" ");
             combinedHint += postHint;
+            if (postHint.startsWith(QStringLiteral("⚠️")) && !mTurnLoopAdvisoryReminders.contains(postHint)) {
+                mTurnLoopAdvisoryReminders.append(postHint);
+            }
         }
         if (!combinedHint.isEmpty()) {
             if (toolResult.value("result").isObject()) {
@@ -13538,14 +13598,11 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
     // (the direct tool result/log/UI cards above remain full).
     compactRes = AiContextCompactor::compactToolResultForHistory(tc.name, compactRes, 32000);
     if (compactRes.size() > maxToolResultChars) {
-        const QJsonObject trimmedObj{
-            {"ok", ok},
-            {"truncated_for_context", true},
-            {"original_chars", compactRes.size()},
-            {"note", "Результат инструмента был слишком большим и сокращён для сохранения скорости ответа. Используйте offset_chars/start_page для постраничного чтения."},
-            {"preview", compactRes.left(maxToolResultChars)}
-        };
-        compactRes = QString::fromUtf8(QJsonDocument(trimmedObj).toJson(QJsonDocument::Compact));
+        const QString spillDir = QDir(QDir::tempPath()).filePath(
+            QStringLiteral("aicore_spills/%1").arg(mCurrentSessionId.isEmpty() ? QStringLiteral("default") : mCurrentSessionId));
+        const AiToolSpillResult sp = AiContextCompactor::spillOversizedToolResult(
+            tc.name, compactRes, maxToolResultChars, spillDir, tc.id);
+        compactRes = sp.contentForHistory;
     }
 
     mMessages.append(QJsonObject{
@@ -13697,6 +13754,30 @@ void AiChatSessionPane::finishToolCallBatch()
                                      .arg(pendingVisionImages.size())
                                      .arg(labels.join(", ").toHtmlEscaped()));
             }
+        }
+    }
+
+    if (!mTurnLoopAdvisoryReminders.isEmpty()) {
+        const QString reminderText = QStringLiteral("[Системное напоминание]\n") +
+                                     mTurnLoopAdvisoryReminders.join(QStringLiteral("\n"));
+        mTurnLoopAdvisoryReminders.clear();
+        if (!mMessages.isEmpty() && mMessages.last().toObject().value(QStringLiteral("role")).toString() == QLatin1String("user")) {
+            QJsonObject lastUser = mMessages.last().toObject();
+            if (lastUser.value(QStringLiteral("content")).isArray()) {
+                QJsonArray parts = lastUser.value(QStringLiteral("content")).toArray();
+                parts.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                         {QStringLiteral("text"), reminderText}});
+                lastUser.insert(QStringLiteral("content"), parts);
+            } else {
+                lastUser.insert(QStringLiteral("content"),
+                                lastUser.value(QStringLiteral("content")).toString() + QStringLiteral("\n\n") + reminderText);
+            }
+            mMessages[mMessages.size() - 1] = lastUser;
+        } else {
+            mMessages.append(QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("user")},
+                {QStringLiteral("content"), reminderText}
+            });
         }
     }
 
@@ -13860,7 +13941,17 @@ void AiChatSessionPane::startSemanticCompaction(bool resumeChatAfter, bool userI
     }
     int splitIdx = -1;
     const int keepTail = mOverflowRetryPending ? 6 : 8;
-    const QJsonArray reqMessages = AiContextCompactor::buildSemanticCompactionRequest(mMessages, keepTail, &splitIdx);
+    const AiProviderProfile activeProf = currentProfile();
+    AiProviderProfile compactProfile = helperProfile();
+    const bool canUseCacheFriendly =
+        !mOverflowRetryPending &&
+        !AiCliSubscriptionBackend::isCliProvider(activeProf.provider) &&
+        compactProfile.provider == activeProf.provider &&
+        compactProfile.model == activeProf.model;
+    const QJsonArray reqMessages = canUseCacheFriendly
+        ? AiContextCompactor::buildCacheFriendlyCompactionRequest(mMessages, keepTail, &splitIdx)
+        : AiContextCompactor::buildSemanticCompactionRequest(mMessages, keepTail, &splitIdx);
+    const QJsonArray compactTools = canUseCacheFriendly ? activeToolsForCurrentTurn() : QJsonArray();
     if (reqMessages.isEmpty() || splitIdx <= 2) {
         if (resumeChatAfter) {
             // Fallback straight to request if nothing splittable
@@ -13892,11 +13983,10 @@ void AiChatSessionPane::startSemanticCompaction(bool resumeChatAfter, bool userI
     if (!mBusy) setBusy(true);
     setBusyPhase(tr("🗜 Интеллектуальное сжатие контекста (сохранение ID, цифр и фактов)..."));
 
-    AiProviderProfile compactProfile = helperProfile();
     compactProfile.temperature = 0.1;
     AiChatOptions opts;
     opts.enableStreaming = false;
-    opts.enablePromptCaching = false;
+    opts.enablePromptCaching = canUseCacheFriendly ? mEnablePromptCaching : false;
     opts.reasoningEffort = AiReasoningEffort::Off;
     opts.maxOutputTokens = 2500;
     opts.requestPurpose = QStringLiteral("compaction");
@@ -13909,7 +13999,7 @@ void AiChatSessionPane::startSemanticCompaction(bool resumeChatAfter, bool userI
         return;
     }
     mCompactRequestMasked = usedMask;
-    mCompactClient->sendChat(compactProfile, outboundCompact, QJsonArray(), opts);
+    mCompactClient->sendChat(compactProfile, outboundCompact, compactTools, opts);
 }
 
 void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &response)
@@ -13941,7 +14031,7 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
     bool usedLlmSummary = false;
     const QString compactContent = mCompactRequestMasked ? mDlpVault.unmaskText(response.content) : response.content;
     mCompactRequestMasked = false;
-    if (response.ok && compactContent.trimmed().size() >= 80 &&
+    if (response.ok && response.toolCalls.isEmpty() && compactContent.trimmed().size() >= 80 &&
         !AiContextCompactor::looksLikeLeakedReasoning(compactContent)) {
         mMessages = AiContextCompactor::applySemanticSummary(mMessages, splitIdx, compactContent);
         compactedOk = true;

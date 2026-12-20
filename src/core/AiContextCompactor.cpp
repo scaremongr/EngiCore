@@ -1,16 +1,60 @@
 #include "AiContextCompactor.h"
 #include "AiHostBridge.h"
 
+#include <QDir>
+#include <QFile>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
+#include <QUuid>
 
 #include <cmath>
 
 namespace {
+
+QString sliceHeadTailUtf16Safe(const QString &text, int headChars, int tailChars, int *omittedCharsOut = nullptr)
+{
+    const int n = text.size();
+    const int effHead = qMax(0, headChars);
+    const int effTail = qMax(0, tailChars);
+    if (effHead + effTail >= n) {
+        if (omittedCharsOut) *omittedCharsOut = 0;
+        return text;
+    }
+    int headEnd = effHead;
+    if (headEnd > 0 && headEnd < n && text.at(headEnd - 1).isHighSurrogate()) {
+        --headEnd;
+    }
+    int tailStart = n - effTail;
+    if (tailStart > headEnd && tailStart < n && text.at(tailStart).isLowSurrogate()) {
+        ++tailStart;
+    }
+    if (tailStart <= headEnd) {
+        if (omittedCharsOut) *omittedCharsOut = 0;
+        return text;
+    }
+    const int omitted = tailStart - headEnd;
+    if (omittedCharsOut) *omittedCharsOut = omitted;
+    return text.left(headEnd) +
+           QStringLiteral("\n\n[... опущено %1 симв. ...]\n\n").arg(omitted) +
+           text.mid(tailStart);
+}
+
+QString sanitizeSpillSegment(const QString &raw)
+{
+    QString out;
+    out.reserve(qMin(raw.size(), 48));
+    for (const QChar &ch : raw) {
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-')) {
+            out.append(ch);
+            if (out.size() >= 48) break;
+        }
+    }
+    return out;
+}
 
 int estimateTextTokens(const QString &s)
 {
@@ -614,6 +658,113 @@ AiPruneStats AiContextCompactor::applyTier1SurgicalPrune(QJsonArray &messages, i
     return stats;
 }
 
+AiPruneStats AiContextCompactor::pruneOversizedToolResults(QJsonArray &messages,
+                                                           int keepTail,
+                                                           int thresholdChars,
+                                                           int headChars,
+                                                           int tailChars)
+{
+    AiPruneStats stats;
+    stats.tokensBefore = estimateMessagesTokens(messages);
+    stats.tokensAfter = stats.tokensBefore;
+
+    const int splitIdx = findSafeSplitIndex(messages, keepTail);
+    if (splitIdx <= 2 || thresholdChars <= 0) {
+        return stats;
+    }
+
+    for (int i = 1; i < splitIdx; ++i) {
+        QJsonObject msg = messages.at(i).toObject();
+        if (msg.value(QStringLiteral("role")).toString() != QLatin1String("tool")) {
+            continue;
+        }
+        const QString content = msg.value(QStringLiteral("content")).toString();
+        if (content.size() <= thresholdChars || content.contains(QStringLiteral("\"pruned_head_tail\":true"))) {
+            continue;
+        }
+        int omitted = 0;
+        const QString sliced = sliceHeadTailUtf16Safe(content, headChars, tailChars, &omitted);
+        if (omitted <= 0 || sliced.size() + 120 >= content.size()) {
+            continue;
+        }
+        const QJsonObject wrapped{
+            {QStringLiteral("pruned_head_tail"), true},
+            {QStringLiteral("original_chars"), content.size()},
+            {QStringLiteral("omitted_chars"), omitted},
+            {QStringLiteral("preview"), sliced}
+        };
+        msg.insert(QStringLiteral("content"), QString::fromUtf8(QJsonDocument(wrapped).toJson(QJsonDocument::Compact)));
+        messages[i] = msg;
+        ++stats.noisyToolsPruned;
+        stats.changed = true;
+    }
+
+    stats.tokensAfter = estimateMessagesTokens(messages);
+    return stats;
+}
+
+AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &toolName,
+                                                               const QString &rawContent,
+                                                               int maxInlineChars,
+                                                               const QString &spillDir,
+                                                               const QString &callId)
+{
+    AiToolSpillResult res;
+    res.originalChars = rawContent.size();
+    res.contentForHistory = rawContent;
+    if (maxInlineChars <= 0 || rawContent.size() <= maxInlineChars) {
+        return res;
+    }
+
+    res.spilled = true;
+    QString savedPath;
+    if (!spillDir.trimmed().isEmpty()) {
+        QDir dir(spillDir);
+        if (dir.mkpath(QStringLiteral("."))) {
+            QString safeTool = sanitizeSpillSegment(toolName);
+            if (safeTool.isEmpty()) safeTool = QStringLiteral("tool");
+            QString safeId = sanitizeSpillSegment(callId);
+            if (safeId.isEmpty()) safeId = QUuid::createUuid().toString(QUuid::Id128).left(10);
+            const QString candidate = dir.filePath(QStringLiteral("%1_%2.txt").arg(safeTool, safeId));
+            QFile f(candidate);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                const QByteArray bytes = rawContent.toUtf8();
+                if (f.write(bytes) == bytes.size()) {
+                    savedPath = QDir::toNativeSeparators(QDir::cleanPath(candidate));
+                }
+                f.close();
+            }
+        }
+    }
+    res.spillFilePath = savedPath;
+
+    const int wrapperOverhead = 450 + savedPath.size();
+    const int previewBudget = qMax(200, maxInlineChars - wrapperOverhead);
+    const int headBudget = (previewBudget * 65) / 100;
+    const int tailBudget = qMax(0, previewBudget - headBudget);
+    int omitted = 0;
+    const QString preview = sliceHeadTailUtf16Safe(rawContent, headBudget, tailBudget, &omitted);
+    res.omittedChars = omitted;
+
+    const bool okFlag = !rawContent.contains(QStringLiteral("\"ok\":false"));
+    QJsonObject trimmedObj{
+        {QStringLiteral("ok"), okFlag},
+        {QStringLiteral("truncated_for_context"), true},
+        {QStringLiteral("original_chars"), rawContent.size()},
+        {QStringLiteral("omitted_chars"), omitted},
+        {QStringLiteral("note"),
+         savedPath.isEmpty()
+             ? QStringLiteral("Результат инструмента усечён (сохранены начало и конец). Используйте offset_chars/start_page для постраничного чтения.")
+             : QStringLiteral("Результат инструмента велик и полностью сохранён на диск (spill_file_path). Ниже показаны начало и конец; при необходимости дочитайте нужный фрагмент через offset_chars/start_page.")},
+        {QStringLiteral("preview"), preview}
+    };
+    if (!savedPath.isEmpty()) {
+        trimmedObj.insert(QStringLiteral("spill_file_path"), savedPath);
+    }
+    res.contentForHistory = QString::fromUtf8(QJsonDocument(trimmedObj).toJson(QJsonDocument::Compact));
+    return res;
+}
+
 int AiContextCompactor::findSafeSplitIndex(const QJsonArray &messages, int keepTail)
 {
     if (messages.size() <= 5) return -1;
@@ -711,6 +862,35 @@ QJsonArray AiContextCompactor::buildSemanticCompactionRequest(const QJsonArray &
         {"role", "user"},
         {"content", QStringLiteral("Сожми следующую часть диалога в структурированную инженерную сводку:\n\n%1")
                         .arg(transcriptBlocks.join(QStringLiteral("\n\n")))}
+    });
+    return req;
+}
+
+QJsonArray AiContextCompactor::buildCacheFriendlyCompactionRequest(const QJsonArray &messages,
+                                                                   int keepTail,
+                                                                   int *outSplitIndex)
+{
+    const int split = findSafeSplitIndex(messages, keepTail);
+    if (outSplitIndex) *outSplitIndex = split;
+    if (split <= 2) return QJsonArray();
+
+    QJsonArray req;
+    for (int i = 0; i < split; ++i) {
+        req.append(messages.at(i));
+    }
+    const QString instruction = QStringLiteral(
+        "Выполни контрольное сжатие контекста (CONTEXT CHECKPOINT COMPACTION) для продолжения задачи.\n"
+        "НЕ вызывай инструменты — верни ТОЛЬКО структурированную инженерную сводку в Markdown (до 6000 символов).\n\n"
+        "Обязательно включи:\n"
+        "1. **Цель и текущий прогресс** — что запросил инженер, что выполнено, что осталось.\n"
+        "2. **Точные идентификаторы, шифры, пути и ревизии** — все `project_id`, `plot_id`, `output_path`, версии файлов.\n"
+        "3. **Инженерные факты, числа и замечания** — все расчёты, размеры, выявленные ошибки/расхождения.\n"
+        "4. **Уже прочитанные документы** — список файлов/страниц, которые НЕ нужно перечитывать.\n"
+        "5. **Решения и ограничения инженера** — согласованные варианты и открытые вопросы.\n\n"
+        "Не пиши вводных фраз и не вызывай инструменты — только готовая сводка.");
+    req.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), instruction}
     });
     return req;
 }

@@ -3002,6 +3002,45 @@ QString buildDwgSemanticKey(const QJsonObject &args)
 
 } // namespace
 
+QString AiToolLoopGuard::canonicalJsonCompact(const QJsonValue &val)
+{
+    switch (val.type()) {
+    case QJsonValue::Object: {
+        const QJsonObject obj = val.toObject();
+        QStringList keys = obj.keys();
+        keys.sort();
+        QString out;
+        out.append(QLatin1Char('{'));
+        for (int i = 0; i < keys.size(); ++i) {
+            if (i > 0) out.append(QLatin1Char(','));
+            const QString &k = keys.at(i);
+            const QByteArray escapedKey = QJsonDocument(QJsonArray{k}).toJson(QJsonDocument::Compact);
+            // Strip surrounding '[' and ']' from single-element JSON array encoding
+            out.append(QString::fromUtf8(escapedKey.mid(1, escapedKey.size() - 2)));
+            out.append(QLatin1Char(':'));
+            out.append(canonicalJsonCompact(obj.value(k)));
+        }
+        out.append(QLatin1Char('}'));
+        return out;
+    }
+    case QJsonValue::Array: {
+        const QJsonArray arr = val.toArray();
+        QString out;
+        out.append(QLatin1Char('['));
+        for (int i = 0; i < arr.size(); ++i) {
+            if (i > 0) out.append(QLatin1Char(','));
+            out.append(canonicalJsonCompact(arr.at(i)));
+        }
+        out.append(QLatin1Char(']'));
+        return out;
+    }
+    default: {
+        const QByteArray enc = QJsonDocument(QJsonArray{val}).toJson(QJsonDocument::Compact);
+        return QString::fromUtf8(enc.mid(1, enc.size() - 2));
+    }
+    }
+}
+
 void AiToolLoopGuard::reset()
 {
     mExactCallCounts.clear();
@@ -3022,8 +3061,11 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
         return dec;
     }
 
-    const QString sig = toolName + QLatin1Char('|') +
-                        QString::fromUtf8(QJsonDocument(normalizedArgs).toJson(QJsonDocument::Compact));
+    const QString canonicalArgs = canonicalJsonCompact(normalizedArgs);
+    const QString sig = toolName + QLatin1Char('|') + canonicalArgs;
+    const QString argsPreview = canonicalArgs.size() <= 300
+        ? canonicalArgs
+        : (canonicalArgs.left(300) + QStringLiteral("… (+%1 симв.)").arg(canonicalArgs.size() - 300));
     const int count = mExactCallCounts.value(sig, 0) + 1;
     mExactCallCounts.insert(sig, count);
     dec.repeatCount = count;
@@ -3031,9 +3073,9 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
     if (count >= 3) {
         dec.action = AiLoopGuardAction::BlockLoop;
         dec.hint = QStringLiteral(
-            "⛔ LOOP BREAKER: инструмент «%1» вызван %2 раза с одинаковыми параметрами. "
+            "⛔ LOOP BREAKER: инструмент «%1» вызван %2 раза с одинаковыми параметрами (%3). "
             "Повторный вызов заблокирован — смени подход/параметры или немедленно дай итоговый ответ пользователю.")
-            .arg(toolName).arg(count);
+            .arg(toolName).arg(count).arg(argsPreview);
         return dec;
     }
 
@@ -3058,9 +3100,9 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
     if (count == 2) {
         dec.action = AiLoopGuardAction::WarnRepeat;
         dec.hint = QStringLiteral(
-            "⚠️ LOOP BREAKER: инструмент «%1» уже вызывался в этом ходе с точно такими же параметрами. "
+            "⚠️ LOOP BREAKER: инструмент «%1» уже вызывался в этом ходе с точно такими же параметрами (%2). "
             "НЕ повторяй тот же вызов в 3-й раз — используй уже полученный результат, измени параметры или переходи к итоговому ответу!")
-            .arg(toolName);
+            .arg(toolName, argsPreview);
         return dec;
     }
 
