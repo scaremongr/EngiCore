@@ -10,6 +10,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCursor>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -21,6 +22,7 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -36,12 +38,15 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSet>
 #include <QSettings>
+#include <QShowEvent>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QThread>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -498,8 +503,30 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     }
 
     setWindowTitle(tr("Настройки ИИ-Инженера"));
-    resize(880, 650);
-    setMinimumSize(700, 540);
+    setMinimumSize(640, 440);
+    {
+        QScreen *scr = parent ? parent->screen() : nullptr;
+        if (!scr) scr = QGuiApplication::screenAt(QCursor::pos());
+        if (!scr) scr = QGuiApplication::primaryScreen();
+        if (scr) {
+            const QRect avail = scr->availableGeometry();
+            const int initW = qBound(640, qMin(880, avail.width() - 48), qMax(640, avail.width() - 24));
+            const int initH = qBound(440, qMin(650, avail.height() - 80), qMax(440, avail.height() - 48));
+            resize(initW, initH);
+        } else {
+            resize(880, 650);
+        }
+    }
+
+    auto makeTabScroll = [](QWidget *content, QWidget *scrollParent) -> QScrollArea * {
+        auto *sa = new QScrollArea(scrollParent);
+        sa->setWidgetResizable(true);
+        sa->setFrameShape(QFrame::NoFrame);
+        sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        sa->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        sa->setWidget(content);
+        return sa;
+    };
 
     auto *rootLayout = new QVBoxLayout(this);
     rootLayout->setContentsMargins(10, 10, 10, 10);
@@ -597,9 +624,15 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     masterDetailRow->addWidget(leftCol, 0);
 
-    // ── Right Column: Clean Top-Anchored Profile Form ──
-    auto *rightCol = new QVBoxLayout();
-    rightCol->setContentsMargins(0, 0, 0, 0);
+    // ── Right Column: Clean Top-Anchored Profile Form inside ScrollArea (fits any screen / DPI) ──
+    auto *rightScroll = new QScrollArea(modelsTab);
+    rightScroll->setWidgetResizable(true);
+    rightScroll->setFrameShape(QFrame::NoFrame);
+    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    rightScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    auto *rightPane = new QWidget(rightScroll);
+    auto *rightCol = new QVBoxLayout(rightPane);
+    rightCol->setContentsMargins(0, 0, 4, 0);
     rightCol->setSpacing(8);
 
     auto *emptyStateLabel = new QLabel(
@@ -949,7 +982,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     // Top-anchor right column so vertical resize never scatters form controls
     rightCol->addStretch(1);
-    masterDetailRow->addLayout(rightCol, 1);
+    rightScroll->setWidget(rightPane);
+    masterDetailRow->addWidget(rightScroll, 1);
 
     tabs->addTab(modelsTab, tr("Профили моделей"));
 
@@ -1175,7 +1209,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     dpapiLabel->setStyleSheet("color: #64748b; font-size: 88%;");
     privLayout->addWidget(dpapiLabel, 0);
 
-    tabs->addTab(privTab, tr("🛡️ Конфиденциальность и DLP"));
+    tabs->addTab(makeTabScroll(privTab, tabs), tr("🛡️ Конфиденциальность и DLP"));
 
     // =========================================================================
     // TAB 2: Чат и агент (global agent settings + expanding System Prompt editor)
@@ -1311,7 +1345,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         promptEdit->setPlainText(AiDomainGuide::loadFullGuide());
     });
 
-    tabs->addTab(agentTab, tr("Чат и агент"));
+    tabs->addTab(makeTabScroll(agentTab, tabs), tr("Чат и агент"));
 
     // =========================================================================
     // TAB 3: Сеть и веб-поиск (top-anchored groups + bottom stretch)
@@ -1508,7 +1542,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     netLayout->addWidget(proxyGroup, 0);
     netLayout->addStretch(1);
 
-    tabs->addTab(netTab, tr("Сеть и веб-поиск"));
+    tabs->addTab(makeTabScroll(netTab, tabs), tr("Сеть и веб-поиск"));
     tabs->setCurrentIndex(qBound(0, initialTab, tabs->count() - 1));
 
     // =========================================================================
@@ -2738,6 +2772,80 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     bottomRow->addStretch(1);
     bottomRow->addWidget(buttons, 0);
     rootLayout->addLayout(bottomRow, 0);
+}
+
+void AiSettingsDialog::showEvent(QShowEvent *ev)
+{
+    QDialog::showEvent(ev);
+    if (!mGeometryClampedOnShow) {
+        mGeometryClampedOnShow = true;
+        clampToAvailableScreen();
+        QPointer<AiSettingsDialog> self(this);
+        QTimer::singleShot(0, this, [self]() {
+            if (self && self->isVisible()) {
+                self->clampToAvailableScreen();
+            }
+        });
+    }
+}
+
+void AiSettingsDialog::clampToAvailableScreen()
+{
+    QScreen *scr = nullptr;
+    if (QWidget *p = parentWidget()) {
+        scr = p->window() ? p->window()->screen() : p->screen();
+    }
+    if (!scr) scr = screen();
+    if (!scr) scr = QGuiApplication::screenAt(QCursor::pos());
+    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (!scr) return;
+
+    const QRect avail = scr->availableGeometry();
+    if (!avail.isValid() || avail.width() < 200 || avail.height() < 200) return;
+
+    // Measure actual native window frame (titlebar + borders) with safe Windows fallback
+    const QRect fg = frameGeometry();
+    const QRect cg = geometry();
+    const int topFrame = (fg.isValid() && cg.isValid() && cg.top() > fg.top()) ? (cg.top() - fg.top()) : 34;
+    const int bottomFrame = (fg.isValid() && cg.isValid() && fg.bottom() > cg.bottom()) ? (fg.bottom() - cg.bottom()) : 8;
+    const int sideFrame = (fg.isValid() && cg.isValid() && fg.width() > cg.width()) ? (fg.width() - cg.width()) : 16;
+
+    const int maxClientW = qMax(480, avail.width() - sideFrame - 24);
+    const int maxClientH = qMax(360, avail.height() - topFrame - bottomFrame - 24);
+
+    if (minimumWidth() > maxClientW || minimumHeight() > maxClientH) {
+        setMinimumSize(qMin(minimumWidth(), maxClientW), qMin(minimumHeight(), maxClientH));
+    }
+
+    const int targetW = qMin(width(), maxClientW);
+    const int targetH = qMin(height(), maxClientH);
+    if (targetW != width() || targetH != height()) {
+        resize(targetW, targetH);
+    }
+
+    // Center on parent's top-level window (if on the same screen) or on screen, then strictly clamp
+    // so the native title bar (frameGeometry().top()) is ALWAYS visible below avail.top().
+    QPoint anchorCenter = avail.center();
+    if (QWidget *p = parentWidget()) {
+        QWidget *topWin = p->window() ? p->window() : p;
+        if (topWin && topWin->isVisible() && avail.intersects(topWin->frameGeometry())) {
+            anchorCenter = topWin->frameGeometry().center();
+        }
+    }
+
+    const int totalW = targetW + sideFrame;
+    const int totalH = targetH + topFrame + bottomFrame;
+    int frameX = anchorCenter.x() - totalW / 2;
+    int frameY = anchorCenter.y() - totalH / 2;
+
+    const int minFrameX = avail.left() + 4;
+    const int maxFrameX = qMax(minFrameX, avail.right() - totalW - 4);
+    const int minFrameY = avail.top() + 4;
+    const int maxFrameY = qMax(minFrameY, avail.bottom() - totalH - 4);
+
+    frameX = qBound(minFrameX, frameX, maxFrameX);
+    frameY = qBound(minFrameY, frameY, maxFrameY);
+    move(frameX, frameY);
 }
 
 bool AiSettingsDialog::eventFilter(QObject *obj, QEvent *ev)
