@@ -58,6 +58,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad01_offset_clip_roundtrip");
             GeometryEditTests.CheckXrefs(dir, Assert);
             passed.Add("cad01_xref_block_ownership");
+            W1CadTests.CheckSafeWrite(dir, Assert);
+            passed.Add("w1_cad01_safe_write_verification");
             CurveEditingTests.CheckTrimAndExtend(Assert);
             passed.Add("cad07_trim_extend_analytic");
             CurveEditingTests.CheckFilletAndChamfer(Assert);
