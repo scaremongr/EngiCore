@@ -725,6 +725,100 @@ QList<AiFace3d> extractTriangulatedFaceSetFaces(const QHash<int, RawGeomStepEnti
     return faces;
 }
 
+QList<AiFace3d> extractPolygonalFaceSetFaces(const QHash<int, RawGeomStepEntity>& ents,
+                                             int itemId,
+                                             const AiMat4d& parentToWorld,
+                                             double scaleToM)
+{
+    QList<AiFace3d> faces;
+    const auto pfsIt = ents.constFind(itemId);
+    // IFC4: IfcPolygonalFaceSet(Coordinates, Closed, Faces, PnIndex)
+    if (pfsIt == ents.constEnd() || pfsIt->args.size() < 3) {
+        return faces;
+    }
+    const auto coordIt = ents.constFind(refId(pfsIt->args.first()));
+    if (coordIt == ents.constEnd() || coordIt->type != QLatin1String("IFCCARTESIANPOINTLIST3D") || coordIt->args.isEmpty()) {
+        return faces;
+    }
+    QList<AiVec3d> pts;
+    static const QRegularExpression tupleRe(QStringLiteral("\\(([^()]+)\\)"));
+    auto ptMatchIt = tupleRe.globalMatch(coordIt->args.first());
+    while (ptMatchIt.hasNext()) {
+        const QStringList nums = ptMatchIt.next().captured(1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        if (nums.size() >= 3) {
+            const AiVec3d lp{
+                stepNum(nums.at(0)) * scaleToM,
+                stepNum(nums.at(1)) * scaleToM,
+                stepNum(nums.at(2)) * scaleToM
+            };
+            pts.append(parentToWorld.transformPoint(lp));
+        }
+    }
+    if (pts.size() < 3) {
+        return faces;
+    }
+    QList<int> pnIndex;
+    if (pfsIt->args.size() >= 4) {
+        QString pnRaw = pfsIt->args.at(3).trimmed();
+        if (pnRaw.startsWith(QLatin1Char('(')) && pnRaw.endsWith(QLatin1Char(')'))) {
+            pnRaw = pnRaw.mid(1, pnRaw.size() - 2);
+            for (const QString& tok : pnRaw.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                bool ok = false;
+                const int idx = tok.trimmed().toInt(&ok) - 1;
+                pnIndex.append(ok ? idx : -1);
+            }
+        }
+    }
+    const bool flipMat = (mat3Det(parentToWorld) < 0.0);
+    for (int faceEntId : refIds(pfsIt->args.at(2))) {
+        const auto fIt = ents.constFind(faceEntId);
+        if (fIt == ents.constEnd() || fIt->args.isEmpty()) continue;
+        if (fIt->type != QLatin1String("IFCINDEXEDPOLYGONALFACE") &&
+            fIt->type != QLatin1String("IFCINDEXEDPOLYGONALFACEWITHVOIDS")) {
+            continue;
+        }
+        QString idxRaw = fIt->args.first().trimmed();
+        if (idxRaw.startsWith(QLatin1Char('(')) && idxRaw.endsWith(QLatin1Char(')'))) {
+            idxRaw = idxRaw.mid(1, idxRaw.size() - 2);
+        }
+        QList<AiVec3d> verts;
+        for (const QString& tok : idxRaw.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            bool ok = false;
+            int idx = tok.trimmed().toInt(&ok) - 1;
+            if (!ok) continue;
+            if (!pnIndex.isEmpty()) {
+                if (idx < 0 || idx >= pnIndex.size()) continue;
+                idx = pnIndex.at(idx);
+            }
+            if (idx >= 0 && idx < pts.size()) {
+                verts.append(pts.at(idx));
+            }
+        }
+        if (verts.size() >= 3) {
+            faces.append(makeFace3d(std::move(verts), flipMat));
+        }
+    }
+    return faces;
+}
+
+double computeSignedMeshVolumeM3(const QList<AiFace3d>& faces)
+{
+    double signedSum6 = 0.0;
+    for (const AiFace3d& f : faces) {
+        if (f.vertices.size() < 3) continue;
+        const AiVec3d& v0 = f.vertices.at(0);
+        for (int i = 1; i + 1 < f.vertices.size(); ++i) {
+            const AiVec3d& v1 = f.vertices.at(i);
+            const AiVec3d& v2 = f.vertices.at(i + 1);
+            const double cx = v1.y * v2.z - v1.z * v2.y;
+            const double cy = v1.z * v2.x - v1.x * v2.z;
+            const double cz = v1.x * v2.y - v1.y * v2.x;
+            signedSum6 += v0.x * cx + v0.y * cy + v0.z * cz;
+        }
+    }
+    return std::abs(signedSum6) / 6.0;
+}
+
 Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int profileId, double scaleToM)
 {
     Profile2DResult res;
@@ -1047,10 +1141,17 @@ ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& e
         }
     }
 
-    if (it->type == QLatin1String("IFCFACETEDBREP") || it->type == QLatin1String("IFCTRIANGULATEDFACESET")) {
-        const QList<AiFace3d> meshFaces = (it->type == QLatin1String("IFCFACETEDBREP"))
-            ? extractFacetedBrepFaces(ents, itemId, parentToWorld, scaleToM)
-            : extractTriangulatedFaceSetFaces(ents, itemId, parentToWorld, scaleToM);
+    if (it->type == QLatin1String("IFCFACETEDBREP") ||
+        it->type == QLatin1String("IFCTRIANGULATEDFACESET") ||
+        it->type == QLatin1String("IFCPOLYGONALFACESET")) {
+        QList<AiFace3d> meshFaces;
+        if (it->type == QLatin1String("IFCFACETEDBREP")) {
+            meshFaces = extractFacetedBrepFaces(ents, itemId, parentToWorld, scaleToM);
+        } else if (it->type == QLatin1String("IFCTRIANGULATEDFACESET")) {
+            meshFaces = extractTriangulatedFaceSetFaces(ents, itemId, parentToWorld, scaleToM);
+        } else {
+            meshFaces = extractPolygonalFaceSetFaces(ents, itemId, parentToWorld, scaleToM);
+        }
         if (!meshFaces.isEmpty()) {
             res.surfaceFaces = meshFaces;
             for (const AiFace3d& f : meshFaces) {
@@ -1058,7 +1159,8 @@ ItemGeomExtract extractRepresentationItem(const QHash<int, RawGeomStepEntity>& e
                     res.worldBounds.includePoint(p);
                 }
             }
-            res.grossVolumeM3 = res.worldBounds.volumeM3();
+            const double signedVol = computeSignedMeshVolumeM3(meshFaces);
+            res.grossVolumeM3 = (signedVol > 1e-12) ? signedVol : res.worldBounds.volumeM3();
             res.accuracy = AiIfcGeometryAccuracy::ApproximatedBounding;
             res.note = QStringLiteral("tessellated_aabb_approximation");
             return res;

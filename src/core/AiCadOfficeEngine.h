@@ -60,6 +60,7 @@ public:
     static AiMechanical3dAdapterInfo detectMechanical3dCliAdapter(const QString &overridePath = QString(),
                                                                   bool skipSystemDiscovery = false);
     static QJsonObject inspectOrConvertStepIges(const QJsonObject &args);
+    static QJsonObject buildCad3d(const QJsonObject &args);
 
     static QString defaultTempDir();
     static QJsonObject uploadAndApplyMetadata(const QString &filePath, const QJsonObject &args);

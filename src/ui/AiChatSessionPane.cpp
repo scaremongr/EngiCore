@@ -5112,6 +5112,18 @@ QString AiChatSessionPane::formatToolOutcome(const QString &toolName, const QJso
             .arg(resObj.value("element_count").toInt(0));
     }
 
+    if (toolName == "build_cad_3d") {
+        const QString mode = resObj.value("mode").toString();
+        if (mode == QLatin1String("capabilities") || resObj.contains("native_parametric_engine")) {
+            const bool extAvail = resObj.value("external_brep_adapter").toObject().value("available").toBool(false);
+            return extAvail ? tr("3D CAD: встроенное ядро + внешний B-Rep") : tr("3D CAD: встроенное параметрическое ядро");
+        }
+        return tr("3D-модель: деталей %1, треугольников %2, файлов %3")
+            .arg(resObj.value("parts_count").toInt(0))
+            .arg(resObj.value("total_triangles").toInt(0))
+            .arg(resObj.value("generated_files").toArray().size());
+    }
+
     if (toolName == "audit_bim_registry") {
         return tr("моделей: %1, без справки: %2, с замечаниями: %3")
             .arg(resObj.value("bim_models_count").toInt(0))
@@ -5544,7 +5556,7 @@ const QStringList &planModeHeavyFileGeneratorTools()
         QStringLiteral("build_project_package_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("convert_cad_bim"),
         QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
-        QStringLiteral("render_ifc_views"),
+        QStringLiteral("render_ifc_views"), QStringLiteral("build_cad_3d"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
@@ -6549,7 +6561,9 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
 
     QStringList fileGenerators = planModeHeavyFileGeneratorTools();
     fileGenerators << QStringLiteral("generate_word_from_template") << QStringLiteral("generate_excel_from_template");
-    if (fileGenerators.contains(tc.name)) {
+    const bool isCad3dCapabilities = (tc.name == QLatin1String("build_cad_3d") &&
+                                      tc.arguments.value(QStringLiteral("mode")).toString().trimmed().compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
+    if (fileGenerators.contains(tc.name) && !isCad3dCapabilities) {
         QJsonObject localArgs = tc.arguments;
         const int targetProjectId = localArgs.contains("upload_project_id")
             ? localArgs.value("upload_project_id").toInt(0)
@@ -6580,7 +6594,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         }
         sanitizeDraftOutputPathsForSandbox(localArgs);
         if (tc.name == QLatin1String("build_project_package_from_twin") ||
-            tc.name == QLatin1String("render_ifc_views")) {
+            tc.name == QLatin1String("render_ifc_views") ||
+            tc.name == QLatin1String("build_cad_3d")) {
             const QString curOutDir = localArgs.value(QStringLiteral("output_dir")).toString().trimmed();
             bool insideAttached = false;
             if (!curOutDir.isEmpty()) {
@@ -6597,7 +6612,9 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             if (curOutDir.isEmpty() || insideAttached) {
                 const QString prefix = (tc.name == QLatin1String("render_ifc_views"))
                     ? QStringLiteral("ifc_views_%1")
-                    : QStringLiteral("twin_pkg_%1");
+                    : ((tc.name == QLatin1String("build_cad_3d"))
+                           ? QStringLiteral("cad3d_%1")
+                           : QStringLiteral("twin_pkg_%1"));
                 const QString tempPkgDir = QDir(AiCadOfficeEngine::defaultTempDir())
                     .filePath(prefix.arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
                 QDir().mkpath(tempPkgDir);
@@ -6618,7 +6635,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
 
         const QString outPath = genRes.value("result").toObject().value("output_path").toString();
         if ((tc.name == QLatin1String("build_project_package_from_twin") ||
-             tc.name == QLatin1String("render_ifc_views")) &&
+             tc.name == QLatin1String("render_ifc_views") ||
+             tc.name == QLatin1String("build_cad_3d")) &&
             !mAttachedLocalFolders.isEmpty()) {
             bool stagedTmp = false;
             tryStageLocalFolderPackageAction(tc.name, tc.arguments, genRes, stagedTmp);
@@ -10229,7 +10247,10 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
                ext == QLatin1String("csv") || ext == QLatin1String("json") || ext == QLatin1String("txt") ||
                ext == QLatin1String("xml") || ext == QLatin1String("yaml") || ext == QLatin1String("yml") ||
                ext == QLatin1String("py") || ext == QLatin1String("bat") || ext == QLatin1String("cmd") ||
-               ext == QLatin1String("zip");
+               ext == QLatin1String("zip") ||
+               ext == QLatin1String("step") || ext == QLatin1String("stp") ||
+               ext == QLatin1String("iges") || ext == QLatin1String("igs") ||
+               ext == QLatin1String("stl") || ext == QLatin1String("obj");
     };
 
     // Resolve primary deliverable path & clean human display name (for multi-file disambiguation & captions)
@@ -10402,6 +10423,10 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         addFile(resObj.value("output_xlsx_path").toString(), tr("Excel: %1").arg(QFileInfo(resObj.value("output_xlsx_path").toString()).fileName()));
         addFile(resObj.value("ifc_path").toString(), tr("3D-модель IFC: %1").arg(QFileInfo(resObj.value("ifc_path").toString()).fileName()));
         addFile(resObj.value("output_ifc_path").toString(), tr("3D-модель IFC: %1").arg(QFileInfo(resObj.value("output_ifc_path").toString()).fileName()));
+        addFile(resObj.value("stl_path").toString(), tr("3D-сетка STL: %1").arg(QFileInfo(resObj.value("stl_path").toString()).fileName()));
+        addFile(resObj.value("obj_path").toString(), tr("3D-сетка OBJ: %1").arg(QFileInfo(resObj.value("obj_path").toString()).fileName()));
+        addFile(resObj.value("step_path").toString(), tr("3D-модель STEP: %1").arg(QFileInfo(resObj.value("step_path").toString()).fileName()));
+        addFile(resObj.value("dwg_path").toString(), tr("Чертёж DWG (из 3D): %1").arg(QFileInfo(resObj.value("dwg_path").toString()).fileName()));
         const QJsonArray genFiles = resObj.value("generated_files").toArray();
         const int maxGenCards = qMin(genFiles.size(), 24);
         for (int gIdx = 0; gIdx < maxGenCards; ++gIdx) {
@@ -12897,7 +12922,9 @@ void AiChatSessionPane::runNextPendingToolCall()
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
             return;
         }
-        if (planModeHeavyFileGeneratorTools().contains(tc.name)) {
+        const bool isCad3dCap2 = (tc.name == QLatin1String("build_cad_3d") &&
+                                  accessDec.normalizedArgs.value(QStringLiteral("mode")).toString().trimmed().compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
+        if (planModeHeavyFileGeneratorTools().contains(tc.name) && !isCad3dCap2) {
             QJsonObject localArgs = accessDec.normalizedArgs;
             const bool keepInputPid = (tc.name == QStringLiteral("assemble_expertise_booklet"));
             stripAllDbUploadArgs(localArgs, keepInputPid);
@@ -12920,7 +12947,8 @@ void AiChatSessionPane::runNextPendingToolCall()
             }
             sanitizeDraftOutputPathsForSandbox(localArgs);
             if (tc.name == QLatin1String("build_project_package_from_twin") ||
-                tc.name == QLatin1String("render_ifc_views")) {
+                tc.name == QLatin1String("render_ifc_views") ||
+                tc.name == QLatin1String("build_cad_3d")) {
                 const QString curOutDir = localArgs.value(QStringLiteral("output_dir")).toString().trimmed();
                 bool insideAttached = false;
                 if (!curOutDir.isEmpty()) {
@@ -12937,7 +12965,9 @@ void AiChatSessionPane::runNextPendingToolCall()
                 if (curOutDir.isEmpty() || insideAttached) {
                     const QString prefix = (tc.name == QLatin1String("render_ifc_views"))
                         ? QStringLiteral("ifc_views_%1")
-                        : QStringLiteral("twin_pkg_%1");
+                        : ((tc.name == QLatin1String("build_cad_3d"))
+                               ? QStringLiteral("cad3d_%1")
+                               : QStringLiteral("twin_pkg_%1"));
                     const QString tempPkgDir = QDir(AiCadOfficeEngine::defaultTempDir())
                         .filePath(prefix.arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
                     QDir().mkpath(tempPkgDir);
@@ -13280,7 +13310,8 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                     if (outPath.isEmpty()) outPath = genObj.value("booklet_pdf_path").toString();
                     if (outPath.isEmpty()) outPath = genObj.value("file_path").toString();
                     if ((tc.name == QLatin1String("build_project_package_from_twin") ||
-                         tc.name == QLatin1String("render_ifc_views")) &&
+                         tc.name == QLatin1String("render_ifc_views") ||
+                         tc.name == QLatin1String("build_cad_3d")) &&
                         !guard->mAttachedLocalFolders.isEmpty()) {
                         guard->tryStageLocalFolderPackageAction(tc.name, tc.arguments, finalRes, wasStaged);
                     } else if ((targetProjectId > 0 || targetPlotId > 0) && !outPath.isEmpty()) {
@@ -13683,7 +13714,9 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
             }
         }
 
-        if (planModeHeavyFileGeneratorTools().contains(tc.name)) {
+        const bool isCad3dCap3 = (tc.name == QLatin1String("build_cad_3d") &&
+                                  tc.arguments.value(QStringLiteral("mode")).toString().trimmed().compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
+        if (planModeHeavyFileGeneratorTools().contains(tc.name) && !isCad3dCap3) {
             // Re-generating the same brand-new document/drawing (e.g. build_gost_docx called twice with
             // the same code/sheet/name after Vision self-check) produces a new random UID suffix on disk,
             // so assign a stable logical generator key to supersede the earlier rough draft cleanly!

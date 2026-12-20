@@ -233,6 +233,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
             QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("render_ifc_views"), QStringLiteral("inspect_step_iges"),
+            QStringLiteral("build_cad_3d"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
             QStringLiteral("save_project_twin"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
@@ -418,7 +419,8 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("build_ifc_from_twin"),
         QStringLiteral("slice_ifc_to_dwg"),
         QStringLiteral("render_ifc_views"),
-        QStringLiteral("inspect_step_iges")
+        QStringLiteral("inspect_step_iges"),
+        QStringLiteral("build_cad_3d")
     };
     return kHeavyTools;
 }
@@ -2446,7 +2448,8 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
                    e == QLatin1String("pat") || e == QLatin1String("las") || e == QLatin1String("scr")) {
             groups.insert(QStringLiteral("cad_utilities"));
         } else if (e == QLatin1String("ifc") || e == QLatin1String("rvt") || e == QLatin1String("nwd") || e == QLatin1String("nwc") ||
-                   e == QLatin1String("step") || e == QLatin1String("stp") || e == QLatin1String("iges") || e == QLatin1String("igs")) {
+                   e == QLatin1String("step") || e == QLatin1String("stp") || e == QLatin1String("iges") || e == QLatin1String("igs") ||
+                   e == QLatin1String("stl") || e == QLatin1String("obj")) {
             groups.insert(QStringLiteral("bim"));
         } else if (e == QLatin1String("geojson")) {
             groups.insert(QStringLiteral("dwg_edit"));
@@ -2479,7 +2482,7 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
                 "purge", "аудит-очист", "таблицы dwg"})) {
         groups.insert(QStringLiteral("cad_utilities"));
     }
-    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "freecad", "opencascade",
+    if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "stl", "obj", "freecad", "opencascade", "cadquery", "build123d", "твердотельн", "brep",
                 "жилой дом", "жилого дома", "жилом доме", "двухэтаж", "одноэтаж", "многоэтаж", "этаж", "коттедж", "здани", "фасад", "разрез", "планировк", "архитектур", "3d", "3д",
                 "house", "building", "floor plan", "storey", "elevation", "facade", "digital twin"})) {
         groups.insert(QStringLiteral("bim"));
@@ -3547,6 +3550,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("slice_ifc_to_dwg") ||
             toolName == QLatin1String("render_ifc_views") ||
             toolName == QLatin1String("inspect_step_iges") ||
+            toolName == QLatin1String("build_cad_3d") ||
             toolName == QLatin1String("edit_word_document") ||
             toolName == QLatin1String("review_word_document") ||
             toolName == QLatin1String("convert_to_pdf") ||
@@ -3861,6 +3865,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("slice_ifc_to_dwg")) return AiBimEngine::sliceIfcToDwg(workerArgs);
     if (toolName == QStringLiteral("render_ifc_views")) return AiBimEngine::renderIfcViews(workerArgs);
     if (toolName == QStringLiteral("inspect_step_iges")) return AiCadOfficeEngine::inspectOrConvertStepIges(workerArgs);
+    if (toolName == QStringLiteral("build_cad_3d")) return AiCadOfficeEngine::buildCad3d(workerArgs);
     return makeError(QStringLiteral("Tool '%1' is not supported in background worker.").arg(toolName));
 }
 

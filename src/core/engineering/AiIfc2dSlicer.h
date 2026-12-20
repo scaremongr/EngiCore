@@ -10,8 +10,9 @@
 
 struct AICORE_EXPORT AiIfcSliceOptions
 {
-    QStringList views; // "plan", "section", "facade_south", "facade_north", "facade_west", "facade_east" (empty => all 6)
+    QStringList views; // "plan", "top", "section", "facade_south"/"front"/"south", "facade_north"/"back"/"north", "facade_east"/"right"/"east", "facade_west"/"left"/"west" (empty => all 6)
     QString storeyName; // for "plan": empty => lowest storey, "ALL" => every storey
+    bool hasPlanCutHeightM = false;
     double planCutHeightAboveStoreyM = 1.2;
     QString sectionAxis = QStringLiteral("y"); // "y" | "x"
     bool hasSectionCutCoordM = false;

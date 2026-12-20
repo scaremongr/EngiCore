@@ -8,10 +8,14 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QLocale>
+#include <QMap>
 #include <QSet>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <functional>
+#include <tuple>
 
 namespace {
 
@@ -36,12 +40,14 @@ struct SliceModelContext
     AiIfcGeometryProviderReport geomReport;
     QList<SlicedGeomItem> items;
     QList<SlicedGeomItem> openingsFillers; // IFCWINDOW / IFCDOOR
+    bool isAecBuilding = true;
     double minXMm = 0.0;
     double minYMm = 0.0;
     double minZMm = 0.0;
     double maxXMm = 0.0;
     double maxYMm = 0.0;
     double maxZMm = 0.0;
+    double maxExtentMm = 0.0;
     double groundZMm = -300.0;
     QList<double> storeyElevsMm;
     QStringList storeyNamesSorted;
@@ -75,7 +81,7 @@ QString formatElevLabel(double elevationMm, const QString &profileId)
     return sign + num;
 }
 
-QList<double> clusterStationsMm(QList<double> rawVals, double tolMm = 65.0)
+QList<double> clusterStationsMm(QList<double> rawVals, double tolMm = 65.0, double minGapMm = 5.0)
 {
     std::sort(rawVals.begin(), rawVals.end());
     QList<double> clustered;
@@ -92,11 +98,12 @@ QList<double> clusterStationsMm(QList<double> rawVals, double tolMm = 65.0)
             counts[idx] = n + 1;
         }
     }
-    // Strictly ensure monotonic spacing > 1mm for AiDatumGrid2d::validate
+    const bool roundTenth = (tolMm < 5.0);
+    // Strictly ensure monotonic spacing > minGapMm for AiDatumGrid2d::validate / dims
     QList<double> clean;
     for (double v : clustered) {
-        if (clean.isEmpty() || v > clean.last() + 5.0) {
-            clean.append(std::round(v));
+        if (clean.isEmpty() || v > clean.last() + minGapMm) {
+            clean.append(roundTenth ? (std::round(v * 10.0) * 0.1) : std::round(v));
         }
     }
     return clean;
@@ -183,7 +190,8 @@ void addPolySpecial(AiLayout2dScene &scene,
                     bool closed,
                     double lwMm,
                     short color,
-                    const QString &hatchPattern = QString())
+                    const QString &hatchPattern = QString(),
+                    double padMm = 25.0)
 {
     if (pts.size() < 2) return;
     AiRectMm b{pts.first().xMm, pts.first().yMm, pts.first().xMm, pts.first().yMm};
@@ -195,8 +203,8 @@ void addPolySpecial(AiLayout2dScene &scene,
         b.maxY = std::max(b.maxY, pt.yMm);
         ptArr.append(QJsonArray{pt.xMm, pt.yMm});
     }
-    if (std::abs(b.maxX - b.minX) < 1.0) { b.minX -= 25.0; b.maxX += 25.0; }
-    if (std::abs(b.maxY - b.minY) < 1.0) { b.minY -= 25.0; b.maxY += 25.0; }
+    if (std::abs(b.maxX - b.minX) < 1.0) { b.minX -= padMm; b.maxX += padMm; }
+    if (std::abs(b.maxY - b.minY) < 1.0) { b.minY -= padMm; b.maxY += padMm; }
 
     AiLayoutSpecialElement2d sp;
     sp.id = id;
@@ -213,6 +221,248 @@ void addPolySpecial(AiLayout2dScene &scene,
         sp.props.insert(QStringLiteral("hatch_pattern"), hatchPattern);
     }
     scene.specialElements.append(sp);
+}
+
+using QKey3d = std::tuple<qint64, qint64, qint64>;
+using QEdgeKey3d = std::pair<QKey3d, QKey3d>;
+using QKey2d = std::pair<qint64, qint64>;
+using QSegKey2d = std::pair<QKey2d, QKey2d>;
+
+QKey3d quantize3dMm(const AiVec3d &pMm)
+{
+    return {
+        static_cast<qint64>(std::llround(pMm.x * 20.0)),
+        static_cast<qint64>(std::llround(pMm.y * 20.0)),
+        static_cast<qint64>(std::llround(pMm.z * 20.0))
+    };
+}
+
+QKey2d quantize2dMm(const AiPoint2dMm &p)
+{
+    return {
+        static_cast<qint64>(std::llround(p.xMm * 20.0)),
+        static_cast<qint64>(std::llround(p.yMm * 20.0))
+    };
+}
+
+AiVec3d computeFaceUnitNormalMm(const QList<AiVec3d> &vertsMm, bool &okOut)
+{
+    okOut = false;
+    if (vertsMm.size() < 3) return {0.0, 0.0, 1.0};
+    double nx = 0.0, ny = 0.0, nz = 0.0;
+    const int n = vertsMm.size();
+    for (int i = 0; i < n; ++i) {
+        const AiVec3d &a = vertsMm.at(i);
+        const AiVec3d &b = vertsMm.at((i + 1) % n);
+        nx += (a.y - b.y) * (a.z + b.z);
+        ny += (a.z - b.z) * (a.x + b.x);
+        nz += (a.x - b.x) * (a.y + b.y);
+    }
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len < 1e-9) return {0.0, 0.0, 1.0};
+    okOut = true;
+    return {nx / len, ny / len, nz / len};
+}
+
+bool projectItemFacesTo2d(AiLayout2dScene &scene,
+                          const SlicedGeomItem &it,
+                          const QString &idPrefix,
+                          const QString &layer,
+                          const std::function<AiPoint2dMm(const AiVec3d &)> &projectFn,
+                          const AiVec3d &viewDirUnit,
+                          double lwMm,
+                          short color,
+                          double padMm)
+{
+    if (!it.geom || it.geom->surfaceFaces.isEmpty()) {
+        return false;
+    }
+
+    struct EdgeInfo
+    {
+        AiVec3d aMm;
+        AiVec3d bMm;
+        int faceCount = 0;
+        bool hasFront = false;
+        bool hasNonFront = false;
+        bool hasNormal = false;
+        AiVec3d firstNormal{0.0, 0.0, 1.0};
+        bool isCrease = false;
+    };
+
+    QMap<QEdgeKey3d, EdgeInfo> edgeMap;
+    for (const AiFace3d &f : it.geom->surfaceFaces) {
+        if (f.vertices.size() < 3) continue;
+        QList<AiVec3d> vMm;
+        vMm.reserve(f.vertices.size());
+        for (const AiVec3d &vm : f.vertices) {
+            vMm.append(AiVec3d{vm.x * kMToMm, vm.y * kMToMm, vm.z * kMToMm});
+        }
+        bool normOk = false;
+        AiVec3d n = computeFaceUnitNormalMm(vMm, normOk);
+        if (!normOk) {
+            const double fl = std::sqrt(f.normal.x * f.normal.x + f.normal.y * f.normal.y + f.normal.z * f.normal.z);
+            if (fl > 1e-9) {
+                n = AiVec3d{f.normal.x / fl, f.normal.y / fl, f.normal.z / fl};
+                normOk = true;
+            }
+        }
+        const double facing = n.x * viewDirUnit.x + n.y * viewDirUnit.y + n.z * viewDirUnit.z;
+        const bool isFront = (facing > 1e-5);
+
+        const int cnt = vMm.size();
+        for (int i = 0; i < cnt; ++i) {
+            const AiVec3d &p0 = vMm.at(i);
+            const AiVec3d &p1 = vMm.at((i + 1) % cnt);
+            const QKey3d k0 = quantize3dMm(p0);
+            const QKey3d k1 = quantize3dMm(p1);
+            if (k0 == k1) continue;
+            const QEdgeKey3d ek = (k0 < k1) ? QEdgeKey3d{k0, k1} : QEdgeKey3d{k1, k0};
+            EdgeInfo &info = edgeMap[ek];
+            if (info.faceCount == 0) {
+                info.aMm = p0;
+                info.bMm = p1;
+            }
+            info.faceCount++;
+            if (isFront) info.hasFront = true;
+            else info.hasNonFront = true;
+            if (normOk) {
+                if (!info.hasNormal) {
+                    info.hasNormal = true;
+                    info.firstNormal = n;
+                } else {
+                    const double dotN = info.firstNormal.x * n.x + info.firstNormal.y * n.y + info.firstNormal.z * n.z;
+                    if (dotN < 0.927) { // dihedral angle > ~22 deg
+                        info.isCrease = true;
+                    }
+                }
+            }
+        }
+    }
+
+    QSet<QSegKey2d> seen2d;
+    int emitted = 0;
+    constexpr int kMaxEdgesPerItem = 4000;
+    for (auto eIt = edgeMap.constBegin(); eIt != edgeMap.constEnd(); ++eIt) {
+        if (emitted >= kMaxEdgesPerItem) break;
+        const EdgeInfo &info = eIt.value();
+        const bool isBoundary = (info.faceCount == 1);
+        const bool isSilhouette = (info.hasFront && info.hasNonFront);
+        if (!isBoundary && !isSilhouette && !info.isCrease) continue;
+
+        const AiPoint2dMm pa = projectFn(info.aMm);
+        const AiPoint2dMm pb = projectFn(info.bMm);
+        const QKey2d q0 = quantize2dMm(pa);
+        const QKey2d q1 = quantize2dMm(pb);
+        if (q0 == q1) continue;
+        const QSegKey2d sk = (q0 < q1) ? QSegKey2d{q0, q1} : QSegKey2d{q1, q0};
+        if (seen2d.contains(sk)) continue;
+        seen2d.insert(sk);
+
+        addPolySpecial(scene,
+                       QStringLiteral("%1_%2").arg(idPrefix).arg(++emitted),
+                       layer,
+                       {pa, pb},
+                       false,
+                       lwMm,
+                       color,
+                       QString(),
+                       padMm);
+    }
+    return emitted > 0;
+}
+
+bool sliceItemFacesByPlane(AiLayout2dScene &scene,
+                           const SlicedGeomItem &it,
+                           const QString &idPrefix,
+                           const QString &layer,
+                           const AiVec3d &planeNormal,
+                           double planeDMm,
+                           const std::function<AiPoint2dMm(const AiVec3d &)> &projectFn,
+                           double lwMm,
+                           short color,
+                           double padMm)
+{
+    if (!it.geom || it.geom->surfaceFaces.isEmpty()) {
+        return false;
+    }
+
+    QSet<QSegKey2d> seen2d;
+    int emitted = 0;
+    constexpr int kMaxSegsPerItem = 4000;
+    constexpr double kEps = 1e-4;
+
+    auto signedDist = [&](const AiVec3d &p) -> double {
+        return p.x * planeNormal.x + p.y * planeNormal.y + p.z * planeNormal.z - planeDMm;
+    };
+
+    for (const AiFace3d &f : it.geom->surfaceFaces) {
+        if (emitted >= kMaxSegsPerItem) break;
+        if (f.vertices.size() < 3) continue;
+        QList<AiVec3d> vMm;
+        vMm.reserve(f.vertices.size());
+        for (const AiVec3d &vm : f.vertices) {
+            vMm.append(AiVec3d{vm.x * kMToMm, vm.y * kMToMm, vm.z * kMToMm});
+        }
+
+        QList<AiPoint2dMm> hits;
+        const int n = vMm.size();
+        for (int i = 0; i < n; ++i) {
+            const AiVec3d &a = vMm.at(i);
+            const AiVec3d &b = vMm.at((i + 1) % n);
+            const double da = signedDist(a);
+            const double db = signedDist(b);
+            if (std::abs(da) <= kEps) {
+                hits.append(projectFn(a));
+            }
+            if ((da > kEps && db < -kEps) || (da < -kEps && db > kEps)) {
+                const double t = da / (da - db);
+                const AiVec3d p{
+                    a.x + (b.x - a.x) * t,
+                    a.y + (b.y - a.y) * t,
+                    a.z + (b.z - a.z) * t
+                };
+                hits.append(projectFn(p));
+            }
+        }
+
+        // Deduplicate near-identical hit points
+        QList<AiPoint2dMm> uniq;
+        for (const AiPoint2dMm &hp : hits) {
+            bool dup = false;
+            for (const AiPoint2dMm &up : uniq) {
+                if (std::hypot(hp.xMm - up.xMm, hp.yMm - up.yMm) < 0.05) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) uniq.append(hp);
+        }
+        if (uniq.size() < 2) continue;
+
+        for (int i = 0; i + 1 < uniq.size(); ++i) {
+            if (emitted >= kMaxSegsPerItem) break;
+            const AiPoint2dMm &pa = uniq.at(i);
+            const AiPoint2dMm &pb = uniq.at(i + 1);
+            const QKey2d q0 = quantize2dMm(pa);
+            const QKey2d q1 = quantize2dMm(pb);
+            if (q0 == q1) continue;
+            const QSegKey2d sk = (q0 < q1) ? QSegKey2d{q0, q1} : QSegKey2d{q1, q0};
+            if (seen2d.contains(sk)) continue;
+            seen2d.insert(sk);
+
+            addPolySpecial(scene,
+                           QStringLiteral("%1_%2").arg(idPrefix).arg(++emitted),
+                           layer,
+                           {pa, pb},
+                           false,
+                           lwMm,
+                           color,
+                           QString(),
+                           padMm);
+        }
+    }
+    return emitted > 0;
 }
 
 void addLevelMarkRight(AiLayout2dScene &scene,
@@ -386,8 +636,96 @@ bool loadSliceContext(const QString &ifcPath, SliceModelContext &ctx, QString *e
         ctx.storeyElevsMm.append(std::round(ctx.minZMm));
         ctx.storeyNamesSorted.append(QStringLiteral("Этаж 1"));
     }
-    ctx.groundZMm = std::min(ctx.minZMm, ctx.storeyElevsMm.first() - 300.0);
+
+    ctx.maxExtentMm = std::max({ctx.maxXMm - ctx.minXMm, ctx.maxYMm - ctx.minYMm, ctx.maxZMm - ctx.minZMm});
+    bool hasArchClass = false;
+    for (const SlicedGeomItem &it : ctx.items) {
+        const QString &cls = it.indexElem->ifcClass;
+        if (cls.startsWith(QLatin1String("IFCWALL")) ||
+            cls == QLatin1String("IFCSLAB") ||
+            cls == QLatin1String("IFCROOF") ||
+            cls == QLatin1String("IFCSPACE") ||
+            cls == QLatin1String("IFCDOOR") ||
+            cls == QLatin1String("IFCWINDOW") ||
+            cls == QLatin1String("IFCSTAIR") ||
+            cls == QLatin1String("IFCSTAIRFLIGHT") ||
+            cls == QLatin1String("IFCCURTAINWALL")) {
+            hasArchClass = true;
+            break;
+        }
+    }
+    ctx.isAecBuilding = hasArchClass || (ctx.maxExtentMm >= 2000.0);
+    ctx.groundZMm = ctx.isAecBuilding
+        ? std::min(ctx.minZMm, ctx.storeyElevsMm.first() - 300.0)
+        : ctx.minZMm;
     return true;
+}
+
+bool buildTopProjectionScene(const SliceModelContext &ctx,
+                             const AiIfcSliceOptions &opts,
+                             int sheetNum,
+                             AiLayout2dScene &sceneOut,
+                             int &slicedCountOut,
+                             QString *errOut)
+{
+    slicedCountOut = 0;
+    const double padMm = ctx.isAecBuilding ? 25.0 : 0.5;
+    const double minSpanMm = ctx.isAecBuilding ? 10.0 : 0.05;
+    const double stationTolMm = ctx.isAecBuilding ? 65.0 : std::max(0.5, ctx.maxExtentMm * 0.015);
+    const double stationMinGapMm = ctx.isAecBuilding ? 5.0 : std::max(0.2, stationTolMm * 0.1);
+
+    sceneOut = AiLayout2dScene{};
+    sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
+    sceneOut.datumGrid.bubblesBothSides = false;
+
+    QList<double> rawXStations{ctx.minXMm, ctx.maxXMm};
+    QList<double> rawYStations{ctx.minYMm, ctx.maxYMm};
+    int seq = 0;
+
+    for (const SlicedGeomItem &it : ctx.items) {
+        if (it.indexElem->ifcClass == QLatin1String("IFCSPACE")) continue;
+        if (it.maxXMm - it.minXMm < minSpanMm && it.maxYMm - it.minYMm < minSpanMm) continue;
+
+        const bool projected = projectItemFacesTo2d(
+            sceneOut, it,
+            QStringLiteral("ifc_top_%1").arg(++seq),
+            QStringLiteral("IR_Элементы"),
+            [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; },
+            AiVec3d{0.0, 0.0, 1.0},
+            0.25, 7, padMm);
+        if (!projected) {
+            if (it.maxXMm - it.minXMm >= minSpanMm && it.maxYMm - it.minYMm >= minSpanMm) {
+                addPolySpecial(sceneOut,
+                               QStringLiteral("ifc_top_box_%1").arg(seq),
+                               QStringLiteral("IR_Элементы"),
+                               {
+                                   AiPoint2dMm{it.minXMm, it.minYMm},
+                                   AiPoint2dMm{it.maxXMm, it.minYMm},
+                                   AiPoint2dMm{it.maxXMm, it.maxYMm},
+                                   AiPoint2dMm{it.minXMm, it.maxYMm}
+                               },
+                               true, 0.25, 7, QString(), padMm);
+            }
+        }
+        rawXStations << it.minXMm << it.maxXMm;
+        rawYStations << it.minYMm << it.maxYMm;
+        slicedCountOut++;
+    }
+
+    if (slicedCountOut == 0) {
+        if (errOut) {
+            *errOut = QStringLiteral("Вид сверху не содержит видимых 3D-элементов.");
+        }
+        return false;
+    }
+
+    const QList<double> xStations = clusterStationsMm(rawXStations, stationTolMm, stationMinGapMm);
+    const QList<double> yStations = clusterStationsMm(rawYStations, stationTolMm, stationMinGapMm);
+    addExteriorHorizDims(sceneOut, xStations, QStringLiteral("top_x"));
+    addExteriorVertDims(sceneOut, yStations, QStringLiteral("top_y"));
+
+    populateSheetMeta(ctx, opts, QStringLiteral("Вид сверху (из 3D)"), QStringLiteral("Вид сверху"), sheetNum, sceneOut.sheet);
+    return AiLayout2dEngine::compose(sceneOut, nullptr, errOut);
 }
 
 bool buildPlanSliceScene(const SliceModelContext &ctx,
@@ -401,7 +739,17 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
     slicedCountOut = 0;
     const double storeyZMm = ctx.storeyElevsMm.value(storeyIdx, 0.0);
     const QString storeyLabel = ctx.storeyNamesSorted.value(storeyIdx, QStringLiteral("Этаж 1"));
-    const double cutZMm = storeyZMm + std::max(0.1, opts.planCutHeightAboveStoreyM) * kMToMm;
+    double cutZMm = storeyZMm + 1200.0;
+    if (opts.hasPlanCutHeightM) {
+        cutZMm = storeyZMm + opts.planCutHeightAboveStoreyM * kMToMm;
+    } else if (!ctx.isAecBuilding) {
+        cutZMm = (ctx.minZMm + ctx.maxZMm) * 0.5;
+    }
+    const double cutTolMm = ctx.isAecBuilding ? 50.0 : std::max(0.5, (ctx.maxZMm - ctx.minZMm) * 0.02);
+    const double minSpanMm = ctx.isAecBuilding ? 10.0 : 0.05;
+    const double padMm = ctx.isAecBuilding ? 25.0 : 0.5;
+    const double stationTolMm = ctx.isAecBuilding ? 65.0 : std::max(0.5, ctx.maxExtentMm * 0.015);
+    const double stationMinGapMm = ctx.isAecBuilding ? 5.0 : std::max(0.2, stationTolMm * 0.1);
     const double storeyTopMm = (storeyIdx + 1 < ctx.storeyElevsMm.size())
         ? ctx.storeyElevsMm.at(storeyIdx + 1)
         : (storeyZMm + 4000.0);
@@ -452,8 +800,9 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
             continue;
         }
 
-        const bool cutsPlane = (it.minZMm <= cutZMm + 50.0 && it.maxZMm >= cutZMm - 50.0);
-        const bool sameStoreySpecial = (cls == QLatin1String("IFCSTAIR") || cls == QLatin1String("IFCDISTRIBUTIONELEMENT") || cls == QLatin1String("IFCFLOWSEGMENT")) &&
+        const bool cutsPlane = (it.minZMm <= cutZMm + cutTolMm && it.maxZMm >= cutZMm - cutTolMm);
+        const bool sameStoreySpecial = ctx.isAecBuilding &&
+                                       (cls == QLatin1String("IFCSTAIR") || cls == QLatin1String("IFCDISTRIBUTIONELEMENT") || cls == QLatin1String("IFCFLOWSEGMENT")) &&
                                        ((!it.indexElem->storeyName.isEmpty() && it.indexElem->storeyName.compare(storeyLabel, Qt::CaseInsensitive) == 0) ||
                                         (it.maxZMm > storeyZMm - 50.0 && it.minZMm < storeyTopMm));
         if (!cutsPlane && !sameStoreySpecial) {
@@ -544,16 +893,34 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
             sceneOut.specialElements.append(st);
             slicedCountOut++;
         } else {
-            if (it.maxXMm - it.minXMm < 10.0 || it.maxYMm - it.minYMm < 10.0) continue;
-            AiBoundaryElement2d rectEl;
-            rectEl.id = QStringLiteral("ifc_elem_%1").arg(++elemSeq);
-            rectEl.kind = QStringLiteral("rect");
-            rectEl.layer = (cls == QLatin1String("IFCDISTRIBUTIONELEMENT") || cls == QLatin1String("IFCFLOWSEGMENT"))
-                ? QStringLiteral("IR_ЭОМ")
-                : QStringLiteral("IR_Элементы");
-            rectEl.hatchPattern = QStringLiteral("ANSI31");
-            rectEl.boundsMm = AiRectMm{it.minXMm, it.minYMm, it.maxXMm, it.maxYMm};
-            sceneOut.boundaries.append(rectEl);
+            if (it.maxXMm - it.minXMm < minSpanMm || it.maxYMm - it.minYMm < minSpanMm) continue;
+            bool drewMesh = false;
+            if (!ctx.isAecBuilding && it.geom && !it.geom->surfaceFaces.isEmpty()) {
+                const QString idP = QStringLiteral("ifc_plan_%1").arg(++elemSeq);
+                drewMesh = sliceItemFacesByPlane(
+                    sceneOut, it, idP, QStringLiteral("IR_Элементы"),
+                    AiVec3d{0.0, 0.0, 1.0}, cutZMm,
+                    [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; },
+                    0.30, 7, padMm);
+                if (!drewMesh) {
+                    drewMesh = projectItemFacesTo2d(
+                        sceneOut, it, idP, QStringLiteral("IR_Элементы"),
+                        [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; },
+                        AiVec3d{0.0, 0.0, 1.0},
+                        0.25, 7, padMm);
+                }
+            }
+            if (!drewMesh) {
+                AiBoundaryElement2d rectEl;
+                rectEl.id = QStringLiteral("ifc_elem_%1").arg(++elemSeq);
+                rectEl.kind = QStringLiteral("rect");
+                rectEl.layer = (cls == QLatin1String("IFCDISTRIBUTIONELEMENT") || cls == QLatin1String("IFCFLOWSEGMENT"))
+                    ? QStringLiteral("IR_ЭОМ")
+                    : QStringLiteral("IR_Элементы");
+                rectEl.hatchPattern = QStringLiteral("ANSI31");
+                rectEl.boundsMm = AiRectMm{it.minXMm, it.minYMm, it.maxXMm, it.maxYMm};
+                sceneOut.boundaries.append(rectEl);
+            }
             rawXCoords.append(it.minXMm);
             rawXCoords.append(it.maxXMm);
             rawYCoords.append(it.minYMm);
@@ -562,27 +929,32 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
         }
     }
 
-    if (sceneOut.boundaries.isEmpty() && sceneOut.specialElements.isEmpty()) {
+    if (slicedCountOut == 0) {
         if (errOut) {
-            *errOut = QStringLiteral("Сечение плана по этажу '%1' (отм. cut=%2 м) не пересекло ни одного элемента.")
-                          .arg(storeyLabel)
-                          .arg(cutZMm * 0.001, 0, 'f', 2);
+            *errOut = ctx.isAecBuilding
+                ? QStringLiteral("Сечение плана по этажу '%1' (отм. cut=%2 м) не пересекло ни одного элемента.")
+                      .arg(storeyLabel)
+                      .arg(cutZMm * 0.001, 0, 'f', 2)
+                : QStringLiteral("Горизонтальное сечение (отм. cut=%1 мм) не пересекло ни одного элемента.")
+                      .arg(cutZMm, 0, 'f', 2);
         }
         return false;
     }
 
-    const QList<double> xStations = clusterStationsMm(rawXCoords);
-    const QList<double> yStations = clusterStationsMm(rawYCoords);
-    for (int i = 0; i < xStations.size(); ++i) {
-        const QString lbl = QString::number(i + 1);
-        sceneOut.datumGrid.xAxes.append(AiDatumLine2d{lbl, xStations.at(i), lbl});
-    }
-    const QString cyrAxes = QStringLiteral("АБВГДЕЖЗИКЛМНПРСТ");
-    for (int i = 0; i < yStations.size(); ++i) {
-        const QString lbl = (i < cyrAxes.size())
-            ? QString(cyrAxes.at(i))
-            : QStringLiteral("Y%1").arg(i + 1);
-        sceneOut.datumGrid.yAxes.append(AiDatumLine2d{lbl, yStations.at(i), lbl});
+    const QList<double> xStations = clusterStationsMm(rawXCoords, stationTolMm, stationMinGapMm);
+    const QList<double> yStations = clusterStationsMm(rawYCoords, stationTolMm, stationMinGapMm);
+    if (ctx.isAecBuilding) {
+        for (int i = 0; i < xStations.size(); ++i) {
+            const QString lbl = QString::number(i + 1);
+            sceneOut.datumGrid.xAxes.append(AiDatumLine2d{lbl, xStations.at(i), lbl});
+        }
+        const QString cyrAxes = QStringLiteral("АБВГДЕЖЗИКЛМНПРСТ");
+        for (int i = 0; i < yStations.size(); ++i) {
+            const QString lbl = (i < cyrAxes.size())
+                ? QString(cyrAxes.at(i))
+                : QStringLiteral("Y%1").arg(i + 1);
+            sceneOut.datumGrid.yAxes.append(AiDatumLine2d{lbl, yStations.at(i), lbl});
+        }
     }
 
     addExteriorHorizDims(sceneOut, xStations, QStringLiteral("plan_x"));
@@ -598,10 +970,12 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
         sceneOut.sheetTables.append(tbl);
     }
 
-    const QString title = QStringLiteral("План (%1, разрез +%2 м)")
-                              .arg(storeyLabel)
-                              .arg(opts.planCutHeightAboveStoreyM, 0, 'f', 1);
-    const QString shName = QStringLiteral("План %1").arg(storeyLabel);
+    const QString title = ctx.isAecBuilding
+        ? QStringLiteral("План (%1, разрез +%2 м)")
+              .arg(storeyLabel)
+              .arg(opts.hasPlanCutHeightM ? opts.planCutHeightAboveStoreyM : 1.2, 0, 'f', 1)
+        : QStringLiteral("Сечение Z=%1 мм (из 3D)").arg(cutZMm, 0, 'f', 1);
+    const QString shName = ctx.isAecBuilding ? QStringLiteral("План %1").arg(storeyLabel) : QStringLiteral("Сечение Z");
     populateSheetMeta(ctx, opts, title, shName, sheetNum, sceneOut.sheet);
     return AiLayout2dEngine::compose(sceneOut, nullptr, errOut);
 }
@@ -644,15 +1018,28 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
     sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
     sceneOut.datumGrid.bubblesBothSides = false;
 
+    const double minSpanMm = ctx.isAecBuilding ? 50.0 : 0.05;
+    const double cutTolMm = ctx.isAecBuilding ? 60.0 : std::max(0.5, ctx.maxExtentMm * 0.01);
+    const double padMm = ctx.isAecBuilding ? 25.0 : 0.5;
+    const double stationTolMm = ctx.isAecBuilding ? 65.0 : std::max(0.5, ctx.maxExtentMm * 0.015);
+    const double stationMinGapMm = ctx.isAecBuilding ? 5.0 : std::max(0.2, stationTolMm * 0.1);
+
     QList<double> rawUStations;
-    QList<double> rawZStations{ctx.groundZMm};
-    for (double ez : ctx.storeyElevsMm) rawZStations.append(ez);
+    QList<double> rawZStations;
+    if (ctx.isAecBuilding) {
+        rawZStations.append(ctx.groundZMm);
+        for (double ez : ctx.storeyElevsMm) rawZStations.append(ez);
+    } else {
+        rawZStations.append(ctx.minZMm);
+    }
     rawZStations.append(ctx.maxZMm);
 
-    // Ground line
-    addPolySpecial(sceneOut, QStringLiteral("ifc_sec_ground"), QStringLiteral("IR_Земля"),
-                   {AiPoint2dMm{uMin - 1200.0, ctx.groundZMm}, AiPoint2dMm{uMax + 1200.0, ctx.groundZMm}},
-                   false, 0.50, 7);
+    // Ground line (buildings only)
+    if (ctx.isAecBuilding) {
+        addPolySpecial(sceneOut, QStringLiteral("ifc_sec_ground"), QStringLiteral("IR_Земля"),
+                       {AiPoint2dMm{uMin - 1200.0, ctx.groundZMm}, AiPoint2dMm{uMax + 1200.0, ctx.groundZMm}},
+                       false, 0.50, 7, QString(), padMm);
+    }
 
     int seq = 0;
     for (const SlicedGeomItem &it : ctx.items) {
@@ -663,10 +1050,24 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
         const double itemUMax = alongX ? it.maxXMm : it.maxYMm;
         const double itemVMin = alongX ? it.minYMm : it.minXMm;
         const double itemVMax = alongX ? it.maxYMm : it.maxXMm;
-        if (itemUMax - itemUMin < 50.0 || it.maxZMm - it.minZMm < 50.0) continue;
+        if (itemUMax - itemUMin < minSpanMm || it.maxZMm - it.minZMm < minSpanMm) continue;
 
-        const bool intersectsCut = (cutCoordMm >= itemVMin - 60.0 && cutCoordMm <= itemVMax + 60.0);
+        const bool intersectsCut = (cutCoordMm >= itemVMin - cutTolMm && cutCoordMm <= itemVMax + cutTolMm);
         if (intersectsCut) {
+            if (!ctx.isAecBuilding && it.geom && !it.geom->surfaceFaces.isEmpty()) {
+                const AiVec3d pNormal = alongX ? AiVec3d{0.0, 1.0, 0.0} : AiVec3d{1.0, 0.0, 0.0};
+                auto projFn = [alongX](const AiVec3d &p) {
+                    return AiPoint2dMm{alongX ? p.x : p.y, p.z};
+                };
+                if (sliceItemFacesByPlane(sceneOut, it, QStringLiteral("ifc_sec_%1").arg(++seq),
+                                          QStringLiteral("IR_Разрез_Контур"), pNormal, cutCoordMm,
+                                          projFn, 0.35, 7, padMm)) {
+                    rawUStations << itemUMin << itemUMax;
+                    rawZStations << it.minZMm << it.maxZMm;
+                    slicedCountOut++;
+                    continue;
+                }
+            }
             // Collect any opening voids intersecting the cut plane and item U span
             QList<QPair<double, double>> zVoids;
             if (it.geom) {
@@ -718,7 +1119,19 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
                 rawUStations.append(itemUMax);
             }
             slicedCountOut++;
-        } else if (itemVMin >= cutCoordMm - 200.0) {
+        } else if (itemVMin >= cutCoordMm - (ctx.isAecBuilding ? 200.0 : cutTolMm)) {
+            if (!ctx.isAecBuilding && it.geom && !it.geom->surfaceFaces.isEmpty()) {
+                const AiVec3d viewDir = alongX ? AiVec3d{0.0, -1.0, 0.0} : AiVec3d{-1.0, 0.0, 0.0};
+                auto projFn = [alongX](const AiVec3d &p) {
+                    return AiPoint2dMm{alongX ? p.x : p.y, p.z};
+                };
+                if (projectItemFacesTo2d(sceneOut, it, QStringLiteral("ifc_sec_bg_%1").arg(++seq),
+                                         QStringLiteral("IR_Фасад_Линии"), projFn, viewDir,
+                                         0.18, 8, padMm)) {
+                    slicedCountOut++;
+                    continue;
+                }
+            }
             // Visible background contours behind section cut plane
             addPolySpecial(sceneOut,
                            QStringLiteral("ifc_sec_bg_%1").arg(++seq),
@@ -730,7 +1143,7 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
                                AiPoint2dMm{itemUMax, it.maxZMm},
                                AiPoint2dMm{itemUMin, it.maxZMm}
                            },
-                           true, 0.18, (cls == QLatin1String("IFCWINDOW") ? 4 : 8));
+                           true, 0.18, (cls == QLatin1String("IFCWINDOW") ? 4 : 8), QString(), padMm);
             slicedCountOut++;
         }
     }
@@ -738,24 +1151,28 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
     if (rawUStations.size() < 2) {
         rawUStations << uMin << uMax;
     }
-    const QList<double> uStations = clusterStationsMm(rawUStations);
-    for (int i = 0; i < uStations.size(); ++i) {
-        const QString lbl = alongX ? QString::number(i + 1) : QStringLiteral("Y%1").arg(i + 1);
-        sceneOut.datumGrid.xAxes.append(AiDatumLine2d{lbl, uStations.at(i), lbl});
+    const QList<double> uStations = clusterStationsMm(rawUStations, stationTolMm, stationMinGapMm);
+    const QList<double> zStations = clusterStationsMm(rawZStations, ctx.isAecBuilding ? 120.0 : stationTolMm, stationMinGapMm);
+    if (ctx.isAecBuilding) {
+        for (int i = 0; i < uStations.size(); ++i) {
+            const QString lbl = alongX ? QString::number(i + 1) : QStringLiteral("Y%1").arg(i + 1);
+            sceneOut.datumGrid.xAxes.append(AiDatumLine2d{lbl, uStations.at(i), lbl});
+        }
     }
 
-    const QList<double> zStations = clusterStationsMm(rawZStations, 120.0);
     addExteriorHorizDims(sceneOut, uStations, QStringLiteral("sec_u"));
     addExteriorVertDims(sceneOut, zStations, QStringLiteral("sec_z"));
 
-    const QString profId = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
-    double prevZ = -1e9;
-    bool stag = false;
-    for (int i = 0; i < zStations.size(); ++i) {
-        const double z = zStations.at(i);
-        stag = (i > 0 && std::abs(z - prevZ) < 1100.0) ? !stag : false;
-        prevZ = z;
-        addLevelMarkRight(sceneOut, QStringLiteral("sec_%1").arg(i), uMax, z, stag, profId);
+    if (ctx.isAecBuilding) {
+        const QString profId = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
+        double prevZ = -1e9;
+        bool stag = false;
+        for (int i = 0; i < zStations.size(); ++i) {
+            const double z = zStations.at(i);
+            stag = (i > 0 && std::abs(z - prevZ) < 1100.0) ? !stag : false;
+            prevZ = z;
+            addLevelMarkRight(sceneOut, QStringLiteral("sec_%1").arg(i), uMax, z, stag, profId);
+        }
     }
 
     const QString secName = opts.sectionName.trimmed().isEmpty() ? QStringLiteral("1-1") : opts.sectionName.trimmed();
@@ -788,21 +1205,36 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
         ? ((sideKey == QLatin1String("north")) ? (ctx.maxXMm - ctx.minXMm) : ctx.maxXMm)
         : ((sideKey == QLatin1String("west")) ? (ctx.maxYMm - ctx.minYMm) : ctx.maxYMm);
 
+    const double minSpanMm = ctx.isAecBuilding ? 50.0 : 0.05;
+    const double padMm = ctx.isAecBuilding ? 25.0 : 0.5;
+    const double stationTolMm = ctx.isAecBuilding ? 65.0 : std::max(0.5, ctx.maxExtentMm * 0.015);
+    const double stationMinGapMm = ctx.isAecBuilding ? 5.0 : std::max(0.2, stationTolMm * 0.1);
+    const AiVec3d viewDirUnit = (sideKey == QLatin1String("south")) ? AiVec3d{0.0, -1.0, 0.0}
+        : (sideKey == QLatin1String("north") ? AiVec3d{0.0, 1.0, 0.0}
+        : (sideKey == QLatin1String("east") ? AiVec3d{1.0, 0.0, 0.0} : AiVec3d{-1.0, 0.0, 0.0}));
+
     sceneOut = AiLayout2dScene{};
     sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
     sceneOut.datumGrid.bubblesBothSides = false;
 
-    addPolySpecial(sceneOut, QStringLiteral("ifc_fac_ground_%1").arg(sideKey), QStringLiteral("IR_Земля"),
-                   {AiPoint2dMm{uMin - 1200.0, ctx.groundZMm}, AiPoint2dMm{uMax + 1200.0, ctx.groundZMm}},
-                   false, 0.50, 7);
+    if (ctx.isAecBuilding) {
+        addPolySpecial(sceneOut, QStringLiteral("ifc_fac_ground_%1").arg(sideKey), QStringLiteral("IR_Земля"),
+                       {AiPoint2dMm{uMin - 1200.0, ctx.groundZMm}, AiPoint2dMm{uMax + 1200.0, ctx.groundZMm}},
+                       false, 0.50, 7, QString(), padMm);
+    }
 
     const double facePerpTarget = (sideKey == QLatin1String("south")) ? ctx.minYMm
         : (sideKey == QLatin1String("north") ? ctx.maxYMm
         : (sideKey == QLatin1String("east") ? ctx.maxXMm : ctx.minXMm));
 
     QList<double> rawUStations{uMin, uMax};
-    QList<double> rawZStations{ctx.groundZMm};
-    for (double ez : ctx.storeyElevsMm) rawZStations.append(ez);
+    QList<double> rawZStations;
+    if (ctx.isAecBuilding) {
+        rawZStations.append(ctx.groundZMm);
+        for (double ez : ctx.storeyElevsMm) rawZStations.append(ez);
+    } else {
+        rawZStations.append(ctx.minZMm);
+    }
     rawZStations.append(ctx.maxZMm);
 
     int seq = 0;
@@ -818,7 +1250,7 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
             : std::max(mapU(0.0, it.minYMm), mapU(0.0, it.maxYMm));
         const double itemVMin = alongX ? it.minYMm : it.minXMm;
         const double itemVMax = alongX ? it.maxYMm : it.maxXMm;
-        if (itemUMax - itemUMin < 50.0 || it.maxZMm - it.minZMm < 50.0) continue;
+        if (itemUMax - itemUMin < minSpanMm && it.maxZMm - it.minZMm < minSpanMm) continue;
 
         const bool isOpeningFiller = (cls == QLatin1String("IFCWINDOW") || cls == QLatin1String("IFCDOOR"));
         if (isOpeningFiller) {
@@ -833,7 +1265,7 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
                                AiPoint2dMm{itemUMax, it.maxZMm},
                                AiPoint2dMm{itemUMin, it.maxZMm}
                            },
-                           true, 0.25, 4);
+                           true, 0.25, 4, QString(), padMm);
             slicedCountOut++;
             continue;
         }
@@ -848,33 +1280,74 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
             rawUStations.append(itemUMin);
             rawUStations.append(itemUMax);
             slicedCountOut++;
+        } else {
+            // Project arbitrary solid/proxy/mechanical elements truthfully via 3D faces!
+            const bool projected = projectItemFacesTo2d(
+                sceneOut, it,
+                QStringLiteral("ifc_fac_obj_%1").arg(++seq),
+                QStringLiteral("IR_Фасад_Контур"),
+                [&](const AiVec3d &p) { return AiPoint2dMm{mapU(p.x, p.y), p.z}; },
+                viewDirUnit,
+                0.25, 7, padMm);
+            if (!projected && itemUMax - itemUMin >= minSpanMm && it.maxZMm - it.minZMm >= minSpanMm) {
+                addPolySpecial(sceneOut,
+                               QStringLiteral("ifc_fac_objbox_%1").arg(seq),
+                               QStringLiteral("IR_Фасад_Контур"),
+                               {
+                                   AiPoint2dMm{itemUMin, it.minZMm},
+                                   AiPoint2dMm{itemUMax, it.minZMm},
+                                   AiPoint2dMm{itemUMax, it.maxZMm},
+                                   AiPoint2dMm{itemUMin, it.maxZMm}
+                               },
+                               true, 0.25, 7, QString(), padMm);
+            }
+            rawUStations.append(itemUMin);
+            rawUStations.append(itemUMax);
+            rawZStations.append(it.minZMm);
+            rawZStations.append(it.maxZMm);
+            slicedCountOut++;
         }
     }
 
-    const QList<double> uStations = clusterStationsMm(rawUStations);
-    for (int i = 0; i < uStations.size(); ++i) {
-        const QString lbl = alongX ? QString::number(i + 1) : QStringLiteral("Y%1").arg(i + 1);
-        sceneOut.datumGrid.xAxes.append(AiDatumLine2d{lbl, uStations.at(i), lbl});
+    const QList<double> uStations = clusterStationsMm(rawUStations, stationTolMm, stationMinGapMm);
+    const QList<double> zStations = clusterStationsMm(rawZStations, ctx.isAecBuilding ? 120.0 : stationTolMm, stationMinGapMm);
+    if (ctx.isAecBuilding) {
+        for (int i = 0; i < uStations.size(); ++i) {
+            const QString lbl = alongX ? QString::number(i + 1) : QStringLiteral("Y%1").arg(i + 1);
+            sceneOut.datumGrid.xAxes.append(AiDatumLine2d{lbl, uStations.at(i), lbl});
+        }
     }
-    const QList<double> zStations = clusterStationsMm(rawZStations, 120.0);
     addExteriorHorizDims(sceneOut, uStations, QStringLiteral("fac_u_%1").arg(sideKey));
     addExteriorVertDims(sceneOut, zStations, QStringLiteral("fac_z_%1").arg(sideKey));
 
-    const QString profId = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
-    double prevZ = -1e9;
-    bool stag = false;
-    for (int i = 0; i < zStations.size(); ++i) {
-        const double z = zStations.at(i);
-        stag = (i > 0 && std::abs(z - prevZ) < 1100.0) ? !stag : false;
-        prevZ = z;
-        addLevelMarkRight(sceneOut, QStringLiteral("fac_%1_%2").arg(sideKey).arg(i), uMax, z, stag, profId);
+    if (ctx.isAecBuilding) {
+        const QString profId = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
+        double prevZ = -1e9;
+        bool stag = false;
+        for (int i = 0; i < zStations.size(); ++i) {
+            const double z = zStations.at(i);
+            stag = (i > 0 && std::abs(z - prevZ) < 1100.0) ? !stag : false;
+            prevZ = z;
+            addLevelMarkRight(sceneOut, QStringLiteral("fac_%1_%2").arg(sideKey).arg(i), uMax, z, stag, profId);
+        }
     }
 
-    const QString sideRu = (sideKey == QLatin1String("south")) ? QStringLiteral("Южный")
-        : (sideKey == QLatin1String("north") ? QStringLiteral("Северный")
-        : (sideKey == QLatin1String("west") ? QStringLiteral("Западный") : QStringLiteral("Восточный")));
-    const QString title = QStringLiteral("Фасад %1 (из IFC)").arg(sideRu);
-    populateSheetMeta(ctx, opts, title, QStringLiteral("Фасад %1").arg(sideRu), sheetNum, sceneOut.sheet);
+    QString title;
+    QString shName;
+    if (ctx.isAecBuilding) {
+        const QString sideRu = (sideKey == QLatin1String("south")) ? QStringLiteral("Южный")
+            : (sideKey == QLatin1String("north") ? QStringLiteral("Северный")
+            : (sideKey == QLatin1String("west") ? QStringLiteral("Западный") : QStringLiteral("Восточный")));
+        title = QStringLiteral("Фасад %1 (из IFC)").arg(sideRu);
+        shName = QStringLiteral("Фасад %1").arg(sideRu);
+    } else {
+        const QString viewRu = (sideKey == QLatin1String("south")) ? QStringLiteral("спереди")
+            : (sideKey == QLatin1String("north") ? QStringLiteral("сзади")
+            : (sideKey == QLatin1String("west") ? QStringLiteral("слева") : QStringLiteral("справа")));
+        title = QStringLiteral("Вид %1 (из 3D)").arg(viewRu);
+        shName = QStringLiteral("Вид %1").arg(viewRu);
+    }
+    populateSheetMeta(ctx, opts, title, shName, sheetNum, sceneOut.sheet);
     return AiLayout2dEngine::compose(sceneOut, nullptr, errOut);
 }
 
@@ -974,13 +1447,21 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
             for (int si : planStoreyIndices) {
                 specs.append(PendingViewSpec{QStringLiteral("plan"), si});
             }
-        } else if (vk == QLatin1String("section") ||
-                   vk == QLatin1String("facade_south") || vk == QLatin1String("facade_north") ||
-                   vk == QLatin1String("facade_west") || vk == QLatin1String("facade_east")) {
-            specs.append(PendingViewSpec{vk, 0});
+        } else if (vk == QLatin1String("top")) {
+            specs.append(PendingViewSpec{QStringLiteral("top"), 0});
+        } else if (vk == QLatin1String("section")) {
+            specs.append(PendingViewSpec{QStringLiteral("section"), 0});
+        } else if (vk == QLatin1String("facade_south") || vk == QLatin1String("south") || vk == QLatin1String("front")) {
+            specs.append(PendingViewSpec{QStringLiteral("facade_south"), 0});
+        } else if (vk == QLatin1String("facade_north") || vk == QLatin1String("north") || vk == QLatin1String("back")) {
+            specs.append(PendingViewSpec{QStringLiteral("facade_north"), 0});
+        } else if (vk == QLatin1String("facade_east") || vk == QLatin1String("east") || vk == QLatin1String("right")) {
+            specs.append(PendingViewSpec{QStringLiteral("facade_east"), 0});
+        } else if (vk == QLatin1String("facade_west") || vk == QLatin1String("west") || vk == QLatin1String("left")) {
+            specs.append(PendingViewSpec{QStringLiteral("facade_west"), 0});
         } else {
             out.error = QStringLiteral("Неподдерживаемый тип 2D-нарезки IFC view='%1' "
-                                       "(допустимы: plan, section, facade_south, facade_north, facade_west, facade_east).")
+                                       "(допустимы: plan, top, section, front/south/facade_south, back/north/facade_north, right/east/facade_east, left/west/facade_west).")
                             .arg(rawV);
             return false;
         }
@@ -996,6 +1477,9 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
         bool ok = false;
         if (sp.kind == QLatin1String("plan")) {
             ok = buildPlanSliceScene(ctx, opts, sp.storeyIdx, i + 1, pv.scene, count, &out.error);
+            if (ok) out.slicedPlansCount++;
+        } else if (sp.kind == QLatin1String("top")) {
+            ok = buildTopProjectionScene(ctx, opts, i + 1, pv.scene, count, &out.error);
             if (ok) out.slicedPlansCount++;
         } else if (sp.kind == QLatin1String("section")) {
             ok = buildSectionSliceScene(ctx, opts, i + 1, pv.scene, count, &out.error);
@@ -1013,11 +1497,13 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
         builtViews.append(pv);
     }
 
+    const double minAutoScale = ctx.isAecBuilding ? 50.0 : 1.0;
     const double commonScale = (opts.requestedScaleDenom > 0.0)
         ? opts.requestedScaleDenom
-        : std::max(50.0, maxScale);
+        : std::max(minAutoScale, maxScale);
     out.bundle.commonScaleDenom = commonScale;
 
+    const double viewGapMm = ctx.isAecBuilding ? kViewGapMm : std::max(25.0, ctx.maxExtentMm * 0.25);
     double cursorX = 0.0;
     for (int i = 0; i < builtViews.size(); ++i) {
         AiTwinProjectedView pv = builtViews.at(i);
@@ -1028,6 +1514,8 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
             bool ok = false;
             if (specs.at(i).kind == QLatin1String("plan")) {
                 ok = buildPlanSliceScene(ctx, pass2Opts, specs.at(i).storeyIdx, i + 1, pv.scene, unusedCount, &out.error);
+            } else if (specs.at(i).kind == QLatin1String("top")) {
+                ok = buildTopProjectionScene(ctx, pass2Opts, i + 1, pv.scene, unusedCount, &out.error);
             } else if (specs.at(i).kind == QLatin1String("section")) {
                 ok = buildSectionSliceScene(ctx, pass2Opts, i + 1, pv.scene, unusedCount, &out.error);
             } else {
@@ -1047,7 +1535,7 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
         pv.placedTotalBoundsMm = pv.scene.totalBoundsMm.isValid()
             ? pv.scene.totalBoundsMm
             : AiRectMm{b.minX + dx, b.minY, b.maxX + dx, b.maxY};
-        cursorX = pv.placedTotalBoundsMm.maxX + kViewGapMm;
+        cursorX = pv.placedTotalBoundsMm.maxX + viewGapMm;
         out.bundle.views.append(pv);
     }
 
