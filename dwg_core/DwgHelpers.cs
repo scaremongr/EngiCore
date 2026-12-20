@@ -141,7 +141,328 @@ namespace AiDwgCore
             }
         }
 
+        internal static bool IsCriticalWriterNotification(NotificationType type, string message)
+        {
+            if (type == NotificationType.Error)
+                return true;
+            if (type == NotificationType.Warning && !string.IsNullOrWhiteSpace(message))
+            {
+                string m = message.ToLowerInvariant();
+                if (m.Contains("invalid entity") ||
+                    m.Contains("invalid object") ||
+                    m.Contains("cannot write") ||
+                    m.Contains("failed to write") ||
+                    m.Contains("not written") ||
+                    m.Contains("dropped"))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+
+        private static bool IsFiniteXYZ(XYZ p) => IsFinite(p.X) && IsFinite(p.Y) && IsFinite(p.Z);
+
+        private static bool IsValidNormal(XYZ n)
+        {
+            if (!IsFiniteXYZ(n)) return false;
+            double lenSq = n.X * n.X + n.Y * n.Y + n.Z * n.Z;
+            return lenSq > 1e-18 && IsFinite(lenSq);
+        }
+
+        internal static bool TryValidateEntityGeometry(Entity ent, out string reason)
+        {
+            reason = null;
+            if (ent == null)
+            {
+                reason = "null entity";
+                return false;
+            }
+
+            switch (ent)
+            {
+                case Line ln:
+                    if (!IsFiniteXYZ(ln.StartPoint) || !IsFiniteXYZ(ln.EndPoint))
+                    {
+                        reason = "non-finite Line endpoint";
+                        return false;
+                    }
+                    break;
+                case Arc arc:
+                    if (!IsFiniteXYZ(arc.Center) || !IsFinite(arc.Radius) || arc.Radius <= 0 ||
+                        !IsValidNormal(arc.Normal) || !IsFinite(arc.StartAngle) || !IsFinite(arc.EndAngle))
+                    {
+                        reason = $"invalid Arc (C={arc.Center}, R={arc.Radius}, N={arc.Normal}, S={arc.StartAngle}, E={arc.EndAngle})";
+                        return false;
+                    }
+                    break;
+                case Circle cir:
+                    if (!IsFiniteXYZ(cir.Center) || !IsFinite(cir.Radius) || cir.Radius <= 0 ||
+                        !IsValidNormal(cir.Normal))
+                    {
+                        reason = $"invalid Circle (C={cir.Center}, R={cir.Radius}, N={cir.Normal})";
+                        return false;
+                    }
+                    break;
+                case Ellipse el:
+                {
+                    if (!IsFiniteXYZ(el.Center) || !IsFiniteXYZ(el.MajorAxisEndPoint) ||
+                        !IsValidNormal(el.Normal) || !IsFinite(el.RadiusRatio) ||
+                        el.RadiusRatio <= 0 || el.RadiusRatio > 1.0 + 1e-9 ||
+                        !IsFinite(el.StartParameter) || !IsFinite(el.EndParameter))
+                    {
+                        reason = $"invalid Ellipse (C={el.Center}, Major={el.MajorAxisEndPoint}, N={el.Normal}, Ratio={el.RadiusRatio})";
+                        return false;
+                    }
+                    double majLen = Math.Sqrt(
+                        el.MajorAxisEndPoint.X * el.MajorAxisEndPoint.X +
+                        el.MajorAxisEndPoint.Y * el.MajorAxisEndPoint.Y +
+                        el.MajorAxisEndPoint.Z * el.MajorAxisEndPoint.Z);
+                    if (majLen < 1e-12 || !IsFinite(majLen))
+                    {
+                        reason = $"degenerate Ellipse MajorAxisEndPoint={el.MajorAxisEndPoint}";
+                        return false;
+                    }
+                    double nLen = Math.Sqrt(
+                        el.Normal.X * el.Normal.X +
+                        el.Normal.Y * el.Normal.Y +
+                        el.Normal.Z * el.Normal.Z);
+                    double dot = Math.Abs(
+                        el.MajorAxisEndPoint.X * el.Normal.X +
+                        el.MajorAxisEndPoint.Y * el.Normal.Y +
+                        el.MajorAxisEndPoint.Z * el.Normal.Z);
+                    if (dot > 1e-3 * majLen * nLen)
+                    {
+                        reason = $"Ellipse MajorAxisEndPoint not orthogonal to Normal (dot={dot:G4})";
+                        return false;
+                    }
+                    break;
+                }
+                case LwPolyline lwp:
+                    if (!IsFinite(lwp.Elevation) || !IsValidNormal(lwp.Normal))
+                    {
+                        reason = $"invalid LwPolyline (Elev={lwp.Elevation}, N={lwp.Normal})";
+                        return false;
+                    }
+                    if (lwp.Vertices != null)
+                    {
+                        foreach (var v in lwp.Vertices)
+                        {
+                            if (v == null || !IsFinite(v.Location.X) || !IsFinite(v.Location.Y) || !IsFinite(v.Bulge))
+                            {
+                                reason = "non-finite LwPolyline vertex";
+                                return false;
+                            }
+                        }
+                    }
+                    break;
+                case Polyline2D p2:
+                    if (p2.Vertices != null)
+                    {
+                        foreach (var v in p2.Vertices)
+                        {
+                            if (v == null || !IsFiniteXYZ(v.Location) || !IsFinite(v.Bulge))
+                            {
+                                reason = "non-finite Polyline2D vertex";
+                                return false;
+                            }
+                        }
+                    }
+                    break;
+                case Polyline3D p3:
+                    if (p3.Vertices != null)
+                    {
+                        foreach (var v in p3.Vertices)
+                        {
+                            if (v == null || !IsFiniteXYZ(v.Location))
+                            {
+                                reason = "non-finite Polyline3D vertex";
+                                return false;
+                            }
+                        }
+                    }
+                    break;
+                case TextEntity te:
+                    if (!IsFiniteXYZ(te.InsertPoint) || !IsFiniteXYZ(te.AlignmentPoint) ||
+                        !IsFinite(te.Height) || !IsFinite(te.Rotation))
+                    {
+                        reason = "non-finite TextEntity properties";
+                        return false;
+                    }
+                    break;
+                case MText mt:
+                    if (!IsFiniteXYZ(mt.InsertPoint) || !IsFiniteXYZ(mt.AlignmentPoint) ||
+                        !IsFinite(mt.Height) || !IsFinite(mt.Rotation))
+                    {
+                        reason = "non-finite MText properties";
+                        return false;
+                    }
+                    break;
+                case Insert ins:
+                    if (!IsFiniteXYZ(ins.InsertPoint) ||
+                        !IsFinite(ins.XScale) || !IsFinite(ins.YScale) || !IsFinite(ins.ZScale) ||
+                        !IsFinite(ins.Rotation))
+                    {
+                        reason = "non-finite Insert properties";
+                        return false;
+                    }
+                    break;
+            }
+            return true;
+        }
+
+        private sealed class LayoutWriteSnapshot
+        {
+            public string Name;
+            public int EntityCount;
+            public Dictionary<string, int> TypeCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            public Dictionary<ulong, string> HandleTypes = new Dictionary<ulong, string>();
+        }
+
+        private static List<LayoutWriteSnapshot> SnapshotDocumentLayouts(CadDocument doc, bool validateGeometry, string stage)
+        {
+            var snaps = new List<LayoutWriteSnapshot>();
+            foreach (var lay in GetLayouts(doc))
+            {
+                var snap = new LayoutWriteSnapshot { Name = lay.Name ?? "" };
+                if (lay.Block?.Entities != null)
+                {
+                    foreach (var ent in lay.Block.Entities)
+                    {
+                        if (ent == null) continue;
+                        if (validateGeometry && !TryValidateEntityGeometry(ent, out string reason))
+                        {
+                            throw new InvalidOperationException(
+                                $"Проверка целостности ({stage}): некорректная геометрия {ent.GetType().Name} (#{FormatHandle(ent.Handle)}) на листе '{snap.Name}': {reason}");
+                        }
+                        snap.EntityCount++;
+                        string tName = ent.GetType().Name;
+                        snap.TypeCounts[tName] = snap.TypeCounts.TryGetValue(tName, out int c) ? c + 1 : 1;
+                        if (ent.Handle != 0)
+                            snap.HandleTypes[ent.Handle] = tName;
+                    }
+                }
+                snaps.Add(snap);
+            }
+            return snaps;
+        }
+
+        private static void VerifySavedTempFile(
+            string tmpPath,
+            List<LayoutWriteSnapshot> expectedLayouts,
+            List<string> criticalWriterWarnings,
+            bool validateGeometry)
+        {
+            if (criticalWriterWarnings.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "Запись DWG заблокирована из-за критических предупреждений/ошибок: " +
+                    string.Join("; ", criticalWriterWarnings));
+            }
+
+            var readbackWarnings = new List<string>();
+            CadDocument reopened;
+            try
+            {
+                reopened = LoadDocumentFromDisk(tmpPath, readbackWarnings);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    $"Запись DWG заблокирована: не удалось повторно прочитать временный файл: {ex.Message}", ex);
+            }
+
+            var actualLayouts = SnapshotDocumentLayouts(reopened, validateGeometry, "readback");
+            var actualByName = actualLayouts.ToDictionary(l => l.Name, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var exp in expectedLayouts)
+            {
+                if (!actualByName.TryGetValue(exp.Name, out var act))
+                {
+                    throw new InvalidOperationException(
+                        $"Запись DWG заблокирована: после повторного чтения отсутствует лист '{exp.Name}'.");
+                }
+                if (act.EntityCount != exp.EntityCount)
+                {
+                    var diffs = new List<string>();
+                    var allTypes = exp.TypeCounts.Keys.Union(act.TypeCounts.Keys, StringComparer.Ordinal).OrderBy(k => k);
+                    foreach (var tn in allTypes)
+                    {
+                        exp.TypeCounts.TryGetValue(tn, out int ec);
+                        act.TypeCounts.TryGetValue(tn, out int ac);
+                        if (ec != ac) diffs.Add($"{tn}: {ec}->{ac}");
+                    }
+                    throw new InvalidOperationException(
+                        $"Запись DWG заблокирована: потеря или расхождение объектов на листе '{exp.Name}' " +
+                        $"(ожидалось {exp.EntityCount}, прочитано {act.EntityCount}; {string.Join(", ", diffs)}).");
+                }
+                foreach (var kv in exp.TypeCounts)
+                {
+                    act.TypeCounts.TryGetValue(kv.Key, out int ac);
+                    if (ac != kv.Value)
+                    {
+                        throw new InvalidOperationException(
+                            $"Запись DWG заблокирована: изменился тип объектов на листе '{exp.Name}' " +
+                            $"({kv.Key}: ожидалось {kv.Value}, прочитано {ac}).");
+                    }
+                }
+            }
+        }
+
+        private static void ReplaceFileAtomically(string tmpPath, string fullOut, bool overwriteExisting)
+        {
+            if (!overwriteExisting)
+            {
+                if (File.Exists(fullOut))
+                    throw new IOException($"Целевой файл уже существует и перезапись запрещена: {fullOut}");
+                File.Move(tmpPath, fullOut);
+                return;
+            }
+
+            if (File.Exists(fullOut))
+            {
+                try
+                {
+                    // Atomic NTFS replacement — never deletes the pre-existing file before replacement succeeds.
+                    File.Replace(tmpPath, fullOut, null, ignoreMetadataErrors: true);
+                    return;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    string bakPath = Path.Combine(
+                        Path.GetDirectoryName(fullOut) ?? Path.GetTempPath(),
+                        $".aidwg_bak_{Guid.NewGuid():N}{Path.GetExtension(fullOut)}");
+                    File.Move(fullOut, bakPath);
+                    try
+                    {
+                        File.Move(tmpPath, fullOut);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(bakPath) && !File.Exists(fullOut)) File.Move(bakPath, fullOut); } catch { }
+                        throw;
+                    }
+                    try { File.Delete(bakPath); } catch { }
+                    return;
+                }
+            }
+
+            File.Move(tmpPath, fullOut);
+        }
+
         public static void SaveDocument(CadDocument doc, string outputPath, List<string> warningsOut = null, bool overwriteExisting = true)
+        {
+            SaveDocumentVerified(doc, outputPath, warningsOut, overwriteExisting, validateGeometry: false);
+        }
+
+        internal static void SaveDocumentVerified(
+            CadDocument doc,
+            string outputPath,
+            List<string> warningsOut = null,
+            bool overwriteExisting = true,
+            bool validateGeometry = true)
         {
             string fullOut = Path.GetFullPath(outputPath);
             if (!overwriteExisting && File.Exists(fullOut))
@@ -150,17 +471,24 @@ namespace AiDwgCore
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
+            var expectedLayouts = SnapshotDocumentLayouts(doc, validateGeometry, "pre-write");
+
             var ext = Path.GetExtension(fullOut)?.ToLowerInvariant() ?? ".dwg";
-            // Atomic save via sibling temp file so a writer crash can NEVER truncate/corrupt an existing DWG
+            // Atomic save via sibling temp file so a writer crash or validation failure can NEVER touch fullOut
             string tmpPath = Path.Combine(dir ?? Path.GetTempPath(),
                 $".aidwg_tmp_{Guid.NewGuid():N}{ext}");
 
+            var criticalWriterWarnings = new List<string>();
             NotificationEventHandler onNotify = (sender, e) =>
             {
-                if (warningsOut != null && warningsOut.Count < 40 && e != null && !string.IsNullOrWhiteSpace(e.Message))
+                if (e == null || string.IsNullOrWhiteSpace(e.Message)) return;
+                if (e.NotificationType == NotificationType.Error || e.NotificationType == NotificationType.Warning)
                 {
-                    if (e.NotificationType == NotificationType.Error || e.NotificationType == NotificationType.Warning)
-                        warningsOut.Add($"Writer {e.NotificationType}: {e.Message}");
+                    string formatted = $"Writer {e.NotificationType}: {e.Message}";
+                    if (warningsOut != null && warningsOut.Count < 40)
+                        warningsOut.Add(formatted);
+                    if (IsCriticalWriterNotification(e.NotificationType, e.Message) && criticalWriterWarnings.Count < 16)
+                        criticalWriterWarnings.Add(formatted);
                 }
             };
 
@@ -186,11 +514,8 @@ namespace AiDwgCore
                     }
                 }
 
-                if (!overwriteExisting && File.Exists(fullOut))
-                    throw new IOException($"Целевой файл уже существует и перезапись запрещена: {fullOut}");
-                if (overwriteExisting && File.Exists(fullOut))
-                    File.Delete(fullOut);
-                File.Move(tmpPath, fullOut);
+                VerifySavedTempFile(tmpPath, expectedLayouts, criticalWriterWarnings, validateGeometry);
+                ReplaceFileAtomically(tmpPath, fullOut, overwriteExisting);
             }
             finally
             {
