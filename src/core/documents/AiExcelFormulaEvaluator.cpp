@@ -487,7 +487,8 @@ private:
         if (cs.hasCachedValue) {
             bool numOk = false;
             const double d = cs.cachedValue.trimmed().toDouble(&numOk);
-            if (numOk && cs.type != QLatin1String("s") && cs.type != QLatin1String("inlineStr")) {
+            if (numOk && std::isfinite(d) && cs.type != QLatin1String("s") &&
+                cs.type != QLatin1String("inlineStr") && cs.type != QLatin1String("str")) {
                 return makeNumVal(d);
             }
             return makeStrVal(cs.cachedValue);
@@ -972,33 +973,362 @@ private:
         }
     }
 
-    bool matchesCriteria(const AiExcelEvalValue &cellVal, const AiExcelEvalValue &criteria) const
+    enum class CriteriaMatchResult {
+        NoMatch = 0,
+        Match,
+        TooComplex
+    };
+
+    struct WildToken {
+        enum Kind : quint8 { Literal, AnyChar, AnySeq };
+        Kind kind = Literal;
+        QChar ch;
+    };
+
+    static QVector<WildToken> parseWildcardPattern(const QString &raw,
+                                                   bool &hasWildcardOut,
+                                                   bool &hasEscapeOut,
+                                                   QString &unescapedLiteralOut)
     {
+        QVector<WildToken> tokens;
+        tokens.reserve(raw.size());
+        unescapedLiteralOut.clear();
+        unescapedLiteralOut.reserve(raw.size());
+        hasWildcardOut = false;
+        hasEscapeOut = false;
+
+        for (int i = 0; i < raw.size(); ++i) {
+            const QChar ch = raw.at(i);
+            if (ch == QLatin1Char('~')) {
+                hasEscapeOut = true;
+                if (i + 1 < raw.size()) {
+                    const QChar next = raw.at(++i);
+                    const QChar folded = next.toLower();
+                    tokens.append({WildToken::Literal, folded});
+                    unescapedLiteralOut.append(next);
+                } else {
+                    tokens.append({WildToken::Literal, QLatin1Char('~')});
+                    unescapedLiteralOut.append(QLatin1Char('~'));
+                }
+            } else if (ch == QLatin1Char('*')) {
+                hasWildcardOut = true;
+                if (tokens.isEmpty() || tokens.last().kind != WildToken::AnySeq) {
+                    tokens.append({WildToken::AnySeq, QChar()});
+                }
+                unescapedLiteralOut.append(ch);
+            } else if (ch == QLatin1Char('?')) {
+                hasWildcardOut = true;
+                tokens.append({WildToken::AnyChar, QChar()});
+                unescapedLiteralOut.append(ch);
+            } else {
+                tokens.append({WildToken::Literal, ch.toLower()});
+                unescapedLiteralOut.append(ch);
+            }
+        }
+        return tokens;
+    }
+
+    static bool segmentMatchesAt(const QString &lowerText,
+                                 int pos,
+                                 const WildToken *seg,
+                                 int segLen,
+                                 qint64 &opsBudget)
+    {
+        for (int k = 0; k < segLen; ++k) {
+            if (--opsBudget < 0) return false;
+            if (seg[k].kind == WildToken::Literal && lowerText.at(pos + k) != seg[k].ch) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static CriteriaMatchResult matchWildcardTokens(const QString &text,
+                                                   const QVector<WildToken> &tokens)
+    {
+        // Segment-based matcher: splits on '*' (AnySeq), checks anchored prefix/suffix,
+        // then finds each middle segment at its earliest valid position.
+        // Avoids exponential regex backtracking and bounds worst-case work.
+        static constexpr qint64 kMaxWildcardOps = 2000000;
+        qint64 opsBudget = kMaxWildcardOps;
+
+        const QString lowerText = text.toLower();
+        const int textLen = lowerText.size();
+
+        struct Segment {
+            int start = 0;
+            int len = 0;
+            int firstLitOffset = -1;
+            QChar firstLitChar;
+        };
+
+        bool leadingStar = false;
+        bool trailingStar = false;
+        int minLen = 0;
+        QVector<Segment> segments;
+
+        if (!tokens.isEmpty()) {
+            leadingStar = (tokens.first().kind == WildToken::AnySeq);
+            trailingStar = (tokens.last().kind == WildToken::AnySeq);
+            int i = 0;
+            const int tn = tokens.size();
+            while (i < tn) {
+                if (tokens.at(i).kind == WildToken::AnySeq) {
+                    ++i;
+                    continue;
+                }
+                Segment seg;
+                seg.start = i;
+                while (i < tn && tokens.at(i).kind != WildToken::AnySeq) {
+                    if (seg.firstLitOffset < 0 && tokens.at(i).kind == WildToken::Literal) {
+                        seg.firstLitOffset = i - seg.start;
+                        seg.firstLitChar = tokens.at(i).ch;
+                    }
+                    ++i;
+                }
+                seg.len = i - seg.start;
+                minLen += seg.len;
+                segments.append(seg);
+            }
+        }
+
+        if (textLen < minLen) return CriteriaMatchResult::NoMatch;
+        if (segments.isEmpty()) {
+            // Pattern was empty (no star -> match empty only) or all stars (match any text)
+            if (leadingStar || trailingStar) return CriteriaMatchResult::Match;
+            return (textLen == 0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        }
+
+        if (!leadingStar && !trailingStar && segments.size() == 1) {
+            if (textLen != segments.first().len) {
+                return CriteriaMatchResult::NoMatch;
+            }
+            const bool ok = segmentMatchesAt(lowerText, 0, tokens.constData() + segments.first().start,
+                                             segments.first().len, opsBudget);
+            if (opsBudget < 0) return CriteriaMatchResult::TooComplex;
+            return ok ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        }
+
+        int pos = 0;
+        int endLimit = textLen;
+        int firstSeg = 0;
+        int lastSeg = segments.size();
+
+        if (!leadingStar && firstSeg < lastSeg) {
+            const Segment &s0 = segments.at(firstSeg);
+            if (!segmentMatchesAt(lowerText, 0, tokens.constData() + s0.start, s0.len, opsBudget)) {
+                return (opsBudget < 0) ? CriteriaMatchResult::TooComplex : CriteriaMatchResult::NoMatch;
+            }
+            pos = s0.len;
+            ++firstSeg;
+        }
+
+        if (!trailingStar && firstSeg < lastSeg) {
+            const Segment &sLast = segments.at(lastSeg - 1);
+            const int sPos = endLimit - sLast.len;
+            if (sPos < pos) return CriteriaMatchResult::NoMatch;
+            if (!segmentMatchesAt(lowerText, sPos, tokens.constData() + sLast.start, sLast.len, opsBudget)) {
+                return (opsBudget < 0) ? CriteriaMatchResult::TooComplex : CriteriaMatchResult::NoMatch;
+            }
+            endLimit = sPos;
+            --lastSeg;
+        }
+
+        for (int si = firstSeg; si < lastSeg; ++si) {
+            const Segment &seg = segments.at(si);
+            const int maxStart = endLimit - seg.len;
+            if (pos > maxStart) return CriteriaMatchResult::NoMatch;
+
+            bool found = false;
+            int searchFrom = pos;
+            while (searchFrom <= maxStart) {
+                if (seg.firstLitOffset >= 0) {
+                    const int hit = lowerText.indexOf(seg.firstLitChar, searchFrom + seg.firstLitOffset);
+                    if (hit < 0) return CriteriaMatchResult::NoMatch;
+                    const int candidate = hit - seg.firstLitOffset;
+                    if (candidate > maxStart) return CriteriaMatchResult::NoMatch;
+                    searchFrom = candidate;
+                }
+                if (segmentMatchesAt(lowerText, searchFrom, tokens.constData() + seg.start, seg.len, opsBudget)) {
+                    pos = searchFrom + seg.len;
+                    found = true;
+                    break;
+                }
+                if (opsBudget < 0) return CriteriaMatchResult::TooComplex;
+                ++searchFrom;
+            }
+            if (!found) return CriteriaMatchResult::NoMatch;
+        }
+
+        return CriteriaMatchResult::Match;
+    }
+
+    static bool tryParseFiniteDouble(const QString &s, double &outVal)
+    {
+        const QString t = s.trimmed();
+        if (t.isEmpty()) return false;
+        bool ok = false;
+        const double d = t.toDouble(&ok);
+        if (!ok || !std::isfinite(d)) return false;
+        outVal = d;
+        return true;
+    }
+
+    CriteriaMatchResult matchesCriteria(const AiExcelEvalValue &cellVal, const AiExcelEvalValue &criteria) const
+    {
+        if (criteria.kind == AiExcelEvalValue::Kind::Empty) {
+            if (cellVal.kind == AiExcelEvalValue::Kind::Empty) return CriteriaMatchResult::Match;
+            if (cellVal.kind == AiExcelEvalValue::Kind::Number && qAbs(cellVal.numberValue) <= 1e-12) {
+                return CriteriaMatchResult::Match;
+            }
+            return CriteriaMatchResult::NoMatch;
+        }
         if (criteria.kind == AiExcelEvalValue::Kind::Number) {
-            return cellVal.kind == AiExcelEvalValue::Kind::Number &&
-                   qAbs(cellVal.numberValue - criteria.numberValue) <= 1e-12;
+            if (cellVal.kind == AiExcelEvalValue::Kind::Number) {
+                return (qAbs(cellVal.numberValue - criteria.numberValue) <= 1e-12)
+                           ? CriteriaMatchResult::Match
+                           : CriteriaMatchResult::NoMatch;
+            }
+            if (cellVal.kind == AiExcelEvalValue::Kind::String) {
+                double cv = 0.0;
+                if (tryParseFiniteDouble(cellVal.stringValue, cv) &&
+                    qAbs(cv - criteria.numberValue) <= 1e-12) {
+                    return CriteriaMatchResult::Match;
+                }
+            }
+            return CriteriaMatchResult::NoMatch;
         }
         if (criteria.kind == AiExcelEvalValue::Kind::Bool) {
-            return cellVal.kind == AiExcelEvalValue::Kind::Bool &&
-                   cellVal.boolValue == criteria.boolValue;
+            return (cellVal.kind == AiExcelEvalValue::Kind::Bool &&
+                    cellVal.boolValue == criteria.boolValue)
+                       ? CriteriaMatchResult::Match
+                       : CriteriaMatchResult::NoMatch;
         }
-        const QString cs = criteria.toDisplayString().trimmed();
-        Token::Kind cmpOp = Token::Eq;
-        QString rhsStr = cs;
-        if (cs.startsWith(QLatin1String("<>"))) { cmpOp = Token::Ne; rhsStr = cs.mid(2); }
-        else if (cs.startsWith(QLatin1String("<="))) { cmpOp = Token::Le; rhsStr = cs.mid(2); }
-        else if (cs.startsWith(QLatin1String(">="))) { cmpOp = Token::Ge; rhsStr = cs.mid(2); }
-        else if (cs.startsWith(QLatin1Char('<'))) { cmpOp = Token::Lt; rhsStr = cs.mid(1); }
-        else if (cs.startsWith(QLatin1Char('>'))) { cmpOp = Token::Gt; rhsStr = cs.mid(1); }
-        else if (cs.startsWith(QLatin1Char('='))) { cmpOp = Token::Eq; rhsStr = cs.mid(1); }
 
-        bool numOk = false;
-        const double rhsNum = rhsStr.trimmed().toDouble(&numOk);
-        const AiExcelEvalValue rhsVal = (numOk && !rhsStr.trimmed().isEmpty())
-                                            ? makeNumVal(rhsNum)
-                                            : makeStrVal(rhsStr);
-        const AiExcelEvalValue res = compareValues(cellVal, rhsVal, cmpOp);
-        return res.kind == AiExcelEvalValue::Kind::Bool && res.boolValue;
+        const QString rawCrit = criteria.toDisplayString();
+        Token::Kind cmpOp = Token::Eq;
+        QString rhsStr = rawCrit;
+        if (rawCrit.startsWith(QLatin1String("<>"))) { cmpOp = Token::Ne; rhsStr = rawCrit.mid(2); }
+        else if (rawCrit.startsWith(QLatin1String("<="))) { cmpOp = Token::Le; rhsStr = rawCrit.mid(2); }
+        else if (rawCrit.startsWith(QLatin1String(">="))) { cmpOp = Token::Ge; rhsStr = rawCrit.mid(2); }
+        else if (rawCrit.startsWith(QLatin1Char('<'))) { cmpOp = Token::Lt; rhsStr = rawCrit.mid(1); }
+        else if (rawCrit.startsWith(QLatin1Char('>'))) { cmpOp = Token::Gt; rhsStr = rawCrit.mid(1); }
+        else if (rawCrit.startsWith(QLatin1Char('='))) { cmpOp = Token::Eq; rhsStr = rawCrit.mid(1); }
+
+        // Empty criteria ("", "=") matches empty cells and empty strings;
+        // "<>" matches all non-empty cells (numbers, text including "", bools, errors).
+        if (rhsStr.isEmpty()) {
+            if (cmpOp == Token::Eq) {
+                const bool isBlank = (cellVal.kind == AiExcelEvalValue::Kind::Empty) ||
+                                     (cellVal.kind == AiExcelEvalValue::Kind::String && cellVal.stringValue.isEmpty());
+                return isBlank ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+            }
+            if (cmpOp == Token::Ne) {
+                return (cellVal.kind != AiExcelEvalValue::Kind::Empty)
+                           ? CriteriaMatchResult::Match
+                           : CriteriaMatchResult::NoMatch;
+            }
+        }
+
+        // Numeric RHS comparison (e.g. ">20", "<=5.5", "<>20", "20", "=20")
+        double rhsNum = 0.0;
+        if (tryParseFiniteDouble(rhsStr, rhsNum)) {
+            bool cellIsNum = false;
+            double cellNum = 0.0;
+            if (cellVal.kind == AiExcelEvalValue::Kind::Number) {
+                cellIsNum = true;
+                cellNum = cellVal.numberValue;
+            } else if ((cmpOp == Token::Eq || cmpOp == Token::Ne) &&
+                       cellVal.kind == AiExcelEvalValue::Kind::String) {
+                cellIsNum = tryParseFiniteDouble(cellVal.stringValue, cellNum);
+            }
+
+            if (cmpOp == Token::Eq) {
+                return (cellIsNum && qAbs(cellNum - rhsNum) <= 1e-12)
+                           ? CriteriaMatchResult::Match
+                           : CriteriaMatchResult::NoMatch;
+            }
+            if (cmpOp == Token::Ne) {
+                return (!cellIsNum || qAbs(cellNum - rhsNum) > 1e-12)
+                           ? CriteriaMatchResult::Match
+                           : CriteriaMatchResult::NoMatch;
+            }
+            if (!cellIsNum) {
+                // In Excel COUNTIF/SUMIF, inequality criteria like ">20" match ONLY numeric cells.
+                return CriteriaMatchResult::NoMatch;
+            }
+            const double diff = cellNum - rhsNum;
+            const bool eq = (qAbs(diff) <= 1e-12);
+            switch (cmpOp) {
+            case Token::Lt: return (!eq && diff < 0.0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+            case Token::Le: return (eq || diff < 0.0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+            case Token::Gt: return (!eq && diff > 0.0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+            case Token::Ge: return (eq || diff > 0.0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+            default: return CriteriaMatchResult::NoMatch;
+            }
+        }
+
+        // Boolean literal string criteria ("TRUE" / "FALSE") for = and <>
+        if (cmpOp == Token::Eq || cmpOp == Token::Ne) {
+            const QString upperRhs = rhsStr.trimmed().toUpper();
+            if (upperRhs == QLatin1String("TRUE") || upperRhs == QLatin1String("FALSE")) {
+                const bool want = (upperRhs == QLatin1String("TRUE"));
+                bool matched = false;
+                if (cellVal.kind == AiExcelEvalValue::Kind::Bool) {
+                    matched = (cellVal.boolValue == want);
+                } else if (cellVal.kind == AiExcelEvalValue::Kind::String) {
+                    matched = (cellVal.stringValue.compare(rhsStr, Qt::CaseInsensitive) == 0);
+                }
+                const bool ok = (cmpOp == Token::Eq) ? matched : !matched;
+                return ok ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+            }
+        }
+
+        // String / wildcard pattern criteria (*, ?, ~ escape, case-insensitive)
+        bool hasWildcard = false;
+        bool hasEscape = false;
+        QString unescaped;
+        const QVector<WildToken> pattern = parseWildcardPattern(rhsStr, hasWildcard, hasEscape, unescaped);
+
+        if (cmpOp == Token::Eq) {
+            // In Excel, wildcards and text criteria match ONLY text cells (not Empty, Number, Bool, or Error).
+            if (cellVal.kind != AiExcelEvalValue::Kind::String) {
+                return CriteriaMatchResult::NoMatch;
+            }
+            if (!hasWildcard) {
+                return (QString::compare(cellVal.stringValue, unescaped, Qt::CaseInsensitive) == 0)
+                           ? CriteriaMatchResult::Match
+                           : CriteriaMatchResult::NoMatch;
+            }
+            return matchWildcardTokens(cellVal.stringValue, pattern);
+        }
+
+        if (cmpOp == Token::Ne) {
+            if (cellVal.kind != AiExcelEvalValue::Kind::String) {
+                return CriteriaMatchResult::Match;
+            }
+            if (!hasWildcard) {
+                return (QString::compare(cellVal.stringValue, unescaped, Qt::CaseInsensitive) != 0)
+                           ? CriteriaMatchResult::Match
+                           : CriteriaMatchResult::NoMatch;
+            }
+            const CriteriaMatchResult mr = matchWildcardTokens(cellVal.stringValue, pattern);
+            if (mr == CriteriaMatchResult::TooComplex) return mr;
+            return (mr == CriteriaMatchResult::NoMatch) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        }
+
+        // Lexical ordering (<, <=, >, >=) against string RHS matches ONLY text cells.
+        if (cellVal.kind != AiExcelEvalValue::Kind::String) {
+            return CriteriaMatchResult::NoMatch;
+        }
+        const int c = QString::compare(cellVal.stringValue, unescaped, Qt::CaseInsensitive);
+        switch (cmpOp) {
+        case Token::Lt: return (c < 0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        case Token::Le: return (c <= 0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        case Token::Gt: return (c > 0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        case Token::Ge: return (c >= 0) ? CriteriaMatchResult::Match : CriteriaMatchResult::NoMatch;
+        default: return CriteriaMatchResult::NoMatch;
+        }
     }
 
     AiExcelEvalValue evalFunction(const QString &fn, const QList<ExprValue> &args) const
@@ -1186,7 +1516,11 @@ private:
             int cnt = 0;
             for (const RangeItem &it : args.at(0).rangeItems) {
                 if (it.value.kind == AiExcelEvalValue::Kind::Unknown) return it.value;
-                if (matchesCriteria(it.value, crit)) ++cnt;
+                const CriteriaMatchResult mr = matchesCriteria(it.value, crit);
+                if (mr == CriteriaMatchResult::TooComplex) {
+                    return makeUnknownVal(QStringLiteral("wildcard_too_complex"));
+                }
+                if (mr == CriteriaMatchResult::Match) ++cnt;
             }
             return makeNumVal(static_cast<double>(cnt));
         }
@@ -1206,7 +1540,11 @@ private:
             double total = 0.0;
             for (int k = 0; k < lim; ++k) {
                 if (critItems.at(k).value.kind == AiExcelEvalValue::Kind::Unknown) return critItems.at(k).value;
-                if (matchesCriteria(critItems.at(k).value, crit)) {
+                const CriteriaMatchResult mr = matchesCriteria(critItems.at(k).value, crit);
+                if (mr == CriteriaMatchResult::TooComplex) {
+                    return makeUnknownVal(QStringLiteral("wildcard_too_complex"));
+                }
+                if (mr == CriteriaMatchResult::Match) {
                     const AiExcelEvalValue &sv = sumItems.at(k).value;
                     if (sv.kind == AiExcelEvalValue::Kind::Unknown ||
                         sv.kind == AiExcelEvalValue::Kind::Error) return sv;
