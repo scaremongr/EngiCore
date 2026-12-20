@@ -89,41 +89,101 @@ bool isImageMostlyBlank(const QImage &img)
     return (static_cast<double>(darkPixels) / static_cast<double>(qMax(1, total))) < 0.0025;
 }
 
-QList<int> parsePageRangeList(const QString &rangeStr, int totalPages)
+bool tryParseStrictPositiveInt(const QString &s, int &valOut)
 {
-    QList<int> out;
-    if (totalPages <= 0) return out;
+    valOut = 0;
+    if (s.isEmpty()) return false;
+    for (const QChar ch : s) {
+        if (ch < QLatin1Char('0') || ch > QLatin1Char('9')) return false;
+    }
+    bool ok = false;
+    const int v = s.toInt(&ok);
+    if (!ok || v < 1) return false;
+    valOut = v;
+    return true;
+}
+
+bool parsePageRangeListStrict(const QString &rangeStr,
+                              int totalPages,
+                              int sourceIndex1,
+                              QList<int> &outZeroBased,
+                              QString *errOut)
+{
+    outZeroBased.clear();
+    if (totalPages <= 0) {
+        if (errOut) *errOut = QStringLiteral("Источник #%1: документ не содержит страниц.").arg(sourceIndex1);
+        return false;
+    }
     const QString trimmed = rangeStr.trimmed();
     if (trimmed.isEmpty()) {
-        out.reserve(totalPages);
-        for (int i = 0; i < totalPages; ++i) out.append(i);
-        return out;
+        outZeroBased.reserve(totalPages);
+        for (int i = 0; i < totalPages; ++i) outZeroBased.append(i);
+        return true;
     }
-    const QStringList parts = trimmed.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
-    for (const QString &part : parts) {
-        const int dash = part.indexOf(QChar('-'));
-        if (dash > 0) {
-            bool okA = false, okB = false;
-            int a = part.left(dash).toInt(&okA);
-            int b = part.mid(dash + 1).toInt(&okB);
-            if (okA && okB) {
-                a = qBound(1, a, totalPages);
-                b = qBound(1, b, totalPages);
-                if (a <= b) {
-                    for (int p = a; p <= b; ++p) out.append(p - 1);
-                } else {
-                    for (int p = a; p >= b; --p) out.append(p - 1);
+
+    const QStringList rawParts = trimmed.split(QRegularExpression(QStringLiteral("[,;]")), Qt::SkipEmptyParts);
+    for (const QString &rawPart : rawParts) {
+        const QString part = rawPart.trimmed();
+        if (part.isEmpty()) continue;
+
+        const int dash = part.indexOf(QLatin1Char('-'));
+        if (dash >= 0) {
+            if (part.indexOf(QLatin1Char('-'), dash + 1) >= 0) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Источник #%1: некорректный диапазон страниц '%2' в page_range='%3'.")
+                                  .arg(sourceIndex1).arg(part, trimmed);
                 }
+                return false;
+            }
+            int a = 0, b = 0;
+            if (!tryParseStrictPositiveInt(part.left(dash).trimmed(), a) ||
+                !tryParseStrictPositiveInt(part.mid(dash + 1).trimmed(), b)) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Источник #%1: некорректный диапазон страниц '%2' в page_range='%3'.")
+                                  .arg(sourceIndex1).arg(part, trimmed);
+                }
+                return false;
+            }
+            if (a > totalPages || b > totalPages) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Источник #%1: диапазон '%2' выходит за пределы документа (всего страниц: %3).")
+                                  .arg(sourceIndex1).arg(part).arg(totalPages);
+                }
+                return false;
+            }
+            if (a <= b) {
+                for (int p = a; p <= b; ++p) outZeroBased.append(p - 1);
+            } else {
+                for (int p = a; p >= b; --p) outZeroBased.append(p - 1);
             }
         } else {
-            bool ok = false;
-            const int p = part.toInt(&ok);
-            if (ok && p >= 1 && p <= totalPages) {
-                out.append(p - 1);
+            int p = 0;
+            if (!tryParseStrictPositiveInt(part, p)) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Источник #%1: некорректный номер страницы '%2' в page_range='%3'.")
+                                  .arg(sourceIndex1).arg(part, trimmed);
+                }
+                return false;
             }
+            if (p > totalPages) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Источник #%1: страница %2 выходит за пределы документа (всего страниц: %3).")
+                                  .arg(sourceIndex1).arg(p).arg(totalPages);
+                }
+                return false;
+            }
+            outZeroBased.append(p - 1);
         }
     }
-    return out;
+
+    if (outZeroBased.isEmpty()) {
+        if (errOut) {
+            *errOut = QStringLiteral("Источник #%1: page_range='%2' не содержит ни одного допустимого номера страницы.")
+                          .arg(sourceIndex1).arg(trimmed);
+        }
+        return false;
+    }
+    return true;
 }
 
 QPageLayout makeExactPointPageLayout(const QSizeF &ptSize)
@@ -330,23 +390,44 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
 
 QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
 {
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Сшивка PDF-тома остановлена пользователем."));
+    }
+
     const QJsonArray sources = args.value("sources").toArray();
     if (sources.isEmpty()) {
         return makeError(QStringLiteral("Укажите непустой массив sources ([{file_path или plot_id, page_range?}])."));
+    }
+
+    // Pre-validate source entries before calling any writer or external process (never touch output_path on failure)
+    for (int i = 0; i < sources.size(); ++i) {
+        QString srcPath;
+        if (sources.at(i).isString()) {
+            srcPath = sources.at(i).toString().trimmed();
+        } else if (sources.at(i).isObject()) {
+            srcPath = sources.at(i).toObject().value("file_path").toString().trimmed();
+        } else {
+            return makeError(QStringLiteral("Источник #%1: ожидалась строка пути или объект с file_path.").arg(i + 1));
+        }
+        if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
+            return makeError(QStringLiteral("Источник #%1 не найден: %2").arg(i + 1).arg(srcPath));
+        }
     }
 
     const int dpi = qBound(96, args.value("dpi").toInt(180), 300);
     const QString title = args.value("title").toString(QStringLiteral("Сшитый PDF-том")).trimmed();
 
     QString outPath = args.value("output_path").toString().trimmed();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
     if (outPath.isEmpty()) {
-        const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
         outPath = defaultTempDir() + QStringLiteral("merged_booklet_%1.pdf").arg(uid);
     }
-    QDir().mkpath(QFileInfo(outPath).absolutePath());
+    const QString outDir = QFileInfo(outPath).absolutePath();
+    QDir().mkpath(outDir);
 
     // Primary path: lossless vector & text-layer-preserving merge via AiDwgCore (PdfPig PdfDocumentBuilder)
     // Required by Russian Order 783/pr so Word/Excel/DWG PDFs keep vectors & selectable Cyrillic text!
+    // Never silently fall back to raster QPdfWriter when AiDwgCore returned an error (prevents clobbering output_path).
     if (!args.value(QStringLiteral("force_raster_merge")).toBool(false) && !AiDwgEngine::findDwgCoreExe().isEmpty()) {
         QJsonObject losslessReq{
             {"sources", sources},
@@ -355,10 +436,17 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
             {"add_bookmarks", args.value(QStringLiteral("add_bookmarks")).toBool(true)},
             {"output_path", QDir::toNativeSeparators(outPath)}
         };
+        if (AiToolCancellation::isCancelled()) {
+            return makeError(QStringLiteral("Сшивка PDF-тома остановлена пользователем."));
+        }
         const QJsonObject losslessRes = AiDwgEngine::mergePdfLossless(losslessReq);
         if (losslessRes.value("ok").toBool() && QFileInfo::exists(outPath)) {
             return losslessRes;
         }
+        const QString errMsg = losslessRes.value("error").toString().trimmed();
+        return makeError(errMsg.isEmpty()
+                             ? QStringLiteral("Сшивка PDF завершилась с ошибкой без формирования выходного файла.")
+                             : errMsg);
     }
 
     // Pre-check Qt6Pdf availability if any source is a PDF
@@ -381,7 +469,61 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
         return makeError(QStringLiteral("Для сшивки PDF-файлов требуется библиотека %1.dll рядом с VProject.exe.").arg(pdfDllName));
     }
 
-    QPdfWriter writer(outPath);
+    // Pre-validate every source & strict page_range BEFORE opening any output writer
+    struct PlannedSource {
+        QString srcPath;
+        QString label;
+        bool isPdf = false;
+        QList<int> pageIndices; // 0-based for PDF
+    };
+    QList<PlannedSource> plan;
+    plan.reserve(sources.size());
+    for (int sIdx = 0; sIdx < sources.size(); ++sIdx) {
+        if (AiToolCancellation::isCancelled()) {
+            return makeError(QStringLiteral("Сшивка PDF-тома остановлена пользователем."));
+        }
+        PlannedSource ps;
+        QString pageRange;
+        if (sources.at(sIdx).isString()) {
+            ps.srcPath = sources.at(sIdx).toString().trimmed();
+            ps.label = QFileInfo(ps.srcPath).fileName();
+        } else {
+            const QJsonObject so = sources.at(sIdx).toObject();
+            ps.srcPath = so.value("file_path").toString().trimmed();
+            pageRange = so.value("page_range").toString().trimmed();
+            ps.label = so.value("label").toString(QFileInfo(ps.srcPath).fileName());
+        }
+        const QString ext = QFileInfo(ps.srcPath).suffix().toLower();
+        if (ext == QStringLiteral("pdf")) {
+            ps.isPdf = true;
+            QPdfDocument pdf;
+            if (pdf.load(ps.srcPath) != QPdfDocument::Error::None) {
+                return makeError(QStringLiteral("Источник #%1 (%2): не удалось открыть исходный PDF.").arg(sIdx + 1).arg(ps.label));
+            }
+            QString rangeErr;
+            if (!parsePageRangeListStrict(pageRange, pdf.pageCount(), sIdx + 1, ps.pageIndices, &rangeErr)) {
+                pdf.close();
+                return makeError(rangeErr);
+            }
+            pdf.close();
+        } else {
+            ps.isPdf = false;
+            QList<int> dummy;
+            QString rangeErr;
+            if (!parsePageRangeListStrict(pageRange, 1, sIdx + 1, dummy, &rangeErr)) {
+                return makeError(rangeErr);
+            }
+        }
+        plan.append(ps);
+    }
+
+    // Write to an isolated temp sibling file (never open/truncate outPath directly!)
+    const QString tmpOutPath = outDir + QStringLiteral("/.aipdf_tmp_%1.pdf").arg(uid);
+    auto removeTmpOut = [&]() {
+        if (QFileInfo::exists(tmpOutPath)) QFile::remove(tmpOutPath);
+    };
+
+    QPdfWriter writer(tmpOutPath);
     writer.setResolution(dpi);
     writer.setCreator(QStringLiteral("VProject AI Engineer"));
     writer.setTitle(title);
@@ -390,6 +532,7 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
     bool painterStarted = false;
     int totalPagesWritten = 0;
     QJsonArray mergedSourcesInfo;
+    QList<QSizeF> expectedPtSizes;
 
     auto startOrNextPage = [&](const QSizeF &ptSize) -> bool {
         const QPageLayout layout = makeExactPointPageLayout(ptSize);
@@ -406,58 +549,37 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
         return writer.newPage();
     };
 
-    for (int sIdx = 0; sIdx < sources.size(); ++sIdx) {
+    for (int sIdx = 0; sIdx < plan.size(); ++sIdx) {
         if (AiToolCancellation::isCancelled()) {
             if (painterStarted) painter.end();
-            QFile::remove(outPath);
+            removeTmpOut();
             return makeError(QStringLiteral("Сшивка PDF-тома остановлена пользователем."));
         }
-
-        QString srcPath;
-        QString pageRange;
-        QString label;
-        if (sources.at(sIdx).isString()) {
-            srcPath = sources.at(sIdx).toString().trimmed();
-            label = QFileInfo(srcPath).fileName();
-        } else {
-            const QJsonObject so = sources.at(sIdx).toObject();
-            srcPath = so.value("file_path").toString().trimmed();
-            pageRange = so.value("page_range").toString().trimmed();
-            label = so.value("label").toString(QFileInfo(srcPath).fileName());
-        }
-
-        if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) {
-            if (painterStarted) painter.end();
-            QFile::remove(outPath);
-            return makeError(QStringLiteral("Источник #%1 не найден: %2").arg(sIdx + 1).arg(srcPath));
-        }
-
-        const QString ext = QFileInfo(srcPath).suffix().toLower();
-        if (ext == QStringLiteral("pdf")) {
+        const PlannedSource &ps = plan.at(sIdx);
+        if (ps.isPdf) {
             QPdfDocument pdf;
-            if (pdf.load(srcPath) != QPdfDocument::Error::None) {
+            if (pdf.load(ps.srcPath) != QPdfDocument::Error::None) {
                 if (painterStarted) painter.end();
-                QFile::remove(outPath);
-                return makeError(QStringLiteral("Не удалось открыть исходный PDF #%1: %2").arg(sIdx + 1).arg(label));
+                removeTmpOut();
+                return makeError(QStringLiteral("Источник #%1 (%2): не удалось открыть исходный PDF.").arg(sIdx + 1).arg(ps.label));
             }
-            const QList<int> pageIndices = parsePageRangeList(pageRange, pdf.pageCount());
             int pagesFromSource = 0;
-            for (int pgIdx : pageIndices) {
+            for (int pgIdx : ps.pageIndices) {
                 if (AiToolCancellation::isCancelled()) {
                     pdf.close();
                     if (painterStarted) painter.end();
-                    QFile::remove(outPath);
+                    removeTmpOut();
                     return makeError(QStringLiteral("Сшивка PDF-тома остановлена пользователем."));
                 }
                 const QSizeF ptSize = pdf.pagePointSize(pgIdx);
                 if (!startOrNextPage(ptSize)) {
                     pdf.close();
                     if (painterStarted) painter.end();
-                    QFile::remove(outPath);
-                    return makeError(QStringLiteral("Ошибка записи страницы %1 из %2 в выходной PDF.").arg(pgIdx + 1).arg(label));
+                    removeTmpOut();
+                    return makeError(QStringLiteral("Источник #%1 (%2): ошибка записи страницы %3 в выходной PDF.")
+                                         .arg(sIdx + 1).arg(ps.label).arg(pgIdx + 1));
                 }
 
-                // Render crisp page image capped to 4200px max dimension to prevent OOM on A0
                 int pxW = qMax(100, qRound(ptSize.width() * dpi / 72.0));
                 int pxH = qMax(100, qRound(ptSize.height() * dpi / 72.0));
                 const int maxDim = qMax(pxW, pxH);
@@ -471,29 +593,26 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
                 if (!rendered.isNull()) {
                     painter.drawImage(QRectF(0, 0, writer.width(), writer.height()), rendered);
                 }
+                expectedPtSizes.append(ptSize);
                 ++totalPagesWritten;
                 ++pagesFromSource;
             }
             pdf.close();
             mergedSourcesInfo.append(QJsonObject{
-                {"source", label},
+                {"source", ps.label},
                 {"type", QStringLiteral("pdf")},
                 {"pages_added", pagesFromSource}
             });
         } else {
-            // Raster image (.png, .jpg, .tif, .bmp, .webp)
-            QImageReader reader(srcPath);
+            QImageReader reader(ps.srcPath);
             reader.setAutoTransform(true);
             const QImage img = reader.read();
             if (img.isNull()) {
                 if (painterStarted) painter.end();
-                QFile::remove(outPath);
-                return makeError(QStringLiteral("Не удалось прочитать изображение/документ #%1 (%2): поддерживаются PDF и растровые сканы (PNG/JPG/TIF/BMP).")
-                                     .arg(sIdx + 1).arg(label));
+                removeTmpOut();
+                return makeError(QStringLiteral("Источник #%1 (%2): не удалось прочитать изображение/документ (поддерживаются PDF и растровые сканы PNG/JPG/TIF/BMP).")
+                                     .arg(sIdx + 1).arg(ps.label));
             }
-            // Compute physical size in points: preserve DPI-derived size ONLY if it matches a standard GOST format
-            // (e.g. a 300-DPI A3/A2 scan); otherwise fit cleanly onto standard GOST A4 (portrait or landscape)
-            // so screenshots/phone scans never create non-standard page sizes in an MGE booklet!
             QSizeF ptSize;
             const double dpmX = img.dotsPerMeterX();
             const double dpmY = img.dotsPerMeterY();
@@ -509,7 +628,6 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
                 }
             }
             if (ptSize.isEmpty()) {
-                // Standard GOST A4 portrait (595.28 x 841.89 pt) or A4 landscape if wider than tall
                 ptSize = (img.width() > img.height())
                     ? QSizeF(841.89, 595.28)
                     : QSizeF(595.28, 841.89);
@@ -517,8 +635,9 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
 
             if (!startOrNextPage(ptSize)) {
                 if (painterStarted) painter.end();
-                QFile::remove(outPath);
-                return makeError(QStringLiteral("Ошибка записи изображения %1 в выходной PDF.").arg(label));
+                removeTmpOut();
+                return makeError(QStringLiteral("Источник #%1 (%2): ошибка записи изображения в выходной PDF.")
+                                     .arg(sIdx + 1).arg(ps.label));
             }
             const QRectF pageRect(0, 0, writer.width(), writer.height());
             painter.fillRect(pageRect, Qt::white);
@@ -530,9 +649,10 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
                 targetSize.width(),
                 targetSize.height());
             painter.drawImage(drawRect, img);
+            expectedPtSizes.append(ptSize);
             ++totalPagesWritten;
             mergedSourcesInfo.append(QJsonObject{
-                {"source", label},
+                {"source", ps.label},
                 {"type", QStringLiteral("image")},
                 {"pages_added", 1}
             });
@@ -543,8 +663,54 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
         painter.end();
     }
     if (totalPagesWritten == 0) {
-        QFile::remove(outPath);
+        removeTmpOut();
         return makeError(QStringLiteral("Ни одной страницы не было добавлено в выходной PDF."));
+    }
+
+    // Post-write readback verification before publishing
+    if (hasPdfSource) {
+        QPdfDocument verifyDoc;
+        if (verifyDoc.load(tmpOutPath) != QPdfDocument::Error::None ||
+            verifyDoc.pageCount() != totalPagesWritten) {
+            const int gotPages = verifyDoc.pageCount();
+            verifyDoc.close();
+            removeTmpOut();
+            return makeError(QStringLiteral("Проверка собранного PDF не пройдена: ожидалось %1 стр., фактически %2.")
+                                 .arg(totalPagesWritten).arg(gotPages));
+        }
+        for (int pi = 0; pi < totalPagesWritten; ++pi) {
+            const QSizeF got = verifyDoc.pagePointSize(pi);
+            const QSizeF exp = expectedPtSizes.at(pi);
+            if (qAbs(got.width() - exp.width()) > 4.0 || qAbs(got.height() - exp.height()) > 4.0) {
+                verifyDoc.close();
+                removeTmpOut();
+                return makeError(QStringLiteral("Проверка собранного PDF не пройдена на стр. %1.").arg(pi + 1));
+            }
+        }
+        verifyDoc.close();
+    }
+
+    if (AiToolCancellation::isCancelled()) {
+        removeTmpOut();
+        return makeError(QStringLiteral("Сшивка PDF-тома остановлена пользователем перед публикацией."));
+    }
+
+    // Atomic-style replace with backup rollback (preserves pre-existing target on error)
+    if (QFileInfo::exists(outPath)) {
+        const QString backupPath = outDir + QStringLiteral("/.aipdf_bak_%1.pdf").arg(uid);
+        if (!QFile::rename(outPath, backupPath)) {
+            removeTmpOut();
+            return makeError(QStringLiteral("Не удалось безопасно заменить существующий PDF: %1").arg(outPath));
+        }
+        if (!QFile::rename(tmpOutPath, outPath)) {
+            QFile::rename(backupPath, outPath);
+            removeTmpOut();
+            return makeError(QStringLiteral("Не удалось опубликовать собранный PDF: %1").arg(outPath));
+        }
+        QFile::remove(backupPath);
+    } else if (!QFile::rename(tmpOutPath, outPath)) {
+        removeTmpOut();
+        return makeError(QStringLiteral("Не удалось опубликовать собранный PDF: %1").arg(outPath));
     }
 
     QJsonObject res{

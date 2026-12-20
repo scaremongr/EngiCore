@@ -2,7 +2,11 @@
 
 #include "AiToolCancellation.h"
 
+#include <QDir>
+#include <QDirIterator>
 #include <QDomDocument>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <algorithm>
@@ -931,4 +935,1562 @@ QJsonObject AiExcelWorkbookModel::toSummaryJson() const
         {QStringLiteral("limitations"), QJsonArray::fromStringList(limitations)},
         {QStringLiteral("parse_errors"), QJsonArray::fromStringList(parseErrors)}
     };
+}
+
+namespace {
+
+static constexpr int kExcelMaxRow = 1048576;
+static constexpr int kExcelMaxCol = 16384; // XFD
+
+bool isExcelIdentStart(QChar ch)
+{
+    return ch.isLetter() || ch == QLatin1Char('_') || ch == QLatin1Char('\\');
+}
+
+bool isExcelIdentChar(QChar ch)
+{
+    return ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('.') || ch == QLatin1Char('\\');
+}
+
+bool isExcelSheetNameUnquotedChar(QChar ch)
+{
+    return ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('.');
+}
+
+bool tryParseColLettersStrict(QStringView colStr, int &colOut)
+{
+    if (colStr.isEmpty() || colStr.size() > 3) return false;
+    int col = 0;
+    for (const QChar ch : colStr) {
+        const ushort u = ch.unicode();
+        if (u >= 'A' && u <= 'Z') col = col * 26 + (u - 'A' + 1);
+        else if (u >= 'a' && u <= 'z') col = col * 26 + (u - 'a' + 1);
+        else return false;
+    }
+    if (col <= 0 || col > kExcelMaxCol) return false;
+    colOut = col;
+    return true;
+}
+
+struct ParsedRefEndpoint {
+    bool isWholeRow = false;
+    bool colAbs = false;
+    QString colText;
+    int col = 0;
+    bool rowAbs = false;
+    int row = 0;
+    int endPos = 0;
+};
+
+bool tryParseCellRefAt(const QString &s, int pos, ParsedRefEndpoint &out)
+{
+    const int n = s.size();
+    int i = pos;
+    out = ParsedRefEndpoint{};
+    if (i < n && s.at(i) == QLatin1Char('$')) {
+        out.colAbs = true;
+        ++i;
+    }
+    const int colStart = i;
+    while (i < n) {
+        const ushort u = s.at(i).unicode();
+        if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) ++i;
+        else break;
+    }
+    if (i == colStart || i - colStart > 3) return false;
+    const QString colStr = s.mid(colStart, i - colStart);
+    if (!tryParseColLettersStrict(colStr, out.col)) return false;
+
+    if (i < n && s.at(i) == QLatin1Char('$')) {
+        out.rowAbs = true;
+        ++i;
+    }
+    const int rowStart = i;
+    while (i < n && s.at(i).isDigit()) ++i;
+    if (i == rowStart || i - rowStart > 7) return false;
+
+    // Must NOT be immediately followed by identifier chars, '(', or '!' (avoids matching A1_name, LOG10(, Sheet2!...)
+    if (i < n) {
+        const QChar next = s.at(i);
+        if (isExcelIdentChar(next) || next == QLatin1Char('(') || next == QLatin1Char('!')) {
+            return false;
+        }
+    }
+
+    bool ok = false;
+    const int row = s.mid(rowStart, i - rowStart).toInt(&ok);
+    if (!ok || row <= 0 || row > kExcelMaxRow) return false;
+
+    out.colText = colStr;
+    out.row = row;
+    out.endPos = i;
+    return true;
+}
+
+bool tryParseRowOnlyAt(const QString &s, int pos, ParsedRefEndpoint &out)
+{
+    const int n = s.size();
+    int i = pos;
+    out = ParsedRefEndpoint{};
+    out.isWholeRow = true;
+    if (i < n && s.at(i) == QLatin1Char('$')) {
+        out.rowAbs = true;
+        ++i;
+    }
+    const int rowStart = i;
+    while (i < n && s.at(i).isDigit()) ++i;
+    if (i == rowStart || i - rowStart > 7) return false;
+    bool ok = false;
+    const int row = s.mid(rowStart, i - rowStart).toInt(&ok);
+    if (!ok || row <= 0 || row > kExcelMaxRow) return false;
+    out.row = row;
+    out.endPos = i;
+    return true;
+}
+
+bool tryParseQuotedSheetTokenAt(const QString &s, int pos, QString &unquotedOut, int &endPosOut, bool &malformedOut)
+{
+    malformedOut = false;
+    if (pos >= s.size() || s.at(pos) != QLatin1Char('\'')) return false;
+    int i = pos + 1;
+    const int n = s.size();
+    QString val;
+    bool closed = false;
+    while (i < n) {
+        if (s.at(i) == QLatin1Char('\'')) {
+            if (i + 1 < n && s.at(i + 1) == QLatin1Char('\'')) {
+                val.append(QLatin1Char('\''));
+                i += 2;
+                continue;
+            }
+            ++i;
+            closed = true;
+            break;
+        }
+        val.append(s.at(i));
+        ++i;
+    }
+    if (!closed) {
+        malformedOut = true;
+        return false;
+    }
+    unquotedOut = val;
+    endPosOut = i;
+    return true;
+}
+
+bool tryParseSheetQualifierAt(const QString &s,
+                              int pos,
+                              QString &sheet1Out,
+                              QString &sheet2Out,
+                              bool &is3DOut,
+                              int &afterBangOut,
+                              bool &malformedOut)
+{
+    is3DOut = false;
+    malformedOut = false;
+    sheet1Out.clear();
+    sheet2Out.clear();
+    const int n = s.size();
+    if (pos >= n) return false;
+
+    if (s.at(pos) == QLatin1Char('\'')) {
+        int end1 = pos;
+        if (!tryParseQuotedSheetTokenAt(s, pos, sheet1Out, end1, malformedOut)) {
+            return false;
+        }
+        if (end1 < n && s.at(end1) == QLatin1Char('!')) {
+            // Check for Excel 3D syntax inside single quotes: 'Sheet1:Sheet3'!A1
+            const int colonInside = sheet1Out.indexOf(QLatin1Char(':'));
+            if (colonInside > 0 && colonInside + 1 < sheet1Out.size()) {
+                sheet2Out = sheet1Out.mid(colonInside + 1);
+                sheet1Out = sheet1Out.left(colonInside);
+                is3DOut = true;
+            }
+            afterBangOut = end1 + 1;
+            return true;
+        }
+        if (end1 < n && s.at(end1) == QLatin1Char(':')) {
+            int pos2 = end1 + 1;
+            int end2 = pos2;
+            if (pos2 < n && s.at(pos2) == QLatin1Char('\'')) {
+                if (!tryParseQuotedSheetTokenAt(s, pos2, sheet2Out, end2, malformedOut)) {
+                    return false;
+                }
+            } else {
+                while (end2 < n && isExcelSheetNameUnquotedChar(s.at(end2))) ++end2;
+                sheet2Out = s.mid(pos2, end2 - pos2);
+            }
+            if (!sheet2Out.isEmpty() && end2 < n && s.at(end2) == QLatin1Char('!')) {
+                is3DOut = true;
+                afterBangOut = end2 + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Unquoted sheet name: Sheet1! or Sheet1:Sheet3!
+    if (!isExcelSheetNameUnquotedChar(s.at(pos))) return false;
+    int end1 = pos;
+    while (end1 < n && isExcelSheetNameUnquotedChar(s.at(end1))) ++end1;
+    if (end1 == pos) return false;
+    if (end1 < n && s.at(end1) == QLatin1Char('!')) {
+        sheet1Out = s.mid(pos, end1 - pos);
+        afterBangOut = end1 + 1;
+        return true;
+    }
+    if (end1 < n && s.at(end1) == QLatin1Char(':')) {
+        const int pos2 = end1 + 1;
+        int end2 = pos2;
+        while (end2 < n && isExcelSheetNameUnquotedChar(s.at(end2))) ++end2;
+        if (end2 > pos2 && end2 < n && s.at(end2) == QLatin1Char('!')) {
+            sheet1Out = s.mid(pos, end1 - pos);
+            sheet2Out = s.mid(pos2, end2 - pos2);
+            is3DOut = true;
+            afterBangOut = end2 + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sheetRangeContainsTarget(const QStringList &sheetOrder,
+                              const QString &s1,
+                              const QString &s2,
+                              const QString &targetSheetName)
+{
+    int i1 = -1, i2 = -1, it = -1;
+    for (int i = 0; i < sheetOrder.size(); ++i) {
+        if (sheetOrder.at(i).compare(s1, Qt::CaseInsensitive) == 0) i1 = i;
+        if (sheetOrder.at(i).compare(s2, Qt::CaseInsensitive) == 0) i2 = i;
+        if (sheetOrder.at(i).compare(targetSheetName, Qt::CaseInsensitive) == 0) it = i;
+    }
+    if (it < 0) return false;
+    if (i1 < 0 || i2 < 0) {
+        // Conservative refusal when endpoints can't be resolved unambiguously
+        return true;
+    }
+    const int lo = qMin(i1, i2);
+    const int hi = qMax(i1, i2);
+    return it >= lo && it <= hi;
+}
+
+QString formatRefEndpoint(const ParsedRefEndpoint &ep, int newRow)
+{
+    if (ep.isWholeRow) {
+        return (ep.rowAbs ? QStringLiteral("$") : QString()) + QString::number(newRow);
+    }
+    return (ep.colAbs ? QStringLiteral("$") : QString()) + ep.colText +
+           (ep.rowAbs ? QStringLiteral("$") : QString()) + QString::number(newRow);
+}
+
+QString normalizeZipRelPath(const QString &basePartDir, QString rawTarget)
+{
+    rawTarget = rawTarget.trimmed().replace(QLatin1Char('\\'), QLatin1Char('/'));
+    if (rawTarget.startsWith(QLatin1Char('/'))) {
+        rawTarget = rawTarget.mid(1);
+    } else if (!basePartDir.isEmpty()) {
+        rawTarget = basePartDir + QLatin1Char('/') + rawTarget;
+    }
+    QStringList outParts;
+    for (const QString &seg : rawTarget.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+        if (seg == QLatin1String(".")) continue;
+        if (seg == QLatin1String("..")) {
+            if (!outParts.isEmpty()) outParts.removeLast();
+            continue;
+        }
+        outParts.append(seg);
+    }
+    return outParts.join(QLatin1Char('/'));
+}
+
+QString partDirOf(const QString &partPath)
+{
+    const int slash = partPath.lastIndexOf(QLatin1Char('/'));
+    return slash >= 0 ? partPath.left(slash) : QString();
+}
+
+QString relsFileForPart(const QString &partPath)
+{
+    const int slash = partPath.lastIndexOf(QLatin1Char('/'));
+    if (slash < 0) return QStringLiteral("_rels/") + partPath + QStringLiteral(".rels");
+    return partPath.left(slash) + QStringLiteral("/_rels/") + partPath.mid(slash + 1) + QStringLiteral(".rels");
+}
+
+bool readStrictDomFile(const QString &path, QDomDocument &domOut, QString *errOut)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось открыть XML-часть '%1'.").arg(path);
+        return false;
+    }
+    const auto res = domOut.setContent(f.readAll(), QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
+    if (!res) {
+        if (errOut) {
+            *errOut = QStringLiteral("Ошибка XML в '%1' (%2:%3): %4")
+                          .arg(path).arg(res.errorLine).arg(res.errorColumn).arg(res.errorMessage);
+        }
+        return false;
+    }
+    return !domOut.documentElement().isNull();
+}
+
+bool writeUtf8DomFile(const QString &path, const QDomDocument &dom, QString *errOut)
+{
+    QByteArray raw = dom.toByteArray(-1);
+    if (!raw.trimmed().startsWith("<?xml")) {
+        raw.prepend("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось записать XML-часть '%1'.").arg(path);
+        return false;
+    }
+    const qint64 written = f.write(raw);
+    f.close();
+    if (written != raw.size()) {
+        if (errOut) *errOut = QStringLiteral("Неполная запись XML-части '%1'.").arg(path);
+        return false;
+    }
+    return true;
+}
+
+bool sqrefOverlapsMinRow(const QString &sqref, int minRow1)
+{
+    const QStringList tokens = sqref.split(QRegularExpression(QStringLiteral("[\\s,;]+")), Qt::SkipEmptyParts);
+    for (const QString &tok : tokens) {
+        const QStringList parts = tok.split(QLatin1Char(':'));
+        int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+        if (parts.size() >= 1 && parseCellCoord(parts.at(0), r1, c1)) {
+            if (r1 >= minRow1) return true;
+        }
+        if (parts.size() >= 2 && parseCellCoord(parts.at(1), r2, c2)) {
+            if (r2 >= minRow1) return true;
+        }
+    }
+    return false;
+}
+
+int resolveSheetIdxByJsonSpec(const QList<QPair<QString, QString>> &sheets, const QJsonValue &sheetSpec, int defaultIdx)
+{
+    if (sheets.isEmpty()) return -1;
+    if (sheetSpec.isUndefined() || sheetSpec.isNull()) return qBound(0, defaultIdx, sheets.size() - 1);
+    if (sheetSpec.isDouble()) {
+        const int idx = sheetSpec.toInt(-1);
+        return (idx >= 0 && idx < sheets.size()) ? idx : -1;
+    }
+    const QString s = sheetSpec.toString().trimmed();
+    if (s.isEmpty()) return qBound(0, defaultIdx, sheets.size() - 1);
+    for (int i = 0; i < sheets.size(); ++i) {
+        if (sheets.at(i).first.compare(s, Qt::CaseInsensitive) == 0) return i;
+    }
+    bool ok = false;
+    const int idx = s.toInt(&ok);
+    if (ok && idx >= 0 && idx < sheets.size()) return idx;
+    return -1;
+}
+
+QJsonArray asJsonArrayOrSingle(const QJsonValue &v)
+{
+    if (v.isArray()) return v.toArray();
+    if (v.isObject() && !v.toObject().isEmpty()) return QJsonArray{v};
+    return {};
+}
+
+bool shiftSingleRangeStringForRowOp(const QString &refStr,
+                                    int thresholdRow1,
+                                    int delta,
+                                    bool isAutoFilter,
+                                    QString &newRefOut,
+                                    QString &errOut)
+{
+    const QStringList parts = refStr.trimmed().split(QLatin1Char(':'));
+    if (parts.size() != 2) {
+        newRefOut = refStr;
+        return true;
+    }
+    int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+    if (!parseCellCoord(parts.at(0), r1, c1) || !parseCellCoord(parts.at(1), r2, c2)) {
+        newRefOut = refStr;
+        return true;
+    }
+    int lo = qMin(r1, r2), hi = qMax(r1, r2);
+    if (delta > 0) {
+        if (lo >= thresholdRow1) lo += delta;
+        if (hi >= thresholdRow1) hi += delta;
+        if (hi > kExcelMaxRow) {
+            errOut = QStringLiteral("Сдвиг строк превышает предел строк Excel (%1).").arg(kExcelMaxRow);
+            return false;
+        }
+    } else {
+        const int delStart = thresholdRow1;
+        const int delEnd = thresholdRow1 - delta - 1;
+        if (isAutoFilter && lo >= delStart && lo <= delEnd) {
+            errOut = QStringLiteral("Удаление строки заголовка autoFilter (%1) не поддерживается.").arg(lo);
+            return false;
+        }
+        if (lo >= delStart && hi <= delEnd) {
+            errOut = QStringLiteral("Удаление всех строк диапазона '%1' не поддерживается.").arg(refStr);
+            return false;
+        }
+        if (lo > delEnd) lo += delta;
+        else if (lo >= delStart) lo = delStart;
+        if (hi > delEnd) hi += delta;
+        else if (hi >= delStart) hi = qMax(lo, delStart - 1);
+    }
+    newRefOut = colNumToLetters(qMin(c1, c2)) + QString::number(lo) + QLatin1Char(':') +
+                colNumToLetters(qMax(c1, c2)) + QString::number(hi);
+    return true;
+}
+
+void collectChartPartsFromWorkbook(const QString &workDir,
+                                   const QList<QPair<QString, QString>> &sheetParts,
+                                   QStringList &chartPartsOut)
+{
+    QSet<QString> seen;
+    auto addChart = [&](const QString &relPath) {
+        if (relPath.isEmpty()) return;
+        const QString full = workDir + QLatin1Char('/') + relPath;
+        if (QFileInfo::exists(full) && !seen.contains(relPath)) {
+            seen.insert(relPath);
+            chartPartsOut.append(relPath);
+        }
+    };
+
+    auto readRels = [&](const QString &ownerPart) {
+        QList<QPair<QString, QString>> res; // (type, resolvedPartPath)
+        const QString relsFull = workDir + QLatin1Char('/') + relsFileForPart(ownerPart);
+        if (!QFileInfo::exists(relsFull)) return res;
+        QDomDocument rDom;
+        if (!readStrictDomFile(relsFull, rDom, nullptr)) return res;
+        const QString baseDir = partDirOf(ownerPart);
+        for (const QDomElement &rel : xlDirectChildrenByLocal(rDom.documentElement(), QStringLiteral("Relationship"))) {
+            const QString mode = xlAttrLocal(rel, QStringLiteral("TargetMode"));
+            if (mode.compare(QStringLiteral("External"), Qt::CaseInsensitive) == 0) continue;
+            const QString type = xlAttrLocal(rel, QStringLiteral("Type"));
+            const QString target = normalizeZipRelPath(baseDir, xlAttrLocal(rel, QStringLiteral("Target")));
+            res.append({type, target});
+        }
+        return res;
+    };
+
+    for (const auto &sp : sheetParts) {
+        for (const auto &rel : readRels(sp.second)) {
+            if (rel.first.contains(QLatin1String("/chart"), Qt::CaseInsensitive) &&
+                !rel.first.contains(QLatin1String("chartsheet"), Qt::CaseInsensitive)) {
+                addChart(rel.second);
+            } else if (rel.first.contains(QLatin1String("/drawing"), Qt::CaseInsensitive)) {
+                for (const auto &drel : readRels(rel.second)) {
+                    if (drel.first.contains(QLatin1String("/chart"), Qt::CaseInsensitive)) {
+                        addChart(drel.second);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback scan of xl/charts/*.xml so no chartsheet/non-standard-rel chart is missed
+    const QString chartsDir = workDir + QStringLiteral("/xl/charts");
+    if (QDir(chartsDir).exists()) {
+        QDirIterator it(chartsDir, {QStringLiteral("*.xml")}, QDir::Files);
+        while (it.hasNext()) {
+            const QString abs = it.next();
+            const QString rel = QDir(workDir).relativeFilePath(abs).replace(QLatin1Char('\\'), QLatin1Char('/'));
+            addChart(rel);
+        }
+    }
+    std::sort(chartPartsOut.begin(), chartPartsOut.end());
+}
+
+void removeChartFormulaCaches(QDomElement &fParent)
+{
+    QDomElement ch = fParent.firstChildElement();
+    while (!ch.isNull()) {
+        QDomElement next = ch.nextSiblingElement();
+        const QString loc = xlLocalTag(ch);
+        if (loc == QLatin1String("numCache") ||
+            loc == QLatin1String("strCache") ||
+            loc == QLatin1String("multiLvlStrCache")) {
+            fParent.removeChild(ch);
+        }
+        ch = next;
+    }
+}
+
+void collectChartFormulaElements(const QDomElement &el, QList<QDomElement> &out)
+{
+    for (QDomElement ch = el.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+        if (xlLocalTag(ch) == QLatin1String("f")) {
+            out.append(ch);
+        } else {
+            collectChartFormulaElements(ch, out);
+        }
+    }
+}
+
+bool formulaMayReferenceSheet(const QString &formula,
+                              const QString &targetSheetName,
+                              const QString &currentSheetName)
+{
+    if (currentSheetName.compare(targetSheetName, Qt::CaseInsensitive) == 0) return true;
+    return formula.contains(targetSheetName, Qt::CaseInsensitive);
+}
+
+bool worksheetHasSharedFormulas(const QDomDocument &wsDom)
+{
+    const QDomElement sheetData = xlFirstChildByLocal(wsDom.documentElement(), QStringLiteral("sheetData"));
+    if (sheetData.isNull()) return false;
+    for (QDomElement rEl = sheetData.firstChildElement(); !rEl.isNull(); rEl = rEl.nextSiblingElement()) {
+        if (xlLocalTag(rEl) != QLatin1String("row")) continue;
+        for (QDomElement cEl = rEl.firstChildElement(); !cEl.isNull(); cEl = cEl.nextSiblingElement()) {
+            if (xlLocalTag(cEl) != QLatin1String("c")) continue;
+            const QDomElement fEl = xlFirstChildByLocal(cEl, QStringLiteral("f"));
+            if (!fEl.isNull() && xlAttrLocal(fEl, QStringLiteral("t")).trimmed().compare(QStringLiteral("shared"), Qt::CaseInsensitive) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+QString AiExcelStructuralRefPlan::rewriteFormulaForRowShift(const QString &formula,
+                                                            const QString &currentSheetName,
+                                                            const QString &targetSheetName,
+                                                            const QStringList &sheetOrder,
+                                                            int thresholdRow1,
+                                                            int delta,
+                                                            int formulaOriginalRow1,
+                                                            bool isChartFormula,
+                                                            bool &changedOut,
+                                                            QString &unsupportedReasonOut)
+{
+    changedOut = false;
+    unsupportedReasonOut.clear();
+    if (formula.isEmpty() || delta == 0) return formula;
+
+    static const QRegularExpression aggPrefixRe(
+        QStringLiteral(R"((?:SUM|SUMIF|SUMIFS|AVERAGE|AVERAGEIF|AVERAGEIFS|MIN|MAX|COUNT|COUNTA|SUBTOTAL|AGGREGATE|СУММ|СУММЕСЛИ|СУММЕСЛИМН|СРЗНАЧ|МИН|МАКС|СЧЁТ|СЧЕТ|СЧЁТЗ|СЧЕТЗ|ПРОМЕЖУТОЧНЫЕ\.ИТОГИ)\s*\([^()]*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    const bool isSameSheet = !currentSheetName.isEmpty() &&
+                             currentSheetName.compare(targetSheetName, Qt::CaseInsensitive) == 0;
+
+    auto shiftRangeRows = [&](const ParsedRefEndpoint &ep1,
+                              const ParsedRefEndpoint &ep2,
+                              int exprStartPos,
+                              bool &becameRefErr) -> QPair<int, int> {
+        becameRefErr = false;
+        int r1 = ep1.row;
+        int r2 = ep2.row;
+        const int lo = qMin(r1, r2);
+        const int hi = qMax(r1, r2);
+
+        if (delta > 0) {
+            int newLo = (lo >= thresholdRow1) ? (lo + delta) : lo;
+            int newHi = (hi >= thresholdRow1) ? (hi + delta) : hi;
+
+            // Preserve Excel-style totals-row expansion when inserting immediately before a local summary row
+            if (!isChartFormula && isSameSheet &&
+                formulaOriginalRow1 >= thresholdRow1 &&
+                lo < thresholdRow1 && hi == thresholdRow1 - 1) {
+                const bool sameColVertical = (!ep1.isWholeRow && !ep2.isWholeRow && ep1.col == ep2.col);
+                const bool insideAggFn = aggPrefixRe.match(formula.left(exprStartPos)).hasMatch();
+                if (sameColVertical || insideAggFn) {
+                    newHi = hi + delta;
+                }
+            }
+            if (newLo > kExcelMaxRow || newHi > kExcelMaxRow) {
+                unsupportedReasonOut = QStringLiteral("row_limit_exceeded");
+                return {r1, r2};
+            }
+            return (r1 <= r2) ? qMakePair(newLo, newHi) : qMakePair(newHi, newLo);
+        }
+
+        // Delete [delStart .. delEnd]
+        const int delStart = thresholdRow1;
+        const int delEnd = thresholdRow1 - delta - 1;
+        if (lo >= delStart && hi <= delEnd) {
+            becameRefErr = true;
+            return {0, 0};
+        }
+        int newLo = lo;
+        if (lo > delEnd) newLo = lo + delta;
+        else if (lo >= delStart) newLo = delStart;
+        int newHi = hi;
+        if (hi > delEnd) newHi = hi + delta;
+        else if (hi >= delStart) newHi = qMax(newLo, delStart - 1);
+        return (r1 <= r2) ? qMakePair(newLo, newHi) : qMakePair(newHi, newLo);
+    };
+
+    auto shiftSingleRow = [&](int rowNum, bool &becameRefErr) -> int {
+        becameRefErr = false;
+        if (delta > 0) {
+            const int nr = (rowNum >= thresholdRow1) ? (rowNum + delta) : rowNum;
+            if (nr > kExcelMaxRow) {
+                unsupportedReasonOut = QStringLiteral("row_limit_exceeded");
+                return rowNum;
+            }
+            return nr;
+        }
+        const int delStart = thresholdRow1;
+        const int delEnd = thresholdRow1 - delta - 1;
+        if (rowNum > delEnd) return rowNum + delta;
+        if (rowNum >= delStart) {
+            becameRefErr = true;
+            return 0;
+        }
+        return rowNum;
+    };
+
+    QString out;
+    out.reserve(formula.size() + 16);
+    const int n = formula.size();
+    int i = 0;
+
+    while (i < n) {
+        const QChar ch = formula.at(i);
+
+        // 1. Double-quoted string literal: emit verbatim (handling "" escape)
+        if (ch == QLatin1Char('"')) {
+            const int start = i++;
+            bool closed = false;
+            while (i < n) {
+                if (formula.at(i) == QLatin1Char('"')) {
+                    if (i + 1 < n && formula.at(i + 1) == QLatin1Char('"')) {
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    closed = true;
+                    break;
+                }
+                ++i;
+            }
+            if (!closed) {
+                unsupportedReasonOut = QStringLiteral("unterminated_string_literal");
+                return formula;
+            }
+            out.append(formula.mid(start, i - start));
+            continue;
+        }
+
+        // 2. Error literals (#REF!, #NAME?, #DIV/0!, etc.): emit verbatim
+        if (ch == QLatin1Char('#')) {
+            const int start = i++;
+            while (i < n && (formula.at(i).isLetterOrNumber() || formula.at(i) == QLatin1Char('/') ||
+                             formula.at(i) == QLatin1Char('!') || formula.at(i) == QLatin1Char('?'))) {
+                const QChar cur = formula.at(i++);
+                if (cur == QLatin1Char('!') || cur == QLatin1Char('?')) break;
+            }
+            out.append(formula.mid(start, i - start));
+            continue;
+        }
+
+        // 3. External workbook reference bracket [Book.xlsx]Sheet!A1: emit verbatim until whitespace/operator
+        if (ch == QLatin1Char('[')) {
+            const int start = i++;
+            while (i < n && formula.at(i) != QLatin1Char(']')) ++i;
+            if (i < n) ++i;
+            // Consume optional following sheet!ref so external workbook refs are never shifted
+            while (i < n && (isExcelSheetNameUnquotedChar(formula.at(i)) || formula.at(i) == QLatin1Char('\'') ||
+                             formula.at(i) == QLatin1Char('!') || formula.at(i) == QLatin1Char('$') ||
+                             formula.at(i) == QLatin1Char(':'))) {
+                if (formula.at(i) == QLatin1Char('\'')) {
+                    QString dummy;
+                    int endQ = i;
+                    bool bad = false;
+                    if (tryParseQuotedSheetTokenAt(formula, i, dummy, endQ, bad) && !bad) {
+                        i = endQ;
+                        continue;
+                    }
+                    break;
+                }
+                ++i;
+            }
+            out.append(formula.mid(start, i - start));
+            continue;
+        }
+
+        // 4. Sheet-qualified reference (quoted '...'! or unquoted Sheet!) or 3D ref
+        const bool prevIsIdentBoundary = (i == 0) ||
+                                         (!isExcelIdentChar(formula.at(i - 1)) &&
+                                          formula.at(i - 1) != QLatin1Char('$') &&
+                                          formula.at(i - 1) != QLatin1Char('!'));
+        if (prevIsIdentBoundary && (ch == QLatin1Char('\'') || isExcelSheetNameUnquotedChar(ch))) {
+            QString s1, s2;
+            bool is3D = false;
+            int afterBang = i;
+            bool badSheet = false;
+            if (tryParseSheetQualifierAt(formula, i, s1, s2, is3D, afterBang, badSheet)) {
+                if (is3D) {
+                    if (sheetRangeContainsTarget(sheetOrder, s1, s2, targetSheetName)) {
+                        unsupportedReasonOut = QStringLiteral("unsupported_3d_reference:%1:%2").arg(s1, s2);
+                        return formula;
+                    }
+                    out.append(formula.mid(i, afterBang - i));
+                    i = afterBang;
+                    continue;
+                }
+                const QString rawPrefix = formula.mid(i, afterBang - i);
+                const bool applies = (s1.compare(targetSheetName, Qt::CaseInsensitive) == 0);
+
+                // Check cell or row range immediately after Sheet!
+                ParsedRefEndpoint ep1;
+                if (tryParseCellRefAt(formula, afterBang, ep1)) {
+                    int posAfter1 = ep1.endPos;
+                    if (posAfter1 < n && formula.at(posAfter1) == QLatin1Char(':')) {
+                        int rhsStart = posAfter1 + 1;
+                        QString repeatedPrefix;
+                        // Handle rare repeated sheet qualifier: Main!A1:Main!A3
+                        {
+                            QString rs1, rs2;
+                            bool rIs3D = false;
+                            int rAfterBang = rhsStart;
+                            bool rBad = false;
+                            if (tryParseSheetQualifierAt(formula, rhsStart, rs1, rs2, rIs3D, rAfterBang, rBad) &&
+                                !rIs3D && rs1.compare(s1, Qt::CaseInsensitive) == 0) {
+                                repeatedPrefix = formula.mid(rhsStart, rAfterBang - rhsStart);
+                                rhsStart = rAfterBang;
+                            }
+                        }
+                        ParsedRefEndpoint ep2;
+                        if (tryParseCellRefAt(formula, rhsStart, ep2)) {
+                            if (applies) {
+                                bool refErr = false;
+                                const auto nr = shiftRangeRows(ep1, ep2, i, refErr);
+                                if (!unsupportedReasonOut.isEmpty()) return formula;
+                                if (refErr) {
+                                    out.append(QStringLiteral("#REF!"));
+                                    changedOut = true;
+                                } else {
+                                    const QString rebuilt = rawPrefix + formatRefEndpoint(ep1, nr.first) +
+                                                            QLatin1Char(':') + repeatedPrefix +
+                                                            formatRefEndpoint(ep2, nr.second);
+                                    if (rebuilt != formula.mid(i, ep2.endPos - i)) changedOut = true;
+                                    out.append(rebuilt);
+                                }
+                            } else {
+                                out.append(formula.mid(i, ep2.endPos - i));
+                            }
+                            i = ep2.endPos;
+                            continue;
+                        }
+                    }
+                    if (applies) {
+                        bool refErr = false;
+                        const int nr = shiftSingleRow(ep1.row, refErr);
+                        if (!unsupportedReasonOut.isEmpty()) return formula;
+                        if (refErr) {
+                            out.append(QStringLiteral("#REF!"));
+                            changedOut = true;
+                        } else {
+                            const QString rebuilt = rawPrefix + formatRefEndpoint(ep1, nr);
+                            if (rebuilt != formula.mid(i, ep1.endPos - i)) changedOut = true;
+                            out.append(rebuilt);
+                        }
+                    } else {
+                        out.append(formula.mid(i, ep1.endPos - i));
+                    }
+                    i = ep1.endPos;
+                    continue;
+                }
+
+                // Whole-row range after Sheet!: e.g. Main!$1:$3
+                ParsedRefEndpoint rep1;
+                if (tryParseRowOnlyAt(formula, afterBang, rep1) &&
+                    rep1.endPos < n && formula.at(rep1.endPos) == QLatin1Char(':')) {
+                    ParsedRefEndpoint rep2;
+                    if (tryParseRowOnlyAt(formula, rep1.endPos + 1, rep2)) {
+                        if (rep2.endPos >= n || !isExcelIdentChar(formula.at(rep2.endPos))) {
+                            if (applies) {
+                                bool refErr = false;
+                                const auto nr = shiftRangeRows(rep1, rep2, i, refErr);
+                                if (!unsupportedReasonOut.isEmpty()) return formula;
+                                if (refErr) {
+                                    out.append(QStringLiteral("#REF!"));
+                                    changedOut = true;
+                                } else {
+                                    const QString rebuilt = rawPrefix + formatRefEndpoint(rep1, nr.first) +
+                                                            QLatin1Char(':') + formatRefEndpoint(rep2, nr.second);
+                                    if (rebuilt != formula.mid(i, rep2.endPos - i)) changedOut = true;
+                                    out.append(rebuilt);
+                                }
+                            } else {
+                                out.append(formula.mid(i, rep2.endPos - i));
+                            }
+                            i = rep2.endPos;
+                            continue;
+                        }
+                    }
+                }
+
+                // Otherwise (e.g. Sheet!DefinedName or Sheet!$A:$B), emit qualifier verbatim
+                out.append(rawPrefix);
+                i = afterBang;
+                continue;
+            }
+            if (badSheet) {
+                unsupportedReasonOut = QStringLiteral("unterminated_quoted_sheet_name");
+                return formula;
+            }
+        }
+
+        // 5. Unqualified cell / range / whole-row ref
+        if (prevIsIdentBoundary && (ch == QLatin1Char('$') || ch.isLetter() || ch.isDigit())) {
+            ParsedRefEndpoint ep1;
+            if (tryParseCellRefAt(formula, i, ep1)) {
+                if (ep1.endPos < n && formula.at(ep1.endPos) == QLatin1Char(':')) {
+                    ParsedRefEndpoint ep2;
+                    if (tryParseCellRefAt(formula, ep1.endPos + 1, ep2)) {
+                        if (isSameSheet) {
+                            bool refErr = false;
+                            const auto nr = shiftRangeRows(ep1, ep2, i, refErr);
+                            if (!unsupportedReasonOut.isEmpty()) return formula;
+                            if (refErr) {
+                                out.append(QStringLiteral("#REF!"));
+                                changedOut = true;
+                            } else {
+                                const QString rebuilt = formatRefEndpoint(ep1, nr.first) +
+                                                        QLatin1Char(':') + formatRefEndpoint(ep2, nr.second);
+                                if (rebuilt != formula.mid(i, ep2.endPos - i)) changedOut = true;
+                                out.append(rebuilt);
+                            }
+                        } else {
+                            out.append(formula.mid(i, ep2.endPos - i));
+                        }
+                        i = ep2.endPos;
+                        continue;
+                    }
+                }
+                if (isSameSheet) {
+                    bool refErr = false;
+                    const int nr = shiftSingleRow(ep1.row, refErr);
+                    if (!unsupportedReasonOut.isEmpty()) return formula;
+                    if (refErr) {
+                        out.append(QStringLiteral("#REF!"));
+                        changedOut = true;
+                    } else {
+                        const QString rebuilt = formatRefEndpoint(ep1, nr);
+                        if (rebuilt != formula.mid(i, ep1.endPos - i)) changedOut = true;
+                        out.append(rebuilt);
+                    }
+                } else {
+                    out.append(formula.mid(i, ep1.endPos - i));
+                }
+                i = ep1.endPos;
+                continue;
+            }
+
+            // Whole-row range (unqualified): e.g. $1:$3
+            ParsedRefEndpoint rep1;
+            if (tryParseRowOnlyAt(formula, i, rep1) &&
+                rep1.endPos < n && formula.at(rep1.endPos) == QLatin1Char(':')) {
+                ParsedRefEndpoint rep2;
+                if (tryParseRowOnlyAt(formula, rep1.endPos + 1, rep2) &&
+                    (rep2.endPos >= n || !isExcelIdentChar(formula.at(rep2.endPos)))) {
+                    if (isSameSheet) {
+                        bool refErr = false;
+                        const auto nr = shiftRangeRows(rep1, rep2, i, refErr);
+                        if (!unsupportedReasonOut.isEmpty()) return formula;
+                        if (refErr) {
+                            out.append(QStringLiteral("#REF!"));
+                            changedOut = true;
+                        } else {
+                            const QString rebuilt = formatRefEndpoint(rep1, nr.first) +
+                                                    QLatin1Char(':') + formatRefEndpoint(rep2, nr.second);
+                            if (rebuilt != formula.mid(i, rep2.endPos - i)) changedOut = true;
+                            out.append(rebuilt);
+                        }
+                    } else {
+                        out.append(formula.mid(i, rep2.endPos - i));
+                    }
+                    i = rep2.endPos;
+                    continue;
+                }
+            }
+        }
+
+        // 6. Function call / identifier check (detect INDIRECT / OFFSET dynamic addressing)
+        if (prevIsIdentBoundary && isExcelIdentStart(ch)) {
+            const int start = i++;
+            while (i < n && isExcelIdentChar(formula.at(i))) ++i;
+            const QString ident = formula.mid(start, i - start);
+            int look = i;
+            while (look < n && formula.at(look).isSpace()) ++look;
+            if (look < n && formula.at(look) == QLatin1Char('(')) {
+                const QString upper = ident.toUpper();
+                if (upper == QLatin1String("INDIRECT") || upper == QLatin1String("OFFSET")) {
+                    unsupportedReasonOut = QStringLiteral("unsupported_dynamic_reference:%1").arg(upper);
+                    return formula;
+                }
+            }
+            out.append(ident);
+            continue;
+        }
+
+        out.append(ch);
+        ++i;
+    }
+
+    return out;
+}
+
+bool AiExcelStructuralRefPlan::expandSharedFormulasInWorksheet(QDomDocument &wsDom,
+                                                               const QString &sheetName,
+                                                               int *expandedCountOut,
+                                                               QString *errOut)
+{
+    if (expandedCountOut) *expandedCountOut = 0;
+    QDomElement sheetData = xlFirstChildByLocal(wsDom.documentElement(), QStringLiteral("sheetData"));
+    if (sheetData.isNull()) return true;
+
+    struct MasterInfo {
+        int baseRow = 0;
+        int baseCol = 0;
+        QString masterExpr;
+    };
+    QHash<int, MasterInfo> masters;
+    QList<QPair<QDomElement, int>> pendingSlaves; // (fEl, si)
+    QList<QPair<int, int>> slaveCoords;
+    int expanded = 0;
+
+    for (QDomElement rowEl = sheetData.firstChildElement(); !rowEl.isNull(); rowEl = rowEl.nextSiblingElement()) {
+        if (xlLocalTag(rowEl) != QLatin1String("row")) continue;
+        for (QDomElement cEl = rowEl.firstChildElement(); !cEl.isNull(); cEl = cEl.nextSiblingElement()) {
+            if (xlLocalTag(cEl) != QLatin1String("c")) continue;
+            QDomElement fEl = xlFirstChildByLocal(cEl, QStringLiteral("f"));
+            if (fEl.isNull()) continue;
+            if (xlAttrLocal(fEl, QStringLiteral("t")).trimmed().compare(QStringLiteral("shared"), Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            int r = 0, c = 0;
+            if (!parseCellCoord(xlAttrLocal(cEl, QStringLiteral("r")), r, c)) continue;
+            bool siOk = false;
+            const int si = xlAttrLocal(fEl, QStringLiteral("si")).toInt(&siOk);
+            const QString txt = fEl.text().trimmed();
+            if (!txt.isEmpty()) {
+                if (siOk) masters.insert(si, MasterInfo{r, c, txt});
+                fEl.removeAttribute(QStringLiteral("t"));
+                fEl.removeAttribute(QStringLiteral("ref"));
+                fEl.removeAttribute(QStringLiteral("si"));
+                ++expanded;
+            } else {
+                if (!siOk) {
+                    if (errOut) {
+                        *errOut = QStringLiteral("Общая формула на листе '%1' (ячейка %2) не содержит индекса si.")
+                                      .arg(sheetName, xlAttrLocal(cEl, QStringLiteral("r")));
+                    }
+                    return false;
+                }
+                pendingSlaves.append({fEl, si});
+                slaveCoords.append({r, c});
+            }
+        }
+    }
+
+    for (int k = 0; k < pendingSlaves.size(); ++k) {
+        const int si = pendingSlaves.at(k).second;
+        if (!masters.contains(si)) {
+            if (errOut) {
+                *errOut = QStringLiteral("Отсутствует главная shared-формула si=%1 на листе '%2'.")
+                              .arg(si).arg(sheetName);
+            }
+            return false;
+        }
+        const MasterInfo &m = masters.value(si);
+        const int r = slaveCoords.at(k).first;
+        const int c = slaveCoords.at(k).second;
+        const QString expandedExpr = expandSharedFormulaExpr(m.masterExpr, r - m.baseRow, c - m.baseCol);
+        QDomElement fEl = pendingSlaves.at(k).first;
+        while (fEl.hasChildNodes()) fEl.removeChild(fEl.firstChild());
+        fEl.appendChild(wsDom.createTextNode(expandedExpr));
+        fEl.removeAttribute(QStringLiteral("t"));
+        fEl.removeAttribute(QStringLiteral("ref"));
+        fEl.removeAttribute(QStringLiteral("si"));
+        ++expanded;
+    }
+
+    if (expandedCountOut) *expandedCountOut = expanded;
+    return true;
+}
+
+bool AiExcelStructuralRefPlan::buildAndValidateFromArgs(const QString &workDir,
+                                                        const QJsonObject &args,
+                                                        AiExcelStructuralRefPlan &planOut,
+                                                        QString *errOut)
+{
+    planOut = AiExcelStructuralRefPlan{};
+    auto fail = [&](const QString &msg) -> bool {
+        planOut.error = msg;
+        if (errOut) *errOut = msg;
+        return false;
+    };
+
+    const QJsonArray deleteRowsArr = asJsonArrayOrSingle(args.value(QStringLiteral("delete_rows")));
+    const QJsonArray insertRowsArr = asJsonArrayOrSingle(args.value(QStringLiteral("insert_rows")));
+    if (deleteRowsArr.isEmpty() && insertRowsArr.isEmpty()) {
+        return true; // No structural row edits requested
+    }
+
+    // 1. Load workbook sheet list strictly
+    const QString wbPath = workDir + QStringLiteral("/xl/workbook.xml");
+    if (!QFileInfo::exists(wbPath)) {
+        return fail(QStringLiteral("Не найден xl/workbook.xml при планировании структурной правки Excel."));
+    }
+    QDomDocument wbDom;
+    if (!readStrictDomFile(wbPath, wbDom, errOut)) {
+        planOut.error = errOut ? *errOut : QStringLiteral("Ошибка чтения xl/workbook.xml.");
+        return false;
+    }
+
+    QHash<QString, QString> ridToTarget;
+    {
+        const QString wbRelsPath = workDir + QStringLiteral("/xl/_rels/workbook.xml.rels");
+        if (QFileInfo::exists(wbRelsPath)) {
+            QDomDocument rDom;
+            if (!readStrictDomFile(wbRelsPath, rDom, errOut)) {
+                planOut.error = errOut ? *errOut : QStringLiteral("Ошибка чтения xl/_rels/workbook.xml.rels.");
+                return false;
+            }
+            for (const QDomElement &rel : xlDirectChildrenByLocal(rDom.documentElement(), QStringLiteral("Relationship"))) {
+                const QString id = xlAttrLocal(rel, QStringLiteral("Id"));
+                const QString target = normalizeZipRelPath(QStringLiteral("xl"), xlAttrLocal(rel, QStringLiteral("Target")));
+                if (!id.isEmpty() && !target.isEmpty()) ridToTarget.insert(id, target);
+            }
+        }
+    }
+
+    QList<QPair<QString, QString>> sheetParts;
+    const QDomElement sheetsEl = xlFirstChildByLocal(wbDom.documentElement(), QStringLiteral("sheets"));
+    int fallbackIdx = 1;
+    for (const QDomElement &sEl : xlDirectChildrenByLocal(sheetsEl, QStringLiteral("sheet"))) {
+        const QString name = xlAttrLocal(sEl, QStringLiteral("name"));
+        const QString rid = xlAttrLocal(sEl, QStringLiteral("id"));
+        QString part = ridToTarget.value(rid);
+        if (part.isEmpty()) part = QStringLiteral("xl/worksheets/sheet%1.xml").arg(fallbackIdx);
+        ++fallbackIdx;
+        if (!name.isEmpty()) {
+            sheetParts.append({name, part});
+            planOut.sheetOrder.append(name);
+            planOut.sheetPartByName.insert(name, part);
+        }
+    }
+    if (sheetParts.isEmpty()) {
+        return fail(QStringLiteral("В книге Excel не найдено ни одного листа."));
+    }
+
+    // Load initial maxRow per sheet for accurate insert_rows shift detection
+    QHash<int, int> maxRowBySheetIdx;
+    QHash<QString, QDomDocument> sheetDoms;
+    for (int i = 0; i < sheetParts.size(); ++i) {
+        const QString full = workDir + QLatin1Char('/') + sheetParts.at(i).second;
+        if (!QFileInfo::exists(full)) continue;
+        QDomDocument sDom;
+        if (!readStrictDomFile(full, sDom, errOut)) {
+            planOut.error = errOut ? *errOut : QStringLiteral("Ошибка чтения листа '%1'.").arg(sheetParts.at(i).first);
+            return false;
+        }
+        int maxR = 0;
+        const QDomElement sheetData = xlFirstChildByLocal(sDom.documentElement(), QStringLiteral("sheetData"));
+        for (QDomElement rEl = sheetData.firstChildElement(); !rEl.isNull(); rEl = rEl.nextSiblingElement()) {
+            if (xlLocalTag(rEl) != QLatin1String("row")) continue;
+            maxR = qMax(maxR, xlAttrLocal(rEl, QStringLiteral("r")).toInt());
+        }
+        maxRowBySheetIdx.insert(i, maxR);
+        sheetDoms.insert(sheetParts.at(i).first, sDom);
+    }
+
+    // 2. Build ordered op list matching AiExcelProEngine::applyAdvancedEditsToWorkDir
+    for (const QJsonValue &dv : deleteRowsArr) {
+        const QJsonObject dobj = dv.toObject();
+        const int sIdx = resolveSheetIdxByJsonSpec(sheetParts,
+                                                   dobj.contains(QStringLiteral("sheet")) ? dobj.value(QStringLiteral("sheet"))
+                                                                                          : args.value(QStringLiteral("sheet")),
+                                                   0);
+        if (sIdx < 0) continue; // preserve existing warning/no-op behavior for unknown sheet name
+        QSet<int> toDelete;
+        if (dobj.contains(QStringLiteral("rows")) && dobj.value(QStringLiteral("rows")).isArray()) {
+            for (const QJsonValue &rv : dobj.value(QStringLiteral("rows")).toArray()) {
+                const int r = rv.toInt(0);
+                if (r > 0) toDelete.insert(r);
+            }
+        } else {
+            const int startRow = dobj.value(QStringLiteral("start_row")).toInt(dobj.value(QStringLiteral("row")).toInt(0));
+            const int count = qBound(1, dobj.value(QStringLiteral("count")).toInt(1), 5000);
+            if (startRow > 0) {
+                for (int r = startRow; r < startRow + count; ++r) toDelete.insert(r);
+            }
+        }
+        if (toDelete.isEmpty()) continue;
+        QList<int> sortedDesc = toDelete.values();
+        std::sort(sortedDesc.begin(), sortedDesc.end(), std::greater<int>());
+        for (int delRow : sortedDesc) {
+            AiExcelStructuralEditOp op;
+            op.kind = AiExcelStructuralEditOp::Kind::DeleteRows;
+            op.sheetName = sheetParts.at(sIdx).first;
+            op.sheetIndex = sIdx;
+            op.startRow1 = delRow;
+            op.count = 1;
+            planOut.ops.append(op);
+            if (maxRowBySheetIdx.value(sIdx) >= delRow) {
+                maxRowBySheetIdx[sIdx] = qMax(0, maxRowBySheetIdx.value(sIdx) - 1);
+            }
+        }
+    }
+
+    for (const QJsonValue &iv : insertRowsArr) {
+        const QJsonObject iobj = iv.toObject();
+        const int sIdx = resolveSheetIdxByJsonSpec(sheetParts,
+                                                   iobj.contains(QStringLiteral("sheet")) ? iobj.value(QStringLiteral("sheet"))
+                                                                                          : args.value(QStringLiteral("sheet")),
+                                                   0);
+        if (sIdx < 0) continue;
+        QJsonArray rowsData = iobj.value(QStringLiteral("rows")).toArray();
+        if (rowsData.isEmpty()) {
+            for (const char *altKey : {"values", "row", "cells", "data"}) {
+                const QJsonValue altVal = iobj.value(QLatin1String(altKey));
+                if (altVal.isArray() && !altVal.toArray().isEmpty()) {
+                    rowsData = altVal.toArray();
+                    break;
+                }
+            }
+        }
+        if (rowsData.isEmpty()) continue;
+        if (!rowsData.at(0).isArray()) rowsData = QJsonArray{QJsonValue(rowsData)};
+        int beforeRowReq = iobj.value(QStringLiteral("before_row")).toInt(0);
+        if (beforeRowReq <= 0) {
+            for (const char *altRowKey : {"before_row_id", "before", "row_index", "at_row", "row_number"}) {
+                const int v = iobj.value(QLatin1String(altRowKey)).toInt(0);
+                if (v > 0) {
+                    beforeRowReq = v;
+                    break;
+                }
+            }
+        }
+        const int nInsert = rowsData.size();
+        const int curMax = maxRowBySheetIdx.value(sIdx);
+        if (beforeRowReq > 0 && beforeRowReq <= curMax) {
+            AiExcelStructuralEditOp op;
+            op.kind = AiExcelStructuralEditOp::Kind::InsertRows;
+            op.sheetName = sheetParts.at(sIdx).first;
+            op.sheetIndex = sIdx;
+            op.startRow1 = beforeRowReq;
+            op.count = nInsert;
+            planOut.ops.append(op);
+            maxRowBySheetIdx[sIdx] = curMax + nInsert;
+        } else {
+            maxRowBySheetIdx[sIdx] = qMax(curMax, (beforeRowReq > 0 ? beforeRowReq : curMax + 1) + nInsert - 1);
+        }
+    }
+
+    if (planOut.ops.isEmpty()) {
+        return true; // Only append-at-end inserts (no existing row indices move)
+    }
+
+    // Determine min threshold row per targeted sheet
+    QHash<QString, int> minThresholdBySheet;
+    for (const AiExcelStructuralEditOp &op : planOut.ops) {
+        const auto it = minThresholdBySheet.constFind(op.sheetName);
+        if (it == minThresholdBySheet.constEnd() || op.startRow1 < it.value()) {
+            minThresholdBySheet.insert(op.sheetName, op.startRow1);
+        }
+    }
+
+    // 3. Discover charts & check unsupported OOXML parts (PivotTables / Excel Tables)
+    collectChartPartsFromWorkbook(workDir, sheetParts, planOut.chartPartPaths);
+
+    // Check pivot caches referencing any targeted sheet
+    const QString pivotCacheDir = workDir + QStringLiteral("/xl/pivotCache");
+    if (QDir(pivotCacheDir).exists()) {
+        QDirIterator it(pivotCacheDir, {QStringLiteral("*.xml")}, QDir::Files);
+        while (it.hasNext()) {
+            QDomDocument pcDom;
+            if (!readStrictDomFile(it.next(), pcDom, nullptr)) {
+                return fail(QStringLiteral("Структурная правка отклонена: не удалось разобрать сводную таблицу (pivotCache)."));
+            }
+            const QDomNodeList wsSources = pcDom.elementsByTagName(QStringLiteral("worksheetSource"));
+            for (int i = 0; i < wsSources.count(); ++i) {
+                const QString srcSheet = xlAttrLocal(wsSources.at(i).toElement(), QStringLiteral("sheet"));
+                if (minThresholdBySheet.contains(srcSheet)) {
+                    return fail(QStringLiteral("Структурная правка отклонена: лист '%1' используется сводной таблицей (PivotTable).").arg(srcSheet));
+                }
+            }
+        }
+    }
+
+    // Check targeted sheets for unsupported metadata & formulas
+    for (auto it = minThresholdBySheet.constBegin(); it != minThresholdBySheet.constEnd(); ++it) {
+        const QString &shName = it.key();
+        const int minRow = it.value();
+        if (!sheetDoms.contains(shName)) continue;
+        const QDomElement wsRoot = sheetDoms[shName].documentElement();
+
+        const QDomElement tableParts = xlFirstChildByLocal(wsRoot, QStringLiteral("tableParts"));
+        if (!tableParts.isNull() && !xlDirectChildrenByLocal(tableParts, QStringLiteral("tablePart")).isEmpty()) {
+            return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит структурированную таблицу Excel (Table/ListObject).").arg(shName));
+        }
+
+        for (const QDomElement &cf : xlDirectChildrenByLocal(wsRoot, QStringLiteral("conditionalFormatting"))) {
+            if (sqrefOverlapsMinRow(xlAttrLocal(cf, QStringLiteral("sqref")), minRow)) {
+                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит условное форматирование, затрагиваемое сдвигом строк.").arg(shName));
+            }
+        }
+
+        const QDomElement dvs = xlFirstChildByLocal(wsRoot, QStringLiteral("dataValidations"));
+        for (const QDomElement &dv : xlDirectChildrenByLocal(dvs, QStringLiteral("dataValidation"))) {
+            if (sqrefOverlapsMinRow(xlAttrLocal(dv, QStringLiteral("sqref")), minRow)) {
+                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит проверку данных (dataValidation), затрагиваемую сдвигом строк.").arg(shName));
+            }
+        }
+
+        const QDomElement hls = xlFirstChildByLocal(wsRoot, QStringLiteral("hyperlinks"));
+        for (const QDomElement &hl : xlDirectChildrenByLocal(hls, QStringLiteral("hyperlink"))) {
+            if (sqrefOverlapsMinRow(xlAttrLocal(hl, QStringLiteral("ref")), minRow)) {
+                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит гиперссылки, затрагиваемые сдвигом строк.").arg(shName));
+            }
+        }
+
+        const QDomElement rowBreaks = xlFirstChildByLocal(wsRoot, QStringLiteral("rowBreaks"));
+        for (const QDomElement &brk : xlDirectChildrenByLocal(rowBreaks, QStringLiteral("brk"))) {
+            if (xlAttrLocal(brk, QStringLiteral("id")).toInt() >= minRow) {
+                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит разрывы страниц (rowBreaks), затрагиваемые сдвигом строк.").arg(shName));
+            }
+        }
+
+        // Validate autoFilter ref transform across ops for this sheet
+        const QDomElement afEl = xlFirstChildByLocal(wsRoot, QStringLiteral("autoFilter"));
+        if (!afEl.isNull()) {
+            QString curRef = xlAttrLocal(afEl, QStringLiteral("ref"));
+            for (const AiExcelStructuralEditOp &op : planOut.ops) {
+                if (op.sheetName != shName) continue;
+                const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                QString nextRef, afErr;
+                if (!shiftSingleRangeStringForRowOp(curRef, op.startRow1, delta, true, nextRef, afErr)) {
+                    return fail(QStringLiteral("Структурная правка отклонена: %1").arg(afErr));
+                }
+                curRef = nextRef;
+            }
+        }
+    }
+
+    // 4. Dry-run formula validation across ALL worksheets (including shared formula expansion checks)
+    for (const auto &sp : sheetParts) {
+        const QString &shName = sp.first;
+        if (!sheetDoms.contains(shName)) continue;
+        QDomDocument simDom = sheetDoms[shName].cloneNode(true).toDocument();
+        const bool hasShared = worksheetHasSharedFormulas(simDom);
+        if (hasShared) {
+            QString expErr;
+            if (!expandSharedFormulasInWorksheet(simDom, shName, nullptr, &expErr)) {
+                if (minThresholdBySheet.contains(shName)) {
+                    return fail(QStringLiteral("Структурная правка отклонена: %1").arg(expErr));
+                }
+                continue;
+            }
+        }
+
+        const QDomElement sheetData = xlFirstChildByLocal(simDom.documentElement(), QStringLiteral("sheetData"));
+        bool sheetAffectedByShift = minThresholdBySheet.contains(shName);
+        for (QDomElement rEl = sheetData.firstChildElement(); !rEl.isNull(); rEl = rEl.nextSiblingElement()) {
+            if (xlLocalTag(rEl) != QLatin1String("row")) continue;
+            const int origRow = xlAttrLocal(rEl, QStringLiteral("r")).toInt();
+            for (QDomElement cEl = rEl.firstChildElement(); !cEl.isNull(); cEl = cEl.nextSiblingElement()) {
+                if (xlLocalTag(cEl) != QLatin1String("c")) continue;
+                const QDomElement fEl = xlFirstChildByLocal(cEl, QStringLiteral("f"));
+                if (fEl.isNull()) continue;
+                const QString fType = xlAttrLocal(fEl, QStringLiteral("t")).trimmed().toLower();
+                const QString origFormula = fEl.text();
+                if ((fType == QLatin1String("array") || fType == QLatin1String("datatable")) &&
+                    (minThresholdBySheet.contains(shName) || !origFormula.isEmpty())) {
+                    // Check if array/dataTable formula belongs to shifted sheet or references one
+                    bool hitsTarget = minThresholdBySheet.contains(shName);
+                    for (auto mtIt = minThresholdBySheet.constBegin(); !hitsTarget && mtIt != minThresholdBySheet.constEnd(); ++mtIt) {
+                        hitsTarget = formulaMayReferenceSheet(origFormula, mtIt.key(), shName);
+                    }
+                    if (hitsTarget) {
+                        return fail(QStringLiteral("Структурная правка отклонена: лист '%1' (ячейка %2) содержит формулу типа '%3', не поддерживаемую при сдвиге строк.")
+                                        .arg(shName, xlAttrLocal(cEl, QStringLiteral("r")), fType));
+                    }
+                }
+
+                QString curF = origFormula;
+                for (const AiExcelStructuralEditOp &op : planOut.ops) {
+                    const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                    bool ch = false;
+                    QString unsup;
+                    const QString nextF = rewriteFormulaForRowShift(curF, shName, op.sheetName,
+                                                                    planOut.sheetOrder, op.startRow1,
+                                                                    delta, origRow, false, ch, unsup);
+                    if (!unsup.isEmpty()) {
+                        return fail(QStringLiteral("Структурная правка отклонена: формула %1!%2 содержит неподдерживаемую зависимость (%3).")
+                                        .arg(shName, xlAttrLocal(cEl, QStringLiteral("r")), unsup));
+                    }
+                    if (ch) {
+                        curF = nextF;
+                        sheetAffectedByShift = true;
+                    }
+                }
+            }
+        }
+        if (hasShared && sheetAffectedByShift) {
+            planOut.sheetsNeedingSharedExpand.insert(shName);
+        }
+    }
+
+    // 5. Dry-run chart formula validation across ALL charts
+    for (const QString &chartRel : planOut.chartPartPaths) {
+        QDomDocument cDom;
+        if (!readStrictDomFile(workDir + QLatin1Char('/') + chartRel, cDom, errOut)) {
+            return fail(QStringLiteral("Структурная правка отклонена: не удалось разобрать XML диаграммы '%1'.").arg(chartRel));
+        }
+        QList<QDomElement> fNodes;
+        collectChartFormulaElements(cDom.documentElement(), fNodes);
+        for (const QDomElement &fEl : fNodes) {
+            QString curF = fEl.text();
+            if (curF.trimmed().isEmpty()) continue;
+            for (const AiExcelStructuralEditOp &op : planOut.ops) {
+                const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                bool ch = false;
+                QString unsup;
+                const QString nextF = rewriteFormulaForRowShift(curF, QString(), op.sheetName,
+                                                                planOut.sheetOrder, op.startRow1,
+                                                                delta, 0, true, ch, unsup);
+                if (!unsup.isEmpty()) {
+                    return fail(QStringLiteral("Структурная правка отклонена: серия диаграммы '%1' содержит неподдерживаемую зависимость (%2).")
+                                    .arg(chartRel, unsup));
+                }
+                if (ch && nextF.contains(QStringLiteral("#REF!"))) {
+                    return fail(QStringLiteral("Структурная правка отклонена: удаление строк обнуляет серию диаграммы '%1' (%2 -> %3).")
+                                    .arg(chartRel, curF, nextF));
+                }
+                if (ch) curF = nextF;
+            }
+        }
+    }
+
+    // 6. Dry-run definedNames validation in xl/workbook.xml
+    const QDomElement defNamesEl = xlFirstChildByLocal(wbDom.documentElement(), QStringLiteral("definedNames"));
+    for (const QDomElement &dnEl : xlDirectChildrenByLocal(defNamesEl, QStringLiteral("definedName"))) {
+        const QString dnName = xlAttrLocal(dnEl, QStringLiteral("name"));
+        const QString localIdxStr = xlAttrLocal(dnEl, QStringLiteral("localSheetId")).trimmed();
+        QString scopedSheet;
+        if (!localIdxStr.isEmpty()) {
+            bool ok = false;
+            const int lIdx = localIdxStr.toInt(&ok);
+            if (ok && lIdx >= 0 && lIdx < sheetParts.size()) {
+                scopedSheet = sheetParts.at(lIdx).first;
+            }
+        }
+        QString curF = dnEl.text();
+        if (curF.trimmed().isEmpty()) continue;
+        for (const AiExcelStructuralEditOp &op : planOut.ops) {
+            const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+            bool ch = false;
+            QString unsup;
+            const QString nextF = rewriteFormulaForRowShift(curF, scopedSheet, op.sheetName,
+                                                            planOut.sheetOrder, op.startRow1,
+                                                            delta, 0, false, ch, unsup);
+            if (!unsup.isEmpty()) {
+                return fail(QStringLiteral("Структурная правка отклонена: именованный диапазон '%1' содержит неподдерживаемую зависимость (%2).")
+                                .arg(dnName, unsup));
+            }
+            if (ch && nextF.contains(QStringLiteral("#REF!")) &&
+                (dnName.compare(QStringLiteral("_xlnm.Print_Area"), Qt::CaseInsensitive) == 0 ||
+                 dnName.compare(QStringLiteral("_xlnm.Print_Titles"), Qt::CaseInsensitive) == 0)) {
+                return fail(QStringLiteral("Структурная правка отклонена: удаление строк нарушает область печати '%1' (%2).")
+                                .arg(dnName, curF));
+            }
+            if (ch) curF = nextF;
+        }
+    }
+
+    return true;
+}
+
+bool AiExcelStructuralRefPlan::applyExternalDependents(const QString &workDir,
+                                                       const AiExcelStructuralRefPlan &plan,
+                                                       AiExcelStructuralRefStats &statsOut,
+                                                       QString *errOut)
+{
+    if (plan.ops.isEmpty()) return true;
+
+    QSet<QString> targetSheets;
+    for (const AiExcelStructuralEditOp &op : plan.ops) targetSheets.insert(op.sheetName);
+
+    // 1. Cross-sheet formulas on every NON-target worksheet
+    for (const QString &shName : plan.sheetOrder) {
+        if (targetSheets.contains(shName)) continue;
+        const QString relPath = plan.sheetPartByName.value(shName);
+        if (relPath.isEmpty()) continue;
+        const QString fullPath = workDir + QLatin1Char('/') + relPath;
+        if (!QFileInfo::exists(fullPath)) continue;
+
+        QDomDocument wsDom;
+        if (!readStrictDomFile(fullPath, wsDom, errOut)) return false;
+
+        bool modified = false;
+        if (plan.sheetsNeedingSharedExpand.contains(shName)) {
+            int expCnt = 0;
+            if (!expandSharedFormulasInWorksheet(wsDom, shName, &expCnt, errOut)) return false;
+            statsOut.sharedFormulasExpanded += expCnt;
+            if (expCnt > 0) modified = true;
+        }
+
+        const QDomElement sheetData = xlFirstChildByLocal(wsDom.documentElement(), QStringLiteral("sheetData"));
+        for (QDomElement rEl = sheetData.firstChildElement(); !rEl.isNull(); rEl = rEl.nextSiblingElement()) {
+            if (xlLocalTag(rEl) != QLatin1String("row")) continue;
+            const int origRow = xlAttrLocal(rEl, QStringLiteral("r")).toInt();
+            for (QDomElement cEl = rEl.firstChildElement(); !cEl.isNull(); cEl = cEl.nextSiblingElement()) {
+                if (xlLocalTag(cEl) != QLatin1String("c")) continue;
+                QDomElement fEl = xlFirstChildByLocal(cEl, QStringLiteral("f"));
+                if (fEl.isNull()) continue;
+                const QString origF = fEl.text();
+                QString curF = origF;
+                bool cellChanged = false;
+                for (const AiExcelStructuralEditOp &op : plan.ops) {
+                    const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                    bool ch = false;
+                    QString unsup;
+                    const QString nextF = rewriteFormulaForRowShift(curF, shName, op.sheetName,
+                                                                    plan.sheetOrder, op.startRow1,
+                                                                    delta, origRow, false, ch, unsup);
+                    if (!unsup.isEmpty()) {
+                        if (errOut) *errOut = unsup;
+                        return false;
+                    }
+                    if (ch) {
+                        curF = nextF;
+                        cellChanged = true;
+                    }
+                }
+                if (cellChanged) {
+                    while (fEl.hasChildNodes()) fEl.removeChild(fEl.firstChild());
+                    fEl.appendChild(wsDom.createTextNode(curF));
+                    // Drop stale cached <v> and cache-only type attribute on rewritten formula cell
+                    const QDomElement vEl = xlFirstChildByLocal(cEl, QStringLiteral("v"));
+                    if (!vEl.isNull()) cEl.removeChild(vEl);
+                    const QString tAttr = xlAttrLocal(cEl, QStringLiteral("t"));
+                    if (tAttr == QLatin1String("str") || tAttr == QLatin1String("b") ||
+                        tAttr == QLatin1String("e") || tAttr == QLatin1String("d")) {
+                        cEl.removeAttribute(QStringLiteral("t"));
+                    }
+                    ++statsOut.crossSheetFormulasRewritten;
+                    modified = true;
+                }
+            }
+        }
+
+        if (modified) {
+            if (!writeUtf8DomFile(fullPath, wsDom, errOut)) return false;
+            appendUniqueStr(statsOut.touchedSheets, shName);
+        }
+    }
+
+    // 2. Charts (xl/charts/*.xml): rewrite <c:f> and remove stale <c:numCache>/<c:strCache>/<c:multiLvlStrCache>
+    for (const QString &chartRel : plan.chartPartPaths) {
+        const QString fullPath = workDir + QLatin1Char('/') + chartRel;
+        if (!QFileInfo::exists(fullPath)) continue;
+        QDomDocument cDom;
+        if (!readStrictDomFile(fullPath, cDom, errOut)) return false;
+        QList<QDomElement> fNodes;
+        collectChartFormulaElements(cDom.documentElement(), fNodes);
+        bool modified = false;
+        for (QDomElement &fEl : fNodes) {
+            const QString origF = fEl.text();
+            if (origF.trimmed().isEmpty()) continue;
+            QString curF = origF;
+            bool changed = false;
+            for (const AiExcelStructuralEditOp &op : plan.ops) {
+                const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                bool ch = false;
+                QString unsup;
+                const QString nextF = rewriteFormulaForRowShift(curF, QString(), op.sheetName,
+                                                                plan.sheetOrder, op.startRow1,
+                                                                delta, 0, true, ch, unsup);
+                if (!unsup.isEmpty()) {
+                    if (errOut) *errOut = unsup;
+                    return false;
+                }
+                if (ch) {
+                    curF = nextF;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                while (fEl.hasChildNodes()) fEl.removeChild(fEl.firstChild());
+                fEl.appendChild(cDom.createTextNode(curF));
+                QDomElement parent = fEl.parentNode().toElement();
+                if (!parent.isNull()) {
+                    const bool hadCache = !xlFirstChildByLocal(parent, QStringLiteral("numCache")).isNull() ||
+                                          !xlFirstChildByLocal(parent, QStringLiteral("strCache")).isNull() ||
+                                          !xlFirstChildByLocal(parent, QStringLiteral("multiLvlStrCache")).isNull();
+                    if (hadCache) {
+                        removeChartFormulaCaches(parent);
+                        ++statsOut.chartCachesInvalidated;
+                    }
+                }
+                ++statsOut.chartFormulasRewritten;
+                modified = true;
+            }
+        }
+        if (modified) {
+            if (!writeUtf8DomFile(fullPath, cDom, errOut)) return false;
+            appendUniqueStr(statsOut.touchedCharts, chartRel);
+        }
+    }
+
+    // 3. Workbook definedNames (xl/workbook.xml)
+    const QString wbPath = workDir + QStringLiteral("/xl/workbook.xml");
+    if (QFileInfo::exists(wbPath)) {
+        QDomDocument wbDom;
+        if (!readStrictDomFile(wbPath, wbDom, errOut)) return false;
+        const QDomElement defNamesEl = xlFirstChildByLocal(wbDom.documentElement(), QStringLiteral("definedNames"));
+        bool wbChanged = false;
+        for (QDomElement dnEl : xlDirectChildrenByLocal(defNamesEl, QStringLiteral("definedName"))) {
+            const QString localIdxStr = xlAttrLocal(dnEl, QStringLiteral("localSheetId")).trimmed();
+            QString scopedSheet;
+            if (!localIdxStr.isEmpty()) {
+                bool ok = false;
+                const int lIdx = localIdxStr.toInt(&ok);
+                if (ok && lIdx >= 0 && lIdx < plan.sheetOrder.size()) {
+                    scopedSheet = plan.sheetOrder.at(lIdx);
+                }
+            }
+            const QString origF = dnEl.text();
+            if (origF.trimmed().isEmpty()) continue;
+            QString curF = origF;
+            bool changed = false;
+            for (const AiExcelStructuralEditOp &op : plan.ops) {
+                const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                bool ch = false;
+                QString unsup;
+                const QString nextF = rewriteFormulaForRowShift(curF, scopedSheet, op.sheetName,
+                                                                plan.sheetOrder, op.startRow1,
+                                                                delta, 0, false, ch, unsup);
+                if (!unsup.isEmpty()) {
+                    if (errOut) *errOut = unsup;
+                    return false;
+                }
+                if (ch) {
+                    curF = nextF;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                while (dnEl.hasChildNodes()) dnEl.removeChild(dnEl.firstChild());
+                dnEl.appendChild(wbDom.createTextNode(curF));
+                ++statsOut.definedNamesRewritten;
+                wbChanged = true;
+            }
+        }
+        if (wbChanged) {
+            if (!writeUtf8DomFile(wbPath, wbDom, errOut)) return false;
+            statsOut.workbookXmlModified = true;
+        }
+    }
+
+    return true;
 }

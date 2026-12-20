@@ -47,6 +47,7 @@ namespace AiDwgCore.Rendering
 
             for (int i = 0; i < sources.Count; i++)
             {
+                int sourceIndex1 = i + 1;
                 string srcPath;
                 string pageRange = "";
                 string label;
@@ -64,20 +65,29 @@ namespace AiDwgCore.Rendering
                 }
                 else
                 {
-                    continue;
+                    throw new ArgumentException($"Источник #{sourceIndex1}: ожидалась строка пути или объект с file_path.");
                 }
 
                 if (string.IsNullOrEmpty(srcPath) || !File.Exists(srcPath))
-                    throw new FileNotFoundException($"Источник #{i + 1} не найден.", srcPath);
+                    throw new FileNotFoundException($"Источник #{sourceIndex1} не найден.", srcPath);
 
                 int sourceStartPage = totalPagesWritten + 1;
                 int addedFromSource = 0;
                 string ext = (Path.GetExtension(srcPath) ?? "").ToLowerInvariant();
                 if (ext == ".pdf")
                 {
-                    using (var srcDoc = PdfDocument.Open(srcPath))
+                    PdfDocument srcDoc;
+                    try
                     {
-                        var pageNums = ParsePageRangeOneBased(pageRange, srcDoc.NumberOfPages);
+                        srcDoc = PdfDocument.Open(srcPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new InvalidDataException($"Источник #{sourceIndex1} ({label}): не удалось открыть PDF ({ex.Message}).", ex);
+                    }
+                    using (srcDoc)
+                    {
+                        var pageNums = ParsePageRangeOneBased(pageRange, srcDoc.NumberOfPages, sourceIndex1);
                         foreach (int pg in pageNums)
                         {
                             var srcPage = srcDoc.GetPage(pg);
@@ -111,7 +121,7 @@ namespace AiDwgCore.Rendering
                 else
                 {
                     // Embed raster image (PNG/JPEG/BMP/TIFF) as PDF page(s)
-                    addedFromSource = AddRasterImagePages(builder, srcPath, label, fallbackDpi, pagesMeta, distinctSizes, ref totalPagesWritten);
+                    addedFromSource = AddRasterImagePages(builder, srcPath, label, sourceIndex1, pageRange, fallbackDpi, pagesMeta, distinctSizes, ref totalPagesWritten);
                     mergedSources.Add(new JObject
                     {
                         ["source"] = label,
@@ -146,15 +156,55 @@ namespace AiDwgCore.Rendering
 
             byte[] pdfBytes = builder.Build();
             string tmpOut = Path.Combine(outDir ?? Path.GetTempPath(), $".aipdf_tmp_{Guid.NewGuid():N}.pdf");
+            string backupOut = Path.Combine(outDir ?? Path.GetTempPath(), $".aipdf_bak_{Guid.NewGuid():N}.pdf");
             try
             {
                 File.WriteAllBytes(tmpOut, pdfBytes);
-                if (File.Exists(fullOut)) File.Delete(fullOut);
-                File.Move(tmpOut, fullOut);
+
+                // Post-write readback verification before replacing destination
+                using (var checkDoc = PdfDocument.Open(tmpOut))
+                {
+                    if (checkDoc.NumberOfPages != totalPagesWritten)
+                        throw new InvalidDataException($"Проверка собранного PDF не пройдена: ожидалось {totalPagesWritten} стр., фактически {checkDoc.NumberOfPages}.");
+                    for (int pi = 0; pi < totalPagesWritten; pi++)
+                    {
+                        var cp = checkDoc.GetPage(pi + 1);
+                        double gotW = cp.Width * 25.4 / 72.0;
+                        double gotH = cp.Height * 25.4 / 72.0;
+                        var pm = (JObject)pagesMeta[pi];
+                        double expW = pm.Value<double>("width_mm");
+                        double expH = pm.Value<double>("height_mm");
+                        if (Math.Abs(gotW - expW) > 1.5 || Math.Abs(gotH - expH) > 1.5)
+                        {
+                            throw new InvalidDataException($"Проверка собранного PDF не пройдена на стр. {pi + 1}: ожидался размер {expW:F1}x{expH:F1} мм, фактически {gotW:F1}x{gotH:F1} мм.");
+                        }
+                    }
+                }
+
+                // Atomic replace with backup rollback so pre-existing destination is never deleted on failure
+                if (File.Exists(fullOut))
+                {
+                    File.Move(fullOut, backupOut);
+                    try
+                    {
+                        File.Move(tmpOut, fullOut);
+                    }
+                    catch
+                    {
+                        try { if (!File.Exists(fullOut) && File.Exists(backupOut)) File.Move(backupOut, fullOut); } catch { }
+                        throw;
+                    }
+                    try { File.Delete(backupOut); } catch { }
+                }
+                else
+                {
+                    File.Move(tmpOut, fullOut);
+                }
             }
             finally
             {
                 try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+                try { if (File.Exists(backupOut) && File.Exists(fullOut)) File.Delete(backupOut); } catch { }
             }
 
             var fi = new FileInfo(fullOut);
@@ -178,6 +228,8 @@ namespace AiDwgCore.Rendering
             UglyToad.PdfPig.Writer.PdfDocumentBuilder builder,
             string imagePath,
             string label,
+            int sourceIndex1,
+            string pageRange,
             int fallbackDpi,
             JArray pagesMeta,
             HashSet<string> distinctSizes,
@@ -187,17 +239,19 @@ namespace AiDwgCore.Rendering
             using (var codec = SKCodec.Create(imagePath))
             {
                 if (codec == null)
-                    throw new InvalidDataException($"Не удалось декодировать растровое изображение: {imagePath}");
+                    throw new InvalidDataException($"Источник #{sourceIndex1}: не удалось декодировать растровое изображение: {imagePath}");
 
                 var info = codec.Info;
                 if (info.Width <= 0 || info.Height <= 0)
-                    throw new InvalidDataException($"Некорректные размеры растрового изображения: {imagePath}");
+                    throw new InvalidDataException($"Источник #{sourceIndex1}: некорректные размеры растрового изображения: {imagePath}");
 
                 int frameCount = Math.Max(1, codec.FrameCount);
+                var selectedFrames = ParsePageRangeOneBased(pageRange, frameCount, sourceIndex1);
                 var decodeInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
 
-                for (int frame = 0; frame < frameCount; frame++)
+                foreach (int frame1 in selectedFrames)
                 {
+                    int frame = frame1 - 1;
                     using (var srcBmp = new SKBitmap(decodeInfo))
                     {
                         var codecRes = frameCount > 1
@@ -205,9 +259,7 @@ namespace AiDwgCore.Rendering
                             : codec.GetPixels(decodeInfo, srcBmp.GetPixels());
                         if (codecRes != SKCodecResult.Success && codecRes != SKCodecResult.IncompleteInput)
                         {
-                            if (frame == 0)
-                                throw new InvalidDataException($"Ошибка декодирования растрового изображения ({codecRes}): {imagePath}");
-                            break;
+                            throw new InvalidDataException($"Источник #{sourceIndex1}: ошибка декодирования кадра {frame1} ({codecRes}): {imagePath}");
                         }
 
                         // Fit raster scan onto standard GOST A4 (210x297 mm = 595.28x841.89 pt) matching image orientation
@@ -271,41 +323,78 @@ namespace AiDwgCore.Rendering
             return pagesAdded;
         }
 
-        private static List<int> ParsePageRangeOneBased(string rangeSpec, int pageCount)
+        private static bool TryParseStrictPositiveInt(string s, out int value)
         {
+            value = 0;
+            if (string.IsNullOrEmpty(s)) return false;
+            foreach (char ch in s)
+            {
+                if (ch < '0' || ch > '9') return false;
+            }
+            return int.TryParse(s, System.Globalization.NumberStyles.None,
+                                System.Globalization.CultureInfo.InvariantCulture, out value) && value >= 1;
+        }
+
+        /// <summary>
+        /// Strict 1-based page range parser:
+        ///  - empty / whitespace-only: all pages [1..pageCount]
+        ///  - comma/semicolon-separated tokens of N or A-B (reverse ranges like 3-1 emit descending pages)
+        ///  - preserves exact requested order and explicit repeats (e.g. "3,1,2", "2,2,1")
+        ///  - rejects invalid syntax, 0, negative numbers, and any out-of-range page (including mixed "1,99")
+        ///    with an ArgumentException identifying the 1-based source index and reason.
+        /// </summary>
+        private static List<int> ParsePageRangeOneBased(string rangeSpec, int pageCount, int sourceIndex1)
+        {
+            if (pageCount <= 0)
+                throw new ArgumentException($"Источник #{sourceIndex1}: документ не содержит страниц.");
+
             var result = new List<int>();
-            if (pageCount <= 0) return result;
             if (string.IsNullOrWhiteSpace(rangeSpec))
             {
                 for (int i = 1; i <= pageCount; i++) result.Add(i);
                 return result;
             }
-            var seen = new HashSet<int>();
-            foreach (var rawPart in rangeSpec.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+
+            var rawParts = rangeSpec.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var rawPart in rawParts)
             {
                 var part = rawPart.Trim();
+                if (string.IsNullOrEmpty(part)) continue;
+
                 int dash = part.IndexOf('-');
-                if (dash > 0)
+                if (dash >= 0)
                 {
-                    if (int.TryParse(part.Substring(0, dash).Trim(), out int a) &&
-                        int.TryParse(part.Substring(dash + 1).Trim(), out int b))
+                    if (part.IndexOf('-', dash + 1) >= 0)
+                        throw new ArgumentException($"Источник #{sourceIndex1}: некорректный диапазон страниц '{part}' в page_range='{rangeSpec}'.");
+                    string left = part.Substring(0, dash).Trim();
+                    string right = part.Substring(dash + 1).Trim();
+                    if (!TryParseStrictPositiveInt(left, out int a) || !TryParseStrictPositiveInt(right, out int b))
+                        throw new ArgumentException($"Источник #{sourceIndex1}: некорректный диапазон страниц '{part}' в page_range='{rangeSpec}'.");
+                    if (a > pageCount || b > pageCount)
+                        throw new ArgumentException($"Источник #{sourceIndex1}: диапазон '{part}' выходит за пределы документа (всего страниц: {pageCount}).");
+
+                    if (a <= b)
                     {
-                        int lo = Math.Max(1, Math.Min(a, b));
-                        int hi = Math.Min(pageCount, Math.Max(a, b));
-                        for (int p = lo; p <= hi; p++)
-                            if (seen.Add(p)) result.Add(p);
+                        for (int p = a; p <= b; p++) result.Add(p);
+                    }
+                    else
+                    {
+                        for (int p = a; p >= b; p--) result.Add(p);
                     }
                 }
-                else if (int.TryParse(part, out int single))
+                else
                 {
-                    if (single >= 1 && single <= pageCount && seen.Add(single))
-                        result.Add(single);
+                    if (!TryParseStrictPositiveInt(part, out int single))
+                        throw new ArgumentException($"Источник #{sourceIndex1}: некорректный номер страницы '{part}' в page_range='{rangeSpec}'.");
+                    if (single > pageCount)
+                        throw new ArgumentException($"Источник #{sourceIndex1}: страница {single} выходит за пределы документа (всего страниц: {pageCount}).");
+                    result.Add(single);
                 }
             }
+
             if (result.Count == 0)
-            {
-                for (int i = 1; i <= pageCount; i++) result.Add(i);
-            }
+                throw new ArgumentException($"Источник #{sourceIndex1}: page_range='{rangeSpec}' не содержит ни одного допустимого номера страницы.");
+
             return result;
         }
     }
