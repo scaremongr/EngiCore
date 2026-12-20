@@ -87,6 +87,16 @@ namespace AiDwgCore
                 _monochromePlotActive = monochrome;
                 // Keep an already active .ctb/.stb table inherited from an outer scope.
             }
+            public PlotStyleScope(bool monochrome, DwgPlotStyleTable.PlotStyleFile sheetStyle, bool respectPlotFlag = true)
+            {
+                _prev = _monochromePlotActive;
+                _prevPlotFlag = _respectPlotFlag;
+                _prevPlotStyle = _activePlotStyle;
+                _respectPlotFlag = respectPlotFlag;
+                _monochromePlotActive = monochrome;
+                // Explicitly isolate per-sheet .ctb/.stb (including clearing to null when sheet has none).
+                _activePlotStyle = sheetStyle;
+            }
             public void Dispose()
             {
                 _monochromePlotActive = _prev;
@@ -491,6 +501,18 @@ namespace AiDwgCore
             var paperFormatSpec = (req.Value<string>("paper_format") ?? "").Trim();
             double scaleDenom = GostStandards.ParseScaleDenominator(req.Value<string>("scale"), 0.0);
             bool respectPlotSettings = req.Value<bool?>("respect_plot_settings") ?? true;
+            bool strictMode = req.Value<bool?>("strict") ?? false;
+            int? explicitRotDeg = req["rotation_deg"] != null ? (int?)req.Value<int>("rotation_deg") : null;
+            string explicitPlotStylePath = (req.Value<string>("plot_style_path") ?? "").Trim();
+            var styleSearchPaths = new List<string>();
+            if (req["style_search_paths"] is JArray sspArr)
+            {
+                foreach (var sp in sspArr)
+                {
+                    string s = (sp?.ToString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(s)) styleSearchPaths.Add(s);
+                }
+            }
             string outputMode = (req.Value<string>("output_mode") ?? "merged").Trim().ToLowerInvariant();
             if (outputMode != "merged" && outputMode != "per_layout" && outputMode != "both")
                 throw new ArgumentException($"Неподдерживаемый output_mode '{outputMode}'. Укажите 'merged', 'per_layout' или 'both'.");
@@ -569,29 +591,56 @@ namespace AiDwgCore
             PdfDocumentBuilder pdfBuilder = (wantPdf && wantMerged) ? new PdfDocumentBuilder() : null;
 
             int pageIdx = 0;
+            var protocolArr = new JArray();
+            var reqSpecJson = new JObject
+            {
+                ["paper_format"] = paperFormatSpec,
+                ["scale"] = req.Value<string>("scale") ?? "",
+                ["rotation_deg"] = explicitRotDeg.HasValue ? (JToken)explicitRotDeg.Value : JValue.CreateNull(),
+                ["plot_style"] = explicitPlotStyle,
+                ["plot_style_path"] = explicitPlotStylePath,
+                ["respect_plot_settings"] = respectPlotSettings,
+                ["strict"] = strictMode
+            };
             foreach (var lay in targets)
             {
                 pageIdx++;
                 var bounds = CollectLayoutBounds(doc, lay);
-                ResolveExportPageSizeAndBounds(lay, bounds, paperFormatSpec, scaleDenom, respectPlotSettings,
-                    out Box2D exportView, out PaperSizeMm pageMm, out double unitsPerMm, out string plotSource);
+                var plan = ResolvePlotPlan(doc, lay, bounds, path, paperFormatSpec, scaleDenom,
+                    explicitRotDeg, explicitPlotStyle, explicitPlotStylePath, styleSearchPaths,
+                    respectPlotSettings, strictMode);
+                var exportView = plan.ExportView;
+                var pageMm = plan.PageMm;
+                double unitsPerMm = plan.UnitsPerMm;
+                string plotSource = plan.PlotSource;
+                bool useMono = plan.Monochrome;
 
-                bool useMono = explicitPlotStyle == "monochrome" || explicitPlotStyle == "gost_bw" ||
-                               explicitPlotStyle == "bw" || explicitPlotStyle == "black_white"
-                    ? true
-                    : (explicitPlotStyle == "color"
-                        ? false
-                        : (respectPlotSettings && IsMonochromeStyleSheet(lay.LayoutObj?.StyleSheet)));
+                // Record unresolved XRef dependencies from context (and proactively check BlockRecords).
+                if (xrefCtx?.AllRecords != null)
+                {
+                    foreach (var xr in xrefCtx.AllRecords)
+                    {
+                        if (xr != null && (xr.Status == "missing" || xr.Status == "error" || xr.Status == "circular" || xr.Status == "blocked_by_boundary"))
+                            plan.MissingDependencies.Add($"xref_{xr.Status}:{xr.BlockName}");
+                    }
+                }
+                if (strictMode && (plan.UnsupportedPlotType || plan.MissingDependencies.Count > 0))
+                {
+                    throw new InvalidOperationException(
+                        $"Строгий режим печати заблокировал лист '{lay.Name}': " +
+                        string.Join("; ", plan.MissingDependencies.Concat(plan.Warnings)));
+                }
+                foreach (var pw in plan.Warnings) warnings.Add($"[{lay.Name}] {pw}");
 
                 int drawnPdf = 0;
                 string perLayoutPdfPath = null;
-                using (new PlotStyleScope(useMono, respectPlotFlag: true))
+                using (new PlotStyleScope(useMono, plan.LoadedStyleTable, respectPlotFlag: true))
                 {
                     if (pdfBuilder != null)
                     {
-                        using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                        using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm, plan.ContentRotationDeg))
                         {
-                            RenderLayoutToCanvas(doc, lay, pdfCanvas, exportView, null, null, ref drawnPdf);
+                            RenderLayoutToCanvas(doc, lay, pdfCanvas, exportView, null, null, ref drawnPdf, plotClipBox: plan.ClipBox);
                             pdfBuilder.AddPage(lay.Name, pageMm.WidthMm, pageMm.HeightMm, pdfCanvas.BuildContentBytes());
                         }
                     }
@@ -601,9 +650,9 @@ namespace AiDwgCore
                         perLayoutPdfPath = Path.Combine(outputDir, $"{baseSlug}_{pageIdx:00}_{SanitizeFileName(lay.Name, $"sheet_{pageIdx}")}.pdf");
                         var singleBuilder = new PdfDocumentBuilder { DocumentTitle = lay.Name };
                         int singleDrawn = 0;
-                        using (var singleCanvas = new PdfVectorCanvas(singleBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                        using (var singleCanvas = new PdfVectorCanvas(singleBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm, plan.ContentRotationDeg))
                         {
-                            RenderLayoutToCanvas(doc, lay, singleCanvas, exportView, null, null, ref singleDrawn);
+                            RenderLayoutToCanvas(doc, lay, singleCanvas, exportView, null, null, ref singleDrawn, plotClipBox: plan.ClipBox);
                             singleBuilder.AddPage(lay.Name, pageMm.WidthMm, pageMm.HeightMm, singleCanvas.BuildContentBytes());
                         }
                         singleBuilder.Save(perLayoutPdfPath);
@@ -617,7 +666,12 @@ namespace AiDwgCore
                             ["width_mm"] = Math.Round(pageMm.WidthMm, 1),
                             ["height_mm"] = Math.Round(pageMm.HeightMm, 1),
                             ["plot_source"] = plotSource,
+                            ["style_sheet"] = plan.StyleSheet,
+                            ["style_sheet_source"] = plan.StyleSheetSource,
                             ["monochrome"] = useMono,
+                            ["content_rotation_deg"] = plan.ContentRotationDeg,
+                            ["units_per_mm"] = Math.Round(unitsPerMm, 6),
+                            ["physical_scale_ratio"] = plan.PhysicalScaleRatio(),
                             ["size_bytes"] = new FileInfo(perLayoutPdfPath).Length
                         });
                     }
@@ -633,14 +687,21 @@ namespace AiDwgCore
                             ? $"{baseSlug}.svg"
                             : $"{baseSlug}_{pageIdx}_{SanitizeFileName(lay.Name, "sheet")}.svg");
 
-                    using (new PlotStyleScope(useMono, respectPlotFlag: true))
+                    using (new PlotStyleScope(useMono, plan.LoadedStyleTable, respectPlotFlag: true))
                     using (var svgCanvas = new SvgVectorCanvas(exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
                     {
-                        RenderLayoutToCanvas(doc, lay, svgCanvas, exportView, null, null, ref drawnSvg);
+                        RenderLayoutToCanvas(doc, lay, svgCanvas, exportView, null, null, ref drawnSvg, plotClipBox: plan.ClipBox);
                         svgCanvas.SaveToFile(svgOut);
                     }
                     svgFiles.Add(svgOut);
                 }
+
+                int totalDrawn = Math.Max(drawnPdf, drawnSvg);
+                if (strictMode && totalDrawn == 0)
+                {
+                    throw new InvalidOperationException($"Строгий режим печати: лист '{lay.Name}' дал пустой вывод (0 объектов).");
+                }
+                protocolArr.Add(plan.ToProtocolJson(lay, path, totalDrawn, reqSpecJson));
 
                 pagesMeta.Add(new JObject
                 {
@@ -651,8 +712,13 @@ namespace AiDwgCore
                     ["width_mm"] = Math.Round(pageMm.WidthMm, 1),
                     ["height_mm"] = Math.Round(pageMm.HeightMm, 1),
                     ["plot_source"] = plotSource,
+                    ["style_sheet"] = plan.StyleSheet,
+                    ["style_sheet_source"] = plan.StyleSheetSource,
                     ["monochrome"] = useMono,
-                    ["entities_drawn"] = Math.Max(drawnPdf, drawnSvg),
+                    ["content_rotation_deg"] = plan.ContentRotationDeg,
+                    ["units_per_mm"] = Math.Round(unitsPerMm, 6),
+                    ["physical_scale_ratio"] = plan.PhysicalScaleRatio(),
+                    ["entities_drawn"] = totalDrawn,
                     ["pdf_path"] = perLayoutPdfPath,
                     ["svg_path"] = svgOut
                 });
@@ -678,6 +744,8 @@ namespace AiDwgCore
                 ["svg_paths"] = svgFiles,
                 ["page_count"] = pagesMeta.Count,
                 ["pages"] = pagesMeta,
+                ["plot_protocol"] = protocolArr,
+                ["strict"] = strictMode,
                 ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                 ["parser_warnings"] = new JArray(warnings)
             };
@@ -889,6 +957,597 @@ namespace AiDwgCore
             return info;
         }
 
+        internal sealed class SheetPlotPlan
+        {
+            public Box2D ExportView;
+            public Box2D? ClipBox;
+            public Box2D PlotArea;
+            public PaperSizeMm PageMm;
+            public double UnitsPerMm = 1.0;
+            public int PaperRotationDeg;
+            public int ContentRotationDeg;
+            public string PlotSource = "fallback_bounds";
+            public string PlotTypeName = "Unknown";
+            public string ScaleSource = "fit";
+            public bool IsFit;
+            public bool Centered;
+            public bool UnsupportedPlotType;
+            public double MarginLeftMm, MarginBottomMm, MarginRightMm, MarginTopMm;
+            public double PlotOriginXmm, PlotOriginYmm;
+            public string PaperUnits = "Millimeters";
+            public string StyleSheet = "";
+            public string StyleSheetSource = "none";
+            public string StyleSheetPath = "";
+            public bool Monochrome;
+            public DwgPlotStyleTable.PlotStyleFile LoadedStyleTable;
+            public List<string> OverridesApplied = new List<string>();
+            public List<string> MissingDependencies = new List<string>();
+            public List<string> Warnings = new List<string>();
+            public List<string> NonPlottableLayers = new List<string>();
+
+            public string PhysicalScaleRatio()
+            {
+                if (UnitsPerMm <= 1e-9) return "";
+                if (Math.Abs(UnitsPerMm - 1.0) < 1e-4) return "1:1";
+                if (UnitsPerMm > 1.0)
+                    return $"1:{Math.Round(UnitsPerMm, 4).ToString(CultureInfo.InvariantCulture)}";
+                return $"{Math.Round(1.0 / UnitsPerMm, 4).ToString(CultureInfo.InvariantCulture)}:1";
+            }
+
+            public JObject ToProtocolJson(
+                LayoutSlice lay,
+                string sourceFile,
+                int entitiesDrawn,
+                JObject requestedSpec)
+            {
+                var deps = new JArray(MissingDependencies);
+                var warns = new JArray(Warnings);
+                var ovs = new JArray(OverridesApplied);
+                var nonPlot = new JArray(NonPlottableLayers);
+                return new JObject
+                {
+                    ["layout"] = lay?.Name ?? "",
+                    ["is_paper_space"] = lay?.IsPaperSpace ?? false,
+                    ["tab_order"] = lay?.LayoutObj?.TabOrder ?? 0,
+                    ["source_file"] = sourceFile ?? "",
+                    ["requested"] = requestedSpec ?? new JObject(),
+                    ["plot_source"] = PlotSource,
+                    ["plot_type"] = PlotTypeName,
+                    ["unsupported_plot_type"] = UnsupportedPlotType,
+                    ["is_fit"] = IsFit,
+                    ["scale_source"] = ScaleSource,
+                    ["units_per_mm"] = Math.Round(UnitsPerMm, 6),
+                    ["physical_scale_ratio"] = PhysicalScaleRatio(),
+                    ["page_format"] = PageMm.FormatName ?? "Custom",
+                    ["page_width_mm"] = Math.Round(PageMm.WidthMm, 2),
+                    ["page_height_mm"] = Math.Round(PageMm.HeightMm, 2),
+                    ["paper_units"] = PaperUnits,
+                    ["paper_rotation_deg"] = PaperRotationDeg,
+                    ["content_rotation_deg"] = ContentRotationDeg,
+                    ["centered"] = Centered,
+                    ["plot_origin_mm"] = new JArray(Math.Round(PlotOriginXmm, 3), Math.Round(PlotOriginYmm, 3)),
+                    ["margins_mm"] = new JObject
+                    {
+                        ["left"] = Math.Round(MarginLeftMm, 3),
+                        ["bottom"] = Math.Round(MarginBottomMm, 3),
+                        ["right"] = Math.Round(MarginRightMm, 3),
+                        ["top"] = Math.Round(MarginTopMm, 3)
+                    },
+                    ["plot_area"] = PlotArea.IsValid
+                        ? new JArray(Math.Round(PlotArea.MinX, 3), Math.Round(PlotArea.MinY, 3),
+                                     Math.Round(PlotArea.MaxX, 3), Math.Round(PlotArea.MaxY, 3))
+                        : null,
+                    ["export_view"] = new JArray(Math.Round(ExportView.MinX, 3), Math.Round(ExportView.MinY, 3),
+                                                 Math.Round(ExportView.MaxX, 3), Math.Round(ExportView.MaxY, 3)),
+                    ["style_sheet"] = StyleSheet,
+                    ["style_sheet_source"] = StyleSheetSource,
+                    ["style_sheet_path"] = StyleSheetPath,
+                    ["monochrome"] = Monochrome,
+                    ["non_plottable_layers_excluded"] = nonPlot,
+                    ["overrides_applied"] = ovs,
+                    ["entities_drawn"] = entitiesDrawn,
+                    ["empty_output"] = entitiesDrawn == 0,
+                    ["missing_dependencies"] = deps,
+                    ["warnings"] = warns
+                };
+            }
+        }
+
+        private static string FindStyleSheetFile(string styleName, string drawingPath, IList<string> searchPaths)
+        {
+            if (string.IsNullOrWhiteSpace(styleName)) return "";
+            string trimmed = styleName.Trim();
+            string resolved = DwgPlotStyleTable.ResolvePath(trimmed, drawingPath);
+            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+                return Path.GetFullPath(resolved);
+            if (searchPaths != null)
+            {
+                string fileName = Path.GetFileName(trimmed);
+                foreach (var dir in searchPaths)
+                {
+                    if (string.IsNullOrWhiteSpace(dir)) continue;
+                    try
+                    {
+                        string cand = Path.Combine(dir.Trim(), fileName);
+                        if (File.Exists(cand)) return Path.GetFullPath(cand);
+                    }
+                    catch { }
+                }
+            }
+            return "";
+        }
+
+        internal static void ResolveSheetPlotStyle(
+            LayoutSlice lay,
+            string drawingPath,
+            string explicitPlotStyle,
+            string explicitPlotStylePath,
+            IList<string> styleSearchPaths,
+            bool respectPlotSettings,
+            bool strict,
+            SheetPlotPlan plan)
+        {
+            string ps = (explicitPlotStyle ?? "").Trim().ToLowerInvariant();
+            string psp = (explicitPlotStylePath ?? "").Trim();
+            string layoutStyle = (lay?.LayoutObj?.StyleSheet ?? "").Trim();
+            bool hasLayoutStyle = respectPlotSettings &&
+                                  !string.IsNullOrEmpty(layoutStyle) &&
+                                  !layoutStyle.Equals("None", StringComparison.OrdinalIgnoreCase);
+
+            plan.StyleSheet = !string.IsNullOrEmpty(psp) ? Path.GetFileName(psp) : layoutStyle;
+
+            // 1. Explicit plot_style_path override (missing explicit file is always an error).
+            if (!string.IsNullOrEmpty(psp))
+            {
+                string found = FindStyleSheetFile(psp, drawingPath, styleSearchPaths);
+                if (string.IsNullOrEmpty(found))
+                    throw new FileNotFoundException($"Указанная таблица стилей печати не найдена: '{psp}'.", psp);
+                var loaded = DwgPlotStyleTable.Load(found);
+                plan.StyleSheetPath = found;
+                plan.OverridesApplied.Add("plot_style_path");
+                if (loaded.Kind == "stb")
+                {
+                    plan.StyleSheetSource = "stb_unsupported";
+                    plan.MissingDependencies.Add($"stb_unsupported:{Path.GetFileName(found)}");
+                    plan.Warnings.Add($"Таблица именованных стилей '{Path.GetFileName(found)}' (.stb) не поддерживает сопоставление PlotStyleName объектов.");
+                }
+                else
+                {
+                    plan.LoadedStyleTable = loaded;
+                    plan.StyleSheetSource = "ctb_file";
+                }
+                if (ps == "monochrome" || ps == "gost_bw" || ps == "bw" || ps == "black_white")
+                {
+                    plan.Monochrome = true;
+                    plan.OverridesApplied.Add("plot_style");
+                }
+                else if (ps == "color")
+                {
+                    plan.Monochrome = false;
+                    plan.OverridesApplied.Add("plot_style");
+                }
+                return;
+            }
+
+            // 2. Explicit plot_style preset ("monochrome" / "color").
+            if (ps == "monochrome" || ps == "gost_bw" || ps == "bw" || ps == "black_white")
+            {
+                plan.Monochrome = true;
+                plan.StyleSheetSource = "explicit_preset";
+                plan.OverridesApplied.Add("plot_style");
+                return;
+            }
+            if (ps == "color")
+            {
+                plan.Monochrome = false;
+                plan.StyleSheetSource = "explicit_preset";
+                plan.OverridesApplied.Add("plot_style");
+                return;
+            }
+
+            // 3. Layout's saved StyleSheet (.ctb / .stb).
+            if (hasLayoutStyle)
+            {
+                string found = FindStyleSheetFile(layoutStyle, drawingPath, styleSearchPaths);
+                if (!string.IsNullOrEmpty(found))
+                {
+                    try
+                    {
+                        var loaded = DwgPlotStyleTable.Load(found);
+                        plan.StyleSheetPath = found;
+                        if (loaded.Kind == "stb")
+                        {
+                            plan.StyleSheetSource = "stb_unsupported";
+                            plan.MissingDependencies.Add($"stb_unsupported:{layoutStyle}");
+                            plan.Warnings.Add($"Таблица именованных стилей '{layoutStyle}' (.stb) не поддерживает сопоставление PlotStyleName объектов.");
+                        }
+                        else
+                        {
+                            plan.LoadedStyleTable = loaded;
+                            plan.StyleSheetSource = "ctb_file";
+                            plan.Monochrome = false; // Real CTB controls colors/weights per ACI pen.
+                        }
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        plan.StyleSheetSource = "missing_file_fallback_color";
+                        plan.MissingDependencies.Add($"plot_style_invalid:{layoutStyle}");
+                        plan.Warnings.Add($"Не удалось загрузить таблицу стилей '{layoutStyle}': {ex.Message}");
+                        return;
+                    }
+                }
+
+                // File not found in drawing dir or explicit search paths.
+                plan.MissingDependencies.Add($"plot_style_missing:{layoutStyle}");
+                if (IsMonochromeStyleSheet(layoutStyle))
+                {
+                    plan.Monochrome = true;
+                    plan.StyleSheetSource = "name_heuristic_missing_file";
+                    plan.Warnings.Add($"Файл таблицы стилей '{layoutStyle}' не найден; применена эвристика монохромной печати по имени.");
+                }
+                else
+                {
+                    plan.Monochrome = false;
+                    plan.StyleSheetSource = "missing_file_fallback_color";
+                    plan.Warnings.Add($"Файл таблицы стилей '{layoutStyle}' не найден; применена цветная печать без таблицы перьев.");
+                }
+                return;
+            }
+
+            plan.StyleSheetSource = "none";
+            plan.Monochrome = false;
+        }
+
+        private static bool IsPlotScaleToFit(PlotSettings ps, out bool hasCustomScale)
+        {
+            hasCustomScale = ps.NumeratorScale > 1e-9 && ps.DenominatorScale > 1e-9;
+            bool useStd = (ps.Flags & PlotFlags.UseStandardScale) != 0;
+            if (useStd && ps.ScaledFit == ScaledType.ScaledToFit)
+                return true;
+            if (!useStd && hasCustomScale)
+                return false;
+            if (useStd && ps.ScaledFit != ScaledType.ScaledToFit && hasCustomScale)
+                return false;
+            return !hasCustomScale;
+        }
+
+        private static int PlotRotationToDegrees(PlotRotation rot) => rot switch
+        {
+            PlotRotation.Degrees90 => 90,
+            PlotRotation.Degrees180 => 180,
+            PlotRotation.Degrees270 => 270,
+            _ => 0
+        };
+
+        internal static SheetPlotPlan ResolvePlotPlan(
+            CadDocument doc,
+            LayoutSlice lay,
+            Box2D rawBounds,
+            string drawingPath,
+            string paperFormatSpec,
+            double scaleDenom,
+            int? explicitRotationDeg,
+            string explicitPlotStyle,
+            string explicitPlotStylePath,
+            IList<string> styleSearchPaths,
+            bool respectPlotSettings,
+            bool strict)
+        {
+            var plan = new SheetPlotPlan();
+            if (lay?.Block?.Entities != null)
+            {
+                var nonPlot = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var e in lay.Block.Entities)
+                    if (e?.Layer != null && !e.Layer.PlotFlag) nonPlot.Add(e.Layer.Name);
+                if (lay.IsPaperSpace && doc?.ModelSpace?.Entities != null)
+                {
+                    foreach (var e in doc.ModelSpace.Entities)
+                        if (e?.Layer != null && !e.Layer.PlotFlag) nonPlot.Add(e.Layer.Name);
+                }
+                plan.NonPlottableLayers = nonPlot.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            // Collect raster image missing dependencies (non-fatal unless strict).
+            if (lay?.Block?.Entities != null)
+            {
+                foreach (var img in lay.Block.Entities.OfType<RasterImage>())
+                {
+                    string fn = img.Definition?.FileName ?? "";
+                    if (!string.IsNullOrWhiteSpace(fn))
+                    {
+                        string resolvedImg = DwgPlotStyleTable.ResolvePath(fn, drawingPath);
+                        if (string.IsNullOrEmpty(resolvedImg) || !File.Exists(resolvedImg))
+                            plan.MissingDependencies.Add($"raster_missing:{fn}");
+                    }
+                }
+            }
+
+            bool hasSavedPlot = false;
+            var ps = lay?.LayoutObj;
+            if (ps != null && respectPlotSettings)
+            {
+                double unitFactor = ps.PaperUnits == PlotPaperUnits.Inches ? 25.4 : 1.0;
+                double rawWmm = ps.PaperWidth * unitFactor;
+                double rawHmm = ps.PaperHeight * unitFactor;
+                int pRotDeg = PlotRotationToDegrees(ps.PaperRotation);
+                bool swapped = pRotDeg == 90 || pRotDeg == 270;
+                double effW = swapped ? rawHmm : rawWmm;
+                double effH = swapped ? rawWmm : rawHmm;
+
+                double winMinX = Math.Min(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
+                double winMaxX = Math.Max(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
+                double winMinY = Math.Min(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
+                double winMaxY = Math.Max(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
+                var winBox = new Box2D(winMinX, winMinY, winMaxX, winMaxY);
+                bool hasValidWindow = winBox.IsValid && winBox.Width > 1.0 && winBox.Height > 1.0;
+
+                bool paperValid = ps.PaperUnits != PlotPaperUnits.Pixels &&
+                                  effW >= 50.0 && effW <= 5000.0 &&
+                                  effH >= 50.0 && effH <= 5000.0;
+
+                string paperSizeName = (ps.PaperSize ?? "").Trim();
+                string sysPrinter = (ps.SystemPrinterName ?? "").Trim();
+                bool modelConfigured = !lay.IsPaperSpace &&
+                                       ((ps.PlotType == PlotType.Window && hasValidWindow) ||
+                                        (paperValid && (!string.IsNullOrEmpty(paperSizeName) || !string.IsNullOrEmpty(sysPrinter))));
+
+                bool looksLikeUnconfiguredDefaultA4 =
+                    lay.IsPaperSpace &&
+                    ps.PlotType == PlotType.LayoutInformation &&
+                    Math.Abs(effW - 210.0) < 1.5 && Math.Abs(effH - 297.0) < 1.5 &&
+                    string.IsNullOrEmpty(paperSizeName) &&
+                    string.IsNullOrEmpty(sysPrinter) &&
+                    rawBounds.IsValid &&
+                    (rawBounds.Width > effW * 1.25 || rawBounds.Height > effH * 1.25);
+
+                if (paperValid && (lay.IsPaperSpace || modelConfigured) && !looksLikeUnconfiguredDefaultA4)
+                {
+                    hasSavedPlot = true;
+                    plan.PaperUnits = ps.PaperUnits.ToString();
+                    plan.PlotTypeName = ps.PlotType.ToString();
+                    plan.PaperRotationDeg = pRotDeg;
+                    // AutoCAD paper rotation 90° puts landscape layout upright on swapped page;
+                    // 180° flips upside-down; 270° is 180° opposite of 90°.
+                    plan.ContentRotationDeg = (pRotDeg == 180 || pRotDeg == 270) ? 180 : 0;
+
+                    double maxMargin = Math.Min(effW, effH) * 0.25;
+                    double ClampM(double raw) => Math.Max(0.0, Math.Min(maxMargin, raw * unitFactor));
+                    plan.MarginLeftMm = ClampM(ps.UnprintableMargin.Left);
+                    plan.MarginBottomMm = ClampM(ps.UnprintableMargin.Bottom);
+                    plan.MarginRightMm = ClampM(ps.UnprintableMargin.Right);
+                    plan.MarginTopMm = ClampM(ps.UnprintableMargin.Top);
+                    plan.Centered = (ps.Flags & PlotFlags.PlotCentered) != 0;
+                    plan.PlotOriginXmm = ps.PlotOriginX * unitFactor;
+                    plan.PlotOriginYmm = ps.PlotOriginY * unitFactor;
+
+                    string matchedFmt = MatchClosestGostPaper(effW, effH).FormatName;
+                    if (string.IsNullOrEmpty(matchedFmt)) matchedFmt = "Custom";
+                    plan.PageMm = new PaperSizeMm
+                    {
+                        FormatName = matchedFmt,
+                        WidthMm = effW,
+                        HeightMm = effH,
+                        IsLandscape = effW >= effH
+                    };
+
+                    // Apply explicit paper_format override WITHOUT discarding Window/origin/rotation/style!
+                    if (!string.IsNullOrEmpty(paperFormatSpec))
+                    {
+                        plan.PageMm = GostStandards.ResolvePaperSize(paperFormatSpec, effW >= effH);
+                        effW = plan.PageMm.WidthMm;
+                        effH = plan.PageMm.HeightMm;
+                        plan.OverridesApplied.Add("paper_format");
+                    }
+
+                    // Apply explicit rotation_deg override (0/90/180/270 CCW content rotation)
+                    if (explicitRotationDeg.HasValue)
+                    {
+                        int reqRot = ((explicitRotationDeg.Value % 360) + 360) % 360;
+                        if (reqRot != 0 && reqRot != 90 && reqRot != 180 && reqRot != 270)
+                            throw new ArgumentException($"Неподдерживаемый rotation_deg '{explicitRotationDeg.Value}'. Укажите 0, 90, 180 или 270.");
+                        plan.ContentRotationDeg = reqRot;
+                        if (reqRot == 90 || reqRot == 270)
+                        {
+                            double tw = plan.PageMm.WidthMm;
+                            plan.PageMm = new PaperSizeMm
+                            {
+                                FormatName = plan.PageMm.FormatName,
+                                WidthMm = plan.PageMm.HeightMm,
+                                HeightMm = tw,
+                                IsLandscape = plan.PageMm.HeightMm >= tw
+                            };
+                        }
+                        plan.OverridesApplied.Add("rotation_deg");
+                    }
+
+                    bool isFit = IsPlotScaleToFit(ps, out bool hasCustomScale);
+                    double fixedUnitsPerMm = hasCustomScale ? ((ps.DenominatorScale / ps.NumeratorScale) / unitFactor) : 0.0;
+                    // Never mix a ModelSpace/viewport scale into a PaperSpace LayoutInformation plot!
+                    bool canOverrideScale = scaleDenom > 1e-6 &&
+                                            !(lay.IsPaperSpace && ps.PlotType == PlotType.LayoutInformation);
+                    if (canOverrideScale)
+                    {
+                        isFit = false;
+                        fixedUnitsPerMm = scaleDenom;
+                        plan.ScaleSource = "explicit_scale";
+                        plan.OverridesApplied.Add("scale");
+                    }
+                    else if (scaleDenom > 1e-6)
+                    {
+                        plan.ScaleSource = hasCustomScale ? "plot_settings_layout_scale" : "paper_space_1to1";
+                        plan.Warnings.Add($"Параметр scale='1:{scaleDenom.ToString(CultureInfo.InvariantCulture)}' не применён к PaperSpace Layout (используется масштаб листа {plan.PhysicalScaleRatio()}).");
+                    }
+                    else
+                    {
+                        plan.ScaleSource = isFit ? "plot_settings_fit" : "plot_settings_fixed";
+                    }
+                    plan.IsFit = isFit;
+
+                    // Compute drawing-space canvas dimensions (swapped back when content rotates 90/270°).
+                    bool canvasSwapped = plan.ContentRotationDeg == 90 || plan.ContentRotationDeg == 270;
+                    double canvasWmm = canvasSwapped ? plan.PageMm.HeightMm : plan.PageMm.WidthMm;
+                    double canvasHmm = canvasSwapped ? plan.PageMm.WidthMm : plan.PageMm.HeightMm;
+                    double printableW = Math.Max(1.0, canvasWmm - plan.MarginLeftMm - plan.MarginRightMm);
+                    double printableH = Math.Max(1.0, canvasHmm - plan.MarginBottomMm - plan.MarginTopMm);
+
+                    void PlaceArea(Box2D areaBox)
+                    {
+                        plan.PlotArea = areaBox;
+                        double upm = isFit
+                            ? Math.Max(1e-6, Math.Max(areaBox.Width / printableW, areaBox.Height / printableH))
+                            : Math.Max(1e-6, fixedUnitsPerMm);
+                        plan.UnitsPerMm = upm;
+                        double viewW = canvasWmm * upm;
+                        double viewH = canvasHmm * upm;
+                        if (plan.Centered)
+                        {
+                            double cx = areaBox.Center.X - (plan.MarginLeftMm - plan.MarginRightMm) * 0.5 * upm;
+                            double cy = areaBox.Center.Y - (plan.MarginBottomMm - plan.MarginTopMm) * 0.5 * upm;
+                            plan.ExportView = new Box2D(cx - viewW * 0.5, cy - viewH * 0.5, cx + viewW * 0.5, cy + viewH * 0.5);
+                        }
+                        else
+                        {
+                            double minX = areaBox.MinX - (plan.MarginLeftMm + plan.PlotOriginXmm) * upm;
+                            double minY = areaBox.MinY - (plan.MarginBottomMm + plan.PlotOriginYmm) * upm;
+                            plan.ExportView = new Box2D(minX, minY, minX + viewW, minY + viewH);
+                        }
+                    }
+
+                    if (ps.PlotType == PlotType.Window && hasValidWindow)
+                    {
+                        PlaceArea(winBox);
+                        plan.ClipBox = winBox;
+                        plan.PlotSource = "plot_settings_window";
+                    }
+                    else if (ps.PlotType == PlotType.DrawingExtents)
+                    {
+                        var extBox = rawBounds.IsValid ? rawBounds : new Box2D(0, 0, canvasWmm, canvasHmm);
+                        PlaceArea(extBox);
+                        plan.PlotSource = "plot_settings_extents";
+                    }
+                    else if (ps.PlotType == PlotType.DrawingLimits)
+                    {
+                        var limBox = new Box2D(ps.MinLimits.X, ps.MinLimits.Y, ps.MaxLimits.X, ps.MaxLimits.Y);
+                        if (limBox.IsValid && limBox.Width > 10.0 && limBox.Height > 10.0 &&
+                            (!rawBounds.IsValid || BoxesOverlapOrClose(limBox, rawBounds)))
+                        {
+                            PlaceArea(limBox);
+                        }
+                        else
+                        {
+                            plan.Warnings.Add("DrawingLimits вне границ чертежа или не заданы; использованы границы геометрии.");
+                            PlaceArea(rawBounds.IsValid ? rawBounds : new Box2D(0, 0, canvasWmm, canvasHmm));
+                        }
+                        plan.PlotSource = "plot_settings_limits";
+                    }
+                    else if (ps.PlotType == PlotType.View || ps.PlotType == PlotType.LastScreenDisplay)
+                    {
+                        plan.UnsupportedPlotType = true;
+                        plan.Warnings.Add($"PlotType.{ps.PlotType} не поддерживается автономно; выполнено вписывание по границам.");
+                        PlaceArea(rawBounds.IsValid ? rawBounds : new Box2D(0, 0, canvasWmm, canvasHmm));
+                        plan.PlotSource = "plot_settings_unsupported_fallback_extents";
+                    }
+                    else
+                    {
+                        // PlotType.LayoutInformation: in AutoCAD, "Fit to paper" is disabled for Layout plots;
+                        // always honor the layout's paper scale (1:1 mm when Numerator=1, Denominator=1).
+                        plan.IsFit = false;
+                        if (plan.ScaleSource != "explicit_scale")
+                            plan.ScaleSource = hasCustomScale ? "plot_settings_layout_scale" : "paper_space_1to1";
+                        double upm = Math.Max(1e-6, fixedUnitsPerMm > 0 ? fixedUnitsPerMm : 1.0);
+                        plan.UnitsPerMm = upm;
+                        double viewW = canvasWmm * upm;
+                        double viewH = canvasHmm * upm;
+                        bool hasExplicitOrigin = Math.Abs(plan.PlotOriginXmm) > 1e-4 || Math.Abs(plan.PlotOriginYmm) > 1e-4;
+                        double originX = -plan.PlotOriginXmm * upm;
+                        double originY = -plan.PlotOriginYmm * upm;
+                        var paperBox = new Box2D(originX, originY, originX + viewW, originY + viewH);
+
+                        if (hasExplicitOrigin)
+                        {
+                            // Always honor explicit PlotOrigin shift (never swallow it with rawBounds centering!).
+                            plan.ExportView = paperBox;
+                            plan.PlotArea = paperBox;
+                        }
+                        else if (plan.Centered && rawBounds.IsValid)
+                        {
+                            PlaceArea(rawBounds);
+                        }
+                        else if (rawBounds.IsValid &&
+                                 Math.Abs(rawBounds.Width - viewW) <= viewW * 0.05 &&
+                                 Math.Abs(rawBounds.Height - viewH) <= viewH * 0.05)
+                        {
+                            plan.ExportView = new Box2D(
+                                rawBounds.Center.X - viewW * 0.5,
+                                rawBounds.Center.Y - viewH * 0.5,
+                                rawBounds.Center.X + viewW * 0.5,
+                                rawBounds.Center.Y + viewH * 0.5);
+                            plan.PlotArea = plan.ExportView;
+                        }
+                        else if (rawBounds.IsValid &&
+                                 rawBounds.MinX >= paperBox.MinX - 15.0 * upm &&
+                                 rawBounds.MaxX <= paperBox.MaxX + 15.0 * upm &&
+                                 rawBounds.MinY >= paperBox.MinY - 15.0 * upm &&
+                                 rawBounds.MaxY <= paperBox.MaxY + 15.0 * upm)
+                        {
+                            plan.ExportView = paperBox;
+                            plan.PlotArea = paperBox;
+                        }
+                        else if (rawBounds.IsValid)
+                        {
+                            plan.ExportView = rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015);
+                            plan.PlotArea = rawBounds;
+                            plan.Warnings.Add("Границы листа выходят за область бумаги Layout; использованы границы геометрии.");
+                        }
+                        else
+                        {
+                            plan.ExportView = paperBox;
+                            plan.PlotArea = paperBox;
+                        }
+                        plan.PlotSource = "plot_settings_layout";
+                    }
+                }
+            }
+
+            if (!hasSavedPlot)
+            {
+                ResolveExportPageSizeAndBounds(lay, rawBounds, paperFormatSpec, scaleDenom,
+                    respectPlotSettings: false,
+                    out plan.ExportView, out plan.PageMm, out plan.UnitsPerMm, out plan.PlotSource);
+                plan.PlotArea = rawBounds.IsValid ? rawBounds : plan.ExportView;
+                plan.IsFit = scaleDenom <= 1e-6 && !(lay?.IsPaperSpace ?? false);
+                plan.ScaleSource = scaleDenom > 1e-6 ? "explicit_scale" : ((lay?.IsPaperSpace ?? false) ? "paper_space_1to1" : "fallback_fit");
+                if (!string.IsNullOrEmpty(paperFormatSpec)) plan.OverridesApplied.Add("paper_format");
+                if (scaleDenom > 1e-6) plan.OverridesApplied.Add("scale");
+                if (explicitRotationDeg.HasValue)
+                {
+                    int reqRot = ((explicitRotationDeg.Value % 360) + 360) % 360;
+                    if (reqRot != 0 && reqRot != 90 && reqRot != 180 && reqRot != 270)
+                        throw new ArgumentException($"Неподдерживаемый rotation_deg '{explicitRotationDeg.Value}'. Укажите 0, 90, 180 или 270.");
+                    plan.ContentRotationDeg = reqRot;
+                    if (reqRot == 90 || reqRot == 270)
+                    {
+                        double tw = plan.PageMm.WidthMm;
+                        plan.PageMm = new PaperSizeMm
+                        {
+                            FormatName = plan.PageMm.FormatName,
+                            WidthMm = plan.PageMm.HeightMm,
+                            HeightMm = tw,
+                            IsLandscape = plan.PageMm.HeightMm >= tw
+                        };
+                    }
+                    plan.OverridesApplied.Add("rotation_deg");
+                }
+                if (respectPlotSettings && lay?.IsPaperSpace == true)
+                    plan.Warnings.Add("Настройки печати листа не заданы или неполны; использовано автоопределение формата по границам.");
+            }
+
+            ResolveSheetPlotStyle(lay, drawingPath, explicitPlotStyle, explicitPlotStylePath,
+                styleSearchPaths, respectPlotSettings, strict, plan);
+            return plan;
+        }
+
         internal static bool TryResolvePlotSettings(
             LayoutSlice lay,
             Box2D rawBounds,
@@ -946,6 +1605,16 @@ namespace AiDwgCore
                 ["system_printer"] = sysPrinter,
                 ["scale_numerator"] = ps.NumeratorScale,
                 ["scale_denominator"] = ps.DenominatorScale,
+                ["is_fit"] = IsPlotScaleToFit(ps, out _),
+                ["centered"] = (ps.Flags & PlotFlags.PlotCentered) != 0,
+                ["plot_origin_mm"] = new JArray(Math.Round(ps.PlotOriginX * unitFactor, 3), Math.Round(ps.PlotOriginY * unitFactor, 3)),
+                ["margins_mm"] = new JObject
+                {
+                    ["left"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Left * unitFactor), 3),
+                    ["bottom"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Bottom * unitFactor), 3),
+                    ["right"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Right * unitFactor), 3),
+                    ["top"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Top * unitFactor), 3)
+                },
                 ["has_valid_setup"] = false
             };
             if (ps.PlotType == PlotType.Window && hasValidWindow)
@@ -969,8 +1638,19 @@ namespace AiDwgCore
 
             if (ps.PlotType == PlotType.Window && hasValidWindow)
             {
-                exportView = winBox;
-                unitsPerMm = Math.Max(1e-6, Math.Max(winBox.Width / effW, winBox.Height / effH));
+                bool isFitWin = IsPlotScaleToFit(ps, out bool hasCustomWin);
+                double upmWin = (!isFitWin && hasCustomWin)
+                    ? Math.Max(1e-6, (ps.DenominatorScale / ps.NumeratorScale) / unitFactor)
+                    : Math.Max(1e-6, Math.Max(winBox.Width / effW, winBox.Height / effH));
+                unitsPerMm = upmWin;
+                double vw = effW * upmWin, vh = effH * upmWin;
+                exportView = (ps.Flags & PlotFlags.PlotCentered) != 0 || isFitWin
+                    ? new Box2D(winBox.Center.X - vw * 0.5, winBox.Center.Y - vh * 0.5,
+                                winBox.Center.X + vw * 0.5, winBox.Center.Y + vh * 0.5)
+                    : new Box2D(winBox.MinX - ps.PlotOriginX * unitFactor * upmWin,
+                                winBox.MinY - ps.PlotOriginY * unitFactor * upmWin,
+                                winBox.MinX - ps.PlotOriginX * unitFactor * upmWin + vw,
+                                winBox.MinY - ps.PlotOriginY * unitFactor * upmWin + vh);
                 plotSource = "plot_settings_window";
                 plotInfo["has_valid_setup"] = true;
                 return true;
@@ -1325,9 +2005,16 @@ namespace AiDwgCore
             List<RenderHandleBadge> badgesOut,
             ref int drawnCount,
             RgbColor? forcedColor = null,
-            HashSet<string> extraHiddenLayers = null)
+            HashSet<string> extraHiddenLayers = null,
+            Box2D? plotClipBox = null)
         {
             if (lay?.Block?.Entities == null) return;
+
+            bool pushedPlotClip = plotClipBox.HasValue && plotClipBox.Value.IsValid;
+            if (pushedPlotClip)
+                canvas.PushClipRect(plotClipBox.Value);
+            try
+            {
 
             double globalLtScale = (doc?.Header != null && doc.Header.LineTypeScale > 1e-6)
                 ? doc.Header.LineTypeScale
@@ -1436,6 +2123,12 @@ namespace AiDwgCore
                 ref drawnCount,
                 forcedColor,
                 skipTopLevelFrustumBounds: layUsedSpatialIndex);
+            }
+            finally
+            {
+                if (pushedPlotClip)
+                    canvas.PopClip();
+            }
         }
 
         internal static IEnumerable<Entity> FilterBlockEntitiesByView(
