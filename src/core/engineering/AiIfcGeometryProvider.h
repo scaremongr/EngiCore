@@ -70,6 +70,10 @@ struct AICORE_EXPORT AiIfcElementGeometry
     double netVolumeM3 = 0.0;
     QList<AiFace3d> surfaceFaces;
     QList<AiIfcGeometryOpeningCut> openings;
+    bool hasStyleColor = false;
+    double styleR = 0.0;
+    double styleG = 0.0;
+    double styleB = 0.0;
     QString approximationNote;
 
     QJsonObject toJson() const;

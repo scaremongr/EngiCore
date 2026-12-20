@@ -14885,6 +14885,72 @@ void tst_AiCore::testSoftLoopBreakerAndPlanModeTwinPackageStaging()
         QVERIFY(!QFileInfo::exists(QDir(outDir).filePath(QStringLiteral("AR_L1_Plan.dwg"))));
         delete pane;
     }
+
+    // 5. Plan Mode render_ifc_views executes during turn into temp sandbox and stages PNG save_local_file actions
+    {
+        const QString ifcPath = QDir(attachedDir).filePath(QStringLiteral("knife_plan.ifc"));
+        {
+            QFile f(ifcPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(R"(ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('Knife.ifc','2026-12-20T00:00:00',('D'),('D'),'IFC4','Test','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,1.));
+#3=IFCDIRECTION((1.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#4,$);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#9=IFCUNITASSIGNMENT((#6));
+#10=IFCPROJECT('1KP0000000000000000001',$,'Knife',$,$,$,$,(#5),#9);
+#11=IFCLOCALPLACEMENT($,#4);
+#12=IFCSITE('1KP0000000000000000002',$,'Origin',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);
+#13=IFCRELAGGREGATES('1KP0000000000000000003',$,$,$,#10,(#12));
+#20=IFCCARTESIANPOINTLIST2D(((0.,0.),(120.,0.),(120.,25.),(0.,12.),(0.,0.)));
+#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);
+#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Blade',#21);
+#25=IFCEXTRUDEDAREASOLID(#22,#4,#2,4.);
+#26=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#25));
+#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));
+#28=IFCBUILDINGELEMENTPROXY('1KP0000000000000000004',$,'Blade',$,$,#11,#27,'01',.USERDEFINED.);
+#16=IFCRELCONTAINEDINSPATIALSTRUCTURE('1KP0000000000000000005',$,$,$,(#28),#12);
+ENDSEC;
+END-ISO-10303-21;
+)");
+        }
+        const QString viewsOutDir = QDir(attachedDir).filePath(QStringLiteral("BIM_views"));
+        auto *pane = makePane();
+        int step = 0;
+        QString toolOut;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &msgs, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("rv_1"), QStringLiteral("render_ifc_views"), QJsonObject{
+                        {QStringLiteral("file_path"), ifcPath},
+                        {QStringLiteral("output_dir"), viewsOutDir},
+                        {QStringLiteral("views"), QJsonArray{QStringLiteral("iso"), QStringLiteral("front")}},
+                        {QStringLiteral("width"), 400},
+                        {QStringLiteral("height"), 300}
+                    }));
+                } else {
+                    toolOut = msgs.last().toObject().value(QStringLiteral("content")).toString();
+                    deliver(makeTextTurn(QStringLiteral("3D-ракурсы подготовлены и поставлены в план.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Отрендери 3D-виды IFC"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 30000);
+        QVERIFY2(toolOut.contains(QStringLiteral("\"rendered_count\":2")), qPrintable(toolOut));
+        QVERIFY2(toolOut.contains(QStringLiteral("\"staged_for_review\":true")), qPrintable(toolOut));
+        QCOMPARE(pane->stagedActionsCount(), 2);
+        QVERIFY(!QFileInfo::exists(QDir(viewsOutDir).filePath(QStringLiteral("knife_plan_iso.png"))));
+        delete pane;
+    }
 }
 #endif
 

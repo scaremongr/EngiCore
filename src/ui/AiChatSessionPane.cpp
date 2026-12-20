@@ -5544,6 +5544,7 @@ const QStringList &planModeHeavyFileGeneratorTools()
         QStringLiteral("build_project_package_from_twin"),
         QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("convert_cad_bim"),
         QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
+        QStringLiteral("render_ifc_views"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
@@ -5956,8 +5957,18 @@ bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceTo
         return false;
     }
     QJsonObject rObj = resultEnvelope.value(QStringLiteral("result")).toObject();
-    const QJsonArray genFiles = rObj.value(QStringLiteral("generated_files")).toArray();
-    if (genFiles.isEmpty()) {
+    QStringList candidateFiles;
+    for (const QJsonValue &fv : rObj.value(QStringLiteral("generated_files")).toArray()) {
+        const QString gf = fv.toString().trimmed();
+        if (!gf.isEmpty()) candidateFiles.append(gf);
+    }
+    if (candidateFiles.isEmpty()) {
+        for (const QJsonValue &vv : rObj.value(QStringLiteral("views")).toArray()) {
+            const QString png = vv.toObject().value(QStringLiteral("png_path")).toString().trimmed();
+            if (!png.isEmpty()) candidateFiles.append(png);
+        }
+    }
+    if (candidateFiles.isEmpty()) {
         return false;
     }
     QString reqOutDir = origArgs.value(QStringLiteral("output_dir")).toString().trimmed();
@@ -5977,9 +5988,8 @@ bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceTo
     const QString srcRoot = rObj.value(QStringLiteral("output_dir")).toString().trimmed();
     const QDir srcDir(QDir::fromNativeSeparators(srcRoot));
     int stagedCount = 0;
-    for (const QJsonValue &fv : genFiles) {
-        const QString gf = fv.toString().trimmed();
-        if (gf.isEmpty() || !QFileInfo::exists(gf)) continue;
+    for (const QString &gf : candidateFiles) {
+        if (!QFileInfo::exists(gf)) continue;
         QString rel;
         if (!srcRoot.isEmpty()) {
             rel = QDir::fromNativeSeparators(srcDir.relativeFilePath(QDir::fromNativeSeparators(gf)));
@@ -6569,7 +6579,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             }
         }
         sanitizeDraftOutputPathsForSandbox(localArgs);
-        if (tc.name == QLatin1String("build_project_package_from_twin")) {
+        if (tc.name == QLatin1String("build_project_package_from_twin") ||
+            tc.name == QLatin1String("render_ifc_views")) {
             const QString curOutDir = localArgs.value(QStringLiteral("output_dir")).toString().trimmed();
             bool insideAttached = false;
             if (!curOutDir.isEmpty()) {
@@ -6584,11 +6595,16 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
                 }
             }
             if (curOutDir.isEmpty() || insideAttached) {
+                const QString prefix = (tc.name == QLatin1String("render_ifc_views"))
+                    ? QStringLiteral("ifc_views_%1")
+                    : QStringLiteral("twin_pkg_%1");
                 const QString tempPkgDir = QDir(AiCadOfficeEngine::defaultTempDir())
-                    .filePath(QStringLiteral("twin_pkg_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+                    .filePath(prefix.arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
                 QDir().mkpath(tempPkgDir);
                 localArgs.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(tempPkgDir));
-                localArgs.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(tempPkgDir));
+                if (tc.name == QLatin1String("build_project_package_from_twin")) {
+                    localArgs.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(tempPkgDir));
+                }
             }
         }
 
@@ -6601,7 +6617,9 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         }
 
         const QString outPath = genRes.value("result").toObject().value("output_path").toString();
-        if (tc.name == QLatin1String("build_project_package_from_twin") && !mAttachedLocalFolders.isEmpty()) {
+        if ((tc.name == QLatin1String("build_project_package_from_twin") ||
+             tc.name == QLatin1String("render_ifc_views")) &&
+            !mAttachedLocalFolders.isEmpty()) {
             bool stagedTmp = false;
             tryStageLocalFolderPackageAction(tc.name, tc.arguments, genRes, stagedTmp);
         } else if (targetProjectId > 0 && !outPath.isEmpty()) {
@@ -10318,6 +10336,7 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
     scanImgArray(resObj.value("clash_zoom_images").toArray(), tr("Коллизия"));
     scanImgArray(resObj.value("image_paths").toArray(), tr("Лист"));
     scanImgArray(resObj.value("preview_images").toArray(), tr("Превью"));
+    scanImgArray(resObj.value("views").toArray(), tr("3D-вид"));
 
     // Check output_path / file_path / local_path if it's itself an image (e.g. render_dwg_region, fetch_web_page)
     addImage(resObj.value("output_path").toString(), tr("Рендер %1").arg(QFileInfo(resObj.value("output_path").toString()).fileName()));
@@ -12900,7 +12919,8 @@ void AiChatSessionPane::runNextPendingToolCall()
                 }
             }
             sanitizeDraftOutputPathsForSandbox(localArgs);
-            if (tc.name == QLatin1String("build_project_package_from_twin")) {
+            if (tc.name == QLatin1String("build_project_package_from_twin") ||
+                tc.name == QLatin1String("render_ifc_views")) {
                 const QString curOutDir = localArgs.value(QStringLiteral("output_dir")).toString().trimmed();
                 bool insideAttached = false;
                 if (!curOutDir.isEmpty()) {
@@ -12915,11 +12935,16 @@ void AiChatSessionPane::runNextPendingToolCall()
                     }
                 }
                 if (curOutDir.isEmpty() || insideAttached) {
+                    const QString prefix = (tc.name == QLatin1String("render_ifc_views"))
+                        ? QStringLiteral("ifc_views_%1")
+                        : QStringLiteral("twin_pkg_%1");
                     const QString tempPkgDir = QDir(AiCadOfficeEngine::defaultTempDir())
-                        .filePath(QStringLiteral("twin_pkg_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+                        .filePath(prefix.arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
                     QDir().mkpath(tempPkgDir);
                     localArgs.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(tempPkgDir));
-                    localArgs.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(tempPkgDir));
+                    if (tc.name == QLatin1String("build_project_package_from_twin")) {
+                        localArgs.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(tempPkgDir));
+                    }
                 }
             }
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, false, true, false);
@@ -13254,7 +13279,9 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                     QString outPath = genObj.value("output_path").toString();
                     if (outPath.isEmpty()) outPath = genObj.value("booklet_pdf_path").toString();
                     if (outPath.isEmpty()) outPath = genObj.value("file_path").toString();
-                    if (tc.name == QLatin1String("build_project_package_from_twin") && !guard->mAttachedLocalFolders.isEmpty()) {
+                    if ((tc.name == QLatin1String("build_project_package_from_twin") ||
+                         tc.name == QLatin1String("render_ifc_views")) &&
+                        !guard->mAttachedLocalFolders.isEmpty()) {
                         guard->tryStageLocalFolderPackageAction(tc.name, tc.arguments, finalRes, wasStaged);
                     } else if ((targetProjectId > 0 || targetPlotId > 0) && !outPath.isEmpty()) {
                         QJsonObject uploadArgs;

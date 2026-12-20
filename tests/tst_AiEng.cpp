@@ -60,6 +60,7 @@ private slots:
     void testGableRoof3dIfcPrismAndRenderer();
     void testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer();
     void testZBufferOcclusionNoPopThroughAndExactHitTest();
+    void testIfc4IndexedPolyCurveConcaveSmallScaleAndStyledColors();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -2824,6 +2825,189 @@ void tst_AiEng::testZBufferOcclusionNoPopThroughAndExactHitTest()
         QVERIFY(!imgA.isNull());
         QCOMPARE(imgA, imgB);
     }
+}
+
+void tst_AiEng::testIfc4IndexedPolyCurveConcaveSmallScaleAndStyledColors()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ifcPath = tmp.filePath(QStringLiteral("knife_ifc4.ifc"));
+    const QByteArray ifcData = R"(ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('Knife_BIM.ifc','2026-12-20T00:00:00',('Designer'),('Design'),'IFC4','Concept model','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,1.));
+#3=IFCDIRECTION((1.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#4,$);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#7=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#8=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#9=IFCUNITASSIGNMENT((#6,#7,#8));
+#10=IFCPROJECT('1KniFe0000000000000001',$,'Hunting knife - concept',$,$,$,$,(#5),#9);
+#11=IFCLOCALPLACEMENT($,#4);
+#12=IFCSITE('1KniFe0000000000000002',$,'Model origin',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);
+#13=IFCRELAGGREGATES('1KniFe0000000000000003',$,$,$,#10,(#12));
+#14=IFCLOCALPLACEMENT(#11,#4);
+#15=IFCELEMENTASSEMBLY('1KniFe0000000000000004',$,'Hunting knife 240 mm','Concept geometry','Hand tool',#14,$,'KN-01',.FACTORY.,.USERDEFINED.);
+#16=IFCRELCONTAINEDINSPATIALSTRUCTURE('1KniFe0000000000000005',$,$,$,(#15),#12);
+#17=IFCLOCALPLACEMENT(#14,#4);
+#18=IFCDIRECTION((0.,-1.,0.));
+#20=IFCCARTESIANPOINTLIST2D(((0.,12.),(10.,17.),(25.,21.),(45.,24.),(75.,26.),(115.,26.),(120.,25.),(120.,0.),(110.,0.),(83.,0.),(60.,1.),(40.,2.5),(25.,5.),(12.,8.),(0.,12.)));
+#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);
+#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Blade outline',#21);
+#23=IFCCARTESIANPOINT((0.,1.5,0.));
+#24=IFCAXIS2PLACEMENT3D(#23,#18,#3);
+#25=IFCEXTRUDEDAREASOLID(#22,#24,#2,3.);
+#26=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#25));
+#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));
+#28=IFCBUILDINGELEMENTPROXY('1KniFe0000000000000006',$,'Blade','Simplified solid','Blade',#17,#27,'01',.USERDEFINED.);
+#30=IFCCARTESIANPOINTLIST2D(((120.,-5.),(124.,-7.),(128.,-5.),(128.,29.),(124.,31.),(120.,29.),(120.,-5.)));
+#31=IFCINDEXEDPOLYCURVE(#30,$,.F.);
+#32=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Guard outline',#31);
+#33=IFCCARTESIANPOINT((0.,11.,0.));
+#34=IFCAXIS2PLACEMENT3D(#33,#18,#3);
+#35=IFCEXTRUDEDAREASOLID(#32,#34,#2,22.);
+#36=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#35));
+#37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));
+#38=IFCBUILDINGELEMENTPROXY('1KniFe0000000000000007',$,'Guard',$,'Guard',#17,#37,'02',.USERDEFINED.);
+#40=IFCCARTESIANPOINTLIST2D(((128.,25.),(145.,27.),(170.,28.),(200.,27.),(225.,25.),(237.,22.),(240.,17.),(240.,7.),(237.,2.),(229.,-1.),(210.,-2.),(190.,0.),(170.,2.),(150.,1.),(137.,-2.),(128.,0.),(128.,25.)));
+#41=IFCINDEXEDPOLYCURVE(#40,$,.F.);
+#42=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Grip outline',#41);
+#43=IFCCARTESIANPOINT((0.,13.,0.));
+#44=IFCAXIS2PLACEMENT3D(#43,#18,#3);
+#45=IFCEXTRUDEDAREASOLID(#42,#44,#2,26.);
+#46=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#45));
+#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));
+#48=IFCBUILDINGELEMENTPROXY('1KniFe0000000000000008',$,'Grip','Simplified constant-width grip','Grip',#17,#47,'03',.USERDEFINED.);
+#50=IFCRELAGGREGATES('1KniFe0000000000000009',$,$,$,#15,(#28,#38,#48));
+#60=IFCCOLOURRGB($,0.68,0.75,0.82);
+#61=IFCSURFACESTYLESHADING(#60,0.);
+#62=IFCSURFACESTYLE('Steel',.BOTH.,(#61));
+#63=IFCSTYLEDITEM(#25,(#62),$);
+#64=IFCCOLOURRGB($,0.81,0.58,0.24);
+#65=IFCSURFACESTYLESHADING(#64,0.);
+#66=IFCSURFACESTYLE('Brass',.BOTH.,(#65));
+#67=IFCSTYLEDITEM(#35,(#66),$);
+#68=IFCCOLOURRGB($,0.48,0.23,0.10);
+#69=IFCSURFACESTYLESHADING(#68,0.);
+#70=IFCSURFACESTYLE('Wood',.BOTH.,(#69));
+#71=IFCSTYLEDITEM(#45,(#70),$);
+ENDSEC;
+END-ISO-10303-21;
+)";
+    {
+        QFile f(ifcPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(ifcData);
+    }
+
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    const AiIfcGeometryProviderReport geom = AiIfcGeometryProvider::extractFromIfcFile(ifcPath, idx);
+    QVERIFY2(geom.ok, qPrintable(geom.errorMessage));
+    QCOMPARE(geom.exactCount, 3);
+    QCOMPARE(geom.unsupportedCount, 0);
+
+    int styledCount = 0;
+    for (const AiIfcElementGeometry &g : geom.geometries) {
+        if (g.ifcClass == QLatin1String("IFCELEMENTASSEMBLY")) continue;
+        if (g.hasStyleColor) ++styledCount;
+        QVERIFY2(g.surfaceFaces.size() >= 8,
+                 qPrintable(QStringLiteral("Expected caps + sides for %1, got %2").arg(g.name).arg(g.surfaceFaces.size())));
+    }
+    QCOMPARE(styledCount, 3);
+
+    const QString outDir = tmp.filePath(QStringLiteral("knife_views"));
+    AiIfc3dRenderOptions opts;
+    opts.darkBackground = false;
+    const QJsonObject res = AiIfc3dScene::renderMultiViewPngs(
+        ifcPath, outDir, {QStringLiteral("iso"), QStringLiteral("front"), QStringLiteral("top")}, 800, 500, opts);
+    QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+    const QJsonObject rObj = res.value(QStringLiteral("result")).toObject();
+    QCOMPARE(rObj.value(QStringLiteral("element_count")).toInt(), 3);
+    QCOMPARE(rObj.value(QStringLiteral("rendered_count")).toInt(), 3);
+
+    for (const QJsonValue &vv : rObj.value(QStringLiteral("views")).toArray()) {
+        const QString pngPath = vv.toObject().value(QStringLiteral("png_path")).toString();
+        QVERIFY(QFileInfo::exists(pngPath) && QFileInfo(pngPath).size() > 2048);
+    }
+
+    // Verify sub-meter framing fills viewport (>3% non-background pixels) and shows distinct Wood/Brass/Steel colors
+    AiIfc3dScene scene;
+    QString err;
+    QVERIFY2(scene.loadFromIfcFile(ifcPath, &err), qPrintable(err));
+    AiIfc3dRenderOptions pOpts;
+    pOpts.widthPx = 640;
+    pOpts.heightPx = 400;
+    pOpts.showAxesAndLegend = false;
+    pOpts.showWireframeEdges = false;
+    pOpts.darkBackground = false;
+    pOpts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("front"));
+    const QImage frontImg = scene.render(pOpts);
+    int woodPx = 0, brassPx = 0, steelPx = 0, objPx = 0;
+    for (int y = 0; y < frontImg.height(); ++y) {
+        for (int x = 0; x < frontImg.width(); ++x) {
+            const QRgb px = frontImg.pixel(x, y);
+            const int r = qRed(px), g = qGreen(px), b = qBlue(px);
+            // Background gradient is bright cool grey-blue (#f4f7fb..#e5ecf5)
+            if (r > 220 && g > 225 && b > 235) continue;
+            if (std::abs(r - g) < 18 && b - r > 5 && r > 180) continue; // grid line
+            ++objPx;
+            if (r > b + 35 && r > g + 20 && r < 170) ++woodPx;
+            else if (r > b + 50 && g > b + 20 && r >= 130) ++brassPx;
+            else if (b > r && r < 200) ++steelPx;
+        }
+    }
+    const double coverage = double(objPx) / double(frontImg.width() * frontImg.height());
+    QVERIFY2(coverage > 0.03, qPrintable(QStringLiteral("Sub-meter knife coverage too small: %1%").arg(coverage * 100.0)));
+    QVERIFY2(woodPx > 20 && steelPx > 20,
+             qPrintable(QStringLiteral("Expected distinct styled colors (wood=%1, brass=%2, steel=%3)").arg(woodPx).arg(brassPx).arg(steelPx)));
+
+    // Negative check: malformed empty IFCINDEXEDPOLYCURVE fails cleanly with 0 3D elements
+    const QString badPath = tmp.filePath(QStringLiteral("bad_curve.ifc"));
+    const QByteArray badData = R"(ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('Bad.ifc','2026-12-20T00:00:00',('D'),('D'),'IFC4','Test','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,1.));
+#3=IFCDIRECTION((1.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#4,$);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#9=IFCUNITASSIGNMENT((#6));
+#10=IFCPROJECT('1Bad000000000000000001',$,'Bad',$,$,$,$,(#5),#9);
+#11=IFCLOCALPLACEMENT($,#4);
+#12=IFCSITE('1Bad000000000000000002',$,'S',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);
+#13=IFCRELAGGREGATES('1Bad000000000000000003',$,$,$,#10,(#12));
+#20=IFCCARTESIANPOINTLIST2D(());
+#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);
+#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Empty',#21);
+#25=IFCEXTRUDEDAREASOLID(#22,#4,#2,10.);
+#26=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#25));
+#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));
+#28=IFCBUILDINGELEMENTPROXY('1Bad000000000000000004',$,'BadPart',$,$,#11,#27,'01',.USERDEFINED.);
+#16=IFCRELCONTAINEDINSPATIALSTRUCTURE('1Bad000000000000000005',$,$,$,(#28),#12);
+ENDSEC;
+END-ISO-10303-21;
+)";
+    {
+        QFile bf(badPath);
+        QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bf.write(badData);
+    }
+    AiIfc3dScene badScene;
+    QString badErr;
+    QVERIFY(!badScene.loadFromIfcFile(badPath, &badErr));
+    QVERIFY(!badErr.isEmpty());
 }
 
 QTEST_MAIN(tst_AiEng)
