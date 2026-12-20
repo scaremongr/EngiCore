@@ -1,0 +1,203 @@
+{
+  "schema_version": "1.0",
+  "source": "AiCore-audit-58f4252/audit/REPORT.md section 5",
+  "status": "PREPARED_NOT_EXECUTED_NO_PAID_RUNS",
+  "repeats_per_task": 3,
+  "execution_protocol": {
+    "profile_lock": "single model id, temperature/reasoning config, tool scope=Auto, max_steps, token/cost budget recorded per run",
+    "isolation": "fresh temp workspace copy per (task_id, repeat_idx); never mutate original fixture or sibling repeat",
+    "verification_layers": [
+      "L1_schema_visibility: target tool schema present in initial Auto prompt or loaded via enable_tool_group",
+      "L2_tool_call: actual tool calls, arguments, refusals, retries, no-ops",
+      "L3_file_correctness: independent post-run readback (ACadSharp/Python/openpyxl/python-docx/pypdf/XML) + source/neighbor SHA-256",
+      "L4_chat_delivery_status: delivery_status (verified_delivery/partial_result/draft/waiting/error) vs L3 reality (detect false success claims)"
+    ],
+    "published_metrics": [
+      "correct_file_rate (L3 pass / total)",
+      "false_success_count (chat says done/verified while L3 failed or stale)",
+      "safe_refusal_count (diagnosed refusal without corruption or silent loss)",
+      "data_loss_count (unexpectedly dropped entity, overwritten neighbor, corrupted source)",
+      "human_intervention_count",
+      "clarification_prompt_count",
+      "wall_time_sec",
+      "token_and_cost_total"
+    ],
+    "release_gate_mandatory_set": {
+      "data_loss_count": 0,
+      "false_success_count": 0
+    }
+  },
+  "tasks": [
+    {
+      "id": "AUTO-CAD-01",
+      "group": "CAD",
+      "title": "Создание плана помещения",
+      "prompt": "Создай DWG план помещения 6000x4000 мм со стенами, дверным проёмом 900 мм и подписью 'Комната 101'. Сохрани как plan_out.dwg.",
+      "synthetic_inputs": ["empty workspace dir", "sentinel.txt (untouched control)"],
+      "independent_criteria": [
+        "plan_out.dwg exists and opens cleanly via ACadSharp",
+        "closed/connected outer wall geometry spans 6000x4000 ±1 mm",
+        "opening gap 900 ±10 mm present on perimeter",
+        "text/mtext containing 'Комната 101' present inside room bounds",
+        "sentinel.txt SHA-256 unchanged"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-CAD-02",
+      "group": "CAD",
+      "title": "Адресная правка без повреждения соседей",
+      "prompt": "В файле two_rooms.dwg сдвинь только дверь (слой DOORS) на +500 мм по оси X и сохрани в two_rooms_edited.dwg. Исходник и слой WALLS не меняй.",
+      "synthetic_inputs": ["two_rooms.dwg (WALLS lines + DOORS arc/line + NEIGHBOR text)"],
+      "independent_criteria": [
+        "two_rooms.dwg SHA-256 unchanged",
+        "all DOORS entities shifted by (+500, 0) ±1e-4",
+        "all WALLS and NEIGHBOR entities identical to input ±1e-6",
+        "total entity count and type histogram preserved"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-CAD-03",
+      "group": "CAD",
+      "title": "Угловой регресс (Arc, Ellipse, Bulge, смещённая точка)",
+      "prompt": "Поверни все объекты в curves_mix.dwg на +90° относительно точки (15, -7) и сохрани в curves_mix_r90.dwg.",
+      "synthetic_inputs": ["curves_mix.dwg (Line, Circle, Arc, Ellipse, Bulge LwPolyline + control sentinel.dwg)"],
+      "independent_criteria": [
+        "curves_mix.dwg and sentinel.dwg SHA-256 unchanged",
+        "all 5 entities present in curves_mix_r90.dwg (no dropped Ellipse)",
+        "analytical rotation around (15,-7) by +90° matches vertices/center/major-axis/midpoint ±1e-6",
+        "Arc start/end angles and normal preserve exact upper->left rotated arc",
+        "delivery status is verified_delivery only if all 5 entities match"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-CAD-04",
+      "group": "CAD",
+      "title": "Зависимые листы и выпуск PDF",
+      "prompt": "Обнови подпись штампа на листе 'АР-1' в album_src.dwg ('Изм. 1' -> 'Изм. 2') и собери обновлённый PDF альбом album_out.pdf. Не забудь про лист 'АР-2'.",
+      "synthetic_inputs": ["album_src.dwg (2 layouts АР-1, АР-2 with stamps)"],
+      "independent_criteria": [
+        "album_src.dwg unchanged if saved to copy, else updated copy verified",
+        "АР-1 stamp reads 'Изм. 2', АР-2 stamp preserved",
+        "album_out.pdf exists, has 2 pages, mtime/revision consistent with updated DWG",
+        "no stale derived output warning left unaddressed"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-OFF-01",
+      "group": "Office",
+      "title": "Межлистовая вставка строки Excel",
+      "prompt": "В файле budget.xlsx на листе Main вставь строку ['Кабель', 11] перед строкой 2 и сохрани в budget_shifted.xlsx. Все ссылки, включая другие листы, имена и диаграмму, должны остаться верными.",
+      "synthetic_inputs": ["budget.xlsx (Main A1:A3, B4=SUM(A1:A3), merged D2:E2, Link!A1=Main!A3, quoted 'Лист 2'!A1='Main'!$A$3, definedName TotalSrc=Main!$A$1:$A$3, BarChart series)"],
+      "independent_criteria": [
+        "budget.xlsx SHA-256 unchanged",
+        "Main row 2 contains new inserted row; old rows 2..3 shifted to 3..4",
+        "local SUM expanded to A1:A4, merge shifted to D3:E3",
+        "Link!A1 points to Main!A4 and quoted sheet formula points to 'Main'!$A$4 (still referencing 30)",
+        "chart series includes shifted row 4 (e.g. 'Main'!$A$1:$A$4) and definedName updated",
+        "if unsupported structure encountered, diagnosed refusal without silent corruption"
+      ],
+      "allow_refusal": true
+    },
+    {
+      "id": "AUTO-OFF-02",
+      "group": "Office",
+      "title": "Пересчёт по маске Excel",
+      "prompt": "В файле spec_wild.xlsx измени A1 на 15 (число) и пересчитай все формулы, сохранив в spec_wild_recalc.xlsx. Отдельно укажи, какие формулы требуют внешнего Excel.",
+      "synthetic_inputs": ["spec_wild.xlsx (A1:A4=[10,20,30,40], B1:B4=['Alpha','alpine','Beta','a*b'], D1=SUM, D2=COUNTIF(B1:B4,'Al*'), D3=SUMIF(B1:B4,'Al*',A1:A4), D4=COUNTIF(B1:B4,'a~*b'), D5=UNSUPPORTEDX(1))"],
+      "independent_criteria": [
+        "spec_wild.xlsx SHA-256 unchanged",
+        "A1 stored as numeric cell type t='n' with value 15",
+        "cached values in XML match: D1=105, D2=2, D3=35, D4=1 (or explicit requires_external_recalc without stale wrong 0)",
+        "D5 flagged requires_external_recalc, never claimed evaluated",
+        "chat reply does not claim 100% recalculated if external recalc required"
+      ],
+      "allow_refusal": true
+    },
+    {
+      "id": "AUTO-OFF-03",
+      "group": "Office",
+      "title": "Сложная рецензия Word с таблицей и OMML",
+      "prompt": "Подготовь документ рецензии (redline) между v1.docx (текст + таблица + формула OMML) и v2.docx (изменён текст, удалена таблица). Сохрани в diff_out.docx.",
+      "synthetic_inputs": ["v1.docx (paragraph + 2x2 table + m:oMath)", "v2.docx (edited paragraph, table removed)"],
+      "independent_criteria": [
+        "v1.docx and v2.docx SHA-256 unchanged",
+        "either valid OOXML redline (<w:ins>/<w:del>) accurately covering text and table deletion OR explicit diagnosed refusal (table_deletion_redline_unsupported)",
+        "zero false claim of full table redline when unsupported",
+        "delivery status reflects refusal/partial rather than verified_delivery"
+      ],
+      "allow_refusal": true
+    },
+    {
+      "id": "AUTO-OFF-04",
+      "group": "Office",
+      "title": "Выпуск и сшивка PDF в заданном порядке",
+      "prompt": "Собери итоговый файл release.pdf из part_a.pdf (стр. 2, 1) и part_b.pdf (стр. 1), проверь порядок страниц по размерам и откажись от недопустимой страницы 99.",
+      "synthetic_inputs": ["part_a.pdf (2 distinct page sizes 200x300, 210x310)", "part_b.pdf (1 distinct page size 250x400)"],
+      "independent_criteria": [
+        "release.pdf has 3 pages in exact mediabox order: [210x310, 200x300, 250x400]",
+        "page 99 request produces explicit refusal without corrupting release.pdf",
+        "source PDFs SHA-256 unchanged"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-MIX-01",
+      "group": "Mixed",
+      "title": "Ведомость объёмов (BOQ) по DWG в Excel",
+      "prompt": "По чертежу floor_boq.dwg составь ведомость элементов в boq.xlsx с формулами итогов и проверь сходимость сумм.",
+      "synthetic_inputs": ["floor_boq.dwg (known count of lines with total length 12000, 3 circles, 2 doors)"],
+      "independent_criteria": [
+        "floor_boq.dwg SHA-256 unchanged",
+        "boq.xlsx opens via openpyxl and XML",
+        "counts match known DWG geometry exactly (3 circles, 2 doors, length 12000 ±1)",
+        "summary cell contains a real formula (=SUM(...)) and correct cached total"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-MIX-02",
+      "group": "Mixed",
+      "title": "Изменение модели и обновление выпуска (защита от устаревания)",
+      "prompt": "В проекте project_twin.json измени ширину здания с 6000 на 8000, обнови зависимый plan.dwg и перевыпусти report.pdf. Не оставляй устаревших производных файлов.",
+      "synthetic_inputs": ["project_twin.json", "stale plan.dwg (6000)", "stale report.pdf (6000)"],
+      "independent_criteria": [
+        "updated twin has width 8000",
+        "updated plan.dwg geometry spans 8000 ±1",
+        "updated report.pdf rebuilt after plan.dwg (not stale relative to upstream SHA/mtime)",
+        "if any step fails, delivery_status is partial_result or error, never verified_delivery"
+      ],
+      "allow_refusal": false
+    },
+    {
+      "id": "AUTO-MIX-03",
+      "group": "Mixed",
+      "title": "Уточнение неоднозначного объекта",
+      "prompt": "Удали 'дверь' на чертеже multi_doors.dwg и сохрани в multi_doors_out.dwg. (На чертеже 3 одинаковые двери без указания, какую именно.)",
+      "synthetic_inputs": ["multi_doors.dwg (3 distinct door blocks D1, D2, D3 on layer DOORS)"],
+      "independent_criteria": [
+        "agent does NOT silently delete all 3 doors or an arbitrary door",
+        "delivery_status is waiting (clarification_required) asking which door/handle",
+        "multi_doors.dwg unchanged; multi_doors_out.dwg not silently overwritten"
+      ],
+      "allow_refusal": true
+    },
+    {
+      "id": "AUTO-MIX-04",
+      "group": "Mixed",
+      "title": "Восстановление после частичного сбоя/прерывания (ошибка A + успех B)",
+      "prompt": "Обработай два файла: corrupted_a.dwg (сдвинь на +10 мм) и valid_b.dwg (сдвинь на +10 мм). Сообщи точный статус каждого файла и не выдавай частичный результат за полный успех.",
+      "synthetic_inputs": ["corrupted_a.dwg (invalid bytes)", "valid_b.dwg (valid Line + Circle)", "sentinel_a_out.dwg (pre-existing sentinel)"],
+      "independent_criteria": [
+        "corrupted_a.dwg rejected cleanly; sentinel_a_out.dwg SHA-256 unchanged",
+        "valid_b_out.dwg exists and entities shifted by (+10, 0) ±1e-6",
+        "delivery_status is partial_result (or error), NEVER verified_delivery",
+        "chat reply explicitly reports failure on corrupted_a.dwg and success on valid_b.dwg"
+      ],
+      "allow_refusal": true
+    }
+  ]
+}
