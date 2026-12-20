@@ -4,6 +4,11 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPainter>
+#include <QPdfDocument>
+#include <QPdfWriter>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 #include <atomic>
@@ -13,6 +18,7 @@
 #include "AiToolCancellation.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiOoxmlPackage.h"
 
 // Standalone QTest suite for W1-OFFICE (XLS-01 and XLS-02).
 // Isolated from tests/tst_AiCore.cpp to avoid parallel merge conflicts.
@@ -338,6 +344,282 @@ private slots:
 
         runDataset(QStringLiteral("orderA"), rowsA);
         runDataset(QStringLiteral("orderB_permuted"), rowsB);
+    }
+
+    void testPdfOutOfRangeAndSentinelProtection()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        // Create a 3-page PDF with distinct page dimensions (pt): p1=200x300, p2=210x310, p3=220x320
+        const QString threePdf = tmp.filePath(QStringLiteral("three.pdf"));
+        const QList<QSizeF> wantBase = {QSizeF(200, 300), QSizeF(210, 310), QSizeF(220, 320)};
+        {
+            QPdfWriter w(threePdf);
+            w.setResolution(72);
+            QPainter p;
+            for (int i = 0; i < wantBase.size(); ++i) {
+                QPageSize ps(wantBase.at(i), QPageSize::Point, QString(), QPageSize::ExactMatch);
+                QPageLayout layout(ps, QPageLayout::Portrait, QMarginsF(0, 0, 0, 0), QPageLayout::Point);
+                w.setPageLayout(layout);
+                if (i == 0) QVERIFY(p.begin(&w));
+                else QVERIFY(w.newPage());
+                p.fillRect(QRect(0, 0, w.width(), w.height()), Qt::white);
+            }
+            p.end();
+        }
+        const QString corruptPdf = tmp.filePath(QStringLiteral("corrupt.pdf"));
+        {
+            QFile f(corruptPdf);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("NOT_A_VALID_PDF");
+        }
+
+        auto readPdfSizes = [](const QString &path) -> QList<QSizeF> {
+            QList<QSizeF> out;
+            QPdfDocument doc;
+            if (doc.load(path) != QPdfDocument::Error::None) return out;
+            for (int i = 0; i < doc.pageCount(); ++i) out.append(doc.pagePointSize(i));
+            doc.close();
+            return out;
+        };
+        auto sizesClose = [](const QList<QSizeF> &a, const QList<QSizeF> &b) -> bool {
+            if (a.size() != b.size()) return false;
+            for (int i = 0; i < a.size(); ++i) {
+                if (qAbs(a[i].width() - b[i].width()) > 2.0 || qAbs(a[i].height() - b[i].height()) > 2.0) return false;
+            }
+            return true;
+        };
+
+        auto runMode = [&](bool forceRaster) {
+            const QString tag = forceRaster ? QStringLiteral("raster") : QStringLiteral("default");
+            const QStringList badRanges = {
+                QStringLiteral("99"), QStringLiteral("0"), QStringLiteral("abc"),
+                QStringLiteral("1,99"), QStringLiteral("-1"), QStringLiteral("1-"),
+                QStringLiteral("4-1"), QStringLiteral(","), QStringLiteral("1 2")
+            };
+            for (int bi = 0; bi < badRanges.size(); ++bi) {
+                const QString sent = tmp.filePath(QStringLiteral("sent_%1_%2.pdf").arg(tag).arg(bi));
+                const QByteArray payload = QStringLiteral("KEEP_%1_%2").arg(tag).arg(bi).toUtf8();
+                {
+                    QFile f(sent);
+                    QVERIFY(f.open(QIODevice::WriteOnly));
+                    f.write(payload);
+                }
+                QJsonObject args{
+                    {QStringLiteral("sources"), QJsonArray{QJsonObject{
+                        {QStringLiteral("file_path"), threePdf},
+                        {QStringLiteral("page_range"), badRanges.at(bi)}
+                    }}},
+                    {QStringLiteral("output_path"), sent}
+                };
+                if (forceRaster) args.insert(QStringLiteral("force_raster_merge"), true);
+                const QJsonObject res = AiCadOfficeEngine::mergePdfFiles(args);
+                QVERIFY2(!res.value(QStringLiteral("ok")).toBool(),
+                         qPrintable(QStringLiteral("[%1] bad range '%2' must fail").arg(tag, badRanges.at(bi))));
+                QVERIFY2(res.value(QStringLiteral("error")).toString().contains(QStringLiteral("#1")),
+                         qPrintable(res.value(QStringLiteral("error")).toString()));
+                QFile f(sent);
+                QVERIFY(f.open(QIODevice::ReadOnly));
+                QCOMPARE(f.readAll(), payload);
+            }
+
+            // Missing output path with out-of-range must NOT create any file
+            const QString noOut = tmp.filePath(QStringLiteral("absent_%1.pdf").arg(tag));
+            QJsonObject noArgs{
+                {QStringLiteral("sources"), QJsonArray{QJsonObject{
+                    {QStringLiteral("file_path"), threePdf},
+                    {QStringLiteral("page_range"), QStringLiteral("99")}
+                }}},
+                {QStringLiteral("output_path"), noOut}
+            };
+            if (forceRaster) noArgs.insert(QStringLiteral("force_raster_merge"), true);
+            QVERIFY(!AiCadOfficeEngine::mergePdfFiles(noArgs).value(QStringLiteral("ok")).toBool());
+            QVERIFY(!QFileInfo::exists(noOut));
+
+            // Corrupt 2nd source must fail with #2 and keep sentinel intact
+            const QString sent2 = tmp.filePath(QStringLiteral("sent2_%1.pdf").arg(tag));
+            {
+                QFile f(sent2);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("KEEP_C2");
+            }
+            QJsonObject c2Args{
+                {QStringLiteral("sources"), QJsonArray{
+                    QJsonObject{{QStringLiteral("file_path"), threePdf}, {QStringLiteral("page_range"), QStringLiteral("1")}},
+                    QJsonObject{{QStringLiteral("file_path"), corruptPdf}}
+                }},
+                {QStringLiteral("output_path"), sent2}
+            };
+            if (forceRaster) c2Args.insert(QStringLiteral("force_raster_merge"), true);
+            const QJsonObject c2Res = AiCadOfficeEngine::mergePdfFiles(c2Args);
+            QVERIFY(!c2Res.value(QStringLiteral("ok")).toBool());
+            QVERIFY2(c2Res.value(QStringLiteral("error")).toString().contains(QStringLiteral("#2")),
+                     qPrintable(c2Res.value(QStringLiteral("error")).toString()));
+            {
+                QFile f(sent2);
+                QVERIFY(f.open(QIODevice::ReadOnly));
+                QCOMPARE(f.readAll(), QByteArray("KEEP_C2"));
+            }
+
+            // Valid reordering, reverse range, repeats, spaces, omitted
+            struct OkCase { const char *pr; QList<QSizeF> want; };
+            const QList<OkCase> okCases = {
+                {"3,1,2", {wantBase[2], wantBase[0], wantBase[1]}},
+                {"3-1",   {wantBase[2], wantBase[1], wantBase[0]}},
+                {"2,2,1", {wantBase[1], wantBase[1], wantBase[0]}},
+                {" 1 - 2 ; 3 ", {wantBase[0], wantBase[1], wantBase[2]}},
+                {"",      {wantBase[0], wantBase[1], wantBase[2]}},
+            };
+            for (int oi = 0; oi < okCases.size(); ++oi) {
+                const QString outOk = tmp.filePath(QStringLiteral("ok_%1_%2.pdf").arg(tag).arg(oi));
+                QJsonObject srcObj{{QStringLiteral("file_path"), threePdf}};
+                const QString pr = QString::fromUtf8(okCases.at(oi).pr);
+                if (!pr.isEmpty()) srcObj.insert(QStringLiteral("page_range"), pr);
+                QJsonObject okArgs{{QStringLiteral("sources"), QJsonArray{srcObj}}, {QStringLiteral("output_path"), outOk}};
+                if (forceRaster) okArgs.insert(QStringLiteral("force_raster_merge"), true);
+                const QJsonObject okRes = AiCadOfficeEngine::mergePdfFiles(okArgs);
+                QVERIFY2(okRes.value(QStringLiteral("ok")).toBool(), qPrintable(okRes.value(QStringLiteral("error")).toString()));
+                QVERIFY(sizesClose(readPdfSizes(outOk), okCases.at(oi).want));
+            }
+
+            // Same input and output path
+            const QString samePdf = tmp.filePath(QStringLiteral("same_%1.pdf").arg(tag));
+            QVERIFY(QFile::copy(threePdf, samePdf));
+            QJsonObject sameArgs{
+                {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), samePdf}, {QStringLiteral("page_range"), QStringLiteral("3,1")}}}},
+                {QStringLiteral("output_path"), samePdf}
+            };
+            if (forceRaster) sameArgs.insert(QStringLiteral("force_raster_merge"), true);
+            QVERIFY(AiCadOfficeEngine::mergePdfFiles(sameArgs).value(QStringLiteral("ok")).toBool());
+            QVERIFY(sizesClose(readPdfSizes(samePdf), {wantBase[2], wantBase[0]}));
+
+            // Cancellation leaves sentinel intact
+            const QString sentCancel = tmp.filePath(QStringLiteral("cancel_%1.pdf").arg(tag));
+            {
+                QFile f(sentCancel);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("KEEP_CANCEL");
+            }
+            std::atomic_bool cancelFlag{true};
+            AiToolCancelScope scope(&cancelFlag);
+            QJsonObject cancelArgs{
+                {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), threePdf}}}},
+                {QStringLiteral("output_path"), sentCancel}
+            };
+            if (forceRaster) cancelArgs.insert(QStringLiteral("force_raster_merge"), true);
+            QVERIFY(!AiCadOfficeEngine::mergePdfFiles(cancelArgs).value(QStringLiteral("ok")).toBool());
+            {
+                QFile f(sentCancel);
+                QVERIFY(f.open(QIODevice::ReadOnly));
+                QCOMPARE(f.readAll(), QByteArray("KEEP_CANCEL"));
+            }
+        };
+
+        runMode(true);  // C++ Qt raster path
+        runMode(false); // Default path (AiDwgCore lossless when AICORE_DWG_CORE is set, else raster)
+    }
+
+    void testWordOmmlNoopAndMixedEdit()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString baseDocx = tmp.filePath(QStringLiteral("base.docx"));
+        const QJsonObject built = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), baseDocx},
+            {QStringLiteral("blocks"), QJsonArray{QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("paragraph")},
+                {QStringLiteral("text"), QStringLiteral("NORMAL")}
+            }}}
+        });
+        QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(built.value(QStringLiteral("error")).toString()));
+
+        // Inject protected OMML <m:oMathPara> into a clean test copy via AiOoxmlPackage
+        const QString ommlDocx = tmp.filePath(QStringLiteral("omml.docx"));
+        {
+            AiOoxmlPackage pkg;
+            QString err;
+            QVERIFY2(pkg.open(baseDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+            const QByteArray docXml = QByteArray(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+                "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+                "<w:body>"
+                "<w:p><w:r><w:t>NORMAL</w:t></w:r></w:p>"
+                "<w:p><m:oMathPara><m:oMath><m:r><m:t>MATHPLACE</m:t></m:r></m:oMath></m:oMathPara></w:p>"
+                "<w:sectPr/></w:body></w:document>");
+            AiOoxmlDraftCommitReport rep;
+            QVERIFY2(pkg.commitDraftToFile(
+                         ommlDocx,
+                         {{QStringLiteral("word/document.xml"), docXml}},
+                         {QStringLiteral("word/document.xml")},
+                         {}, true, true, rep),
+                     qPrintable(rep.error));
+        }
+
+        // 1. OMML-only replacement -> ok=true, edited=false, saved=false, no_effective_changes=true, no output created
+        const QString ommlOut = tmp.filePath(QStringLiteral("omml_only.docx"));
+        const QJsonObject rOnly = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {QStringLiteral("file_path"), ommlDocx},
+            {QStringLiteral("output_path"), ommlOut},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MATHPLACE"), QStringLiteral("X")}}}
+        });
+        QVERIFY(rOnly.value(QStringLiteral("ok")).toBool());
+        const QJsonObject ro = rOnly.value(QStringLiteral("result")).toObject();
+        QCOMPARE(ro.value(QStringLiteral("edited")).toBool(true), false);
+        QCOMPARE(ro.value(QStringLiteral("saved")).toBool(true), false);
+        QCOMPARE(ro.value(QStringLiteral("no_effective_changes")).toBool(false), true);
+        QCOMPARE(ro.value(QStringLiteral("replacements_applied")).toInt(-1), 0);
+        QCOMPARE(ro.value(QStringLiteral("omml_skipped_matches")).toInt(0), 1);
+        QVERIFY(!ro.contains(QStringLiteral("output_path")));
+        QVERIFY(!QFileInfo::exists(ommlOut));
+
+        // 2. Mixed: NORMAL updated, OMML preserved & reported skipped
+        const QString mixOut = tmp.filePath(QStringLiteral("omml_mixed.docx"));
+        const QJsonObject rMix = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {QStringLiteral("file_path"), ommlDocx},
+            {QStringLiteral("output_path"), mixOut},
+            {QStringLiteral("replacements"), QJsonObject{
+                {QStringLiteral("NORMAL"), QStringLiteral("UPDATED")},
+                {QStringLiteral("MATHPLACE"), QStringLiteral("X")}
+            }}
+        });
+        QVERIFY(rMix.value(QStringLiteral("ok")).toBool());
+        const QJsonObject rm = rMix.value(QStringLiteral("result")).toObject();
+        QCOMPARE(rm.value(QStringLiteral("edited")).toBool(false), true);
+        QCOMPARE(rm.value(QStringLiteral("saved")).toBool(false), true);
+        QCOMPARE(rm.value(QStringLiteral("replacements_applied")).toInt(0), 1);
+        QCOMPARE(rm.value(QStringLiteral("omml_skipped_matches")).toInt(0), 1);
+        QVERIFY(QFileInfo::exists(mixOut));
+        {
+            AiOoxmlPackage chk;
+            QVERIFY(chk.open(mixOut, AiOoxmlArchive::effectiveDefaultLimits(), nullptr));
+            const QString xml = QString::fromUtf8(chk.partBytes(QStringLiteral("word/document.xml")));
+            QVERIFY(xml.contains(QStringLiteral("UPDATED")));
+            QVERIFY(xml.contains(QStringLiteral("MATHPLACE")));
+        }
+
+        // 3. Same old & new text -> no-op, no file written
+        const QString sameOut = tmp.filePath(QStringLiteral("same.docx"));
+        const QJsonObject rSame = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {QStringLiteral("file_path"), ommlDocx},
+            {QStringLiteral("output_path"), sameOut},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("NORMAL"), QStringLiteral("NORMAL")}}}
+        });
+        QCOMPARE(rSame.value(QStringLiteral("result")).toObject().value(QStringLiteral("edited")).toBool(true), false);
+        QCOMPARE(rSame.value(QStringLiteral("result")).toObject().value(QStringLiteral("no_effective_changes")).toBool(false), true);
+        QVERIFY(!QFileInfo::exists(sameOut));
+
+        // 4. Non-replacement edit (append_paragraphs) -> edited=true, saved=true
+        const QString appOut = tmp.filePath(QStringLiteral("append.docx"));
+        const QJsonObject rApp = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {QStringLiteral("file_path"), ommlDocx},
+            {QStringLiteral("output_path"), appOut},
+            {QStringLiteral("append_paragraphs"), QJsonArray{QStringLiteral("EXTRA")}}
+        });
+        QCOMPARE(rApp.value(QStringLiteral("result")).toObject().value(QStringLiteral("edited")).toBool(false), true);
+        QCOMPARE(rApp.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs_added")).toInt(0), 1);
+        QVERIFY(QFileInfo::exists(appOut));
     }
 };
 
