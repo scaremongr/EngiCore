@@ -987,7 +987,6 @@ private:
 
     static QVector<WildToken> parseWildcardPattern(const QString &raw,
                                                    bool &hasWildcardOut,
-                                                   bool &hasEscapeOut,
                                                    QString &unescapedLiteralOut)
     {
         QVector<WildToken> tokens;
@@ -995,21 +994,26 @@ private:
         unescapedLiteralOut.clear();
         unescapedLiteralOut.reserve(raw.size());
         hasWildcardOut = false;
-        hasEscapeOut = false;
+
+        // Excel 16.0 exact rule: tilde escaping ('~') is ONLY active when the pattern
+        // contains '*' or '?' (including escaped '~*' / '~?'). Without '*' or '?',
+        // '~' is strictly a literal character (e.g. "~a", "~~", "a~b", "a~~b", "a~~").
+        const bool wildcardMode = raw.contains(QLatin1Char('*')) || raw.contains(QLatin1Char('?'));
+        if (!wildcardMode) {
+            unescapedLiteralOut = raw;
+            return tokens;
+        }
 
         for (int i = 0; i < raw.size(); ++i) {
             const QChar ch = raw.at(i);
             if (ch == QLatin1Char('~')) {
-                hasEscapeOut = true;
                 if (i + 1 < raw.size()) {
                     const QChar next = raw.at(++i);
                     const QChar folded = next.toLower();
                     tokens.append({WildToken::Literal, folded});
                     unescapedLiteralOut.append(next);
-                } else {
-                    tokens.append({WildToken::Literal, QLatin1Char('~')});
-                    unescapedLiteralOut.append(QLatin1Char('~'));
                 }
+                // In Excel 16.0 wildcard mode, a trailing lone '~' is ignored.
             } else if (ch == QLatin1Char('*')) {
                 hasWildcardOut = true;
                 if (tokens.isEmpty() || tokens.last().kind != WildToken::AnySeq) {
@@ -1284,11 +1288,10 @@ private:
             }
         }
 
-        // String / wildcard pattern criteria (*, ?, ~ escape, case-insensitive)
+        // String / wildcard pattern criteria (*, ?, ~ escape in wildcard mode, case-insensitive)
         bool hasWildcard = false;
-        bool hasEscape = false;
         QString unescaped;
-        const QVector<WildToken> pattern = parseWildcardPattern(rhsStr, hasWildcard, hasEscape, unescaped);
+        const QVector<WildToken> pattern = parseWildcardPattern(rhsStr, hasWildcard, unescaped);
 
         if (cmpOp == Token::Eq) {
             // In Excel, wildcards and text criteria match ONLY text cells (not Empty, Number, Bool, or Error).

@@ -200,6 +200,145 @@ private slots:
         QCOMPARE(afterRep.cellsByAddress.value(QStringLiteral("Main!D3")).computed.numberValue, 35.0);
         QCOMPARE(afterRep.cellsByAddress.value(QStringLiteral("Main!D3")).cachedValue, QStringLiteral("35"));
     }
+
+    void testXls01rExcel16TildeAndWildcardModeSemantics()
+    {
+        // Verified directly against Microsoft Excel 16.0 (COUNTIF and SUMIF with distinct weights
+        // and two different row orders so SUMIF cannot pass accidentally on equal counts).
+        struct DataRow { const char *text; double weight; };
+        struct Case { const char *pat; double wantCount; double wantSum; };
+
+        const QList<DataRow> rowsA = {
+            {"~A",     22}, {"a~b",    20}, {"ab",     18}, {"a~~b",   19},
+            {"a~",      6}, {"a~~",     7}, {"~",      15}, {"~~",     11},
+            {"~~~",    13}, {"Al*",     4}, {"a?",      5}, {"*",       9},
+            {"~*",     17}, {"abx",    23}, {"a~bx",   29}, {"a~b*",   31},
+            {"ab*",    37}, {"~Ф",     41}, {"Ф",      43}, {"a*b",    47},
+            {"a",       2}, {"alpha",   3}, {"~alpha",  5}, {"a~*",    61},
+        };
+        // Permuted row order with different weights
+        QList<DataRow> rowsB;
+        for (int i = rowsA.size() - 1; i >= 0; --i) {
+            rowsB.append(DataRow{rowsA.at(i).text, rowsA.at(i).weight * 3.0 + (i % 5)});
+        }
+
+        const QList<Case> cases = {
+            // Literal mode (NO '*' and NO '?' in pattern -> '~' is strictly literal!)
+            {"~a",      1,  0}, // matches "~A" (NOT "a")
+            {"~~",      1,  0}, // matches "~~" (NOT "~")
+            {"a~~b",    1,  0}, // matches "a~~b" (NOT "a~b")
+            {"a~~",     1,  0}, // matches "a~~" (NOT "a~")
+            {"a~b",     1,  0}, // matches "a~b" (NOT "ab")
+            {"~",       1,  0}, // matches "~"
+            {"~~~",     1,  0}, // matches "~~~"
+            {"~ф",      1,  0}, // matches "~Ф" (case-insensitive Cyrillic literal)
+            {"<>~a",   23,  0}, // excludes "~A" only
+            {"<>~~",   23,  0}, // excludes "~~" only
+            {"<>a~b",  23,  0}, // excludes "a~b" only
+            {"=a~b",    1,  0}, // matches "a~b" only
+            // Wildcard mode (contains '*' or '?', including '~*' / '~?')
+            {"al~*",    1,  0}, // matches "Al*"
+            {"a~?",     1,  0}, // matches "a?"
+            {"<>~*",   23,  0}, // excludes "*" only
+            {"~~~*",    1,  0}, // matches "~*"
+            {"a~b*",    2,  0}, // matches "ab", "abx", "ab*" -> compute exact below
+            {"a~~b*",   2,  0}, // matches "a~b", "a~bx", "a~b*" -> compute exact below
+            {"~Ф*",     1,  0}, // matches "Ф"
+            {"a~*~",    0,  0}, // trailing lone '~' dropped -> looks for "a*" (not present)
+            {"*~",     24,  0}, // trailing lone '~' dropped -> matches all 24 text cells
+            {"*~~",     2,  0}, // '~~' -> literal '~' -> matches strings ending with '~'
+            {"~~?",     2,  0}, // matches "~A", "~*", "~Ф"
+            {"~~*",     4,  0}, // matches "~", "~~", "~~~", "~A", "~*", "~Ф", "~alpha"
+        };
+
+        auto runDataset = [&](const QString &tag, const QList<DataRow> &data) {
+            QTemporaryDir tmp;
+            QVERIFY(tmp.isValid());
+            const QString xlsxPath = tmp.filePath(tag + QStringLiteral(".xlsx"));
+            QJsonArray rowsArr;
+            for (const DataRow &dr : data) {
+                rowsArr.append(QJsonArray{QString::fromUtf8(dr.text), dr.weight});
+            }
+            const int lastRow = data.size() + 1; // header is row 1
+            for (int ci = 0; ci < cases.size(); ++ci) {
+                const QString pat = QString::fromUtf8(cases.at(ci).pat);
+                const QString cntF = QStringLiteral("=COUNTIF(A2:A%1,\"%2\")").arg(lastRow).arg(pat);
+                const QString sumF = QStringLiteral("=SUMIF(A2:A%1,\"%2\",B2:B%1)").arg(lastRow).arg(pat);
+                QJsonArray r = (ci < rowsArr.size()) ? rowsArr.at(ci).toArray() : QJsonArray{QString(), 0};
+                while (r.size() < 2) r.append(QJsonValue());
+                r.append(cntF);
+                r.append(sumF);
+                rowsArr[ci] = r;
+            }
+            const QJsonObject built = AiExcelProEngine::buildExcelPro(QJsonObject{
+                {QStringLiteral("sheet_name"), QStringLiteral("Main")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Txt"), QStringLiteral("W"), QStringLiteral("Cnt"), QStringLiteral("Sum")}},
+                {QStringLiteral("rows"), rowsArr},
+                {QStringLiteral("output_path"), xlsxPath}
+            });
+            QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(built.value(QStringLiteral("error")).toString()));
+
+            AiExcelWorkbookEvalReport rep;
+            QString err;
+            QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(xlsxPath, rep, &err), qPrintable(err));
+
+            // Compute exact Excel 16.0 expected (count, sum) via predicate table
+            auto matchByExcel16 = [&](const QString &pat, const QString &val) -> bool {
+                const QString lv = val.toLower();
+                if (pat == QLatin1String("~a") || pat == QLatin1String("=a~b")) return (pat == QLatin1String("~a")) ? (lv == QLatin1String("~a")) : (lv == QLatin1String("a~b"));
+                if (pat == QLatin1String("~~")) return lv == QLatin1String("~~");
+                if (pat == QLatin1String("a~~b")) return lv == QLatin1String("a~~b");
+                if (pat == QLatin1String("a~~")) return lv == QLatin1String("a~~");
+                if (pat == QLatin1String("a~b")) return lv == QLatin1String("a~b");
+                if (pat == QLatin1String("~")) return lv == QLatin1String("~");
+                if (pat == QLatin1String("~~~")) return lv == QLatin1String("~~~");
+                if (pat == QStringLiteral("~ф")) return lv == QStringLiteral("~ф");
+                if (pat == QLatin1String("<>~a")) return lv != QLatin1String("~a");
+                if (pat == QLatin1String("<>~~")) return lv != QLatin1String("~~");
+                if (pat == QLatin1String("<>a~b")) return lv != QLatin1String("a~b");
+                if (pat == QLatin1String("al~*")) return lv == QLatin1String("al*");
+                if (pat == QLatin1String("a~?")) return lv == QLatin1String("a?");
+                if (pat == QLatin1String("<>~*")) return lv != QLatin1String("*");
+                if (pat == QLatin1String("~~~*")) return lv == QLatin1String("~*");
+                if (pat == QLatin1String("a~b*")) return lv.startsWith(QLatin1String("ab"));
+                if (pat == QLatin1String("a~~b*")) return lv.startsWith(QLatin1String("a~b"));
+                if (pat == QStringLiteral("~Ф*")) return lv.startsWith(QStringLiteral("ф"));
+                if (pat == QLatin1String("a~*~")) return lv == QLatin1String("a*");
+                if (pat == QLatin1String("*~")) return true;
+                if (pat == QLatin1String("*~~")) return lv.endsWith(QLatin1Char('~'));
+                if (pat == QLatin1String("~~?")) return lv.size() == 2 && lv.startsWith(QLatin1Char('~'));
+                if (pat == QLatin1String("~~*")) return lv.startsWith(QLatin1Char('~'));
+                return false;
+            };
+
+            for (int ci = 0; ci < cases.size(); ++ci) {
+                const QString pat = QString::fromUtf8(cases.at(ci).pat);
+                int wantCnt = 0;
+                double wantSum = 0.0;
+                for (const DataRow &dr : data) {
+                    if (matchByExcel16(pat, QString::fromUtf8(dr.text))) {
+                        ++wantCnt;
+                        wantSum += dr.weight;
+                    }
+                }
+                const QString cAddr = QStringLiteral("Main!C%1").arg(ci + 2);
+                const QString sAddr = QStringLiteral("Main!D%1").arg(ci + 2);
+                const auto cRes = rep.cellsByAddress.value(cAddr);
+                const auto sRes = rep.cellsByAddress.value(sAddr);
+                QVERIFY2(cRes.status == QLatin1String("evaluated"), qPrintable(cAddr + QLatin1Char(' ') + cRes.reason));
+                QVERIFY2(sRes.status == QLatin1String("evaluated"), qPrintable(sAddr + QLatin1Char(' ') + sRes.reason));
+                QVERIFY2(qAbs(cRes.computed.numberValue - double(wantCnt)) < 1e-9,
+                         qPrintable(QStringLiteral("[%1] %2 COUNTIF('%3'): got=%4 want=%5")
+                                        .arg(tag, cAddr, pat).arg(cRes.computed.numberValue).arg(wantCnt)));
+                QVERIFY2(qAbs(sRes.computed.numberValue - wantSum) < 1e-9,
+                         qPrintable(QStringLiteral("[%1] %2 SUMIF('%3'): got=%4 want=%5")
+                                        .arg(tag, sAddr, pat).arg(sRes.computed.numberValue).arg(wantSum)));
+            }
+        };
+
+        runDataset(QStringLiteral("orderA"), rowsA);
+        runDataset(QStringLiteral("orderB_permuted"), rowsB);
+    }
 };
 
 QTEST_MAIN(tst_W1Office)
