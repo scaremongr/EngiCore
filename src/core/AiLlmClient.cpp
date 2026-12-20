@@ -2,6 +2,7 @@
 #include "AiCliSubscriptionBackend.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
+#include "AiWebTools.h"
 
 #include <QCryptographicHash>
 #include <QElapsedTimer>
@@ -1285,6 +1286,11 @@ void AiLlmClient::sendChat(const AiProviderProfile &profile,
     if (!boundary.allowed) {
         emit chatFinished(AiLlmResponse{false, boundary.blockReason, {}, {}, {}, {}});
         return;
+    }
+
+    const QString purpose = options.requestPurpose.trimmed().toLower();
+    if (purpose.isEmpty() || purpose == QLatin1String("chat") || purpose == QLatin1String("eval")) {
+        AiWebTools::setActiveLlmProfile(profile);
     }
 
     if (mChatTransportOverride) {

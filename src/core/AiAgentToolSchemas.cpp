@@ -935,15 +935,17 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "web_search",
-        "OPTIONAL on-demand tool: call ONLY when the user asks to verify current RF building norms (ГОСТ, СП, СНиП, ПП РФ, ФЗ) online, check equipment datasheets/catalogs, look up public technical facts, or search public web resources. Set search_type='images' (or use search_web_images directly) to find reference photos/diagrams/silhouettes! STRICT PRIVACY RULE: NEVER include confidential project names, addresses, customer names, contract numbers, or personal data in queries.",
+        "OPTIONAL on-demand tool: call ONLY when the user asks to verify current RF building norms (ГОСТ, СП, СНиП, ПП РФ, ФЗ) online, check equipment datasheets/catalogs, look up public technical facts, or search public web resources. Prefer passing `queries` (1–5 parallel queries merged without duplicates) when checking a norm or topic from multiple angles. Set search_type='images' (or use search_web_images directly) to find reference photos/diagrams/silhouettes! STRICT PRIVACY RULE: NEVER include confidential project names, addresses, customer names, contract numbers, or personal data in queries.",
         true, "web",
         QJsonObject{
-            {"query", propString("Generic public search query, e.g. '\"СП 60.13330.2020\" действующий изменения' or 'Wilo CronoLine IL 50/160 характеристики'.")},
+            {"query", propString("Single public search query, e.g. '\"СП 60.13330.2020\" действующий изменения' or 'Wilo CronoLine IL 50/160 характеристики'.")},
+            {"queries", propArray("Optional batch of 1–5 public search queries to run in parallel and merge (preferred when checking a norm/topic from multiple angles).", itemStr())},
             {"search_type", propEnum("Optional search mode: 'web' (default text/normative search) or 'images' (reference images/diagrams).", {"web", "images"})},
             {"site", propString("Optional domain restriction, e.g. 'docs.cntd.ru' or 'minstroyrf.gov.ru'.")},
-            {"max_results", propInt("Max search results (default 6, max 15).")}
+            {"max_results", propInt("Max search results (default 6, max 15).")},
+            {"allow_wikipedia_fallback", propBool("Explicitly allow Wikipedia encyclopedia fallback if free DuckDuckGo/Bing search is blocked (default false).")}
         },
-        {"query"}));
+        {}));
 
     tools.append(makeToolDef(
         "search_web_images",

@@ -30,6 +30,7 @@ private:
 namespace AiToolCancellation
 {
     AICORE_EXPORT bool isCancelled();
+    AICORE_EXPORT std::atomic_bool *currentFlag();
     AICORE_EXPORT AiProcWaitResult waitForProcess(QProcess &proc, int timeoutMs);
     AICORE_EXPORT AiProcWaitResult waitForSemaphore(QSemaphore &sem, int timeoutMs);
 }

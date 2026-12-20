@@ -31,7 +31,9 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -39,6 +41,7 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QThread>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -356,6 +359,9 @@ QJsonObject AiSettingsDialog::exportConfigToJson(const AiSettingsData &data, boo
     if (includeSecrets && !data.webSearch.apiKey.isEmpty()) {
         webObj.insert("api_key", data.webSearch.apiKey);
     }
+    if (!data.webSearch.folderId.trimmed().isEmpty()) {
+        webObj.insert("folder_id", data.webSearch.folderId.trimmed());
+    }
     webObj.insert("custom_endpoint", data.webSearch.customEndpoint);
     webObj.insert("allowed_domains", data.webSearch.allowedDomains);
     webObj.insert("ignore_ssl_errors", data.webSearch.ignoreSslErrors);
@@ -466,6 +472,7 @@ AiSettingsData AiSettingsDialog::importConfigFromJson(const QJsonObject &obj, co
         if (wo.contains("api_key") && !wo.value("api_key").toString().trimmed().isEmpty()) {
             out.webSearch.apiKey = wo.value("api_key").toString().trimmed();
         }
+        if (wo.contains("folder_id")) out.webSearch.folderId = wo.value("folder_id").toString().trimmed();
         if (wo.contains("custom_endpoint")) out.webSearch.customEndpoint = wo.value("custom_endpoint").toString().trimmed();
         if (wo.contains("allowed_domains")) out.webSearch.allowedDomains = wo.value("allowed_domains").toString().trimmed();
         if (wo.contains("ignore_ssl_errors")) out.webSearch.ignoreSslErrors = wo.value("ignore_ssl_errors").toBool(out.webSearch.ignoreSslErrors);
@@ -1329,12 +1336,16 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     webForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
     auto *webProviderCombo = new QComboBox(webGroup);
-    webProviderCombo->addItem(tr("Авто: DuckDuckGo + Bing (бесплатно, без API-ключа)"), QStringLiteral("duckduckgo"));
+    webProviderCombo->addItem(tr("Serper.dev — Google Search API (рекомендуется для ГОСТ/СП)"), QStringLiteral("serper"));
     webProviderCombo->addItem(tr("Tavily Search API (высокая точность)"), QStringLiteral("tavily"));
     webProviderCombo->addItem(tr("Brave Search API"), QStringLiteral("brave"));
+    webProviderCombo->addItem(tr("Yandex Search API v2 (РФ / нормативы)"), QStringLiteral("yandex"));
     webProviderCombo->addItem(tr("SearXNG (корпоративный инстанс)"), QStringLiteral("searxng"));
+    webProviderCombo->addItem(tr("Через активного провайдера LLM (Gemini / OpenAI / Claude / OpenRouter)"), QStringLiteral("llm_native"));
+    webProviderCombo->addItem(tr("DuckDuckGo + Bing (бесплатно, часто блокируется)"), QStringLiteral("duckduckgo"));
     {
         int idx = webProviderCombo->findData(mData.webSearch.provider.toLower());
+        if (idx < 0) idx = webProviderCombo->findData(QStringLiteral("duckduckgo"));
         if (idx < 0) idx = 0;
         webProviderCombo->setCurrentIndex(idx);
     }
@@ -1343,30 +1354,65 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *webKeyEdit = new QLineEdit(mData.webSearch.apiKey, webGroup);
     webKeyEdit->setEchoMode(QLineEdit::Password);
     auto *webUrlEdit = new QLineEdit(mData.webSearch.customEndpoint, webGroup);
-    webUrlEdit->setPlaceholderText(QStringLiteral("https://searxng.company.local/search"));
+    webUrlEdit->setPlaceholderText(QStringLiteral("https://searxng.company.local"));
+    auto *webFolderIdEdit = new QLineEdit(mData.webSearch.folderId, webGroup);
+    webFolderIdEdit->setPlaceholderText(QStringLiteral("b1g... (Folder ID Яндекс Облака)"));
+    auto *webFolderLabel = new QLabel(tr("Folder ID:"), webGroup);
 
     auto *webCredRow = new QHBoxLayout();
     webCredRow->setContentsMargins(0, 0, 0, 0);
     webCredRow->addWidget(webKeyEdit, 1);
     webCredRow->addWidget(webUrlEdit, 1);
 
-    auto updateWebProviderFields = [webProviderCombo, webCredLabel, webKeyEdit, webUrlEdit]() {
+    auto *webHintLabel = new QLabel(webGroup);
+    webHintLabel->setWordWrap(true);
+    webHintLabel->setStyleSheet(QStringLiteral("color: #6b7280; font-size: 11px;"));
+
+    auto updateWebProviderFields = [webProviderCombo, webCredLabel, webKeyEdit, webUrlEdit, webFolderLabel, webFolderIdEdit, webHintLabel]() {
         const QString prov = webProviderCombo->currentData().toString();
+        webFolderLabel->setVisible(false);
+        webFolderIdEdit->setVisible(false);
         if (prov == QLatin1String("duckduckgo")) {
             webCredLabel->setVisible(false);
             webKeyEdit->setVisible(false);
             webUrlEdit->setVisible(false);
+            webHintLabel->setText(tr("Бесплатный парсинг без ключа часто блокируется антиботом (HTTP 202/403). Тихая подмена на Wikipedia отключена — при блокировке вернётся честная ошибка."));
+        } else if (prov == QLatin1String("llm_native")) {
+            webCredLabel->setVisible(false);
+            webKeyEdit->setVisible(false);
+            webUrlEdit->setVisible(false);
+            webHintLabel->setText(tr("Использует встроенный веб-поиск активного API-профиля (Google Gemini, OpenAI, Anthropic Claude или OpenRouter). Для CLI-подписок и Ollama выберите Serper / Tavily / Yandex / SearXNG."));
         } else if (prov == QLatin1String("searxng")) {
             webCredLabel->setText(tr("URL SearXNG:"));
             webCredLabel->setVisible(true);
             webKeyEdit->setVisible(false);
             webUrlEdit->setVisible(true);
+            webHintLabel->setText(tr("Путь /search добавляется автоматически, если не указан. Для закрытого контура можно развернуть локальный инстанс SearXNG."));
+        } else if (prov == QLatin1String("yandex")) {
+            webCredLabel->setText(tr("Yandex API Key:"));
+            webCredLabel->setVisible(true);
+            webKeyEdit->setPlaceholderText(QStringLiteral("AQVN... (или IAM-токен t1....)"));
+            webKeyEdit->setVisible(true);
+            webUrlEdit->setVisible(false);
+            webFolderLabel->setVisible(true);
+            webFolderIdEdit->setVisible(true);
+            webHintLabel->setText(tr("Yandex Cloud Search API v2 — лучший вариант для российских ГОСТ/СП и docs.cntd.ru. Требуются API-ключ и Folder ID каталога."));
+        } else if (prov == QLatin1String("serper")) {
+            webCredLabel->setText(tr("Serper API Key:"));
+            webCredLabel->setVisible(true);
+            webKeyEdit->setPlaceholderText(QStringLiteral("API-ключ с serper.dev"));
+            webKeyEdit->setVisible(true);
+            webUrlEdit->setVisible(false);
+            webHintLabel->setText(tr("Прямая выдача Google Search API (serper.dev, 2500 бесплатных запросов при регистрации). Работает с любыми моделями и CLI-подписками."));
         } else {
             webCredLabel->setText(prov == QLatin1String("tavily") ? tr("Tavily API Key:") : tr("Brave API Key:"));
             webCredLabel->setVisible(true);
             webKeyEdit->setPlaceholderText(prov == QLatin1String("tavily") ? QStringLiteral("tvly-...") : QStringLiteral("BSA..."));
             webKeyEdit->setVisible(true);
             webUrlEdit->setVisible(false);
+            webHintLabel->setText(prov == QLatin1String("tavily")
+                ? tr("Tavily Search API (tavily.com, 1000 бесплатных запросов/мес). Возвращает готовый краткий ответ и чистые выдержки.")
+                : tr("Brave Search API (api.search.brave.com). Независимый поисковый индекс без привязки к модели."));
         }
     };
     updateWebProviderFields();
@@ -1390,10 +1436,23 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *webSslCheck = new QCheckBox(tr("Игнорировать ошибки SSL для веб-поиска (корпоративный HTTPS-прокси)"), webGroup);
     webSslCheck->setChecked(mData.webSearch.ignoreSslErrors);
 
+    auto *webTestRow = new QHBoxLayout();
+    webTestRow->setContentsMargins(0, 0, 0, 0);
+    auto *testWebSearchBtn = new QPushButton(tr("Проверить поиск"), webGroup);
+    testWebSearchBtn->setToolTip(tr("Выполнить тестовый запрос «ГОСТ Р 21.101-2020» с текущими (ещё не сохранёнными) настройками и показать реальный источник выдачи."));
+    auto *webTestResultLabel = new QLabel(webGroup);
+    webTestResultLabel->setWordWrap(true);
+    webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #374151;"));
+    webTestRow->addWidget(testWebSearchBtn, 0);
+    webTestRow->addWidget(webTestResultLabel, 1);
+
     webForm->addRow(tr("Поисковик:"), webProviderCombo);
     webForm->addRow(webCredLabel, webCredRow);
+    webForm->addRow(webFolderLabel, webFolderIdEdit);
+    webForm->addRow(QString(), webHintLabel);
     webForm->addRow(tr("Разрешённые домены:"), webDomainsRow);
     webForm->addRow("", webSslCheck);
+    webForm->addRow(QString(), webTestRow);
     netLayout->addWidget(webGroup, 0);
 
     // ── Corporate HTTP/HTTPS Proxy settings (WinHTTP) ──
@@ -2399,7 +2458,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                dlpOrgsCheck, dlpPeopleCheck, dlpProjectsCheck, dlpPathsCheck, dlpReqCheck, dlpWebCheck, dlpMcpCheck,
                                confIdsEdit, confAllowRuCheck, termsEdit, auditCheck, retentionDaysSpin,
                                proxyModeCombo, proxyHostEdit, proxyUserEdit, proxyPassEdit, proxyBypassEdit,
-                               webGroup, webProviderCombo, webKeyEdit, webUrlEdit, webDomainsEdit, webSslCheck, promptEdit]() {
+                               webGroup, webProviderCombo, webKeyEdit, webFolderIdEdit, webUrlEdit, webDomainsEdit, webSslCheck, promptEdit]() {
         saveFieldsToEdited();
         if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) {
             mData.activeProfileIndex = -1;
@@ -2448,11 +2507,79 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         mData.webSearch.enabled = webGroup->isChecked();
         mData.webSearch.provider = webProviderCombo->currentData().toString();
         mData.webSearch.apiKey = webKeyEdit->text().trimmed();
+        mData.webSearch.folderId = webFolderIdEdit->text().trimmed();
         mData.webSearch.customEndpoint = webUrlEdit->text().trimmed();
         mData.webSearch.allowedDomains = webDomainsEdit->text().trimmed();
         mData.webSearch.ignoreSslErrors = webSslCheck->isChecked();
         mData.systemPrompt = promptEdit->toPlainText().trimmed();
     };
+
+    connect(testWebSearchBtn, &QPushButton::clicked, this,
+            [this, collectAllUiToData, webGroup, webProviderCombo, webKeyEdit, webFolderIdEdit, webUrlEdit,
+             webDomainsEdit, webSslCheck, testWebSearchBtn, webTestResultLabel]() {
+        if (!webGroup->isChecked()) {
+            webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #b91c1c;"));
+            webTestResultLabel->setText(tr("Сначала включите галочку «Веб-поиск и Интернет»."));
+            return;
+        }
+        collectAllUiToData();
+        AiWebSearchConfig tmpCfg = mData.webSearch;
+        tmpCfg.enabled = true;
+        tmpCfg.provider = webProviderCombo->currentData().toString();
+        tmpCfg.apiKey = webKeyEdit->text().trimmed();
+        tmpCfg.folderId = webFolderIdEdit->text().trimmed();
+        tmpCfg.customEndpoint = webUrlEdit->text().trimmed();
+        tmpCfg.allowedDomains = webDomainsEdit->text().trimmed();
+        tmpCfg.ignoreSslErrors = webSslCheck->isChecked();
+
+        bool hasProf = !mData.profiles.isEmpty();
+        AiProviderProfile profCopy;
+        if (hasProf) {
+            const int idx = qBound(0, mEditedIdx, mData.profiles.size() - 1);
+            profCopy = mData.profiles.at(idx);
+        }
+
+        testWebSearchBtn->setEnabled(false);
+        webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #374151;"));
+        webTestResultLabel->setText(tr("Проверка поиска..."));
+
+        QPointer<AiSettingsDialog> self(this);
+        QPointer<QPushButton> btnPtr(testWebSearchBtn);
+        QPointer<QLabel> lblPtr(webTestResultLabel);
+        QThread *worker = QThread::create([self, btnPtr, lblPtr, tmpCfg, hasProf, profCopy]() {
+            const QJsonObject res = AiWebTools::testWebSearch(
+                tmpCfg, QStringLiteral("ГОСТ Р 21.101-2020"), hasProf ? &profCopy : nullptr);
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, btnPtr, lblPtr, res]() {
+                if (!self) return;
+                if (btnPtr) btnPtr->setEnabled(true);
+                if (!lblPtr) return;
+                if (!res.value(QStringLiteral("ok")).toBool(false)) {
+                    lblPtr->setStyleSheet(QStringLiteral("font-size: 11px; color: #b91c1c;"));
+                    lblPtr->setText(tr("Ошибка: %1").arg(res.value(QStringLiteral("error")).toString()));
+                    return;
+                }
+                const QJsonObject r = res.value(QStringLiteral("result")).toObject();
+                const QString used = r.value(QStringLiteral("provider")).toString();
+                const QJsonArray arr = r.value(QStringLiteral("results")).toArray();
+                QStringList top;
+                for (int i = 0; i < qMin(3, arr.size()); ++i) {
+                    const QJsonObject item = arr.at(i).toObject();
+                    const QString t = item.value(QStringLiteral("title")).toString().left(45);
+                    const QString d = item.value(QStringLiteral("domain")).toString();
+                    top.append(QStringLiteral("%1) %2 (%3)").arg(i + 1).arg(t, d));
+                }
+                lblPtr->setStyleSheet(QStringLiteral("font-size: 11px; color: #15803d;"));
+                if (top.isEmpty()) {
+                    lblPtr->setText(tr("OK · %1 · найдено 0 источников (ответ получен).").arg(used));
+                } else {
+                    lblPtr->setText(tr("OK · %1 · найдено %2: %3").arg(used).arg(arr.size()).arg(top.join(QStringLiteral("; "))));
+                }
+            }, Qt::QueuedConnection);
+        });
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        worker->start();
+    });
 
     // =========================================================================
     // Bottom bar: Corporate Export/Import + OK/Cancel
@@ -2491,7 +2618,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
              dlpOrgsCheck, dlpPeopleCheck, dlpProjectsCheck, dlpPathsCheck, dlpReqCheck, dlpWebCheck, dlpMcpCheck,
              confIdsEdit, confAllowRuCheck, termsEdit, auditCheck,
              proxyModeCombo, proxyHostEdit, proxyUserEdit, proxyPassEdit, proxyBypassEdit, updateProxyUi,
-             webGroup, webProviderCombo, webKeyEdit, webUrlEdit, webDomainsEdit, webSslCheck, updateWebProviderFields]() {
+             webGroup, webProviderCombo, webKeyEdit, webFolderIdEdit, webUrlEdit, webDomainsEdit, webSslCheck, updateWebProviderFields]() {
         const QString file = QFileDialog::getOpenFileName(
             this,
             tr("Импорт настроек ИИ-Инженера"),
@@ -2563,6 +2690,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             webProviderCombo->setCurrentIndex(wIdx >= 0 ? wIdx : 0);
         }
         webKeyEdit->setText(mData.webSearch.apiKey);
+        webFolderIdEdit->setText(mData.webSearch.folderId);
         webUrlEdit->setText(mData.webSearch.customEndpoint);
         webDomainsEdit->setText(mData.webSearch.allowedDomains);
         webSslCheck->setChecked(mData.webSearch.ignoreSslErrors);
