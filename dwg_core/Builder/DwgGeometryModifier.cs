@@ -300,6 +300,11 @@ namespace AiDwgCore.Builder
                 ("inside" or "outside" or "cut_inside" or "erase_inside"))
                 throw new ArgumentException($"{context}: неизвестный режим mode.");
 
+            var clipMode = spec["clip_mode"] ?? spec["selection_mode"];
+            if (clipMode != null && clipMode.ToString().Trim().ToLowerInvariant() is not
+                ("geometry" or "center" or "by_center"))
+                throw new ArgumentException($"{context}: неизвестный режим clip_mode (допустимо: 'geometry', 'center', 'by_center').");
+
             var boundary = spec["polygon"] ?? spec["vertices"] ?? spec["boundary"];
             if (!(boundary is JArray array) || array.Count < 3 || !array.All(ValidPoint) ||
                 !PolygonBoolean2D.IsSimpleRing(ProceduralGeometry.CleanPolylinePoints(ParsePolygonXY(array), true, 1e-5)))
@@ -1131,6 +1136,9 @@ namespace AiDwgCore.Builder
                         }
                         string modeStr = (opObj.Value<string>("mode") ?? "inside").Trim().ToLowerInvariant();
                         bool keepInside = modeStr != "outside" && modeStr != "cut_inside" && modeStr != "erase_inside";
+                        string clipModeStr = (opObj.Value<string>("clip_mode") ?? opObj.Value<string>("selection_mode") ?? "geometry")
+                            .Trim().ToLowerInvariant();
+                        bool byCenter = clipModeStr == "center" || clipModeStr == "by_center";
 
                         var clipBox = Box2D.Empty;
                         foreach (var pt in clipPoly) clipBox.Include(pt);
@@ -1146,6 +1154,17 @@ namespace AiDwgCore.Builder
 
                         foreach (var (blk, ent) in clipTargets)
                         {
+                            if (byCenter)
+                            {
+                                XY centerPt = ResolveClipCenter2D(ent);
+                                bool isIn = PolygonBoolean2D.PointInRing(centerPt, clipPoly);
+                                if (isIn != keepInside)
+                                {
+                                    if (blk.Entities.Remove(ent)) deletedCount++;
+                                }
+                                continue;
+                            }
+
                             if (HasCurvedSegments(ent))
                                 throw new ArgumentException($"operations[{i}] clip_to_polygon: дуговые сегменты полилинии #{DwgHelpers.FormatHandle(ent.Handle)} не поддерживаются.");
                             if (ent is Line ln)
@@ -1258,7 +1277,20 @@ namespace AiDwgCore.Builder
                                     FlushChain();
                                 }
                             }
-                            else if (ent is Insert || ent is TextEntity || ent is MText || ent is Circle)
+                            else if (ent is Circle cir)
+                            {
+                                var clipArcs = ClipCircleOrArcToPolygon(cir, clipPoly, keepInside, i, out bool arcUnchanged);
+                                if (arcUnchanged) continue;
+                                if (blk.Entities.Remove(cir)) deletedCount++;
+                                foreach (var na in clipArcs)
+                                {
+                                    CopyEntityTraits(cir, na, null);
+                                    blk.Entities.Add(na);
+                                    addedCount++;
+                                    TrackAdded(na);
+                                }
+                            }
+                            else if (ent is Insert || ent is TextEntity || ent is MText)
                             {
                                 var piv = ResolveEntityPivot2D(ent);
                                 bool isIn = PolygonBoolean2D.PointInRing(piv, clipPoly);
@@ -1266,6 +1298,11 @@ namespace AiDwgCore.Builder
                                 {
                                     if (blk.Entities.Remove(ent)) deletedCount++;
                                 }
+                            }
+                            else
+                            {
+                                throw new ArgumentException(
+                                    $"operations[{i}] clip_to_polygon: геометрическое отсечение для типа '{ent.GetType().Name}' (#{DwgHelpers.FormatHandle(ent.Handle)}) не поддерживается (укажите clip_mode:'center' для отбора по центру).");
                             }
                         }
                         break;
@@ -1623,6 +1660,171 @@ namespace AiDwgCore.Builder
         {
             if (string.IsNullOrEmpty(name)) return "";
             return name.Trim().TrimEnd('[', ']', ':', '=', ' ', '\t');
+        }
+
+        private static double NormAngle2Pi(double rad)
+        {
+            const double twoPi = 2.0 * Math.PI;
+            double a = rad % twoPi;
+            if (a < 0) a += twoPi;
+            return a;
+        }
+
+        private static XY ResolveClipCenter2D(Entity ent)
+        {
+            if (ent is Circle cir)
+            {
+                if (Math.Abs(cir.Normal.X) > 1e-9 || Math.Abs(cir.Normal.Y) > 1e-9 || cir.Normal.Z < 0)
+                {
+                    ProceduralGeometry.GetArbitraryAxisBasis(cir.Normal, out var ax, out var ay, out var az);
+                    double wx = ax.X * cir.Center.X + ay.X * cir.Center.Y + az.X * cir.Center.Z;
+                    double wy = ax.Y * cir.Center.X + ay.Y * cir.Center.Y + az.Y * cir.Center.Z;
+                    return new XY(wx, wy);
+                }
+                return new XY(cir.Center.X, cir.Center.Y);
+            }
+            if (ent is Ellipse el)
+                return new XY(el.Center.X, el.Center.Y);
+            return ResolveEntityPivot2D(ent);
+        }
+
+        private static List<Arc> ClipCircleOrArcToPolygon(
+            Circle entity,
+            IList<XY> clipPoly,
+            bool keepInside,
+            int opIndex,
+            out bool unchanged)
+        {
+            unchanged = false;
+            var result = new List<Arc>();
+            if (Math.Abs(entity.Normal.X) > 1e-9 || Math.Abs(entity.Normal.Y) > 1e-9 || Math.Abs(entity.Normal.Z) < 1e-9)
+            {
+                throw new ArgumentException(
+                    $"operations[{opIndex}] clip_to_polygon: наклонная плоскость объекта #{DwgHelpers.FormatHandle(entity.Handle)} не поддерживается (укажите clip_mode:'center' для отбора по центру).");
+            }
+            if (!DwgHelpers.TryValidateEntityGeometry(entity, out string reason))
+            {
+                throw new ArgumentException(
+                    $"operations[{opIndex}] clip_to_polygon: некорректная геометрия объекта #{DwgHelpers.FormatHandle(entity.Handle)}: {reason}");
+            }
+
+            bool negZ = entity.Normal.Z < 0;
+            XYZ cWcs = negZ
+                ? new XYZ(-entity.Center.X, entity.Center.Y, -entity.Center.Z)
+                : entity.Center;
+            XY center = new XY(cWcs.X, cWcs.Y);
+            double r = entity.Radius;
+
+            bool isFull = !(entity is Arc);
+            double start = 0.0;
+            double sweep = 2.0 * Math.PI;
+            if (entity is Arc srcArc)
+            {
+                sweep = GeometryMath2D.ArcSweep(srcArc);
+                if (sweep >= 2.0 * Math.PI - 1e-9)
+                {
+                    isFull = true;
+                    start = 0.0;
+                    sweep = 2.0 * Math.PI;
+                }
+                else
+                {
+                    start = negZ ? NormAngle2Pi(Math.PI - srcArc.EndAngle) : NormAngle2Pi(srcArc.StartAngle);
+                }
+            }
+
+            var curve = new CurvePiece2D(center, r, start, sweep);
+            double epsT = Math.Min(1e-4, Math.Max(1e-10, 1e-6 / Math.Max(r, 1.0))) / sweep;
+            var cuts = new List<double> { 0.0, 1.0 };
+
+            void AddCutAngle(double angle)
+            {
+                double delta = NormAngle2Pi(angle - start);
+                double t = delta / sweep;
+                if (t > epsT && t < 1.0 - epsT)
+                    cuts.Add(t);
+            }
+
+            int n = clipPoly.Count;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                var edge = new CurvePiece2D(clipPoly[j], clipPoly[i]);
+                var contacts = CurveIntersections2D.Find(curve, edge);
+                for (int k = 0; k < contacts.Count; k++)
+                {
+                    XY pt = contacts.PointAt(k);
+                    AddCutAngle(Math.Atan2(pt.Y - center.Y, pt.X - center.X));
+                }
+            }
+
+            cuts.Sort();
+            var dedup = new List<double>(cuts.Count) { cuts[0] };
+            for (int k = 1; k < cuts.Count; k++)
+            {
+                if (cuts[k] - dedup[dedup.Count - 1] > epsT)
+                    dedup.Add(cuts[k]);
+            }
+            if (dedup[dedup.Count - 1] < 1.0)
+                dedup[dedup.Count - 1] = 1.0;
+
+            var spans = new List<(double t0, double t1)>();
+            for (int k = 0; k < dedup.Count - 1; k++)
+            {
+                double t0 = dedup[k], t1 = dedup[k + 1];
+                if (t1 - t0 <= epsT) continue;
+                double tMid = 0.5 * (t0 + t1);
+                XY midPt = curve.AtAngle(start + tMid * sweep);
+                bool isIn = PolygonBoolean2D.PointInRing(midPt, clipPoly);
+                if (isIn != keepInside) continue;
+                if (spans.Count > 0 && Math.Abs(spans[spans.Count - 1].t1 - t0) <= epsT)
+                    spans[spans.Count - 1] = (spans[spans.Count - 1].t0, t1);
+                else
+                    spans.Add((t0, t1));
+            }
+
+            // Merge full-circle wrap-around across t=1 -> t=0 so a single chord cut yields one clean Arc.
+            if (isFull && spans.Count > 1 && spans[0].t0 <= epsT && spans[spans.Count - 1].t1 >= 1.0 - epsT)
+            {
+                spans[0] = (spans[spans.Count - 1].t0 - 1.0, spans[0].t1);
+                spans.RemoveAt(spans.Count - 1);
+            }
+
+            if (spans.Count == 1 && (spans[0].t1 - spans[0].t0) >= 1.0 - epsT)
+            {
+                unchanged = true;
+                return result;
+            }
+
+            foreach (var (t0, t1) in spans)
+            {
+                double spanSweep = (t1 - t0) * sweep;
+                if (r * spanSweep < 1e-4) continue;
+                double wcsStart = NormAngle2Pi(start + t0 * sweep);
+                double wcsEnd = NormAngle2Pi(start + t1 * sweep);
+                if (negZ)
+                {
+                    result.Add(new Arc
+                    {
+                        Center = entity.Center,
+                        Radius = r,
+                        Normal = new XYZ(0, 0, -1),
+                        StartAngle = NormAngle2Pi(Math.PI - wcsEnd),
+                        EndAngle = NormAngle2Pi(Math.PI - wcsStart)
+                    });
+                }
+                else
+                {
+                    result.Add(new Arc
+                    {
+                        Center = cWcs,
+                        Radius = r,
+                        Normal = XYZ.AxisZ,
+                        StartAngle = wcsStart,
+                        EndAngle = wcsEnd
+                    });
+                }
+            }
+            return result;
         }
 
         private static XY ResolveEntityPivot2D(Entity ent)
