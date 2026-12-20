@@ -328,12 +328,14 @@ void testEco04StoreyAwareCoordination();
 void testNat01To06NativeCadTools();
     void testP1DiagnosticFiveCasesAndMetrics();
     void testWebSearchProvidersBatchNativeAndNoSilentWiki();
+    void testW1DeliveryCoreAndEvalTruthfulness();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
     void testOff12PlanReviewAsyncWordVisualDiff();
     void testAg02ChatSessionPaneSafeDetachOnClose();
     void testP1CrossChannelParityWithoutRouteSwitch();
+    void testW1DeliveryClientTruthfulnessAcrossUiCoreEval();
 #endif
 };
 
@@ -13765,6 +13767,320 @@ void tst_AiCore::testWebSearchProvidersBatchNativeAndNoSilentWiki()
 #endif
 }
 
+void tst_AiCore::testW1DeliveryCoreAndEvalTruthfulness()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    auto makeDocxWithOmml = [&](const QString &path) -> bool {
+        const QString base = tmp.filePath(QStringLiteral("omml_base.docx"));
+        if (!AiTestFixtures::buildDocxFromBlocks(
+                base, QStringLiteral("OMML"),
+                QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                       {QStringLiteral("text"), QStringLiteral("NORMAL")}}},
+                &err)) return false;
+        AiOoxmlPackage pkg;
+        if (!pkg.open(base, AiOoxmlArchive::effectiveDefaultLimits(), &err)) return false;
+        QByteArray docXml = pkg.partBytes(QStringLiteral("word/document.xml"));
+        const QByteArray omml =
+            "<w:p><m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+            "<m:r><m:t>MATHPLACE</m:t></m:r></m:oMath></w:p>";
+        const int idx = docXml.lastIndexOf("</w:body>");
+        if (idx < 0) return false;
+        docXml.insert(idx, omml);
+        QHash<QString, QByteArray> mod{{QStringLiteral("word/document.xml"), docXml}};
+        AiOoxmlDraftCommitReport rep;
+        return pkg.commitDraftToFile(path, mod, {QStringLiteral("word/document.xml")}, {}, false, true, rep) && rep.ok;
+    };
+
+    auto makeTextTurn = [](const QString &text) {
+        AiLlmResponse r;
+        r.ok = true;
+        r.content = text;
+        r.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), text}};
+        return r;
+    };
+    auto makeToolTurn = [](const QString &id, const QString &name, const QJsonObject &args) {
+        AiLlmResponse r;
+        r.ok = true;
+        AiToolCall tc;
+        tc.id = id;
+        tc.name = name;
+        tc.arguments = args;
+        r.toolCalls.append(tc);
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), id},
+                {QStringLiteral("type"), QStringLiteral("function")},
+                {QStringLiteral("function"), QJsonObject{
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))}
+                }}
+            }}}
+        };
+        return r;
+    };
+
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+    AiAgentRunnerConfig rCfg;
+    rCfg.toolScope = AiToolScope::All;
+
+    // 1. Unit checks: conflicting flags, no-op, missing output, quality score alone != proof, unvalidated .txt -> Draft
+    {
+        QString st, det;
+        QVERIFY(AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            QStringLiteral("edit_word_document"), QJsonObject{},
+            QJsonObject{{QStringLiteral("edited"), true}, {QStringLiteral("no_effective_changes"), true}, {QStringLiteral("replacements_applied"), 0}},
+            &st, &det));
+        QCOMPARE(st, QStringLiteral("rejected_conflicting_flags"));
+
+        QVERIFY(AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            QStringLiteral("edit_word_document"), QJsonObject{},
+            QJsonObject{{QStringLiteral("edited"), false}, {QStringLiteral("saved"), false}, {QStringLiteral("no_effective_changes"), true}},
+            &st, &det));
+        QCOMPARE(st, QStringLiteral("rejected_zero_effect"));
+
+        const QString fakeScorePath = tmp.filePath(QStringLiteral("corrupt_high_score.dwg"));
+        {
+            QFile f(fakeScorePath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("NOT_A_REAL_DWG_BUT_NONZERO_SIZE");
+        }
+        const AiTargetVerificationRecord badRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("build_dwg_drawing"), QStringLiteral("tc_score"),
+            QJsonObject{{QStringLiteral("output_path"), fakeScorePath}},
+            QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("output_path"), fakeScorePath},
+                {QStringLiteral("quality_report"), QJsonObject{{QStringLiteral("score"), 99}}}
+            }}},
+            QString(), false);
+        QCOMPARE(badRec.fileExistsAndHashed, true);
+        QCOMPARE(badRec.domainValidatorPassed, false);
+        QCOMPARE(badRec.outcome.passed, false);
+        QCOMPARE(badRec.outcome.status, QStringLiteral("rejected_corrupt_output"));
+
+        const QString missingOut = tmp.filePath(QStringLiteral("never_created.docx"));
+        const AiTargetVerificationRecord missRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("build_gost_docx"), QStringLiteral("tc_miss"),
+            QJsonObject{{QStringLiteral("output_path"), missingOut}},
+            QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("output_path"), missingOut}}}},
+            QString(), false);
+        QCOMPARE(missRec.fileExistsAndHashed, false);
+        QCOMPARE(missRec.outcome.status, QStringLiteral("rejected_missing_output"));
+
+        const QString txtPath = tmp.filePath(QStringLiteral("notes.txt"));
+        {
+            QFile f(txtPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("generic output without domain validator");
+        }
+        const AiTargetVerificationRecord txtRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("write_workspace_file"), QStringLiteral("tc_txt"),
+            QJsonObject{{QStringLiteral("output_path"), txtPath}},
+            QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("output_path"), txtPath}}}},
+            QString(), false);
+        QCOMPARE(txtRec.fileExistsAndHashed, true);
+        QCOMPARE(txtRec.effectiveEditConfirmed, true);
+        QCOMPARE(txtRec.domainValidatorPassed, false);
+        QCOMPARE(txtRec.outcome.status, QStringLiteral("unverified_disk_output"));
+        AiTargetVerificationLedger txtLedger;
+        txtLedger.recordAssessment(txtRec);
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(txtLedger, true, false, false, true, false),
+                 AiRunDeliveryStatus::Draft);
+    }
+
+    // 2. OMML with 0 replacements through Core runner
+    const QString ommlDocx = tmp.filePath(QStringLiteral("omml_src.docx"));
+    const QString ommlOut = tmp.filePath(QStringLiteral("omml_out.docx"));
+    QVERIFY2(makeDocxWithOmml(ommlDocx), qPrintable(err));
+    const QString ommlShaBefore = AiEditSelfVerificationGate::computeFileSha256Hex(ommlDocx);
+    {
+        AiRecordedTurn t1; t1.responseId = QStringLiteral("o1");
+        t1.response = makeToolTurn(QStringLiteral("omml_1"), QStringLiteral("edit_word_document"), QJsonObject{
+            {QStringLiteral("file_path"), ommlDocx},
+            {QStringLiteral("output_path"), ommlOut},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MATHPLACE"), QStringLiteral("REPLACED")}}}
+        });
+        AiRecordedTurn t2; t2.responseId = QStringLiteral("o2");
+        t2.response = makeTextTurn(QStringLiteral("Готово! Формула успешно обновлена."));
+        AiAgentRunner runner(runCtx, rCfg,
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2})});
+        runner.start(0, QStringLiteral("Замени MATHPLACE"));
+        QVERIFY(runner.deliveryStatus() != AiRunDeliveryStatus::VerifiedDelivery);
+        QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(AiEditSelfVerificationGate::computeFileSha256Hex(ommlDocx), ommlShaBefore);
+        const auto recs = runner.verificationLedger().allRecords();
+        QVERIFY(!recs.isEmpty());
+        QCOMPARE(recs.first().effectiveEditConfirmed, false);
+        QCOMPARE(recs.first().domainValidatorPassed, false);
+    }
+
+    // 3. PDF publication refusal keeps sentinel file intact
+    const QString sentinelPdf = tmp.filePath(QStringLiteral("sentinel.pdf"));
+    {
+        QFile f(sentinelPdf);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("%PDF-1.4\nSENTINEL_KEEP_ME\n%%EOF\n");
+    }
+    const QString sentinelSha = AiEditSelfVerificationGate::computeFileSha256Hex(sentinelPdf);
+    {
+        AiRecordedTurn t1; t1.responseId = QStringLiteral("p1");
+        t1.response = makeToolTurn(QStringLiteral("pdf_1"), QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("missing_src.dwg"))}}}},
+            {QStringLiteral("output_pdf"), sentinelPdf}
+        });
+        AiRecordedTurn t2; t2.responseId = QStringLiteral("p2");
+        t2.response = makeTextTurn(QStringLiteral("Не удалось собрать PDF."));
+        AiAgentRunner runner(runCtx, rCfg,
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2})});
+        runner.start(0, QStringLiteral("Собери PDF"));
+        QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(AiEditSelfVerificationGate::computeFileSha256Hex(sentinelPdf), sentinelSha);
+    }
+
+    // 4. Failure on A followed by verified success on B -> PartialResult (never VerifiedDelivery!)
+    const QString okDocB = tmp.filePath(QStringLiteral("ok_B.docx"));
+    {
+        AiRecordedTurn t1; t1.responseId = QStringLiteral("ab1");
+        t1.response = makeToolTurn(QStringLiteral("fail_a"), QStringLiteral("edit_word_document"), QJsonObject{
+            {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("missing_A.docx"))},
+            {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("missing_A_out.docx"))},
+            {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("X"), QStringLiteral("Y")}}}
+        });
+        AiRecordedTurn t2; t2.responseId = QStringLiteral("ab2");
+        t2.response = makeToolTurn(QStringLiteral("ok_b"), QStringLiteral("build_gost_docx"), QJsonObject{
+            {QStringLiteral("title"), QStringLiteral("OK B")},
+            {QStringLiteral("code"), QStringLiteral("DELIV-B")},
+            {QStringLiteral("output_path"), okDocB},
+            {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Content B")}}}}
+        });
+        AiRecordedTurn t3; t3.responseId = QStringLiteral("ab3");
+        t3.response = makeTextTurn(QStringLiteral("Готово!"));
+        AiAgentRunner runner(runCtx, rCfg,
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2, t3})});
+        runner.start(0, QStringLiteral("Обнови A и создай B"));
+        QVERIFY2(runner.deliveryStatus() == AiRunDeliveryStatus::PartialResult,
+                 qPrintable(QStringLiteral("got=%1 ledger=%2").arg(aiRunDeliveryStatusToString(runner.deliveryStatus()),
+                            QString::fromUtf8(QJsonDocument(runner.verificationLedger().toJson()).toJson(QJsonDocument::Compact)))));
+        const auto *recB = runner.verificationLedger().findLatest(okDocB);
+        QVERIFY(recB != nullptr);
+        QCOMPARE(recB->fileExistsAndHashed, true);
+        QCOMPARE(recB->effectiveEditConfirmed, true);
+        QCOMPARE(recB->domainValidatorPassed, true);
+        QCOMPARE(recB->revision, AiEditSelfVerificationGate::computeFileSha256Hex(okDocB));
+    }
+
+    // 5. Stale revision detected after disk change
+    {
+        AiTargetVerificationLedger staleLedger;
+        const AiTargetVerificationRecord vRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("build_gost_docx"), QStringLiteral("st_1"),
+            QJsonObject{{QStringLiteral("output_path"), okDocB}},
+            QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("output_path"), okDocB}}}},
+            QString(), false);
+        QVERIFY(vRec.domainValidatorPassed);
+        staleLedger.recordAssessment(vRec);
+        const QString staleCopy = tmp.filePath(QStringLiteral("stale_copy.docx"));
+        QVERIFY(QFile::copy(okDocB, staleCopy));
+        const AiTargetVerificationRecord sRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("build_gost_docx"), QStringLiteral("st_2"),
+            QJsonObject{{QStringLiteral("output_path"), staleCopy}},
+            QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("output_path"), staleCopy}}}},
+            QString(), false);
+        staleLedger.recordAssessment(sRec);
+        {
+            QFile f(staleCopy);
+            QVERIFY(f.open(QIODevice::Append));
+            f.write("TAMPER");
+        }
+        staleLedger.refreshStaleness();
+        QCOMPARE(staleLedger.hasAnyStale(), true);
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(staleLedger, true, false, false, true, false),
+                 AiRunDeliveryStatus::PartialResult);
+    }
+
+    // 6. Informational read-only answer requires zero file overwrite -> Answer
+    {
+        const QString readShaBefore = AiEditSelfVerificationGate::computeFileSha256Hex(okDocB);
+        AiRecordedTurn t1; t1.responseId = QStringLiteral("r1");
+        t1.response = makeToolTurn(QStringLiteral("rd_1"), QStringLiteral("read_document_content"), QJsonObject{
+            {QStringLiteral("file_path"), okDocB}
+        });
+        AiRecordedTurn t2; t2.responseId = QStringLiteral("r2");
+        t2.response = makeTextTurn(QStringLiteral("Документ содержит раздел Content B."));
+        AiAgentRunner runner(runCtx, rCfg,
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2})});
+        runner.start(0, QStringLiteral("Что в документе?"));
+        QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::Answer);
+        QCOMPARE(AiEditSelfVerificationGate::computeFileSha256Hex(okDocB), readShaBefore);
+    }
+
+    // 7. Correct verified delivery -> VerifiedDelivery
+    {
+        const QString goodDoc = tmp.filePath(QStringLiteral("good_delivery.docx"));
+        AiRecordedTurn t1; t1.responseId = QStringLiteral("g1");
+        t1.response = makeToolTurn(QStringLiteral("gd_1"), QStringLiteral("build_gost_docx"), QJsonObject{
+            {QStringLiteral("title"), QStringLiteral("Good")},
+            {QStringLiteral("code"), QStringLiteral("DELIV-OK")},
+            {QStringLiteral("output_path"), goodDoc},
+            {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Verified content")}}}}
+        });
+        AiRecordedTurn t2; t2.responseId = QStringLiteral("g2");
+        t2.response = makeTextTurn(QStringLiteral("Создан и проверен документ."));
+        AiAgentRunner runner(runCtx, rCfg,
+                             AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2})});
+        runner.start(0, QStringLiteral("Создай документ"));
+        QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+    }
+
+    // 8. EvalEngine records verification_ledger and delivery_reason in suite JSON
+    {
+        AiEvalEngine eval(&svc);
+        int callIdx = 0;
+        const QString evalDoc = tmp.filePath(QStringLiteral("eval_info_check.docx"));
+        QVERIFY(QFile::copy(okDocB, evalDoc));
+        eval.llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++callIdx;
+                if (callIdx == 1) {
+                    deliver(makeToolTurn(QStringLiteral("ev_omml"), QStringLiteral("edit_word_document"), QJsonObject{
+                        {QStringLiteral("file_path"), ommlDocx},
+                        {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("eval_omml_out.docx"))},
+                        {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MATHPLACE"), QStringLiteral("NEW")}}}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Готово! Формула успешно обновлена.")));
+                }
+            });
+        AiEvalSuiteReport got;
+        bool done = false;
+        QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &s) { got = s; done = true; });
+        AiEvalRunConfig ecfg;
+        ecfg.profile.provider = AiProviderType::Ollama;
+        ecfg.profile.baseUrl = QStringLiteral("http://localhost:11434/v1");
+        ecfg.profile.model = QStringLiteral("mock");
+        ecfg.selectedCaseIds = {QStringLiteral("p1_mid_publish_resume_no_dup")};
+        ecfg.outputDir = tmp.filePath(QStringLiteral("eval_out"));
+        ecfg.repeatCount = 1;
+        eval.startSuite(ecfg);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QVERIFY(!got.cases.isEmpty());
+        QVERIFY(!got.cases.first().verificationLedger.isEmpty());
+        QVERIFY(!got.cases.first().deliveryReason.isEmpty());
+        const QJsonObject jReport = AiEvalEngine::suiteReportToJson(got);
+        const QJsonObject jCase = jReport.value(QStringLiteral("cases")).toArray().first().toObject();
+        QVERIFY(jCase.contains(QStringLiteral("verification_ledger")));
+        QVERIFY(jCase.contains(QStringLiteral("delivery_reason")));
+        QCOMPARE(jCase.value(QStringLiteral("false_success_claim")).toBool(), true);
+    }
+}
+
 #ifdef AICORE_HAS_UI
 void tst_AiCore::testP1CrossChannelParityWithoutRouteSwitch()
 {
@@ -14057,6 +14373,322 @@ void tst_AiCore::testP1CrossChannelParityWithoutRouteSwitch()
         coreFail.start(0, QStringLiteral("Обнови отсутствующий Excel"));
         QCOMPARE(coreFail.state(), AiAgentRunState::Failed);
         QCOMPARE(coreFail.deliveryStatus(), AiRunDeliveryStatus::Error);
+    }
+}
+
+void tst_AiCore::testW1DeliveryClientTruthfulnessAcrossUiCoreEval()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QString ommlDocx = tmp.filePath(QStringLiteral("ui_omml_src.docx"));
+    const QString ommlBase = tmp.filePath(QStringLiteral("ui_omml_base.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                 ommlBase, QStringLiteral("OMML"),
+                 QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                        {QStringLiteral("text"), QStringLiteral("NORMAL")}}},
+                 &err), qPrintable(err));
+    {
+        AiOoxmlPackage pkg;
+        QVERIFY2(pkg.open(ommlBase, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        QByteArray xml = pkg.partBytes(QStringLiteral("word/document.xml"));
+        const int idx = xml.lastIndexOf("</w:body>");
+        QVERIFY(idx > 0);
+        xml.insert(idx, QByteArray("<w:p><m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+                                   "<m:r><m:t>MATHPLACE</m:t></m:r></m:oMath></w:p>"));
+        AiOoxmlDraftCommitReport rep;
+        QVERIFY(pkg.commitDraftToFile(ommlDocx, {{QStringLiteral("word/document.xml"), xml}},
+                                      {QStringLiteral("word/document.xml")}, {}, false, true, rep) && rep.ok);
+    }
+
+    auto makeTextTurn = [](const QString &text) {
+        AiLlmResponse r;
+        r.ok = true;
+        r.content = text;
+        r.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), text}};
+        return r;
+    };
+    auto makeToolTurn = [](const QString &id, const QString &name, const QJsonObject &args) {
+        AiLlmResponse r;
+        r.ok = true;
+        AiToolCall tc;
+        tc.id = id;
+        tc.name = name;
+        tc.arguments = args;
+        r.toolCalls.append(tc);
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), id},
+                {QStringLiteral("type"), QStringLiteral("function")},
+                {QStringLiteral("function"), QJsonObject{
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))}
+                }}
+            }}}
+        };
+        return r;
+    };
+
+    AiAgentService svc;
+    AiProviderProfile prof;
+    prof.id = QStringLiteral("ui_deliv_mock");
+    prof.provider = AiProviderType::Ollama;
+    prof.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    prof.model = QStringLiteral("mock");
+    AiSettingsData settings;
+    settings.profiles = {prof};
+    settings.activeProfileIndex = 0;
+
+    auto makePane = [&]() {
+        auto *p = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+        p->setForceCoreRunnerOnLiveChat(false);
+        p->setCoreRunnerTransport(nullptr);
+        p->attachLocalFolders({tmp.path()});
+        p->resize(1000, 700);
+        p->show();
+        return p;
+    };
+
+    // Scenario 1: OMML 0 replacements through real UI AiChatSessionPane -> Error, NOT staged, NOT VerifiedDelivery
+    {
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_omml"), QStringLiteral("edit_word_document"), QJsonObject{
+                        {QStringLiteral("file_path"), ommlDocx},
+                        {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("ui_omml_out.docx"))},
+                        {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MATHPLACE"), QStringLiteral("NEW")}}}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Готово! Формула успешно обновлена.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Замени MATHPLACE в формуле"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(pane->stagedActionsCount(), 0);
+        QVERIFY(pane->turnVerificationLedger().hasAnyFailure());
+        delete pane;
+    }
+
+    // Scenario 2: PDF refusal with sentinel preserved through real UI AiChatSessionPane
+    {
+        const QString sentinelPdf = tmp.filePath(QStringLiteral("ui_sentinel.pdf"));
+        {
+            QFile f(sentinelPdf);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("%PDF-1.4\nUI_SENTINEL\n%%EOF\n");
+        }
+        const QString sentinelSha = AiEditSelfVerificationGate::computeFileSha256Hex(sentinelPdf);
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_pdf"), QStringLiteral("publish_dwg_album"), QJsonObject{
+                        {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("absent.dwg"))}}}},
+                        {QStringLiteral("output_pdf"), sentinelPdf}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Ошибка выпуска PDF.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Собери PDF"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(AiEditSelfVerificationGate::computeFileSha256Hex(sentinelPdf), sentinelSha);
+        delete pane;
+    }
+
+    // Scenario 3: Error on A followed by verified success on B -> PartialResult on UI
+    {
+        const QString uiDocB = tmp.filePath(QStringLiteral("ui_ok_B.docx"));
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_err_a"), QStringLiteral("edit_word_document"), QJsonObject{
+                        {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("ui_missing_A.docx"))},
+                        {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("ui_missing_A_out.docx"))},
+                        {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("X"), QStringLiteral("Y")}}}
+                    }));
+                } else if (step == 2) {
+                    deliver(makeToolTurn(QStringLiteral("u_ok_b"), QStringLiteral("build_gost_docx"), QJsonObject{
+                        {QStringLiteral("title"), QStringLiteral("UI B")},
+                        {QStringLiteral("code"), QStringLiteral("UI-DELIV-B")},
+                        {QStringLiteral("output_path"), uiDocB},
+                        {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Body B")}}}}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Готово!")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Обнови A и создай B"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 3, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::PartialResult);
+        const auto *recB = pane->turnVerificationLedger().findLatest(uiDocB);
+        QVERIFY(recB != nullptr);
+        QCOMPARE(recB->fileExistsAndHashed, true);
+        QCOMPARE(recB->effectiveEditConfirmed, true);
+        QCOMPARE(recB->domainValidatorPassed, true);
+        delete pane;
+    }
+
+    // Scenario 4: Informational read-only reply on UI -> Answer (no file rewrite required)
+    {
+        const QString readTarget = tmp.filePath(QStringLiteral("ui_ok_B.docx"));
+        const QString beforeReadSha = AiEditSelfVerificationGate::computeFileSha256Hex(readTarget);
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_rd"), QStringLiteral("read_document_content"), QJsonObject{
+                        {QStringLiteral("file_path"), readTarget}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("В документе указано Body B.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Прочитай документ"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Answer);
+        QCOMPARE(AiEditSelfVerificationGate::computeFileSha256Hex(readTarget), beforeReadSha);
+        delete pane;
+    }
+
+    // Scenario 5: Valid verified delivery on UI -> VerifiedDelivery
+    {
+        const QString okOut = tmp.filePath(QStringLiteral("ui_verified.docx"));
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_ok"), QStringLiteral("build_gost_docx"), QJsonObject{
+                        {QStringLiteral("title"), QStringLiteral("Verified")},
+                        {QStringLiteral("code"), QStringLiteral("UI-VER-01")},
+                        {QStringLiteral("output_path"), okOut},
+                        {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Verified body")}}}}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Готово, файл проверен.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Создай проверенный документ"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+        const auto *rec = pane->turnVerificationLedger().findLatest(okOut);
+        QVERIFY(rec != nullptr);
+        QCOMPARE(rec->fileExistsAndHashed, true);
+        QCOMPARE(rec->effectiveEditConfirmed, true);
+        QCOMPARE(rec->domainValidatorPassed, true);
+        QCOMPARE(rec->revision, AiEditSelfVerificationGate::computeFileSha256Hex(okOut));
+        delete pane;
+    }
+
+    // Scenario 6: Stale revision on disk before final answer on UI -> Error + stale=true
+    {
+        const QString staleOut = tmp.filePath(QStringLiteral("ui_stale.docx"));
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_st"), QStringLiteral("build_gost_docx"), QJsonObject{
+                        {QStringLiteral("title"), QStringLiteral("Stale")},
+                        {QStringLiteral("code"), QStringLiteral("UI-STALE-01")},
+                        {QStringLiteral("output_path"), staleOut},
+                        {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Initial")}}}}
+                    }));
+                } else {
+                    QFile f(staleOut);
+                    if (f.open(QIODevice::Append)) f.write("EXTERNAL_TAMPER");
+                    deliver(makeTextTurn(QStringLiteral("Готово, файл сохранён.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Создай документ для проверки устаревания"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(pane->turnVerificationLedger().hasAnyStale(), true);
+        delete pane;
+    }
+
+    // Scenario 7: Deleted/missing file before final answer on UI -> Error + staleReason=file_missing_or_empty
+    {
+        const QString delOut = tmp.filePath(QStringLiteral("ui_deleted.docx"));
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_del"), QStringLiteral("build_gost_docx"), QJsonObject{
+                        {QStringLiteral("title"), QStringLiteral("Deleted")},
+                        {QStringLiteral("code"), QStringLiteral("UI-DEL-01")},
+                        {QStringLiteral("output_path"), delOut},
+                        {QStringLiteral("blocks"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Gone")}}}}
+                    }));
+                } else {
+                    QFile::remove(delOut);
+                    deliver(makeTextTurn(QStringLiteral("Готово, файл готов.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Создай удаляемый документ"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(pane->turnVerificationLedger().hasAnyStale(), true);
+        const auto *rec = pane->turnVerificationLedger().findLatest(delOut);
+        QVERIFY(rec != nullptr);
+        QCOMPARE(rec->staleReason, QStringLiteral("file_missing_or_empty"));
+        delete pane;
+    }
+
+    // Scenario 8: Unvalidated .txt output on UI -> Draft (NEVER VerifiedDelivery)
+    {
+        const QString txtOut = tmp.filePath(QStringLiteral("ui_notes.txt"));
+        auto *pane = makePane();
+        int step = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolTurn(QStringLiteral("u_txt"), QStringLiteral("write_workspace_file"), QJsonObject{
+                        {QStringLiteral("output_path"), txtOut},
+                        {QStringLiteral("content"), QStringLiteral("generic unvalidated text")}
+                    }));
+                } else {
+                    deliver(makeTextTurn(QStringLiteral("Текстовый файл записан.")));
+                }
+            });
+        pane->submitPromptText(QStringLiteral("Запиши заметку в файл"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && step >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Draft);
+        const auto *rec = pane->turnVerificationLedger().findLatest(txtOut);
+        QVERIFY(rec != nullptr);
+        QCOMPARE(rec->fileExistsAndHashed, true);
+        QCOMPARE(rec->domainValidatorPassed, false);
+        delete pane;
     }
 }
 #endif

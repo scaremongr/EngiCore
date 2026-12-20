@@ -169,6 +169,7 @@ public:
     AiLlmClient *llmClient() const { return mLlmClient; }
     const QList<AiToolLogEntry> &toolLogs() const { return mToolLogs; }
     AiRunDeliveryStatus lastDeliveryStatus() const { return mLastDeliveryStatus; }
+    QString lastDeliveryReason() const { return mLastDeliveryReason; }
     const AiTargetVerificationLedger &turnVerificationLedger() const { return mTurnVerificationLedger; }
 
     static bool resolveAttachedLocalOutputPath(const QString &requestedPath,
@@ -524,7 +525,9 @@ private:
     int mTransientDegenerateRetryCount = 0;
     QStringList mTurnLoopAdvisoryReminders;
     AiTargetVerificationLedger mTurnVerificationLedger;
+    QMap<QString, QString> mTurnPreToolTargetSha;
     AiRunDeliveryStatus mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
+    QString mLastDeliveryReason;
     bool mTurnHadMutationAttempt = false;
     int mConsecutiveChoiceErrors = 0;
     QString mLastToolCallSig;

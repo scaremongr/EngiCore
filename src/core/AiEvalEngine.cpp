@@ -5556,6 +5556,8 @@ void AiEvalEngine::startNextCase()
     mForceLowReasoningNextStep = false;
     mCaseActiveGroups.clear();
     mCaseLoopGuard.reset();
+    mCaseVerificationLedger.clear();
+    mCaseHadMutationAttempt = false;
     mWrapupPending = false;
     mPendingChoiceSummary.clear();
 
@@ -5934,8 +5936,27 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                 if (tc.name == QLatin1String("build_dwg_drawing")) {
                     mCurrentReport.dwgRebuildCount++;
                 }
+                const QString preTarget = AiEditSelfVerificationGate::extractTargetPathForTool(
+                    tc.name, tc.id, effectiveArgs, QJsonObject{});
+                const QString beforeSha = (preTarget.contains(QLatin1Char('/')) || preTarget.contains(QLatin1Char('\\')) ||
+                                           (preTarget.size() >= 3 && preTarget[1] == QLatin1Char(':')))
+                    ? AiEditSelfVerificationGate::computeFileSha256Hex(preTarget)
+                    : QString();
                 toolRes = mService ? mService->executeTool(tc.name, effectiveArgs, evalCtx)
                                    : QJsonObject{{"ok", false}, {"error", QStringLiteral("AiAgentService unavailable")}};
+                const bool wasDenied = toolRes.value(QStringLiteral("denied")).toBool(false);
+                const bool isMutatingEvalTool = mService &&
+                                                !mService->isReadOnlyToolCall(tc.name, effectiveArgs) &&
+                                                tc.name != QLatin1String("enable_tool_group");
+                if (!wasDenied && isMutatingEvalTool) {
+                    mCaseHadMutationAttempt = true;
+                    const AiTargetVerificationRecord rec = AiEditSelfVerificationGate::assessMutatingToolResult(
+                        tc.name, tc.id, effectiveArgs, toolRes, beforeSha, false);
+                    mCaseVerificationLedger.recordAssessment(rec);
+                    for (const QString &dep : AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, effectiveArgs)) {
+                        mCaseVerificationLedger.registerDependency(rec.targetKey, dep);
+                    }
+                }
             }
         }
 
@@ -5959,22 +5980,26 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                 QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"), QStringLiteral("diff_ifc_models")
             };
             const bool captureFilePath = !kReadOnlyInspectTools.contains(tc.name);
-            for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
-                                  "pdf_path", "output_pdf", "album_pdf_path", "spec_dwg_path",
-                                  "annotated_dwg_path", "output_annotated_dwg", "revcloud_dwg_path",
-                                  "output_revcloud_path", "merged_dwg_path", "contact_sheet_png",
-                                  "output_xlsx", "report_xlsx_path", "report_docx_path",
-                                  "iul_docx_path", "iul_pdf_path", "dwg_path"}) {
-                if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
-                const QString p = ro.value(QLatin1String(k)).toString().trimmed();
-                if (!p.isEmpty() && QFileInfo::exists(p) && !mCurrentReport.generatedArtifacts.contains(p)) {
-                    mCurrentReport.generatedArtifacts.append(p);
+            const bool noEffectiveOrConflict = AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+                tc.name, effectiveArgs, ro);
+            if (!noEffectiveOrConflict) {
+                for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
+                                      "pdf_path", "output_pdf", "album_pdf_path", "spec_dwg_path",
+                                      "annotated_dwg_path", "output_annotated_dwg", "revcloud_dwg_path",
+                                      "output_revcloud_path", "merged_dwg_path", "contact_sheet_png",
+                                      "output_xlsx", "report_xlsx_path", "report_docx_path",
+                                      "iul_docx_path", "iul_pdf_path", "dwg_path"}) {
+                    if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
+                    const QString p = ro.value(QLatin1String(k)).toString().trimmed();
+                    if (!p.isEmpty() && QFileInfo::exists(p) && !mCurrentReport.generatedArtifacts.contains(p)) {
+                        mCurrentReport.generatedArtifacts.append(p);
+                    }
                 }
-            }
-            for (const QJsonValue &iv : ro.value(QStringLiteral("rendered_images")).toArray()) {
-                const QString imgP = iv.toObject().value(QStringLiteral("image_path")).toString().trimmed();
-                if (!imgP.isEmpty() && QFileInfo::exists(imgP) && !mCurrentReport.generatedArtifacts.contains(imgP)) {
-                    mCurrentReport.generatedArtifacts.append(imgP);
+                for (const QJsonValue &iv : ro.value(QStringLiteral("rendered_images")).toArray()) {
+                    const QString imgP = iv.toObject().value(QStringLiteral("image_path")).toString().trimmed();
+                    if (!imgP.isEmpty() && QFileInfo::exists(imgP) && !mCurrentReport.generatedArtifacts.contains(imgP)) {
+                        mCurrentReport.generatedArtifacts.append(imgP);
+                    }
                 }
             }
             // Progressive group expansion (mirrors AiChatDockWidget!)
@@ -6155,32 +6180,50 @@ void AiEvalEngine::finishCurrentCase(const QString &fatalError)
         evaluateCaseOutcome(mCurrentReport.caseId, mCaseFixtureMeta, mCurrentReport);
     }
 
-    // P1 diagnostic classification per case
+    // P1 / W1-DELIVERY diagnostic classification per case
+    mCaseVerificationLedger.refreshStaleness();
+    mCurrentReport.verificationLedger = mCaseVerificationLedger.toJson();
     mCurrentReport.executionMode = mSuite.executionMode;
     mCurrentReport.interventionsCount = mCurrentReport.loopBreakerBlocks +
                                         mCurrentReport.parseErrorsCount +
                                         mCurrentReport.reasoningLoopAborts;
+    bool askedClarify = false;
+    for (const auto &t : mCurrentReport.trace) {
+        if (t.toolName == QLatin1String("ask_user_options")) askedClarify = true;
+    }
+    const AiRunDeliveryStatus ledgerStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
+        mCaseVerificationLedger,
+        !mCurrentReport.finalAnswer.trimmed().isEmpty(),
+        askedClarify && !mCaseHadMutationAttempt,
+        false,
+        mCaseHadMutationAttempt,
+        !mCurrentReport.skipOrFatalError.isEmpty(),
+        &mCurrentReport.deliveryReason);
+
     if (!mCurrentReport.skipOrFatalError.isEmpty()) {
         mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Error;
+    } else if (mCurrentReport.checksTotal == 0) {
+        mCurrentReport.deliveryStatus = ledgerStatus;
     } else if (mCurrentReport.passed) {
-        bool askedClarify = false;
-        for (const auto &t : mCurrentReport.trace) {
-            if (t.toolName == QLatin1String("ask_user_options")) askedClarify = true;
-        }
-        if (mCurrentReport.generatedArtifacts.isEmpty() && askedClarify) {
+        if (mCaseVerificationLedger.hasAnyFailure() || mCaseVerificationLedger.hasAnyStale()) {
+            mCurrentReport.deliveryStatus = mCaseVerificationLedger.hasAnyVerified()
+                ? AiRunDeliveryStatus::PartialResult
+                : AiRunDeliveryStatus::Error;
+        } else if (mCurrentReport.generatedArtifacts.isEmpty() && askedClarify && !mCaseHadMutationAttempt) {
             mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Waiting;
-        } else if (mCurrentReport.checksTotal > 0) {
-            mCurrentReport.deliveryStatus = AiRunDeliveryStatus::VerifiedDelivery;
         } else {
-            mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Answer;
+            mCurrentReport.deliveryStatus = AiRunDeliveryStatus::VerifiedDelivery;
         }
     } else if (mCurrentReport.checksPassed > 0 && mCurrentReport.checksPassed < mCurrentReport.checksTotal) {
         mCurrentReport.deliveryStatus = AiRunDeliveryStatus::PartialResult;
     } else {
         mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Error;
     }
-    mCurrentReport.falseSuccessClaim = !mCurrentReport.passed &&
-                                       AiLlmClient::looksLikeSuccessClaim(mCurrentReport.finalAnswer);
+    mCurrentReport.falseSuccessClaim =
+        (!mCurrentReport.passed ||
+         mCurrentReport.deliveryStatus == AiRunDeliveryStatus::Error ||
+         mCurrentReport.deliveryStatus == AiRunDeliveryStatus::PartialResult) &&
+        AiLlmClient::looksLikeSuccessClaim(mCurrentReport.finalAnswer);
 
     // Preserve generated DWG/PDF/PNG/DOCX/XLSX/IFC/BCF/SVG artifacts from sandbox into
     // persistent <reportsDir>/runs/<runId>/artifacts/<caseId>[_r<repeat>]/ so runs are self-contained.
@@ -6685,6 +6728,8 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
             {"dwg_rebuild_count", c.dwgRebuildCount},
             {"generated_artifacts", QJsonArray::fromStringList(c.generatedArtifacts)},
             {"delivery_status", aiRunDeliveryStatusToString(c.deliveryStatus)},
+            {"delivery_reason", c.deliveryReason},
+            {"verification_ledger", c.verificationLedger},
             {"false_success_claim", c.falseSuccessClaim},
             {"interventions", c.interventionsCount},
             {"execution_mode", c.executionMode},
