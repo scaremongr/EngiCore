@@ -771,28 +771,107 @@ namespace AiDwgCore.Builder
             ent.ApplyTransform(Transform.CreateTranslation(delta));
         }
 
+        private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+        private static double Dot3(XYZ a, XYZ b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+        private static double Len3(XYZ v) => Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+        private static XYZ Scale3(XYZ v, double s) => new XYZ(v.X * s, v.Y * s, v.Z * s);
+        private static XYZ Add3(XYZ a, XYZ b) => new XYZ(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+
+        private static XYZ Unit3(XYZ v)
+        {
+            double l = Len3(v);
+            if (!IsFinite(l) || l < 1e-12)
+                throw new ArgumentException("Нулевой или неконечный вектор направления/нормали.");
+            return new XYZ(v.X / l, v.Y / l, v.Z / l);
+        }
+
+        private static bool IsWorldPlusZ(XYZ n) =>
+            Math.Abs(n.X) < 1e-12 && Math.Abs(n.Y) < 1e-12 && n.Z > 1e-12;
+
+        private static bool IsWorldMinusZ(XYZ n) =>
+            Math.Abs(n.X) < 1e-12 && Math.Abs(n.Y) < 1e-12 && n.Z < -1e-12;
+
+        private static XYZ SnapCanonicalZ(XYZ n)
+        {
+            if (Math.Abs(n.X) < 1e-12 && Math.Abs(n.Y) < 1e-12)
+                return n.Z >= 0 ? XYZ.AxisZ : new XYZ(0, 0, -1);
+            return Unit3(n);
+        }
+
+        private static double NormalizeAngle2Pi(double rad)
+        {
+            const double twoPi = 2.0 * Math.PI;
+            double a = rad % twoPi;
+            if (a < 0) a += twoPi;
+            return a;
+        }
+
+        /// <summary>
+        /// AutoCAD Arbitrary Axis Algorithm (DXF/DWG OCS basis for Arc, Circle, LwPolyline).
+        /// </summary>
+        internal static void GetArbitraryAxisBasis(XYZ normal, out XYZ xAxis, out XYZ yAxis, out XYZ zAxis)
+        {
+            zAxis = Unit3(normal);
+            const double thresh = 1.0 / 64.0;
+            XYZ rawX = (Math.Abs(zAxis.X) < thresh && Math.Abs(zAxis.Y) < thresh)
+                ? XYZ.Cross(XYZ.AxisY, zAxis)
+                : XYZ.Cross(XYZ.AxisZ, zAxis);
+            xAxis = Unit3(rawX);
+            yAxis = Unit3(XYZ.Cross(zAxis, xAxis));
+        }
+
+        internal static void ValidateCanRotateEntity2D(Entity ent)
+        {
+            if (ent == null) return;
+            if (!DwgHelpers.TryValidateEntityGeometry(ent, out string reason))
+                throw new ArgumentException($"Некорректная геометрия объекта {ent.GetType().Name} (#{DwgHelpers.FormatHandle(ent.Handle)}) до поворота: {reason}");
+
+            if (ent is Insert ins && !IsWorldPlusZ(ins.Normal))
+                throw new ArgumentException($"Поворот Insert (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {ins.Normal} не поддерживается.");
+            if (ent is TextEntity te && !IsWorldPlusZ(te.Normal))
+                throw new ArgumentException($"Поворот TextEntity (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {te.Normal} не поддерживается.");
+            if (ent is Hatch h && !IsWorldPlusZ(h.Normal))
+                throw new ArgumentException($"Поворот Hatch (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {h.Normal} не поддерживается.");
+            if (ent is Solid s && !IsWorldPlusZ(s.Normal))
+                throw new ArgumentException($"Поворот Solid (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {s.Normal} не поддерживается.");
+        }
+
         public static void RotateEntity2D(Entity ent, double cx, double cy, double angleDeg)
         {
             if (ent == null || Math.Abs(angleDeg) < 1e-12) return;
+            if (!IsFinite(cx) || !IsFinite(cy) || !IsFinite(angleDeg))
+                throw new ArgumentException("Неконечные параметры поворота (base_point / angle_deg).");
+            ValidateCanRotateEntity2D(ent);
+
             double rad = GeometryMath2D.DegToRad(angleDeg);
             double cos = Math.Cos(rad), sin = Math.Sin(rad);
 
-            // ACadSharp's Insert.ApplyTransform(rotation) corrupts XScale/YScale at non-90° angles!
-            // Rotate Insert/Text explicitly in exact 2D coordinates so blocks never distort!
+            XYZ RotPt(XYZ p)
+            {
+                double ox = p.X - cx, oy = p.Y - cy;
+                return new XYZ(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos, p.Z);
+            }
+            XYZ RotVec(XYZ v) => new XYZ(v.X * cos - v.Y * sin, v.X * sin + v.Y * cos, v.Z);
+
+            // ACadSharp's ApplyTransform(rotation) corrupts several entity types:
+            // - Insert: corrupts XScale/YScale at non-90° angles
+            // - TextEntity: negates Rotation sign
+            // - MText: leaves AlignmentPoint direction vector unrotated
+            // - Ellipse: fails to rotate MajorAxisEndPoint and yields NaN Normal at +-90/270°
+            // - Arc: subtracts angle instead of adding it and mishandles OCS
+            // - Circle: corrupts Radius for tilted normals and rotates OCS center in WCS
+            // - LwPolyline: corrupts vertices for tilted normals
             if (ent is Insert ins)
             {
-                double ox = ins.InsertPoint.X - cx, oy = ins.InsertPoint.Y - cy;
-                ins.InsertPoint = new XYZ(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos, ins.InsertPoint.Z);
+                ins.InsertPoint = RotPt(ins.InsertPoint);
                 ins.Rotation += rad;
                 if (ins.Attributes != null)
                 {
                     foreach (var att in ins.Attributes)
                     {
                         if (att == null) continue;
-                        double ax = att.InsertPoint.X - cx, ay = att.InsertPoint.Y - cy;
-                        att.InsertPoint = new XYZ(cx + ax * cos - ay * sin, cy + ax * sin + ay * cos, att.InsertPoint.Z);
-                        double alx = att.AlignmentPoint.X - cx, aly = att.AlignmentPoint.Y - cy;
-                        att.AlignmentPoint = new XYZ(cx + alx * cos - aly * sin, cy + alx * sin + aly * cos, att.AlignmentPoint.Z);
+                        att.InsertPoint = RotPt(att.InsertPoint);
+                        att.AlignmentPoint = RotPt(att.AlignmentPoint);
                         att.Rotation += rad;
                     }
                 }
@@ -800,11 +879,127 @@ namespace AiDwgCore.Builder
             }
             if (ent is TextEntity te)
             {
-                double ox = te.InsertPoint.X - cx, oy = te.InsertPoint.Y - cy;
-                te.InsertPoint = new XYZ(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos, te.InsertPoint.Z);
-                double ax = te.AlignmentPoint.X - cx, ay = te.AlignmentPoint.Y - cy;
-                te.AlignmentPoint = new XYZ(cx + ax * cos - ay * sin, cy + ax * sin + ay * cos, te.AlignmentPoint.Z);
+                te.InsertPoint = RotPt(te.InsertPoint);
+                te.AlignmentPoint = RotPt(te.AlignmentPoint);
                 te.Rotation += rad;
+                return;
+            }
+            if (ent is MText mt)
+            {
+                mt.InsertPoint = RotPt(mt.InsertPoint);
+                XYZ dir = Len3(mt.AlignmentPoint) > 1e-12 ? Unit3(mt.AlignmentPoint) : XYZ.AxisX;
+                mt.AlignmentPoint = Unit3(RotVec(dir));
+                mt.Normal = SnapCanonicalZ(RotVec(mt.Normal));
+                return;
+            }
+            if (ent is Ellipse el)
+            {
+                // Ellipse Center, MajorAxisEndPoint and Normal are all in WCS.
+                XYZ newCenter = RotPt(el.Center);
+                XYZ newNormal = SnapCanonicalZ(RotVec(el.Normal));
+                XYZ newMajor = RotVec(el.MajorAxisEndPoint);
+                // Guard against tiny floating-point drift from repeated rotations.
+                double majLen = Len3(newMajor);
+                double drift = Dot3(newMajor, newNormal);
+                if (Math.Abs(drift) > 0 && Math.Abs(drift) < 1e-6 * majLen)
+                {
+                    newMajor = Add3(newMajor, Scale3(newNormal, -drift));
+                    double corrLen = Len3(newMajor);
+                    if (corrLen > 1e-12) newMajor = Scale3(newMajor, majLen / corrLen);
+                }
+                el.Center = newCenter;
+                el.Normal = newNormal;
+                el.MajorAxisEndPoint = newMajor;
+                return;
+            }
+            if (ent is Arc arc)
+            {
+                if (IsWorldPlusZ(arc.Normal))
+                {
+                    arc.Center = RotPt(arc.Center);
+                    arc.Normal = XYZ.AxisZ;
+                    arc.StartAngle = NormalizeAngle2Pi(arc.StartAngle + rad);
+                    arc.EndAngle = NormalizeAngle2Pi(arc.EndAngle + rad);
+                    return;
+                }
+                if (IsWorldMinusZ(arc.Normal))
+                {
+                    GetArbitraryAxisBasis(arc.Normal, out var axM, out var ayM, out var azM);
+                    XYZ cWcsM = Add3(Add3(Scale3(axM, arc.Center.X), Scale3(ayM, arc.Center.Y)), Scale3(azM, arc.Center.Z));
+                    XYZ cWcsNewM = RotPt(cWcsM);
+                    arc.Center = new XYZ(Dot3(cWcsNewM, axM), Dot3(cWcsNewM, ayM), Dot3(cWcsNewM, azM));
+                    arc.Normal = new XYZ(0, 0, -1);
+                    arc.StartAngle = NormalizeAngle2Pi(arc.StartAngle - rad);
+                    arc.EndAngle = NormalizeAngle2Pi(arc.EndAngle - rad);
+                    return;
+                }
+
+                // General tilted OCS normal: rotate center, start radial vector and normal in WCS,
+                // then re-project onto the new Arbitrary Axis Algorithm basis.
+                GetArbitraryAxisBasis(arc.Normal, out var ax, out var ay, out var az);
+                double sweep = GeometryMath2D.ArcSweep(arc);
+                XYZ cWcs = Add3(Add3(Scale3(ax, arc.Center.X), Scale3(ay, arc.Center.Y)), Scale3(az, arc.Center.Z));
+                XYZ sWcs = Add3(Scale3(ax, Math.Cos(arc.StartAngle)), Scale3(ay, Math.Sin(arc.StartAngle)));
+                XYZ cWcsNew = RotPt(cWcs);
+                XYZ sWcsNew = RotVec(sWcs);
+                XYZ nNew = SnapCanonicalZ(RotVec(az));
+                GetArbitraryAxisBasis(nNew, out var axNew, out var ayNew, out var azNew);
+                arc.Center = new XYZ(Dot3(cWcsNew, axNew), Dot3(cWcsNew, ayNew), Dot3(cWcsNew, azNew));
+                arc.Normal = azNew;
+                double newStart = NormalizeAngle2Pi(Math.Atan2(Dot3(sWcsNew, ayNew), Dot3(sWcsNew, axNew)));
+                arc.StartAngle = newStart;
+                arc.EndAngle = NormalizeAngle2Pi(newStart + sweep);
+                return;
+            }
+            if (ent is Circle cir)
+            {
+                if (IsWorldPlusZ(cir.Normal))
+                {
+                    cir.Center = RotPt(cir.Center);
+                    cir.Normal = XYZ.AxisZ;
+                    return;
+                }
+                GetArbitraryAxisBasis(cir.Normal, out var ax, out var ay, out var az);
+                XYZ cWcs = Add3(Add3(Scale3(ax, cir.Center.X), Scale3(ay, cir.Center.Y)), Scale3(az, cir.Center.Z));
+                XYZ cWcsNew = RotPt(cWcs);
+                XYZ nNew = SnapCanonicalZ(RotVec(az));
+                GetArbitraryAxisBasis(nNew, out var axNew, out var ayNew, out var azNew);
+                cir.Center = new XYZ(Dot3(cWcsNew, axNew), Dot3(cWcsNew, ayNew), Dot3(cWcsNew, azNew));
+                cir.Normal = azNew;
+                return;
+            }
+            if (ent is LwPolyline lwp && lwp.Vertices != null)
+            {
+                if (IsWorldPlusZ(lwp.Normal))
+                {
+                    for (int i = 0; i < lwp.Vertices.Count; i++)
+                    {
+                        var v = lwp.Vertices[i];
+                        if (v == null) continue;
+                        double ox = v.Location.X - cx, oy = v.Location.Y - cy;
+                        v.Location = new XY(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos);
+                    }
+                    lwp.Normal = XYZ.AxisZ;
+                    return;
+                }
+                GetArbitraryAxisBasis(lwp.Normal, out var ax, out var ay, out var az);
+                XYZ nNew = SnapCanonicalZ(RotVec(az));
+                GetArbitraryAxisBasis(nNew, out var axNew, out var ayNew, out var azNew);
+                bool elevSet = false;
+                for (int i = 0; i < lwp.Vertices.Count; i++)
+                {
+                    var v = lwp.Vertices[i];
+                    if (v == null) continue;
+                    XYZ pWcs = Add3(Add3(Scale3(ax, v.Location.X), Scale3(ay, v.Location.Y)), Scale3(az, lwp.Elevation));
+                    XYZ pNew = RotPt(pWcs);
+                    v.Location = new XY(Dot3(pNew, axNew), Dot3(pNew, ayNew));
+                    if (!elevSet)
+                    {
+                        lwp.Elevation = Dot3(pNew, azNew);
+                        elevSet = true;
+                    }
+                }
+                lwp.Normal = azNew;
                 return;
             }
 

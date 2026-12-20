@@ -3307,6 +3307,35 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
 
     finalResult.insert(QStringLiteral("plot_id"), plotId);
     finalResult.insert(QStringLiteral("title"), title);
+
+    // CAD-01 defense-in-depth: never commit/publish if dwg_core reported unverified save
+    // or critical writer diagnostics (e.g. Writer Error / Invalid entity / dropped object).
+    const QJsonArray parserWarnings = finalResult.value(QStringLiteral("parser_warnings")).toArray();
+    QString criticalWriteWarning;
+    for (const QJsonValue &wv : parserWarnings) {
+        const QString ws = wv.toString();
+        const QString wl = ws.toLower();
+        if (wl.contains(QLatin1String("writer error:")) ||
+            (wl.contains(QLatin1String("writer warning:")) &&
+             (wl.contains(QLatin1String("invalid entity")) ||
+              wl.contains(QLatin1String("invalid object")) ||
+              wl.contains(QLatin1String("cannot write")) ||
+              wl.contains(QLatin1String("failed to write")) ||
+              wl.contains(QLatin1String("not written")) ||
+              wl.contains(QLatin1String("dropped"))))) {
+            criticalWriteWarning = ws;
+            break;
+        }
+    }
+    if (!criticalWriteWarning.isEmpty() ||
+        (finalResult.contains(QStringLiteral("save_verified")) &&
+         !finalResult.value(QStringLiteral("save_verified")).toBool(false))) {
+        outputTarget.discard();
+        return makeError(QStringLiteral(
+            "Запись DWG заблокирована проверкой сохранности (%1). Исходный и целевой файлы не изменены.")
+            .arg(criticalWriteWarning.isEmpty() ? QStringLiteral("save_verified=false") : criticalWriteWarning));
+    }
+
     if (!finalResult.value(QStringLiteral("builder_warnings")).toArray().isEmpty()) {
         finalResult.insert(QStringLiteral("complete"), false);
         finalResult.insert(QStringLiteral("partial_execution"), true);
@@ -4403,9 +4432,19 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         for (const QString &f : tempToRemove) QFile::remove(f);
     };
 
-    if (resolvedDrawings.isEmpty()) {
+    const QString inputDirRaw = args.value(QStringLiteral("input_dir")).toString().trimmed();
+    const QString folderPathRaw = args.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (!inputDirRaw.isEmpty() && !folderPathRaw.isEmpty() &&
+        QDir::cleanPath(QFileInfo(inputDirRaw).absoluteFilePath()) !=
+            QDir::cleanPath(QFileInfo(folderPathRaw).absoluteFilePath())) {
         cleanupTemps();
-        return makeError(QStringLiteral("Укажите drawings[] (plot_id или file_path) либо project_id (+ section) для публикации альбома DWG в PDF."));
+        return makeError(QStringLiteral("Указаны конфликтующие input_dir и folder_path."));
+    }
+    const QString inputDir = inputDirRaw.isEmpty() ? folderPathRaw : inputDirRaw;
+
+    if (resolvedDrawings.isEmpty() && inputDir.isEmpty()) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Укажите drawings[] (plot_id или file_path), input_dir либо project_id (+ section) для публикации альбома DWG в PDF."));
     }
 
     QString outDir = args.value(QStringLiteral("output_dir")).toString().trimmed();
@@ -4425,7 +4464,12 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     QJsonObject req = args;
     if (args.contains(QStringLiteral("plot_style_path"))) req.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
     req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
-    req.insert(QStringLiteral("drawings"), resolvedDrawings);
+    if (!resolvedDrawings.isEmpty())
+        req.insert(QStringLiteral("drawings"), resolvedDrawings);
+    if (!inputDir.isEmpty()) {
+        req.insert(QStringLiteral("input_dir"), QDir::toNativeSeparators(inputDir));
+        req.remove(QStringLiteral("folder_path"));
+    }
     req.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
     if (!outPdf.isEmpty()) {
         req.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(outPdf));
@@ -4434,6 +4478,7 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         req.remove(QStringLiteral("output_path"));
     }
     req.insert(QStringLiteral("contact_sheet_png"), QDir::toNativeSeparators(contactPng));
+    forwardBoundaryArgsToDwgCore(args, req);
 
     const QJsonObject resp = runDwgCore(req, 150000);
     cleanupTemps();
