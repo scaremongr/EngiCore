@@ -978,6 +978,13 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                         {QStringLiteral("error"), catVal.error}
                     };
                 } else {
+                    const QString preTarget = AiEditSelfVerificationGate::extractTargetPathForTool(
+                        tc.name, tc.id, normArgs, QJsonObject{});
+                    const QString beforeSha = (preTarget.contains(QLatin1Char('/')) || preTarget.contains(QLatin1Char('\\')) ||
+                                               (preTarget.size() >= 3 && preTarget[1] == QLatin1Char(':')))
+                        ? AiEditSelfVerificationGate::computeFileSha256Hex(preTarget)
+                        : QString();
+
                     rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
                     mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
                     mExecutionBudget.recordToolCall();
@@ -985,40 +992,26 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                     const bool isMutatingTool = isMutatingEffectSet(polEffects);
                     const bool wasDenied = rawToolResult.value(QStringLiteral("denied")).toBool(false);
                     const bool toolOk = rawToolResult.value(QStringLiteral("ok")).toBool(false);
-                    const QString targetKey = extractTargetKeyFromTool(tc.name, tc.id, normArgs, rawToolResult);
                     if (!wasDenied && isMutatingTool) {
                         mHadAnyMutationAttempt = true;
                     }
-                    if (!wasDenied && !toolOk && isMutatingTool) {
-                        mVerificationLedger.recordToolFailure(
-                            targetKey, tc.name, QStringLiteral("tool_failed"),
-                            rawToolResult.value(QStringLiteral("error")).toString(), nowUtcMs());
-                    } else if (toolOk) {
-                        if (mDeps.editVerificationGate) {
-                            const AiEditVerificationOutcome ver = mDeps.editVerificationGate(tc.name, normArgs, rawToolResult);
-                            const QString rev = !ver.afterSha256.isEmpty()
-                                ? ver.afterSha256
-                                : AiEditSelfVerificationGate::computeFileSha256Hex(targetKey);
-                            mVerificationLedger.recordVerification(targetKey, rev, tc.name, ver, nowUtcMs());
-                            if (!ver.passed) {
+                    if (!wasDenied && (isMutatingTool || (toolOk && static_cast<bool>(mDeps.editVerificationGate)))) {
+                        const AiTargetVerificationRecord rec = AiEditSelfVerificationGate::assessMutatingToolResult(
+                            tc.name, tc.id, normArgs, rawToolResult, beforeSha, false,
+                            mDeps.editVerificationGate, nowUtcMs());
+                        mVerificationLedger.recordAssessment(rec);
+                        for (const QString &dep : AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, normArgs)) {
+                            mVerificationLedger.registerDependency(rec.targetKey, dep);
+                        }
+                        if (toolOk) {
+                            rawToolResult.insert(QStringLiteral("verification"), rec.outcome.toJson());
+                            if (mDeps.editVerificationGate && !rec.outcome.passed) {
                                 rawToolResult.insert(QStringLiteral("ok"), false);
                                 rawToolResult.insert(QStringLiteral("denied"), true);
-                                rawToolResult.insert(QStringLiteral("denial_code"), ver.status);
-                                rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                                rawToolResult.insert(QStringLiteral("denial_code"), rec.outcome.status);
                                 rawToolResult.insert(QStringLiteral("error"),
-                                                     QStringLiteral("Самопроверка правки не пройдена: %1").arg(ver.status));
-                            } else {
-                                registerToolDependencies(mVerificationLedger, targetKey, normArgs);
-                                rawToolResult.insert(QStringLiteral("verification"), ver.toJson());
+                                                     QStringLiteral("Самопроверка правки не пройдена: %1").arg(rec.outcome.status));
                             }
-                        } else if (isMutatingTool && QFileInfo::exists(targetKey) && QFileInfo(targetKey).size() > 0) {
-                            AiEditVerificationOutcome autoVer;
-                            autoVer.passed = true;
-                            autoVer.status = QStringLiteral("verified");
-                            autoVer.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(targetKey);
-                            autoVer.verifiedChecks << QStringLiteral("output_file_exists_sha256");
-                            mVerificationLedger.recordVerification(targetKey, autoVer.afterSha256, tc.name, autoVer, nowUtcMs());
-                            registerToolDependencies(mVerificationLedger, targetKey, normArgs);
                         }
                     }
                 }

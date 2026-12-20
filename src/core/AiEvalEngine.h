@@ -139,6 +139,8 @@ struct AiEvalCaseReport {
     QList<AiEvalLlmCallTrace> llmTrace;
     QStringList generatedArtifacts;
     AiRunDeliveryStatus deliveryStatus = AiRunDeliveryStatus::Answer;
+    QString deliveryReason;
+    QJsonObject verificationLedger;
     bool falseSuccessClaim = false;
     int interventionsCount = 0;
     QString executionMode = QStringLiteral("live_model"); // "live_model" | "recorded_replay" | "prepared_model_test"
@@ -322,6 +324,8 @@ private:
     QJsonArray mCaseMessages;
     QSet<QString> mCaseActiveGroups;
     AiToolLoopGuard mCaseLoopGuard;
+    AiTargetVerificationLedger mCaseVerificationLedger;
+    bool mCaseHadMutationAttempt = false;
     bool mWrapupPending = false;
     QString mPendingChoiceSummary;
     AiEvalCaseReport mCurrentReport;
