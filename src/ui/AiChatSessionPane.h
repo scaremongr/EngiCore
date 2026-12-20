@@ -5,6 +5,7 @@
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
 #include "AiSessionsSidebar.h"
 #include "AiSettingsDialog.h"
@@ -165,6 +166,8 @@ public:
     void setCoreRunnerTransport(std::shared_ptr<IAiModelTransport> transport) { mCustomCoreTransport = std::move(transport); }
     std::shared_ptr<AiAgentRunner> coreAgentRunner() const { return mActiveCoreRunner; }
     AiAgentTelemetryBar *agentTelemetryBar() const { return mAgentTelemetryBar; }
+    AiRunDeliveryStatus lastDeliveryStatus() const { return mLastDeliveryStatus; }
+    const AiTargetVerificationLedger &turnVerificationLedger() const { return mTurnVerificationLedger; }
 
     static bool resolveAttachedLocalOutputPath(const QString &requestedPath,
                                                const QStringList &attachedFolders,
@@ -516,6 +519,9 @@ private:
     int mAgentStepCount = 0;
     int mConsecutiveAutoNudgeCount = 0;
     int mTurnAutoNudgeCount = 0;
+    AiTargetVerificationLedger mTurnVerificationLedger;
+    AiRunDeliveryStatus mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
+    bool mTurnHadMutationAttempt = false;
     int mConsecutiveChoiceErrors = 0;
     QString mLastToolCallSig;
     int mConsecutiveIdenticalToolCalls = 0;

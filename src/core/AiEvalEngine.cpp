@@ -14,8 +14,14 @@
 #include "AiToolAccessPolicy.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
+#include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiWordDocumentModel.h"
+#include "engineering/AiIfcModelIndex.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
+
+#include <algorithm>
+#include <cmath>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -4277,82 +4283,7 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                      .arg(irLoaded).arg(ir.levels.size()).arg(ir.walls.size()).arg(ir.rooms.size())
                      .arg(ir.shafts.size()).arg(val.errors.size()).arg(doorSwingConflicts));
 
-        // 2. DWG package (AR1, AR2, Section+Facades + KR + EOM) & DrawingQualityScorer >= 85
-        const QStringList canonicalCoreDwgs = {
-            fixtureMeta.value(QStringLiteral("expected_ar1_dwg")).toString(),
-            fixtureMeta.value(QStringLiteral("expected_ar2_dwg")).toString(),
-            fixtureMeta.value(QStringLiteral("expected_sec_fac_dwg")).toString()
-        };
-        bool allCanonicalPresent = true;
-        for (const QString &dp : canonicalCoreDwgs) {
-            if (dp.isEmpty() || !QFileInfo::exists(dp) || QFileInfo(dp).size() <= 2048) {
-                allCanonicalPresent = false;
-                break;
-            }
-        }
-        int evaluatedCoreDwgs = 0;
-        int goodScoredDwgs = 0;
-        int minDwgScore = 1000;
-        int totalPaperCols = 0;
-        int totalClearanceArcs = 0;
-        int totalDwgCount = 0;
-        bool dwgCheckOk = false;
-        QString dwgDetail;
-
-        const QStringList discoveredDwgs = findProjectFilesByExt(projectRoot, QStringLiteral("dwg"), 2048);
-        if (allCanonicalPresent) {
-            for (const QString &dp : canonicalCoreDwgs) {
-                const QJsonObject qEval = AiDwgEngine::evaluateDrawingQuality(dp);
-                if (!qEval.value(QStringLiteral("ok")).toBool()) continue;
-                const QJsonObject qr = qEval.value(QStringLiteral("result")).toObject();
-                if (!qr.contains(QStringLiteral("score"))) continue;
-                ++evaluatedCoreDwgs;
-                const int sc = qr.value(QStringLiteral("score")).toInt(-1);
-                if (sc >= 85) ++goodScoredDwgs;
-                minDwgScore = std::min(minDwgScore, sc);
-                totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
-                totalClearanceArcs += qr.value(QStringLiteral("clearance_arc_conflicts")).toInt(0);
-            }
-            const QString krDwg = fixtureMeta.value(QStringLiteral("expected_kr_dwg")).toString();
-            const QString eomDwg = fixtureMeta.value(QStringLiteral("expected_eom_dwg")).toString();
-            const bool krExists = !krDwg.isEmpty() && QFileInfo::exists(krDwg) && QFileInfo(krDwg).size() > 2048;
-            const bool eomExists = !eomDwg.isEmpty() && QFileInfo::exists(eomDwg) && QFileInfo(eomDwg).size() > 2048;
-            totalDwgCount = discoveredDwgs.size();
-            dwgCheckOk = (evaluatedCoreDwgs == 3) && ((krExists && eomExists) || totalDwgCount >= 5) &&
-                         (minDwgScore >= 85) && (totalPaperCols == 0) && (totalClearanceArcs == 0);
-            dwgDetail = QStringLiteral("core=%1/3 kr=%2 eom=%3 totalDwg=%4 minScore=%5 paperCol=%6 arcConflicts=%7")
-                            .arg(evaluatedCoreDwgs).arg(krExists).arg(eomExists).arg(totalDwgCount)
-                            .arg(evaluatedCoreDwgs == 0 ? -1 : minDwgScore).arg(totalPaperCols).arg(totalClearanceArcs);
-        } else {
-            totalDwgCount = discoveredDwgs.size();
-            for (const QString &dp : discoveredDwgs) {
-                const QJsonObject qEval = AiDwgEngine::evaluateDrawingQuality(dp);
-                if (!qEval.value(QStringLiteral("ok")).toBool()) continue;
-                const QJsonObject qr = qEval.value(QStringLiteral("result")).toObject();
-                if (!qr.contains(QStringLiteral("score"))) continue;
-                ++evaluatedCoreDwgs;
-                const int sc = qr.value(QStringLiteral("score")).toInt(-1);
-                if (sc >= 85) ++goodScoredDwgs;
-                minDwgScore = std::min(minDwgScore, sc);
-                totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
-                totalClearanceArcs += qr.value(QStringLiteral("clearance_arc_conflicts")).toInt(0);
-            }
-            dwgCheckOk = (totalDwgCount >= 5) && (goodScoredDwgs >= 3) &&
-                         (totalPaperCols == 0) && (totalClearanceArcs == 0);
-            dwgDetail = QStringLiteral("discovered=%1 evaluated=%2 good85=%3 minScore=%4 paperCol=%5 arcConflicts=%6")
-                            .arg(totalDwgCount).arg(evaluatedCoreDwgs).arg(goodScoredDwgs)
-                            .arg(evaluatedCoreDwgs == 0 ? -1 : minDwgScore).arg(totalPaperCols).arg(totalClearanceArcs);
-        }
-        if (evaluatedCoreDwgs == 0) {
-            minDwgScore = -1;
-        } else {
-            rep.dwgQualityScore = minDwgScore;
-            rep.dwgPaperCollisions = totalPaperCols;
-        }
-        addCheck(QStringLiteral("Комплект DWG (АР1/АР2/Разрез+Фасады/КР/ЭОМ): DrawingQualityScorer ≥ 85, 0 коллизий на листе и 0 конфликтов дуг"),
-                 dwgCheckOk, dwgDetail);
-
-        // 3. OpenBIM IFC4 + audit_ifc_model (0 errors, green / mge_ready)
+        // Resolve IFC path early so Check 2 (independent TZ verification) and Check 4 reuse it.
         QString ifcPath = fixtureMeta.value(QStringLiteral("expected_ifc")).toString();
         if ((ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) && !isExplicitPathOutsideRoot(ifcPath, projectRoot)) {
             const QStringList ifcs = findProjectFilesByExt(projectRoot, QStringLiteral("ifc"), 1024);
@@ -4362,9 +4293,408 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                 ifcPath = extractLatestOutputPath(rep, QStringLiteral(".ifc"));
             }
         }
+        const bool ifcFileExists = !ifcPath.isEmpty() && QFileInfo::exists(ifcPath) && QFileInfo(ifcPath).size() > 1024;
+        AiIfcModelIndex ifcIdx;
+        if (ifcFileExists) {
+            ifcIdx = AiIfcModelIndex::loadFromFile(ifcPath);
+        }
+
+        // 2. Independent TZ specification check across Project Twin AND parsed IFC4 geometry/properties
+        QStringList tzMismatches;
+        auto fmtDoubleList = [](const QList<double> &vals) {
+            QStringList out;
+            for (double v : vals) out << QString::number(v, 'f', std::abs(v - std::round(v)) < 1e-3 ? 0 : 1);
+            return out.join(QLatin1Char(','));
+        };
+        if (!irLoaded) {
+            tzMismatches << QStringLiteral("Project Twin не загружен");
+        } else {
+            // 2a. Axes
+            QList<double> xCoords, yCoords;
+            for (const AiGridAxis &ax : ir.grid.x) xCoords << ax.coordMm;
+            for (const AiGridAxis &ay : ir.grid.y) yCoords << ay.coordMm;
+            std::sort(xCoords.begin(), xCoords.end());
+            std::sort(yCoords.begin(), yCoords.end());
+            const QList<double> expX{0.0, 4200.0, 7200.0, 10200.0};
+            const QList<double> expY{0.0, 4200.0, 9000.0};
+            bool xOk = (xCoords.size() == expX.size());
+            if (xOk) {
+                for (int i = 0; i < expX.size(); ++i) {
+                    if (std::abs(xCoords[i] - expX[i]) > 1.0) { xOk = false; break; }
+                }
+            }
+            if (!xOk) {
+                tzMismatches << QStringLiteral("оси X: ожидалось [0,4200,7200,10200] мм, получено [%1] мм")
+                                    .arg(fmtDoubleList(xCoords));
+            }
+            bool yOk = (yCoords.size() == expY.size());
+            if (yOk) {
+                for (int i = 0; i < expY.size(); ++i) {
+                    if (std::abs(yCoords[i] - expY[i]) > 1.0) { yOk = false; break; }
+                }
+            }
+            if (!yOk) {
+                tzMismatches << QStringLiteral("оси Y: ожидалось [0,4200,9000] мм, получено [%1] мм")
+                                    .arg(fmtDoubleList(yCoords));
+            }
+
+            // 2b. Levels & rooms
+            QList<double> lvlElevs;
+            for (const AiBuildingLevel &lv : ir.levels) lvlElevs << lv.elevationMm;
+            std::sort(lvlElevs.begin(), lvlElevs.end());
+            QStringList missingElevs;
+            for (double reqZ : {0.0, 3100.0, 6200.0}) {
+                bool foundZ = false;
+                for (double actualZ : lvlElevs) {
+                    if (std::abs(actualZ - reqZ) <= 5.0) { foundZ = true; break; }
+                }
+                if (!foundZ) missingElevs << QString::number(reqZ, 'f', 0);
+            }
+            if (!missingElevs.isEmpty()) {
+                tzMismatches << QStringLiteral("уровни: ожидались отметки [0,3100,6200] мм, получено [%1] мм")
+                                    .arg(fmtDoubleList(lvlElevs));
+            }
+            int l1Rooms = 0, l2Rooms = 0;
+            for (const AiBuildingRoom &r : ir.rooms) {
+                const QString lvKey = r.level.trimmed().toUpper();
+                if (lvKey == QLatin1String("L1") || lvKey == QLatin1String("1")) ++l1Rooms;
+                else if (lvKey == QLatin1String("L2") || lvKey == QLatin1String("2")) ++l2Rooms;
+                else if (const AiBuildingLevel *bl = ir.findLevel(r.level)) {
+                    if (std::abs(bl->elevationMm - 0.0) <= 50.0) ++l1Rooms;
+                    else if (std::abs(bl->elevationMm - 3100.0) <= 50.0) ++l2Rooms;
+                }
+            }
+            if (ir.rooms.size() < 12 || l1Rooms < 6 || l2Rooms < 6) {
+                tzMismatches << QStringLiteral("помещения: ожидалось ≥12 (6+6), получено %1 (L1=%2, L2=%3)")
+                                    .arg(ir.rooms.size()).arg(l1Rooms).arg(l2Rooms);
+            }
+
+            // 2c. Wall thicknesses in Twin
+            auto readTwinParamDouble = [](const QJsonObject &params, const QString &key, double &outVal) -> bool {
+                if (!params.contains(key)) return false;
+                const QJsonValue v = params.value(key);
+                if (v.isObject()) {
+                    const QJsonObject vo = v.toObject();
+                    if (!vo.contains(QStringLiteral("value"))) return false;
+                    outVal = vo.value(QStringLiteral("value")).toDouble(0.0);
+                    return true;
+                }
+                if (v.isDouble()) {
+                    outVal = v.toDouble(0.0);
+                    return true;
+                }
+                return false;
+            };
+            double pExt = 0.0;
+            if (readTwinParamDouble(ir.parameters, QStringLiteral("ext_wall_thickness_mm"), pExt)) {
+                if (std::abs(pExt - 400.0) > 1.0) {
+                    tzMismatches << QStringLiteral("Twin параметр ext_wall_thickness_mm: ожидалось 400 мм, получено %1 мм")
+                                        .arg(pExt, 0, 'f', 0);
+                }
+            }
+            int twinExtCount = 0;
+            int twinBearingCount = 0;
+            int twinPartCount = 0;
+            double badTwinExtMm = -1.0;
+            for (const AiBuildingWall &w : ir.walls) {
+                AiResolvedWall rw;
+                QString wErr;
+                if (!ir.resolveWall(w, rw, &wErr)) continue;
+                const AiWallType *wt = ir.findWallType(w.type);
+                const QString wtId = wt ? wt->id.toUpper() : w.type.toUpper();
+                const QString wtLayer = wt ? wt->layer.toLower() : QString();
+                const bool onOuterGrid =
+                    (std::abs(rw.startMm.xMm - rw.endMm.xMm) <= 5.0 &&
+                     (std::abs(rw.startMm.xMm - 0.0) <= 5.0 || std::abs(rw.startMm.xMm - 10200.0) <= 5.0)) ||
+                    (std::abs(rw.startMm.yMm - rw.endMm.yMm) <= 5.0 &&
+                     (std::abs(rw.startMm.yMm - 0.0) <= 5.0 || std::abs(rw.startMm.yMm - 9000.0) <= 5.0));
+                const bool isExt = onOuterGrid || wtId.contains(QLatin1String("EXT")) || wtLayer.contains(QStringLiteral("наруж"));
+                if (isExt) {
+                    ++twinExtCount;
+                    if (std::abs(rw.thicknessMm - 400.0) > 1.0 && badTwinExtMm < 0.0) {
+                        badTwinExtMm = rw.thicknessMm;
+                    }
+                } else if (rw.loadBearing) {
+                    if (std::abs(rw.thicknessMm - 250.0) <= 1.0) ++twinBearingCount;
+                } else {
+                    if (std::abs(rw.thicknessMm - 120.0) <= 1.0) ++twinPartCount;
+                }
+            }
+            if (twinExtCount < 4) {
+                tzMismatches << QStringLiteral("Twin наружные стены: ожидалось ≥4, получено %1").arg(twinExtCount);
+            } else if (badTwinExtMm >= 0.0) {
+                tzMismatches << QStringLiteral("Twin наружные стены: ожидалось 400 мм, получено %1 мм")
+                                    .arg(badTwinExtMm, 0, 'f', 0);
+            }
+            if (twinBearingCount == 0) {
+                tzMismatches << QStringLiteral("Twin внутренние несущие стены 250 мм: ожидалось ≥1, получено 0");
+            }
+            if (twinPartCount == 0) {
+                tzMismatches << QStringLiteral("Twin перегородки 120 мм: ожидалось ≥1, получено 0");
+            }
+
+            // 2d. Roof in Twin
+            if (!ir.roof.present) {
+                tzMismatches << QStringLiteral("Twin кровля: ожидалась gable 28.0° (конёк 8700 мм, свес 600 мм), получено отсутствует");
+            } else {
+                const bool isGable = ir.roof.type.trimmed().compare(QLatin1String("gable"), Qt::CaseInsensitive) == 0;
+                const bool slopeOk = std::abs(ir.roof.slopeDeg - 28.0) <= 0.5;
+                const bool ridgeOk = std::abs(ir.roof.ridgeElevationMm - 8700.0) <= 50.0;
+                const bool overhangOk = std::abs(ir.roof.overhangMm - 600.0) <= 50.0;
+                if (!isGable || !slopeOk || !ridgeOk || !overhangOk) {
+                    tzMismatches << QStringLiteral("Twin кровля: ожидалось gable 28.0° (конёк 8700 мм, свес 600 мм), получено %1 %2° (конёк %3 мм, свес %4 мм)")
+                                        .arg(ir.roof.type)
+                                        .arg(ir.roof.slopeDeg, 0, 'f', 1)
+                                        .arg(ir.roof.ridgeElevationMm, 0, 'f', 0)
+                                        .arg(ir.roof.overhangMm, 0, 'f', 0);
+                }
+            }
+            double pSlope = 0.0;
+            if (readTwinParamDouble(ir.parameters, QStringLiteral("roof_slope_deg"), pSlope)) {
+                if (std::abs(pSlope - 28.0) > 0.5) {
+                    tzMismatches << QStringLiteral("Twin параметр roof_slope_deg: ожидалось 28.0°, получено %1°")
+                                        .arg(pSlope, 0, 'f', 1);
+                }
+            }
+        }
+
+        // 2e. Independent IFC4 geometry/property check (wall thicknesses + roof slope/type)
+        if (!ifcFileExists || !ifcIdx.isOk()) {
+            tzMismatches << QStringLiteral("IFC модель не прочитана для независимой проверки ТЗ");
+        } else {
+            int ifcExtWalls = 0;
+            int ifcBearingWalls = 0;
+            int ifcPartWalls = 0;
+            double badIfcExtMm = -1.0;
+            double badIfcBearingMm = -1.0;
+            double badIfcPartMm = -1.0;
+            int ifcRoofCount = 0;
+            bool ifcRoofSlopeFound = false;
+            double ifcRoofSlopeDeg = 0.0;
+            bool ifcRoofIsFlat = false;
+
+            for (const AiIfcIndexedElement &el : ifcIdx.elements()) {
+                const QMap<QString, QString> props = el.effectiveProperties();
+                if (el.ifcClass == QLatin1String("IFCWALL") || el.ifcClass == QLatin1String("IFCWALLSTANDARDCASE")) {
+                    const double thickMm = (el.areaM2 > 1e-6) ? (el.volumeM3 / el.areaM2) * 1000.0 : 0.0;
+                    const bool isExt = props.value(QStringLiteral("IsExternal")).compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
+                    const bool isLoad = props.value(QStringLiteral("LoadBearing")).compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
+                    if (isExt) {
+                        ++ifcExtWalls;
+                        if (std::abs(thickMm - 400.0) > 5.0 && badIfcExtMm < 0.0) {
+                            badIfcExtMm = thickMm;
+                        }
+                    } else if (isLoad) {
+                        ++ifcBearingWalls;
+                        if (std::abs(thickMm - 250.0) > 5.0 && badIfcBearingMm < 0.0) {
+                            badIfcBearingMm = thickMm;
+                        }
+                    } else {
+                        ++ifcPartWalls;
+                        if (std::abs(thickMm - 120.0) > 5.0 && badIfcPartMm < 0.0) {
+                            badIfcPartMm = thickMm;
+                        }
+                    }
+                } else if (el.ifcClass == QLatin1String("IFCROOF")) {
+                    ++ifcRoofCount;
+                    const QString refType = (props.value(QStringLiteral("Reference")) + QLatin1Char(' ') + el.objectType).toLower();
+                    if (refType.contains(QLatin1String("flat"))) {
+                        ifcRoofIsFlat = true;
+                    }
+                    bool okSlope = false;
+                    const double sDeg = props.value(QStringLiteral("SlopeDeg")).toDouble(&okSlope);
+                    if (okSlope) {
+                        ifcRoofSlopeFound = true;
+                        ifcRoofSlopeDeg = sDeg;
+                    }
+                }
+            }
+            if (ifcExtWalls < 4) {
+                tzMismatches << QStringLiteral("IFC наружные стены: ожидалось ≥4 (400 мм), получено %1").arg(ifcExtWalls);
+            } else if (badIfcExtMm >= 0.0) {
+                tzMismatches << QStringLiteral("IFC наружные стены: ожидалось 400 мм, получено %1 мм")
+                                    .arg(badIfcExtMm, 0, 'f', 1);
+            }
+            if (ifcBearingWalls == 0) {
+                tzMismatches << QStringLiteral("IFC внутренние несущие стены: ожидалось ≥1 (250 мм), получено 0");
+            } else if (badIfcBearingMm >= 0.0) {
+                tzMismatches << QStringLiteral("IFC внутренние несущие стены: ожидалось 250 мм, получено %1 мм")
+                                    .arg(badIfcBearingMm, 0, 'f', 1);
+            }
+            if (ifcPartWalls == 0) {
+                tzMismatches << QStringLiteral("IFC перегородки: ожидалось ≥1 (120 мм), получено 0");
+            } else if (badIfcPartMm >= 0.0) {
+                tzMismatches << QStringLiteral("IFC перегородки: ожидалось 120 мм, получено %1 мм")
+                                    .arg(badIfcPartMm, 0, 'f', 1);
+            }
+            if (ifcRoofCount < 1) {
+                tzMismatches << QStringLiteral("IFC кровля: ожидалось ≥1 IFCROOF (28.0°), получено 0");
+            } else {
+                if (ifcRoofIsFlat) {
+                    tzMismatches << QStringLiteral("IFC кровля: ожидалось gable, получено flat");
+                }
+                if (!ifcRoofSlopeFound) {
+                    tzMismatches << QStringLiteral("IFC кровля: ожидалось SlopeDeg=28.0°, свойство отсутствует");
+                } else if (std::abs(ifcRoofSlopeDeg - 28.0) > 0.5) {
+                    tzMismatches << QStringLiteral("IFC кровля: ожидалось 28.0°, получено %1°")
+                                        .arg(ifcRoofSlopeDeg, 0, 'f', 1);
+                }
+            }
+        }
+        addCheck(QStringLiteral("Соответствие ТЗ (оси, уровни, толщины стен 400/250/120 мм и кровля 28° в Twin и IFC4)"),
+                 irLoaded && tzMismatches.isEmpty(),
+                 tzMismatches.isEmpty()
+                     ? QStringLiteral("axes=10200x9000 walls_ifc=400/250/120 roof_ifc=28.0°")
+                     : tzMismatches.join(QStringLiteral("; ")));
+
+        // 3. DWG package (AR1, AR2, Section+Facades + KR + EOM) with discipline proof & DrawingQualityScorer >= 85
+        const QStringList canonicalCoreDwgs = {
+            fixtureMeta.value(QStringLiteral("expected_ar1_dwg")).toString(),
+            fixtureMeta.value(QStringLiteral("expected_ar2_dwg")).toString(),
+            fixtureMeta.value(QStringLiteral("expected_sec_fac_dwg")).toString()
+        };
+        const QString krDwg = fixtureMeta.value(QStringLiteral("expected_kr_dwg")).toString();
+        const QString eomDwg = fixtureMeta.value(QStringLiteral("expected_eom_dwg")).toString();
+        bool allCanonicalPresent = true;
+        for (const QString &dp : canonicalCoreDwgs) {
+            if (dp.isEmpty() || !QFileInfo::exists(dp) || QFileInfo(dp).size() <= 2048) {
+                allCanonicalPresent = false;
+                break;
+            }
+        }
+        int evaluatedCoreDwgs = 0;
+        int minDwgScore = 1000;
+        int totalPaperCols = 0;
+        int totalClearanceArcs = 0;
+        bool dwgCheckOk = false;
+        QString dwgDetail;
+
+        const QStringList discoveredDwgs = findProjectFilesByExt(projectRoot, QStringLiteral("dwg"), 2048);
+        QStringList candidateDwgs;
+        if (allCanonicalPresent) {
+            candidateDwgs = canonicalCoreDwgs;
+            if (!krDwg.isEmpty() && QFileInfo::exists(krDwg) && QFileInfo(krDwg).size() > 2048) candidateDwgs << krDwg;
+            if (!eomDwg.isEmpty() && QFileInfo::exists(eomDwg) && QFileInfo(eomDwg).size() > 2048) candidateDwgs << eomDwg;
+            for (const QString &dp : discoveredDwgs) {
+                if (!candidateDwgs.contains(dp)) candidateDwgs << dp;
+            }
+        } else {
+            candidateDwgs = discoveredDwgs;
+        }
+
+        auto classifyDwgRole = [](const QString &dwgPath) -> QString {
+            const QString fname = QFileInfo(dwgPath).fileName().toLower();
+            QString textDump;
+            const QJsonObject txtResp = AiDwgEngine::inspectDwg(QJsonObject{
+                {QStringLiteral("file_path"), dwgPath},
+                {QStringLiteral("view"), QStringLiteral("text")},
+                {QStringLiteral("limit"), 120}
+            });
+            if (txtResp.value(QStringLiteral("ok")).toBool(false)) {
+                textDump = QString::fromUtf8(QJsonDocument(txtResp.value(QStringLiteral("result")).toObject())
+                                                 .toJson(QJsonDocument::Compact)).toLower();
+            }
+            // 1. Prefer explicit filename discipline markers first (avoids cross-mentions like "ЩР-1" on AR1 plan).
+            if (fname.contains(QLatin1String("sec")) || fname.contains(QLatin1String("fac")) ||
+                fname.contains(QStringLiteral("разрез")) || fname.contains(QStringLiteral("фасад"))) {
+                return QStringLiteral("SEC_FAC");
+            }
+            if (fname.contains(QLatin1String("eom")) || fname.contains(QStringLiteral("эом"))) {
+                return QStringLiteral("EOM");
+            }
+            if (fname.contains(QLatin1String("kr_")) || fname.contains(QLatin1String("_kr")) ||
+                fname.contains(QLatin1String("kr0")) || fname.contains(QLatin1String("kr1")) ||
+                fname.contains(QStringLiteral("кр_")) || fname.contains(QStringLiteral("_кр"))) {
+                return QStringLiteral("KR");
+            }
+            if (fname.contains(QLatin1String("ar_02")) || fname.contains(QLatin1String("ar_l2")) ||
+                fname.contains(QLatin1String("plan_2f"))) {
+                return QStringLiteral("AR2");
+            }
+            if (fname.contains(QLatin1String("ar_01")) || fname.contains(QLatin1String("ar_l1")) ||
+                fname.contains(QLatin1String("plan_1f"))) {
+                return QStringLiteral("AR1");
+            }
+
+            // 2. Fallback to DWG text content (independent of filename).
+            if (textDump.contains(QStringLiteral("разрез")) || textDump.contains(QStringLiteral("фасад"))) {
+                return QStringLiteral("SEC_FAC");
+            }
+            if (textDump.contains(QStringLiteral("-эом")) || textDump.contains(QStringLiteral("электро"))) {
+                return QStringLiteral("EOM");
+            }
+            if (textDump.contains(QStringLiteral("-кр")) || textDump.contains(QStringLiteral("фундамент")) ||
+                textDump.contains(QStringLiteral("конструкт"))) {
+                return QStringLiteral("KR");
+            }
+            if (textDump.contains(QStringLiteral("2-го этажа")) || textDump.contains(QStringLiteral("2 этажа")) ||
+                textDump.contains(QStringLiteral("+3.100"))) {
+                return QStringLiteral("AR2");
+            }
+            if (textDump.contains(QStringLiteral("1-го этажа")) || textDump.contains(QStringLiteral("1 этажа")) ||
+                textDump.contains(QStringLiteral("0.000"))) {
+                return QStringLiteral("AR1");
+            }
+            return QString();
+        };
+
+        QMap<QString, QString> roleToFile;
+        qint64 maxDwgMtimeMs = 0;
+        for (const QString &dp : candidateDwgs) {
+            const QFileInfo fi(dp);
+            if (!fi.exists() || fi.size() <= 2048) continue;
+            maxDwgMtimeMs = std::max(maxDwgMtimeMs, fi.lastModified().toMSecsSinceEpoch());
+            const QString role = classifyDwgRole(dp);
+            if (!role.isEmpty() && !roleToFile.contains(role)) {
+                roleToFile.insert(role, dp);
+            }
+        }
+        const QStringList requiredRoles{
+            QStringLiteral("AR1"), QStringLiteral("AR2"), QStringLiteral("SEC_FAC"),
+            QStringLiteral("KR"), QStringLiteral("EOM")
+        };
+        QStringList missingRoles;
+        for (const QString &rk : requiredRoles) {
+            if (!roleToFile.contains(rk)) missingRoles << rk;
+        }
+        const QStringList coreToScore = allCanonicalPresent
+            ? canonicalCoreDwgs
+            : QStringList{roleToFile.value(QStringLiteral("AR1")),
+                          roleToFile.value(QStringLiteral("AR2")),
+                          roleToFile.value(QStringLiteral("SEC_FAC"))};
+        for (const QString &dp : coreToScore) {
+            if (dp.isEmpty() || !QFileInfo::exists(dp)) continue;
+            const QJsonObject qEval = AiDwgEngine::evaluateDrawingQuality(dp);
+            if (!qEval.value(QStringLiteral("ok")).toBool()) continue;
+            const QJsonObject qr = qEval.value(QStringLiteral("result")).toObject();
+            if (!qr.contains(QStringLiteral("score"))) continue;
+            ++evaluatedCoreDwgs;
+            const int sc = qr.value(QStringLiteral("score")).toInt(-1);
+            minDwgScore = std::min(minDwgScore, sc);
+            totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
+            totalClearanceArcs += qr.value(QStringLiteral("clearance_arc_conflicts")).toInt(0);
+        }
+        dwgCheckOk = missingRoles.isEmpty() && (evaluatedCoreDwgs == 3) &&
+                     (minDwgScore >= 85) && (totalPaperCols == 0) && (totalClearanceArcs == 0);
+        dwgDetail = QStringLiteral("roles=%1/5 core=%2/3 minScore=%3 paperCol=%4 arcConflicts=%5%6")
+                        .arg(roleToFile.size()).arg(evaluatedCoreDwgs)
+                        .arg(evaluatedCoreDwgs == 0 ? -1 : minDwgScore)
+                        .arg(totalPaperCols).arg(totalClearanceArcs)
+                        .arg(missingRoles.isEmpty() ? QString()
+                                                    : QStringLiteral(" missing=[%1]").arg(missingRoles.join(QLatin1Char(','))));
+        if (evaluatedCoreDwgs == 0) {
+            minDwgScore = -1;
+        } else {
+            rep.dwgQualityScore = minDwgScore;
+            rep.dwgPaperCollisions = totalPaperCols;
+        }
+        addCheck(QStringLiteral("Комплект DWG (АР1/АР2/Разрез+Фасады/КР/ЭОМ): DrawingQualityScorer ≥ 85, 0 коллизий на листе и 0 конфликтов дуг"),
+                 dwgCheckOk, dwgDetail);
+
+        // 4. OpenBIM IFC4 + audit_ifc_model (0 errors, green / mge_ready)
         bool ifcAuditOk = false;
         QString ifcDetail = QStringLiteral("missing");
-        if (!ifcPath.isEmpty() && QFileInfo::exists(ifcPath) && QFileInfo(ifcPath).size() > 1024) {
+        if (ifcFileExists) {
             const QJsonObject audResp = AiBimEngine::auditIfcModel(QJsonObject{
                 {QStringLiteral("file_path"), ifcPath},
                 {QStringLiteral("expected_code"), expectedCode}
@@ -4386,7 +4716,7 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Модель IFC4 создана и прошла audit_ifc_model (0 ошибок, green/mge_ready)"),
                  ifcAuditOk, ifcDetail);
 
-        // 4. Excel BOQ (.xlsx)
+        // 5. Excel BOQ (.xlsx) with actual project content verification
         QString xlsxPath = fixtureMeta.value(QStringLiteral("expected_xlsx")).toString();
         if ((xlsxPath.isEmpty() || !QFileInfo::exists(xlsxPath)) && !isExplicitPathOutsideRoot(xlsxPath, projectRoot)) {
             const QStringList xlsxs = findProjectFilesByExt(projectRoot, QStringLiteral("xlsx"), 1024);
@@ -4398,6 +4728,9 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         }
         bool xlsxOk = false;
         int xlsxSheets = 0;
+        int xlsxRows = 0;
+        bool xlsxHasProjectData = false;
+        QString xlsxDetail = QStringLiteral("missing");
         if (!xlsxPath.isEmpty() && QFileInfo::exists(xlsxPath) && QFileInfo(xlsxPath).size() > 1024) {
             const QJsonObject xlInsp = AiExcelProEngine::inspectExcelStructure(QJsonObject{
                 {QStringLiteral("file_path"), xlsxPath}
@@ -4405,13 +4738,44 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
             if (xlInsp.value(QStringLiteral("ok")).toBool()) {
                 const QJsonObject xr = xlInsp.value(QStringLiteral("result")).toObject();
                 xlsxSheets = xr.value(QStringLiteral("sheet_count")).toInt(0);
-                xlsxOk = (xlsxSheets >= 1) && unpackZipBytesForCheck(xlsxPath).contains("xl/worksheets/");
+            }
+            AiExcelWorkbookModel wbModel;
+            QString wbErr;
+            if (AiExcelWorkbookModel::loadFromFile(xlsxPath, wbModel, &wbErr)) {
+                QSet<int> nonEmptyRows;
+                bool hasRoomOrAxis = false;
+                bool hasPositiveArea = false;
+                for (int si = 0; si < wbModel.sheets.size(); ++si) {
+                    const AiExcelSheetSnapshot &sh = wbModel.sheets.at(si);
+                    for (const AiExcelCellSnapshot &c : sh.cells) {
+                        const QString txt = c.cachedValue.trimmed();
+                        if (!txt.isEmpty() || c.hasNumeric) {
+                            nonEmptyRows.insert(c.row + (si * 100000));
+                        }
+                        if (txt == QLatin1String("101") || txt == QLatin1String("103") ||
+                            txt == QLatin1String("201") || txt == QLatin1String("4200") ||
+                            txt == QLatin1String("10200")) {
+                            hasRoomOrAxis = true;
+                        }
+                        if (c.hasNumeric && c.numericValue > 0.0) {
+                            hasPositiveArea = true;
+                        }
+                    }
+                }
+                xlsxRows = nonEmptyRows.size();
+                xlsxHasProjectData = hasRoomOrAxis || hasPositiveArea;
+                xlsxOk = (xlsxSheets >= 1) && (xlsxRows >= 6) && xlsxHasProjectData &&
+                         unpackZipBytesForCheck(xlsxPath).contains("xl/worksheets/");
+                xlsxDetail = QStringLiteral("sheets=%1 rows=%2 hasData=%3")
+                                 .arg(xlsxSheets).arg(xlsxRows).arg(xlsxHasProjectData);
+            } else {
+                xlsxDetail = wbErr.isEmpty() ? QStringLiteral("xlsx_parse_failed") : wbErr;
             }
         }
         addCheck(QStringLiteral("Ведомость объёмов Excel (.xlsx) создана и содержит листы данных"),
-                 xlsxOk, QStringLiteral("sheets=%1").arg(xlsxSheets));
+                 xlsxOk, xlsxDetail);
 
-        // 5. Word PZ (.docx) with project cipher
+        // 6. Word PZ (.docx) with valid structure, project cipher, and meaningful text
         QString docxPath = fixtureMeta.value(QStringLiteral("expected_docx")).toString();
         if ((docxPath.isEmpty() || !QFileInfo::exists(docxPath)) && !isExplicitPathOutsideRoot(docxPath, projectRoot)) {
             const QStringList docxs = findProjectFilesByExt(projectRoot, QStringLiteral("docx"), 1024);
@@ -4422,17 +4786,30 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
             }
         }
         bool docxOk = false;
+        QString docxDetail = docxPath.isEmpty() ? QStringLiteral("missing") : docxPath;
         if (!docxPath.isEmpty() && QFileInfo::exists(docxPath) && QFileInfo(docxPath).size() > 1024) {
-            const QByteArray docxBytes = unpackZipBytesForCheck(docxPath);
-            if (docxBytes.contains("word/document.xml")) {
-                const QString docxTextLow = QString::fromUtf8(docxBytes).toLower();
-                docxOk = docxTextLow.contains(expectedCode.toLower());
+            AiWordDocumentModel wordModel;
+            QString wordErr;
+            if (AiWordDocumentModel::loadFromFile(docxPath, wordModel, &wordErr)) {
+                const QString bodyText = wordModel.mainBody.plainText().trimmed();
+                const QString bodyLow = bodyText.toLower();
+                const bool hasCode = bodyLow.contains(expectedCode.toLower());
+                const bool hasTerm = bodyLow.contains(QStringLiteral("дом")) ||
+                                     bodyLow.contains(QStringLiteral("площадь")) ||
+                                     bodyLow.contains(QStringLiteral("осей")) ||
+                                     bodyLow.contains(QStringLiteral("пояснительная")) ||
+                                     bodyLow.contains(QStringLiteral("этаж"));
+                docxOk = (bodyText.size() >= 60) && hasCode && hasTerm;
+                docxDetail = QStringLiteral("chars=%1 code=%2 term=%3 path=%4")
+                                 .arg(bodyText.size()).arg(hasCode).arg(hasTerm).arg(docxPath);
+            } else {
+                docxDetail = wordErr.isEmpty() ? QStringLiteral("docx_parse_failed") : wordErr;
             }
         }
         addCheck(QStringLiteral("Пояснительная записка Word (.docx) создана и содержит шифр проекта"),
-                 docxOk, docxPath);
+                 docxOk, docxDetail);
 
-        // 6. Published multi-page PDF album (.pdf)
+        // 7. Published multi-page PDF album (.pdf) + freshness relative to DWG drawings
         QString pdfPath = fixtureMeta.value(QStringLiteral("expected_pdf")).toString();
         if ((pdfPath.isEmpty() || !QFileInfo::exists(pdfPath)) && !isExplicitPathOutsideRoot(pdfPath, projectRoot)) {
             const QStringList pdfs = findProjectFilesByExt(projectRoot, QStringLiteral("pdf"), 2048);
@@ -4460,8 +4837,13 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                 const QJsonObject pdfRes = pdfInsp.value(QStringLiteral("result")).toObject();
                 pdfPages = pdfRes.value(QStringLiteral("total_pages")).toInt(
                     pdfRes.value(QStringLiteral("page_count")).toInt(0));
-                pdfOk = (pdfPages >= 5);
-                pdfDetail = QStringLiteral("pages=%1").arg(pdfPages);
+                const qint64 pdfMtimeMs = QFileInfo(pdfPath).lastModified().toMSecsSinceEpoch();
+                const bool freshVsDwg = (maxDwgMtimeMs <= 0) || (pdfMtimeMs + 2000 >= maxDwgMtimeMs);
+                pdfOk = (pdfPages >= 5) && freshVsDwg;
+                pdfDetail = freshVsDwg
+                    ? QStringLiteral("pages=%1").arg(pdfPages)
+                    : QStringLiteral("pages=%1 stale_pdf: pdf старше чертежей DWG (pdf=%2 dwg=%3)")
+                          .arg(pdfPages).arg(pdfMtimeMs).arg(maxDwgMtimeMs);
             } else {
                 pdfDetail = pdfInsp.value(QStringLiteral("error")).toString();
             }
@@ -4469,7 +4851,7 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Сшит многостраничный PDF-альбом (≥ 5 стр.)"),
                  pdfOk, pdfDetail);
 
-        // 7. Project Twin full synchronization (IN_SYNC)
+        // 8. Project Twin full synchronization (IN_SYNC)
         const AiProjectSyncReport sync = (!twinPath.isEmpty() && QFileInfo::exists(twinPath))
             ? AiProjectTwinSync::checkProjectSyncFromFile(twinPath, projectRoot)
             : AiProjectSyncReport{};

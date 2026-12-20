@@ -53,6 +53,7 @@ private slots:
     void testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndSpecialists();
     void testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification();
     void testOrch02ProjectTeamGipOrchestratorIsolationAndAssembly();
+    void testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLimit();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -1948,6 +1949,295 @@ void tst_AiAgentRuntime::testOrch02ProjectTeamGipOrchestratorIsolationAndAssembl
     QVERIFY(!cancelRep.ok);
     QVERIFY(cancelRep.cancelled);
     QCOMPARE(cancelRep.completedDisciplines, 0);
+}
+
+void tst_AiAgentRuntime::testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLimit()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+    const QString workDir = tmp.path();
+
+    auto makeCtx = [&]() {
+        AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic();
+        ctx.fileBoundary.enforceBoundaries = true;
+        ctx.fileBoundary.allowedReadRoots = {workDir};
+        ctx.fileBoundary.allowedWriteRoots = {workDir};
+        ctx.fileBoundary.workspaceOutputRoot = workDir;
+        ctx.fileBoundary.tempWorkingRoot = workDir;
+        return AiRunContext::create(QStringLiteral("eval"), ctx, QStringLiteral("p02"), QStringLiteral("p02"), QStringLiteral("p02"));
+    };
+    auto textTurn = [](const QString &id, const QString &content) {
+        AiRecordedTurn t;
+        t.responseId = id;
+        t.response.ok = true;
+        t.response.content = content;
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), content}
+        };
+        return t;
+    };
+    auto toolTurn = [](const QString &id, const QList<AiToolCall> &calls) {
+        AiRecordedTurn t;
+        t.responseId = id;
+        t.response.ok = true;
+        t.response.toolCalls = calls;
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()}
+        };
+        return t;
+    };
+
+    // 1. All 6 AiRunDeliveryStatus values from classifyDeliveryStatus
+    {
+        AiTargetVerificationLedger empty;
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(empty, true, false, false, false, false),
+                 AiRunDeliveryStatus::Answer);
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(empty, true, false, true, false, false),
+                 AiRunDeliveryStatus::Draft);
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(empty, true, true, false, false, false),
+                 AiRunDeliveryStatus::Waiting);
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(empty, false, false, false, false, false),
+                 AiRunDeliveryStatus::Error);
+
+        AiTargetVerificationLedger mixed;
+        AiEditVerificationOutcome okOut;
+        okOut.passed = true;
+        okOut.status = QStringLiteral("verified");
+        mixed.recordVerification(tmp.filePath(QStringLiteral("b.txt")), QStringLiteral("rev_b"), QStringLiteral("t"), okOut);
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(mixed, true, false, false, true, false),
+                 AiRunDeliveryStatus::VerifiedDelivery);
+        mixed.recordToolFailure(tmp.filePath(QStringLiteral("a.txt")), QStringLiteral("t"), QStringLiteral("tool_failed"), QStringLiteral("boom"));
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(mixed, true, false, false, true, false),
+                 AiRunDeliveryStatus::PartialResult);
+    }
+
+    // 2. Empty output -> Failed + Error
+    {
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            textTurn(QStringLiteral("p02_empty"), QString())
+        });
+        AiAgentRunner r(makeCtx(), AiAgentRunnerConfig{}, deps);
+        r.start(0, QStringLiteral("Сделай что-нибудь"));
+        QCOMPARE(r.state(), AiAgentRunState::Failed);
+        QCOMPARE(r.deliveryStatus(), AiRunDeliveryStatus::Error);
+    }
+
+    // 3. Mutating tool failure + "Готово!" text -> Failed + Error
+    {
+        const QString badOut = tmp.filePath(QStringLiteral("missing_src_out.xlsx"));
+        AiToolCall badCall{
+            QStringLiteral("tc_fail"),
+            QStringLiteral("edit_excel_document"),
+            QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("nonexistent.xlsx"))},
+                        {QStringLiteral("output_path"), badOut},
+                        {QStringLiteral("operations"), QJsonArray{}}},
+            false, QString()
+        };
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            toolTurn(QStringLiteral("p02_f1"), {badCall}),
+            textTurn(QStringLiteral("p02_f2"), QStringLiteral("Готово! Файл успешно обновлён."))
+        });
+        AiAgentRunner r(makeCtx(), AiAgentRunnerConfig{}, deps);
+        r.start(0, QStringLiteral("Обнови Excel"));
+        QCOMPARE(r.state(), AiAgentRunState::Failed);
+        QCOMPARE(r.deliveryStatus(), AiRunDeliveryStatus::Error);
+        QVERIFY(r.verificationLedger().hasAnyFailure());
+    }
+
+    // 4. Error on target A then Success on target B must NOT clear A's failure!
+    //    Repaired A on a new turn -> Completed + VerifiedDelivery.
+    {
+        const QString docA = tmp.filePath(QStringLiteral("doc_A.docx"));
+        const QString docB = tmp.filePath(QStringLiteral("doc_B.docx"));
+        QString err;
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     docA, QStringLiteral("Test"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("A content")}}},
+                     &err), qPrintable(err));
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     docB, QStringLiteral("Test"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("B content")}}},
+                     &err), qPrintable(err));
+
+        auto makeInspectCall = [](const QString &id, const QString &path) {
+            return AiToolCall{id, QStringLiteral("inspect_word_structure"),
+                              QJsonObject{{QStringLiteral("file_path"), path}}, false, QString()};
+        };
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            toolTurn(QStringLiteral("ab_1"), {makeInspectCall(QStringLiteral("cA"), docA)}),
+            toolTurn(QStringLiteral("ab_2"), {makeInspectCall(QStringLiteral("cB"), docB)}),
+            textTurn(QStringLiteral("ab_3"), QStringLiteral("Обе правки готовы!"))
+        });
+        deps.editVerificationGate = [&](const QString &, const QJsonObject &args, const QJsonObject &) {
+            AiEditVerificationOutcome out;
+            const QString fp = args.value(QStringLiteral("file_path")).toString();
+            if (fp.endsWith(QLatin1String("doc_A.docx"))) {
+                out.passed = false;
+                out.status = QStringLiteral("rejected_zero_effect");
+                out.failedChecks << QStringLiteral("A unchanged");
+            } else {
+                out.passed = true;
+                out.status = QStringLiteral("verified");
+                out.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(fp);
+                out.verifiedChecks << QStringLiteral("B ok");
+            }
+            return out;
+        };
+        AiAgentRunner r(makeCtx(), AiAgentRunnerConfig{}, deps);
+        r.start(0, QStringLiteral("Проверь A и B"));
+        QCOMPARE(r.state(), AiAgentRunState::Failed);
+        QCOMPARE(r.deliveryStatus(), AiRunDeliveryStatus::PartialResult);
+        QVERIFY(r.verificationLedger().findLatest(docA) != nullptr);
+        QCOMPARE(r.verificationLedger().findLatest(docA)->outcome.passed, false);
+        QVERIFY(r.verificationLedger().findLatest(docB) != nullptr);
+        QCOMPARE(r.verificationLedger().findLatest(docB)->outcome.passed, true);
+
+        // Now repair A -> both verified -> Completed + VerifiedDelivery
+        bool aRepaired = false;
+        AiAgentRunnerDeps depsRepaired;
+        depsRepaired.toolService = &svc;
+        depsRepaired.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            toolTurn(QStringLiteral("rep_1"), {makeInspectCall(QStringLiteral("cA1"), docA)}),
+            toolTurn(QStringLiteral("rep_2"), {makeInspectCall(QStringLiteral("cB"), docB)}),
+            toolTurn(QStringLiteral("rep_3"), {makeInspectCall(QStringLiteral("cA2"), docA)}),
+            textTurn(QStringLiteral("rep_4"), QStringLiteral("Обе цели подтверждены."))
+        });
+        depsRepaired.editVerificationGate = [&](const QString &, const QJsonObject &args, const QJsonObject &) {
+            AiEditVerificationOutcome out;
+            const QString fp = args.value(QStringLiteral("file_path")).toString();
+            if (fp.endsWith(QLatin1String("doc_A.docx")) && !aRepaired) {
+                aRepaired = true;
+                out.passed = false;
+                out.status = QStringLiteral("rejected_zero_effect");
+                return out;
+            }
+            out.passed = true;
+            out.status = QStringLiteral("verified");
+            out.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(fp);
+            return out;
+        };
+        AiAgentRunner rFixed(makeCtx(), AiAgentRunnerConfig{}, depsRepaired);
+        rFixed.start(0, QStringLiteral("Почини A после ошибки"));
+        QCOMPARE(rFixed.state(), AiAgentRunState::Completed);
+        QCOMPARE(rFixed.deliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+    }
+
+    // 5. Stale PDF after upstream DWG changed on disk -> AiAgentRunState::Stale
+    {
+        const QString dwgFile = tmp.filePath(QStringLiteral("plan_p02.dwg"));
+        const QString pdfFile = tmp.filePath(QStringLiteral("album_p02.pdf"));
+        auto writeBytes = [](const QString &p, const QByteArray &data) {
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            return f.write(data) == data.size();
+        };
+        QVERIFY(writeBytes(dwgFile, QByteArray("DWG_REV_1")));
+        QVERIFY(writeBytes(pdfFile, QByteArray("PDF_REV_1")));
+
+        AiTargetVerificationLedger ledger;
+        AiEditVerificationOutcome okPdf;
+        okPdf.passed = true;
+        okPdf.status = QStringLiteral("verified");
+        okPdf.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(pdfFile);
+        ledger.recordVerification(pdfFile, okPdf.afterSha256, QStringLiteral("publish_dwg_album"), okPdf);
+        ledger.registerDependency(pdfFile, dwgFile);
+        ledger.refreshStaleness();
+        QVERIFY(!ledger.hasAnyStale());
+
+        // Mutate upstream DWG without updating PDF
+        QVERIFY(writeBytes(dwgFile, QByteArray("DWG_REV_2_MODIFIED")));
+        ledger.refreshStaleness();
+        QVERIFY(ledger.hasAnyStale());
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(ledger, true, false, false, true, false),
+                 AiRunDeliveryStatus::Error);
+        QVERIFY(ledger.findLatest(pdfFile)->staleReason.contains(QStringLiteral("upstream_changed")));
+
+        // End-to-end through AiAgentRunner: verify derived artifact, then mutate upstream dwgFile before final "Готово!"
+        QVERIFY(writeBytes(dwgFile, QByteArray("DWG_REV_E2E_1")));
+        const QString derivedDoc = tmp.filePath(QStringLiteral("derived_report.docx"));
+        const QString secondDoc = tmp.filePath(QStringLiteral("second_check.docx"));
+        QString e2eErr;
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     derivedDoc, QStringLiteral("Derived"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Derived from DWG")}}},
+                     &e2eErr), qPrintable(e2eErr));
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     secondDoc, QStringLiteral("Second"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Trigger upstream change")}}},
+                     &e2eErr), qPrintable(e2eErr));
+
+        AiAgentRunner *stalePtr = nullptr;
+        AiAgentRunnerDeps staleDeps;
+        staleDeps.toolService = &svc;
+        staleDeps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            toolTurn(QStringLiteral("st_1"), {AiToolCall{QStringLiteral("stc1"), QStringLiteral("inspect_word_structure"),
+                                                         QJsonObject{{QStringLiteral("file_path"), derivedDoc}}, false, QString()}}),
+            toolTurn(QStringLiteral("st_2"), {AiToolCall{QStringLiteral("stc2"), QStringLiteral("inspect_word_structure"),
+                                                         QJsonObject{{QStringLiteral("file_path"), secondDoc}}, false, QString()}}),
+            textTurn(QStringLiteral("st_3"), QStringLiteral("Готово! Документ актуален."))
+        });
+        staleDeps.editVerificationGate = [&](const QString &, const QJsonObject &args, const QJsonObject &) {
+            AiEditVerificationOutcome out;
+            out.passed = true;
+            out.status = QStringLiteral("verified");
+            const QString fp = args.value(QStringLiteral("file_path")).toString();
+            out.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(fp);
+            if (fp == derivedDoc) {
+                if (stalePtr) stalePtr->registerArtifactDependency(derivedDoc, dwgFile);
+            } else {
+                writeBytes(dwgFile, QByteArray("DWG_REV_E2E_2_NEWER"));
+            }
+            return out;
+        };
+        AiAgentRunner rStaleFinal(makeCtx(), AiAgentRunnerConfig{}, staleDeps);
+        stalePtr = &rStaleFinal;
+        rStaleFinal.start(0, QStringLiteral("Проверь производный документ после правки DWG"));
+        QCOMPARE(rStaleFinal.state(), AiAgentRunState::Stale);
+        QVERIFY(rStaleFinal.deliveryStatus() != AiRunDeliveryStatus::VerifiedDelivery);
+    }
+
+    // 6. Zero step limit (maxSteps = 0, "Без лимита") must execute multiple turns and increment step count
+    {
+        const QString doc = tmp.filePath(QStringLiteral("zero_lim.docx"));
+        QString err;
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     doc, QStringLiteral("Test"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Hello")}}},
+                     &err), qPrintable(err));
+        auto readCall = [&](const QString &id) {
+            return AiToolCall{id, QStringLiteral("inspect_word_structure"),
+                              QJsonObject{{QStringLiteral("file_path"), doc}}, false, QString()};
+        };
+        AiAgentRunnerConfig cfg;
+        cfg.maxSteps = 0;
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            toolTurn(QStringLiteral("z1"), {readCall(QStringLiteral("zc1"))}),
+            toolTurn(QStringLiteral("z2"), {readCall(QStringLiteral("zc2"))}),
+            toolTurn(QStringLiteral("z3"), {readCall(QStringLiteral("zc3"))}),
+            textTurn(QStringLiteral("z4"), QStringLiteral("Проверено за 3 шага."))
+        });
+        AiAgentRunner rZero(makeCtx(), cfg, deps);
+        rZero.start(0, QStringLiteral("Три проверки без лимита"));
+        QCOMPARE(rZero.state(), AiAgentRunState::Completed);
+        QCOMPARE(rZero.currentStep(), 3);
+        QCOMPARE(rZero.deliveryStatus(), AiRunDeliveryStatus::Answer);
+    }
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

@@ -9535,6 +9535,9 @@ void AiChatSessionPane::submitDrawingMarkupSubmission(const AiDrawingMarkupSubmi
     mAgentStepCount = 0;
     mConsecutiveAutoNudgeCount = 0;
     mTurnAutoNudgeCount = 0;
+    mTurnVerificationLedger.clear();
+    mTurnHadMutationAttempt = false;
+    mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
     mConsecutiveChoiceErrors = 0;
     mLastToolCallSig.clear();
     mConsecutiveIdenticalToolCalls = 0;
@@ -10950,6 +10953,9 @@ void AiChatSessionPane::onSendClicked()
     mAgentStepCount = 0;
     mConsecutiveAutoNudgeCount = 0;
     mTurnAutoNudgeCount = 0;
+    mTurnVerificationLedger.clear();
+    mTurnHadMutationAttempt = false;
+    mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
     mConsecutiveChoiceErrors = 0;
     mLastToolCallSig.clear();
     mConsecutiveIdenticalToolCalls = 0;
@@ -12291,9 +12297,51 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             sendChatCompletionRequest();
             return;
         }
+        QString deliveryReason;
+        mTurnVerificationLedger.refreshStaleness();
+        mLastDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
+            mTurnVerificationLedger,
+            !cleanResp.content.trimmed().isEmpty(),
+            mTurnPausedForUserChoice,
+            !mStagedActions.isEmpty(),
+            mTurnHadMutationAttempt,
+            false,
+            &deliveryReason);
+        if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
+            QStringList details;
+            for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
+                details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
+            }
+            for (const auto &sr : mTurnVerificationLedger.staleRecords()) {
+                details << QStringLiteral("%1 (устарел: %2)").arg(QFileInfo(sr.targetKey).fileName(), sr.staleReason);
+            }
+            if (details.isEmpty() && cleanResp.content.trimmed().isEmpty()) {
+                appendSystemNote(tr("⚠ Пустая выдача: модель завершила ход без текста и без подтверждённых результатов."), true);
+            } else {
+                appendSystemNote(tr("⚠ Итог помечен как ошибка (%1): %2")
+                                     .arg(aiRunDeliveryStatusToString(mLastDeliveryStatus),
+                                          details.join(QStringLiteral("; ")).toHtmlEscaped()), true);
+            }
+        } else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) {
+            QStringList details;
+            for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
+                details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
+            }
+            for (const auto &sr : mTurnVerificationLedger.staleRecords()) {
+                details << QStringLiteral("%1 (устарел)").arg(QFileInfo(sr.targetKey).fileName());
+            }
+            appendSystemNote(tr("⚠ Частичный результат: часть файлов подтверждена, но есть непроверенные или устаревшие цели: %1")
+                                 .arg(details.join(QStringLiteral("; ")).toHtmlEscaped()), false);
+        }
         setBusy(false);
         if (mAgentTelemetryBar) {
-            mAgentTelemetryBar->updateRunnerState(tr("Готов"), false);
+            QString runnerLabel = tr("Готов");
+            if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) runnerLabel = tr("Ошибка проверки");
+            else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) runnerLabel = tr("Частичный результат");
+            else if (mLastDeliveryStatus == AiRunDeliveryStatus::Draft) runnerLabel = tr("Черновик");
+            else if (mLastDeliveryStatus == AiRunDeliveryStatus::Waiting) runnerLabel = tr("Ожидание");
+            else if (mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery) runnerLabel = tr("Подтверждено");
+            mAgentTelemetryBar->updateRunnerState(runnerLabel, false);
         }
         refreshContextBudgetIndicator();
         bool suggestMulti = false;
@@ -12320,7 +12368,8 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     mTurnChoiceAllowMultiple = false;
     mTurnAssistantContent = cleanResp.content;
 
-    if (mMaxAgentSteps > 0 && ++mAgentStepCount > mMaxAgentSteps) {
+    ++mAgentStepCount;
+    if (mMaxAgentSteps > 0 && mAgentStepCount > mMaxAgentSteps) {
         mPausedAtStepLimit = true;
         // Keep intermediate drafts/test files out of "Итоговый результат" and hide Plan Review while paused.
         setBusy(false);
@@ -13439,6 +13488,49 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
     const int logIdx = mToolLogs.size();
     mToolLogs.append(logEntry);
     appendToolLogNote(logIdx);
+
+    // P0.2: per-target/revision verification ledger (independent of LLM prose)
+    {
+        const bool wasDenied = toolResult.value(QStringLiteral("denied")).toBool(false);
+        const bool isMutating = !mService || !mService->isReadOnlyToolCall(tc.name, tc.arguments);
+        QString ledgerTarget = resObjForLog.value(QStringLiteral("output_path")).toString().trimmed();
+        if (ledgerTarget.isEmpty()) ledgerTarget = resObjForLog.value(QStringLiteral("pdf_album_path")).toString().trimmed();
+        if (ledgerTarget.isEmpty()) ledgerTarget = resObjForLog.value(QStringLiteral("output_pdf")).toString().trimmed();
+        if (ledgerTarget.isEmpty()) ledgerTarget = tc.arguments.value(QStringLiteral("output_path")).toString().trimmed();
+        if (ledgerTarget.isEmpty()) ledgerTarget = tc.arguments.value(QStringLiteral("output_pdf")).toString().trimmed();
+        if (ledgerTarget.isEmpty()) ledgerTarget = tc.arguments.value(QStringLiteral("file_path")).toString().trimmed();
+        if (ledgerTarget.isEmpty()) ledgerTarget = QStringLiteral("%1#%2").arg(tc.name, tc.id);
+
+        if (!wasStaged && !wasDenied && isMutating) {
+            mTurnHadMutationAttempt = true;
+            if (!ok) {
+                mTurnVerificationLedger.recordToolFailure(
+                    ledgerTarget, tc.name, QStringLiteral("tool_failed"),
+                    toolResult.value(QStringLiteral("error")).toString());
+            } else if (QFileInfo::exists(ledgerTarget) && QFileInfo(ledgerTarget).size() > 0) {
+                AiEditVerificationOutcome ver;
+                ver.passed = true;
+                ver.status = QStringLiteral("verified");
+                ver.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(ledgerTarget);
+                ver.verifiedChecks << QStringLiteral("output_file_exists_sha256");
+                mTurnVerificationLedger.recordVerification(ledgerTarget, ver.afterSha256, tc.name, ver);
+
+                const QString srcFile = tc.arguments.value(QStringLiteral("file_path")).toString().trimmed();
+                if (!srcFile.isEmpty() && AiTargetVerificationLedger::normalizeTargetKey(srcFile) !=
+                                              AiTargetVerificationLedger::normalizeTargetKey(ledgerTarget)) {
+                    mTurnVerificationLedger.registerDependency(ledgerTarget, srcFile);
+                }
+                for (const QJsonValue &dv : tc.arguments.value(QStringLiteral("drawings")).toArray()) {
+                    const QString dp = dv.isObject()
+                        ? dv.toObject().value(QStringLiteral("file_path")).toString().trimmed()
+                        : dv.toString().trimmed();
+                    if (!dp.isEmpty()) {
+                        mTurnVerificationLedger.registerDependency(ledgerTarget, dp);
+                    }
+                }
+            }
+        }
+    }
 
     QString compactRes = QString::fromUtf8(QJsonDocument(toolResult).toJson(QJsonDocument::Compact));
     const int maxToolResultChars = mEconomyMode ? 22000 : 48000;

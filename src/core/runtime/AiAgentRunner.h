@@ -143,6 +143,9 @@ public:
     QString runId() const { return mRunCtx.runId; }
     const AiRunContext &runContext() const { return mRunCtx; }
     AiAgentRunState state() const { return mState; }
+    AiRunDeliveryStatus deliveryStatus() const { return mDeliveryStatus; }
+    const AiTargetVerificationLedger &verificationLedger() const { return mVerificationLedger; }
+    void registerArtifactDependency(const QString &derivedPath, const QString &upstreamPath);
     quint64 stateVersion() const { return mStateVersion; }
     int currentStep() const { return mStepCount; }
     const QJsonArray &messages() const { return mMessages; }
@@ -261,8 +264,9 @@ private:
     AiDependencyPlan mDependencyPlan;
     AiCycleAndNoOpGuard mCycleGuard;
     QJsonObject mIncompleteReport;
-    bool mHasUnverifiedEditFailure = false;
-    AiEditVerificationOutcome mLastEditVerification;
+    AiTargetVerificationLedger mVerificationLedger;
+    AiRunDeliveryStatus mDeliveryStatus = AiRunDeliveryStatus::Answer;
+    bool mHadAnyMutationAttempt = false;
     bool mAwaitingAsyncTransport = false;
     int mCompactionCount = 0;
     int mParallelBatchesExecuted = 0;

@@ -11551,7 +11551,7 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     AiBuildingIr ir;
     QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
 
-    // 4. Positive verification: all 7 objective BENCH_HOUSE checks pass with quality >= 85 and 0 collisions
+    // 4. Positive verification: all 8 objective BENCH_HOUSE checks pass with quality >= 85 and 0 collisions
     AiEvalCaseReport repPass;
     repPass.caseId = QStringLiteral("bench_house");
     AiEvalEngine::evaluateCaseOutcome(repPass.caseId, meta, repPass);
@@ -11562,8 +11562,8 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
     QVERIFY2(repPass.passed, qPrintable(QStringLiteral("BENCH_HOUSE failed (%1/%2): %3")
                                             .arg(repPass.checksPassed).arg(repPass.checksTotal)
                                             .arg(failDetails.join(QStringLiteral("; ")))));
-    QCOMPARE(repPass.checksTotal, 7);
-    QCOMPARE(repPass.checksPassed, 7);
+    QCOMPARE(repPass.checksTotal, 8);
+    QCOMPARE(repPass.checksPassed, 8);
     QVERIFY(repPass.dwgQualityScore >= 85);
     QCOMPARE(repPass.dwgPaperCollisions, 0);
 
@@ -11577,10 +11577,15 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
         AiEvalCaseReport repDyn;
         repDyn.caseId = QStringLiteral("bench_house");
         AiEvalEngine::evaluateCaseOutcome(repDyn.caseId, dynMeta, repDyn);
-        QVERIFY2(repDyn.passed, qPrintable(QStringLiteral("BENCH_HOUSE dynamic discovery failed: %1/%2")
-                                               .arg(repDyn.checksPassed).arg(repDyn.checksTotal)));
-        QCOMPARE(repDyn.checksTotal, 7);
-        QCOMPARE(repDyn.checksPassed, 7);
+        QStringList dynFailDetails;
+        for (const auto &ch : repDyn.checks) {
+            if (!ch.passed) dynFailDetails << QStringLiteral("%1 (%2)").arg(ch.name, ch.detail);
+        }
+        QVERIFY2(repDyn.passed, qPrintable(QStringLiteral("BENCH_HOUSE dynamic discovery failed (%1/%2): %3")
+                                               .arg(repDyn.checksPassed).arg(repDyn.checksTotal)
+                                               .arg(dynFailDetails.join(QStringLiteral("; ")))));
+        QCOMPARE(repDyn.checksTotal, 8);
+        QCOMPARE(repDyn.checksPassed, 8);
     }
 
     // 5. Negative case 1: door_swing_conflict in Project Twin fails BENCH_HOUSE grading
@@ -11637,6 +11642,91 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
         QCOMPARE(repStale.passed, false);
         QVERIFY(!repStale.checks.isEmpty());
         QCOMPARE(repStale.checks.last().passed, false);
+    }
+
+    // 8. Negative TZ case 4: exterior walls 300 mm instead of 400 mm must fail Check #2 with expected/actual
+    auto buildAndEvalTzVariant = [&](const QString &tag, bool wrongWalls, bool wrongRoof, AiEvalCaseReport &outRep) {
+        AiBuildingIr varIr = ir;
+        auto setParamVal = [](QJsonObject &params, const QString &key, double val) {
+            if (!params.contains(key)) return;
+            const QJsonValue cur = params.value(key);
+            if (cur.isObject()) {
+                QJsonObject obj = cur.toObject();
+                obj.insert(QStringLiteral("value"), val);
+                params.insert(key, obj);
+            } else {
+                params.insert(key, val);
+            }
+        };
+        if (wrongWalls) {
+            setParamVal(varIr.parameters, QStringLiteral("ext_wall_thickness_mm"), 300.0);
+            for (AiWallType &wt : varIr.wallTypes) {
+                if (wt.id == QLatin1String("WT_EXT_400")) {
+                    wt.thicknessMm = 300.0;
+                }
+            }
+        }
+        if (wrongRoof) {
+            setParamVal(varIr.parameters, QStringLiteral("roof_slope_deg"), 17.0);
+            varIr.roof.slopeDeg = 17.0;
+        }
+        const QString varTwin = tmp.filePath(QStringLiteral("%1_twin.json").arg(tag));
+        const QString varIfc = tmp.filePath(QStringLiteral("%1.ifc").arg(tag));
+        QVERIFY2(varIr.saveToFile(varTwin, &err), qPrintable(err));
+        const QJsonObject varIfcResp = svc.executeTool(
+            QStringLiteral("build_ifc_from_twin"),
+            QJsonObject{
+                {QStringLiteral("file_path"), varTwin},
+                {QStringLiteral("output_path"), varIfc},
+                {QStringLiteral("schema"), QStringLiteral("IFC4")},
+                {QStringLiteral("run_audit"), false}
+            },
+            trustedCtx);
+        QVERIFY2(varIfcResp.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(varIfcResp).toJson(QJsonDocument::Compact))));
+        QJsonObject varMeta = meta;
+        varMeta.insert(QStringLiteral("twin_path"), varTwin);
+        varMeta.insert(QStringLiteral("expected_ifc"), varIfc);
+        outRep = AiEvalCaseReport{};
+        outRep.caseId = QStringLiteral("bench_house");
+        AiEvalEngine::evaluateCaseOutcome(outRep.caseId, varMeta, outRep);
+    };
+
+    {
+        AiEvalCaseReport repWalls;
+        buildAndEvalTzVariant(QStringLiteral("walls300"), true, false, repWalls);
+        QCOMPARE(repWalls.passed, false);
+        QVERIFY(repWalls.checks.size() >= 2);
+        QCOMPARE(repWalls.checks[1].passed, false);
+        QVERIFY2(repWalls.checks[1].detail.contains(QStringLiteral("400")) &&
+                 repWalls.checks[1].detail.contains(QStringLiteral("300")),
+                 qPrintable(repWalls.checks[1].detail));
+    }
+
+    // 9. Negative TZ case 5: roof slope 17° instead of 28° must fail Check #2 with expected/actual
+    {
+        AiEvalCaseReport repRoof;
+        buildAndEvalTzVariant(QStringLiteral("roof17"), false, true, repRoof);
+        QCOMPARE(repRoof.passed, false);
+        QVERIFY(repRoof.checks.size() >= 2);
+        QCOMPARE(repRoof.checks[1].passed, false);
+        QVERIFY2(repRoof.checks[1].detail.contains(QStringLiteral("28")) &&
+                 repRoof.checks[1].detail.contains(QStringLiteral("17")),
+                 qPrintable(repRoof.checks[1].detail));
+    }
+
+    // 10. Negative TZ case 6: both walls 300 mm and roof 17° must fail Check #2 reporting both mismatches
+    {
+        AiEvalCaseReport repBoth;
+        buildAndEvalTzVariant(QStringLiteral("both300_17"), true, true, repBoth);
+        QCOMPARE(repBoth.passed, false);
+        QVERIFY(repBoth.checks.size() >= 2);
+        QCOMPARE(repBoth.checks[1].passed, false);
+        QVERIFY2(repBoth.checks[1].detail.contains(QStringLiteral("400")) &&
+                 repBoth.checks[1].detail.contains(QStringLiteral("300")) &&
+                 repBoth.checks[1].detail.contains(QStringLiteral("28")) &&
+                 repBoth.checks[1].detail.contains(QStringLiteral("17")),
+                 qPrintable(repBoth.checks[1].detail));
     }
 }
 
