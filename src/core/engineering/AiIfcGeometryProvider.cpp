@@ -216,6 +216,113 @@ AiFace3d makeFace3d(QList<AiVec3d> verts, bool flip = false)
     return f;
 }
 
+struct TriIndex { int a, b, c; };
+
+QList<TriIndex> triangulatePolygon2dEarClip(const QList<AiVec3d>& poly2d)
+{
+    QList<TriIndex> tris;
+    const int n = poly2d.size();
+    if (n < 3) return tris;
+    if (n == 3) {
+        tris.append(TriIndex{0, 1, 2});
+        return tris;
+    }
+
+    auto cross2d = [](const AiVec3d& o, const AiVec3d& a, const AiVec3d& b) -> double {
+        return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    };
+    auto pointInTri = [&](const AiVec3d& p, const AiVec3d& a, const AiVec3d& b, const AiVec3d& c) -> bool {
+        const double d1 = cross2d(a, b, p);
+        const double d2 = cross2d(b, c, p);
+        const double d3 = cross2d(c, a, p);
+        const bool hasNeg = (d1 < -1e-12) || (d2 < -1e-12) || (d3 < -1e-12);
+        const bool hasPos = (d1 > 1e-12) || (d2 > 1e-12) || (d3 > 1e-12);
+        return !(hasNeg && hasPos);
+    };
+
+    // Ensure working index list follows CCW order
+    double area2 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const AiVec3d& p = poly2d.at(i);
+        const AiVec3d& q = poly2d.at((i + 1) % n);
+        area2 += p.x * q.y - q.x * p.y;
+    }
+    const bool ccw = (area2 >= 0.0);
+    QList<int> idx;
+    idx.reserve(n);
+    for (int i = 0; i < n; ++i) idx.append(ccw ? i : (n - 1 - i));
+
+    int guard = n * n + 8;
+    while (idx.size() > 3 && guard-- > 0) {
+        bool clipped = false;
+        const int m = idx.size();
+        for (int i = 0; i < m; ++i) {
+            const int iPrev = idx.at((i + m - 1) % m);
+            const int iCur = idx.at(i);
+            const int iNext = idx.at((i + 1) % m);
+            const AiVec3d& a = poly2d.at(iPrev);
+            const AiVec3d& b = poly2d.at(iCur);
+            const AiVec3d& c = poly2d.at(iNext);
+            if (cross2d(a, b, c) <= 1e-12) {
+                continue; // reflex or collinear
+            }
+            bool containsOther = false;
+            for (int k = 0; k < m; ++k) {
+                const int ik = idx.at(k);
+                if (ik == iPrev || ik == iCur || ik == iNext) continue;
+                if (pointInTri(poly2d.at(ik), a, b, c)) {
+                    containsOther = true;
+                    break;
+                }
+            }
+            if (containsOther) continue;
+            if (ccw) {
+                tris.append(TriIndex{iPrev, iCur, iNext});
+            } else {
+                tris.append(TriIndex{iPrev, iNext, iCur});
+            }
+            idx.removeAt(i);
+            clipped = true;
+            break;
+        }
+        if (!clipped) {
+            break; // degenerate self-intersecting fallback
+        }
+    }
+    if (idx.size() == 3) {
+        if (ccw) {
+            tris.append(TriIndex{idx.at(0), idx.at(1), idx.at(2)});
+        } else {
+            tris.append(TriIndex{idx.at(0), idx.at(2), idx.at(1)});
+        }
+    }
+    if (tris.size() < n - 2) {
+        tris.clear();
+        for (int i = 1; i + 1 < n; ++i) {
+            tris.append(TriIndex{0, i, i + 1});
+        }
+    }
+    return tris;
+}
+
+bool isConvexPolygon2d(const QList<AiVec3d>& poly2d)
+{
+    const int n = poly2d.size();
+    if (n <= 3) return true;
+    int sign = 0;
+    for (int i = 0; i < n; ++i) {
+        const AiVec3d& a = poly2d.at(i);
+        const AiVec3d& b = poly2d.at((i + 1) % n);
+        const AiVec3d& c = poly2d.at((i + 2) % n);
+        const double cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        if (std::fabs(cross) <= 1e-12) continue;
+        const int s = (cross > 0.0) ? 1 : -1;
+        if (sign == 0) sign = s;
+        else if (s != sign) return false;
+    }
+    return true;
+}
+
 QList<AiFace3d> buildExtrudedSolidFaces(const QList<AiVec3d>& poly2d,
                                         const AiVec3d& uDir,
                                         double depthM,
@@ -239,13 +346,22 @@ QList<AiFace3d> buildExtrudedSolidFaces(const QList<AiVec3d>& poly2d,
         }));
     }
     const bool flip = (uDir.z < 0.0) ^ (mat3Det(itemWorld) < 0.0);
-    faces.reserve(n + 2);
-    // Top cap (+uDir)
-    faces.append(makeFace3d(topPts, flip));
-    // Bottom cap (-uDir)
-    QList<AiVec3d> botVerts = basePts;
-    std::reverse(botVerts.begin(), botVerts.end());
-    faces.append(makeFace3d(std::move(botVerts), flip));
+    if (n <= 4 || isConvexPolygon2d(poly2d)) {
+        faces.reserve(n + 2);
+        // Top cap (+uDir)
+        faces.append(makeFace3d(topPts, flip));
+        // Bottom cap (-uDir)
+        QList<AiVec3d> botVerts = basePts;
+        std::reverse(botVerts.begin(), botVerts.end());
+        faces.append(makeFace3d(std::move(botVerts), flip));
+    } else {
+        const QList<TriIndex> tris = triangulatePolygon2dEarClip(poly2d);
+        faces.reserve(n + tris.size() * 2);
+        for (const TriIndex& t : tris) {
+            faces.append(makeFace3d({topPts.at(t.a), topPts.at(t.b), topPts.at(t.c)}, flip));
+            faces.append(makeFace3d({basePts.at(t.c), basePts.at(t.b), basePts.at(t.a)}, flip));
+        }
+    }
     // Side quads
     for (int i = 0; i < n; ++i) {
         const int j = (i + 1) % n;
@@ -277,6 +393,226 @@ QList<AiFace3d> buildBoxFaces(const AiVec3d& corner,
         makeFace3d({v[3], v[0], v[4], v[7]}, flip), // -X
         makeFace3d({v[1], v[2], v[6], v[5]}, flip)  // +X
     };
+}
+
+QList<AiVec3d> readPointList2D(const QHash<int, RawGeomStepEntity>& ents, int listId, double scaleToM)
+{
+    QList<AiVec3d> pts;
+    const auto it = ents.constFind(listId);
+    if (it == ents.constEnd() || it->type != QLatin1String("IFCCARTESIANPOINTLIST2D") || it->args.isEmpty()) {
+        return pts;
+    }
+    static const QRegularExpression tupleRe(QStringLiteral("\\(([^()]+)\\)"));
+    auto matchIt = tupleRe.globalMatch(it->args.first());
+    while (matchIt.hasNext()) {
+        const QStringList nums = matchIt.next().captured(1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        if (nums.size() >= 2) {
+            pts.append(AiVec3d{
+                stepNum(nums.at(0)) * scaleToM,
+                stepNum(nums.at(1)) * scaleToM,
+                0.0
+            });
+        }
+    }
+    return pts;
+}
+
+void appendArc3Pt2D(const AiVec3d& p1, const AiVec3d& p2, const AiVec3d& p3, QList<AiVec3d>& outPts)
+{
+    const double ax = p1.x, ay = p1.y;
+    const double bx = p2.x, by = p2.y;
+    const double cx = p3.x, cy = p3.y;
+    const double d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if (std::fabs(d) < 1e-12) {
+        outPts.append(p2);
+        outPts.append(p3);
+        return;
+    }
+    const double a2 = ax * ax + ay * ay;
+    const double b2 = bx * bx + by * by;
+    const double c2 = cx * cx + cy * cy;
+    const double ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    const double uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    const double r = std::hypot(ax - ux, ay - uy);
+    if (r <= 1e-12) {
+        outPts.append(p2);
+        outPts.append(p3);
+        return;
+    }
+    const double t1 = std::atan2(ay - uy, ax - ux);
+    const double t2 = std::atan2(by - uy, bx - ux);
+    const double t3 = std::atan2(cy - uy, cx - ux);
+    auto normPos = [](double a) {
+        while (a < 0.0) a += 2.0 * kPi;
+        while (a >= 2.0 * kPi) a -= 2.0 * kPi;
+        return a;
+    };
+    const double d2Pos = normPos(t2 - t1);
+    const double d3Pos = normPos(t3 - t1);
+    const double sweep = (d2Pos < d3Pos) ? d3Pos : -(2.0 * kPi - d3Pos);
+    constexpr int kSegs = 6;
+    for (int s = 1; s <= kSegs; ++s) {
+        const double ang = t1 + sweep * (double(s) / double(kSegs));
+        outPts.append(AiVec3d{ux + r * std::cos(ang), uy + r * std::sin(ang), 0.0});
+    }
+}
+
+QList<AiVec3d> readIndexedPolyCurve2D(const QHash<int, RawGeomStepEntity>& ents, int curveId, double scaleToM)
+{
+    QList<AiVec3d> out;
+    const auto it = ents.constFind(curveId);
+    if (it == ents.constEnd() || it->type != QLatin1String("IFCINDEXEDPOLYCURVE") || it->args.isEmpty()) {
+        return out;
+    }
+    const QList<AiVec3d> coordList = readPointList2D(ents, refId(it->args.at(0)), scaleToM);
+    if (coordList.isEmpty()) {
+        return out;
+    }
+    const QString segsArg = (it->args.size() >= 2) ? it->args.at(1).trimmed() : QString();
+    if (segsArg.isEmpty() || segsArg == QLatin1String("$") || segsArg == QLatin1String("*")) {
+        return coordList;
+    }
+
+    static const QRegularExpression segRe(
+        QStringLiteral("(IFCLINEINDEX|IFCARCINDEX)\\s*\\(\\s*\\(([^()]*)\\)\\s*\\)"),
+        QRegularExpression::CaseInsensitiveOption);
+    auto mIt = segRe.globalMatch(segsArg);
+    bool matchedAny = false;
+    while (mIt.hasNext()) {
+        matchedAny = true;
+        const auto m = mIt.next();
+        const QString kind = m.captured(1).toUpper();
+        const QStringList toks = m.captured(2).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        QList<int> indices;
+        for (const QString& tk : toks) {
+            bool ok = false;
+            const int idx1 = tk.trimmed().toInt(&ok);
+            if (ok && idx1 >= 1 && idx1 <= coordList.size()) {
+                indices.append(idx1 - 1);
+            }
+        }
+        if (indices.isEmpty()) continue;
+        if (kind == QLatin1String("IFCLINEINDEX")) {
+            for (int id0 : indices) {
+                const AiVec3d& pt = coordList.at(id0);
+                if (out.isEmpty() ||
+                    std::fabs(out.last().x - pt.x) > 1e-9 ||
+                    std::fabs(out.last().y - pt.y) > 1e-9) {
+                    out.append(pt);
+                }
+            }
+        } else if (kind == QLatin1String("IFCARCINDEX") && indices.size() >= 3) {
+            const AiVec3d& p1 = coordList.at(indices.at(0));
+            const AiVec3d& p2 = coordList.at(indices.at(1));
+            const AiVec3d& p3 = coordList.at(indices.at(2));
+            if (out.isEmpty() ||
+                std::fabs(out.last().x - p1.x) > 1e-9 ||
+                std::fabs(out.last().y - p1.y) > 1e-9) {
+                out.append(p1);
+            }
+            appendArc3Pt2D(p1, p2, p3, out);
+        }
+    }
+    return matchedAny ? out : coordList;
+}
+
+bool finalizeArbitraryClosedProfile(QList<AiVec3d> pts, Profile2DResult& res)
+{
+    QList<AiVec3d> clean;
+    clean.reserve(pts.size());
+    for (const AiVec3d& p : pts) {
+        if (clean.isEmpty() ||
+            std::fabs(clean.last().x - p.x) > 1e-9 ||
+            std::fabs(clean.last().y - p.y) > 1e-9) {
+            clean.append(p);
+        }
+    }
+    if (clean.size() >= 4) {
+        const AiVec3d& a = clean.first();
+        const AiVec3d& b = clean.last();
+        if (std::fabs(a.x - b.x) < 1e-9 && std::fabs(a.y - b.y) < 1e-9) {
+            clean.removeLast();
+        }
+    }
+    if (clean.size() < 3) {
+        return false;
+    }
+    res.minX = 1e18; res.minY = 1e18;
+    res.maxX = -1e18; res.maxY = -1e18;
+    double area2 = 0.0;
+    for (int i = 0; i < clean.size(); ++i) {
+        const AiVec3d& a = clean.at(i);
+        const AiVec3d& b = clean.at((i + 1) % clean.size());
+        res.minX = std::min(res.minX, a.x);
+        res.minY = std::min(res.minY, a.y);
+        res.maxX = std::max(res.maxX, a.x);
+        res.maxY = std::max(res.maxY, a.y);
+        area2 += (a.x * b.y - b.x * a.y);
+    }
+    if (area2 < 0.0) {
+        std::reverse(clean.begin(), clean.end());
+    }
+    res.polygon2d = std::move(clean);
+    res.areaM2 = std::fabs(area2) * 0.5;
+    res.ok = (res.areaM2 > 1e-12);
+    return res.ok;
+}
+
+struct StyleRgb { double r = 0.0, g = 0.0, b = 0.0; bool valid = false; };
+
+StyleRgb resolveSurfaceStyleRgb(const QHash<int, RawGeomStepEntity>& ents, int styleId, int depth = 0)
+{
+    if (styleId <= 0 || depth > 5) return {};
+    const auto it = ents.constFind(styleId);
+    if (it == ents.constEnd()) return {};
+    if (it->type == QLatin1String("IFCCOLOURRGB") && it->args.size() >= 4) {
+        return StyleRgb{
+            qBound(0.0, stepNum(it->args.at(1)), 1.0),
+            qBound(0.0, stepNum(it->args.at(2)), 1.0),
+            qBound(0.0, stepNum(it->args.at(3)), 1.0),
+            true
+        };
+    }
+    if (it->type == QLatin1String("IFCSURFACESTYLESHADING") ||
+        it->type == QLatin1String("IFCSURFACESTYLERENDERING")) {
+        if (!it->args.isEmpty()) {
+            return resolveSurfaceStyleRgb(ents, refId(it->args.at(0)), depth + 1);
+        }
+        return {};
+    }
+    if (it->type == QLatin1String("IFCSURFACESTYLE") && it->args.size() >= 3) {
+        for (int sid : refIds(it->args.at(2))) {
+            const StyleRgb rgb = resolveSurfaceStyleRgb(ents, sid, depth + 1);
+            if (rgb.valid) return rgb;
+        }
+        return {};
+    }
+    if (it->type == QLatin1String("IFCPRESENTATIONSTYLEASSIGNMENT") && !it->args.isEmpty()) {
+        for (int sid : refIds(it->args.at(0))) {
+            const StyleRgb rgb = resolveSurfaceStyleRgb(ents, sid, depth + 1);
+            if (rgb.valid) return rgb;
+        }
+        return {};
+    }
+    return {};
+}
+
+QHash<int, StyleRgb> buildItemStyleRgbMap(const QHash<int, RawGeomStepEntity>& ents)
+{
+    QHash<int, StyleRgb> map;
+    for (auto it = ents.constBegin(); it != ents.constEnd(); ++it) {
+        if (it->type != QLatin1String("IFCSTYLEDITEM") || it->args.size() < 2) continue;
+        const int targetItemId = refId(it->args.at(0));
+        if (targetItemId <= 0) continue;
+        for (int sid : refIds(it->args.at(1))) {
+            const StyleRgb rgb = resolveSurfaceStyleRgb(ents, sid);
+            if (rgb.valid) {
+                map.insert(targetItemId, rgb);
+                break;
+            }
+        }
+    }
+    return map;
 }
 
 QList<AiFace3d> extractFacetedBrepFaces(const QHash<int, RawGeomStepEntity>& ents,
@@ -471,8 +807,11 @@ Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int pro
         return res;
     }
 
-    if (it->type == QLatin1String("IFCARBITRARYCLOSEDPROFILEDEF") && it->args.size() >= 3) {
-        const auto polyIt = ents.constFind(refId(it->args.at(2)));
+    if ((it->type == QLatin1String("IFCARBITRARYCLOSEDPROFILEDEF") ||
+         it->type == QLatin1String("IFCARBITRARYPROFILEDEFWITHVOIDS")) &&
+        it->args.size() >= 3) {
+        const int curveId = refId(it->args.at(2));
+        const auto polyIt = ents.constFind(curveId);
         if (polyIt != ents.constEnd() && polyIt->type == QLatin1String("IFCPOLYLINE") && !polyIt->args.isEmpty()) {
             const QList<int> ptIds = refIds(polyIt->args.first());
             QList<AiVec3d> pts;
@@ -481,32 +820,12 @@ Profile2DResult readProfile2D(const QHash<int, RawGeomStepEntity>& ents, int pro
                 const AiVec3d p = readCartesianOrDir(ents, pid, scaleToM, {}, &ptOk);
                 if (ptOk) pts.append(p);
             }
-            if (pts.size() >= 4) {
-                const AiVec3d& a = pts.first();
-                const AiVec3d& b = pts.last();
-                if (std::fabs(a.x - b.x) < 1e-9 && std::fabs(a.y - b.y) < 1e-9) {
-                    pts.removeLast();
-                }
+            if (finalizeArbitraryClosedProfile(std::move(pts), res)) {
+                return res;
             }
-            if (pts.size() >= 3) {
-                res.minX = 1e18; res.minY = 1e18;
-                res.maxX = -1e18; res.maxY = -1e18;
-                double area2 = 0.0;
-                for (int i = 0; i < pts.size(); ++i) {
-                    const AiVec3d& a = pts.at(i);
-                    const AiVec3d& b = pts.at((i + 1) % pts.size());
-                    res.minX = std::min(res.minX, a.x);
-                    res.minY = std::min(res.minY, a.y);
-                    res.maxX = std::max(res.maxX, a.x);
-                    res.maxY = std::max(res.maxY, a.y);
-                    area2 += (a.x * b.y - b.x * a.y);
-                }
-                if (area2 < 0.0) {
-                    std::reverse(pts.begin(), pts.end());
-                }
-                res.polygon2d = std::move(pts);
-                res.areaM2 = std::fabs(area2) * 0.5;
-                res.ok = (res.areaM2 > 1e-12);
+        } else if (polyIt != ents.constEnd() && polyIt->type == QLatin1String("IFCINDEXEDPOLYCURVE")) {
+            QList<AiVec3d> pts = readIndexedPolyCurve2D(ents, curveId, scaleToM);
+            if (finalizeArbitraryClosedProfile(std::move(pts), res)) {
                 return res;
             }
         }
@@ -535,6 +854,10 @@ void collectCartesianPointsRecursive(const QHash<int, RawGeomStepEntity>& ents,
         bool ok = false;
         const AiVec3d pt = readCartesianOrDir(ents, entityId, scaleToM, {}, &ok);
         if (ok) outPts.append(pt);
+        return;
+    }
+    if (it->type == QLatin1String("IFCCARTESIANPOINTLIST2D") && !it->args.isEmpty()) {
+        outPts.append(readPointList2D(ents, entityId, scaleToM));
         return;
     }
     if (it->type == QLatin1String("IFCCARTESIANPOINTLIST3D") && !it->args.isEmpty()) {
@@ -793,7 +1116,8 @@ void extractEntityShapeFromRaw(const QHash<int, RawGeomStepEntity>& ents,
                                int stepId,
                                const AiMat4d& worldMatrix,
                                double scaleToM,
-                               AiIfcElementGeometry& geom)
+                               AiIfcElementGeometry& geom,
+                               const QHash<int, StyleRgb>* itemStyles = nullptr)
 {
     const auto entIt = ents.constFind(stepId);
     int prodShapeId = 0;
@@ -857,6 +1181,15 @@ void extractEntityShapeFromRaw(const QHash<int, RawGeomStepEntity>& ents,
         }
         if (ex.hasFallbackMarker) {
             geom.hasFallbackPlacementMarker = true;
+        }
+        if (itemStyles && !geom.hasStyleColor) {
+            const auto stIt = itemStyles->constFind(iid);
+            if (stIt != itemStyles->constEnd() && stIt->valid) {
+                geom.hasStyleColor = true;
+                geom.styleR = stIt->r;
+                geom.styleG = stIt->g;
+                geom.styleB = stIt->b;
+            }
         }
         if (static_cast<int>(ex.accuracy) > static_cast<int>(geom.accuracy)) {
             geom.accuracy = ex.accuracy;
@@ -1089,7 +1422,7 @@ QJsonObject AiIfcGeometryProviderReport::industrialCoverageAssessment() const
     return QJsonObject{
         {QStringLiteral("builtin_subset_provider"), QJsonObject{
             {QStringLiteral("supported_representations"), QJsonArray{
-                QStringLiteral("IFCEXTRUDEDAREASOLID (Rectangle/Circle/ArbitraryPolyline)"),
+                QStringLiteral("IFCEXTRUDEDAREASOLID (Rectangle/Circle/ArbitraryPolyline/IndexedPolyCurve)"),
                 QStringLiteral("IFCMAPPEDITEM"),
                 QStringLiteral("IFCBOUNDINGBOX"),
                 QStringLiteral("IFCFACETEDBREP / IFCTRIANGULATEDFACESET (AABB approx)"),
@@ -1151,6 +1484,7 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
     }
 
     const double scaleToM = index.lengthToMeters();
+    const QHash<int, StyleRgb> itemStyles = buildItemStyleRgbMap(ents);
     const QVector<AiIfcIndexedElement>& elems = index.elements();
     report.geometries.reserve(elems.size());
 
@@ -1161,7 +1495,7 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
         geom.name = el.name;
         geom.isOpeningVoid = (el.ifcClass == QLatin1String("IFCOPENINGELEMENT"));
 
-        extractEntityShapeFromRaw(ents, el.address.stepId, el.worldMatrix, scaleToM, geom);
+        extractEntityShapeFromRaw(ents, el.address.stepId, el.worldMatrix, scaleToM, geom, &itemStyles);
         if (!geom.worldBounds.valid &&
             (geom.accuracy == AiIfcGeometryAccuracy::UnsupportedRepresentation ||
              geom.accuracy == AiIfcGeometryAccuracy::MissingRepresentation)) {

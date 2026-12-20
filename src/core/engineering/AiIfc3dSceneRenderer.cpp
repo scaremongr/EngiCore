@@ -172,7 +172,10 @@ QColor colorForIfcClass(const QString &ifcClass, bool &translucentOut)
 QList<Box3m> subdivideWallForOpenings(const AiIfc3dElementSummary &el, int elemIndex, bool selected)
 {
     bool translucent = false;
-    const QColor col = colorForIfcClass(el.ifcClass, translucent);
+    QColor col = colorForIfcClass(el.ifcClass, translucent);
+    if (el.styleColor.isValid()) {
+        col = QColor(el.styleColor.red(), el.styleColor.green(), el.styleColor.blue(), col.alpha());
+    }
     const AiAabb3d &b = el.worldBounds;
     Box3m full{b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z,
                elemIndex, col, false, false, false, selected, translucent};
@@ -377,6 +380,12 @@ bool AiIfc3dScene::loadFromIfcFile(const QString &ifcPath, QString *errOut)
         s.storey = el.storeyName;
         s.worldBounds = g->worldBounds;
         s.surfaceFaces = g->surfaceFaces;
+        if (g->hasStyleColor) {
+            s.styleColor = QColor::fromRgbF(
+                qBound(0.0, g->styleR, 1.0),
+                qBound(0.0, g->styleG, 1.0),
+                qBound(0.0, g->styleB, 1.0));
+        }
         for (const AiIfcGeometryOpeningCut &oc : g->openings) {
             if (oc.worldBox.valid) s.openingVoids.append(oc.worldBox);
         }
@@ -455,7 +464,10 @@ QImage AiIfc3dScene::renderInternal(const AiIfc3dRenderOptions &opts,
 
         if (!hasPunchedOpenings && !el.surfaceFaces.isEmpty()) {
             bool translucent = false;
-            const QColor col = colorForIfcClass(el.ifcClass, translucent);
+            QColor col = colorForIfcClass(el.ifcClass, translucent);
+            if (el.styleColor.isValid()) {
+                col = QColor(el.styleColor.red(), el.styleColor.green(), el.styleColor.blue(), col.alpha());
+            }
             for (const AiFace3d &f : el.surfaceFaces) {
                 QList<AiVec3d> clipped = f.vertices;
                 if (opts.clipZEnabled) clipped = clipPolygonMaxAxis(clipped, 2, opts.clipZMaxMeters);
@@ -511,10 +523,10 @@ QImage AiIfc3dScene::renderInternal(const AiIfc3dRenderOptions &opts,
         (m_bounds.min.y + m_bounds.max.y) * 0.5,
         (m_bounds.min.z + m_bounds.max.z) * 0.5
     };
-    const double dxSpan = std::max(1.0, m_bounds.max.x - m_bounds.min.x);
-    const double dySpan = std::max(1.0, m_bounds.max.y - m_bounds.min.y);
-    const double dzSpan = std::max(1.0, m_bounds.max.z - m_bounds.min.z);
-    const double radius = std::max(1.0, 0.5 * std::sqrt(dxSpan * dxSpan + dySpan * dySpan + dzSpan * dzSpan));
+    const double dxSpan = std::max(1e-3, m_bounds.max.x - m_bounds.min.x);
+    const double dySpan = std::max(1e-3, m_bounds.max.y - m_bounds.min.y);
+    const double dzSpan = std::max(1e-3, m_bounds.max.z - m_bounds.min.z);
+    const double radius = std::max(1e-3, 0.5 * std::sqrt(dxSpan * dxSpan + dySpan * dySpan + dzSpan * dzSpan));
 
     // Camera orthonormal Z-up basis
     const double yaw = opts.camera.yawDeg * kPi / 180.0;
@@ -556,25 +568,31 @@ QImage AiIfc3dScene::renderInternal(const AiIfc3dRenderOptions &opts,
                        screenCy - ry * pxScale * perspMul);
     };
 
-    // Draw reference ground grid lines at minimum building Z
+    // Draw scale-adaptive reference ground grid lines at minimum object Z
     {
         const double gz = m_bounds.min.z;
         const double pad = radius * 0.25;
-        const int gx0 = static_cast<int>(std::floor(m_bounds.min.x - pad));
-        const int gx1 = static_cast<int>(std::ceil(m_bounds.max.x + pad));
-        const int gy0 = static_cast<int>(std::floor(m_bounds.min.y - pad));
-        const int gy1 = static_cast<int>(std::ceil(m_bounds.max.y + pad));
-        const int step = std::max(1, static_cast<int>(std::round(radius / 5.0)));
+        const double rawStep = std::max(1e-3, radius / 4.0);
+        const double mag = std::pow(10.0, std::floor(std::log10(rawStep)));
+        const double frac = rawStep / mag;
+        const double gridStep = (frac <= 1.5) ? (1.0 * mag) : ((frac <= 3.5) ? (2.0 * mag) : ((frac <= 7.5) ? (5.0 * mag) : (10.0 * mag)));
+
+        const double gx0 = std::floor((m_bounds.min.x - pad) / gridStep) * gridStep;
+        const double gx1 = std::ceil((m_bounds.max.x + pad) / gridStep) * gridStep;
+        const double gy0 = std::floor((m_bounds.min.y - pad) / gridStep) * gridStep;
+        const double gy1 = std::ceil((m_bounds.max.y + pad) / gridStep) * gridStep;
 
         p.setPen(QPen(opts.darkBackground ? QColor(51, 65, 85, 110) : QColor(148, 163, 184, 100), 1.0));
         double dummyVz = 0.0;
-        for (int gx = gx0; gx <= gx1; gx += step) {
-            p.drawLine(projectPt({double(gx), double(gy0), gz}, dummyVz),
-                       projectPt({double(gx), double(gy1), gz}, dummyVz));
+        int nLines = 0;
+        for (double gx = gx0; gx <= gx1 + gridStep * 0.25 && nLines < 40; gx += gridStep, ++nLines) {
+            p.drawLine(projectPt({gx, gy0, gz}, dummyVz),
+                       projectPt({gx, gy1, gz}, dummyVz));
         }
-        for (int gy = gy0; gy <= gy1; gy += step) {
-            p.drawLine(projectPt({double(gx0), double(gy), gz}, dummyVz),
-                       projectPt({double(gx1), double(gy), gz}, dummyVz));
+        nLines = 0;
+        for (double gy = gy0; gy <= gy1 + gridStep * 0.25 && nLines < 40; gy += gridStep, ++nLines) {
+            p.drawLine(projectPt({gx0, gy, gz}, dummyVz),
+                       projectPt({gx1, gy, gz}, dummyVz));
         }
     }
 
