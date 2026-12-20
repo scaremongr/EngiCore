@@ -173,3 +173,61 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode
 - Новые семейства функций (`SUMIFS`, `COUNTIFS`, `XLOOKUP`, `VLOOKUP`, `INDEX` и др.) остаются в `XLS-03` (вне W1).
 - `tests/tst_W1Office.cpp` по-прежнему изолирован от `tests/tst_AiCore.cpp` и `CMakeLists.txt` (опциональный запрос интегратору выше актуален).
 - LibreOffice `soffice.exe` не установлен; живая БД VProject, полевой пилот C03, второй ПК C04 и облачные LLM исключены из локального прогона.
+
+---
+
+## Исправление PDF-EXT-OUTOFRANGE-SENTINEL и WORD-OMML-NOOP (по QA `OFFICE-NEXT.md`)
+
+- **Поручение:** `C:\2_WORK\AiCore-orchestration\review-8931ff6-9a28e29-04f3250-6facaf9\OFFICE-NEXT.md`
+- **База продолжения:** `04f3250` (семантика Excel `XLS-01R` 80/80 на Excel 16.0 не изменялась и не откатывалась)
+- **Коммиты реализации и тестов:**
+  - `f42529f` — `PDF-EXT-OUTOFRANGE-SENTINEL: enforce strict page_range, reject errors without fallback, and publish atomically` (`dwg_core/Rendering/PdfMerger.cs`, `src/core/AiCadOfficePdfBooklet.cpp`)
+  - `99da668` — `WORD-OMML-NOOP: return edited=false/saved=false on no-op without writing output and report skipped OMML` (`src/core/AiCadOfficeEngine.cpp`)
+  - `ac6d472` — `test(OFFICE): add PDF out-of-range sentinel and Word OMML no-op regressions` (`tests/tst_W1Office.cpp`)
+
+### P0 · `PDF-EXT-OUTOFRANGE-SENTINEL`
+
+- **Первопричины:**
+  1. `PdfMerger.ParsePageRangeOneBased` молча игнорировал невалидные/внедиапазонные токены, при пустом результате подставлял все страницы `1..pageCount`, а обратный диапазон `3-1` разворачивал в `1..3` и дедуплицировал повторы.
+  2. `AiCadOfficeEngine::mergePdfFiles` при `ok=false` от `AiDwgCore` молча откатывался на `QPdfWriter(outPath)`, усекая существующий целевой файл, а при ошибке/повреждённом 2-м PDF вызывал `QFile::remove(outPath)` и удалял предсуществовавший sentinel-файл.
+- **Семантика `page_range` (единообразно в C# `PdfMerger.cs` и C++ `parsePageRangeListStrict`):**
+  - Пустой/пробельный или отсутствующий `page_range`: все страницы `1..pageCount`.
+  - Разделители: `,` и `;` (пробелы вокруг чисел и `-` допускаются).
+  - Смешанный порядок (`"3,1,2"`), обратный диапазон (`"3-1"` → `3,2,1`) и явные повторы (`"2,2,1"` → `2,2,1`) сохраняются точно как запрошено.
+  - Невалидный синтаксис (`"abc"`, `"0"`, `"-1"`, `"1-"`, `","`, `"1 2"`) и любой выход за пределы документа (`"99"`, `"1,99"`, `"4-1"` на 3-стр. PDF) отклоняются с 1-based индексом источника (`Источник #N`) и причиной.
+- **Сохранность файлов:** все источники и диапазоны проверяются до записи; при ошибке `AiDwgCore` возвращается ошибка без тихого отката на растровый `QPdfWriter`; запись идёт во временный соседний файл `.aipdf_tmp_*` с проверкой числа и размеров страниц после записи и атомарной заменой с backup-откатом (безопасно при `src == out` и при отмене).
+
+### P1 · `WORD-OMML-NOOP`
+
+- **Первопричина:** `AiCadOfficeEngine::editWordDocument` всегда собирал/записывал `outPath`, всегда выставлял `"edited": true` даже при `totalWordChanges == 0` (`no_effective_changes: true`, `replacements_applied: 0`), в pass-2 cross-run замены не проверял `repl == orig`, и не сообщал о совпадениях внутри защищённых OMML-формул (`<m:oMath>` / `<m:oMathPara>` / `<m:t>`).
+- **Исправление:**
+  - Границы защиты OMML **не ослаблены** (узлы `m:*` никогда не изменяются).
+  - Добавлен read-only сканер `collectOmmlSkippedMatches` (с учётом `tagName() == "m:t"` при отключённом namespace-парсинге `QDomDocument`), заполняющий `omml_skipped_matches`, `skipped_omml_keys` и явное предупреждение.
+  - В pass-2 cross-run замены добавлена проверка `if (repl == orig) continue;`.
+  - При `totalWordChanges == 0`: **не** упаковывается и **не** пишется `outPath` (sentinel остаётся нетронутым), **не** вызывается `also_export_pdf`, **не** отправляется на загрузку/согласование; возвращается `ok: true`, `"edited": false`, `"saved": false`, `"no_effective_changes": true`, без поля `"output_path"` (совместимо с `AiChatSessionPane.cpp:6378` и `AiToolLoopGuard`).
+  - При `totalWordChanges > 0` (обычная замена, смешанный документ с правкой вне OMML, нестроковые правки вроде `append_paragraphs`): атомарная запись через `.aicore_tmp_*.docx`, `"edited": true`, `"saved": true`, `"no_effective_changes": false`; при наличии пропущенных совпадений в OMML они явно перечислены в ответе и `warnings`.
+
+### Результаты до (`04f3250`) и после (`ac6d472`)
+
+- **`repro_pdf_word.py` (через `AiAgentService` + `pypdf` + ZIP/XML):**
+  - До: **`9 passed, 18 failed`** — `99`, `0`, `abc`, `1,99`, `-1`, `1-`, `4-1`, `,`, `1 2` возвращали `ok: true` и перезаписывали sentinel; повреждённый 2-й PDF **удалял** sentinel; `3-1` разворачивался в `1,2,3`; `2,2,1` терял повтор; OMML-only / no-match / same-old-new возвращали `edited: true` и создавали файл; смешанный документ не сообщал о пропущенном OMML.
+  - После: **`27 passed, 0 failed`** — все невалидные PDF-вызовы отклонены с `Источник #1`/`#2`, все sentinel и исходники сохранены побайтово, `3,1,2`/`3-1`/`2,2,1`/пробелы/отсутствующий/пустой диапазон и `src == out` проверены по размерам страниц через `pypdf`; OMML-only, no-match и same-old-new дают `edited: false, saved: false, no_effective_changes: true` без создания/изменения файла; смешанный документ сохраняет `UPDATED`, оставляет `MATHPLACE` и возвращает `omml_skipped_matches: 1`; `append_paragraphs` даёт `edited: true, paragraphs_added: 1`.
+- **Изолированный `tests/tst_W1Office.cpp` (включая оба пути `merge_pdf_files`: `force_raster_merge: true` и `AiDwgCore` lossless, плюс OMML `.docx` через `AiOoxmlPackage`):**
+  - **`8 passed, 0 failed, 0 skipped, 0 blacklisted, 539ms`**.
+- **Полный `tools\verify.ps1 -Mode All` на чистом коммите `ac6d472`:**
+  ```powershell
+  $env:_CL_ = '/MP2'
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"
+  ```
+  - `ok: true`, `git_dirty: false`, `git_commit: ac6d4720a86b5443d875b049f71bd20665a34ea2`, **`338.902s`**
+  - `cad_groups_passed`: **`120`**
+  - `qtest_passed`: **`368`**, `qtest_failed`: **`0`**, `qtest_skipped`: **`0`**, `qtest_blacklisted`: **`0`**
+  - `headless_ctest`: **`7/7`** (`74.52s`), `desktop_ctest`: passed
+  - `mandatory_checked`: **`302`**, `mandatory_missing`: **`0`**
+
+### Ограничения
+
+- QA-стенд, `main`, UI, схемы, CI и сборочные файлы не изменялись.
+- `tests/tst_W1Office.cpp` остаётся изолированным файлом (опциональный запрос интегратору выше актуален).
+- LibreOffice `soffice.exe`, живая БД VProject, полевой пилот C03, второй ПК C04 и облачные LLM исключены из локального прогона.
+- При невалидных диапазонах в растровом источнике (PNG/JPG/TIFF) проверяется `1..frameCount` (`1` для однокадровых PNG/JPG; `1..codec.FrameCount` в C# для многокадровых изображений).
