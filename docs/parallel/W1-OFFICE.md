@@ -110,5 +110,66 @@
 
 ## Следующий шаг
 
-- Независимая приёмка ветки `feat/w1-office` (проверить с нативным открытием `recalc.xlsx` и `shifted.xlsx` в Microsoft Excel при наличии).
+- Независимая приёмка ветки `feat/w1-office` по итогам доработки `XLS-01R` (см. ниже).
 - После интеграции W1: переход к следующему пакету (`WORD-01` или `XLS-03` по решению координатора).
+
+---
+
+## Доработка XLS-01R (по независимой приёмке `0d8da99` с Excel 16.0)
+
+- **Поручение:** `C:\2_WORK\AiCore-orchestration\W1\review-064d468-0d8da99\OFFICE-FIX.md`
+- **База доработки:** `0d8da99`
+- **Коммит кода и регрессий:** **`085d442`** (`085d44295cd9c764d856438db213107758609e96`) — `XLS-01R: match Excel 16.0 wildcard-mode tilde escaping rules`
+- **Изменённые файлы:**
+  - `src/core/documents/AiExcelFormulaEvaluator.cpp` (`parseWildcardPattern`, вызов из `matchesCriteria`)
+  - `tests/tst_W1Office.cpp` (новый слот `testXls01rExcel16TildeAndWildcardModeSemantics`)
+
+### Первопричина и проверенное правило Microsoft Excel 16.0
+
+До правки `parseWildcardPattern` безусловно трактовал `~` как символ экранирования для любого следующего символа и оставлял одиночный хвостовой `~` литералом. На контрольной книге `masks.xlsx` (24 строки, 80 формул `D1:E40`) это давало **9 расхождений** с Excel 16.0 (`71/80`), все помечены `evaluated`:
+- `D8`/`E8` `"a~~"`: было `1`/`6`, Excel `0`/`0`
+- `D24`/`E24` `"~a"`: было `0`/`0`, Excel `1`/`22`
+- `D26`/`E26` `"~~"`: было `1`/`15`, Excel `0`/`0`
+- `D27`/`E27` `"a~~b"`: было `1`/`20`, Excel `0`/`0`
+- `E28` `"a~b"`: было `18` (совпала строка `"ab"` вместо `"a~b"`), Excel `20`
+
+Дополнительное прямое испытание синтетических копий в изолированном экземпляре Microsoft Excel 16.0 (`Visible=false`, `DisplayAlerts=false`, `AskToUpdateLinks=false`, `AutomationSecurity=3`) подтвердило точное правило:
+1. **Literal mode:** если в строке критерия **нет** `*` и **нет** `?` (включая `~*` / `~?`), `~` **не** экранирует и сравнивается строго литерально (`"~a"`, `"~~"`, `"~~~"`, `"~~~~"`, `"a~b"`, `"a~~b"`, `"a~~"`, `"~ф"`, `"<>~a"`, `"<>~~"`, `"<>a~b"`, `"=a~b"`).
+2. **Wildcard mode:** если в строке критерия **есть** `*` или `?` (включая `~*` / `~?`), `~` потребляет следующий символ как литерал (`"a~b*"` → `ab*`, `"a~~b*"` → `a~b*`, `"~a*"` → `a*`, `"~a~*"` → литерал `a*`, `"~~~*"` → литерал `~*`, `"~Ф*"` → `ф*`, `"~~?"` → `~?`, `"<>~*"` → исключает `*`).
+3. **Хвостовой одиночный `~` в wildcard-режиме:** отбрасывается (`"a*~"` эквивалентно `"a*"`, `"*~"` эквивалентно `"*"`, `"~*~"` эквивалентно `"~*"`, `"a*b~"` эквивалентно `"a*b"`, `"a~*~"` ищет `"a*"`), тогда как `"a*~~"` и `"*~~"` дают литеральный `~` на конце.
+
+### Результаты до и после `085d442`
+
+| Проверка | До (`0d8da99`) | После (`085d442`) |
+| --- | --- | --- |
+| Копия `masks.xlsx` (`D1:E40`) vs Excel 16.0 (`audit/data/excel.json`) | `71/80`, **9 расхождений** | **`80/80`, 0 расхождений** |
+| `tst_W1Office` (`testXls01rExcel16TildeAndWildcardModeSemantics`, 2 набора с разными весами и перестановкой строк) | **RED** (`5 passed, 1 failed`: `SUMIF('~a')` `got=2 want=22`, переставленный `got=6 want=66`) | **GREEN** (`6 passed, 0 failed, 0 skipped, 0 blacklisted, 23ms`) |
+| Исходные 47 проб (`repro_w1_office.py after_xls01r`) | `40` OK, `7` `requires_external_recalc`, `0` расхождений | **`40` OK, `7` `requires_external_recalc`, `0` расхождений** |
+| `recalc.xlsx` после правки `A1=15` | `D1=105`, `D29=35`, `D47=null` | **`D1=105`, `D29=35`, `D47=null`** |
+| Целевой пересчёт копии `masks.xlsx` после правки `B20=200` (строка `"a~b"`) | неверная сумма | **`E28=200`, `E27=0`, `E24=22`, `E26=0`, `E8=0`, `E29=37`, `E1=457`, `E40=467`** (проверено `openpyxl data_only=True` до открытия в Excel) |
+| `XLS-02` `shifted.xlsx` (AiAgentService и MCP) | `B5=SUM(A1:A4)`, `D3:E3`, `Link!A1=Main!A4`, `'Main'!$A$1:$A$4` | **Без регрессий (идентично)** |
+
+### Различие строкового `"11"` и числа `11` при вставке строк (проверено в Excel 16.0)
+
+Типизация `edit_excel_document` **не изменялась** и определяется входным JSON:
+- `insert_rows` с `rows: [["11"]]` (`shifted_str.xlsx`): `A2` записана как текст (`inlineStr`, `IsText=True`), `B5 =SUM(A1:A4)` → **`60`**, `Link!A1 =Main!A4` → **`30`**, диаграмма `=SERIES(,,Main!$A$1:$A$4,1)`.
+- `insert_rows` с `rows: [[11]]` (`shifted_num.xlsx`): `A2` записана как число (`n`, `IsText=False`), `B5 =SUM(A1:A4)` → **`71`**, `Link!A1 =Main!A4` → **`30`**, диаграмма `=SERIES(,,Main!$A$1:$A$4,1)`.
+
+### Полная верификация на чистом коммите `085d442`
+
+```powershell
+$env:_CL_ = '/MP2'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"
+```
+- **Результат:** `ok: true`, `git_dirty: false`, `git_commit: 085d44295cd9c764d856438db213107758609e96`, **`341.798s`**.
+- `cad_groups_passed`: **`120`**
+- `qtest_passed`: **`368`**, `qtest_failed`: **`0`**, `qtest_skipped`: **`0`**, `qtest_blacklisted`: **`0`**
+- `headless_ctest`: **`7/7`** passed (`87.18s`), `desktop_ctest`: passed
+- `mandatory_checked`: **`302`**, `mandatory_missing`: **`0`**
+
+### Открытые ограничения
+
+- Оригиналы в `C:\2_WORK\AiCore-orchestration\W1\review-064d468-0d8da99` и `C:\2_WORK\AiCore-audit-58f4252` не изменялись.
+- Новые семейства функций (`SUMIFS`, `COUNTIFS`, `XLOOKUP`, `VLOOKUP`, `INDEX` и др.) остаются в `XLS-03` (вне W1).
+- `tests/tst_W1Office.cpp` по-прежнему изолирован от `tests/tst_AiCore.cpp` и `CMakeLists.txt` (опциональный запрос интегратору выше актуален).
+- LibreOffice `soffice.exe` не установлен; живая БД VProject, полевой пилот C03, второй ПК C04 и облачные LLM исключены из локального прогона.
