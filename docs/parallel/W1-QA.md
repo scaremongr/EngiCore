@@ -214,4 +214,3 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 - Коллизия длины линии на `NOPLOT_TEST` (`150 мм`) с вертикальной стороной рамки A3 `1:2` (`150 мм`) → заменено на `274 мм` (`137 мм` в `1:2`).
 - Попадание `tests/independent/w1/shape/obj/` в рабочее дерево при сборке `dotnet` → полностью вынесено в `<OutputDir>\shape_src` и `<OutputDir>\shape_obj`.
 - Незаполненное поле `status_unchanged` в `summary.md` (до обновления JSON из PowerShell; фактическое значение `TargetStatusUnchanged=True` записывается в `results.json` и выводится в stdout).
-
