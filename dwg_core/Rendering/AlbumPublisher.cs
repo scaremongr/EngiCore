@@ -57,26 +57,53 @@ namespace AiDwgCore.Rendering
 
         public static JObject PublishAlbum(JObject req)
         {
+            var boundaryGuard = FileBoundaryGuard.FromRequest(req);
+            var styleSearchPaths = new List<string>();
+            if (req["style_search_paths"] is JArray sspArr)
+            {
+                foreach (var sp in sspArr)
+                {
+                    string s = (sp?.ToString() ?? "").Trim();
+                    if (string.IsNullOrEmpty(s)) continue;
+                    if (!boundaryGuard.IsReadAllowed(s, "", out string sspErr))
+                        throw new UnauthorizedAccessException(sspErr);
+                    styleSearchPaths.Add(s);
+                }
+            }
+
             var rawItems = req["drawings"] as JArray ?? req["files"] as JArray;
-            string inputDir = (req.Value<string>("input_dir") ?? req.Value<string>("folder_path") ?? "").Trim();
+            string inputDir = (req.Value<string>("input_dir") ?? "").Trim();
+            string folderPath = (req.Value<string>("folder_path") ?? "").Trim();
+            if (!string.IsNullOrEmpty(inputDir) && !string.IsNullOrEmpty(folderPath) &&
+                !string.Equals(Path.GetFullPath(inputDir), Path.GetFullPath(folderPath), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("Указаны конфликтующие input_dir и folder_path.");
+            }
+            if (string.IsNullOrEmpty(inputDir)) inputDir = folderPath;
+
             if ((rawItems == null || rawItems.Count == 0) && !string.IsNullOrEmpty(inputDir))
             {
+                if (!boundaryGuard.IsReadAllowed(inputDir, "", out string dirErr))
+                    throw new UnauthorizedAccessException(dirErr);
                 if (!Directory.Exists(inputDir))
                     throw new DirectoryNotFoundException($"Папка с чертежами не найдена: {inputDir}");
                 bool recursive = req.Value<bool?>("recursive") ?? false;
                 var opt = recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-                var foundFiles = Directory.EnumerateFiles(inputDir, "*.*", opt)
-                    .Where(p =>
-                    {
-                        string ext = Path.GetExtension(p)?.ToLowerInvariant() ?? "";
-                        string fn = Path.GetFileName(p) ?? "";
-                        return (ext == ".dwg" || ext == ".dxf") && !fn.StartsWith(".aidwg_", StringComparison.OrdinalIgnoreCase);
-                    })
-                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                var foundFiles = new List<string>();
+                foreach (var p in Directory.EnumerateFiles(inputDir, "*.*", opt))
+                {
+                    string ext = Path.GetExtension(p)?.ToLowerInvariant() ?? "";
+                    string fn = Path.GetFileName(p) ?? "";
+                    if ((ext != ".dwg" && ext != ".dxf") || fn.StartsWith(".aidwg_", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!boundaryGuard.IsReadAllowed(p, inputDir, out string fileErr))
+                        throw new UnauthorizedAccessException(fileErr);
+                    foundFiles.Add(Path.GetFullPath(p));
+                }
+                foundFiles.Sort(StringComparer.OrdinalIgnoreCase);
                 if (foundFiles.Count == 0)
                     throw new ArgumentException($"В папке '{inputDir}' не найдено файлов DWG/DXF.");
-                rawItems = new JArray(foundFiles.Select(p => (JToken)new JObject { ["file_path"] = Path.GetFullPath(p) }));
+                rawItems = new JArray(foundFiles.Select(p => (JToken)new JObject { ["file_path"] = p }));
             }
             if (rawItems == null || rawItems.Count == 0)
                 throw new ArgumentException("Укажите непустой массив drawings/files или input_dir для publish_dwg_album.");
@@ -94,15 +121,6 @@ namespace AiDwgCore.Rendering
             int? globalRotDeg = req["rotation_deg"] != null ? (int?)req.Value<int>("rotation_deg") : null;
             string globalPaperFormat = (req.Value<string>("paper_format") ?? "").Trim();
             double globalScaleDenom = GostStandards.ParseScaleDenominator(req.Value<string>("scale"), 0.0);
-            var styleSearchPaths = new List<string>();
-            if (req["style_search_paths"] is JArray sspArr)
-            {
-                foreach (var sp in sspArr)
-                {
-                    string s = (sp?.ToString() ?? "").Trim();
-                    if (!string.IsNullOrEmpty(s)) styleSearchPaths.Add(s);
-                }
-            }
 
             var requestedLayoutsList = new List<string>();
             if (req["layouts"] is JArray layArr)
@@ -163,11 +181,16 @@ namespace AiDwgCore.Rendering
             var pdfBuilder = wantMerged
                 ? new PdfDocumentBuilder { DocumentTitle = string.IsNullOrEmpty(albumCode) ? albumTitle : $"{albumCode} — {albumTitle}" }
                 : null;
+            var pendingPerLayoutCommits = new List<(string tmpPath, string finalPath, JObject meta)>();
+            SheetEntry registerEntry = null;
 
-            // First pass: load all drawings, extract metadata, and render each target sheet into PDF content bytes + thumbnail
+            // First pass: load all drawings, extract metadata, and render each target sheet into staged temp files.
+            // Existing output PDFs are ONLY replaced after ALL drawings, sheets, and strict checks succeed!
             int autoSheetSeq = includeSheetList ? 2 : 1;
             int idx = 0;
 
+            try
+            {
             foreach (var tok in rawItems)
             {
                 idx++;
@@ -208,6 +231,9 @@ namespace AiDwgCore.Rendering
                     itemReq = jo["xref_map"] != null ? jo : req;
                 }
                 else continue;
+
+                if (!string.IsNullOrEmpty(fPath) && !boundaryGuard.IsReadAllowed(fPath, "", out string itemPathErr))
+                    throw new UnauthorizedAccessException(itemPathErr);
 
                 if (string.IsNullOrEmpty(fPath) || !File.Exists(fPath))
                 {
@@ -278,7 +304,7 @@ namespace AiDwgCore.Rendering
                         var bounds = DwgRenderer.CollectLayoutBounds(doc, lay);
                         var plan = DwgRenderer.ResolvePlotPlan(doc, lay, bounds, fPath, reqPaper, reqScale,
                             reqRotDeg, reqPlotStyleItem, reqPlotStylePathItem, styleSearchPaths,
-                            respectPlotSettings, strictMode);
+                            respectPlotSettings, strictMode, boundaryGuard);
                         var exportView = plan.ExportView;
                         var pageMm = plan.PageMm;
                         double unitsPerMm = plan.UnitsPerMm;
@@ -333,6 +359,7 @@ namespace AiDwgCore.Rendering
                                     candidateName = $"{baseFileName}_{dup++}.pdf";
                                 }
                                 pagePdfPath = Path.Combine(outDir, candidateName);
+                                string tmpPagePdf = Path.Combine(outDir, $".aidwg_tmp_page_{Guid.NewGuid():N}.pdf");
                                 var singleBuilder = new PdfDocumentBuilder { DocumentTitle = bookmarkTitle };
                                 int singleDrawn = 0;
                                 using (var singleCanvas = new PdfVectorCanvas(singleBuilder, exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm, plan.ContentRotationDeg))
@@ -342,9 +369,9 @@ namespace AiDwgCore.Rendering
                                         singleCanvas.DrawProductionStamp(watermark, watermarkSub, watermarkRed);
                                     singleBuilder.AddPage(bookmarkTitle, pageMm.WidthMm, pageMm.HeightMm, singleCanvas.BuildContentBytes());
                                 }
-                                singleBuilder.Save(pagePdfPath);
+                                singleBuilder.Save(tmpPagePdf);
                                 sheetDrawn = Math.Max(sheetDrawn, singleDrawn);
-                                pagePdfsJson.Add(new JObject
+                                var pageMeta = new JObject
                                 {
                                     ["file_path"] = Path.GetFullPath(pagePdfPath),
                                     ["file_name"] = candidateName,
@@ -361,9 +388,11 @@ namespace AiDwgCore.Rendering
                                     ["content_rotation_deg"] = plan.ContentRotationDeg,
                                     ["units_per_mm"] = Math.Round(unitsPerMm, 6),
                                     ["physical_scale_ratio"] = plan.PhysicalScaleRatio(),
-                                    ["size_bytes"] = new FileInfo(pagePdfPath).Length,
+                                    ["size_bytes"] = new FileInfo(tmpPagePdf).Length,
                                     ["source_file"] = fPath
-                                });
+                                };
+                                pendingPerLayoutCommits.Add((tmpPagePdf, Path.GetFullPath(pagePdfPath), pageMeta));
+                                pagePdfsJson.Add(pageMeta);
                             }
                         }
 
@@ -436,7 +465,6 @@ namespace AiDwgCore.Rendering
             // Optional Page 1..K: GOST R 21.101-2020 Form 1 "Ведомость рабочих чертежей основного комплекта"
             // Automatically paginates onto Form 6 continuation pages when > 24 rows so it NEVER crashes into the stamp!
             // If input drawings already claim Sheet "1", label the auto-generated cover register "ОД" to prevent duplicate Sheet "1"!
-            SheetEntry registerEntry = null;
             if (includeSheetList)
             {
                 const int maxRowsFirstPage = 24;
@@ -520,6 +548,41 @@ namespace AiDwgCore.Rendering
                 foreach (var pg in renderedPagesData)
                     pdfBuilder.AddPage(pg.title, pg.wMm, pg.hMm, pg.pdfBytes);
                 pdfBuilder.Save(outPdf);
+            }
+
+            // Atomically commit staged per-layout PDFs ONLY after all sheets and merged PDF succeeded.
+            foreach (var (tmpPath, finalPath, meta) in pendingPerLayoutCommits)
+            {
+                if (File.Exists(finalPath))
+                {
+                    try { File.Replace(tmpPath, finalPath, null, ignoreMetadataErrors: true); }
+                    catch (PlatformNotSupportedException)
+                    {
+                        string bak = Path.Combine(Path.GetDirectoryName(finalPath) ?? outDir, $".aidwg_bak_{Guid.NewGuid():N}.pdf");
+                        File.Move(finalPath, bak);
+                        try { File.Move(tmpPath, finalPath); }
+                        catch
+                        {
+                            try { if (File.Exists(bak) && !File.Exists(finalPath)) File.Move(bak, finalPath); } catch { }
+                            throw;
+                        }
+                        try { File.Delete(bak); } catch { }
+                    }
+                }
+                else
+                {
+                    File.Move(tmpPath, finalPath);
+                }
+                meta["size_bytes"] = new FileInfo(finalPath).Length;
+            }
+            pendingPerLayoutCommits.Clear();
+            }
+            finally
+            {
+                foreach (var (tmpPath, _, _) in pendingPerLayoutCommits)
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
             }
 
             // Combine all sheets (including optional sheet list page)

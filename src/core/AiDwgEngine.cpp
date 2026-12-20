@@ -4432,9 +4432,15 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         for (const QString &f : tempToRemove) QFile::remove(f);
     };
 
-    const QString inputDir = args.value(QStringLiteral("input_dir")).toString().trimmed().isEmpty()
-        ? args.value(QStringLiteral("folder_path")).toString().trimmed()
-        : args.value(QStringLiteral("input_dir")).toString().trimmed();
+    const QString inputDirRaw = args.value(QStringLiteral("input_dir")).toString().trimmed();
+    const QString folderPathRaw = args.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (!inputDirRaw.isEmpty() && !folderPathRaw.isEmpty() &&
+        QDir::cleanPath(QFileInfo(inputDirRaw).absoluteFilePath()) !=
+            QDir::cleanPath(QFileInfo(folderPathRaw).absoluteFilePath())) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Указаны конфликтующие input_dir и folder_path."));
+    }
+    const QString inputDir = inputDirRaw.isEmpty() ? folderPathRaw : inputDirRaw;
 
     if (resolvedDrawings.isEmpty() && inputDir.isEmpty()) {
         cleanupTemps();
@@ -4460,8 +4466,10 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
     if (!resolvedDrawings.isEmpty())
         req.insert(QStringLiteral("drawings"), resolvedDrawings);
-    if (!inputDir.isEmpty())
+    if (!inputDir.isEmpty()) {
         req.insert(QStringLiteral("input_dir"), QDir::toNativeSeparators(inputDir));
+        req.remove(QStringLiteral("folder_path"));
+    }
     req.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
     if (!outPdf.isEmpty()) {
         req.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(outPdf));
@@ -4470,6 +4478,7 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         req.remove(QStringLiteral("output_path"));
     }
     req.insert(QStringLiteral("contact_sheet_png"), QDir::toNativeSeparators(contactPng));
+    forwardBoundaryArgsToDwgCore(args, req);
 
     const QJsonObject resp = runDwgCore(req, 150000);
     cleanupTemps();
