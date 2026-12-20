@@ -146,3 +146,72 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 1. Интегратору: после приёмки `feat/w1-cad` (`064d468`) и `feat/w1-office` (`0d8da99`) выполнить слияние во временном дереве и повторно прогнать `tools\independent\w1\run_w1_qa.ps1 -Mode All` на объединённой сборке. Ожидается исчезновение всех CAD- и Excel-`FAIL` одновременно.
 2. Отдельно завести карточки на `PDF-EXT-OUTOFRANGE-SENTINEL`, `WORD-OMML-NOOP`, доменную верификацию в `AiChatSessionPane.cpp` и добавление `clip_mode` в `AiAgentToolSchemas.cpp`.
 3. После стабилизации `main` — выполнить живой прогон `tests/independent/w1/autonomy_tasks_12.json` (12 задач × 3 повтора) на согласованном бюджете и модели (`QA-02`).
+
+---
+
+## Обновление QA-NEXT · Калибровка эталона Excel 16.0, расширенные PDF-контроли, независимый `W2-PLOT` и изоляция `dotnet`
+
+### 1. Калибровка эталона Excel (`XLS-EXT-WILDCARD-ESCAPE` `D5`) и 80 выражений `masks.xlsx`
+
+- Повторно проверил `qa/work/excel_extended/wild_ext.xlsx` на собственной временной копии (read-only, `AutomationSecurity = 3` — макросы отключены, `UpdateLinks = 0`) в локальном **Microsoft Excel `16.0` (`Excel.Application.16`)**:
+  - `D1` `=COUNTIF(B1:B7,"a~*b")` → `1`
+  - `D2` `=SUMIF(B1:B7,"a~*b",A1:A7)` → `10`
+  - `D3` `=COUNTIF(B1:B7,"a~?b")` → `1`
+  - `D4` `=SUMIF(B1:B7,"a~?b",A1:A7)` → `30`
+  - `D5` `=COUNTIF(B1:B7,"a~~b")` → **`0`** (в первичном стенде было ошибочно задано `1`)
+  - `D6` `=COUNTIF(B1:B7,"a?b")` → `4`
+  - `D7` `=COUNTIF(B1:B7,"alpha")` → `2`
+  - `D8` `=COUNTIF(B1:B7,"")` → `1`
+  - `D9` `=SUMIF(B1:B7,"*",A1:A7)` → `230`
+- **Обоснование эталона:** в Excel 16.0 тильда `~` экранирует `*`, `?` и `~` перед `*`/`?`, тогда как литерал `"a~~b"` не совпадает с `"a~b"` (даёт `0`). Эталон исправлен strictly по нативному Excel 16.0, а не под AiCore.
+- Добавлены:
+  - `XLS-EXT-TILDE-PAIRED` — 12 парных положительных/отрицательных и весовых (`SUMIF`) контролей для `a~b` (`1` / `41`), `a~~b` (`0` / `0`), `~~*` (`1` / `83`), `a~*b` (`1` / `11`), `a~?b` (`1` / `37`), `a?b` (`112`), `*` (`333`).
+  - `XLS-MASKS-80` — все 80 выражений (`D1:D40`, `E1:E40`) из `W1/review-064d468-0d8da99/masks.xlsx` с независимыми эталонами Microsoft Excel `16.0` в `tests/independent/w1/excel_masks_80_expected.json`.
+
+### 2. Усиленные обязательные проверки `WORD-OMML-NOOP` и PDF
+
+- `WORD-OMML-NOOP` (mandatory): теперь фиксирует `file_exists`, `disk_changed`, `xml_changed`, `ok`, `edited`, `no_effective_changes`, `replacements_applied`. На обеих ревизиях (`9a28e29`, `04f3250`): OMML `['NORMAL','MATHPLACE']` не изменён, `file_exists=True`, `disk_changed=True` (файл перезаписан/создан), но `ok=True`, `edited=True` при `no_effective_changes=True, replacements_applied=0`.
+- `PDF-EXT-OUTOFRANGE-SENTINEL` (`"99"`, mandatory): на обеих ревизиях `sentinel_intact=False, refused=False, page_count=3, sizes=[[200,300],[220,320],[240,340]]`.
+- **`PDF-EXT-MIXED-RANGE-1-99-SENTINEL` (`"1,99"`, mandatory, новый):** на обеих ревизиях `sentinel_intact=False, refused=False, page_count=1, sizes=[[200,300]]` (недопустимая страница `99` молча отброшена, sentinel перезаписан).
+- **`PDF-EXT-CORRUPT-SECOND-SENTINEL` (валидный + повреждённый PDF, mandatory, новый):** на обеих ревизиях **`sentinel_intact=False, refused=True, page_count=None`** — **даже при отказе (`ok=false`) заранее существующий sentinel-файл был перезаписан/повреждён**.
+
+### 3. Независимое измерение `W2-PLOT` (без привязки к индексам команд/линий)
+
+- В `tests/independent/w1/shape/Program.cs` добавлен режим `write_plot` (синтетические `w2_qa_plot.dwg` с 8 листами, `w2_strict_view.dwg`, `w2_strict_missing_ctb.dwg`, `w2_strict_stb.dwg`, непечатаемый слой `NOPLOT_TEST` с отличительной линией `274 мм` → `137 мм` в масштабе `1:2`).
+- В `tests/independent/w1/qa_suite.py` добавлены:
+  - независимый генератор минимальных бинарных стилей `PIAFILEVERSION_2.0` `.ctb`/`.stb` (`zlib` + `cp1252`);
+  - стек графического состояния PDF (`q`/`Q`), композиция матриц `cm`, учёт `MediaBox`/`CropBox`/`Rotate`, цвета `RG`/`G`, толщины `w`, проверка отсутствия линии с `NOPLOT_TEST`, направления поворота `Rot_180` (`dx < 0`);
+  - проверки `strict: true` для `PlotType.View`, отсутствующего `.ctb` и `.stb` с проверкой **причины отказа** (`reason_ok=True`) и сохранности sentinel.
+- Добавлены 5 новых отрицательных контролей (`NEG-EXCEL-TILDE-WRONG-D5`, `NEG-PLOT-WRONG-LENGTH`, `NEG-PLOT-NOPLOT-LEAK`, `NEG-PLOT-WRONG-CTB-WIDTH`, `NEG-PLOT-MISSING-ROT180`). Всего `11/11 PASS` (`exit=0`), с `-SelfTestFail` → `FAIL=1` (`exit=1`).
+
+### 4. Изоляция `dotnet` и разделение чистоты QA-ветки и целевой сборки
+
+- `tools/independent/w1/run_w1_qa.ps1` копирует `shape.csproj` и `Program.cs` в `<OutputDir>\shape_src` и задаёт `-p:BaseIntermediateOutputPath=<OutputDir>\shape_obj\` и `-p:MSBuildProjectExtensionsPath=<OutputDir>\shape_obj\`. Каталог `tests/independent/w1/shape/obj/` **больше не создаётся** ни в QA-репозитории, ни в целевой копии.
+- В JSON и Markdown раздельно печатаются `qa_repo_sha` / `qa_repo_dirty` и `target_sha` / `target_dirty`, а также проверяется `target_status_unchanged` и `qa_status_unchanged` (сравнение `git status --porcelain` до и после прогона; при изменении скрипт завершается с кодом `1`).
+
+### 5. Результаты повторного прогона (302 проверки, единая версия стенда)
+
+| Ревизия (чистый временный клон) | PASS | FAIL | REFUSAL | NO_OP | ERROR | INFRA | `TargetStatusUnchanged` | `w2_plot` | `XLS-MASKS-80` | `XLS-EXT-TILDE-PAIRED` | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: |
+| `9a28e29` (`feat/w2-plot`, включает `064d468`) | **253** | 20 | 13 | 16 | 0 | 0 | `True` | **12/12 PASS** (8 листов + 3 strict + count) | FAIL (ожидаемо: ветка без W1-OFFICE) | FAIL | 1 |
+| `04f3250` (`feat/w1-office`) | **223** | 49 | 12 | 18 | 0 | 0 | `True` | 4/12 (ожидаемо: ветка без W2-PLOT) | **80/80 PASS** | **12/12 PASS** | 1 |
+
+Логи прогонов:
+- `C:\Temp\AiCoreQANext_res_w2_plot_9a28e29_v2\results.json` (`AiCore.dll SHA256=132E72FFFA2845C7`, `AiDwgCore.exe SHA256=0D5CD20933B1CA22`)
+- `C:\Temp\AiCoreQANext_res_w1_office_04f3250_v2\results.json` (`AiCore.dll SHA256=A75B60067685690C`, `AiDwgCore.exe SHA256=4A51E0E477B02640`)
+
+### 6. Разделение ошибок продукта и самого стенда
+
+**Ошибки продукта (подтверждены, обязательные):**
+- `PDF-EXT-OUTOFRANGE-SENTINEL` (`"99"` → 3 страницы, перезапись sentinel, `ok=true`).
+- `PDF-EXT-MIXED-RANGE-1-99-SENTINEL` (`"1,99"` → 1 страница, молчаливое отбрасывание `99`, перезапись sentinel, `ok=true`).
+- `PDF-EXT-CORRUPT-SECOND-SENTINEL` (валидный + битый PDF → `ok=false`, но sentinel всё равно повреждён/перезаписан).
+- `WORD-OMML-NOOP` (OMML не изменён, `disk_changed=True`, но `ok=true, edited=true` при `no_effective_changes=true, replacements_applied=0`).
+
+**Ошибки стенда, выявленные и исправленные в этой итерации:**
+- Ошибочный эталон `COUNTIF(B1:B7,"a~~b")=1` вместо `0` (исправлен по нативному Excel `16.0`).
+- Передача `file_path`/`output_path` вместо `drawings[]`/`output_pdf` в `publish_dwg_album` и проверка отсутствия причины отказа в `PLOT-STRICT-*` (исправлено).
+- Коллизия длины линии на `NOPLOT_TEST` (`150 мм`) с вертикальной стороной рамки A3 `1:2` (`150 мм`) → заменено на `274 мм` (`137 мм` в `1:2`).
+- Попадание `tests/independent/w1/shape/obj/` в рабочее дерево при сборке `dotnet` → полностью вынесено в `<OutputDir>\shape_src` и `<OutputDir>\shape_obj`.
+- Незаполненное поле `status_unchanged` в `summary.md` (до обновления JSON из PowerShell; фактическое значение `TargetStatusUnchanged=True` записывается в `results.json` и выводится в stdout).
+
