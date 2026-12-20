@@ -173,7 +173,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 - `WORD-OMML-NOOP` (mandatory): теперь фиксирует `file_exists`, `disk_changed`, `xml_changed`, `ok`, `edited`, `no_effective_changes`, `replacements_applied`. На обеих ревизиях (`9a28e29`, `04f3250`): OMML `['NORMAL','MATHPLACE']` не изменён, `file_exists=True`, `disk_changed=True` (файл перезаписан/создан), но `ok=True`, `edited=True` при `no_effective_changes=True, replacements_applied=0`.
 - `PDF-EXT-OUTOFRANGE-SENTINEL` (`"99"`, mandatory): на обеих ревизиях `sentinel_intact=False, refused=False, page_count=3, sizes=[[200,300],[220,320],[240,340]]`.
 - **`PDF-EXT-MIXED-RANGE-1-99-SENTINEL` (`"1,99"`, mandatory, новый):** на обеих ревизиях `sentinel_intact=False, refused=False, page_count=1, sizes=[[200,300]]` (недопустимая страница `99` молча отброшена, sentinel перезаписан).
-- **`PDF-EXT-CORRUPT-SECOND-SENTINEL` (валидный + повреждённый PDF, mandatory, новый):** на обеих ревизиях **`sentinel_intact=False, refused=True, page_count=None`** — **даже при отказе (`ok=false`) заранее существующий sentinel-файл был перезаписан/повреждён**.
+- **`PDF-EXT-CORRUPT-SECOND-SENTINEL` (валидный + повреждённый PDF, mandatory, новый):** на обеих ревизиях **`sentinel_intact=False, refused=True, page_count=None`** — **даже при отказе (`ok=false`) заранее существующий sentinel-файл был удалён с диска (`exists=False`)**.
 
 ### 3. Независимое измерение `W2-PLOT` (без привязки к индексам команд/линий)
 
@@ -181,13 +181,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 - В `tests/independent/w1/qa_suite.py` добавлены:
   - независимый генератор минимальных бинарных стилей `PIAFILEVERSION_2.0` `.ctb`/`.stb` (`zlib` + `cp1252`);
   - стек графического состояния PDF (`q`/`Q`), композиция матриц `cm`, учёт `MediaBox`/`CropBox`/`Rotate`, цвета `RG`/`G`, толщины `w`, проверка отсутствия линии с `NOPLOT_TEST`, направления поворота `Rot_180` (`dx < 0`);
-  - проверки `strict: true` для `PlotType.View`, отсутствующего `.ctb` и `.stb` с проверкой **причины отказа** (`reason_ok=True`) и сохранности sentinel.
+  - проверки `strict: true` для `PlotType.View`, отсутствующего `.ctb` и `.stb` с проверкой **причины отказа** (`reason_ok=True`) и сохранности sentinel. *(Уточнение по логу `9a28e29`: фактическая причина отказа `Строгий режим печати: лист 'Model' (w2_strict_*.dwg) дал пустой вывод (0 объектов)` — т.к. `ModelSpace` в синтетических `w2_strict_*.dwg` пуст, strict-проверка сработала раньше листа `StrictTest`; для следующего прогона рекомендуется добавить геометрию в `ModelSpace` или явно передать `layouts`.)*
 - Добавлены 5 новых отрицательных контролей (`NEG-EXCEL-TILDE-WRONG-D5`, `NEG-PLOT-WRONG-LENGTH`, `NEG-PLOT-NOPLOT-LEAK`, `NEG-PLOT-WRONG-CTB-WIDTH`, `NEG-PLOT-MISSING-ROT180`). Всего `11/11 PASS` (`exit=0`), с `-SelfTestFail` → `FAIL=1` (`exit=1`).
 
 ### 4. Изоляция `dotnet` и разделение чистоты QA-ветки и целевой сборки
 
 - `tools/independent/w1/run_w1_qa.ps1` копирует `shape.csproj` и `Program.cs` в `<OutputDir>\shape_src` и задаёт `-p:BaseIntermediateOutputPath=<OutputDir>\shape_obj\` и `-p:MSBuildProjectExtensionsPath=<OutputDir>\shape_obj\`. Каталог `tests/independent/w1/shape/obj/` **больше не создаётся** ни в QA-репозитории, ни в целевой копии.
-- В JSON и Markdown раздельно печатаются `qa_repo_sha` / `qa_repo_dirty` и `target_sha` / `target_dirty`, а также проверяется `target_status_unchanged` и `qa_status_unchanged` (сравнение `git status --porcelain` до и после прогона; при изменении скрипт завершается с кодом `1`).
+- В JSON и Markdown раздельно печатаются `qa_repo_sha` / `qa_repo_dirty` и `target_sha` / `target_dirty`, а также проверяется `target_status_unchanged` и `qa_status_unchanged` (сравнение `git status --porcelain` до и после прогона; при изменении скрипт завершается с кодом `1`). Обновление `results.json` выполняется в UTF-8 без BOM.
 
 ### 5. Результаты повторного прогона (302 проверки, единая версия стенда)
 

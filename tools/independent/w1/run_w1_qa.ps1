@@ -275,7 +275,8 @@ Write-Host "QARepoStatusUnchanged : $qaStatusUnchanged"
 if (Test-Path -LiteralPath $resultsJson) {
     $rj = Get-Content -LiteralPath $resultsJson -Raw -Encoding UTF8 | ConvertFrom-Json
     $rj.meta.target_status_unchanged = [string]$targetStatusUnchanged
-    $rj | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $resultsJson -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($resultsJson, ($rj | ConvertTo-Json -Depth 16), $utf8NoBom)
 }
 
 if (-not $targetStatusUnchanged) {
