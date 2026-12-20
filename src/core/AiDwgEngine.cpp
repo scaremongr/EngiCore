@@ -4432,9 +4432,13 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         for (const QString &f : tempToRemove) QFile::remove(f);
     };
 
-    if (resolvedDrawings.isEmpty()) {
+    const QString inputDir = args.value(QStringLiteral("input_dir")).toString().trimmed().isEmpty()
+        ? args.value(QStringLiteral("folder_path")).toString().trimmed()
+        : args.value(QStringLiteral("input_dir")).toString().trimmed();
+
+    if (resolvedDrawings.isEmpty() && inputDir.isEmpty()) {
         cleanupTemps();
-        return makeError(QStringLiteral("Укажите drawings[] (plot_id или file_path) либо project_id (+ section) для публикации альбома DWG в PDF."));
+        return makeError(QStringLiteral("Укажите drawings[] (plot_id или file_path), input_dir либо project_id (+ section) для публикации альбома DWG в PDF."));
     }
 
     QString outDir = args.value(QStringLiteral("output_dir")).toString().trimmed();
@@ -4454,7 +4458,10 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     QJsonObject req = args;
     if (args.contains(QStringLiteral("plot_style_path"))) req.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
     req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
-    req.insert(QStringLiteral("drawings"), resolvedDrawings);
+    if (!resolvedDrawings.isEmpty())
+        req.insert(QStringLiteral("drawings"), resolvedDrawings);
+    if (!inputDir.isEmpty())
+        req.insert(QStringLiteral("input_dir"), QDir::toNativeSeparators(inputDir));
     req.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
     if (!outPdf.isEmpty()) {
         req.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(outPdf));

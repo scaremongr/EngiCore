@@ -64,6 +64,8 @@ namespace AiDwgCore.Tests
             passed.Add("w1_cad02_rotation_matrix_and_ocs");
             W1CadTests.CheckClipToPolygon(dir, Assert);
             passed.Add("w1_cad03_clip_arc_circle_and_modes");
+            W2PlotTests.Run(dir, Assert);
+            passed.Add("w2_plot01_settings_scale_rot_ctb_strict_folder");
             CurveEditingTests.CheckTrimAndExtend(Assert);
             passed.Add("cad07_trim_extend_analytic");
             CurveEditingTests.CheckFilletAndChamfer(Assert);
