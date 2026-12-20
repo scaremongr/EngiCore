@@ -387,5 +387,213 @@ namespace AiDwgCore.Tests
                 check(rejected && !File.Exists(outBad), "Tilted TextEntity rotation must fail cleanly before writing");
             }
         }
+
+        internal static void CheckClipToPolygon(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "w1_cad03_" + Guid.NewGuid().ToString("N"))).FullName;
+            bool Near(double a, double b, double eps = 1e-4) => Math.Abs(a - b) <= eps;
+            bool NearAngle(double a, double b, double eps = 1e-5) => Math.Abs(Math.Sin((a - b) / 2.0)) <= eps;
+
+            var leftHalf = new JArray(
+                new JArray(0, -10), new JArray(27, -10), new JArray(27, 60), new JArray(0, 60));
+
+            JObject RunClip(string src, string dst, JArray poly, string mode, string clipMode = null)
+            {
+                var op = new JObject
+                {
+                    ["action"] = "clip_to_polygon",
+                    ["select_all"] = true,
+                    ["mode"] = mode,
+                    ["polygon"] = poly
+                };
+                if (clipMode != null) op["clip_mode"] = clipMode;
+                return DwgGeometryModifier.ModifyGeometry(new JObject
+                {
+                    ["file_path"] = src,
+                    ["output_path"] = dst,
+                    ["overwrite_existing"] = false,
+                    ["operations"] = new JArray(op)
+                });
+            }
+
+            double expectedAlpha = Math.Acos(-3.0 / 12.0); // ~104.477512°
+            double expectedBeta = 2.0 * Math.PI - expectedAlpha; // ~255.522488°
+
+            // 1. Circle (30,20) R=12 vs x<=27: inside, outside, and explicit clip_mode="center"
+            {
+                string src = Path.Combine(dir, "circle_cross.dwg");
+                var doc = new CadDocument();
+                doc.ModelSpace.Entities.Add(new Circle { Center = new XYZ(30, 20, 3), Radius = 12 });
+                DwgHelpers.SaveDocumentVerified(doc, src, overwriteExisting: false, validateGeometry: true);
+
+                string outIn = Path.Combine(dir, "circle_in.dwg");
+                RunClip(src, outIn, leftHalf, "inside");
+                var arcIn = DwgHelpers.LoadDocumentFromDisk(outIn, null).ModelSpace.Entities.OfType<Arc>().Single();
+                check(Near(arcIn.Center.X, 30) && Near(arcIn.Center.Y, 20) && Near(arcIn.Center.Z, 3) &&
+                      Near(arcIn.Radius, 12) && NearAngle(arcIn.StartAngle, expectedAlpha) &&
+                      NearAngle(arcIn.EndAngle, expectedBeta),
+                    $"Circle clip inside mismatch: S={arcIn.StartAngle}, E={arcIn.EndAngle}");
+
+                string outOut = Path.Combine(dir, "circle_out.dwg");
+                RunClip(src, outOut, leftHalf, "outside");
+                var arcOut = DwgHelpers.LoadDocumentFromDisk(outOut, null).ModelSpace.Entities.OfType<Arc>().Single();
+                check(NearAngle(arcOut.StartAngle, expectedBeta) && NearAngle(arcOut.EndAngle, expectedAlpha),
+                    $"Circle clip outside mismatch: S={arcOut.StartAngle}, E={arcOut.EndAngle}");
+
+                // Explicit clip_mode="center" removes whole circle when center x=30 > 27
+                string outCenterIn = Path.Combine(dir, "circle_center_in.dwg");
+                RunClip(src, outCenterIn, leftHalf, "inside", "center");
+                check(DwgHelpers.LoadDocumentFromDisk(outCenterIn, null).ModelSpace.Entities.Count == 0,
+                    "Circle center mode inside must remove circle with center outside");
+
+                string outCenterOut = Path.Combine(dir, "circle_center_out.dwg");
+                var rCenterOut = RunClip(src, outCenterOut, leftHalf, "outside", "center");
+                check(rCenterOut.Value<bool>("no_effective_changes") && !File.Exists(outCenterOut),
+                    "Circle center mode outside must preserve circle with center outside");
+            }
+
+            // 2. Arc (30,20) R=12, 0..180° vs x<=27
+            {
+                string src = Path.Combine(dir, "arc_cross.dwg");
+                var doc = new CadDocument();
+                doc.ModelSpace.Entities.Add(new Arc { Center = new XYZ(30, 20, 0), Radius = 12, StartAngle = 0, EndAngle = Math.PI });
+                DwgHelpers.SaveDocumentVerified(doc, src, overwriteExisting: false, validateGeometry: true);
+
+                string outIn = Path.Combine(dir, "arc_in.dwg");
+                RunClip(src, outIn, leftHalf, "inside");
+                var aIn = DwgHelpers.LoadDocumentFromDisk(outIn, null).ModelSpace.Entities.OfType<Arc>().Single();
+                check(NearAngle(aIn.StartAngle, expectedAlpha) && NearAngle(aIn.EndAngle, Math.PI),
+                    $"Arc clip inside mismatch: S={aIn.StartAngle}, E={aIn.EndAngle}");
+
+                string outOut = Path.Combine(dir, "arc_out.dwg");
+                RunClip(src, outOut, leftHalf, "outside");
+                var aOut = DwgHelpers.LoadDocumentFromDisk(outOut, null).ModelSpace.Entities.OfType<Arc>().Single();
+                check(NearAngle(aOut.StartAngle, 0) && NearAngle(aOut.EndAngle, expectedAlpha),
+                    $"Arc clip outside mismatch: S={aOut.StartAngle}, E={aOut.EndAngle}");
+            }
+
+            // 3. Center inside polygon (24,20) R=12 vs x<=27 AND center ON boundary (27,20) R=12
+            {
+                string srcL = Path.Combine(dir, "circle_center_left.dwg");
+                var dL = new CadDocument();
+                dL.ModelSpace.Entities.Add(new Circle { Center = new XYZ(24, 20, 0), Radius = 12 });
+                DwgHelpers.SaveDocumentVerified(dL, srcL, overwriteExisting: false, validateGeometry: true);
+                string outL = Path.Combine(dir, "circle_center_left_in.dwg");
+                RunClip(srcL, outL, leftHalf, "inside");
+                var aL = DwgHelpers.LoadDocumentFromDisk(outL, null).ModelSpace.Entities.OfType<Arc>().Single();
+                double alphaL = Math.Acos(3.0 / 12.0);
+                check(NearAngle(aL.StartAngle, alphaL) && NearAngle(aL.EndAngle, 2.0 * Math.PI - alphaL),
+                    $"Circle (center inside) clip mismatch: S={aL.StartAngle}, E={aL.EndAngle}");
+
+                string srcB = Path.Combine(dir, "circle_center_bnd.dwg");
+                var dB = new CadDocument();
+                dB.ModelSpace.Entities.Add(new Circle { Center = new XYZ(27, 20, 0), Radius = 12 });
+                DwgHelpers.SaveDocumentVerified(dB, srcB, overwriteExisting: false, validateGeometry: true);
+                string outB = Path.Combine(dir, "circle_center_bnd_in.dwg");
+                RunClip(srcB, outB, leftHalf, "inside");
+                var aB = DwgHelpers.LoadDocumentFromDisk(outB, null).ModelSpace.Entities.OfType<Arc>().Single();
+                check(NearAngle(aB.StartAngle, Math.PI / 2.0) && NearAngle(aB.EndAngle, 1.5 * Math.PI),
+                    $"Circle (center on boundary) clip mismatch: S={aB.StartAngle}, E={aB.EndAngle}");
+            }
+
+            // 4. Tangency (inside & outside) and no intersection
+            {
+                string srcTanIn = Path.Combine(dir, "tan_in.dwg");
+                var d1 = new CadDocument();
+                d1.ModelSpace.Entities.Add(new Circle { Center = new XYZ(15, 20, 0), Radius = 12 });
+                DwgHelpers.SaveDocumentVerified(d1, srcTanIn, overwriteExisting: false, validateGeometry: true);
+                string outTanInKeep = Path.Combine(dir, "tan_in_keep.dwg");
+                var rKeep = RunClip(srcTanIn, outTanInKeep, leftHalf, "inside");
+                check(rKeep.Value<bool>("no_effective_changes") && !File.Exists(outTanInKeep),
+                    "Inside-tangent circle must be preserved unchanged");
+                string outTanInDrop = Path.Combine(dir, "tan_in_drop.dwg");
+                RunClip(srcTanIn, outTanInDrop, leftHalf, "outside");
+                check(DwgHelpers.LoadDocumentFromDisk(outTanInDrop, null).ModelSpace.Entities.Count == 0,
+                    "Inside-tangent circle clipped outside must be removed");
+
+                string srcTanOut = Path.Combine(dir, "tan_out.dwg");
+                var d2 = new CadDocument();
+                d2.ModelSpace.Entities.Add(new Circle { Center = new XYZ(39, 20, 0), Radius = 12 });
+                DwgHelpers.SaveDocumentVerified(d2, srcTanOut, overwriteExisting: false, validateGeometry: true);
+                string outTanOutDrop = Path.Combine(dir, "tan_out_drop.dwg");
+                RunClip(srcTanOut, outTanOutDrop, leftHalf, "inside");
+                check(DwgHelpers.LoadDocumentFromDisk(outTanOutDrop, null).ModelSpace.Entities.Count == 0,
+                    "Outside-tangent circle clipped inside must be removed");
+                string outTanOutKeep = Path.Combine(dir, "tan_out_keep.dwg");
+                var rKeepOut = RunClip(srcTanOut, outTanOutKeep, leftHalf, "outside");
+                check(rKeepOut.Value<bool>("no_effective_changes") && !File.Exists(outTanOutKeep),
+                    "Outside-tangent circle clipped outside must be preserved unchanged");
+
+                // Strictly no intersection (fully inside)
+                string srcNone = Path.Combine(dir, "no_hit.dwg");
+                var d3 = new CadDocument();
+                d3.ModelSpace.Entities.Add(new Circle { Center = new XYZ(12, 20, 0), Radius = 5 });
+                DwgHelpers.SaveDocumentVerified(d3, srcNone, overwriteExisting: false, validateGeometry: true);
+                string outNone = Path.Combine(dir, "no_hit_out.dwg");
+                var rNone = RunClip(srcNone, outNone, leftHalf, "inside");
+                check(rNone.Value<bool>("no_effective_changes") && !File.Exists(outNone),
+                    "Fully inside circle must be preserved unchanged");
+            }
+
+            // 5. Multiple (4) intersections with notched polygon -> 2 disjoint Arcs
+            {
+                string srcMulti = Path.Combine(dir, "multi_cut.dwg");
+                var dm = new CadDocument();
+                dm.ModelSpace.Entities.Add(new Circle { Center = new XYZ(20, 20, 0), Radius = 10 });
+                DwgHelpers.SaveDocumentVerified(dm, srcMulti, overwriteExisting: false, validateGeometry: true);
+                // Vertical strip x in [16, 24] cuts the circle at 4 points (top left/right, bottom left/right).
+                var strip = new JArray(new JArray(16, 0), new JArray(24, 0), new JArray(24, 40), new JArray(16, 40));
+                string outMI = Path.Combine(dir, "multi_in.dwg");
+                RunClip(srcMulti, outMI, strip, "inside");
+                check(DwgHelpers.LoadDocumentFromDisk(outMI, null).ModelSpace.Entities.OfType<Arc>().Count() == 2,
+                    "Circle cut by strip must yield 2 inside Arcs");
+                string outMO = Path.Combine(dir, "multi_out.dwg");
+                RunClip(srcMulti, outMO, strip, "outside");
+                check(DwgHelpers.LoadDocumentFromDisk(outMO, null).ModelSpace.Entities.OfType<Arc>().Count() == 2,
+                    "Circle cut by strip must yield 2 outside Arcs");
+            }
+
+            // 6. LineZ interpolation (10,10,8)->(50,10,21) at x=27 -> Z=13.525
+            {
+                string srcZ = Path.Combine(dir, "linez.dwg");
+                var dz = new CadDocument();
+                dz.ModelSpace.Entities.Add(new Line(new XYZ(10, 10, 8), new XYZ(50, 10, 21)));
+                DwgHelpers.SaveDocumentVerified(dz, srcZ, overwriteExisting: false, validateGeometry: true);
+                string outZ = Path.Combine(dir, "linez_out.dwg");
+                RunClip(srcZ, outZ, leftHalf, "inside");
+                var lz = DwgHelpers.LoadDocumentFromDisk(outZ, null).ModelSpace.Entities.OfType<Line>().Single();
+                check(Near(lz.EndPoint.X, 27) && Near(lz.EndPoint.Z, 13.525, 1e-6),
+                    $"LineZ clip interpolation mismatch: end={lz.EndPoint}");
+            }
+
+            // 7. Unsupported Ellipse in default geometry mode MUST fail (not silent noop or silent delete)
+            {
+                string srcE = Path.Combine(dir, "el_clip.dwg");
+                var de = new CadDocument();
+                de.ModelSpace.Entities.Add(new Ellipse
+                {
+                    Center = new XYZ(30, 20, 0), MajorAxisEndPoint = new XYZ(12, 0, 0),
+                    RadiusRatio = 0.4, StartParameter = 0, EndParameter = 2 * Math.PI
+                });
+                DwgHelpers.SaveDocumentVerified(de, srcE, overwriteExisting: false, validateGeometry: true);
+                string outE = Path.Combine(dir, "el_clip_out.dwg");
+                bool rejected = false;
+                try { RunClip(srcE, outE, leftHalf, "inside"); }
+                catch (ArgumentException ex) { rejected = ex.Message.Contains("Ellipse") && ex.Message.Contains("clip_mode"); }
+                check(rejected && !File.Exists(outE), "Ellipse clip in geometry mode must reject cleanly with diagnostic");
+
+                // Explicit clip_mode='center' works deterministically
+                RunClip(srcE, outE, leftHalf, "inside", "center");
+                check(DwgHelpers.LoadDocumentFromDisk(outE, null).ModelSpace.Entities.Count == 0,
+                    "Ellipse clip in explicit center mode should remove ellipse with center outside");
+
+                // Unknown clip_mode rejected
+                string outBadMode = Path.Combine(dir, "bad_mode.dwg");
+                bool badModeRejected = false;
+                try { RunClip(srcE, outBadMode, leftHalf, "inside", "bogus"); }
+                catch (ArgumentException ex) { badModeRejected = ex.Message.Contains("clip_mode"); }
+                check(badModeRejected && !File.Exists(outBadMode), "Unknown clip_mode must be rejected");
+            }
+        }
     }
 }
