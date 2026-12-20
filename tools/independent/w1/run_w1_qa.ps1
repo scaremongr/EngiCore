@@ -17,7 +17,7 @@ param(
     [string]$PythonExe = 'python',
     [string]$PythonDeps = '',
     [string]$OutputDir = '',
-    [ValidateSet('All', 'Baseline', 'Extended', 'Delivery', 'NegativeControl')]
+    [ValidateSet('All', 'Baseline', 'Extended', 'Plot', 'Delivery', 'NegativeControl')]
     [string]$Mode = 'All',
     [switch]$SelfTestFail
 )
@@ -40,19 +40,28 @@ if (-not (Test-Path -LiteralPath $TargetRoot)) {
 }
 $targetRootFull = Resolve-FullPath $TargetRoot
 
-# Git metadata of target root (read-only)
-$targetSha = 'unknown'
-$targetDirty = 'unknown'
-try {
-    $shaOut = (& git -C $targetRootFull rev-parse HEAD 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $shaOut) { $targetSha = ($shaOut | Select-Object -First 1).Trim() }
-    $stOut = (& git --no-optional-locks -C $targetRootFull status --porcelain 2>$null)
-    if ($LASTEXITCODE -eq 0) {
-        $targetDirty = if ($stOut) { 'dirty' } else { 'clean' }
+function Get-GitState([string]$repoPath) {
+    $sha = 'unknown'
+    $dirty = 'unknown'
+    $porcelain = ''
+    try {
+        $shaOut = (& git -C $repoPath rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $shaOut) { $sha = ($shaOut | Select-Object -First 1).Trim() }
+        $stOut = (& git --no-optional-locks -C $repoPath status --porcelain 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            $porcelain = ($stOut -join "`n")
+            $dirty = if ($stOut) { 'dirty' } else { 'clean' }
+        }
+    } catch {
+        $sha = 'non-git'
     }
-} catch {
-    $targetSha = 'non-git'
+    return [pscustomobject]@{ Sha = $sha; Dirty = $dirty; Porcelain = $porcelain }
 }
+
+$qaState = Get-GitState $qaRepoRoot
+$targetStateBefore = Get-GitState $targetRootFull
+$targetSha = $targetStateBefore.Sha
+$targetDirty = $targetStateBefore.Dirty
 
 # Unique temp output dir
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -86,7 +95,10 @@ if ($Mode -eq 'NegativeControl') {
         '--mode', $Mode,
         '--target-root', $targetRootFull,
         '--target-sha', $targetSha,
-        '--target-dirty', $targetDirty
+        '--target-dirty', $targetDirty,
+        '--qa-sha', $qaState.Sha,
+        '--qa-dirty', $qaState.Dirty,
+        '--target-status-unchanged', 'True'
     )
     if ($SelfTestFail) { $pyArgs += '--selftest-fail' }
     & $pythonFull @pyArgs
@@ -152,7 +164,8 @@ if ([string]::IsNullOrWhiteSpace($DotnetExe)) {
     }
 }
 
-Write-Host "=== AiCore W1 Independent QA ==="
+Write-Host "=== AiCore W1/W2 Independent QA ==="
+Write-Host "QARepo       : $qaRepoRoot ($($qaState.Sha) / $($qaState.Dirty))"
 Write-Host "TargetRoot   : $targetRootFull"
 Write-Host "TargetSHA    : $targetSha ($targetDirty)"
 Write-Host "BuildDir     : $buildDirFull"
@@ -181,9 +194,18 @@ if (-not (Test-Path -LiteralPath $probeExe)) {
     throw "INFRA_MISSING: w1_probe.exe not produced at $probeExe"
 }
 
-Write-Host "--- Building shape reader/writer ---"
-& $DotnetExe build (Join-Path $shapeSrcDir 'shape.csproj') -c Release -o $shapeOutDir `
-    "-p:AcadSharpDll=$acadSharpFull" --nologo
+Write-Host "--- Building shape reader/writer (isolated obj/bin in OutputDir) ---"
+$shapeCopyDir = Join-Path $outFull 'shape_src'
+$shapeObjDir = Join-Path $outFull 'shape_obj'
+New-Item -ItemType Directory -Force -Path $shapeCopyDir, $shapeObjDir, $shapeOutDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $shapeSrcDir 'shape.csproj') -Destination (Join-Path $shapeCopyDir 'shape.csproj') -Force
+Copy-Item -LiteralPath (Join-Path $shapeSrcDir 'Program.cs') -Destination (Join-Path $shapeCopyDir 'Program.cs') -Force
+
+& $DotnetExe build (Join-Path $shapeCopyDir 'shape.csproj') -c Release -o $shapeOutDir `
+    "-p:AcadSharpDll=$acadSharpFull" `
+    "-p:BaseIntermediateOutputPath=$shapeObjDir\" `
+    "-p:MSBuildProjectExtensionsPath=$shapeObjDir\" `
+    --nologo
 if ($LASTEXITCODE -ne 0) { throw "Failed to build shape.csproj (exit $LASTEXITCODE)" }
 
 $shapeExe = Join-Path $shapeOutDir 'shape.exe'
@@ -226,6 +248,8 @@ try {
         '--target-root', $targetRootFull,
         '--target-sha', $targetSha,
         '--target-dirty', $targetDirty,
+        '--qa-sha', $qaState.Sha,
+        '--qa-dirty', $qaState.Dirty,
         '--dwg-core-exe', $dwgCoreFull
     )
     if ($SelfTestFail) { $pyArgs += '--selftest-fail' }
@@ -239,6 +263,28 @@ finally {
     if ($null -ne $prevContracts) { $env:AICORE_CONTRACTS_DIR = $prevContracts } else { Remove-Item Env:AICORE_CONTRACTS_DIR -ErrorAction SilentlyContinue }
     if ($null -ne $prevQtQpa) { $env:QT_QPA_PLATFORM = $prevQtQpa } else { Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue }
     if ($null -ne $prevPyPath) { $env:PYTHONPATH = $prevPyPath } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+}
+
+$targetStateAfter = Get-GitState $targetRootFull
+$targetStatusUnchanged = ($targetStateBefore.Porcelain -eq $targetStateAfter.Porcelain)
+$qaStateAfter = Get-GitState $qaRepoRoot
+$qaStatusUnchanged = ($qaState.Porcelain -eq $qaStateAfter.Porcelain)
+Write-Host "TargetStatusUnchanged : $targetStatusUnchanged"
+Write-Host "QARepoStatusUnchanged : $qaStatusUnchanged"
+
+if (Test-Path -LiteralPath $resultsJson) {
+    $rj = Get-Content -LiteralPath $resultsJson -Raw -Encoding UTF8 | ConvertFrom-Json
+    $rj.meta.target_status_unchanged = [string]$targetStatusUnchanged
+    $rj | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $resultsJson -Encoding UTF8
+}
+
+if (-not $targetStatusUnchanged) {
+    Write-Host "ERROR: TargetRoot git status changed during QA run!"
+    $suiteExit = 1
+}
+if (-not $qaStatusUnchanged) {
+    Write-Host "ERROR: QARepo git status changed during QA run!"
+    $suiteExit = 1
 }
 
 exit $suiteExit
