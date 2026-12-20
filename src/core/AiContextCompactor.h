@@ -28,6 +28,14 @@ struct AiPruneStats {
     int tokensAfter = 0;
 };
 
+struct AiToolSpillResult {
+    bool spilled = false;
+    QString contentForHistory;
+    QString spillFilePath;
+    int originalChars = 0;
+    int omittedChars = 0;
+};
+
 /// Adaptive 3-tier context manager for long engineering dialogues:
 ///  - Tier 0 (<70% of model window): untouched verbatim history (preserves Prompt Caching & full fidelity).
 ///  - Tier 1 (70..82%): surgical pruning of old Vision base64 payloads, failed/noisy tool listings,
@@ -53,6 +61,22 @@ public:
 
     static AiPruneStats applyTier1SurgicalPrune(QJsonArray &messages, int keepTail = 12);
 
+    /// Deterministic UTF-16-safe head+tail pruner for oversized historical tool results BEFORE invoking LLM compaction.
+    /// Never splits assistant(tool_calls)->tool pairing and leaves the most recent `keepTail` messages untouched.
+    static AiPruneStats pruneOversizedToolResults(QJsonArray &messages,
+                                                  int keepTail = 8,
+                                                  int thresholdChars = 6000,
+                                                  int headChars = 3500,
+                                                  int tailChars = 2000);
+
+    /// Lossless spill-to-disk for oversized tool outputs: saves full verbatim UTF-8 content to `spillDir`
+    /// and returns a head+tail preview JSON containing `spill_file_path` so totals/errors at the tail are never lost.
+    static AiToolSpillResult spillOversizedToolResult(const QString &toolName,
+                                                      const QString &rawContent,
+                                                      int maxInlineChars,
+                                                      const QString &spillDir,
+                                                      const QString &callId = QString());
+
     /// QUOTA03: deterministic compact digest of a large tool response for chat history.
     /// Direct tool responses stay full for programmatic consumers; this only builds the
     /// history copy (plot style inspect, extract_dwg_data, etransmit, twin package builder).
@@ -69,6 +93,12 @@ public:
     static QJsonArray buildSemanticCompactionRequest(const QJsonArray &messages,
                                                      int keepTail = 8,
                                                      int *outSplitIndex = nullptr);
+
+    /// KV-cache-friendly compaction request: reproduces messages[0 .. splitIndex-1] verbatim so the
+    /// provider's warm prefix cache is reused, then appends a single user checkpoint instruction.
+    static QJsonArray buildCacheFriendlyCompactionRequest(const QJsonArray &messages,
+                                                          int keepTail = 8,
+                                                          int *outSplitIndex = nullptr);
 
     /// Replaces messages[1 .. splitIndex-1] with the LLM-generated structured summary, keeping system prompt & tail verbatim.
     static QJsonArray applySemanticSummary(const QJsonArray &messages,

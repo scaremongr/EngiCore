@@ -519,6 +519,8 @@ private:
     int mAgentStepCount = 0;
     int mConsecutiveAutoNudgeCount = 0;
     int mTurnAutoNudgeCount = 0;
+    int mTransientDegenerateRetryCount = 0;
+    QStringList mTurnLoopAdvisoryReminders;
     AiTargetVerificationLedger mTurnVerificationLedger;
     AiRunDeliveryStatus mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
     bool mTurnHadMutationAttempt = false;

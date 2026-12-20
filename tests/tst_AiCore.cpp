@@ -279,6 +279,7 @@ private slots:
     void testDlpPrivacyShieldStandalone();
     void testCronScheduleStandalone();
     void testLoopGuardAndNormalization();
+    void testHarnessSpillPrunerCacheCompactionAndCanonicalLoopGuard();
     void testPrematureToolDropDetection();
     void testToolAccessPolicyMatrixAndR17();
     void testFileBoundaryPolicyAndOwnedCleanup();
@@ -13031,6 +13032,94 @@ void tst_AiCore::testPrematureToolDropDetection()
     QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(QString()));
     QVERIFY(!AiLlmClient::looksLikePrematureToolDrop(
         QStringLiteral("Формирую ведомость. ") + QString(750, QLatin1Char('a'))));
+}
+
+void tst_AiCore::testHarnessSpillPrunerCacheCompactionAndCanonicalLoopGuard()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Lossless spill-to-disk preserves full file verbatim + head & tail in history + UTF-16 surrogate safety
+    {
+        const QString headMark = QStringLiteral("HEAD_UNIQUE_MARKER_771");
+        const QString tailMark = QStringLiteral("TAIL_TOTAL_SUMMARY_992");
+        const QString emoji = QStringLiteral("🛠"); // UTF-16 surrogate pair
+        QString big = QStringLiteral("{\"ok\":true,\"head\":\"%1\",\"body\":\"").arg(headMark);
+        while (big.size() < 9000) big.append(QStringLiteral("x") + emoji + QStringLiteral("y"));
+        big.append(QStringLiteral("\",\"tail\":\"%1\"}").arg(tailMark));
+
+        const AiToolSpillResult sp = AiContextCompactor::spillOversizedToolResult(
+            QStringLiteral("extract_dwg_data"), big, 3000, tmp.filePath(QStringLiteral("spills")), QStringLiteral("call_1"));
+        QVERIFY(sp.spilled);
+        QVERIFY(!sp.spillFilePath.isEmpty());
+        QVERIFY(QFileInfo::exists(sp.spillFilePath));
+        QFile f(sp.spillFilePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(f.readAll()), big);
+        f.close();
+
+        QVERIFY(sp.contentForHistory.contains(headMark));
+        QVERIFY(sp.contentForHistory.contains(tailMark));
+        QVERIFY(sp.contentForHistory.contains(QStringLiteral("spill_file_path")));
+
+        // Verify no dangling UTF-16 surrogate code units in preview
+        for (int i = 0; i < sp.contentForHistory.size(); ++i) {
+            const QChar ch = sp.contentForHistory.at(i);
+            if (ch.isHighSurrogate()) {
+                QVERIFY(i + 1 < sp.contentForHistory.size() && sp.contentForHistory.at(i + 1).isLowSurrogate());
+                ++i;
+            } else {
+                QVERIFY(!ch.isLowSurrogate());
+            }
+        }
+    }
+
+    // 2. Deterministic head+tail pruneOversizedToolResults (older pruned, tail untouched, idempotent)
+    QJsonArray msgs;
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("SYS")}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Start")}});
+    const QString oldBig = QStringLiteral("OLD_HEAD_") + QString(12000, QLatin1Char('a')) + QStringLiteral("_OLD_TAIL");
+    const QString recentBig = QStringLiteral("REC_HEAD_") + QString(12000, QLatin1Char('b')) + QStringLiteral("_REC_TAIL");
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("c1")}}}}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")}, {QStringLiteral("tool_call_id"), QStringLiteral("c1")}, {QStringLiteral("name"), QStringLiteral("t1")}, {QStringLiteral("content"), oldBig}});
+    for (int i = 0; i < 4; ++i) {
+        msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("u%1").arg(i)}});
+        msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("a%1").arg(i)}});
+    }
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("c2")}}}}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")}, {QStringLiteral("tool_call_id"), QStringLiteral("c2")}, {QStringLiteral("name"), QStringLiteral("t2")}, {QStringLiteral("content"), recentBig}});
+
+    const AiPruneStats p1 = AiContextCompactor::pruneOversizedToolResults(msgs, 6, 6000, 1500, 1000);
+    QVERIFY(p1.changed);
+    QVERIFY(p1.tokensAfter < p1.tokensBefore);
+    const QString oldAfter = msgs.at(3).toObject().value(QStringLiteral("content")).toString();
+    QVERIFY(oldAfter.contains(QStringLiteral("OLD_HEAD_")));
+    QVERIFY(oldAfter.contains(QStringLiteral("_OLD_TAIL")));
+    QCOMPARE(msgs.last().toObject().value(QStringLiteral("content")).toString(), recentBig);
+    const AiPruneStats p2 = AiContextCompactor::pruneOversizedToolResults(msgs, 6, 6000, 1500, 1000);
+    QVERIFY(!p2.changed);
+
+    // 3. KV-cache-friendly compaction preserves prefix messages[0..splitIdx-1] verbatim
+    int splitIdx = -1;
+    const QJsonArray cfReq = AiContextCompactor::buildCacheFriendlyCompactionRequest(msgs, 6, &splitIdx);
+    QVERIFY(splitIdx > 2);
+    QCOMPARE(cfReq.size(), splitIdx + 1);
+    for (int i = 0; i < splitIdx; ++i) {
+        QCOMPARE(cfReq.at(i).toObject(), msgs.at(i).toObject());
+    }
+    QCOMPARE(cfReq.last().toObject().value(QStringLiteral("role")).toString(), QStringLiteral("user"));
+    QVERIFY(cfReq.last().toObject().value(QStringLiteral("content")).toString().contains(QStringLiteral("CONTEXT CHECKPOINT COMPACTION")));
+
+    // 4. Deep canonical JSON sorting in AiToolLoopGuard
+    AiToolLoopGuard guard;
+    const QJsonObject argsOrder1 = QJsonDocument::fromJson("{\"b\":2,\"a\":{\"y\":1,\"x\":2}}").object();
+    const QJsonObject argsOrder2 = QJsonDocument::fromJson("{\"a\":{\"x\":2,\"y\":1},\"b\":2}").object();
+    QCOMPARE(AiToolLoopGuard::canonicalJsonCompact(argsOrder1), AiToolLoopGuard::canonicalJsonCompact(argsOrder2));
+    QCOMPARE(guard.checkBeforeExecute(QStringLiteral("modify_dwg_geometry"), argsOrder1).action, AiLoopGuardAction::Allow);
+    const AiLoopGuardDecision d2 = guard.checkBeforeExecute(QStringLiteral("modify_dwg_geometry"), argsOrder2);
+    QCOMPARE(d2.action, AiLoopGuardAction::WarnRepeat);
+    QVERIFY(d2.hint.contains(QStringLiteral("\"a\":{\"x\":2,\"y\":1}")));
+    QCOMPARE(guard.checkBeforeExecute(QStringLiteral("modify_dwg_geometry"), argsOrder1).action, AiLoopGuardAction::BlockLoop);
 }
 
 QTEST_MAIN(tst_AiCore)

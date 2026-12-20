@@ -738,6 +738,37 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
 
     mExecutionBudget.recordModelUsage(resp.usage.promptTokens, resp.usage.completionTokens, resp.usage.costUsd);
 
+    bool hasParseFailedTool = false;
+    for (const AiToolCall &tc : resp.toolCalls) {
+        if (tc.argumentsParseFailed) {
+            hasParseFailedTool = true;
+            break;
+        }
+    }
+    const bool isEmptyDegenerate = resp.toolCalls.isEmpty() &&
+                                   resp.content.trimmed().isEmpty() &&
+                                   !mVerificationLedger.hasAnyVerified() &&
+                                   !hasStagedPlan();
+    if ((hasParseFailedTool || isEmptyDegenerate) &&
+        mConfig.maxDegenerateRetries > 0 &&
+        mConsecutiveDegenerateRetries < mConfig.maxDegenerateRetries) {
+        ++mConsecutiveDegenerateRetries;
+        ++mTotalDegenerateRetries;
+        const QString kindTag = hasParseFailedTool
+            ? QStringLiteral("invalid_tool_arguments")
+            : QStringLiteral("empty_response");
+        mDecisions.append(QStringLiteral("degenerate_retry:%1").arg(kindTag));
+        emitEvent(QStringLiteral("degenerate_response_retry"), stepId,
+                  QJsonObject{{QStringLiteral("reason"), kindTag},
+                              {QStringLiteral("attempt"), mConsecutiveDegenerateRetries},
+                              {QStringLiteral("max_retries"), mConfig.maxDegenerateRetries}});
+        if (mDeps.transport && !mDeps.transport->isOffline()) {
+            pumpLoop();
+        }
+        return;
+    }
+    mConsecutiveDegenerateRetries = 0;
+
     for (const AiToolCall &tc : resp.toolCalls) {
         if (tc.argumentsParseFailed) {
             mLastError = QStringLiteral("Разорванные аргументы вызова инструмента '%1'.").arg(tc.name);

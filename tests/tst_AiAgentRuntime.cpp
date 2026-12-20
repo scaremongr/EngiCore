@@ -54,6 +54,7 @@ private slots:
     void testApp03SchedulerCheckpointRecoveryAndPlanStagingVerification();
     void testOrch02ProjectTeamGipOrchestratorIsolationAndAssembly();
     void testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLimit();
+    void testDegenerateResponseCleanAutoRetry();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -2237,6 +2238,90 @@ void tst_AiAgentRuntime::testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLi
         QCOMPARE(rZero.state(), AiAgentRunState::Completed);
         QCOMPARE(rZero.currentStep(), 3);
         QCOMPARE(rZero.deliveryStatus(), AiRunDeliveryStatus::Answer);
+    }
+}
+
+void tst_AiAgentRuntime::testDegenerateResponseCleanAutoRetry()
+{
+    AiAgentService svc;
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic());
+
+    auto textTurn = [](const QString &id, const QString &content) {
+        AiRecordedTurn t;
+        t.responseId = id;
+        t.response.ok = true;
+        t.response.content = content;
+        t.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), content}
+        };
+        return t;
+    };
+
+    AiAgentRunnerConfig cfg;
+    cfg.maxDegenerateRetries = 2;
+
+    // A. INVALID_TOOL_ARGUMENTS retries cleanly without polluting history or executing the broken call
+    {
+        AiRecordedTurn badArgs;
+        badArgs.responseId = QStringLiteral("deg_bad_1");
+        badArgs.response.ok = true;
+        AiToolCall brokenTc;
+        brokenTc.id = QStringLiteral("tc_broken");
+        brokenTc.name = QStringLiteral("inspect_dwg");
+        brokenTc.argumentsParseFailed = true;
+        brokenTc.rawArgumentsSnippet = QStringLiteral("{\"path\": \"broken");
+        badArgs.response.toolCalls = {brokenTc};
+        badArgs.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()}
+        };
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            badArgs,
+            textTurn(QStringLiteral("deg_ok_2"), QStringLiteral("Исправлено после повтора."))
+        });
+        AiAgentRunner r(runCtx, cfg, deps);
+        r.start(0, QStringLiteral("Проверь чертёж"));
+        QCOMPARE(r.state(), AiAgentRunState::Completed);
+        QCOMPARE(r.degenerateRetryCount(), 1);
+        QVERIFY(r.toolTrace().isEmpty());
+        QCOMPARE(r.finalAnswer(), QStringLiteral("Исправлено после повтора."));
+        // Messages should contain only: user prompt + clean final assistant answer
+        QCOMPARE(r.messages().size(), 2);
+    }
+
+    // B. EMPTY_RESPONSE retries cleanly and completes
+    {
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            textTurn(QStringLiteral("emp_1"), QString()),
+            textTurn(QStringLiteral("emp_2"), QStringLiteral("Ответ после повтора."))
+        });
+        AiAgentRunner r(runCtx, cfg, deps);
+        r.start(0, QStringLiteral("Ответь"));
+        QCOMPARE(r.state(), AiAgentRunState::Completed);
+        QCOMPARE(r.degenerateRetryCount(), 1);
+        QCOMPARE(r.finalAnswer(), QStringLiteral("Ответ после повтора."));
+    }
+
+    // C. Exhausted retries fail cleanly (no infinite loop)
+    {
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            textTurn(QStringLiteral("cap_1"), QString()),
+            textTurn(QStringLiteral("cap_2"), QString()),
+            textTurn(QStringLiteral("cap_3"), QString())
+        });
+        AiAgentRunner r(runCtx, cfg, deps);
+        r.start(0, QStringLiteral("Всегда пустой ответ"));
+        QCOMPARE(r.state(), AiAgentRunState::Failed);
+        QCOMPARE(r.deliveryStatus(), AiRunDeliveryStatus::Error);
+        QCOMPARE(r.degenerateRetryCount(), 2);
     }
 }
 
