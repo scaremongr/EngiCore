@@ -16,6 +16,7 @@ class QEvent;
 class QListWidget;
 class QPoint;
 class QPushButton;
+class QShowEvent;
 
 struct AiSettingsData {
     QList<AiProviderProfile> profiles;
@@ -72,10 +73,14 @@ public:
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
+    void showEvent(QShowEvent *ev) override;
 
 private:
+    void clampToAvailableScreen();
+
     AiSettingsData mData;
     int mEditedIdx = 0;
+    bool mGeometryClampedOnShow = false;
     QListWidget *mProfilesList = nullptr;
     QPushButton *mEvalBtn = nullptr;
     std::function<void()> mOnDeleteProfile;

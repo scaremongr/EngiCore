@@ -170,9 +170,17 @@ AiEgressDecision AiOutboundEgressGate::evaluateAndAudit(const AiEgressRequest &r
         return dec;
     }
 
-    // 5. Reject untrusted certificates, disabled SSL verification on non-local HTTPS, or plaintext external HTTP
+    // 5. Reject untrusted certificates, explicit request-level SSL bypass, GPO-locked SSL bypass,
+    //    or plaintext external HTTP. User-configured per-profile ignoreSslErrors (e.g. corporate
+    //    HTTPS proxy or Russian Ministry CA for GigaChat) is honored in non-GPO Standard mode so
+    //    existing workstation configurations continue working seamlessly.
+    const bool gpoStrictTls = req.policyContext.useOrgGpoOverlay &&
+                              req.policyContext.orgGpoConfig.policyLockedByAdmin;
     const bool isExternal = (dec.finalTier != AiProviderTrustTier::Local);
-    if (!req.tlsTrusted || (isExternal && (req.ignoreSslErrors || req.profile.ignoreSslErrors || scheme != QLatin1String("https")))) {
+    if (!req.tlsTrusted ||
+        (isExternal && (req.ignoreSslErrors ||
+                        (gpoStrictTls && req.profile.ignoreSslErrors) ||
+                        scheme != QLatin1String("https")))) {
         dec.allowed = false;
         dec.decisionCode = QStringLiteral("untrusted_certificate_or_scheme");
         dec.reason = QStringLiteral("Недоверенный сертификат или незащищённый транспорт для '%1'.")
