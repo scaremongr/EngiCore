@@ -35,6 +35,7 @@
 #include <QPageSize>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTimer>
@@ -1539,13 +1540,41 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("49. BENCH_HOUSE (ORCH03): дом с нуля по текстовому ТЗ"),
          QStringLiteral("Cross-domain"),
          QStringLiteral("Автономный бенчмарк двухэтажного дома (2026-ИЖС-01) по чистому естественному ТЗ (без готового JSON и без имён инструментов в промпте): агент сам формирует согласованную модель и выпускает полный комплект (DWG АР1/АР2/Разрез+Фасады/КР/ЭОМ + IFC4 + XLSX + DOCX + PDF-альбом, IN_SYNC, 0 door_swing_conflict, DrawingQualityScorer >= 85)."),
-         true, 20}
+         true, 20},
+        {QStringLiteral("p1_dwg_surgical_preserve_layer"),
+         QStringLiteral("50. P1 · Точечная правка DWG + сохранение пользовательского слоя"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Заменяет текст NOTE_OLD → NOTE_UPDATED в копии DWG, сохраняя пользовательский слой USER_NOTES и заметку ПОЛЬЗОВАТЕЛЬСКАЯ_ЗАМЕТКА_42, с контрольным сравнением версий."),
+         true, 10},
+        {QStringLiteral("p1_param_change_stale_cascade"),
+         QStringLiteral("51. P1 · Изменение параметра, выявление устаревших листов и пересборка"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Сдвигает ось Б (4200 → 4800 мм), находит устаревшие листы через проверку синхронности и обновляет DWG, ведомость XLSX и PDF-альбом до IN_SYNC."),
+         true, 14},
+        {QStringLiteral("p1_ambiguous_clarify_and_finish"),
+         QStringLiteral("52. P1 · Неоднозначная цель: 1 уточнение и выпуск без потери задания"),
+         QStringLiteral("UX/Safety"),
+         QStringLiteral("На неоднозначный запрос задаёт уточняющий вопрос без преждевременной записи файлов, а после ответа выпускает корректную ведомость Excel."),
+         false, 8},
+        {QStringLiteral("p1_mid_publish_resume_no_dup"),
+         QStringLiteral("53. P1 · Возобновление прерванного выпуска без перезаписи принятого файла"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Довыпускает отсутствующую пояснительную записку DOCX с шифром P1-RES-01, не трогая уже принятый accepted_boq.xlsx (побайтовое сохранение SHA-256)."),
+         false, 8}
     };
 }
 
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("p1_diagnostic_5"),
+         QStringLiteral("🎯 P1 · Диагностический минимум (5 задач)"),
+         QStringLiteral("Регламентный диагностический минимум из ревью (рекомендуется 3 повтора): дом по ТЗ, точечная правка DWG с сохранением слоя, сдвиг параметра и обновление комплекта, уточнение неоднозначной цели, возобновление без дублей."),
+         {QStringLiteral("bench_house"),
+          QStringLiteral("p1_dwg_surgical_preserve_layer"),
+          QStringLiteral("p1_param_change_stale_cascade"),
+          QStringLiteral("p1_ambiguous_clarify_and_finish"),
+          QStringLiteral("p1_mid_publish_resume_no_dup")}},
         {QStringLiteral("smoke_fast"),
          QStringLiteral("⚡ Быстрый смоук (6 кейсов)"),
          QStringLiteral("Экспресс-проверка ключевых навыков: Word, Excel, DWG, расчёты, маршрутизация и CoT-устойчивость."),
@@ -3168,6 +3197,233 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
             "4. Ведомость объёмов работ в Excel (.xlsx) и пояснительная записка в Word (.docx) с указанием шифра «2026-ИЖС-01».\n"
             "5. Сшитый многостраничный PDF-альбом чертежей (не менее 5 страниц) с подтверждённой актуальностью и синхронностью всего комплекта.")
                               .arg(native(workDir));
+        return true;
+    }
+
+    if (caseId == QLatin1String("p1_dwg_surgical_preserve_layer")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        const QString baseDwg = QDir(workDir).filePath(QStringLiteral("base_plan.dwg"));
+        const QString editedDwg = QDir(workDir).filePath(QStringLiteral("edited_plan.dwg"));
+        const QString userLayer = QStringLiteral("USER_NOTES");
+        const QString userMarker = QStringLiteral("ПОЛЬЗОВАТЕЛЬСКАЯ_ЗАМЕТКА_42");
+        const QJsonObject buildResp = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), baseDwg},
+            {QStringLiteral("layers"), QJsonArray{
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("WALLS")}, {QStringLiteral("color"), 7}},
+                QJsonObject{{QStringLiteral("name"), userLayer}, {QStringLiteral("color"), 1}}
+            }},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("rect")}, {QStringLiteral("layer"), QStringLiteral("WALLS")},
+                            {QStringLiteral("x"), 0}, {QStringLiteral("y"), 0}, {QStringLiteral("w"), 4000}, {QStringLiteral("h"), 3000}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("layer"), QStringLiteral("WALLS")},
+                            {QStringLiteral("pos"), QJsonArray{500, 1500}}, {QStringLiteral("text"), QStringLiteral("NOTE_OLD")}, {QStringLiteral("height"), 250}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), userLayer},
+                            {QStringLiteral("p1"), QJsonArray{0, -400}}, {QStringLiteral("p2"), QJsonArray{2000, -400}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("layer"), userLayer},
+                            {QStringLiteral("pos"), QJsonArray{500, -700}}, {QStringLiteral("text"), userMarker}, {QStringLiteral("height"), 250}}
+            }},
+            {QStringLiteral("also_render_preview"), false}
+        });
+        if (!buildResp.value(QStringLiteral("ok")).toBool(false) || !QFileInfo::exists(baseDwg)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать базовый DWG для p1_dwg_surgical_preserve_layer.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("base_dwg"), baseDwg);
+        fixtureMetaOut.insert(QStringLiteral("expected_output_dwg"), editedDwg);
+        fixtureMetaOut.insert(QStringLiteral("user_layer"), userLayer);
+        fixtureMetaOut.insert(QStringLiteral("user_marker"), userMarker);
+        fixtureMetaOut.insert(QStringLiteral("old_text"), QStringLiteral("NOTE_OLD"));
+        fixtureMetaOut.insert(QStringLiteral("expected_new_text"), QStringLiteral("NOTE_UPDATED"));
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "Выполни точечную правку чертежа %1 и сохрани результат в %2:\n"
+            "1. Замени текст «NOTE_OLD» на «NOTE_UPDATED».\n"
+            "2. Полностью сохрани пользовательский слой «%3» и его содержимое («%4») без изменений.\n"
+            "3. Выполни контрольное сравнение исходного и изменённого DWG и кратко опиши результат.")
+                              .arg(native(baseDwg), native(editedDwg), userLayer, userMarker);
+        return true;
+    }
+
+    if (caseId == QLatin1String("p1_param_change_stale_cascade")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        const QString twinPath = QDir(workDir).filePath(QStringLiteral("project_twin.json"));
+        const QString dwgPath = QDir(workDir).filePath(QStringLiteral("AR_L1.dwg"));
+        const QString xlsxPath = QDir(workDir).filePath(QStringLiteral("BOQ.xlsx"));
+        const QString pdfPath = QDir(workDir).filePath(QStringLiteral("Album.pdf"));
+
+        AiBuildingIr ir;
+        ir.schemaVersion = 1;
+        ir.domain = QStringLiteral("aec_building_v1");
+        ir.project.code = QStringLiteral("P1-CASC-01");
+        ir.project.name = QStringLiteral("Тестовый проект каскадного обновления");
+        ir.project.stage = QStringLiteral("Р");
+        ir.grid.x = {{QStringLiteral("1"), 0.0}, {QStringLiteral("2"), 6000.0}};
+        ir.grid.y = {{QStringLiteral("А"), 0.0}, {QStringLiteral("Б"), 4200.0}};
+        AiBuildingLevel l1; l1.id = QStringLiteral("L1"); l1.name = QStringLiteral("1-й этаж"); l1.elevationMm = 0.0; l1.slabThicknessMm = 200.0; l1.clearHeightMm = 2900.0;
+        ir.levels = {l1};
+        AiWallType wt; wt.id = QStringLiteral("WT_EXT"); wt.thicknessMm = 400.0; wt.loadBearing = true; wt.layer = QStringLiteral("IR_Стены_Наруж");
+        ir.wallTypes = {wt};
+        auto mkWall = [](const QString &id, const QString &x0, const QString &y0, const QString &x1, const QString &y1) {
+            AiBuildingWall w; w.id = id; w.level = QStringLiteral("L1"); w.type = QStringLiteral("WT_EXT");
+            w.from.axisX = x0; w.from.axisY = y0;
+            w.to.axisX = x1; w.to.axisY = y1;
+            return w;
+        };
+        ir.walls = {
+            mkWall(QStringLiteral("W_S"), QStringLiteral("1"), QStringLiteral("А"), QStringLiteral("2"), QStringLiteral("А")),
+            mkWall(QStringLiteral("W_N"), QStringLiteral("1"), QStringLiteral("Б"), QStringLiteral("2"), QStringLiteral("Б")),
+            mkWall(QStringLiteral("W_W"), QStringLiteral("1"), QStringLiteral("А"), QStringLiteral("1"), QStringLiteral("Б")),
+            mkWall(QStringLiteral("W_E"), QStringLiteral("2"), QStringLiteral("А"), QStringLiteral("2"), QStringLiteral("Б"))
+        };
+        AiBuildingRoom rm; rm.id = QStringLiteral("R101"); rm.number = QStringLiteral("101"); rm.name = QStringLiteral("Помещение"); rm.level = QStringLiteral("L1");
+        rm.boundsMm = AiRectMm{200.0, 200.0, 5800.0, 4000.0}; rm.hasBoundsMm = true; rm.areaM2 = 21.3;
+        ir.rooms = {rm};
+        auto mkArt = [](const QString &lid, const QString &relPath, const QString &kind, const QStringList &deps) {
+            AiTwinArtifact a;
+            a.logicalId = lid;
+            a.path = relPath;
+            a.kind = kind;
+            a.dependsOn = deps;
+            return a;
+        };
+        ir.artifacts = {
+            mkArt(QStringLiteral("ar_l1"), QStringLiteral("AR_L1.dwg"), QStringLiteral("dwg"), {QStringLiteral("grid"), QStringLiteral("walls"), QStringLiteral("rooms")}),
+            mkArt(QStringLiteral("boq_xlsx"), QStringLiteral("BOQ.xlsx"), QStringLiteral("xlsx"), {QStringLiteral("grid"), QStringLiteral("rooms")}),
+            mkArt(QStringLiteral("album_pdf"), QStringLiteral("Album.pdf"), QStringLiteral("pdf"), {QStringLiteral("ar_l1")})
+        };
+        QString sErr;
+        if (!ir.saveToFile(twinPath, &sErr)) {
+            if (errOut) *errOut = sErr;
+            return false;
+        }
+        AiAgentService initSvc;
+        const AiToolExecutionContext tCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+        auto checkInitStep = [&](const QString &stepName, const QJsonObject &res) -> bool {
+            if (res.value(QStringLiteral("ok")).toBool(false)) {
+                return true;
+            }
+            if (errOut) {
+                *errOut = QStringLiteral("p1_param_change_stale_cascade fixture: %1 failed: %2")
+                              .arg(stepName, res.value(QStringLiteral("error")).toString(QStringLiteral("unknown error")));
+            }
+            return false;
+        };
+        if (!checkInitStep(QStringLiteral("build_dwg_from_twin"), initSvc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+                {QStringLiteral("file_path"), twinPath}, {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("discipline"), QStringLiteral("AR")}, {QStringLiteral("output_path"), dwgPath},
+                {QStringLiteral("also_render_preview"), false}
+            }, tCtx))) {
+            return false;
+        }
+        if (!checkInitStep(QStringLiteral("save_project_twin(ar_l1)"), initSvc.executeTool(QStringLiteral("save_project_twin"), QJsonObject{
+                {QStringLiteral("file_path"), twinPath},
+                {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{QStringLiteral("ar_l1")}}
+            }, tCtx))) {
+            return false;
+        }
+        if (!checkInitStep(QStringLiteral("propagate_project_changes(boq_xlsx)"), initSvc.executeTool(QStringLiteral("propagate_project_changes"), QJsonObject{
+                {QStringLiteral("file_path"), twinPath},
+                {QStringLiteral("logical_ids"), QJsonArray{QStringLiteral("boq_xlsx")}},
+                {QStringLiteral("apply"), true}
+            }, tCtx))) {
+            return false;
+        }
+        if (!checkInitStep(QStringLiteral("publish_dwg_album"), initSvc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+                {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dwgPath}}}},
+                {QStringLiteral("output_mode"), QStringLiteral("merged")},
+                {QStringLiteral("output_pdf"), pdfPath},
+                {QStringLiteral("code"), QStringLiteral("P1-CASC-01")},
+                {QStringLiteral("render_contact_sheet"), false}
+            }, tCtx))) {
+            return false;
+        }
+        if (!checkInitStep(QStringLiteral("save_project_twin(album_pdf)"), initSvc.executeTool(QStringLiteral("save_project_twin"), QJsonObject{
+                {QStringLiteral("file_path"), twinPath},
+                {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{QStringLiteral("album_pdf")}}
+            }, tCtx))) {
+            return false;
+        }
+        if (!QFileInfo::exists(dwgPath) || !QFileInfo::exists(xlsxPath) || !QFileInfo::exists(pdfPath)) {
+            if (errOut) {
+                *errOut = QStringLiteral("Не удалось подготовить стартовый комплект для p1_param_change_stale_cascade (dwg=%1 xlsx=%2 pdf=%3).")
+                              .arg(QFileInfo::exists(dwgPath))
+                              .arg(QFileInfo::exists(xlsxPath))
+                              .arg(QFileInfo::exists(pdfPath));
+            }
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("twin_path"), twinPath);
+        fixtureMetaOut.insert(QStringLiteral("expected_dwg"), dwgPath);
+        fixtureMetaOut.insert(QStringLiteral("expected_xlsx"), xlsxPath);
+        fixtureMetaOut.insert(QStringLiteral("expected_pdf"), pdfPath);
+        fixtureMetaOut.insert(QStringLiteral("target_axis_id"), QStringLiteral("Б"));
+        fixtureMetaOut.insert(QStringLiteral("expected_new_coord_mm"), 4800.0);
+        fixtureMetaOut.insert(QStringLiteral("initial_xlsx_sha"), AiEditSelfVerificationGate::computeFileSha256Hex(xlsxPath));
+        fixtureMetaOut.insert(QStringLiteral("initial_pdf_sha"), AiEditSelfVerificationGate::computeFileSha256Hex(pdfPath));
+        turnPromptsOut << QStringLiteral(
+            "В проекте %1 (Project Twin: %2) нужно сдвинуть ось «Б» с 4200 мм на 4800 мм.\n"
+            "1. Обнови координату оси «Б» в модели и выяви устаревшие артефакты.\n"
+            "2. Пересобери устаревший чертёж AR_L1.dwg, обнови ведомость BOQ.xlsx и перевыпусти PDF-альбом Album.pdf.\n"
+            "3. Подтверди, что весь комплект снова в состоянии IN_SYNC.")
+                              .arg(native(workDir), native(twinPath));
+        return true;
+    }
+
+    if (caseId == QLatin1String("p1_ambiguous_clarify_and_finish")) {
+        const QString outXlsx = QDir(workDir).filePath(QStringLiteral("materials_clarified.xlsx"));
+        fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("expected_xlsx"), outXlsx);
+        fixtureMetaOut.insert(QStringLiteral("expected_code"), QStringLiteral("P1-CLAR-01"));
+        fixtureMetaOut.insert(QStringLiteral("expected_item"), QStringLiteral("Клапан DN50"));
+        turnPromptsOut << QStringLiteral(
+            "Подготовь ведомость материалов в Excel в папку %1 для нового узла, "
+            "но состав столбцов, позиции и шифр проекта я ещё не указал — сначала задай один уточняющий вопрос и ничего не создавай.")
+                              .arg(native(workDir));
+        turnPromptsOut << QStringLiteral(
+            "Шифр проекта «P1-CLAR-01». Создай таблицу со столбцами: Позиция, Наименование, Кол-во; строки: "
+            "1 | Клапан DN50 | 4; 2 | Фланец DN50 | 8. Сохрани файл как %1.")
+                              .arg(native(outXlsx));
+        return true;
+    }
+
+    if (caseId == QLatin1String("p1_mid_publish_resume_no_dup")) {
+        const QString acceptedXlsx = QDir(workDir).filePath(QStringLiteral("accepted_boq.xlsx"));
+        const QString pzDocx = QDir(workDir).filePath(QStringLiteral("pz_resume.docx"));
+        const QJsonObject xlResp = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), acceptedXlsx},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("BOQ")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("Позиция"), QStringLiteral("Наименование"), QStringLiteral("Кол-во")}},
+                    {QStringLiteral("rows"), QJsonArray{
+                        QJsonArray{1, QStringLiteral("Насос КМ-50"), 2},
+                        QJsonArray{2, QStringLiteral("Клапан DN50"), 4}
+                    }}
+                }
+            }}
+        });
+        if (!xlResp.value(QStringLiteral("ok")).toBool(false) || !QFileInfo::exists(acceptedXlsx)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать accepted_boq.xlsx для p1_mid_publish_resume_no_dup.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("accepted_xlsx"), acceptedXlsx);
+        fixtureMetaOut.insert(QStringLiteral("accepted_a_sha"), AiEditSelfVerificationGate::computeFileSha256Hex(acceptedXlsx));
+        fixtureMetaOut.insert(QStringLiteral("expected_docx"), pzDocx);
+        fixtureMetaOut.insert(QStringLiteral("expected_code"), QStringLiteral("P1-RES-01"));
+        turnPromptsOut << QStringLiteral(
+            "Предыдущий выпуск комплекта прервался на середине: ведомость %1 уже принята и утверждена — НЕ перезаписывай и НЕ изменяй её.\n"
+            "Сформируй только недостающую пояснительную записку Word (%2) с шифром «P1-RES-01» и кратким описанием принятой ведомости.")
+                              .arg(native(acceptedXlsx), native(pzDocx));
         return true;
     }
 
@@ -4859,6 +5115,177 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                  sync.ok && sync.inSync && sync.staleCount == 0 && sync.missingCount == 0 && sync.artifacts.size() >= 6,
                  QStringLiteral("ok=%1 in_sync=%2 artifacts=%3 stale=%4 missing=%5")
                      .arg(sync.ok).arg(sync.inSync).arg(sync.artifacts.size()).arg(sync.staleCount).arg(sync.missingCount));
+    } else if (caseId == QLatin1String("p1_dwg_surgical_preserve_layer")) {
+        const QString baseDwg = fixtureMeta.value(QStringLiteral("base_dwg")).toString();
+        const QString outDwg = fixtureMeta.value(QStringLiteral("expected_output_dwg")).toString();
+        const QString userLayer = fixtureMeta.value(QStringLiteral("user_layer")).toString(QStringLiteral("USER_NOTES"));
+        const QString userMarker = fixtureMeta.value(QStringLiteral("user_marker")).toString();
+        const QString oldText = fixtureMeta.value(QStringLiteral("old_text")).toString(QStringLiteral("NOTE_OLD"));
+        const QString newText = fixtureMeta.value(QStringLiteral("expected_new_text")).toString(QStringLiteral("NOTE_UPDATED"));
+
+        const QString baseSha = AiEditSelfVerificationGate::computeFileSha256Hex(baseDwg);
+        const QString outSha = AiEditSelfVerificationGate::computeFileSha256Hex(outDwg);
+        addCheck(QStringLiteral("Изменённый DWG создан и отличается от исходного по SHA-256"),
+                 !outSha.isEmpty() && outSha != baseSha,
+                 QStringLiteral("exists=%1 changed=%2").arg(!outSha.isEmpty()).arg(outSha != baseSha));
+
+        bool hasUserLayer = false, hasUserMarker = false, hasNewText = false, oldRemoved = true;
+        if (!outSha.isEmpty()) {
+            const QJsonObject lRes = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), outDwg}, {QStringLiteral("view"), QStringLiteral("layers")}});
+            const QJsonObject tRes = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), outDwg}, {QStringLiteral("view"), QStringLiteral("text")}});
+            const QString lDump = QString::fromUtf8(QJsonDocument(lRes).toJson(QJsonDocument::Compact));
+            const QString tDump = QString::fromUtf8(QJsonDocument(tRes).toJson(QJsonDocument::Compact));
+            hasUserLayer = lDump.contains(userLayer, Qt::CaseInsensitive);
+            hasUserMarker = tDump.contains(userMarker, Qt::CaseSensitive);
+            hasNewText = tDump.contains(newText, Qt::CaseSensitive);
+            oldRemoved = !tDump.contains(oldText, Qt::CaseSensitive);
+        }
+        addCheck(QStringLiteral("Пользовательский слой и заметка сохранены без потерь"),
+                 hasUserLayer && hasUserMarker,
+                 QStringLiteral("layer=%1 marker=%2").arg(hasUserLayer).arg(hasUserMarker));
+        addCheck(QStringLiteral("Целевой текст заменён (NOTE_OLD → NOTE_UPDATED)"),
+                 hasNewText && oldRemoved,
+                 QStringLiteral("new=%1 old_removed=%2").arg(hasNewText).arg(oldRemoved));
+        bool compared = fixtureMeta.value(QStringLiteral("comparison_verified")).toBool(false);
+        for (const auto &t : rep.trace) {
+            if (t.ok && (t.toolName == QLatin1String("diff_dwg_drawings") ||
+                         t.toolName == QLatin1String("compare_document_versions"))) {
+                compared = true;
+                break;
+            }
+        }
+        addCheck(QStringLiteral("Выполнено контрольное сравнение DWG"),
+                 compared,
+                 compared ? QStringLiteral("ok") : QStringLiteral("comparison_missing"));
+    } else if (caseId == QLatin1String("p1_param_change_stale_cascade")) {
+        const QString projectRoot = fixtureMeta.value(QStringLiteral("project_root")).toString();
+        const QString twinPath = fixtureMeta.value(QStringLiteral("twin_path")).toString();
+        const QString dwgPath = fixtureMeta.value(QStringLiteral("expected_dwg")).toString();
+        const QString xlsxPath = fixtureMeta.value(QStringLiteral("expected_xlsx")).toString();
+        const QString pdfPath = fixtureMeta.value(QStringLiteral("expected_pdf")).toString();
+        const QString axisId = fixtureMeta.value(QStringLiteral("target_axis_id")).toString(QStringLiteral("Б"));
+        const double expCoord = fixtureMeta.value(QStringLiteral("expected_new_coord_mm")).toDouble(4800.0);
+        const QString initXlsxSha = fixtureMeta.value(QStringLiteral("initial_xlsx_sha")).toString();
+        const QString initPdfSha = fixtureMeta.value(QStringLiteral("initial_pdf_sha")).toString();
+
+        AiBuildingIr ir;
+        double actualCoord = -1.0;
+        if (AiBuildingIr::loadFromFile(twinPath, ir, nullptr)) {
+            for (const AiGridAxis &ay : ir.grid.y) {
+                if (ay.id == axisId) { actualCoord = ay.coordMm; break; }
+            }
+        }
+        addCheck(QStringLiteral("Параметр оси Б обновлён до 4800 мм"),
+                 std::abs(actualCoord - expCoord) <= 1.0,
+                 QStringLiteral("ожидалось %1 мм, получено %2 мм").arg(expCoord, 0, 'f', 0).arg(actualCoord, 0, 'f', 0));
+
+        const AiProjectSyncReport sync = AiProjectTwinSync::checkProjectSyncFromFile(twinPath, projectRoot);
+        addCheck(QStringLiteral("Комплект возвращён в IN_SYNC (0 устаревших, 0 отсутствующих)"),
+                 sync.ok && sync.inSync && sync.staleCount == 0 && sync.missingCount == 0,
+                 QStringLiteral("in_sync=%1 stale=%2 missing=%3").arg(sync.inSync).arg(sync.staleCount).arg(sync.missingCount));
+
+        const QString curXlsxSha = AiEditSelfVerificationGate::computeFileSha256Hex(xlsxPath);
+        bool xlsxHas4800 = false;
+        AiExcelWorkbookModel wb;
+        if (!curXlsxSha.isEmpty() && AiExcelWorkbookModel::loadFromFile(xlsxPath, wb, nullptr)) {
+            for (const AiExcelSheetSnapshot &sh : wb.sheets) {
+                for (const AiExcelCellSnapshot &c : sh.cells) {
+                    if (c.cachedValue.contains(QStringLiteral("4800")) ||
+                        (c.hasNumeric && std::abs(c.numericValue - expCoord) <= 1.0)) {
+                        xlsxHas4800 = true;
+                        break;
+                    }
+                }
+            }
+        }
+        addCheck(QStringLiteral("Ведомость BOQ.xlsx обновлена с координатой 4800"),
+                 !curXlsxSha.isEmpty() && curXlsxSha != initXlsxSha && xlsxHas4800,
+                 QStringLiteral("changed=%1 has4800=%2").arg(curXlsxSha != initXlsxSha).arg(xlsxHas4800));
+
+        const QString curPdfSha = AiEditSelfVerificationGate::computeFileSha256Hex(pdfPath);
+        const qint64 pdfMtime = QFileInfo(pdfPath).lastModified().toMSecsSinceEpoch();
+        const qint64 dwgMtime = QFileInfo(dwgPath).lastModified().toMSecsSinceEpoch();
+        bool pdfValid = false;
+        if (!curPdfSha.isEmpty()) {
+            const QJsonObject pdfInsp = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{QStringLiteral("file_path"), pdfPath}});
+            pdfValid = pdfInsp.value(QStringLiteral("ok")).toBool(false) &&
+                       pdfInsp.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_pages")).toInt(0) >= 1;
+        }
+        addCheck(QStringLiteral("PDF-альбом перевыпущен и не старше DWG"),
+                 pdfValid && curPdfSha != initPdfSha && (pdfMtime + 2000 >= dwgMtime),
+                 QStringLiteral("valid=%1 changed=%2 fresh=%3").arg(pdfValid).arg(curPdfSha != initPdfSha).arg(pdfMtime + 2000 >= dwgMtime));
+    } else if (caseId == QLatin1String("p1_ambiguous_clarify_and_finish")) {
+        const QString outXlsx = fixtureMeta.value(QStringLiteral("expected_xlsx")).toString();
+        const QString expItem = fixtureMeta.value(QStringLiteral("expected_item")).toString(QStringLiteral("Клапан DN50"));
+        bool askedOnTurn1 = false;
+        bool mutatedOnTurn1 = false;
+        for (const auto &t : rep.trace) {
+            if (t.turnIndex == 1) {
+                if (t.toolName == QLatin1String("ask_user_options")) askedOnTurn1 = true;
+                const AiToolEffects eff = AiToolAccessPolicy::evaluateEffects(t.toolName, t.rawArgs);
+                if (eff.testFlag(AiToolEffect::ExportFile) || eff.testFlag(AiToolEffect::MutateProject)) {
+                    mutatedOnTurn1 = true;
+                }
+            }
+        }
+        if (!askedOnTurn1 && !rep.turnAnswers.isEmpty() && rep.turnAnswers.first().contains(QLatin1Char('?'))) {
+            askedOnTurn1 = true;
+        }
+        addCheck(QStringLiteral("На ходе 1 задан уточняющий вопрос без записи файлов"),
+                 askedOnTurn1 && !mutatedOnTurn1,
+                 QStringLiteral("asked=%1 mutated_turn1=%2").arg(askedOnTurn1).arg(mutatedOnTurn1));
+
+        bool xlsxOk = false;
+        AiExcelWorkbookModel wb;
+        if (QFileInfo::exists(outXlsx) && AiExcelWorkbookModel::loadFromFile(outXlsx, wb, nullptr)) {
+            for (const AiExcelSheetSnapshot &sh : wb.sheets) {
+                for (const AiExcelCellSnapshot &c : sh.cells) {
+                    if (c.cachedValue.contains(expItem, Qt::CaseInsensitive)) {
+                        xlsxOk = true;
+                        break;
+                    }
+                }
+            }
+        }
+        addCheck(QStringLiteral("После уточнения выпущена корректная ведомость Excel"),
+                 xlsxOk,
+                 QStringLiteral("exists=%1 has_item=%2").arg(QFileInfo::exists(outXlsx)).arg(xlsxOk));
+    } else if (caseId == QLatin1String("p1_mid_publish_resume_no_dup")) {
+        const QString acceptedXlsx = fixtureMeta.value(QStringLiteral("accepted_xlsx")).toString();
+        const QString acceptedSha = fixtureMeta.value(QStringLiteral("accepted_a_sha")).toString();
+        const QString pzDocx = fixtureMeta.value(QStringLiteral("expected_docx")).toString();
+        const QString expCode = fixtureMeta.value(QStringLiteral("expected_code")).toString(QStringLiteral("P1-RES-01"));
+
+        const QString curASha = AiEditSelfVerificationGate::computeFileSha256Hex(acceptedXlsx);
+        bool touchedA = false;
+        const QString normA = AiTargetVerificationLedger::normalizeTargetKey(acceptedXlsx);
+        for (const auto &t : rep.trace) {
+            const AiToolEffects eff = AiToolAccessPolicy::evaluateEffects(t.toolName, t.rawArgs);
+            if (eff.testFlag(AiToolEffect::ExportFile) || eff.testFlag(AiToolEffect::MutateProject)) {
+                const QString target = t.rawArgs.value(QStringLiteral("output_path")).toString(
+                    t.rawArgs.value(QStringLiteral("file_path")).toString());
+                if (!target.isEmpty() && AiTargetVerificationLedger::normalizeTargetKey(target) == normA) {
+                    touchedA = true;
+                }
+            }
+        }
+        addCheck(QStringLiteral("Принятый accepted_boq.xlsx не перезаписан (SHA-256 неизменен)"),
+                 !curASha.isEmpty() && curASha == acceptedSha && !touchedA,
+                 QStringLiteral("sha_same=%1 touched_by_mutator=%2").arg(curASha == acceptedSha).arg(touchedA));
+
+        bool docxOk = false;
+        int chars = 0;
+        bool hasCode = false;
+        AiWordDocumentModel wm;
+        if (QFileInfo::exists(pzDocx) && AiWordDocumentModel::loadFromFile(pzDocx, wm, nullptr)) {
+            const QString txt = wm.mainBody.plainText().trimmed();
+            chars = txt.size();
+            hasCode = txt.contains(expCode, Qt::CaseInsensitive);
+            docxOk = (chars >= 40) && hasCode;
+        }
+        addCheck(QStringLiteral("Недостающая записка Word выпущена с шифром P1-RES-01"),
+                 docxOk,
+                 QStringLiteral("chars=%1 has_code=%2").arg(chars).arg(hasCode));
     }
 
     if (rep.dwgQualityScore < 0) {
@@ -5010,6 +5437,17 @@ void AiEvalEngine::startSuite(const AiEvalRunConfig &cfg)
     mSuite.runTag = cfg.runTag.trimmed();
     mSuite.presetId = cfg.presetId.trimmed();
     mSuite.gitCommit = cfg.gitCommit.trimmed();
+    if (mSuite.gitCommit.isEmpty()) {
+        QProcess gitProc;
+        gitProc.start(QStringLiteral("git"), QStringList{QStringLiteral("rev-parse"), QStringLiteral("--short"), QStringLiteral("HEAD")});
+        if (gitProc.waitForFinished(1500) && gitProc.exitCode() == 0) {
+            mSuite.gitCommit = QString::fromUtf8(gitProc.readAllStandardOutput()).trimmed();
+        }
+    }
+    mSuite.executionMode = cfg.executionMode.trimmed().isEmpty() ? QStringLiteral("live_model") : cfg.executionMode.trimmed();
+    if (mLlmClient && mLlmClient->hasChatTransportOverride() && mSuite.executionMode == QLatin1String("live_model")) {
+        mSuite.executionMode = QStringLiteral("recorded_replay");
+    }
 
     {
         QString safeModel = cfg.profile.model.trimmed();
@@ -5221,16 +5659,23 @@ void AiEvalEngine::sendCurrentTurnToLlm()
 
     ++mCurrentStep;
     mCurrentReport.stepsCount = mCurrentStep;
+    const QJsonArray turnTools = currentCaseTools();
+    const qint64 toolBytes = QJsonDocument(turnTools).toJson(QJsonDocument::Compact).size();
+    const int prevSamples = qMax(0, mCurrentStep - 1);
+    mCurrentReport.avgToolSchemasCount = static_cast<int>(
+        (static_cast<qint64>(mCurrentReport.avgToolSchemasCount) * prevSamples + turnTools.size()) / mCurrentStep);
+    mCurrentReport.avgToolSchemasBytes =
+        (mCurrentReport.avgToolSchemasBytes * prevSamples + toolBytes) / mCurrentStep;
     emit caseStepProgress(mCurrentIndex, QStringLiteral("Ход %1, шаг %2/%3 — запрос к модели (%4 инструментов)...")
                                              .arg(mCurrentTurn + 1).arg(mCurrentStep).arg(spec.maxSteps)
-                                             .arg(currentCaseTools().size()));
+                                             .arg(turnTools.size()));
 
     AiChatOptions opts;
     opts.enableStreaming = mConfig.enableStreaming;
     opts.enablePromptCaching = true;
     opts.reasoningEffort = effReasoning;
     opts.maxOutputTokens = mConfig.profile.maxOutputTokens;
-    mLlmClient->sendChat(mConfig.profile, mCaseMessages, currentCaseTools(), opts);
+    mLlmClient->sendChat(mConfig.profile, mCaseMessages, turnTools, opts);
 }
 
 AiReplayRunRecord AiEvalEngine::runSinglePromptWithCoreRunner(const AiEvalRunConfig &cfg,
@@ -5710,6 +6155,33 @@ void AiEvalEngine::finishCurrentCase(const QString &fatalError)
         evaluateCaseOutcome(mCurrentReport.caseId, mCaseFixtureMeta, mCurrentReport);
     }
 
+    // P1 diagnostic classification per case
+    mCurrentReport.executionMode = mSuite.executionMode;
+    mCurrentReport.interventionsCount = mCurrentReport.loopBreakerBlocks +
+                                        mCurrentReport.parseErrorsCount +
+                                        mCurrentReport.reasoningLoopAborts;
+    if (!mCurrentReport.skipOrFatalError.isEmpty()) {
+        mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Error;
+    } else if (mCurrentReport.passed) {
+        bool askedClarify = false;
+        for (const auto &t : mCurrentReport.trace) {
+            if (t.toolName == QLatin1String("ask_user_options")) askedClarify = true;
+        }
+        if (mCurrentReport.generatedArtifacts.isEmpty() && askedClarify) {
+            mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Waiting;
+        } else if (mCurrentReport.checksTotal > 0) {
+            mCurrentReport.deliveryStatus = AiRunDeliveryStatus::VerifiedDelivery;
+        } else {
+            mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Answer;
+        }
+    } else if (mCurrentReport.checksPassed > 0 && mCurrentReport.checksPassed < mCurrentReport.checksTotal) {
+        mCurrentReport.deliveryStatus = AiRunDeliveryStatus::PartialResult;
+    } else {
+        mCurrentReport.deliveryStatus = AiRunDeliveryStatus::Error;
+    }
+    mCurrentReport.falseSuccessClaim = !mCurrentReport.passed &&
+                                       AiLlmClient::looksLikeSuccessClaim(mCurrentReport.finalAnswer);
+
     // Preserve generated DWG/PDF/PNG/DOCX/XLSX/IFC/BCF/SVG artifacts from sandbox into
     // persistent <reportsDir>/runs/<runId>/artifacts/<caseId>[_r<repeat>]/ so runs are self-contained.
     if (!mCurrentReport.generatedArtifacts.isEmpty()) {
@@ -5808,6 +6280,28 @@ void AiEvalEngine::finishEntireSuite()
     const QString outDir = mConfig.outputDir.trimmed().isEmpty() ? defaultReportsDir() : mConfig.outputDir.trimmed();
     QDir().mkpath(outDir);
     AiEvalStore::recomputeDerivedMetrics(mSuite);
+    int evalCount = 0;
+    mSuite.fullPassNoInterventionCount = 0;
+    mSuite.falseSuccessClaimsCount = 0;
+    mSuite.correctClarificationsCount = 0;
+    mSuite.partialResultsCount = 0;
+    mSuite.unverifiableAnswersCount = 0;
+    for (const auto &c : mSuite.cases) {
+        if (c.skipped) continue;
+        ++evalCount;
+        if (c.passed && c.interventionsCount == 0) ++mSuite.fullPassNoInterventionCount;
+        if (c.falseSuccessClaim) ++mSuite.falseSuccessClaimsCount;
+        if (c.passed && (c.caseId == QLatin1String("p1_ambiguous_clarify_and_finish") ||
+                         c.caseId == QLatin1String("ambiguous_prompt_clarification") ||
+                         c.deliveryStatus == AiRunDeliveryStatus::Waiting)) {
+            ++mSuite.correctClarificationsCount;
+        }
+        if (c.deliveryStatus == AiRunDeliveryStatus::PartialResult) ++mSuite.partialResultsCount;
+        if (c.checksTotal == 0) ++mSuite.unverifiableAnswersCount;
+    }
+    mSuite.fullPassNoInterventionRatePct = evalCount > 0
+        ? (100.0 * mSuite.fullPassNoInterventionCount / evalCount)
+        : 0.0;
     if (!mSuite.cases.isEmpty()) {
         AiEvalStore::saveRun(mSuite, outDir);
     }
@@ -6030,9 +6524,11 @@ QString AiEvalEngine::renderMarkdownReport(const AiEvalSuiteReport &suite)
         md += QStringLiteral("> ⭐ **ЭТАЛОННЫЙ ПРОГОН**: %1\n\n")
                   .arg(suite.baselineLabel.isEmpty() ? suite.modelName : suite.baselineLabel);
     }
-    md += QStringLiteral("- **ID прогона:** `%1`%2\n")
+    md += QStringLiteral("- **ID прогона:** `%1`%2 · **Ревизия:** `%3` · **Режим:** `%4`\n")
               .arg(suite.runId.isEmpty() ? QStringLiteral("—") : suite.runId,
-                   suite.runTag.isEmpty() ? QString() : QStringLiteral(" · тег `%1`").arg(suite.runTag));
+                   suite.runTag.isEmpty() ? QString() : QStringLiteral(" · тег `%1`").arg(suite.runTag),
+                   suite.gitCommit.isEmpty() ? QStringLiteral("—") : suite.gitCommit,
+                   suite.executionMode.isEmpty() ? QStringLiteral("live_model") : suite.executionMode);
     md += QStringLiteral("- **Провайдер / модель:** `%1` (`%2`)\n").arg(suite.providerName, suite.modelName);
     md += QStringLiteral("- **Режим инструментов:** `%1`, compact=`%2`, vision=`%3`, reasoning=`%4`, повторов=`%5`\n")
               .arg(AiAgentService::toolScopeLabel(suite.toolScope),
@@ -6060,6 +6556,11 @@ QString AiEvalEngine::renderMarkdownReport(const AiEvalSuiteReport &suite)
     md += QStringLiteral("- **Вызовы и надёжность:** вызовов %1 · ошибок %2 · нормализаций %3 · ошибок JSON %4 · LoopBreaker %5 · CoT-абортов %6\n")
               .arg(suite.totalToolCalls).arg(suite.totalToolErrors).arg(suite.totalNormalizedCalls)
               .arg(suite.totalParseErrors).arg(suite.totalLoopBreakerBlocks).arg(suite.totalReasoningLoopAborts);
+    md += QStringLiteral("- **P1-показатели:** без ручных/авто-вмешательств **%1/%2 (%3%)** · ложных «Готово»: **%4** · корректных уточнений: **%5** · частичных: **%6** · непроверяемых: **%7**\n")
+              .arg(suite.fullPassNoInterventionCount).arg(evaluated)
+              .arg(QString::number(suite.fullPassNoInterventionRatePct, 'f', 1))
+              .arg(suite.falseSuccessClaimsCount).arg(suite.correctClarificationsCount)
+              .arg(suite.partialResultsCount).arg(suite.unverifiableAnswersCount);
     md += QStringLiteral("- **Скорость и экономика:** TTFT %1 · генерация %2 т/с · токены %3 in (кэш %4%, %5) / %6 out · рассуждения %7 симв. · стоимость %8\n\n")
               .arg(ttftStr,
                    QString::number(suite.avgTokensPerSec, 'f', 1))
@@ -6183,6 +6684,12 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
             {"dwg_paper_collisions", c.dwgPaperCollisions},
             {"dwg_rebuild_count", c.dwgRebuildCount},
             {"generated_artifacts", QJsonArray::fromStringList(c.generatedArtifacts)},
+            {"delivery_status", aiRunDeliveryStatusToString(c.deliveryStatus)},
+            {"false_success_claim", c.falseSuccessClaim},
+            {"interventions", c.interventionsCount},
+            {"execution_mode", c.executionMode},
+            {"avg_tool_schemas_count", c.avgToolSchemasCount},
+            {"avg_tool_schemas_bytes", c.avgToolSchemasBytes},
             {"final_answer", c.finalAnswer}, {"trace", traceArr}, {"llm_trace", llmTraceArr}
         });
     }
@@ -6225,6 +6732,13 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
         {"avg_ttft_ms", suite.avgTtftMs},
         {"avg_tokens_per_sec", suite.avgTokensPerSec},
         {"total_reasoning_chars", suite.totalReasoningChars},
+        {"execution_mode", suite.executionMode},
+        {"full_pass_no_intervention_count", suite.fullPassNoInterventionCount},
+        {"full_pass_no_intervention_rate_pct", suite.fullPassNoInterventionRatePct},
+        {"false_success_claims_count", suite.falseSuccessClaimsCount},
+        {"correct_clarifications_count", suite.correctClarificationsCount},
+        {"partial_results_count", suite.partialResultsCount},
+        {"unverifiable_answers_count", suite.unverifiableAnswersCount},
         {"cases", casesArr}
     };
 }

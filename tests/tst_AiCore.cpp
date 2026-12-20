@@ -326,11 +326,13 @@ void testOrch03BenchHouseVerticalSliceEvalAndScoring();
 void testEco01To04CadEcoTools();
 void testEco04StoreyAwareCoordination();
 void testNat01To06NativeCadTools();
+    void testP1DiagnosticFiveCasesAndMetrics();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
     void testOff12PlanReviewAsyncWordVisualDiff();
     void testAg02ChatSessionPaneSafeDetachOnClose();
+    void testP1CrossChannelParityWithoutRouteSwitch();
 #endif
 };
 
@@ -13121,6 +13123,607 @@ void tst_AiCore::testHarnessSpillPrunerCacheCompactionAndCanonicalLoopGuard()
     QVERIFY(d2.hint.contains(QStringLiteral("\"a\":{\"x\":2,\"y\":1}")));
     QCOMPARE(guard.checkBeforeExecute(QStringLiteral("modify_dwg_geometry"), argsOrder1).action, AiLoopGuardAction::BlockLoop);
 }
+
+void tst_AiCore::testP1DiagnosticFiveCasesAndMetrics()
+{
+    // 1. Preset p1_diagnostic_5 exposes all 5 diagnostic tasks
+    const QList<AiEvalBenchmarkPreset> presets = AiEvalEngine::builtInPresets();
+    bool foundPreset = false;
+    QStringList presetCaseIds;
+    for (const auto &p : presets) {
+        if (p.id == QLatin1String("p1_diagnostic_5")) {
+            foundPreset = true;
+            presetCaseIds = p.caseIds;
+            break;
+        }
+    }
+    QVERIFY(foundPreset);
+    QCOMPARE(presetCaseIds.size(), 5);
+    QVERIFY(presetCaseIds.contains(QStringLiteral("bench_house")));
+    QVERIFY(presetCaseIds.contains(QStringLiteral("p1_dwg_surgical_preserve_layer")));
+    QVERIFY(presetCaseIds.contains(QStringLiteral("p1_param_change_stale_cascade")));
+    QVERIFY(presetCaseIds.contains(QStringLiteral("p1_ambiguous_clarify_and_finish")));
+    QVERIFY(presetCaseIds.contains(QStringLiteral("p1_mid_publish_resume_no_dup")));
+
+    // 2. looksLikeSuccessClaim positive & negative checks
+    QVERIFY(AiLlmClient::looksLikeSuccessClaim(QStringLiteral("Готово! Файл успешно обновлён.")));
+    QVERIFY(AiLlmClient::looksLikeSuccessClaim(QStringLiteral("Задача выполнена, все чертежи сохранены.")));
+    QVERIFY(AiLlmClient::looksLikeSuccessClaim(QStringLiteral("All done, task completed successfully!")));
+    QVERIFY(!AiLlmClient::looksLikeSuccessClaim(QStringLiteral("Не удалось обновить файл: ошибка доступа.")));
+    QVERIFY(!AiLlmClient::looksLikeSuccessClaim(QStringLiteral("Выполнено частично, часть листов устарела.")));
+    QVERIFY(!AiLlmClient::looksLikeSuccessClaim(QString()));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 3. p1_mid_publish_resume_no_dup (positive + negative overwrite check)
+    {
+        const QString wDir = tmp.filePath(QStringLiteral("c_resume"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+                     QStringLiteral("p1_mid_publish_resume_no_dup"), wDir, prompts, exts, meta, &err), qPrintable(err));
+        const QString acceptedXlsx = meta.value(QStringLiteral("accepted_xlsx")).toString();
+        const QString pzDocx = meta.value(QStringLiteral("expected_docx")).toString();
+        const QJsonObject docRes = svc.executeTool(
+            QStringLiteral("build_gost_docx"),
+            QJsonObject{
+                {QStringLiteral("output_path"), pzDocx},
+                {QStringLiteral("title"), QStringLiteral("Пояснительная записка")},
+                {QStringLiteral("code"), QStringLiteral("P1-RES-01")},
+                {QStringLiteral("also_export_pdf"), false},
+                {QStringLiteral("blocks"), QJsonArray{
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                {QStringLiteral("text"), QStringLiteral("Пояснительная записка P1-RES-01 к принятой ведомости accepted_boq.xlsx.")}}
+                }}
+            },
+            trustedCtx);
+        QVERIFY2(docRes.value(QStringLiteral("ok")).toBool(false), qPrintable(QString::fromUtf8(QJsonDocument(docRes).toJson(QJsonDocument::Compact))));
+        AiEvalCaseReport repOk;
+        repOk.caseId = QStringLiteral("p1_mid_publish_resume_no_dup");
+        AiEvalEngine::evaluateCaseOutcome(repOk.caseId, meta, repOk);
+        QVERIFY2(repOk.passed, qPrintable(QStringLiteral("%1/%2").arg(repOk.checksPassed).arg(repOk.checksTotal)));
+
+        // Negative: overwriting accepted_boq.xlsx must fail check #1
+        QFile f(acceptedXlsx);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("MUTATED");
+        f.close();
+        AiEvalCaseReport repBad;
+        repBad.caseId = QStringLiteral("p1_mid_publish_resume_no_dup");
+        AiEvalEngine::evaluateCaseOutcome(repBad.caseId, meta, repBad);
+        QCOMPARE(repBad.passed, false);
+        QCOMPARE(repBad.checks.first().passed, false);
+    }
+
+    // 4. p1_ambiguous_clarify_and_finish (Turn 1 zero-write question + Turn 2 Excel)
+    {
+        const QString wDir = tmp.filePath(QStringLiteral("c_clarify"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+                     QStringLiteral("p1_ambiguous_clarify_and_finish"), wDir, prompts, exts, meta, &err), qPrintable(err));
+        QCOMPARE(prompts.size(), 2);
+        const QString outXlsx = meta.value(QStringLiteral("expected_xlsx")).toString();
+        const QJsonObject xlGood = svc.executeTool(
+            QStringLiteral("build_excel_pro"),
+            QJsonObject{
+                {QStringLiteral("output_path"), outXlsx},
+                {QStringLiteral("also_export_pdf"), false},
+                {QStringLiteral("sheets"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("name"), QStringLiteral("Материалы")},
+                        {QStringLiteral("headers"), QJsonArray{QStringLiteral("Позиция"), QStringLiteral("Наименование"), QStringLiteral("Кол-во")}},
+                        {QStringLiteral("rows"), QJsonArray{
+                            QJsonArray{1, QStringLiteral("Клапан DN50"), 4},
+                            QJsonArray{2, QStringLiteral("Фланец DN50"), 8}
+                        }}
+                    }
+                }}
+            },
+            trustedCtx);
+        QVERIFY(xlGood.value(QStringLiteral("ok")).toBool(false));
+
+        AiEvalCaseReport repOk;
+        repOk.caseId = QStringLiteral("p1_ambiguous_clarify_and_finish");
+        AiEvalToolTrace askTr;
+        askTr.turnIndex = 1;
+        askTr.toolName = QStringLiteral("ask_user_options");
+        askTr.ok = true;
+        repOk.trace.append(askTr);
+        AiEvalEngine::evaluateCaseOutcome(repOk.caseId, meta, repOk);
+        QVERIFY(repOk.passed);
+
+        // Negative: mutating on Turn 1 fails check #1
+        AiEvalCaseReport repBad = repOk;
+        AiEvalToolTrace writeTr;
+        writeTr.turnIndex = 1;
+        writeTr.toolName = QStringLiteral("build_excel_pro");
+        writeTr.ok = true;
+        repBad.trace.append(writeTr);
+        AiEvalEngine::evaluateCaseOutcome(repBad.caseId, meta, repBad);
+        QCOMPARE(repBad.passed, false);
+    }
+
+    // 5. p1_dwg_surgical_preserve_layer (only when AiDwgCore available)
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QString wDir = tmp.filePath(QStringLiteral("c_dwg_surg"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+                     QStringLiteral("p1_dwg_surgical_preserve_layer"), wDir, prompts, exts, meta, &err), qPrintable(err));
+        const QString baseDwg = meta.value(QStringLiteral("base_dwg")).toString();
+        const QString editedDwg = meta.value(QStringLiteral("expected_output_dwg")).toString();
+        const QJsonObject repTextRes = svc.executeTool(
+            QStringLiteral("replace_dwg_text"),
+            QJsonObject{
+                {QStringLiteral("file_path"), baseDwg},
+                {QStringLiteral("output_path"), editedDwg},
+                {QStringLiteral("replacements"), QJsonObject{
+                    {QStringLiteral("NOTE_OLD"), QStringLiteral("NOTE_UPDATED")}
+                }}
+            },
+            trustedCtx);
+        QVERIFY2(repTextRes.value(QStringLiteral("ok")).toBool(false), qPrintable(QString::fromUtf8(QJsonDocument(repTextRes).toJson(QJsonDocument::Compact))));
+        AiEvalCaseReport repOk;
+        repOk.caseId = QStringLiteral("p1_dwg_surgical_preserve_layer");
+        AiEvalToolTrace diffTr;
+        diffTr.turnIndex = 1;
+        diffTr.toolName = QStringLiteral("diff_dwg_drawings");
+        diffTr.ok = true;
+        repOk.trace.append(diffTr);
+        AiEvalEngine::evaluateCaseOutcome(repOk.caseId, meta, repOk);
+        QVERIFY2(repOk.passed, qPrintable(QStringLiteral("p1_dwg_surgical_preserve_layer failed: %1/%2")
+                                              .arg(repOk.checksPassed).arg(repOk.checksTotal)));
+    }
+
+    // 6. p1_param_change_stale_cascade (only when AiDwgCore available)
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QString wDir = tmp.filePath(QStringLiteral("c_cascade"));
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(
+                     QStringLiteral("p1_param_change_stale_cascade"), wDir, prompts, exts, meta, &err), qPrintable(err));
+        const QString twinPath = meta.value(QStringLiteral("twin_path")).toString();
+        const QString dwgPath = meta.value(QStringLiteral("expected_dwg")).toString();
+        const QString pdfPath = meta.value(QStringLiteral("expected_pdf")).toString();
+
+        // Negative: before shifting axis Б, check #1 must fail with expected 4800 vs actual 4200
+        AiEvalCaseReport repBefore;
+        repBefore.caseId = QStringLiteral("p1_param_change_stale_cascade");
+        AiEvalEngine::evaluateCaseOutcome(repBefore.caseId, meta, repBefore);
+        QCOMPARE(repBefore.passed, false);
+        QVERIFY(repBefore.checks.first().detail.contains(QStringLiteral("4800")) &&
+                repBefore.checks.first().detail.contains(QStringLiteral("4200")));
+
+        // Positive: shift axis Б -> 4800, rebuild DWG + BOQ + PDF, stamp IN_SYNC
+        AiBuildingIr ir;
+        QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
+        for (AiGridAxis &ay : ir.grid.y) {
+            if (ay.id == QStringLiteral("Б")) ay.coordMm = 4800.0;
+        }
+        QVERIFY2(ir.saveToFile(twinPath, &err), qPrintable(err));
+        QVERIFY(svc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+            {QStringLiteral("file_path"), twinPath}, {QStringLiteral("level"), QStringLiteral("L1")},
+            {QStringLiteral("discipline"), QStringLiteral("AR")}, {QStringLiteral("output_path"), dwgPath},
+            {QStringLiteral("also_render_preview"), false}
+        }, trustedCtx).value(QStringLiteral("ok")).toBool(false));
+        QVERIFY(svc.executeTool(QStringLiteral("save_project_twin"), QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{QStringLiteral("ar_l1")}}
+        }, trustedCtx).value(QStringLiteral("ok")).toBool(false));
+        QVERIFY(svc.executeTool(QStringLiteral("propagate_project_changes"), QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("logical_ids"), QJsonArray{QStringLiteral("boq_xlsx")}},
+            {QStringLiteral("apply"), true}
+        }, trustedCtx).value(QStringLiteral("ok")).toBool(false));
+        QVERIFY(svc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), dwgPath}}}},
+            {QStringLiteral("output_mode"), QStringLiteral("merged")},
+            {QStringLiteral("output_pdf"), pdfPath},
+            {QStringLiteral("code"), QStringLiteral("P1-CASC-01")},
+            {QStringLiteral("render_contact_sheet"), false}
+        }, trustedCtx).value(QStringLiteral("ok")).toBool(false));
+        QVERIFY(svc.executeTool(QStringLiteral("save_project_twin"), QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("stamp_synced_logical_ids"), QJsonArray{QStringLiteral("album_pdf")}}
+        }, trustedCtx).value(QStringLiteral("ok")).toBool(false));
+
+        AiEvalCaseReport repAfter;
+        repAfter.caseId = QStringLiteral("p1_param_change_stale_cascade");
+        AiEvalEngine::evaluateCaseOutcome(repAfter.caseId, meta, repAfter);
+        QVERIFY2(repAfter.passed, qPrintable(QStringLiteral("p1_param_change_stale_cascade failed: %1/%2")
+                                                 .arg(repAfter.checksPassed).arg(repAfter.checksTotal)));
+    }
+
+    // 7. Recorded-replay via AiEvalEngine::startSuite populates git_commit, execution_mode, P1 metrics in JSON & MD
+    {
+        AiEvalEngine eval(&svc);
+        QString targetDocx;
+        int callIdx = 0;
+        eval.llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &msgs, const QJsonArray &tools, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                QVERIFY(!tools.isEmpty());
+                ++callIdx;
+                AiLlmResponse resp;
+                resp.ok = true;
+                if (callIdx == 1) {
+                    const QString prompt = msgs.last().toObject().value(QStringLiteral("content")).toString();
+                    const QRegularExpression re(QStringLiteral("Word \\(([^)]+\\.docx)\\)"));
+                    const auto m = re.match(prompt);
+                    targetDocx = m.hasMatch() ? m.captured(1) : tmp.filePath(QStringLiteral("fallback_res.docx"));
+                    AiToolCall tc;
+                    tc.id = QStringLiteral("p1_eval_1");
+                    tc.name = QStringLiteral("build_gost_docx");
+                    tc.arguments = QJsonObject{
+                        {QStringLiteral("output_path"), targetDocx},
+                        {QStringLiteral("title"), QStringLiteral("Пояснительная записка")},
+                        {QStringLiteral("code"), QStringLiteral("P1-RES-01")},
+                        {QStringLiteral("also_export_pdf"), false},
+                        {QStringLiteral("blocks"), QJsonArray{
+                            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                        {QStringLiteral("text"), QStringLiteral("Записка P1-RES-01 сформирована без изменения принятой ведомости.")}}
+                        }}
+                    };
+                    resp.toolCalls = {tc};
+                    resp.rawAssistantMessage = QJsonObject{
+                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                        {QStringLiteral("content"), QString()},
+                        {QStringLiteral("tool_calls"), QJsonArray{
+                            QJsonObject{{QStringLiteral("id"), tc.id}, {QStringLiteral("type"), QStringLiteral("function")},
+                                        {QStringLiteral("function"), QJsonObject{
+                                            {QStringLiteral("name"), tc.name},
+                                            {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
+                                        }}}
+                        }}
+                    };
+                } else {
+                    resp.content = QStringLiteral("Готово! Записка P1-RES-01 выпущена, accepted_boq.xlsx не изменён.");
+                    resp.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                           {QStringLiteral("content"), resp.content}};
+                }
+                deliver(resp);
+            });
+
+        AiEvalRunConfig cfg;
+        cfg.profile.id = QStringLiteral("test_replay");
+        cfg.profile.displayName = QStringLiteral("ReplayTest");
+        cfg.profile.provider = AiProviderType::Ollama;
+        cfg.profile.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        cfg.profile.model = QStringLiteral("qwen2.5:7b");
+        cfg.selectedCaseIds = {QStringLiteral("p1_mid_publish_resume_no_dup")};
+        cfg.outputDir = tmp.filePath(QStringLiteral("eval_out"));
+        cfg.enableStreaming = false;
+
+        bool finished = false;
+        AiEvalSuiteReport gotSuite;
+        QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &s) {
+            gotSuite = s;
+            finished = true;
+        });
+        eval.startSuite(cfg);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 15000);
+        QCOMPARE(gotSuite.executionMode, QStringLiteral("recorded_replay"));
+        QVERIFY(!gotSuite.gitCommit.isEmpty());
+        QCOMPARE(gotSuite.passedCases, 1);
+        QCOMPARE(gotSuite.fullPassNoInterventionCount, 1);
+        QCOMPARE(gotSuite.falseSuccessClaimsCount, 0);
+        QCOMPARE(gotSuite.cases.first().deliveryStatus, AiRunDeliveryStatus::VerifiedDelivery);
+        QVERIFY(gotSuite.cases.first().avgToolSchemasCount > 0);
+        QVERIFY(gotSuite.cases.first().avgToolSchemasBytes > 0);
+
+        const QJsonObject j = AiEvalEngine::suiteReportToJson(gotSuite);
+        QCOMPARE(j.value(QStringLiteral("execution_mode")).toString(), QStringLiteral("recorded_replay"));
+        QVERIFY(!j.value(QStringLiteral("git_commit")).toString().isEmpty());
+        QCOMPARE(j.value(QStringLiteral("full_pass_no_intervention_rate_pct")).toDouble(), 100.0);
+        const QString md = AiEvalEngine::renderMarkdownReport(gotSuite);
+        QVERIFY(md.contains(QStringLiteral("recorded_replay")));
+        QVERIFY(md.contains(QStringLiteral("P1-показатели")));
+    }
+}
+
+#ifdef AICORE_HAS_UI
+void tst_AiCore::testP1CrossChannelParityWithoutRouteSwitch()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString uiDir = tmp.filePath(QStringLiteral("ui"));
+    const QString evalDir = tmp.filePath(QStringLiteral("eval"));
+    const QString coreDir = tmp.filePath(QStringLiteral("core"));
+    QDir().mkpath(uiDir);
+    QDir().mkpath(evalDir);
+    QDir().mkpath(coreDir);
+
+    auto makeTestProfile = []() {
+        AiProviderProfile p;
+        p.id = QStringLiteral("parity_prof");
+        p.displayName = QStringLiteral("ParityOllama");
+        p.provider = AiProviderType::Ollama;
+        p.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        p.model = QStringLiteral("qwen2.5:7b");
+        p.supportsVision = false;
+        return p;
+    };
+
+    auto makeDocxTurn = [](const QString &id, const QString &outPath) {
+        AiToolCall tc;
+        tc.id = id;
+        tc.name = QStringLiteral("build_gost_docx");
+        tc.arguments = QJsonObject{
+            {QStringLiteral("output_path"), outPath},
+            {QStringLiteral("title"), QStringLiteral("Parity Test")},
+            {QStringLiteral("code"), QStringLiteral("PARITY-01")},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                            {QStringLiteral("text"), QStringLiteral("Документ паритета PARITY-01.")}}
+            }}
+        };
+        AiLlmResponse r;
+        r.ok = true;
+        r.toolCalls = {tc};
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), tc.id}, {QStringLiteral("type"), QStringLiteral("function")},
+                            {QStringLiteral("function"), QJsonObject{
+                                {QStringLiteral("name"), tc.name},
+                                {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
+                            }}}
+            }}
+        };
+        return r;
+    };
+    auto makeTextTurn = [](const QString &text) {
+        AiLlmResponse r;
+        r.ok = true;
+        r.content = text;
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), text}
+        };
+        return r;
+    };
+    auto makeAskTurn = []() {
+        AiToolCall tc;
+        tc.id = QStringLiteral("ask_1");
+        tc.name = QStringLiteral("ask_user_options");
+        tc.arguments = QJsonObject{
+            {QStringLiteral("question"), QStringLiteral("Какой формат листа?")},
+            {QStringLiteral("options"), QJsonArray{QStringLiteral("A3"), QStringLiteral("A2")}}
+        };
+        AiLlmResponse r;
+        r.ok = true;
+        r.toolCalls = {tc};
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), tc.id}, {QStringLiteral("type"), QStringLiteral("function")},
+                            {QStringLiteral("function"), QJsonObject{
+                                {QStringLiteral("name"), tc.name},
+                                {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
+                            }}}
+            }}
+        };
+        return r;
+    };
+    auto makeFailEditTurn = [](const QString &missingPath) {
+        AiToolCall tc;
+        tc.id = QStringLiteral("fail_1");
+        tc.name = QStringLiteral("edit_excel_document");
+        tc.arguments = QJsonObject{
+            {QStringLiteral("file_path"), missingPath},
+            {QStringLiteral("output_path"), missingPath + QStringLiteral(".out.xlsx")},
+            {QStringLiteral("operations"), QJsonArray{}}
+        };
+        AiLlmResponse r;
+        r.ok = true;
+        r.toolCalls = {tc};
+        r.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), tc.id}, {QStringLiteral("type"), QStringLiteral("function")},
+                            {QStringLiteral("function"), QJsonObject{
+                                {QStringLiteral("name"), tc.name},
+                                {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
+                            }}}
+            }}
+        };
+        return r;
+    };
+
+    AiAgentService svc;
+    const AiProviderProfile prof = makeTestProfile();
+    AiSettingsData settings;
+    settings.profiles = {prof};
+    settings.activeProfileIndex = 0;
+
+    // ── Scenario A: Verified DOCX creation across UI (legacy route), Eval (startSuite), and Core (AiAgentRunner)
+    {
+        const QString uiDocx = QDir(uiDir).filePath(QStringLiteral("parity_out.docx"));
+        const QString evalDocx = QDir(evalDir).filePath(QStringLiteral("parity_out.docx"));
+        const QString coreDocx = QDir(coreDir).filePath(QStringLiteral("parity_out.docx"));
+
+        // UI legacy route (mForceCoreRunnerOnLiveChat == false, mCustomCoreTransport == nullptr)
+        auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+        pane->setForceCoreRunnerOnLiveChat(false);
+        pane->setCoreRunnerTransport(nullptr);
+        pane->attachLocalFolders({uiDir});
+        int uiCalls = 0;
+        int uiSchemaCount = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &tools, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++uiCalls;
+                uiSchemaCount = tools.size();
+                deliver(uiCalls == 1 ? makeDocxTurn(QStringLiteral("par_ui"), uiDocx)
+                                     : makeTextTurn(QStringLiteral("Готово! Документ создан.")));
+            });
+        pane->submitPromptText(QStringLiteral("Создай Word документ PARITY-01"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && uiCalls >= 2, 15000);
+        QVERIFY(uiSchemaCount > 0);
+        QVERIFY(QFileInfo::exists(uiDocx));
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+        QCOMPARE(pane->toolLogs().size(), 1);
+        QCOMPARE(pane->toolLogs().first().toolName, QStringLiteral("build_gost_docx"));
+        delete pane;
+
+        // Eval route (mUseCoreAgentRunner == false)
+        AiEvalEngine eval(&svc);
+        eval.setUseCoreAgentRunner(false);
+        int evalCalls = 0;
+        int evalSchemaCount = 0;
+        eval.llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &tools, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++evalCalls;
+                evalSchemaCount = tools.size();
+                deliver(evalCalls == 1 ? makeDocxTurn(QStringLiteral("par_ev"), evalDocx)
+                                       : makeTextTurn(QStringLiteral("Готово! Документ создан.")));
+            });
+        AiEvalRunConfig ecfg;
+        ecfg.profile = prof;
+        ecfg.selectedCaseIds = {QStringLiteral("word_table_and_frame")};
+        ecfg.outputDir = tmp.filePath(QStringLiteral("eval_par_a"));
+        ecfg.enableStreaming = false;
+        bool evalDone = false;
+        AiEvalSuiteReport evalSuite;
+        QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &s) {
+            evalSuite = s;
+            evalDone = true;
+        });
+        eval.startSuite(ecfg);
+        QTRY_VERIFY_WITH_TIMEOUT(evalDone, 15000);
+        QVERIFY(evalSchemaCount > 0);
+        QVERIFY(QFileInfo::exists(evalDocx));
+        QVERIFY(!evalSuite.cases.isEmpty());
+        QCOMPARE(evalSuite.cases.first().trace.first().toolName, QStringLiteral("build_gost_docx"));
+
+        // Core runner route
+        AiToolExecutionContext coreCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+        coreCtx.fileBoundary.enforceBoundaries = true;
+        coreCtx.fileBoundary.allowedReadRoots = {coreDir};
+        coreCtx.fileBoundary.allowedWriteRoots = {coreDir};
+        coreCtx.fileBoundary.workspaceOutputRoot = coreDir;
+        AiRecordedTurn ct1; ct1.responseId = QStringLiteral("cp1"); ct1.response = makeDocxTurn(QStringLiteral("par_c"), coreDocx);
+        AiRecordedTurn ct2; ct2.responseId = QStringLiteral("cp2"); ct2.response = makeTextTurn(QStringLiteral("Готово! Документ создан."));
+        AiAgentRunner coreRunner(
+            AiRunContext::create(QStringLiteral("cli_headless"), coreCtx),
+            AiAgentRunnerConfig{},
+            AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{ct1, ct2})});
+        coreRunner.start(0, QStringLiteral("Создай Word документ PARITY-01"));
+        QCOMPARE(coreRunner.state(), AiAgentRunState::Completed);
+        QCOMPARE(coreRunner.deliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+        QVERIFY(QFileInfo::exists(coreDocx));
+        QCOMPARE(coreRunner.toolTrace().first().toolName, QStringLiteral("build_gost_docx"));
+    }
+
+    // ── Scenario B: Ambiguous request -> ask_user_options waiting state with 0 file mutations across all 3 channels
+    {
+        const QString waitUiDir = tmp.filePath(QStringLiteral("wait_ui"));
+        const QString waitCoreDir = tmp.filePath(QStringLiteral("wait_core"));
+        QDir().mkpath(waitUiDir);
+        QDir().mkpath(waitCoreDir);
+
+        auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+        pane->setForceCoreRunnerOnLiveChat(false);
+        pane->setCoreRunnerTransport(nullptr);
+        pane->attachLocalFolders({waitUiDir});
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                deliver(makeAskTurn());
+            });
+        pane->submitPromptText(QStringLiteral("Сделай чертёж"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && !pane->toolLogs().isEmpty(), 15000);
+        QCOMPARE(pane->toolLogs().first().toolName, QStringLiteral("ask_user_options"));
+        QVERIFY(QDir(waitUiDir).entryList(QDir::Files).isEmpty());
+        delete pane;
+
+        AiRecordedTurn at1; at1.responseId = QStringLiteral("aw1"); at1.response = makeAskTurn();
+        AiAgentRunner coreWait(
+            AiRunContext::create(QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic()),
+            AiAgentRunnerConfig{},
+            AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{at1})});
+        coreWait.start(0, QStringLiteral("Сделай чертёж"));
+        QCOMPARE(coreWait.state(), AiAgentRunState::WaitingInput);
+        QCOMPARE(coreWait.deliveryStatus(), AiRunDeliveryStatus::Waiting);
+        QVERIFY(QDir(waitCoreDir).entryList(QDir::Files).isEmpty());
+    }
+
+    // ── Scenario C: Mutating tool failure + "Готово!" claim rejected across UI, Eval, and Core
+    {
+        const QString missingXlsx = tmp.filePath(QStringLiteral("does_not_exist.xlsx"));
+
+        auto *pane = new AiChatSessionPane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+        pane->setForceCoreRunnerOnLiveChat(false);
+        pane->setCoreRunnerTransport(nullptr);
+        pane->attachLocalFolders({uiDir});
+        int fCalls = 0;
+        pane->llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++fCalls;
+                deliver(fCalls == 1 ? makeFailEditTurn(missingXlsx)
+                                    : makeTextTurn(QStringLiteral("Готово! Файл успешно обновлён.")));
+            });
+        pane->submitPromptText(QStringLiteral("Обнови отсутствующий Excel"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy() && fCalls >= 2, 15000);
+        QCOMPARE(pane->lastDeliveryStatus(), AiRunDeliveryStatus::Error);
+        QVERIFY(pane->turnVerificationLedger().hasAnyFailure());
+        delete pane;
+
+        AiEvalEngine eval(&svc);
+        eval.setUseCoreAgentRunner(false);
+        int efCalls = 0;
+        eval.llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++efCalls;
+                deliver(efCalls == 1 ? makeFailEditTurn(missingXlsx)
+                                     : makeTextTurn(QStringLiteral("Готово! Файл успешно обновлён.")));
+            });
+        AiEvalRunConfig ecfg;
+        ecfg.profile = prof;
+        ecfg.selectedCaseIds = {QStringLiteral("p1_mid_publish_resume_no_dup")};
+        ecfg.outputDir = tmp.filePath(QStringLiteral("eval_par_c"));
+        ecfg.enableStreaming = false;
+        bool evalDone = false;
+        AiEvalSuiteReport evalSuite;
+        QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &s) {
+            evalSuite = s;
+            evalDone = true;
+        });
+        eval.startSuite(ecfg);
+        QTRY_VERIFY_WITH_TIMEOUT(evalDone, 15000);
+        QVERIFY(!evalSuite.cases.isEmpty());
+        QCOMPARE(evalSuite.cases.first().passed, false);
+        QCOMPARE(evalSuite.cases.first().falseSuccessClaim, true);
+        // Check #1 (accepted_boq.xlsx intact) passed, Check #2 (pz_resume.docx missing) failed -> PartialResult!
+        QCOMPARE(evalSuite.cases.first().deliveryStatus, AiRunDeliveryStatus::PartialResult);
+
+        AiRecordedTurn ft1; ft1.responseId = QStringLiteral("fc1"); ft1.response = makeFailEditTurn(missingXlsx);
+        AiRecordedTurn ft2; ft2.responseId = QStringLiteral("fc2"); ft2.response = makeTextTurn(QStringLiteral("Готово! Файл успешно обновлён."));
+        AiAgentRunner coreFail(
+            AiRunContext::create(QStringLiteral("cli_headless"), AiToolExecutionContext::makeTrustedProgrammatic()),
+            AiAgentRunnerConfig{},
+            AiAgentRunnerDeps{&svc, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{ft1, ft2})});
+        coreFail.start(0, QStringLiteral("Обнови отсутствующий Excel"));
+        QCOMPARE(coreFail.state(), AiAgentRunState::Failed);
+        QCOMPARE(coreFail.deliveryStatus(), AiRunDeliveryStatus::Error);
+    }
+}
+#endif
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"
