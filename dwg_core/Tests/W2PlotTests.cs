@@ -398,6 +398,205 @@ namespace AiDwgCore.Tests
 
             // 8. Source DWG unchanged byte-for-byte
             check(srcHashBefore.SequenceEqual(File.ReadAllBytes(dwgPath)), "W2 source DWG modified during publish");
+
+            // 9. Atomicity on last-sheet failure in both 'per_layout' and 'both' modes (no partial PDFs, existing PDF preserved)
+            {
+                string atomicDir = Directory.CreateDirectory(Path.Combine(dir, "atomic_fail")).FullName;
+                string existingKeep = Path.Combine(atomicDir, "01_Win_1_2.pdf");
+                File.WriteAllText(existingKeep, "%PDF-1.4 EXISTING-KEEP");
+                byte[] keepBytes = File.ReadAllBytes(existingKeep);
+                string atomicMerged = Path.Combine(atomicDir, "atomic_album.pdf");
+                File.WriteAllText(atomicMerged, "%PDF-1.4 EXISTING-MERGED");
+                byte[] mergedBytes = File.ReadAllBytes(atomicMerged);
+
+                foreach (string mode in new[] { "per_layout", "both" })
+                {
+                    bool failed = false;
+                    try
+                    {
+                        AlbumPublisher.PublishAlbum(new JObject
+                        {
+                            ["drawings"] = new JArray
+                            {
+                                new JObject { ["file_path"] = dwgPath, ["layout"] = "Win_1_2" },
+                                new JObject { ["file_path"] = badDepsDwg, ["layout"] = "MissCtb" } // last sheet fails in strict mode!
+                            },
+                            ["strict"] = true,
+                            ["output_mode"] = mode,
+                            ["output_dir"] = atomicDir,
+                            ["output_pdf"] = atomicMerged,
+                            ["include_sheet_list"] = false,
+                            ["render_contact_sheet"] = false
+                        });
+                    }
+                    catch (InvalidOperationException) { failed = true; }
+                    check(failed, $"W2 atomic strict {mode} must fail on last sheet");
+                    check(keepBytes.SequenceEqual(File.ReadAllBytes(existingKeep)),
+                        $"W2 atomic {mode} corrupted pre-existing per-layout PDF");
+                    check(mergedBytes.SequenceEqual(File.ReadAllBytes(atomicMerged)),
+                        $"W2 atomic {mode} corrupted pre-existing merged PDF");
+                    check(!Directory.GetFiles(atomicDir, ".aidwg_tmp_*").Any(),
+                        $"W2 atomic {mode} leaked temp PDF files");
+                    check(!File.Exists(Path.Combine(atomicDir, "02_MissCtb.pdf")),
+                        $"W2 atomic {mode} created failing sheet PDF");
+                }
+            }
+
+            // 10. FileBoundaryGuard checks on input_dir, folder_path, recursive, style_search_paths, and conflicting aliases
+            {
+                string allowedRoot = Directory.CreateDirectory(Path.Combine(dir, "bnd_allowed")).FullName;
+                string forbiddenRoot = Directory.CreateDirectory(Path.Combine(dir, "bnd_forbidden")).FullName;
+                File.Copy(dwgPath, Path.Combine(allowedRoot, "ok.dwg"));
+                File.Copy(ctbRed, Path.Combine(allowedRoot, "w2_red_thick.ctb"));
+                File.Copy(ctbBlue, Path.Combine(allowedRoot, "w2_blue_thin.ctb"));
+                File.Copy(dwgPath, Path.Combine(forbiddenRoot, "secret.dwg"));
+
+                bool blockedDir = false;
+                try
+                {
+                    AlbumPublisher.PublishAlbum(new JObject
+                    {
+                        ["input_dir"] = forbiddenRoot,
+                        ["output_pdf"] = Path.Combine(dir, "bnd_bad1.pdf"),
+                        ["include_sheet_list"] = false,
+                        ["render_contact_sheet"] = false,
+                        ["_allowed_read_roots"] = new JArray { allowedRoot }
+                    });
+                }
+                catch (UnauthorizedAccessException) { blockedDir = true; }
+                check(blockedDir, "W2 boundary guard must block forbidden input_dir");
+
+                bool blockedStyleDir = false;
+                try
+                {
+                    AlbumPublisher.PublishAlbum(new JObject
+                    {
+                        ["input_dir"] = allowedRoot,
+                        ["style_search_paths"] = new JArray { forbiddenRoot },
+                        ["output_pdf"] = Path.Combine(dir, "bnd_bad2.pdf"),
+                        ["include_sheet_list"] = false,
+                        ["render_contact_sheet"] = false,
+                        ["_allowed_read_roots"] = new JArray { allowedRoot }
+                    });
+                }
+                catch (UnauthorizedAccessException) { blockedStyleDir = true; }
+                check(blockedStyleDir, "W2 boundary guard must block forbidden style_search_paths");
+
+                bool blockedConflict = false;
+                try
+                {
+                    AlbumPublisher.PublishAlbum(new JObject
+                    {
+                        ["input_dir"] = allowedRoot,
+                        ["folder_path"] = forbiddenRoot,
+                        ["output_pdf"] = Path.Combine(dir, "bnd_bad3.pdf")
+                    });
+                }
+                catch (ArgumentException) { blockedConflict = true; }
+                check(blockedConflict, "W2 conflicting input_dir and folder_path must be rejected");
+
+                // Allowed recursive scan succeeds
+                string subAllowed = Directory.CreateDirectory(Path.Combine(allowedRoot, "sub")).FullName;
+                File.Copy(dwgPath, Path.Combine(subAllowed, "nested.dwg"));
+                string okRecPdf = Path.Combine(dir, "bnd_ok_rec.pdf");
+                var okRec = AlbumPublisher.PublishAlbum(new JObject
+                {
+                    ["input_dir"] = allowedRoot,
+                    ["recursive"] = true,
+                    ["output_pdf"] = okRecPdf,
+                    ["include_sheet_list"] = false,
+                    ["render_contact_sheet"] = false,
+                    ["_allowed_read_roots"] = new JArray { allowedRoot }
+                });
+                check(okRec.Value<int>("total_pages") == 18 && File.Exists(okRecPdf),
+                    $"W2 allowed recursive input_dir expected 18 pages, got {okRec["total_pages"]}");
+            }
+
+            // 11. PC3/PMP plotter config & SHX font diagnostics (blocked in strict, explicit sheet warnings in non-strict)
+            {
+                string pc3ShxDwg = Path.Combine(dir, "w2_pc3_shx.dwg");
+                var pDoc = new CadDocument();
+                var shxStyle = new TextStyle("GOST_SHX") { Filename = "gost2304.shx" };
+                pDoc.TextStyles.Add(shxStyle);
+
+                var lPc3 = new Layout("Pc3Sheet", "*Paper_Space10")
+                {
+                    TabOrder = 1, PaperWidth = 210, PaperHeight = 297, PaperUnits = PlotPaperUnits.Millimeters,
+                    PlotType = PlotType.LayoutInformation, SystemPrinterName = "CustomPlotter.pc3"
+                };
+                var lShx = new Layout("ShxSheet", "*Paper_Space11")
+                {
+                    TabOrder = 2, PaperWidth = 210, PaperHeight = 297, PaperUnits = PlotPaperUnits.Millimeters,
+                    PlotType = PlotType.LayoutInformation
+                };
+                pDoc.Layouts.Add(lPc3); lPc3.UpdatePaperViewport(); AddMarker(lPc3.AssociatedBlock, 0, 0, 210, 297);
+                pDoc.Layouts.Add(lShx); lShx.UpdatePaperViewport(); AddMarker(lShx.AssociatedBlock, 0, 0, 210, 297);
+                lShx.AssociatedBlock.Entities.Add(new TextEntity
+                {
+                    InsertPoint = new XYZ(40, 40, 0), Height = 5, Value = "Тест SHX", Style = shxStyle
+                });
+                DwgHelpers.SaveDocumentVerified(pDoc, pc3ShxDwg, overwriteExisting: false, validateGeometry: false);
+
+                foreach (string sLay in new[] { "Pc3Sheet", "ShxSheet" })
+                {
+                    string outBlock = Path.Combine(dir, $"block_{sLay}.pdf");
+                    bool blocked = false;
+                    try
+                    {
+                        AlbumPublisher.PublishAlbum(new JObject
+                        {
+                            ["drawings"] = new JArray { new JObject { ["file_path"] = pc3ShxDwg, ["layout"] = sLay } },
+                            ["strict"] = true,
+                            ["output_pdf"] = outBlock,
+                            ["include_sheet_list"] = false,
+                            ["render_contact_sheet"] = false
+                        });
+                    }
+                    catch (InvalidOperationException) { blocked = true; }
+                    check(blocked && !File.Exists(outBlock), $"W2 strict mode failed to block {sLay}");
+                }
+
+                string nonStrictPc3 = Path.Combine(dir, "nonstrict_pc3_shx.pdf");
+                var nsPc3 = AlbumPublisher.PublishAlbum(new JObject
+                {
+                    ["drawings"] = new JArray { new JObject { ["file_path"] = pc3ShxDwg } },
+                    ["strict"] = false,
+                    ["output_pdf"] = nonStrictPc3,
+                    ["include_sheet_list"] = false,
+                    ["render_contact_sheet"] = false
+                });
+                var psArr = nsPc3["plot_protocol"] as JArray;
+                var p0 = psArr.OfType<JObject>().Single(x => x.Value<string>("layout") == "Pc3Sheet");
+                var p1 = psArr.OfType<JObject>().Single(x => x.Value<string>("layout") == "ShxSheet");
+                check(p0["missing_dependencies"].Any(d => d.ToString().StartsWith("pc3_unsupported:")) &&
+                      p0["warnings"].Any(w => w.ToString().Contains("Pc3Sheet") && w.ToString().Contains("CustomPlotter.pc3")),
+                    $"W2 PC3 warning missing sheet/file details: {p0}");
+                check(p1["missing_dependencies"].Any(d => d.ToString().StartsWith("shx_substituted:")) &&
+                      p1["warnings"].Any(w => w.ToString().Contains("ShxSheet") && w.ToString().Contains("gost2304.shx")),
+                    $"W2 SHX warning missing sheet/font details: {p1}");
+            }
+
+            // 12. Explicit 90° and 270° rotation overrides swap page dimensions cleanly
+            {
+                string r90Pdf = Path.Combine(dir, "rot90_ov.pdf");
+                string r270Pdf = Path.Combine(dir, "rot270_ov.pdf");
+                foreach (var (deg, path) in new[] { (90, r90Pdf), (270, r270Pdf) })
+                {
+                    var rr = AlbumPublisher.PublishAlbum(new JObject
+                    {
+                        ["drawings"] = new JArray { new JObject { ["file_path"] = dwgPath, ["layout"] = "CTB_Red" } },
+                        ["rotation_deg"] = deg,
+                        ["output_pdf"] = path,
+                        ["include_sheet_list"] = false,
+                        ["render_contact_sheet"] = false
+                    });
+                    var rp = (JObject)rr["plot_protocol"][0];
+                    check(rp.Value<int>("content_rotation_deg") == deg &&
+                          Math.Abs(rp.Value<double>("page_width_mm") - 297.0) < 0.5 &&
+                          Math.Abs(rp.Value<double>("page_height_mm") - 210.0) < 0.5,
+                        $"W2 rotation_deg={deg} failed: {rp}");
+                }
+            }
         }
     }
 }

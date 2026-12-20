@@ -536,6 +536,17 @@ namespace AiDwgCore
                 throw new ArgumentException($"Неподдерживаемый векторный формат '{format}'. Укажите 'pdf', 'svg' или 'both'.");
 
             var warnings = new List<string>();
+            var boundaryGuard = FileBoundaryGuard.FromRequest(req);
+            if (!boundaryGuard.IsReadAllowed(path, "", out string srcErr))
+                throw new UnauthorizedAccessException(srcErr);
+            foreach (var ssp in styleSearchPaths)
+            {
+                if (!boundaryGuard.IsReadAllowed(ssp, "", out string sspErr))
+                    throw new UnauthorizedAccessException(sspErr);
+            }
+            if (!string.IsNullOrEmpty(explicitPlotStylePath) &&
+                !boundaryGuard.IsReadAllowed(explicitPlotStylePath, Path.GetDirectoryName(Path.GetFullPath(path)), out string pspErr))
+                throw new UnauthorizedAccessException(pspErr);
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
@@ -608,7 +619,7 @@ namespace AiDwgCore
                 var bounds = CollectLayoutBounds(doc, lay);
                 var plan = ResolvePlotPlan(doc, lay, bounds, path, paperFormatSpec, scaleDenom,
                     explicitRotDeg, explicitPlotStyle, explicitPlotStylePath, styleSearchPaths,
-                    respectPlotSettings, strictMode);
+                    respectPlotSettings, strictMode, boundaryGuard);
                 var exportView = plan.ExportView;
                 var pageMm = plan.PageMm;
                 double unitsPerMm = plan.UnitsPerMm;
@@ -1053,24 +1064,35 @@ namespace AiDwgCore
             }
         }
 
-        private static string FindStyleSheetFile(string styleName, string drawingPath, IList<string> searchPaths)
+        private static string FindStyleSheetFile(string styleName, string drawingPath, IList<string> searchPaths, FileBoundaryGuard boundaryGuard = null)
         {
             if (string.IsNullOrWhiteSpace(styleName)) return "";
             string trimmed = styleName.Trim();
+            string baseDir = !string.IsNullOrEmpty(drawingPath) ? (Path.GetDirectoryName(Path.GetFullPath(drawingPath)) ?? "") : "";
             string resolved = DwgPlotStyleTable.ResolvePath(trimmed, drawingPath);
-            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
-                return Path.GetFullPath(resolved);
+            if (!string.IsNullOrEmpty(resolved))
+            {
+                if (boundaryGuard != null && !boundaryGuard.IsReadAllowed(resolved, baseDir, out string bErr))
+                    throw new UnauthorizedAccessException(bErr);
+                if (File.Exists(resolved))
+                    return Path.GetFullPath(resolved);
+            }
             if (searchPaths != null)
             {
                 string fileName = Path.GetFileName(trimmed);
                 foreach (var dir in searchPaths)
                 {
                     if (string.IsNullOrWhiteSpace(dir)) continue;
+                    if (boundaryGuard != null && !boundaryGuard.IsReadAllowed(dir.Trim(), "", out string dErr))
+                        throw new UnauthorizedAccessException(dErr);
                     try
                     {
                         string cand = Path.Combine(dir.Trim(), fileName);
+                        if (boundaryGuard != null && !boundaryGuard.IsReadAllowed(cand, "", out string cErr))
+                            throw new UnauthorizedAccessException(cErr);
                         if (File.Exists(cand)) return Path.GetFullPath(cand);
                     }
+                    catch (UnauthorizedAccessException) { throw; }
                     catch { }
                 }
             }
@@ -1085,7 +1107,8 @@ namespace AiDwgCore
             IList<string> styleSearchPaths,
             bool respectPlotSettings,
             bool strict,
-            SheetPlotPlan plan)
+            SheetPlotPlan plan,
+            FileBoundaryGuard boundaryGuard = null)
         {
             string ps = (explicitPlotStyle ?? "").Trim().ToLowerInvariant();
             string psp = (explicitPlotStylePath ?? "").Trim();
@@ -1099,7 +1122,7 @@ namespace AiDwgCore
             // 1. Explicit plot_style_path override (missing explicit file is always an error).
             if (!string.IsNullOrEmpty(psp))
             {
-                string found = FindStyleSheetFile(psp, drawingPath, styleSearchPaths);
+                string found = FindStyleSheetFile(psp, drawingPath, styleSearchPaths, boundaryGuard);
                 if (string.IsNullOrEmpty(found))
                     throw new FileNotFoundException($"Указанная таблица стилей печати не найдена: '{psp}'.", psp);
                 var loaded = DwgPlotStyleTable.Load(found);
@@ -1109,7 +1132,7 @@ namespace AiDwgCore
                 {
                     plan.StyleSheetSource = "stb_unsupported";
                     plan.MissingDependencies.Add($"stb_unsupported:{Path.GetFileName(found)}");
-                    plan.Warnings.Add($"Таблица именованных стилей '{Path.GetFileName(found)}' (.stb) не поддерживает сопоставление PlotStyleName объектов.");
+                    plan.Warnings.Add($"Лист '{lay?.Name}': таблица именованных стилей '{Path.GetFileName(found)}' (.stb) не поддерживает сопоставление PlotStyleName; возможны отличия цветов и толщин.");
                 }
                 else
                 {
@@ -1148,7 +1171,7 @@ namespace AiDwgCore
             // 3. Layout's saved StyleSheet (.ctb / .stb).
             if (hasLayoutStyle)
             {
-                string found = FindStyleSheetFile(layoutStyle, drawingPath, styleSearchPaths);
+                string found = FindStyleSheetFile(layoutStyle, drawingPath, styleSearchPaths, boundaryGuard);
                 if (!string.IsNullOrEmpty(found))
                 {
                     try
@@ -1159,7 +1182,7 @@ namespace AiDwgCore
                         {
                             plan.StyleSheetSource = "stb_unsupported";
                             plan.MissingDependencies.Add($"stb_unsupported:{layoutStyle}");
-                            plan.Warnings.Add($"Таблица именованных стилей '{layoutStyle}' (.stb) не поддерживает сопоставление PlotStyleName объектов.");
+                            plan.Warnings.Add($"Лист '{lay?.Name}': таблица именованных стилей '{layoutStyle}' (.stb) не поддерживает сопоставление PlotStyleName; возможны отличия цветов и толщин.");
                         }
                         else
                         {
@@ -1173,7 +1196,7 @@ namespace AiDwgCore
                     {
                         plan.StyleSheetSource = "missing_file_fallback_color";
                         plan.MissingDependencies.Add($"plot_style_invalid:{layoutStyle}");
-                        plan.Warnings.Add($"Не удалось загрузить таблицу стилей '{layoutStyle}': {ex.Message}");
+                        plan.Warnings.Add($"Лист '{lay?.Name}': не удалось загрузить таблицу стилей '{layoutStyle}' ({ex.Message}); применена цветная печать без таблицы перьев.");
                         return;
                     }
                 }
@@ -1184,13 +1207,13 @@ namespace AiDwgCore
                 {
                     plan.Monochrome = true;
                     plan.StyleSheetSource = "name_heuristic_missing_file";
-                    plan.Warnings.Add($"Файл таблицы стилей '{layoutStyle}' не найден; применена эвристика монохромной печати по имени.");
+                    plan.Warnings.Add($"Лист '{lay?.Name}': файл таблицы стилей '{layoutStyle}' не найден; применена эвристика монохромной печати по имени (толщины перьев CTB не применены).");
                 }
                 else
                 {
                     plan.Monochrome = false;
                     plan.StyleSheetSource = "missing_file_fallback_color";
-                    plan.Warnings.Add($"Файл таблицы стилей '{layoutStyle}' не найден; применена цветная печать без таблицы перьев.");
+                    plan.Warnings.Add($"Лист '{lay?.Name}': файл таблицы стилей '{layoutStyle}' не найден; применена цветная печать без таблицы перьев.");
                 }
                 return;
             }
@@ -1232,7 +1255,8 @@ namespace AiDwgCore
             string explicitPlotStylePath,
             IList<string> styleSearchPaths,
             bool respectPlotSettings,
-            bool strict)
+            bool strict,
+            FileBoundaryGuard boundaryGuard = null)
         {
             var plan = new SheetPlotPlan();
             if (lay?.Block?.Entities != null)
@@ -1248,19 +1272,77 @@ namespace AiDwgCore
                 plan.NonPlottableLayers = nonPlot.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
             }
 
-            // Collect raster image missing dependencies (non-fatal unless strict).
+            // Collect raster image missing dependencies (respecting boundary guard).
             if (lay?.Block?.Entities != null)
             {
+                string drawDir = !string.IsNullOrEmpty(drawingPath) ? (Path.GetDirectoryName(Path.GetFullPath(drawingPath)) ?? "") : "";
                 foreach (var img in lay.Block.Entities.OfType<RasterImage>())
                 {
                     string fn = img.Definition?.FileName ?? "";
                     if (!string.IsNullOrWhiteSpace(fn))
                     {
                         string resolvedImg = DwgPlotStyleTable.ResolvePath(fn, drawingPath);
-                        if (string.IsNullOrEmpty(resolvedImg) || !File.Exists(resolvedImg))
+                        if (boundaryGuard != null && !string.IsNullOrEmpty(resolvedImg) &&
+                            !boundaryGuard.IsReadAllowed(resolvedImg, drawDir, out _))
+                        {
+                            plan.MissingDependencies.Add($"raster_blocked_by_boundary:{fn}");
+                            plan.Warnings.Add($"Лист '{lay?.Name}': растровое изображение '{fn}' за пределами разрешённых каталогов; печать выполнена без него.");
+                        }
+                        else if (string.IsNullOrEmpty(resolvedImg) || !File.Exists(resolvedImg))
+                        {
                             plan.MissingDependencies.Add($"raster_missing:{fn}");
+                            plan.Warnings.Add($"Лист '{lay?.Name}': растровое изображение '{fn}' не найдено; печать выполнена без него.");
+                        }
                     }
                 }
+            }
+
+            // Detect custom PC3/PMP plotter configuration (ignored by standalone renderer).
+            string cfgPrinter = (lay?.LayoutObj?.SystemPrinterName ?? "").Trim();
+            if (respectPlotSettings && !string.IsNullOrEmpty(cfgPrinter) &&
+                (cfgPrinter.IndexOf(".pc3", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 cfgPrinter.IndexOf(".pmp", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                plan.MissingDependencies.Add($"pc3_unsupported:{cfgPrinter}");
+                plan.Warnings.Add($"Лист '{lay?.Name}': файл конфигурации плоттера '{cfgPrinter}' (PC3/PMP) не читается автономным движком; возможны отличия полей и границ обрезки.");
+            }
+
+            // Detect referenced SHX fonts (substituted with system TrueType ISOCPEUR/Arial).
+            var shxFonts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void CollectShxFromBlock(BlockRecord blk)
+            {
+                if (blk?.Entities == null) return;
+                foreach (var ent in blk.Entities)
+                {
+                    TextStyle ts = null;
+                    if (ent is TextEntity te) ts = te.Style;
+                    else if (ent is MText mt) ts = mt.Style;
+                    else if (ent is Insert ins && ins.Attributes != null)
+                    {
+                        foreach (var att in ins.Attributes)
+                        {
+                            var ats = att?.Style;
+                            if (ats == null) continue;
+                            if (!string.IsNullOrWhiteSpace(ats.Filename) && ats.Filename.Trim().EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                                shxFonts.Add(ats.Filename.Trim());
+                            if (!string.IsNullOrWhiteSpace(ats.BigFontFilename) && ats.BigFontFilename.Trim().EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                                shxFonts.Add(ats.BigFontFilename.Trim());
+                        }
+                    }
+                    if (ts == null) continue;
+                    if (!string.IsNullOrWhiteSpace(ts.Filename) && ts.Filename.Trim().EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                        shxFonts.Add(ts.Filename.Trim());
+                    if (!string.IsNullOrWhiteSpace(ts.BigFontFilename) && ts.BigFontFilename.Trim().EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                        shxFonts.Add(ts.BigFontFilename.Trim());
+                }
+            }
+            CollectShxFromBlock(lay?.Block);
+            if (lay?.IsPaperSpace == true && lay.Block?.Entities?.OfType<Viewport>().Any(v => !v.RepresentsPaper && !v.IsInvisible) == true)
+                CollectShxFromBlock(doc?.ModelSpace);
+            foreach (var sf in shxFonts.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+            {
+                plan.MissingDependencies.Add($"shx_substituted:{sf}");
+                plan.Warnings.Add($"Лист '{lay?.Name}': SHX-шрифт '{sf}' заменён на системный TrueType (ISOCPEUR/Arial); возможны отличия ширин строк и переносов.");
             }
 
             bool hasSavedPlot = false;
@@ -1544,7 +1626,7 @@ namespace AiDwgCore
             }
 
             ResolveSheetPlotStyle(lay, drawingPath, explicitPlotStyle, explicitPlotStylePath,
-                styleSearchPaths, respectPlotSettings, strict, plan);
+                styleSearchPaths, respectPlotSettings, strict, plan, boundaryGuard);
             return plan;
         }
 
