@@ -333,7 +333,10 @@ function Test-AiCoreConfiguration {
         'testCadx01Universal2dQualityInvariants',
         'testBench01To03CadHardMultiviewSurgicalEditAndPresets',
         'testOrch03BenchHouseVerticalSliceEvalAndScoring',
-        'testW1DeliveryCoreAndEvalTruthfulness'
+        'testW1DeliveryCoreAndEvalTruthfulness',
+        'testCodexCliUsageNormalizationAndCompactPrompt',
+        'testCompactorPinsOriginalUserBriefAcrossRepeatedCompactions',
+        'testDirtyKeyNormalizationAndEmptyOfficeRefusal'
     )
     if ($Ui -eq 'ON') {
         $coreSlots += 'testAiCoreUiWidgetsStandalone'
@@ -341,6 +344,7 @@ function Test-AiCoreConfiguration {
         $coreSlots += 'testOff12PlanReviewAsyncWordVisualDiff'
         $coreSlots += 'testAg02ChatSessionPaneSafeDetachOnClose'
         $coreSlots += 'testW1DeliveryClientTruthfulnessAcrossUiCoreEval'
+        $coreSlots += 'testSoftLoopBreakerAndPlanModeTwinPackageStaging'
     }
 
     $log = Join-Path $logs "$BuildDir.txt"

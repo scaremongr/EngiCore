@@ -268,7 +268,9 @@ QJsonObject compactPackageForHistory(const QJsonObject &res)
     QJsonObject out;
     for (const char *k : {"sheets_count", "dwg_files_count", "pdf_album_path", "ifc_path", "sync_status",
                           "project_sync_status", "artifacts_stamped", "elapsed_ms", "collision_counts",
-                          "levels", "disciplines", "output_dir", "twin_path"}) {
+                          "levels", "disciplines", "output_dir", "twin_path",
+                          "staged_for_review", "staged_files_count", "staged_target_dir",
+                          "db_modified", "note", "local_save_error"}) {
         const QString key = QLatin1String(k);
         if (res.contains(key)) out.insert(key, res.value(key));
     }
@@ -895,6 +897,72 @@ QJsonArray AiContextCompactor::buildCacheFriendlyCompactionRequest(const QJsonAr
     return req;
 }
 
+namespace {
+
+const QString kPinnedBriefHeader = QStringLiteral(
+    "[Закреплённое исходное ТЗ инженера — сохраняется дословно при сжатии контекста, не переспрашивай эти параметры:]\n");
+const QString kSummarySeparator = QStringLiteral("\n\n---\n\n");
+const QString kSummaryHeader = QStringLiteral(
+    "[Сжатая инженерная сводка предыдущей части диалога — все ID, цифры, замечания и решения сохранены. "
+    "Документы из раздела «Уже прочитанные документы» НЕ перечитывай повторно без необходимости:]\n\n");
+
+QString extractMessageTextForPin(const QJsonObject &msg)
+{
+    const QJsonValue content = msg.value(QStringLiteral("content"));
+    if (content.isString()) {
+        return content.toString();
+    }
+    if (content.isArray()) {
+        QStringList parts;
+        for (const QJsonValue &pv : content.toArray()) {
+            const QJsonObject po = pv.toObject();
+            if (po.value(QStringLiteral("type")).toString() == QLatin1String("text")) {
+                const QString t = po.value(QStringLiteral("text")).toString();
+                if (!t.isEmpty()) parts.append(t);
+            }
+        }
+        return parts.join(QLatin1Char('\n'));
+    }
+    return QString();
+}
+
+QString extractPinnedBrief(const QJsonArray &messages, int splitIndex)
+{
+    const int limit = qMin(splitIndex, messages.size());
+    // 1. Reuse already-pinned brief verbatim across repeated compactions
+    for (int i = 1; i < limit; ++i) {
+        const QJsonObject m = messages.at(i).toObject();
+        if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        const QString text = extractMessageTextForPin(m);
+        const int hPos = text.indexOf(kPinnedBriefHeader);
+        if (hPos >= 0) {
+            const int bodyStart = hPos + kPinnedBriefHeader.size();
+            const QString sepAndSum = kSummarySeparator + kSummaryHeader;
+            const int sepPos = text.indexOf(sepAndSum, bodyStart);
+            const QString extracted = (sepPos >= 0 ? text.mid(bodyStart, sepPos - bodyStart) : text.mid(bodyStart)).trimmed();
+            if (!extracted.isEmpty()) {
+                return extracted;
+            }
+        }
+    }
+    // 2. Otherwise capture the first genuine user message verbatim (skipping legacy summaries)
+    for (int i = 1; i < limit; ++i) {
+        const QJsonObject m = messages.at(i).toObject();
+        if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        const QString text = extractMessageTextForPin(m).trimmed();
+        if (text.isEmpty() || text.startsWith(QLatin1String("[Сжатая инженерная сводка"))) {
+            continue;
+        }
+        if (text.size() > 12000) {
+            return sliceHeadTailUtf16Safe(text, 8000, 3800);
+        }
+        return text;
+    }
+    return QString();
+}
+
+} // namespace
+
 QJsonArray AiContextCompactor::applySemanticSummary(const QJsonArray &messages,
                                                     int splitIndex,
                                                     const QString &summaryMarkdown)
@@ -905,14 +973,16 @@ QJsonArray AiContextCompactor::applySemanticSummary(const QJsonArray &messages,
     const QString cleanSummary = summaryMarkdown.trimmed();
     if (cleanSummary.isEmpty()) return messages;
 
+    const QString pinnedBrief = extractPinnedBrief(messages, splitIndex);
+    const QString combined = pinnedBrief.isEmpty()
+        ? (kSummaryHeader + cleanSummary.left(12000))
+        : (kPinnedBriefHeader + pinnedBrief + kSummarySeparator + kSummaryHeader + cleanSummary.left(12000));
+
     QJsonArray out;
     out.append(messages.at(0)); // Preserve original system prompt verbatim
     out.append(QJsonObject{
         {"role", "user"},
-        {"content", QStringLiteral(
-            "[Сжатая инженерная сводка предыдущей части диалога — все ID, цифры, замечания и решения сохранены. "
-            "Документы из раздела «Уже прочитанные документы» НЕ перечитывай повторно без необходимости:]\n\n%1")
-                        .arg(cleanSummary.left(12000))}
+        {"content", combined}
     });
     // Preserve strict user/assistant alternation (required by Anthropic Claude & strict gateways):
     // insert synthetic assistant ACK only when the next preserved message starts with role="user".

@@ -1928,6 +1928,15 @@ void AiChatSessionPane::attachLocalFiles(const QStringList &filePaths)
     show();
 
     if (added > 0) {
+        if (mBusy) {
+            for (const QString &rawPath : filePaths) {
+                const QFileInfo fi(rawPath);
+                if (!fi.exists() || !fi.isFile()) continue;
+                const QString norm = QDir::cleanPath(fi.absoluteFilePath());
+                mPendingMidRunContextNotices.append(
+                    QStringLiteral("Пользователь прикрепил локальный файл: %1").arg(QDir::toNativeSeparators(norm)));
+            }
+        }
         appendSystemNote(tr("Прикреплено локальных файлов: <b>%1</b> (%2). "
                             "Напишите задачу (например, «создай запись в корреспонденции по этому скану» или «проверь чертёж») "
                             "или нажмите кнопку «В корресп.» / «Ревью».")
@@ -1989,6 +1998,18 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
 
     if (added > 0) {
         mSessionDirty = true;
+        if (mBusy) {
+            for (const QString &rawPath : folderPaths) {
+                const QFileInfo fi(rawPath);
+                if (!fi.exists() || !fi.isDir()) continue;
+                QString norm = fi.canonicalFilePath();
+                if (norm.isEmpty()) norm = fi.absoluteFilePath();
+                norm = QDir::cleanPath(norm);
+                mPendingMidRunContextNotices.append(
+                    QStringLiteral("Пользователь прикрепил локальную папку проекта: %1 — чтение (list_attached_folder) и сохранение результатов в неё теперь доступны.")
+                        .arg(QDir::toNativeSeparators(norm)));
+            }
+        }
         appendSystemNote(tr("Прикреплено локальных папок: <b>%1</b> (%2). "
                             "ИИ-инженер получил безопасный доступ строго внутри указанной папки (чтение и сохранение результатов; в Режиме плана изменения сначала собираются на утверждение). "
                             "Напишите задачу (например, «переработай документы из папки и загрузи в проект …») или выберите действие в «⚡ Действия ▾».")
@@ -3084,10 +3105,11 @@ void AiChatSessionPane::expandToolGroupsForTurn(const QString &userText)
 QJsonArray AiChatSessionPane::activeToolsForCurrentTurn() const
 {
     if (!mService) return QJsonArray();
+    const bool compact = mEconomyMode || AiCliSubscriptionBackend::isCliProvider(currentProfile().provider);
     if (mToolScope == AiToolScope::Auto) {
-        return mService->openAiToolDefinitionsForGroups(mEconomyMode, mActiveToolGroups);
+        return mService->openAiToolDefinitionsForGroups(compact, mActiveToolGroups);
     }
-    return mService->openAiToolDefinitions(mEconomyMode, mToolScope);
+    return mService->openAiToolDefinitions(compact, mToolScope);
 }
 
 namespace {
@@ -5924,6 +5946,75 @@ bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolN
     return true;
 }
 
+bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceToolName,
+                                                         const QJsonObject &origArgs,
+                                                         QJsonObject &resultEnvelope,
+                                                         bool &wasStaged)
+{
+    Q_UNUSED(sourceToolName);
+    if (mAttachedLocalFolders.isEmpty()) {
+        return false;
+    }
+    QJsonObject rObj = resultEnvelope.value(QStringLiteral("result")).toObject();
+    const QJsonArray genFiles = rObj.value(QStringLiteral("generated_files")).toArray();
+    if (genFiles.isEmpty()) {
+        return false;
+    }
+    QString reqOutDir = origArgs.value(QStringLiteral("output_dir")).toString().trimmed();
+    if (reqOutDir.isEmpty()) {
+        reqOutDir = mAttachedLocalFolders.first();
+    }
+    QString resolvedTargetDir;
+    QString pathErr;
+    if (!resolveAttachedLocalOutputPath(reqOutDir, mAttachedLocalFolders, &resolvedTargetDir, &pathErr)) {
+        rObj.insert(QStringLiteral("staged_for_review"), false);
+        rObj.insert(QStringLiteral("local_save_error"), pathErr);
+        rObj.insert(QStringLiteral("note"), tr("Пакет сохранён во временной песочнице, но не поставлен в план сохранения: %1").arg(pathErr));
+        resultEnvelope.insert(QStringLiteral("result"), rObj);
+        return false;
+    }
+
+    const QString srcRoot = rObj.value(QStringLiteral("output_dir")).toString().trimmed();
+    const QDir srcDir(QDir::fromNativeSeparators(srcRoot));
+    int stagedCount = 0;
+    for (const QJsonValue &fv : genFiles) {
+        const QString gf = fv.toString().trimmed();
+        if (gf.isEmpty() || !QFileInfo::exists(gf)) continue;
+        QString rel;
+        if (!srcRoot.isEmpty()) {
+            rel = QDir::fromNativeSeparators(srcDir.relativeFilePath(QDir::fromNativeSeparators(gf)));
+        }
+        if (rel.isEmpty() || rel.startsWith(QLatin1String("..")) || QDir::isAbsolutePath(rel)) {
+            rel = QFileInfo(gf).fileName();
+        }
+        const QString targetFile = QDir::cleanPath(QDir(resolvedTargetDir).filePath(rel));
+        AiStagedAction act;
+        act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+        act.toolName = QStringLiteral("save_local_file");
+        act.arguments = QJsonObject{
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(gf)},
+            {QStringLiteral("target_path"), QDir::toNativeSeparators(targetFile)}
+        };
+        act.previewFilePath = QDir::toNativeSeparators(gf);
+        act.summary = describeAction(act.toolName, act.arguments);
+        upsertStagedUploadAction(act, QString());
+        ++stagedCount;
+    }
+    wasStaged = (stagedCount > 0);
+    rObj.insert(QStringLiteral("staged_for_review"), wasStaged);
+    rObj.insert(QStringLiteral("staged_files_count"), stagedCount);
+    rObj.insert(QStringLiteral("staged_target_dir"), QDir::toNativeSeparators(resolvedTargetDir));
+    rObj.insert(QStringLiteral("db_modified"), false);
+    rObj.insert(QStringLiteral("note"),
+                wasStaged
+                    ? tr("Пакет (%1 файл.) подготовлен во временной песочнице. Сохранение в прикреплённую локальную папку (%2) поставлено в План на утверждение.")
+                          .arg(stagedCount)
+                          .arg(QDir::toNativeSeparators(resolvedTargetDir))
+                    : tr("Пакет сформирован, но готовые файлы не найдены для постановки в План."));
+    resultEnvelope.insert(QStringLiteral("result"), rObj);
+    return wasStaged;
+}
+
 QString AiChatSessionPane::resolveActiveTwinDraftForArgs(const QJsonObject &args) const
 {
     if (mActiveTwinDraftByTargetPath.isEmpty() || args.value(QStringLiteral("twin_json")).isObject()) {
@@ -6478,6 +6569,28 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             }
         }
         sanitizeDraftOutputPathsForSandbox(localArgs);
+        if (tc.name == QLatin1String("build_project_package_from_twin")) {
+            const QString curOutDir = localArgs.value(QStringLiteral("output_dir")).toString().trimmed();
+            bool insideAttached = false;
+            if (!curOutDir.isEmpty()) {
+                const QString curCanon = QDir::cleanPath(QFileInfo(curOutDir).absoluteFilePath());
+                for (const QString &af : mAttachedLocalFolders) {
+                    const QString afCanon = QDir::cleanPath(QFileInfo(af).absoluteFilePath());
+                    if (curCanon.compare(afCanon, Qt::CaseInsensitive) == 0 ||
+                        curCanon.startsWith(afCanon + QLatin1Char('/'), Qt::CaseInsensitive)) {
+                        insideAttached = true;
+                        break;
+                    }
+                }
+            }
+            if (curOutDir.isEmpty() || insideAttached) {
+                const QString tempPkgDir = QDir(AiCadOfficeEngine::defaultTempDir())
+                    .filePath(QStringLiteral("twin_pkg_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+                QDir().mkpath(tempPkgDir);
+                localArgs.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(tempPkgDir));
+                localArgs.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(tempPkgDir));
+            }
+        }
 
         AiToolExecutionContext draftCtx = accessCtx;
         draftCtx.forceNoDbUpload = true;
@@ -6488,7 +6601,10 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         }
 
         const QString outPath = genRes.value("result").toObject().value("output_path").toString();
-        if (targetProjectId > 0 && !outPath.isEmpty()) {
+        if (tc.name == QLatin1String("build_project_package_from_twin") && !mAttachedLocalFolders.isEmpty()) {
+            bool stagedTmp = false;
+            tryStageLocalFolderPackageAction(tc.name, tc.arguments, genRes, stagedTmp);
+        } else if (targetProjectId > 0 && !outPath.isEmpty()) {
             QJsonObject uploadArgs;
             uploadArgs.insert("project_id", targetProjectId);
             for (const QString &k : {"code", "sheet", "stage", "section", "name_top", "name", "notes",
@@ -7098,8 +7214,10 @@ void AiChatSessionPane::resetConversation()
     mConsecutiveSameToolFailures = 0;
     mLoopGuard.reset();
     mPendingLoopWarnHint.clear();
+    mConsecutiveLoopBlocks = 0;
     mTurnToolLoopTripped = false;
     mTurnToolLoopReason.clear();
+    mPendingMidRunContextNotices.clear();
     mAnnouncedAttachedPlots.clear();
     mAnnouncedAttachedFiles.clear();
     mAnnouncedAttachedFolders.clear();
@@ -9549,8 +9667,10 @@ void AiChatSessionPane::submitDrawingMarkupSubmission(const AiDrawingMarkupSubmi
     mConsecutiveSameToolFailures = 0;
     mLoopGuard.reset();
     mPendingLoopWarnHint.clear();
+    mConsecutiveLoopBlocks = 0;
     mTurnToolLoopTripped = false;
     mTurnToolLoopReason.clear();
+    mPendingMidRunContextNotices.clear();
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
     mBatchFileReadsExecuted = 0;
@@ -10518,6 +10638,7 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mTransientDegenerateRetryCount = 0;
                 mTurnLoopAdvisoryReminders.clear();
                 mLoopGuard.reset();
+                mConsecutiveLoopBlocks = 0;
                 mTurnToolLoopTripped = false;
                 mTurnToolLoopReason.clear();
                 mConsecutiveSameToolFailures = 0;
@@ -10975,8 +11096,10 @@ void AiChatSessionPane::onSendClicked()
     mConsecutiveSameToolFailures = 0;
     mLoopGuard.reset();
     mPendingLoopWarnHint.clear();
+    mConsecutiveLoopBlocks = 0;
     mTurnToolLoopTripped = false;
     mTurnToolLoopReason.clear();
+    mPendingMidRunContextNotices.clear();
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
     mBatchFileReadsExecuted = 0;
@@ -11403,6 +11526,8 @@ void AiChatSessionPane::resetCliSessionState()
     mCliSessionLastSyncedMessageCount = 0;
     mCliSessionHashPrefixCount = 0;
     mCliSessionPrefixHash.clear();
+    mCliSessionCumulativePromptTokens = 0;
+    mCliSessionCumulativeCachedTokens = 0;
     mCliPendingStateful = false;
     mCliPendingResume = false;
     mCliPendingMessageCount = 0;
@@ -12151,17 +12276,25 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     mStreamingReasoningBuffer.clear();
     removeStreamingPreviewTail();
 
-    // Accumulate token / cache / cost telemetry
-    if (response.usage.promptTokens > 0 || response.usage.completionTokens > 0) {
-        if (response.usage.promptTokens > 0) {
-            mLastPromptTokens = response.usage.promptTokens;
+    // Accumulate token / cache / cost telemetry (normalizing cumulative Codex CLI thread usage)
+    const bool isResumedCliTurn = mCliPendingStateful && mCliPendingResume && !response.cliUsedResumeFallback;
+    const AiTokenUsage effectiveUsage = AiCliSubscriptionBackend::normalizeTurnUsage(
+        currentProfile().provider,
+        isResumedCliTurn,
+        response.usage,
+        mCliSessionCumulativePromptTokens,
+        mCliSessionCumulativeCachedTokens,
+        mLastPromptTokens);
+    if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
+        if (effectiveUsage.promptTokens > 0) {
+            mLastPromptTokens = effectiveUsage.promptTokens;
             mMsgCountAtLastPrompt = mMessages.size();
         }
-        mSessionPromptTokens += response.usage.promptTokens;
-        mSessionCompletionTokens += response.usage.completionTokens;
-        mSessionCachedTokens += response.usage.cachedTokens;
-        if (response.usage.costUsd >= 0.0) {
-            mSessionCostUsd += response.usage.costUsd;
+        mSessionPromptTokens += effectiveUsage.promptTokens;
+        mSessionCompletionTokens += effectiveUsage.completionTokens;
+        mSessionCachedTokens += effectiveUsage.cachedTokens;
+        if (effectiveUsage.costUsd >= 0.0) {
+            mSessionCostUsd += effectiveUsage.costUsd;
             mHasCostInfo = true;
         }
     }
@@ -12268,6 +12401,8 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             mCliSessionLastSyncedMessageCount = 0;
             mCliSessionHashPrefixCount = 0;
             mCliSessionPrefixHash.clear();
+            mCliSessionCumulativePromptTokens = 0;
+            mCliSessionCumulativeCachedTokens = 0;
         } else {
             mCliSessionProfileFingerprint = mCliPendingProfileFingerprint;
             mCliSessionToolCatalogHash = mCliPendingToolCatalogHash;
@@ -12503,11 +12638,17 @@ void AiChatSessionPane::runNextPendingToolCall()
     const QJsonObject normalizedForGuard = AiAgentService::normalizeToolArguments(tc.name, tc.arguments);
     const AiLoopGuardDecision loopDec = mLoopGuard.checkBeforeExecute(tc.name, normalizedForGuard);
     if (loopDec.action == AiLoopGuardAction::BlockLoop) {
-        mTurnToolLoopTripped = true;
-        mTurnToolLoopReason = loopDec.hint;
+        ++mConsecutiveLoopBlocks;
+        const bool hardTrip = (mConsecutiveLoopBlocks >= 3);
+        if (hardTrip) {
+            mTurnToolLoopTripped = true;
+            mTurnToolLoopReason = loopDec.hint;
+        }
         finishSingleToolCall(tc, QJsonObject{
             {"ok", false},
-            {"loop_breaker_tripped", true},
+            {"blocked_by_loop_guard", true},
+            {"soft_redirect", !hardTrip},
+            {"loop_breaker_tripped", hardTrip},
             {"error", loopDec.hint}
         }, false, false);
         return;
@@ -12759,6 +12900,28 @@ void AiChatSessionPane::runNextPendingToolCall()
                 }
             }
             sanitizeDraftOutputPathsForSandbox(localArgs);
+            if (tc.name == QLatin1String("build_project_package_from_twin")) {
+                const QString curOutDir = localArgs.value(QStringLiteral("output_dir")).toString().trimmed();
+                bool insideAttached = false;
+                if (!curOutDir.isEmpty()) {
+                    const QString curCanon = QDir::cleanPath(QFileInfo(curOutDir).absoluteFilePath());
+                    for (const QString &af : mAttachedLocalFolders) {
+                        const QString afCanon = QDir::cleanPath(QFileInfo(af).absoluteFilePath());
+                        if (curCanon.compare(afCanon, Qt::CaseInsensitive) == 0 ||
+                            curCanon.startsWith(afCanon + QLatin1Char('/'), Qt::CaseInsensitive)) {
+                            insideAttached = true;
+                            break;
+                        }
+                    }
+                }
+                if (curOutDir.isEmpty() || insideAttached) {
+                    const QString tempPkgDir = QDir(AiCadOfficeEngine::defaultTempDir())
+                        .filePath(QStringLiteral("twin_pkg_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
+                    QDir().mkpath(tempPkgDir);
+                    localArgs.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(tempPkgDir));
+                    localArgs.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(tempPkgDir));
+                }
+            }
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, false, true, false);
             return;
         }
@@ -13091,7 +13254,9 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                     QString outPath = genObj.value("output_path").toString();
                     if (outPath.isEmpty()) outPath = genObj.value("booklet_pdf_path").toString();
                     if (outPath.isEmpty()) outPath = genObj.value("file_path").toString();
-                    if ((targetProjectId > 0 || targetPlotId > 0) && !outPath.isEmpty()) {
+                    if (tc.name == QLatin1String("build_project_package_from_twin") && !guard->mAttachedLocalFolders.isEmpty()) {
+                        guard->tryStageLocalFolderPackageAction(tc.name, tc.arguments, finalRes, wasStaged);
+                    } else if ((targetProjectId > 0 || targetPlotId > 0) && !outPath.isEmpty()) {
                         QJsonObject uploadArgs;
                         if (targetPlotId > 0) {
                             uploadArgs.insert("plot_id", targetPlotId);
@@ -13544,23 +13709,29 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         if (!skipDiagnosticRenderForFinal) {
             recordTurnFinalVisualsAndFiles(tc.name, extractedImages, extractedFiles, srcInPath, extraKeys);
         }
+        if (!resObjForLog.value(QStringLiteral("no_effective_changes")).toBool(false) &&
+            !toolResult.value(QStringLiteral("blocked_by_loop_guard")).toBool(false)) {
+            mConsecutiveLoopBlocks = 0;
+        }
         if (tc.name == mLastFailedToolName) {
             mLastFailedToolName.clear();
             mConsecutiveSameToolFailures = 0;
         }
     } else if (tc.name != QLatin1String("ask_user_options")) {
-        if (tc.name == mLastFailedToolName) {
-            ++mConsecutiveSameToolFailures;
-        } else {
-            mLastFailedToolName = tc.name;
-            mConsecutiveSameToolFailures = 1;
-        }
-        if (mConsecutiveSameToolFailures >= 4 && !mTurnToolLoopTripped) {
-            mTurnToolLoopTripped = true;
-            mTurnToolLoopReason = tr("инструмент «%1» вернул ошибку %2 раза подряд (%3)")
-                                      .arg(friendlyToolName(tc.name))
-                                      .arg(mConsecutiveSameToolFailures)
-                                      .arg(shortErr.isEmpty() ? tr("повторная ошибка") : shortErr);
+        if (!toolResult.value(QStringLiteral("blocked_by_loop_guard")).toBool(false)) {
+            if (tc.name == mLastFailedToolName) {
+                ++mConsecutiveSameToolFailures;
+            } else {
+                mLastFailedToolName = tc.name;
+                mConsecutiveSameToolFailures = 1;
+            }
+            if (mConsecutiveSameToolFailures >= 6 && !mTurnToolLoopTripped) {
+                mTurnToolLoopTripped = true;
+                mTurnToolLoopReason = tr("инструмент «%1» вернул ошибку %2 раза подряд (%3)")
+                                          .arg(friendlyToolName(tc.name))
+                                          .arg(mConsecutiveSameToolFailures)
+                                          .arg(shortErr.isEmpty() ? tr("повторная ошибка") : shortErr);
+            }
         }
     }
 
@@ -13642,33 +13813,25 @@ void AiChatSessionPane::finishToolCallBatch()
     }
 
     if (mTurnToolLoopTripped) {
-        const QString reason = mTurnToolLoopReason;
         mTurnToolLoopTripped = false;
         mTurnToolLoopReason.clear();
         mLastToolCallSig.clear();
         mConsecutiveIdenticalToolCalls = 0;
         mLastFailedToolName.clear();
         mConsecutiveSameToolFailures = 0;
+        mConsecutiveLoopBlocks = 0;
         mLoopGuard.reset();
         mPendingLoopWarnHint.clear();
         sanitizeMessageHistory(/*wasStepLimitPause=*/true);
         mPausedOnError = true;
         setBusy(false);
-        const auto prof = currentProfile();
         QString extraHint;
-        if (prof.provider == AiProviderType::OpenRouter &&
-            (mPrivacyConfig.openRouterDenyDataCollection || mPrivacyConfig.openRouterStrictZdr)) {
-            extraHint = tr("<br><b>Подсказка:</b> у вас включён флаг OpenRouter ZDR / <code>data_collection=deny</code> — "
-                           "для части моделей (например, DeepSeek) OpenRouter при этом направляет запрос на сторонний хост, "
-                           "который может обрезать вложенные JSON-параметры. Попробуйте снять этот флаг в "
-                           "<b>Настройки → Конфиденциальность и DLP</b> или выбрать другую модель.");
-        }
         if (!mStagedActions.isEmpty()) {
-            extraHint += tr("<br>Подготовленные черновики (%1) сохранены в панели Плана на утверждение — в чат они не выгружены как готовый результат.").arg(mStagedActions.size());
+            extraHint = tr("<br>Подготовленные черновики (%1) сохранены в панели Плана на утверждение.").arg(mStagedActions.size());
         }
-        appendSystemNote(tr("🛡 <b>Зацикливание вызовов остановлено автоматически:</b> %1.%2"
-                            "<br><a href=\"vproject-ai://retry-last\"><b>▶ Продолжить выполнение</b></a>")
-                             .arg(reason.toHtmlEscaped(), extraHint), true);
+        appendSystemNote(tr("⏸ Агент приостановил повторяющиеся попытки вызова инструмента. Можно уточнить задачу или нажать «▶ Продолжить».%1"
+                            "<br><a href=\"vproject-ai://retry-last\"><b>▶ Продолжить</b></a>")
+                             .arg(extraHint), false);
         saveCurrentSession();
         return;
     }
@@ -13753,6 +13916,16 @@ void AiChatSessionPane::finishToolCallBatch()
                                      .arg(labels.join(", ").toHtmlEscaped()));
             }
         }
+    }
+
+    if (!mPendingMidRunContextNotices.isEmpty()) {
+        const QString noticeText = QStringLiteral("[Обновление контекста от пользователя]:\n") +
+                                   mPendingMidRunContextNotices.join(QStringLiteral("\n"));
+        mPendingMidRunContextNotices.clear();
+        mMessages.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), noticeText}
+        });
     }
 
     if (!mTurnLoopAdvisoryReminders.isEmpty()) {

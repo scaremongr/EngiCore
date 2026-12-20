@@ -1654,26 +1654,86 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(artifactResolvedAbs(a), false);
         return !c.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(c, QStringList{outputDirCanon});
     };
+    auto levelMatchesTokens = [](const QString &lvTok, const QStringList &toks) -> bool {
+        if (lvTok.isEmpty()) return true;
+        if (toks.contains(lvTok)) return true;
+        static const QHash<QString, QStringList> kSynonyms = {
+            {QStringLiteral("L1"), {QStringLiteral("1F"), QStringLiteral("F1"), QStringLiteral("1ET"), QStringLiteral("01")}},
+            {QStringLiteral("L2"), {QStringLiteral("2F"), QStringLiteral("F2"), QStringLiteral("2ET"), QStringLiteral("02")}},
+            {QStringLiteral("L3"), {QStringLiteral("3F"), QStringLiteral("F3"), QStringLiteral("3ET"), QStringLiteral("03")}},
+            {QStringLiteral("ATTIC"), {QStringLiteral("CH"), QStringLiteral("ROOF")}}
+        };
+        if (kSynonyms.contains(lvTok)) {
+            for (const QString &syn : kSynonyms.value(lvTok)) {
+                if (toks.contains(syn)) return true;
+            }
+        }
+        for (auto it = kSynonyms.constBegin(); it != kSynonyms.constEnd(); ++it) {
+            if (it.value().contains(lvTok)) {
+                if (toks.contains(it.key())) return true;
+                for (const QString &syn : it.value()) {
+                    if (toks.contains(syn)) return true;
+                }
+            }
+        }
+        return false;
+    };
+    auto hasAnyOtherLevelToken = [&](const QString &lvTok, const QStringList &toks) -> bool {
+        static const QStringList kAllLevels = {
+            QStringLiteral("L1"), QStringLiteral("1F"), QStringLiteral("F1"), QStringLiteral("1ET"),
+            QStringLiteral("L2"), QStringLiteral("2F"), QStringLiteral("F2"), QStringLiteral("2ET"),
+            QStringLiteral("L3"), QStringLiteral("3F"), QStringLiteral("F3"), QStringLiteral("3ET"),
+            QStringLiteral("ATTIC"), QStringLiteral("CH"), QStringLiteral("ROOF")
+        };
+        for (const QString &cand : kAllLevels) {
+            if (toks.contains(cand) && !levelMatchesTokens(lvTok, QStringList{cand})) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto isViewArtifact = [&](const AiTwinArtifact &a, const QStringList &toks) -> bool {
+        const QStringList viewTokens = {QStringLiteral("SEC"), QStringLiteral("FAC"), QStringLiteral("ELEV"),
+                                        QStringLiteral("VIEWS"), QStringLiteral("SECTION"), QStringLiteral("FACADE")};
+        const QString pathLow = a.path.toLower();
+        if (pathLow.contains(QStringLiteral("section")) || pathLow.contains(QStringLiteral("facade")) ||
+            pathLow.contains(QStringLiteral("views")) || pathLow.contains(QStringLiteral("разрез")) ||
+            pathLow.contains(QStringLiteral("фасад"))) {
+            return true;
+        }
+        for (const QString &vt : viewTokens) {
+            if (toks.contains(vt)) return true;
+        }
+        return false;
+    };
     auto pickExistingDwgArtifact = [&](const QString &disc, const QString &lv, bool views) -> const AiTwinArtifact * {
         const QString discTok = quota02Token(disc).toUpper();
         const QString lvTok = quota02Token(lv).toUpper();
-        const QStringList viewTokens = {QStringLiteral("SEC"), QStringLiteral("FAC"), QStringLiteral("ELEV"),
-                                        QStringLiteral("VIEWS"), QStringLiteral("SECTION"), QStringLiteral("FACADE")};
+        // Pass 1: exact discipline + level (including synonyms L1<->1F, L2<->2F, etc.)
         for (const AiTwinArtifact &a : ir.artifacts) {
             if (a.kind.compare(QLatin1String("dwg"), Qt::CaseInsensitive) != 0) continue;
             if (usedArtifactIds.contains(a.logicalId)) continue;
             if (!artifactInsideOutput(a)) continue;
             const QStringList toks = artifactTokens(a);
+            const bool isView = isViewArtifact(a, toks);
             if (views) {
-                const QString pathLow = a.path.toLower();
-                bool isView = pathLow.contains(QStringLiteral("section")) || pathLow.contains(QStringLiteral("facade")) ||
-                              pathLow.contains(QStringLiteral("views")) || pathLow.contains(QStringLiteral("разрез")) ||
-                              pathLow.contains(QStringLiteral("фасад"));
-                for (const QString &vt : viewTokens) if (toks.contains(vt)) isView = true;
                 if (isView) return &a;
             } else {
-                if (toks.contains(discTok) && (lvTok.isEmpty() || toks.contains(lvTok))) {
-                    if (lvTok.isEmpty() && toks.contains(QStringLiteral("SEC")) && discTok.isEmpty()) continue;
+                if (isView) continue;
+                if (toks.contains(discTok) && levelMatchesTokens(lvTok, toks)) {
+                    return &a;
+                }
+            }
+        }
+        // Pass 2: discipline-only non-view artifact with no conflicting level token (e.g. kr_plan / eom_plan)
+        if (!views && !lvTok.isEmpty()) {
+            for (const AiTwinArtifact &a : ir.artifacts) {
+                if (a.kind.compare(QLatin1String("dwg"), Qt::CaseInsensitive) != 0) continue;
+                if (usedArtifactIds.contains(a.logicalId)) continue;
+                if (!artifactInsideOutput(a)) continue;
+                const QStringList toks = artifactTokens(a);
+                if (isViewArtifact(a, toks)) continue;
+                if (toks.contains(discTok) && !hasAnyOtherLevelToken(lvTok, toks)) {
                     return &a;
                 }
             }
@@ -2539,6 +2599,45 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
     return out;
 }
 
+QJsonValue sanitizeDirtyJsonKeys(const QJsonValue &v)
+{
+    if (v.isArray()) {
+        QJsonArray arr = v.toArray();
+        QJsonArray out;
+        for (int i = 0; i < arr.size(); ++i) {
+            out.append(sanitizeDirtyJsonKeys(arr.at(i)));
+        }
+        return out;
+    }
+    if (!v.isObject()) {
+        return v;
+    }
+    const QJsonObject obj = v.toObject();
+    QJsonObject out;
+    auto cleanKeyName = [](const QString &k) -> QString {
+        QString c = k.trimmed();
+        while (c.endsWith(QLatin1Char(':'))) {
+            c.chop(1);
+        }
+        return c.trimmed();
+    };
+    // Pass 1: preserve already-clean keys verbatim
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        const QString ck = cleanKeyName(it.key());
+        if (it.key() == ck) {
+            out.insert(it.key(), sanitizeDirtyJsonKeys(it.value()));
+        }
+    }
+    // Pass 2: insert sanitized dirty keys only when clean key isn't already present
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        const QString ck = cleanKeyName(it.key());
+        if (it.key() != ck && !ck.isEmpty() && !out.contains(ck)) {
+            out.insert(ck, sanitizeDirtyJsonKeys(it.value()));
+        }
+    }
+    return out;
+}
+
 QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
                                                    const QJsonObject &rawArgs,
                                                    QStringList *notesOut)
@@ -2565,7 +2664,7 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
         schemaProps = sSchemaPropsByTool.value(toolName);
     }
 
-    QJsonObject args = rawArgs;
+    QJsonObject args = sanitizeDirtyJsonKeys(rawArgs).toObject();
 
     // 1. Safe parameter name aliasing
     if (!schemaProps.isEmpty()) {
