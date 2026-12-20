@@ -57,8 +57,6 @@
 - `dotnet build dwg_core/AiDwgCore.csproj -c Release -f net48` + `--self-test`: 0 предупреждений, 0 ошибок, exit 0.
 - Публичный маршрут `AiCore.dll` (`verify_cad_next.py`): запрещённый `input_dir` → `ok=False`, запрещённый `style_search_paths` → `ok=False`, конфликт `input_dir`/`folder_path` → `ok=False`, разрешённый `input_dir` → `ok=True`, 10 стр., независимо перечитанных PyMuPDF.
 - **Граница внешней проверки:** обезличенной пользовательской пары `DWG + эталонный PDF от AutoCAD` на хосте по-прежнему нет, `accoreconsole.exe`/`acad.exe` в `C:\Program Files\Autodesk` отсутствуют; полный паритет с AutoCAD по синтетике не заявляется.
-- `9a28e29` — `W2-PLOT: record independent PDF verification results and handoff notes`
-- `be0de52` — `W2-PLOT-03: enforce boundary guard, atomic per-layout commit, PC3/SHX checks, and schemas`
 
 ## Изменённые файлы (всего за ветку)
 
