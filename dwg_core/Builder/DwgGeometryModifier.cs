@@ -707,6 +707,9 @@ namespace AiDwgCore.Builder
                         var matched = SelectTargetEntities(doc, opObj, handles);
                         if (matched.Count == 0)
                             builderWarnings.Add($"rotate: не найдено объектов по фильтру (ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
+                        // Preflight validate every matched entity before mutating any of them.
+                        foreach (var (_, ent) in matched)
+                            ProceduralGeometry.ValidateCanRotateEntity2D(ent);
                         foreach (var (_, ent) in matched)
                         {
                             double cx = basePt.X, cy = basePt.Y;
