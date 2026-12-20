@@ -146,6 +146,7 @@ public:
     static AiReasoningEffort reasoningEffortFromInt(int value);
     static bool isUnsupportedReasoningError(const QString &errorText);
     static bool looksLikePrematureToolDrop(const QString &assistantText);
+    static bool looksLikeSuccessClaim(const QString &assistantText);
     static bool isTransientHttpError(int statusCode, const QByteArray &body);
     static int parseRetryAfterSeconds(const QString &retryAfterHeader,
                                       const QString &rateLimitResetHeader = QString(),
@@ -165,6 +166,17 @@ public:
     static bool guessModelSupportsVision(const QString &modelId, AiProviderType provider);
     static int guessModelContextWindow(const QString &modelId, AiProviderType provider);
     static int effectiveContextWindow(const AiProviderProfile &profile);
+
+    using ChatTransportOverrideFn = std::function<void(
+        const AiProviderProfile &profile,
+        const QJsonArray &openAiMessages,
+        const QJsonArray &openAiTools,
+        const AiChatOptions &options,
+        std::function<void(const AiLlmResponse &)> deliver)>;
+    /// Installs a client-boundary transport override for recording/replaying identical inputs
+    /// without altering caller route selection (UI / Eval).
+    void setChatTransportOverride(ChatTransportOverrideFn overrideFn);
+    bool hasChatTransportOverride() const { return static_cast<bool>(mChatTransportOverride); }
 
     void sendChat(const AiProviderProfile &profile,
                   const QJsonArray &openAiMessages,
@@ -260,6 +272,7 @@ private:
     int mPendingRetryAttempt = 0;
     quint64 mRequestGen = 0;
     bool mBusy = false;
+    ChatTransportOverrideFn mChatTransportOverride;
 
     // Cached GigaChat OAuth2 access token
     QString mGigaChatToken;

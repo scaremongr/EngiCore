@@ -166,6 +166,8 @@ public:
     void setCoreRunnerTransport(std::shared_ptr<IAiModelTransport> transport) { mCustomCoreTransport = std::move(transport); }
     std::shared_ptr<AiAgentRunner> coreAgentRunner() const { return mActiveCoreRunner; }
     AiAgentTelemetryBar *agentTelemetryBar() const { return mAgentTelemetryBar; }
+    AiLlmClient *llmClient() const { return mLlmClient; }
+    const QList<AiToolLogEntry> &toolLogs() const { return mToolLogs; }
     AiRunDeliveryStatus lastDeliveryStatus() const { return mLastDeliveryStatus; }
     const AiTargetVerificationLedger &turnVerificationLedger() const { return mTurnVerificationLedger; }
 

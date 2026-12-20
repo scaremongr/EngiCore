@@ -3,6 +3,7 @@
 
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
+#include "runtime/AiEditSelfVerificationGate.h"
 #include "AiCore_global.h"
 #include "runtime/AiModelTransport.h"
 
@@ -137,6 +138,12 @@ struct AiEvalCaseReport {
     QList<AiEvalToolTrace> trace;
     QList<AiEvalLlmCallTrace> llmTrace;
     QStringList generatedArtifacts;
+    AiRunDeliveryStatus deliveryStatus = AiRunDeliveryStatus::Answer;
+    bool falseSuccessClaim = false;
+    int interventionsCount = 0;
+    QString executionMode = QStringLiteral("live_model"); // "live_model" | "recorded_replay" | "prepared_model_test"
+    int avgToolSchemasCount = 0;
+    qint64 avgToolSchemasBytes = 0;
 };
 
 struct AiEvalRunConfig {
@@ -155,6 +162,7 @@ struct AiEvalRunConfig {
     QString presetId;
     QString gitCommit;
     QString customCasesDir;
+    QString executionMode = QStringLiteral("live_model");
 };
 
 struct AiEvalSuiteReport {
@@ -196,6 +204,13 @@ struct AiEvalSuiteReport {
     double qualityScorePct = 0.0;
     double efficiencyIndex = 0.0;
     double costPerPassedCaseUsd = -1.0;
+    QString executionMode = QStringLiteral("live_model");
+    int fullPassNoInterventionCount = 0;
+    double fullPassNoInterventionRatePct = 0.0;
+    int falseSuccessClaimsCount = 0;
+    int correctClarificationsCount = 0;
+    int partialResultsCount = 0;
+    int unverifiableAnswersCount = 0;
     QList<AiEvalCaseReport> cases;
     QString runDir;
     QString markdownReportPath;
@@ -262,6 +277,7 @@ public:
                                                     const QString &userPrompt,
                                                     const QString &workDir,
                                                     const QStringList &attachedFolders = QStringList());
+    AiLlmClient *llmClient() const { return mLlmClient; }
 
 signals:
     void caseStarted(int index, int total, const QString &caseId, const QString &title);

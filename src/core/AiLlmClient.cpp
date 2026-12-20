@@ -805,6 +805,38 @@ bool AiLlmClient::looksLikePrematureToolDrop(const QString &assistantText)
     return kActionPromiseRe.match(lastSentence).hasMatch();
 }
 
+bool AiLlmClient::looksLikeSuccessClaim(const QString &assistantText)
+{
+    const QString trimmed = assistantText.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+
+    static const QRegularExpression::PatternOptions kRxOpts =
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption;
+
+    // Exclude explicit refusal / failure / partial / stale disclosures
+    static const QRegularExpression kNegationRe(
+        QStringLiteral("\\b(не\\s+удалось|ошибк[аиуе]|не\\s+выполнен[аоы]?|не\\s+смог(ла)?|сбой|частичн(о|ый|ая)|устарел[аои]?|failed|cannot|unable\\s+to|error)\\b"),
+        kRxOpts);
+    const QString tail = trimmed.right(320);
+    if (kNegationRe.match(tail).hasMatch()) {
+        return false;
+    }
+
+    static const QRegularExpression kClaimRe(
+        QStringLiteral("\\b(готово|выполнено|завершено|всё\\s+готово|задача\\s+выполнена|"
+                       "успешно\\s+(создан[аоы]?|обновл[её]н[аоы]?|сформирован[аоы]?|выполнен[аоы]?|исправлен[аоы]?|сохран[её]н[аоы]?)|"
+                       "successfully\\s+(completed|created|updated|saved)|all\\s+done|task\\s+completed)\\b"),
+        kRxOpts);
+    return kClaimRe.match(trimmed).hasMatch();
+}
+
+void AiLlmClient::setChatTransportOverride(ChatTransportOverrideFn overrideFn)
+{
+    mChatTransportOverride = std::move(overrideFn);
+}
+
 bool AiLlmClient::isTransientHttpError(int statusCode, const QByteArray &body)
 {
     if (statusCode == 408 || statusCode == 502 || statusCode == 503 || statusCode == 504 || statusCode == 529) {
@@ -1252,6 +1284,22 @@ void AiLlmClient::sendChat(const AiProviderProfile &profile,
         options.hasConfidentialRecord);
     if (!boundary.allowed) {
         emit chatFinished(AiLlmResponse{false, boundary.blockReason, {}, {}, {}, {}});
+        return;
+    }
+
+    if (mChatTransportOverride) {
+        mBusy = true;
+        const quint64 gen = ++mRequestGen;
+        QPointer<AiLlmClient> self(this);
+        auto deliver = [self, gen](const AiLlmResponse &resp) {
+            if (!self) return;
+            QTimer::singleShot(0, self, [self, gen, resp]() {
+                if (!self || gen != self->mRequestGen) return;
+                self->mBusy = false;
+                emit self->chatFinished(resp);
+            });
+        };
+        mChatTransportOverride(profile, openAiMessages, openAiTools, options, std::move(deliver));
         return;
     }
 
